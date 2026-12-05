@@ -1,0 +1,12 @@
+.DS_Store
+/dist/
+engine/.build/
+engine/.swiftpm/
+app/target/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+*.iml
+*.h264

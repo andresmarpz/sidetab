@@ -1,0 +1,148 @@
+# Sidetab protocols
+
+There are two protocols:
+
+1. **Wire protocol**: between the Mac engine (`engine/`, Swift) and the tablet app (`android/`, Kotlin). It runs over TCP.
+2. **Control protocol**: between the desktop app (`app/`, Rust + Rune) and the engine. The engine runs as a child process and they talk over its stdin and stdout.
+
+Both sides MUST follow this file exactly. If something is unclear, choose the simplest option and write it down in your final report.
+
+---
+
+## 1. Wire protocol (engine <-> tablet)
+
+- The transport is TCP on port **7878**. The default can be changed.
+- The engine listens on all interfaces and advertises itself with Bonjour/NSD:
+  - service type: `_sidetab._tcp`
+  - instance name: the Mac's computer name, for example "Andres's MacBook Pro"
+- **USB:** the desktop app runs `adb reverse tcp:7878 tcp:7878`. The tablet then connects to `127.0.0.1:7878`, and adb carries that connection over the USB cable to the Mac.
+- **Wi-Fi:** the tablet finds the Mac through NSD and connects to the IP address it resolves.
+- Socket options: both sides set `TCP_NODELAY`.
+- The engine serves **one client at a time**. When a new client connects, the engine closes the old one: it sends BYE `{"reason":"replaced"}`, then drops it.
+
+### Framing
+
+Every message has this shape:
+
+```
+u8   type
+u32  length      (big-endian; the number of payload bytes that follow)
+u8[] payload
+```
+
+All integers are **big-endian**. All floats are IEEE-754 **f32 big-endian**. JSON payloads are UTF-8 with no trailing newline.
+
+### Client -> host messages (from the tablet)
+
+| type | name | payload |
+|---|---|---|
+| `0x01` | HELLO | JSON (see below). It MUST be the first message. |
+| `0x02` | POINTER | `u8 phase` (0=down, 1=move, 2=up), `f32 x`, `f32 y` |
+| `0x03` | SCROLL | `f32 dx`, `f32 dy` |
+| `0x04` | RIGHT_CLICK | `f32 x`, `f32 y` |
+| `0x05` | KEYFRAME_REQUEST | empty |
+| `0x06` | PING | `u64 clientTimeMicros`. The host answers with PONG `0x86`. |
+| `0x07` | PONG | the same 8 bytes as a host PING `0x88` |
+
+HELLO JSON:
+
+```json
+{"protocol":1,"device":"TCL Tab 1A Plus","widthPx":1920,"heightPx":1200,"densityDpi":240,"maxFps":60}
+```
+
+- `widthPx` and `heightPx` are the tablet's full physical screen size in **landscape**: the real metrics, including the space under the hidden system bars. `widthPx` is always at least `heightPx`.
+- The tablet app is locked to landscape.
+
+Coordinates in POINTER and RIGHT_CLICK messages are **normalized** to `0.0..1.0` within the video picture. (0,0) is the top-left corner and (1,1) the bottom-right. SCROLL deltas are in **video pixels**, positive = the content moves down or right. That matches a finger dragging down, like natural scrolling.
+
+Gesture semantics, recognized on the tablet:
+- One finger works as a direct touch. On down, send POINTER down at that spot. On moves, send POINTER move; the host turns these into a drag. On up, send POINTER up. A quick tap is just down + up.
+- Long press: one finger held 500 ms, moving less than 16 px. Send RIGHT_CLICK at that spot and do not send POINTER for it. If POINTER down was already sent, send POINTER up first.
+- Two-finger drag: send SCROLL with the movement of the two fingers' midpoint. If POINTER down was already sent for the first finger, send POINTER up first.
+
+### Host -> client messages (from the engine)
+
+| type | name | payload |
+|---|---|---|
+| `0x81` | CONFIG | JSON (see below). It is sent after HELLO, before any FRAME, and again whenever the stream is reconfigured. |
+| `0x82` | FRAME | `u64 ptsMicros`, `u8 flags` (bit 0 = keyframe), then the H.264 **Annex-B** bytes |
+| `0x86` | PONG | the same 8 bytes the PING carried |
+| `0x87` | BYE | JSON `{"reason":"..."}`. The host closes the connection right after it. |
+| `0x88` | PING | `u64 hostTimeMicros`. The tablet answers with PONG `0x07`. |
+
+CONFIG JSON:
+
+```json
+{"protocol":1,"codec":"h264","widthPx":1920,"heightPx":1200,"fps":60,"host":"Andres's MacBook Pro"}
+```
+
+- `widthPx` and `heightPx` are the encoded video size. They match the tablet's HELLO size, so there's no scaling on the tablet.
+- Every FRAME carries one complete access unit in Annex-B format, with 4-byte start codes `00 00 00 01`.
+- **Keyframes** start with the SPS and PPS NAL units, then the IDR slice(s).
+- The first FRAME after a CONFIG is always a keyframe.
+- When the tablet sends KEYFRAME_REQUEST, the next encoded frame is a keyframe.
+- The stream has no B-frames, so decode order equals display order.
+- The host may skip frames when the network falls behind. When it does, the next frame it sends is a keyframe, so the tablet never needs to detect gaps.
+- The screen only produces frames when something on it changes. Long pauses with no FRAME are normal. The tablet keeps showing the last frame.
+
+### Lifecycle
+
+1. The tablet connects and sends HELLO.
+2. The host creates the virtual display for that size, starts capture and sends CONFIG, then FRAMEs.
+3. Each side sends a PING every second and answers the other side's PINGs with PONG. Each side measures RTT itself as now minus the time in the echoed payload.
+4. On disconnect, from either side, the host removes the virtual display.
+
+---
+
+## 2. Control protocol (desktop app <-> engine)
+
+The desktop app spawns `sidetab-engine --control-stdio`:
+
+- **stdin:** one JSON object per line. These are commands from the app.
+- **stdout:** one JSON object per line. These are events from the engine. The engine writes **nothing else** to stdout.
+- **stderr:** free-form logs. The app may show the last lines in a log panel.
+
+If stdin reaches EOF, the engine shuts down cleanly: it removes the display, closes the client and exits 0.
+
+### Commands (app -> engine)
+
+```json
+{"cmd":"configure","scale":1.5,"fps":60,"bitrateMbps":20,"position":"auto"}
+{"cmd":"disconnect"}
+{"cmd":"quit"}
+```
+
+- `configure` may arrive at any time. All fields are optional, and a missing field keeps its current value.
+  - If a client is connected and `scale`, `fps` or `bitrateMbps` changes, the engine rebuilds the display and stream for that client and sends a new CONFIG and a keyframe.
+  - If only `position` changes, the engine just moves the display.
+- `scale` is the HiDPI factor:
+  - `1.0`: the display is the tablet's pixel size, not HiDPI.
+  - `> 1.0`: the display is HiDPI and looks like `round(widthPx/scale) x round(heightPx/scale)` points. Its backing store is twice that in pixels. Capture is scaled down to `widthPx x heightPx`.
+  - Allowed values: 1.0, 1.25, 1.5, 2.0. Default: **1.5**.
+- `position` is one of:
+  - `"auto"`: leave the placement to macOS, which remembers it per display serial number. This is the default.
+  - `"left"`: put the display to the left of the leftmost display, top-aligned with the main display.
+  - `"right"`: put the display to the right of the rightmost display, top-aligned with the main display.
+- `disconnect` sends BYE `{"reason":"disconnected by host"}` to the current client.
+- `quit` shuts down cleanly and exits 0.
+
+Defaults are used until the first `configure` arrives: scale 1.5, fps 60, bitrate 20 Mbps, position auto.
+
+### Events (engine -> app)
+
+```json
+{"event":"ready","port":7878,"service":"Andres's MacBook Pro"}
+{"event":"permissions","screenRecording":true,"accessibility":false}
+{"event":"client","state":"connected","device":"TCL Tab 1A Plus","peer":"127.0.0.1:53211","transport":"usb","widthPx":1920,"heightPx":1200}
+{"event":"display","displayId":4,"widthPt":1280,"heightPt":800,"x":-1280,"y":0}
+{"event":"stats","fps":59.7,"mbps":11.2,"encodeMs":2.1,"rttMs":3.8,"skipped":0}
+{"event":"client","state":"disconnected","reason":"connection closed"}
+{"event":"error","message":"..."}
+```
+
+- `transport` is `"usb"` when the peer address is loopback, because adb reverse makes it so. Otherwise it's `"wifi"`.
+- `permissions` is sent at startup and again every 5 s while either value is false.
+- `stats` is sent once a second while a client is connected:
+  - `fps`: frames sent in the last second
+  - `skipped`: frames skipped for backpressure in the last second
+  - `rttMs`: the RTT the engine measures itself. It sends PING `0x88` every second, and the tablet answers with PONG `0x07`.

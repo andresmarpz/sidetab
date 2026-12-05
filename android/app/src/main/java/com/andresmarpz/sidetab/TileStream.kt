@@ -17,10 +17,15 @@ class TileStream(
     private val tilesY: Int,
     decoderName: String?,
     vendorKeys: Boolean,
+    onTilingFailed: () -> Unit,
     requestKeyframe: () -> Unit,
 ) : VideoPipeline {
 
     private val presenter = TilePresenter(surfaces.size)
+
+    private val failureLock = Any()
+    private var startFailures = 0
+    private var failureReported = false
 
     private val decoders: List<VideoDecoder> = surfaces.mapIndexed { index, surface ->
         VideoDecoder(
@@ -30,6 +35,7 @@ class TileStream(
             tile = index,
             presenter = presenter,
             logStats = false,
+            onStartFailure = { onTileFailed(onTilingFailed) },
             requestKeyframe = requestKeyframe,
         )
     }
@@ -52,6 +58,23 @@ class TileStream(
 
     init {
         handler.postDelayed(reporter, 5000)
+    }
+
+    /** Two failed tile codecs mean this decoder cannot hold the grid, so tiling is not offered. */
+    private fun onTileFailed(onTilingFailed: () -> Unit) {
+        val report = synchronized(failureLock) {
+            startFailures++
+            if (startFailures >= MAX_START_FAILURES && !failureReported) {
+                failureReported = true
+                true
+            } else {
+                false
+            }
+        }
+        if (report) {
+            Log.w(TAG, "tile decoders failed to start ${startFailures}x, dropping tiling")
+            onTilingFailed()
+        }
     }
 
     override fun onConfig(config: VideoConfig) {
@@ -82,6 +105,9 @@ class TileStream(
 
     override val activeName: String?
         get() = decoders.firstNotNullOfOrNull { it.activeName }
+
+    override val needsKeyframe: Boolean
+        get() = decoders.any { it.needsKeyframe }
 
     override val averageDecodeMs: Double
         get() {
@@ -151,5 +177,6 @@ class TileStream(
 
     private companion object {
         const val TAG = "Sidetab"
+        const val MAX_START_FAILURES = 2
     }
 }

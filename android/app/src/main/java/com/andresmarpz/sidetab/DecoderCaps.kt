@@ -7,7 +7,6 @@ import android.media.MediaFormat
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
-import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 /** Picks the H.264 decoder to use and the stream sizes it can sustain on this panel. */
@@ -21,13 +20,14 @@ object DecoderCaps {
     /** Grids to try when the screen size is past the decoder's limit, in this order. */
     private val GRIDS = listOf(2 to 1, 1 to 2, 2 to 2, 3 to 2, 2 to 3, 3 to 3)
 
-    /** Macroblocks in a 1920x1080 frame, used to turn a measured 1080p rate into MB/s. */
-    private const val HD_MACROBLOCKS = 8160
+    /** Pixels in a 1920x1080 frame, used to turn a measured 1080p rate into a pixel rate. */
+    private const val HD_PIXELS = 1920.0 * 1080.0
 
     private class Candidate(
         val info: MediaCodecInfo,
         val hardware: Boolean,
         val lowLatency: Boolean,
+        val instances: Int,
         val video: MediaCodecInfo.VideoCapabilities?,
     )
 
@@ -60,10 +60,11 @@ object DecoderCaps {
             Log.i(
                 TAG,
                 "decoder ${info.name} hw=$hardware lowLatency=$lowLatency " +
+                    "instances=${capabilities?.maxSupportedInstances ?: -1} " +
                     "points=${performancePoints(video)} " +
                     "hd1080=${frameRateRange(video, 1920, 1080)}",
             )
-            candidates.add(Candidate(info, hardware, lowLatency, video))
+            candidates.add(Candidate(info, hardware, lowLatency, capabilities?.maxSupportedInstances ?: 1, video))
         }
 
         val ordered = candidates.sortedWith(
@@ -73,7 +74,7 @@ object DecoderCaps {
         var chosen: Candidate? = null
         var modes: List<StreamMode> = emptyList()
         for (candidate in ordered) {
-            val built = modesFor(candidate.video, screenW, screenH, panelFps, allowTiling)
+            val built = modesFor(candidate, screenW, screenH, panelFps, allowTiling)
             if (built.isNotEmpty()) {
                 chosen = candidate
                 modes = built
@@ -122,13 +123,13 @@ object DecoderCaps {
             if (mode.tiles > 1) "x${mode.tilesX}y${mode.tilesY}" else ""
 
     private fun modesFor(
-        video: MediaCodecInfo.VideoCapabilities?,
+        candidate: Candidate,
         screenW: Int,
         screenH: Int,
         panelFps: Int,
         allowTiling: Boolean,
     ): List<StreamMode> {
-        if (video == null) return emptyList()
+        val video = candidate.video ?: return emptyList()
         val rates = listOf(120, 60, 30).filter { it <= panelFps }
         val nativeFps = fpsAt(video, screenW, screenH, rates)
         val untiled = ArrayList<StreamMode>()
@@ -138,7 +139,7 @@ object DecoderCaps {
             untiled.add(StreamMode(width, height, fps))
         }
         val tiled = if (nativeFps == null && allowTiling) {
-            tiledMode(video, screenW, screenH, rates)
+            tiledMode(candidate, screenW, screenH, rates)
         } else {
             null
         }
@@ -150,18 +151,24 @@ object DecoderCaps {
     }
 
     /**
-     * The smallest grid whose tiles are even, accepted by the decoder, and whose combined
-     * macroblock rate fits what the decoder was measured to sustain.
+     * The smallest grid whose tiles are even, accepted by the decoder, fit the decoder's instance
+     * limit, and whose combined pixel rate fits what the decoder was measured to sustain.
      */
     private fun tiledMode(
-        video: MediaCodecInfo.VideoCapabilities,
+        candidate: Candidate,
         screenW: Int,
         screenH: Int,
         rates: List<Int>,
     ): StreamMode? {
-        val capability = measuredMacroblocksPerSecond(video)
+        val video = candidate.video ?: return null
+        val capability = measuredPixelRate(video)
         for ((tilesX, tilesY) in GRIDS) {
+            val tiles = tilesX * tilesY
             if (screenW % tilesX != 0 || screenH % tilesY != 0) continue
+            if (candidate.instances < tiles) {
+                Log.i(TAG, "tile ${tilesX}x$tilesY instances=${candidate.instances} < $tiles")
+                continue
+            }
             val tileW = screenW / tilesX
             val tileH = screenH / tilesY
             if (tileW % 2 != 0 || tileH % 2 != 0) continue
@@ -176,13 +183,13 @@ object DecoderCaps {
             }
             val fps = rates.firstOrNull { rate ->
                 sizeAndRateSupported(video, tileW, tileH, rate) &&
-                    aggregateSupports(tilesX * tilesY, tileW, tileH, rate, capability)
+                    aggregateSupports(tiles, tileW, tileH, rate, capability)
             }
             Log.i(
                 TAG,
                 "tile ${tilesX}x$tilesY ${tileW}x$tileH size=yes fps=${fps ?: "-"} " +
-                    "needMb=${tilesX * tilesY * macroblocks(tileW, tileH)}/frame " +
-                    "cap=$capability MB/s",
+                    "need=${pixelRate(tiles, tileW, tileH, fps ?: rates.first())} px/s " +
+                    "cap=${capability?.toLong() ?: -1} px/s instances=${candidate.instances}",
             )
             if (fps != null) return StreamMode(screenW, screenH, fps, tilesX, tilesY)
         }
@@ -190,10 +197,10 @@ object DecoderCaps {
     }
 
     /**
-     * Total macroblocks per second the decoder was measured to handle, from its achievable
-     * frame rate at 1080p. Null when the device does not report it.
+     * Pixels per second the decoder was measured to handle, from its achievable frame rate at
+     * 1080p. Null when the device does not report it.
      */
-    private fun measuredMacroblocksPerSecond(video: MediaCodecInfo.VideoCapabilities): Long? {
+    private fun measuredPixelRate(video: MediaCodecInfo.VideoCapabilities): Double? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
         val range = try {
             video.getAchievableFrameRatesFor(1920, 1080)
@@ -202,27 +209,26 @@ object DecoderCaps {
         } ?: return null
         val upper = range.upper ?: return null
         if (!upper.isFinite() || upper <= 0.0) return null
-        return (upper * HD_MACROBLOCKS).toLong()
+        return upper * HD_PIXELS
     }
 
+    private fun pixelRate(tiles: Int, tileW: Int, tileH: Int, fps: Int): Long =
+        tiles.toLong() * tileW * tileH * fps
+
     /**
-     * All tiles run at once on separate codec instances. Keep a little headroom under the
-     * measured total, and accept 60 fps when the device reports no capability.
+     * All tiles run at once on separate codec instances. The decoder's measured 1080p pixel rate
+     * is the budget; no extra headroom is subtracted, or valid grids fall just under it.
      */
     private fun aggregateSupports(
         tiles: Int,
         tileW: Int,
         tileH: Int,
         fps: Int,
-        capability: Long?,
+        capability: Double?,
     ): Boolean {
         if (capability == null) return fps <= 60
-        val needed = tiles.toLong() * macroblocks(tileW, tileH) * fps
-        return needed * 10 <= capability * 9
+        return pixelRate(tiles, tileW, tileH, fps) <= capability
     }
-
-    private fun macroblocks(width: Int, height: Int): Long =
-        (ceil(width / 16.0).toLong()) * (ceil(height / 16.0).toLong())
 
     private fun fpsAt(
         video: MediaCodecInfo.VideoCapabilities,

@@ -24,6 +24,12 @@ class TouchInput(
     private var lastX = 0f
     private var lastY = 0f
     private var moved = false
+
+    /** Movement of each finger since it went down, in pixels, for the three-finger tap test. */
+    private val travel = FloatArray(MAX_POINTERS)
+    private val lastPointerX = FloatArray(MAX_POINTERS)
+    private val lastPointerY = FloatArray(MAX_POINTERS)
+    private var pointersSeen = 0
     private var longPressFired = false
     private var threeFinger = false
     private var threeFingerTime = 0L
@@ -67,12 +73,16 @@ class TouchInput(
         moved = false
         longPressFired = false
         threeFinger = false
+        travel.fill(0f)
+        pointersSeen = 0
+        trackPointers(event, reset = true)
         sendPointer(Protocol.PHASE_DOWN, event.x, event.y)
         v.postDelayed(longPress, LONG_PRESS_MS)
     }
 
     private fun onFingerDown(v: View, event: MotionEvent) {
         v.removeCallbacks(longPress)
+        trackPointers(event, reset = true)
         if (event.pointerCount >= 3) {
             if (mode == Mode.POINTER) sendPointer(Protocol.PHASE_UP, lastX, lastY)
             mode = Mode.IDLE
@@ -89,6 +99,7 @@ class TouchInput(
     }
 
     private fun onMove(event: MotionEvent) {
+        trackPointers(event, reset = false)
         if (mode == Mode.POINTER) {
             val x = event.x
             val y = event.y
@@ -117,23 +128,43 @@ class TouchInput(
     }
 
     private fun onFingerUp(event: MotionEvent) {
+        trackPointers(event, reset = false)
         if (threeFinger) return
         if (event.pointerCount - 1 < 2) mode = Mode.IDLE
     }
 
     private fun onUp(v: View, event: MotionEvent) {
         v.removeCallbacks(longPress)
+        trackPointers(event, reset = false)
         if (threeFinger) {
             val quick = SystemClock.uptimeMillis() - threeFingerTime <= THREE_FINGER_MS
+            val still = travel.take(pointersSeen).all { it < SLOP_PX }
             threeFinger = false
             mode = Mode.IDLE
-            if (quick && !moved) onThreeFingerTap()
+            if (quick && still) onThreeFingerTap()
             return
         }
         if (mode == Mode.POINTER && !longPressFired) {
             sendPointer(Protocol.PHASE_UP, event.x, event.y)
         }
         mode = Mode.IDLE
+    }
+
+    /** Adds each finger's movement since the last event, so a drag is never a tap. */
+    private fun trackPointers(event: MotionEvent, reset: Boolean) {
+        val count = minOf(event.pointerCount, MAX_POINTERS)
+        pointersSeen = maxOf(pointersSeen, count)
+        for (index in 0 until count) {
+            val x = event.getX(index)
+            val y = event.getY(index)
+            if (reset) {
+                travel[index] = 0f
+            } else if (travel[index] < SLOP_PX) {
+                travel[index] += hypot(x - lastPointerX[index], y - lastPointerY[index])
+            }
+            lastPointerX[index] = x
+            lastPointerY[index] = y
+        }
     }
 
     private fun fireLongPress() {
@@ -169,5 +200,6 @@ class TouchInput(
         const val LONG_PRESS_MS = 500L
         const val SLOP_PX = 16f
         const val THREE_FINGER_MS = 400L
+        const val MAX_POINTERS = 10
     }
 }

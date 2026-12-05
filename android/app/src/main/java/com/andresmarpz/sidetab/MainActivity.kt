@@ -48,6 +48,8 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     private var pipeline: VideoPipeline? = null
     private var touch: TouchInput? = null
     private var device: DeviceInfo? = null
+    private var probing = false
+    private var tilingDisabled = false
     private var lastConfig: VideoConfig? = null
     private var layoutKey: String? = null
     private var layoutGeneration = 0
@@ -72,6 +74,14 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         }
     }
 
+    /** Asks again while a decoder waits for a keyframe, independent of the drop throttle. */
+    private val keyframeTick = object : Runnable {
+        override fun run() {
+            if (pipeline?.needsKeyframe == true) manager?.send(Protocol.keyframeRequest())
+            ui.postDelayed(this, KEYFRAME_RETRY_MS)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -92,6 +102,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         )
         inputView.setOnTouchListener(touch)
         ui.postDelayed(statsTick, 1000)
+        ui.postDelayed(keyframeTick, KEYFRAME_RETRY_MS)
         maybeRequestBatteryExemption()
     }
 
@@ -124,6 +135,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
 
     override fun onDestroy() {
         ui.removeCallbacks(statsTick)
+        ui.removeCallbacks(keyframeTick)
         stopSession()
         super.onDestroy()
     }
@@ -159,12 +171,14 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     // --- session ---
 
     private fun startSession() {
-        val info = deviceInfo()
-        if (!session) {
-            session = true
+        session = true
+        val info = device
+        if (info != null) {
             manager?.start(info)
+            maybeStartPipeline()
+            return
         }
-        maybeStartPipeline()
+        if (!probing) startProbe()
     }
 
     private fun stopSession() {
@@ -178,8 +192,12 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         releasePipeline()
     }
 
-    private fun deviceInfo(): DeviceInfo {
-        device?.let { return it }
+    /**
+     * Codec probing builds codec instances and takes a moment, so it runs once on a background
+     * thread. The connection starts when it finishes, and the status overlay explains the wait.
+     */
+    private fun startProbe() {
+        probing = true
         val display = currentDisplay()
         val mode = display?.mode
         var width: Int
@@ -199,6 +217,8 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             width = height
             height = swap
         }
+        val screenWidth = width
+        val screenHeight = height
         val panelFps = display?.supportedModes
             ?.maxOfOrNull { it.refreshRate }
             ?.roundToInt()
@@ -206,8 +226,41 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             ?: 60
         val density = resources.displayMetrics.densityDpi
         val name = "${Build.MANUFACTURER} ${Build.MODEL}".replaceFirstChar { it.uppercase() }
-        val profile = DecoderCaps.probe(width, height, panelFps, tilingEnabled())
-        return DeviceInfo(name, width, height, density, panelFps, profile).also { device = it }
+        val allowTiling = tilingEnabled() && !tilingDisabled
+        setStatus("Checking your display…", "Choosing the best stream size", false)
+        val worker = Thread({
+            val profile = DecoderCaps.probe(screenWidth, screenHeight, panelFps, allowTiling)
+            ui.post {
+                probing = false
+                val info = DeviceInfo(name, screenWidth, screenHeight, density, panelFps, profile)
+                device = info
+                if (!session) return@post
+                manager?.start(info)
+                maybeStartPipeline()
+            }
+        }, "sidetab-caps")
+        worker.isDaemon = true
+        worker.start()
+    }
+
+    /**
+     * A tiled stream needs one decoder instance per tile. When two tiles fail to start, this
+     * decoder cannot hold the grid: drop tiling for this session and redial without it.
+     */
+    private fun onTilingFailed() {
+        ui.post {
+            if (tilingDisabled) return@post
+            tilingDisabled = true
+            val current = device ?: return@post
+            val profile = current.decoder ?: return@post
+            val untiled = current.copy(
+                decoder = profile.copy(modes = profile.modes.filter { it.tiles == 1 }),
+            )
+            device = untiled
+            manager?.updateDevice(untiled)
+            releasePipeline()
+            manager?.dropConnection()
+        }
     }
 
     private fun currentDisplay(): Display? =
@@ -249,6 +302,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 tilesY = config.tilesY,
                 decoderName = profile?.name,
                 vendorKeys = profile?.vendorKeys == true,
+                onTilingFailed = { onTilingFailed() },
                 requestKeyframe = { requestKeyframe() },
             )
         } else {
@@ -687,5 +741,6 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         const val EXTRA_TILING = "tiling"
         const val PREFS = "sidetab"
         const val KEYFRAME_MIN_MS = 250L
+        const val KEYFRAME_RETRY_MS = 500L
     }
 }

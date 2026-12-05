@@ -65,6 +65,9 @@ interface VideoPipeline : FrameSink {
     val activeName: String?
     val averageDecodeMs: Double
 
+    /** True while a decoder waits for its first keyframe and should ask for one again. */
+    val needsKeyframe: Boolean
+
     /** Extra overlay line, or null for a single stream. */
     fun extraStats(): String?
 }

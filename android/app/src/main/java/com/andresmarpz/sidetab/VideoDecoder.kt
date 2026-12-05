@@ -13,6 +13,10 @@ import java.util.Locale
  * H.264 decoder feeding a Surface. The first keyframe carries SPS/PPS, which configure the
  * codec. In a tiled stream the output goes to a [TilePresenter] instead of straight to the
  * Surface, so all tiles of one picture change together.
+ *
+ * The decoder owns one codec at a time. Its output thread is the only reader of decoded data;
+ * the frame thread is the only writer of input. Teardown detaches the codec under the lock,
+ * joins the output thread, then stops and releases it, so no MediaCodec call races the release.
  */
 class VideoDecoder(
     private val surface: Surface,
@@ -21,10 +25,13 @@ class VideoDecoder(
     val tile: Int = 0,
     private val presenter: OutputPresenter? = null,
     private val logStats: Boolean = true,
+    private val onStartFailure: (() -> Unit)? = null,
     private val requestKeyframe: () -> Unit,
 ) : VideoPipeline {
 
-    private val lock = Object()
+    private class Teardown(val codec: MediaCodec, val thread: Thread?)
+
+    private val lock = Any()
 
     private var fps = 60
     private var width = 0
@@ -32,6 +39,11 @@ class VideoDecoder(
     private var codec: MediaCodec? = null
     private var outputThread: Thread? = null
     private var released = false
+    private var awaitingKeyframe = false
+    private var maxInputSize = 0
+
+    @Volatile
+    private var codecGeneration = 0L
 
     private val queued = HashMap<Long, Long>()
     private var latencySamples = 0L
@@ -58,6 +70,9 @@ class VideoDecoder(
 
     private var decodedCount = 0L
 
+    override val needsKeyframe: Boolean
+        get() = synchronized(lock) { !released && awaitingKeyframe && width > 0 && height > 0 }
+
     override fun extraStats(): String? = null
 
     override fun onConfig(config: VideoConfig) {
@@ -69,50 +84,39 @@ class VideoDecoder(
                 fps = newFps
                 width = config.widthPx
                 height = config.heightPx
-                stopCodecLocked()
-                inFlight = 0
+                awaitingKeyframe = true
                 reset = true
             }
         }
-        if (reset) requestKeyframe()
+        if (reset) {
+            val handle = detach()
+            if (handle != null) scheduleRelease(handle)
+            requestKeyframe()
+        }
     }
 
     override fun onFrame(data: ByteArray, ptsUs: Long, keyframe: Boolean) {
-        val active: MediaCodec
-        synchronized(lock) {
-            if (released) return
-            val current = codec
-            if (current == null) {
-                if (!keyframe) {
-                    dropped++
-                    return
-                }
-                if (width <= 0 || height <= 0) {
-                    dropped++
-                    return
-                }
-                val parameterSets = findParameterSets(data)
-                if (parameterSets == null) {
+        if (!ensureCodec(data, keyframe)) return
+        when (tryQueue(data, ptsUs)) {
+            QueueResult.OVERFLOW -> {
+                if (!hasParameterSets(data)) {
                     dropped++
                     requestKeyframe()
                     return
                 }
-                val started = try {
-                    startCodecLocked(parameterSets[0], parameterSets[1])
-                } catch (t: Throwable) {
+                Log.w(TAG, "input buffer too small for ${data.size} bytes, growing")
+                if (!growInputBuffer(data.size) || !ensureCodec(data, keyframe = true)) {
                     dropped++
-                    null
-                }
-                if (started == null) {
                     requestKeyframe()
                     return
                 }
-                active = started
-            } else {
-                active = current
+                if (tryQueue(data, ptsUs) != QueueResult.OK) {
+                    dropped++
+                    requestKeyframe()
+                }
             }
+            else -> Unit
         }
-        queueFrame(active, data, ptsUs)
     }
 
     override fun takeDecodedCount(): Long {
@@ -124,61 +128,119 @@ class VideoDecoder(
     }
 
     override fun release() {
-        synchronized(lock) {
+        val handle = synchronized(lock) {
             if (released) return
             released = true
-            stopCodecLocked()
-            inFlight = 0
+            detach()
         }
+        if (handle != null) scheduleRelease(handle)
     }
 
-    private fun queueFrame(active: MediaCodec, data: ByteArray, ptsUs: Long) {
-        val index = try {
-            active.dequeueInputBuffer(10_000)
-        } catch (t: Throwable) {
-            onCodecError(active)
-            return
-        }
-        if (index < 0) {
-            dropped++
-            requestKeyframe()
-            return
-        }
-        val buffer = try {
-            active.getInputBuffer(index)
-        } catch (t: Throwable) {
-            null
-        }
-        if (buffer == null || buffer.capacity() < data.size) {
-            try {
-                active.queueInputBuffer(index, 0, 0, ptsUs, 0)
-            } catch (_: Throwable) {
+    private enum class QueueResult { OK, FULL, OVERFLOW, ERROR }
+
+    private fun ensureCodec(data: ByteArray, keyframe: Boolean): Boolean {
+        var failedToStart = false
+        synchronized(lock) {
+            if (released) return false
+            if (codec != null) return true
+            if (!keyframe || width <= 0 || height <= 0) {
+                dropped++
+                return false
             }
+            val parameterSets = findParameterSets(data)
+            if (parameterSets == null) {
+                dropped++
+                failedToStart = true
+            } else {
+                try {
+                    startCodecLocked(parameterSets[0], parameterSets[1])
+                    return true
+                } catch (t: Throwable) {
+                    dropped++
+                    failedToStart = true
+                    Log.w(TAG, "codec start failed for tile $tile: ${t.message}")
+                }
+            }
+        }
+        if (failedToStart) onStartFailure?.invoke()
+        requestKeyframe()
+        return false
+    }
+
+    private fun tryQueue(data: ByteArray, ptsUs: Long): QueueResult {
+        var broken: MediaCodec? = null
+        var result = QueueResult.ERROR
+        synchronized(lock) {
+            val active = codec
+            if (!released && active != null) {
+                val index = try {
+                    active.dequeueInputBuffer(INPUT_TIMEOUT_US)
+                } catch (t: Throwable) {
+                    broken = active
+                    -1
+                }
+                if (broken != null) {
+                    result = QueueResult.ERROR
+                } else if (index < 0) {
+                    result = QueueResult.FULL
+                } else {
+                    val buffer = try {
+                        active.getInputBuffer(index)
+                    } catch (t: Throwable) {
+                        broken = active
+                        null
+                    }
+                    if (broken != null) {
+                        result = QueueResult.ERROR
+                    } else if (buffer == null) {
+                        try {
+                            active.queueInputBuffer(index, 0, 0, ptsUs, 0)
+                        } catch (_: Throwable) {
+                        }
+                        result = QueueResult.ERROR
+                    } else if (buffer.capacity() < data.size) {
+                        try {
+                            active.queueInputBuffer(index, 0, 0, ptsUs, 0)
+                        } catch (_: Throwable) {
+                        }
+                        result = QueueResult.OVERFLOW
+                    } else {
+                        buffer.clear()
+                        buffer.put(data)
+                        inFlight++
+                        queued[ptsUs] = SystemClock.uptimeMillis()
+                        try {
+                            active.queueInputBuffer(index, 0, data.size, ptsUs, 0)
+                            result = QueueResult.OK
+                        } catch (t: Throwable) {
+                            inFlight--
+                            queued.remove(ptsUs)
+                            broken = active
+                        }
+                    }
+                }
+            }
+        }
+        val brokenCodec = broken
+        if (brokenCodec != null) {
+            onCodecError(brokenCodec)
+        } else if (result == QueueResult.FULL) {
             dropped++
             requestKeyframe()
-            return
         }
-        buffer.clear()
-        buffer.put(data)
-        val queuedAt = SystemClock.uptimeMillis()
-        synchronized(lock) { inFlight++ }
-        try {
-            active.queueInputBuffer(index, 0, data.size, ptsUs, 0)
-            synchronized(lock) { queued[ptsUs] = queuedAt }
-        } catch (t: Throwable) {
-            synchronized(lock) { if (inFlight > 0) inFlight-- }
-            onCodecError(active)
-        }
+        return result
     }
 
     private fun startCodecLocked(sps: ByteArray, pps: ByteArray): MediaCodec {
         val useVendorKeys = vendorKeys || DecoderCaps.isQualcomm(decoderName)
-        val attempts = ArrayList<MediaFormat>(3)
-        attempts.add(codecFormat(sps, pps, hints = true, vendor = useVendorKeys))
+        val size = inputSizeLocked()
+        val attempts = ArrayList<MediaFormat>(4)
+        attempts.add(codecFormat(sps, pps, hints = true, vendor = useVendorKeys, maxInputSize = size))
         if (useVendorKeys) {
-            attempts.add(codecFormat(sps, pps, hints = true, vendor = false))
+            attempts.add(codecFormat(sps, pps, hints = true, vendor = false, maxInputSize = size))
         }
-        attempts.add(codecFormat(sps, pps, hints = false, vendor = false))
+        attempts.add(codecFormat(sps, pps, hints = false, vendor = false, maxInputSize = size))
+        attempts.add(codecFormat(sps, pps, hints = false, vendor = false, maxInputSize = 0))
         var failure: Throwable? = null
         for (format in attempts) {
             val created = try {
@@ -191,8 +253,17 @@ class VideoDecoder(
                 created.configure(format, surface, null, 0)
                 created.start()
                 codec = created
+                codecGeneration++
                 activeName = created.name
-                startOutputThreadLocked(created)
+                awaitingKeyframe = false
+                maxInputSize = size
+                startOutputThreadLocked(created, codecGeneration)
+                Log.i(
+                    TAG,
+                    "codec ${created.name} ${width}x$height tile=$tile " +
+                        "maxInput=$size capacity=${inputCapacity(created)} " +
+                        "operatingRate=${if (presenter != null) fps else Short.MAX_VALUE}",
+                )
                 return created
             } catch (t: Throwable) {
                 failure = t
@@ -203,6 +274,30 @@ class VideoDecoder(
             }
         }
         throw failure ?: IllegalStateException("no H.264 decoder")
+    }
+
+    private fun inputSizeLocked(): Int {
+        if (maxInputSize > 0) return maxInputSize
+        val frame = width.toLong() * height * 3 / 2
+        return maxOf(frame, MIN_INPUT_SIZE).toInt()
+    }
+
+    /** Grows the input buffer to hold a frame that did not fit, and detaches the old codec. */
+    private fun growInputBuffer(frameSize: Int): Boolean {
+        val handle = detach()
+        if (handle != null) releaseDetached(handle)
+        synchronized(lock) {
+            if (released) return false
+            maxInputSize = maxOf(maxInputSize * 2, frameSize + INPUT_SLACK_BYTES)
+            return true
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun inputCapacity(codec: MediaCodec): Int = try {
+        codec.inputBuffers.firstOrNull()?.capacity() ?: -1
+    } catch (t: Throwable) {
+        -1
     }
 
     private fun createCodec(): MediaCodec {
@@ -221,6 +316,7 @@ class VideoDecoder(
         pps: ByteArray,
         hints: Boolean,
         vendor: Boolean,
+        maxInputSize: Int,
     ): MediaFormat {
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
         format.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
@@ -229,8 +325,13 @@ class VideoDecoder(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
-            format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+            // One instance per tile runs at the stream rate. A single decoder takes all it can get.
+            format.setInteger(
+                MediaFormat.KEY_OPERATING_RATE,
+                if (presenter != null) fps else Short.MAX_VALUE.toInt(),
+            )
         }
+        if (maxInputSize > 0) format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxInputSize)
         if (vendor) {
             format.setInteger(VENDOR_LOW_LATENCY, 1)
             format.setInteger(VENDOR_PICTURE_ORDER, 1)
@@ -238,23 +339,31 @@ class VideoDecoder(
         return format
     }
 
-    private fun startOutputThreadLocked(active: MediaCodec) {
-        val thread = Thread({ outputLoop(active) }, "sidetab-decode-out")
+    private fun startOutputThreadLocked(active: MediaCodec, generation: Long) {
+        val thread = Thread({ outputLoop(active, generation) }, "sidetab-decode-out-$tile")
         thread.isDaemon = true
         outputThread = thread
         thread.start()
     }
 
-    private fun outputLoop(active: MediaCodec) {
+    private fun outputLoop(active: MediaCodec, generation: Long) {
         val info = MediaCodec.BufferInfo()
         var windowStart = SystemClock.uptimeMillis()
         var windowFrames = 0
-        while (true) {
-            synchronized(lock) { if (codec !== active) return }
+        while (codecGeneration == generation) {
             val index = try {
-                active.dequeueOutputBuffer(info, 10_000)
+                active.dequeueOutputBuffer(info, OUTPUT_TIMEOUT_US)
             } catch (t: Throwable) {
                 onCodecError(active)
+                return
+            }
+            if (codecGeneration != generation) {
+                if (index >= 0) {
+                    try {
+                        active.releaseOutputBuffer(index, false)
+                    } catch (_: Throwable) {
+                    }
+                }
                 return
             }
             if (index >= 0) {
@@ -302,36 +411,59 @@ class VideoDecoder(
     }
 
     private fun onCodecError(active: MediaCodec) {
-        val reset = synchronized(lock) {
-            if (released || codec !== active) return
-            stopCodecLocked()
-            inFlight = 0
-            true
+        val handle = synchronized(lock) {
+            if (released || codec !== active) null else detach()
         }
-        if (reset) requestKeyframe()
+        if (handle != null) releaseDetached(handle)
+        requestKeyframe()
     }
 
-    private fun stopCodecLocked() {
-        val active = codec
-        val thread = outputThread
-        codec = null
-        outputThread = null
-        presenter?.onTileReset(tile)
-        queued.clear()
-        latencySamples = 0
-        averageDecodeMs = -1.0
-        activeName = null
-        if (active != null) {
+    /** Detaches the codec state so nothing touches it again. Caller must not hold the lock. */
+    private fun detach(): Teardown? {
+        synchronized(lock) {
+            val active = codec ?: return null
+            val thread = outputThread
+            codec = null
+            outputThread = null
+            codecGeneration++
+            awaitingKeyframe = true
+            queued.clear()
+            latencySamples = 0
+            averageDecodeMs = -1.0
+            activeName = null
+            inFlight = 0
+            return Teardown(active, thread)
+        }
+    }
+
+    private fun releaseDetached(handle: Teardown) {
+        val thread = handle.thread
+        if (thread != null && thread !== Thread.currentThread()) {
+            thread.interrupt()
             try {
-                active.stop()
-            } catch (_: Throwable) {
-            }
-            try {
-                active.release()
-            } catch (_: Throwable) {
+                thread.join(JOIN_MS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
             }
         }
-        thread?.interrupt()
+        presenter?.onTileReset(tile, handle.codec)
+        try {
+            handle.codec.stop()
+        } catch (t: Throwable) {
+            Log.w(TAG, "tile $tile codec stop: ${t.javaClass.simpleName} ${t.message}")
+        }
+        try {
+            handle.codec.release()
+        } catch (t: Throwable) {
+            Log.w(TAG, "tile $tile codec release: ${t.javaClass.simpleName} ${t.message}")
+        }
+    }
+
+    /** Codec teardown joins a decode thread, so it must never run on the main thread. */
+    private fun scheduleRelease(handle: Teardown) {
+        val thread = Thread({ releaseDetached(handle) }, "sidetab-decoder-stop-$tile")
+        thread.isDaemon = true
+        thread.start()
     }
 
     /** SPS and PPS NAL units, start code included, or null when either is missing. */
@@ -366,9 +498,16 @@ class VideoDecoder(
         return arrayOf(s, p)
     }
 
+    private fun hasParameterSets(data: ByteArray): Boolean = findParameterSets(data) != null
+
     private companion object {
         const val TAG = "Sidetab"
         const val VENDOR_LOW_LATENCY = "vendor.qti-ext-dec-low-latency.enable"
         const val VENDOR_PICTURE_ORDER = "vendor.qti-ext-dec-picture-order.enable"
+        const val INPUT_TIMEOUT_US = 10_000L
+        const val OUTPUT_TIMEOUT_US = 10_000L
+        const val JOIN_MS = 500L
+        const val MIN_INPUT_SIZE = 2 * 1024 * 1024L
+        const val INPUT_SLACK_BYTES = 64 * 1024
     }
 }

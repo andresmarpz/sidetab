@@ -25,6 +25,7 @@ Usage:
     python3 tools/fakehost.py --port 7880 --size 1280x800
     python3 tools/fakehost.py --port 7880 --tiles 2x2
     python3 tools/fakehost.py --port 7880 --tiles 2x2 --then-size 1632x1088 --then-after 6
+    python3 tools/fakehost.py --port 7880 --delay-config 8
     adb reverse tcp:7878 tcp:7880
 """
 import argparse
@@ -277,6 +278,10 @@ def serve_client(conn, args, cache, ffmpeg):
         print("tile %dx%d" % tile_grid(width, height, tiles_x, tiles_y), flush=True)
     count = len(streams[0])
     mask = (1 << len(streams)) - 1
+    if args.delay_config > 0:
+        # A slow engine start: nothing goes out between HELLO and CONFIG until this elapses.
+        print("delaying CONFIG by %.1fs" % args.delay_config, flush=True)
+        time.sleep(args.delay_config)
 
     config = {
         "protocol": 1,
@@ -417,6 +422,8 @@ def main():
     parser.add_argument("--then-size", default=None, help="send a second CONFIG of this size after --then-after seconds")
     parser.add_argument("--then-after", type=float, default=5.0, help="seconds before --then-size")
     parser.add_argument("--then-tiles", default=None, help="grid for the second CONFIG, for example 2x2")
+    parser.add_argument("--delay-config", type=float, default=0.0,
+                        help="wait this many seconds between HELLO and CONFIG")
     parser.add_argument("--once", action="store_true", help="exit after the first client")
     args = parser.parse_args()
 

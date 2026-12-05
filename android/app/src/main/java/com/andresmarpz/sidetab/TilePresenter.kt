@@ -9,8 +9,8 @@ import android.os.SystemClock
 interface OutputPresenter {
     fun present(codec: MediaCodec, index: Int, ptsUs: Long, tile: Int)
 
-    /** The tile's codec is going away; its held buffers are released here. */
-    fun onTileReset(tile: Int)
+    /** That codec is going away; the buffers it holds are released here. */
+    fun onTileReset(tile: Int, codec: MediaCodec)
 }
 
 /**
@@ -20,7 +20,7 @@ interface OutputPresenter {
  */
 class TilePresenter(private val tileCount: Int) : OutputPresenter {
 
-    private class Held(val codec: MediaCodec, val index: Int)
+    private class Held(val codec: MediaCodec, val index: Int, val render: Boolean = true)
 
     private class Pending(val ptsUs: Long) {
         var mask = 0
@@ -64,11 +64,15 @@ class TilePresenter(private val tileCount: Int) : OutputPresenter {
         synchronized(lock) {
             if (released || ptsUs < releasedPts) {
                 if (!released) lateBuffers++
-                batch.add(Held(codec, index))
+                // A picture older than one already shown must not reach the Surface.
+                batch.add(Held(codec, index, render = false))
             } else {
                 val set = pending.getOrPut(ptsUs) { Pending(ptsUs) }
                 val replaced = set.buffers.remove(tile)
-                if (replaced != null) held[tile]--
+                if (replaced != null) {
+                    held[tile]--
+                    batch.add(Held(replaced.codec, replaced.index, render = false))
+                }
                 set.buffers[tile] = Held(codec, index)
                 held[tile]++
                 if (set.buffers.size == 1) set.firstMs = now
@@ -91,13 +95,15 @@ class TilePresenter(private val tileCount: Int) : OutputPresenter {
         release(batch)
     }
 
-    override fun onTileReset(tile: Int) {
+    override fun onTileReset(tile: Int, codec: MediaCodec) {
         val batch = ArrayList<Held>()
         synchronized(lock) {
             val iterator = pending.values.iterator()
             while (iterator.hasNext()) {
                 val set = iterator.next()
-                val removed = set.buffers.remove(tile) ?: continue
+                val removed = set.buffers[tile] ?: continue
+                if (removed.codec !== codec) continue
+                set.buffers.remove(tile)
                 held[tile]--
                 batch.add(removed)
                 if (set.buffers.isEmpty()) iterator.remove()
@@ -181,7 +187,7 @@ class TilePresenter(private val tileCount: Int) : OutputPresenter {
     private fun release(batch: List<Held>) {
         for (buffer in batch) {
             try {
-                buffer.codec.releaseOutputBuffer(buffer.index, true)
+                buffer.codec.releaseOutputBuffer(buffer.index, buffer.render)
             } catch (_: Throwable) {
             }
         }

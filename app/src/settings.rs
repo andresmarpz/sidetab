@@ -79,9 +79,9 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            scale: 1.5,
+            scale: 2.0,
             fps: 60,
-            bitrate_mbps: 30,
+            bitrate_mbps: 50,
             prefer: Prefer::Sharpness,
             idle_refresh: true,
             position: Position::Auto,
@@ -153,7 +153,7 @@ impl Settings {
     }
 
     pub fn scale_index(&self) -> usize {
-        SCALES.iter().position(|s| (*s - self.scale).abs() < 0.001).unwrap_or(2)
+        SCALES.iter().position(|s| (*s - self.scale).abs() < 0.001).unwrap_or(3)
     }
 
     pub fn fps_index(&self) -> usize {
@@ -161,7 +161,7 @@ impl Settings {
     }
 
     pub fn bitrate_index(&self) -> usize {
-        BITRATES.iter().position(|b| *b == self.bitrate_mbps).unwrap_or(1)
+        BITRATES.iter().position(|b| *b == self.bitrate_mbps).unwrap_or(2)
     }
 
     pub fn prefer_index(&self) -> usize {
@@ -212,7 +212,7 @@ mod tests {
     #[test]
     fn saved_settings_take_the_engine_defaults_and_snap_to_values_it_accepts() {
         let empty: Settings = serde_json::from_str("{}").expect("missing fields fall back to defaults");
-        assert_eq!((empty.scale, empty.fps, empty.bitrate_mbps), (1.5, 60, 30));
+        assert_eq!((empty.scale, empty.fps, empty.bitrate_mbps), (2.0, 60, 50));
         assert_eq!((empty.prefer, empty.idle_refresh), (Prefer::Sharpness, true));
         assert_eq!(empty.position, Position::Auto);
         assert!(!empty.advanced, "the Advanced disclosure starts closed");

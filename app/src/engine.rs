@@ -476,7 +476,7 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         let sent = read_log(&log);
-        assert!(sent.contains("\"scale\":1.5"), "configure carries the saved settings: {sent}");
+        assert!(sent.contains("\"scale\":2.0"), "configure carries the saved settings: {sent}");
         assert!(sent.contains("\"prefer\":\"sharpness\""), "configure carries the priority: {sent}");
         assert!(sent.contains("\"idleRefresh\":true"), "configure carries the idle refresh: {sent}");
 

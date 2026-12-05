@@ -536,7 +536,7 @@ mod tests {
         state.settings = Settings::default();
         assert_eq!(display_caption(&state), None, "no tablet, no caption");
         state.client = Some(client(2400, 1600));
-        assert_eq!(display_caption(&state).as_deref(), Some("Looks like 1600 × 1067"));
+        assert_eq!(display_caption(&state).as_deref(), Some("Looks like 1200 × 800"));
         state.settings.scale = 1.0;
         assert_eq!(display_caption(&state).as_deref(), Some("Looks like 2400 × 1600"));
         state.client = Some(client(0, 0));

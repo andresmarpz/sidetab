@@ -12,7 +12,10 @@ struct Settings: Equatable {
 
 enum Command {
     case configure(scale: Double?, fps: Int?, bitrateMbps: Double?, position: String?, prefer: String?, idleRefresh: Bool?, lossless: Bool?)
-    case disconnect
+    case disconnect(id: String?)
+    case pair(id: String, accept: Bool)
+    case forget(id: String)
+    case rename(name: String)
     case quit
 }
 
@@ -57,21 +60,38 @@ extension Command {
         switch name {
         case "configure":
             return .configure(
-                scale: (object["scale"] as? NSNumber)?.doubleValue,
-                fps: (object["fps"] as? NSNumber)?.intValue,
-                bitrateMbps: (object["bitrateMbps"] as? NSNumber)?.doubleValue,
+                scale: parseNumber(object["scale"]),
+                fps: parseStrictInt(object["fps"]),
+                bitrateMbps: parseNumber(object["bitrateMbps"]),
                 position: object["position"] as? String,
                 prefer: object["prefer"] as? String,
-                idleRefresh: object["idleRefresh"] as? Bool,
-                lossless: object["lossless"] as? Bool
+                idleRefresh: parseStrictBool(object["idleRefresh"]),
+                lossless: parseStrictBool(object["lossless"])
             )
         case "disconnect":
-            return .disconnect
+            return .disconnect(id: object["id"] as? String)
+        case "pair":
+            guard let id = object["id"] as? String, !id.isEmpty,
+                  let accept = parseStrictBool(object["accept"]) else { return nil }
+            return .pair(id: id, accept: accept)
+        case "forget":
+            guard let id = object["id"] as? String, !id.isEmpty else { return nil }
+            return .forget(id: id)
+        case "rename":
+            guard let newName = object["name"] as? String else { return nil }
+            return .rename(name: newName)
         case "quit":
             return .quit
         default:
             return nil
         }
+    }
+
+    private static func parseNumber(_ value: Any?) -> Double? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else {
+            return nil
+        }
+        return number.doubleValue
     }
 }
 

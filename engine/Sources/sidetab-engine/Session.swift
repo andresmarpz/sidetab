@@ -33,12 +33,20 @@ struct Hello {
     let decoder: String?
     let modes: [StreamMode]
     let supportsPngStills: Bool
+    let active: Bool
 
     private static let maxDimension = 16_384
 
     static func parse(_ data: Data) -> Hello? {
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              (object["protocol"] as? NSNumber)?.intValue == 1 else { return nil }
+              parseStrictInt(object["protocol"]) == 2 else { return nil }
+        let active: Bool
+        if let rawActive = object["active"] {
+            guard let parsedActive = parseStrictBool(rawActive) else { return nil }
+            active = parsedActive
+        } else {
+            active = true
+        }
         let width = (object["widthPx"] as? NSNumber)?.intValue ?? 0
         let height = (object["heightPx"] as? NSNumber)?.intValue ?? 0
         guard width > 1, height > 1, width <= maxDimension, height <= maxDimension else { return nil }
@@ -101,7 +109,8 @@ struct Hello {
             maxFps: maxFps,
             decoder: decoder,
             modes: modes,
-            supportsPngStills: stills.contains("png")
+            supportsPngStills: stills.contains("png"),
+            active: active
         )
     }
 
@@ -127,7 +136,7 @@ final class Session {
     private(set) var streamMode: StreamMode
     private(set) var streamFps: Int
 
-    private let hostName: String
+    private var hostName: String
     private let serial: UInt32
     // One queue serializes virtual display teardown before a new client creates its display.
     private static let sharedQueue = DispatchQueue(label: "com.andresmarpz.sidetab.session")
@@ -271,6 +280,10 @@ final class Session {
         queue.async { self.startPipeline() }
     }
 
+    func updateHostName(_ name: String) {
+        queue.async { self.hostName = name }
+    }
+
     func reconfigure(_ newSettings: Settings, rebuild: Bool) {
         queue.async {
             guard !self.stopped, !self.isCancelling else { return }
@@ -370,7 +383,13 @@ final class Session {
         }
     }
 
-    func stop(reason: String?, sendBye: Bool, closeClient: Bool = true, completion: (() -> Void)? = nil) {
+    func stop(
+        reason: String?,
+        sendBye: Bool,
+        closeClient: Bool = true,
+        deactivatedReason: String? = nil,
+        completion: (() -> Void)? = nil
+    ) {
         markCancelling()
         inputQueue.async {
             if self.pointerDown {
@@ -381,16 +400,29 @@ final class Session {
             self.inputVideoHeight = 0
         }
         queue.async {
-            self.stopLocked(reason: reason, sendBye: sendBye, closeClient: closeClient)
+            self.stopLocked(
+                reason: reason,
+                sendBye: sendBye,
+                closeClient: closeClient,
+                deactivatedReason: deactivatedReason
+            )
             completion?()
         }
     }
 
-    private func stopLocked(reason: String?, sendBye: Bool, closeClient: Bool) {
+    private func stopLocked(
+        reason: String?,
+        sendBye: Bool,
+        closeClient: Bool,
+        deactivatedReason: String? = nil
+    ) {
         guard !stopped else { return }
         stopped = true
         pipelineGeneration &+= 1
-        logMessage("stopping (\(reason ?? "no reason"), bye \(sendBye))")
+        if let deactivatedReason {
+            client.send(type: Wire.deactivated, payload: ClientConnection.reasonPayload(deactivatedReason))
+        }
+        logMessage("stopping (\(reason ?? "no reason"), bye \(sendBye), deactivated \(deactivatedReason != nil))")
         cancelIdleRefresh()
         cancelCongestionRetry()
         stopStillTimer()
@@ -736,7 +768,7 @@ final class Session {
 
     private func sendConfig() {
         let config: [String: Any] = [
-            "protocol": 1,
+            "protocol": 2,
             "codec": "h264",
             "widthPx": streamMode.widthPx,
             "heightPx": streamMode.heightPx,
@@ -745,7 +777,7 @@ final class Session {
             "tilesX": streamMode.tilesX,
             "tilesY": streamMode.tilesY,
         ]
-        guard let payload = try? JSONSerialization.data(withJSONObject: config) else { return }
+        guard let payload = try? JSONSerialization.data(withJSONObject: config, options: [.sortedKeys, .withoutEscapingSlashes]) else { return }
         client.send(type: Wire.config, payload: payload)
     }
 
@@ -1417,7 +1449,7 @@ final class Session {
             guard tracker.canSendRect(item.rect, snapshotEpoch: snapshotEpoch) else { continue }
             let backlog = client.backlog()
             let payload = StillTracker.stillPayload(ptsMicros: ptsMicros, rect: item.rect, png: item.png)
-            let wireBytes = payload.count + 5
+            let wireBytes = payload.count + WireCipher.headerLength + WireCipher.tagLength
             guard backlog.frames <= 1,
                   (backlog.bytes == 0 || backlog.bytes + wireBytes <= maxBurstBacklog) else { break }
             guard tracker.consumeBudget(bytes: wireBytes, now: CACurrentMediaTime()) else { break }

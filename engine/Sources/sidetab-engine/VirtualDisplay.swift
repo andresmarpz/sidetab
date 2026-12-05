@@ -111,6 +111,7 @@ final class VirtualDisplay {
         display = created
         appliedSettings = settings
         setDisplayID(created.displayID)
+        VirtualDisplay.live = self
         return displayID != 0
     }
 

@@ -8,17 +8,72 @@ struct Options {
     var port: UInt16 = 7878
     var noBonjour = false
     var serial: UInt32 = 1
+    var dataDir: String?
+    var treatLoopbackAsWifi = false
     var settings = Settings()
 }
 
+private enum ClientState {
+    case awaitingHandshake
+    case untrusted
+    case awaitingHello
+    case standby
+    case active
+}
+
+private enum ReportedState {
+    case none
+    case standby
+    case connected
+}
+
+private final class ClientRecord {
+    let connection: ClientConnection
+    var state: ClientState = .awaitingHandshake
+    var reportedState: ReportedState = .none
+    var id: String?
+    var name: String = "tablet"
+    var publicKeyBase64: String?
+    var pairCode: String?
+    var hello: Hello?
+
+    init(connection: ClientConnection) {
+        self.connection = connection
+    }
+}
+
+private final class PendingPairing {
+    let record: ClientRecord
+    let id: String
+    let name: String
+    let publicKeyBase64: String
+    let code: String
+    var clientAccepted: Bool?
+    var hostAccepted: Bool?
+    var timer: DispatchSourceTimer?
+
+    init(record: ClientRecord, id: String, name: String, publicKeyBase64: String, code: String) {
+        self.record = record
+        self.id = id
+        self.name = name
+        self.publicKeyBase64 = publicKeyBase64
+        self.code = code
+    }
+}
+
 final class Engine {
+    private static let pairingTimeoutSeconds: TimeInterval = 60
+
     private let options: Options
-    private let hostName: String
+    private var hostName: String
     private var settings: Settings
 
+    private var identity: Identity!
+    private var trustStore: TrustStore!
     private var control: Control?
     private var server: Server?
-    private var activeClient: ClientConnection?
+    private var clients: [ObjectIdentifier: ClientRecord] = [:]
+    private var pendingPairing: PendingPairing?
     private var session: Session?
     private var permissionsTimer: DispatchSourceTimer?
     private var sigtermSource: DispatchSourceSignal?
@@ -36,7 +91,6 @@ final class Engine {
     }
 
     func start() {
-        log("starting sidetab-engine on port \(options.port), serial \(options.serial), scale \(settings.scale), \(settings.fps) fps, \(settings.bitrateMbps) Mbps, position \(settings.position), lossless \(settings.lossless)")
         installSignalHandlers()
 
         if options.controlStdio {
@@ -47,6 +101,33 @@ final class Engine {
             control.start()
         }
 
+        guard let dataDirURL = resolveDataDir() else {
+            let message = "--data-dir is required with --control-stdio"
+            emit(["event": "error", "message": message])
+            log(message)
+            fflush(stdout)
+            exit(1)
+        }
+
+        do {
+            self.identity = try Identity.loadOrCreate(in: dataDirURL)
+            self.trustStore = try TrustStore(dataDir: dataDirURL)
+            if let savedName = trustStore.loadHostName() {
+                self.hostName = savedName
+            }
+        } catch {
+            let message = "could not initialize data dir \(dataDirURL.path): \(error.localizedDescription)"
+            emit(["event": "error", "message": message])
+            log(message)
+            fflush(stdout)
+            exit(1)
+        }
+
+        log("starting sidetab-engine v2 (id \(identity.id)) on port \(options.port), serial \(options.serial), data-dir \(dataDirURL.path), scale \(settings.scale), \(settings.fps) fps, \(settings.bitrateMbps) Mbps, position \(settings.position), lossless \(settings.lossless)")
+
+        emitIdentity()
+        emitTrusted()
+
         var screenRecording = CGPreflightScreenCaptureAccess()
         if !screenRecording {
             log("screen recording permission missing, requesting it")
@@ -55,7 +136,13 @@ final class Engine {
         emitPermissions(force: true)
         startPermissionsTimer()
 
-        let server = Server(serviceName: hostName, port: options.port, advertise: !options.noBonjour)
+        let server = Server(
+            hostId: identity.id,
+            serviceName: hostName,
+            port: options.port,
+            advertise: !options.noBonjour,
+            treatLoopbackAsWifi: options.treatLoopbackAsWifi
+        )
         server.onReady = { [weak self] port in
             guard let self else { return }
             self.emit(["event": "ready", "port": Int(port), "service": self.hostName])
@@ -74,12 +161,27 @@ final class Engine {
             self.finishShutdown(code: 1)
         }
         server.onNewClient = { [weak self] client in self?.handleNewClient(client) }
+        server.onClientHello = { [weak self] client, payload in self?.handleClientHello(from: client, payload: payload) }
         server.onClientClosed = { [weak self] client, reason in self?.handleClientClosed(client, reason: reason) }
         server.onMessage = { [weak self] client, type, payload in
             self?.handleMessage(from: client, type: type, payload: payload)
         }
         self.server = server
         server.start()
+    }
+
+    private func resolveDataDir() -> URL? {
+        if let raw = options.dataDir, !raw.isEmpty {
+            let expanded = NSString(string: raw).expandingTildeInPath
+            return URL(fileURLWithPath: expanded, isDirectory: true)
+        }
+        if options.controlStdio {
+            return nil
+        }
+        if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            return appSupport.appendingPathComponent("Sidetab", isDirectory: true)
+        }
+        return URL(fileURLWithPath: NSString(string: "~/Library/Application Support/Sidetab").expandingTildeInPath, isDirectory: true)
     }
 
     private func installSignalHandlers() {
@@ -117,9 +219,14 @@ final class Engine {
                 idleRefresh: idleRefresh,
                 lossless: lossless
             )
-        case .disconnect:
-            log("disconnect requested")
-            session?.stop(reason: "disconnected by host", sendBye: true)
+        case .disconnect(let id):
+            handleDisconnect(id: id)
+        case .pair(let id, let accept):
+            handlePairCommand(id: id, accept: accept)
+        case .forget(let id):
+            handleForget(id: id)
+        case .rename(let name):
+            handleRename(name: name)
         case .quit:
             log("quit requested")
             shutdown(code: 0)
@@ -175,53 +282,407 @@ final class Engine {
         }
     }
 
-    // MARK: - Clients
+    private func handleDisconnect(id: String?) {
+        log("disconnect requested (id: \(id ?? "active"))")
+        if let id {
+            let matches = clients.values.filter { $0.id == id }
+            for record in matches {
+                disconnectClient(record, reason: "disconnected by host")
+            }
+            return
+        }
+        guard let currentSession = session,
+              let record = clients[ObjectIdentifier(currentSession.client)] else { return }
+        disconnectClient(record, reason: "disconnected by host")
+    }
+
+    private func handleForget(id: String) {
+        log("forget requested for \(id)")
+        do {
+            if try trustStore.remove(id: id) {
+                emitTrusted()
+            }
+        } catch {
+            log("failed to save trusted.json after forget: \(error.localizedDescription)")
+        }
+        let matches = clients.values.filter { $0.id == id }
+        for record in matches {
+            if let pending = pendingPairing, pending.record === record {
+                cancelPendingPairing(pending, reason: "unpaired")
+            }
+            disconnectClient(record, reason: "unpaired")
+        }
+    }
+
+    private func handleRename(name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != hostName else { return }
+        hostName = trimmed
+        do {
+            try trustStore.saveHostName(trimmed)
+        } catch {
+            log("failed to save host name: \(error.localizedDescription)")
+        }
+        log("renamed host to \(trimmed)")
+        server?.updateAdvertisement(serviceName: trimmed)
+        session?.updateHostName(trimmed)
+        emitIdentity()
+    }
+
+    private func disconnectClient(_ record: ClientRecord, reason: String) {
+        clients.removeValue(forKey: ObjectIdentifier(record.connection))
+        if let pending = pendingPairing, pending.record === record {
+            cancelPendingPairing(pending, reason: reason)
+        }
+        if let currentSession = session, currentSession.client === record.connection {
+            self.session = nil
+            currentSession.stop(reason: reason, sendBye: true, closeClient: true)
+        } else {
+            record.connection.close(reason: reason)
+        }
+        emitClientDisconnectedIfNeeded(record, reason: reason)
+    }
+
+    // MARK: - Clients and Handshake
 
     private func handleNewClient(_ client: ClientConnection) {
         log("client connected from \(client.peer)")
-        activeClient = client
-        if let session, session.client !== client {
-            self.session = nil
-            // Server already sent BYE "replaced" to the previous connection.
-            session.stop(reason: "replaced", sendBye: false, closeClient: false)
-            emit(["event": "client", "state": "disconnected", "reason": "replaced"])
+        clients[ObjectIdentifier(client)] = ClientRecord(connection: client)
+    }
+
+    private func handleClientHello(from client: ClientConnection, payload: Data) {
+        guard let record = clients[ObjectIdentifier(client)],
+              record.state == .awaitingHandshake else { return }
+        guard let clientHello = ClientHello.parse(payload) else {
+            log("invalid CLIENT_HELLO from \(client.peer)")
+            client.close(reason: "invalid handshake")
+            return
         }
+        let known = trustStore.isTrusted(id: clientHello.id, publicKeyBase64: clientHello.publicKeyBase64)
+        let handshake: HandshakeResult
+        do {
+            handshake = try HandshakeResult.respond(
+                to: clientHello,
+                identity: identity,
+                hostName: hostName,
+                known: known
+            )
+        } catch {
+            log("handshake failed for \(client.peer): \(error.localizedDescription)")
+            client.close(reason: "handshake failed")
+            return
+        }
+        record.id = clientHello.id
+        record.name = clientHello.name
+        record.publicKeyBase64 = clientHello.publicKeyBase64
+        record.pairCode = handshake.pairCode
+        record.state = known ? .awaitingHello : .untrusted
+        log("handshake complete with \(clientHello.name) (\(clientHello.id)) from \(client.peer), known=\(known), transport=\(client.isLoopback ? "usb" : "wifi")")
+        client.completeHandshake(hostHelloPayload: handshake.hostHelloPayload, cipher: handshake.cipher)
     }
 
     private func handleClientClosed(_ client: ClientConnection, reason: String) {
         log("client \(client.peer) closed: \(reason)")
-        if activeClient === client {
-            activeClient = nil
+        guard let record = clients.removeValue(forKey: ObjectIdentifier(client)) else { return }
+        if let pending = pendingPairing, pending.record === record {
+            cancelPendingPairing(pending, reason: "disconnected")
         }
-        if let session, session.client === client {
-            session.stop(reason: reason, sendBye: false, closeClient: false)
+        if let currentSession = session, currentSession.client === client {
+            self.session = nil
+            currentSession.stop(reason: reason, sendBye: false, closeClient: false)
         }
+        emitClientDisconnectedIfNeeded(record, reason: reason)
     }
 
     private func handleMessage(from client: ClientConnection, type: UInt8, payload: Data) {
-        guard client === activeClient else { return }
-        if let session, session.client === client {
-            session.handle(type: type, payload: payload)
+        guard let record = clients[ObjectIdentifier(client)] else { return }
+        switch record.state {
+        case .awaitingHandshake:
+            return
+        case .untrusted:
+            if type == Wire.pairRequest {
+                handlePairRequest(for: record)
+            } else if type == Wire.pairConfirm {
+                if pendingPairing?.record === record {
+                    handlePairConfirm(for: record, payload: payload)
+                } else {
+                    client.close(reason: "not paired")
+                }
+            } else {
+                if let pending = pendingPairing, pending.record === record {
+                    cancelPendingPairing(pending, reason: "not paired")
+                }
+                log("unpaired client \(record.id ?? client.peer) sent 0x\(String(type, radix: 16)), rejecting")
+                client.close(reason: "not paired")
+            }
+        case .awaitingHello:
+            if type == Wire.pairRequest {
+                handlePairRequest(for: record)
+            } else if type == Wire.pairConfirm {
+                if pendingPairing?.record === record {
+                    handlePairConfirm(for: record, payload: payload)
+                }
+            } else if type == Wire.hello {
+                if let pending = pendingPairing, pending.record === record {
+                    cancelPendingPairing(pending, reason: "pairing cancelled")
+                    client.close(reason: "pairing in progress")
+                    return
+                }
+                handleHello(for: record, payload: payload)
+            } else {
+                log("expected HELLO from \(record.id ?? client.peer), got 0x\(String(type, radix: 16))")
+                client.close(reason: "hello required")
+            }
+        case .standby:
+            if type == Wire.activate {
+                handleActivate(for: record, payload: payload)
+            } else if type == Wire.hello {
+                handleHello(for: record, payload: payload)
+            }
+        case .active:
+            if type == Wire.activate {
+                handleActivate(for: record, payload: payload)
+            } else if type == Wire.hello {
+                handleHello(for: record, payload: payload)
+            } else if let currentSession = session, currentSession.client === client {
+                currentSession.handle(type: type, payload: payload)
+            }
+        }
+    }
+
+    // MARK: - Pairing
+
+    private func handlePairRequest(for record: ClientRecord) {
+        guard let id = record.id,
+              let pubKey = record.publicKeyBase64,
+              let code = record.pairCode else { return }
+        if pendingPairing?.record === record { return }
+
+        if record.connection.isLoopback {
+            replaceDuplicateConnections(keeping: record)
+            emit([
+                "event": "pairRequest",
+                "id": id,
+                "name": record.name,
+                "code": code,
+                "transport": "usb",
+                "auto": true,
+            ])
+            do {
+                _ = try trustStore.addOrUpdate(id: id, name: record.name, publicKeyBase64: pubKey)
+                emitTrusted()
+            } catch {
+                log("failed to persist USB paired client \(id): \(error.localizedDescription)")
+                emitPairDone(id: id, name: record.name, accept: false, reason: "storage error")
+                sendPairResult(to: record.connection, accept: false, reason: "storage error")
+                record.connection.close(reason: "storage error")
+                return
+            }
+            record.state = .awaitingHello
+            log("auto-paired \(record.name) (\(id)) over USB")
+            emitPairDone(id: id, name: record.name, accept: true, reason: "usb auto-pair")
+            sendPairResult(to: record.connection, accept: true, reason: "usb auto-pair")
             return
         }
-        guard type == Wire.hello else {
-            log("first message was 0x\(String(type, radix: 16)), expected HELLO")
-            client.close(reason: "hello required")
+
+        if let existing = pendingPairing {
+            if existing.id == id {
+                cancelPendingPairing(existing, reason: "replaced")
+                clients.removeValue(forKey: ObjectIdentifier(existing.record.connection))
+                existing.record.connection.close(reason: "replaced")
+            } else {
+                log("rejecting pairing from \(id): busy pairing with \(existing.id)")
+                record.connection.close(reason: "busy pairing")
+                return
+            }
+        }
+
+        let pending = PendingPairing(
+            record: record,
+            id: id,
+            name: record.name,
+            publicKeyBase64: pubKey,
+            code: code
+        )
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + Engine.pairingTimeoutSeconds)
+        timer.setEventHandler { [weak self, weak pending] in
+            guard let self, let pending else { return }
+            self.finishPairing(pending, accept: false, reason: "timed out")
+        }
+        timer.resume()
+        pending.timer = timer
+        pendingPairing = pending
+
+        log("pairing requested by \(record.name) (\(id)) over wifi, code \(code)")
+        emit([
+            "event": "pairRequest",
+            "id": id,
+            "name": record.name,
+            "code": code,
+            "transport": "wifi",
+            "auto": false,
+        ])
+    }
+
+    private func handlePairConfirm(for record: ClientRecord, payload: Data) {
+        guard let pending = pendingPairing, pending.record === record else { return }
+        guard let object = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any],
+              let accept = parseStrictBool(object["accept"]) else {
+            finishPairing(pending, accept: false, reason: "invalid confirmation")
             return
         }
+        if !accept {
+            finishPairing(pending, accept: false, reason: "declined by tablet")
+            return
+        }
+        pending.clientAccepted = true
+        if pending.hostAccepted == true {
+            finishPairing(pending, accept: true, reason: "accepted")
+        }
+    }
+
+    private func handlePairCommand(id: String, accept: Bool) {
+        guard let pending = pendingPairing, pending.id == id else {
+            log("ignoring pair command for \(id): no matching pending request")
+            return
+        }
+        if !accept {
+            finishPairing(pending, accept: false, reason: "declined by host")
+            return
+        }
+        pending.hostAccepted = true
+        if pending.clientAccepted == true {
+            finishPairing(pending, accept: true, reason: "accepted")
+        }
+    }
+
+    private func finishPairing(_ pending: PendingPairing, accept: Bool, reason: String) {
+        guard pendingPairing === pending else { return }
+        pending.timer?.cancel()
+        pending.timer = nil
+        pendingPairing = nil
+
+        if accept {
+            replaceDuplicateConnections(keeping: pending.record)
+            do {
+                _ = try trustStore.addOrUpdate(
+                    id: pending.id,
+                    name: pending.name,
+                    publicKeyBase64: pending.publicKeyBase64
+                )
+                emitTrusted()
+            } catch {
+                log("failed to persist paired client \(pending.id): \(error.localizedDescription)")
+                emitPairDone(id: pending.id, name: pending.name, accept: false, reason: "storage error")
+                sendPairResult(to: pending.record.connection, accept: false, reason: "storage error")
+                pending.record.connection.close(reason: "storage error")
+                return
+            }
+            pending.record.state = .awaitingHello
+            log("paired \(pending.name) (\(pending.id)): \(reason)")
+            emitPairDone(id: pending.id, name: pending.name, accept: true, reason: reason)
+            sendPairResult(to: pending.record.connection, accept: true, reason: reason)
+            return
+        }
+
+        log("pairing failed for \(pending.name) (\(pending.id)): \(reason)")
+        emitPairDone(id: pending.id, name: pending.name, accept: false, reason: reason)
+        sendPairResult(to: pending.record.connection, accept: false, reason: reason)
+        let byeReason = reason == "timed out" ? "timed out" : "pairing declined"
+        pending.record.connection.close(reason: byeReason)
+    }
+
+    private func cancelPendingPairing(_ pending: PendingPairing, reason: String) {
+        guard pendingPairing === pending else { return }
+        pending.timer?.cancel()
+        pending.timer = nil
+        pendingPairing = nil
+        emitPairDone(id: pending.id, name: pending.name, accept: false, reason: reason)
+    }
+
+    private func sendPairResult(to client: ClientConnection, accept: Bool, reason: String) {
+        let body: [String: Any] = ["accept": accept, "reason": reason]
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: body,
+            options: [.sortedKeys, .withoutEscapingSlashes]
+        ) else { return }
+        client.send(type: Wire.pairResult, payload: data)
+    }
+
+    // MARK: - Sessions, Standby, Activation
+
+    private func handleHello(for record: ClientRecord, payload: Data) {
         guard let hello = Hello.parse(payload) else {
-            log("invalid HELLO")
-            client.close(reason: "invalid hello")
+            log("invalid HELLO from \(record.id ?? record.connection.peer)")
+            record.connection.close(reason: "invalid hello")
+            return
+        }
+        guard let id = record.id,
+              let pubKey = record.publicKeyBase64,
+              trustStore.isTrusted(id: id, publicKeyBase64: pubKey) else {
+            record.connection.close(reason: "not paired")
             return
         }
 
-        if let previous = session {
-            self.session = nil
-            previous.stop(reason: "replaced", sendBye: false, closeClient: false)
-            emit(["event": "client", "state": "disconnected", "reason": "replaced"])
+        replaceDuplicateConnections(keeping: record)
+
+        let displayName = hello.device.isEmpty ? record.name : hello.device
+        record.name = displayName
+        if (try? trustStore.touch(id: id, name: displayName)) == true {
+            emitTrusted()
+        }
+        record.hello = hello
+
+        if hello.active {
+            activateClient(record)
+        } else {
+            if let currentSession = session, currentSession.client === record.connection {
+                deactivateActiveClient(deactivatedReason: nil)
+            } else {
+                record.state = .standby
+                emitClientStandby(record)
+            }
+        }
+    }
+
+    private func handleActivate(for record: ClientRecord, payload: Data) {
+        guard let object = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any],
+              let active = parseStrictBool(object["active"]) else {
+            log("invalid ACTIVATE payload from \(record.id ?? record.connection.peer)")
+            return
+        }
+        guard record.hello != nil else {
+            record.connection.close(reason: "hello required")
+            return
+        }
+        if active {
+            if record.state == .active, session?.client === record.connection {
+                return
+            }
+            log("activating client \(record.name) (\(record.id ?? "?"))")
+            activateClient(record)
+        } else {
+            if record.state == .active, session?.client === record.connection {
+                log("deactivating client \(record.name) (\(record.id ?? "?"))")
+                deactivateActiveClient(deactivatedReason: nil)
+            }
+        }
+    }
+
+    private func activateClient(_ record: ClientRecord) {
+        guard let hello = record.hello else { return }
+        if let currentSession = session {
+            if currentSession.client === record.connection {
+                self.session = nil
+                currentSession.stop(reason: nil, sendBye: false, closeClient: false)
+            } else {
+                deactivateActiveClient(deactivatedReason: "another tablet took over")
+            }
         }
 
-        let session = Session(
+        let client = record.connection
+        let createdSession = Session(
             client: client,
             hello: hello,
             settings: settings,
@@ -231,28 +692,100 @@ final class Engine {
             onScaleChanged: { [weak self] scale in
                 DispatchQueue.main.async { self?.settings.scale = scale }
             },
-            onStreamChanged: { [weak self] mode, fps in
+            onStreamChanged: { [weak self, weak client] mode, fps in
                 DispatchQueue.main.async {
-                    guard let self, self.activeClient === client else { return }
-                    self.emitClientConnected(client: client, hello: hello, mode: mode, fps: fps)
+                    guard let self, let client,
+                          self.session?.client === client,
+                          let currentRecord = self.clients[ObjectIdentifier(client)] else { return }
+                    self.emitClientConnected(record: currentRecord, hello: hello, mode: mode, fps: fps)
                 }
             },
             ended: { [weak self] session, reason in
                 DispatchQueue.main.async { self?.sessionEnded(session, reason: reason) }
             }
         )
-        self.session = session
-        emitClientConnected(client: client, hello: hello, mode: session.streamMode, fps: session.streamFps)
-        session.start()
+        self.session = createdSession
+        record.state = .active
+        emitClientConnected(record: record, hello: hello, mode: createdSession.streamMode, fps: createdSession.streamFps)
+        createdSession.start()
     }
 
-    private func emitClientConnected(client: ClientConnection, hello: Hello, mode: StreamMode, fps: Int) {
+    private func deactivateActiveClient(deactivatedReason: String?) {
+        guard let currentSession = session else { return }
+        self.session = nil
+        if let record = clients[ObjectIdentifier(currentSession.client)] {
+            record.state = .standby
+            emitClientStandby(record)
+        }
+        currentSession.stop(
+            reason: nil,
+            sendBye: false,
+            closeClient: false,
+            deactivatedReason: deactivatedReason
+        )
+    }
+
+    private func replaceDuplicateConnections(keeping record: ClientRecord) {
+        guard let id = record.id else { return }
+        let duplicates = clients.values.filter { $0 !== record && $0.id == id }
+        for other in duplicates {
+            log("replacing previous connection from \(id) (\(other.connection.peer))")
+            clients.removeValue(forKey: ObjectIdentifier(other.connection))
+            if let pending = pendingPairing, pending.record === other {
+                cancelPendingPairing(pending, reason: "replaced")
+            }
+            if let currentSession = session, currentSession.client === other.connection {
+                self.session = nil
+                currentSession.stop(reason: "replaced", sendBye: false, closeClient: false)
+            }
+            other.connection.close(reason: "replaced")
+            emitClientDisconnectedIfNeeded(other, reason: "replaced")
+        }
+    }
+
+    private func sessionEnded(_ session: Session, reason: String) {
+        guard self.session === session else { return }
+        self.session = nil
+        if let record = clients.removeValue(forKey: ObjectIdentifier(session.client)) {
+            emitClientDisconnectedIfNeeded(record, reason: reason)
+        }
+    }
+
+    // MARK: - Events
+
+    private func emitIdentity() {
         emit([
+            "event": "identity",
+            "id": identity.id,
+            "name": hostName,
+        ])
+    }
+
+    private func emitTrusted() {
+        emit([
+            "event": "trusted",
+            "clients": trustStore.eventClients(),
+        ])
+    }
+
+    private func emitPairDone(id: String, name: String, accept: Bool, reason: String) {
+        emit([
+            "event": "pairDone",
+            "id": id,
+            "name": name,
+            "accept": accept,
+            "reason": reason,
+        ])
+    }
+
+    private func emitClientConnected(record: ClientRecord, hello: Hello, mode: StreamMode, fps: Int) {
+        record.reportedState = .connected
+        var event: [String: Any] = [
             "event": "client",
             "state": "connected",
             "device": hello.device,
-            "peer": client.peer,
-            "transport": client.isLoopback ? "usb" : "wifi",
+            "peer": record.connection.peer,
+            "transport": record.connection.isLoopback ? "usb" : "wifi",
             "widthPx": hello.widthPx,
             "heightPx": hello.heightPx,
             "streamWidthPx": mode.widthPx,
@@ -260,13 +793,44 @@ final class Engine {
             "tilesX": mode.tilesX,
             "tilesY": mode.tilesY,
             "fps": fps,
-        ])
+        ]
+        if let id = record.id {
+            event["id"] = id
+        }
+        emit(event)
     }
 
-    private func sessionEnded(_ session: Session, reason: String) {
-        guard self.session === session else { return }
-        self.session = nil
-        emit(["event": "client", "state": "disconnected", "reason": reason])
+    private func emitClientStandby(_ record: ClientRecord) {
+        record.reportedState = .standby
+        var event: [String: Any] = [
+            "event": "client",
+            "state": "standby",
+            "device": record.hello?.device ?? record.name,
+            "peer": record.connection.peer,
+            "transport": record.connection.isLoopback ? "usb" : "wifi",
+        ]
+        if let id = record.id {
+            event["id"] = id
+        }
+        if let hello = record.hello {
+            event["widthPx"] = hello.widthPx
+            event["heightPx"] = hello.heightPx
+        }
+        emit(event)
+    }
+
+    private func emitClientDisconnectedIfNeeded(_ record: ClientRecord, reason: String) {
+        guard record.reportedState != .none else { return }
+        record.reportedState = .none
+        var event: [String: Any] = [
+            "event": "client",
+            "state": "disconnected",
+            "reason": reason,
+        ]
+        if let id = record.id {
+            event["id"] = id
+        }
+        emit(event)
     }
 
     // MARK: - Events, permissions and shutdown
@@ -324,7 +888,9 @@ final class Engine {
         sigtermSource = nil
         sigintSource?.cancel()
         sigintSource = nil
-        activeClient = nil
+        pendingPairing?.timer?.cancel()
+        pendingPairing = nil
+        clients.removeAll()
         server?.stop()
         server = nil
 
@@ -368,6 +934,10 @@ private func parseOptions(_ arguments: [String]) -> Options {
             if let value = nextValue(), let port = UInt16(value) { options.port = port }
         case "--serial":
             if let value = nextValue(), let serial = UInt32(value) { options.serial = serial }
+        case "--data-dir":
+            if let value = nextValue() { options.dataDir = value }
+        case "--treat-loopback-as-wifi":
+            options.treatLoopbackAsWifi = true
         case "--scale":
             if let value = nextValue(), let scale = Double(value), scale >= 1, scale <= 4 {
                 options.settings.scale = scale

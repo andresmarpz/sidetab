@@ -9,6 +9,10 @@ enum Wire {
     static let keyframeRequest: UInt8 = 0x05
     static let ping: UInt8 = 0x06
     static let pong: UInt8 = 0x07
+    static let activate: UInt8 = 0x08
+    static let clientHello: UInt8 = 0x10
+    static let pairRequest: UInt8 = 0x11
+    static let pairConfirm: UInt8 = 0x12
 
     static let config: UInt8 = 0x81
     static let frame: UInt8 = 0x82
@@ -18,17 +22,24 @@ enum Wire {
     static let hostPong: UInt8 = 0x86
     static let bye: UInt8 = 0x87
     static let hostPing: UInt8 = 0x88
+    static let deactivated: UInt8 = 0x89
+    static let hostHello: UInt8 = 0x90
+    static let pairResult: UInt8 = 0x91
 }
 
 final class ClientConnection {
     let connection: NWConnection
     private let queue: DispatchQueue
+    private let treatLoopbackAsWifi: Bool
     private let infoLock = NSLock()
+    private let backlogLock = NSLock()
     private var open = true
     private var closing = false
     private var closedNotified = false
-    private var pendingBytes = 0
-    private var pendingFrames = 0
+    private var _pendingBytes = 0
+    private var _pendingFrames = 0
+    private var cipher: WireCipher?
+    private var handshakeTimer: DispatchSourceTimer?
 
     private var _peer = "unknown"
     private var _isLoopback = false
@@ -55,18 +66,21 @@ final class ClientConnection {
         return value
     }
 
+    var onClientHello: ((Data) -> Void)?
     var onMessage: ((UInt8, Data) -> Void)?
     var onClosed: ((String) -> Void)?
 
+    private static let maximumHandshakePayload = 64 * 1024
     private static let maximumPayload = 4 * 1024 * 1024
 
-    init(connection: NWConnection) {
+    init(connection: NWConnection, treatLoopbackAsWifi: Bool = false) {
         self.connection = connection
-        self.queue = DispatchQueue(label: "com.andresmarpz.sidetab.client")
+        self.treatLoopbackAsWifi = treatLoopbackAsWifi
+        self.queue = DispatchQueue(label: "com.andresmarpz.sidetab.client.\(ObjectIdentifier(connection).hashValue)")
         if case let .hostPort(host, port) = connection.endpoint {
             let hostText = "\(host)"
             _peer = "\(hostText):\(port.rawValue)"
-            _isLoopback = ClientConnection.isLoopbackHost(hostText)
+            _isLoopback = treatLoopbackAsWifi ? false : ClientConnection.isLoopbackHost(hostText)
         }
     }
 
@@ -76,6 +90,7 @@ final class ClientConnection {
             switch state {
             case .ready:
                 self.readPeer()
+                self.startHandshakeTimer()
                 self.receiveHeader()
             case .failed(let error):
                 self.notifyClosed("connection failed: \(error.localizedDescription)")
@@ -86,6 +101,24 @@ final class ClientConnection {
             }
         }
         connection.start(queue: queue)
+    }
+
+    func completeHandshake(hostHelloPayload: Data, cipher: WireCipher) {
+        queue.async {
+            guard self.open, !self.closing, self.cipher == nil else { return }
+            self.cancelHandshakeTimer()
+            let message = ClientConnection.unencryptedFrame(type: Wire.hostHello, payload: hostHelloPayload)
+            self.addBacklog(bytes: message.count, frames: 0)
+            self.connection.send(content: message, completion: .contentProcessed { [weak self] error in
+                guard let self else { return }
+                self.removeBacklog(bytes: message.count, frames: 0)
+                if let error {
+                    self.notifyClosed("send failed: \(error.localizedDescription)")
+                }
+            })
+            self.cipher = cipher
+            self.receiveHeader()
+        }
     }
 
     func recordPong(_ payload: Data, receivedMicros: UInt64) {
@@ -101,109 +134,204 @@ final class ClientConnection {
     }
 
     func backlog() -> (frames: Int, bytes: Int) {
-        queue.sync { (pendingFrames, pendingBytes) }
+        backlogLock.lock()
+        let value = (_pendingFrames, _pendingBytes)
+        backlogLock.unlock()
+        return value
     }
 
     func send(type: UInt8, payload: Data, countAsFrame: Bool = false) {
-        let message = ClientConnection.frame(type: type, payload: payload)
+        let trackedBytes = payload.count + WireCipher.headerLength + WireCipher.tagLength
+        let trackedFrames = countAsFrame ? 1 : 0
+        addBacklog(bytes: trackedBytes, frames: trackedFrames)
         queue.async {
-            guard self.open, !self.closing else { return }
-            self.pendingBytes += message.count
-            if countAsFrame { self.pendingFrames += 1 }
-            self.connection.send(content: message, completion: .contentProcessed { [weak self] error in
-                guard let self else { return }
-                self.pendingBytes -= message.count
-                if countAsFrame { self.pendingFrames -= 1 }
-                if let error {
-                    self.notifyClosed("send failed: \(error.localizedDescription)")
-                }
-            })
+            self.sendEncryptedOnQueue(
+                type: type,
+                payload: payload,
+                trackedBytes: trackedBytes,
+                trackedFrames: trackedFrames
+            )
         }
     }
 
     func sendFrame(_ payload: Data, dirty dirtyPayload: Data? = nil) {
-        let dirtyMessage = dirtyPayload.map { ClientConnection.frame(type: Wire.dirty, payload: $0) }
-        let frameMessage = ClientConnection.frame(type: Wire.frame, payload: payload)
-        let total = (dirtyMessage?.count ?? 0) + frameMessage.count
+        let dirtyTracked = dirtyPayload.map { $0.count + WireCipher.headerLength + WireCipher.tagLength } ?? 0
+        let frameTracked = payload.count + WireCipher.headerLength + WireCipher.tagLength
+        addBacklog(bytes: dirtyTracked + frameTracked, frames: 1)
         queue.async {
-            guard self.open, !self.closing else { return }
-            self.pendingBytes += total
-            self.pendingFrames += 1
-            if let dirtyMessage {
-                self.connection.send(content: dirtyMessage, completion: .contentProcessed { [weak self] error in
-                    guard let self else { return }
-                    self.pendingBytes -= dirtyMessage.count
-                    if let error {
-                        self.notifyClosed("send failed: \(error.localizedDescription)")
-                    }
-                })
+            guard self.open, !self.closing, self.cipher != nil else {
+                self.removeBacklog(bytes: dirtyTracked + frameTracked, frames: 1)
+                return
             }
-            self.connection.send(content: frameMessage, completion: .contentProcessed { [weak self] error in
-                guard let self else { return }
-                self.pendingBytes -= frameMessage.count
-                self.pendingFrames -= 1
-                if let error {
-                    self.notifyClosed("send failed: \(error.localizedDescription)")
+            if let dirtyPayload {
+                let sentDirty = self.sendEncryptedOnQueue(
+                    type: Wire.dirty,
+                    payload: dirtyPayload,
+                    trackedBytes: dirtyTracked,
+                    trackedFrames: 0
+                )
+                guard sentDirty else {
+                    self.removeBacklog(bytes: frameTracked, frames: 1)
+                    return
                 }
-            })
+            }
+            _ = self.sendEncryptedOnQueue(
+                type: Wire.frame,
+                payload: payload,
+                trackedBytes: frameTracked,
+                trackedFrames: 1
+            )
         }
     }
 
     func sendTiles(_ payloads: [Data], dirty dirtyPayload: Data? = nil) {
         guard !payloads.isEmpty else { return }
-        let dirtyMessage = dirtyPayload.map { ClientConnection.frame(type: Wire.dirty, payload: $0) }
-        let messages = payloads.map { ClientConnection.frame(type: Wire.tile, payload: $0) }
-        let total = (dirtyMessage?.count ?? 0) + messages.reduce(0) { $0 + $1.count }
+        let dirtyTracked = dirtyPayload.map { $0.count + WireCipher.headerLength + WireCipher.tagLength } ?? 0
+        let tileTracked = payloads.map { $0.count + WireCipher.headerLength + WireCipher.tagLength }
+        let totalTracked = dirtyTracked + tileTracked.reduce(0, +)
+        addBacklog(bytes: totalTracked, frames: 1)
         queue.async {
-            guard self.open, !self.closing else { return }
-            self.pendingBytes += total
-            self.pendingFrames += 1
-            if let dirtyMessage {
-                self.connection.send(content: dirtyMessage, completion: .contentProcessed { [weak self] error in
-                    guard let self else { return }
-                    self.pendingBytes -= dirtyMessage.count
-                    if let error {
-                        self.notifyClosed("send failed: \(error.localizedDescription)")
-                    }
-                })
+            guard self.open, !self.closing, self.cipher != nil else {
+                self.removeBacklog(bytes: totalTracked, frames: 1)
+                return
             }
-            for (index, message) in messages.enumerated() {
-                let last = index == messages.count - 1
-                self.connection.send(content: message, completion: .contentProcessed { [weak self] error in
-                    guard let self else { return }
-                    self.pendingBytes -= message.count
-                    if last { self.pendingFrames -= 1 }
-                    if let error {
-                        self.notifyClosed("send failed: \(error.localizedDescription)")
+            var remainingBytes = totalTracked
+            if let dirtyPayload {
+                remainingBytes -= dirtyTracked
+                let sentDirty = self.sendEncryptedOnQueue(
+                    type: Wire.dirty,
+                    payload: dirtyPayload,
+                    trackedBytes: dirtyTracked,
+                    trackedFrames: 0
+                )
+                guard sentDirty else {
+                    self.removeBacklog(bytes: remainingBytes, frames: 1)
+                    return
+                }
+            }
+            for (index, payload) in payloads.enumerated() {
+                let last = index == payloads.count - 1
+                let bytes = tileTracked[index]
+                remainingBytes -= bytes
+                let ok = self.sendEncryptedOnQueue(
+                    type: Wire.tile,
+                    payload: payload,
+                    trackedBytes: bytes,
+                    trackedFrames: last ? 1 : 0
+                )
+                guard ok else {
+                    if !last {
+                        self.removeBacklog(bytes: remainingBytes, frames: 1)
                     }
-                })
+                    return
+                }
             }
         }
     }
 
     func close(reason: String?) {
-        let message = reason.map { ClientConnection.frame(type: Wire.bye, payload: ClientConnection.byePayload($0)) }
         queue.async {
             guard self.open, !self.closing else { return }
             self.closing = true
-            guard let message else {
+            self.cancelHandshakeTimer()
+            guard let reason else {
                 self.cancelNow()
                 return
             }
-            self.pendingBytes += message.count
-            self.connection.send(content: message, completion: .contentProcessed { [weak self] _ in
-                guard let self else { return }
-                self.pendingBytes -= message.count
-                self.cancelNow()
-            })
+            let payload = ClientConnection.reasonPayload(reason)
+            let message: Data
+            if let cipher = self.cipher {
+                do {
+                    message = try cipher.encrypt(type: Wire.bye, payload: payload)
+                } catch {
+                    self.cancelNow()
+                    return
+                }
+            } else {
+                message = ClientConnection.unencryptedFrame(type: Wire.bye, payload: payload)
+            }
+            self.addBacklog(bytes: message.count, frames: 0)
+            self.connection.send(
+                content: message,
+                contentContext: .finalMessage,
+                isComplete: true,
+                completion: .contentProcessed { [weak self] _ in
+                    guard let self else { return }
+                    self.removeBacklog(bytes: message.count, frames: 0)
+                    self.queue.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
+                        self?.cancelNow()
+                    }
+                }
+            )
             self.queue.asyncAfter(deadline: .now() + 1.0) { [weak self] in self?.cancelNow() }
         }
+    }
+
+    @discardableResult
+    private func sendEncryptedOnQueue(
+        type: UInt8,
+        payload: Data,
+        trackedBytes: Int,
+        trackedFrames: Int
+    ) -> Bool {
+        guard open, !closing, let cipher else {
+            removeBacklog(bytes: trackedBytes, frames: trackedFrames)
+            return false
+        }
+        let encrypted: Data
+        do {
+            encrypted = try cipher.encrypt(type: type, payload: payload)
+        } catch {
+            removeBacklog(bytes: trackedBytes, frames: trackedFrames)
+            notifyClosed("encryption failed: \(error.localizedDescription)")
+            return false
+        }
+        connection.send(content: encrypted, completion: .contentProcessed { [weak self] error in
+            guard let self else { return }
+            self.removeBacklog(bytes: trackedBytes, frames: trackedFrames)
+            if let error {
+                self.notifyClosed("send failed: \(error.localizedDescription)")
+            }
+        })
+        return true
+    }
+
+    private func addBacklog(bytes: Int, frames: Int) {
+        backlogLock.lock()
+        _pendingBytes += bytes
+        _pendingFrames += frames
+        backlogLock.unlock()
+    }
+
+    private func removeBacklog(bytes: Int, frames: Int) {
+        backlogLock.lock()
+        _pendingBytes = max(0, _pendingBytes - bytes)
+        _pendingFrames = max(0, _pendingFrames - frames)
+        backlogLock.unlock()
+    }
+
+    private func startHandshakeTimer() {
+        cancelHandshakeTimer()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 15)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.open, !self.closing, self.cipher == nil else { return }
+            self.close(reason: "handshake timed out")
+        }
+        timer.resume()
+        handshakeTimer = timer
+    }
+
+    private func cancelHandshakeTimer() {
+        handshakeTimer?.cancel()
+        handshakeTimer = nil
     }
 
     private func cancelNow() {
         guard open else { return }
         open = false
         closing = true
+        cancelHandshakeTimer()
         connection.cancel()
     }
 
@@ -212,7 +340,9 @@ final class ClientConnection {
         closedNotified = true
         open = false
         closing = true
+        cancelHandshakeTimer()
         let handler = onClosed
+        onClientHello = nil
         onMessage = nil
         onClosed = nil
         connection.stateUpdateHandler = nil
@@ -223,8 +353,9 @@ final class ClientConnection {
     private func readPeer() {
         guard case let .hostPort(host, port)? = connection.currentPath?.remoteEndpoint else { return }
         let hostText = "\(host)"
-        let loopback = connection.currentPath?.usesInterfaceType(.loopback) == true
+        let rawLoopback = connection.currentPath?.usesInterfaceType(.loopback) == true
             || ClientConnection.isLoopbackHost(hostText)
+        let loopback = treatLoopbackAsWifi ? false : rawLoopback
         infoLock.lock()
         _peer = "\(hostText):\(port.rawValue)"
         _isLoopback = loopback
@@ -249,19 +380,61 @@ final class ClientConnection {
                 | (Int(header[header.startIndex + 2]) << 16)
                 | (Int(header[header.startIndex + 3]) << 8)
                 | Int(header[header.startIndex + 4])
-            guard length >= 0, length <= ClientConnection.maximumPayload else {
-                self.close(reason: "message too large")
+
+            guard let cipher = self.cipher else {
+                guard type == Wire.clientHello else {
+                    self.close(reason: "handshake required")
+                    return
+                }
+                guard length > 0, length <= ClientConnection.maximumHandshakePayload else {
+                    self.close(reason: "invalid handshake")
+                    return
+                }
+                self.receiveExactly(length, accumulated: Data()) { [weak self] payload in
+                    guard let self, self.open, !self.closing else { return }
+                    guard let payload else { return }
+                    self.cancelHandshakeTimer()
+                    // Pause reading until completeHandshake installs the cipher and sends HOST_HELLO.
+                    self.onClientHello?(payload)
+                }
                 return
             }
-            guard length > 0 else {
-                self.onMessage?(type, Data())
-                self.receiveHeader()
+
+            guard length >= WireCipher.tagLength,
+                  length <= ClientConnection.maximumPayload + WireCipher.tagLength else {
+                self.notifyClosed("invalid encrypted frame length")
                 return
             }
-            self.receiveExactly(length, accumulated: Data()) { [weak self] payload in
+            self.receiveExactly(length, accumulated: Data()) { [weak self] body in
                 guard let self, self.open, !self.closing else { return }
-                guard let payload else { return }
-                self.onMessage?(type, payload)
+                guard let body else { return }
+                let plaintext: Data
+                do {
+                    plaintext = try cipher.decrypt(header: header, body: body)
+                } catch {
+                    self.notifyClosed("authentication failed")
+                    return
+                }
+                if type == Wire.ping {
+                    let tracked = plaintext.count + WireCipher.headerLength + WireCipher.tagLength
+                    self.addBacklog(bytes: tracked, frames: 0)
+                    guard self.sendEncryptedOnQueue(
+                        type: Wire.hostPong,
+                        payload: plaintext,
+                        trackedBytes: tracked,
+                        trackedFrames: 0
+                    ) else {
+                        return
+                    }
+                    self.receiveHeader()
+                    return
+                }
+                if type == Wire.pong {
+                    self.recordPong(plaintext, receivedMicros: DispatchTime.now().uptimeNanoseconds / 1000)
+                    self.receiveHeader()
+                    return
+                }
+                self.onMessage?(type, plaintext)
                 self.receiveHeader()
             }
         }
@@ -290,7 +463,7 @@ final class ClientConnection {
         }
     }
 
-    private static func frame(type: UInt8, payload: Data) -> Data {
+    static func unencryptedFrame(type: UInt8, payload: Data) -> Data {
         var message = Data(capacity: payload.count + 5)
         message.append(type)
         var bigEndian = UInt32(payload.count).bigEndian
@@ -299,8 +472,11 @@ final class ClientConnection {
         return message
     }
 
-    private static func byePayload(_ reason: String) -> Data {
-        (try? JSONSerialization.data(withJSONObject: ["reason": reason])) ?? Data()
+    static func reasonPayload(_ reason: String) -> Data {
+        (try? JSONSerialization.data(
+            withJSONObject: ["reason": reason],
+            options: [.sortedKeys, .withoutEscapingSlashes]
+        )) ?? Data()
     }
 }
 
@@ -308,21 +484,32 @@ final class Server {
     var onReady: ((UInt16) -> Void)?
     var onError: ((String) -> Void)?
     var onNewClient: ((ClientConnection) -> Void)?
+    var onClientHello: ((ClientConnection, Data) -> Void)?
     var onClientClosed: ((ClientConnection, String) -> Void)?
     var onMessage: ((ClientConnection, UInt8, Data) -> Void)?
 
-    private let serviceName: String
+    private let hostId: String
+    private var serviceName: String
     private let requestedPort: UInt16
     private let advertise: Bool
+    private let treatLoopbackAsWifi: Bool
     private let queue = DispatchQueue(label: "com.andresmarpz.sidetab.server")
     private var listener: NWListener?
-    private var current: ClientConnection?
+    private var clients: [ObjectIdentifier: ClientConnection] = [:]
     private(set) var port: UInt16 = 0
 
-    init(serviceName: String, port: UInt16, advertise: Bool) {
+    init(
+        hostId: String,
+        serviceName: String,
+        port: UInt16,
+        advertise: Bool,
+        treatLoopbackAsWifi: Bool = false
+    ) {
+        self.hostId = hostId
         self.serviceName = serviceName
         self.requestedPort = port
         self.advertise = advertise
+        self.treatLoopbackAsWifi = treatLoopbackAsWifi
         self.port = port
     }
 
@@ -341,7 +528,7 @@ final class Server {
             do {
                 let listener = try NWListener(using: parameters, on: endpointPort)
                 if self.advertise {
-                    listener.service = NWListener.Service(name: self.serviceName, type: "_sidetab._tcp")
+                    listener.service = self.makeService()
                 }
                 listener.stateUpdateHandler = { [weak self, weak listener] state in
                     guard let self else { return }
@@ -367,45 +554,59 @@ final class Server {
         }
     }
 
+    func updateAdvertisement(serviceName: String) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.serviceName = serviceName
+            if self.advertise, let listener = self.listener {
+                listener.service = self.makeService()
+            }
+        }
+    }
+
     func stop() {
         queue.sync {
             listener?.stateUpdateHandler = nil
             listener?.newConnectionHandler = nil
             listener?.cancel()
             listener = nil
-            let client = current
-            current = nil
-            client?.close(reason: nil)
+            let all = Array(clients.values)
+            clients.removeAll()
+            for client in all {
+                client.close(reason: nil)
+            }
         }
     }
 
+    private func makeService() -> NWListener.Service {
+        var txt = NWTXTRecord()
+        txt["id"] = hostId
+        txt["name"] = serviceName
+        txt["os"] = "macos"
+        txt["proto"] = "2"
+        return NWListener.Service(name: serviceName, type: "_sidetab._tcp", txtRecord: txt)
+    }
+
     private func accept(_ connection: NWConnection) {
-        let client = ClientConnection(connection: connection)
-        let previous = current
-        current = client
+        let client = ClientConnection(connection: connection, treatLoopbackAsWifi: treatLoopbackAsWifi)
+        let key = ObjectIdentifier(client)
+        clients[key] = client
+        client.onClientHello = { [weak self, weak client] payload in
+            guard let client else { return }
+            DispatchQueue.main.async { self?.onClientHello?(client, payload) }
+        }
         client.onMessage = { [weak self, weak client] type, payload in
             guard let client else { return }
-            if type == Wire.ping {
-                client.send(type: Wire.hostPong, payload: payload)
-                return
-            }
-            if type == Wire.pong {
-                client.recordPong(payload, receivedMicros: DispatchTime.now().uptimeNanoseconds / 1000)
-                return
-            }
             DispatchQueue.main.async { self?.onMessage?(client, type, payload) }
         }
         client.onClosed = { [weak self, weak client] reason in
             guard let self, let client else { return }
             self.queue.async {
-                if self.current === client { self.current = nil }
+                self.clients.removeValue(forKey: ObjectIdentifier(client))
             }
             DispatchQueue.main.async { self.onClientClosed?(client, reason) }
         }
         DispatchQueue.main.async { [weak self] in self?.onNewClient?(client) }
-        if let previous, previous !== client {
-            previous.close(reason: "replaced")
-        }
         client.start()
     }
 }

@@ -1,41 +1,475 @@
 #!/usr/bin/env python3
-"""Headless Sidetab wire-protocol client: tests the engine without a tablet.
+"""Headless Sidetab wire-protocol v2 client: tests the engine without a tablet.
 
-Usage: python3 tools/probe.py [--host 127.0.0.1] [--port 7878] [--seconds 5]
-                              [--size 1920x1200] [--out /tmp/probe.h264] [--png /tmp/probe.png]
-                              [--stills] [--tap 0.5,0.5]
-                              [--modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60,"tilesX":2,"tilesY":2}]']
+Requires the `cryptography` package (install in a venv):
 
-Connects, sends HELLO, prints CONFIG, collects FRAMEs to an Annex-B file (or one file per tile
-for a tiled stream), answers host PINGs, sends its own PINGs, checks the frame rules from
-docs/protocol.md, validates STILL/DIRTY when --stills is enabled, and (if ffmpeg is installed)
-decodes the last frame to a PNG (composited with the stills overlay when --stills is used).
-Exit code 0 means the stream was valid.
+    python3 -m venv .venv
+    .venv/bin/pip install cryptography
+    .venv/bin/python tools/probe.py --port 7879 --data-dir /tmp/probe-data
+
+Usage examples:
+    # Basic encrypted stream (USB auto-pair on loopback)
+    .venv/bin/python tools/probe.py --port 7879 --data-dir /tmp/probe-data --seconds 5
+
+    # Tiled 2400x1600 stream with lossless stills
+    .venv/bin/python tools/probe.py --port 7879 --data-dir /tmp/probe-data --size 2400x1600 \\
+        --stills --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60,"tilesX":2,"tilesY":2}]'
+
+    # Manual Wi-Fi pairing (against engine with --treat-loopback-as-wifi --control-stdio)
+    .venv/bin/python tools/probe.py --port 7879 --data-dir /tmp/probe-wifi --pair accept
+
+    # Standby then activate, or two-client handoff test
+    .venv/bin/python tools/probe.py --port 7879 --data-dir /tmp/probe-data --standby --seconds 3
+    .venv/bin/python tools/probe.py --port 7879 --data-dir /tmp/probe-data --activate-after 2 --seconds 4
+    .venv/bin/python tools/probe.py --port 7879 --data-dir /tmp/probe-two --two-clients
+
+    # Tampered ciphertext check (expects immediate close without BYE)
+    .venv/bin/python tools/probe.py --port 7879 --data-dir /tmp/probe-data --tamper
+
+Exit code 0 means all checks passed.
 """
-import argparse, io, json, os, shutil, socket, struct, subprocess, sys, time
+import argparse
+import base64
+import datetime
+import hashlib
+import io
+import json
+import os
+import select
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+try:
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+except ImportError:
+    sys.stderr.write(
+        "ERROR: missing Python package 'cryptography'.\n"
+        "Set up a venv and run with it:\n"
+        "  python3 -m venv .venv\n"
+        "  .venv/bin/pip install cryptography\n"
+        "  .venv/bin/python tools/probe.py ...\n"
+    )
+    sys.exit(2)
 
 try:
     from PIL import Image
 except ImportError:
     Image = None
 
-FRAME, TILE, STILL, DIRTY = 0x82, 0x83, 0x84, 0x85
+HELLO = 0x01
+POINTER = 0x02
+SCROLL = 0x03
+RIGHT_CLICK = 0x04
+KEYFRAME_REQUEST = 0x05
+PING = 0x06
+PONG = 0x07
+ACTIVATE = 0x08
+CLIENT_HELLO = 0x10
+PAIR_REQUEST = 0x11
+PAIR_CONFIRM = 0x12
+
+CONFIG = 0x81
+FRAME = 0x82
+TILE = 0x83
+STILL = 0x84
+DIRTY = 0x85
+HOST_PONG = 0x86
+BYE = 0x87
+HOST_PING = 0x88
+DEACTIVATED = 0x89
+HOST_HELLO = 0x90
+PAIR_RESULT = 0x91
+
 BLOCK_SIZE = 64
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
+MAX_COUNTER = 1 << 48
 
 
-def recv_exact(s, n):
-    buf = b""
+def utc_now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def atomic_write(path, data, mode=0o600):
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp-", dir=directory)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def device_id_from_pubkey(pub_bytes):
+    return hashlib.sha256(pub_bytes).digest()[:16].hex()
+
+
+def pubkey_x963(private_key):
+    return private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.X962,
+        format=serialization.PublicFormat.UncompressedPoint,
+    )
+
+
+def parse_x963_pubkey(pub_bytes):
+    if len(pub_bytes) != 65 or pub_bytes[0] != 0x04:
+        raise ValueError("public key must be 65-byte uncompressed SEC1 point")
+    return ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), pub_bytes)
+
+
+class ClientIdentityStore:
+    def __init__(self, data_dir):
+        self.data_dir = os.path.expanduser(data_dir)
+        os.makedirs(self.data_dir, mode=0o700, exist_ok=True)
+        self.key_path = os.path.join(self.data_dir, "identity.key")
+        self.hosts_path = os.path.join(self.data_dir, "hosts.json")
+        self.private_key = self._load_or_create_key()
+        self.public_key_bytes = pubkey_x963(self.private_key)
+        self.public_key_b64 = base64.b64encode(self.public_key_bytes).decode("ascii")
+        self.id = device_id_from_pubkey(self.public_key_bytes)
+        self.hosts = self._load_hosts()
+
+    def _load_or_create_key(self):
+        if os.path.exists(self.key_path):
+            with open(self.key_path, "rb") as handle:
+                raw = handle.read()
+            if len(raw) != 32:
+                raise ValueError("identity.key must be 32 raw P-256 scalar bytes")
+            return ec.derive_private_key(int.from_bytes(raw, "big"), ec.SECP256R1())
+        key = ec.generate_private_key(ec.SECP256R1())
+        raw = key.private_numbers().private_value.to_bytes(32, "big")
+        atomic_write(self.key_path, raw, 0o600)
+        return key
+
+    def _load_hosts(self):
+        if not os.path.exists(self.hosts_path):
+            return []
+        with open(self.hosts_path, "r", encoding="utf-8") as handle:
+            obj = json.load(handle)
+        return list(obj.get("hosts", []))
+
+    def _save_hosts(self):
+        data = json.dumps({"hosts": self.hosts}, sort_keys=True, indent=2).encode("utf-8")
+        atomic_write(self.hosts_path, data, 0o600)
+
+    def find_by_id(self, host_id):
+        for entry in self.hosts:
+            if entry.get("id") == host_id:
+                return entry
+        return None
+
+    def find_by_endpoint(self, address, port):
+        for entry in self.hosts:
+            if entry.get("lastAddress") == address and entry.get("lastPort") == port:
+                return entry
+        return None
+
+    def save_host(self, host_id, name, public_key_b64, address, port):
+        now = utc_now_iso()
+        for entry in self.hosts:
+            if entry.get("id") == host_id:
+                entry["name"] = name
+                entry["publicKey"] = public_key_b64
+                entry["lastAddress"] = address
+                entry["lastPort"] = port
+                entry["lastSeen"] = now
+                self._save_hosts()
+                return
+        self.hosts.append({
+            "id": host_id,
+            "name": name,
+            "publicKey": public_key_b64,
+            "lastAddress": address,
+            "lastPort": port,
+            "pairedAt": now,
+            "lastSeen": now,
+        })
+        self._save_hosts()
+
+    def touch_host(self, host_id, name, address, port):
+        for entry in self.hosts:
+            if entry.get("id") == host_id:
+                entry["name"] = name
+                entry["lastAddress"] = address
+                entry["lastPort"] = port
+                entry["lastSeen"] = utc_now_iso()
+                self._save_hosts()
+                return
+
+
+def recv_exact(sock, n):
+    buf = bytearray()
     while len(buf) < n:
-        chunk = s.recv(n - len(buf))
+        chunk = sock.recv(n - len(buf))
         if not chunk:
             raise EOFError("connection closed")
-        buf += chunk
-    return buf
+        buf.extend(chunk)
+    return bytes(buf)
 
 
-def send(s, t, payload=b""):
-    s.sendall(struct.pack(">BI", t, len(payload)) + payload)
+def send_raw(sock, msg_type, payload=b""):
+    sock.sendall(struct.pack(">BI", msg_type, len(payload)) + payload)
+
+
+def recv_raw(sock):
+    header = recv_exact(sock, 5)
+    msg_type, length = struct.unpack(">BI", header)
+    payload = recv_exact(sock, length) if length > 0 else b""
+    return msg_type, payload
+
+
+class EncryptedConnection:
+    def __init__(self, sock, send_key, recv_key, host_hello, pair_code):
+        self.sock = sock
+        self._send_aead = AESGCM(send_key)
+        self._recv_aead = AESGCM(recv_key)
+        self.send_counter = 0
+        self.recv_counter = 0
+        self.host_hello = host_hello
+        self.pair_code = pair_code
+        self.closed = False
+
+    def fileno(self):
+        return self.sock.fileno()
+
+    def _nonce(self, counter):
+        return b"\x00\x00\x00\x00" + struct.pack(">Q", counter)
+
+    def send(self, msg_type, payload=b""):
+        if self.send_counter >= MAX_COUNTER:
+            raise RuntimeError("send counter limit reached")
+        counter = self.send_counter
+        self.send_counter += 1
+        header = struct.pack(">BI", msg_type, len(payload) + 16)
+        ct = self._send_aead.encrypt(self._nonce(counter), payload, header)
+        self.sock.sendall(header + ct)
+
+    def send_tampered(self, msg_type, payload=b""):
+        if self.send_counter >= MAX_COUNTER:
+            raise RuntimeError("send counter limit reached")
+        counter = self.send_counter
+        self.send_counter += 1
+        header = struct.pack(">BI", msg_type, len(payload) + 16)
+        ct = bytearray(self._send_aead.encrypt(self._nonce(counter), payload, header))
+        ct[-1] ^= 0x01
+        self.sock.sendall(header + bytes(ct))
+
+    def recv(self, timeout=None):
+        if timeout is not None:
+            self.sock.settimeout(timeout)
+        header = recv_exact(self.sock, 5)
+        msg_type, length = struct.unpack(">BI", header)
+        if length < 16:
+            raise ValueError("encrypted frame length %d < 16" % length)
+        if timeout is not None:
+            self.sock.settimeout(max(timeout, 5.0))
+        body = recv_exact(self.sock, length)
+        if self.recv_counter >= MAX_COUNTER:
+            raise RuntimeError("recv counter limit reached")
+        counter = self.recv_counter
+        self.recv_counter += 1
+        plaintext = self._recv_aead.decrypt(self._nonce(counter), body, header)
+        return msg_type, plaintext
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+
+
+class IdentityMismatchError(RuntimeError):
+    pass
+
+
+def connect_and_handshake(host, port, store, client_name, allow_new_host=False):
+    sock = socket.create_connection((host, port), timeout=5)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    sock.settimeout(10)
+
+    eph_priv = ec.generate_private_key(ec.SECP256R1())
+    eph_pub_b64 = base64.b64encode(pubkey_x963(eph_priv)).decode("ascii")
+    nonce_b64 = base64.b64encode(os.urandom(16)).decode("ascii")
+
+    client_hello_obj = {
+        "protocol": 2,
+        "id": store.id,
+        "name": client_name,
+        "publicKey": store.public_key_b64,
+        "ephemeral": eph_pub_b64,
+        "nonce": nonce_b64,
+    }
+    client_hello_bytes = json.dumps(client_hello_obj, separators=(",", ":")).encode("utf-8")
+    send_raw(sock, CLIENT_HELLO, client_hello_bytes)
+
+    msg_type, host_hello_bytes = recv_raw(sock)
+    if msg_type == BYE:
+        sock.close()
+        raise RuntimeError("host sent BYE before HOST_HELLO: %s" % host_hello_bytes.decode("utf-8", "replace"))
+    if msg_type != HOST_HELLO:
+        sock.close()
+        raise RuntimeError("expected HOST_HELLO (0x90), got 0x%02x" % msg_type)
+
+    host_hello = json.loads(host_hello_bytes.decode("utf-8"))
+    if host_hello.get("protocol") != 2:
+        sock.close()
+        raise RuntimeError("host protocol != 2: %r" % host_hello.get("protocol"))
+
+    host_id = host_hello["id"]
+    host_pub_b64 = host_hello["publicKey"]
+    host_pub_bytes = base64.b64decode(host_pub_b64)
+    host_eph_bytes = base64.b64decode(host_hello["ephemeral"])
+    host_nonce_bytes = base64.b64decode(host_hello["nonce"])
+    if len(host_nonce_bytes) != 16:
+        sock.close()
+        raise RuntimeError("host nonce must be 16 bytes, got %d" % len(host_nonce_bytes))
+
+    derived_host_id = device_id_from_pubkey(host_pub_bytes)
+    if host_id != derived_host_id:
+        sock.close()
+        raise IdentityMismatchError(
+            "host id %s does not match publicKey hash %s" % (host_id, derived_host_id)
+        )
+
+    host_static_pub = parse_x963_pubkey(host_pub_bytes)
+    host_eph_pub = parse_x963_pubkey(host_eph_bytes)
+
+    existing_by_id = store.find_by_id(host_id)
+    if existing_by_id is not None and existing_by_id.get("publicKey") != host_pub_b64:
+        sock.close()
+        raise IdentityMismatchError(
+            "host identity changed for id %s: public key mismatch" % host_id
+        )
+
+    if existing_by_id is None and not allow_new_host:
+        existing_at_endpoint = store.find_by_endpoint(host, port)
+        if existing_at_endpoint is not None and existing_at_endpoint.get("publicKey") != host_pub_b64:
+            sock.close()
+            raise IdentityMismatchError(
+                "host identity changed at %s:%d: expected id=%s (%s), got id=%s (%s)" % (
+                    host, port,
+                    existing_at_endpoint.get("id"), existing_at_endpoint.get("name"),
+                    host_id, host_hello.get("name"),
+                )
+            )
+
+    dh1 = eph_priv.exchange(ec.ECDH(), host_eph_pub)
+    dh2 = store.private_key.exchange(ec.ECDH(), host_eph_pub)
+    dh3 = eph_priv.exchange(ec.ECDH(), host_static_pub)
+    ikm = dh1 + dh2 + dh3
+    transcript = hashlib.sha256(client_hello_bytes + host_hello_bytes).digest()
+
+    k_c2h = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=transcript,
+        info=b"sidetab v2 client to host",
+    ).derive(ikm)
+    k_h2c = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=transcript,
+        info=b"sidetab v2 host to client",
+    ).derive(ikm)
+    pair_code_bytes = HKDF(
+        algorithm=hashes.SHA256(),
+        length=4,
+        salt=transcript,
+        info=b"sidetab v2 pair code",
+    ).derive(ikm)
+    code_num = struct.unpack(">I", pair_code_bytes)[0] % 1_000_000
+    pair_code = "%03d %03d" % (code_num // 1000, code_num % 1000)
+
+    conn = EncryptedConnection(sock, k_c2h, k_h2c, host_hello, pair_code)
+    locally_trusted = existing_by_id is not None and existing_by_id.get("publicKey") == host_pub_b64
+    return conn, locally_trusted
+
+
+def ensure_paired(conn, store, host, port, locally_trusted, pair_mode, confirm_delay=0.0, pair_timeout=70.0, force_pair=False):
+    host_hello = conn.host_hello
+    host_known = bool(host_hello.get("known", False))
+    host_id = host_hello["id"]
+    host_name = host_hello.get("name", "host")
+    host_pub_b64 = host_hello["publicKey"]
+
+    print("HANDSHAKE client_id=%s host_id=%s host_name=%r os=%s known=%s local_trust=%s code=%s" % (
+        store.id, host_id, host_name, host_hello.get("os"), host_known, locally_trusted, conn.pair_code
+    ), flush=True)
+
+    if host_known and locally_trusted and not force_pair:
+        store.touch_host(host_id, host_name, host, port)
+        print("already paired with %r (%s), skipping pairing" % (host_name, host_id), flush=True)
+        return True, None
+
+    if pair_mode == "none":
+        print("skipping PAIR_REQUEST (--pair none)", flush=True)
+        return True, None
+
+    conn.send(PAIR_REQUEST, b"")
+    print("sent PAIR_REQUEST (mode=%s, code=%s)" % (pair_mode, conn.pair_code), flush=True)
+
+    if pair_mode in ("accept", "reject"):
+        if confirm_delay > 0:
+            time.sleep(confirm_delay)
+        accept = pair_mode == "accept"
+        conn.send(PAIR_CONFIRM, json.dumps({"accept": accept}).encode("utf-8"))
+        print("sent PAIR_CONFIRM accept=%s" % accept, flush=True)
+
+    deadline = time.time() + pair_timeout
+    while True:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            return False, "timed out waiting for PAIR_RESULT"
+        try:
+            t, p = conn.recv(timeout=min(remaining, 1.0))
+        except socket.timeout:
+            continue
+        except EOFError:
+            return False, "connection closed during pairing"
+
+        if t == HOST_PING:
+            conn.send(PONG, p)
+            continue
+        if t == HOST_PONG:
+            continue
+        if t == PAIR_RESULT:
+            res = json.loads(p.decode("utf-8"))
+            print("PAIR_RESULT %s" % res, flush=True)
+            if res.get("accept") is True:
+                store.save_host(host_id, host_name, host_pub_b64, host, port)
+                return True, None
+            # Drain optional BYE after rejected PAIR_RESULT
+            try:
+                bt, bp = conn.recv(timeout=1.5)
+                if bt == BYE:
+                    print("BYE %s" % bp.decode("utf-8", "replace"), flush=True)
+            except (socket.timeout, EOFError):
+                pass
+            return False, "pairing rejected: %s" % res.get("reason", "unknown")
+        if t == BYE:
+            reason = p.decode("utf-8", "replace")
+            print("BYE %s" % reason, flush=True)
+            return False, "BYE during pairing: %s" % reason
+        return False, "unexpected message 0x%02x while unpaired" % t
 
 
 def nal_types(data):
@@ -213,10 +647,257 @@ def composite_overlay(base_png, out_png, stream_w, stream_h, block_owner, still_
     return None
 
 
+def make_hello(name, w, h, modes_json, stills, active):
+    hello = {
+        "protocol": 2,
+        "device": name,
+        "widthPx": w,
+        "heightPx": h,
+        "densityDpi": 240,
+        "maxFps": 60,
+        "active": active,
+    }
+    if modes_json:
+        hello["modes"] = json.loads(modes_json)
+    if stills:
+        hello["stills"] = ["png"]
+    return json.dumps(hello).encode("utf-8")
+
+
+def run_tamper_test(a):
+    store = ClientIdentityStore(a.data_dir)
+    conn, locally_trusted = connect_and_handshake(
+        a.host, a.port, store, a.name, allow_new_host=a.allow_new_host
+    )
+    try:
+        ok, err = ensure_paired(
+            conn, store, a.host, a.port, locally_trusted, a.pair,
+            confirm_delay=a.confirm_delay, pair_timeout=a.pair_timeout, force_pair=a.force_pair
+        )
+        if not ok:
+            print("ERROR: pairing failed before tamper test:", err)
+            return 1
+        conn.send_tampered(PING, struct.pack(">Q", int(time.time() * 1e6)))
+        print("sent tampered ciphertext frame, expecting immediate close without BYE", flush=True)
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            try:
+                t, p = conn.recv(timeout=max(0.1, deadline - time.time()))
+                if t == BYE:
+                    print("ERROR: host sent BYE on tampered frame (spec requires close without BYE):", p)
+                    return 1
+                print("ERROR: host sent unexpected message 0x%02x after tampered frame" % t)
+                return 1
+            except (EOFError, ConnectionResetError, BrokenPipeError):
+                print("PASS: host closed connection immediately without BYE after tampered ciphertext")
+                return 0
+            except socket.timeout:
+                continue
+        print("ERROR: host did not close connection after tampered ciphertext")
+        return 1
+    finally:
+        conn.close()
+
+
+def run_two_clients_test(a):
+    w, h = map(int, a.size.split("x"))
+    dir_a = os.path.join(a.data_dir, "client-a") if not a.data_dir_b else a.data_dir
+    dir_b = a.data_dir_b or os.path.join(a.data_dir, "client-b")
+    store_a = ClientIdentityStore(dir_a)
+    store_b = ClientIdentityStore(dir_b)
+    if store_a.id == store_b.id:
+        print("ERROR: two-client test requires two distinct client identities")
+        return 1
+
+    ok = True
+
+    def fail(msg):
+        nonlocal ok
+        print("ERROR:", msg, flush=True)
+        ok = False
+
+    conn_a = None
+    conn_b = None
+    try:
+        conn_a, trust_a = connect_and_handshake(a.host, a.port, store_a, "tablet-A", allow_new_host=a.allow_new_host)
+        paired, err = ensure_paired(conn_a, store_a, a.host, a.port, trust_a, a.pair, pair_timeout=a.pair_timeout)
+        if not paired:
+            fail("client A pairing failed: %s" % err)
+            return 1
+
+        conn_a.send(HELLO, make_hello("tablet-A", w, h, a.modes, a.stills, active=True))
+        state = {
+            "A": {"configs": 0, "frames": 0, "keys": 0, "pongs": 0, "deactivated": 0, "frames_after_deact": 0, "expect_standby": False},
+            "B": {"configs": 0, "frames": 0, "keys": 0, "pongs": 0, "deactivated": 0, "frames_after_deact": 0, "expect_standby": True},
+        }
+        conns = {"A": conn_a}
+
+        def pump(duration, stop_fn=None):
+            end = time.time() + duration
+            last_ping = 0.0
+            while time.time() < end:
+                now = time.time()
+                if now - last_ping >= 0.5:
+                    for label, c in list(conns.items()):
+                        c.send(PING, struct.pack(">Q", int(now * 1e6)))
+                    last_ping = now
+                rlist = [c for c in conns.values()]
+                ready, _, _ = select.select(rlist, [], [], 0.05)
+                for c in ready:
+                    label = "A" if c is conn_a else "B"
+                    try:
+                        t, p = c.recv(timeout=2.0)
+                    except EOFError:
+                        fail("client %s closed unexpectedly" % label)
+                        return
+                    st = state[label]
+                    if t == HOST_PING:
+                        c.send(PONG, p)
+                    elif t == HOST_PONG:
+                        st["pongs"] += 1
+                    elif t == CONFIG:
+                        cfg = json.loads(p.decode("utf-8"))
+                        if cfg.get("protocol") != 2:
+                            fail("client %s CONFIG protocol != 2: %r" % (label, cfg))
+                        st["configs"] += 1
+                        print("[%s] CONFIG #%d %s" % (label, st["configs"], cfg), flush=True)
+                        if st["expect_standby"]:
+                            fail("client %s received CONFIG while in standby" % label)
+                    elif t in (FRAME, TILE):
+                        flags = p[8]
+                        is_key = bool(flags & 1)
+                        st["frames"] += 1
+                        if is_key:
+                            st["keys"] += 1
+                        if st["expect_standby"]:
+                            st["frames_after_deact"] += 1
+                    elif t in (STILL, DIRTY):
+                        if st["expect_standby"]:
+                            st["frames_after_deact"] += 1
+                    elif t == DEACTIVATED:
+                        info = json.loads(p.decode("utf-8"))
+                        st["deactivated"] += 1
+                        st["expect_standby"] = True
+                        print("[%s] DEACTIVATED %s" % (label, info), flush=True)
+                    elif t == BYE:
+                        fail("client %s received unexpected BYE %s" % (label, p.decode("utf-8", "replace")))
+                if stop_fn and stop_fn():
+                    return
+
+        # 1. Wait for A to become active and receive frames
+        pump(4.0, stop_fn=lambda: state["A"]["configs"] >= 1 and state["A"]["frames"] >= 2)
+        if state["A"]["configs"] < 1 or state["A"]["frames"] < 1 or state["A"]["keys"] < 1:
+            fail("client A did not get CONFIG+keyframe: %s" % state["A"])
+            return 1
+        print("STEP 1 PASS: A active (%s)" % state["A"], flush=True)
+
+        # 2. Connect B in standby
+        conn_b, trust_b = connect_and_handshake(a.host, a.port, store_b, "tablet-B", allow_new_host=a.allow_new_host)
+        paired_b, err_b = ensure_paired(conn_b, store_b, a.host, a.port, trust_b, a.pair, pair_timeout=a.pair_timeout)
+        if not paired_b:
+            fail("client B pairing failed: %s" % err_b)
+            return 1
+        conn_b.send(HELLO, make_hello("tablet-B", w, h, a.modes, a.stills, active=False))
+        conns["B"] = conn_b
+        pump(1.5)
+        if state["B"]["configs"] != 0 or state["B"]["frames"] != 0 or state["B"]["pongs"] < 1:
+            fail("client B standby violated: %s" % state["B"])
+            return 1
+        print("STEP 2 PASS: B in standby with PING/PONG and zero video (%s)" % state["B"], flush=True)
+
+        # 3. B activates -> A must get DEACTIVATED, B must get CONFIG + keyframe + frames
+        a_pongs_before = state["A"]["pongs"]
+        state["B"]["expect_standby"] = False
+        conn_b.send(ACTIVATE, json.dumps({"active": True}).encode("utf-8"))
+        print("[B] sent ACTIVATE true", flush=True)
+        pump(5.0, stop_fn=lambda: state["A"]["deactivated"] >= 1 and state["B"]["configs"] >= 1 and state["B"]["frames"] >= 2)
+        if state["A"]["deactivated"] != 1:
+            fail("client A expected 1 DEACTIVATED, got %d" % state["A"]["deactivated"])
+        if state["B"]["configs"] < 1 or state["B"]["frames"] < 1 or state["B"]["keys"] < 1:
+            fail("client B did not receive stream after activation: %s" % state["B"])
+        # Keep pumping 1.2s to verify A stays in standby with zero frames and working PING/PONG
+        pump(1.2)
+        if state["A"]["frames_after_deact"] != 0:
+            fail("client A received %d video messages after DEACTIVATED" % state["A"]["frames_after_deact"])
+        if state["A"]["pongs"] <= a_pongs_before:
+            fail("client A PING/PONG stopped working in standby after DEACTIVATED")
+        print("STEP 3 PASS: B took over, A got DEACTIVATED and stayed alive in standby", flush=True)
+
+        # 4. A re-activates -> B must get DEACTIVATED, A gets fresh CONFIG + frames
+        a_configs_before = state["A"]["configs"]
+        a_frames_before = state["A"]["frames"]
+        b_pongs_before = state["B"]["pongs"]
+        state["A"]["expect_standby"] = False
+        conn_a.send(ACTIVATE, json.dumps({"active": True}).encode("utf-8"))
+        print("[A] sent ACTIVATE true (re-activate)", flush=True)
+        pump(5.0, stop_fn=lambda: state["B"]["deactivated"] >= 1 and state["A"]["configs"] > a_configs_before and state["A"]["frames"] > a_frames_before)
+        if state["B"]["deactivated"] != 1:
+            fail("client B expected 1 DEACTIVATED, got %d" % state["B"]["deactivated"])
+        if state["A"]["configs"] <= a_configs_before or state["A"]["frames"] <= a_frames_before:
+            fail("client A did not resume streaming after re-activation: %s" % state["A"])
+        pump(1.2)
+        if state["B"]["frames_after_deact"] != 0:
+            fail("client B received %d video messages after DEACTIVATED" % state["B"]["frames_after_deact"])
+        if state["B"]["pongs"] <= b_pongs_before:
+            fail("client B PING/PONG stopped working after DEACTIVATED")
+        print("STEP 4 PASS: A re-activated, B got DEACTIVATED and stayed alive in standby", flush=True)
+
+        # 5. A deactivates itself -> stays alive in standby
+        a_pongs_before = state["A"]["pongs"]
+        state["A"]["expect_standby"] = True
+        conn_a.send(ACTIVATE, json.dumps({"active": False}).encode("utf-8"))
+        print("[A] sent ACTIVATE false", flush=True)
+        pump(1.2)
+        if state["A"]["pongs"] <= a_pongs_before:
+            fail("client A PING/PONG failed after self-deactivate")
+        print("STEP 5 PASS: A deactivated to standby cleanly", flush=True)
+    finally:
+        if conn_a:
+            conn_a.close()
+        if conn_b:
+            conn_b.close()
+
+    return 0 if ok else 1
+
+
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(
+        description="Sidetab v2 headless wire-protocol probe. Requires `cryptography` (see module docstring for venv setup).",
+        epilog=(
+            "Venv setup:\n"
+            "  python3 -m venv .venv\n"
+            "  .venv/bin/pip install cryptography\n"
+            "  .venv/bin/python tools/probe.py --port 7879 --data-dir /tmp/probe-data"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=7878)
+    ap.add_argument("--data-dir", default="/tmp/sidetab-probe-data",
+                    help="directory storing probe identity.key and hosts.json")
+    ap.add_argument("--data-dir-b", default=None,
+                    help="second client data-dir for --two-clients")
+    ap.add_argument("--name", default="probe", help="client display name")
+    ap.add_argument("--pair", choices=["auto", "accept", "reject", "wait", "none"], default="auto",
+                    help="pairing behavior when not yet paired (auto = USB auto-pair on loopback)")
+    ap.add_argument("--confirm-delay", type=float, default=0.0,
+                    help="delay in seconds before sending PAIR_CONFIRM")
+    ap.add_argument("--pair-timeout", type=float, default=70.0,
+                    help="max seconds to wait for PAIR_RESULT")
+    ap.add_argument("--force-pair", action="store_true",
+                    help="send PAIR_REQUEST even when already paired")
+    ap.add_argument("--allow-new-host", action="store_true",
+                    help="allow connecting to a different host identity at the same host:port")
+    ap.add_argument("--standby", action="store_true",
+                    help="connect in standby (active:false) and assert no display/video arrives")
+    ap.add_argument("--activate-after", type=float, default=None,
+                    help="connect in standby, then send ACTIVATE true after N seconds")
+    ap.add_argument("--deactivate-after", type=float, default=None,
+                    help="connect active, then send ACTIVATE false after N seconds and remain in standby")
+    ap.add_argument("--tamper", action="store_true",
+                    help="send a tampered ciphertext frame and assert immediate close without BYE")
+    ap.add_argument("--two-clients", action="store_true",
+                    help="open two distinct clients (A active, B standby) and test handoff/re-activation")
     ap.add_argument("--seconds", type=float, default=5)
     ap.add_argument("--size", default="1920x1200")
     ap.add_argument("--out", default="/tmp/sidetab-probe.h264")
@@ -230,23 +911,43 @@ def main():
     ap.add_argument("--expect-configs", type=int, default=1,
                     help="minimum number of CONFIG messages expected")
     a = ap.parse_args()
-    w, h = map(int, a.size.split("x"))
 
-    s = socket.create_connection((a.host, a.port), timeout=5)
-    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    hello = {"protocol": 1, "device": "probe", "widthPx": w, "heightPx": h,
-             "densityDpi": 240, "maxFps": 60}
-    if a.modes:
-        hello["modes"] = json.loads(a.modes)
-    if a.stills:
-        hello["stills"] = ["png"]
-    send(s, 0x01, json.dumps(hello).encode())
+    if a.tamper:
+        sys.exit(run_tamper_test(a))
+    if a.two_clients:
+        sys.exit(run_two_clients_test(a))
+
+    w, h = map(int, a.size.split("x"))
+    store = ClientIdentityStore(a.data_dir)
+    try:
+        conn, locally_trusted = connect_and_handshake(
+            a.host, a.port, store, a.name, allow_new_host=a.allow_new_host
+        )
+    except IdentityMismatchError as exc:
+        print("ERROR: IDENTITY_MISMATCH:", exc, flush=True)
+        sys.exit(3)
+    except Exception as exc:
+        print("ERROR: handshake failed:", exc, flush=True)
+        sys.exit(1)
+
+    paired, err = ensure_paired(
+        conn, store, a.host, a.port, locally_trusted, a.pair,
+        confirm_delay=a.confirm_delay, pair_timeout=a.pair_timeout, force_pair=a.force_pair
+    )
+    if not paired:
+        print("ERROR:", err, flush=True)
+        conn.close()
+        sys.exit(1)
+
+    initial_active = not (a.standby or a.activate_after is not None)
+    conn.send(HELLO, make_hello(a.name, w, h, a.modes, a.stills, active=initial_active))
+    print("sent HELLO protocol=2 active=%s" % initial_active, flush=True)
 
     frames, keyframes, total, ok = 0, 0, 0, True
 
     def fail(message):
         nonlocal ok
-        print("ERROR:", message)
+        print("ERROR:", message, flush=True)
         ok = False
 
     first_checked, rtts = False, []
@@ -255,10 +956,15 @@ def main():
     stream_w, stream_h = 0, 0
     tiles_x, tiles_y = 1, 1
     start = time.time()
+    stream_start = start if initial_active else None
     last_ping = 0.0
     tapped = False
     kr_sent_at = None
     kr_satisfied_ms = None
+    activated_sent = initial_active
+    deactivated_sent = False
+    is_currently_active = initial_active
+    standby_pongs = 0
     handles = {}
     tile_info = {}
     sets = 0
@@ -384,33 +1090,49 @@ def main():
             set_dirty = None
 
     frames_write = None
+    total_duration = a.seconds + (a.activate_after or 0.0)
 
     while True:
         now = time.time()
         elapsed = now - start
-        if elapsed >= a.seconds:
-            if (pending_dirty is None and set_pts is None) or elapsed >= a.seconds + 0.25:
+        if elapsed >= total_duration:
+            if (pending_dirty is None and set_pts is None) or elapsed >= total_duration + 0.25:
                 break
-        if now - last_ping > 1:
-            send(s, 0x06, struct.pack(">Q", int(now * 1e6)))
+        if a.activate_after is not None and not activated_sent and elapsed >= a.activate_after:
+            conn.send(ACTIVATE, json.dumps({"active": True}).encode("utf-8"))
+            activated_sent = True
+            is_currently_active = True
+            stream_start = now
+            print("sent ACTIVATE true at %.2fs" % elapsed, flush=True)
+        if a.deactivate_after is not None and not deactivated_sent and elapsed >= a.deactivate_after:
+            close_set(final=True)
+            set_pts, set_mask, set_indices = None, None, []
+            conn.send(ACTIVATE, json.dumps({"active": False}).encode("utf-8"))
+            deactivated_sent = True
+            is_currently_active = False
+            print("sent ACTIVATE false at %.2fs" % elapsed, flush=True)
+        ping_interval = 1.0 if is_currently_active else 0.8
+        if now - last_ping >= ping_interval:
+            conn.send(PING, struct.pack(">Q", int(now * 1e6)))
             last_ping = now
-        if a.tap and not tapped and elapsed > 1:
+        if a.tap and is_currently_active and not tapped and elapsed > 1:
             x, y = map(float, a.tap.split(","))
-            send(s, 0x02, struct.pack(">Bff", 0, x, y))
-            send(s, 0x02, struct.pack(">Bff", 2, x, y))
+            conn.send(POINTER, struct.pack(">Bff", 0, x, y))
+            conn.send(POINTER, struct.pack(">Bff", 2, x, y))
             tapped = True
-        if a.keyframe_request_at is not None and kr_sent_at is None and elapsed >= a.keyframe_request_at:
-            send(s, 0x05, b"")
+        if a.keyframe_request_at is not None and is_currently_active and kr_sent_at is None and elapsed >= a.keyframe_request_at:
+            conn.send(KEYFRAME_REQUEST, b"")
             kr_sent_at = time.time()
-            print("sent KEYFRAME_REQUEST at %.2fs" % (kr_sent_at - start))
+            print("sent KEYFRAME_REQUEST at %.2fs" % (kr_sent_at - start), flush=True)
         try:
-            s.settimeout(0.05 if (a.keyframe_request_at is not None or elapsed >= a.seconds) else 0.25)
-            t, n = struct.unpack(">BI", recv_exact(s, 5))
-            s.settimeout(5)
-            p = recv_exact(s, n)
+            timeout = 0.05 if (a.keyframe_request_at is not None or elapsed >= total_duration) else 0.2
+            t, p = conn.recv(timeout=timeout)
         except socket.timeout:
             continue
-        except EOFError:
+        except (EOFError, ConnectionResetError, BrokenPipeError):
+            break
+        except InvalidTag:
+            fail("AES-GCM authentication failed on incoming frame")
             break
 
         recv_time = time.time()
@@ -419,10 +1141,15 @@ def main():
                  % (pending_dirty[0], t))
             pending_dirty = None
 
-        if t == 0x81:
+        if t == CONFIG:
+            if not is_currently_active:
+                fail("received CONFIG while in standby")
+                continue
             close_set(final=True)
             set_pts, set_mask, set_indices = None, None, []
             config = json.loads(p)
+            if config.get("protocol") != 2:
+                fail("CONFIG protocol != 2: %r" % config.get("protocol"))
             configs_seen += 1
             stream_w = int(config.get("widthPx", 0))
             stream_h = int(config.get("heightPx", 0))
@@ -437,11 +1164,15 @@ def main():
             if frames_write:
                 frames_write.close()
                 frames_write = None
-            print("CONFIG #%d" % configs_seen, config)
+            print("CONFIG #%d" % configs_seen, config, flush=True)
             if a.modes and (tiles_x * tiles_y) > 1:
                 print("tiled stream: %dx%d, %dx%d total" % (
-                    tiles_x, tiles_y, stream_w, stream_h))
+                    tiles_x, tiles_y, stream_w, stream_h), flush=True)
         elif t == DIRTY:
+            if not is_currently_active:
+                if not deactivated_sent:
+                    fail("received DIRTY while in standby")
+                continue
             if not a.stills:
                 fail("received DIRTY 0x85 without --stills in HELLO")
                 continue
@@ -473,6 +1204,10 @@ def main():
             dirty_rects_total += count
             dirty_log.append((recv_time - start, d_pts, rects))
         elif t == STILL:
+            if not is_currently_active:
+                if not deactivated_sent:
+                    fail("received STILL while in standby")
+                continue
             if not a.stills:
                 fail("received STILL 0x84 without --stills in HELLO")
                 continue
@@ -503,7 +1238,7 @@ def main():
                 continue
             apply_still(s_pts, sx, sy, sw, sh, img_bytes)
             still_msgs += 1
-            wire_bytes = len(p) + 5
+            wire_bytes = len(p) + 5 + 16
             still_bytes += wire_bytes
             still_timestamps.append((recv_time, wire_bytes))
             if first_still_at is None:
@@ -511,6 +1246,10 @@ def main():
                 if last_video_before_first_still is not None:
                     first_still_latency_ms = (first_still_at - last_video_before_first_still) * 1000.0
         elif t == FRAME:
+            if not is_currently_active:
+                if not deactivated_sent:
+                    fail("received FRAME while in standby")
+                continue
             if tiles_x * tiles_y > 1:
                 fail("FRAME 0x82 in a tiled stream")
                 continue
@@ -537,7 +1276,7 @@ def main():
                 first_checked = True
                 types = nal_types(data)
                 print("first frame after CONFIG #%d: keyframe=%s nal_types=%s bytes=%d" % (
-                    configs_seen, is_key, types[:6], len(data)))
+                    configs_seen, is_key, types[:6], len(data)), flush=True)
                 if not is_key or types[:2] != [7, 8] or not data.startswith(b"\x00\x00\x00\x01"):
                     fail("first frame after CONFIG #%d must be a keyframe starting with 00000001 SPS PPS" % configs_seen)
             if kr_sent_at is not None and kr_satisfied_ms is None and is_key:
@@ -548,6 +1287,10 @@ def main():
                 frames_write = open(a.out, "wb")
             frames_write.write(data)
         elif t == TILE:
+            if not is_currently_active:
+                if not deactivated_sent:
+                    fail("received TILE while in standby")
+                continue
             if tiles_x * tiles_y == 1:
                 fail("TILE 0x83 in an untiled stream")
                 continue
@@ -612,22 +1355,39 @@ def main():
                 handle = open(tile_path(a.out, index), "wb")
                 handles[index] = handle
             handle.write(data)
-        elif t == 0x86:
+        elif t == HOST_PONG:
             (sent,) = struct.unpack(">Q", p)
             rtts.append((time.time() * 1e6 - sent) / 1000)
-        elif t == 0x88:
-            send(s, 0x07, p)
-        elif t == 0x87:
-            bye_reason = p.decode()
-            print("BYE", bye_reason)
+            if not is_currently_active:
+                standby_pongs += 1
+        elif t == HOST_PING:
+            conn.send(PONG, p)
+        elif t == DEACTIVATED:
+            print("DEACTIVATED", p.decode("utf-8", "replace"), flush=True)
+            is_currently_active = False
+        elif t == BYE:
+            bye_reason = p.decode("utf-8", "replace")
+            print("BYE", bye_reason, flush=True)
             break
         else:
-            print("unknown type 0x%02x len %d" % (t, n))
-    s.close()
+            print("unknown type 0x%02x len %d" % (t, len(p)), flush=True)
+
+    conn.close()
     if frames_write:
         frames_write.close()
     close_handles()
-    el = time.time() - start
+    el = max(0.001, time.time() - (stream_start or start))
+
+    if a.standby:
+        print("standby complete: pongs=%d configs=%d frames=%d rtt_ms=%s" % (
+            standby_pongs, configs_seen, frames,
+            ("%.1f" % (sum(rtts) / len(rtts))) if rtts else "n/a"
+        ))
+        if standby_pongs == 0:
+            fail("no PONGs received during standby")
+        if configs_seen > 0 or frames > 0 or still_msgs > 0:
+            fail("received stream output during standby")
+        sys.exit(0 if ok else 1)
 
     if pending_dirty is not None:
         fail("dangling DIRTY (pts=%d) with no following FRAME or TILE" % pending_dirty[0])
@@ -658,7 +1418,7 @@ def main():
                     last_set_incomplete[2], popcount(last_set_incomplete[1])))
         if not config_first_set_checked:
             fail("no complete tile set arrived after CONFIG #%d" % configs_seen)
-        if sets < 2 and bye_reason is None:
+        if sets < 2 and bye_reason is None and not deactivated_sent:
             fail("expected several sets, got %d" % sets)
         if total == 0:
             fail("no TILE payloads")
@@ -690,6 +1450,9 @@ def main():
         print("stills=%d dirty=%d dirty_rects=%d still_bytes=%d max_1s_still_mb=%.2f settled=%d/%d first_still_after_video=%s" % (
             still_msgs, dirty_msgs, dirty_rects_total, still_bytes,
             max_1s_bytes / 1e6, settled_blocks, total_blocks, lat_text))
+
+    if a.deactivate_after is not None and standby_pongs == 0:
+        fail("no PONGs received after deactivating to standby")
 
     if config is None:
         fail("no CONFIG")

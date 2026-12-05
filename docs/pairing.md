@@ -71,7 +71,7 @@ The handshake uses the normal framing from `protocol.md`, unencrypted, with two 
    - **Both sides already trust each other.** The host has the client's key, and the client has the host's key with a matching id. The client sends HELLO (`0x01`, now with `"protocol":2` and `"active"`), and the session continues as in `protocol.md`.
    - **Otherwise, pairing (section 4).** The client sends PAIR_REQUEST.
    - If the host does not trust the client and the client sends anything other than PAIR_REQUEST, PING or PONG, the host sends BYE `{"reason":"not paired"}` and closes.
-   - If the client sees a host id it has paired with but a **different public key**, it must not pair silently. It shows "This computer's identity changed", offers "Forget and pair again", and closes the connection.
+   - A device id is derived from its public key, so a host that regenerated its key (a reset) simply shows up as a **new, unpaired host** with a new id; the old entry stays offline until the user forgets it. The client must verify `id == first 16 bytes of SHA-256(publicKey)` for every HOST_HELLO and close the connection if it doesn't match (a peer lying about its id).
 
 ## 3. Encrypted frames
 
@@ -117,7 +117,7 @@ The flow is a numeric comparison, like Bluetooth pairing. It protects against an
 5. A pairing request expires after **60 s**: the host sends PAIR_RESULT `{"accept":false,"reason":"timed out"}` and BYE. The host keeps at most **one** pairing request open at a time. While one is open, it refuses others with BYE `{"reason":"busy pairing"}`.
 6. **USB auto-pair.** When the client connected through `127.0.0.1` (the adb reverse tunnel) and the host sees the peer as loopback, both sides skip the user prompts and accept immediately.
    - The cable plus adb's own USB-debugging authorization is the trust decision.
-   - The host still emits `pairRequest` with `"transport":"usb","auto":true`, followed by `paired`, so the app can show "Paired with TCL TAB A1 Plus over USB".
+   - The host still emits `pairRequest` with `"transport":"usb","auto":true`, followed by `pairDone`, so the app can show "Paired with TCL TAB A1 Plus over USB". (The completion event is `pairDone`, see §6.)
 
 ## 5. Several computers on one tablet
 

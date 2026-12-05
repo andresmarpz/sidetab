@@ -1,0 +1,50 @@
+name: Feature request
+description: Suggest a capability or a change in behavior.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Sidetab is deliberately small: a real extended display, native resolution over USB or
+        Wi-Fi, and touch input. Explain the problem first, then the proposed solution.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+      description: Describe the situation, not only the feature you have in mind.
+      placeholder: On a 16:10 tablet the top of the screen is hard to reach while docked.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What should Sidetab do?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other ways to solve the problem, or existing tools and why they don't fit.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - macOS engine (display, capture, encoding, network)
+        - macOS control panel
+        - Android app (decoding, tiling, stills, touch)
+        - Windows host
+        - Pairing, encryption or multi-computer
+        - Build, packaging or documentation
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Additional context
+      description: Sketches, links, protocol details, or how you would test it.

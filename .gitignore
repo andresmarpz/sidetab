@@ -1,12 +1,28 @@
+# macOS
 .DS_Store
+**/.DS_Store
+
+# Build output
 /dist/
 engine/.build/
 engine/.swiftpm/
 app/target/
+windows/target/
+
+# Android
 android/.gradle/
 android/build/
 android/app/build/
 android/local.properties
 android/.idea/
+android/.kotlin/
 *.iml
+
+# Captures and scratch files
 *.h264
+*.mp4
+*.log
+
+# Local environment
+.env
+.env.*

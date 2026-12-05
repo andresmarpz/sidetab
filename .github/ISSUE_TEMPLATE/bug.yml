@@ -1,0 +1,86 @@
+name: Bug report
+description: Something is broken or behaves unexpectedly.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Sidetab has three parts (macOS engine, macOS control panel,
+        Android app) and the platform matters. Please fill in as much as you can.
+
+        For security issues, do **not** use this form. Follow SECURITY.md instead.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe the problem, including what you expected instead.
+      placeholder: The tablet shows "Looking for your Mac…" even though adb sees it.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The exact steps that trigger the problem.
+      placeholder: |
+        1. Build with scripts/build-mac.sh
+        2. Connect the tablet over USB
+        3. Open Sidetab
+        4. ...
+    validations:
+      required: true
+  - type: input
+    id: host-os
+    attributes:
+      label: Host OS and version
+      description: macOS version, and the Mac model or chip. Add Windows when that host exists.
+      placeholder: macOS 27.2.1, MacBook Pro M5
+    validations:
+      required: true
+  - type: input
+    id: tablet
+    attributes:
+      label: Tablet model
+      placeholder: TCL TAB A1 Plus
+    validations:
+      required: true
+  - type: input
+    id: android
+    attributes:
+      label: Android version
+      description: Settings → About tablet → Android version.
+      placeholder: Android 14
+    validations:
+      required: true
+  - type: dropdown
+    id: transport
+    attributes:
+      label: Connection
+      description: How is the tablet connected?
+      multiple: true
+      options:
+        - USB-C
+        - Wi-Fi
+        - Both, or the problem happens with either
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Sidetab version
+      description: The release tag, or the output of `git rev-parse --short HEAD`.
+      placeholder: 0.1.0 / 86a9d75
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and error messages
+      description: Paste the error shown in the app, or the engine's last stderr lines.
+      render: text
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: Screenshots, display settings, network setup, whether lossless stills or tiling are on.

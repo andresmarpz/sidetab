@@ -1,164 +1,380 @@
 # Sidetab architecture
 
-Sidetab turns an Android tablet into a real extended display for a Mac. macOS sees a real monitor: you arrange it in System Settings → Displays, windows move onto it, and the pointer crosses the screen edge naturally. The tablet shows that monitor's picture with low lag and sends touches back.
+Sidetab turns an Android tablet into a real extended display for a Mac (and, later, a Windows
+PC). macOS sees a real monitor: you arrange it in System Settings → Displays, windows move onto
+it, and the pointer crosses the screen edge naturally. The tablet shows that monitor's picture
+with low latency and sends touches back.
 
-```
+This file describes the implementation as it exists in `main`, and marks the parts that are
+still designs. The wire contract lives in [protocol.md](protocol.md); the v2 design lives in
+[pairing.md](pairing.md); the Windows host design lives in [windows.md](windows.md).
+
+## Status
+
+| Area | State |
+| --- | --- |
+| macOS host, USB and Wi-Fi | Implemented and working |
+| Tiled native-resolution streams | Implemented |
+| Lossless stills | Implemented |
+| Control panel | Implemented |
+| Wire protocol v2: pairing, encryption, multi-computer switching | Implemented in the engine and desktop app; tablet integration in progress |
+| Windows host (`windows/`) | In progress (crate scaffold; design in [windows.md](windows.md)) |
+
+The 0.1.0 version speaks wire protocol **v1**: no handshake, no trust store, no encryption.
+`main` now starts the engine in **v2** mode. The engine loads or creates its P-256 identity,
+keeps `trusted.json`, requires CLIENT_HELLO/HOST_HELLO, encrypts every later frame with
+AES-256-GCM, handles pairing and keeps standby clients. The desktop app has the pairing and
+Tablets screens. The tablet app has the crypto and host store and is being wired end to end.
+Until a release announces v2 and the tablet side is verified, treat 0.1.0 behavior as what
+users get; [pairing.md](pairing.md) is the contract being implemented.
+
+## Overview
+
+```text
 ┌────────────────────────── Mac ──────────────────────────┐        ┌──────── Tablet ────────┐
 │ Sidetab.app (Rust + Rune UI)                            │        │ Sidetab (Kotlin)       │
 │   ├─ settings, status, permissions UI                   │        │   ├─ connect loop:     │
-│   ├─ adb watcher: `adb reverse`, install apk, launch app│        │   │  127.0.0.1 (USB) → │
+│   ├─ adb watcher: reverse, install, launch              │        │   │  127.0.0.1 (USB) → │
 │   └─ spawns ─► sidetab-engine (Swift)   stdin/stdout JSON│        │   │  NSD (Wi-Fi)       │
 │                 ├─ CGVirtualDisplay (private API)       │  TCP   │   ├─ MediaCodec H.264  │
-│                 ├─ ScreenCaptureKit (420v, cursor on)   │ ◄────► │   │  → SurfaceView     │
-│                 ├─ VideoToolbox H.264 low-latency       │  7878  │   └─ gestures → input  │
-│                 ├─ Network.framework server + Bonjour   │        │                        │
-│                 └─ CGEvent input injection              │        │                        │
+│                 ├─ ScreenCaptureKit (420v, cursor on)   │ ◄────► │   │  one per tile     │
+│                 ├─ VideoToolbox H.264 low latency       │  7878  │   ├─ tiled presenter  │
+│                 ├─ Network.framework + Bonjour          │        │   ├─ still overlay     │
+│                 └─ CGEvent input injection              │        │   └─ touch → pointer   │
 └─────────────────────────────────────────────────────────┘        └────────────────────────┘
 ```
 
-The real-display behaviour comes from `CGVirtualDisplay`. To macOS the virtual display is like a plugged-in monitor, so dragging windows and the cursor crossing edges come for free. The cursor is drawn into the captured video (`showsCursor = true`).
+Two protocols connect these processes:
 
-We confirmed it on this Mac (macOS 27.2.1, Apple M5): a 1280×800 HiDPI virtual display shows up as an active display with a 2560×1600 backing store.
+1. **Wire protocol** between the engine and the tablet, over TCP.
+2. **Control protocol** between the desktop app and the engine, over the engine's stdin/stdout.
 
-## Repo layout
+The desktop app is a supervisor and settings UI. It does not carry video.
 
-```
-docs/                protocol.md (the wire and control contract) and this file
+## Repository layout
+
+```text
+docs/                protocol.md, pairing.md, windows.md and this file
 engine/              Swift package, executable `sidetab-engine`
-app/                 Rust crate `sidetab`, the Rune desktop app (its own cargo workspace)
+app/                 Rust crate `sidetab`, the Rune desktop app (its own Cargo workspace)
 android/             Gradle project, app id `com.andresmarpz.sidetab`
-scripts/build-mac.sh builds the engine and app and assembles dist/Sidetab.app (ad-hoc signed, apk inside)
+windows/             Rust crate, the Windows engine (in progress; see windows.md)
+scripts/build-mac.sh builds the engine and app, assembles dist/Sidetab.app (ad-hoc signed)
 scripts/build-android.sh builds the debug apk into dist/sidetab.apk
-tools/probe.py       a headless wire-protocol client for testing the engine without a tablet
+tools/probe.py       headless wire-protocol client for testing the engine without a tablet
+tools/fakehost.py    fake host for testing the tablet app without a Mac
 ```
 
-## Engine (`engine/`, Swift 5 language mode, macOS 14+)
+`dist/` and all build directories are ignored. The app id embeds the author's personal handle; a
+project-wide rename is possible before a stable release but would change the Android identity
+and the macOS bundle id, so it is treated as a coordinated change.
 
-The package uses `swift-tools-version:5.10` and `swiftLanguageVersions: [.v5]`. Keep strict concurrency off and don't use Swift 6 mode. It must build with the Command Line Tools only (`swift build -c release`), with no Xcode project.
+## Engine (`engine/`, Swift, macOS 14+)
+
+The package uses `swift-tools-version:5.10` and `swiftLanguageVersions: [.v5]`. It builds with
+the Command Line Tools alone (`swift build -c release`), with no Xcode project and no Swift 6
+strict-concurrency mode.
 
 Targets:
-- `CGVirtualDisplayPrivate`: a C target (already in the repo) whose header declares the private `CGVirtualDisplay*` classes. In Swift, the method `applySettings:` is imported as `apply(_:)`, and `CGVirtualDisplay(descriptor:)` returns an optional.
-- `sidetab-engine`: the executable. It links ScreenCaptureKit, VideoToolbox, CoreMedia, CoreVideo, Network, ApplicationServices and AppKit.
 
-Files and their jobs (suggested):
-- `main.swift`: parses arguments (`--control-stdio`, `--port N`, `--scale F`, `--fps N`, `--bitrate MBPS`, `--position auto|left|right`), sets up `NSApplication.shared` with the `.prohibited` activation policy, then runs `NSApplication.shared.run()` so the main run loop runs. Without `--control-stdio` it starts with the CLI values and logs to stderr, which is used for testing.
-- `Control.swift`: reads stdin lines on a background thread, decodes the commands and dispatches them to the main queue. It writes events as single-line JSON to stdout, one `print` per line, and flushes. On stdin EOF it shuts down.
-- `VirtualDisplay.swift`: `final class VirtualDisplay` wraps CGVirtualDisplay.
-  - descriptor: name "Sidetab", vendorID `0x5354`, productID `0x7462`, serialNum `0x0001`. These are stable, so macOS remembers the arrangement.
-  - `sizeInMillimeters` comes from the tablet's dpi: `px / dpi * 25.4`.
-  - `maxPixelsWide/High` = the backing pixel size, and `queue` = main.
-  - For scale > 1: `hiDPI = 1`, one mode at `round(w/scale) x round(h/scale)` points, refreshRate = fps.
-  - For scale == 1: `hiDPI = 0`, mode `w x h`.
-  - After `apply`, poll `CGGetActiveDisplayList` (every 50 ms, up to 3 s) until `displayID` appears.
-  - Positioning uses `CGBeginDisplayConfiguration` / `CGConfigureDisplayOrigin` / `CGCompleteDisplayConfiguration(.forSession)`.
-  - Release the CGVirtualDisplay object to remove the display.
-- `Capture.swift`: ScreenCaptureKit. Find the `SCDisplay` whose `displayID` matches in `SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)`, retrying for up to 3 s because the new display can take a moment to show up. Then:
-  - `SCContentFilter(display:excludingWindows: [])`
-  - `SCStreamConfiguration`:
-    - `width/height` = the tablet's pixels
-    - `minimumFrameInterval = CMTime(value: 1, timescale: fps)`
-    - `pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`
-    - `showsCursor = true`, `queueDepth = 5`, `scalesToFit = true`
-    - `colorSpaceName = CGColorSpace.sRGB`
-  - Only frames whose `SCStreamFrameInfo.status` is `.complete` carry new pixels. Skip `.idle` and the others.
-  - Hand the `CVPixelBuffer` and PTS to the encoder on a serial queue.
-- `Encoder.swift`: VideoToolbox H.264.
-  - `VTCompressionSessionCreate` with the encoder specification `kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true` and `kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true`.
-  - Properties:
-    - `RealTime = true`, `AllowFrameReordering = false`
-    - `ProfileLevel = kVTProfileLevel_H264_High_AutoLevel`
-    - `AverageBitRate = mbps*1_000_000`, `ExpectedFrameRate = fps`
-    - `MaxKeyFrameInterval = fps*30`, `MaxKeyFrameIntervalDuration = 30`
-  - Force a keyframe with the frame properties `kVTEncodeFrameOptionKey_ForceKeyFrame: true` when one is requested or after frames were skipped.
-  - In the output callback, convert AVCC (4-byte lengths) to Annex-B. On keyframes (no `kCMSampleAttachmentKey_NotSync`), first write SPS and PPS from `CMVideoFormatDescriptionGetH264ParameterSetAtIndex`.
-- `Server.swift`: Network.framework.
-  - `NWListener(using: .tcp, on: port)`. Set `NWProtocolTCP.Options.noDelay = true` on the parameters, and `listener.service = NWListener.Service(name: Host.current().localizedName, type: "_sidetab._tcp")`.
-  - One active `ClientSession` at a time; a new connection replaces the old one.
-  - Framing follows protocol.md: read 5-byte headers, then the payload.
-  - Backpressure: track the bytes queued with `send(content:completion:)` minus the bytes completed. When a new captured frame arrives and **more than 2 frames, or more than 1.5 MB, are unacknowledged**, skip encoding that frame, count it as skipped, and force the next encoded frame to be a keyframe.
-- `Session.swift`: the per-client pipeline.
-  1. Handle HELLO: create the VirtualDisplay and position it.
-  2. Send CONFIG and start capture and the encoder.
-  3. Send PING every second, emit stats every second, and handle input.
-  4. On teardown, stop capture, invalidate the encoder and remove the display. Teardown must be idempotent.
-- `Input.swift`: CGEvent injection into the virtual display.
-  - A normalized (x,y) maps to a global point: `bounds = CGDisplayBounds(displayID)`, then `bounds.minX + x*bounds.width`, and the same for y.
-  - POINTER down/move/up map to `leftMouseDown`/`leftMouseDragged`/`leftMouseUp`, posted to `.cghidEventTap`.
-  - The first move after an up, which shouldn't happen, maps to `mouseMoved`.
-  - SCROLL maps to `CGEvent(scrollWheelEvent2Source:nil, units:.pixel, wheelCount:2, wheel1: Int32(dy), wheel2: Int32(dx), wheel3:0)`. Scale it by bounds.height/videoHeight, since the deltas are in video pixels.
-  - RIGHT_CLICK maps to `rightMouseDown` + `rightMouseUp`.
-  - Posting events needs Accessibility permission (`AXIsProcessTrusted()`), which is reported in the `permissions` event. If it isn't granted, ignore input silently. Video still works.
-- Screen recording permission: `CGPreflightScreenCaptureAccess()`. If it's false at startup, call `CGRequestScreenCaptureAccess()` once.
+- `CGVirtualDisplayPrivate`: a C target whose header declares the private `CGVirtualDisplay*`
+  classes. In Swift, `applySettings:` imports as `apply(_:)` and `CGVirtualDisplay(descriptor:)`
+  returns an optional.
+- `sidetab-engine`: the executable. It links ScreenCaptureKit, VideoToolbox, CoreMedia,
+  CoreVideo, Network, ApplicationServices, AppKit, ImageIO and UniformTypeIdentifiers.
+
+The process sets `NSApplication`'s activation policy to `.prohibited` and runs the main run
+loop, because `CGVirtualDisplay` requires a main run loop and the main queue. Input injection and
+display creation happen on the main thread; capture, encoding and socket work happen on serial
+queues.
+
+### Files
+
+- **`main.swift`** — parses options, creates the engine and server, reports permissions, and
+  owns the session and client bookkeeping.
+  - Options: `--control-stdio`, `--port N` (default 7878), `--serial N`, `--data-dir PATH`,
+    `--treat-loopback-as-wifi`, `--scale F`, `--fps N`, `--bitrate MBPS`,
+    `--position auto|left|right`, `--prefer sharpness|smoothness`, `--no-idle-refresh`,
+    `--no-lossless`, `--no-bonjour`.
+  - `--data-dir` is required with `--control-stdio`; without control stdio it defaults to
+    `~/Library/Application Support/Sidetab`. The engine creates the directory, loads or creates
+    the identity, and loads `trusted.json` and the saved computer name.
+  - v2 client states: awaiting handshake, untrusted, awaiting HELLO, standby, active. Only one
+    client is active; other paired clients stay connected in standby. A second connection from
+    the same client id replaces the older one.
+  - Pairing: a Wi-Fi request opens one pending pairing at a time with a 60 s timeout; the host
+    accepts or rejects it with the app. A USB connection over loopback auto-pairs. The trust
+    store is updated only after both sides accept.
+  - Emits `identity`, `trusted`, `pairRequest`, `pairDone`, `ready`, `permissions`, `client`
+    (connected/standby/disconnected), `display`, `scale`, `stats` and `error` events.
+    `stats` is once per second while a client is active.
+  - A permissions timer re-emits while Screen Recording or Accessibility is missing.
+  - Shutdown is idempotent: stop capture, invalidate encoders, destroy the virtual display,
+    close clients, flush stdout and exit. On control stdin EOF it shuts down cleanly.
+- **`Control.swift`** — reads one JSON command per line from stdin on a background thread,
+  dispatches to the main queue, and writes one JSON event per line to stdout under a lock.
+  Supported commands: `configure`, `disconnect`, `pair`, `forget`, `rename`, `quit`.
+- **`VirtualDisplay.swift`** — wraps `CGVirtualDisplay`.
+  - Descriptor: name "Sidetab", vendorID `0x5354`, productID `0x7462`, a configurable serial
+    (default 1), size in millimetres from the tablet's dpi (`px / dpi * 25.4`), and
+    `maxPixelsWide/High` large enough for every size preset.
+  - For scale > 1 the display is HiDPI: one mode at `round(width/scale) × round(height/scale)`
+    points with a 2× backing store. For scale 1 it is a non-HiDPI mode at pixel size.
+  - Creation is retried up to three times; `waitForActive` polls `CGGetActiveDisplayList`
+    until the display appears.
+  - Positioning uses `CGBeginDisplayConfiguration` / `CGConfigureDisplayOrigin` /
+    `CGCompleteDisplayConfiguration(.forSession)`.
+  - A display-reconfiguration callback watches for a mode change made in System Settings. The
+    engine rebuilds capture for the new point size and reports the closest size preset to the
+    app.
+  - The display is destroyed when the session ends. The descriptor identity is stable, so macOS
+    remembers the arrangement.
+- **`Capture.swift`** — ScreenCaptureKit.
+  - Finds the `SCDisplay` whose `displayID` matches, retrying for up to 3 seconds after creation.
+  - `SCStreamConfiguration`: stream width/height, `minimumFrameInterval` from fps, pixel format
+    `420v`, `showsCursor = true`, `queueDepth = 5`, `scalesToFit`, sRGB, best capture
+    resolution.
+  - Only `.complete` frames carry pixels. Frames carry `dirtyRects`; the engine scales them if
+    the delivered buffer size differs from the stream size, and adds the old and new cursor
+    rectangles when the cursor moves.
+  - `captureStill` uses `SCScreenshotManager` at the stream size in BGRA with the cursor on,
+    for lossless stills.
+- **`Encoder.swift`** — VideoToolbox H.264.
+  - `VTCompressionSessionCreate` with low-latency rate control and a hardware-encoder
+    requirement, relaxing the hardware requirement only if creation fails.
+  - Real-time, no frame reordering, High profile, average bitrate, expected frame rate and
+    keyframe interval from settings.
+  - `MaxAllowedFrameQP` acts as a quality floor where supported: 36 at 40 Mbps and above, 38 at
+    20–39 Mbps, 40 below 20 Mbps.
+  - A keyframe on request, after a post-encode drop, or at the first frame after CONFIG.
+  - AVCC is converted to Annex-B; keyframes start with SPS and PPS.
+  - The idle refresh re-encodes the last frame as a keyframe at a much higher bitrate so static
+    text is crisp. It is skipped when stills have already settled the picture.
+- **`Server.swift`** — Network.framework.
+  - `NWListener` on TCP 7878 with `noDelay`, advertising `_sidetab._tcp` under the computer name
+    with the host id, name, OS and protocol version in its TXT record.
+  - 5-byte framing: `u8 type`, `u32` big-endian length. The first frame must be an unencrypted
+    CLIENT_HELLO (at most 64 KiB). After HOST_HELLO, every frame is AES-256-GCM with a 16-byte
+    tag; a failed authentication closes the connection without BYE.
+  - One active client; other paired clients can stay in standby. Handles PING/PONG on the socket
+    queue; all other messages go to the engine.
+  - Backpressure: counts queued frames and bytes. When more than 2 frames or more than 1.5 MB
+    are unacknowledged, the next captured frame is skipped before encoding, so the H.264
+    reference chain is not broken. A frame dropped after encoding forces a keyframe.
+- **`Session.swift`** — the per-active-client pipeline.
+  1. Parse HELLO, choose the stream mode, and create the virtual display.
+  2. Start capture, create the encoder or tile encoders, send CONFIG, then frames.
+  3. Handle input, KEYFRAME_REQUEST, PING/PONG, ACTIVATE (active/standby), idle refresh, stills
+     and stats. On deactivation it removes the display and keeps the encrypted connection in
+     standby; another tablet taking over sends DEACTIVATED.
+  4. On teardown, release any held pointer, stop capture, invalidate encoders, destroy the
+     display and close the client.
+  - One shared serial queue serializes display teardown before a new session creates a display.
+  - A generation counter and a cancelling flag make stop idempotent and prevent stale callbacks
+    from touching a new pipeline.
+  - Mode selection follows [protocol.md](protocol.md): `sharpness` takes the largest mode,
+    `smoothness` prefers the requested frame rate; the chosen mode and fps are sent in CONFIG.
+  - The tablet's HELLO may declare `tilesX`/`tilesY`. Tiled modes are listed before untiled
+    ones, so `sharpness` picks the native tiled mode.
+- **`Tiles.swift`** — cuts one full-size 420v bi-planar frame into equal tiles from fixed
+  `CVPixelBufferPool`s. A dirty-rect set becomes a tile bitmask. Each tile is encoded by its own
+  `VTCompressionSession` with `bitrate / tileCount`.
+- **`Stills.swift`** — block tracking, PNG encoding and rate limiting for lossless stills.
+  - A 64×64 block grid over the full picture. Per block: settled or not, last change time and
+    epoch.
+  - A block becomes ready after 200 ms without a dirty rect. Ready blocks are merged into a few
+    rectangles and sent as STILL. `DIRTY` is emitted immediately before the video frame/set it
+    belongs to and unsettles the blocks it names.
+  - The still is a fresh full-color capture at stream size with the cursor, cropped and encoded
+    as PNG (ImageIO). Blocks are settled only after the send succeeds.
+  - Token buckets limit stills to 24 MB/s over USB and 8 MB/s over Wi-Fi, with a 0.2 s burst.
+- **`Crypto.swift` and `TrustStore.swift`** — the v2 layer. `Crypto.swift` parses
+  CLIENT_HELLO/HOST_HELLO, performs the triple-DH P-256 handshake, derives the pair code and
+  the per-direction AES-256-GCM keys, and encrypts/decrypts framed messages. `TrustStore.swift`
+  owns `identity.key`, `trusted.json` and the host display name under the data directory, with
+  atomic writes and `0600` permissions. See [pairing.md](pairing.md) for the contract.
+- **`Input.swift`** — CGEvent injection.
+  - A normalized (x, y) maps to `CGDisplayBounds(displayID)`; coordinates are clamped to the
+    display.
+  - POINTER down/move/up → `leftMouseDown` / `leftMouseDragged` (or `mouseMoved`) /
+    `leftMouseUp`, posted to `.cghidEventTap`.
+  - RIGHT_CLICK → right down + up. SCROLL → pixel-unit wheel event scaled by
+    `displayHeight / videoHeight`.
+  - Input requires Accessibility (`AXIsProcessTrusted()`). Without it, events are ignored, video
+    still works, and the `permissions` event reports it. A held button is released on
+    disconnect.
+
+### Tiled streams
+
+The full picture is captured once. `TileCutter` copies each changed tile out of the 420v buffer
+into a pooled buffer. Each tile gets an independent encoder. Encoded tile sets are accumulated by
+PTS and only sent when every tile in the set's mask has arrived, in ascending tile order, all
+carrying the same mask. A set that stalls is discarded after 0.5 s; at most two sets are in
+flight. Keyframe requests force a full keyframe set, and a full keyframe set also goes out
+every 10 seconds as a safety net.
+
+This exists because many tablet decoders accept at most 1920×1088 per H.264 stream. Four
+1200×800 tiles on a 2400×1600 panel each fit, and the tablet presents them as one picture.
+
+### Lossless stills
+
+H.264 4:2:0 makes colored text and icons slightly soft. Once a region stops changing, the engine
+sends the exact pixels as PNG and the tablet draws them above the video. When the region changes
+again, `DIRTY` clears the overlay only after the corresponding video frame or tile set has been
+presented. The result is pixel-exact static content and normal video latency for movement.
+
+The engine only sends stills when the tablet opted in with `"stills":["png"]`, when `lossless`
+is true, and when the network backlog is small. CONFIG resets the block state on both sides.
+
+### Engine hardening
+
+A dedicated review of the engine (18 findings, recorded in the history as the "Gemini 4 Neon
+engine review") landed as a hardening pass: ordered tile sets, keyframes on request, no stale
+output after CONFIG, input release on disconnect, replacement races, safe shutdown, dirty-mask
+accumulation and VideoToolbox drop recovery. Keep those invariants when changing the pipeline.
 
 ## Desktop app (`app/`, Rust, Rune)
 
-A single small window, about 440×560, titled "Sidetab". It's built with Rune (`anomalyco/rune`, pinned to dev rev `ab1a2a6e3a92039e46d1c965fe9959026a90f5ad`) and follows Rune's README "Add it" section, including the full `[patch.crates-io]` list at that same rev. Start from Rune's `examples/hello` and `examples/settings`. Rune's source is checked out read-only at `~/dev/ref/rune` (on rev ab1a2a6). Read it there and do not modify it.
+A single small window, 460×412 points by default (minimum 380×420), with a custom titlebar and a
+dark, centered, scrollable column. It is built with Rune, pinned to the `anomalyco/rune` revision
+in `app/Cargo.toml`; the `[patch.crates-io]` list must stay on the same revision.
 
-What the window shows, top to bottom:
-1. **Status card**: a big state line: "Waiting for tablet", "Connected over USB" or "Connected over Wi-Fi", plus the device name and resolution. Live stats come from `stats`: fps, Mbps and latency (rtt). There's a "Disconnect" button when connected.
-2. **Tablet over USB**: what the adb watcher has found. The states are "No tablet plugged in", "Tablet found: <model>" and "USB debugging not authorized: accept the prompt on the tablet". There's an "Install / update tablet app" button when an apk is bundled, and an "Open on tablet" button.
-3. **Display settings**:
-   - Sharpness / size, a segmented control: "More space" (scale 1.0), "Balanced" (1.25), "Larger text" (1.5, the default) and "Largest" (2.0).
-   - Position, segmented: Remember (auto) / Left / Right.
-   - Frame rate, segmented: 30 / 60.
-   - Quality, segmented: Wi-Fi saver 10 / Balanced 20 / Max 40 Mbps.
-   - Each change sends `configure` right away and is saved.
-4. **Permissions**: shown only when something is missing. Screen Recording opens `x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture`. Accessibility, for touch, opens `x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility`.
-5. **Footer**: the Wi-Fi hint "On Wi-Fi, open Sidetab on the tablet: it finds this Mac automatically", and the last engine error, if any.
+Modules:
 
-Behaviour:
-- **Engine path.** Look in order at:
-  1. `$SIDETAB_ENGINE`
-  2. `<exe dir>/sidetab-engine`, which is the app bundle's `Contents/MacOS`
-  3. `<repo>/engine/.build/release/sidetab-engine`, found by walking up from the exe dir to a folder that contains `engine/Package.swift`
-- **Engine process.** Spawn it with `--control-stdio`. Read stdout lines on a thread and stderr into a ring of the last 200 lines. If it exits unexpectedly, restart it after 1 s, at most 5 times a minute. On app exit, send `quit` and wait up to 2 s, then kill it.
-- **adb watcher thread**, every 2 s. Find adb in order at `$ADB`, `/opt/homebrew/bin/adb`, `~/Library/Android/sdk/platform-tools/adb`, then `PATH`. Then:
-  - Run `adb devices -l` and parse the states device / unauthorized / offline.
-  - For each device in state `device` that wasn't set up before: run `adb -s SERIAL reverse tcp:7878 tcp:7878`.
-  - Check whether the app is installed with `adb -s SERIAL shell pm list packages com.andresmarpz.sidetab`.
-  - If it's missing and the apk exists at `<exe dir>/../Resources/sidetab.apk` or `<repo>/dist/sidetab.apk`, install it with `adb -s SERIAL install -r <apk>`.
-  - Then, if no client is connected, launch it with `adb -s SERIAL shell am start -n com.andresmarpz.sidetab/.MainActivity`.
-  - Do this once per attach. The setup reruns only after the device goes away and comes back.
-  - Also rerun `reverse` if the engine restarted.
-- **Settings** live in `~/Library/Application Support/Sidetab/settings.json` (serde) and are sent with `configure` whenever the engine (re)starts.
-- **Headless check**, following the Rune convention: `cargo run -- --snap out.png` renders the UI to a PNG without spawning the engine or adb. Use fake state that shows the connected look, so the UI can be checked without a tablet.
+- **`main.rs`** — app setup, scene list for headless snapshots, GPU prewarm, app id.
+- **`state.rs`** — `State`, the background `Backend`, message mailbox and event application.
+  Handles engine liveness, connected client, stats, tablet state and errors.
+- **`view.rs`** — the UI: status card, Permissions, Display, Advanced disclosure, error line.
+- **`settings.rs`** — persisted settings (`scale`, `fps`, `bitrateMbps`, `prefer`,
+  `idleRefresh`, `position`, `advanced`), atomic saves and migration of old presets.
+- **`adb.rs`** — the USB watcher.
+- **`engine.rs`** — engine discovery, process supervision and control-protocol parsing.
+- **`paths.rs`** — engine and APK lookup.
+- **`mail.rs`** — wake mailbox between background threads and the UI.
+
+Behavior:
+
+- **Engine supervision.** Spawn `sidetab-engine --control-stdio`. Read stdout lines; keep the
+  last stderr lines for error reporting. If it exits, restart after 1 s, at most 5 times per
+  minute; then show a cooling-down state. On quit, send `quit`, wait up to 2 s, then kill it.
+- **adb watcher**, every 2 s:
+  - Locate `adb` from `$ADB`, Homebrew, the Android SDK folders, or `PATH`.
+  - Parse `adb devices -l`, distinguishing `device`, `unauthorized` and `offline`.
+  - For each device in `device` state, run `adb -s SERIAL reverse tcp:7878 tcp:7878`.
+  - Check `pm list packages com.andresmarpz.sidetab`; install the bundled APK if missing;
+    launch `.MainActivity` when no client is connected.
+  - Rerun forwarding after an engine restart. Setup is once per attach and repeats after a
+    device disappears and returns. Transient adb failures are tolerated; a persistent failure is
+    reported once.
+- **Settings** live in `~/Library/Application Support/Sidetab/settings.json`. Every change is
+  saved atomically and sent to a running engine as `configure`.
+- **Headless snapshots.** `cargo run -- --snap out.png --scene connected-usb --size 460x412`
+  renders fake connected state without starting the engine or adb. `--list-scenes` lists the
+  scenes. The checked-in images in `docs/images/` come from this path.
+- **UI details.** "Exact pixels when still" maps to `idleRefresh`, not to lossless stills; the
+  lossless toggle is a separate `configure` field. Size presets map to scale 1.0, 1.25, 1.5 and
+  2.0; position is Remember/Left/Right. Advanced exposes Priority, Frame rate and Quality.
+  A pairing card shows the numeric code with Pair / Don't pair. A Tablets section shows the
+  computer's own name (renamable, which changes the Bonjour/HOST_HELLO name) and the paired
+  tablets with their connection state, standby/active state and a Forget action. On Windows the
+  same section reports a missing display driver and links to it. These screens depend on v2
+  control events that are still being completed.
 
 ## Tablet app (`android/`, Kotlin)
 
-- Application id and namespace `com.andresmarpz.sidetab`, minSdk 26, targetSdk/compileSdk 35.
-- Toolchain: AGP 8.7.3, Kotlin 2.0.21 (the `org.jetbrains.kotlin.android` plugin), the Gradle wrapper at 8.11.1, JDK 17.
-- **No AndroidX and no Compose**: plain `android.app.Activity` and framework classes only, so the build is small and fast. The only dependency is the Kotlin stdlib.
-- The Gradle Kotlin DSL is used (`settings.gradle.kts`, `build.gradle.kts`, `app/build.gradle.kts`).
-- Permissions: `INTERNET`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, `CHANGE_WIFI_MULTICAST_STATE`. Also `NEARBY_WIFI_DEVICES` with `usesPermissionFlags="neverForLocation"`. NSD doesn't need it on most versions, but it's harmless.
+- Application id and namespace `com.andresmarpz.sidetab`. minSdk 26, target/compile SDK 35.
+- AGP 8.7.3, Kotlin 2.0.21, Gradle wrapper 8.11.1, JDK 17.
+- **No AndroidX and no Compose**: framework `Activity`, views and `MediaCodec` only. The Kotlin
+  stdlib is the only dependency.
+- Permissions: `INTERNET`, network/Wi-Fi state, multicast, `NEARBY_WIFI_DEVICES` (never for
+  location), and `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`.
+- The activity is locked to landscape, immersive, keeps the screen on, handles cutouts and asks
+  once for battery-optimization exemption.
 
 Classes:
-- `MainActivity`:
-  - Window and manifest: `screenOrientation="sensorLandscape"`, `configChanges` covering orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density, and `FLAG_KEEP_SCREEN_ON`. It's fully immersive: hide system bars with `WindowInsetsController` (API 30+), or the legacy flags below 30, with `BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE`. Use the short-edges cutout mode.
-  - The root is a `FrameLayout`, black, with:
-    - a `SurfaceView` that fills the screen;
-    - a centered status overlay with a big title and a smaller subtitle: "Looking for your Mac…", "Connecting to <host>…", "Connected" (fades out) and "Disconnected: <reason>";
-    - a small stats text in the top-left corner, hidden by default and toggled by a three-finger tap: fps, Mbps, rtt, decode queue.
-  - Lifecycle: start the connection manager when the surface is created and stop it when the surface is destroyed or on `onStop`.
-- `ConnectionManager` runs on a background thread with a loop:
-  1. Try `127.0.0.1:7878` with a 400 ms connect timeout. This is USB through adb reverse.
-  2. If that fails, use the hosts NSD has discovered: `NsdManager.discoverServices("_sidetab._tcp", PROTOCOL_DNS_SD)`, resolving each one. Prefer the last host that worked, saved in SharedPreferences. Try each with a 1500 ms timeout.
-  3. Sleep 1 s and retry. Take a `WifiManager.MulticastLock` while discovering.
-  - Once connected: set `tcpNoDelay`, send HELLO with the real display size from `display.getRealMetrics`, landscape-normalized so width ≥ height, plus densityDpi. Then run a reader thread (frames go to the decoder) and a writer (a queue of outgoing messages), and send a PING every second. Answer the host's PING `0x88` with PONG `0x07`.
-  - On any IO error: tear down, show "Disconnected", and go back to the loop.
-- `VideoDecoder`: MediaCodec `video/avc`.
-  - Wait for the first keyframe. Split the Annex-B NALs, take SPS (type 7) and PPS (type 8), and `configure` with `csd-0`/`csd-1` (each with its start code), width/height from CONFIG, and the output Surface.
-  - Set `KEY_LOW_LATENCY = 1` on API 30+, `KEY_PRIORITY = 0` and `KEY_OPERATING_RATE = fps`.
-  - Then queue each FRAME whole, its Annex-B bytes in one input buffer, with presentationTimeUs = pts. Use `dequeueInputBuffer(10_000)`. If no buffer comes, drop the frame and send KEYFRAME_REQUEST.
-  - An output thread loops on `dequeueOutputBuffer(info, 10_000)` and calls `releaseOutputBuffer(index, true)` right away to render it.
-  - If CONFIG arrives with a new size, or the codec throws, release it and start over from "wait for keyframe".
-  - The SurfaceView keeps the video's aspect ratio: letterbox inside the screen with `setFixedSize(widthPx,heightPx)` and layout params. Normally the sizes match exactly.
-- `TouchInput`: turns MotionEvents on the SurfaceView into POINTER / RIGHT_CLICK / SCROLL as protocol.md describes. Coordinates are normalized against the SurfaceView's on-screen size.
-- Back press: the first press shows "Press back again to close" and the second within 2 s finishes.
 
-## Build and run
+- **`MainActivity`** — builds the view hierarchy: black `FrameLayout`, video layer with one
+  `SurfaceView` per tile, `StillOverlay`, transparent input view, centered status panel, stats
+  text. Owns the connection manager and the video pipeline, applies CONFIG layout, keeps the
+  video aspect ratio, matches the panel refresh rate where possible, and handles the
+  double-back-to-exit gesture. `--ez tiling false` and `--es forceTiles 2x2` are debug extras.
+- **`ConnectionManager`** — one connection at a time, on background threads.
+  1. Try `127.0.0.1:7878` (USB through `adb reverse`).
+  2. Otherwise use NSD-discovered `_sidetab._tcp` hosts, preferring the last one that worked
+     (SharedPreferences). A multicast lock is held while discovering.
+  3. On any failure, show the reason, tear down and retry.
+  - Sends HELLO with real display metrics, density and decoder modes; sets `TCP_NODELAY`; runs a
+    reader and writer thread; sends PING every second and answers the host's PING.
+  - A watchdog closes a connection whose host has been silent too long. Generation counters stop
+    a stopped session from continuing alongside a new one.
+- **`DecoderCaps`** — probes MediaCodec encoders/decoders. Chooses a hardware `video/avc`
+  decoder, checks size/rate support, finds Qualcomm low-latency keys, and builds the `modes`
+  list: native size, tiled variants, and smaller fallback sizes at 120/60/30 fps. A tiled mode is
+  offered only when every tile divides evenly into even dimensions and the total pixel rate is
+  supported.
+- **`VideoDecoder`** — one codec per tile.
+  - Waits for the first keyframe, extracts SPS/PPS, configures with `csd-0`/`csd-1` and the
+    output Surface.
+  - Sets low-latency mode on API 30+, priority and operating rate. Queues whole Annex-B access
+    units.
+  - Requests a keyframe when input buffers or output back up. The output thread is the only
+    reader; teardown detaches, joins the output thread, then releases the codec.
+- **`TileStream` / `TilePresenter`** — one decoder per tile, one Surface per tile, occupying the
+  tile's rectangle. `TilePresenter` holds decoded buffers until every tile in the PTS set has
+  arrived, then releases them together. An incomplete set is shown after 50 ms so decoders do not
+  starve.
+- **`StillOverlay`** — a full-picture `View` with a 2400×1600-class ARGB bitmap. Decodes PNGs on
+  one background thread in order, applies them on the main thread, and clears rectangles when
+  the video frame/set with the matching PTS is presented. Only blocks older than the DIRTY PTS
+  are cleared. CONFIG clears the overlay and invalidates in-flight decodes.
+- **`TouchInput` / `ThreeFingerGesture`** — one finger is a direct pointer; a 500 ms hold with
+  little movement is a right click; two fingers scroll; a three-finger tap toggles the stats
+  overlay. Coordinates are normalized inside the video picture. If POINTER down was already sent
+  for a gesture that turns into a long press or scroll, it sends POINTER up first. The v2 work
+  adds three-finger horizontal swipes to switch computers and a swipe down for the host list;
+  `ThreeFingerGesture` is the JVM-testable recognizer.
+- **`Protocol`** — framing, HELLO JSON, CONFIG parsing, STILL/DIRTY parsing with block-rectangle
+  validation, and the input message encoders.
 
-- `scripts/build-android.sh`: sets JAVA_HOME (`/opt/homebrew/opt/openjdk@17`) and ANDROID_HOME (`~/Library/Android/sdk`), runs `./gradlew assembleDebug` and copies the apk to `dist/sidetab.apk`. The debug signing key is fine.
+## Build and packaging
+
+- `scripts/build-android.sh` sets `JAVA_HOME` (`/opt/homebrew/opt/openjdk@17`) and
+  `ANDROID_HOME` (`~/Library/Android/sdk`), writes `android/local.properties`, runs
+  `./gradlew assembleDebug`, and copies the APK to `dist/sidetab.apk`.
 - `scripts/build-mac.sh`:
-  1. Builds the engine (`swift build -c release`) and the app (`cargo build --release`).
-  2. Assembles `dist/Sidetab.app`: `Contents/MacOS/{sidetab,sidetab-engine}`, `Contents/Resources/sidetab.apk` if it was built, and an `Info.plist` with CFBundleIdentifier `com.andresmarpz.sidetab`, `LSMinimumSystemVersion` 14.0 and `NSHighResolutionCapable`.
-  3. Runs `codesign --force --deep -s - dist/Sidetab.app`.
+  1. `swift build -c release` in `engine/`.
+  2. `cargo build --release` in `app/`.
+  3. Assemble `dist/Sidetab.app/Contents/MacOS/{sidetab,sidetab-engine}`,
+     `Contents/Resources/sidetab.apk` if present, and an `Info.plist` with the bundle id,
+     `LSMinimumSystemVersion 14.0` and `NSHighResolutionCapable`.
+  4. `codesign --force --deep -s - dist/Sidetab.app` (ad-hoc).
+- The release workflow builds the same app and APK on a tag, zips the app, and attaches both to a
+  GitHub Release with install and Gatekeeper instructions.
+
+## Testing
+
+- `app/` has Rust unit tests (`cargo test`), including engine-event parsing, adb watcher
+  behavior, settings migration and headless UI layout checks.
+- `engine/` has no Swift test target. Use `tools/probe.py` against a live engine; it performs
+  the v2 handshake, checks pairing and encrypted framing, validates CONFIG, frames, tiles,
+  keyframes, stills, dirty rectangles, ACTIVATE/standby, PING/PONG and touch messages, and exits
+  non-zero on a protocol violation. It needs the `cryptography` Python package.
+- `android/` has JVM unit tests for logic that does not need Android classes (the three-finger
+  recognizer). Run `./gradlew testDebugUnitTest`. Use `tools/fakehost.py` for the rest: it
+  generates a test pattern with `ffmpeg`, serves tiled or untiled video, sends stills and dirty
+  regions, and logs the tablet's input and RTT.
+- The desktop app's headless snapshots are the UI check; `--tree` writes the element tree for
+  layout assertions.
+
+## Known gaps and next steps
+
+- Finish wire protocol v2 from [pairing.md](pairing.md), including the tablet side, trust
+  storage, the numeric-comparison pairing UI and standby connections, then test the whole flow.
+- Finish the Windows host from [windows.md](windows.md): virtual display, capture, encode,
+  network, input and packaging.
+- Add automated protocol tests around the engine, and move the current manual probe checks into
+  CI where possible.
+- Decide whether the Android application id and macOS bundle id should change before 1.0.
+- Ship a signed and notarized direct-download build if a Developer ID certificate is available.
+  App Store distribution is not possible with the private display API.
+- Add audio and clipboard only if they can be done without compromising latency or scope.

@@ -39,6 +39,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     private lateinit var root: FrameLayout
     private lateinit var videoLayer: FrameLayout
     private lateinit var inputView: View
+    private lateinit var stillOverlay: StillOverlay
     private lateinit var statusPanel: LinearLayout
     private lateinit var statusTitle: TextView
     private lateinit var statusDetail: TextView
@@ -137,6 +138,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         ui.removeCallbacks(statsTick)
         ui.removeCallbacks(keyframeTick)
         stopSession()
+        stillOverlay.release()
         super.onDestroy()
     }
 
@@ -190,6 +192,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         manager?.setSink(null)
         manager?.stop()
         releasePipeline()
+        stillOverlay.clear()
     }
 
     /**
@@ -227,9 +230,10 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         val density = resources.displayMetrics.densityDpi
         val name = "${Build.MANUFACTURER} ${Build.MODEL}".replaceFirstChar { it.uppercase() }
         val allowTiling = tilingEnabled() && !tilingDisabled
+        val forcedTiles = forcedTilesExtra()
         setStatus("Checking your display…", "Choosing the best stream size", false)
         val worker = Thread({
-            val profile = DecoderCaps.probe(screenWidth, screenHeight, panelFps, allowTiling)
+            val profile = DecoderCaps.probe(screenWidth, screenHeight, panelFps, allowTiling, forcedTiles)
             ui.post {
                 probing = false
                 val info = DeviceInfo(name, screenWidth, screenHeight, density, panelFps, profile)
@@ -304,6 +308,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 vendorKeys = profile?.vendorKeys == true,
                 onTilingFailed = { onTilingFailed() },
                 requestKeyframe = { requestKeyframe() },
+                onPresented = { stillOverlay.onPresented(it) },
             )
         } else {
             VideoDecoder(
@@ -311,6 +316,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 decoderName = profile?.name,
                 vendorKeys = profile?.vendorKeys == true,
                 requestKeyframe = { requestKeyframe() },
+                onPresented = { stillOverlay.onPresented(it) },
             )
         }
         created.onConfig(config)
@@ -363,6 +369,13 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             )
             view
         }
+        videoLayer.addView(
+            stillOverlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
     }
 
     // --- video layout ---
@@ -501,6 +514,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         val key = "${config.widthPx}x${config.heightPx}:${config.tilesX}x${config.tilesY}"
         val rebuild = key != layoutKey
         lastConfig = config
+        stillOverlay.setPicture(config.widthPx, config.heightPx)
         touch?.setVideoSize(config.widthPx, config.heightPx)
         if (rebuild) {
             releasePipeline()
@@ -514,6 +528,14 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         } else {
             pipeline?.onConfig(config)
         }
+    }
+
+    override fun onStill(still: StillRegion) {
+        stillOverlay.submitStill(still)
+    }
+
+    override fun onDirty(dirty: DirtyUpdate) {
+        stillOverlay.submitDirty(dirty)
     }
 
     private fun setStatus(title: String, subtitle: String, fade: Boolean) {
@@ -607,6 +629,15 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 Gravity.CENTER,
+            ),
+        )
+
+        stillOverlay = StillOverlay(this)
+        videoLayer.addView(
+            stillOverlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
             ),
         )
 
@@ -732,6 +763,17 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         return tilingPref()
     }
 
+    /** `--es forceTiles 2x2` offers that tiled mode on a device that needs no tiles. */
+    private fun forcedTilesExtra(): Pair<Int, Int>? {
+        val value = intent?.getStringExtra(EXTRA_FORCE_TILES) ?: return null
+        val parts = value.lowercase().split("x")
+        if (parts.size != 2) return null
+        val tilesX = parts[0].toIntOrNull() ?: return null
+        val tilesY = parts[1].toIntOrNull() ?: return null
+        if (tilesX < 1 || tilesY < 1) return null
+        return tilesX to tilesY
+    }
+
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density).toInt()
 
@@ -739,6 +781,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         const val PREF_BATTERY_ASKED = "batteryAsked"
         const val PREF_TILING = "tiling"
         const val EXTRA_TILING = "tiling"
+        const val EXTRA_FORCE_TILES = "forceTiles"
         const val PREFS = "sidetab"
         const val KEYFRAME_MIN_MS = 250L
         const val KEYFRAME_RETRY_MS = 500L

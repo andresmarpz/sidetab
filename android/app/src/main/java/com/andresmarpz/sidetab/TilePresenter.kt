@@ -18,9 +18,17 @@ interface OutputPresenter {
  * whole set together, so tiles never tear against each other. A set that stays incomplete for
  * [FLUSH_MS] is shown as is; rendering is never held for longer, or the codecs starve.
  */
-class TilePresenter(private val tileCount: Int) : OutputPresenter {
+class TilePresenter(
+    private val tileCount: Int,
+    private val onPresented: (Long) -> Unit = {},
+) : OutputPresenter {
 
-    private class Held(val codec: MediaCodec, val index: Int, val render: Boolean = true)
+    private class Held(
+        val codec: MediaCodec,
+        val index: Int,
+        val ptsUs: Long,
+        val render: Boolean = true,
+    )
 
     private class Pending(val ptsUs: Long) {
         var mask = 0
@@ -65,15 +73,15 @@ class TilePresenter(private val tileCount: Int) : OutputPresenter {
             if (released || ptsUs < releasedPts) {
                 if (!released) lateBuffers++
                 // A picture older than one already shown must not reach the Surface.
-                batch.add(Held(codec, index, render = false))
+                batch.add(Held(codec, index, ptsUs, render = false))
             } else {
                 val set = pending.getOrPut(ptsUs) { Pending(ptsUs) }
                 val replaced = set.buffers.remove(tile)
                 if (replaced != null) {
                     held[tile]--
-                    batch.add(Held(replaced.codec, replaced.index, render = false))
+                    batch.add(Held(replaced.codec, replaced.index, ptsUs, render = false))
                 }
-                set.buffers[tile] = Held(codec, index)
+                set.buffers[tile] = Held(codec, index, ptsUs)
                 held[tile]++
                 if (set.buffers.size == 1) set.firstMs = now
                 val expected = if (set.mask != 0) Integer.bitCount(set.mask) else tileCount
@@ -105,7 +113,7 @@ class TilePresenter(private val tileCount: Int) : OutputPresenter {
                 if (removed.codec !== codec) continue
                 set.buffers.remove(tile)
                 held[tile]--
-                batch.add(removed)
+                batch.add(Held(removed.codec, removed.index, PTS_NONE))
                 if (set.buffers.isEmpty()) iterator.remove()
             }
         }
@@ -190,11 +198,13 @@ class TilePresenter(private val tileCount: Int) : OutputPresenter {
                 buffer.codec.releaseOutputBuffer(buffer.index, buffer.render)
             } catch (_: Throwable) {
             }
+            if (buffer.render && buffer.ptsUs != PTS_NONE) onPresented(buffer.ptsUs)
         }
     }
 
     private companion object {
         const val FLUSH_MS = 50L
+        const val PTS_NONE = Long.MIN_VALUE
 
         /** Buffers kept in a codec's output queue per tile before older sets are forced out. */
         const val MAX_HELD = 3

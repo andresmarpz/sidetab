@@ -36,6 +36,12 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         /** Called on the main thread. */
         fun onStatus(title: String, subtitle: String, fade: Boolean)
         fun onConfig(config: VideoConfig)
+
+        /** Called on the reader thread. */
+        fun onStill(still: StillRegion)
+
+        /** Called on the reader thread. */
+        fun onDirty(dirty: DirtyUpdate)
     }
 
     private val appContext = context.applicationContext
@@ -74,6 +80,13 @@ class ConnectionManager(context: Context, private val listener: Listener) {
 
     @Volatile
     private var connected = false
+
+    /** Size of the picture the host is sending, from the newest CONFIG. */
+    @Volatile
+    private var pictureWidth = 0
+
+    @Volatile
+    private var pictureHeight = 0
 
     private var lastBytes = 0L
     private var lastFrames = 0L
@@ -441,6 +454,8 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                             Log.w(TAG, "rejected CONFIG: ${String(payload, Charsets.UTF_8)}")
                             return "the Mac sent a stream this display cannot show"
                         }
+                        pictureWidth = config.widthPx
+                        pictureHeight = config.heightPx
                         if (!configReceived) {
                             configReceived = true
                             session.live = true
@@ -450,6 +465,26 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                                 subtitle = "${config.host} · $transport", fade = true)
                         }
                         main.post { listener.onConfig(config) }
+                    }
+                    Protocol.STILL -> {
+                        bytesTotal += length.toLong()
+                        val still = try {
+                            Protocol.parseStill(payload, pictureWidth, pictureHeight)
+                        } catch (t: Protocol.Malformed) {
+                            Log.w(TAG, "ignored STILL: ${t.message}")
+                            null
+                        }
+                        if (still != null) listener.onStill(still)
+                    }
+                    Protocol.DIRTY -> {
+                        bytesTotal += length.toLong()
+                        val dirty = try {
+                            Protocol.parseDirty(payload, pictureWidth, pictureHeight)
+                        } catch (t: Protocol.Malformed) {
+                            Log.w(TAG, "ignored DIRTY: ${t.message}")
+                            null
+                        }
+                        if (dirty != null) listener.onDirty(dirty)
                     }
                     Protocol.HOST_PONG -> {
                         if (length >= 8) {

@@ -36,6 +36,7 @@ object DecoderCaps {
         screenHeight: Int,
         panelFps: Int,
         allowTiling: Boolean = true,
+        forcedTiles: Pair<Int, Int>? = null,
     ): DecoderProfile {
         val started = SystemClock.elapsedRealtime()
         val screenW = maxOf(screenWidth, screenHeight)
@@ -82,6 +83,18 @@ object DecoderCaps {
             }
         }
         if (chosen == null) chosen = ordered.firstOrNull()
+
+        // Test hook (`forceTiles` extra): offer every mode with that tile grid, so the tiled
+        // presentation path can be exercised on a device that decodes the full frame natively.
+        if (forcedTiles != null) {
+            val (tilesX, tilesY) = forcedTiles
+            if (tilesX in 1..8 && tilesY in 1..8) {
+                modes = modes.map { mode ->
+                    if (mode.widthPx % tilesX != 0 || mode.heightPx % tilesY != 0) mode
+                    else StreamMode(mode.widthPx, mode.heightPx, mode.maxFps, tilesX, tilesY)
+                }
+            }
+        }
 
         val name = chosen?.info?.name
         val vendorParameters = if (name != null) vendorParameters(name) else emptyList()

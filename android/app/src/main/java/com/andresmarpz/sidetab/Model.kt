@@ -45,6 +45,22 @@ data class VideoConfig(
         get() = tilesX * tilesY
 }
 
+/** A rectangle in full-picture pixels, block-aligned on the wire. */
+data class PixelRect(val x: Int, val y: Int, val width: Int, val height: Int)
+
+/** Exact pixels of one settled region, as a PNG of [width] x [height]. */
+class StillRegion(
+    val ptsUs: Long,
+    val x: Int,
+    val y: Int,
+    val width: Int,
+    val height: Int,
+    val png: ByteArray,
+)
+
+/** Regions that the video frame or tile set with [ptsUs] replaces. */
+data class DirtyUpdate(val ptsUs: Long, val rects: List<PixelRect>)
+
 /** Receives the decoded video pipeline's instructions. */
 interface FrameSink {
     fun onConfig(config: VideoConfig)

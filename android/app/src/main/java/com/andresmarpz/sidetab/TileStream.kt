@@ -19,9 +19,10 @@ class TileStream(
     vendorKeys: Boolean,
     onTilingFailed: () -> Unit,
     requestKeyframe: () -> Unit,
+    onPresented: (Long) -> Unit = {},
 ) : VideoPipeline {
 
-    private val presenter = TilePresenter(surfaces.size)
+    private val presenter = TilePresenter(surfaces.size, onPresented)
 
     private val failureLock = Any()
     private var startFailures = 0

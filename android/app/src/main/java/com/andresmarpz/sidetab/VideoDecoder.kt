@@ -27,6 +27,7 @@ class VideoDecoder(
     private val logStats: Boolean = true,
     private val onStartFailure: (() -> Unit)? = null,
     private val requestKeyframe: () -> Unit,
+    private val onPresented: (Long) -> Unit = {},
 ) : VideoPipeline {
 
     private class Teardown(val codec: MediaCodec, val thread: Thread?)
@@ -384,6 +385,7 @@ class VideoDecoder(
                         presenter.present(active, index, info.presentationTimeUs, tile)
                     } else {
                         active.releaseOutputBuffer(index, true)
+                        onPresented(info.presentationTimeUs)
                     }
                 } catch (t: Throwable) {
                     onCodecError(active)

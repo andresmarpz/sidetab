@@ -1,14 +1,19 @@
-//! The window: status, the USB tablet, display settings, permissions and the footer.
+//! The window: one centred column of status, display settings, advanced options and permissions.
 
 use rune::{ChromeInsets, Color, Cx, El, ScrollSpec, TextStyle, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch};
+use rune_kit::{
+    Button, ButtonVariant, Collapsible, ControlSize, Kit, SegmentedControl, SegmentedMetrics, Switch,
+};
 
 use crate::settings::{BITRATES, FRAME_RATES, Prefer, QUALITY_LABELS};
 use crate::state::{Client, EngineState, State, Tablet, Transport};
 
+/// The content column stops here, so a wide window keeps one readable measure.
+const COLUMN: f32 = 480.0;
+const MARGIN: f32 = 20.0;
+
 const TITLE: TextStyle = TextStyle::new(17.0, 600.0);
-const SUBTITLE: TextStyle = TextStyle::new(12.5, 400.0);
-const METRIC: TextStyle = TextStyle::new(14.0, 600.0);
+const SUBTITLE: TextStyle = TextStyle::new(12.0, 400.0);
 const CAPTION: TextStyle = TextStyle::new(11.0, 500.0);
 
 const SCREEN_RECORDING: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
@@ -25,32 +30,43 @@ enum Tone {
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Sidetab ships dark; there is no appearance setting yet.
     let mut k = Kit::neutral(true);
-    k.metrics.segmented = Some(rune_kit::SegmentedMetrics { padding_x: 8.0, ..rune_kit::SegmentedMetrics::kit(&k) });
+    k.metrics.segmented = Some(SegmentedMetrics { padding_x: 5.0, ..SegmentedMetrics::kit(&k) });
+    // Segment labels read at 12 so the four Size choices stay whole in the narrowest window.
+    let mut segments = k.clone();
+    segments.ty.ui = TextStyle { line_height: 16.0, ..TextStyle::new(12.0, 400.0) };
     let hair = 1.0 / cx.env().scale;
-    let mut content = col()
-        .key("content")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .px(18.0)
-        .pb(12.0)
-        .gap(14.0)
-        .child(status_card(s, &k, hair));
+
+    let mut content = col().key("content").w_full().max_w(COLUMN).gap(16.0).child(status_card(s, &k, hair));
     if s.permissions.is_some_and(|permissions| permissions.missing()) {
         content = content.child(permissions_section(s, &k, hair));
     }
     content = content
-        .child(tablet_section(s, &k, hair))
-        .child(display_section(s, &k, hair))
-        .child(footer(s, &k));
+        .child(display_section(s, &segments, hair))
+        .child(advanced_section(s, &segments, hair));
+    if let Some(error) = &s.last_error {
+        content = content.child(text(error).key("last-error").font(CAPTION).color(k.c.danger.fg).wrap().px(2.0));
+    }
+
     col()
         .key("window")
         .w_full()
         .h_full()
         .fill(k.c.page)
         .child(header(&k, cx.chrome_insets()))
-        .child(content)
+        .child(
+            row()
+                .key("viewport")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .items_start()
+                .justify_center()
+                .px(MARGIN)
+                .pt(6.0)
+                .pb(MARGIN)
+                .child(content),
+        )
 }
 
 fn header(k: &Kit, insets: ChromeInsets) -> El {
@@ -58,8 +74,8 @@ fn header(k: &Kit, insets: ChromeInsets) -> El {
         .key("header")
         .h(40.0)
         .w_full()
-        .pl(insets.leading.max(18.0))
-        .pr(18.0)
+        .pl(insets.leading.max(20.0))
+        .pr(20.0)
         .center_y()
         .window_drag()
         .child(text("Sidetab").key("app-title").font(TITLE).color(k.c.text_base))
@@ -67,107 +83,138 @@ fn header(k: &Kit, insets: ChromeInsets) -> El {
 
 fn status_card(s: &State, k: &Kit, hair: f32) -> El {
     let (title, detail, tone) = status_copy(s);
-    let mut status_text = col()
+    let mut title_row = row()
+        .key("status-title-row")
+        .w_full()
+        .gap(10.0)
+        .items_center()
+        .child(text(title).key("status-title").font(TITLE).color(k.c.text_base).wrap().grow(1.0).min_w(0.0));
+    if s.client.is_some() {
+        title_row = title_row.child(
+            Button::new("Disconnect")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.disconnect())
+                .build(k),
+        );
+    } else if tablet_attached(s) {
+        title_row = title_row.child(
+            Button::new("Open on tablet")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.open_on_tablet())
+                .build(k),
+        );
+    }
+    let mut body = col()
         .key("status-text")
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
-        .child(text(title).key("status-title").font(TITLE).color(k.c.text_base).truncate())
+        .child(title_row)
         .child(text(detail).key("status-detail").font(SUBTITLE).color(k.c.text_muted).wrap());
-    if let Some(note) = s.client.as_ref().and_then(screen_note) {
-        status_text = status_text.child(text(note).key("status-screen").font(CAPTION).color(k.c.text_faint).truncate());
-    }
-    let mut head = row()
-        .key("status-head")
-        .w_full()
-        .gap(12.0)
-        .items_start()
-        .child(dot(k, tone))
-        .child(status_text);
-    if s.client.is_some() {
-        head = head.child(
-            Button::new("Disconnect")
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut State| s.disconnect())
-                .build(k),
+    if let Some(client) = &s.client {
+        body = body.child(
+            text(stats_line(s, client))
+                .key("status-stats")
+                .font(k.ty.mono.lh(16.0))
+                .color(k.c.text_muted)
+                .pt(2.0)
+                .wrap(),
         );
     }
+    let head = row()
+        .key("status-head")
+        .w_full()
+        .gap(11.0)
+        .items_start()
+        .child(dot(k, tone))
+        .child(body);
     let mut card = card(k, hair, "status-card").child(head);
-    if s.client.is_some() {
-        card = card.child(stats_row(s, k));
+    if let Some(notice) = notice(s, k) {
+        card = card.child(separator(k, hair, "sep-notice")).child(notice);
     }
     card
 }
 
-fn stats_row(s: &State, k: &Kit) -> El {
-    let stats = s.stats;
-    let value = |f: fn(&crate::state::Stats) -> f32, unit: &str| match stats {
-        Some(stats) => format!("{:.1} {unit}", f(&stats)),
-        None => "—".to_owned(),
+/// "60 fps · 11.2 Mbps · 3.8 ms", from the live stats, falling back to the stream's frame rate.
+fn stats_line(s: &State, client: &Client) -> String {
+    let fps = match s.stats {
+        Some(stats) if stats.fps > 0.0 => format!("{:.0} fps", stats.fps),
+        _ if client.fps > 0 => format!("{} fps", client.fps),
+        _ => "— fps".to_owned(),
     };
-    row()
-        .key("stats")
-        .w_full()
-        .gap(8.0)
-        .child(metric(k, "stats-fps", "Frame rate", &value(|s| s.fps, "fps")))
-        .child(metric(k, "stats-mbps", "Bandwidth", &value(|s| s.mbps, "Mbps")))
-        .child(metric(k, "stats-rtt", "Latency", &value(|s| s.rtt_ms, "ms")))
+    let mbps = s.stats.map_or_else(|| "— Mbps".to_owned(), |stats| format!("{:.1} Mbps", stats.mbps));
+    let rtt = s.stats.map_or_else(|| "— ms".to_owned(), |stats| format!("{:.1} ms", stats.rtt_ms));
+    format!("{fps} · {mbps} · {rtt}")
 }
 
-fn metric(k: &Kit, key: &str, label: &str, value: &str) -> El {
-    col()
-        .key(key)
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(1.0)
-        .pt(7.0)
-        .px(10.0)
-        .pb(6.0)
-        .radius(k.radius.md)
-        .fill(k.c.layer_02)
-        .child(text(value).key("value").font(METRIC).color(k.c.text_base).truncate())
-        .child(text(label).key("label").font(CAPTION).color(k.c.text_faint).truncate())
-}
-
-fn tablet_section(s: &State, k: &Kit, hair: f32) -> El {
-    let (title, detail, tone) = tablet_copy(s);
-    let head = row()
-        .key("tablet-head")
-        .w_full()
-        .gap(12.0)
-        .items_start()
-        .child(dot(k, tone))
-        .child(
-            col()
-                .key("tablet-text")
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(text(title).key("tablet-title").font(k.ty.ui_medium).color(k.c.text_base).truncate())
-                .child(text(detail).key("tablet-detail").font(SUBTITLE).color(k.c.text_muted).truncate()),
-        );
-    let mut body = card(k, hair, "tablet-card").child(head);
-    if let Tablet::Found { installed, .. } = &s.tablet {
-        let mut actions = row().key("tablet-actions").w_full().gap(8.0).justify_end();
-        if s.apk.is_some() {
-            let label = if *installed { "Update tablet app" } else { "Install tablet app" };
-            actions = actions.child(
-                Button::new(label)
-                    .control_size(ControlSize::Regular)
+fn notice(s: &State, k: &Kit) -> Option<El> {
+    if let EngineState::Failed(reason) = &s.engine {
+        return Some(notice_row(k, Tone::Bad, reason, None));
+    }
+    match &s.tablet {
+        Tablet::Unauthorized => Some(notice_row(
+            k,
+            Tone::Warn,
+            "USB debugging not authorized — accept the prompt on the tablet.",
+            None,
+        )),
+        Tablet::Offline => Some(notice_row(
+            k,
+            Tone::Warn,
+            "Tablet offline — unplug the cable and plug it back in.",
+            None,
+        )),
+        Tablet::NoAdb => Some(notice_row(
+            k,
+            Tone::Warn,
+            "adb not found — install the Android platform tools, or set ADB.",
+            None,
+        )),
+        Tablet::Found { installed: false, .. } if s.apk.is_some() => Some(notice_row(
+            k,
+            Tone::Warn,
+            "Tablet app not installed.",
+            Some(
+                Button::new("Install")
+                    .control_size(ControlSize::Small)
                     .on_press(|s: &mut State| s.install_tablet_app())
                     .build(k),
-            );
-        }
-        actions = actions.child(
-            Button::new("Open on tablet")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Regular)
-                .on_press(|s: &mut State| s.open_on_tablet())
-                .build(k),
-        );
-        body = body.child(actions);
+            ),
+        )),
+        Tablet::Found { installed: false, .. } => Some(notice_row(
+            k,
+            Tone::Warn,
+            "No tablet app bundled — build it with scripts/build-android.sh.",
+            None,
+        )),
+        _ => None,
     }
-    section(k, "tablet", "Tablet over USB", body)
+}
+
+fn notice_row(k: &Kit, tone: Tone, message: &str, action: Option<El>) -> El {
+    let mut body = col()
+        .key("notice")
+        .w_full()
+        .gap(8.0)
+        .child(
+            row()
+                .key("notice-text")
+                .w_full()
+                .gap(9.0)
+                .items_start()
+                .child(dot(k, tone))
+                .child(text(message).key("message").font(k.ty.ui).color(k.c.text_base).wrap().grow(1.0).min_w(0.0)),
+        );
+    if let Some(action) = action {
+        body = body.child(row().key("notice-actions").w_full().justify_end().child(action));
+    }
+    body
+}
+
+fn tablet_attached(s: &State) -> bool {
+    matches!(s.tablet, Tablet::Found { .. }) && !matches!(s.engine, EngineState::Failed(_) | EngineState::Missing)
 }
 
 fn display_section(s: &State, k: &Kit, hair: f32) -> El {
@@ -179,12 +226,38 @@ fn display_section(s: &State, k: &Kit, hair: f32) -> El {
         .build(k);
     let position = SegmentedControl::new(&["Remember", "Left", "Right"], Some(settings.position_index()))
         .label("Position")
-        .fit()
+        .width(None)
         .on_pick(|s: &mut State, index, _| s.set_position(index))
         .build(k);
+    let mut size_row = col().key("size-row").w_full().gap(8.0).child(setting_label(k, "Size", None)).child(size);
+    if let Some(caption) = display_caption(s) {
+        size_row = size_row.child(
+            text(caption).key("looks-like").font(SUBTITLE).color(k.c.text_muted).mt(-2.0).wrap(),
+        );
+    }
+    let body = card(k, hair, "display-card")
+        .gap(18.0)
+        .child(size_row)
+        .child(setting_row(k, "position-row", "Position", None).child(position));
+    section(k, "display", "Display", body)
+}
+
+/// What the tablet shows at the chosen scale: its screen size divided by the scale.
+fn display_caption(s: &State) -> Option<String> {
+    let client = s.client.as_ref()?;
+    if client.width_px == 0 || client.height_px == 0 {
+        return None;
+    }
+    let width = (client.width_px as f32 / s.settings.scale).round() as u32;
+    let height = (client.height_px as f32 / s.settings.scale).round() as u32;
+    Some(format!("Looks like {width} × {height}"))
+}
+
+fn advanced_section(s: &State, k: &Kit, hair: f32) -> El {
+    let settings = &s.settings;
     let priority = SegmentedControl::new(&["Sharpness", "Smoothness"], Some(settings.prefer_index()))
         .label("Priority")
-        .fit()
+        .width(None)
         .on_pick(|s: &mut State, index, _| s.set_prefer(index))
         .build(k);
     let priority_caption = match settings.prefer {
@@ -194,12 +267,12 @@ fn display_section(s: &State, k: &Kit, hair: f32) -> El {
     let frame_rates: Vec<String> = FRAME_RATES.iter().map(|fps| format!("{fps} fps")).collect();
     let frame_rate = SegmentedControl::new(&frame_rates, Some(settings.fps_index()))
         .label("Frame rate")
-        .fit()
+        .width(None)
         .on_pick(|s: &mut State, index, _| s.set_fps(index))
         .build(k);
     let quality = SegmentedControl::new(&QUALITY_LABELS, Some(settings.bitrate_index()))
         .label("Quality")
-        .fit()
+        .width(None)
         .on_pick(|s: &mut State, index, _| s.set_bitrate(index))
         .build(k);
     let quality_caption = format!("{} Mbps", BITRATES[settings.bitrate_index()]);
@@ -208,25 +281,34 @@ fn display_section(s: &State, k: &Kit, hair: f32) -> El {
         .hide_label()
         .on_toggle(|s: &mut State| s.toggle_idle_refresh())
         .build(k);
-    let body = card(k, hair, "display-card")
-        .child(stacked_row(k, "size-row", "Size", None, size))
-        .child(separator(k, hair, "sep-position"))
-        .child(inline_row(k, "position-row", "Position", None, position))
-        .child(separator(k, hair, "sep-priority"))
-        .child(stacked_row(k, "priority-row", "Priority", Some(priority_caption), priority))
-        .child(separator(k, hair, "sep-fps"))
-        .child(inline_row(k, "fps-row", "Frame rate", None, frame_rate))
-        .child(separator(k, hair, "sep-quality"))
-        .child(inline_row(k, "quality-row", "Quality", Some(&quality_caption), quality))
-        .child(separator(k, hair, "sep-idle"))
-        .child(toggle_row(
-            k,
-            "idle-row",
-            "Crisp text when idle",
-            "Re-sends a high-quality frame when the screen stops changing.",
-            idle,
-        ));
-    section(k, "display", "Display", body)
+
+    let body = col()
+        .key("advanced-body")
+        .w_full()
+        .gap(18.0)
+        .pt(12.0)
+        .child(setting_row(k, "priority-row", "Priority", Some(priority_caption)).child(priority))
+        .child(setting_row(k, "fps-row", "Frame rate", None).child(frame_rate))
+        .child(setting_row(k, "quality-row", "Quality", Some(&quality_caption)).child(quality))
+        .child(
+            setting_row(
+                k,
+                "idle-row",
+                "Crisp text when idle",
+                Some("Re-sends a high-quality frame when the screen stops changing."),
+            )
+            .child(idle),
+        );
+
+    let label_font = k.ty.ui_medium;
+    let disclosure = Collapsible::new("Advanced", settings.advanced)
+        .title_with(move |_, ink| text("Advanced").key("title").font(label_font).color(ink))
+        .arrow_always()
+        .arrow_end()
+        .on_toggle(|s: &mut State| s.toggle_advanced())
+        .child(body)
+        .build(k);
+    card(k, hair, "advanced-card").child(disclosure)
 }
 
 fn permissions_section(s: &State, k: &Kit, hair: f32) -> El {
@@ -238,7 +320,7 @@ fn permissions_section(s: &State, k: &Kit, hair: f32) -> El {
             k,
             "permission-screen-recording",
             "Screen Recording",
-            "Lets Sidetab capture this Mac's display.",
+            "Capture this Mac's display.",
             SCREEN_RECORDING,
         ));
         first = false;
@@ -251,7 +333,7 @@ fn permissions_section(s: &State, k: &Kit, hair: f32) -> El {
             k,
             "permission-accessibility",
             "Accessibility",
-            "Lets touches on the tablet move the pointer.",
+            "Move the pointer from the tablet.",
             ACCESSIBILITY,
         ));
     }
@@ -270,39 +352,20 @@ fn permission_row(k: &Kit, key: &str, label: &str, detail: &str, pane: &'static 
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(text(label).key("label").font(k.ty.ui_medium).color(k.c.text_base).truncate())
+                .child(text(label).key("label").font(k.ty.ui_medium).color(k.c.text_base).wrap())
                 .child(text(detail).key("detail").font(SUBTITLE).color(k.c.text_muted).wrap()),
         )
         .child(
             Button::new("Open Settings…")
-                .control_size(ControlSize::Regular)
+                .control_size(ControlSize::Small)
                 .on_press(move |_: &mut State| crate::state::open_privacy_pane(pane))
                 .build(k),
         )
 }
 
-fn footer(s: &State, k: &Kit) -> El {
-    let mut footer = col()
-        .key("footer")
-        .w_full()
-        .gap(6.0)
-        .px(2.0)
-        .child(
-            text("On Wi-Fi, open Sidetab on the tablet: it finds this Mac automatically.")
-                .key("wifi-hint")
-                .font(CAPTION)
-                .color(k.c.text_faint)
-                .wrap(),
-        );
-    if let Some(error) = &s.last_error {
-        footer = footer.child(text(error).key("last-error").font(CAPTION).color(k.c.danger.fg).wrap());
-    }
-    footer
-}
-
 fn status_copy(s: &State) -> (String, String, Tone) {
     if let EngineState::Failed(reason) = &s.engine {
-        return (reason_title(reason).to_owned(), reason.clone(), Tone::Bad);
+        return (reason_title(reason).to_owned(), "Reopen Sidetab to try again.".into(), Tone::Bad);
     }
     if s.engine == EngineState::Missing {
         return ("Engine not found".into(), "Run scripts/build-mac.sh, then reopen Sidetab.".into(), Tone::Warn);
@@ -318,7 +381,7 @@ fn status_copy(s: &State) -> (String, String, Tone) {
         (None, EngineState::Starting) => ("Starting engine…".into(), "Sidetab is setting up.".into(), Tone::Wait),
         _ => (
             "Waiting for tablet".into(),
-            "Plug in over USB, or open Sidetab on the tablet.".into(),
+            "Plug in the tablet, or open Sidetab on it over Wi-Fi.".into(),
             Tone::Wait,
         ),
     }
@@ -336,12 +399,6 @@ fn stream_detail(client: &Client) -> String {
     detail
 }
 
-fn screen_note(client: &Client) -> Option<String> {
-    let scaled = (client.stream_width_px, client.stream_height_px) != (client.width_px, client.height_px);
-    (scaled && client.width_px > 0 && client.height_px > 0)
-        .then(|| format!("(screen {} × {})", client.width_px, client.height_px))
-}
-
 fn reason_title(reason: &str) -> &'static str {
     if reason.starts_with("Could not start") {
         "Engine not runnable"
@@ -349,37 +406,6 @@ fn reason_title(reason: &str) -> &'static str {
         "Engine stopped"
     } else {
         "Engine problem"
-    }
-}
-
-fn tablet_copy(s: &State) -> (String, String, Tone) {
-    match &s.tablet {
-        Tablet::Unknown => ("Looking for a tablet…".into(), "Checking adb.".into(), Tone::Wait),
-        Tablet::NoDevice => (
-            "No tablet plugged in".into(),
-            "Connect the tablet with a USB cable.".into(),
-            Tone::Wait,
-        ),
-        Tablet::NoAdb => (
-            "adb not found".into(),
-            "Install the Android platform tools, or set ADB.".into(),
-            Tone::Warn,
-        ),
-        Tablet::Unauthorized => (
-            "USB debugging not authorized".into(),
-            "Accept the prompt on the tablet.".into(),
-            Tone::Warn,
-        ),
-        Tablet::Offline => ("Tablet offline".into(), "Unplug the cable and plug it back in.".into(), Tone::Warn),
-        Tablet::Found { model, installed } => (
-            format!("Tablet found: {model}"),
-            match (*installed, s.apk.is_some()) {
-                (true, _) => "The tablet app is installed.".into(),
-                (false, true) => "The tablet app is not installed yet.".into(),
-                (false, false) => "No tablet app bundled: run scripts/build-android.sh.".into(),
-            },
-            Tone::Ok,
-        ),
     }
 }
 
@@ -397,7 +423,7 @@ fn card(k: &Kit, hair: f32, key: &str) -> El {
         .key(key)
         .w_full()
         .padding(12.0)
-        .gap(10.0)
+        .gap(12.0)
         .radius(k.radius.lg)
         .fill(k.c.layer_01)
         .border(hair, k.c.border_muted)
@@ -420,44 +446,89 @@ fn separator(k: &Kit, hair: f32, key: &str) -> El {
     el().key(key).w_full().h(hair).fill(k.c.border_muted).a11y_hidden()
 }
 
-fn stacked_row(k: &Kit, key: &str, label: &str, caption: Option<&str>, control: El) -> El {
-    let mut text_column = col()
-        .key("text")
-        .gap(1.0)
-        .child(text(label).key("label").font(k.ty.ui_medium).color(k.c.text_base));
-    if let Some(caption) = caption {
-        text_column = text_column.child(text(caption).key("caption").font(SUBTITLE).color(k.c.text_muted).wrap());
-    }
-    col().key(key).w_full().gap(8.0).child(text_column).child(control)
+/// A label line, an optional muted caption, and the control below at the card's full width.
+fn setting_row(k: &Kit, key: &str, label: &str, caption: Option<&str>) -> El {
+    col().key(key).w_full().gap(8.0).child(setting_label(k, label, caption))
 }
 
-fn inline_row(k: &Kit, key: &str, label: &str, caption: Option<&str>, control: El) -> El {
-    let mut text_column = col()
+fn setting_label(k: &Kit, label: &str, caption: Option<&str>) -> El {
+    let mut column = col()
         .key("text")
-        .grow(1.0)
-        .min_w(0.0)
         .gap(1.0)
-        .child(text(label).key("label").font(k.ty.ui_medium).color(k.c.text_base).truncate());
+        .child(text(label).key("label").font(k.ty.ui_medium).color(k.c.text_base).wrap());
     if let Some(caption) = caption {
-        text_column = text_column.child(text(caption).key("caption").font(SUBTITLE).color(k.c.text_muted).truncate());
+        column = column.child(text(caption).key("caption").font(SUBTITLE).color(k.c.text_muted).wrap());
     }
-    row().key(key).w_full().gap(12.0).center_y().child(text_column).child(control)
+    column
 }
 
-fn toggle_row(k: &Kit, key: &str, label: &str, caption: &str, control: El) -> El {
-    row()
-        .key(key)
-        .w_full()
-        .gap(12.0)
-        .center_y()
-        .child(
-            col()
-                .key("text")
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(1.0)
-                .child(text(label).key("label").font(k.ty.ui_medium).color(k.c.text_base))
-                .child(text(caption).key("caption").font(SUBTITLE).color(k.c.text_muted).wrap()),
-        )
-        .child(control)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::Settings;
+    use crate::state::{Display, Permissions, Stats};
+    use rune::{App, AppSpec, Env, Runtime};
+
+    fn client(width_px: u32, height_px: u32) -> Client {
+        Client {
+            device: "TCL TAB A1 Plus".into(),
+            transport: Transport::Usb,
+            width_px,
+            height_px,
+            stream_width_px: width_px,
+            stream_height_px: height_px,
+            fps: 60,
+        }
+    }
+
+    fn connected(size: (f32, f32)) -> Runtime<State> {
+        let spec = AppSpec::<State>::new(
+            "Sidetab",
+            size,
+            || {
+                let mut state = State::new();
+                state.settings = Settings::default();
+                state.engine = EngineState::Ready;
+                state.client = Some(client(2400, 1600));
+                state.display = Some(Display { width_pt: 1600.0, height_pt: 1067.0 });
+                state.stats = Some(Stats { fps: 59.7, mbps: 11.2, rtt_ms: 3.8, skipped: 0 });
+                state.permissions = Some(Permissions { screen_recording: true, accessibility: true });
+                state.tablet = Tablet::Found { model: "TCL TAB A1 Plus".into(), installed: true };
+                state
+            },
+            crate::build_view,
+        );
+        let mut rt = App::new(spec).headless_runtime(size, Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    #[test]
+    fn the_column_stays_centred_and_advanced_mounts_only_when_open() {
+        for width in [380.0, 460.0, 1000.0] {
+            let mut rt = connected((width, 700.0));
+            let (column, _) = rt.find("content").expect("the content column");
+            assert!((column - width / 2.0).abs() < 1.0, "column centred at {width}: {column}");
+            let (card, _) = rt.find("display-card").expect("the Display card");
+            assert!((card - width / 2.0).abs() < 1.0, "card centred at {width}: {card}");
+            assert!(rt.find("advanced-body").is_none(), "collapsed by default");
+            rt.update(|state, _| state.settings.advanced = true);
+            rt.frame(0.0);
+            assert!(rt.find("advanced-body").is_some(), "the remembered open state shows it");
+        }
+    }
+
+    #[test]
+    fn the_size_caption_divides_the_screen_by_the_scale() {
+        let mut state = State::new();
+        state.settings = Settings::default();
+        assert_eq!(display_caption(&state), None, "no tablet, no caption");
+        state.client = Some(client(2400, 1600));
+        assert_eq!(display_caption(&state).as_deref(), Some("Looks like 1600 × 1067"));
+        state.settings.scale = 1.0;
+        assert_eq!(display_caption(&state).as_deref(), Some("Looks like 2400 × 1600"));
+        state.client = Some(client(0, 0));
+        assert_eq!(display_caption(&state), None, "an unreported size says nothing");
+    }
 }
+

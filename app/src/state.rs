@@ -364,6 +364,14 @@ impl State {
         self.configure();
     }
 
+    /// Opens or closes the Advanced disclosure. It changes nothing the engine runs.
+    pub fn toggle_advanced(&mut self) {
+        self.settings.advanced = !self.settings.advanced;
+        if let Some(backend) = &self.backend {
+            backend.saver.save(&self.settings);
+        }
+    }
+
     pub fn set_bitrate(&mut self, index: usize) {
         let mbps = BITRATES[index.min(BITRATES.len() - 1)];
         if self.settings.bitrate_mbps != mbps {

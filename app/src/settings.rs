@@ -72,6 +72,8 @@ pub struct Settings {
     pub prefer: Prefer,
     pub idle_refresh: bool,
     pub position: Position,
+    /// Whether the Advanced disclosure stays open.
+    pub advanced: bool,
 }
 
 impl Default for Settings {
@@ -83,6 +85,7 @@ impl Default for Settings {
             prefer: Prefer::Sharpness,
             idle_refresh: true,
             position: Position::Auto,
+            advanced: false,
         }
     }
 }
@@ -197,10 +200,12 @@ mod tests {
         assert_eq!((empty.scale, empty.fps, empty.bitrate_mbps), (1.5, 60, 30));
         assert_eq!((empty.prefer, empty.idle_refresh), (Prefer::Sharpness, true));
         assert_eq!(empty.position, Position::Auto);
+        assert!(!empty.advanced, "the Advanced disclosure starts closed");
 
-        let edited: Settings = serde_json::from_str(r#"{"scale":1.3,"fps":50,"bitrate_mbps":33,"prefer":"smoothness","position":"left"}"#)
+        let edited: Settings = serde_json::from_str(r#"{"scale":1.3,"fps":50,"bitrate_mbps":33,"prefer":"smoothness","position":"left","advanced":true}"#)
             .expect("partial settings");
         assert_eq!((edited.prefer, edited.idle_refresh), (Prefer::Smoothness, true));
+        assert!(edited.advanced, "an open disclosure is remembered");
         let snapped = edited.sanitized();
         assert_eq!((snapped.scale, snapped.fps, snapped.bitrate_mbps), (1.25, 60, 30));
         assert_eq!(snapped.position, Position::Left);

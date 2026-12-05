@@ -53,6 +53,7 @@ const SCENES: &[(&str, fn(&mut State))] = &[
     ("waiting", |s| {
         standby(s);
         s.stats = None;
+        s.tablet = Tablet::NoDevice;
     }),
     ("engine-missing", |s| {
         standby(s);
@@ -63,6 +64,16 @@ const SCENES: &[(&str, fn(&mut State))] = &[
     ("tablet-offline", |s| {
         standby(s);
         s.tablet = Tablet::Unauthorized;
+    }),
+    ("tablet-attached", |s| {
+        standby(s);
+        s.tablet = Tablet::Found { model: "TCL TAB A1 Plus".into(), installed: true };
+        s.apk = Some(std::path::PathBuf::from("dist/sidetab.apk"));
+    }),
+    ("tablet-app-missing", |s| {
+        standby(s);
+        s.tablet = Tablet::Found { model: "TCL TAB A1 Plus".into(), installed: false };
+        s.apk = Some(std::path::PathBuf::from("dist/sidetab.apk"));
     }),
     ("permissions", |s| {
         s.permissions = Some(Permissions { screen_recording: false, accessibility: false });
@@ -75,17 +86,20 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         standby(s);
         s.last_error = Some("Engine stopped (exit 1): address already in use (port 7878)".into());
     }),
+    ("advanced", |s| {
+        s.settings.advanced = true;
+    }),
 ];
 
 fn main() {
     rune::prewarm_gpu();
     rune::set_app_id("com.andresmarpz.sidetab");
     let spec = AppSpec::<State> {
-        min_size: Some((440.0, 480.0)),
+        min_size: Some((380.0, 420.0)),
         scenes: SCENES,
         setup: Some(build_setup),
         poll: Some(poll),
-        ..AppSpec::new("Sidetab", (440.0, 760.0), State::new, build_view)
+        ..AppSpec::new("Sidetab", (460.0, 560.0), State::new, build_view)
     };
     App::new(spec).on_quit(on_quit).run();
 }

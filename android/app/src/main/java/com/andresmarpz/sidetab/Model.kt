@@ -61,14 +61,63 @@ class StillRegion(
 /** Regions that the video frame or tile set with [ptsUs] replaces. */
 data class DirtyUpdate(val ptsUs: Long, val rects: List<PixelRect>)
 
+/** One paired computer as the host list and the switch overlay show it. */
+data class HostEntry(
+    val id: String,
+    val name: String,
+    val os: String,
+    val online: Boolean,
+    val transport: String,
+    val active: Boolean,
+    val connecting: Boolean,
+    val conflict: Boolean,
+)
+
+/** A computer found by NSD, or an address the user added, that is not paired yet. */
+data class AvailableEntry(
+    val key: String,
+    val name: String,
+    val os: String,
+    val detail: String,
+    val pairing: Boolean,
+)
+
+data class HostsState(
+    val paired: List<HostEntry>,
+    val available: List<AvailableEntry>,
+    val activeId: String?,
+)
+
+/** The numeric-comparison prompt for a manual pairing. */
+data class PairPrompt(
+    val hostId: String,
+    val name: String,
+    val os: String,
+    val code: String,
+    val transport: String,
+)
+
+/** A known host id answered with a different static key. */
+data class IdentityChange(val hostId: String, val name: String)
+
 /** Receives the decoded video pipeline's instructions. */
 interface FrameSink {
     fun onConfig(config: VideoConfig)
-    fun onFrame(data: ByteArray, ptsUs: Long, keyframe: Boolean)
+
+    /** [data] holds one Annex-B access unit from [offset] to [offset]+[length]. */
+    fun onFrame(data: ByteArray, offset: Int, length: Int, ptsUs: Long, keyframe: Boolean)
 
     /** One tile of a tiled stream. A single-decoder sink shows tile 0 only. */
-    fun onTile(data: ByteArray, ptsUs: Long, keyframe: Boolean, tileIndex: Int, tileMask: Int) {
-        if (tileIndex == 0) onFrame(data, ptsUs, keyframe)
+    fun onTile(
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+        ptsUs: Long,
+        keyframe: Boolean,
+        tileIndex: Int,
+        tileMask: Int,
+    ) {
+        if (tileIndex == 0) onFrame(data, offset, length, ptsUs, keyframe)
     }
 }
 

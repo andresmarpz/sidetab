@@ -1,42 +1,45 @@
 #!/usr/bin/env python3
-"""A tiny fake Sidetab host for testing the tablet app without the Mac engine.
+"""A tiny fake Sidetab host for testing the tablet without the Mac or Windows engine.
 
-Listens on a TCP port, reads HELLO, picks a stream mode from HELLO's `modes` the same way the
-real engine does (docs/protocol.md, "Stream mode selection"), generates (or loads) an Annex-B
-H.264 file at that size, sends CONFIG, then loops the file as FRAMEs at the stream rate. It
-splits access units on AUD NALs (type 9), drops the AUDs, starts every keyframe with SPS+PPS,
-and answers the tablet's PINGs. It also sends its own PINGs and reports the RTT it measures
-from the tablet's PONGs (reported as the minimum, because a blocking frame write can make a
-single sample look slow).
+It implements wire protocol v2 from docs/pairing.md: a P-256 handshake, AES-256-GCM framing,
+numeric-comparison pairing (automatic over loopback/USB, a stdin prompt otherwise), trusted
+clients and ACTIVATE/DEACTIVATED for several computers on one tablet. On top of that it speaks
+everything from docs/protocol.md: it picks a stream mode from HELLO, generates (or loads) an
+Annex-B H.264 file at that size, sends CONFIG, then loops the file as FRAME or TILE messages at
+the stream rate. `--stills` sends the optional pixel-exact PNG stills and DIRTY rectangles.
 
-Tiled streams: when the chosen mode has `tilesX`/`tilesY` (or `--tiles 2x2` is passed), one
-testsrc2 picture is cut into tiles with ffmpeg's crop filter, each tile is encoded on its own,
-and every pts goes out as a set of TILE messages (ascending index, shared mask, all tiles).
+Several fake hosts can run at once on different ports and identity directories, which is how
+the tablet's three-finger switching is tested:
 
-Lossless stills (`--stills`): a test picture with 1-px colored lines and 5x7 colored text, plus a
-ball that crosses it, at the exact stream size. The video shows it through H.264 4:2:0, then,
-after each region is quiet for 200 ms, the host sends STILL messages carrying the exact source
-pixels as PNG. DIRTY goes out before every video frame or set that changed. The screen should be
-pixel-identical to the source (base.png / rest.png in the printed temp directory) once a phase
-settles, and the ball must move with the video during the animated phase.
+    python3 -m venv .venv
+    .venv/bin/pip install cryptography
 
-It logs taps, drags, long presses (RIGHT_CLICK) and scrolls, so touch can be checked without
-a Mac.
+    # host A over USB: adb reverse tcp:7878 tcp:7878
+    .venv/bin/python tools/fakehost.py --port 7878 --name "Host A" --id-dir /tmp/host-a --stills
+    # host B over Wi-Fi: add 10.0.2.2:7880 in the tablet (debug intent), then Pair
+    .venv/bin/python tools/fakehost.py --port 7880 --name "Host B" --id-dir /tmp/host-b --stills
+
+    adb -s emulator-5554 reverse tcp:7878 tcp:7878
+    adb -s emulator-5554 shell am start -n com.andresmarpz.sidetab/.MainActivity \
+        --es addHost 10.0.2.2:7880 --ez pairHost true
+
+The identity directory holds `identity.key` (PKCS#8 PEM, mode 0600) and `trusted.json`, so a
+test can pair once and reconnect as a known device. Delete the directory to become a new
+computer. `--id` overrides the advertised id without changing the key, to test the tablet's
+"identity changed" handling. `--pair auto|prompt|reject` decides the host side; auto means
+loopback (USB) is accepted without a prompt and anything else asks on stdin, as the real
+engine's cable/desktop prompt does.
 
 The test pattern is made with ffmpeg (testsrc2) on first use and cached in the temp directory.
-Pass `--size WxH` to force a stream size, for example a size smaller than the tablet screen.
-
-Usage:
-
-    python3 tools/fakehost.py --port 7880
-    python3 tools/fakehost.py --port 7880 --size 1280x800
-    python3 tools/fakehost.py --port 7880 --tiles 2x2
-    python3 tools/fakehost.py --port 7880 --tiles 2x2 --then-size 1632x1088 --then-after 6
-    python3 tools/fakehost.py --port 7880 --delay-config 8
-    python3 tools/fakehost.py --port 7880 --stills
-    adb reverse tcp:7878 tcp:7880
+Pass `--size WxH` to force a stream size, for example one smaller than the tablet screen.
+Taps, drags, long presses, scrolls, PINGs and ACTIVATE transitions are logged, so touch and
+switching can be checked without a real computer.
 """
 import argparse
+import base64
+import hashlib
+import hmac
+import ipaddress
 import json
 import math
 import os
@@ -47,30 +50,193 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zlib
 
+try:
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
+except ImportError:
+    sys.exit(
+        "fakehost.py needs the `cryptography` package. Create a venv:\n"
+        "  python3 -m venv .venv && .venv/bin/pip install cryptography\n"
+        "then run it with .venv/bin/python tools/fakehost.py ..."
+    )
+
 HELLO, POINTER, SCROLL, RIGHT_CLICK, KEYFRAME_REQUEST, PING, PONG = 1, 2, 3, 4, 5, 6, 7
+ACTIVATE = 0x08
+CLIENT_HELLO, PAIR_REQUEST, PAIR_CONFIRM = 0x10, 0x11, 0x12
 CONFIG, FRAME, TILE, STILL, DIRTY, HOST_PONG, BYE, HOST_PING = 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88
+DEACTIVATED, HOST_HELLO, PAIR_RESULT = 0x89, 0x90, 0x91
 
 STILL_BLOCK = 64
 STILL_FORMAT_PNG = 1
-STILL_VERSION = 2
+STILL_VERSION = 3
+GCM_TAG = 16
 
 
-def recv_exact(sock, size, buffer):
-    """Reads size bytes, keeping partial data across timeouts in `buffer` (a list)."""
-    while len(buffer[0]) < size:
-        chunk = sock.recv(65536)
+def recv_exact(sock, size):
+    buffer = bytearray()
+    while len(buffer) < size:
+        chunk = sock.recv(size - len(buffer))
         if not chunk:
             raise EOFError("connection closed")
-        buffer[0] += chunk
-    data, buffer[0] = buffer[0][:size], buffer[0][size:]
-    return data
+        buffer += chunk
+    return bytes(buffer)
 
 
-def send(sock, kind, payload=b""):
+def send_plain(sock, kind, payload=b""):
     sock.sendall(struct.pack(">BI", kind, len(payload)) + payload)
+
+
+def recv_plain(sock):
+    header = recv_exact(sock, 5)
+    kind, length = struct.unpack(">BI", header)
+    return kind, recv_exact(sock, length), header
+
+
+def hkdf_expand(prk, info, length):
+    return HKDFExpand(algorithm=hashes.SHA256(), length=length, info=info).derive(prk)
+
+
+def b64(data):
+    return base64.b64encode(data).decode()
+
+
+def unb64(text):
+    return base64.b64decode(text)
+
+
+def code_from(prk):
+    value = struct.unpack(">I", hkdf_expand(prk, b"sidetab v2 pair code", 4))[0]
+    code = value % 1_000_000
+    return "%03d %03d" % (code // 1000, code % 1000)
+
+
+class Identity:
+    """The host's long-term P-256 key, kept in the identity directory as PKCS#8 PEM."""
+
+    def __init__(self, directory, advertised_id=None):
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, "identity.key")
+        if os.path.exists(path):
+            with open(path, "rb") as handle:
+                self.private = serialization.load_pem_private_key(handle.read(), password=None)
+        else:
+            self.private = ec.generate_private_key(ec.SECP256R1())
+            payload = self.private.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+            temporary = path + ".tmp"
+            handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(handle, "wb") as out:
+                out.write(payload)
+            os.replace(temporary, path)
+        self.public = self.private.public_key()
+        self.public_bytes = self.public.public_bytes(
+            serialization.Encoding.X962,
+            serialization.PublicFormat.UncompressedPoint,
+        )
+        self.public_b64 = b64(self.public_bytes)
+        self.id = advertised_id or hashlib.sha256(self.public_bytes).digest()[:16].hex()
+
+    def ephemeral(self):
+        key = ec.generate_private_key(ec.SECP256R1())
+        encoded = key.public_key().public_bytes(
+            serialization.Encoding.X962,
+            serialization.PublicFormat.UncompressedPoint,
+        )
+        return key, b64(encoded)
+
+
+class TrustedStore:
+    def __init__(self, directory):
+        self.path = os.path.join(directory, "trusted.json")
+        self.lock = threading.Lock()
+        self.clients = []
+        if os.path.exists(self.path):
+            try:
+                with open(self.path) as handle:
+                    self.clients = json.load(handle).get("clients", [])
+            except (OSError, ValueError):
+                self.clients = []
+
+    def find(self, client_id):
+        with self.lock:
+            for client in self.clients:
+                if client.get("id") == client_id:
+                    return client
+            return None
+
+    def has(self, client_id, public_key_b64):
+        client = self.find(client_id)
+        return client is not None and client.get("publicKey") == public_key_b64
+
+    def add(self, client_id, name, public_key_b64):
+        with self.lock:
+            now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            existing = next((c for c in self.clients if c.get("id") == client_id), None)
+            if existing is None:
+                self.clients.append({
+                    "id": client_id,
+                    "name": name,
+                    "publicKey": public_key_b64,
+                    "pairedAt": now,
+                    "lastSeen": now,
+                })
+            else:
+                existing.update({"name": name, "publicKey": public_key_b64, "lastSeen": now})
+            self.save()
+
+    def touch(self, client_id):
+        with self.lock:
+            client = next((c for c in self.clients if c.get("id") == client_id), None)
+            if client is not None:
+                client["lastSeen"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                self.save()
+
+    def save(self):
+        payload = json.dumps({"clients": self.clients}, indent=2).encode()
+        temporary = self.path + ".tmp"
+        handle = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(handle, "wb") as out:
+            out.write(payload)
+        os.replace(temporary, self.path)
+
+
+class FrameLink:
+    """The encrypted record layer for one client: per-direction u64 counters."""
+
+    def __init__(self, sock, client_to_host, host_to_client):
+        self.sock = sock
+        self.encrypt = AESGCM(host_to_client)
+        self.decrypt = AESGCM(client_to_host)
+        self.send_counter = 0
+        self.receive_counter = 0
+        self.lock = threading.Lock()
+
+    def send(self, kind, payload=b""):
+        with self.lock:
+            header = struct.pack(">BI", kind, len(payload) + GCM_TAG)
+            nonce = b"\x00\x00\x00\x00" + struct.pack(">Q", self.send_counter)
+            self.send_counter += 1
+            ciphertext = self.encrypt.encrypt(nonce, payload, header)
+            self.sock.sendall(header + ciphertext)
+
+    def recv(self):
+        header = recv_exact(self.sock, 5)
+        kind, length = struct.unpack(">BI", header)
+        if length < GCM_TAG or length > 64 * 1024 * 1024:
+            raise ValueError("bad frame length %d" % length)
+        ciphertext = recv_exact(self.sock, length)
+        nonce = b"\x00\x00\x00\x00" + struct.pack(">Q", self.receive_counter)
+        self.receive_counter += 1
+        return kind, self.decrypt.decrypt(nonce, ciphertext, header)
 
 
 def nal_units(data):
@@ -239,22 +405,23 @@ def ensure_tile_streams(ffmpeg, width, height, fps, tiles_x, tiles_y, seconds=3)
     return [load_aus(path) for path in paths]
 
 
-def load_stream(args, cache, ffmpeg, width, height, fps, tiles_x, tiles_y):
-    if args.file:
-        key = ("file", args.file)
+def load_stream(args, cache, cache_lock, ffmpeg, width, height, fps, tiles_x, tiles_y):
+    with cache_lock:
+        if args.file:
+            key = ("file", args.file)
+            if key not in cache:
+                cache[key] = [load_aus(args.file)]
+            return cache[key]
+        if tiles_x * tiles_y > 1:
+            key = ("tiles", width, height, fps, tiles_x, tiles_y)
+            if key not in cache:
+                cache[key] = ensure_tile_streams(ffmpeg, width, height, fps, tiles_x, tiles_y)
+            return cache[key]
+        key = (width, height, fps)
         if key not in cache:
-            cache[key] = [load_aus(args.file)]
+            path = ensure_stream(ffmpeg, width, height, fps)
+            cache[key] = [load_aus(path)]
         return cache[key]
-    if tiles_x * tiles_y > 1:
-        key = ("tiles", width, height, fps, tiles_x, tiles_y)
-        if key not in cache:
-            cache[key] = ensure_tile_streams(ffmpeg, width, height, fps, tiles_x, tiles_y)
-        return cache[key]
-    key = (width, height, fps)
-    if key not in cache:
-        path = ensure_stream(ffmpeg, width, height, fps)
-        cache[key] = [load_aus(path)]
-    return cache[key]
 
 
 # --- lossless stills test source ---
@@ -262,7 +429,8 @@ def load_stream(args, cache, ffmpeg, width, height, fps, tiles_x, tiles_y):
 # The picture is drawn here, in plain Python, so the PNGs sent as STILL carry the exact pixels
 # the screen must end up with. The video is encoded from the same PNGs, with the ball overlaid
 # by ffmpeg at the same integer positions, so the only difference the tablet sees between the
-# video and the stills is what H.264 4:2:0 does to the colors.
+# video and the stills is what H.264 4:2:0 does to the colors. The host name is drawn into the
+# picture so two fake hosts are distinguishable on screen and in a pixel comparison.
 
 FONT = {
     "A": (".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#"),
@@ -347,7 +515,7 @@ def draw_text(buffer, width, height, x, y, text, color, scale=1):
     return cursor
 
 
-def render_pattern(width, height):
+def render_pattern(width, height, label):
     """White page, 1-px saturated lines, fine colored text and small saturated shapes."""
     buffer = bytearray(b"\xff" * (width * height * 3))
     colors = [
@@ -363,6 +531,13 @@ def render_pattern(width, height):
 
     fill_rect(buffer, width, height, 0, 0, width, 46, (16, 42, 120))
     draw_text(buffer, width, height, 18, 12, "SIDETAB STILL TEST", (255, 255, 255), 3)
+    if label:
+        text = label.upper()[:28]
+        text_width = len(text) * 12
+        draw_text(
+            buffer, width, height,
+            max(20, width - text_width - 24), 16, text, (255, 255, 255), 2,
+        )
     draw_text(buffer, width, height, 18, 56, "PIXEL EXACT 1PX TEXT ABC 0123", (200, 0, 0))
     draw_text(buffer, width, height, 18, 72, "COLORED GLYPHS M W 8 9 !?", (0, 130, 0))
     draw_text(buffer, width, height, 18, 88, "H264 420 BLURS THE THIN COLORS", (0, 0, 200))
@@ -511,16 +686,14 @@ def encode_ball_overlay(ffmpeg, background, ball, fps, frames, path, positions, 
     return path
 
 
-def ensure_stills_source(ffmpeg, width, height, fps, tiles_x, tiles_y):
-    """Builds (or reuses) the stills test source.
-
-    Returns directory, base pixels, ball pixels, ball positions, phase frame counts and
-    streams[phase][tile] lists of access units. Phases are base, anim, rest.
-    """
+def ensure_stills_source(ffmpeg, width, height, fps, tiles_x, tiles_y, label):
+    """Builds (or reuses) the stills test source. Returns directory, base, ball, positions,
+    phase frame counts and streams[phase][tile] lists of access units."""
+    safe_label = "".join(c if c.isalnum() else "-" for c in label.lower())[:24] or "host"
     directory = os.path.join(
         tempfile.gettempdir(),
-        "sidetab-stills-v%d-%dx%d-%d-%dx%d"
-        % (STILL_VERSION, width, height, fps, tiles_x, tiles_y),
+        "sidetab-stills-v%d-%dx%d-%d-%dx%d-%s"
+        % (STILL_VERSION, width, height, fps, tiles_x, tiles_y, safe_label),
     )
     os.makedirs(directory, exist_ok=True)
     base_path = os.path.join(directory, "base.png")
@@ -528,7 +701,7 @@ def ensure_stills_source(ffmpeg, width, height, fps, tiles_x, tiles_y):
     rest_path = os.path.join(directory, "rest.png")
     marker = os.path.join(directory, "done")
 
-    base = render_pattern(width, height)
+    base = render_pattern(width, height, label)
     ball = ball_image()
     if os.path.exists(marker):
         with open(marker) as handle:
@@ -601,10 +774,19 @@ class StillsSender:
         self.keyframe_pending = False
         self.last_phase_name = None
 
+    def reset(self):
+        self.phase = 0
+        self.index = 0
+        self.last_ball = None
+        self.full_dirty = True
+        self.keyframe_pending = True
+        self.last_phase_name = None
+        self.settled = [[False] * self.blocks_x for _ in range(self.blocks_y)]
+
     def request_keyframe(self):
         self.keyframe_pending = True
 
-    def tick(self, conn, now, pts):
+    def tick(self, link, now, pts):
         frames = self.phases[self.phase]
         name = ("base", "anim", "rest")[self.phase]
         if name != self.last_phase_name:
@@ -633,7 +815,7 @@ class StillsSender:
             if ball is not None and ball != self.last_ball:
                 dirty.append(self.block_rect(*ball))
         if dirty:
-            self.send_dirty(conn, pts, dirty)
+            self.send_dirty(link, pts, dirty)
             for rect in dirty:
                 self.mark(rect, now)
         self.full_dirty = False
@@ -649,15 +831,15 @@ class StillsSender:
                 payload, is_keyframe = stream[min(index, len(stream) - 1)]
                 if tile == 0 and is_keyframe:
                     self.keyframes += 1
-                send(conn, TILE, struct.pack(">QBBB", pts, 1 if is_keyframe else 0, tile, mask) + payload)
+                link.send(TILE, struct.pack(">QBBB", pts, 1 if is_keyframe else 0, tile, mask) + payload)
         else:
             stream = tile_streams[0]
             payload, is_keyframe = stream[min(index, len(stream) - 1)]
             if is_keyframe:
                 self.keyframes += 1
-            send(conn, FRAME, struct.pack(">QB", pts, 1 if is_keyframe else 0) + payload)
+            link.send(FRAME, struct.pack(">QB", pts, 1 if is_keyframe else 0) + payload)
 
-        self.send_stills(conn, now, pts, ball)
+        self.send_stills(link, now, pts, ball)
         self.index += 1
         if self.index >= frames:
             self.index = 0
@@ -679,14 +861,14 @@ class StillsSender:
                 self.last_change[block_y][block_x] = now
                 self.settled[block_y][block_x] = False
 
-    def send_dirty(self, conn, pts, rects):
+    def send_dirty(self, link, pts, rects):
         payload = struct.pack(">QH", pts, len(rects))
         for rect in rects:
             payload += struct.pack(">HHHH", *rect)
-        send(conn, DIRTY, payload)
+        link.send(DIRTY, payload)
         self.dirty_sent += 1
 
-    def send_stills(self, conn, now, pts, ball):
+    def send_stills(self, link, now, pts, ball):
         for block_y in range(self.blocks_y):
             block_x = 0
             while block_x < self.blocks_x:
@@ -706,7 +888,7 @@ class StillsSender:
                 rect = self.row_run(start, block_x, block_y)
                 if rect is None:
                     continue
-                self.send_still(conn, pts, ball, rect)
+                self.send_still(link, pts, ball, rect)
                 for column in range(start, block_x):
                     self.settled[block_y][column] = True
 
@@ -719,7 +901,7 @@ class StillsSender:
             return None
         return (left, top, right - left, bottom - top)
 
-    def send_still(self, conn, pts, ball, rect):
+    def send_still(self, link, pts, ball, rect):
         x, y, width, height = rect
         image = bytearray(width * height * 3)
         stride = self.width * 3
@@ -728,8 +910,7 @@ class StillsSender:
             image[row * width * 3:(row + 1) * width * 3] = self.base[source:source + width * 3]
         if ball is not None:
             paste_ball_into(image, rect, self.ball, ball[0], ball[1])
-        send(
-            conn,
+        link.send(
             STILL,
             struct.pack(">QHHHHB", pts, x, y, width, height, STILL_FORMAT_PNG) +
             png_bytes(width, height, image),
@@ -737,196 +918,566 @@ class StillsSender:
         self.stills_sent += 1
 
 
+class StreamSession:
+    """Everything needed to stream to one client at the size chosen from its HELLO."""
 
-def serve_client(conn, args, cache, ffmpeg):
-    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    conn.settimeout(10)
-    inbox = [b""]
-    kind, length = struct.unpack(">BI", recv_exact(conn, 5, inbox))
-    hello = json.loads(recv_exact(conn, length, inbox).decode())
-    if kind != HELLO:
-        raise ValueError("first message was not HELLO (0x%02x)" % kind)
-    print("HELLO", hello, flush=True)
-
-    if args.size:
-        width, height, fps, tiles_x, tiles_y = parse_size(args.size, args.fps, hello)
-    else:
-        width, height, fps, tiles_x, tiles_y = choose_stream(hello, args.prefer, args.fps)
-    if args.tiles:
-        tiles_x, tiles_y = parse_tiles(args.tiles)
-    tiled = tiles_x * tiles_y > 1
-    if tiled and args.file:
-        raise SystemExit("--file does not work with tiles")
-    print(
-        "stream %dx%d @ %d fps tiles %dx%d (prefer=%s desired=%d)"
-        % (width, height, fps, tiles_x, tiles_y, args.prefer, args.fps),
-        flush=True,
-    )
-
-    sender = None
-    if args.stills:
-        directory, base, ball, positions, frames, still_streams = ensure_stills_source(
-            ffmpeg, width, height, fps, tiles_x, tiles_y
+    def __init__(self, connection, hello):
+        self.connection = connection
+        self.hello = hello
+        args = connection.server.args
+        if args.size:
+            self.width, self.height, self.fps, self.tiles_x, self.tiles_y = parse_size(
+                args.size, args.fps, hello
+            )
+        else:
+            self.width, self.height, self.fps, self.tiles_x, self.tiles_y = choose_stream(
+                hello, args.prefer, args.fps
+            )
+        if args.tiles:
+            self.tiles_x, self.tiles_y = parse_tiles(args.tiles)
+        self.tiled = self.tiles_x * self.tiles_y > 1
+        if self.tiled and args.file:
+            raise SystemExit("--file does not work with tiles")
+        print(
+            "stream %dx%d @ %d fps tiles %dx%d (prefer=%s desired=%d)"
+            % (self.width, self.height, self.fps, self.tiles_x, self.tiles_y, args.prefer, args.fps),
+            flush=True,
         )
-        sender = StillsSender(
-            width, height, frames, base, ball, positions, still_streams, tiled
-        )
-        print("stills source %s" % directory, flush=True)
-        streams = still_streams[0]
-    else:
-        streams = load_stream(args, cache, ffmpeg, width, height, fps, tiles_x, tiles_y)
-    if not streams or not streams[0]:
-        raise ValueError("no access units for %dx%d" % (width, height))
-    if tiled:
-        lengths = {len(stream) for stream in streams}
-        if len(lengths) != 1:
-            raise ValueError("tiles have different lengths: %s" % sorted(lengths))
-        print("tile %dx%d" % tile_grid(width, height, tiles_x, tiles_y), flush=True)
-    count = len(streams[0])
-    mask = (1 << len(streams)) - 1
-    if args.delay_config > 0:
-        # A slow engine start: nothing goes out between HELLO and CONFIG until this elapses.
-        print("delaying CONFIG by %.1fs" % args.delay_config, flush=True)
-        time.sleep(args.delay_config)
+        self.stills = None
+        if args.stills:
+            directory, base, ball, positions, frames, still_streams = ensure_stills_source(
+                args.ffmpeg, self.width, self.height, self.fps, self.tiles_x, self.tiles_y,
+                args.label or args.name,
+            )
+            self.stills = StillsSender(
+                self.width, self.height, frames, base, ball, positions, still_streams, self.tiled
+            )
+            print("stills source %s" % directory, flush=True)
+            self.streams = still_streams[0]
+        else:
+            self.streams = load_stream(
+                args, connection.server.stream_cache, connection.server.cache_lock,
+                args.ffmpeg, self.width, self.height, self.fps, self.tiles_x, self.tiles_y,
+            )
+        if not self.streams or not self.streams[0]:
+            raise ValueError("no access units for %dx%d" % (self.width, self.height))
+        if self.tiled:
+            lengths = {len(stream) for stream in self.streams}
+            if len(lengths) != 1:
+                raise ValueError("tiles have different lengths: %s" % sorted(lengths))
+            print("tile %dx%d" % tile_grid(self.width, self.height, self.tiles_x, self.tiles_y), flush=True)
+        self.mask = (1 << len(self.streams)) - 1
+        self.index = 0
+        self.pace_start = time.time()
+        self.pace_sent = 0
+        self.started = time.time()
+        self.switched = False
+        self.sent = 0
+        self.keyframes = 0
+        self.last_report = time.time()
+        self.last_ping = 0.0
+        self.rtts = []
 
-    config = {
-        "protocol": 1,
-        "codec": "h264",
-        "widthPx": width,
-        "heightPx": height,
-        "fps": fps,
-        "host": "fakehost",
-    }
-    if tiled:
-        config["tilesX"] = tiles_x
-        config["tilesY"] = tiles_y
-    send(conn, CONFIG, json.dumps(config).encode())
-    print("CONFIG", config, flush=True)
+    def config(self):
+        config = {
+            "protocol": 2,
+            "codec": "h264",
+            "widthPx": self.width,
+            "heightPx": self.height,
+            "fps": self.fps,
+            "host": self.connection.server.args.name,
+        }
+        if self.tiled:
+            config["tilesX"] = self.tiles_x
+            config["tilesY"] = self.tiles_y
+        return config
 
-    conn.settimeout(None)
-    index, start, sent, keyframes, last_report = 0, time.time(), 0, 0, time.time()
-    pace_start, pace_sent = start, 0
-    last_ping, rtts = 0.0, []
-    dead = None
-    deadline = start + args.seconds if args.seconds > 0 else None
-    received = 0
-    moves = 0
-    switched = False
+    def activate(self, link):
+        if self.connection.server.args.delay_config > 0:
+            time.sleep(self.connection.server.args.delay_config)
+        if self.stills is not None:
+            self.stills.reset()
+        self.index = 0
+        self.pace_sent = 0
+        self.pace_start = time.time()
+        self.started = time.time()
+        self.switched = False
+        self.sent = 0
+        self.keyframes = 0
+        self.last_report = time.time()
+        link.send(CONFIG, json.dumps(self.config()).encode())
+        print("CONFIG", self.config(), flush=True)
 
-    while deadline is None or time.time() < deadline:
-        now = time.time()
-        if args.then_size and not switched and now - start >= args.then_after:
-            switched = True
-            width, height, fps, tiles_x, tiles_y = parse_size(args.then_size, args.fps, hello)
+    def tick(self, link, now):
+        args = self.connection.server.args
+        if args.then_size and not self.switched and now - self.started >= args.then_after:
+            self.switched = True
+            self.width, self.height, self.fps, self.tiles_x, self.tiles_y = parse_size(
+                args.then_size, args.fps, self.hello
+            )
             if args.then_tiles:
-                tiles_x, tiles_y = parse_tiles(args.then_tiles)
-            tiled = tiles_x * tiles_y > 1
-            streams = load_stream(args, cache, ffmpeg, width, height, fps, tiles_x, tiles_y)
-            count = len(streams[0])
-            mask = (1 << len(streams)) - 1
-            config = {
-                "protocol": 1,
-                "codec": "h264",
-                "widthPx": width,
-                "heightPx": height,
-                "fps": fps,
-                "host": "fakehost",
-            }
-            if tiled:
-                config["tilesX"] = tiles_x
-                config["tilesY"] = tiles_y
-            send(conn, CONFIG, json.dumps(config).encode())
-            print("CONFIG again", config, flush=True)
-            index, pace_sent, pace_start = 0, 0, time.time()
-        due = pace_start + pace_sent / fps
-        if time.time() < due:
-            wait = min(due - time.time(), 0.005)
-            if wait > 0:
-                time.sleep(wait)
-        if time.time() >= due:
-            pts = int(pace_sent * 1_000_000 / fps)
-            if sender is not None:
-                sender.tick(conn, time.time(), pts)
-                keyframes = sender.keyframes
-            else:
-                keyframe = streams[0][index][1]
-                if tiled:
-                    for tile, stream in enumerate(streams):
-                        payload, keyframe = stream[index]
-                        header = struct.pack(">QBBB", pts, 1 if keyframe else 0, tile, mask)
-                        send(conn, TILE, header + payload)
-                    if index == 0:
-                        print("first TILE set: tiles=%d bytes=%d"
-                              % (len(streams), sum(len(s[index][0]) for s in streams)), flush=True)
-                else:
-                    payload, keyframe = streams[0][index]
-                    send(conn, FRAME, struct.pack(">QB", pts, 1 if keyframe else 0) + payload)
-                    if index == 0:
-                        print("first FRAME: keyframe=%s bytes=%d" % (keyframe, len(payload)), flush=True)
-                index = (index + 1) % count
-                if keyframe:
-                    keyframes += 1
-            sent += 1
-            pace_sent += 1
+                self.tiles_x, self.tiles_y = parse_tiles(args.then_tiles)
+            self.tiled = self.tiles_x * self.tiles_y > 1
+            self.streams = load_stream(
+                args, self.connection.server.stream_cache, self.connection.server.cache_lock,
+                args.ffmpeg, self.width, self.height, self.fps, self.tiles_x, self.tiles_y,
+            )
+            self.mask = (1 << len(self.streams)) - 1
+            self.index = 0
+            self.pace_sent = 0
+            self.pace_start = time.time()
+            link.send(CONFIG, json.dumps(self.config()).encode())
+            print("CONFIG again", self.config(), flush=True)
+        due = self.pace_start + self.pace_sent / self.fps
+        if now < due:
+            return due - now
+        pts = int(self.pace_sent * 1_000_000 / self.fps)
+        if self.stills is not None:
+            self.stills.tick(link, now, pts)
+            self.keyframes = self.stills.keyframes
+        elif self.tiled:
+            for tile, stream in enumerate(self.streams):
+                payload, keyframe = stream[self.index]
+                header = struct.pack(">QBBB", pts, 1 if keyframe else 0, tile, self.mask)
+                link.send(TILE, header + payload)
+            if self.index == 0:
+                print(
+                    "first TILE set: tiles=%d bytes=%d"
+                    % (len(self.streams), sum(len(s[self.index][0]) for s in self.streams)),
+                    flush=True,
+                )
+            self.index = (self.index + 1) % len(self.streams[0])
+            if keyframe:
+                self.keyframes += 1
+        else:
+            payload, keyframe = self.streams[0][self.index]
+            link.send(FRAME, struct.pack(">QB", pts, 1 if keyframe else 0) + payload)
+            if self.index == 0:
+                print("first FRAME: keyframe=%s bytes=%d" % (keyframe, len(payload)), flush=True)
+            self.index = (self.index + 1) % len(self.streams[0])
+            if keyframe:
+                self.keyframes += 1
+        self.sent += 1
+        self.pace_sent += 1
+        return 0.0
 
-        if now - last_ping >= 1.0:
-            last_ping = now
-            ping_at = time.time()
-            send(conn, HOST_PING, struct.pack(">Q", int(ping_at * 1e6)))
+    def report(self, now):
+        if now - self.last_report < 1.0:
+            return
+        self.last_report = now
+        elapsed = now - self.started
+        rtt = ("%.1f ms" % (min(self.rtts[-10:]) / 1000.0)) if self.rtts else "n/a"
+        line = "sent=%d keyframes=%d fps=%.1f rtt=%s" % (
+            self.sent, self.keyframes, self.sent / max(elapsed, 0.001), rtt,
+        )
+        if self.stills is not None:
+            line += " stills=%d dirty=%d" % (self.stills.stills_sent, self.stills.dirty_sent)
+        print(line, flush=True)
 
-        readable, _, _ = select.select([conn], [], [], 0)
-        if not readable:
-            continue
+
+class ClientConnection(threading.Thread):
+    def __init__(self, server, sock, peer):
+        super().__init__(daemon=True)
+        self.server = server
+        self.sock = sock
+        self.peer = peer
+        self.peer_loopback = ipaddress.ip_address(peer[0].split("%")[0]).is_loopback
+        self.client_id = None
+        self.client_name = "tablet"
+        self.client_public = None
+        self.link = None
+        self.stream = None
+        self.active = False
+        self.closed = False
+        self.moves = 0
+        self.received = 0
+
+    def log(self, message):
+        print("[%s] %s" % (self.server.args.name, message), flush=True)
+
+    def run(self):
         try:
-            kind, length = struct.unpack(">BI", recv_exact(conn, 5, inbox))
-            payload = recv_exact(conn, length, inbox)
-        except (socket.timeout, BlockingIOError):
-            continue
-        except EOFError:
-            dead = "tablet closed the connection"
-            break
-        received += 1
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.sock.settimeout(15)
+            self.handshake()
+        except (EOFError, OSError, ValueError) as error:
+            if not self.closed:
+                self.log("client error: %s" % error)
+        finally:
+            self.closed = True
+            self.server.client_gone(self)
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+
+    def handshake(self):
+        kind, payload, _ = recv_plain(self.sock)
+        if kind != CLIENT_HELLO:
+            raise ValueError("first message was not CLIENT_HELLO (0x%02x)" % kind)
+        hello = json.loads(payload.decode())
+        if int(hello.get("protocol", 0)) != 2:
+            raise ValueError("client speaks protocol %s" % hello.get("protocol"))
+        self.client_id = str(hello.get("id", "")).lower()
+        self.client_name = str(hello.get("name", "tablet"))
+        self.client_public = unb64(hello["publicKey"])
+        digest = hashlib.sha256(self.client_public).digest()[:16].hex()
+        if len(self.client_public) != 65 or self.client_public[0] != 4 or self.client_id != digest:
+            raise ValueError("bad client id or public key")
+        client_ephemeral = ec.EllipticCurvePublicKey.from_encoded_point(
+            ec.SECP256R1(), unb64(hello["ephemeral"])
+        )
+        edge = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), self.client_public)
+        ephemeral, ephemeral_b64 = self.server.identity.ephemeral()
+        known = self.server.trusted.has(self.client_id, b64(self.client_public))
+        host_hello = {
+            "protocol": 2,
+            "id": self.server.identity.id,
+            "name": self.server.args.name,
+            "os": self.server.args.os,
+            "publicKey": self.server.identity.public_b64,
+            "ephemeral": ephemeral_b64,
+            "nonce": b64(os.urandom(16)),
+            "known": known,
+        }
+        host_payload = json.dumps(host_hello).encode()
+        send_plain(self.sock, HOST_HELLO, host_payload)
+        dh1 = ephemeral.exchange(ec.ECDH(), client_ephemeral)
+        dh2 = ephemeral.exchange(ec.ECDH(), edge)
+        dh3 = self.server.identity.private.exchange(ec.ECDH(), client_ephemeral)
+        transcript = hashlib.sha256(payload + host_payload).digest()
+        prk = hmac.new(transcript, dh1 + dh2 + dh3, hashlib.sha256).digest()
+        client_to_host = hkdf_expand(prk, b"sidetab v2 client to host", 32)
+        host_to_client = hkdf_expand(prk, b"sidetab v2 host to client", 32)
+        code = code_from(prk)
+        self.link = FrameLink(self.sock, client_to_host, host_to_client)
+        self.log("CLIENT_HELLO id=%s name=%s known=%s transport=%s code=%s"
+                 % (self.client_id, self.client_name, known,
+                    "usb" if self.peer_loopback else "wifi", code))
+        self.sock.settimeout(70)
+        if not known:
+            self.pair(code)
+            if self.closed:
+                return
+        self.sock.settimeout(None)
+        kind, payload = self.link.recv()
+        if kind == PAIR_REQUEST:
+            # The tablet lost its record while this host still trusts the client.
+            self.pair(code, host_accept=True, already_requested=True)
+        elif kind == HELLO:
+            self.start_session(json.loads(payload.decode()))
+        elif kind in (PING, PONG):
+            kind, payload = self.link.recv()
+            if kind != HELLO:
+                self.bye("expected HELLO")
+                return
+            self.start_session(json.loads(payload.decode()))
+        else:
+            self.bye("not paired")
+
+    def ask_pair(self, code):
+        args = self.server.args
+        if args.pair == "reject":
+            return False
+        if args.pair == "prompt" or not self.peer_loopback:
+            if not self.server.pairing_lock.acquire(timeout=65):
+                return False
+            try:
+                answer = input(
+                    "Pair with %s (%s)? Code %s [y/N] "
+                    % (self.client_name, self.client_id[:8], code)
+                )
+                return answer.strip().lower() in ("y", "yes")
+            except EOFError:
+                return False
+            finally:
+                self.server.pairing_lock.release()
+        return True
+
+    def pair(self, code, host_accept=None, already_requested=False):
+        """Returns with both sides having answered, or closes the connection."""
+        if not already_requested:
+            kind, payload = self.expect_pair_request()
+            if kind is None:
+                return
+        if host_accept is None:
+            host_accept = self.ask_pair(code)
+        transport = "usb" if self.peer_loopback else "wifi"
+        auto = self.server.args.pair == "auto" and self.peer_loopback
+        self.log(
+            '{"event":"pairRequest","id":"%s","name":"%s","code":"%s","transport":"%s","auto":%s}'
+            % (self.client_id, self.client_name, code, transport,
+               "true" if auto else "false")
+        )
+        if not host_accept:
+            self.link.send(
+                PAIR_RESULT,
+                json.dumps({"accept": False, "reason": "declined on the computer"}).encode(),
+            )
+            self.log(
+                '{"event":"pairDone","id":"%s","name":"%s","accept":false,"reason":"declined on the computer"}'
+                % (self.client_id, self.client_name)
+            )
+            self.bye("declined on the computer")
+            return
+        # Answer the tablet's request (the host side of the numeric comparison).
+        client_accept = None
+        while client_accept is None:
+            kind, payload = self.link.recv()
+            if kind == PAIR_CONFIRM:
+                try:
+                    client_accept = bool(json.loads(payload.decode()).get("accept", False))
+                except ValueError:
+                    client_accept = False
+            elif kind == PING:
+                self.link.send(HOST_PONG, payload)
+            elif kind == PONG:
+                pass
+            elif kind == PAIR_REQUEST:
+                continue
+            else:
+                self.bye("not paired")
+                return
+        accept = bool(host_accept and client_accept)
+        reason = "" if accept else ("declined on the computer" if not host_accept else "declined on the tablet")
+        self.link.send(PAIR_RESULT, json.dumps({"accept": accept, "reason": reason}).encode())
+        self.log(
+            '{"event":"pairDone","id":"%s","name":"%s","accept":%s,"reason":"%s"}'
+            % (self.client_id, self.client_name, "true" if accept else "false", reason)
+        )
+        if not accept:
+            self.bye(reason)
+            return
+        self.server.trusted.add(self.client_id, self.client_name, b64(self.client_public))
+        self.server.trusted.touch(self.client_id)
+        self.log('{"event":"paired","id":"%s","name":"%s"}' % (self.client_id, self.client_name))
+
+    def expect_pair_request(self):
+        while True:
+            kind, payload = self.link.recv()
+            if kind == PAIR_REQUEST:
+                return kind, payload
+            if kind == PING:
+                self.link.send(HOST_PONG, payload)
+                continue
+            if kind == PONG:
+                continue
+            self.bye("not paired")
+            return None, None
+
+    def start_session(self, hello):
+        if int(hello.get("protocol", 0)) != 2:
+            self.bye("bad protocol")
+            return
+        self.server.trusted.touch(self.client_id)
+        self.server.register(self)
+        self.stream = StreamSession(self, hello)
+        self.active = bool(hello.get("active", False))
+        self.log(
+            "HELLO active=%s modes=%d stills=%s"
+            % (self.active, len(hello.get("modes") or []), hello.get("stills"))
+        )
+        if self.active:
+            self.server.set_active(self)
+            self.stream.activate(self.link)
+        self.loop()
+
+    def activate(self, on):
+        if on:
+            if self.server.set_active(self):
+                self.stream.activate(self.link)
+                self.active = True
+                self.log("ACTIVATE true")
+            else:
+                self.bye("busy")
+        else:
+            if self.server.clear_active(self):
+                self.active = False
+                self.log("ACTIVATE false")
+
+    def activate_stream(self):
+        self.stream.activate(self.link)
+
+    def loop(self):
+        args = self.server.args
+        deadline = time.time() + args.seconds if args.seconds > 0 else None
+        start = time.time()
+        try:
+            while not self.closed:
+                now = time.time()
+                if deadline is not None and now >= deadline:
+                    self.bye("fake host done")
+                    return
+                wait = 0.05
+                if self.active and self.stream is not None:
+                    due = self.stream.pace_start + self.stream.pace_sent / self.stream.fps
+                    wait = max(0.0, min(due - now, 0.02))
+                readable, _, _ = select.select([self.sock], [], [], wait)
+                if readable:
+                    kind, payload = self.link.recv()
+                    self.handle(kind, payload)
+                    continue
+                now = time.time()
+                if self.active and self.stream is not None:
+                    self.stream.tick(self.link, now)
+                    self.stream.report(now)
+                if now - self.stream.last_ping >= 1.0:
+                    self.stream.last_ping = now
+                    self.link.send(HOST_PING, struct.pack(">Q", int(now * 1e6)))
+        except (EOFError, OSError, ValueError) as error:
+            if not self.closed:
+                self.log("closed: %s" % error)
+
+    def handle(self, kind, payload):
+        self.received += 1
         if kind == PING:
-            send(conn, HOST_PONG, payload)
+            self.link.send(HOST_PONG, payload)
         elif kind == PONG:
-            echoed = struct.unpack(">Q", payload[:8])[0]
-            rtts.append(time.time() * 1e6 - echoed)
+            if len(payload) >= 8:
+                echoed = struct.unpack(">Q", payload[:8])[0]
+                self.stream.rtts.append(time.time() * 1e6 - echoed)
         elif kind == KEYFRAME_REQUEST:
-            print("KEYFRAME_REQUEST at %.2fs" % (time.time() - start), flush=True)
-            if sender is not None:
-                sender.request_keyframe()
+            self.log("KEYFRAME_REQUEST")
+            if self.stream is not None:
+                if self.stream.stills is not None:
+                    self.stream.stills.request_keyframe()
         elif kind == POINTER:
             phase, x, y = struct.unpack(">Bff", payload)
             if phase == 0:
-                print("POINTER down %.3f,%.3f" % (x, y), flush=True)
+                self.log("POINTER down %.3f,%.3f" % (x, y))
             elif phase == 1:
-                moves += 1
+                self.moves += 1
             elif phase == 2:
-                print("POINTER up %.3f,%.3f" % (x, y), flush=True)
+                self.log("POINTER up %.3f,%.3f" % (x, y))
         elif kind == SCROLL:
-            print("SCROLL %.1f,%.1f" % struct.unpack(">ff", payload), flush=True)
+            self.log("SCROLL %.1f,%.1f" % struct.unpack(">ff", payload))
         elif kind == RIGHT_CLICK:
-            print("RIGHT_CLICK %.3f,%.3f" % struct.unpack(">ff", payload), flush=True)
+            self.log("RIGHT_CLICK %.3f,%.3f" % struct.unpack(">ff", payload))
+        elif kind == ACTIVATE:
+            try:
+                on = bool(json.loads(payload.decode()).get("active", False))
+            except ValueError:
+                return
+            self.activate(on)
+        elif kind == BYE:
+            self.closed = True
 
-        if time.time() - last_report >= 1.0:
-            last_report = time.time()
-            elapsed = last_report - start
-            # The ping timestamp precedes any blocking write, so the minimum is the honest RTT.
-            rtt = ("%.1f ms" % (min(rtts[-10:]) / 1000.0)) if rtts else "n/a"
-            line = ("sent=%d keyframes=%d fps=%.1f received=%d moves=%d rtt=%s"
-                    % (sent, keyframes, sent / elapsed, received, moves, rtt))
-            if sender is not None:
-                line += " stills=%d dirty=%d" % (sender.stills_sent, sender.dirty_sent)
-            print(line, flush=True)
+    def bye(self, reason):
+        try:
+            self.link.send(BYE, json.dumps({"reason": reason}).encode())
+        except (OSError, ValueError):
+            pass
+        self.closed = True
 
-    send(conn, BYE, json.dumps({"reason": "fake host done"}).encode())
-    print("done: %s" % (dead or "timed out"), flush=True)
+
+class FakeHost:
+    def __init__(self, args):
+        self.args = args
+        self.identity = Identity(args.id_dir, args.id)
+        self.trusted = TrustedStore(args.id_dir)
+        self.lock = threading.Lock()
+        self.pairing_lock = threading.Lock()
+        self.clients = []
+        self.active = None
+        self.stream_cache = {}
+        self.cache_lock = threading.Lock()
+
+    def register(self, client):
+        with self.lock:
+            self.clients.append(client)
+
+    def client_gone(self, client):
+        with self.lock:
+            if client in self.clients:
+                self.clients.remove(client)
+            if self.active is client:
+                self.active = None
+        client.active = False
+
+    def set_active(self, client):
+        with self.lock:
+            if self.active is not None and self.active is not client:
+                previous = self.active
+                previous.active = False
+                try:
+                    previous.link.send(
+                        DEACTIVATED,
+                        json.dumps({"reason": "another tablet took over"}).encode(),
+                    )
+                    print("[%s] DEACTIVATED %s" % (self.args.name, previous.client_name), flush=True)
+                except (OSError, ValueError):
+                    pass
+            self.active = client
+            return True
+
+    def clear_active(self, client):
+        with self.lock:
+            if self.active is client:
+                self.active = None
+            client.active = False
+            return True
+
+    def serve(self):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((self.args.host, self.args.port))
+        listener.listen(8)
+        print(
+            "listening on %s:%d name=%r id=%s os=%s data=%s"
+            % (self.args.host, self.args.port, self.args.name,
+               self.identity.id, self.args.os, self.args.id_dir),
+            flush=True,
+        )
+        if self.args.delay_config > 0:
+            print("delaying CONFIG by %.1fs" % self.args.delay_config, flush=True)
+        try:
+            while True:
+                conn, peer = listener.accept()
+                print("client %s:%d" % peer, flush=True)
+                client = ClientConnection(self, conn, peer)
+                client.start()
+                if self.args.once:
+                    client.join()
+                    break
+        except KeyboardInterrupt:
+            pass
+        finally:
+            listener.close()
+            with self.lock:
+                clients = list(self.clients)
+            for client in clients:
+                client.closed = True
+                try:
+                    client.sock.close()
+                except OSError:
+                    pass
+
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    default_dir = os.path.expanduser("~/.cache/sidetab/fakehost")
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Fake Sidetab v2 host for tablet testing.",
+        epilog=(
+            "Requires the cryptography package:\n"
+            "  python3 -m venv .venv && .venv/bin/pip install cryptography\n"
+            "  .venv/bin/python tools/fakehost.py --port 7880\n\n"
+            "Identity and trusted clients live in --id-dir (default %s/port-<port>);\n"
+            "delete that directory to make the host a new computer.\n"
+            % default_dir
+        ),
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7880)
+    parser.add_argument("--name", default=None, help="display name, default 'Fakehost <port>'")
+    parser.add_argument("--os", choices=("macos", "windows"), default="macos")
+    parser.add_argument("--id-dir", "--data-dir", dest="id_dir", default=None,
+                        help="identity directory; default %s/port-<port>" % default_dir)
+    parser.add_argument("--id", default=None,
+                        help="advertise this id regardless of the key (identity-changed test)")
+    parser.add_argument("--pair", choices=("auto", "prompt", "reject"), default="auto",
+                        help="host answer: auto (loopback yes, others prompt), prompt, or reject")
     parser.add_argument("--size", default=None, help="force the stream size, for example 1280x800")
     parser.add_argument("--tiles", default=None, help="split the stream into a grid, for example 2x2")
     parser.add_argument("--prefer", choices=("sharpness", "smoothness"), default="sharpness")
@@ -934,46 +1485,32 @@ def main():
     parser.add_argument("--file", default=None, help="use this H.264 file instead of ffmpeg testsrc")
     parser.add_argument("--ffmpeg", default=shutil.which("ffmpeg") or "ffmpeg")
     parser.add_argument("--seconds", type=float, default=0, help="0 loops until stopped")
-    parser.add_argument("--then-size", default=None, help="send a second CONFIG of this size after --then-after seconds")
+    parser.add_argument("--then-size", default=None,
+                        help="send a second CONFIG of this size after --then-after seconds")
     parser.add_argument("--then-after", type=float, default=5.0, help="seconds before --then-size")
     parser.add_argument("--then-tiles", default=None, help="grid for the second CONFIG, for example 2x2")
     parser.add_argument("--stills", action="store_true",
                         help="test lossless stills: a pixel-exact pattern, STILL and DIRTY messages")
+    parser.add_argument("--label", default=None,
+                        help="draw this label into the stills pattern (default: the host name)")
     parser.add_argument("--delay-config", type=float, default=0.0,
                         help="wait this many seconds between HELLO and CONFIG")
     parser.add_argument("--once", action="store_true", help="exit after the first client")
     args = parser.parse_args()
 
+    if args.name is None:
+        args.name = "Fakehost %d" % args.port
+    if args.id_dir is None:
+        args.id_dir = os.path.join(default_dir, "port-%d" % args.port)
+    os.makedirs(args.id_dir, exist_ok=True)
+    if args.id is not None:
+        args.id = args.id.lower()
+        if len(args.id) != 32 or any(c not in "0123456789abcdef" for c in args.id):
+            parser.error("--id must be 32 lowercase hex characters")
     if args.stills and (args.file or args.then_size):
         parser.error("--stills does not combine with --file or --then-size")
 
-    cache = {}
-
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    listener.bind((args.host, args.port))
-    listener.listen(1)
-    print("listening on %s:%d" % (args.host, args.port), flush=True)
-
-    try:
-        while True:
-            conn, peer = listener.accept()
-            print("client %s:%d" % peer, flush=True)
-            try:
-                serve_client(conn, args, cache, args.ffmpeg)
-            except Exception as error:
-                print("client error: %s" % error, flush=True)
-            finally:
-                try:
-                    conn.close()
-                except OSError:
-                    pass
-            if args.once:
-                break
-    except KeyboardInterrupt:
-        pass
-    finally:
-        listener.close()
+    FakeHost(args).serve()
     return 0
 
 

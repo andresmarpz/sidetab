@@ -19,22 +19,31 @@ import java.io.OutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.security.interfaces.ECPrivateKey
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import javax.crypto.AEADBadTagException
 
 /**
- * Keeps a socket to the Mac alive: tries USB (adb reverse on 127.0.0.1) first, then NSD discovery.
- * All socket IO runs off the main thread.
+ * Keeps one encrypted connection to every reachable paired computer (docs/pairing.md §5). Exactly
+ * one is active and streams; the rest are standby and only ping. USB (adb reverse on
+ * 127.0.0.1) wins over Wi-Fi for the same host id. Unpaired hosts are only dialed when the user
+ * taps Pair, except USB, which pairs itself because the cable is the trust decision.
  *
- * Every connection belongs to a generation. [start] and [stop] bump it; the connect loop, the
- * reader and the writer check it at every step, so a stopped or replaced session can never keep
- * running alongside a new one.
+ * All socket IO runs off the main thread. Discovery and pairing calls run on the main thread.
+ * Every connection belongs to a generation; [start] and [stop] bump it, so a stopped session can
+ * never keep running beside a new one.
  */
 class ConnectionManager(context: Context, private val listener: Listener) {
 
     interface Listener {
         /** Called on the main thread. */
         fun onStatus(title: String, subtitle: String, fade: Boolean)
+
+        /** Called on the main thread whenever the host list changes. */
+        fun onHosts(state: HostsState)
+
+        /** Called on the main thread for the active computer's CONFIG. */
         fun onConfig(config: VideoConfig)
 
         /** Called on the reader thread. */
@@ -42,63 +51,86 @@ class ConnectionManager(context: Context, private val listener: Listener) {
 
         /** Called on the reader thread. */
         fun onDirty(dirty: DirtyUpdate)
+
+        /** Called on the main thread: show the numeric-comparison dialog. */
+        fun onPairPrompt(prompt: PairPrompt)
+
+        /** Called on the main thread when a pairing attempt that had a dialog ends. */
+        fun onPairDone(accept: Boolean, reason: String?)
+
+        /** Called on the main thread when a known host id presents a new static key. */
+        fun onIdentityChanged(change: IdentityChange)
+
+        /** Called on the main thread when the active computer changes, or is lost (entry null). */
+        fun onActiveChanged(entry: HostEntry?, reason: String?)
+
+        /** Called on the main thread right when another computer becomes active. */
+        fun onSwitchOverlay(entry: HostEntry)
     }
 
+    private enum class Purpose { AUTO, PAIR, USB }
+
+    private class Candidate(
+        val key: String,
+        val transport: String,
+        val address: String,
+        val port: Int,
+        val name: String?,
+        val os: String?,
+        val hostId: String?,
+        val serviceName: String?,
+    )
+
     private val appContext = context.applicationContext
-    private val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private val identity = Identity.load(context)
+    private val store = HostStore(context)
     private val main = Handler(Looper.getMainLooper())
 
-    private val outgoing = LinkedBlockingQueue<ByteArray>()
-
-    @Volatile
+    private val lock = Any()
     private var running = false
-
-    @Volatile
     private var generation = 0L
 
     @Volatile
     private var device: DeviceInfo? = null
 
     @Volatile
-    private var socket: Socket? = null
-
-    /** The socket being connected, so [stop] can abort a pending connect. */
-    @Volatile
-    private var pendingSocket: Socket? = null
-
-    @Volatile
     private var sink: FrameSink? = null
 
     @Volatile
-    private var lastRttMs = -1.0
+    private var activeHostId: String? = null
 
     @Volatile
-    private var bytesTotal = 0L
+    private var activeSession: Session? = null
+    private var lastActiveId: String? = store.lastActiveId
+    private var autoReconnectId: String? = null
+    private var needsInitialActivation = false
+    private var startupAt = 0L
 
-    @Volatile
-    private var framesTotal = 0L
+    /** Live (handshaken) sessions by host id. */
+    private val sessions = LinkedHashMap<String, Session>()
 
-    @Volatile
-    private var connected = false
+    /** In-flight connects by endpoint key. */
+    private val attempts = LinkedHashMap<String, Session>()
 
-    /** Size of the picture the host is sending, from the newest CONFIG. */
-    @Volatile
-    private var pictureWidth = 0
+    private val candidates = LinkedHashMap<String, Candidate>()
+    private val conflicts = HashSet<String>()
+    private val identityEndpoints = HashMap<String, Candidate>()
+    private val retryAt = HashMap<String, Long>()
+    private val retryCounts = HashMap<String, Int>()
 
-    @Volatile
-    private var pictureHeight = 0
+    private var usbRetryAt = 0L
+    private var usbBackoff = 1000L
+    private var pairingSession: Session? = null
+    private var publishQueued = false
 
-    private var lastBytes = 0L
-    private var lastFrames = 0L
-    private var lastStatus = ""
+    private var lastStatsSession: Session? = null
+    private var lastStatsBytes = 0L
+    private var lastStatsFrames = 0L
 
-    private val lifecycle = Any()
-    private val threads = ArrayList<Thread>()
+    private val threads = HashSet<Thread>()
+    private var loopThread: Thread? = null
 
-    private val nsdLock = Any()
-    private val foundServices = LinkedHashMap<String, Host>()
-
-    // Discovery state below is only touched on the main thread.
+    // Discovery state is only touched on the main thread.
     private var nsdManager: NsdManager? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -111,205 +143,378 @@ class ConnectionManager(context: Context, private val listener: Listener) {
     private var resolveActive = false
     private val resolveQueue = ArrayDeque<ResolveJob>()
 
-    private class Host(val address: InetAddress, val port: Int, val name: String) {
-        val key: String
-            get() = (address.hostAddress ?: "") + ":" + port
-    }
-
     private class ResolveJob(val info: NsdServiceInfo) {
         var attempts = 0
     }
 
-    /** One TCP connection and the state its threads share. */
-    private inner class Session(
-        val connection: Socket,
-        val gen: Long,
-        val loopback: Boolean,
-    ) {
-        @Volatile
-        var lastReceivedMs = SystemClock.uptimeMillis()
-
-        /** True once CONFIG arrived: the stream is live and the host must keep sending. */
-        @Volatile
-        var live = false
-
-        @Volatile
-        var dropReason: String? = null
-
-        fun alive(): Boolean =
-            running && gen == generation &&
-                this@ConnectionManager.socket === connection
-    }
-
-    fun setSink(newSink: FrameSink?) {
-        sink = newSink
-        if (newSink != null && connected) send(Protocol.keyframeRequest())
-    }
+    // --- public API ---
 
     fun start(info: DeviceInfo) {
-        val worker: Thread
         val gen: Long
-        synchronized(lifecycle) {
+        synchronized(lock) {
+            device = info
             if (running) return
             running = true
             generation++
             gen = generation
-            device = info
-            worker = Thread({ runLoop(gen) }, "sidetab-connect")
-            worker.isDaemon = true
-            threads.add(worker)
+            needsInitialActivation = true
+            startupAt = SystemClock.uptimeMillis()
+            autoReconnectId = null
+            activeHostId = null
+            activeSession = null
+            lastActiveId = store.lastActiveId
+            retryAt.clear()
+            retryCounts.clear()
+            conflicts.clear()
+            identityEndpoints.clear()
+            usbRetryAt = 0
+            usbBackoff = 1000
+            refreshManualCandidatesLocked()
+            val loop = Thread({ managerLoop(gen) }, "sidetab-manager")
+            loop.isDaemon = true
+            loopThread = loop
+            threads.add(loop)
         }
-        worker.start()
+        loopThread?.start()
         main.post {
             if (!running || gen != generation) return@post
             startDiscovery()
             registerNetworkCallback()
             main.removeCallbacks(discoveryWatchdog)
             main.postDelayed(discoveryWatchdog, WATCHDOG_TICK_MS)
+            publishHosts()
+            listener.onStatus(
+                "Looking for your computers…",
+                "Open Sidetab on your Mac or PC, or plug in the USB cable",
+                false,
+            )
         }
     }
 
     fun stop() {
+        val open: List<Session>
         val join: List<Thread>
-        val open: Socket?
-        val pending: Socket?
-        synchronized(lifecycle) {
+        synchronized(lock) {
             running = false
             generation++
-            connected = false
-            open = socket.also { socket = null }
-            pending = pendingSocket.also { pendingSocket = null }
-            join = threads.filter { it.isAlive && it !== Thread.currentThread() }
+            activeHostId = null
+            activeSession = null
+            sink = null
+            pairingSession = null
+            open = (sessions.values + attempts.values).distinct()
+            sessions.clear()
+            attempts.clear()
+            candidates.clear()
+            join = threads.toList()
             threads.clear()
+            publishQueued = false
         }
-        closeQuietly(open)
-        closeQuietly(pending)
-        outgoing.clear()
+        for (session in open) session.closeSocket()
         main.removeCallbacks(discoveryWatchdog)
         teardownDiscovery()
         unregisterNetworkCallback()
         joinInBackground(join)
     }
 
-    /** Replaces the description used in the next HELLO, for example after tiling was dropped. */
     fun updateDevice(info: DeviceInfo) {
         device = info
     }
 
-    /** Drops the current connection so the connect loop redials with a fresh HELLO. */
-    fun dropConnection() {
-        val open = socket
-        socket = null
-        closeQuietly(open)
-        connected = false
+    fun setSink(newSink: FrameSink?) {
+        sink = newSink
+        if (newSink != null) activeSession?.offer(Protocol.keyframeRequest())
     }
 
-    fun send(message: ByteArray) {
-        if (!connected) return
-        if (outgoing.size > MAX_QUEUED) return
-        outgoing.offer(message)
+    fun send(message: Protocol.Message) {
+        activeSession?.offer(message)
     }
 
     fun takeStats(): Stats {
-        val bytes = bytesTotal
-        val frames = framesTotal
-        val mbps = (bytes - lastBytes) * 8.0 / 1e6
-        val fps = (frames - lastFrames).toDouble()
-        lastBytes = bytes
-        lastFrames = frames
-        return Stats(fps = fps, mbps = mbps, rttMs = lastRttMs, connected = connected)
+        val session = activeSession
+        if (session == null) {
+            lastStatsSession = null
+            return Stats(0.0, 0.0, -1.0, false)
+        }
+        val bytes = session.bytesTotal
+        val frames = session.framesTotal
+        if (session !== lastStatsSession) {
+            lastStatsSession = session
+            lastStatsBytes = bytes
+            lastStatsFrames = frames
+            return Stats(0.0, 0.0, session.lastRttMs, true)
+        }
+        val stats = Stats(
+            fps = (frames - lastStatsFrames).toDouble(),
+            mbps = (bytes - lastStatsBytes) * 8.0 / 1e6,
+            rttMs = session.lastRttMs,
+            connected = true,
+        )
+        lastStatsBytes = bytes
+        lastStatsFrames = frames
+        return stats
     }
 
-    // --- connection loop ---
+    /** Activates a paired, online host. Returns false when it is not connected. */
+    fun activateHost(hostId: String): Boolean = activate(hostId)
 
-    private fun runLoop(gen: Long) {
+    /** Moves to the next (+1) or previous (-1) online paired host in the user's order. */
+    fun switchHost(direction: Int): Boolean {
+        val targetId: String
+        synchronized(lock) {
+            val online = store.all().filter { sessions[it.id] != null }
+            if (online.isEmpty()) return false
+            val index = online.indexOfFirst { it.id == activeHostId }
+            val next = if (index < 0) {
+                if (direction >= 0) 0 else online.lastIndex
+            } else {
+                ((index + direction) % online.size + online.size) % online.size
+            }
+            if (online[next].id == activeHostId) return false
+            targetId = online[next].id
+        }
+        return activate(targetId)
+    }
+    /** Answers the open pairing dialog. */
+    fun answerPair(accept: Boolean) {
+        val session = synchronized(lock) { pairingSession } ?: return
+        session.answerPairing(accept)
+    }
+
+    /** Starts pairing with an entry from "Available to pair". */
+    fun pair(key: String): Boolean {
+        val candidate = synchronized(lock) { candidates[key] } ?: return false
+        if (device == null) {
+            showStatus("Still checking this tablet's display…", "", false)
+            return false
+        }
+        val paired = candidate.hostId?.let { store.find(it) }
+        if (paired != null) return activate(paired.id)
+        synchronized(lock) {
+            if (pairingSession != null || attempts.values.any { it.purpose == Purpose.PAIR }) {
+                showStatus("Another pairing is in progress", "", false)
+                return false
+            }
+        }
+        val session = startSession(candidate, Purpose.PAIR, generation, candidate.hostId)
+        if (session == null) {
+            showStatus("Could not reach ${candidate.name ?: candidate.address}", "", false)
+            return false
+        }
+        showStatus("Connecting to ${candidate.name ?: candidate.address}…", "Pairing", false)
+        return true
+    }
+
+    fun forgetHost(hostId: String) {
+        val wasActive: Boolean
+        val session: Session?
+        synchronized(lock) {
+            wasActive = activeHostId == hostId
+            session = sessions.remove(hostId)
+            if (activeSession === session) {
+                activeSession = null
+                activeHostId = null
+            }
+            if (lastActiveId == hostId) lastActiveId = null
+            if (autoReconnectId == hostId) autoReconnectId = null
+            conflicts.remove(hostId)
+            retryAt.remove(hostId)
+            retryCounts.remove(hostId)
+            identityEndpoints.remove(hostId)
+            session?.replaced = true
+            session?.active = false
+        }
+        session?.closeSocket()
+        store.forget(hostId)
+        refreshManualCandidates()
+        publishHosts()
+        if (wasActive) {
+            main.post {
+                listener.onActiveChanged(null, "forgotten")
+                listener.onStatus("Computer forgotten", "Three-finger swipe down for the list", false)
+            }
+        }
+    }
+
+    /** "Forget and pair again" on the identity-changed dialog. */
+    fun forgetAndPair(hostId: String) {
+        val endpoint = synchronized(lock) { identityEndpoints.remove(hostId) }
+        forgetHost(hostId)
+        if (endpoint == null) return
+        if (endpoint.transport == "usb") {
+            synchronized(lock) { usbRetryAt = 0L }
+        } else {
+            refreshManualCandidates()
+            pair(endpoint.key)
+        }
+    }
+
+    fun renameHost(hostId: String, name: String) {
+        store.rename(hostId, name)
+        publishHosts()
+    }
+
+    fun moveHost(hostId: String, delta: Int) {
+        store.move(hostId, delta)
+        publishHosts()
+    }
+
+    /**
+     * Adds an address from a debug intent (and the future "Add by address" UI). NSD may not cross
+     * the emulator NAT, so a Wi-Fi host can be reached through 10.0.2.2 this way.
+     */
+    fun addManualHost(address: String, port: Int): String {
+        val endpoint = store.addManualEndpoint(address, port)
+        val key = "manual:${endpoint.key}"
+        synchronized(lock) {
+            retryAt.remove(endpoint.hostId)
+            retryCounts.remove(endpoint.hostId)
+            candidates[key] = Candidate(
+                key = key,
+                transport = "manual",
+                address = endpoint.address,
+                port = endpoint.port,
+                name = endpoint.address,
+                os = "",
+                hostId = endpoint.hostId,
+                serviceName = null,
+            )
+        }
+        publishHosts()
+        return key
+    }
+
+    /** Drops every connection so they redial with the newest HELLO (tiling fallback). */
+    fun dropConnection() {
+        val open: List<Session>
+        val active: String?
+        synchronized(lock) {
+            open = (sessions.values + attempts.values).distinct()
+            active = activeHostId
+            sessions.clear()
+            attempts.clear()
+            activeSession = null
+            activeHostId = null
+            autoReconnectId = active
+            needsInitialActivation = false
+            retryAt.clear()
+            usbRetryAt = 0
+        }
+        for (session in open) {
+            session.replaced = true
+            session.active = false
+            session.closeSocket()
+        }
+        publishHosts()
+        main.post { listener.onActiveChanged(null, "reconnecting") }
+    }
+
+    // --- reconcile loop ---
+
+    private fun managerLoop(gen: Long) {
         try {
             while (current(gen)) {
-                showStatus(
-                    gen,
-                    "Looking for your Mac…",
-                    "Open Sidetab on your Mac, or plug in the USB cable",
-                    false,
-                )
-                val connection = connectLoopback(gen) ?: connectDiscovered(gen)
-                if (connection == null) {
-                    sleepWhileRunning(gen, 1000)
-                    continue
+                try {
+                    reconcile(gen)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "manager: ${t.javaClass.simpleName} ${t.message}")
                 }
-                if (!current(gen)) {
-                    closeQuietly(connection)
-                    break
-                }
-                val reason = serve(gen, connection)
-                if (!current(gen)) break
-                showStatus(gen, "Disconnected", reason, false)
-                sleepWhileRunning(gen, 1500)
+                sleepWhileRunning(gen, TICK_MS)
             }
         } finally {
-            synchronized(lifecycle) { threads.remove(Thread.currentThread()) }
+            synchronized(lock) { threads.remove(Thread.currentThread()) }
         }
     }
 
-    private fun current(gen: Long): Boolean = running && gen == generation
-
-    private fun connectLoopback(gen: Long): Socket? {
-        if (device == null || !current(gen)) return null
-        val candidate = Socket()
-        pendingSocket = candidate
-        return try {
-            candidate.tcpNoDelay = true
-            candidate.connect(InetSocketAddress(LOOPBACK, PORT), 400)
-            candidate.keepAlive = true
-            if (current(gen)) candidate else {
-                closeQuietly(candidate)
-                null
-            }
-        } catch (t: Throwable) {
-            closeQuietly(candidate)
-            null
-        } finally {
-            if (pendingSocket === candidate) pendingSocket = null
+    private fun reconcile(gen: Long) {
+        if (device == null || !current(gen)) return
+        val now = SystemClock.uptimeMillis()
+        val usbBusy: Boolean
+        synchronized(lock) {
+            usbBusy = attempts.containsKey(USB_KEY) ||
+                sessions.values.any { it.endpoint.transport == "usb" }
+        }
+        if (!usbBusy && now >= usbRetryAt) {
+            startSession(
+                Candidate(USB_KEY, "usb", LOOPBACK, PORT, null, null, null, null),
+                Purpose.USB,
+                gen,
+                null,
+            )
+        }
+        finishStartupActivation()
+        for (host in store.all()) {
+            if (!current(gen)) return
+            if (conflicts.contains(host.id)) continue
+            val endpoint = synchronized(lock) {
+                if (sessions.containsKey(host.id)) return@synchronized null
+                if (attempts.values.any { it.targets(host.id) }) return@synchronized null
+                if ((retryAt[host.id] ?: 0L) > now) return@synchronized null
+                val candidate = endpointFor(host) ?: return@synchronized null
+                retryAt[host.id] = now + retryDelay(host.id)
+                candidate
+            } ?: continue
+            startSession(endpoint, Purpose.AUTO, gen, host.id)
         }
     }
 
-    private fun connectDiscovered(gen: Long): Socket? {
-        for (host in candidateHosts()) {
-            if (!current(gen)) return null
-            showStatus(gen, "Connecting to ${host.name}…", "Wi-Fi", false)
-            val candidate = Socket()
-            pendingSocket = candidate
-            try {
-                candidate.tcpNoDelay = true
-                candidate.connect(InetSocketAddress(host.address, host.port), 1500)
-                candidate.keepAlive = true
-                if (!current(gen)) {
-                    closeQuietly(candidate)
-                    return null
-                }
-                prefs.edit().putString(PREF_LAST_HOST, host.key).apply()
-                return candidate
-            } catch (t: Throwable) {
-                closeQuietly(candidate)
-            } finally {
-                if (pendingSocket === candidate) pendingSocket = null
-            }
+    private fun endpointFor(host: HostStore.HostInfo): Candidate? {
+        synchronized(lock) {
+            candidates.values.firstOrNull {
+                it.transport == "wifi" && it.hostId == host.id
+            }?.let { return it }
+            candidates.values.firstOrNull {
+                it.transport == "manual" && it.hostId == host.id
+            }?.let { return it }
+        }
+        if (host.lastAddress.isNotEmpty() &&
+            host.lastAddress != LOOPBACK &&
+            host.lastPort in 1..65535
+        ) {
+            return Candidate(
+                key = "last:${host.id}",
+                transport = "wifi",
+                address = host.lastAddress,
+                port = host.lastPort,
+                name = host.name,
+                os = host.os,
+                hostId = host.id,
+                serviceName = null,
+            )
         }
         return null
     }
 
-    /** Last host that worked first, then everything NSD has resolved. */
-    private fun candidateHosts(): List<Host> {
-        val last = prefs.getString(PREF_LAST_HOST, null)
-        val list = ArrayList<Host>()
-        synchronized(nsdLock) {
-            val preferred = if (last == null) null else foundServices.values.firstOrNull { it.key == last }
-            if (preferred != null) list.add(preferred)
-            for (host in foundServices.values) {
-                if (list.none { it.key == host.key }) list.add(host)
+    private fun startSession(
+        endpoint: Candidate,
+        purpose: Purpose,
+        gen: Long,
+        targetHostId: String?,
+    ): Session? {
+        val session: Session
+        synchronized(lock) {
+            if (!current(gen)) return null
+            if (attempts.containsKey(endpoint.key)) return null
+            if (targetHostId != null &&
+                (sessions.containsKey(targetHostId) ||
+                    attempts.values.any { it.targetHostId == targetHostId })
+            ) {
+                return null
             }
+            session = Session(endpoint, gen, purpose, targetHostId)
+            attempts[endpoint.key] = session
+            threads.add(session.thread)
         }
-        return list
+        session.thread.start()
+        publishHosts()
+        return session
     }
+
+    private fun retryDelay(hostId: String): Long {
+        val exponent = (retryCounts[hostId] ?: 0).coerceAtMost(3)
+        return minOf(RETRY_MS shl exponent, RETRY_MAX_MS)
+    }
+
+    private fun current(gen: Long): Boolean = running && gen == generation
 
     private fun sleepWhileRunning(gen: Long, millis: Long) {
         val until = SystemClock.uptimeMillis() + millis
@@ -324,268 +529,211 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         }
     }
 
-    // --- one connection ---
+    // --- activation ---
 
-    private fun serve(gen: Long, connection: Socket): String {
-        val info = device ?: return "no display information"
-        if (!current(gen)) return "stopped"
-        val session = Session(connection, gen, connection.inetAddress.isLoopbackAddress)
-        socket = connection
-        var reason = "connection closed"
-        var writer: Thread? = null
-        try {
-            connection.tcpNoDelay = true
-            connection.soTimeout = HANDSHAKE_TIMEOUT_MS
-            val input = BufferedInputStream(connection.getInputStream(), 256 * 1024)
-            val output = BufferedOutputStream(connection.getOutputStream(), 256 * 1024)
-
-            output.write(Protocol.hello(info))
-            output.flush()
-            if (!current(gen)) return "stopped"
-            showStatus(gen, "Setting up display…", "The Mac is starting the stream", false)
-
-            outgoing.clear()
-            session.lastReceivedMs = SystemClock.uptimeMillis()
-            connected = true
-            lastRttMs = -1.0
-            // A live connection is the host we were looking for; keep discovery quiet.
-            main.post { lastFoundMs = SystemClock.uptimeMillis() }
-
-            val writerThread = Thread({ writerLoop(session, output) }, "sidetab-write")
-            writerThread.isDaemon = true
-            synchronized(lifecycle) { threads.add(writerThread) }
-            writer = writerThread
-            writerThread.start()
-
-            reason = readerLoop(session, input)
-        } catch (t: Throwable) {
-            reason = session.dropReason ?: describe(t)
-        } finally {
-            connected = false
-            if (socket === connection) socket = null
-            outgoing.offer(POISON)
-            writer?.interrupt()
-            closeQuietly(connection)
-            synchronized(lifecycle) { writer?.let { threads.remove(it) } }
+    private fun activate(hostId: String): Boolean {
+        val entry: HostEntry
+        val target: Session
+        synchronized(lock) {
+            if (!running) return false
+            if (activeHostId == hostId) return true
+            target = sessions[hostId] ?: return false
+            val previous = activeSession
+            if (previous != null && previous !== target) {
+                previous.active = false
+                previous.offer(Protocol.activate(false))
+            }
+            activeHostId = hostId
+            activeSession = target
+            target.active = true
+            target.activationAt = SystemClock.uptimeMillis()
+            lastActiveId = hostId
+            store.lastActiveId = hostId
+            autoReconnectId = null
+            needsInitialActivation = false
+            entry = entryLocked(hostId) ?: return false
         }
-        return reason
+        target.offer(Protocol.activate(true))
+        main.post {
+            listener.onSwitchOverlay(entry)
+            listener.onActiveChanged(entry, null)
+        }
+        publishHosts()
+        return true
     }
 
-    private fun writerLoop(session: Session, output: OutputStream) {
-        try {
-            while (session.alive()) {
-                val message = outgoing.poll(1, TimeUnit.SECONDS)
-                if (!session.alive()) return
-                if (message === POISON) return
-                if (session.live &&
-                    SystemClock.uptimeMillis() - session.lastReceivedMs > SILENCE_MS
+    private fun maybeActivateAfterConnect(session: Session) {
+        val id = session.hostId ?: return
+        synchronized(lock) {
+            if (!running || activeHostId != null) return
+            if (needsInitialActivation) {
+                val last = lastActiveId
+                val lastIsPaired = last != null && store.find(last) != null
+                if (lastIsPaired && !sessions.containsKey(last) &&
+                    SystemClock.uptimeMillis() - startupAt < STARTUP_GRACE_MS
                 ) {
-                    session.dropReason = "the Mac stopped responding"
-                    closeQuietly(session.connection)
+                    // Give the computer this tablet used last a moment to come back.
                     return
                 }
-                if (message == null) {
-                    output.write(Protocol.ping(System.nanoTime() / 1000))
-                } else {
-                    output.write(message)
+                val preferred = last?.takeIf { sessions.containsKey(it) }
+                    ?: store.all().firstOrNull { sessions.containsKey(it.id) }?.id
+                needsInitialActivation = false
+                if (preferred != null) {
+                    activate(preferred)
+                    return
                 }
-                output.flush()
             }
-        } catch (t: Throwable) {
-            closeQuietly(session.connection)
-        } finally {
-            synchronized(lifecycle) { threads.remove(Thread.currentThread()) }
+            if (autoReconnectId == id ||
+                (session.endpoint.transport == "usb" && autoReconnectId == null)
+            ) {
+                activate(id)
+            }
         }
     }
 
-    private fun readerLoop(session: Session, input: InputStream): String {
-        val connection = session.connection
-        val isLoopback = session.loopback
-        val header = ByteArray(5)
-        var configReceived = false
-        try {
-            while (session.alive()) {
-                readFully(input, header, 5)
-                if (!session.alive()) return "stopped"
-                val type = header[0].toInt() and 0xFF
-                val length = ((header[1].toInt() and 0xFF) shl 24) or
-                    ((header[2].toInt() and 0xFF) shl 16) or
-                    ((header[3].toInt() and 0xFF) shl 8) or
-                    (header[4].toInt() and 0xFF)
-                if (length < 0 || length > MAX_MESSAGE) throw IOException("bad length $length")
-                session.lastReceivedMs = SystemClock.uptimeMillis()
-                if (type == Protocol.FRAME) {
-                    if (length < FRAME_HEADER) throw IOException("short frame")
-                    val frameHeader = ByteArray(FRAME_HEADER)
-                    readFully(input, frameHeader, FRAME_HEADER)
-                    val data = ByteArray(length - FRAME_HEADER)
-                    readFully(input, data, data.size)
-                    session.lastReceivedMs = SystemClock.uptimeMillis()
-                    framesTotal++
-                    bytesTotal += length.toLong()
-                    val ptsUs = readLong(frameHeader, 0)
-                    val keyframe = (frameHeader[8].toInt() and 0x01) != 0
-                    sink?.onFrame(data, ptsUs, keyframe)
-                    continue
-                }
-                if (type == Protocol.TILE) {
-                    if (length < TILE_HEADER) throw IOException("short tile")
-                    val tileHeader = ByteArray(TILE_HEADER)
-                    readFully(input, tileHeader, TILE_HEADER)
-                    val data = ByteArray(length - TILE_HEADER)
-                    readFully(input, data, data.size)
-                    session.lastReceivedMs = SystemClock.uptimeMillis()
-                    bytesTotal += length.toLong()
-                    val ptsUs = readLong(tileHeader, 0)
-                    val keyframe = (tileHeader[8].toInt() and 0x01) != 0
-                    val tileIndex = tileHeader[9].toInt() and 0xFF
-                    val tileMask = tileHeader[10].toInt() and 0xFF
-                    if (tileIndex == Integer.numberOfTrailingZeros(tileMask)) framesTotal++
-                    sink?.onTile(data, ptsUs, keyframe, tileIndex, tileMask)
-                    continue
-                }
-                val payload = ByteArray(length)
-                readFully(input, payload, length)
-                session.lastReceivedMs = SystemClock.uptimeMillis()
-                when (type) {
-                    Protocol.CONFIG -> {
-                        val config = parseConfig(payload)
-                        if (config == null) {
-                            Log.w(TAG, "rejected CONFIG: ${String(payload, Charsets.UTF_8)}")
-                            return "the Mac sent a stream this display cannot show"
-                        }
-                        pictureWidth = config.widthPx
-                        pictureHeight = config.heightPx
-                        if (!configReceived) {
-                            configReceived = true
-                            session.live = true
-                            connection.soTimeout = 0
-                            val transport = if (isLoopback) "USB" else "Wi-Fi"
-                            showStatus(gen = session.gen, title = "Connected",
-                                subtitle = "${config.host} · $transport", fade = true)
-                        }
-                        main.post { listener.onConfig(config) }
-                    }
-                    Protocol.STILL -> {
-                        bytesTotal += length.toLong()
-                        val still = try {
-                            Protocol.parseStill(payload, pictureWidth, pictureHeight)
-                        } catch (t: Protocol.Malformed) {
-                            Log.w(TAG, "ignored STILL: ${t.message}")
-                            null
-                        }
-                        if (still != null) listener.onStill(still)
-                    }
-                    Protocol.DIRTY -> {
-                        bytesTotal += length.toLong()
-                        val dirty = try {
-                            Protocol.parseDirty(payload, pictureWidth, pictureHeight)
-                        } catch (t: Protocol.Malformed) {
-                            Log.w(TAG, "ignored DIRTY: ${t.message}")
-                            null
-                        }
-                        if (dirty != null) listener.onDirty(dirty)
-                    }
-                    Protocol.HOST_PONG -> {
-                        if (length >= 8) {
-                            val rtt = (System.nanoTime() / 1000 - readLong(payload, 0)) / 1000.0
-                            if (rtt >= 0 && rtt < 60_000) lastRttMs = rtt
-                        }
-                    }
-                    Protocol.HOST_PING -> outgoing.offer(Protocol.pong(payload))
-                    Protocol.BYE -> return parseByeReason(payload)
-                }
-            }
-            return "connection closed"
-        } catch (t: Throwable) {
-            return session.dropReason ?: describe(t)
+    /** After the startup grace, activate the first online computer if the last one did not show up. */
+    private fun finishStartupActivation() {
+        synchronized(lock) {
+            if (!running || activeHostId != null || !needsInitialActivation) return
+            if (SystemClock.uptimeMillis() - startupAt < STARTUP_GRACE_MS) return
+            val preferred = store.all().firstOrNull { sessions.containsKey(it.id) }?.id
+            needsInitialActivation = false
+            if (preferred != null) activate(preferred)
         }
     }
 
-    /**
-     * The CONFIG must name a size and tile grid this tablet offered in HELLO, inside the physical
-     * screen, or we would configure decoders we cannot fill.
-     */
-    private fun parseConfig(payload: ByteArray): VideoConfig? = try {
-        val json = org.json.JSONObject(String(payload, Charsets.UTF_8))
-        val width = json.optInt("widthPx", 0)
-        val height = json.optInt("heightPx", 0)
-        val tilesX = json.optInt("tilesX", 1)
-        val tilesY = json.optInt("tilesY", 1)
-        val fps = json.optInt("fps", 60)
-        val screenW = device?.widthPx ?: 0
-        val screenH = device?.heightPx ?: 0
-        val valid = json.optString("codec", "h264") == "h264" &&
-            width >= 2 && height >= 2 &&
-            width <= screenW && height <= screenH &&
-            tilesX in 1..MAX_TILES && tilesY in 1..MAX_TILES &&
-            tilesX * tilesY <= MAX_TILES &&
-            width % tilesX == 0 && height % tilesY == 0
-        if (!valid) {
-            null
-        } else {
-            val modes = device?.decoder?.modes.orEmpty()
-            val offered = modes.isEmpty() || modes.any {
-                it.widthPx == width && it.heightPx == height &&
-                    it.tilesX == tilesX && it.tilesY == tilesY
+    private fun onActiveLost(hostId: String, reason: String, takenOver: Boolean) {
+        val notify: Boolean
+        synchronized(lock) {
+            if (activeHostId != hostId) return
+            activeHostId = null
+            activeSession = null
+            autoReconnectId = if (takenOver) null else hostId
+            if (takenOver) needsInitialActivation = false
+            notify = true
+        }
+        if (notify) {
+            main.post {
+                listener.onActiveChanged(null, reason)
+                listener.onStatus(
+                    if (takenOver) "Taken over" else "Disconnected",
+                    reason,
+                    false,
+                )
             }
-            if (!offered) null else VideoConfig(
-                widthPx = width,
-                heightPx = height,
-                fps = fps.coerceIn(1, 240),
-                host = json.optString("host", "your Mac"),
-                tilesX = tilesX,
-                tilesY = tilesY,
+            publishHosts()
+        }
+    }
+
+    // --- host state ---
+
+    private fun publishHosts() {
+        synchronized(lock) {
+            if (publishQueued) return
+            publishQueued = true
+        }
+        main.post {
+            synchronized(lock) { publishQueued = false }
+            listener.onHosts(buildState())
+        }
+    }
+
+    private fun buildState(): HostsState {
+        val paired: List<HostEntry>
+        val available: List<AvailableEntry>
+        synchronized(lock) {
+            paired = store.all().map { info ->
+                val session = sessions[info.id]
+                HostEntry(
+                    id = info.id,
+                    name = info.name,
+                    os = info.os,
+                    online = session != null,
+                    transport = session?.transport.orEmpty(),
+                    active = activeHostId == info.id,
+                    connecting = session == null && attempts.values.any { it.targets(info.id) },
+                    conflict = conflicts.contains(info.id),
+                )
+            }
+            val seen = HashSet<String>()
+            val list = ArrayList<AvailableEntry>()
+            for (candidate in candidates.values) {
+                if (candidate.transport == "usb") continue
+                val hostId = candidate.hostId
+                if (hostId != null) {
+                    if (store.find(hostId) != null || !seen.add(hostId)) continue
+                } else if (candidate.serviceName == null && !seen.add(candidate.key)) {
+                    continue
+                }
+                val pairing = attempts.values.any {
+                    it.endpoint.key == candidate.key && it.purpose == Purpose.PAIR
+                }
+                list.add(
+                    AvailableEntry(
+                        key = candidate.key,
+                        name = if (candidate.transport == "manual") {
+                            "${candidate.address}:${candidate.port}"
+                        } else {
+                            candidate.name ?: candidate.serviceName ?: candidate.address
+                        },
+                        os = candidate.os.orEmpty(),
+                        detail = if (candidate.transport == "manual") {
+                            "Manual address"
+                        } else {
+                            "Wi-Fi"
+                        },
+                        pairing = pairing,
+                    ),
+                )
+            }
+            list.sortBy { it.name.lowercase() }
+            available = list
+        }
+        return HostsState(paired, available, activeHostId)
+    }
+
+    private fun entryLocked(hostId: String): HostEntry? {
+        val info = store.find(hostId) ?: return null
+        val session = sessions[hostId]
+        return HostEntry(
+            id = info.id,
+            name = info.name,
+            os = info.os,
+            online = session != null,
+            transport = session?.transport.orEmpty(),
+            active = activeHostId == hostId,
+            connecting = session == null && attempts.values.any { it.targets(hostId) },
+            conflict = conflicts.contains(hostId),
+        )
+    }
+
+    private fun refreshManualCandidates() {
+        synchronized(lock) { refreshManualCandidatesLocked() }
+        publishHosts()
+    }
+
+    private fun refreshManualCandidatesLocked() {
+        val endpoints = store.manualEndpoints()
+        val keys = endpoints.map { "manual:${it.key}" }.toHashSet()
+        candidates.keys.removeAll { it.startsWith(MANUAL_PREFIX) && it !in keys }
+        for (endpoint in endpoints) {
+            val key = "manual:${endpoint.key}"
+            candidates[key] = Candidate(
+                key = key,
+                transport = "manual",
+                address = endpoint.address,
+                port = endpoint.port,
+                name = endpoint.hostId?.let { store.find(it)?.name } ?: endpoint.address,
+                os = endpoint.hostId?.let { store.find(it)?.os }.orEmpty(),
+                hostId = endpoint.hostId,
+                serviceName = null,
             )
         }
-    } catch (t: Throwable) {
-        null
     }
 
-    private fun parseByeReason(payload: ByteArray): String = try {
-        org.json.JSONObject(String(payload, Charsets.UTF_8)).optString("reason", "the Mac closed the stream")
-    } catch (t: Throwable) {
-        "the Mac closed the stream"
-    }
-
-    private fun readLong(buffer: ByteArray, offset: Int): Long {
-        var value = 0L
-        for (i in 0 until 8) value = (value shl 8) or (buffer[offset + i].toLong() and 0xFF)
-        return value
-    }
-
-    private fun readFully(input: InputStream, buffer: ByteArray, length: Int) {
-        var offset = 0
-        while (offset < length) {
-            val read = input.read(buffer, offset, length - offset)
-            if (read < 0) throw IOException("connection closed")
-            offset += read
-        }
-    }
-
-    private fun describe(t: Throwable): String = when (t) {
-        is java.net.SocketTimeoutException -> "no answer from the Mac"
-        is java.net.ConnectException -> "could not reach the Mac"
-        is IOException -> t.message ?: "connection lost"
-        else -> t.message ?: t.javaClass.simpleName
-    }
-
-    private fun closeQuietly(target: Socket?) {
-        if (target == null) return
-        try {
-            target.close()
-        } catch (_: Throwable) {
-        }
-    }
-
-    private fun showStatus(gen: Long, title: String, subtitle: String, fade: Boolean) {
-        if (!current(gen)) return
-        val line = "status: $title${if (subtitle.isEmpty()) "" else " · $subtitle"}"
-        if (line != lastStatus) {
-            lastStatus = line
-            Log.i(TAG, line)
-        }
-        main.post { if (current(gen)) listener.onStatus(title, subtitle, fade) }
+    private fun showStatus(title: String, subtitle: String, fade: Boolean) {
+        if (!running) return
+        main.post { listener.onStatus(title, subtitle, fade) }
     }
 
     private fun joinInBackground(targets: List<Thread>) {
@@ -595,28 +743,730 @@ class ConnectionManager(context: Context, private val listener: Listener) {
             for (target in targets) {
                 val left = deadline - SystemClock.uptimeMillis()
                 if (left <= 0) break
+                if (target === Thread.currentThread()) continue
                 try {
                     target.join(left)
                 } catch (_: InterruptedException) {
                     return@Thread
                 }
             }
-            val stuck = targets.count { it.isAlive }
+            val stuck = targets.count { it.isAlive && it !== Thread.currentThread() }
             if (stuck > 0) Log.w(TAG, "stop: $stuck connection thread(s) still alive after $JOIN_MS ms")
         }, "sidetab-stop")
         joiner.isDaemon = true
         joiner.start()
     }
 
-    // --- NSD ---
+    // --- one connection ---
+
+    private inner class Session(
+        val endpoint: Candidate,
+        val gen: Long,
+        val purpose: Purpose,
+        val targetHostId: String?,
+    ) {
+        val thread = Thread({ run() }, "sidetab-host-${endpoint.key.hashCode()}")
+
+        @Volatile
+        var socket: Socket? = null
+
+        @Volatile
+        var closed = false
+
+        @Volatile
+        var hostId: String? = null
+
+        @Volatile
+        var hostName = ""
+
+        @Volatile
+        var hostOs = ""
+
+        @Volatile
+        var hostPublicKey = ""
+
+        @Volatile
+        var knownToHost = false
+
+        @Volatile
+        var adopted = false
+
+        @Volatile
+        var active = false
+
+        @Volatile
+        var live = false
+
+        @Volatile
+        var replaced = false
+
+        @Volatile
+        var takenOver = false
+
+        @Volatile
+        var dropReason: String? = null
+
+        @Volatile
+        var lastReceivedMs = SystemClock.uptimeMillis()
+
+        @Volatile
+        var lastSentMs = SystemClock.uptimeMillis()
+
+        @Volatile
+        var bytesTotal = 0L
+
+        @Volatile
+        var framesTotal = 0L
+
+        @Volatile
+        var lastRttMs = -1.0
+
+        @Volatile
+        var configWidth = 0
+
+        @Volatile
+        var configHeight = 0
+
+        @Volatile
+        var activationAt = 0L
+
+        val transport: String
+            get() = if (endpoint.transport == "usb") "usb" else "wifi"
+
+        private var channel: Crypto.SecureChannel? = null
+        private var pairCode = ""
+
+        @Volatile
+        private var pairing = false
+
+        @Volatile
+        private var pairDeadline = 0L
+
+        private var pairConfirmSent = false
+        private var pairResult: Boolean? = null
+        private var userAnswer: Boolean? = null
+        private var pairingNotified = false
+        private var completedPairing = false
+        private var writer: Thread? = null
+        private var cipherBuffer = ByteArray(0)
+        private var plainBuffer = ByteArray(0)
+        private val outgoing = LinkedBlockingQueue<Protocol.Message>(512)
+
+        init {
+            thread.isDaemon = true
+        }
+
+        fun targets(id: String): Boolean =
+            targetHostId == id || endpoint.hostId == id || hostId == id
+
+        fun offer(message: Protocol.Message) {
+            if (outgoing.size < MAX_QUEUED) outgoing.offer(message)
+        }
+
+        fun closeSocket() {
+            val target = socket
+            socket = null
+            try {
+                target?.close()
+            } catch (_: Throwable) {
+            }
+            outgoing.offer(POISON)
+            writer?.interrupt()
+        }
+
+        private fun alive(): Boolean =
+            running && gen == generation && !closed && socket != null
+
+        private fun run() {
+            var reason = "connection closed"
+            try {
+                val connection = Socket()
+                socket = connection
+                connection.tcpNoDelay = true
+                connection.keepAlive = true
+                connection.connect(
+                    InetSocketAddress(endpoint.address, endpoint.port),
+                    if (endpoint.transport == "usb") USB_CONNECT_MS else WIFI_CONNECT_MS,
+                )
+                connection.soTimeout = HELLO_TIMEOUT_MS
+                val input = BufferedInputStream(connection.getInputStream(), 256 * 1024)
+                val output = BufferedOutputStream(connection.getOutputStream(), 128 * 1024)
+                if (!alive()) return
+
+                val ephemeral = Crypto.generateKeyPair()
+                val clientHello = Protocol.clientHello(
+                    id = identity.id,
+                    name = device?.name ?: "tablet",
+                    publicKey = identity.publicKeyBase64,
+                    ephemeral = Crypto.b64(Crypto.encodePoint(ephemeral.public as java.security.interfaces.ECPublicKey)),
+                    nonce = Crypto.b64(Crypto.randomBytes(16)),
+                )
+                output.write(Protocol.encode(clientHello))
+                output.flush()
+
+                val hello = readHandshake(input)
+                if (hello.type != Protocol.HOST_HELLO) {
+                    throw IOException("expected HOST_HELLO, got 0x%02x".format(hello.type))
+                }
+                val hostHello = Protocol.parseHostHello(hello.payload)
+                    ?: throw IOException("unreadable HOST_HELLO")
+                if (hostHello.protocol != Protocol.VERSION) {
+                    throw IOException("computer speaks protocol ${hostHello.protocol}")
+                }
+                val keys = Crypto.deriveSession(
+                    identity = identity,
+                    ephemeralPrivate = ephemeral.private as ECPrivateKey,
+                    clientHelloPayload = clientHello.payload,
+                    hostHelloPayload = hello.payload,
+                    hostPublicKey = hostHello.publicKey,
+                    hostEphemeralKey = hostHello.ephemeral,
+                ) ?: throw IOException("computer sent an invalid key (or this tablet cannot derive the session)")
+                channel = Crypto.SecureChannel(keys.clientToHost, keys.hostToClient)
+                pairCode = keys.pairCode
+                hostId = hostHello.id
+                hostName = hostHello.name
+                hostOs = hostHello.os
+                hostPublicKey = hostHello.publicKeyBase64
+                knownToHost = hostHello.known
+                Log.i(
+                    TAG,
+                    "session ${endpoint.key}: host ${hostHello.id} ${hostHello.name} " +
+                        "os=${hostHello.os} known=${hostHello.known} " +
+                        "record=${store.find(hostHello.id) != null}",
+                )
+                connection.soTimeout = LIVE_TIMEOUT_MS
+
+                if (endpoint.transport == "manual") {
+                    store.setManualHost(endpoint.address, endpoint.port, hostHello.id)
+                    refreshManualCandidates()
+                }
+
+                val record = store.find(hostHello.id)
+                if (record != null && record.publicKey != hostHello.publicKeyBase64) {
+                    identityConflict()
+                    return
+                }
+                if (record == null && purpose == Purpose.AUTO) {
+                    // This address now belongs to a computer we have not paired with.
+                    throw IOException("not paired")
+                }
+
+                if (record != null) {
+                    if (!adopt(sendHello = true)) return
+                    connection.soTimeout = 0
+                    startWriter(output)
+                    readerLoop(input)
+                } else if (endpoint.transport == "usb") {
+                    startWriter(output)
+                    startPairing(auto = true)
+                    readerLoop(input)
+                } else if (purpose == Purpose.PAIR) {
+                    startWriter(output)
+                    startPairing(auto = false)
+                    readerLoop(input)
+                } else {
+                    throw IOException("not paired")
+                }
+            } catch (t: Throwable) {
+                reason = dropReason ?: sessionDescribe(t)
+                Log.w(TAG, "session ${endpoint.key} failed: ${t.javaClass.simpleName} ${t.message}")
+            } finally {
+                cleanup(dropReason ?: reason)
+            }
+        }
+
+        private fun readHandshake(input: InputStream): Protocol.Message {
+            val header = ByteArray(Crypto.HEADER_SIZE)
+            readFully(input, header, 0, header.size)
+            val type = header[0].toInt() and 0xFF
+            val length = Crypto.readLength(header)
+            if (length !in 0..MAX_HANDSHAKE) throw IOException("bad handshake length $length")
+            val payload = ByteArray(length)
+            readFully(input, payload, 0, length)
+            return Protocol.Message(type, payload)
+        }
+
+        private fun adopt(sendHello: Boolean = false): Boolean {
+            val id = hostId ?: return false
+            synchronized(lock) {
+                if (!current(gen)) return false
+                val existing = sessions[id]
+                if (existing != null && existing !== this) {
+                    when {
+                        existing.transport == "usb" && transport != "usb" -> return false
+                        transport == "usb" -> {
+                            existing.replaced = true
+                            existing.closeSocket()
+                        }
+                        else -> return false
+                    }
+                }
+                sessions[id] = this
+                attempts.remove(endpoint.key)
+                adopted = true
+                if (activeHostId == id) {
+                    active = true
+                    activeSession = this
+                    activationAt = SystemClock.uptimeMillis()
+                }
+                if (sendHello) {
+                    val info = device ?: return false
+                    offer(Protocol.hello(info, active))
+                }
+                if (targetHostId != null) retryAt.remove(targetHostId)
+                retryAt.remove(id)
+                retryCounts.remove(id)
+                if (endpoint.transport == "usb") {
+                    usbBackoff = 1000
+                }
+            }
+            if (endpoint.transport == "usb") {
+                store.markSeen(id, "", 0)
+            } else {
+                store.markSeen(id, endpoint.address, endpoint.port)
+            }
+            publishHosts()
+            maybeActivateAfterConnect(this)
+            return true
+        }
+
+        private fun startWriter(output: OutputStream) {
+            val started = Thread({ writerLoop(output) }, "sidetab-host-write")
+            started.isDaemon = true
+            writer = started
+            synchronized(lock) { threads.add(started) }
+            started.start()
+        }
+
+        private fun writerLoop(output: OutputStream) {
+            try {
+                while (alive()) {
+                    val message = outgoing.poll(250, TimeUnit.MILLISECONDS)
+                    if (!alive()) return
+                    if (message === POISON) return
+                    val now = SystemClock.uptimeMillis()
+                    if (pairing && now >= pairDeadline) {
+                        dropReason = "pairing timed out"
+                        failPairing("Pairing timed out")
+                        closeSocket()
+                        return
+                    }
+                    if (live && now - lastReceivedMs > SILENCE_MS) {
+                        dropReason = if (active) {
+                            "the computer stopped responding"
+                        } else {
+                            "the connection went quiet"
+                        }
+                        closeSocket()
+                        return
+                    }
+                    if (active && !live && activationAt > 0 &&
+                        now - activationAt > ACTIVATION_TIMEOUT_MS
+                    ) {
+                        dropReason = "the computer did not start the display"
+                        closeSocket()
+                        return
+                    }
+                    if (message != null) {
+                        writeMessage(output, message)
+                    } else {
+                        val interval = if (active) PING_ACTIVE_MS else PING_STANDBY_MS
+                        if (now - lastSentMs >= interval) {
+                            writeMessage(output, Protocol.ping(System.nanoTime() / 1000))
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                if (!dropReason.isNullOrEmpty()) {
+                    // keep the specific reason
+                } else {
+                    dropReason = sessionDescribe(t)
+                }
+                closeSocket()
+            } finally {
+                synchronized(lock) { threads.remove(Thread.currentThread()) }
+            }
+        }
+
+        private fun writeMessage(output: OutputStream, message: Protocol.Message) {
+            val secure = channel ?: throw IOException("no session keys")
+            output.write(secure.seal(message.type, message.payload))
+            output.flush()
+            lastSentMs = SystemClock.uptimeMillis()
+        }
+
+        private fun readerLoop(input: InputStream) {
+            val secure = channel ?: return
+            val header = ByteArray(Crypto.HEADER_SIZE)
+            while (alive()) {
+                readFully(input, header, 0, header.size)
+                if (!alive()) return
+                val type = header[0].toInt() and 0xFF
+                val length = Crypto.readLength(header)
+                if (length < Crypto.TAG_SIZE || length > MAX_MESSAGE) {
+                    throw IOException("bad frame length $length")
+                }
+                if (cipherBuffer.size < length) cipherBuffer = ByteArray(length)
+                readFully(input, cipherBuffer, 0, length)
+                lastReceivedMs = SystemClock.uptimeMillis()
+                if (plainBuffer.size < length - Crypto.TAG_SIZE) {
+                    plainBuffer = ByteArray(length - Crypto.TAG_SIZE)
+                }
+                val size = try {
+                    secure.openInto(type, header, cipherBuffer, length, plainBuffer)
+                } catch (t: AEADBadTagException) {
+                    throw IOException("a frame failed authentication", t)
+                }
+                bytesTotal += length + Crypto.HEADER_SIZE
+                handle(type, plainBuffer, size)
+            }
+        }
+
+        private fun handle(type: Int, payload: ByteArray, size: Int) {
+            when (type) {
+                Protocol.CONFIG -> {
+                    val config = parseConfig(payload.copyOf(size))
+                    if (config == null) {
+                        dropReason = "this display cannot show that stream"
+                        closeSocket()
+                        return
+                    }
+                    configWidth = config.widthPx
+                    configHeight = config.heightPx
+                    live = true
+                    socket?.soTimeout = 0
+                    if (active) {
+                        showStatus(
+                            "Connected",
+                            "$hostName · ${if (endpoint.transport == "usb") "USB" else "Wi-Fi"}",
+                            true,
+                        )
+                        main.post {
+                            if (active && alive()) listener.onConfig(config)
+                        }
+                    }
+                }
+                Protocol.FRAME -> {
+                    if (size < Protocol.FRAME_HEADER) throw IOException("short FRAME")
+                    val ptsUs = readLong(payload, 0)
+                    val keyframe = (payload[8].toInt() and 0x01) != 0
+                    framesTotal++
+                    if (active) {
+                        sink?.onFrame(payload, Protocol.FRAME_HEADER, size - Protocol.FRAME_HEADER, ptsUs, keyframe)
+                    }
+                }
+                Protocol.TILE -> {
+                    if (size < Protocol.TILE_HEADER) throw IOException("short TILE")
+                    val ptsUs = readLong(payload, 0)
+                    val keyframe = (payload[8].toInt() and 0x01) != 0
+                    val tileIndex = payload[9].toInt() and 0xFF
+                    val tileMask = payload[10].toInt() and 0xFF
+                    if (tileIndex == Integer.numberOfTrailingZeros(tileMask)) framesTotal++
+                    if (active) {
+                        sink?.onTile(
+                            payload,
+                            Protocol.TILE_HEADER,
+                            size - Protocol.TILE_HEADER,
+                            ptsUs,
+                            keyframe,
+                            tileIndex,
+                            tileMask,
+                        )
+                    }
+                }
+                Protocol.STILL -> {
+                    if (!active || configWidth <= 0) return
+                    val still = try {
+                        Protocol.parseStill(payload.copyOf(size), configWidth, configHeight)
+                    } catch (t: Protocol.Malformed) {
+                        Log.w(TAG, "ignored STILL: ${t.message}")
+                        null
+                    }
+                    if (still != null) listener.onStill(still)
+                }
+                Protocol.DIRTY -> {
+                    if (!active || configWidth <= 0) return
+                    val dirty = try {
+                        Protocol.parseDirty(payload.copyOf(size), configWidth, configHeight)
+                    } catch (t: Protocol.Malformed) {
+                        Log.w(TAG, "ignored DIRTY: ${t.message}")
+                        null
+                    }
+                    if (dirty != null) listener.onDirty(dirty)
+                }
+                Protocol.HOST_PONG -> {
+                    if (size >= 8) {
+                        val rtt = (System.nanoTime() / 1000 - readLong(payload, 0)) / 1000.0
+                        if (rtt >= 0 && rtt < 60_000) lastRttMs = rtt
+                    }
+                }
+                Protocol.HOST_PING -> {
+                    if (size > 0) offer(Protocol.pong(payload.copyOf(size)))
+                }
+                Protocol.BYE -> {
+                    dropReason = Protocol.parseBye(payload.copyOf(size))
+                    closeSocket()
+                }
+                Protocol.PAIR_RESULT -> onPairResult(Protocol.parsePairResult(payload.copyOf(size)))
+                Protocol.DEACTIVATED -> {
+                    takenOver = true
+                    active = false
+                    onActiveLost(
+                        hostId ?: return,
+                        Protocol.parseDeactivated(payload.copyOf(size)),
+                        takenOver = true,
+                    )
+                }
+                else -> Log.w(TAG, "ignored host message 0x%02x".format(type))
+            }
+        }
+
+        // --- pairing ---
+
+        private fun startPairing(auto: Boolean) {
+            var busy = false
+            synchronized(lock) {
+                if (pairingSession != null && pairingSession !== this) {
+                    busy = true
+                } else {
+                    pairingSession = this
+                    pairing = true
+                    completedPairing = false
+                    pairDeadline = SystemClock.uptimeMillis() + PAIR_TIMEOUT_MS
+                    socket?.soTimeout = PAIR_READ_TIMEOUT_MS
+                    if (auto) {
+                        userAnswer = true
+                        pairConfirmSent = true
+                    } else {
+                        pairingNotified = true
+                    }
+                }
+            }
+            if (busy) {
+                dropReason = "another pairing is in progress"
+                closeSocket()
+                return
+            }
+            offer(Protocol.pairRequest())
+            if (auto) {
+                offer(Protocol.pairConfirm(true))
+            } else {
+                val prompt = PairPrompt(
+                    hostId = hostId.orEmpty(),
+                    name = hostName,
+                    os = hostOs,
+                    code = pairCode,
+                    transport = transport,
+                )
+                main.post { listener.onPairPrompt(prompt) }
+            }
+        }
+
+        fun answerPairing(accept: Boolean) {
+            if (!pairing || completedPairing) return
+            if (!accept) {
+                offer(Protocol.pairConfirm(false))
+                failPairing("Pairing was declined")
+                main.postDelayed({ closeSocket() }, 400)
+                return
+            }
+            synchronized(lock) {
+                userAnswer = true
+                if (!pairConfirmSent) {
+                    pairConfirmSent = true
+                    offer(Protocol.pairConfirm(true))
+                }
+            }
+            maybeCompletePairing()
+        }
+
+        private fun onPairResult(result: Protocol.PairResult) {
+            if (!result.accept) {
+                failPairing(result.reason ?: "Pairing was declined")
+                closeSocket()
+                return
+            }
+            synchronized(lock) { pairResult = true }
+            maybeCompletePairing()
+        }
+
+        private fun maybeCompletePairing() {
+            val complete: Boolean
+            synchronized(lock) {
+                if (completedPairing) return
+                complete = pairing && pairResult == true && pairConfirmSent && userAnswer == true
+                if (!complete) return
+                completedPairing = true
+                if (pairingSession === this) pairingSession = null
+            }
+            completePairing()
+        }
+
+        private fun completePairing() {
+            val id = hostId ?: return
+            val address = if (endpoint.transport == "usb") "" else endpoint.address
+            val port = if (endpoint.transport == "usb") 0 else endpoint.port
+            store.upsert(id, hostName, hostOs, hostPublicKey, address, port)
+            if (endpoint.transport == "manual") {
+                store.setManualHost(endpoint.address, endpoint.port, id)
+                refreshManualCandidates()
+            }
+            synchronized(lock) {
+                conflicts.remove(id)
+                retryAt.remove(id)
+                pairing = false
+            }
+            if (!adopt(sendHello = true)) return
+            main.post { listener.onPairDone(true, null) }
+            if (endpoint.transport == "usb") {
+                showStatus("Paired over USB", hostName, true)
+            }
+            publishHosts()
+            maybeActivateAfterConnect(this)
+        }
+
+        private fun failPairing(reason: String) {
+            val notify: Boolean
+            synchronized(lock) {
+                if (completedPairing) return
+                completedPairing = true
+                if (pairingSession === this) pairingSession = null
+                notify = pairingNotified || purpose == Purpose.PAIR
+                pairing = false
+            }
+            dropReason = reason
+            if (notify) main.post { listener.onPairDone(false, reason) }
+        }
+
+        private fun identityConflict() {
+            val id = hostId ?: return
+            dropReason = "identity changed"
+            synchronized(lock) {
+                conflicts.add(id)
+                identityEndpoints[id] = endpoint
+                if (pairingSession === this) pairingSession = null
+            }
+            main.post { listener.onIdentityChanged(IdentityChange(id, hostName)) }
+            publishHosts()
+        }
+
+        private fun cleanup(reason: String) {
+            closed = true
+            var notifyPairFailed: Boolean
+            var notifyPairReason: String? = null
+            var lostActive: Boolean
+            synchronized(lock) {
+                attempts.remove(endpoint.key, this)
+                if (hostId != null && sessions[hostId] === this) sessions.remove(hostId)
+                lostActive = activeSession === this
+                if (lostActive) {
+                    activeSession = null
+                    activeHostId = null
+                }
+                notifyPairFailed = !completedPairing && (pairingNotified || purpose == Purpose.PAIR)
+                notifyPairReason = reason
+                if (pairingSession === this) pairingSession = null
+                threads.remove(thread)
+                threads.remove(writer)
+                if (lostActive) {
+                    autoReconnectId = if (takenOver) null else hostId
+                    if (takenOver) needsInitialActivation = false
+                }
+                if (purpose == Purpose.USB || endpoint.transport == "usb") {
+                    usbRetryAt = SystemClock.uptimeMillis() + usbBackoff
+                    usbBackoff = minOf(usbBackoff * 2, USB_BACKOFF_MAX_MS)
+                }
+                val retryId = targetHostId ?: hostId
+                if (retryId != null &&
+                    (purpose == Purpose.AUTO || purpose == Purpose.USB) &&
+                    !conflicts.contains(retryId)
+                ) {
+                    retryCounts[retryId] = ((retryCounts[retryId] ?: 0) + 1).coerceAtMost(3)
+                    retryAt[retryId] = SystemClock.uptimeMillis() + retryDelay(retryId)
+                }
+            }
+            val target = socket
+            socket = null
+            try {
+                target?.close()
+            } catch (_: Throwable) {
+            }
+            outgoing.offer(POISON)
+            writer?.interrupt()
+            Log.i(
+                TAG,
+                "session ${endpoint.key} closed: $reason adopted=$adopted " +
+                    "host=$hostId live=$live active=$active",
+            )
+            if (notifyPairFailed) {
+                main.post { listener.onPairDone(false, notifyPairReason) }
+            }
+            if (lostActive && adopted) {
+                main.post {
+                    listener.onActiveChanged(
+                        null,
+                        if (takenOver) "another tablet took over" else reason,
+                    )
+                    listener.onStatus(
+                        if (takenOver) "Taken over" else "Disconnected",
+                        if (takenOver) "another tablet took over" else reason,
+                        false,
+                    )
+                }
+            }
+            publishHosts()
+        }
+
+        private fun parseConfig(payload: ByteArray): VideoConfig? = try {
+            val json = org.json.JSONObject(String(payload, Charsets.UTF_8))
+            val width = json.optInt("widthPx", 0)
+            val height = json.optInt("heightPx", 0)
+            val tilesX = json.optInt("tilesX", 1)
+            val tilesY = json.optInt("tilesY", 1)
+            val fps = json.optInt("fps", 60)
+            val screenW = device?.widthPx ?: 0
+            val screenH = device?.heightPx ?: 0
+            val valid = json.optInt("protocol", Protocol.VERSION) == Protocol.VERSION &&
+                json.optString("codec", "h264") == "h264" &&
+                width >= 2 && height >= 2 &&
+                width <= screenW && height <= screenH &&
+                tilesX in 1..MAX_TILES && tilesY in 1..MAX_TILES &&
+                tilesX * tilesY <= MAX_TILES &&
+                width % tilesX == 0 && height % tilesY == 0
+            if (!valid) {
+                null
+            } else {
+                val modes = device?.decoder?.modes.orEmpty()
+                val offered = modes.isEmpty() || modes.any {
+                    it.widthPx == width && it.heightPx == height &&
+                        it.tilesX == tilesX && it.tilesY == tilesY
+                }
+                if (!offered) null else VideoConfig(
+                    widthPx = width,
+                    heightPx = height,
+                    fps = fps.coerceIn(1, 240),
+                    host = json.optString("host", hostName),
+                    tilesX = tilesX,
+                    tilesY = tilesY,
+                )
+            }
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    // --- discovery ---
 
     private val discoveryWatchdog = object : Runnable {
         override fun run() {
             if (!running) return
             val idle = SystemClock.uptimeMillis() - lastFoundMs
+            val hasNsd = synchronized(lock) {
+                candidates.values.any { it.serviceName != null }
+            }
             if (nsdManager == null) {
                 startDiscovery()
-            } else if (!connected && idle >= DISCOVERY_IDLE_MS) {
+            } else if (idle >= DISCOVERY_IDLE_MS && !hasNsd) {
                 Log.i(TAG, "discovery: no host for $idle ms, restarting")
                 restartDiscovery(0)
             }
@@ -665,7 +1515,12 @@ class ConnectionManager(context: Context, private val listener: Listener) {
             }
 
             override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-                synchronized(nsdLock) { foundServices.remove(serviceInfo.serviceName) }
+                synchronized(lock) {
+                    candidates.entries.removeAll {
+                        it.value.serviceName == serviceInfo.serviceName
+                    }
+                }
+                publishHosts()
             }
         }
         discoveryListener = discovery
@@ -697,7 +1552,9 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         resolveGeneration++
         resolveActive = false
         resolveQueue.clear()
-        synchronized(nsdLock) { foundServices.clear() }
+        synchronized(lock) {
+            candidates.entries.removeAll { it.value.serviceName != null }
+        }
     }
 
     private fun restartDiscovery(delayMs: Long) {
@@ -809,15 +1666,43 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 }
                 val address = addresses.firstOrNull { !it.isLoopbackAddress && it.address.size == 4 }
                     ?: addresses.firstOrNull { !it.isLoopbackAddress }
-                Log.i(TAG, "discovery: resolved ${info.serviceName} at ${address?.hostAddress}:${info.port}")
-                synchronized(nsdLock) {
-                    if (address == null) {
-                        foundServices.remove(info.serviceName)
-                    } else {
-                        foundServices[info.serviceName] = Host(address, info.port, info.serviceName)
+                val txt = txtRecords(info)
+                val proto = txt["proto"]
+                if (proto != null && proto != Protocol.VERSION.toString()) {
+                    Log.i(TAG, "discovery: ${info.serviceName} speaks protocol $proto")
+                    pumpResolve()
+                    return
+                }
+                val hostId = txt["id"]?.lowercase()?.takeIf {
+                    it.length == 32 && it.all { c -> c in '0'..'9' || c in 'a'..'f' }
+                }
+                val name = txt["name"] ?: info.serviceName
+                val os = txt["os"].orEmpty()
+                Log.i(
+                    TAG,
+                    "discovery: resolved ${info.serviceName} at ${address?.hostAddress}:${info.port} id=$hostId",
+                )
+                synchronized(lock) {
+                    candidates.remove("nsd:${info.serviceName}")
+                    if (address != null) {
+                        candidates["nsd:${info.serviceName}"] = Candidate(
+                            key = "nsd:${info.serviceName}",
+                            transport = "wifi",
+                            address = address.hostAddress ?: return@synchronized,
+                            port = info.port,
+                            name = name,
+                            os = os,
+                            hostId = hostId,
+                            serviceName = info.serviceName,
+                        )
+                        if (hostId != null) {
+                            retryAt.remove(hostId)
+                            retryCounts.remove(hostId)
+                        }
                     }
                 }
                 lastFoundMs = SystemClock.uptimeMillis()
+                publishHosts()
                 pumpResolve()
             }
         }
@@ -835,28 +1720,70 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         }
     }
 
+    private fun txtRecords(info: NsdServiceInfo): Map<String, String> {
+        val out = HashMap<String, String>()
+        try {
+            for ((key, value) in info.attributes) {
+                out[key.lowercase()] = String(value, Charsets.UTF_8)
+            }
+        } catch (_: Throwable) {
+        }
+        return out
+    }
+
+    private fun readLong(buffer: ByteArray, offset: Int): Long {
+        var value = 0L
+        for (index in 0 until 8) value = (value shl 8) or (buffer[offset + index].toLong() and 0xFF)
+        return value
+    }
+
+    private fun readFully(input: InputStream, buffer: ByteArray, offset: Int, length: Int) {
+        var position = offset
+        val end = offset + length
+        while (position < end) {
+            val read = input.read(buffer, position, end - position)
+            if (read < 0) throw IOException("connection closed")
+            position += read
+        }
+    }
+
+    private fun sessionDescribe(t: Throwable): String = when (t) {
+        is java.net.SocketTimeoutException -> "no answer from the computer"
+        is java.net.ConnectException -> "could not reach the computer"
+        is IOException -> t.message ?: "connection lost"
+        else -> t.message ?: t.javaClass.simpleName
+    }
+
     private companion object {
         const val TAG = "Sidetab"
         const val PORT = 7878
         const val LOOPBACK = "127.0.0.1"
         const val SERVICE_TYPE = "_sidetab._tcp"
-        const val FRAME_HEADER = 9
-        const val TILE_HEADER = 11
+        const val USB_KEY = "usb"
+        const val MANUAL_PREFIX = "manual:"
         const val MAX_MESSAGE = 16 * 1024 * 1024
+        const val MAX_HANDSHAKE = 1024 * 1024
         const val MAX_QUEUED = 512
         const val MAX_TILES = 8
-        const val PREFS = "sidetab"
-        const val PREF_LAST_HOST = "lastHost"
 
-        /** A slow engine can take several seconds to create the virtual display. */
-        const val HANDSHAKE_TIMEOUT_MS = 20_000
-
-        /** The host pings every second, so four silent seconds mean the connection is dead. */
+        const val TICK_MS = 400L
+        const val RETRY_MS = 2000L
+        const val RETRY_MAX_MS = 16000L
+        const val STARTUP_GRACE_MS = 2000L
+        const val USB_CONNECT_MS = 500
+        const val WIFI_CONNECT_MS = 2500
+        const val HELLO_TIMEOUT_MS = 20_000
+        const val LIVE_TIMEOUT_MS = 25_000
+        const val ACTIVATION_TIMEOUT_MS = 25_000L
+        const val PAIR_READ_TIMEOUT_MS = 95_000
+        const val PAIR_TIMEOUT_MS = 90_000L
         const val SILENCE_MS = 4_000L
-
+        const val PING_ACTIVE_MS = 1_000L
+        const val PING_STANDBY_MS = 2_000L
+        const val USB_BACKOFF_MAX_MS = 5_000L
         const val JOIN_MS = 1500L
 
-        const val DISCOVERY_IDLE_MS = 10_000L
+        const val DISCOVERY_IDLE_MS = 15_000L
         const val WATCHDOG_TICK_MS = 5_000L
         const val RESTART_GAP_MS = 250L
         const val RESTART_BASE_MS = 1000L
@@ -864,6 +1791,6 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         const val MAX_RESOLVE_ATTEMPTS = 2
         const val RESOLVE_RETRY_MS = 300L
 
-        val POISON = ByteArray(0)
+        val POISON = Protocol.Message(-1, ByteArray(0))
     }
 }

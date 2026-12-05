@@ -96,22 +96,22 @@ class VideoDecoder(
         }
     }
 
-    override fun onFrame(data: ByteArray, ptsUs: Long, keyframe: Boolean) {
-        if (!ensureCodec(data, keyframe)) return
-        when (tryQueue(data, ptsUs)) {
+    override fun onFrame(data: ByteArray, offset: Int, length: Int, ptsUs: Long, keyframe: Boolean) {
+        if (!ensureCodec(data, offset, length, keyframe)) return
+        when (tryQueue(data, offset, length, ptsUs)) {
             QueueResult.OVERFLOW -> {
-                if (!hasParameterSets(data)) {
+                if (!hasParameterSets(data, offset, length)) {
                     dropped++
                     requestKeyframe()
                     return
                 }
-                Log.w(TAG, "input buffer too small for ${data.size} bytes, growing")
-                if (!growInputBuffer(data.size) || !ensureCodec(data, keyframe = true)) {
+                Log.w(TAG, "input buffer too small for $length bytes, growing")
+                if (!growInputBuffer(length) || !ensureCodec(data, offset, length, keyframe = true)) {
                     dropped++
                     requestKeyframe()
                     return
                 }
-                if (tryQueue(data, ptsUs) != QueueResult.OK) {
+                if (tryQueue(data, offset, length, ptsUs) != QueueResult.OK) {
                     dropped++
                     requestKeyframe()
                 }
@@ -139,7 +139,7 @@ class VideoDecoder(
 
     private enum class QueueResult { OK, FULL, OVERFLOW, ERROR }
 
-    private fun ensureCodec(data: ByteArray, keyframe: Boolean): Boolean {
+    private fun ensureCodec(data: ByteArray, offset: Int, length: Int, keyframe: Boolean): Boolean {
         var failedToStart = false
         synchronized(lock) {
             if (released) return false
@@ -148,7 +148,7 @@ class VideoDecoder(
                 dropped++
                 return false
             }
-            val parameterSets = findParameterSets(data)
+            val parameterSets = findParameterSets(data, offset, length)
             if (parameterSets == null) {
                 dropped++
                 failedToStart = true
@@ -168,7 +168,7 @@ class VideoDecoder(
         return false
     }
 
-    private fun tryQueue(data: ByteArray, ptsUs: Long): QueueResult {
+    private fun tryQueue(data: ByteArray, offset: Int, length: Int, ptsUs: Long): QueueResult {
         var broken: MediaCodec? = null
         var result = QueueResult.ERROR
         synchronized(lock) {
@@ -199,7 +199,7 @@ class VideoDecoder(
                         } catch (_: Throwable) {
                         }
                         result = QueueResult.ERROR
-                    } else if (buffer.capacity() < data.size) {
+                    } else if (buffer.capacity() < length) {
                         try {
                             active.queueInputBuffer(index, 0, 0, ptsUs, 0)
                         } catch (_: Throwable) {
@@ -207,11 +207,11 @@ class VideoDecoder(
                         result = QueueResult.OVERFLOW
                     } else {
                         buffer.clear()
-                        buffer.put(data)
+                        buffer.put(data, offset, length)
                         inFlight++
                         queued[ptsUs] = SystemClock.uptimeMillis()
                         try {
-                            active.queueInputBuffer(index, 0, data.size, ptsUs, 0)
+                            active.queueInputBuffer(index, 0, length, ptsUs, 0)
                             result = QueueResult.OK
                         } catch (t: Throwable) {
                             inFlight--
@@ -469,14 +469,14 @@ class VideoDecoder(
     }
 
     /** SPS and PPS NAL units, start code included, or null when either is missing. */
-    private fun findParameterSets(data: ByteArray): Array<ByteArray>? {
+    private fun findParameterSets(data: ByteArray, offset: Int, length: Int): Array<ByteArray>? {
         var sps: ByteArray? = null
         var pps: ByteArray? = null
         var start = -1
         var header = -1
-        var i = 0
-        val size = data.size
-        while (i + 2 < size) {
+        val end = offset + length
+        var i = offset
+        while (i + 2 < end) {
             if (data[i].toInt() == 0 && data[i + 1].toInt() == 0 && data[i + 2].toInt() == 1) {
                 if (start >= 0 && header >= 0) {
                     val type = data[header].toInt() and 0x1F
@@ -490,17 +490,18 @@ class VideoDecoder(
                 i++
             }
         }
-        if (start >= 0 && header >= 0 && header < size) {
+        if (start >= 0 && header >= 0 && header < end) {
             val type = data[header].toInt() and 0x1F
-            if (type == 7 && sps == null) sps = data.copyOfRange(start, size)
-            if (type == 8 && pps == null) pps = data.copyOfRange(start, size)
+            if (type == 7 && sps == null) sps = data.copyOfRange(start, end)
+            if (type == 8 && pps == null) pps = data.copyOfRange(start, end)
         }
         val s = sps ?: return null
         val p = pps ?: return null
         return arrayOf(s, p)
     }
 
-    private fun hasParameterSets(data: ByteArray): Boolean = findParameterSets(data) != null
+    private fun hasParameterSets(data: ByteArray, offset: Int, length: Int): Boolean =
+        findParameterSets(data, offset, length) != null
 
     private companion object {
         const val TAG = "Sidetab"

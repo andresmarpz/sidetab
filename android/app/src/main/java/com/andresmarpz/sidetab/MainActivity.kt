@@ -16,7 +16,9 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
+import android.text.InputType
 import android.util.DisplayMetrics
+import android.util.Log
 import android.util.TypedValue
 import android.view.Display
 import android.view.Gravity
@@ -27,6 +29,7 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -44,6 +47,8 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     private lateinit var statusTitle: TextView
     private lateinit var statusDetail: TextView
     private lateinit var statsText: TextView
+    private lateinit var hostList: HostListView
+    private lateinit var switchOverlay: SwitchOverlay
 
     private var manager: ConnectionManager? = null
     private var pipeline: VideoPipeline? = null
@@ -65,6 +70,17 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     private var pendingDetail = ""
     private var pendingFade = false
     private var lastKeyframeRequest = 0L
+
+    private var hostsState: HostsState? = null
+    private var hostListVisible = false
+    private var hostListManual = false
+    private var pairingDialog: PairingDialog? = null
+    private var pairingName = ""
+    private var identityDialog: PanelDialog? = null
+    private var switchSafety: Runnable? = null
+
+    @Volatile
+    private var firstPresentationPending = false
 
     private val ui = Handler(Looper.getMainLooper())
 
@@ -99,12 +115,15 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         manager = ConnectionManager(this, this)
         touch = TouchInput(
             send = { manager?.send(it) },
-            onThreeFingerTap = { toggleStats() },
+            onThreeFinger = { onThreeFinger(it) },
+            swipePx = dp(56).toFloat(),
         )
         inputView.setOnTouchListener(touch)
         ui.postDelayed(statsTick, 1000)
         ui.postDelayed(keyframeTick, KEYFRAME_RETRY_MS)
+        showHostList(manual = false)
         maybeRequestBatteryExemption()
+        handleDebugIntent(intent, initial = true)
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -116,7 +135,9 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 .putBoolean(PREF_TILING, intent.getBooleanExtra(EXTRA_TILING, true))
                 .apply()
             recreate()
+            return
         }
+        handleDebugIntent(intent, initial = false)
     }
 
     override fun onStart() {
@@ -131,12 +152,17 @@ class MainActivity : Activity(), ConnectionManager.Listener {
 
     override fun onStop() {
         super.onStop()
+        pairingDialog?.dismiss()
+        pairingDialog = null
+        identityDialog?.dismiss()
+        identityDialog = null
         stopSession()
     }
 
     override fun onDestroy() {
         ui.removeCallbacks(statsTick)
         ui.removeCallbacks(keyframeTick)
+        switchSafety?.let { ui.removeCallbacks(it) }
         stopSession()
         stillOverlay.release()
         super.onDestroy()
@@ -155,6 +181,10 @@ class MainActivity : Activity(), ConnectionManager.Listener {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
+        if (hostListVisible) {
+            hideHostList()
+            return
+        }
         val now = SystemClock.uptimeMillis()
         if (now - lastBackPress < 2000) {
             finish()
@@ -168,6 +198,56 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 setStatus(pendingTitle, pendingDetail, pendingFade)
             }
         }, 2250)
+    }
+
+    // --- gestures ---
+
+    private fun onThreeFinger(result: ThreeFingerGesture.Result) {
+        when (result) {
+            ThreeFingerGesture.Result.TAP -> toggleStats()
+            ThreeFingerGesture.Result.SWIPE_LEFT -> switchComputer(1)
+            ThreeFingerGesture.Result.SWIPE_RIGHT -> switchComputer(-1)
+            ThreeFingerGesture.Result.SWIPE_DOWN -> showHostList(manual = true)
+            ThreeFingerGesture.Result.NONE -> Unit
+        }
+    }
+
+    private fun switchComputer(direction: Int) {
+        if (manager?.switchHost(direction) == true) return
+        val paired = hostsState?.paired.orEmpty()
+        val message = when {
+            paired.isEmpty() -> "No computers paired yet"
+            paired.count { it.online } <= 1 && paired.any { it.active } ->
+                "No other computer is online"
+            else -> "No computer is active"
+        }
+        postStatus(message, "Three-finger swipe down for the list", true)
+    }
+
+    private fun showHostList(manual: Boolean) {
+        hostListVisible = true
+        hostListManual = manual
+        hostList.visibility = View.VISIBLE
+        statusPanel.visibility = View.GONE
+        hostList.render(
+            hostsState ?: HostsState(emptyList(), emptyList(), null),
+            pendingTitle,
+            pendingDetail,
+        )
+    }
+
+    private fun hideHostList() {
+        if (!hostListVisible) return
+        hostListVisible = false
+        hostList.visibility = View.GONE
+        if (hostsState?.activeId == null) {
+            statusPanel.visibility = View.VISIBLE
+            statusTitle.text = pendingTitle
+            statusDetail.text = pendingDetail
+            statusDetail.visibility = if (pendingDetail.isEmpty()) View.GONE else View.VISIBLE
+        } else {
+            statusPanel.visibility = View.GONE
+        }
     }
 
     // --- session ---
@@ -231,7 +311,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         val name = "${Build.MANUFACTURER} ${Build.MODEL}".replaceFirstChar { it.uppercase() }
         val allowTiling = tilingEnabled() && !tilingDisabled
         val forcedTiles = forcedTilesExtra()
-        setStatus("Checking your display…", "Choosing the best stream size", false)
+        postStatus("Checking your display…", "Choosing the best stream size", false)
         val worker = Thread({
             val profile = DecoderCaps.probe(screenWidth, screenHeight, panelFps, allowTiling, forcedTiles)
             ui.post {
@@ -275,7 +355,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             windowManager.defaultDisplay
         }
 
-    // --- decode pipelines and views ---
+    // --- decoding and views ---
 
     private fun requestKeyframe() {
         val now = SystemClock.uptimeMillis()
@@ -299,6 +379,13 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         val surfaces = tileViews.map { it.holder.surface }
         if (surfaces.any { !it.isValid }) return
         val profile = device?.decoder
+        val presented: (Long) -> Unit = { pts ->
+            stillOverlay.onPresented(pts)
+            if (firstPresentationPending) {
+                firstPresentationPending = false
+                ui.post { onPictureShown() }
+            }
+        }
         val created: VideoPipeline = if (tiled()) {
             TileStream(
                 surfaces = surfaces,
@@ -308,7 +395,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 vendorKeys = profile?.vendorKeys == true,
                 onTilingFailed = { onTilingFailed() },
                 requestKeyframe = { requestKeyframe() },
-                onPresented = { stillOverlay.onPresented(it) },
+                onPresented = presented,
             )
         } else {
             VideoDecoder(
@@ -316,7 +403,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 decoderName = profile?.name,
                 vendorKeys = profile?.vendorKeys == true,
                 requestKeyframe = { requestKeyframe() },
-                onPresented = { stillOverlay.onPresented(it) },
+                onPresented = presented,
             )
         }
         created.onConfig(config)
@@ -328,6 +415,15 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         manager?.setSink(null)
         pipeline?.release()
         pipeline = null
+    }
+
+    private fun onPictureShown() {
+        switchSafety?.let {
+            ui.removeCallbacks(it)
+            switchSafety = null
+        }
+        switchOverlay.pictureShown()
+        if (hostListVisible && !hostListManual) hideHostList()
     }
 
     private fun buildVideoViews() {
@@ -506,13 +602,24 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         pendingTitle = title
         pendingDetail = subtitle
         pendingFade = fade
+        if (hostListVisible) {
+            hostList.setStatus(title, subtitle)
+            return
+        }
+        if (switchOverlay.visibility == View.VISIBLE) return
         if (SystemClock.uptimeMillis() < backPressUntil) return
         setStatus(title, subtitle, fade)
+    }
+
+    override fun onHosts(state: HostsState) {
+        hostsState = state
+        hostList.render(state, pendingTitle, pendingDetail)
     }
 
     override fun onConfig(config: VideoConfig) {
         val key = "${config.widthPx}x${config.heightPx}:${config.tilesX}x${config.tilesY}"
         val rebuild = key != layoutKey
+        val previous = lastConfig
         lastConfig = config
         stillOverlay.setPicture(config.widthPx, config.heightPx)
         touch?.setVideoSize(config.widthPx, config.heightPx)
@@ -527,7 +634,9 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             maybeStartPipeline()
         } else {
             pipeline?.onConfig(config)
+            if (pipeline == null) maybeStartPipeline()
         }
+        if (previous != null && previous.fps != config.fps) requestKeyframe()
     }
 
     override fun onStill(still: StillRegion) {
@@ -536,6 +645,93 @@ class MainActivity : Activity(), ConnectionManager.Listener {
 
     override fun onDirty(dirty: DirtyUpdate) {
         stillOverlay.submitDirty(dirty)
+    }
+
+    override fun onPairPrompt(prompt: PairPrompt) {
+        pairingName = prompt.name
+        pairingDialog?.dismiss()
+        val dialog = PairingDialog(this) { accept ->
+            manager?.answerPair(accept)
+        }
+        pairingDialog = dialog
+        dialog.setOnDismissListener {
+            if (pairingDialog === dialog) pairingDialog = null
+        }
+        dialog.showPrompt(prompt)
+    }
+
+    override fun onPairDone(accept: Boolean, reason: String?) {
+        pairingDialog?.dismiss()
+        pairingDialog = null
+        if (accept) {
+            postStatus(
+                "Paired with ${pairingName.ifEmpty { "the computer" }}",
+                "It is in your list",
+                true,
+            )
+        } else {
+            val text = reason.orEmpty()
+            val declined = text.isBlank() ||
+                text.contains("declined", ignoreCase = true) ||
+                text.equals("Pairing was declined", ignoreCase = true)
+            if (declined) {
+                postStatus("Pairing was declined", "", false)
+            } else {
+                postStatus("Could not pair", text, false)
+            }
+        }
+    }
+
+    override fun onIdentityChanged(change: IdentityChange) {
+        identityDialog?.dismiss()
+        val dialog = PanelDialog(this)
+            .title("This computer's identity changed")
+            .body(
+                "${change.name} answered with a different key than the one you paired with. " +
+                    "That happens after a reset, or when another computer uses the same name. " +
+                    "Only pair again if you expect this.",
+            )
+            .action("Forget and pair again") {
+                identityDialog = null
+                manager?.forgetAndPair(change.hostId)
+            }
+            .action("Keep old pairing", Palette.MUTED) {
+                identityDialog = null
+            }
+        dialog.setOnDismissListener { identityDialog = null }
+        identityDialog = dialog
+        dialog.show()
+    }
+
+    override fun onActiveChanged(entry: HostEntry?, reason: String?) {
+        if (entry == null) {
+            releasePipeline()
+            firstPresentationPending = false
+            switchSafety?.let {
+                ui.removeCallbacks(it)
+                switchSafety = null
+            }
+            switchOverlay.finishNow()
+            showHostList(manual = false)
+        } else {
+            hideHostList()
+        }
+    }
+
+    override fun onSwitchOverlay(entry: HostEntry) {
+        releasePipeline()
+        firstPresentationPending = true
+        hideHostList()
+        statusPanel.visibility = View.GONE
+        switchOverlay.begin(entry.name, entry.os)
+        switchSafety?.let { ui.removeCallbacks(it) }
+        val safety = Runnable {
+            switchSafety = null
+            switchOverlay.finishNow()
+            postStatus("Waiting for the picture…", entry.name, false)
+        }
+        switchSafety = safety
+        ui.postDelayed(safety, SWITCH_SAFETY_MS)
     }
 
     private fun setStatus(title: String, subtitle: String, fade: Boolean) {
@@ -559,6 +755,17 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                     .start()
             }, 1200)
         }
+    }
+
+    private fun postStatus(title: String, subtitle: String, fade: Boolean) {
+        pendingTitle = title
+        pendingDetail = subtitle
+        pendingFade = fade
+        if (hostListVisible) {
+            hostList.setStatus(title, subtitle)
+            return
+        }
+        setStatus(title, subtitle, fade)
     }
 
     // --- stats overlay ---
@@ -598,7 +805,9 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         } else {
             String.format(Locale.US, "decode %.1f ms", latency)
         }
+        val hostName = hostsState?.paired?.firstOrNull { it.active }?.name
         val builder = StringBuilder()
+        if (hostName != null) builder.append(hostName).append('\n')
         builder.append(
             String.format(
                 Locale.US,
@@ -707,8 +916,146 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             },
         )
 
+        hostList = HostListView(this, object : HostListView.Callbacks {
+            override fun onHostTapped(entry: HostEntry) = tapHost(entry)
+            override fun onHostLongPressed(entry: HostEntry) = showHostMenu(entry)
+            override fun onPairTapped(entry: AvailableEntry) {
+                manager?.pair(entry.key)
+            }
+
+            override fun onCloseTapped() = hideHostList()
+        })
+        root.addView(
+            hostList,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
+
+        switchOverlay = SwitchOverlay(this)
+        root.addView(
+            switchOverlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
+
         setContentView(root)
-        setStatus("Looking for your Mac…", "Open Sidetab on your Mac, or plug in the USB cable", false)
+        postStatus(
+            "Looking for your computers…",
+            "Open Sidetab on your Mac or PC, or plug in the USB cable",
+            false,
+        )
+    }
+
+    private fun tapHost(entry: HostEntry) {
+        if (entry.conflict) {
+            onIdentityChanged(IdentityChange(entry.id, entry.name))
+            return
+        }
+        if (entry.active) {
+            hideHostList()
+            return
+        }
+        if (!entry.online) {
+            postStatus("${entry.name} is offline", "Sidetab will reconnect when it is back", true)
+            return
+        }
+        manager?.activateHost(entry.id)
+    }
+
+    private fun showHostMenu(entry: HostEntry) {
+        PanelDialog(this)
+            .title(entry.name)
+            .action("Rename") { showRename(entry) }
+            .action("Move left") { manager?.moveHost(entry.id, -1) }
+            .action("Move right") { manager?.moveHost(entry.id, 1) }
+            .action("Forget", Palette.RED, 0x2A1519) { confirmForget(entry) }
+            .action("Cancel", Palette.MUTED) { }
+            .show()
+    }
+
+    private fun showRename(entry: HostEntry) {
+        val dialog = PanelDialog(this)
+            .title("Rename computer")
+            .body(entry.name)
+        dialog.textInput(entry.name)
+        dialog.action("Save") {
+            val name = dialog.inputText()
+            if (name.isNotEmpty()) manager?.renameHost(entry.id, name)
+        }
+        dialog.action("Cancel", Palette.MUTED) { }
+        dialog.show()
+    }
+
+    private fun confirmForget(entry: HostEntry) {
+        PanelDialog(this)
+            .title("Forget ${entry.name}?")
+            .body("Sidetab will close the connection and you will need to pair this computer again.")
+            .action("Forget", Palette.RED, 0x2A1519) { manager?.forgetHost(entry.id) }
+            .action("Cancel", Palette.MUTED) { }
+            .show()
+    }
+
+    // --- debug intents (emulator tests) ---
+
+    private fun handleDebugIntent(intent: Intent?, initial: Boolean) {
+        if (intent == null) return
+        if (intent.getBooleanExtra("cryptoBench", false)) {
+            Thread {
+                Log.i(TAG, Crypto.benchmark())
+            }.start()
+        }
+        val added = intent.getStringExtra("addHost")?.let { value ->
+            val address = if (value.contains(':')) value.substringBeforeLast(':') else value
+            val port = if (value.contains(':')) {
+                value.substringAfterLast(':').toIntOrNull() ?: 7878
+            } else {
+                7878
+            }
+            if (address.isBlank()) return@let null
+            manager?.addManualHost(address, port)
+        }
+        if (added != null && intent.getBooleanExtra("pairHost", false)) {
+            pairWhenReady(added)
+        }
+        intent.getStringExtra("activateHost")?.let { wanted ->
+            hostsState?.paired?.firstOrNull {
+                it.name.equals(wanted, ignoreCase = true) ||
+                    it.name.contains(wanted, ignoreCase = true)
+            }?.let {
+                manager?.activateHost(it.id)
+            }
+        }
+        if (intent.getBooleanExtra("showStats", false)) toggleStats()
+        if (intent.getBooleanExtra("showHosts", false)) showHostList(manual = true)
+        if (intent.getBooleanExtra("hideHosts", false)) hideHostList()
+        if (intent.getBooleanExtra("switchNext", false)) switchComputer(1)
+        if (intent.getBooleanExtra("switchPrev", false)) switchComputer(-1)
+        if (intent.getBooleanExtra("pairAccept", false)) manager?.answerPair(true)
+        if (intent.getBooleanExtra("pairReject", false)) manager?.answerPair(false)
+        if (!initial && intent.getBooleanExtra("forgetFirst", false)) {
+            hostsState?.paired?.firstOrNull()?.let { manager?.forgetHost(it.id) }
+        }
+        if (intent.getBooleanExtra("identityRepair", false)) {
+            identityDialog?.dismiss()
+            identityDialog = null
+            hostsState?.paired?.firstOrNull { it.conflict }?.let {
+                manager?.forgetAndPair(it.id)
+            }
+        }
+    }
+
+    private fun pairWhenReady(key: String, tries: Int = 40) {
+        if (device == null) {
+            if (tries > 0 && session) {
+                ui.postDelayed({ pairWhenReady(key, tries - 1) }, 250)
+            }
+            return
+        }
+        manager?.pair(key)
     }
 
     private fun hideSystemBars() {
@@ -778,6 +1125,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         (value * resources.displayMetrics.density).toInt()
 
     private companion object {
+        const val TAG = "Sidetab"
         const val PREF_BATTERY_ASKED = "batteryAsked"
         const val PREF_TILING = "tiling"
         const val EXTRA_TILING = "tiling"
@@ -785,5 +1133,6 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         const val PREFS = "sidetab"
         const val KEYFRAME_MIN_MS = 250L
         const val KEYFRAME_RETRY_MS = 500L
+        const val SWITCH_SAFETY_MS = 6000L
     }
 }

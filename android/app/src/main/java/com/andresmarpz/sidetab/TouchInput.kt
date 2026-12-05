@@ -7,15 +7,24 @@ import kotlin.math.abs
 import kotlin.math.hypot
 
 /**
- * One finger is a direct pointer, a 500 ms hold is a right click, two fingers scroll, three fingers
- * toggle the stats overlay. Coordinates are normalized inside the video picture.
+ * One finger is a direct pointer, a 500 ms hold is a right click, two fingers scroll. Three
+ * fingers are a gesture for the app: a horizontal swipe switches computer, a swipe down opens
+ * the host list, and a tap toggles the stats overlay. No pointer or scroll event goes out for
+ * those. Coordinates are normalized inside the video picture.
  */
 class TouchInput(
-    private val send: (ByteArray) -> Unit,
-    private val onThreeFingerTap: () -> Unit,
+    private val send: (Protocol.Message) -> Unit,
+    private val onThreeFinger: (ThreeFingerGesture.Result) -> Unit,
+    swipePx: Float,
 ) : View.OnTouchListener {
 
     private enum class Mode { IDLE, POINTER, SCROLL }
+
+    private val gesture = ThreeFingerGesture(
+        swipePx = swipePx,
+        tapPx = SLOP_PX,
+        tapMs = THREE_FINGER_MS,
+    )
 
     private var mode = Mode.IDLE
     private var downTime = 0L
@@ -25,14 +34,12 @@ class TouchInput(
     private var lastY = 0f
     private var moved = false
 
-    /** Movement of each finger since it went down, in pixels, for the three-finger tap test. */
+    /** Movement of each finger since it went down, so a small drag is not a long press. */
     private val travel = FloatArray(MAX_POINTERS)
     private val lastPointerX = FloatArray(MAX_POINTERS)
     private val lastPointerY = FloatArray(MAX_POINTERS)
-    private var pointersSeen = 0
     private var longPressFired = false
     private var threeFinger = false
-    private var threeFingerTime = 0L
     private var lastMidX = 0f
     private var lastMidY = 0f
     private var scrollX = 0f
@@ -57,7 +64,8 @@ class TouchInput(
             MotionEvent.ACTION_POINTER_DOWN -> onFingerDown(v, event)
             MotionEvent.ACTION_MOVE -> onMove(event)
             MotionEvent.ACTION_POINTER_UP -> onFingerUp(event)
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> onUp(v, event)
+            MotionEvent.ACTION_UP -> onUp(v, event)
+            MotionEvent.ACTION_CANCEL -> onCancel(v)
         }
         return true
     }
@@ -73,8 +81,8 @@ class TouchInput(
         moved = false
         longPressFired = false
         threeFinger = false
+        gesture.cancel()
         travel.fill(0f)
-        pointersSeen = 0
         trackPointers(event, reset = true)
         sendPointer(Protocol.PHASE_DOWN, event.x, event.y)
         v.postDelayed(longPress, LONG_PRESS_MS)
@@ -87,7 +95,7 @@ class TouchInput(
             if (mode == Mode.POINTER) sendPointer(Protocol.PHASE_UP, lastX, lastY)
             mode = Mode.IDLE
             threeFinger = true
-            threeFingerTime = SystemClock.uptimeMillis()
+            gesture.start(event.eventTime, xs(event), ys(event))
             return
         }
         if (mode == Mode.POINTER) sendPointer(Protocol.PHASE_UP, lastX, lastY)
@@ -100,6 +108,10 @@ class TouchInput(
 
     private fun onMove(event: MotionEvent) {
         trackPointers(event, reset = false)
+        if (threeFinger) {
+            if (event.pointerCount >= 3) gesture.move(xs(event), ys(event))
+            return
+        }
         if (mode == Mode.POINTER) {
             val x = event.x
             val y = event.y
@@ -137,11 +149,10 @@ class TouchInput(
         v.removeCallbacks(longPress)
         trackPointers(event, reset = false)
         if (threeFinger) {
-            val quick = SystemClock.uptimeMillis() - threeFingerTime <= THREE_FINGER_MS
-            val still = travel.take(pointersSeen).all { it < SLOP_PX }
             threeFinger = false
             mode = Mode.IDLE
-            if (quick && still) onThreeFingerTap()
+            val result = gesture.end(event.eventTime)
+            if (result != ThreeFingerGesture.Result.NONE) onThreeFinger(result)
             return
         }
         if (mode == Mode.POINTER && !longPressFired) {
@@ -150,10 +161,18 @@ class TouchInput(
         mode = Mode.IDLE
     }
 
-    /** Adds each finger's movement since the last event, so a drag is never a tap. */
+    private fun onCancel(v: View) {
+        v.removeCallbacks(longPress)
+        if (threeFinger) {
+            threeFinger = false
+            gesture.cancel()
+        }
+        mode = Mode.IDLE
+    }
+
+    /** Adds each finger's movement since the last event, so a drag is never a long press. */
     private fun trackPointers(event: MotionEvent, reset: Boolean) {
         val count = minOf(event.pointerCount, MAX_POINTERS)
-        pointersSeen = maxOf(pointersSeen, count)
         for (index in 0 until count) {
             val x = event.getX(index)
             val y = event.getY(index)
@@ -185,6 +204,12 @@ class TouchInput(
         if (width <= 0 || height <= 0) return
         send(Protocol.pointer(phase, clamp(x / width), clamp(y / height)))
     }
+
+    private fun xs(event: MotionEvent): FloatArray =
+        FloatArray(event.pointerCount) { event.getX(it) }
+
+    private fun ys(event: MotionEvent): FloatArray =
+        FloatArray(event.pointerCount) { event.getY(it) }
 
     private fun midpointX(event: MotionEvent): Float = (event.getX(0) + event.getX(1)) / 2f
 

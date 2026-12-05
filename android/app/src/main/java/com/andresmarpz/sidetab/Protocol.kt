@@ -3,9 +3,9 @@ package com.andresmarpz.sidetab
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
-/** Wire protocol per docs/protocol.md: u8 type, u32 big-endian length, payload. */
+/** Wire protocol per docs/protocol.md and docs/pairing.md: u8 type, u32 big-endian length, payload. */
 object Protocol {
-    const val VERSION = 1
+    const val VERSION = 2
 
     const val HELLO = 0x01
     const val POINTER = 0x02
@@ -14,6 +14,11 @@ object Protocol {
     const val KEYFRAME_REQUEST = 0x05
     const val PING = 0x06
     const val PONG = 0x07
+    const val ACTIVATE = 0x08
+
+    const val CLIENT_HELLO = 0x10
+    const val PAIR_REQUEST = 0x11
+    const val PAIR_CONFIRM = 0x12
 
     const val CONFIG = 0x81
     const val FRAME = 0x82
@@ -23,6 +28,9 @@ object Protocol {
     const val HOST_PONG = 0x86
     const val BYE = 0x87
     const val HOST_PING = 0x88
+    const val DEACTIVATED = 0x89
+    const val HOST_HELLO = 0x90
+    const val PAIR_RESULT = 0x91
 
     const val PHASE_DOWN = 0
     const val PHASE_MOVE = 1
@@ -31,16 +39,82 @@ object Protocol {
     /** Side of the block grid that STILL rectangles and DIRTY rectangles are aligned to. */
     const val BLOCK = 64
 
-    private const val HEADER_SIZE = 5
+    const val FRAME_HEADER = 9
+    const val TILE_HEADER = 11
+
     private const val STILL_HEADER = 17
     private const val DIRTY_HEADER = 10
     private const val DIRTY_RECT = 8
     private const val STILL_FORMAT_PNG = 1
 
+    /** One wire message before encryption: the type byte and its payload. */
+    class Message(val type: Int, val payload: ByteArray)
+
     /** A malformed message from the host. The caller logs it and ignores that message. */
     class Malformed(message: String) : Exception(message)
 
-    fun hello(info: DeviceInfo): ByteArray {
+    // --- handshake ---
+
+    fun clientHello(
+        id: String,
+        name: String,
+        publicKey: String,
+        ephemeral: String,
+        nonce: String,
+    ): Message {
+        val json = StringBuilder()
+        json.append("{\"protocol\":").append(VERSION)
+        json.append(",\"id\":").append(quote(id))
+        json.append(",\"name\":").append(quote(name))
+        json.append(",\"publicKey\":").append(quote(publicKey))
+        json.append(",\"ephemeral\":").append(quote(ephemeral))
+        json.append(",\"nonce\":").append(quote(nonce))
+        json.append('}')
+        return Message(CLIENT_HELLO, json.toString().toByteArray(Charsets.UTF_8))
+    }
+
+    class HostHello(
+        val protocol: Int,
+        val id: String,
+        val name: String,
+        val os: String,
+        val publicKey: ByteArray,
+        val ephemeral: ByteArray,
+        val nonce: ByteArray,
+        val known: Boolean,
+    ) {
+        val publicKeyBase64: String
+            get() = Crypto.b64(publicKey)
+    }
+
+    fun parseHostHello(payload: ByteArray): HostHello? = try {
+        val json = org.json.JSONObject(String(payload, Charsets.UTF_8))
+        val publicKey = Crypto.unb64(json.getString("publicKey"))
+        val ephemeral = Crypto.unb64(json.getString("ephemeral"))
+        val nonce = Crypto.unb64(json.getString("nonce")) ?: ByteArray(0)
+        val id = json.getString("id").lowercase()
+        if (publicKey == null || publicKey.size != Crypto.POINT_SIZE ||
+            ephemeral == null || ephemeral.size != Crypto.POINT_SIZE ||
+            id.length != 32 || id.any { it !in '0'..'9' && it !in 'a'..'f' }
+        ) {
+            null
+        } else {
+            HostHello(
+                protocol = json.optInt("protocol", 0),
+                id = id,
+                name = json.optString("name", "your computer"),
+                os = json.optString("os", ""),
+                publicKey = publicKey,
+                ephemeral = ephemeral,
+                nonce = nonce,
+                known = json.optBoolean("known", false),
+            )
+        }
+    } catch (t: Throwable) {
+        null
+    }
+
+    fun hello(info: DeviceInfo, active: Boolean): Message {
         val json = StringBuilder()
         json.append("{\"protocol\":").append(VERSION)
         json.append(",\"device\":").append(quote(info.name))
@@ -48,6 +122,7 @@ object Protocol {
         json.append(",\"heightPx\":").append(info.heightPx)
         json.append(",\"densityDpi\":").append(info.densityDpi)
         json.append(",\"maxFps\":").append(info.maxFps)
+        json.append(",\"active\":").append(active)
         val profile = info.decoder
         if (profile?.name != null) {
             json.append(",\"decoder\":").append(quote(profile.name))
@@ -70,8 +145,65 @@ object Protocol {
         }
         json.append(",\"stills\":[\"png\"]")
         json.append('}')
-        return message(HELLO, json.toString().toByteArray(Charsets.UTF_8))
+        return Message(HELLO, json.toString().toByteArray(Charsets.UTF_8))
     }
+
+    fun pairRequest(): Message = Message(PAIR_REQUEST, EMPTY)
+
+    fun pairConfirm(accept: Boolean): Message =
+        Message(PAIR_CONFIRM, "{\"accept\":$accept}".toByteArray(Charsets.UTF_8))
+
+    class PairResult(val accept: Boolean, val reason: String?)
+
+    fun parsePairResult(payload: ByteArray): PairResult = try {
+        val json = org.json.JSONObject(String(payload, Charsets.UTF_8))
+        PairResult(json.optBoolean("accept", false), json.optString("reason", null))
+    } catch (t: Throwable) {
+        PairResult(false, "unreadable answer")
+    }
+
+    fun activate(active: Boolean): Message =
+        Message(ACTIVATE, "{\"active\":$active}".toByteArray(Charsets.UTF_8))
+
+    fun parseDeactivated(payload: ByteArray): String = try {
+        org.json.JSONObject(String(payload, Charsets.UTF_8))
+            .optString("reason", "another tablet took over")
+    } catch (t: Throwable) {
+        "another tablet took over"
+    }
+
+    fun parseBye(payload: ByteArray): String = try {
+        org.json.JSONObject(String(payload, Charsets.UTF_8))
+            .optString("reason", "the computer closed the stream")
+    } catch (t: Throwable) {
+        "the computer closed the stream"
+    }
+
+    // --- input ---
+
+    fun pointer(phase: Int, x: Float, y: Float): Message = frame(POINTER, 9) {
+        it.put(phase.toByte())
+        it.putFloat(x)
+        it.putFloat(y)
+    }
+
+    fun scroll(dx: Float, dy: Float): Message = frame(SCROLL, 8) {
+        it.putFloat(dx)
+        it.putFloat(dy)
+    }
+
+    fun rightClick(x: Float, y: Float): Message = frame(RIGHT_CLICK, 8) {
+        it.putFloat(x)
+        it.putFloat(y)
+    }
+
+    fun keyframeRequest(): Message = Message(KEYFRAME_REQUEST, EMPTY)
+
+    fun ping(clientTimeMicros: Long): Message = frame(PING, 8) { it.putLong(clientTimeMicros) }
+
+    fun pong(payload: ByteArray): Message = Message(PONG, payload)
+
+    // --- stills ---
 
     /**
      * STILL: u64 pts, u16 x, u16 y, u16 w, u16 h, u8 format, image bytes. The rectangle must be
@@ -140,44 +272,22 @@ object Protocol {
         }
     }
 
-    fun pointer(phase: Int, x: Float, y: Float): ByteArray = frame(POINTER, 9) {
-        it.put(phase.toByte())
-        it.putFloat(x)
-        it.putFloat(y)
+    // --- framing ---
+
+    fun encode(message: Message): ByteArray {
+        val header = Crypto.header(message.type, message.payload.size)
+        val out = ByteArray(header.size + message.payload.size)
+        System.arraycopy(header, 0, out, 0, header.size)
+        System.arraycopy(message.payload, 0, out, header.size, message.payload.size)
+        return out
     }
-
-    fun scroll(dx: Float, dy: Float): ByteArray = frame(SCROLL, 8) {
-        it.putFloat(dx)
-        it.putFloat(dy)
-    }
-
-    fun rightClick(x: Float, y: Float): ByteArray = frame(RIGHT_CLICK, 8) {
-        it.putFloat(x)
-        it.putFloat(y)
-    }
-
-    fun keyframeRequest(): ByteArray = message(KEYFRAME_REQUEST, EMPTY)
-
-    fun ping(clientTimeMicros: Long): ByteArray = frame(PING, 8) { it.putLong(clientTimeMicros) }
-
-    fun pong(payload: ByteArray): ByteArray = message(PONG, payload)
 
     private val EMPTY = ByteArray(0)
 
-    private fun message(type: Int, payload: ByteArray): ByteArray {
-        val buffer = ByteBuffer.allocate(HEADER_SIZE + payload.size).order(ByteOrder.BIG_ENDIAN)
-        buffer.put(type.toByte())
-        buffer.putInt(payload.size)
-        buffer.put(payload)
-        return buffer.array()
-    }
-
-    private fun frame(type: Int, size: Int, fill: (ByteBuffer) -> Unit): ByteArray {
-        val buffer = ByteBuffer.allocate(HEADER_SIZE + size).order(ByteOrder.BIG_ENDIAN)
-        buffer.put(type.toByte())
-        buffer.putInt(size)
+    private fun frame(type: Int, size: Int, fill: (ByteBuffer) -> Unit): Message {
+        val buffer = ByteBuffer.allocate(size).order(ByteOrder.BIG_ENDIAN)
         fill(buffer)
-        return buffer.array()
+        return Message(type, buffer.array())
     }
 
     private fun quote(value: String): String {

@@ -88,12 +88,20 @@ class TileStream(
         for (decoder in decoders) decoder.onConfig(tile)
     }
 
-    override fun onFrame(data: ByteArray, ptsUs: Long, keyframe: Boolean) = Unit
+    override fun onFrame(data: ByteArray, offset: Int, length: Int, ptsUs: Long, keyframe: Boolean) = Unit
 
-    override fun onTile(data: ByteArray, ptsUs: Long, keyframe: Boolean, tileIndex: Int, tileMask: Int) {
+    override fun onTile(
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+        ptsUs: Long,
+        keyframe: Boolean,
+        tileIndex: Int,
+        tileMask: Int,
+    ) {
         if (tileIndex !in decoders.indices) return
         presenter.register(ptsUs, tileMask)
-        decoders[tileIndex].onFrame(data, ptsUs, keyframe)
+        decoders[tileIndex].onFrame(data, offset, length, ptsUs, keyframe)
     }
 
     override fun takeDecodedCount(): Long = decoders.sumOf { it.takeDecodedCount() }

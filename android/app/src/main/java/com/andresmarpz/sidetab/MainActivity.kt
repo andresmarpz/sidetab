@@ -1,17 +1,25 @@
 package com.andresmarpz.sidetab
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.DisplayMetrics
 import android.util.TypedValue
+import android.view.Display
 import android.view.Gravity
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -22,6 +30,8 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 class MainActivity : Activity(), ConnectionManager.Listener {
 
@@ -35,6 +45,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     private var manager: ConnectionManager? = null
     private var decoder: VideoDecoder? = null
     private var touch: TouchInput? = null
+    private var caps: DecoderProfile? = null
     private var lastConfig: VideoConfig? = null
     private var surfaceReady = false
     private var session = false
@@ -90,6 +101,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             }
         })
         ui.postDelayed(statsTick, 1000)
+        maybeRequestBatteryExemption()
     }
 
     override fun onStart() {
@@ -144,14 +156,19 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     // --- session ---
 
     private fun startSession() {
+        val info = deviceInfo()
         if (!session) {
             session = true
-            manager?.start(deviceInfo())
+            manager?.start(info)
         }
         if (decoder != null) return
         val surface = surfaceView.holder.surface
         if (surface != null && surface.isValid) {
-            val created = VideoDecoder(surface) { manager?.send(Protocol.keyframeRequest()) }
+            val created = VideoDecoder(
+                surface = surface,
+                decoderName = info.decoder?.name,
+                vendorKeys = info.decoder?.vendorKeys == true,
+            ) { manager?.send(Protocol.keyframeRequest()) }
             lastConfig?.let { created.onConfig(it) }
             decoder = created
             manager?.setSink(created)
@@ -171,12 +188,13 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     }
 
     private fun deviceInfo(): DeviceInfo {
+        val display = currentDisplay()
+        val mode = display?.mode
         var width: Int
         var height: Int
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val bounds = windowManager.currentWindowMetrics.bounds
-            width = bounds.width()
-            height = bounds.height()
+        if (mode != null) {
+            width = mode.physicalWidth
+            height = mode.physicalHeight
         } else {
             val metrics = DisplayMetrics()
             @Suppress("DEPRECATION")
@@ -189,10 +207,24 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             width = height
             height = swap
         }
+        val panelFps = display?.supportedModes
+            ?.maxOfOrNull { it.refreshRate }
+            ?.roundToInt()
+            ?.coerceAtLeast(30)
+            ?: 60
         val density = resources.displayMetrics.densityDpi
         val name = "${Build.MANUFACTURER} ${Build.MODEL}".replaceFirstChar { it.uppercase() }
-        return DeviceInfo(name, width, height, density, 60)
+        val profile = caps ?: DecoderCaps.probe(width, height, panelFps).also { caps = it }
+        return DeviceInfo(name, width, height, density, panelFps, profile)
     }
+
+    private fun currentDisplay(): Display? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay
+        }
 
     // --- video layout ---
 
@@ -200,25 +232,75 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         val viewWidth = root.width
         val viewHeight = root.height
         if (viewWidth <= 0 || viewHeight <= 0) return
-        val scale = minOf(
-            viewWidth.toFloat() / config.widthPx,
-            viewHeight.toFloat() / config.heightPx,
-        )
-        val layoutWidth = (config.widthPx * scale).toInt().coerceAtLeast(1)
-        val layoutHeight = (config.heightPx * scale).toInt().coerceAtLeast(1)
+        val viewAspect = viewWidth.toDouble() / viewHeight
+        val videoAspect = config.widthPx.toDouble() / config.heightPx
+        val sameAspect = abs(viewAspect - videoAspect) <= viewAspect * 0.005
         val params = surfaceView.layoutParams
-        if (params.width != layoutWidth || params.height != layoutHeight) {
-            surfaceView.layoutParams = FrameLayout.LayoutParams(
-                layoutWidth,
-                layoutHeight,
-                Gravity.CENTER,
+        if (sameAspect) {
+            if (params.width != FrameLayout.LayoutParams.MATCH_PARENT ||
+                params.height != FrameLayout.LayoutParams.MATCH_PARENT
+            ) {
+                surfaceView.layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    Gravity.CENTER,
+                )
+            }
+        } else {
+            val scale = minOf(
+                viewWidth.toFloat() / config.widthPx,
+                viewHeight.toFloat() / config.heightPx,
             )
+            val layoutWidth = (config.widthPx * scale).roundToInt().coerceAtLeast(1)
+            val layoutHeight = (config.heightPx * scale).roundToInt().coerceAtLeast(1)
+            if (params.width != layoutWidth || params.height != layoutHeight) {
+                surfaceView.layoutParams = FrameLayout.LayoutParams(
+                    layoutWidth,
+                    layoutHeight,
+                    Gravity.CENTER,
+                )
+            }
         }
-        val frame = surfaceView.holder.surfaceFrame
+        val holder = surfaceView.holder
+        val frame = holder.surfaceFrame
         if (frame.width() != config.widthPx || frame.height() != config.heightPx) {
             @Suppress("DEPRECATION")
-            surfaceView.holder.setFixedSize(config.widthPx, config.heightPx)
+            holder.setFixedSize(config.widthPx, config.heightPx)
         }
+    }
+
+    private fun applyRefreshRate(fps: Int) {
+        val display = currentDisplay() ?: return
+        val current = display.mode ?: return
+        val modes = display.supportedModes.filter {
+            it.physicalWidth == current.physicalWidth &&
+                it.physicalHeight == current.physicalHeight
+        }
+        val target = pickDisplayMode(modes, fps.coerceAtLeast(30)) ?: return
+        val attributes = window.attributes
+        if (attributes.preferredDisplayModeId != target.modeId) {
+            attributes.preferredDisplayModeId = target.modeId
+            window.attributes = attributes
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            surfaceView.holder.surface?.setFrameRate(
+                fps.toFloat(),
+                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+            )
+        }
+    }
+
+    /** Smallest mode whose refresh rate is a whole multiple of the stream rate. */
+    private fun pickDisplayMode(modes: List<Display.Mode>, fps: Int): Display.Mode? {
+        if (modes.isEmpty()) return null
+        val multiples = modes.filter { mode ->
+            val ratio = mode.refreshRate / fps
+            mode.refreshRate >= fps - 0.5 && abs(ratio - ratio.roundToInt()) <= 0.02 * ratio
+        }
+        if (multiples.isNotEmpty()) return multiples.minBy { it.refreshRate }
+        val faster = modes.filter { it.refreshRate >= fps - 0.5 }
+        if (faster.isNotEmpty()) return faster.minBy { it.refreshRate }
+        return modes.maxBy { it.refreshRate }
     }
 
     // --- ConnectionManager.Listener ---
@@ -236,6 +318,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         touch?.setVideoSize(config.widthPx, config.heightPx)
         decoder?.onConfig(config)
         applyVideoLayout(config)
+        applyRefreshRate(config.fps)
     }
 
     private fun setStatus(title: String, subtitle: String, fade: Boolean) {
@@ -277,14 +360,30 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         val dropped = decoder?.dropped ?: 0
         val rtt = stats?.rttMs ?: -1.0
         val rttText = if (rtt < 0) "rtt —" else String.format(Locale.US, "rtt %.0f ms", rtt)
+        val config = lastConfig
+        val modeText = if (config == null) {
+            "no stream"
+        } else {
+            "${config.widthPx}x${config.heightPx} @ ${config.fps}"
+        }
+        val decoderText = decoder?.activeName ?: caps?.name ?: "no decoder"
+        val latency = decoder?.averageDecodeMs ?: -1.0
+        val latencyText = if (latency < 0) {
+            "decode —"
+        } else {
+            String.format(Locale.US, "decode %.1f ms", latency)
+        }
         statsText.text = String.format(
             Locale.US,
-            "fps %.0f · %.1f Mbps · %s · queue %d · drop %d",
+            "fps %.0f · %.1f Mbps · %s · queue %d · drop %d\n%s · %s\n%s",
             stats?.fps ?: 0.0,
             stats?.mbps ?: 0.0,
             rttText,
             queue,
             dropped,
+            modeText,
+            decoderText,
+            latencyText,
         )
     }
 
@@ -385,6 +484,26 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         }
     }
 
+    private fun maybeRequestBatteryExemption() {
+        val prefs = getSharedPreferences("sidetab", MODE_PRIVATE)
+        if (prefs.getBoolean(PREF_BATTERY_ASKED, false)) return
+        prefs.edit().putBoolean(PREF_BATTERY_ASKED, true).apply()
+        val power = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+        if (power.isIgnoringBatteryOptimizations(packageName)) return
+        val intent = Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:$packageName"),
+        )
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+        }
+    }
+
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density).toInt()
+
+    private companion object {
+        const val PREF_BATTERY_ASKED = "batteryAsked"
+    }
 }

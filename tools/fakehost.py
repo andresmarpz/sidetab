@@ -1,31 +1,36 @@
 #!/usr/bin/env python3
 """A tiny fake Sidetab host for testing the tablet app without the Mac engine.
 
-Listens on a TCP port, reads HELLO, sends CONFIG, then loops an Annex-B H.264 file as
-FRAMEs at the requested rate. Splits access units on AUD NALs (type 9), drops the AUDs,
-starts every keyframe with SPS+PPS, and answers the tablet's PINGs. It also sends its own
-PINGs and reports the RTT it measures from the tablet's PONGs (reported as the minimum,
-because a blocking frame write can make a single sample look slow).
+Listens on a TCP port, reads HELLO, picks a stream mode from HELLO's `modes` the same way the
+real engine does (docs/protocol.md, "Stream mode selection"), generates (or loads) an Annex-B
+H.264 file at that size, sends CONFIG, then loops the file as FRAMEs at the stream rate. It
+splits access units on AUD NALs (type 9), drops the AUDs, starts every keyframe with SPS+PPS,
+and answers the tablet's PINGs. It also sends its own PINGs and reports the RTT it measures
+from the tablet's PONGs (reported as the minimum, because a blocking frame write can make a
+single sample look slow).
 
 It logs taps, drags, long presses (RIGHT_CLICK) and scrolls, so touch can be checked without
 a Mac.
 
-Preparing a test pattern:
-
-    ffmpeg -f lavfi -i testsrc=size=1920x1200:rate=30 -t 3 -c:v libx264 -profile:v high \\
-        -bf 0 -g 30 -x264-params aud=1 -bsf:v h264_mp4toannexb -f h264 /tmp/test.h264
+The test pattern is made with ffmpeg (testsrc) on first use and cached in the temp directory.
+Pass `--size WxH` to force a stream size, for example a size smaller than the tablet screen.
 
 Usage:
 
-    python3 tools/fakehost.py --port 7880 --file /tmp/test.h264
+    python3 tools/fakehost.py --port 7880
+    python3 tools/fakehost.py --port 7880 --size 1280x800
     adb reverse tcp:7878 tcp:7880
 """
 import argparse
 import json
+import os
 import select
+import shutil
 import socket
 import struct
+import subprocess
 import sys
+import tempfile
 import time
 
 HELLO, POINTER, SCROLL, RIGHT_CLICK, KEYFRAME_REQUEST, PING, PONG = 1, 2, 3, 4, 5, 6, 7
@@ -92,7 +97,78 @@ def load_aus(path):
     return out
 
 
-def serve_client(conn, aus, width, height, fps, seconds):
+def mode_area(mode):
+    return int(mode.get("widthPx", 0)) * int(mode.get("heightPx", 0))
+
+
+def choose_stream(hello, prefer, desired):
+    """docs/protocol.md, "Stream mode selection"."""
+    modes = hello.get("modes") or []
+    if not modes:
+        width = int(hello.get("widthPx", 1920))
+        height = int(hello.get("heightPx", 1200))
+        return width, height, min(desired, 60)
+    if prefer == "smoothness":
+        smooth = [mode for mode in modes if int(mode.get("maxFps", 0)) >= desired]
+        if smooth:
+            mode = max(smooth, key=mode_area)
+        else:
+            mode = max(modes, key=lambda m: (int(m.get("maxFps", 0)), mode_area(m)))
+        return int(mode["widthPx"]), int(mode["heightPx"]), int(mode["maxFps"])
+    mode = max(modes, key=mode_area)
+    return int(mode["widthPx"]), int(mode["heightPx"]), min(desired, int(mode.get("maxFps", desired)))
+
+
+def parse_size(text, desired, hello):
+    try:
+        width, height = (int(part) for part in text.lower().split("x"))
+    except ValueError:
+        raise SystemExit("--size must look like 1280x800")
+    width -= width % 2
+    height -= height % 2
+    if width <= 0 or height <= 0:
+        raise SystemExit("--size must be positive and even")
+    fps = min(desired, 60)
+    for mode in hello.get("modes") or []:
+        if int(mode.get("widthPx", 0)) == width and int(mode.get("heightPx", 0)) == height:
+            fps = min(desired, int(mode.get("maxFps", fps)))
+            break
+    return width, height, fps
+
+
+def ensure_stream(ffmpeg, width, height, fps, seconds=3):
+    path = os.path.join(
+        tempfile.gettempdir(), "sidetab-testsrc-%dx%d-%d.h264" % (width, height, fps)
+    )
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        return path
+    command = [
+        ffmpeg, "-y",
+        "-f", "lavfi", "-i", "testsrc=size=%dx%d:rate=%d" % (width, height, fps),
+        "-t", str(seconds),
+        "-c:v", "libx264", "-profile:v", "high", "-bf", "0", "-g", str(fps),
+        "-x264-params", "aud=1", "-pix_fmt", "yuv420p",
+        "-f", "h264", path,
+    ]
+    print("generating %dx%d @ %d with ffmpeg" % (width, height, fps), flush=True)
+    subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return path
+
+
+def load_stream(args, cache, ffmpeg, width, height, fps):
+    if args.file:
+        key = ("file", args.file)
+        if key not in cache:
+            cache[key] = load_aus(args.file)
+        return cache[key]
+    key = (width, height, fps)
+    if key not in cache:
+        path = ensure_stream(ffmpeg, width, height, fps)
+        cache[key] = load_aus(path)
+    return cache[key]
+
+
+def serve_client(conn, args, cache, ffmpeg):
     conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     conn.settimeout(10)
     inbox = [b""]
@@ -101,6 +177,20 @@ def serve_client(conn, aus, width, height, fps, seconds):
     if kind != HELLO:
         raise ValueError("first message was not HELLO (0x%02x)" % kind)
     print("HELLO", hello, flush=True)
+
+    if args.size:
+        width, height, fps = parse_size(args.size, args.fps, hello)
+    else:
+        width, height, fps = choose_stream(hello, args.prefer, args.fps)
+    print(
+        "stream %dx%d @ %d fps (prefer=%s desired=%d)"
+        % (width, height, fps, args.prefer, args.fps),
+        flush=True,
+    )
+
+    aus = load_stream(args, cache, ffmpeg, width, height, fps)
+    if not aus:
+        raise ValueError("no access units for %dx%d" % (width, height))
 
     config = {
         "protocol": 1,
@@ -117,7 +207,7 @@ def serve_client(conn, aus, width, height, fps, seconds):
     index, start, sent, keyframes, last_report = 0, time.time(), 0, 0, time.time()
     last_ping, rtts = 0.0, []
     dead = None
-    deadline = start + seconds if seconds > 0 else None
+    deadline = start + args.seconds if args.seconds > 0 else None
     received = 0
     moves = 0
 
@@ -192,20 +282,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7880)
-    parser.add_argument("--file", default="/tmp/test.h264")
-    parser.add_argument("--width", type=int, default=1920)
-    parser.add_argument("--height", type=int, default=1200)
-    parser.add_argument("--fps", type=int, default=30)
+    parser.add_argument("--size", default=None, help="force the stream size, for example 1280x800")
+    parser.add_argument("--prefer", choices=("sharpness", "smoothness"), default="sharpness")
+    parser.add_argument("--fps", type=int, default=60, help="desired fps, capped by the mode")
+    parser.add_argument("--file", default=None, help="use this H.264 file instead of ffmpeg testsrc")
+    parser.add_argument("--ffmpeg", default=shutil.which("ffmpeg") or "ffmpeg")
     parser.add_argument("--seconds", type=float, default=0, help="0 loops until stopped")
     parser.add_argument("--once", action="store_true", help="exit after the first client")
     args = parser.parse_args()
 
-    aus = load_aus(args.file)
-    if not aus:
-        print("no access units in %s" % args.file, file=sys.stderr)
-        return 1
-    print("loaded %d access units (%d keyframes) from %s"
-          % (len(aus), sum(1 for _, k in aus if k), args.file), flush=True)
+    cache = {}
 
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -218,7 +304,7 @@ def main():
             conn, peer = listener.accept()
             print("client %s:%d" % peer, flush=True)
             try:
-                serve_client(conn, aus, args.width, args.height, args.fps, args.seconds)
+                serve_client(conn, args, cache, args.ffmpeg)
             except Exception as error:
                 print("client error: %s" % error, flush=True)
             finally:

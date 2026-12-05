@@ -27,11 +27,31 @@ object Protocol {
 
     private const val HEADER_SIZE = 5
 
-    fun hello(device: String, widthPx: Int, heightPx: Int, densityDpi: Int, maxFps: Int): ByteArray {
-        val json = "{\"protocol\":$VERSION,\"device\":${quote(device)}," +
-            "\"widthPx\":$widthPx,\"heightPx\":$heightPx," +
-            "\"densityDpi\":$densityDpi,\"maxFps\":$maxFps}"
-        return message(HELLO, json.toByteArray(Charsets.UTF_8))
+    fun hello(info: DeviceInfo): ByteArray {
+        val json = StringBuilder()
+        json.append("{\"protocol\":").append(VERSION)
+        json.append(",\"device\":").append(quote(info.name))
+        json.append(",\"widthPx\":").append(info.widthPx)
+        json.append(",\"heightPx\":").append(info.heightPx)
+        json.append(",\"densityDpi\":").append(info.densityDpi)
+        json.append(",\"maxFps\":").append(info.maxFps)
+        val profile = info.decoder
+        if (profile?.name != null) {
+            json.append(",\"decoder\":").append(quote(profile.name))
+        }
+        val modes = profile?.modes.orEmpty()
+        if (modes.isNotEmpty()) {
+            json.append(",\"modes\":[")
+            modes.forEachIndexed { index, mode ->
+                if (index > 0) json.append(',')
+                json.append("{\"widthPx\":").append(mode.widthPx)
+                json.append(",\"heightPx\":").append(mode.heightPx)
+                json.append(",\"maxFps\":").append(mode.maxFps).append('}')
+            }
+            json.append(']')
+        }
+        json.append('}')
+        return message(HELLO, json.toString().toByteArray(Charsets.UTF_8))
     }
 
     fun pointer(phase: Int, x: Float, y: Float): ByteArray = frame(POINTER, 9) {

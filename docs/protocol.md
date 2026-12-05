@@ -80,6 +80,7 @@ Gesture semantics, recognized on the tablet:
 |---|---|---|
 | `0x81` | CONFIG | JSON (see below). It is sent after HELLO, before any FRAME, and again whenever the stream is reconfigured. |
 | `0x82` | FRAME | `u64 ptsMicros`, `u8 flags` (bit 0 = keyframe), then the H.264 **Annex-B** bytes |
+| `0x83` | TILE | One tile of a tiled stream; see "Tiled streams" |
 | `0x86` | PONG | the same 8 bytes the PING carried |
 | `0x87` | BYE | JSON `{"reason":"..."}`. The host closes the connection right after it. |
 | `0x88` | PING | `u64 hostTimeMicros`. The tablet answers with PONG `0x07`. |
@@ -99,6 +100,33 @@ CONFIG JSON:
 - The stream has no B-frames, so decode order equals display order.
 - The host may skip frames when the network falls behind. When it does, the next frame it sends is a keyframe, so the tablet never needs to detect gaps.
 - The screen only produces frames when something on it changes. Long pauses with no FRAME are normal. The tablet keeps showing the last frame.
+
+### Tiled streams (native resolution past the decoder's size limit)
+
+Some tablet decoders cap the frame size below the screen size. The TCL TAB A1 Plus accepts at most 1920x1088 on a 2400x1600 screen. To still show native pixels, the picture can be split into a grid of tiles. Each tile is its own independent H.264 stream with its own decoder.
+
+- A HELLO mode may carry `"tilesX"` and `"tilesY"`, both defaulting to 1. Example: `{"widthPx":2400,"heightPx":1600,"maxFps":60,"tilesX":2,"tilesY":2}`.
+  - Tiles are equal: tile size = `widthPx/tilesX` x `heightPx/tilesY`, and the tablet only offers grids where that divides exactly into even numbers.
+  - `maxFps` is the rate the tablet can sustain while decoding **all** tiles at once.
+  - The tablet lists a tiled native mode **before** the untiled modes, so `prefer = "sharpness"` picks it.
+- CONFIG then carries the same `"tilesX"` and `"tilesY"`. `widthPx` and `heightPx` stay the **full** picture size.
+- In a tiled stream the host sends **TILE (`0x83`)** messages instead of FRAME (`0x82`):
+
+  ```
+  u64 ptsMicros
+  u8  flags      bit 0 = keyframe
+  u8  tileIndex  row-major: index = row*tilesX + col
+  u8  tileMask   bitmask of every tile index sent for this pts, so the set size is popcount(mask)
+  u8[] Annex-B bytes of this tile's access unit
+  ```
+
+  - All TILE messages for one pts are sent back to back, in ascending tileIndex order, and each carries the same `tileMask`.
+  - Tiles that didn't change since their last sent picture may be left out of a set. They aren't in the mask, and the tablet keeps showing that tile's previous picture.
+  - Each tile follows the same rules as a whole-frame stream: its first message after CONFIG is a keyframe with SPS and PPS, there are no B-frames, and so on.
+- **Keyframes:** KEYFRAME_REQUEST forces a keyframe on **every** tile, and every tile is sent in that set. So is the first set after CONFIG. Any skip for backpressure also forces a full keyframe set.
+- **Presenting on the tablet:** each tile decodes into its own Surface, which covers exactly that tile's rectangle of the screen. To avoid tearing between tiles, the tablet holds decoded output buffers until every tile in the set's `tileMask` has decoded for that pts, then releases them together with `releaseOutputBuffer(index, true)`. If a set isn't complete within 50 ms, the tablet shows what it has.
+- Input coordinates are still normalized to the **full** picture.
+- Engine side: capture once at the full stream size, cut the pixel buffer into tile buffers, and encode each tile with its own VTCompressionSession. Each session gets `bitrateMbps / (tilesX*tilesY)`. The capture frame's dirty rects (`SCStreamFrameInfo.dirtyRects`) decide which tiles changed.
 
 ### Lifecycle
 

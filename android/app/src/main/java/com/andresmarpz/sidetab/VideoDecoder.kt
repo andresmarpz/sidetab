@@ -3,8 +3,11 @@ package com.andresmarpz.sidetab
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
+import android.os.SystemClock
+import android.util.Log
 import android.view.Surface
 import java.nio.ByteBuffer
+import java.util.Locale
 
 /**
  * H.264 decoder feeding a Surface. The first keyframe carries SPS/PPS, which configure the
@@ -12,6 +15,8 @@ import java.nio.ByteBuffer
  */
 class VideoDecoder(
     private val surface: Surface,
+    private val decoderName: String?,
+    private val vendorKeys: Boolean,
     private val requestKeyframe: () -> Unit,
 ) : FrameSink {
 
@@ -24,6 +29,9 @@ class VideoDecoder(
     private var outputThread: Thread? = null
     private var released = false
 
+    private val queued = HashMap<Long, Long>()
+    private var latencySamples = 0L
+
     @Volatile
     var inFlight = 0
         private set
@@ -32,14 +40,23 @@ class VideoDecoder(
     var dropped = 0L
         private set
 
+    @Volatile
+    var activeName: String? = null
+        private set
+
+    @Volatile
+    var averageDecodeMs = -1.0
+        private set
+
     private var decodedCount = 0L
 
     override fun onConfig(config: VideoConfig) {
         var reset = false
         synchronized(lock) {
             if (released) return
-            fps = if (config.fps in 1..240) config.fps else 60
-            if (config.widthPx != width || config.heightPx != height) {
+            val newFps = if (config.fps in 1..240) config.fps else 60
+            if (config.widthPx != width || config.heightPx != height || newFps != fps) {
+                fps = newFps
                 width = config.widthPx
                 height = config.heightPx
                 stopCodecLocked()
@@ -133,9 +150,11 @@ class VideoDecoder(
         }
         buffer.clear()
         buffer.put(data)
+        val queuedAt = SystemClock.uptimeMillis()
         synchronized(lock) { inFlight++ }
         try {
             active.queueInputBuffer(index, 0, data.size, ptsUs, 0)
+            synchronized(lock) { queued[ptsUs] = queuedAt }
         } catch (t: Throwable) {
             synchronized(lock) { if (inFlight > 0) inFlight-- }
             onCodecError(active)
@@ -143,29 +162,68 @@ class VideoDecoder(
     }
 
     private fun startCodecLocked(sps: ByteArray, pps: ByteArray): MediaCodec {
-        val created = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        try {
-            created.configure(codecFormat(sps, pps, withHints = true), surface, null, 0)
-        } catch (t: Throwable) {
-            created.reset()
-            created.configure(codecFormat(sps, pps, withHints = false), surface, null, 0)
+        val useVendorKeys = vendorKeys || DecoderCaps.isQualcomm(decoderName)
+        val attempts = ArrayList<MediaFormat>(3)
+        attempts.add(codecFormat(sps, pps, hints = true, vendor = useVendorKeys))
+        if (useVendorKeys) {
+            attempts.add(codecFormat(sps, pps, hints = true, vendor = false))
         }
-        created.start()
-        codec = created
-        startOutputThreadLocked(created)
-        return created
+        attempts.add(codecFormat(sps, pps, hints = false, vendor = false))
+        var failure: Throwable? = null
+        for (format in attempts) {
+            val created = try {
+                createCodec()
+            } catch (t: Throwable) {
+                failure = t
+                null
+            } ?: continue
+            try {
+                created.configure(format, surface, null, 0)
+                created.start()
+                codec = created
+                activeName = created.name
+                startOutputThreadLocked(created)
+                return created
+            } catch (t: Throwable) {
+                failure = t
+                try {
+                    created.release()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        throw failure ?: IllegalStateException("no H.264 decoder")
     }
 
-    private fun codecFormat(sps: ByteArray, pps: ByteArray, withHints: Boolean): MediaFormat {
+    private fun createCodec(): MediaCodec {
+        val name = decoderName
+        if (name != null) {
+            try {
+                return MediaCodec.createByCodecName(name)
+            } catch (_: Throwable) {
+            }
+        }
+        return MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+    }
+
+    private fun codecFormat(
+        sps: ByteArray,
+        pps: ByteArray,
+        hints: Boolean,
+        vendor: Boolean,
+    ): MediaFormat {
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
         format.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
         format.setByteBuffer("csd-1", ByteBuffer.wrap(pps))
-        if (withHints) {
+        if (hints) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
-            format.setInteger(MediaFormat.KEY_PRIORITY, 0)
-            format.setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
+            format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+        }
+        if (vendor) {
+            format.setInteger(VENDOR_LOW_LATENCY, 1)
+            format.setInteger(VENDOR_PICTURE_ORDER, 1)
         }
         return format
     }
@@ -179,6 +237,8 @@ class VideoDecoder(
 
     private fun outputLoop(active: MediaCodec) {
         val info = MediaCodec.BufferInfo()
+        var windowStart = SystemClock.uptimeMillis()
+        var windowFrames = 0
         while (true) {
             synchronized(lock) { if (codec !== active) return }
             val index = try {
@@ -197,6 +257,30 @@ class VideoDecoder(
                 synchronized(lock) {
                     if (inFlight > 0) inFlight--
                     decodedCount++
+                    val queuedAt = queued.remove(info.presentationTimeUs)
+                    if (queuedAt != null) {
+                        val sample = (SystemClock.uptimeMillis() - queuedAt).toDouble()
+                        averageDecodeMs = if (latencySamples == 0L) sample
+                        else averageDecodeMs * 0.9 + sample * 0.1
+                        latencySamples++
+                    }
+                }
+                windowFrames++
+                val now = SystemClock.uptimeMillis()
+                if (now - windowStart >= 5000) {
+                    Log.i(
+                        TAG,
+                        String.format(
+                            Locale.US,
+                            "decode %.1f fps avg %.1f ms drop %d queue %d",
+                            windowFrames * 1000.0 / (now - windowStart),
+                            averageDecodeMs,
+                            dropped,
+                            inFlight,
+                        ),
+                    )
+                    windowStart = now
+                    windowFrames = 0
                 }
             }
         }
@@ -217,6 +301,10 @@ class VideoDecoder(
         val thread = outputThread
         codec = null
         outputThread = null
+        queued.clear()
+        latencySamples = 0
+        averageDecodeMs = -1.0
+        activeName = null
         if (active != null) {
             try {
                 active.stop()
@@ -260,5 +348,11 @@ class VideoDecoder(
         val s = sps ?: return null
         val p = pps ?: return null
         return arrayOf(s, p)
+    }
+
+    private companion object {
+        const val TAG = "Sidetab"
+        const val VENDOR_LOW_LATENCY = "vendor.qti-ext-dec-low-latency.enable"
+        const val VENDOR_PICTURE_ORDER = "vendor.qti-ext-dec-picture-order.enable"
     }
 }

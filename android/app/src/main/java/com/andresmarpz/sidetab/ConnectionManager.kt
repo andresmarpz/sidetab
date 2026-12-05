@@ -204,7 +204,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
             val input = BufferedInputStream(connection.getInputStream(), 256 * 1024)
             val output = BufferedOutputStream(connection.getOutputStream(), 256 * 1024)
 
-            output.write(Protocol.hello(info.name, info.widthPx, info.heightPx, info.densityDpi, info.maxFps))
+            output.write(Protocol.hello(info))
             output.flush()
             connection.soTimeout = 0
 

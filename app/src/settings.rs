@@ -1,0 +1,149 @@
+//! The app's saved display settings.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub const SCALES: [f32; 4] = [1.0, 1.25, 1.5, 2.0];
+pub const FRAME_RATES: [u32; 2] = [30, 60];
+pub const BITRATES: [u32; 3] = [10, 20, 40];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Position {
+    Auto,
+    Left,
+    Right,
+}
+
+impl Position {
+    pub fn protocol(self) -> &'static str {
+        match self {
+            Position::Auto => "auto",
+            Position::Left => "left",
+            Position::Right => "right",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub scale: f32,
+    pub fps: u32,
+    pub bitrate_mbps: u32,
+    pub position: Position,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { scale: 1.5, fps: 60, bitrate_mbps: 20, position: Position::Auto }
+    }
+}
+
+fn nearest<T: Copy + PartialOrd>(values: &[T], wanted: T, distance: impl Fn(T, T) -> T) -> T {
+    values
+        .iter()
+        .copied()
+        .min_by(|a, b| distance(*a, wanted).partial_cmp(&distance(*b, wanted)).unwrap_or(std::cmp::Ordering::Equal))
+        .unwrap_or(wanted)
+}
+
+impl Settings {
+    pub fn dir() -> Option<PathBuf> {
+        dirs::data_dir().map(|d| d.join("Sidetab"))
+    }
+
+    pub fn path() -> Option<PathBuf> {
+        Settings::dir().map(|d| d.join("settings.json"))
+    }
+
+    /// Reads the saved settings, falling back to defaults when the file is absent or unreadable.
+    pub fn load() -> Settings {
+        let saved = Settings::path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| serde_json::from_str::<Settings>(&text).ok())
+            .unwrap_or_default();
+        saved.sanitized()
+    }
+
+    fn sanitized(mut self) -> Settings {
+        self.scale = nearest(&SCALES, self.scale, |a, b| (a - b).abs());
+        self.fps = nearest(&FRAME_RATES, self.fps, |a, b| a.abs_diff(b));
+        self.bitrate_mbps = nearest(&BITRATES, self.bitrate_mbps, |a, b| a.abs_diff(b));
+        self
+    }
+
+    pub fn save(&self) {
+        let Some(dir) = Settings::dir() else { return };
+        let Ok(text) = serde_json::to_string_pretty(self) else { return };
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let _ = std::fs::write(dir.join("settings.json"), text + "\n");
+    }
+
+    pub fn scale_index(&self) -> usize {
+        SCALES.iter().position(|s| (*s - self.scale).abs() < 0.001).unwrap_or(2)
+    }
+
+    pub fn fps_index(&self) -> usize {
+        FRAME_RATES.iter().position(|f| *f == self.fps).unwrap_or(1)
+    }
+
+    pub fn bitrate_index(&self) -> usize {
+        BITRATES.iter().position(|b| *b == self.bitrate_mbps).unwrap_or(1)
+    }
+
+    pub fn position_index(&self) -> usize {
+        match self.position {
+            Position::Auto => 0,
+            Position::Left => 1,
+            Position::Right => 2,
+        }
+    }
+}
+
+/// Writes settings on a background thread, collapsing bursts into one write.
+pub struct Saver {
+    tx: std::sync::mpsc::Sender<Settings>,
+}
+
+impl Saver {
+    pub fn new() -> Saver {
+        let (tx, rx) = std::sync::mpsc::channel::<Settings>();
+        std::thread::Builder::new()
+            .name("settings-save".into())
+            .spawn(move || {
+                while let Ok(mut next) = rx.recv() {
+                    while let Ok(later) = rx.try_recv() {
+                        next = later;
+                    }
+                    next.save();
+                }
+            })
+            .ok();
+        Saver { tx }
+    }
+
+    pub fn save(&self, settings: &Settings) {
+        let _ = self.tx.send(settings.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_settings_take_the_engine_defaults_and_snap_to_values_it_accepts() {
+        let empty: Settings = serde_json::from_str("{}").expect("missing fields fall back to defaults");
+        assert_eq!((empty.scale, empty.fps, empty.bitrate_mbps), (1.5, 60, 20));
+        assert_eq!(empty.position, Position::Auto);
+
+        let edited: Settings =
+            serde_json::from_str(r#"{"scale":1.3,"fps":50,"bitrate_mbps":33,"position":"left"}"#).expect("partial settings");
+        let snapped = edited.sanitized();
+        assert_eq!((snapped.scale, snapped.fps, snapped.bitrate_mbps), (1.25, 60, 40));
+        assert_eq!(snapped.position, Position::Left);
+    }
+}

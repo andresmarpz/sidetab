@@ -5,6 +5,8 @@ There are two protocols:
 1. **Wire protocol**: between the Mac engine (`engine/`, Swift) and the tablet app (`android/`, Kotlin). It runs over TCP.
 2. **Control protocol**: between the desktop app (`app/`, Rust + Rune) and the engine. The engine runs as a child process and they talk over its stdin and stdout.
 
+**Wire protocol v2** adds pairing, encryption, several computers per tablet and the Windows host. Read `pairing.md` together with this file: where they disagree, `pairing.md` wins. The Windows engine (`windows/`, see `windows.md`) speaks exactly the same protocols as the Mac engine.
+
 Both sides MUST follow this file exactly. If something is unclear, choose the simplest option and write it down in your final report.
 
 ---
@@ -14,11 +16,11 @@ Both sides MUST follow this file exactly. If something is unclear, choose the si
 - The transport is TCP on port **7878**. The default can be changed.
 - The engine listens on all interfaces and advertises itself with Bonjour/NSD:
   - service type: `_sidetab._tcp`
-  - instance name: the Mac's computer name, for example "Andres's MacBook Pro"
+  - instance name: the Mac's computer name, for example "Ada's MacBook Pro"
 - **USB:** the desktop app runs `adb reverse tcp:7878 tcp:7878`. The tablet then connects to `127.0.0.1:7878`, and adb carries that connection over the USB cable to the Mac.
 - **Wi-Fi:** the tablet finds the Mac through NSD and connects to the IP address it resolves.
 - Socket options: both sides set `TCP_NODELAY`.
-- The engine serves **one client at a time**. When a new client connects, the engine closes the old one: it sends BYE `{"reason":"replaced"}`, then drops it.
+- The engine streams to **one active client at a time**. Other paired clients may stay connected in standby (`pairing.md` §5). A second connection from the same client id replaces the older one: BYE `{"reason":"replaced"}`, then drop.
 
 ### Framing
 
@@ -90,7 +92,7 @@ Gesture semantics, recognized on the tablet:
 CONFIG JSON:
 
 ```json
-{"protocol":1,"codec":"h264","widthPx":1920,"heightPx":1200,"fps":60,"host":"Andres's MacBook Pro"}
+{"protocol":1,"codec":"h264","widthPx":1920,"heightPx":1200,"fps":60,"host":"Ada's MacBook Pro"}
 ```
 
 - `widthPx`, `heightPx` and `fps` are the chosen stream mode (see "Stream mode selection"). The tablet scales that size to its full screen.
@@ -225,7 +227,7 @@ Defaults are used until the first `configure` arrives: scale 2.0, fps 60, bitrat
 ### Events (engine -> app)
 
 ```json
-{"event":"ready","port":7878,"service":"Andres's MacBook Pro"}
+{"event":"ready","port":7878,"service":"Ada's MacBook Pro"}
 {"event":"permissions","screenRecording":true,"accessibility":false}
 {"event":"client","state":"connected","device":"TCL TAB A1 Plus","peer":"127.0.0.1:53211","transport":"usb","widthPx":2400,"heightPx":1600,"streamWidthPx":2400,"streamHeightPx":1600,"fps":30}
 {"event":"display","displayId":4,"widthPt":1280,"heightPt":800,"x":-1280,"y":0}

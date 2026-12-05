@@ -123,7 +123,7 @@ Some tablet decoders cap the frame size below the screen size. The TCL TAB A1 Pl
   - All TILE messages for one pts are sent back to back, in ascending tileIndex order, and each carries the same `tileMask`.
   - Tiles that didn't change since their last sent picture may be left out of a set. They aren't in the mask, and the tablet keeps showing that tile's previous picture.
   - Each tile follows the same rules as a whole-frame stream: its first message after CONFIG is a keyframe with SPS and PPS, there are no B-frames, and so on.
-- **Keyframes:** KEYFRAME_REQUEST forces a keyframe on **every** tile, and every tile is sent in that set. So is the first set after CONFIG. Any skip for backpressure also forces a full keyframe set.
+- **Keyframes:** KEYFRAME_REQUEST forces a keyframe on **every** tile, and every tile is sent in that set. So is the first set after CONFIG. When the host drops a captured frame for backpressure **before** encoding it, no tile's reference chain breaks, so no keyframe is needed. A set dropped **after** it was encoded forces a full keyframe set. The host also sends a full keyframe set every 10 s as a safety net.
 - **Presenting on the tablet:** each tile decodes into its own Surface, which covers exactly that tile's rectangle of the screen. To avoid tearing between tiles, the tablet holds decoded output buffers until every tile in the set's `tileMask` has decoded for that pts, then releases them together with `releaseOutputBuffer(index, true)`. If a set isn't complete within 50 ms, the tablet shows what it has.
 - Input coordinates are still normalized to the **full** picture.
 - Engine side: capture once at the full stream size, cut the pixel buffer into tile buffers, and encode each tile with its own VTCompressionSession. Each session gets `bitrateMbps / (tilesX*tilesY)`. The capture frame's dirty rects (`SCStreamFrameInfo.dirtyRects`) decide which tiles changed.
@@ -182,12 +182,14 @@ Defaults are used until the first `configure` arrives: scale 1.5, fps 60, bitrat
 {"event":"permissions","screenRecording":true,"accessibility":false}
 {"event":"client","state":"connected","device":"TCL TAB A1 Plus","peer":"127.0.0.1:53211","transport":"usb","widthPx":2400,"heightPx":1600,"streamWidthPx":2400,"streamHeightPx":1600,"fps":30}
 {"event":"display","displayId":4,"widthPt":1280,"heightPt":800,"x":-1280,"y":0}
+{"event":"scale","scale":1.25}
 {"event":"stats","fps":59.7,"mbps":11.2,"encodeMs":2.1,"rttMs":3.8,"skipped":0}
 {"event":"client","state":"disconnected","reason":"connection closed"}
 {"event":"error","message":"..."}
 ```
 
 - `transport` is `"usb"` when the peer address is loopback, because adb reverse makes it so. Otherwise it's `"wifi"`.
+- `scale` is sent when the user picks another size for the display in **System Settings → Displays**. It carries the closest preset (`1.0`, `1.25`, `1.5`, `2.0`) to the new point size, so the app can update its own setting. The display keeps the size the user picked; the engine rebuilds capture for it and sends a keyframe, and the stream size does not change. A `configure` that arrives with the scale that is already live does nothing, which keeps the two sides from bouncing the display back and forth.
 - `permissions` is sent at startup and again every 5 s while either value is false.
 - `stats` is sent once a second while a client is connected:
   - `fps`: frames sent in the last second

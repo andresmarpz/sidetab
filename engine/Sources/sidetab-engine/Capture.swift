@@ -26,7 +26,9 @@ private final class OnceSignal {
 
 /// Captures the virtual display with ScreenCaptureKit and hands complete frames to the encoder.
 final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
-    var onFrame: ((CVPixelBuffer, CMTime) -> Void)?
+    /// Frames come with the regions that changed, in stream pixels. An empty list means
+    /// "unknown", which callers treat as a fully changed picture.
+    var onFrame: ((CVPixelBuffer, CMTime, [CGRect]) -> Void)?
     var onError: ((String) -> Void)?
 
     private let displayID: CGDirectDisplayID
@@ -138,7 +140,32 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
               let rawStatus = attachments.first?[.status] as? Int,
               SCFrameStatus(rawValue: rawStatus) == .complete,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        onFrame?(pixelBuffer, CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+        let dirty = attachments.first?[.dirtyRects].map(Capture.dirtyRects) ?? []
+        onFrame?(pixelBuffer, CMSampleBufferGetPresentationTimeStamp(sampleBuffer), dirty)
+    }
+
+    /// ScreenCaptureKit hands the rectangles over as an array of dictionaries. It reports
+    /// them in the pixel space of the configured capture size, not the display's points.
+    private static func dirtyRects(_ value: Any) -> [CGRect] {
+        if let rects = value as? [CGRect] {
+            return rects
+        }
+        if let values = value as? [NSValue] {
+            return values.map(\.rectValue)
+        }
+        guard let entries = value as? [[String: Any]] else { return [] }
+        return entries.compactMap { entry in
+            guard let x = entry["X"] as? NSNumber,
+                  let y = entry["Y"] as? NSNumber,
+                  let width = entry["Width"] as? NSNumber,
+                  let height = entry["Height"] as? NSNumber else { return nil }
+            return CGRect(
+                x: x.doubleValue,
+                y: y.doubleValue,
+                width: width.doubleValue,
+                height: height.doubleValue
+            )
+        }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {

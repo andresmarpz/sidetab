@@ -10,14 +10,17 @@ final class Encoder {
 
     private let queue: DispatchQueue
     private let normalBitrate: Double
+    private let highQualityBitrate: Double
     private var session: VTCompressionSession?
     private var refcon: UnsafeMutableRawPointer?
     private var invalidated = false
     private var bitrateRaised = false
 
-    init?(width: Int, height: Int, fps: Int, bitrateMbps: Double, queue: DispatchQueue) {
+    init?(width: Int, height: Int, fps: Int, bitrateMbps: Double, queue: DispatchQueue, highQualityBitrateMbps: Double? = nil) {
         self.queue = queue
         self.normalBitrate = bitrateMbps * 1_000_000
+        self.highQualityBitrate = highQualityBitrateMbps.map { $0 * 1_000_000 }
+            ?? min(max(bitrateMbps * 1_000_000 * 4, 60_000_000), 200_000_000)
 
         let specification: [CFString: Any] = [
             kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true,
@@ -87,8 +90,7 @@ final class Encoder {
             bitrateRaised = false
         }
         if highQuality {
-            let boosted = min(max(normalBitrate * 4, 60_000_000), 200_000_000)
-            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: boosted))
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: highQualityBitrate))
             bitrateRaised = true
         }
         let properties: CFDictionary? = forceKeyframe

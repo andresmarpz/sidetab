@@ -197,6 +197,8 @@ final class Engine {
             "heightPx": hello.heightPx,
             "streamWidthPx": session.streamMode.widthPx,
             "streamHeightPx": session.streamMode.heightPx,
+            "tilesX": session.streamMode.tilesX,
+            "tilesY": session.streamMode.tilesY,
             "fps": session.streamFps,
         ])
         session.start()

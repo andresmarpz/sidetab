@@ -41,6 +41,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
     private var stopped = false
     private var starting = false
+    private var startInFlight = false
+    private var stopWaiters: [OnceSignal] = []
     private var deadline = Date()
 
     init(displayID: CGDirectDisplayID, width: Int, height: Int, fps: Int) {
@@ -59,27 +61,41 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    /// Stops capture and blocks until ScreenCaptureKit has let go of the display.
     func stopAndWait() {
         let signal = OnceSignal()
         queue.async {
-            guard !self.stopped else {
-                signal.fire()
+            if self.stopped {
+                if self.startInFlight {
+                    self.stopWaiters.append(signal)
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 2.5) { signal.fire() }
+                } else {
+                    signal.fire()
+                }
                 return
             }
             self.stopped = true
+            if self.startInFlight {
+                self.stopWaiters.append(signal)
+                DispatchQueue.global().asyncAfter(deadline: .now() + 2.5) { signal.fire() }
+                return
+            }
             guard let stream = self.stream else {
                 signal.fire()
                 return
             }
             self.stream = nil
             stream.stopCapture { _ in
-                // Give ScreenCaptureKit a moment to release the display before it is removed.
                 DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { signal.fire() }
             }
             DispatchQueue.global().asyncAfter(deadline: .now() + 2.5) { signal.fire() }
         }
         signal.wait(3.0)
+    }
+
+    private func finishStopWaiters() {
+        let waiters = stopWaiters
+        stopWaiters.removeAll()
+        waiters.forEach { $0.fire() }
     }
 
     private func findDisplay() {
@@ -118,9 +134,28 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
             self.stream = stream
+            self.startInFlight = true
             stream.startCapture { [weak self] error in
-                guard let self, let error else { return }
-                self.queue.async { self.fail("capture start failed: \(error.localizedDescription)") }
+                guard let self else { return }
+                self.queue.async {
+                    self.startInFlight = false
+                    if self.stopped {
+                        self.stream = nil
+                        if error == nil {
+                            stream.stopCapture { _ in
+                                DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) {
+                                    self.queue.async { self.finishStopWaiters() }
+                                }
+                            }
+                        } else {
+                            self.finishStopWaiters()
+                        }
+                        return
+                    }
+                    if let error {
+                        self.fail("capture start failed: \(error.localizedDescription)")
+                    }
+                }
             }
         } catch {
             fail("could not create capture stream: \(error.localizedDescription)")
@@ -131,6 +166,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         guard !stopped else { return }
         stopped = true
         stream = nil
+        finishStopWaiters()
         onError?(message)
     }
 
@@ -144,27 +180,34 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         onFrame?(pixelBuffer, CMSampleBufferGetPresentationTimeStamp(sampleBuffer), dirty)
     }
 
-    /// ScreenCaptureKit hands the rectangles over as an array of dictionaries. It reports
-    /// them in the pixel space of the configured capture size, not the display's points.
     private static func dirtyRects(_ value: Any) -> [CGRect] {
+        let raw: [CGRect]
         if let rects = value as? [CGRect] {
-            return rects
+            raw = rects
+        } else if let values = value as? [NSValue] {
+            raw = values.map(\.rectValue)
+        } else if let entries = value as? [[String: Any]] {
+            raw = entries.compactMap { entry in
+                guard let x = entry["X"] as? NSNumber,
+                      let y = entry["Y"] as? NSNumber,
+                      let width = entry["Width"] as? NSNumber,
+                      let height = entry["Height"] as? NSNumber else { return nil }
+                return CGRect(
+                    x: x.doubleValue,
+                    y: y.doubleValue,
+                    width: width.doubleValue,
+                    height: height.doubleValue
+                )
+            }
+        } else {
+            return []
         }
-        if let values = value as? [NSValue] {
-            return values.map(\.rectValue)
-        }
-        guard let entries = value as? [[String: Any]] else { return [] }
-        return entries.compactMap { entry in
-            guard let x = entry["X"] as? NSNumber,
-                  let y = entry["Y"] as? NSNumber,
-                  let width = entry["Width"] as? NSNumber,
-                  let height = entry["Height"] as? NSNumber else { return nil }
-            return CGRect(
-                x: x.doubleValue,
-                y: y.doubleValue,
-                width: width.doubleValue,
-                height: height.doubleValue
-            )
+        return raw.compactMap { rect in
+            let normalized = rect.standardized
+            guard !normalized.isNull, !normalized.isEmpty,
+                  normalized.origin.x.isFinite, normalized.origin.y.isFinite,
+                  normalized.width.isFinite, normalized.height.isFinite else { return nil }
+            return normalized
         }
     }
 

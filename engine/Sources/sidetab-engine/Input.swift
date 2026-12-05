@@ -12,10 +12,17 @@ enum Input {
         phase: UInt8,
         x: Float,
         y: Float,
-        isDown: Bool
-    ) -> Bool {
-        guard isTrusted else { return isDown }
-        guard let point = globalPoint(displayID: displayID, x: x, y: y) else { return isDown }
+        isDown: Bool,
+        lastPoint: CGPoint? = nil
+    ) -> (isDown: Bool, lastPoint: CGPoint?) {
+        guard isTrusted else { return (isDown, lastPoint) }
+        guard let point = globalPoint(displayID: displayID, x: x, y: y) else {
+            if phase == 2, isDown {
+                releasePointer(at: lastPoint)
+                return (false, lastPoint)
+            }
+            return (isDown, lastPoint)
+        }
         var down = isDown
         let eventType: CGEventType
         switch phase {
@@ -28,7 +35,7 @@ enum Input {
             eventType = .leftMouseUp
             down = false
         default:
-            return isDown
+            return (isDown, lastPoint)
         }
         let event = CGEvent(
             mouseEventSource: nil,
@@ -37,7 +44,19 @@ enum Input {
             mouseButton: .left
         )
         event?.post(tap: .cghidEventTap)
-        return down
+        return (down, point)
+    }
+
+    static func releasePointer(at point: CGPoint?) {
+        guard isTrusted else { return }
+        let location = point ?? CGEvent(source: nil)?.location ?? .zero
+        let event = CGEvent(
+            mouseEventSource: nil,
+            mouseType: .leftMouseUp,
+            mouseCursorPosition: location,
+            mouseButton: .left
+        )
+        event?.post(tap: .cghidEventTap)
     }
 
     static func rightClick(displayID: CGDirectDisplayID, x: Float, y: Float) {
@@ -60,12 +79,12 @@ enum Input {
     }
 
     static func scroll(displayID: CGDirectDisplayID, videoHeight: Int, dx: Float, dy: Float) {
-        guard isTrusted else { return }
+        guard isTrusted, dx.isFinite, dy.isFinite else { return }
         let bounds = CGDisplayBounds(displayID)
         guard bounds.width > 0, bounds.height > 0, videoHeight > 0 else { return }
-        let factor = Float(bounds.height) / Float(videoHeight)
-        let vertical = clamp(Int32((dy * factor).rounded()))
-        let horizontal = clamp(Int32((dx * factor).rounded()))
+        let factor = Double(bounds.height) / Double(videoHeight)
+        let vertical = clampToInt32((Double(dy) * factor).rounded())
+        let horizontal = clampToInt32((Double(dx) * factor).rounded())
         let event = CGEvent(
             scrollWheelEvent2Source: nil,
             units: .pixel,
@@ -84,17 +103,21 @@ enum Input {
     }
 
     private static func globalPoint(displayID: CGDirectDisplayID, x: Float, y: Float) -> CGPoint? {
+        guard x.isFinite, y.isFinite else { return nil }
         let bounds = CGDisplayBounds(displayID)
         guard bounds.width > 0, bounds.height > 0 else { return nil }
         let normalizedX = CGFloat(min(max(x, 0), 1))
         let normalizedY = CGFloat(min(max(y, 0), 1))
+        let maxX = max(bounds.minX, bounds.maxX - 1)
+        let maxY = max(bounds.minY, bounds.maxY - 1)
         return CGPoint(
-            x: bounds.minX + normalizedX * bounds.width,
-            y: bounds.minY + normalizedY * bounds.height
+            x: min(bounds.minX + normalizedX * bounds.width, maxX),
+            y: min(bounds.minY + normalizedY * bounds.height, maxY)
         )
     }
 
-    private static func clamp(_ value: Int32) -> Int32 {
-        min(max(value, -1_000_000), 1_000_000)
+    private static func clampToInt32(_ value: Double) -> Int32 {
+        guard value.isFinite else { return 0 }
+        return Int32(min(max(value, -1_000_000), 1_000_000))
     }
 }

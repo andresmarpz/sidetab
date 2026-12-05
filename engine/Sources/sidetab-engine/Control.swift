@@ -43,7 +43,7 @@ final class Control {
     func emit(_ event: [String: Any]) {
         guard let line = jsonLine(event) else { return }
         emitLock.lock()
-        FileHandle.standardOutput.write(Data(line.utf8))
+        try? FileHandle.standardOutput.write(contentsOf: Data(line.utf8))
         emitLock.unlock()
     }
 }

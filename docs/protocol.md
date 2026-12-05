@@ -98,7 +98,7 @@ CONFIG JSON:
 - The first FRAME after a CONFIG is always a keyframe.
 - When the tablet sends KEYFRAME_REQUEST, the next encoded frame is a keyframe.
 - The stream has no B-frames, so decode order equals display order.
-- The host may skip frames when the network falls behind. When it does, the next frame it sends is a keyframe, so the tablet never needs to detect gaps.
+- The host may skip captured frames when the network falls behind. Skipping **before** encoding keeps the H.264 reference chain intact, so no keyframe is needed; a frame dropped **after** encoding forces the next frame to be a keyframe.
 - The screen only produces frames when something on it changes. Long pauses with no FRAME are normal. The tablet keeps showing the last frame.
 
 ### Tiled streams (native resolution past the decoder's size limit)

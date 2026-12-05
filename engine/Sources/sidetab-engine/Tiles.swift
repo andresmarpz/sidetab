@@ -38,10 +38,15 @@ final class TileCutter {
         self.pools = created
     }
 
-    /// Which tiles the dirty rectangles touch, as a bitmask. An empty or unusable
-    /// rectangle list means the whole picture changed.
     func mask(forDirtyRects rects: [CGRect]) -> UInt8 {
-        if rects.isEmpty { return fullMask }
+        let valid = rects.compactMap { raw -> CGRect? in
+            let rect = raw.standardized
+            guard !rect.isNull, !rect.isEmpty,
+                  rect.origin.x.isFinite, rect.origin.y.isFinite,
+                  rect.width.isFinite, rect.height.isFinite else { return nil }
+            return rect.insetBy(dx: -2, dy: -2)
+        }
+        if valid.isEmpty { return fullMask }
         var mask: UInt8 = 0
         for index in 0..<tileCount {
             let column = index % tilesX
@@ -52,17 +57,16 @@ final class TileCutter {
                 width: tileWidth,
                 height: tileHeight
             )
-            if rects.contains(where: { $0.intersects(tile) }) {
+            if valid.contains(where: { $0.intersects(tile) }) {
                 mask |= UInt8(1 << index)
             }
         }
         return mask == 0 ? fullMask : mask
     }
 
-    /// Copies the masked tiles out of the source frame. Returns nil when a buffer
-    /// cannot be made, so the caller can drop the frame and come back with a keyframe.
     func cut(_ source: CVPixelBuffer, mask: UInt8) -> [(index: Int, buffer: CVPixelBuffer)]? {
-        guard CVPixelBufferGetPlaneCount(source) >= 2,
+        guard CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+              CVPixelBufferGetPlaneCount(source) >= 2,
               CVPixelBufferGetWidth(source) == width,
               CVPixelBufferGetHeight(source) == height,
               CVPixelBufferLockBaseAddress(source, .readOnly) == kCVReturnSuccess else { return nil }
@@ -91,10 +95,13 @@ final class TileCutter {
                   let tileBase = CVPixelBufferGetBaseAddressOfPlane(tile, plane) else { return nil }
             let sourceStride = CVPixelBufferGetBytesPerRowOfPlane(source, plane)
             let tileStride = CVPixelBufferGetBytesPerRowOfPlane(tile, plane)
-            // Plane 1 is interleaved CbCr, so one byte covers one pixel column there too.
+            let sourceRows = CVPixelBufferGetHeightOfPlane(source, plane)
             let rows = CVPixelBufferGetHeightOfPlane(tile, plane)
             let sourceRow = row * rows
             let sourceColumn = column * tileWidth
+            guard sourceStride >= sourceColumn + tileWidth,
+                  tileStride >= tileWidth,
+                  sourceRows >= sourceRow + rows else { return nil }
             for line in 0..<rows {
                 memcpy(
                     tileBase.advanced(by: line * tileStride),
@@ -103,6 +110,7 @@ final class TileCutter {
                 )
             }
         }
+        CVBufferPropagateAttachments(source, tile)
         return tile
     }
 

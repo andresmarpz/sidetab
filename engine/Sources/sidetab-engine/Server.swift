@@ -18,17 +18,40 @@ enum Wire {
     static let hostPing: UInt8 = 0x88
 }
 
-/// One TCP connection to a tablet, with 5-byte framing and send-backpressure accounting.
 final class ClientConnection {
     let connection: NWConnection
     private let queue: DispatchQueue
+    private let infoLock = NSLock()
     private var open = true
+    private var closing = false
     private var closedNotified = false
     private var pendingBytes = 0
     private var pendingFrames = 0
 
-    private(set) var peer = "unknown"
-    private(set) var isLoopback = false
+    private var _peer = "unknown"
+    private var _isLoopback = false
+    private var _latestRttMs = 0.0
+
+    var peer: String {
+        infoLock.lock()
+        let value = _peer
+        infoLock.unlock()
+        return value
+    }
+
+    var isLoopback: Bool {
+        infoLock.lock()
+        let value = _isLoopback
+        infoLock.unlock()
+        return value
+    }
+
+    var latestRttMs: Double {
+        infoLock.lock()
+        let value = _latestRttMs
+        infoLock.unlock()
+        return value
+    }
 
     var onMessage: ((UInt8, Data) -> Void)?
     var onClosed: ((String) -> Void)?
@@ -39,8 +62,9 @@ final class ClientConnection {
         self.connection = connection
         self.queue = DispatchQueue(label: "com.andresmarpz.sidetab.client")
         if case let .hostPort(host, port) = connection.endpoint {
-            peer = "\(host):\(port.rawValue)"
-            isLoopback = ClientConnection.isLoopbackHost("\(host)")
+            let hostText = "\(host)"
+            _peer = "\(hostText):\(port.rawValue)"
+            _isLoopback = ClientConnection.isLoopbackHost(hostText)
         }
     }
 
@@ -62,6 +86,18 @@ final class ClientConnection {
         connection.start(queue: queue)
     }
 
+    func recordPong(_ payload: Data, receivedMicros: UInt64) {
+        guard payload.count >= 8 else { return }
+        let bytes = [UInt8](payload)
+        var sent: UInt64 = 0
+        for index in 0..<8 { sent = (sent << 8) | UInt64(bytes[index]) }
+        guard sent > 0, receivedMicros > sent, receivedMicros - sent < 5_000_000 else { return }
+        let rtt = Double(receivedMicros - sent) / 1000
+        infoLock.lock()
+        _latestRttMs = rtt
+        infoLock.unlock()
+    }
+
     func backlog() -> (frames: Int, bytes: Int) {
         queue.sync { (pendingFrames, pendingBytes) }
     }
@@ -69,7 +105,7 @@ final class ClientConnection {
     func send(type: UInt8, payload: Data, countAsFrame: Bool = false) {
         let message = ClientConnection.frame(type: type, payload: payload)
         queue.async {
-            guard self.open else { return }
+            guard self.open, !self.closing else { return }
             self.pendingBytes += message.count
             if countAsFrame { self.pendingFrames += 1 }
             self.connection.send(content: message, completion: .contentProcessed { [weak self] error in
@@ -83,14 +119,12 @@ final class ClientConnection {
         }
     }
 
-    /// Sends every tile of one set back to back, in the given order. The whole set
-    /// counts as one frame for backpressure.
     func sendTiles(_ payloads: [Data]) {
         guard !payloads.isEmpty else { return }
         let messages = payloads.map { ClientConnection.frame(type: Wire.tile, payload: $0) }
         let total = messages.reduce(0) { $0 + $1.count }
         queue.async {
-            guard self.open else { return }
+            guard self.open, !self.closing else { return }
             self.pendingBytes += total
             self.pendingFrames += 1
             for (index, message) in messages.enumerated() {
@@ -110,7 +144,8 @@ final class ClientConnection {
     func close(reason: String?) {
         let message = reason.map { ClientConnection.frame(type: Wire.bye, payload: ClientConnection.byePayload($0)) }
         queue.async {
-            guard self.open else { return }
+            guard self.open, !self.closing else { return }
+            self.closing = true
             guard let message else {
                 self.cancelNow()
                 return
@@ -121,13 +156,14 @@ final class ClientConnection {
                 self.pendingBytes -= message.count
                 self.cancelNow()
             })
-            self.queue.asyncAfter(deadline: .now() + 1.0) { self.cancelNow() }
+            self.queue.asyncAfter(deadline: .now() + 1.0) { [weak self] in self?.cancelNow() }
         }
     }
 
     private func cancelNow() {
         guard open else { return }
         open = false
+        closing = true
         connection.cancel()
     }
 
@@ -135,23 +171,38 @@ final class ClientConnection {
         guard !closedNotified else { return }
         closedNotified = true
         open = false
+        closing = true
+        let handler = onClosed
+        onMessage = nil
+        onClosed = nil
+        connection.stateUpdateHandler = nil
         connection.cancel()
-        onClosed?(reason)
+        handler?(reason)
     }
 
     private func readPeer() {
         guard case let .hostPort(host, port)? = connection.currentPath?.remoteEndpoint else { return }
         let hostText = "\(host)"
-        peer = "\(hostText):\(port.rawValue)"
-        isLoopback = ClientConnection.isLoopbackHost(hostText)
+        let loopback = connection.currentPath?.usesInterfaceType(.loopback) == true
+            || ClientConnection.isLoopbackHost(hostText)
+        infoLock.lock()
+        _peer = "\(hostText):\(port.rawValue)"
+        _isLoopback = loopback
+        infoLock.unlock()
     }
 
     private static func isLoopbackHost(_ host: String) -> Bool {
-        host == "127.0.0.1" || host == "::1" || host == "localhost" || host.hasPrefix("127.")
+        let bare = host.split(separator: "%", maxSplits: 1).first.map(String.init) ?? host
+        return bare == "127.0.0.1"
+            || bare == "::1"
+            || bare == "localhost"
+            || bare.hasPrefix("127.")
+            || bare.lowercased().hasPrefix("::ffff:127.")
     }
 
     private func receiveHeader() {
-        receiveExactly(5, accumulated: Data()) { header in
+        receiveExactly(5, accumulated: Data()) { [weak self] header in
+            guard let self, self.open, !self.closing else { return }
             guard let header, header.count == 5 else { return }
             let type = header[header.startIndex]
             let length = (Int(header[header.startIndex + 1]) << 24)
@@ -167,7 +218,8 @@ final class ClientConnection {
                 self.receiveHeader()
                 return
             }
-            self.receiveExactly(length, accumulated: Data()) { payload in
+            self.receiveExactly(length, accumulated: Data()) { [weak self] payload in
+                guard let self, self.open, !self.closing else { return }
                 guard let payload else { return }
                 self.onMessage?(type, payload)
                 self.receiveHeader()
@@ -181,8 +233,8 @@ final class ClientConnection {
             return
         }
         let missing = count - accumulated.count
-        connection.receive(minimumIncompleteLength: 1, maximumLength: missing) { data, _, isComplete, error in
-            guard self.open else { return }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: missing) { [weak self] data, _, isComplete, error in
+            guard let self, self.open, !self.closing else { return }
             var buffer = accumulated
             if let data, !data.isEmpty { buffer.append(data) }
             if buffer.count >= count {
@@ -212,7 +264,6 @@ final class ClientConnection {
     }
 }
 
-/// Network.framework TCP listener with Bonjour advertisement. Serves one client at a time.
 final class Server {
     var onReady: ((UInt16) -> Void)?
     var onError: ((String) -> Void)?
@@ -236,75 +287,85 @@ final class Server {
     }
 
     func start() {
-        guard let endpointPort = NWEndpoint.Port(rawValue: requestedPort) else {
-            onError?("invalid port \(requestedPort)")
-            return
-        }
-        let parameters = NWParameters.tcp
-        parameters.allowLocalEndpointReuse = true
-        if let tcp = parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
-            tcp.noDelay = true
-        }
-        do {
-            let listener = try NWListener(using: parameters, on: endpointPort)
-            if advertise {
-                listener.service = NWListener.Service(name: serviceName, type: "_sidetab._tcp")
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard let endpointPort = NWEndpoint.Port(rawValue: self.requestedPort) else {
+                DispatchQueue.main.async { self.onError?("invalid port \(self.requestedPort)") }
+                return
             }
-            listener.stateUpdateHandler = { [weak self] state in
-                guard let self else { return }
-                switch state {
-                case .ready:
-                    self.port = listener.port?.rawValue ?? self.requestedPort
-                    let ready = self.port
-                    DispatchQueue.main.async { self.onReady?(ready) }
-                case .failed(let error):
-                    DispatchQueue.main.async { self.onError?("listener failed: \(error.localizedDescription)") }
-                default:
-                    break
+            let parameters = NWParameters.tcp
+            parameters.allowLocalEndpointReuse = true
+            if let tcp = parameters.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
+                tcp.noDelay = true
+            }
+            do {
+                let listener = try NWListener(using: parameters, on: endpointPort)
+                if self.advertise {
+                    listener.service = NWListener.Service(name: self.serviceName, type: "_sidetab._tcp")
                 }
+                listener.stateUpdateHandler = { [weak self, weak listener] state in
+                    guard let self else { return }
+                    switch state {
+                    case .ready:
+                        self.port = listener?.port?.rawValue ?? self.requestedPort
+                        let ready = self.port
+                        DispatchQueue.main.async { self.onReady?(ready) }
+                    case .failed(let error):
+                        DispatchQueue.main.async { self.onError?("listener failed: \(error.localizedDescription)") }
+                    default:
+                        break
+                    }
+                }
+                listener.newConnectionHandler = { [weak self] connection in
+                    self?.accept(connection)
+                }
+                self.listener = listener
+                listener.start(queue: self.queue)
+            } catch {
+                DispatchQueue.main.async { self.onError?("could not start listener: \(error.localizedDescription)") }
             }
-            listener.newConnectionHandler = { [weak self] connection in
-                self?.accept(connection)
-            }
-            self.listener = listener
-            listener.start(queue: queue)
-        } catch {
-            onError?("could not start listener: \(error.localizedDescription)")
         }
     }
 
     func stop() {
-        listener?.cancel()
-        listener = nil
-        let client = current
-        current = nil
-        client?.close(reason: nil)
+        queue.sync {
+            listener?.stateUpdateHandler = nil
+            listener?.newConnectionHandler = nil
+            listener?.cancel()
+            listener = nil
+            let client = current
+            current = nil
+            client?.close(reason: nil)
+        }
     }
 
     private func accept(_ connection: NWConnection) {
         let client = ClientConnection(connection: connection)
         let previous = current
         current = client
-        client.onMessage = { [weak self] type, payload in
-            // Answer pings on the connection queue so RTT stays low while the stream sets up.
+        client.onMessage = { [weak self, weak client] type, payload in
+            guard let client else { return }
             if type == Wire.ping {
                 client.send(type: Wire.hostPong, payload: payload)
                 return
             }
+            if type == Wire.pong {
+                client.recordPong(payload, receivedMicros: DispatchTime.now().uptimeNanoseconds / 1000)
+                return
+            }
             DispatchQueue.main.async { self?.onMessage?(client, type, payload) }
         }
-        client.onClosed = { [weak self] reason in
-            DispatchQueue.main.async { self?.handleClosed(client, reason: reason) }
+        client.onClosed = { [weak self, weak client] reason in
+            guard let self, let client else { return }
+            self.queue.async {
+                if self.current === client { self.current = nil }
+            }
+            DispatchQueue.main.async { self.onClientClosed?(client, reason) }
         }
-        DispatchQueue.main.async { self.onNewClient?(client) }
+        DispatchQueue.main.async { [weak self] in self?.onNewClient?(client) }
         if let previous, previous !== client {
             previous.close(reason: "replaced")
         }
         client.start()
-    }
-
-    private func handleClosed(_ client: ClientConnection, reason: String) {
-        if current === client { current = nil }
-        onClientClosed?(client, reason)
     }
 }

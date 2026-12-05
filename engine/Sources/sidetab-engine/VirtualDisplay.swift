@@ -29,14 +29,31 @@ final class VirtualDisplay {
 
     private var display: CGVirtualDisplay?
     private var appliedSettings: CGVirtualDisplaySettings?
-    private(set) var displayID: CGDirectDisplayID = 0
+    private let idLock = NSLock()
+    private var _displayID: CGDirectDisplayID = 0
+    var displayID: CGDirectDisplayID {
+        idLock.lock()
+        let value = _displayID
+        idLock.unlock()
+        return value
+    }
 
-    private static var live: VirtualDisplay?
+    private func setDisplayID(_ value: CGDirectDisplayID) {
+        idLock.lock()
+        _displayID = value
+        idLock.unlock()
+    }
+
+    private static weak var live: VirtualDisplay?
     private static var callbackRegistered = false
     private static let reconfigurationCallback: CGDisplayReconfigurationCallBack = { id, flags, _ in
         guard let display = VirtualDisplay.live, id == display.displayID else { return }
         guard flags.contains(.setModeFlag), !flags.contains(.beginConfigurationFlag) else { return }
         DispatchQueue.main.async { display.onModeChanged?() }
+    }
+
+    static func destroyLiveOnMain() {
+        live?.destroy()
     }
 
     init(pixelWidth: Int, pixelHeight: Int, dpi: Double, scale: Double, fps: Int) {
@@ -91,7 +108,7 @@ final class VirtualDisplay {
         }
         display = created
         appliedSettings = settings
-        displayID = created.displayID
+        setDisplayID(created.displayID)
         return displayID != 0
     }
 
@@ -122,23 +139,26 @@ final class VirtualDisplay {
         )
     }
 
-    func waitForActive(timeout: TimeInterval) -> Bool {
-        guard displayID != 0 else { return false }
+    func waitForActive(timeout: TimeInterval, isCancelled: () -> Bool = { false }) -> Bool {
+        let id = displayID
+        guard id != 0 else { return false }
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            if CGDisplayIsActive(displayID) != 0 {
-                let bounds = CGDisplayBounds(displayID)
+            if isCancelled() { return false }
+            if CGDisplayIsActive(id) != 0 {
+                let bounds = CGDisplayBounds(id)
                 if bounds.width > 0, bounds.height > 0 {
                     return true
                 }
             }
             Thread.sleep(forTimeInterval: 0.05)
         }
+        if isCancelled() { return false }
         var ids = [CGDirectDisplayID](repeating: 0, count: 32)
         var count: UInt32 = 0
         CGGetActiveDisplayList(UInt32(ids.count), &ids, &count)
-        log("virtual display: not active after waiting (id \(displayID), active \(CGDisplayIsActive(displayID)), active displays \(Array(ids.prefix(Int(count)))))")
-        return CGDisplayIsActive(displayID) != 0 && CGDisplayBounds(displayID).width > 0
+        log("virtual display: not active after waiting (id \(id), active \(CGDisplayIsActive(id)), active displays \(Array(ids.prefix(Int(count)))))")
+        return CGDisplayIsActive(id) != 0 && CGDisplayBounds(id).width > 0
     }
 
     func startWatchingMode() {
@@ -186,6 +206,7 @@ final class VirtualDisplay {
     }
 
     func destroy() {
+        onModeChanged = nil
         if VirtualDisplay.live === self {
             if VirtualDisplay.callbackRegistered {
                 CGDisplayRemoveReconfigurationCallback(VirtualDisplay.reconfigurationCallback, nil)
@@ -195,7 +216,7 @@ final class VirtualDisplay {
         }
         display = nil
         appliedSettings = nil
-        displayID = 0
+        setDisplayID(0)
     }
 
     // MARK: - Mode math

@@ -17,10 +17,14 @@ final class Engine {
 
     private var control: Control?
     private var server: Server?
+    private var activeClient: ClientConnection?
     private var session: Session?
     private var permissionsTimer: DispatchSourceTimer?
+    private var sigtermSource: DispatchSourceSignal?
+    private var sigintSource: DispatchSourceSignal?
     private var lastPermissions: (screen: Bool, ax: Bool)?
     private var shuttingDown = false
+    private var exited = false
     private var readyReported = false
     private var pendingExit: Int32?
 
@@ -32,6 +36,7 @@ final class Engine {
 
     func start() {
         log("starting sidetab-engine on port \(options.port), scale \(settings.scale), \(settings.fps) fps, \(settings.bitrateMbps) Mbps, position \(settings.position)")
+        installSignalHandlers()
 
         if options.controlStdio {
             let control = Control()
@@ -74,6 +79,27 @@ final class Engine {
         }
         self.server = server
         server.start()
+    }
+
+    private func installSignalHandlers() {
+        signal(SIGTERM, SIG_IGN)
+        signal(SIGINT, SIG_IGN)
+
+        let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        term.setEventHandler { [weak self] in
+            log("received SIGTERM")
+            self?.finishShutdown(code: 0)
+        }
+        term.resume()
+        sigtermSource = term
+
+        let intr = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+        intr.setEventHandler { [weak self] in
+            log("received SIGINT")
+            self?.finishShutdown(code: 0)
+        }
+        intr.resume()
+        sigintSource = intr
     }
 
     // MARK: - Control commands
@@ -147,20 +173,27 @@ final class Engine {
 
     private func handleNewClient(_ client: ClientConnection) {
         log("client connected from \(client.peer)")
+        activeClient = client
         if let session, session.client !== client {
-            session.stop(reason: "replaced", sendBye: false)
             self.session = nil
+            // Server already sent BYE "replaced" to the previous connection.
+            session.stop(reason: "replaced", sendBye: false, closeClient: false)
+            emit(["event": "client", "state": "disconnected", "reason": "replaced"])
         }
     }
 
     private func handleClientClosed(_ client: ClientConnection, reason: String) {
         log("client \(client.peer) closed: \(reason)")
+        if activeClient === client {
+            activeClient = nil
+        }
         if let session, session.client === client {
-            session.stop(reason: reason, sendBye: false)
+            session.stop(reason: reason, sendBye: false, closeClient: false)
         }
     }
 
     private func handleMessage(from client: ClientConnection, type: UInt8, payload: Data) {
+        guard client === activeClient else { return }
         if let session, session.client === client {
             session.handle(type: type, payload: payload)
             return
@@ -176,17 +209,37 @@ final class Engine {
             return
         }
 
+        if let previous = session {
+            self.session = nil
+            previous.stop(reason: "replaced", sendBye: false, closeClient: false)
+            emit(["event": "client", "state": "disconnected", "reason": "replaced"])
+        }
+
         let session = Session(
             client: client,
             hello: hello,
             settings: settings,
             hostName: hostName,
             emit: { [weak self] event in self?.emit(event) },
+            onScaleChanged: { [weak self] scale in
+                DispatchQueue.main.async { self?.settings.scale = scale }
+            },
+            onStreamChanged: { [weak self] mode, fps in
+                DispatchQueue.main.async {
+                    guard let self, self.activeClient === client else { return }
+                    self.emitClientConnected(client: client, hello: hello, mode: mode, fps: fps)
+                }
+            },
             ended: { [weak self] session, reason in
                 DispatchQueue.main.async { self?.sessionEnded(session, reason: reason) }
             }
         )
         self.session = session
+        emitClientConnected(client: client, hello: hello, mode: session.streamMode, fps: session.streamFps)
+        session.start()
+    }
+
+    private func emitClientConnected(client: ClientConnection, hello: Hello, mode: StreamMode, fps: Int) {
         emit([
             "event": "client",
             "state": "connected",
@@ -195,13 +248,12 @@ final class Engine {
             "transport": client.isLoopback ? "usb" : "wifi",
             "widthPx": hello.widthPx,
             "heightPx": hello.heightPx,
-            "streamWidthPx": session.streamMode.widthPx,
-            "streamHeightPx": session.streamMode.heightPx,
-            "tilesX": session.streamMode.tilesX,
-            "tilesY": session.streamMode.tilesY,
-            "fps": session.streamFps,
+            "streamWidthPx": mode.widthPx,
+            "streamHeightPx": mode.heightPx,
+            "tilesX": mode.tilesX,
+            "tilesY": mode.tilesY,
+            "fps": fps,
         ])
-        session.start()
     }
 
     private func sessionEnded(_ session: Session, reason: String) {
@@ -242,8 +294,6 @@ final class Engine {
 
     private func shutdown(code: Int32) {
         guard !shuttingDown else { return }
-        // stdin can reach EOF before the listener reports ready; give it a moment so the
-        // app still sees the ready event it is waiting for.
         if !readyReported {
             guard pendingExit == nil else { return }
             pendingExit = code
@@ -263,13 +313,32 @@ final class Engine {
         log("shutting down")
         permissionsTimer?.cancel()
         permissionsTimer = nil
-        session?.teardownNow()
-        session = nil
+        sigtermSource?.cancel()
+        sigtermSource = nil
+        sigintSource?.cancel()
+        sigintSource = nil
+        activeClient = nil
         server?.stop()
         server = nil
-        control = nil
-        fflush(stdout)
-        exit(code)
+
+        let exitNow: () -> Void = { [weak self] in
+            guard let self, !self.exited else { return }
+            self.exited = true
+            VirtualDisplay.destroyLiveOnMain()
+            self.control = nil
+            fflush(stdout)
+            exit(code)
+        }
+
+        if let session {
+            self.session = nil
+            session.stop(reason: nil, sendBye: false, closeClient: true) {
+                DispatchQueue.main.async(execute: exitNow)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: exitNow)
+        } else {
+            exitNow()
+        }
     }
 }
 
@@ -329,10 +398,11 @@ private let logLock = NSLock()
 func log(_ message: String) {
     logLock.lock()
     let line = "[\(logFormatter.string(from: Date()))] \(message)\n"
-    FileHandle.standardError.write(Data(line.utf8))
+    try? FileHandle.standardError.write(contentsOf: Data(line.utf8))
     logLock.unlock()
 }
 
+signal(SIGPIPE, SIG_IGN)
 let options = parseOptions(CommandLine.arguments)
 let application = NSApplication.shared
 application.setActivationPolicy(.prohibited)

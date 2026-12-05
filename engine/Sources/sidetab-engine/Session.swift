@@ -19,7 +19,7 @@ struct StreamMode: Equatable {
         self.tilesY = tilesY
     }
 
-    var area: Int { widthPx * heightPx }
+    var area: Int64 { Int64(widthPx) * Int64(heightPx) }
     var tileCount: Int { tilesX * tilesY }
     var tiled: Bool { tileCount > 1 }
 }
@@ -33,15 +33,19 @@ struct Hello {
     let decoder: String?
     let modes: [StreamMode]
 
+    private static let maxDimension = 16_384
+
     static func parse(_ data: Data) -> Hello? {
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               (object["protocol"] as? NSNumber)?.intValue == 1 else { return nil }
         let width = (object["widthPx"] as? NSNumber)?.intValue ?? 0
         let height = (object["heightPx"] as? NSNumber)?.intValue ?? 0
-        guard width > 1, height > 1 else { return nil }
+        guard width > 1, height > 1, width <= maxDimension, height <= maxDimension else { return nil }
         let device = (object["device"] as? String) ?? "tablet"
-        let dpi = (object["densityDpi"] as? NSNumber)?.doubleValue ?? 240
-        let maxFps = (object["maxFps"] as? NSNumber)?.intValue ?? 60
+        let rawDpi = (object["densityDpi"] as? NSNumber)?.doubleValue ?? 240
+        let dpi = rawDpi.isFinite && rawDpi > 1 ? rawDpi : 240
+        let rawMaxFps = (object["maxFps"] as? NSNumber)?.intValue ?? 60
+        let maxFps = max(1, min(rawMaxFps, 240))
         let decoder = object["decoder"] as? String
         let landscapeWidth = max(width, height)
         let landscapeHeight = min(width, height)
@@ -51,23 +55,26 @@ struct Hello {
             for entry in entries {
                 let modeWidth = (entry["widthPx"] as? NSNumber)?.intValue ?? 0
                 let modeHeight = (entry["heightPx"] as? NSNumber)?.intValue ?? 0
-                guard modeWidth > 1, modeHeight > 1 else { continue }
+                guard modeWidth > 1, modeHeight > 1,
+                      modeWidth <= maxDimension, modeHeight <= maxDimension else { continue }
                 let modeFps = (entry["maxFps"] as? NSNumber)?.intValue ?? 60
                 let widthPx = modeWidth & ~1
                 let heightPx = modeHeight & ~1
-                let requestedX = max(1, (entry["tilesX"] as? NSNumber)?.intValue ?? 1)
-                let requestedY = max(1, (entry["tilesY"] as? NSNumber)?.intValue ?? 1)
-                let gridFits = requestedX * requestedY <= 8
-                    && widthPx % requestedX == 0
-                    && heightPx % requestedY == 0
-                    && (widthPx / requestedX) % 2 == 0
-                    && (heightPx / requestedY) % 2 == 0
+                let requestedX = (entry["tilesX"] as? NSNumber)?.intValue ?? 1
+                let requestedY = (entry["tilesY"] as? NSNumber)?.intValue ?? 1
+                guard requestedX >= 1, requestedY >= 1,
+                      requestedX <= 8, requestedY <= 8,
+                      requestedX * requestedY <= 8,
+                      widthPx % requestedX == 0,
+                      heightPx % requestedY == 0,
+                      (widthPx / requestedX) % 2 == 0,
+                      (heightPx / requestedY) % 2 == 0 else { continue }
                 modes.append(StreamMode(
                     widthPx: widthPx,
                     heightPx: heightPx,
-                    maxFps: modeFps > 0 ? modeFps : 60,
-                    tilesX: gridFits ? requestedX : 1,
-                    tilesY: gridFits ? requestedY : 1
+                    maxFps: max(1, min(modeFps > 0 ? modeFps : 60, 240)),
+                    tilesX: requestedX,
+                    tilesY: requestedY
                 ))
             }
         }
@@ -87,15 +94,13 @@ struct Hello {
             device: device,
             widthPx: landscapeWidth & ~1,
             heightPx: landscapeHeight & ~1,
-            densityDpi: dpi > 1 ? dpi : 240,
+            densityDpi: dpi,
             maxFps: maxFps,
             decoder: decoder,
             modes: modes
         )
     }
 
-    /// The protocol's stream mode selection: sharpness keeps the largest mode,
-    /// smoothness keeps the requested frame rate when any mode can do it.
     func selectMode(desiredFps: Int, prefer: String) -> (mode: StreamMode, fps: Int) {
         if prefer == "smoothness" {
             if let mode = modes.first(where: { $0.maxFps >= desiredFps }) {
@@ -111,7 +116,6 @@ struct Hello {
     }
 }
 
-/// The per-client pipeline: display, capture, encoder, stats, ping and input.
 final class Session {
     let client: ClientConnection
     let hello: Hello
@@ -120,11 +124,22 @@ final class Session {
     private(set) var streamFps: Int
 
     private let hostName: String
-    // One queue for every session: a new client's display is created only after the old one is gone.
+    // One queue serializes virtual display teardown before a new client creates its display.
     private static let sharedQueue = DispatchQueue(label: "com.andresmarpz.sidetab.session")
     private let queue = Session.sharedQueue
+    private let inputQueue = DispatchQueue(label: "com.andresmarpz.sidetab.input")
     private let emitEvent: ([String: Any]) -> Void
+    private let onScaleChanged: (Double) -> Void
+    private let onStreamChanged: (StreamMode, Int) -> Void
     private let onEnded: (Session, String) -> Void
+
+    private let stateLock = NSLock()
+    private var _cancelling = false
+
+    private let frameLock = NSLock()
+    private var latestFrame: LatestFrame?
+    private var frameDrainScheduled = false
+    private var coalescedSkipped = 0
 
     private var settings: Settings
     private var display: VirtualDisplay?
@@ -134,13 +149,18 @@ final class Session {
     private var cutter: TileCutter?
     private var timer: DispatchSourceTimer?
     private var idleTimer: DispatchSourceTimer?
+    private var retryTimer: DispatchSourceTimer?
 
     private var started = false
     private var stopped = false
+    private var pipelineGeneration: UInt64 = 0
     private var forceKeyframe = true
-    private var pointerDown = false
 
-    /// The preset scale of the display's current mode and its point size.
+    private var inputDisplayID: CGDirectDisplayID = 0
+    private var inputVideoHeight = 0
+    private var pointerDown = false
+    private var lastPointerPoint: CGPoint?
+
     private var activeScale: Double
     private var activePointWidth = 0
     private var activePointHeight = 0
@@ -152,26 +172,54 @@ final class Session {
     private var skippedFrames = 0
     private var encodeMsTotal = 0.0
     private var encodeCount = 0
-    private var lastEncodeStart = 0.0
-    private var rttMs = 0.0
+    private var untiledInFlight = 0
+    private var untiledEncodeStarts: [UInt64: Double] = [:]
 
     private var lastBuffer: CVPixelBuffer?
     private var lastPTS = CMTime.invalid
+    private var lastSubmittedPtsMicros: UInt64 = 0
     private var frameSequence: UInt64 = 0
     private var stillSent = false
+    private var idleRetries = 0
+    private var deferredFramePending = false
+    private var pendingDirtyMask: UInt8 = 0
 
-    private var pendingSets: [UInt64: PendingSet] = [:]
+    private var pendingSets: [PendingSet] = []
     private var lastFullSetAt = 0.0
 
+    private struct LatestFrame {
+        let capture: Capture
+        let buffer: CVPixelBuffer
+        let pts: CMTime
+        var dirty: [CGRect]
+        var unknownDirty: Bool
+    }
+
     private struct PendingSet {
+        let ptsMicros: UInt64
         let mask: UInt8
+        let keyframe: Bool
         let started: Double
         var tiles: [Int: (data: Data, keyframe: Bool)] = [:]
 
         var expected: Int { mask.nonzeroBitCount }
+        var complete: Bool { tiles.count >= expected }
     }
 
     private var tiled: Bool { streamMode.tiled }
+
+    private var isCancelling: Bool {
+        stateLock.lock()
+        let value = _cancelling
+        stateLock.unlock()
+        return value
+    }
+
+    private func markCancelling() {
+        stateLock.lock()
+        _cancelling = true
+        stateLock.unlock()
+    }
 
     init(
         client: ClientConnection,
@@ -179,6 +227,8 @@ final class Session {
         settings: Settings,
         hostName: String,
         emit: @escaping ([String: Any]) -> Void,
+        onScaleChanged: @escaping (Double) -> Void,
+        onStreamChanged: @escaping (StreamMode, Int) -> Void,
         ended: @escaping (Session, String) -> Void
     ) {
         self.client = client
@@ -186,6 +236,8 @@ final class Session {
         self.settings = settings
         self.hostName = hostName
         self.emitEvent = emit
+        self.onScaleChanged = onScaleChanged
+        self.onStreamChanged = onStreamChanged
         self.onEnded = ended
         let selection = hello.selectMode(desiredFps: settings.fps, prefer: settings.prefer)
         self.streamMode = selection.mode
@@ -199,79 +251,170 @@ final class Session {
 
     func reconfigure(_ newSettings: Settings, rebuild: Bool) {
         queue.async {
-            guard !self.stopped else { return }
+            guard !self.stopped, !self.isCancelling else { return }
             let oldSettings = self.settings
             self.settings = newSettings
             if !newSettings.idleRefresh {
-                self.idleTimer?.cancel()
-                self.idleTimer = nil
+                self.cancelIdleRefresh()
             }
             let heavy = newSettings.fps != oldSettings.fps
                 || newSettings.prefer != oldSettings.prefer
                 || newSettings.bitrateMbps != oldSettings.bitrateMbps
             let scaleChanged = abs(newSettings.scale - self.activeScale) > 0.005
+            let positionChanged = oldSettings.position != newSettings.position
             if heavy {
                 self.logMessage("reconfiguring: scale \(newSettings.scale), \(newSettings.fps) fps, \(newSettings.bitrateMbps) Mbps, prefer \(newSettings.prefer)")
                 self.teardownPipeline()
                 self.startPipeline()
-            } else if scaleChanged {
+                if !self.stopped, self.started {
+                    self.onStreamChanged(self.streamMode, self.streamFps)
+                }
+                return
+            }
+            if scaleChanged {
                 self.selectDisplayScale(newSettings.scale)
-            } else if oldSettings.position != newSettings.position {
+            }
+            if positionChanged || (scaleChanged && newSettings.position != "auto") {
                 self.logMessage("moving display \(newSettings.position)")
                 if let display = self.display {
                     DispatchQueue.main.sync { display.position(newSettings.position) }
+                    self.emitDisplay(display)
                 }
-            } else if rebuild {
-                // The app echoed a change we already made: nothing to do.
+            } else if !scaleChanged, rebuild {
                 self.logMessage("configure matches the live stream, nothing to do")
             }
         }
     }
 
     func handle(type: UInt8, payload: Data) {
-        queue.async { self.handleMessage(type: type, payload: payload) }
-    }
-
-    func stop(reason: String?, sendBye: Bool) {
-        queue.async {
-            guard !self.stopped else { return }
-            self.stopped = true
-            self.logMessage("stopping (\(reason ?? "no reason"), bye \(sendBye))")
-            self.cancelIdleRefresh()
-            self.timer?.cancel()
-            self.timer = nil
-            self.capture?.stopAndWait()
-            self.capture = nil
-            self.encoder?.invalidate()
-            self.encoder = nil
-            self.tileEncoders.forEach { $0.invalidate() }
-            self.tileEncoders = []
-            self.cutter = nil
-            self.pendingSets.removeAll()
-            self.lastBuffer = nil
-            self.lastPTS = .invalid
-            if let display = self.display {
-                self.display = nil
-                DispatchQueue.main.sync { display.destroy() }
-                self.logMessage("display destroyed")
+        switch type {
+        case Wire.pointer:
+            guard payload.count >= 9 else { return }
+            let bytes = [UInt8](payload)
+            let phase = bytes[0]
+            let x = readFloat(bytes, 1)
+            let y = readFloat(bytes, 5)
+            inputQueue.async {
+                guard self.inputDisplayID != 0 else { return }
+                let updated = Input.pointer(
+                    displayID: self.inputDisplayID,
+                    phase: phase,
+                    x: x,
+                    y: y,
+                    isDown: self.pointerDown,
+                    lastPoint: self.lastPointerPoint
+                )
+                self.pointerDown = updated.isDown
+                self.lastPointerPoint = updated.lastPoint
             }
-            self.client.close(reason: sendBye ? reason : nil)
-            self.onEnded(self, reason ?? "connection closed")
+        case Wire.scroll:
+            guard payload.count >= 8 else { return }
+            let bytes = [UInt8](payload)
+            let dx = readFloat(bytes, 0)
+            let dy = readFloat(bytes, 4)
+            inputQueue.async {
+                guard self.inputDisplayID != 0 else { return }
+                Input.scroll(
+                    displayID: self.inputDisplayID,
+                    videoHeight: self.inputVideoHeight,
+                    dx: dx,
+                    dy: dy
+                )
+            }
+        case Wire.rightClick:
+            guard payload.count >= 8 else { return }
+            let bytes = [UInt8](payload)
+            let x = readFloat(bytes, 0)
+            let y = readFloat(bytes, 4)
+            inputQueue.async {
+                guard self.inputDisplayID != 0 else { return }
+                Input.rightClick(displayID: self.inputDisplayID, x: x, y: y)
+            }
+        case Wire.keyframeRequest:
+            queue.async {
+                guard !self.stopped else { return }
+                self.forceKeyframe = true
+                self.sendImmediateKeyframeIfPossible()
+            }
+        case Wire.ping:
+            client.send(type: Wire.hostPong, payload: payload)
+        case Wire.pong:
+            client.recordPong(payload, receivedMicros: DispatchTime.now().uptimeNanoseconds / 1000)
+        default:
+            break
         }
     }
 
-    /// Synchronous teardown for process exit. Runs on the main queue.
-    func teardownNow() {
-        display?.destroy()
-        display = nil
-        client.close(reason: nil)
+    func stop(reason: String?, sendBye: Bool, closeClient: Bool = true, completion: (() -> Void)? = nil) {
+        markCancelling()
+        inputQueue.async {
+            if self.pointerDown {
+                Input.releasePointer(at: self.lastPointerPoint)
+                self.pointerDown = false
+            }
+            self.inputDisplayID = 0
+            self.inputVideoHeight = 0
+        }
+        queue.async {
+            self.stopLocked(reason: reason, sendBye: sendBye, closeClient: closeClient)
+            completion?()
+        }
+    }
+
+    private func stopLocked(reason: String?, sendBye: Bool, closeClient: Bool) {
+        guard !stopped else { return }
+        stopped = true
+        pipelineGeneration &+= 1
+        logMessage("stopping (\(reason ?? "no reason"), bye \(sendBye))")
+        cancelIdleRefresh()
+        cancelCongestionRetry()
+        timer?.cancel()
+        timer = nil
+        clearLatestFrame()
+        releasePointerAndDisableInput()
+        capture?.stopAndWait()
+        capture = nil
+        encoder?.invalidate()
+        encoder = nil
+        tileEncoders.forEach { $0.invalidate() }
+        tileEncoders = []
+        cutter = nil
+        pendingSets.removeAll()
+        untiledInFlight = 0
+        untiledEncodeStarts.removeAll()
+        lastBuffer = nil
+        lastPTS = .invalid
+        deferredFramePending = false
+        pendingDirtyMask = 0
+        if let display = display {
+            self.display = nil
+            DispatchQueue.main.sync { display.destroy() }
+            logMessage("display destroyed")
+        }
+        if closeClient {
+            client.close(reason: sendBye ? reason : nil)
+        }
+        onEnded(self, reason ?? "connection closed")
+    }
+
+    private func releasePointerAndDisableInput() {
+        inputQueue.sync {
+            if self.pointerDown {
+                Input.releasePointer(at: self.lastPointerPoint)
+                self.pointerDown = false
+            }
+            self.inputDisplayID = 0
+            self.inputVideoHeight = 0
+        }
     }
 
     // MARK: - Pipeline
 
     private func startPipeline() {
-        guard !started, !stopped else { return }
+        guard !started, !stopped, !isCancelling else { return }
         started = true
+        pipelineGeneration &+= 1
+        let generation = pipelineGeneration
 
         let selection = hello.selectMode(desiredFps: settings.fps, prefer: settings.prefer)
         streamMode = selection.mode
@@ -279,8 +422,6 @@ final class Session {
         let streamWidth = streamMode.widthPx
         let streamHeight = streamMode.heightPx
 
-        // The display is the physical screen at the requested HiDPI scale; capture scales it
-        // down to the stream mode the tablet's decoder accepted.
         let display = VirtualDisplay(
             pixelWidth: hello.widthPx,
             pixelHeight: hello.heightPx,
@@ -294,24 +435,36 @@ final class Session {
         self.display = display
         var active = false
         for attempt in 1...3 {
+            if isCancelling || stopped { break }
             let created = DispatchQueue.main.sync(execute: { display.create() })
-            if created, display.waitForActive(timeout: 1.2) {
+            if created, display.waitForActive(timeout: 1.2, isCancelled: { [weak self] in self?.isCancelling ?? true }) {
                 active = true
                 break
             }
-            // macOS occasionally drops the first apply call after another display was
-            // removed; applying the same settings again brings it up.
+            if isCancelling || stopped {
+                DispatchQueue.main.sync { display.destroy() }
+                break
+            }
             if created {
                 logMessage("display \(display.displayID) did not activate, applying settings again")
                 _ = DispatchQueue.main.sync { display.reapply() }
-                if display.waitForActive(timeout: 1.5) {
+                if display.waitForActive(timeout: 1.5, isCancelled: { [weak self] in self?.isCancelling ?? true }) {
                     active = true
                     break
                 }
             }
             logMessage("virtual display attempt \(attempt) did not activate")
             DispatchQueue.main.sync { display.destroy() }
+            if isCancelling || stopped { break }
             Thread.sleep(forTimeInterval: 0.3)
+        }
+        if isCancelling || stopped {
+            if self.display === display {
+                self.display = nil
+                DispatchQueue.main.sync { display.destroy() }
+            }
+            started = false
+            return
         }
         guard active else {
             fail("the virtual display did not become active")
@@ -322,11 +475,18 @@ final class Session {
             display.startWatchingMode()
             display.position(self.settings.position)
         }
+        inputQueue.sync {
+            self.inputDisplayID = display.displayID
+            self.inputVideoHeight = streamHeight
+        }
         if let info = display.currentMode() {
             activeScale = closestPreset(info.scale)
             rememberMode(info)
             if abs(info.scale - settings.scale) > 0.01 {
-                logMessage("display came up at \(info.pointWidth)x\(info.pointHeight) points instead of scale \(settings.scale)")
+                let requested = settings.scale
+                settings.scale = activeScale
+                logMessage("display came up at \(info.pointWidth)x\(info.pointHeight) points instead of scale \(requested)")
+                onScaleChanged(activeScale)
                 emitEvent(["event": "scale", "scale": activeScale])
             }
         }
@@ -355,14 +515,21 @@ final class Session {
                     queue: queue,
                     highQualityBitrateMbps: tileHighQuality
                 ) else {
+                    encoders.forEach { $0.invalidate() }
                     fail("the H.264 encoder for tile \(index) could not be created")
                     return
                 }
                 encoder.onSample = { [weak self] data, keyframe, pts in
-                    self?.handleTileOutput(tile: index, data: data, keyframe: keyframe, ptsMicros: pts)
+                    guard let self, !self.stopped, self.pipelineGeneration == generation else { return }
+                    self.handleTileOutput(tile: index, data: data, keyframe: keyframe, ptsMicros: pts)
+                }
+                encoder.onDrop = { [weak self] pts in
+                    guard let self, !self.stopped, self.pipelineGeneration == generation else { return }
+                    self.handleTileDrop(tile: index, ptsMicros: pts)
                 }
                 encoder.onError = { [weak self] message in
-                    self?.logMessage("tile \(index) encoder: \(message)")
+                    guard let self, !self.stopped, self.pipelineGeneration == generation else { return }
+                    self.logMessage("tile \(index) encoder: \(message)")
                 }
                 encoders.append(encoder)
             }
@@ -379,12 +546,23 @@ final class Session {
                 return
             }
             encoder.onSample = { [weak self] data, keyframe, pts in
-                self?.sendFrame(data, keyframe: keyframe, ptsMicros: pts)
+                guard let self, !self.stopped, self.pipelineGeneration == generation else { return }
+                self.sendFrame(data, keyframe: keyframe, ptsMicros: pts)
+            }
+            encoder.onDrop = { [weak self] pts in
+                guard let self, !self.stopped, self.pipelineGeneration == generation else { return }
+                self.handleUntiledDrop(ptsMicros: pts)
             }
             encoder.onError = { [weak self] message in
-                self?.logMessage("encoder: \(message)")
+                guard let self, !self.stopped, self.pipelineGeneration == generation else { return }
+                self.logMessage("encoder: \(message)")
             }
             self.encoder = encoder
+        }
+
+        guard !isCancelling, !stopped else {
+            teardownPipeline()
+            return
         }
 
         sendConfig()
@@ -404,29 +582,76 @@ final class Session {
             height: streamMode.heightPx,
             fps: streamFps
         )
+        let generation = pipelineGeneration
         capture.onFrame = { [weak self, weak capture] buffer, pts, dirty in
             guard let self, let capture else { return }
-            self.queue.async {
-                guard self.capture === capture, !self.stopped else { return }
-                if self.tiled {
-                    self.handleTiledFrame(buffer, pts: pts, dirty: dirty)
-                } else {
-                    self.handleFrame(buffer, pts: pts)
-                }
-            }
+            self.enqueueLatestFrame(capture: capture, buffer: buffer, pts: pts, dirty: dirty)
         }
         capture.onError = { [weak self] message in
-            self?.handleCaptureError(message)
+            self?.handleCaptureError(message, generation: generation)
         }
         self.capture = capture
         forceKeyframe = true
         capture.start()
     }
 
+    private func enqueueLatestFrame(capture: Capture, buffer: CVPixelBuffer, pts: CMTime, dirty: [CGRect]) {
+        let shouldSchedule: Bool
+        frameLock.lock()
+        if let existing = latestFrame, existing.capture === capture {
+            coalescedSkipped += 1
+            let unknown = existing.unknownDirty || dirty.isEmpty
+            let merged = unknown ? [] : (existing.dirty + dirty)
+            latestFrame = LatestFrame(capture: capture, buffer: buffer, pts: pts, dirty: merged, unknownDirty: unknown)
+        } else {
+            latestFrame = LatestFrame(capture: capture, buffer: buffer, pts: pts, dirty: dirty, unknownDirty: dirty.isEmpty)
+        }
+        if frameDrainScheduled {
+            shouldSchedule = false
+        } else {
+            frameDrainScheduled = true
+            shouldSchedule = true
+        }
+        frameLock.unlock()
+        if shouldSchedule {
+            queue.async { [weak self] in self?.drainLatestFrame() }
+        }
+    }
+
+    private func clearLatestFrame() {
+        frameLock.lock()
+        latestFrame = nil
+        frameDrainScheduled = false
+        coalescedSkipped = 0
+        frameLock.unlock()
+    }
+
+    private func drainLatestFrame() {
+        frameLock.lock()
+        let frame = latestFrame
+        let dropped = coalescedSkipped
+        latestFrame = nil
+        coalescedSkipped = 0
+        frameDrainScheduled = false
+        frameLock.unlock()
+
+        skippedFrames += dropped
+        guard let frame, !stopped, self.capture === frame.capture else { return }
+        if tiled {
+            handleTiledFrame(frame.buffer, pts: frame.pts, dirty: frame.unknownDirty ? [] : frame.dirty)
+        } else {
+            handleFrame(frame.buffer, pts: frame.pts)
+        }
+    }
+
     private func teardownPipeline() {
+        pipelineGeneration &+= 1
         cancelIdleRefresh()
+        cancelCongestionRetry()
         timer?.cancel()
         timer = nil
+        clearLatestFrame()
+        releasePointerAndDisableInput()
         capture?.stopAndWait()
         capture = nil
         encoder?.invalidate()
@@ -435,9 +660,14 @@ final class Session {
         tileEncoders = []
         cutter = nil
         pendingSets.removeAll()
+        untiledInFlight = 0
+        untiledEncodeStarts.removeAll()
         lastBuffer = nil
         lastPTS = .invalid
         stillSent = false
+        idleRetries = 0
+        deferredFramePending = false
+        pendingDirtyMask = 0
         frameSequence = 0
         if let display = display {
             self.display = nil
@@ -445,7 +675,6 @@ final class Session {
         }
         started = false
         forceKeyframe = true
-        pointerDown = false
     }
 
     private func sendConfig() {
@@ -463,69 +692,97 @@ final class Session {
         client.send(type: Wire.config, payload: payload)
     }
 
+    private func nextPts(_ rawPts: CMTime) -> (cmTime: CMTime, micros: UInt64) {
+        var micros = Encoder.ptsMicros(from: rawPts)
+        if micros <= lastSubmittedPtsMicros {
+            micros = lastSubmittedPtsMicros + 1
+        }
+        lastSubmittedPtsMicros = micros
+        return (CMTime(value: Int64(micros), timescale: 1_000_000), micros)
+    }
+
     private func handleFrame(_ buffer: CVPixelBuffer, pts: CMTime) {
         guard !stopped, let encoder else { return }
-        let backlog = client.backlog()
-        if backlog.frames > 2 || backlog.bytes > 1_500_000 {
-            skippedFrames += 1
-            forceKeyframe = true
-            return
-        }
-        let force = forceKeyframe
-        forceKeyframe = false
-        lastEncodeStart = CACurrentMediaTime()
-
         lastBuffer = buffer
         lastPTS = pts
+        let backlog = client.backlog()
+        if backlog.frames > 2 || backlog.bytes > 1_500_000 || untiledInFlight >= 2 {
+            skippedFrames += 1
+            deferredFramePending = true
+            scheduleCongestionRetry()
+            return
+        }
+        cancelCongestionRetry()
+        deferredFramePending = false
+        let force = forceKeyframe
+        forceKeyframe = false
+        let submitted = nextPts(pts)
+        lastPTS = submitted.cmTime
+        untiledEncodeStarts[submitted.micros] = CACurrentMediaTime()
+        untiledInFlight += 1
+
         stillSent = false
+        idleRetries = 0
         frameSequence &+= 1
         scheduleIdleRefresh()
 
-        encoder.encode(buffer, pts: pts, forceKeyframe: force)
+        encoder.encode(buffer, pts: submitted.cmTime, forceKeyframe: force)
     }
 
     private func handleTiledFrame(_ buffer: CVPixelBuffer, pts: CMTime, dirty: [CGRect]) {
         guard !stopped, let cutter else { return }
+        let dirtyMask = cutter.mask(forDirtyRects: dirty)
+        lastBuffer = buffer
+        lastPTS = pts
         let backlog = client.backlog()
         if backlog.frames > 2 || backlog.bytes > 1_500_000 {
-            // The frame never reaches an encoder, so every tile's reference chain is intact
-            // and no keyframe is needed.
             skippedFrames += 1
+            pendingDirtyMask |= dirtyMask
+            deferredFramePending = true
+            scheduleCongestionRetry()
             return
         }
         dropStalledSets()
         if pendingSets.count >= 2 {
             skippedFrames += 1
+            pendingDirtyMask |= dirtyMask
+            deferredFramePending = true
+            scheduleCongestionRetry()
             return
         }
+        cancelCongestionRetry()
         let now = CACurrentMediaTime()
         var force = forceKeyframe
-        // A full keyframe every so often covers a change ScreenCaptureKit forgot to report.
         if !force, now - lastFullSetAt > 10 {
             force = true
         }
-        let mask = force ? cutter.fullMask : cutter.mask(forDirtyRects: dirty)
-        forceKeyframe = false
-        lastBuffer = buffer
-        lastPTS = pts
+        let mask = force ? cutter.fullMask : (dirtyMask | pendingDirtyMask)
+        let submitted = nextPts(pts)
+        lastPTS = submitted.cmTime
         stillSent = false
+        idleRetries = 0
         frameSequence &+= 1
         scheduleIdleRefresh()
-        guard encodeTiles(buffer, pts: pts, keyframe: force, highQuality: false, mask: mask) else {
+        guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: force, highQuality: false, mask: mask) else {
             forceKeyframe = true
+            pendingDirtyMask |= mask
+            deferredFramePending = true
+            scheduleCongestionRetry()
             return
         }
+        forceKeyframe = false
+        deferredFramePending = false
+        pendingDirtyMask = 0
         if force {
             lastFullSetAt = now
         }
     }
 
-    /// Cuts the frame, then hands every tile to its own encoder. All the encodes are in
-    /// flight at the same time; the set goes out once the last tile comes back.
     @discardableResult
     private func encodeTiles(
         _ buffer: CVPixelBuffer,
         pts: CMTime,
+        ptsMicros: UInt64,
         keyframe: Bool,
         highQuality: Bool,
         mask: UInt8
@@ -534,12 +791,7 @@ final class Session {
         guard let copies = cutter.cut(buffer, mask: mask), copies.count == mask.nonzeroBitCount else {
             return false
         }
-        var micros = CMTimeConvertScale(pts, timescale: 1_000_000, method: .roundHalfAwayFromZero).value
-        if micros < 0 { micros = 0 }
-        let key = UInt64(micros)
-        pendingSets[key] = PendingSet(mask: mask, started: CACurrentMediaTime())
-        // Each session can block until it accepts the frame; submitting the tiles together
-        // overlaps those waits instead of adding them up.
+        pendingSets.append(PendingSet(ptsMicros: ptsMicros, mask: mask, keyframe: keyframe, started: CACurrentMediaTime()))
         DispatchQueue.concurrentPerform(iterations: copies.count) { position in
             let (index, tileBuffer) = copies[position]
             tileEncoders[index].encode(tileBuffer, pts: pts, forceKeyframe: keyframe, highQuality: highQuality)
@@ -549,24 +801,62 @@ final class Session {
 
     private func handleTileOutput(tile: Int, data: Data, keyframe: Bool, ptsMicros: UInt64) {
         guard !stopped else { return }
-        guard var set = pendingSets[ptsMicros], set.tiles[tile] == nil else { return }
-        set.tiles[tile] = (data: data, keyframe: keyframe)
-        if set.tiles.count >= set.expected {
-            pendingSets.removeValue(forKey: ptsMicros)
-            flushSet(set, ptsMicros: ptsMicros)
-        } else {
-            pendingSets[ptsMicros] = set
+        guard let index = pendingSets.firstIndex(where: { $0.ptsMicros == ptsMicros }),
+              pendingSets[index].mask & (1 << tile) != 0,
+              pendingSets[index].tiles[tile] == nil else { return }
+        pendingSets[index].tiles[tile] = (data: data, keyframe: keyframe)
+        flushReadySets()
+    }
+
+    private func flushReadySets() {
+        while let first = pendingSets.first, first.complete {
+            pendingSets.removeFirst()
+            flushSet(first)
         }
     }
 
-    private func flushSet(_ set: PendingSet, ptsMicros: UInt64) {
+    private func handleTileDrop(tile: Int, ptsMicros: UInt64) {
+        guard !stopped else { return }
+        guard let index = pendingSets.firstIndex(where: { $0.ptsMicros == ptsMicros }) else { return }
+        discardSetsFrom(index, reason: "tile \(tile) dropped by encoder")
+    }
+
+    private func handleUntiledDrop(ptsMicros: UInt64) {
+        guard !stopped else { return }
+        if untiledInFlight > 0 { untiledInFlight -= 1 }
+        untiledEncodeStarts.removeValue(forKey: ptsMicros)
+        forceKeyframe = true
+        if lastBuffer != nil {
+            deferredFramePending = true
+            scheduleCongestionRetry()
+        }
+    }
+
+    private func discardSetsFrom(_ startIndex: Int, reason: String) {
+        guard startIndex < pendingSets.count else { return }
+        var endIndex = startIndex + 1
+        while endIndex < pendingSets.count, !pendingSets[endIndex].keyframe {
+            endIndex += 1
+        }
+        let droppedCount = endIndex - startIndex
+        pendingSets.removeSubrange(startIndex..<endIndex)
+        forceKeyframe = true
+        logMessage("dropped \(droppedCount) tile set(s) (\(reason))")
+        flushReadySets()
+        if lastBuffer != nil {
+            deferredFramePending = true
+            scheduleCongestionRetry()
+        }
+    }
+
+    private func flushSet(_ set: PendingSet) {
         guard let cutter else { return }
         var payloads: [Data] = []
         var bytes = 0
         for index in 0..<cutter.tileCount where set.mask & (1 << index) != 0 {
             guard let tile = set.tiles[index] else { continue }
             var payload = Data(capacity: tile.data.count + 11)
-            var pts = ptsMicros.bigEndian
+            var pts = set.ptsMicros.bigEndian
             withUnsafeBytes(of: &pts) { payload.append(contentsOf: $0) }
             payload.append(tile.keyframe ? 0x01 : 0x00)
             payload.append(UInt8(index))
@@ -583,22 +873,17 @@ final class Session {
         encodeCount += 1
     }
 
-    /// Without a timeout a lost encoder callback would block every later set.
     private func dropStalledSets() {
         guard !pendingSets.isEmpty else { return }
         let now = CACurrentMediaTime()
-        let stalled = pendingSets.keys.filter { key in
-            guard let set = pendingSets[key] else { return false }
-            return now - set.started > 0.5
+        if let stalledIndex = pendingSets.firstIndex(where: { now - $0.started > 0.5 }) {
+            discardSetsFrom(stalledIndex, reason: "stalled")
         }
-        guard !stalled.isEmpty else { return }
-        for key in stalled { pendingSets.removeValue(forKey: key) }
-        forceKeyframe = true
-        logMessage("dropped \(stalled.count) stalled tile set(s)")
     }
 
     private func sendFrame(_ data: Data, keyframe: Bool, ptsMicros: UInt64) {
         guard !stopped else { return }
+        if untiledInFlight > 0 { untiledInFlight -= 1 }
         var payload = Data(capacity: data.count + 9)
         var pts = ptsMicros.bigEndian
         withUnsafeBytes(of: &pts) { payload.append(contentsOf: $0) }
@@ -608,15 +893,122 @@ final class Session {
 
         framesSent += 1
         bytesSent += data.count
-        if lastEncodeStart > 0 {
-            encodeMsTotal += (CACurrentMediaTime() - lastEncodeStart) * 1000
+        if let started = untiledEncodeStarts.removeValue(forKey: ptsMicros) {
+            encodeMsTotal += (CACurrentMediaTime() - started) * 1000
             encodeCount += 1
+        }
+    }
+
+    private func sendImmediateKeyframeIfPossible() {
+        guard !stopped, let buffer = lastBuffer, lastPTS.isValid else { return }
+        let backlog = client.backlog()
+        if backlog.frames > 2 || backlog.bytes > 1_500_000 {
+            scheduleCongestionRetry()
+            return
+        }
+        if tiled {
+            dropStalledSets()
+            guard pendingSets.count < 2, let cutter else {
+                scheduleCongestionRetry()
+                return
+            }
+            let submitted = nextPts(lastPTS)
+            lastPTS = submitted.cmTime
+            guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: true, highQuality: false, mask: cutter.fullMask) else {
+                scheduleCongestionRetry()
+                return
+            }
+            forceKeyframe = false
+            deferredFramePending = false
+            pendingDirtyMask = 0
+            lastFullSetAt = CACurrentMediaTime()
+            cancelCongestionRetry()
+        } else {
+            guard untiledInFlight < 2, let encoder else {
+                scheduleCongestionRetry()
+                return
+            }
+            let submitted = nextPts(lastPTS)
+            lastPTS = submitted.cmTime
+            untiledEncodeStarts[submitted.micros] = CACurrentMediaTime()
+            untiledInFlight += 1
+            forceKeyframe = false
+            deferredFramePending = false
+            cancelCongestionRetry()
+            encoder.encode(buffer, pts: submitted.cmTime, forceKeyframe: true)
+        }
+    }
+
+    private func scheduleCongestionRetry() {
+        guard retryTimer == nil, !stopped else { return }
+        let generation = pipelineGeneration
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(25))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.retryTimer = nil
+            guard !self.stopped, self.pipelineGeneration == generation else { return }
+            self.runCongestionRetry()
+        }
+        timer.resume()
+        retryTimer = timer
+    }
+
+    private func cancelCongestionRetry() {
+        retryTimer?.cancel()
+        retryTimer = nil
+    }
+
+    private func runCongestionRetry() {
+        guard !stopped, (deferredFramePending || forceKeyframe), let buffer = lastBuffer, lastPTS.isValid else { return }
+        if forceKeyframe {
+            sendImmediateKeyframeIfPossible()
+            return
+        }
+        let backlog = client.backlog()
+        if backlog.frames > 2 || backlog.bytes > 1_500_000 {
+            scheduleCongestionRetry()
+            return
+        }
+        if tiled {
+            dropStalledSets()
+            guard pendingSets.count < 2, let cutter else {
+                scheduleCongestionRetry()
+                return
+            }
+            let mask = pendingDirtyMask == 0 ? cutter.fullMask : pendingDirtyMask
+            let submitted = nextPts(lastPTS)
+            lastPTS = submitted.cmTime
+            guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: false, highQuality: false, mask: mask) else {
+                scheduleCongestionRetry()
+                return
+            }
+            deferredFramePending = false
+            pendingDirtyMask = 0
+            stillSent = false
+            idleRetries = 0
+            frameSequence &+= 1
+            scheduleIdleRefresh()
+        } else {
+            guard untiledInFlight < 2, let encoder else {
+                scheduleCongestionRetry()
+                return
+            }
+            let submitted = nextPts(lastPTS)
+            lastPTS = submitted.cmTime
+            untiledEncodeStarts[submitted.micros] = CACurrentMediaTime()
+            untiledInFlight += 1
+            deferredFramePending = false
+            stillSent = false
+            idleRetries = 0
+            frameSequence &+= 1
+            scheduleIdleRefresh()
+            encoder.encode(buffer, pts: submitted.cmTime, forceKeyframe: false)
         }
     }
 
     // MARK: - Display modes
 
-    /// Follows size changes the user makes in System Settings -> Displays.
     private func pollDisplayMode() {
         guard !stopped, let display, let info = display.currentMode() else { return }
         let preset = closestPreset(info.scale)
@@ -632,6 +1024,7 @@ final class Session {
         settings.scale = preset
         logMessage("display mode changed: \(info.pointWidth)x\(info.pointHeight) points, scale \(round2(info.scale)) -> \(preset), capture \(streamMode.widthPx)x\(streamMode.heightPx)")
         if !samePreset {
+            onScaleChanged(preset)
             emitEvent(["event": "scale", "scale": preset])
         }
         emitDisplay(display)
@@ -649,22 +1042,27 @@ final class Session {
             settings.scale = preset
             if abs(info.scale - scale) > 0.01 {
                 logMessage("display kept scale \(round2(info.scale)) instead of \(scale)")
+                onScaleChanged(preset)
             }
             emitDisplay(display)
         }
         restartCapture()
     }
 
-    /// Rebuilds capture after the display's backing size changed. The display and the
-    /// stream size stay as they are; decoders get a keyframe set on the new picture.
     private func restartCapture() {
         guard let display, !stopped else { return }
+        cancelIdleRefresh()
+        cancelCongestionRetry()
+        clearLatestFrame()
         capture?.stopAndWait()
         capture = nil
         pendingSets.removeAll()
+        pendingDirtyMask = 0
+        deferredFramePending = false
         lastBuffer = nil
         lastPTS = .invalid
         stillSent = false
+        idleRetries = 0
         startCapture(display)
     }
 
@@ -694,14 +1092,17 @@ final class Session {
 
     // MARK: - Idle refresh
 
-    private func scheduleIdleRefresh() {
+    private func scheduleIdleRefresh(delayMs: Int = 150) {
         guard settings.idleRefresh else { return }
         idleTimer?.cancel()
+        let generation = pipelineGeneration
         let timer = DispatchSource.makeTimerSource(queue: queue)
         let token = frameSequence
-        timer.schedule(deadline: .now() + .milliseconds(150))
+        timer.schedule(deadline: .now() + .milliseconds(delayMs))
         timer.setEventHandler { [weak self] in
-            guard let self, !self.stopped, self.frameSequence == token else { return }
+            guard let self, !self.stopped,
+                  self.pipelineGeneration == generation,
+                  self.frameSequence == token else { return }
             self.sendIdleRefresh()
         }
         timer.resume()
@@ -712,17 +1113,49 @@ final class Session {
         guard !stopped, settings.idleRefresh, !stillSent, let buffer = lastBuffer else { return }
         guard lastPTS.isValid else { return }
         let backlog = client.backlog()
-        guard backlog.frames <= 2, backlog.bytes <= 1_500_000 else { return }
-        let cutter = tiled ? self.cutter : nil
-        if tiled, cutter == nil { return }
-        stillSent = true
-        let pts = CMTimeAdd(lastPTS, CMTime(value: 1_000, timescale: 1_000_000))
-        lastPTS = pts
-        if let cutter {
-            encodeTiles(buffer, pts: pts, keyframe: true, highQuality: true, mask: cutter.fullMask)
-        } else {
-            encoder?.encode(buffer, pts: pts, forceKeyframe: true, highQuality: true)
+        if backlog.frames > 2 || backlog.bytes > 1_500_000 {
+            retryIdleRefresh()
+            return
         }
+        if tiled {
+            dropStalledSets()
+            guard let cutter else { return }
+            if pendingSets.count >= 2 {
+                retryIdleRefresh()
+                return
+            }
+            let submitted = nextPts(lastPTS)
+            lastPTS = submitted.cmTime
+            guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: true, highQuality: true, mask: cutter.fullMask) else {
+                retryIdleRefresh()
+                return
+            }
+            stillSent = true
+            forceKeyframe = false
+            deferredFramePending = false
+            pendingDirtyMask = 0
+            lastFullSetAt = CACurrentMediaTime()
+        } else {
+            guard let encoder else { return }
+            if untiledInFlight >= 2 {
+                retryIdleRefresh()
+                return
+            }
+            let submitted = nextPts(lastPTS)
+            lastPTS = submitted.cmTime
+            untiledEncodeStarts[submitted.micros] = CACurrentMediaTime()
+            untiledInFlight += 1
+            stillSent = true
+            forceKeyframe = false
+            deferredFramePending = false
+            encoder.encode(buffer, pts: submitted.cmTime, forceKeyframe: true, highQuality: true)
+        }
+    }
+
+    private func retryIdleRefresh() {
+        guard idleRetries < 10 else { return }
+        idleRetries += 1
+        scheduleIdleRefresh(delayMs: 50)
     }
 
     private func cancelIdleRefresh() {
@@ -742,6 +1175,9 @@ final class Session {
     private func tick() {
         guard !stopped else { return }
         pollDisplayMode()
+        if tiled {
+            dropStalledSets()
+        }
 
         let now = DispatchTime.now().uptimeNanoseconds / 1000
         var ping = Data()
@@ -755,7 +1191,7 @@ final class Session {
             "fps": NSDecimalNumber(value: round1(Double(framesSent))),
             "mbps": NSDecimalNumber(value: round1(Double(bytesSent) * 8 / 1_000_000)),
             "encodeMs": NSDecimalNumber(value: round1(encodeMs)),
-            "rttMs": NSDecimalNumber(value: round1(rttMs)),
+            "rttMs": NSDecimalNumber(value: round1(client.latestRttMs)),
             "skipped": skippedFrames,
         ])
         framesSent = 0
@@ -765,72 +1201,20 @@ final class Session {
         encodeCount = 0
     }
 
-    // MARK: - Messages
-
-    private func handleMessage(type: UInt8, payload: Data) {
-        guard !stopped else { return }
-        switch type {
-        case Wire.pointer:
-            guard payload.count >= 9 else { return }
-            let bytes = [UInt8](payload)
-            guard let displayID = display?.displayID, displayID != 0 else { return }
-            pointerDown = Input.pointer(
-                displayID: displayID,
-                phase: bytes[0],
-                x: readFloat(bytes, 1),
-                y: readFloat(bytes, 5),
-                isDown: pointerDown
-            )
-        case Wire.scroll:
-            guard payload.count >= 8 else { return }
-            let bytes = [UInt8](payload)
-            guard let displayID = display?.displayID, displayID != 0 else { return }
-            Input.scroll(
-                displayID: displayID,
-                videoHeight: streamMode.heightPx,
-                dx: readFloat(bytes, 0),
-                dy: readFloat(bytes, 4)
-            )
-        case Wire.rightClick:
-            guard payload.count >= 8 else { return }
-            let bytes = [UInt8](payload)
-            guard let displayID = display?.displayID, displayID != 0 else { return }
-            Input.rightClick(
-                displayID: displayID,
-                x: readFloat(bytes, 0),
-                y: readFloat(bytes, 4)
-            )
-        case Wire.keyframeRequest:
-            forceKeyframe = true
-        case Wire.ping:
-            client.send(type: Wire.hostPong, payload: payload)
-        case Wire.pong:
-            guard payload.count >= 8 else { return }
-            let bytes = [UInt8](payload)
-            var sent: UInt64 = 0
-            for index in 0..<8 { sent = (sent << 8) | UInt64(bytes[index]) }
-            let now = DispatchTime.now().uptimeNanoseconds / 1000
-            if sent > 0, now > sent, now - sent < 5_000_000 {
-                rttMs = Double(now - sent) / 1000
-            }
-        default:
-            break
-        }
-    }
-
     // MARK: - Errors and logging
 
-    private func handleCaptureError(_ message: String) {
+    private func handleCaptureError(_ message: String, generation: UInt64) {
         queue.async {
-            guard !self.stopped else { return }
+            guard !self.stopped, self.pipelineGeneration == generation else { return }
             self.emitEvent(["event": "error", "message": message])
-            self.stop(reason: "capture failed", sendBye: true)
+            self.stopLocked(reason: "capture failed", sendBye: true, closeClient: true)
         }
     }
 
     private func fail(_ message: String) {
+        guard !stopped else { return }
         emitEvent(["event": "error", "message": message])
-        stop(reason: "stream setup failed", sendBye: true)
+        stopLocked(reason: "stream setup failed", sendBye: true, closeClient: true)
     }
 
     private func logMessage(_ message: String) {

@@ -90,6 +90,10 @@ def main():
     ap.add_argument("--png", default="/tmp/sidetab-probe.png")
     ap.add_argument("--tap", default=None, help="x,y normalized: send a tap after 1s")
     ap.add_argument("--modes", default=None, help="JSON array used as HELLO modes")
+    ap.add_argument("--keyframe-request-at", type=float, default=None,
+                    help="send KEYFRAME_REQUEST (0x05) at N seconds and assert a full keyframe arrives within 500 ms")
+    ap.add_argument("--expect-configs", type=int, default=1,
+                    help="minimum number of CONFIG messages expected")
     a = ap.parse_args()
     w, h = map(int, a.size.split("x"))
 
@@ -110,10 +114,13 @@ def main():
 
     first_checked, rtts = False, []
     config = None
+    configs_seen = 0
     tiles_x, tiles_y = 1, 1
     start = time.time()
     last_ping = 0.0
     tapped = False
+    kr_sent_at = None
+    kr_satisfied_ms = None
     handles = {}
     tile_info = {}
     sets = 0
@@ -122,7 +129,13 @@ def main():
     set_pts = None
     set_mask = None
     set_indices = []
+    set_all_keyframes = True
+    set_all_sps_pps = True
+    prev_set_pts = None
+    prev_frame_pts = None
     last_set_incomplete = None
+    config_first_set_checked = True
+    bye_reason = None
 
     def close_handles():
         for handle in handles.values():
@@ -130,16 +143,30 @@ def main():
         handles.clear()
 
     def close_set(final=False):
-        nonlocal sets, full_sets, partial_sets, last_set_incomplete
+        nonlocal sets, full_sets, partial_sets, last_set_incomplete, prev_set_pts
+        nonlocal config_first_set_checked, kr_satisfied_ms
         if set_pts is None:
             return
+        full_mask = (1 << (tiles_x * tiles_y)) - 1
+        complete = len(set_indices) == popcount(set_mask)
         sets += 1
-        if set_mask == (1 << (tiles_x * tiles_y)) - 1:
+        if set_mask == full_mask:
             full_sets += 1
         else:
             partial_sets += 1
+        if prev_set_pts is not None and set_pts <= prev_set_pts:
+            fail("tile set PTS did not ascend (%d <= %d)" % (set_pts, prev_set_pts))
+        prev_set_pts = set_pts
+        if not config_first_set_checked and complete:
+            config_first_set_checked = True
+            if set_mask != full_mask or not set_all_keyframes or not set_all_sps_pps:
+                fail("first tile set after CONFIG must be a full keyframe set with SPS+PPS (mask=0x%02x keys=%s sps_pps=%s)"
+                     % (set_mask, set_all_keyframes, set_all_sps_pps))
+        if kr_sent_at is not None and kr_satisfied_ms is None and complete:
+            if set_mask == full_mask and set_all_keyframes and set_all_sps_pps:
+                kr_satisfied_ms = (time.time() - kr_sent_at) * 1000.0
         # A set still in flight when the probe stops is expected to be short.
-        if not final and len(set_indices) != popcount(set_mask):
+        if not final and not complete:
             last_set_incomplete = (set_pts, set_mask, len(set_indices))
 
     frames_write = None
@@ -154,40 +181,63 @@ def main():
             send(s, 0x02, struct.pack(">Bff", 0, x, y))
             send(s, 0x02, struct.pack(">Bff", 2, x, y))
             tapped = True
+        if a.keyframe_request_at is not None and kr_sent_at is None and now - start >= a.keyframe_request_at:
+            send(s, 0x05, b"")
+            kr_sent_at = time.time()
+            print("sent KEYFRAME_REQUEST at %.2fs" % (kr_sent_at - start))
         try:
-            s.settimeout(0.5)
+            s.settimeout(0.05 if a.keyframe_request_at is not None else 0.5)
             t, n = struct.unpack(">BI", recv_exact(s, 5))
             s.settimeout(5)
             p = recv_exact(s, n)
         except socket.timeout:
             continue
+        except EOFError:
+            break
         if t == 0x81:
+            close_set(final=True)
+            set_pts, set_mask, set_indices = None, None, []
             config = json.loads(p)
+            configs_seen += 1
             tiles_x = int(config.get("tilesX", 1))
             tiles_y = int(config.get("tilesY", 1))
-            print("CONFIG", config)
+            first_checked = False
+            config_first_set_checked = False
+            for info in tile_info.values():
+                info["checked"] = False
+            close_handles()
+            if frames_write:
+                frames_write.close()
+                frames_write = None
+            print("CONFIG #%d" % configs_seen, config)
             if a.modes and (tiles_x * tiles_y) > 1:
                 print("tiled stream: %dx%d, %dx%d total" % (
                     tiles_x, tiles_y, config.get("widthPx"), config.get("heightPx")))
-                if frames_write:
-                    frames_write.close()
-                    frames_write = None
         elif t == FRAME:
             if tiles_x * tiles_y > 1:
                 fail("FRAME 0x82 in a tiled stream")
                 continue
             pts, flags = struct.unpack(">QB", p[:9])
             data = p[9:]
+            if prev_frame_pts is not None and pts <= prev_frame_pts:
+                fail("frame PTS did not ascend (%d <= %d)" % (pts, prev_frame_pts))
+            prev_frame_pts = pts
             frames += 1
             total += len(data)
-            if flags & 1:
+            is_key = bool(flags & 1)
+            if is_key:
                 keyframes += 1
             if not first_checked:
                 first_checked = True
                 types = nal_types(data)
-                print("first frame: keyframe=%s nal_types=%s bytes=%d" % (bool(flags & 1), types[:6], len(data)))
-                if not (flags & 1) or types[:2] != [7, 8] or not data.startswith(b"\x00\x00\x00\x01"):
-                    fail("first frame must be a keyframe starting with 00000001 SPS PPS")
+                print("first frame after CONFIG #%d: keyframe=%s nal_types=%s bytes=%d" % (
+                    configs_seen, is_key, types[:6], len(data)))
+                if not is_key or types[:2] != [7, 8] or not data.startswith(b"\x00\x00\x00\x01"):
+                    fail("first frame after CONFIG #%d must be a keyframe starting with 00000001 SPS PPS" % configs_seen)
+            if kr_sent_at is not None and kr_satisfied_ms is None and is_key:
+                types = nal_types(data)
+                if types[:2] == [7, 8] and data.startswith(b"\x00\x00\x00\x01"):
+                    kr_satisfied_ms = (time.time() - kr_sent_at) * 1000.0
             if frames_write is None:
                 frames_write = open(a.out, "wb")
             frames_write.write(data)
@@ -209,23 +259,29 @@ def main():
             info = tile_info.setdefault(index, {"frames": 0, "keys": 0, "checked": False})
             info["frames"] += 1
             total += len(data)
-            if flags & 1:
+            is_key = bool(flags & 1)
+            if is_key:
                 info["keys"] += 1
+            types = nal_types(data) if (is_key or not info["checked"]) else []
+            has_sps_pps = is_key and types[:2] == [7, 8] and data.startswith(b"\x00\x00\x00\x01")
             if not info["checked"]:
                 info["checked"] = True
-                types = nal_types(data)
-                if not (flags & 1) or types[:2] != [7, 8] or not data.startswith(b"\x00\x00\x00\x01"):
-                    fail("tile %d: first message must be a keyframe starting with 00000001 SPS PPS (got keyframe=%s types=%s)"
-                         % (index, bool(flags & 1), types[:4]))
+                if not has_sps_pps:
+                    fail("tile %d: first message after CONFIG #%d must be a keyframe starting with 00000001 SPS PPS (got keyframe=%s types=%s)"
+                         % (index, configs_seen, is_key, types[:4]))
             if pts != set_pts:
                 close_set()
                 set_pts, set_mask, set_indices = pts, mask, []
+                set_all_keyframes = True
+                set_all_sps_pps = True
             elif mask != set_mask:
                 fail("tile %d changed the mask for pts %d (0x%02x != 0x%02x)" % (index, pts, mask, set_mask))
             if set_indices and index <= set_indices[-1]:
                 fail("tile %d arrived after %d for pts %d (must ascend)" % (index, set_indices[-1], pts))
             if index in set_indices:
                 fail("tile %d sent twice for pts %d" % (index, pts))
+            set_all_keyframes = set_all_keyframes and is_key
+            set_all_sps_pps = set_all_sps_pps and has_sps_pps
             set_indices.append(index)
             if len(set_indices) == popcount(mask):
                 close_set()
@@ -241,7 +297,8 @@ def main():
         elif t == 0x88:
             send(s, 0x07, p)
         elif t == 0x87:
-            print("BYE", p.decode())
+            bye_reason = p.decode()
+            print("BYE", bye_reason)
             break
         else:
             print("unknown type 0x%02x len %d" % (t, n))
@@ -250,6 +307,19 @@ def main():
         frames_write.close()
     close_handles()
     el = time.time() - start
+
+    if a.keyframe_request_at is not None:
+        if kr_sent_at is None:
+            fail("never reached --keyframe-request-at %.2fs" % a.keyframe_request_at)
+        elif kr_satisfied_ms is None:
+            fail("no full keyframe arrived after KEYFRAME_REQUEST")
+        elif kr_satisfied_ms > 500.0:
+            fail("keyframe after KEYFRAME_REQUEST took %.1f ms (> 500 ms)" % kr_satisfied_ms)
+        else:
+            print("KEYFRAME_REQUEST satisfied in %.1f ms" % kr_satisfied_ms)
+
+    if configs_seen < a.expect_configs:
+        fail("expected at least %d CONFIG(s), got %d" % (a.expect_configs, configs_seen))
 
     tiled = tiles_x * tiles_y > 1
     if tiled:
@@ -262,7 +332,9 @@ def main():
             fail("incomplete set pts=%d mask=0x%02x (%d of %d tiles)"
                  % (last_set_incomplete[0], last_set_incomplete[1],
                     last_set_incomplete[2], popcount(last_set_incomplete[1])))
-        if sets < 2:
+        if not config_first_set_checked:
+            fail("no complete tile set arrived after CONFIG #%d" % configs_seen)
+        if sets < 2 and bye_reason is None:
             fail("expected several sets, got %d" % sets)
         if total == 0:
             fail("no TILE payloads")
@@ -274,6 +346,8 @@ def main():
             ("%.1f" % (sum(rtts) / len(rtts))) if rtts else "n/a"))
         if config is None or frames == 0:
             fail("no CONFIG or no frames")
+        if not first_checked:
+            fail("no frame arrived after CONFIG #%d" % configs_seen)
 
     if config is None:
         fail("no CONFIG")

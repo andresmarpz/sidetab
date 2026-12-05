@@ -44,6 +44,12 @@ const SCENES: &[(&str, fn(&mut State))] = &[
             client.transport = Transport::Wifi;
         }
     }),
+    ("stream-scaled", |s| {
+        if let Some(client) = &mut s.client {
+            client.stream_width_px = 1920;
+            client.stream_height_px = 1280;
+        }
+    }),
     ("waiting", |s| {
         standby(s);
         s.stats = None;
@@ -79,7 +85,7 @@ fn main() {
         scenes: SCENES,
         setup: Some(build_setup),
         poll: Some(poll),
-        ..AppSpec::new("Sidetab", (440.0, 600.0), State::new, build_view)
+        ..AppSpec::new("Sidetab", (440.0, 760.0), State::new, build_view)
     };
     App::new(spec).on_quit(on_quit).run();
 }

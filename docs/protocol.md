@@ -47,11 +47,25 @@ All integers are **big-endian**. All floats are IEEE-754 **f32 big-endian**. JSO
 HELLO JSON:
 
 ```json
-{"protocol":1,"device":"TCL Tab 1A Plus","widthPx":1920,"heightPx":1200,"densityDpi":240,"maxFps":60}
+{"protocol":1,"device":"TCL TAB A1 Plus","widthPx":2400,"heightPx":1600,"densityDpi":240,"maxFps":120,
+ "decoder":"c2.qti.avc.decoder.low_latency",
+ "modes":[{"widthPx":2400,"heightPx":1600,"maxFps":30},{"widthPx":1920,"heightPx":1280,"maxFps":60},{"widthPx":1600,"heightPx":1066,"maxFps":120}]}
 ```
 
-- `widthPx` and `heightPx` are the tablet's full physical screen size in **landscape**: the real metrics, including the space under the hidden system bars. `widthPx` is always at least `heightPx`.
+- `widthPx` and `heightPx` are the tablet's full **physical screen** size in **landscape**: the real metrics, including the space under the hidden system bars. `widthPx` is always at least `heightPx`.
+- `maxFps` is the panel's highest refresh rate, rounded.
+- `modes` (optional) lists the **stream sizes the tablet's decoder can handle**. It's sorted largest first. Each entry has the highest frame rate, among 120, 60 and 30, that the decoder can sustain at that size.
+  - Every mode keeps the screen's aspect ratio, and width and height are even.
+  - The first entry is the native screen size when the decoder accepts that frame size at all.
+  - If `modes` is missing or empty, the host treats it as `[{widthPx, heightPx, maxFps: 60}]`.
+- `decoder` (optional, informational) is the name of the MediaCodec decoder the tablet chose.
 - The tablet app is locked to landscape.
+
+**Stream mode selection (host).** The host has a desired `fps` and a `prefer` policy, both set through `configure`:
+- `prefer = "sharpness"` (default): take the **largest** mode. Stream at `min(desired fps, mode.maxFps)`.
+- `prefer = "smoothness"`: take the largest mode whose `maxFps >= desired fps`. If there's none, take the mode with the highest `maxFps`, and among equals the largest, and stream at that mode's `maxFps`.
+
+The chosen size and fps go out in CONFIG. The tablet scales the video to fill its screen. That costs nothing, because the stream keeps the screen's aspect ratio.
 
 Coordinates in POINTER and RIGHT_CLICK messages are **normalized** to `0.0..1.0` within the video picture. (0,0) is the top-left corner and (1,1) the bottom-right. SCROLL deltas are in **video pixels**, positive = the content moves down or right. That matches a finger dragging down, like natural scrolling.
 
@@ -76,7 +90,8 @@ CONFIG JSON:
 {"protocol":1,"codec":"h264","widthPx":1920,"heightPx":1200,"fps":60,"host":"Andres's MacBook Pro"}
 ```
 
-- `widthPx` and `heightPx` are the encoded video size. They match the tablet's HELLO size, so there's no scaling on the tablet.
+- `widthPx`, `heightPx` and `fps` are the chosen stream mode (see "Stream mode selection"). The tablet scales that size to its full screen.
+- **Idle refresh:** when the screen hasn't produced a new frame for about 150 ms after a change, the host may send one extra **keyframe** of the same picture at much higher quality, so static text ends up crisp. To the tablet it's just another keyframe.
 - Every FRAME carries one complete access unit in Annex-B format, with 4-byte start codes `00 00 00 01`.
 - **Keyframes** start with the SPS and PPS NAL units, then the IDR slice(s).
 - The first FRAME after a CONFIG is always a keyframe.
@@ -107,18 +122,22 @@ If stdin reaches EOF, the engine shuts down cleanly: it removes the display, clo
 ### Commands (app -> engine)
 
 ```json
-{"cmd":"configure","scale":1.5,"fps":60,"bitrateMbps":20,"position":"auto"}
+{"cmd":"configure","scale":1.5,"fps":60,"bitrateMbps":30,"position":"auto","prefer":"sharpness","idleRefresh":true}
 {"cmd":"disconnect"}
 {"cmd":"quit"}
 ```
 
 - `configure` may arrive at any time. All fields are optional, and a missing field keeps its current value.
-  - If a client is connected and `scale`, `fps` or `bitrateMbps` changes, the engine rebuilds the display and stream for that client and sends a new CONFIG and a keyframe.
+  - If a client is connected and `scale`, `fps`, `bitrateMbps` or `prefer` changes, the engine rebuilds the display and stream for that client and sends a new CONFIG and a keyframe.
   - If only `position` changes, the engine just moves the display.
-- `scale` is the HiDPI factor:
-  - `1.0`: the display is the tablet's pixel size, not HiDPI.
-  - `> 1.0`: the display is HiDPI and looks like `round(widthPx/scale) x round(heightPx/scale)` points. Its backing store is twice that in pixels. Capture is scaled down to `widthPx x heightPx`.
-  - Allowed values: 1.0, 1.25, 1.5, 2.0. Default: **1.5**.
+- `scale` is the HiDPI factor. It's always relative to the tablet's **physical screen** size (HELLO `widthPx` x `heightPx`), not the stream size:
+  - `1.0`: the display is the screen's pixel size, not HiDPI.
+  - `> 1.0`: the display is HiDPI and looks like `round(widthPx/scale) x round(heightPx/scale)` points. Its backing store is twice that in pixels. Capture is scaled to the chosen **stream** size.
+  - Allowed values: 1.0, 1.25, 1.5, 2.0. Default: **1.5**. On a 2400x1600 tablet, 1.5 looks like 1600x1067.
+- `fps`: 30, 60 or 120. Default 60. The rate actually used can be lower; see stream mode selection.
+- `bitrateMbps`: 10 to 80. Default **30**.
+- `prefer`: `"sharpness"` (default) or `"smoothness"`.
+- `idleRefresh`: bool, default true. Turns the idle high-quality keyframe on or off.
 - `position` is one of:
   - `"auto"`: leave the placement to macOS, which remembers it per display serial number. This is the default.
   - `"left"`: put the display to the left of the leftmost display, top-aligned with the main display.
@@ -126,14 +145,14 @@ If stdin reaches EOF, the engine shuts down cleanly: it removes the display, clo
 - `disconnect` sends BYE `{"reason":"disconnected by host"}` to the current client.
 - `quit` shuts down cleanly and exits 0.
 
-Defaults are used until the first `configure` arrives: scale 1.5, fps 60, bitrate 20 Mbps, position auto.
+Defaults are used until the first `configure` arrives: scale 1.5, fps 60, bitrate 30 Mbps, position auto, prefer sharpness, idleRefresh true.
 
 ### Events (engine -> app)
 
 ```json
 {"event":"ready","port":7878,"service":"Andres's MacBook Pro"}
 {"event":"permissions","screenRecording":true,"accessibility":false}
-{"event":"client","state":"connected","device":"TCL Tab 1A Plus","peer":"127.0.0.1:53211","transport":"usb","widthPx":1920,"heightPx":1200}
+{"event":"client","state":"connected","device":"TCL TAB A1 Plus","peer":"127.0.0.1:53211","transport":"usb","widthPx":2400,"heightPx":1600,"streamWidthPx":2400,"streamHeightPx":1600,"fps":30}
 {"event":"display","displayId":4,"widthPt":1280,"heightPt":800,"x":-1280,"y":0}
 {"event":"stats","fps":59.7,"mbps":11.2,"encodeMs":2.1,"rttMs":3.8,"skipped":0}
 {"event":"client","state":"disconnected","reason":"connection closed"}

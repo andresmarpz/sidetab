@@ -51,6 +51,12 @@ pub enum Event {
         width_px: Option<u32>,
         #[serde(rename = "heightPx", default)]
         height_px: Option<u32>,
+        #[serde(rename = "streamWidthPx", default)]
+        stream_width_px: Option<u32>,
+        #[serde(rename = "streamHeightPx", default)]
+        stream_height_px: Option<u32>,
+        #[serde(default)]
+        fps: Option<u32>,
         #[serde(default)]
         reason: Option<String>,
     },
@@ -133,6 +139,8 @@ impl Engine {
             "fps": settings.fps,
             "bitrateMbps": settings.bitrate_mbps,
             "position": settings.position.protocol(),
+            "prefer": settings.prefer.protocol(),
+            "idleRefresh": settings.idle_refresh,
         }));
     }
 
@@ -306,12 +314,19 @@ mod tests {
             }
             other => panic!("permissions: {other:?}"),
         }
-        match parse(r#"{"event":"client","state":"connected","device":"TCL Tab 1A Plus","peer":"127.0.0.1:53211","transport":"usb","widthPx":1920,"heightPx":1200}"#) {
-            Event::Client { state, device, transport, width_px, height_px, .. } => {
+        match parse(r#"{"event":"client","state":"connected","device":"TCL TAB A1 Plus","peer":"127.0.0.1:53211","transport":"usb","widthPx":2400,"heightPx":1600,"streamWidthPx":1920,"streamHeightPx":1280,"fps":60}"#) {
+            Event::Client { state, device, transport, width_px, height_px, stream_width_px, stream_height_px, fps, .. } => {
                 assert_eq!(state, "connected");
-                assert_eq!(device.as_deref(), Some("TCL Tab 1A Plus"));
+                assert_eq!(device.as_deref(), Some("TCL TAB A1 Plus"));
                 assert_eq!(transport.as_deref(), Some("usb"));
-                assert_eq!((width_px, height_px), (Some(1920), Some(1200)));
+                assert_eq!((width_px, height_px), (Some(2400), Some(1600)));
+                assert_eq!((stream_width_px, stream_height_px, fps), (Some(1920), Some(1280), Some(60)));
+            }
+            other => panic!("client: {other:?}"),
+        }
+        match parse(r#"{"event":"client","state":"connected","device":"Old Tablet","widthPx":1920,"heightPx":1200}"#) {
+            Event::Client { stream_width_px, stream_height_px, fps, .. } => {
+                assert_eq!((stream_width_px, stream_height_px, fps), (None, None, None), "older engines omit the stream mode");
             }
             other => panic!("client: {other:?}"),
         }
@@ -344,7 +359,7 @@ mod tests {
             format!(
                 "#!/bin/sh\n\
                  printf '%s\\n' '{{\"event\":\"ready\",\"port\":7878,\"service\":\"Test Mac\"}}'\n\
-                 printf '%s\\n' '{{\"event\":\"client\",\"state\":\"connected\",\"device\":\"Test Tab\",\"transport\":\"usb\",\"widthPx\":1920,\"heightPx\":1200}}'\n\
+                 printf '%s\\n' '{{\"event\":\"client\",\"state\":\"connected\",\"device\":\"Test Tab\",\"transport\":\"usb\",\"widthPx\":1920,\"heightPx\":1200,\"streamWidthPx\":1920,\"streamHeightPx\":1200,\"fps\":60}}'\n\
                  printf '%s\\n' '{{\"event\":\"stats\",\"fps\":59.7,\"mbps\":11.2,\"rttMs\":3.8,\"skipped\":0}}'\n\
                  cat > '{}'\n",
                 log.display()
@@ -373,6 +388,8 @@ mod tests {
         }
         let sent = read_log(&log);
         assert!(sent.contains("\"scale\":1.5"), "configure carries the saved settings: {sent}");
+        assert!(sent.contains("\"prefer\":\"sharpness\""), "configure carries the priority: {sent}");
+        assert!(sent.contains("\"idleRefresh\":true"), "configure carries the idle refresh: {sent}");
 
         engine.shutdown();
         assert!(read_log(&log).contains("\"cmd\":\"quit\""), "quit is sent on shutdown");

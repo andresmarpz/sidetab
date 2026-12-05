@@ -4,8 +4,46 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const SCALES: [f32; 4] = [1.0, 1.25, 1.5, 2.0];
-pub const FRAME_RATES: [u32; 2] = [30, 60];
-pub const BITRATES: [u32; 3] = [10, 20, 40];
+pub const FRAME_RATES: [u32; 3] = [30, 60, 120];
+pub const BITRATES: [u32; 4] = [15, 30, 50, 80];
+pub const QUALITY_LABELS: [&str; 4] = ["Saver", "High", "Max", "USB max"];
+
+/// Which the engine gives up first when the tablet's decoder cannot do both:
+/// the native stream size, or the requested frame rate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Prefer {
+    Sharpness,
+    Smoothness,
+}
+
+impl Prefer {
+    /// Unknown saved values read as the default.
+    fn parse(raw: &str) -> Prefer {
+        if raw == "smoothness" { Prefer::Smoothness } else { Prefer::Sharpness }
+    }
+
+    pub fn protocol(self) -> &'static str {
+        match self {
+            Prefer::Sharpness => "sharpness",
+            Prefer::Smoothness => "smoothness",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Prefer::Sharpness => 0,
+            Prefer::Smoothness => 1,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Prefer {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Prefer, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Prefer::parse(&raw))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -31,12 +69,21 @@ pub struct Settings {
     pub scale: f32,
     pub fps: u32,
     pub bitrate_mbps: u32,
+    pub prefer: Prefer,
+    pub idle_refresh: bool,
     pub position: Position,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { scale: 1.5, fps: 60, bitrate_mbps: 20, position: Position::Auto }
+        Settings {
+            scale: 1.5,
+            fps: 60,
+            bitrate_mbps: 30,
+            prefer: Prefer::Sharpness,
+            idle_refresh: true,
+            position: Position::Auto,
+        }
     }
 }
 
@@ -69,7 +116,13 @@ impl Settings {
     fn sanitized(mut self) -> Settings {
         self.scale = nearest(&SCALES, self.scale, |a, b| (a - b).abs());
         self.fps = nearest(&FRAME_RATES, self.fps, |a, b| a.abs_diff(b));
-        self.bitrate_mbps = nearest(&BITRATES, self.bitrate_mbps, |a, b| a.abs_diff(b));
+        // The old presets keep their meaning: Saver was 10, Balanced 20, Max 40 Mbps.
+        self.bitrate_mbps = match self.bitrate_mbps {
+            10 => 15,
+            20 => 30,
+            40 => 50,
+            other => nearest(&BITRATES, other, |a, b| a.abs_diff(b)),
+        };
         self
     }
 
@@ -92,6 +145,10 @@ impl Settings {
 
     pub fn bitrate_index(&self) -> usize {
         BITRATES.iter().position(|b| *b == self.bitrate_mbps).unwrap_or(1)
+    }
+
+    pub fn prefer_index(&self) -> usize {
+        self.prefer.index()
     }
 
     pub fn position_index(&self) -> usize {
@@ -137,13 +194,35 @@ mod tests {
     #[test]
     fn saved_settings_take_the_engine_defaults_and_snap_to_values_it_accepts() {
         let empty: Settings = serde_json::from_str("{}").expect("missing fields fall back to defaults");
-        assert_eq!((empty.scale, empty.fps, empty.bitrate_mbps), (1.5, 60, 20));
+        assert_eq!((empty.scale, empty.fps, empty.bitrate_mbps), (1.5, 60, 30));
+        assert_eq!((empty.prefer, empty.idle_refresh), (Prefer::Sharpness, true));
         assert_eq!(empty.position, Position::Auto);
 
-        let edited: Settings =
-            serde_json::from_str(r#"{"scale":1.3,"fps":50,"bitrate_mbps":33,"position":"left"}"#).expect("partial settings");
+        let edited: Settings = serde_json::from_str(r#"{"scale":1.3,"fps":50,"bitrate_mbps":33,"prefer":"smoothness","position":"left"}"#)
+            .expect("partial settings");
+        assert_eq!((edited.prefer, edited.idle_refresh), (Prefer::Smoothness, true));
         let snapped = edited.sanitized();
-        assert_eq!((snapped.scale, snapped.fps, snapped.bitrate_mbps), (1.25, 60, 40));
+        assert_eq!((snapped.scale, snapped.fps, snapped.bitrate_mbps), (1.25, 60, 30));
         assert_eq!(snapped.position, Position::Left);
+    }
+
+    #[test]
+    fn settings_from_before_the_new_options_migrate_to_the_nearest_preset() {
+        let old: Settings =
+            serde_json::from_str(r#"{"scale":1.0,"fps":30,"bitrate_mbps":40,"position":"right"}"#).expect("old settings");
+        let migrated = old.sanitized();
+        assert_eq!((migrated.scale, migrated.fps), (1.0, 30));
+        assert_eq!(migrated.bitrate_mbps, 50, "the old Max preset stays Max");
+        assert_eq!((migrated.prefer, migrated.idle_refresh), (Prefer::Sharpness, true));
+        assert_eq!(migrated.position, Position::Right);
+
+        for (before, after) in [(10, 15), (20, 30), (40, 50), (12, 15), (70, 80)] {
+            let settings = Settings { bitrate_mbps: before, ..Settings::default() }.sanitized();
+            assert_eq!(settings.bitrate_mbps, after, "{before} Mbps snapped to {after} Mbps");
+        }
+
+        let unknown: Settings =
+            serde_json::from_str(r#"{"prefer":"crisp","idle_refresh":false}"#).expect("unknown prefer still reads");
+        assert_eq!((unknown.prefer, unknown.idle_refresh), (Prefer::Sharpness, false));
     }
 }

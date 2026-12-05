@@ -9,7 +9,7 @@ use rune::Waker;
 use crate::adb::Adb;
 use crate::engine::{Engine, Event};
 use crate::mail::Mailbox;
-use crate::settings::{BITRATES, FRAME_RATES, Position, SCALES, Saver, Settings};
+use crate::settings::{BITRATES, FRAME_RATES, Position, Prefer, SCALES, Saver, Settings};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
@@ -27,8 +27,13 @@ impl Transport {
 pub struct Client {
     pub device: String,
     pub transport: Transport,
+    /// The tablet's full screen size.
     pub width_px: u32,
     pub height_px: u32,
+    /// The mode the engine actually streams, which can be smaller than the screen.
+    pub stream_width_px: u32,
+    pub stream_height_px: u32,
+    pub fps: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -166,15 +171,18 @@ impl State {
     fn pretend_connected(&mut self) {
         self.engine = EngineState::Ready;
         self.client = Some(Client {
-            device: "TCL Tab 1A Plus".into(),
+            device: "TCL TAB A1 Plus".into(),
             transport: Transport::Usb,
-            width_px: 1920,
-            height_px: 1200,
+            width_px: 2400,
+            height_px: 1600,
+            stream_width_px: 2400,
+            stream_height_px: 1600,
+            fps: 60,
         });
-        self.display = Some(Display { width_pt: 1280.0, height_pt: 800.0 });
+        self.display = Some(Display { width_pt: 1600.0, height_pt: 1067.0 });
         self.stats = Some(Stats { fps: 59.7, mbps: 11.2, rtt_ms: 3.8, skipped: 0 });
         self.permissions = Some(Permissions { screen_recording: true, accessibility: true });
-        self.tablet = Tablet::Found { model: "TCL Tab 1A Plus".into(), installed: true };
+        self.tablet = Tablet::Found { model: "TCL TAB A1 Plus".into(), installed: true };
         self.apk = Some(PathBuf::from("dist/sidetab.apk"));
     }
 
@@ -259,13 +267,18 @@ impl State {
             Event::Permissions { screen_recording, accessibility } => {
                 self.permissions = Some(Permissions { screen_recording, accessibility });
             }
-            Event::Client { state, device, transport, width_px, height_px, reason, .. } => {
+            Event::Client { state, device, transport, width_px, height_px, stream_width_px, stream_height_px, fps, reason, .. } => {
                 if state == "connected" {
+                    let width_px = width_px.unwrap_or(0);
+                    let height_px = height_px.unwrap_or(0);
                     self.client = Some(Client {
                         device: device.unwrap_or_else(|| "Tablet".into()),
                         transport: Transport::parse(transport.as_deref().unwrap_or("usb")),
-                        width_px: width_px.unwrap_or(0),
-                        height_px: height_px.unwrap_or(0),
+                        width_px,
+                        height_px,
+                        stream_width_px: stream_width_px.unwrap_or(width_px),
+                        stream_height_px: stream_height_px.unwrap_or(height_px),
+                        fps: fps.unwrap_or(0),
                     });
                     self.stats = None;
                     self.last_error = None;
@@ -336,6 +349,19 @@ impl State {
             self.settings.fps = fps;
             self.configure();
         }
+    }
+
+    pub fn set_prefer(&mut self, index: usize) {
+        let prefer = if index == 1 { Prefer::Smoothness } else { Prefer::Sharpness };
+        if self.settings.prefer != prefer {
+            self.settings.prefer = prefer;
+            self.configure();
+        }
+    }
+
+    pub fn toggle_idle_refresh(&mut self) {
+        self.settings.idle_refresh = !self.settings.idle_refresh;
+        self.configure();
     }
 
     pub fn set_bitrate(&mut self, index: usize) {

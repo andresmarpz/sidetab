@@ -1,10 +1,10 @@
 //! The window: status, the USB tablet, display settings, permissions and the footer.
 
 use rune::{ChromeInsets, Color, Cx, El, ScrollSpec, TextStyle, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch};
 
-use crate::settings::BITRATES;
-use crate::state::{EngineState, State, Tablet, Transport};
+use crate::settings::{BITRATES, FRAME_RATES, Prefer, QUALITY_LABELS};
+use crate::state::{Client, EngineState, State, Tablet, Transport};
 
 const TITLE: TextStyle = TextStyle::new(17.0, 600.0);
 const SUBTITLE: TextStyle = TextStyle::new(12.5, 400.0);
@@ -67,21 +67,23 @@ fn header(k: &Kit, insets: ChromeInsets) -> El {
 
 fn status_card(s: &State, k: &Kit, hair: f32) -> El {
     let (title, detail, tone) = status_copy(s);
+    let mut status_text = col()
+        .key("status-text")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(text(title).key("status-title").font(TITLE).color(k.c.text_base).truncate())
+        .child(text(detail).key("status-detail").font(SUBTITLE).color(k.c.text_muted).wrap());
+    if let Some(note) = s.client.as_ref().and_then(screen_note) {
+        status_text = status_text.child(text(note).key("status-screen").font(CAPTION).color(k.c.text_faint).truncate());
+    }
     let mut head = row()
         .key("status-head")
         .w_full()
         .gap(12.0)
         .items_start()
         .child(dot(k, tone))
-        .child(
-            col()
-                .key("status-text")
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(text(title).key("status-title").font(TITLE).color(k.c.text_base).truncate())
-                .child(text(detail).key("status-detail").font(SUBTITLE).color(k.c.text_muted).wrap()),
-        );
+        .child(status_text);
     if s.client.is_some() {
         head = head.child(
             Button::new("Disconnect")
@@ -180,25 +182,50 @@ fn display_section(s: &State, k: &Kit, hair: f32) -> El {
         .fit()
         .on_pick(|s: &mut State, index, _| s.set_position(index))
         .build(k);
-    let frame_rate = SegmentedControl::new(&["30 fps", "60 fps"], Some(settings.fps_index()))
+    let priority = SegmentedControl::new(&["Sharpness", "Smoothness"], Some(settings.prefer_index()))
+        .label("Priority")
+        .fit()
+        .on_pick(|s: &mut State, index, _| s.set_prefer(index))
+        .build(k);
+    let priority_caption = match settings.prefer {
+        Prefer::Sharpness => "Native resolution first",
+        Prefer::Smoothness => "Frame rate first",
+    };
+    let frame_rates: Vec<String> = FRAME_RATES.iter().map(|fps| format!("{fps} fps")).collect();
+    let frame_rate = SegmentedControl::new(&frame_rates, Some(settings.fps_index()))
         .label("Frame rate")
         .fit()
         .on_pick(|s: &mut State, index, _| s.set_fps(index))
         .build(k);
-    let quality = SegmentedControl::new(&["Saver", "Balanced", "Max"], Some(settings.bitrate_index()))
+    let quality = SegmentedControl::new(&QUALITY_LABELS, Some(settings.bitrate_index()))
         .label("Quality")
         .fit()
         .on_pick(|s: &mut State, index, _| s.set_bitrate(index))
         .build(k);
-    let quality_caption = format!("{} Mbps over the link", BITRATES[settings.bitrate_index()]);
+    let quality_caption = format!("{} Mbps", BITRATES[settings.bitrate_index()]);
+    let idle = Switch::new(settings.idle_refresh)
+        .label("Crisp text when idle")
+        .hide_label()
+        .on_toggle(|s: &mut State| s.toggle_idle_refresh())
+        .build(k);
     let body = card(k, hair, "display-card")
         .child(stacked_row(k, "size-row", "Size", None, size))
         .child(separator(k, hair, "sep-position"))
         .child(inline_row(k, "position-row", "Position", None, position))
+        .child(separator(k, hair, "sep-priority"))
+        .child(stacked_row(k, "priority-row", "Priority", Some(priority_caption), priority))
         .child(separator(k, hair, "sep-fps"))
         .child(inline_row(k, "fps-row", "Frame rate", None, frame_rate))
         .child(separator(k, hair, "sep-quality"))
-        .child(inline_row(k, "quality-row", "Quality", Some(&quality_caption), quality));
+        .child(inline_row(k, "quality-row", "Quality", Some(&quality_caption), quality))
+        .child(separator(k, hair, "sep-idle"))
+        .child(toggle_row(
+            k,
+            "idle-row",
+            "Crisp text when idle",
+            "Re-sends a high-quality frame when the screen stops changing.",
+            idle,
+        ));
     section(k, "display", "Display", body)
 }
 
@@ -286,16 +313,7 @@ fn status_copy(s: &State) -> (String, String, Tone) {
                 Transport::Usb => "USB",
                 Transport::Wifi => "Wi-Fi",
             };
-            let resolution = match (client.width_px, client.height_px) {
-                (width, height) if width > 0 && height > 0 => format!("{width} × {height}"),
-                _ => String::new(),
-            };
-            let detail = if resolution.is_empty() {
-                client.device.clone()
-            } else {
-                format!("{} · {resolution}", client.device)
-            };
-            (format!("Connected over {transport}"), detail, Tone::Ok)
+            (format!("Connected over {transport}"), stream_detail(client), Tone::Ok)
         }
         (None, EngineState::Starting) => ("Starting engine…".into(), "Sidetab is setting up.".into(), Tone::Wait),
         _ => (
@@ -304,6 +322,24 @@ fn status_copy(s: &State) -> (String, String, Tone) {
             Tone::Wait,
         ),
     }
+}
+
+/// "TCL TAB A1 Plus · 2400 × 1600 @ 60", without the parts the engine did not report.
+fn stream_detail(client: &Client) -> String {
+    let mut detail = client.device.clone();
+    if client.stream_width_px > 0 && client.stream_height_px > 0 {
+        detail.push_str(&format!(" · {} × {}", client.stream_width_px, client.stream_height_px));
+        if client.fps > 0 {
+            detail.push_str(&format!(" @ {}", client.fps));
+        }
+    }
+    detail
+}
+
+fn screen_note(client: &Client) -> Option<String> {
+    let scaled = (client.stream_width_px, client.stream_height_px) != (client.width_px, client.height_px);
+    (scaled && client.width_px > 0 && client.height_px > 0)
+        .then(|| format!("(screen {} × {})", client.width_px, client.height_px))
 }
 
 fn reason_title(reason: &str) -> &'static str {
@@ -406,4 +442,22 @@ fn inline_row(k: &Kit, key: &str, label: &str, caption: Option<&str>, control: E
         text_column = text_column.child(text(caption).key("caption").font(SUBTITLE).color(k.c.text_muted).truncate());
     }
     row().key(key).w_full().gap(12.0).center_y().child(text_column).child(control)
+}
+
+fn toggle_row(k: &Kit, key: &str, label: &str, caption: &str, control: El) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(
+            col()
+                .key("text")
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(text(label).key("label").font(k.ty.ui_medium).color(k.c.text_base))
+                .child(text(caption).key("caption").font(SUBTITLE).color(k.c.text_muted).wrap()),
+        )
+        .child(control)
 }

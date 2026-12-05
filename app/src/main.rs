@@ -11,11 +11,28 @@ mod settings;
 mod state;
 mod view;
 
+use std::time::{Duration, Instant};
+
 use rune::{App, AppSpec, Cx, El, Tx, Waker};
 
 use view::HEADER;
 
-use state::{EngineState, Permissions, State, Tablet, Transport};
+use state::{
+    Driver, EngineState, PairedTablet, PairRequest, Permissions, Presence, State, Tablet, Transport,
+};
+
+/// The running window, so a pairing request can bring it forward.
+static HANDLE: std::sync::OnceLock<rune::AppHandle<State>> = std::sync::OnceLock::new();
+
+/// Brings the window to the front, for a tablet that waits on an answer.
+pub fn request_attention() {
+    if rune::is_headless() {
+        return;
+    }
+    if let Some(handle) = HANDLE.get() {
+        handle.focus();
+    }
+}
 
 fn build_view(s: &State, cx: &mut Cx<State>) -> El {
     view::view(s, cx)
@@ -41,6 +58,10 @@ fn standby(s: &mut State) {
     s.client = None;
     s.stats = None;
     s.display = None;
+}
+
+fn tablet(id: &str, name: &str, last_seen: Option<&str>) -> PairedTablet {
+    PairedTablet { id: id.into(), name: name.into(), last_seen: last_seen.map(str::to_owned) }
 }
 
 const SCENES: &[(&str, fn(&mut State))] = &[
@@ -108,6 +129,52 @@ const SCENES: &[(&str, fn(&mut State))] = &[
     ("advanced", |s| {
         s.settings.advanced = true;
     }),
+    ("pairing-request", |s| {
+        standby(s);
+        s.tablet = Tablet::NoDevice;
+        s.pair_request = Some(PairRequest {
+            id: "8a41d0".into(),
+            name: "TCL TAB A1 Plus".into(),
+            code: "042 917".into(),
+            transport: Transport::Wifi,
+            auto: false,
+            expires_at: Instant::now() + Duration::from_secs(48),
+        });
+    }),
+    ("paired-usb-toast", |s| {
+        s.tablets = vec![tablet("8a41d0", "TCL TAB A1 Plus", Some("2026-12-05T18:20:00Z"))];
+        s.set_presence("8a41d0", Presence::Active);
+        s.pair_note = Some(("Paired with TCL TAB A1 Plus over USB".into(), Instant::now() + Duration::from_secs(5)));
+    }),
+    ("tablets-list", |s| {
+        s.tablets = vec![
+            tablet("8a41d0", "TCL TAB A1 Plus", Some("2026-12-05T18:20:00Z")),
+            tablet("b7e210", "Pixel Tablet", Some("2026-11-28T09:12:00Z")),
+        ];
+        s.set_presence("8a41d0", Presence::Active);
+        s.set_presence("b7e210", Presence::Standby);
+    }),
+    ("tablets-empty", |s| {
+        s.tablets.clear();
+    }),
+    ("tablet-forget", |s| {
+        s.tablets = vec![tablet("8a41d0", "TCL TAB A1 Plus", Some("2026-12-05T18:20:00Z"))];
+        s.set_presence("8a41d0", Presence::Active);
+        s.confirm_forget = Some("8a41d0".into());
+    }),
+    ("tablet-rename", |s| {
+        s.tablets = vec![tablet("8a41d0", "TCL TAB A1 Plus", Some("2026-12-05T18:20:00Z"))];
+        s.set_presence("8a41d0", Presence::Active);
+        s.begin_rename();
+    }),
+    ("driver-missing", |s| {
+        standby(s);
+        s.tablet = Tablet::NoDevice;
+        s.driver = Some(Driver {
+            installed: false,
+            url: Some("https://github.com/VirtualDrivers/Virtual-Display-Driver/releases".into()),
+        });
+    }),
 ];
 
 fn main() {
@@ -120,5 +187,7 @@ fn main() {
         poll: Some(poll),
         ..AppSpec::new("Sidetab", (460.0, 412.0), State::new, build_view)
     };
-    App::new(spec).titlebar(rune::Titlebar::new(HEADER)).on_quit(on_quit).run();
+    let app = App::new(spec).titlebar(rune::Titlebar::new(HEADER)).on_quit(on_quit);
+    let _ = HANDLE.set(app.handle());
+    app.run();
 }

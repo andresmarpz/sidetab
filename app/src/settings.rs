@@ -106,7 +106,7 @@ fn next_tmp() -> u64 {
 
 impl Settings {
     pub fn dir() -> Option<PathBuf> {
-        dirs::data_dir().map(|d| d.join("Sidetab"))
+        crate::paths::data_dir()
     }
 
     pub fn path() -> Option<PathBuf> {
@@ -207,7 +207,6 @@ impl Saver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn saved_settings_take_the_engine_defaults_and_snap_to_values_it_accepts() {
@@ -253,10 +252,13 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp dir");
         let path = dir.join("settings.json");
         std::fs::write(&path, "old\n").expect("seed the file");
-        let readonly = std::fs::metadata(&path).expect("metadata").permissions();
-        let mut readonly = readonly;
-        readonly.set_readonly(true);
-        std::fs::set_permissions(&path, readonly).expect("make it read only");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut readonly = std::fs::metadata(&path).expect("metadata").permissions();
+            readonly.set_mode(0o400);
+            std::fs::set_permissions(&path, readonly).expect("make it read only");
+        }
 
         let settings = Settings { scale: 1.25, ..Settings::default() };
         Settings::save_in(&dir, &settings).expect("a writable folder replaces the file in one rename");
@@ -269,9 +271,19 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "no temporary file is left behind: {leftovers:?}");
 
-        let mut writable = std::fs::metadata(&path).expect("metadata").permissions();
-        writable.set_mode(0o644);
-        std::fs::set_permissions(&path, writable).expect("restore");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut writable = std::fs::metadata(&path).expect("metadata").permissions();
+            writable.set_mode(0o644);
+            std::fs::set_permissions(&path, writable).expect("restore");
+        }
+        #[cfg(not(unix))]
+        {
+            let mut writable = std::fs::metadata(&path).expect("metadata").permissions();
+            writable.set_readonly(false);
+            std::fs::set_permissions(&path, writable).expect("restore");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

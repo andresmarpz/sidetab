@@ -2,11 +2,11 @@
 
 use rune::{ChromeInsets, Color, Cx, El, ScrollSpec, TextStyle, col, el, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Collapsible, ControlSize, Kit, SegmentedControl, SegmentedMetrics, Switch,
+    Button, ButtonVariant, Collapsible, ControlSize, Kit, SegmentedControl, SegmentedMetrics, Switch, TextInput,
 };
 
 use crate::settings::{BITRATES, FRAME_RATES, Prefer, QUALITY_LABELS};
-use crate::state::{Client, EngineState, State, Tablet, Transport};
+use crate::state::{Client, EngineState, PairedTablet, PairRequest, Presence, State, Tablet, Transport};
 
 /// The content column stops here, so a wide window keeps one readable measure.
 const COLUMN: f32 = 480.0;
@@ -18,8 +18,15 @@ const TITLE: TextStyle = TextStyle::new(17.0, 600.0);
 const SUBTITLE: TextStyle = TextStyle::new(12.0, 400.0);
 const CAPTION: TextStyle = TextStyle::new(11.0, 500.0);
 const WINDOW_TITLE: TextStyle = TextStyle::new(13.0, 600.0);
+/// The pairing code: large tabular digits, so both screens read the same shape.
+const CODE: TextStyle = TextStyle::new(30.0, 600.0).features("'tnum' 1").tracking(2.5);
 
+/// The signed Virtual Display Driver release page, when the engine sends no URL of its own.
+const DRIVER_URL: &str = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases";
+
+#[cfg(target_os = "macos")]
 const SCREEN_RECORDING: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+#[cfg(target_os = "macos")]
 const ACCESSIBILITY: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,12 +46,20 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     segments.ty.ui = TextStyle { line_height: 16.0, ..TextStyle::new(12.0, 400.0) };
     let hair = 1.0 / cx.env().scale;
 
-    let mut content = col().key("content").w_full().max_w(COLUMN).gap(16.0).child(status_card(s, &k, hair));
+    let mut content = col().key("content").w_full().max_w(COLUMN).gap(16.0);
+    if let Some(request) = &s.pair_request
+        && !request.auto
+    {
+        content = content.child(pairing_card(request, &k, hair));
+    }
+    content = content.child(status_card(s, &k, hair));
+    #[cfg(target_os = "macos")]
     if s.permissions.is_some_and(|permissions| permissions.missing()) {
         content = content.child(permissions_section(s, &k, hair));
     }
     content = content
         .child(display_section(s, &segments, hair))
+        .child(tablets_section(s, &k, hair))
         .child(advanced_section(s, &segments, hair));
     if let Some(error) = &s.last_error {
         content = content.child(text(error).key("last-error").font(CAPTION).color(k.c.danger.fg).wrap().px(2.0));
@@ -84,6 +99,55 @@ fn header(k: &Kit, insets: ChromeInsets) -> El {
         .justify_center()
         .window_drag()
         .child(text("Sidetab").key("app-title").font(WINDOW_TITLE).color(k.c.text_muted))
+}
+
+/// The one thing that needs an answer: the tablet's code, and the two answers.
+fn pairing_card(request: &PairRequest, k: &Kit, hair: f32) -> El {
+    card(k, hair, "pairing-card")
+        .gap(10.0)
+        .border(1.0, k.c.border_base)
+        .child(
+            col()
+                .key("pairing-text")
+                .w_full()
+                .gap(3.0)
+                .child(
+                    text(format!("Pair with {}?", request.name))
+                        .key("pairing-title")
+                        .font(TITLE)
+                        .color(k.c.text_base)
+                        .wrap(),
+                )
+                .child(
+                    text("Make sure the tablet shows the same code.")
+                        .key("pairing-detail")
+                        .font(SUBTITLE)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                ),
+        )
+        .child(text(&request.code).key("pairing-code").font(CODE).color(k.c.text_base))
+        .child(
+            row()
+                .key("pairing-actions")
+                .w_full()
+                .gap(8.0)
+                .justify_end()
+                .child(
+                    Button::new("Don't pair")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State| s.answer_pair(false))
+                        .build(k),
+                )
+                .child(
+                    Button::new("Pair")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut State| s.answer_pair(true))
+                        .build(k),
+                ),
+        )
 }
 
 fn status_card(s: &State, k: &Kit, hair: f32) -> El {
@@ -158,6 +222,28 @@ fn notice(s: &State, k: &Kit) -> Option<El> {
     }
     if s.no_engine_response {
         return Some(notice_row(k, Tone::Warn, "No response from the engine — it may be restarting.", None));
+    }
+    if let Some(driver) = &s.driver
+        && !driver.installed
+    {
+        let url = driver.url.clone().unwrap_or_else(|| DRIVER_URL.to_owned());
+        return Some(
+            notice_row(
+                k,
+                Tone::Warn,
+                "Install the display driver — Windows needs it to add a screen.",
+                Some(
+                    Button::new("Get driver")
+                        .control_size(ControlSize::Small)
+                        .on_press(move |_: &mut State| crate::state::open_url(&url))
+                        .build(k),
+                ),
+            )
+            .key("driver-notice"),
+        );
+    }
+    if let Some((message, _)) = &s.pair_note {
+        return Some(notice_row(k, Tone::Ok, message, None));
     }
     let tablet_notice = match &s.tablet {
         Tablet::Unauthorized => Some(notice_row(
@@ -264,6 +350,177 @@ fn display_caption(s: &State) -> Option<String> {
     Some(format!("Looks like {width} × {height}"))
 }
 
+/// The computer's own name and the tablets allowed to stream to it.
+fn tablets_section(s: &State, k: &Kit, hair: f32) -> El {
+    let mut body = card(k, hair, "tablets-card").gap(10.0).child(computer_row(s, k));
+    body = body.child(separator(k, hair, "sep-tablets"));
+    if s.tablets.is_empty() {
+        body = body.child(
+            col()
+                .key("tablets-empty")
+                .w_full()
+                .gap(2.0)
+                .child(text("No tablets paired yet.").key("label").font(k.ty.ui).color(k.c.text_base))
+                .child(
+                    text("Pair from the tablet, or plug it in over USB.")
+                        .key("detail")
+                        .font(SUBTITLE)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                ),
+        );
+    } else {
+        for (index, tablet) in s.tablets.iter().enumerate() {
+            if index > 0 {
+                body = body.child(separator(k, hair, "sep-tablet"));
+            }
+            body = body.child(tablet_row(s, tablet, k));
+        }
+    }
+    section(k, "tablets", "Tablets", body)
+}
+
+fn computer_row(s: &State, k: &Kit) -> El {
+    if s.renaming {
+        let field = TextInput::new(&s.rename_edit)
+            .label("Computer name")
+            .width(None)
+            .on_edit(|s: &mut State| &mut s.rename_edit)
+            .on_submit(|s: &mut State, _| s.commit_rename())
+            .build(k);
+        return col()
+            .key("computer-rename")
+            .w_full()
+            .gap(6.0)
+            .child(
+                text("Computer name")
+                    .key("label")
+                    .font(CAPTION)
+                    .color(k.c.text_muted)
+                    .px(2.0),
+            )
+            .child(field)
+            .child(
+                row()
+                    .key("rename-actions")
+                    .w_full()
+                    .gap(8.0)
+                    .justify_end()
+                    .child(
+                        Button::new("Cancel")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut State| s.cancel_rename())
+                            .build(k),
+                    )
+                    .child(
+                        Button::new("Save")
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut State| s.commit_rename())
+                            .build(k),
+                    ),
+            );
+    }
+    row()
+        .key("computer-row")
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .child(
+            col()
+                .key("computer-text")
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(crate::paths::THIS_OS.computer_label())
+                        .key("label")
+                        .font(CAPTION)
+                        .color(k.c.text_muted),
+                )
+                .child(text(s.computer_name()).key("value").font(k.ty.ui_medium).color(k.c.text_base).wrap()),
+        )
+        .child(
+            Button::new("Rename")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.begin_rename())
+                .build(k),
+        )
+}
+
+fn tablet_row(s: &State, tablet: &PairedTablet, k: &Kit) -> El {
+    if s.confirm_forget.as_deref() == Some(tablet.id.as_str()) {
+        let id = tablet.id.clone();
+        return col()
+            .key("forget-confirm")
+            .w_full()
+            .gap(8.0)
+            .child(
+                text(format!("Forget {}? The tablet will need to pair again.", tablet.name))
+                    .key("question")
+                    .font(SUBTITLE)
+                    .color(k.c.text_base)
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .key("forget-actions")
+                    .w_full()
+                    .gap(8.0)
+                    .justify_end()
+                    .child(
+                        Button::new("Cancel")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut State| s.cancel_forget())
+                            .build(k),
+                    )
+                    .child(
+                        Button::new("Forget")
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut State| s.forget(&id))
+                            .build(k),
+                    ),
+            );
+    }
+    let id = tablet.id.clone();
+    let tone = match s.presence(&tablet.id) {
+        Some(Presence::Active) => Tone::Ok,
+        Some(Presence::Standby) | None => Tone::Wait,
+    };
+    row()
+        .key(format!("tablet-{}", tablet.id))
+        .w_full()
+        .gap(11.0)
+        .center_y()
+        .child(dot_centered(k, tone))
+        .child(
+            col()
+                .key("tablet-text")
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(&tablet.name).key("name").font(k.ty.ui_medium).color(k.c.text_base).wrap())
+                .child(
+                    text(s.tablet_status(tablet))
+                        .key("status")
+                        .font(SUBTITLE)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                ),
+        )
+        .child(
+            Button::new("Forget")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State| s.ask_to_forget(&id))
+                .build(k),
+        )
+}
+
 fn advanced_section(s: &State, k: &Kit, hair: f32) -> El {
     let settings = &s.settings;
     let priority = SegmentedControl::new(&["Sharpness", "Smoothness"], Some(settings.prefer_index()))
@@ -312,7 +569,7 @@ fn advanced_section(s: &State, k: &Kit, hair: f32) -> El {
                     setting_label(
                         k,
                         "Exact pixels when still",
-                        Some("Once the screen stops changing, the tablet shows the Mac's exact pixels."),
+                        Some("Once the screen stops changing, the tablet shows the computer's exact pixels."),
                     )
                     .grow(1.0)
                     .min_w(0.0),
@@ -331,6 +588,7 @@ fn advanced_section(s: &State, k: &Kit, hair: f32) -> El {
     card(k, hair, "advanced-card").px(12.0).py(2.0).child(disclosure)
 }
 
+#[cfg(target_os = "macos")]
 fn permissions_section(s: &State, k: &Kit, hair: f32) -> El {
     let permissions = s.permissions.unwrap_or_default();
     let mut body = card(k, hair, "permissions-card");
@@ -360,6 +618,7 @@ fn permissions_section(s: &State, k: &Kit, hair: f32) -> El {
     section(k, "permissions", "Permissions", body)
 }
 
+#[cfg(target_os = "macos")]
 fn permission_row(k: &Kit, key: &str, label: &str, detail: &str, pane: &'static str) -> El {
     row()
         .key(key)
@@ -392,7 +651,12 @@ fn status_copy(s: &State) -> (String, String, Tone) {
         return (reason_title(reason).to_owned(), "Reopen Sidetab to try again.".into(), Tone::Bad);
     }
     if s.engine == EngineState::Missing {
-        return ("Engine not found".into(), "Run scripts/build-mac.sh, then reopen Sidetab.".into(), Tone::Warn);
+        let detail = if cfg!(target_os = "windows") {
+            "Reinstall Sidetab."
+        } else {
+            "Run scripts/build-mac.sh, then reopen Sidetab."
+        };
+        return ("Engine not found".into(), detail.into(), Tone::Warn);
     }
     match (&s.client, &s.engine) {
         (Some(client), _) => {
@@ -474,6 +738,10 @@ fn dot(k: &Kit, tone: Tone) -> El {
     el().key("dot").size(9.0, 9.0).mt(6.0).radius(4.5).fill(tone_color(k, tone)).a11y_hidden()
 }
 
+fn dot_centered(k: &Kit, tone: Tone) -> El {
+    el().key("dot").size(9.0, 9.0).radius(4.5).fill(tone_color(k, tone)).a11y_hidden()
+}
+
 fn separator(k: &Kit, hair: f32, key: &str) -> El {
     el().key(key).w_full().h(hair).fill(k.c.border_muted).a11y_hidden()
 }
@@ -503,6 +771,7 @@ mod tests {
 
     fn client(width_px: u32, height_px: u32) -> Client {
         Client {
+            id: Some("8a41d0".into()),
             device: "TCL TAB A1 Plus".into(),
             transport: Transport::Usb,
             width_px,
@@ -511,6 +780,10 @@ mod tests {
             stream_height_px: height_px,
             fps: 60,
         }
+    }
+
+    fn paired(id: &str, name: &str, last_seen: Option<&str>) -> PairedTablet {
+        PairedTablet { id: id.into(), name: name.into(), last_seen: last_seen.map(str::to_owned) }
     }
 
     fn connected(size: (f32, f32)) -> Runtime<State> {
@@ -543,11 +816,89 @@ mod tests {
             assert!((column - width / 2.0).abs() < 1.0, "column centred at {width}: {column}");
             let (card, _) = rt.find("display-card").expect("the Display card");
             assert!((card - width / 2.0).abs() < 1.0, "card centred at {width}: {card}");
+            let (tablets, _) = rt.find("tablets-card").expect("the Tablets card");
+            assert!((tablets - width / 2.0).abs() < 1.0, "tablets card centred at {width}: {tablets}");
             assert!(rt.find("advanced-body").is_none(), "collapsed by default");
             rt.update(|state, _| state.settings.advanced = true);
             rt.frame(0.0);
             assert!(rt.find("advanced-body").is_some(), "the remembered open state shows it");
         }
+    }
+
+    #[test]
+    fn a_pairing_request_puts_its_card_above_the_status() {
+        let mut rt = connected((460.0, 700.0));
+        rt.update(|state, _| {
+            state.pair_request = Some(PairRequest {
+                id: "8a41d0".into(),
+                name: "TCL TAB A1 Plus".into(),
+                code: "042 917".into(),
+                transport: Transport::Wifi,
+                auto: false,
+                expires_at: std::time::Instant::now() + std::time::Duration::from_secs(50),
+            });
+        });
+        rt.frame(0.0);
+        let (_, card_y) = rt.find("pairing-card").expect("the pairing card");
+        let (_, status_y) = rt.find("status-card").expect("the status card");
+        assert!(card_y < status_y, "the question sits above the status: {card_y} < {status_y}");
+        assert!(rt.find("pairing-code").is_some());
+        assert!(rt.find("pairing-actions").is_some());
+
+        rt.update(|state, _| state.answer_pair(false));
+        rt.frame(0.0);
+        assert!(rt.find("pairing-card").is_none(), "an answer closes it");
+    }
+
+    #[test]
+    fn the_tablets_section_names_the_computer_and_each_paired_tablet() {
+        let mut rt = connected((460.0, 700.0));
+        rt.update(|state, _| {
+            state.tablets = vec![
+                paired("8a41d0", "TCL TAB A1 Plus", Some("2026-12-05T18:20:00Z")),
+                paired("b7e210", "Pixel Tablet", Some("2026-11-28T09:12:00Z")),
+            ];
+            state.set_presence("8a41d0", Presence::Active);
+        });
+        rt.frame(0.0);
+        assert!(rt.find("computer-row").is_some(), "the computer's name has a row");
+        let (_, first) = rt.find("tablet-8a41d0").expect("the active tablet");
+        let (_, second) = rt.find("tablet-b7e210").expect("the quiet tablet");
+        assert!(first < second, "pairing order is the list order");
+
+        rt.update(|state, _| {
+            state.tablets.clear();
+        });
+        rt.frame(0.0);
+        assert!(rt.find("tablets-empty").is_some(), "an empty list says so");
+    }
+
+    #[test]
+    fn forgetting_a_tablet_asks_in_place_first() {
+        let mut rt = connected((460.0, 700.0));
+        rt.update(|state, _| {
+            state.tablets = vec![paired("8a41d0", "TCL TAB A1 Plus", None)];
+            state.ask_to_forget("8a41d0");
+        });
+        rt.frame(0.0);
+        assert!(rt.find("forget-confirm").is_some());
+        rt.update(|state, _| state.cancel_forget());
+        rt.frame(0.0);
+        assert!(rt.find("forget-confirm").is_none(), "Cancel restores the row");
+        assert!(rt.find("tablet-8a41d0").is_some());
+    }
+
+    #[test]
+    fn the_driver_notice_shows_only_while_the_driver_is_missing() {
+        let mut rt = connected((460.0, 700.0));
+        rt.update(|state, _| {
+            state.driver = Some(crate::state::Driver { installed: false, url: Some("https://example.com".into()) });
+        });
+        rt.frame(0.0);
+        assert!(rt.find("driver-notice").is_some(), "a missing driver has a row");
+        rt.update(|state, _| state.driver = Some(crate::state::Driver { installed: true, url: None }));
+        rt.frame(0.0);
+        assert!(rt.find("driver-notice").is_none(), "an installed driver says nothing");
     }
 
     #[test]

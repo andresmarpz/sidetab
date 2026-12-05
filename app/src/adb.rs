@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::mail::Poster;
-use crate::paths;
+use crate::paths::{self, Os};
 use crate::state::{Msg, Tablet};
 
 const PACKAGE: &str = "com.andresmarpz.sidetab";
@@ -632,26 +632,37 @@ fn parse_devices(listing: &str) -> Devices {
     devices
 }
 
-/// Every place adb is known to live in a Finder launch, in priority order. `$ADB` wins so the
-/// app and the tests can point at another binary.
+/// Every place adb is known to live in a launch from Finder or the Start menu, in priority
+/// order. `$ADB` wins so the app and the tests can point at another binary.
 fn adb_candidates(
+    os: Os,
     adb_env: Option<PathBuf>,
     android_home: Option<PathBuf>,
     android_sdk_root: Option<PathBuf>,
     home: Option<&Path>,
+    local_appdata: Option<PathBuf>,
     path_dirs: &[PathBuf],
 ) -> Vec<PathBuf> {
+    let exe = if os.is_windows() { "adb.exe" } else { "adb" };
     let mut candidates = Vec::new();
     candidates.extend(adb_env);
-    candidates.extend(android_home.map(|dir| dir.join("platform-tools").join("adb")));
-    candidates.extend(android_sdk_root.map(|dir| dir.join("platform-tools").join("adb")));
-    candidates.push(PathBuf::from("/opt/homebrew/bin/adb"));
-    candidates.push(PathBuf::from("/usr/local/bin/adb"));
-    if let Some(home) = home {
-        candidates.push(home.join("Library/Android/sdk/platform-tools/adb"));
-        candidates.push(home.join("Android/Sdk/platform-tools/adb"));
+    candidates.extend(android_home.map(|dir| dir.join("platform-tools").join(exe)));
+    candidates.extend(android_sdk_root.map(|dir| dir.join("platform-tools").join(exe)));
+    if os.is_windows() {
+        candidates.extend(local_appdata.map(|dir| dir.join("Android").join("Sdk").join("platform-tools").join(exe)));
+    } else {
+        candidates.push(PathBuf::from("/opt/homebrew/bin/adb"));
+        candidates.push(PathBuf::from("/usr/local/bin/adb"));
     }
-    candidates.extend(path_dirs.iter().map(|dir| dir.join("adb")));
+    if let Some(home) = home {
+        if os.is_windows() {
+            candidates.push(home.join("AppData").join("Local").join("Android").join("Sdk").join("platform-tools").join(exe));
+        } else {
+            candidates.push(home.join("Library/Android/sdk/platform-tools/adb"));
+            candidates.push(home.join("Android/Sdk/platform-tools/adb"));
+        }
+    }
+    candidates.extend(path_dirs.iter().map(|dir| dir.join(exe)));
     candidates
 }
 
@@ -660,24 +671,36 @@ fn first_file(candidates: &[PathBuf]) -> Option<PathBuf> {
 }
 
 fn adb_path() -> Option<PathBuf> {
+    let os = paths::THIS_OS;
     let home = dirs::home_dir();
     let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).collect())
         .unwrap_or_default();
     let candidates = adb_candidates(
+        os,
         std::env::var_os("ADB").map(PathBuf::from),
         std::env::var_os("ANDROID_HOME").map(PathBuf::from),
         std::env::var_os("ANDROID_SDK_ROOT").map(PathBuf::from),
         home.as_deref(),
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
         &path_dirs,
     );
     if let Some(found) = first_file(&candidates) {
         return Some(found);
     }
+    last_resort_adb(os)
+}
+
+/// The platform's own search, for an adb installed somewhere unusual: `where adb` on Windows,
+/// a login shell on macOS, since a Finder launch does not source the shell profile.
+fn last_resort_adb(os: Os) -> Option<PathBuf> {
+    if os.is_windows() {
+        let output = run_for(Path::new("where"), &["adb"], Duration::from_secs(5)).ok()?;
+        return output.lines().map(str::trim).filter(|line| !line.is_empty()).map(PathBuf::from).find(|at| at.is_file());
+    }
     login_shell_adb()
 }
 
-/// A Finder launch does not source the shell profile, so ask a login shell as the last resort.
 fn login_shell_adb() -> Option<PathBuf> {
     let output = run_for(Path::new("/bin/zsh"), &["-lic", "command -v adb"], Duration::from_secs(5)).ok()?;
     output.lines().rev().map(str::trim).filter(|line| !line.is_empty()).find_map(|line| {
@@ -858,10 +881,12 @@ fi
         let home = PathBuf::from("/Users/test");
         let path_dirs = [PathBuf::from("/usr/bin"), PathBuf::from("/opt/bin")];
         let candidates = adb_candidates(
+            Os::Mac,
             Some(PathBuf::from("/custom/adb")),
             Some(PathBuf::from("/android")),
             Some(PathBuf::from("/sdkroot")),
             Some(&home),
+            None,
             &path_dirs,
         );
         let position = |at: PathBuf| {
@@ -874,6 +899,32 @@ fi
             position(PathBuf::from("/Users/test/Android/Sdk/platform-tools/adb")) < position(PathBuf::from("/usr/bin/adb"))
         );
         assert!(position(PathBuf::from("/usr/bin/adb")) < position(PathBuf::from("/opt/bin/adb")));
+    }
+
+    #[test]
+    fn on_windows_adb_comes_from_the_sdk_folder_with_its_exe_name() {
+        let local = PathBuf::from(r"C:\Users\ada\AppData\Local");
+        let path_dirs = [PathBuf::from(r"C:\Windows")];
+        let candidates = adb_candidates(
+            Os::Windows,
+            Some(PathBuf::from(r"C:\tools\adb.exe")),
+            Some(PathBuf::from(r"C:\android")),
+            Some(PathBuf::from(r"C:\sdk")),
+            None,
+            Some(local.clone()),
+            &path_dirs,
+        );
+        assert_eq!(candidates[0], PathBuf::from(r"C:\tools\adb.exe"), "$ADB wins");
+        let android = PathBuf::from(r"C:\android").join("platform-tools").join("adb.exe");
+        let sdk = PathBuf::from(r"C:\sdk").join("platform-tools").join("adb.exe");
+        let standard = local.join("Android").join("Sdk").join("platform-tools").join("adb.exe");
+        let path = PathBuf::from(r"C:\Windows").join("adb.exe");
+        let position = |at: &PathBuf| {
+            candidates.iter().position(|candidate| candidate == at).unwrap_or_else(|| panic!("{at:?} is missing"))
+        };
+        assert!(position(&android) < position(&path));
+        assert!(position(&sdk) < position(&path));
+        assert!(position(&standard) < position(&path), "the standard SDK install is found before PATH");
     }
 
     #[test]

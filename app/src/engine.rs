@@ -47,6 +47,8 @@ pub enum Event {
     },
     Client {
         #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
         state: String,
         #[serde(default)]
         device: Option<String>,
@@ -66,6 +68,47 @@ pub enum Event {
         fps: Option<u32>,
         #[serde(default)]
         reason: Option<String>,
+    },
+    #[serde(rename = "identity")]
+    Identity {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        name: String,
+    },
+    #[serde(rename = "pairRequest")]
+    PairRequest {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        code: String,
+        #[serde(default)]
+        transport: Option<String>,
+        #[serde(default)]
+        auto: bool,
+    },
+    #[serde(rename = "pairDone")]
+    PairDone {
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        accept: bool,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    Trusted {
+        #[serde(default)]
+        clients: Vec<TrustedClient>,
+    },
+    Driver {
+        #[serde(default)]
+        installed: bool,
+        #[serde(default)]
+        url: Option<String>,
     },
     Display {
         #[serde(rename = "displayId", default)]
@@ -99,6 +142,20 @@ pub enum Event {
     Unknown,
 }
 
+/// One entry of `trusted.json`, as the engine reports it.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct TrustedClient {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(rename = "pairedAt", default)]
+    pub paired_at: Option<String>,
+    #[serde(rename = "lastSeen", default)]
+    pub last_seen: Option<String>,
+}
+
 pub struct Engine {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     /// Bumped on every start; the adb watcher re-runs `reverse` when it changes.
@@ -110,14 +167,23 @@ pub struct Engine {
 
 impl Engine {
     pub fn start(post: Poster) -> Engine {
-        Engine::start_with(post, paths::engine)
+        Engine::start_with(post, paths::engine, paths::data_dir())
     }
 
-    fn start_with(post: Poster, resolve: impl Fn() -> Option<PathBuf> + Send + 'static) -> Engine {
-        Engine::start_with_limits(post, resolve, LIMITS)
+    fn start_with(
+        post: Poster,
+        resolve: impl Fn() -> Option<PathBuf> + Send + 'static,
+        data_dir: Option<PathBuf>,
+    ) -> Engine {
+        Engine::start_with_limits(post, resolve, data_dir, LIMITS)
     }
 
-    fn start_with_limits(post: Poster, resolve: impl Fn() -> Option<PathBuf> + Send + 'static, limits: Limits) -> Engine {
+    fn start_with_limits(
+        post: Poster,
+        resolve: impl Fn() -> Option<PathBuf> + Send + 'static,
+        data_dir: Option<PathBuf>,
+        limits: Limits,
+    ) -> Engine {
         let stdin = Arc::new(Mutex::new(None));
         let epoch = Arc::new(AtomicU64::new(0));
         let pid = Arc::new(AtomicU32::new(0));
@@ -128,7 +194,7 @@ impl Engine {
             .spawn({
                 let (stdin, epoch, pid, quitting, log) =
                     (Arc::clone(&stdin), Arc::clone(&epoch), Arc::clone(&pid), Arc::clone(&quitting), Arc::clone(&log));
-                move || supervise(post, stdin, epoch, pid, quitting, log, resolve, limits)
+                move || supervise(post, stdin, epoch, pid, quitting, log, resolve, data_dir, limits)
             })
             .ok();
         Engine { stdin, epoch, pid, quitting, supervisor }
@@ -160,6 +226,21 @@ impl Engine {
         self.send(json!({"cmd": "disconnect"}));
     }
 
+    /// The user's or the tablet's answer to the open pairing request.
+    pub fn pair(&self, id: &str, accept: bool) {
+        self.send(json!({"cmd": "pair", "id": id, "accept": accept}));
+    }
+
+    /// Removes a tablet from `trusted.json`; the engine says BYE to it if it is connected.
+    pub fn forget(&self, id: &str) {
+        self.send(json!({"cmd": "forget", "id": id}));
+    }
+
+    /// The computer's display name in HOST_HELLO and Bonjour.
+    pub fn rename(&self, name: &str) {
+        self.send(json!({"cmd": "rename", "name": name}));
+    }
+
     /// Sends `quit`, closes stdin for a clean EOF, and kills the process after two seconds.
     pub fn shutdown(&mut self) {
         self.quitting.store(true, Ordering::SeqCst);
@@ -176,9 +257,17 @@ impl Engine {
         }
         let pid = self.pid.load(Ordering::Relaxed);
         if pid != 0 {
-            let _ = Command::new("/bin/kill").arg("-9").arg(pid.to_string()).status();
+            force_kill(pid);
         }
     }
+}
+
+fn force_kill(pid: u32) {
+    let _ = if cfg!(target_os = "windows") {
+        Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).status()
+    } else {
+        Command::new("/bin/kill").arg("-9").arg(pid.to_string()).status()
+    };
 }
 
 /// The last lines of stderr for one engine run. A new run starts with an empty ring so the exit
@@ -208,6 +297,7 @@ fn supervise(
     quitting: Arc<AtomicBool>,
     log: Arc<Mutex<Log>>,
     resolve: impl Fn() -> Option<PathBuf>,
+    data_dir: Option<PathBuf>,
     limits: Limits,
 ) {
     let mut restarts: VecDeque<Instant> = VecDeque::new();
@@ -232,7 +322,17 @@ fn supervise(
             log.run
         };
         let mut command = Command::new(&path);
-        command.arg("--control-stdio").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.arg("--control-stdio");
+        if let Some(dir) = &data_dir {
+            command.arg("--data-dir").arg(dir);
+        }
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // The engine is a console program on Windows; it must not flash a terminal.
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
@@ -426,12 +526,62 @@ mod tests {
             }
             other => panic!("display: {other:?}"),
         }
+        match parse(r#"{"event":"identity","id":"ab12","name":"Ada's MacBook Pro"}"#) {
+            Event::Identity { id, name } => assert_eq!((id.as_str(), name.as_str()), ("ab12", "Ada's MacBook Pro")),
+            other => panic!("identity: {other:?}"),
+        }
+        match parse(r#"{"event":"pairRequest","id":"ab12","name":"TCL TAB A1 Plus","code":"042 917","transport":"wifi","auto":false}"#) {
+            Event::PairRequest { id, name, code, transport, auto } => {
+                assert_eq!((id.as_str(), name.as_str()), ("ab12", "TCL TAB A1 Plus"));
+                assert_eq!(code, "042 917");
+                assert_eq!(transport.as_deref(), Some("wifi"));
+                assert!(!auto);
+            }
+            other => panic!("pairRequest: {other:?}"),
+        }
+        match parse(r#"{"event":"pairRequest","id":"ab12","name":"TCL TAB A1 Plus","code":"042 917","transport":"usb","auto":true}"#) {
+            Event::PairRequest { auto, transport, .. } => {
+                assert!(auto, "USB pairing needs no answer");
+                assert_eq!(transport.as_deref(), Some("usb"));
+            }
+            other => panic!("pairRequest: {other:?}"),
+        }
+        match parse(r#"{"event":"pairDone","id":"ab12","name":"TCL TAB A1 Plus","accept":true,"reason":"paired"}"#) {
+            Event::PairDone { id, name, accept, reason } => {
+                assert_eq!((id.as_str(), name.as_str(), accept), ("ab12", "TCL TAB A1 Plus", true));
+                assert_eq!(reason.as_deref(), Some("paired"));
+            }
+            other => panic!("pairDone: {other:?}"),
+        }
+        match parse(r#"{"event":"trusted","clients":[{"id":"ab12","name":"TCL TAB A1 Plus","pairedAt":"2026-12-05T18:00:00Z","lastSeen":"2026-12-05T18:20:00Z"}]}"#) {
+            Event::Trusted { clients } => {
+                assert_eq!(clients.len(), 1);
+                assert_eq!(clients[0].id, "ab12");
+                assert_eq!(clients[0].name, "TCL TAB A1 Plus");
+                assert_eq!(clients[0].last_seen.as_deref(), Some("2026-12-05T18:20:00Z"));
+            }
+            other => panic!("trusted: {other:?}"),
+        }
+        match parse(r#"{"event":"driver","installed":false,"url":"https://example.com/driver"}"#) {
+            Event::Driver { installed, url } => {
+                assert!(!installed);
+                assert_eq!(url.as_deref(), Some("https://example.com/driver"));
+            }
+            other => panic!("driver: {other:?}"),
+        }
+        match parse(r#"{"event":"client","id":"ab12","state":"standby","device":"TCL TAB A1 Plus"}"#) {
+            Event::Client { id, state, .. } => {
+                assert_eq!(id.as_deref(), Some("ab12"));
+                assert_eq!(state, "standby");
+            }
+            other => panic!("standby client: {other:?}"),
+        }
         match parse(r#"{"event":"stats","fps":59.7,"mbps":11.2,"encodeMs":2.1,"rttMs":3.8,"skipped":0}"#) {
             Event::Stats { fps, mbps, rtt_ms, skipped, .. } => assert_eq!((fps, mbps, rtt_ms, skipped), (59.7, 11.2, 3.8, 0)),
             other => panic!("stats: {other:?}"),
         }
         for line in [
-            r#"{"event":"ready","port":7878,"service":"Andres's MacBook Pro"}"#,
+            r#"{"event":"ready","port":7878,"service":"Ada's MacBook Pro"}"#,
             r#"{"event":"client","state":"disconnected","reason":"connection closed"}"#,
             r#"{"event":"error","message":"boom"}"#,
         ] {
@@ -461,7 +611,7 @@ mod tests {
 
         let waker: Waker = std::sync::Arc::new(|| {});
         let (mailbox, post) = crate::mail::Mailbox::open(waker);
-        let mut engine = Engine::start_with(post, fake_engine);
+        let mut engine = Engine::start_with(post, fake_engine, None);
 
         let mut seen = Vec::new();
         drain_until(&mailbox, &mut seen, |seen| {
@@ -489,13 +639,61 @@ mod tests {
     }
 
     #[test]
+    fn the_engine_starts_with_a_data_dir_and_receives_the_pairing_commands() {
+        let dir = unique("protocol-v2");
+        let args = dir.join("args.log");
+        let stdin = dir.join("stdin.log");
+        let body = format!(
+            "printf '%s\\n' \"$@\" > '{}'\n\
+             printf '%s\\n' '{{\"event\":\"ready\",\"port\":7878,\"service\":\"Test Mac\"}}'\n\
+             cat > '{}'\n",
+            args.display(),
+            stdin.display(),
+        );
+        let path = script(&dir, &body);
+        let waker: Waker = std::sync::Arc::new(|| {});
+        let (mailbox, post) = crate::mail::Mailbox::open(waker);
+        let data = dir.join("data");
+        let mut engine = Engine::start_with(post, move || Some(path.clone()), Some(data.clone()));
+
+        let mut seen = Vec::new();
+        drain_until(&mailbox, &mut seen, |seen| seen.iter().any(|m| matches!(m, Msg::Event(Event::Ready { .. }))));
+        let launch: Vec<String> = read_log(&args).lines().map(str::to_owned).collect();
+        assert_eq!(launch.first().map(String::as_str), Some("--control-stdio"));
+        let flag = launch.iter().position(|arg| arg == "--data-dir").expect("--data-dir is passed");
+        assert_eq!(launch.get(flag + 1).map(String::as_str), data.to_str(), "the app's data dir");
+        assert_eq!(launch.len(), 3, "nothing else rides along: {launch:?}");
+
+        engine.pair("ab12", true);
+        engine.pair("cd34", false);
+        engine.forget("ab12");
+        engine.rename("Ada's MacBook Pro");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !read_log(&stdin).contains("\"cmd\":\"rename\"") {
+            assert!(Instant::now() < deadline, "the commands never reached the engine's stdin");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let sent: Vec<Value> = read_log(&stdin)
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("one JSON command per line"))
+            .collect();
+        assert!(sent.contains(&json!({"cmd": "pair", "id": "ab12", "accept": true})));
+        assert!(sent.contains(&json!({"cmd": "pair", "id": "cd34", "accept": false})));
+        assert!(sent.contains(&json!({"cmd": "forget", "id": "ab12"})));
+        assert!(sent.contains(&json!({"cmd": "rename", "name": "Ada's MacBook Pro"})));
+
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_crash_loop_cools_down_for_the_window_then_resumes() {
         let dir = unique("cooling");
         let path = script(&dir, "exit 1\n");
         let limits = Limits { limit: 2, window: Duration::from_millis(500), delay: Duration::from_millis(20) };
         let waker: Waker = std::sync::Arc::new(|| {});
         let (mailbox, post) = crate::mail::Mailbox::open(waker);
-        let mut engine = Engine::start_with_limits(post, move || Some(path.clone()), limits);
+        let mut engine = Engine::start_with_limits(post, move || Some(path.clone()), None, limits);
 
         let mut seen = Vec::new();
         drain_until(&mailbox, &mut seen, |seen| seen.iter().any(|m| matches!(m, Msg::EngineCooling { .. })));
@@ -527,7 +725,7 @@ mod tests {
         let path = script(&dir, &body);
         let waker: Waker = std::sync::Arc::new(|| {});
         let (mailbox, post) = crate::mail::Mailbox::open(waker);
-        let mut engine = Engine::start_with(post, move || Some(path.clone()));
+        let mut engine = Engine::start_with(post, move || Some(path.clone()), None);
 
         let mut seen = Vec::new();
         drain_until(&mailbox, &mut seen, |seen| {

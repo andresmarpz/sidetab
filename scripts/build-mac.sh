@@ -65,6 +65,15 @@ cat > "$contents/Info.plist" <<'PLIST'
 PLIST
 
 echo "==> Sign"
-codesign --force --deep -s - "$bundle"
+# A stable identity keeps macOS privacy approvals across rebuilds; ad-hoc signatures change
+# every build, so macOS treats each build as a new app. Create one with make-signing-cert.sh.
+identity="${SIDETAB_SIGN_IDENTITY:-Sidetab Local Signing}"
+if ! security find-certificate -c "$identity" >/dev/null 2>&1; then
+  echo "warning: no \"$identity\" signing identity (run scripts/make-signing-cert.sh); signing ad-hoc," >&2
+  echo "         so macOS asks for Screen Recording again after every rebuild" >&2
+  identity="-"
+fi
+codesign --force -s "$identity" --identifier com.andresmarpz.sidetab.engine "$contents/MacOS/sidetab-engine"
+codesign --force -s "$identity" "$bundle"
 
 echo "==> $bundle"

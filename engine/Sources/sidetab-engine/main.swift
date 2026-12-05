@@ -672,6 +672,23 @@ final class Engine {
 
     private func activateClient(_ record: ClientRecord) {
         guard let hello = record.hello else { return }
+        // Without Screen Recording, starting a stream only makes macOS prompt again and the
+        // tablet reconnect in a loop. Park the tablet with a reason instead; it stays in
+        // standby (no auto-retry) until the user taps this computer again.
+        guard CGPreflightScreenCaptureAccess() else {
+            log("not activating \(record.name): screen recording permission missing")
+            if let currentSession = session, currentSession.client === record.connection {
+                deactivateActiveClient(deactivatedReason: nil)
+            }
+            record.state = .standby
+            emitClientStandby(record)
+            record.connection.send(
+                type: Wire.deactivated,
+                payload: ClientConnection.reasonPayload("Allow Screen Recording for Sidetab on \(hostName), then tap it again")
+            )
+            emitPermissions(force: true)
+            return
+        }
         if let currentSession = session {
             if currentSession.client === record.connection {
                 self.session = nil

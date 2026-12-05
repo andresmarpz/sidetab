@@ -11,14 +11,18 @@ import java.util.Locale
 
 /**
  * H.264 decoder feeding a Surface. The first keyframe carries SPS/PPS, which configure the
- * codec; every output buffer is rendered as soon as it is dequeued.
+ * codec. In a tiled stream the output goes to a [TilePresenter] instead of straight to the
+ * Surface, so all tiles of one picture change together.
  */
 class VideoDecoder(
     private val surface: Surface,
     private val decoderName: String?,
     private val vendorKeys: Boolean,
+    val tile: Int = 0,
+    private val presenter: OutputPresenter? = null,
+    private val logStats: Boolean = true,
     private val requestKeyframe: () -> Unit,
-) : FrameSink {
+) : VideoPipeline {
 
     private val lock = Object()
 
@@ -33,22 +37,28 @@ class VideoDecoder(
     private var latencySamples = 0L
 
     @Volatile
-    var inFlight = 0
+    override var inFlight = 0
         private set
 
     @Volatile
-    var dropped = 0L
+    override var dropped = 0L
         private set
 
     @Volatile
-    var activeName: String? = null
+    override var activeName: String? = null
         private set
 
     @Volatile
-    var averageDecodeMs = -1.0
+    override var averageDecodeMs = -1.0
+        private set
+
+    @Volatile
+    var totalDecoded = 0L
         private set
 
     private var decodedCount = 0L
+
+    override fun extraStats(): String? = null
 
     override fun onConfig(config: VideoConfig) {
         var reset = false
@@ -105,7 +115,7 @@ class VideoDecoder(
         queueFrame(active, data, ptsUs)
     }
 
-    fun takeDecodedCount(): Long {
+    override fun takeDecodedCount(): Long {
         synchronized(lock) {
             val value = decodedCount
             decodedCount = 0
@@ -113,7 +123,7 @@ class VideoDecoder(
         }
     }
 
-    fun release() {
+    override fun release() {
         synchronized(lock) {
             if (released) return
             released = true
@@ -248,15 +258,10 @@ class VideoDecoder(
                 return
             }
             if (index >= 0) {
-                try {
-                    active.releaseOutputBuffer(index, true)
-                } catch (t: Throwable) {
-                    onCodecError(active)
-                    return
-                }
                 synchronized(lock) {
                     if (inFlight > 0) inFlight--
                     decodedCount++
+                    totalDecoded++
                     val queuedAt = queued.remove(info.presentationTimeUs)
                     if (queuedAt != null) {
                         val sample = (SystemClock.uptimeMillis() - queuedAt).toDouble()
@@ -265,9 +270,19 @@ class VideoDecoder(
                         latencySamples++
                     }
                 }
+                try {
+                    if (presenter != null) {
+                        presenter.present(active, index, info.presentationTimeUs, tile)
+                    } else {
+                        active.releaseOutputBuffer(index, true)
+                    }
+                } catch (t: Throwable) {
+                    onCodecError(active)
+                    return
+                }
                 windowFrames++
                 val now = SystemClock.uptimeMillis()
-                if (now - windowStart >= 5000) {
+                if (logStats && now - windowStart >= 5000) {
                     Log.i(
                         TAG,
                         String.format(
@@ -301,6 +316,7 @@ class VideoDecoder(
         val thread = outputThread
         codec = null
         outputThread = null
+        presenter?.onTileReset(tile)
         queued.clear()
         latencySamples = 0
         averageDecodeMs = -1.0

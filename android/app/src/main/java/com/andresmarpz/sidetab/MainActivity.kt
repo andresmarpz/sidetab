@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -36,18 +37,22 @@ import kotlin.math.roundToInt
 class MainActivity : Activity(), ConnectionManager.Listener {
 
     private lateinit var root: FrameLayout
-    private lateinit var surfaceView: SurfaceView
+    private lateinit var videoLayer: FrameLayout
+    private lateinit var inputView: View
     private lateinit var statusPanel: LinearLayout
     private lateinit var statusTitle: TextView
     private lateinit var statusDetail: TextView
     private lateinit var statsText: TextView
 
     private var manager: ConnectionManager? = null
-    private var decoder: VideoDecoder? = null
+    private var pipeline: VideoPipeline? = null
     private var touch: TouchInput? = null
-    private var caps: DecoderProfile? = null
+    private var device: DeviceInfo? = null
     private var lastConfig: VideoConfig? = null
-    private var surfaceReady = false
+    private var layoutKey: String? = null
+    private var layoutGeneration = 0
+    private var surfacesReady = 0
+    private var tileViews: List<SurfaceView> = emptyList()
     private var session = false
     private var statsVisible = false
     private var statusGeneration = 0
@@ -56,6 +61,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     private var pendingTitle = ""
     private var pendingDetail = ""
     private var pendingFade = false
+    private var lastKeyframeRequest = 0L
 
     private val ui = Handler(Looper.getMainLooper())
 
@@ -84,29 +90,26 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             send = { manager?.send(it) },
             onThreeFingerTap = { toggleStats() },
         )
-        surfaceView.setOnTouchListener(touch)
-        surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(holder: SurfaceHolder) {
-                surfaceReady = true
-                startSession()
-            }
-
-            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                lastConfig?.let { applyVideoLayout(it) }
-            }
-
-            override fun surfaceDestroyed(holder: SurfaceHolder) {
-                surfaceReady = false
-                stopSession()
-            }
-        })
+        inputView.setOnTouchListener(touch)
         ui.postDelayed(statsTick, 1000)
         maybeRequestBatteryExemption()
     }
 
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent == null) return
+        setIntent(intent)
+        if (intent.hasExtra(EXTRA_TILING) && intent.getBooleanExtra(EXTRA_TILING, true) != tilingPref()) {
+            prefs().edit()
+                .putBoolean(PREF_TILING, intent.getBooleanExtra(EXTRA_TILING, true))
+                .apply()
+            recreate()
+        }
+    }
+
     override fun onStart() {
         super.onStart()
-        if (surfaceReady) startSession()
+        startSession()
     }
 
     override fun onResume() {
@@ -161,33 +164,22 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             session = true
             manager?.start(info)
         }
-        if (decoder != null) return
-        val surface = surfaceView.holder.surface
-        if (surface != null && surface.isValid) {
-            val created = VideoDecoder(
-                surface = surface,
-                decoderName = info.decoder?.name,
-                vendorKeys = info.decoder?.vendorKeys == true,
-            ) { manager?.send(Protocol.keyframeRequest()) }
-            lastConfig?.let { created.onConfig(it) }
-            decoder = created
-            manager?.setSink(created)
-        }
+        maybeStartPipeline()
     }
 
     private fun stopSession() {
         if (!session) {
-            manager?.setSink(null)
+            releasePipeline()
             return
         }
         session = false
         manager?.setSink(null)
         manager?.stop()
-        decoder?.release()
-        decoder = null
+        releasePipeline()
     }
 
     private fun deviceInfo(): DeviceInfo {
+        device?.let { return it }
         val display = currentDisplay()
         val mode = display?.mode
         var width: Int
@@ -214,8 +206,8 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             ?: 60
         val density = resources.displayMetrics.densityDpi
         val name = "${Build.MANUFACTURER} ${Build.MODEL}".replaceFirstChar { it.uppercase() }
-        val profile = caps ?: DecoderCaps.probe(width, height, panelFps).also { caps = it }
-        return DeviceInfo(name, width, height, density, panelFps, profile)
+        val profile = DecoderCaps.probe(width, height, panelFps, tilingEnabled())
+        return DeviceInfo(name, width, height, density, panelFps, profile).also { device = it }
     }
 
     private fun currentDisplay(): Display? =
@@ -226,6 +218,99 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             windowManager.defaultDisplay
         }
 
+    // --- decode pipelines and views ---
+
+    private fun requestKeyframe() {
+        val now = SystemClock.uptimeMillis()
+        synchronized(this) {
+            if (now - lastKeyframeRequest < KEYFRAME_MIN_MS) return
+            lastKeyframeRequest = now
+        }
+        manager?.send(Protocol.keyframeRequest())
+    }
+
+    /** True when the picture is shown by a grid of one-decoder-per-tile surfaces. */
+    private fun tiled(): Boolean {
+        val config = lastConfig ?: return false
+        return config.tilesX * config.tilesY > 1
+    }
+
+    private fun maybeStartPipeline() {
+        if (pipeline != null) return
+        val config = lastConfig ?: return
+        if (tileViews.isEmpty() || surfacesReady < tileViews.size) return
+        val surfaces = tileViews.map { it.holder.surface }
+        if (surfaces.any { !it.isValid }) return
+        val profile = device?.decoder
+        val created: VideoPipeline = if (tiled()) {
+            TileStream(
+                surfaces = surfaces,
+                tilesX = config.tilesX,
+                tilesY = config.tilesY,
+                decoderName = profile?.name,
+                vendorKeys = profile?.vendorKeys == true,
+                requestKeyframe = { requestKeyframe() },
+            )
+        } else {
+            VideoDecoder(
+                surface = surfaces.first(),
+                decoderName = profile?.name,
+                vendorKeys = profile?.vendorKeys == true,
+                requestKeyframe = { requestKeyframe() },
+            )
+        }
+        created.onConfig(config)
+        pipeline = created
+        manager?.setSink(created)
+    }
+
+    private fun releasePipeline() {
+        manager?.setSink(null)
+        pipeline?.release()
+        pipeline = null
+    }
+
+    private fun buildVideoViews() {
+        layoutGeneration++
+        val generation = layoutGeneration
+        val config = lastConfig ?: return
+        val tilesX = config.tilesX.coerceAtLeast(1)
+        val tilesY = config.tilesY.coerceAtLeast(1)
+        val tileWidth = (config.widthPx / tilesX).coerceAtLeast(2)
+        val tileHeight = (config.heightPx / tilesY).coerceAtLeast(2)
+        videoLayer.removeAllViews()
+        surfacesReady = 0
+        tileViews = (0 until tilesX * tilesY).map { index ->
+            val view = SurfaceView(this).apply {
+                holder.setFormat(PixelFormat.OPAQUE)
+                holder.setFixedSize(tileWidth, tileHeight)
+            }
+            view.holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(holder: SurfaceHolder) {
+                    if (generation != layoutGeneration) return
+                    surfacesReady++
+                    maybeStartPipeline()
+                }
+
+                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                    if (generation != layoutGeneration) return
+                    lastConfig?.let { applyVideoLayout(it) }
+                }
+
+                override fun surfaceDestroyed(holder: SurfaceHolder) {
+                    if (generation != layoutGeneration) return
+                    if (surfacesReady > 0) surfacesReady--
+                    releasePipeline()
+                }
+            })
+            videoLayer.addView(
+                view,
+                FrameLayout.LayoutParams(1, 1, Gravity.TOP or Gravity.START),
+            )
+            view
+        }
+    }
+
     // --- video layout ---
 
     private fun applyVideoLayout(config: VideoConfig) {
@@ -235,38 +320,76 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         val viewAspect = viewWidth.toDouble() / viewHeight
         val videoAspect = config.widthPx.toDouble() / config.heightPx
         val sameAspect = abs(viewAspect - videoAspect) <= viewAspect * 0.005
-        val params = surfaceView.layoutParams
+        val pictureWidth: Int
+        val pictureHeight: Int
         if (sameAspect) {
-            if (params.width != FrameLayout.LayoutParams.MATCH_PARENT ||
-                params.height != FrameLayout.LayoutParams.MATCH_PARENT
-            ) {
-                surfaceView.layoutParams = FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    Gravity.CENTER,
-                )
-            }
+            pictureWidth = viewWidth
+            pictureHeight = viewHeight
         } else {
             val scale = minOf(
                 viewWidth.toFloat() / config.widthPx,
                 viewHeight.toFloat() / config.heightPx,
             )
-            val layoutWidth = (config.widthPx * scale).roundToInt().coerceAtLeast(1)
-            val layoutHeight = (config.heightPx * scale).roundToInt().coerceAtLeast(1)
-            if (params.width != layoutWidth || params.height != layoutHeight) {
-                surfaceView.layoutParams = FrameLayout.LayoutParams(
-                    layoutWidth,
-                    layoutHeight,
-                    Gravity.CENTER,
+            pictureWidth = (config.widthPx * scale).roundToInt().coerceAtLeast(1)
+            pictureHeight = (config.heightPx * scale).roundToInt().coerceAtLeast(1)
+        }
+        setBounds(videoLayer, pictureWidth, pictureHeight)
+        setBounds(inputView, pictureWidth, pictureHeight)
+
+        val tilesX = config.tilesX.coerceAtLeast(1)
+        val tilesY = config.tilesY.coerceAtLeast(1)
+        if (tilesX * tilesY <= 1) {
+            val view = tileViews.firstOrNull() ?: return
+            val params = view.layoutParams
+            if (params.width != FrameLayout.LayoutParams.MATCH_PARENT ||
+                params.height != FrameLayout.LayoutParams.MATCH_PARENT
+            ) {
+                view.layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
                 )
             }
+            val holder = view.holder
+            val frame = holder.surfaceFrame
+            if (frame.width() != config.widthPx || frame.height() != config.heightPx) {
+                holder.setFixedSize(config.widthPx, config.heightPx)
+            }
+            return
         }
-        val holder = surfaceView.holder
-        val frame = holder.surfaceFrame
-        if (frame.width() != config.widthPx || frame.height() != config.heightPx) {
-            @Suppress("DEPRECATION")
-            holder.setFixedSize(config.widthPx, config.heightPx)
+        tileViews.forEachIndexed { index, view ->
+            val column = index % tilesX
+            val row = index / tilesX
+            val left = column * pictureWidth / tilesX
+            val right = (column + 1) * pictureWidth / tilesX
+            val top = row * pictureHeight / tilesY
+            val bottom = (row + 1) * pictureHeight / tilesY
+            val width = right - left
+            val height = bottom - top
+            val params = view.layoutParams as? FrameLayout.LayoutParams
+            if (params != null && params.width == width && params.height == height &&
+                params.leftMargin == left && params.topMargin == top
+            ) {
+                return@forEachIndexed
+            }
+            view.layoutParams = FrameLayout.LayoutParams(
+                width,
+                height,
+                Gravity.TOP or Gravity.START,
+            ).apply {
+                leftMargin = left
+                topMargin = top
+            }
         }
+    }
+
+    private fun setBounds(view: View, width: Int, height: Int) {
+        val params = view.layoutParams as? FrameLayout.LayoutParams
+        if (params != null && params.width == width && params.height == height &&
+            params.gravity == Gravity.CENTER
+        ) {
+            return
+        }
+        view.layoutParams = FrameLayout.LayoutParams(width, height, Gravity.CENTER)
     }
 
     private fun applyRefreshRate(fps: Int) {
@@ -283,10 +406,17 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             window.attributes = attributes
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            surfaceView.holder.surface?.setFrameRate(
-                fps.toFloat(),
-                Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-            )
+            for (view in tileViews) {
+                val surface = view.holder.surface ?: continue
+                if (!surface.isValid) continue
+                try {
+                    surface.setFrameRate(
+                        fps.toFloat(),
+                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                    )
+                } catch (_: Throwable) {
+                }
+            }
         }
     }
 
@@ -314,11 +444,22 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     }
 
     override fun onConfig(config: VideoConfig) {
+        val key = "${config.widthPx}x${config.heightPx}:${config.tilesX}x${config.tilesY}"
+        val rebuild = key != layoutKey
         lastConfig = config
         touch?.setVideoSize(config.widthPx, config.heightPx)
-        decoder?.onConfig(config)
+        if (rebuild) {
+            releasePipeline()
+            layoutKey = key
+            buildVideoViews()
+        }
         applyVideoLayout(config)
         applyRefreshRate(config.fps)
+        if (rebuild) {
+            maybeStartPipeline()
+        } else {
+            pipeline?.onConfig(config)
+        }
     }
 
     private fun setStatus(title: String, subtitle: String, fade: Boolean) {
@@ -355,36 +496,49 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     private fun refreshStats() {
         if (!statsVisible) return
         val stats = manager?.takeStats()
-        decoder?.takeDecodedCount()
-        val queue = decoder?.inFlight ?: 0
-        val dropped = decoder?.dropped ?: 0
+        val active = pipeline
+        active?.takeDecodedCount()
+        val queue = active?.inFlight ?: 0
+        val dropped = active?.dropped ?: 0
         val rtt = stats?.rttMs ?: -1.0
         val rttText = if (rtt < 0) "rtt —" else String.format(Locale.US, "rtt %.0f ms", rtt)
         val config = lastConfig
         val modeText = if (config == null) {
             "no stream"
         } else {
-            "${config.widthPx}x${config.heightPx} @ ${config.fps}"
+            String.format(
+                Locale.US,
+                "%dx%d @ %d%s",
+                config.widthPx,
+                config.heightPx,
+                config.fps,
+                if (config.tiles > 1) " · ${config.tilesX}x${config.tilesY}" else "",
+            )
         }
-        val decoderText = decoder?.activeName ?: caps?.name ?: "no decoder"
-        val latency = decoder?.averageDecodeMs ?: -1.0
+        val decoderText = active?.activeName ?: device?.decoder?.name ?: "no decoder"
+        val latency = active?.averageDecodeMs ?: -1.0
         val latencyText = if (latency < 0) {
             "decode —"
         } else {
             String.format(Locale.US, "decode %.1f ms", latency)
         }
-        statsText.text = String.format(
-            Locale.US,
-            "fps %.0f · %.1f Mbps · %s · queue %d · drop %d\n%s · %s\n%s",
-            stats?.fps ?: 0.0,
-            stats?.mbps ?: 0.0,
-            rttText,
-            queue,
-            dropped,
-            modeText,
-            decoderText,
-            latencyText,
+        val builder = StringBuilder()
+        builder.append(
+            String.format(
+                Locale.US,
+                "fps %.0f · %.1f Mbps · %s · queue %d · drop %d\n%s\n%s · %s",
+                stats?.fps ?: 0.0,
+                stats?.mbps ?: 0.0,
+                rttText,
+                queue,
+                dropped,
+                modeText,
+                decoderText,
+                latencyText,
+            ),
         )
+        active?.extraStats()?.let { builder.append('\n').append(it) }
+        statsText.text = builder
     }
 
     // --- UI ---
@@ -392,12 +546,22 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     private fun buildUi() {
         root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
 
-        surfaceView = SurfaceView(this).apply {
-            holder.setFormat(android.graphics.PixelFormat.OPAQUE)
-            isFocusable = true
+        videoLayer = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        root.addView(
+            videoLayer,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER,
+            ),
+        )
+
+        inputView = View(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            isClickable = true
         }
         root.addView(
-            surfaceView,
+            inputView,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -485,9 +649,8 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     }
 
     private fun maybeRequestBatteryExemption() {
-        val prefs = getSharedPreferences("sidetab", MODE_PRIVATE)
-        if (prefs.getBoolean(PREF_BATTERY_ASKED, false)) return
-        prefs.edit().putBoolean(PREF_BATTERY_ASKED, true).apply()
+        if (prefs().getBoolean(PREF_BATTERY_ASKED, false)) return
+        prefs().edit().putBoolean(PREF_BATTERY_ASKED, true).apply()
         val power = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
         if (power.isIgnoringBatteryOptimizations(packageName)) return
         val intent = Intent(
@@ -500,10 +663,29 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         }
     }
 
+    private fun prefs() = getSharedPreferences(PREFS, MODE_PRIVATE)
+
+    private fun tilingPref(): Boolean = prefs().getBoolean(PREF_TILING, true)
+
+    /** `adb shell am start ... --ez tiling false` disables tiled modes, for A/B tests. */
+    private fun tilingEnabled(): Boolean {
+        val extra = intent
+        if (extra != null && extra.hasExtra(EXTRA_TILING)) {
+            val value = extra.getBooleanExtra(EXTRA_TILING, true)
+            prefs().edit().putBoolean(PREF_TILING, value).apply()
+            return value
+        }
+        return tilingPref()
+    }
+
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density).toInt()
 
     private companion object {
         const val PREF_BATTERY_ASKED = "batteryAsked"
+        const val PREF_TILING = "tiling"
+        const val EXTRA_TILING = "tiling"
+        const val PREFS = "sidetab"
+        const val KEYFRAME_MIN_MS = 250L
     }
 }

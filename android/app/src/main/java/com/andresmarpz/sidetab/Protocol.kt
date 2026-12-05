@@ -17,6 +17,7 @@ object Protocol {
 
     const val CONFIG = 0x81
     const val FRAME = 0x82
+    const val TILE = 0x83
     const val HOST_PONG = 0x86
     const val BYE = 0x87
     const val HOST_PING = 0x88
@@ -46,7 +47,12 @@ object Protocol {
                 if (index > 0) json.append(',')
                 json.append("{\"widthPx\":").append(mode.widthPx)
                 json.append(",\"heightPx\":").append(mode.heightPx)
-                json.append(",\"maxFps\":").append(mode.maxFps).append('}')
+                json.append(",\"maxFps\":").append(mode.maxFps)
+                if (mode.tilesX > 1 || mode.tilesY > 1) {
+                    json.append(",\"tilesX\":").append(mode.tilesX)
+                    json.append(",\"tilesY\":").append(mode.tilesY)
+                }
+                json.append('}')
             }
             json.append(']')
         }

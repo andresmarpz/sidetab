@@ -274,6 +274,21 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     sink?.onFrame(data, ptsUs, keyframe)
                     continue
                 }
+                if (type == Protocol.TILE) {
+                    if (length < TILE_HEADER) throw IOException("short tile")
+                    val tileHeader = ByteArray(TILE_HEADER)
+                    readFully(input, tileHeader, TILE_HEADER)
+                    val data = ByteArray(length - TILE_HEADER)
+                    readFully(input, data, data.size)
+                    bytesTotal += length.toLong()
+                    val ptsUs = readLong(tileHeader, 0)
+                    val keyframe = (tileHeader[8].toInt() and 0x01) != 0
+                    val tileIndex = tileHeader[9].toInt() and 0xFF
+                    val tileMask = tileHeader[10].toInt() and 0xFF
+                    if (tileIndex == Integer.numberOfTrailingZeros(tileMask)) framesTotal++
+                    sink?.onTile(data, ptsUs, keyframe, tileIndex, tileMask)
+                    continue
+                }
                 val payload = ByteArray(length)
                 readFully(input, payload, length)
                 when (type) {
@@ -314,6 +329,8 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 heightPx = height,
                 fps = json.optInt("fps", 60),
                 host = json.optString("host", "your Mac"),
+                tilesX = json.optInt("tilesX", 1).coerceAtLeast(1),
+                tilesY = json.optInt("tilesY", 1).coerceAtLeast(1),
             )
         }
     } catch (t: Throwable) {
@@ -467,6 +484,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         const val LOOPBACK = "127.0.0.1"
         const val SERVICE_TYPE = "_sidetab._tcp"
         const val FRAME_HEADER = 9
+        const val TILE_HEADER = 11
         const val MAX_MESSAGE = 16 * 1024 * 1024
         const val MAX_QUEUED = 512
         const val PREFS = "sidetab"

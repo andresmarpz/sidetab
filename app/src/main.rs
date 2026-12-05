@@ -13,6 +13,8 @@ mod view;
 
 use rune::{App, AppSpec, Cx, El, Tx, Waker};
 
+use view::HEADER;
+
 use state::{EngineState, Permissions, State, Tablet, Transport};
 
 fn build_view(s: &State, cx: &mut Cx<State>) -> El {
@@ -116,7 +118,7 @@ fn main() {
         scenes: SCENES,
         setup: Some(build_setup),
         poll: Some(poll),
-        ..AppSpec::new("Sidetab", (460.0, 560.0), State::new, build_view)
+        ..AppSpec::new("Sidetab", (460.0, 412.0), State::new, build_view)
     };
-    App::new(spec).on_quit(on_quit).run();
+    App::new(spec).titlebar(rune::Titlebar::new(HEADER)).on_quit(on_quit).run();
 }

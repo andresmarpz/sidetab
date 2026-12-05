@@ -81,6 +81,8 @@ Gesture semantics, recognized on the tablet:
 | `0x81` | CONFIG | JSON (see below). It is sent after HELLO, before any FRAME, and again whenever the stream is reconfigured. |
 | `0x82` | FRAME | `u64 ptsMicros`, `u8 flags` (bit 0 = keyframe), then the H.264 **Annex-B** bytes |
 | `0x83` | TILE | One tile of a tiled stream; see "Tiled streams" |
+| `0x84` | STILL | A lossless image of a settled region; see "Lossless stills" |
+| `0x85` | DIRTY | Regions whose content changed in the next video set; see "Lossless stills" |
 | `0x86` | PONG | the same 8 bytes the PING carried |
 | `0x87` | BYE | JSON `{"reason":"..."}`. The host closes the connection right after it. |
 | `0x88` | PING | `u64 hostTimeMicros`. The tablet answers with PONG `0x07`. |
@@ -128,6 +130,50 @@ Some tablet decoders cap the frame size below the screen size. The TCL TAB A1 Pl
 - Input coordinates are still normalized to the **full** picture.
 - Engine side: capture once at the full stream size, cut the pixel buffer into tile buffers, and encode each tile with its own VTCompressionSession. Each session gets `bitrateMbps / (tilesX*tilesY)`. The capture frame's dirty rects (`SCStreamFrameInfo.dirtyRects`) decide which tiles changed.
 
+### Lossless stills (pixel-exact picture when the screen is still)
+
+H.264 on the tablet is 4:2:0: color is stored at half resolution, and every frame is lossy. Black text on white comes through nearly exact, but colored icons, SVG edges and colored text get slightly soft. Lossless stills fix that: once a region stops changing, the host sends the exact pixels as a PNG, and the tablet draws them **over** the video until that region changes again.
+
+- The tablet opts in with HELLO `"stills":["png"]`. Without it the host never sends STILL or DIRTY.
+- The control `configure` field `lossless` (default true) turns stills on or off.
+
+**Block grid.** The full picture (CONFIG `widthPx` x `heightPx`) is split into 64x64 px blocks; the last row and column may be smaller. On 2400x1600 that's 38 x 25 blocks. The host tracks, per block, whether the tablet's overlay holds the current pixels ("settled") and when the block last changed.
+
+**DIRTY `0x85`** (host -> client), sent immediately **before** the FRAME or TILE set it belongs to:
+
+```
+u64 ptsMicros     the pts of the video frame/set that follows
+u16 count
+count x { u16 x, u16 y, u16 w, u16 h }   changed rectangles, full-picture pixels, block-aligned
+```
+
+- It lists every region whose content changed since the previous video frame **that was sent**. Dirty rects from captured frames skipped for backpressure are merged into the next DIRTY.
+- A video frame or set without a DIRTY changed nothing: idle-refresh keyframes, KEYFRAME_REQUEST answers and the 10 s safety keyframes send none.
+- The host only sends DIRTY while at least one block is settled on the tablet; once everything is unsettled it can skip them until the next STILL.
+
+**STILL `0x84`** (host -> client):
+
+```
+u64 ptsMicros     host capture time of these pixels (same clock as video pts)
+u16 x, u16 y, u16 w, u16 h   rectangle in full-picture pixels, block-aligned
+u8  format        1 = PNG (8-bit sRGB RGB or RGBA; alpha is ignored)
+u8[] image bytes, exactly w x h pixels
+```
+
+- When to send: a block is sent once it has been quiet (no dirty rect touching it) for **200 ms** and isn't settled yet. The host merges quiet, unsettled blocks into a few rectangles (for example, horizontal runs merged across rows) and sends them in one burst.
+- Source pixels: a fresh full-color BGRA capture of the virtual display at the stream size (for example `SCScreenshotManager`), **with** the cursor, sRGB, never upscaled. The cursor is included so the overlay matches the video, which also shows it; moving the cursor dirties its old and new positions, so stale cursors are cleared like any other change.
+- After sending, the blocks are settled. A DIRTY touching a settled block makes it unsettled again.
+- Budget: the host only sends stills while the network backlog is small, and limits them to about 24 MB/s over USB and 8 MB/s over Wi-Fi. Anything over budget waits for the next tick.
+- CONFIG resets the state: every block becomes unsettled on both sides.
+
+**Tablet side.**
+
+- One full-screen overlay `View` sits above the video SurfaceViews. It holds a 2400x1600 ARGB bitmap, transparent at first, plus a per-block pts array.
+- STILL: decode the PNG off the UI thread, then copy it into the overlay bitmap at (x, y) and set those blocks' pts to the STILL pts.
+- DIRTY: when the video frame/set with that pts is **presented** (released to its Surface), clear the listed rectangles to transparent, but only in blocks whose still pts is **older** than the DIRTY pts.
+- CONFIG clears the whole overlay.
+- Draw at exactly 1:1: no scaling, no bitmap filtering, origin at the screen's top-left. The overlay must not take touches.
+
 ### Lifecycle
 
 1. The tablet connects and sends HELLO.
@@ -150,7 +196,7 @@ If stdin reaches EOF, the engine shuts down cleanly: it removes the display, clo
 ### Commands (app -> engine)
 
 ```json
-{"cmd":"configure","scale":1.5,"fps":60,"bitrateMbps":30,"position":"auto","prefer":"sharpness","idleRefresh":true}
+{"cmd":"configure","scale":2.0,"fps":60,"bitrateMbps":50,"position":"auto","prefer":"sharpness","idleRefresh":true,"lossless":true}
 {"cmd":"disconnect"}
 {"cmd":"quit"}
 ```
@@ -161,11 +207,12 @@ If stdin reaches EOF, the engine shuts down cleanly: it removes the display, clo
 - `scale` is the HiDPI factor. It's always relative to the tablet's **physical screen** size (HELLO `widthPx` x `heightPx`), not the stream size:
   - `1.0`: the display is the screen's pixel size, not HiDPI.
   - `> 1.0`: the display is HiDPI and looks like `round(widthPx/scale) x round(heightPx/scale)` points. Its backing store is twice that in pixels. Capture is scaled to the chosen **stream** size.
-  - Allowed values: 1.0, 1.25, 1.5, 2.0. Default: **1.5**. On a 2400x1600 tablet, 1.5 looks like 1600x1067.
+  - Allowed values: 1.0, 1.25, 1.5, 2.0. Default: **2.0**. On a 2400x1600 tablet, 2.0 looks like 1200x800 and maps every pixel 1:1.
 - `fps`: 30, 60 or 120. Default 60. The rate actually used can be lower; see stream mode selection.
-- `bitrateMbps`: 10 to 80. Default **30**.
+- `bitrateMbps`: 10 to 80. Default **50**.
 - `prefer`: `"sharpness"` (default) or `"smoothness"`.
 - `idleRefresh`: bool, default true. Turns the idle high-quality keyframe on or off.
+- `lossless`: bool, default true. Turns lossless stills on or off (see "Lossless stills").
 - `position` is one of:
   - `"auto"`: leave the placement to macOS, which remembers it per display serial number. This is the default.
   - `"left"`: put the display to the left of the leftmost display, top-aligned with the main display.
@@ -173,7 +220,7 @@ If stdin reaches EOF, the engine shuts down cleanly: it removes the display, clo
 - `disconnect` sends BYE `{"reason":"disconnected by host"}` to the current client.
 - `quit` shuts down cleanly and exits 0.
 
-Defaults are used until the first `configure` arrives: scale 1.5, fps 60, bitrate 30 Mbps, position auto, prefer sharpness, idleRefresh true.
+Defaults are used until the first `configure` arrives: scale 2.0, fps 60, bitrate 50 Mbps, position auto, prefer sharpness, idleRefresh true, lossless true.
 
 ### Events (engine -> app)
 

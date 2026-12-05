@@ -11,10 +11,13 @@ use crate::state::{Client, EngineState, State, Tablet, Transport};
 /// The content column stops here, so a wide window keeps one readable measure.
 const COLUMN: f32 = 480.0;
 const MARGIN: f32 = 20.0;
+/// The titlebar band the traffic lights sit in; the window draws it itself.
+pub const HEADER: f32 = 38.0;
 
 const TITLE: TextStyle = TextStyle::new(17.0, 600.0);
 const SUBTITLE: TextStyle = TextStyle::new(12.0, 400.0);
 const CAPTION: TextStyle = TextStyle::new(11.0, 500.0);
+const WINDOW_TITLE: TextStyle = TextStyle::new(13.0, 600.0);
 
 const SCREEN_RECORDING: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
 const ACCESSIBILITY: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
@@ -70,15 +73,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 fn header(k: &Kit, insets: ChromeInsets) -> El {
+    // Centred like a native title, so it never runs under the traffic lights at any width.
     row()
         .key("header")
-        .h(40.0)
+        .h(insets.height.max(HEADER))
         .w_full()
-        .pl(insets.leading.max(20.0))
-        .pr(20.0)
+        .pl(insets.leading)
+        .pr(insets.trailing)
         .center_y()
+        .justify_center()
         .window_drag()
-        .child(text("Sidetab").key("app-title").font(TITLE).color(k.c.text_base))
+        .child(text("Sidetab").key("app-title").font(WINDOW_TITLE).color(k.c.text_muted))
 }
 
 fn status_card(s: &State, k: &Kit, hair: f32) -> El {
@@ -117,9 +122,8 @@ fn status_card(s: &State, k: &Kit, hair: f32) -> El {
         body = body.child(
             text(stats_line(s, client))
                 .key("status-stats")
-                .font(k.ty.mono.lh(16.0))
-                .color(k.c.text_muted)
-                .pt(2.0)
+                .font(SUBTITLE)
+                .color(k.c.text_faint)
                 .wrap(),
         );
     }
@@ -137,16 +141,15 @@ fn status_card(s: &State, k: &Kit, hair: f32) -> El {
     card
 }
 
-/// "60 fps · 11.2 Mbps · 3.8 ms", from the live stats, falling back to the stream's frame rate.
+/// "60 fps · 11.2 Mbps · 3.8 ms" while the picture moves, "Idle · 3.8 ms" while it is still.
 fn stats_line(s: &State, client: &Client) -> String {
-    let fps = match s.stats {
-        Some(stats) if stats.fps > 0.0 => format!("{:.0} fps", stats.fps),
-        _ if client.fps > 0 => format!("{} fps", client.fps),
-        _ => "— fps".to_owned(),
-    };
-    let mbps = s.stats.map_or_else(|| "— Mbps".to_owned(), |stats| format!("{:.1} Mbps", stats.mbps));
     let rtt = s.stats.map_or_else(|| "— ms".to_owned(), |stats| format!("{:.1} ms", stats.rtt_ms));
-    format!("{fps} · {mbps} · {rtt}")
+    match s.stats {
+        Some(stats) if stats.fps >= 2.0 => format!("{:.0} fps · {:.1} Mbps · {rtt}", stats.fps, stats.mbps),
+        Some(_) => format!("Idle · {rtt}"),
+        None if client.fps > 0 => format!("{} fps · {rtt}", client.fps),
+        None => rtt,
+    }
 }
 
 fn notice(s: &State, k: &Kit) -> Option<El> {
@@ -285,7 +288,7 @@ fn advanced_section(s: &State, k: &Kit, hair: f32) -> El {
         .build(k);
     let quality_caption = format!("{} Mbps", BITRATES[settings.bitrate_index()]);
     let idle = Switch::new(settings.idle_refresh)
-        .label("Crisp text when idle")
+        .label("Exact pixels when still")
         .hide_label()
         .on_toggle(|s: &mut State| s.toggle_idle_refresh())
         .build(k);
@@ -295,17 +298,26 @@ fn advanced_section(s: &State, k: &Kit, hair: f32) -> El {
         .w_full()
         .gap(18.0)
         .pt(12.0)
+        .pb(12.0)
         .child(setting_row(k, "priority-row", "Priority", Some(priority_caption)).child(priority))
         .child(setting_row(k, "fps-row", "Frame rate", None).child(frame_rate))
         .child(setting_row(k, "quality-row", "Quality", Some(&quality_caption)).child(quality))
         .child(
-            setting_row(
-                k,
-                "idle-row",
-                "Crisp text when idle",
-                Some("Re-sends a high-quality frame when the screen stops changing."),
-            )
-            .child(idle),
+            row()
+                .key("idle-row")
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(
+                    setting_label(
+                        k,
+                        "Exact pixels when still",
+                        Some("Once the screen stops changing, the tablet shows the Mac's exact pixels."),
+                    )
+                    .grow(1.0)
+                    .min_w(0.0),
+                )
+                .child(idle),
         );
 
     let label_font = k.ty.ui_medium;
@@ -316,7 +328,7 @@ fn advanced_section(s: &State, k: &Kit, hair: f32) -> El {
         .on_toggle(|s: &mut State| s.toggle_advanced())
         .child(body)
         .build(k);
-    card(k, hair, "advanced-card").child(disclosure)
+    card(k, hair, "advanced-card").px(12.0).py(2.0).child(disclosure)
 }
 
 fn permissions_section(s: &State, k: &Kit, hair: f32) -> El {
@@ -399,16 +411,24 @@ fn status_copy(s: &State) -> (String, String, Tone) {
     }
 }
 
-/// "TCL TAB A1 Plus · 2400 × 1600 @ 60", without the parts the engine did not report.
+/// "TCL TAB A1 Plus · 2400 × 1600 · 60 Hz", without the parts the engine did not report.
 fn stream_detail(client: &Client) -> String {
-    let mut detail = client.device.clone();
+    let mut detail = device_name(&client.device);
     if client.stream_width_px > 0 && client.stream_height_px > 0 {
         detail.push_str(&format!(" · {} × {}", client.stream_width_px, client.stream_height_px));
         if client.fps > 0 {
-            detail.push_str(&format!(" @ {}", client.fps));
+            detail.push_str(&format!(" · {} Hz", client.fps));
         }
     }
     detail
+}
+
+/// The marketing name for model numbers Android reports, where Sidetab knows it.
+fn device_name(reported: &str) -> String {
+    if reported.contains("9445X") {
+        return "TCL TAB A1 Plus".to_owned();
+    }
+    reported.to_owned()
 }
 
 fn reason_title(reason: &str) -> &'static str {

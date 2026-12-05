@@ -308,7 +308,10 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             ?.coerceAtLeast(30)
             ?: 60
         val density = resources.displayMetrics.densityDpi
-        val name = "${Build.MANUFACTURER} ${Build.MODEL}".replaceFirstChar { it.uppercase() }
+        // The name the user sees in Android settings ("TCL TAB A1 Plus"), not the model number.
+        val name = android.provider.Settings.Global.getString(contentResolver, android.provider.Settings.Global.DEVICE_NAME)
+            ?.takeIf { it.isNotBlank() }
+            ?: "${Build.MANUFACTURER} ${Build.MODEL}".replaceFirstChar { it.uppercase() }
         val allowTiling = tilingEnabled() && !tilingDisabled
         val forcedTiles = forcedTilesExtra()
         postStatus("Checking your display…", "Choosing the best stream size", false)

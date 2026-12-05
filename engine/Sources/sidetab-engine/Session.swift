@@ -178,6 +178,8 @@ final class Session {
     private var stopped = false
     private var pipelineGeneration: UInt64 = 0
     private var forceKeyframe = true
+    private var lastKeyframeSubmittedAt: CFTimeInterval = 0
+    private static let keyframeRequestCooldown: CFTimeInterval = 0.4
 
     private var inputDisplayID: CGDirectDisplayID = 0
     private var inputVideoHeight = 0
@@ -371,6 +373,11 @@ final class Session {
         case Wire.keyframeRequest:
             queue.async {
                 guard !self.stopped else { return }
+                // A keyframe already on its way answers this request. Full keyframe sets are
+                // large; answering every request during a burst of drops feeds a storm.
+                if CACurrentMediaTime() - self.lastKeyframeSubmittedAt < Self.keyframeRequestCooldown {
+                    return
+                }
                 self.forceKeyframe = true
                 self.sendImmediateKeyframeIfPossible()
             }
@@ -833,6 +840,7 @@ final class Session {
         frameSequence &+= 1
         scheduleIdleRefresh()
 
+        if force { lastKeyframeSubmittedAt = now }
         encoder.encode(buffer, pts: submitted.cmTime, forceKeyframe: force)
     }
 
@@ -905,6 +913,7 @@ final class Session {
             return false
         }
         pendingSets.append(PendingSet(ptsMicros: ptsMicros, mask: mask, keyframe: keyframe, started: CACurrentMediaTime(), dirtyBlocks: dirtyBlocks))
+        if keyframe { lastKeyframeSubmittedAt = CACurrentMediaTime() }
         DispatchQueue.concurrentPerform(iterations: copies.count) { position in
             let (index, tileBuffer) = copies[position]
             tileEncoders[index].encode(tileBuffer, pts: pts, forceKeyframe: keyframe, highQuality: highQuality)

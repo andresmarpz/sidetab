@@ -2,7 +2,7 @@ package com.andresmarpz.sidetab
 
 import android.media.MediaCodec
 import android.os.Handler
-import android.os.Looper
+import android.os.HandlerThread
 import android.os.SystemClock
 
 /** Decides when a decoded output buffer reaches its Surface. Called on the decoder's output thread. */
@@ -48,7 +48,10 @@ class TilePresenter(
     private val pending = LinkedHashMap<Long, Pending>()
     private val scheduled = HashSet<Long>()
     private val held = IntArray(tileCount)
-    private val handler = Handler(Looper.getMainLooper())
+    // Off the main thread: the UI thread also draws the stills overlay, and a late flush here
+    // holds decoder output buffers, which stalls the decoders.
+    private val thread = HandlerThread("sidetab-present").apply { start() }
+    private val handler = Handler(thread.looper)
 
     private var released = false
     private var releasedPts = Long.MIN_VALUE
@@ -144,6 +147,7 @@ class TilePresenter(
             scheduled.clear()
         }
         handler.removeCallbacksAndMessages(null)
+        thread.quitSafely()
         release(batch)
     }
 

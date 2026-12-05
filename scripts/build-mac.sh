@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
-# Builds the engine and the app, then assembles and signs dist/Sidetab.app.
+# Builds the engine and the app, assembles and signs dist/Sidetab.app, then installs it in
+# ~/Applications (so Spotlight, Raycast and Launchpad find it). Pass --no-install to skip that.
 set -euo pipefail
+
+install=true
+[ "${1:-}" = "--no-install" ] && install=false
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 dist="$root/dist"
@@ -28,6 +32,13 @@ fi
 echo "==> Bundle"
 rm -rf "$bundle"
 mkdir -p "$macos" "$resources"
+iconset="$(mktemp -d)/Sidetab.iconset"
+mkdir -p "$iconset"
+for size in 16 32 128 256 512; do
+  rsvg-convert -w $size -h $size "$root/brand/app-icon.svg" -o "$iconset/icon_${size}x${size}.png"
+  rsvg-convert -w $((size * 2)) -h $((size * 2)) "$root/brand/app-icon.svg" -o "$iconset/icon_${size}x${size}@2x.png"
+done
+iconutil -c icns "$iconset" -o "$resources/Sidetab.icns"
 cp "$binary" "$macos/sidetab"
 cp "$engine" "$macos/sidetab-engine"
 if [ -f "$dist/sidetab.apk" ]; then
@@ -48,6 +59,10 @@ cat > "$contents/Info.plist" <<'PLIST'
 	<string>Sidetab</string>
 	<key>CFBundleDisplayName</key>
 	<string>Sidetab</string>
+	<key>CFBundleIconFile</key>
+	<string>Sidetab</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
 	<key>CFBundleExecutable</key>
 	<string>sidetab</string>
 	<key>CFBundlePackageType</key>
@@ -77,3 +92,16 @@ codesign --force -s "$identity" --identifier com.andresmarpz.sidetab.engine "$co
 codesign --force -s "$identity" "$bundle"
 
 echo "==> $bundle"
+
+if [ "$install" = true ]; then
+  target="$HOME/Applications/Sidetab.app"
+  echo "==> Install $target"
+  osascript -e 'tell application id "com.andresmarpz.sidetab" to quit' >/dev/null 2>&1 || true
+  pkill -f "Sidetab.app/Contents/MacOS/sidetab" 2>/dev/null || true
+  sleep 1
+  mkdir -p "$HOME/Applications"
+  rm -rf "$target"
+  ditto "$bundle" "$target"
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$target" >/dev/null 2>&1 || true
+  echo "    open it from Spotlight or Raycast, or: open \"$target\""
+fi

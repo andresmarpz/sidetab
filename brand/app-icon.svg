@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- macOS icon grid: 824×824 body inset 100, matching the Android launcher mark. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1A1F27"/>
+      <stop offset="1" stop-color="#0E1116"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+  <rect x="100.5" y="100.5" width="823" height="823" rx="184.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.08"/>
+  <g transform="translate(100 100) scale(7.6296)" fill="none" stroke="#FFFFFF" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M41,28 L67,28 A5,5 0 0 1 72,33 L72,75 A5,5 0 0 1 67,80 L41,80 A5,5 0 0 1 36,75 L36,33 A5,5 0 0 1 41,28 Z"/>
+    <path d="M48,73 L60,73"/>
+  </g>
+</svg>

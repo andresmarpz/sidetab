@@ -18,9 +18,16 @@ use crate::settings::Settings;
 use crate::state::Msg;
 
 const LOG_LINES: usize = 200;
-const RESTART_LIMIT: usize = 5;
-const RESTART_WINDOW: Duration = Duration::from_secs(60);
-const RESTART_DELAY: Duration = Duration::from_secs(1);
+
+/// At most `limit` starts inside `window`; past that the supervisor waits the window out.
+#[derive(Clone, Copy)]
+struct Limits {
+    limit: usize,
+    window: Duration,
+    delay: Duration,
+}
+
+const LIMITS: Limits = Limits { limit: 5, window: Duration::from_secs(60), delay: Duration::from_secs(1) };
 
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
@@ -106,18 +113,22 @@ impl Engine {
         Engine::start_with(post, paths::engine)
     }
 
-    fn start_with(post: Poster, resolve: fn() -> Option<PathBuf>) -> Engine {
+    fn start_with(post: Poster, resolve: impl Fn() -> Option<PathBuf> + Send + 'static) -> Engine {
+        Engine::start_with_limits(post, resolve, LIMITS)
+    }
+
+    fn start_with_limits(post: Poster, resolve: impl Fn() -> Option<PathBuf> + Send + 'static, limits: Limits) -> Engine {
         let stdin = Arc::new(Mutex::new(None));
         let epoch = Arc::new(AtomicU64::new(0));
         let pid = Arc::new(AtomicU32::new(0));
         let quitting = Arc::new(AtomicBool::new(false));
-        let log = Arc::new(Mutex::new(VecDeque::with_capacity(LOG_LINES)));
+        let log = Arc::new(Mutex::new(Log::default()));
         let supervisor = thread::Builder::new()
             .name("engine-supervisor".into())
             .spawn({
                 let (stdin, epoch, pid, quitting, log) =
                     (Arc::clone(&stdin), Arc::clone(&epoch), Arc::clone(&pid), Arc::clone(&quitting), Arc::clone(&log));
-                move || supervise(post, stdin, epoch, pid, quitting, log, resolve)
+                move || supervise(post, stdin, epoch, pid, quitting, log, resolve, limits)
             })
             .ok();
         Engine { stdin, epoch, pid, quitting, supervisor }
@@ -169,6 +180,14 @@ impl Engine {
     }
 }
 
+/// The last lines of stderr for one engine run. A new run starts with an empty ring so the exit
+/// reason always comes from the run that just ended.
+#[derive(Default)]
+struct Log {
+    run: u64,
+    lines: VecDeque<String>,
+}
+
 fn sleep_unless_quitting(duration: Duration, quitting: &AtomicBool) {
     let deadline = Instant::now() + duration;
     while Instant::now() < deadline {
@@ -179,14 +198,16 @@ fn sleep_unless_quitting(duration: Duration, quitting: &AtomicBool) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn supervise(
     post: Poster,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     epoch: Arc<AtomicU64>,
     pid: Arc<AtomicU32>,
     quitting: Arc<AtomicBool>,
-    log: Arc<Mutex<VecDeque<String>>>,
-    resolve: fn() -> Option<PathBuf>,
+    log: Arc<Mutex<Log>>,
+    resolve: impl Fn() -> Option<PathBuf>,
+    limits: Limits,
 ) {
     let mut restarts: VecDeque<Instant> = VecDeque::new();
     let mut reported_missing = false;
@@ -199,23 +220,39 @@ fn supervise(
                 post.post(Msg::EngineMissing);
                 reported_missing = true;
             }
-            sleep_unless_quitting(RESTART_DELAY, &quitting);
+            sleep_unless_quitting(limits.delay, &quitting);
             continue;
         };
         reported_missing = false;
+        let run = {
+            let mut log = log.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            log.run += 1;
+            log.lines.clear();
+            log.run
+        };
         let mut command = Command::new(&path);
         command.arg("--control-stdio").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
-                post.post(Msg::EngineFailed(format!("Could not start {}: {error}", path.display())));
-                sleep_unless_quitting(RESTART_DELAY, &quitting);
+                let reason = format!("Could not start {}: {error}", path.display());
+                match rate_limit(&mut restarts, limits) {
+                    None => {
+                        post.post(Msg::EngineFailed(reason));
+                        sleep_unless_quitting(limits.delay, &quitting);
+                    }
+                    Some(remaining) => {
+                        cool_down(&post, Some(reason), remaining, &quitting);
+                        restarts.clear();
+                    }
+                }
                 continue;
             }
         };
         pid.store(child.id(), Ordering::Relaxed);
         epoch.fetch_add(1, Ordering::Relaxed);
         *stdin.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = child.stdin.take();
+        post.post(Msg::EngineStarting);
         if let Some(stdout) = child.stdout.take() {
             let post = post.clone();
             thread::Builder::new()
@@ -234,7 +271,7 @@ fn supervise(
                 })
                 .ok();
         }
-        if let Some(stderr) = child.stderr.take() {
+        let stderr_reader = child.stderr.take().and_then(|stderr| {
             let log = Arc::clone(&log);
             thread::Builder::new()
                 .name("engine-stderr".into())
@@ -245,34 +282,70 @@ fn supervise(
                             continue;
                         }
                         let mut log = log.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if log.len() == LOG_LINES {
-                            log.pop_front();
+                        if log.run != run {
+                            break;
                         }
-                        log.push_back(line);
+                        if log.lines.len() == LOG_LINES {
+                            log.lines.pop_front();
+                        }
+                        log.lines.push_back(line);
                     }
                 })
-                .ok();
-        }
-        post.post(Msg::EngineStarting);
+                .ok()
+        });
         let code = child.wait().ok().and_then(|status| status.code());
         *stdin.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         pid.store(0, Ordering::Relaxed);
         if quitting.load(Ordering::Relaxed) {
             return;
         }
-        let now = Instant::now();
-        restarts.retain(|at| now.duration_since(*at) < RESTART_WINDOW);
-        let restarting = restarts.len() < RESTART_LIMIT;
-        if restarting {
-            restarts.push_back(now);
+        // The reader drains the pipe just after the child is reaped; give it a moment so the
+        // exit reason comes from this run and not from a half-read ring.
+        if let Some(reader) = stderr_reader {
+            let deadline = Instant::now() + Duration::from_millis(200);
+            while !reader.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            if reader.is_finished() {
+                let _ = reader.join();
+            }
         }
-        let last = log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).back().cloned();
-        post.post(Msg::EngineExited { code, log: last, restarting });
-        if !restarting {
-            post.post(Msg::Note("The engine stopped too often in a minute; it is not restarted.".into()));
+        let last = log.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).lines.back().cloned();
+        post.post(Msg::EngineExited { code, log: last.clone() });
+
+        match rate_limit(&mut restarts, limits) {
+            None => sleep_unless_quitting(limits.delay, &quitting),
+            Some(remaining) => {
+                cool_down(&post, last, remaining, &quitting);
+                restarts.clear();
+            }
+        }
+    }
+}
+
+/// Records one start. `None` means it may start again after the delay; `Some(remaining)` means
+/// the window is full and supervision must wait that long before another attempt.
+fn rate_limit(restarts: &mut VecDeque<Instant>, limits: Limits) -> Option<Duration> {
+    let now = Instant::now();
+    restarts.retain(|at| now.duration_since(*at) < limits.window);
+    if restarts.len() < limits.limit {
+        restarts.push_back(now);
+        return None;
+    }
+    let oldest = *restarts.front().unwrap_or(&now);
+    Some(limits.window.saturating_sub(now.duration_since(oldest)))
+}
+
+/// Posts a one-second countdown until the rate window clears.
+fn cool_down(post: &Poster, reason: Option<String>, mut remaining: Duration, quitting: &AtomicBool) {
+    while !remaining.is_zero() {
+        if quitting.load(Ordering::Relaxed) {
             return;
         }
-        sleep_unless_quitting(RESTART_DELAY, &quitting);
+        post.post(Msg::EngineCooling { retry_in: remaining.as_secs().max(1), reason: reason.clone() });
+        let step = remaining.min(Duration::from_secs(1));
+        sleep_unless_quitting(step, quitting);
+        remaining = remaining.saturating_sub(step);
     }
 }
 
@@ -280,13 +353,29 @@ fn supervise(
 mod tests {
     use super::*;
     use rune::Waker;
+    use std::path::Path;
 
     fn fake_engine() -> Option<PathBuf> {
         Some(std::env::temp_dir().join("sidetab-engine-test.sh"))
     }
 
+    fn unique(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sidetab-engine-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn script(dir: &Path, body: &str) -> PathBuf {
+        let at = dir.join("engine.sh");
+        std::fs::write(&at, format!("#!/bin/sh\n{body}")).expect("write the fake engine");
+        let status = Command::new("chmod").arg("+x").arg(&at).status().expect("chmod");
+        assert!(status.success());
+        at
+    }
+
     fn drain_until(mailbox: &crate::mail::Mailbox, seen: &mut Vec<Msg>, mut done: impl FnMut(&[Msg]) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             seen.extend(mailbox.drain());
             if done(seen) {
@@ -395,5 +484,63 @@ mod tests {
         assert!(read_log(&log).contains("\"cmd\":\"quit\""), "quit is sent on shutdown");
         let _ = std::fs::remove_file(&script);
         let _ = std::fs::remove_file(&log);
+    }
+
+    #[test]
+    fn a_crash_loop_cools_down_for_the_window_then_resumes() {
+        let dir = unique("cooling");
+        let path = script(&dir, "exit 1\n");
+        let limits = Limits { limit: 2, window: Duration::from_millis(500), delay: Duration::from_millis(20) };
+        let waker: Waker = std::sync::Arc::new(|| {});
+        let (mailbox, post) = crate::mail::Mailbox::open(waker);
+        let mut engine = Engine::start_with_limits(post, move || Some(path.clone()), limits);
+
+        let mut seen = Vec::new();
+        drain_until(&mailbox, &mut seen, |seen| seen.iter().any(|m| matches!(m, Msg::EngineCooling { .. })));
+        let cooling_index = seen.iter().position(|m| matches!(m, Msg::EngineCooling { .. })).expect("cooling");
+        let cooling = match &seen[cooling_index] {
+            Msg::EngineCooling { retry_in, .. } => *retry_in,
+            _ => unreachable!(),
+        };
+        assert!(cooling >= 1, "the notice counts the seconds");
+
+        drain_until(&mailbox, &mut seen, |seen| {
+            seen.iter().skip(cooling_index + 1).any(|m| matches!(m, Msg::EngineStarting))
+        });
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_exit_reason_comes_from_the_run_that_just_ended() {
+        let dir = unique("stderr");
+        let counter = dir.join("runs");
+        let body = format!(
+            "runs=0\n[ -f '{}' ] && runs=$(cat '{}')\nruns=$((runs+1))\nprintf '%s' \"$runs\" > '{}'\n\
+             if [ \"$runs\" = \"1\" ]; then echo 'first run failed' >&2; fi\nexit 1\n",
+            counter.display(),
+            counter.display(),
+            counter.display(),
+        );
+        let path = script(&dir, &body);
+        let waker: Waker = std::sync::Arc::new(|| {});
+        let (mailbox, post) = crate::mail::Mailbox::open(waker);
+        let mut engine = Engine::start_with(post, move || Some(path.clone()));
+
+        let mut seen = Vec::new();
+        drain_until(&mailbox, &mut seen, |seen| {
+            seen.iter().filter(|m| matches!(m, Msg::EngineExited { .. })).count() >= 2
+        });
+        let reasons: Vec<Option<String>> = seen
+            .iter()
+            .filter_map(|m| match m {
+                Msg::EngineExited { log, .. } => Some(log.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasons[0].as_deref(), Some("first run failed"));
+        assert_eq!(reasons[1], None, "the second run wrote nothing, so no line from the first run remains");
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

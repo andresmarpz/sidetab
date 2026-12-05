@@ -23,8 +23,12 @@ fn build_setup(s: &mut State, waker: Waker) {
     s.setup(waker);
 }
 
-fn poll(s: &mut State, _seconds: f64, _tx: &mut Tx) -> bool {
-    s.poll()
+fn poll(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
+    let changed = s.poll();
+    if let Some(wait) = s.liveness_wake() {
+        tx.wake_after(wait);
+    }
+    changed
 }
 
 fn on_quit(s: &mut State, _tx: &mut Tx) {
@@ -67,12 +71,17 @@ const SCENES: &[(&str, fn(&mut State))] = &[
     }),
     ("tablet-attached", |s| {
         standby(s);
-        s.tablet = Tablet::Found { model: "TCL TAB A1 Plus".into(), installed: true };
+        s.tablet = Tablet::Found { model: "TCL TAB A1 Plus".into(), installed: true, installing: false };
         s.apk = Some(std::path::PathBuf::from("dist/sidetab.apk"));
     }),
     ("tablet-app-missing", |s| {
         standby(s);
-        s.tablet = Tablet::Found { model: "TCL TAB A1 Plus".into(), installed: false };
+        s.tablet = Tablet::Found { model: "TCL TAB A1 Plus".into(), installed: false, installing: false };
+        s.apk = Some(std::path::PathBuf::from("dist/sidetab.apk"));
+    }),
+    ("tablet-app-installing", |s| {
+        standby(s);
+        s.tablet = Tablet::Found { model: "TCL TAB A1 Plus".into(), installed: false, installing: true };
         s.apk = Some(std::path::PathBuf::from("dist/sidetab.apk"));
     }),
     ("permissions", |s| {
@@ -82,6 +91,14 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         standby(s);
         s.engine = EngineState::Failed("Engine stopped (exit 1): address already in use (port 7878)".into());
     }),
+    ("engine-cooling", |s| {
+        standby(s);
+        s.engine = EngineState::Cooling {
+            retry_in: 42,
+            reason: Some("Engine stopped (exit 1): address already in use (port 7878)".into()),
+        };
+    }),
+    ("engine-silent", |s| s.pretend_engine_silent()),
     ("error", |s| {
         standby(s);
         s.last_error = Some("Engine stopped (exit 1): address already in use (port 7878)".into());

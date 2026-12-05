@@ -153,7 +153,10 @@ fn notice(s: &State, k: &Kit) -> Option<El> {
     if let EngineState::Failed(reason) = &s.engine {
         return Some(notice_row(k, Tone::Bad, reason, None));
     }
-    match &s.tablet {
+    if s.no_engine_response {
+        return Some(notice_row(k, Tone::Warn, "No response from the engine — it may be restarting.", None));
+    }
+    let tablet_notice = match &s.tablet {
         Tablet::Unauthorized => Some(notice_row(
             k,
             Tone::Warn,
@@ -172,6 +175,9 @@ fn notice(s: &State, k: &Kit) -> Option<El> {
             "adb not found — install the Android platform tools, or set ADB.",
             None,
         )),
+        Tablet::Found { installing: true, .. } => {
+            Some(notice_row(k, Tone::Wait, "Installing the tablet app…", None))
+        }
         Tablet::Found { installed: false, .. } if s.apk.is_some() => Some(notice_row(
             k,
             Tone::Warn,
@@ -190,7 +196,8 @@ fn notice(s: &State, k: &Kit) -> Option<El> {
             None,
         )),
         _ => None,
-    }
+    };
+    tablet_notice.or_else(|| s.usb_notice.as_deref().map(|message| notice_row(k, Tone::Warn, message, None)))
 }
 
 fn notice_row(k: &Kit, tone: Tone, message: &str, action: Option<El>) -> El {
@@ -214,7 +221,8 @@ fn notice_row(k: &Kit, tone: Tone, message: &str, action: Option<El>) -> El {
 }
 
 fn tablet_attached(s: &State) -> bool {
-    matches!(s.tablet, Tablet::Found { .. }) && !matches!(s.engine, EngineState::Failed(_) | EngineState::Missing)
+    matches!(s.tablet, Tablet::Found { installed: true, installing: false, .. })
+        && !matches!(s.engine, EngineState::Failed(_) | EngineState::Missing)
 }
 
 fn display_section(s: &State, k: &Kit, hair: f32) -> El {
@@ -364,6 +372,10 @@ fn permission_row(k: &Kit, key: &str, label: &str, detail: &str, pane: &'static 
 }
 
 fn status_copy(s: &State) -> (String, String, Tone) {
+    if let EngineState::Cooling { retry_in, reason } = &s.engine {
+        let detail = reason.clone().unwrap_or_else(|| "It exits right after it starts.".into());
+        return (format!("Engine keeps stopping — retrying in {retry_in}s"), detail, Tone::Warn);
+    }
     if let EngineState::Failed(reason) = &s.engine {
         return (reason_title(reason).to_owned(), "Reopen Sidetab to try again.".into(), Tone::Bad);
     }
@@ -493,7 +505,7 @@ mod tests {
                 state.display = Some(Display { width_pt: 1600.0, height_pt: 1067.0 });
                 state.stats = Some(Stats { fps: 59.7, mbps: 11.2, rtt_ms: 3.8, skipped: 0 });
                 state.permissions = Some(Permissions { screen_recording: true, accessibility: true });
-                state.tablet = Tablet::Found { model: "TCL TAB A1 Plus".into(), installed: true };
+                state.tablet = Tablet::Found { model: "TCL TAB A1 Plus".into(), installed: true, installing: false };
                 state
             },
             crate::build_view,

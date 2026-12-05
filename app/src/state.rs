@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use rune::Waker;
 
@@ -10,6 +11,9 @@ use crate::adb::Adb;
 use crate::engine::{Engine, Event};
 use crate::mail::Mailbox;
 use crate::settings::{BITRATES, FRAME_RATES, Position, Prefer, SCALES, Saver, Settings};
+
+/// How long a connected client may stay silent before the app says the engine is not answering.
+const STATS_SILENCE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
@@ -70,7 +74,7 @@ pub enum Tablet {
     NoDevice,
     Unauthorized,
     Offline,
-    Found { model: String, installed: bool },
+    Found { model: String, installed: bool, installing: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -78,12 +82,14 @@ pub enum EngineState {
     Starting,
     Ready,
     Missing,
+    /// The engine exited too often in a row; supervision waits out the rate window.
+    Cooling { retry_in: u64, reason: Option<String> },
     Failed(String),
 }
 
 impl EngineState {
     fn running(&self) -> bool {
-        !matches!(self, EngineState::Missing | EngineState::Failed(_))
+        matches!(self, EngineState::Starting | EngineState::Ready)
     }
 }
 
@@ -92,8 +98,11 @@ pub enum Msg {
     EngineStarting,
     EngineMissing,
     EngineFailed(String),
-    EngineExited { code: Option<i32>, log: Option<String>, restarting: bool },
+    EngineExited { code: Option<i32>, log: Option<String> },
+    EngineCooling { retry_in: u64, reason: Option<String> },
     Tablet(Tablet),
+    /// A problem with the USB forwarding, or `None` when it recovers.
+    UsbNotice(Option<String>),
     Note(String),
 }
 
@@ -130,8 +139,14 @@ pub struct State {
     pub tablet: Tablet,
     pub last_error: Option<String>,
     pub apk: Option<PathBuf>,
+    /// A problem with the USB forwarding, shown in the status card and cleared on recovery.
+    pub usb_notice: Option<String>,
+    /// A client is connected but its stats stopped arriving.
+    pub no_engine_response: bool,
     backend: Option<Backend>,
     configure_pending: bool,
+    last_stats_at: Option<Instant>,
+    last_apk_check: Option<Instant>,
 }
 
 impl State {
@@ -149,8 +164,12 @@ impl State {
             tablet: Tablet::Unknown,
             last_error: None,
             apk: crate::paths::apk(),
+            usb_notice: None,
+            no_engine_response: false,
             backend: None,
             configure_pending: false,
+            last_stats_at: None,
+            last_apk_check: None,
         };
         if rune::is_headless() {
             state.pretend_connected();
@@ -182,63 +201,97 @@ impl State {
         self.display = Some(Display { width_pt: 1600.0, height_pt: 1067.0 });
         self.stats = Some(Stats { fps: 59.7, mbps: 11.2, rtt_ms: 3.8, skipped: 0 });
         self.permissions = Some(Permissions { screen_recording: true, accessibility: true });
-        self.tablet = Tablet::Found { model: "TCL TAB A1 Plus".into(), installed: true };
+        self.tablet = Tablet::Found { model: "TCL TAB A1 Plus".into(), installed: true, installing: false };
         self.apk = Some(PathBuf::from("dist/sidetab.apk"));
+        self.last_stats_at = Some(Instant::now());
+    }
+
+    /// Headless scene: a connected client whose stats stopped arriving.
+    pub fn pretend_engine_silent(&mut self) {
+        self.last_stats_at = Some(Instant::now() - STATS_SILENCE - Duration::from_millis(10));
+        self.no_engine_response = true;
     }
 
     /// Drains background messages; true when anything visible changed.
     pub fn poll(&mut self) -> bool {
-        let Some(backend) = &self.backend else { return false };
-        let messages = backend.mailbox.drain();
-        if messages.is_empty() {
+        let mut changed = false;
+        if self.backend.is_some() {
+            let messages = self.backend.as_ref().map(|backend| backend.mailbox.drain()).unwrap_or_default();
+            for message in messages {
+                changed |= self.apply(message);
+            }
+            self.sync_connected();
+            if self.configure_pending {
+                self.configure_pending = false;
+                self.configure();
+            }
+        }
+        if self.apk.is_none()
+            && matches!(self.tablet, Tablet::Found { installed: false, .. })
+            && self.last_apk_check.is_none_or(|at| at.elapsed() >= Duration::from_secs(2))
+        {
+            self.last_apk_check = Some(Instant::now());
+            self.apk = crate::paths::apk();
+            changed |= self.apk.is_some();
+        }
+        changed | self.update_liveness()
+    }
+
+    /// Time until the silence notice is due. `Tx::wake_after` with it keeps the window polling
+    /// while stats flow, because a rested window stops asking on its own.
+    pub fn liveness_wake(&self) -> Option<Duration> {
+        if self.client.is_none() || self.no_engine_response {
+            return None;
+        }
+        let elapsed = self.last_stats_at?.elapsed();
+        Some(STATS_SILENCE.saturating_sub(elapsed))
+    }
+
+    /// A connected client that sends no `stats` for a while is reported, but kept.
+    fn update_liveness(&mut self) -> bool {
+        let silent = self.client.is_some() && self.last_stats_at.is_some_and(|at| at.elapsed() >= STATS_SILENCE);
+        if silent == self.no_engine_response {
             return false;
         }
-        let mut changed = false;
-        for message in messages {
-            changed |= self.apply(message);
-        }
-        self.sync_connected();
-        if self.configure_pending {
-            self.configure_pending = false;
-            self.configure();
-        }
-        changed
+        self.no_engine_response = silent;
+        true
     }
 
     fn apply(&mut self, message: Msg) -> bool {
         match message {
             Msg::EngineStarting => {
                 self.engine = EngineState::Starting;
-                self.client = None;
-                self.display = None;
-                self.stats = None;
-                false
+                self.clear_client();
+                true
             }
             Msg::EngineMissing => {
                 self.engine = EngineState::Missing;
-                false
+                true
             }
             Msg::EngineFailed(reason) => {
                 self.engine = EngineState::Failed(reason);
-                false
+                true
             }
-            Msg::EngineExited { code, log, restarting } => {
-                self.client = None;
-                self.display = None;
-                self.stats = None;
-                self.engine = if restarting {
-                    EngineState::Starting
-                } else {
-                    let mut reason = match code {
-                        Some(code) => format!("Engine stopped (exit {code})"),
-                        None => "Engine stopped".to_owned(),
-                    };
-                    if let Some(line) = log {
-                        reason.push_str(": ");
-                        reason.push_str(&line);
-                    }
-                    EngineState::Failed(reason)
+            Msg::EngineCooling { retry_in, reason } => {
+                self.clear_client();
+                self.last_error = None;
+                self.engine = EngineState::Cooling { retry_in, reason };
+                true
+            }
+            Msg::EngineExited { code, log } => {
+                self.clear_client();
+                // Supervision retries, so this is not a failure state; keep the reason in the
+                // footer until the engine is ready again.
+                let mut reason = match code {
+                    Some(code) => format!("Engine stopped (exit {code})"),
+                    None => "Engine stopped".to_owned(),
                 };
+                if let Some(line) = log {
+                    reason.push_str(": ");
+                    reason.push_str(&line);
+                }
+                self.last_error = Some(reason);
+                self.engine = EngineState::Starting;
                 true
             }
             Msg::Note(note) => {
@@ -247,7 +300,18 @@ impl State {
             }
             Msg::Tablet(tablet) => {
                 let changed = self.tablet != tablet;
+                if changed
+                    && matches!(tablet, Tablet::Found { installed: true, .. })
+                    && self.last_error.as_deref().is_some_and(|error| error.starts_with("Could not install the tablet app"))
+                {
+                    self.last_error = None;
+                }
                 self.tablet = tablet;
+                changed
+            }
+            Msg::UsbNotice(notice) => {
+                let changed = self.usb_notice != notice;
+                self.usb_notice = notice;
                 changed
             }
             Msg::Event(event) => {
@@ -255,6 +319,14 @@ impl State {
                 return true;
             }
         }
+    }
+
+    fn clear_client(&mut self) {
+        self.client = None;
+        self.display = None;
+        self.stats = None;
+        self.last_stats_at = None;
+        self.no_engine_response = false;
     }
 
     fn apply_event(&mut self, event: Event) {
@@ -282,10 +354,10 @@ impl State {
                     });
                     self.stats = None;
                     self.last_error = None;
+                    self.last_stats_at = Some(Instant::now());
+                    self.no_engine_response = false;
                 } else {
-                    self.client = None;
-                    self.display = None;
-                    self.stats = None;
+                    self.clear_client();
                     if let Some(reason) = reason
                         && !reason.is_empty()
                         && reason != "disconnected by host"
@@ -300,6 +372,8 @@ impl State {
             }
             Event::Stats { fps, mbps, rtt_ms, skipped, .. } => {
                 self.stats = Some(Stats { fps, mbps, rtt_ms, skipped });
+                self.last_stats_at = Some(Instant::now());
+                self.no_engine_response = false;
             }
             Event::Error { message } => {
                 self.last_error = Some(message);
@@ -407,5 +481,48 @@ impl State {
             backend.engine.shutdown();
         }
         self.settings.save();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_silent_engine_is_reported_without_dropping_the_client() {
+        let mut state = State::new();
+        state.pretend_connected();
+        state.last_stats_at = Some(Instant::now() - STATS_SILENCE - Duration::from_millis(10));
+
+        assert!(state.poll(), "the notice needs a repaint");
+        assert!(state.no_engine_response);
+        assert!(state.client.is_some(), "the client stays connected");
+
+        state.last_stats_at = Some(Instant::now());
+        assert!(state.poll(), "stats came back, so the notice goes away");
+        assert!(!state.no_engine_response);
+    }
+
+    #[test]
+    fn the_silence_notice_arms_a_wake_only_while_stats_are_fresh() {
+        let mut state = State::new();
+        state.client = None;
+        assert!(state.liveness_wake().is_none(), "no client, no timer");
+        state.pretend_connected();
+        let wait = state.liveness_wake().expect("a wake is armed while stats flow");
+        assert!(wait > Duration::from_secs(4) && wait <= STATS_SILENCE, "{wait:?}");
+
+        state.last_stats_at = Some(Instant::now() - STATS_SILENCE - Duration::from_millis(10));
+        assert!(state.poll());
+        assert!(state.liveness_wake().is_none(), "the notice is due, so nothing stays armed");
+    }
+
+    #[test]
+    fn engine_lifecycle_messages_repaint_the_view() {
+        let mut state = State::new();
+        assert!(state.apply(Msg::EngineStarting), "a repaint shows the new status line");
+        assert!(state.apply(Msg::EngineMissing));
+        assert!(state.apply(Msg::EngineFailed("boom".into())));
+        assert!(state.apply(Msg::EngineCooling { retry_in: 3, reason: None }));
     }
 }

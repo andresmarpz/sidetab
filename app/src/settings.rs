@@ -1,7 +1,7 @@
 //! The app's saved display settings.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const SCALES: [f32; 4] = [1.0, 1.25, 1.5, 2.0];
 pub const FRAME_RATES: [u32; 3] = [30, 60, 120];
@@ -98,6 +98,12 @@ fn nearest<T: Copy + PartialOrd>(values: &[T], wanted: T, distance: impl Fn(T, T
         .unwrap_or(wanted)
 }
 
+/// Unique per write, so the background saver and shutdown cannot share one temp file.
+fn next_tmp() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Settings {
     pub fn dir() -> Option<PathBuf> {
         dirs::data_dir().map(|d| d.join("Sidetab"))
@@ -131,11 +137,19 @@ impl Settings {
 
     pub fn save(&self) {
         let Some(dir) = Settings::dir() else { return };
-        let Ok(text) = serde_json::to_string_pretty(self) else { return };
-        if std::fs::create_dir_all(&dir).is_err() {
-            return;
-        }
-        let _ = std::fs::write(dir.join("settings.json"), text + "\n");
+        let _ = Settings::save_in(&dir, self);
+    }
+
+    /// Writes beside the real file and renames it into place, so a crash never leaves a
+    /// half-written settings.json.
+    fn save_in(dir: &Path, settings: &Settings) -> std::io::Result<()> {
+        let Ok(text) = serde_json::to_string_pretty(settings) else {
+            return Err(std::io::Error::other("settings do not serialize"));
+        };
+        std::fs::create_dir_all(dir)?;
+        let tmp = dir.join(format!("settings.json.tmp.{}", next_tmp()));
+        std::fs::write(&tmp, text + "\n")?;
+        std::fs::rename(&tmp, dir.join("settings.json"))
     }
 
     pub fn scale_index(&self) -> usize {
@@ -193,6 +207,7 @@ impl Saver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn saved_settings_take_the_engine_defaults_and_snap_to_values_it_accepts() {
@@ -229,5 +244,34 @@ mod tests {
         let unknown: Settings =
             serde_json::from_str(r#"{"prefer":"crisp","idle_refresh":false}"#).expect("unknown prefer still reads");
         assert_eq!((unknown.prefer, unknown.idle_refresh), (Prefer::Sharpness, false));
+    }
+
+    #[test]
+    fn a_save_replaces_the_file_in_one_step() {
+        let dir = std::env::temp_dir().join(format!("sidetab-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "old\n").expect("seed the file");
+        let readonly = std::fs::metadata(&path).expect("metadata").permissions();
+        let mut readonly = readonly;
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&path, readonly).expect("make it read only");
+
+        let settings = Settings { scale: 1.25, ..Settings::default() };
+        Settings::save_in(&dir, &settings).expect("a writable folder replaces the file in one rename");
+        let saved = std::fs::read_to_string(&path).expect("read back");
+        assert!(saved.contains("\"scale\": 1.25"), "{saved}");
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read the folder")
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .filter(|name| name.starts_with("settings.json.tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no temporary file is left behind: {leftovers:?}");
+
+        let mut writable = std::fs::metadata(&path).expect("metadata").permissions();
+        writable.set_mode(0o644);
+        std::fs::set_permissions(&path, writable).expect("restore");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

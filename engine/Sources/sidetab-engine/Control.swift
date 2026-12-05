@@ -1,16 +1,17 @@
 import Foundation
 
 struct Settings: Equatable {
-    var scale: Double = 1.5
+    var scale: Double = 2.0
     var fps: Int = 60
-    var bitrateMbps: Double = 30
+    var bitrateMbps: Double = 50
     var position: String = "auto"
     var prefer: String = "sharpness"
     var idleRefresh: Bool = true
+    var lossless: Bool = true
 }
 
 enum Command {
-    case configure(scale: Double?, fps: Int?, bitrateMbps: Double?, position: String?, prefer: String?, idleRefresh: Bool?)
+    case configure(scale: Double?, fps: Int?, bitrateMbps: Double?, position: String?, prefer: String?, idleRefresh: Bool?, lossless: Bool?)
     case disconnect
     case quit
 }
@@ -61,7 +62,8 @@ extension Command {
                 bitrateMbps: (object["bitrateMbps"] as? NSNumber)?.doubleValue,
                 position: object["position"] as? String,
                 prefer: object["prefer"] as? String,
-                idleRefresh: object["idleRefresh"] as? Bool
+                idleRefresh: object["idleRefresh"] as? Bool,
+                lossless: object["lossless"] as? Bool
             )
         case "disconnect":
             return .disconnect

@@ -39,11 +39,13 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private let sampleQueue = DispatchQueue(label: "com.andresmarpz.sidetab.capture.samples")
 
     private var stream: SCStream?
+    private var filter: SCContentFilter?
     private var stopped = false
     private var starting = false
     private var startInFlight = false
     private var stopWaiters: [OnceSignal] = []
     private var deadline = Date()
+    private var lastCursorPoint: CGPoint?
 
     init(displayID: CGDirectDisplayID, width: Int, height: Int, fps: Int) {
         self.displayID = displayID
@@ -74,6 +76,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 return
             }
             self.stopped = true
+            self.filter = nil
             if self.startInFlight {
                 self.stopWaiters.append(signal)
                 DispatchQueue.global().asyncAfter(deadline: .now() + 2.5) { signal.fire() }
@@ -118,8 +121,29 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    func captureStill(completion: @escaping (CGImage?, Error?) -> Void) {
+        queue.async {
+            guard !self.stopped, let filter = self.filter else {
+                completion(nil, nil)
+                return
+            }
+            let configuration = SCStreamConfiguration()
+            configuration.width = self.width
+            configuration.height = self.height
+            configuration.pixelFormat = kCVPixelFormatType_32BGRA
+            configuration.showsCursor = true
+            configuration.scalesToFit = true
+            configuration.colorSpaceName = CGColorSpace.sRGB
+            configuration.captureResolution = .best
+            SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) { image, error in
+                completion(image, error)
+            }
+        }
+    }
+
     private func startStream(for display: SCDisplay) {
         let filter = SCContentFilter(display: display, excludingWindows: [])
+        self.filter = filter
         let configuration = SCStreamConfiguration()
         configuration.width = width
         configuration.height = height
@@ -129,6 +153,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         configuration.queueDepth = 5
         configuration.scalesToFit = true
         configuration.colorSpaceName = CGColorSpace.sRGB
+        configuration.captureResolution = .best
 
         do {
             let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
@@ -166,6 +191,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         guard !stopped else { return }
         stopped = true
         stream = nil
+        filter = nil
         finishStopWaiters()
         onError?(message)
     }
@@ -173,11 +199,61 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen else { return }
         guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-              let rawStatus = attachments.first?[.status] as? Int,
+              let first = attachments.first,
+              let rawStatus = first[.status] as? Int,
               SCFrameStatus(rawValue: rawStatus) == .complete,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let dirty = attachments.first?[.dirtyRects].map(Capture.dirtyRects) ?? []
+        var dirty = first[.dirtyRects].map(Capture.dirtyRects) ?? []
+        let pbWidth = CVPixelBufferGetWidth(pixelBuffer)
+        let pbHeight = CVPixelBufferGetHeight(pixelBuffer)
+        if !dirty.isEmpty, pbWidth > 0, pbHeight > 0, (pbWidth != width || pbHeight != height) {
+            let sx = Double(width) / Double(pbWidth)
+            let sy = Double(height) / Double(pbHeight)
+            dirty = dirty.map {
+                CGRect(x: $0.origin.x * sx, y: $0.origin.y * sy, width: $0.width * sx, height: $0.height * sy)
+            }
+        }
+        let cursor = cursorStreamPoint(attachments: first)
+        if !dirty.isEmpty, cursor != lastCursorPoint {
+            if let previous = lastCursorPoint, !dirty.contains(where: { $0.contains(previous) }) {
+                dirty.append(Capture.cursorRect(around: previous))
+            }
+            if let current = cursor, !dirty.contains(where: { $0.contains(current) }) {
+                dirty.append(Capture.cursorRect(around: current))
+            }
+        }
+        lastCursorPoint = cursor
         onFrame?(pixelBuffer, CMSampleBufferGetPresentationTimeStamp(sampleBuffer), dirty)
+    }
+
+    private func cursorStreamPoint(attachments: [SCStreamFrameInfo: Any]) -> CGPoint? {
+        guard let global = CGEvent(source: nil)?.location else { return nil }
+        let bounds = CGDisplayBounds(displayID)
+        guard bounds.width > 0, bounds.height > 0, bounds.contains(global) else { return nil }
+        let nx = (global.x - bounds.minX) / bounds.width
+        let ny = (global.y - bounds.minY) / bounds.height
+        let contentPixels: CGRect
+        if let rectDict = attachments[.contentRect] as? [String: Any],
+           let rect = CGRect(dictionaryRepresentation: rectDict as CFDictionary),
+           rect.width > 0, rect.height > 0 {
+            let scale = (attachments[.scaleFactor] as? NSNumber)?.doubleValue ?? 1.0
+            contentPixels = CGRect(
+                x: rect.minX * scale,
+                y: rect.minY * scale,
+                width: rect.width * scale,
+                height: rect.height * scale
+            )
+        } else {
+            contentPixels = CGRect(x: 0, y: 0, width: width, height: height)
+        }
+        return CGPoint(
+            x: contentPixels.minX + nx * contentPixels.width,
+            y: contentPixels.minY + ny * contentPixels.height
+        )
+    }
+
+    private static func cursorRect(around point: CGPoint) -> CGRect {
+        CGRect(x: point.x - 48, y: point.y - 48, width: 96, height: 96)
     }
 
     private static func dirtyRects(_ value: Any) -> [CGRect] {

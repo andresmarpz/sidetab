@@ -13,6 +13,8 @@ enum Wire {
     static let config: UInt8 = 0x81
     static let frame: UInt8 = 0x82
     static let tile: UInt8 = 0x83
+    static let still: UInt8 = 0x84
+    static let dirty: UInt8 = 0x85
     static let hostPong: UInt8 = 0x86
     static let bye: UInt8 = 0x87
     static let hostPing: UInt8 = 0x88
@@ -119,14 +121,52 @@ final class ClientConnection {
         }
     }
 
-    func sendTiles(_ payloads: [Data]) {
-        guard !payloads.isEmpty else { return }
-        let messages = payloads.map { ClientConnection.frame(type: Wire.tile, payload: $0) }
-        let total = messages.reduce(0) { $0 + $1.count }
+    func sendFrame(_ payload: Data, dirty dirtyPayload: Data? = nil) {
+        let dirtyMessage = dirtyPayload.map { ClientConnection.frame(type: Wire.dirty, payload: $0) }
+        let frameMessage = ClientConnection.frame(type: Wire.frame, payload: payload)
+        let total = (dirtyMessage?.count ?? 0) + frameMessage.count
         queue.async {
             guard self.open, !self.closing else { return }
             self.pendingBytes += total
             self.pendingFrames += 1
+            if let dirtyMessage {
+                self.connection.send(content: dirtyMessage, completion: .contentProcessed { [weak self] error in
+                    guard let self else { return }
+                    self.pendingBytes -= dirtyMessage.count
+                    if let error {
+                        self.notifyClosed("send failed: \(error.localizedDescription)")
+                    }
+                })
+            }
+            self.connection.send(content: frameMessage, completion: .contentProcessed { [weak self] error in
+                guard let self else { return }
+                self.pendingBytes -= frameMessage.count
+                self.pendingFrames -= 1
+                if let error {
+                    self.notifyClosed("send failed: \(error.localizedDescription)")
+                }
+            })
+        }
+    }
+
+    func sendTiles(_ payloads: [Data], dirty dirtyPayload: Data? = nil) {
+        guard !payloads.isEmpty else { return }
+        let dirtyMessage = dirtyPayload.map { ClientConnection.frame(type: Wire.dirty, payload: $0) }
+        let messages = payloads.map { ClientConnection.frame(type: Wire.tile, payload: $0) }
+        let total = (dirtyMessage?.count ?? 0) + messages.reduce(0) { $0 + $1.count }
+        queue.async {
+            guard self.open, !self.closing else { return }
+            self.pendingBytes += total
+            self.pendingFrames += 1
+            if let dirtyMessage {
+                self.connection.send(content: dirtyMessage, completion: .contentProcessed { [weak self] error in
+                    guard let self else { return }
+                    self.pendingBytes -= dirtyMessage.count
+                    if let error {
+                        self.notifyClosed("send failed: \(error.localizedDescription)")
+                    }
+                })
+            }
             for (index, message) in messages.enumerated() {
                 let last = index == messages.count - 1
                 self.connection.send(content: message, completion: .contentProcessed { [weak self] error in

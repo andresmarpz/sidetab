@@ -7,6 +7,7 @@ struct Options {
     var controlStdio = false
     var port: UInt16 = 7878
     var noBonjour = false
+    var serial: UInt32 = 1
     var settings = Settings()
 }
 
@@ -35,7 +36,7 @@ final class Engine {
     }
 
     func start() {
-        log("starting sidetab-engine on port \(options.port), scale \(settings.scale), \(settings.fps) fps, \(settings.bitrateMbps) Mbps, position \(settings.position)")
+        log("starting sidetab-engine on port \(options.port), serial \(options.serial), scale \(settings.scale), \(settings.fps) fps, \(settings.bitrateMbps) Mbps, position \(settings.position), lossless \(settings.lossless)")
         installSignalHandlers()
 
         if options.controlStdio {
@@ -106,14 +107,15 @@ final class Engine {
 
     private func handle(command: Command) {
         switch command {
-        case .configure(let scale, let fps, let bitrateMbps, let position, let prefer, let idleRefresh):
+        case .configure(let scale, let fps, let bitrateMbps, let position, let prefer, let idleRefresh, let lossless):
             applyConfiguration(
                 scale: scale,
                 fps: fps,
                 bitrateMbps: bitrateMbps,
                 position: position,
                 prefer: prefer,
-                idleRefresh: idleRefresh
+                idleRefresh: idleRefresh,
+                lossless: lossless
             )
         case .disconnect:
             log("disconnect requested")
@@ -130,7 +132,8 @@ final class Engine {
         bitrateMbps: Double?,
         position: String?,
         prefer: String?,
-        idleRefresh: Bool?
+        idleRefresh: Bool?,
+        lossless: Bool?
     ) {
         let old = settings
         if let scale, scale >= 1, scale <= 4 {
@@ -157,8 +160,11 @@ final class Engine {
         if let idleRefresh {
             settings.idleRefresh = idleRefresh
         }
+        if let lossless {
+            settings.lossless = lossless
+        }
         guard settings != old else { return }
-        log("configure: scale \(settings.scale), \(settings.fps) fps, \(settings.bitrateMbps) Mbps, position \(settings.position), prefer \(settings.prefer), idleRefresh \(settings.idleRefresh)")
+        log("configure: scale \(settings.scale), \(settings.fps) fps, \(settings.bitrateMbps) Mbps, position \(settings.position), prefer \(settings.prefer), idleRefresh \(settings.idleRefresh), lossless \(settings.lossless)")
 
         let rebuild = settings.scale != old.scale
             || settings.fps != old.fps
@@ -220,6 +226,7 @@ final class Engine {
             hello: hello,
             settings: settings,
             hostName: hostName,
+            serial: options.serial,
             emit: { [weak self] event in self?.emit(event) },
             onScaleChanged: { [weak self] scale in
                 DispatchQueue.main.async { self?.settings.scale = scale }
@@ -359,6 +366,8 @@ private func parseOptions(_ arguments: [String]) -> Options {
             options.noBonjour = true
         case "--port":
             if let value = nextValue(), let port = UInt16(value) { options.port = port }
+        case "--serial":
+            if let value = nextValue(), let serial = UInt32(value) { options.serial = serial }
         case "--scale":
             if let value = nextValue(), let scale = Double(value), scale >= 1, scale <= 4 {
                 options.settings.scale = scale
@@ -379,6 +388,8 @@ private func parseOptions(_ arguments: [String]) -> Options {
             }
         case "--no-idle-refresh":
             options.settings.idleRefresh = false
+        case "--no-lossless":
+            options.settings.lossless = false
         default:
             break
         }

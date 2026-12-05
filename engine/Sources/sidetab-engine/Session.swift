@@ -32,6 +32,7 @@ struct Hello {
     let maxFps: Int
     let decoder: String?
     let modes: [StreamMode]
+    let supportsPngStills: Bool
 
     private static let maxDimension = 16_384
 
@@ -90,6 +91,8 @@ struct Hello {
             return lhs.widthPx > rhs.widthPx
         }
 
+        let stills = (object["stills"] as? [String]) ?? []
+
         return Hello(
             device: device,
             widthPx: landscapeWidth & ~1,
@@ -97,7 +100,8 @@ struct Hello {
             densityDpi: dpi,
             maxFps: maxFps,
             decoder: decoder,
-            modes: modes
+            modes: modes,
+            supportsPngStills: stills.contains("png")
         )
     }
 
@@ -124,10 +128,12 @@ final class Session {
     private(set) var streamFps: Int
 
     private let hostName: String
+    private let serial: UInt32
     // One queue serializes virtual display teardown before a new client creates its display.
     private static let sharedQueue = DispatchQueue(label: "com.andresmarpz.sidetab.session")
     private let queue = Session.sharedQueue
     private let inputQueue = DispatchQueue(label: "com.andresmarpz.sidetab.input")
+    private let stillEncodeQueue = DispatchQueue(label: "com.andresmarpz.sidetab.stills", qos: .userInitiated, attributes: .concurrent)
     private let emitEvent: ([String: Any]) -> Void
     private let onScaleChanged: (Double) -> Void
     private let onStreamChanged: (StreamMode, Int) -> Void
@@ -150,6 +156,14 @@ final class Session {
     private var timer: DispatchSourceTimer?
     private var idleTimer: DispatchSourceTimer?
     private var retryTimer: DispatchSourceTimer?
+    private var stillTimer: DispatchSourceTimer?
+    private var stillTracker: StillTracker?
+    private var pendingDirtyBlocks: BlockMask?
+    private var untiledPendingDirty: [UInt64: BlockMask] = [:]
+    private var stillInFlight = false
+    private var stillGeneration: UInt64 = 0
+    private var hasSentVideoFrame = false
+    private var loggedStillCaptureError = false
 
     private var started = false
     private var stopped = false
@@ -200,6 +214,7 @@ final class Session {
         let mask: UInt8
         let keyframe: Bool
         let started: Double
+        let dirtyBlocks: BlockMask?
         var tiles: [Int: (data: Data, keyframe: Bool)] = [:]
 
         var expected: Int { mask.nonzeroBitCount }
@@ -207,6 +222,11 @@ final class Session {
     }
 
     private var tiled: Bool { streamMode.tiled }
+    private var maxAllowedFrameQP: Int {
+        if settings.bitrateMbps >= 40 { return 36 }
+        if settings.bitrateMbps >= 20 { return 38 }
+        return 40
+    }
 
     private var isCancelling: Bool {
         stateLock.lock()
@@ -226,6 +246,7 @@ final class Session {
         hello: Hello,
         settings: Settings,
         hostName: String,
+        serial: UInt32 = 1,
         emit: @escaping ([String: Any]) -> Void,
         onScaleChanged: @escaping (Double) -> Void,
         onStreamChanged: @escaping (StreamMode, Int) -> Void,
@@ -235,6 +256,7 @@ final class Session {
         self.hello = hello
         self.settings = settings
         self.hostName = hostName
+        self.serial = serial
         self.emitEvent = emit
         self.onScaleChanged = onScaleChanged
         self.onStreamChanged = onStreamChanged
@@ -273,6 +295,9 @@ final class Session {
             }
             if scaleChanged {
                 self.selectDisplayScale(newSettings.scale)
+            }
+            if newSettings.lossless != oldSettings.lossless {
+                self.handleLosslessToggled(enabled: newSettings.lossless)
             }
             if positionChanged || (scaleChanged && newSettings.position != "auto") {
                 self.logMessage("moving display \(newSettings.position)")
@@ -368,6 +393,13 @@ final class Session {
         logMessage("stopping (\(reason ?? "no reason"), bye \(sendBye))")
         cancelIdleRefresh()
         cancelCongestionRetry()
+        stopStillTimer()
+        stillGeneration &+= 1
+        stillInFlight = false
+        stillTracker = nil
+        pendingDirtyBlocks = nil
+        untiledPendingDirty.removeAll()
+        hasSentVideoFrame = false
         timer?.cancel()
         timer = nil
         clearLatestFrame()
@@ -427,7 +459,8 @@ final class Session {
             pixelHeight: hello.heightPx,
             dpi: hello.densityDpi,
             scale: settings.scale,
-            fps: streamFps
+            fps: streamFps,
+            serial: serial
         )
         display.onModeChanged = { [weak self] in
             self?.queue.async { self?.pollDisplayMode() }
@@ -513,7 +546,8 @@ final class Session {
                     fps: streamFps,
                     bitrateMbps: tileBitrate,
                     queue: queue,
-                    highQualityBitrateMbps: tileHighQuality
+                    highQualityBitrateMbps: tileHighQuality,
+                    maxAllowedFrameQP: maxAllowedFrameQP
                 ) else {
                     encoders.forEach { $0.invalidate() }
                     fail("the H.264 encoder for tile \(index) could not be created")
@@ -540,7 +574,8 @@ final class Session {
                 height: streamHeight,
                 fps: streamFps,
                 bitrateMbps: settings.bitrateMbps,
-                queue: queue
+                queue: queue,
+                maxAllowedFrameQP: maxAllowedFrameQP
             ) else {
                 fail("the H.264 encoder could not be created")
                 return
@@ -565,9 +600,24 @@ final class Session {
             return
         }
 
+        let tracker = StillTracker(
+            widthPx: streamWidth,
+            heightPx: streamHeight,
+            isLoopback: client.isLoopback,
+            now: CACurrentMediaTime()
+        )
+        stillTracker = tracker
+        pendingDirtyBlocks = tracker.emptyMask()
+        untiledPendingDirty.removeAll()
+        stillInFlight = false
+        stillGeneration &+= 1
+        hasSentVideoFrame = false
+        loggedStillCaptureError = false
+
         sendConfig()
         startCapture(display)
         startTimer()
+        startStillTimer()
         if tiled {
             log("streaming \(streamWidth)x\(streamHeight) at \(streamFps) fps in \(streamMode.tilesX)x\(streamMode.tilesY) tiles of \(cutter?.tileWidth ?? 0)x\(cutter?.tileHeight ?? 0) (\(settings.fps) requested, \(settings.prefer)), scale \(settings.scale), \(settings.bitrateMbps) Mbps, display \(hello.widthPx)x\(hello.heightPx)")
         } else {
@@ -638,9 +688,9 @@ final class Session {
         skippedFrames += dropped
         guard let frame, !stopped, self.capture === frame.capture else { return }
         if tiled {
-            handleTiledFrame(frame.buffer, pts: frame.pts, dirty: frame.unknownDirty ? [] : frame.dirty)
+            handleTiledFrame(frame.buffer, pts: frame.pts, dirty: frame.dirty, unknownDirty: frame.unknownDirty)
         } else {
-            handleFrame(frame.buffer, pts: frame.pts)
+            handleFrame(frame.buffer, pts: frame.pts, dirty: frame.dirty, unknownDirty: frame.unknownDirty)
         }
     }
 
@@ -648,6 +698,13 @@ final class Session {
         pipelineGeneration &+= 1
         cancelIdleRefresh()
         cancelCongestionRetry()
+        stopStillTimer()
+        stillGeneration &+= 1
+        stillInFlight = false
+        stillTracker = nil
+        pendingDirtyBlocks = nil
+        untiledPendingDirty.removeAll()
+        hasSentVideoFrame = false
         timer?.cancel()
         timer = nil
         clearLatestFrame()
@@ -701,8 +758,23 @@ final class Session {
         return (CMTime(value: Int64(micros), timescale: 1_000_000), micros)
     }
 
-    private func handleFrame(_ buffer: CVPixelBuffer, pts: CMTime) {
+    private func recordDirtyBlocks(_ dirty: [CGRect], unknown: Bool, now: Double) {
+        guard let tracker = stillTracker else { return }
+        let mask = tracker.mask(forDirtyRects: dirty, unknown: unknown)
+        tracker.markDirty(mask, now: now)
+        pendingDirtyBlocks?.formUnion(mask)
+    }
+
+    private func takePendingDirtyBlocks() -> BlockMask? {
+        guard let pending = pendingDirtyBlocks, !pending.isEmpty else { return nil }
+        pendingDirtyBlocks = stillTracker?.emptyMask()
+        return pending
+    }
+
+    private func handleFrame(_ buffer: CVPixelBuffer, pts: CMTime, dirty: [CGRect], unknownDirty: Bool) {
         guard !stopped, let encoder else { return }
+        let now = CACurrentMediaTime()
+        recordDirtyBlocks(dirty, unknown: unknownDirty, now: now)
         lastBuffer = buffer
         lastPTS = pts
         let backlog = client.backlog()
@@ -718,7 +790,10 @@ final class Session {
         forceKeyframe = false
         let submitted = nextPts(pts)
         lastPTS = submitted.cmTime
-        untiledEncodeStarts[submitted.micros] = CACurrentMediaTime()
+        if let dirtyForFrame = takePendingDirtyBlocks() {
+            untiledPendingDirty[submitted.micros] = dirtyForFrame
+        }
+        untiledEncodeStarts[submitted.micros] = now
         untiledInFlight += 1
 
         stillSent = false
@@ -729,9 +804,11 @@ final class Session {
         encoder.encode(buffer, pts: submitted.cmTime, forceKeyframe: force)
     }
 
-    private func handleTiledFrame(_ buffer: CVPixelBuffer, pts: CMTime, dirty: [CGRect]) {
+    private func handleTiledFrame(_ buffer: CVPixelBuffer, pts: CMTime, dirty: [CGRect], unknownDirty: Bool) {
         guard !stopped, let cutter else { return }
-        let dirtyMask = cutter.mask(forDirtyRects: dirty)
+        let now = CACurrentMediaTime()
+        recordDirtyBlocks(dirty, unknown: unknownDirty, now: now)
+        let dirtyMask = cutter.mask(forDirtyRects: unknownDirty ? [] : dirty)
         lastBuffer = buffer
         lastPTS = pts
         let backlog = client.backlog()
@@ -751,7 +828,6 @@ final class Session {
             return
         }
         cancelCongestionRetry()
-        let now = CACurrentMediaTime()
         var force = forceKeyframe
         if !force, now - lastFullSetAt > 10 {
             force = true
@@ -763,12 +839,16 @@ final class Session {
         idleRetries = 0
         frameSequence &+= 1
         scheduleIdleRefresh()
-        guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: force, highQuality: false, mask: mask) else {
+        let dirtyForSet = (pendingDirtyBlocks?.isEmpty == false) ? pendingDirtyBlocks : nil
+        guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: force, highQuality: false, mask: mask, dirtyBlocks: dirtyForSet) else {
             forceKeyframe = true
             pendingDirtyMask |= mask
             deferredFramePending = true
             scheduleCongestionRetry()
             return
+        }
+        if dirtyForSet != nil {
+            pendingDirtyBlocks = stillTracker?.emptyMask()
         }
         forceKeyframe = false
         deferredFramePending = false
@@ -785,13 +865,14 @@ final class Session {
         ptsMicros: UInt64,
         keyframe: Bool,
         highQuality: Bool,
-        mask: UInt8
+        mask: UInt8,
+        dirtyBlocks: BlockMask?
     ) -> Bool {
         guard let cutter, tileEncoders.count == cutter.tileCount else { return false }
         guard let copies = cutter.cut(buffer, mask: mask), copies.count == mask.nonzeroBitCount else {
             return false
         }
-        pendingSets.append(PendingSet(ptsMicros: ptsMicros, mask: mask, keyframe: keyframe, started: CACurrentMediaTime()))
+        pendingSets.append(PendingSet(ptsMicros: ptsMicros, mask: mask, keyframe: keyframe, started: CACurrentMediaTime(), dirtyBlocks: dirtyBlocks))
         DispatchQueue.concurrentPerform(iterations: copies.count) { position in
             let (index, tileBuffer) = copies[position]
             tileEncoders[index].encode(tileBuffer, pts: pts, forceKeyframe: keyframe, highQuality: highQuality)
@@ -825,6 +906,9 @@ final class Session {
         guard !stopped else { return }
         if untiledInFlight > 0 { untiledInFlight -= 1 }
         untiledEncodeStarts.removeValue(forKey: ptsMicros)
+        if let dropped = untiledPendingDirty.removeValue(forKey: ptsMicros) {
+            pendingDirtyBlocks?.formUnion(dropped)
+        }
         forceKeyframe = true
         if lastBuffer != nil {
             deferredFramePending = true
@@ -837,6 +921,11 @@ final class Session {
         var endIndex = startIndex + 1
         while endIndex < pendingSets.count, !pendingSets[endIndex].keyframe {
             endIndex += 1
+        }
+        for set in pendingSets[startIndex..<endIndex] {
+            if let dropped = set.dirtyBlocks {
+                pendingDirtyBlocks?.formUnion(dropped)
+            }
         }
         let droppedCount = endIndex - startIndex
         pendingSets.removeSubrange(startIndex..<endIndex)
@@ -866,9 +955,18 @@ final class Session {
             bytes += tile.data.count
         }
         guard !payloads.isEmpty else { return }
-        client.sendTiles(payloads)
+        var dirtyPayload: Data?
+        if hello.supportsPngStills,
+           let tracker = stillTracker,
+           let dirtyBlocks = set.dirtyBlocks,
+           let rects = tracker.consumeDirtyForSend(dirtyBlocks),
+           !rects.isEmpty {
+            dirtyPayload = StillTracker.dirtyPayload(ptsMicros: set.ptsMicros, rects: rects)
+        }
+        client.sendTiles(payloads, dirty: dirtyPayload)
+        hasSentVideoFrame = true
         framesSent += 1
-        bytesSent += bytes
+        bytesSent += bytes + (dirtyPayload?.count ?? 0)
         encodeMsTotal += (CACurrentMediaTime() - set.started) * 1000
         encodeCount += 1
     }
@@ -889,10 +987,19 @@ final class Session {
         withUnsafeBytes(of: &pts) { payload.append(contentsOf: $0) }
         payload.append(keyframe ? 0x01 : 0x00)
         payload.append(data)
-        client.send(type: Wire.frame, payload: payload, countAsFrame: true)
+        var dirtyPayload: Data?
+        if let dirtyBlocks = untiledPendingDirty.removeValue(forKey: ptsMicros),
+           hello.supportsPngStills,
+           let tracker = stillTracker,
+           let rects = tracker.consumeDirtyForSend(dirtyBlocks),
+           !rects.isEmpty {
+            dirtyPayload = StillTracker.dirtyPayload(ptsMicros: ptsMicros, rects: rects)
+        }
+        client.sendFrame(payload, dirty: dirtyPayload)
+        hasSentVideoFrame = true
 
         framesSent += 1
-        bytesSent += data.count
+        bytesSent += data.count + (dirtyPayload?.count ?? 0)
         if let started = untiledEncodeStarts.removeValue(forKey: ptsMicros) {
             encodeMsTotal += (CACurrentMediaTime() - started) * 1000
             encodeCount += 1
@@ -914,9 +1021,13 @@ final class Session {
             }
             let submitted = nextPts(lastPTS)
             lastPTS = submitted.cmTime
-            guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: true, highQuality: false, mask: cutter.fullMask) else {
+            let dirtyForSet = (pendingDirtyBlocks?.isEmpty == false) ? pendingDirtyBlocks : nil
+            guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: true, highQuality: false, mask: cutter.fullMask, dirtyBlocks: dirtyForSet) else {
                 scheduleCongestionRetry()
                 return
+            }
+            if dirtyForSet != nil {
+                pendingDirtyBlocks = stillTracker?.emptyMask()
             }
             forceKeyframe = false
             deferredFramePending = false
@@ -930,6 +1041,9 @@ final class Session {
             }
             let submitted = nextPts(lastPTS)
             lastPTS = submitted.cmTime
+            if let dirtyForFrame = takePendingDirtyBlocks() {
+                untiledPendingDirty[submitted.micros] = dirtyForFrame
+            }
             untiledEncodeStarts[submitted.micros] = CACurrentMediaTime()
             untiledInFlight += 1
             forceKeyframe = false
@@ -979,9 +1093,13 @@ final class Session {
             let mask = pendingDirtyMask == 0 ? cutter.fullMask : pendingDirtyMask
             let submitted = nextPts(lastPTS)
             lastPTS = submitted.cmTime
-            guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: false, highQuality: false, mask: mask) else {
+            let dirtyForSet = (pendingDirtyBlocks?.isEmpty == false) ? pendingDirtyBlocks : nil
+            guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: false, highQuality: false, mask: mask, dirtyBlocks: dirtyForSet) else {
                 scheduleCongestionRetry()
                 return
+            }
+            if dirtyForSet != nil {
+                pendingDirtyBlocks = stillTracker?.emptyMask()
             }
             deferredFramePending = false
             pendingDirtyMask = 0
@@ -996,6 +1114,9 @@ final class Session {
             }
             let submitted = nextPts(lastPTS)
             lastPTS = submitted.cmTime
+            if let dirtyForFrame = takePendingDirtyBlocks() {
+                untiledPendingDirty[submitted.micros] = dirtyForFrame
+            }
             untiledEncodeStarts[submitted.micros] = CACurrentMediaTime()
             untiledInFlight += 1
             deferredFramePending = false
@@ -1063,6 +1184,13 @@ final class Session {
         lastPTS = .invalid
         stillSent = false
         idleRetries = 0
+        stillGeneration &+= 1
+        stillInFlight = false
+        untiledPendingDirty.removeAll()
+        if let tracker = stillTracker {
+            let all = tracker.markAllDirty(now: CACurrentMediaTime())
+            pendingDirtyBlocks?.formUnion(all)
+        }
         startCapture(display)
     }
 
@@ -1112,6 +1240,10 @@ final class Session {
     private func sendIdleRefresh() {
         guard !stopped, settings.idleRefresh, !stillSent, let buffer = lastBuffer else { return }
         guard lastPTS.isValid else { return }
+        if deferredFramePending {
+            retryIdleRefresh()
+            return
+        }
         let backlog = client.backlog()
         if backlog.frames > 2 || backlog.bytes > 1_500_000 {
             retryIdleRefresh()
@@ -1126,7 +1258,7 @@ final class Session {
             }
             let submitted = nextPts(lastPTS)
             lastPTS = submitted.cmTime
-            guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: true, highQuality: true, mask: cutter.fullMask) else {
+            guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: true, highQuality: true, mask: cutter.fullMask, dirtyBlocks: nil) else {
                 retryIdleRefresh()
                 return
             }
@@ -1149,6 +1281,152 @@ final class Session {
             forceKeyframe = false
             deferredFramePending = false
             encoder.encode(buffer, pts: submitted.cmTime, forceKeyframe: true, highQuality: true)
+        }
+    }
+
+    // MARK: - Lossless stills
+
+    private func handleLosslessToggled(enabled: Bool) {
+        if enabled {
+            guard hello.supportsPngStills else { return }
+            if let tracker = stillTracker, hasSentVideoFrame {
+                tracker.touchAllQuietStart(now: CACurrentMediaTime())
+            }
+            startStillTimer()
+            return
+        }
+        stopStillTimer()
+        stillGeneration &+= 1
+        stillInFlight = false
+        guard let tracker = stillTracker, tracker.settledCount > 0 else { return }
+        pendingDirtyBlocks?.formUnion(tracker.settledMask())
+        if lastBuffer != nil {
+            deferredFramePending = true
+            runCongestionRetry()
+        }
+    }
+
+    private func startStillTimer() {
+        stopStillTimer()
+        guard hello.supportsPngStills, settings.lossless else { return }
+        let generation = pipelineGeneration
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50), leeway: .milliseconds(10))
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.stopped, self.pipelineGeneration == generation else { return }
+            self.stillTick()
+        }
+        timer.resume()
+        stillTimer = timer
+    }
+
+    private func stopStillTimer() {
+        stillTimer?.cancel()
+        stillTimer = nil
+    }
+
+    private func hasPendingLatestFrame() -> Bool {
+        frameLock.lock()
+        let pending = latestFrame != nil
+        frameLock.unlock()
+        return pending
+    }
+
+    private func stillTick() {
+        guard !stopped, hello.supportsPngStills, settings.lossless, !stillInFlight,
+              hasSentVideoFrame, !deferredFramePending,
+              let tracker = stillTracker, let capture else { return }
+        if activePixelWidth > 0, activePixelHeight > 0,
+           (activePixelWidth < streamMode.widthPx || activePixelHeight < streamMode.heightPx) {
+            return
+        }
+        if hasPendingLatestFrame() {
+            drainLatestFrame()
+            guard !stopped, !deferredFramePending else { return }
+        }
+        let backlog = client.backlog()
+        let maxStartBacklog = client.isLoopback ? 512_000 : 256_000
+        guard backlog.frames <= 1, backlog.bytes <= maxStartBacklog else { return }
+        let now = CACurrentMediaTime()
+        guard tracker.hasBudget(now: now) else { return }
+        guard let batch = tracker.readyRects(now: now, quietSeconds: 0.2) else { return }
+
+        let hostNow = Encoder.ptsMicros(from: CMClockGetTime(CMClockGetHostTimeClock()))
+        let stillPts = max(hostNow, lastSubmittedPtsMicros + 1)
+        let generation = pipelineGeneration
+        let sGen = stillGeneration
+        let targetWidth = streamMode.widthPx
+        let targetHeight = streamMode.heightPx
+        stillInFlight = true
+
+        capture.captureStill { [weak self] image, error in
+            guard let self else { return }
+            guard let image else {
+                self.queue.async {
+                    guard self.pipelineGeneration == generation, self.stillGeneration == sGen else { return }
+                    self.stillInFlight = false
+                    if let error, !self.loggedStillCaptureError {
+                        self.loggedStillCaptureError = true
+                        self.logMessage("still capture failed: \(error.localizedDescription)")
+                    }
+                }
+                return
+            }
+            guard image.width == targetWidth, image.height == targetHeight else {
+                self.queue.async {
+                    guard self.pipelineGeneration == generation, self.stillGeneration == sGen else { return }
+                    self.stillInFlight = false
+                    if !self.loggedStillCaptureError {
+                        self.loggedStillCaptureError = true
+                        self.logMessage("still capture size \(image.width)x\(image.height) != stream \(targetWidth)x\(targetHeight)")
+                    }
+                }
+                return
+            }
+            self.stillEncodeQueue.async {
+                let encoded = StillTracker.encodePNGs(image: image, rects: batch.rects)
+                self.queue.async {
+                    self.handleStillEncoded(
+                        encoded,
+                        ptsMicros: stillPts,
+                        snapshotEpoch: batch.snapshotEpoch,
+                        generation: generation,
+                        stillGeneration: sGen
+                    )
+                }
+            }
+        }
+    }
+
+    private func handleStillEncoded(
+        _ encoded: [(rect: BlockRect, png: Data)],
+        ptsMicros: UInt64,
+        snapshotEpoch: UInt64,
+        generation: UInt64,
+        stillGeneration sGen: UInt64
+    ) {
+        guard !stopped, pipelineGeneration == generation, stillGeneration == sGen else { return }
+        stillInFlight = false
+        guard hello.supportsPngStills, settings.lossless, let tracker = stillTracker else { return }
+        if hasPendingLatestFrame() {
+            drainLatestFrame()
+            guard !stopped, pipelineGeneration == generation, stillGeneration == sGen else { return }
+        }
+        let maxBurstBacklog = client.isLoopback ? 2_000_000 : 512_000
+        for item in encoded {
+            guard tracker.canSendRect(item.rect, snapshotEpoch: snapshotEpoch) else { continue }
+            let backlog = client.backlog()
+            let payload = StillTracker.stillPayload(ptsMicros: ptsMicros, rect: item.rect, png: item.png)
+            let wireBytes = payload.count + 5
+            guard backlog.frames <= 1,
+                  (backlog.bytes == 0 || backlog.bytes + wireBytes <= maxBurstBacklog) else { break }
+            guard tracker.consumeBudget(bytes: wireBytes, now: CACurrentMediaTime()) else { break }
+            client.send(type: Wire.still, payload: payload)
+            if ptsMicros > lastSubmittedPtsMicros {
+                lastSubmittedPtsMicros = ptsMicros
+            }
+            tracker.markSettled(item.rect)
+            bytesSent += payload.count
         }
     }
 

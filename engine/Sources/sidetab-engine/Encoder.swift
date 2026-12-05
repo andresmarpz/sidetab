@@ -17,7 +17,18 @@ final class Encoder {
     private var invalidated = false
     private var bitrateRaised = false
 
-    init?(width: Int, height: Int, fps: Int, bitrateMbps: Double, queue: DispatchQueue, highQualityBitrateMbps: Double? = nil) {
+    private static let qpLogLock = NSLock()
+    private static var loggedMaxQPUnsupported = false
+
+    init?(
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateMbps: Double,
+        queue: DispatchQueue,
+        highQualityBitrateMbps: Double? = nil,
+        maxAllowedFrameQP: Int? = nil
+    ) {
         self.queue = queue
         self.normalBitrate = max(1, Int((bitrateMbps * 1_000_000).rounded()))
         let highBits = highQualityBitrateMbps.map { $0 * 1_000_000 }
@@ -80,7 +91,27 @@ final class Encoder {
                 log("encoder: property \(key) not accepted (\(result))")
             }
         }
+        if let maxAllowedFrameQP {
+            let result = VTSessionSetProperty(
+                session,
+                key: kVTCompressionPropertyKey_MaxAllowedFrameQP,
+                value: NSNumber(value: maxAllowedFrameQP)
+            )
+            if result != noErr {
+                Encoder.logMaxQPUnsupportedOnce(status: result)
+            }
+        }
         VTCompressionSessionPrepareToEncodeFrames(session)
+    }
+
+    private static func logMaxQPUnsupportedOnce(status: OSStatus) {
+        qpLogLock.lock()
+        let shouldLog = !loggedMaxQPUnsupported
+        loggedMaxQPUnsupported = true
+        qpLogLock.unlock()
+        if shouldLog {
+            log("encoder: kVTCompressionPropertyKey_MaxAllowedFrameQP not supported (\(status))")
+        }
     }
 
     static func ptsMicros(from pts: CMTime) -> UInt64 {

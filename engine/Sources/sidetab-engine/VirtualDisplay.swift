@@ -23,6 +23,7 @@ final class VirtualDisplay {
     let configuredScale: Double
     private let dpi: Double
     private let fps: Int
+    private let serial: UInt32
 
     /// Called on the main queue when macOS reports a mode change for this display.
     var onModeChanged: (() -> Void)?
@@ -56,12 +57,13 @@ final class VirtualDisplay {
         live?.destroy()
     }
 
-    init(pixelWidth: Int, pixelHeight: Int, dpi: Double, scale: Double, fps: Int) {
+    init(pixelWidth: Int, pixelHeight: Int, dpi: Double, scale: Double, fps: Int, serial: UInt32 = 1) {
         self.pixelWidth = pixelWidth
         self.pixelHeight = pixelHeight
         self.dpi = dpi > 1 ? dpi : 240
         self.configuredScale = max(1, scale)
         self.fps = max(1, fps)
+        self.serial = serial
     }
 
     func create() -> Bool {
@@ -74,7 +76,7 @@ final class VirtualDisplay {
         descriptor.name = "Sidetab"
         descriptor.vendorID = 0x5354
         descriptor.productID = 0x7462
-        descriptor.serialNum = 0x0001
+        descriptor.serialNum = serial
         descriptor.queue = .main
         descriptor.sizeInMillimeters = CGSize(
             width: CGFloat(pixelWidth) / CGFloat(dpi) * 25.4,

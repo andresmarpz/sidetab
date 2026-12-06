@@ -1041,6 +1041,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     private fun handleDebugIntent(intent: Intent?, initial: Boolean) {
         if (intent == null) return
         if (intent.hasExtra(EXTRA_COMPOSE)) composeTiles = intent.getBooleanExtra(EXTRA_COMPOSE, true)
+        if (intent.hasExtra(EXTRA_USB)) manager?.setUsbEnabled(intent.getBooleanExtra(EXTRA_USB, true))
         if (intent.getBooleanExtra("cryptoBench", false)) {
             Thread {
                 Log.i(TAG, Crypto.benchmark())
@@ -1168,6 +1169,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         const val PREF_TILING = "tiling"
         const val EXTRA_TILING = "tiling"
         const val EXTRA_COMPOSE = "compose"
+        const val EXTRA_USB = "usb"
         const val EXTRA_FORCE_TILES = "forceTiles"
         const val PREFS = "sidetab"
         const val KEYFRAME_MIN_MS = 250L

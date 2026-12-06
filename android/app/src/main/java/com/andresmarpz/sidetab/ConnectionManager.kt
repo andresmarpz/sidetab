@@ -436,6 +436,16 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         }
     }
 
+    /** Debug: when false, USB (adb reverse) is not dialed, so a run can measure Wi-Fi. */
+    @Volatile private var usbEnabled = true
+
+    fun setUsbEnabled(enabled: Boolean) {
+        usbEnabled = enabled
+        if (enabled) return
+        val usb = synchronized(lock) { sessions.values.filter { it.endpoint.transport == "usb" } }
+        for (session in usb) session.closeSocket()
+    }
+
     private fun reconcile(gen: Long) {
         if (device == null || !current(gen)) return
         val now = SystemClock.uptimeMillis()
@@ -444,7 +454,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
             usbBusy = attempts.containsKey(USB_KEY) ||
                 sessions.values.any { it.endpoint.transport == "usb" }
         }
-        if (!usbBusy && now >= usbRetryAt) {
+        if (usbEnabled && !usbBusy && now >= usbRetryAt) {
             startSession(
                 Candidate(USB_KEY, "usb", LOOPBACK, PORT, null, null, null, null),
                 Purpose.USB,

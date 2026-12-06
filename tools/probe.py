@@ -566,7 +566,7 @@ def connect_and_handshake(host, port, store, client_name, allow_new_host=False,
         msg_type, reply = recv_raw(sock, MAX_HANDSHAKE)
     except (EOFError, ConnectionResetError, OSError):
         sock.close()
-        reject_handshake("HOST_HELLO_REJECTED reason=connection closed", 9)
+        reject_handshake("HANDSHAKE_FAILED reason=connection closed", 1)
     except ValueError as exc:
         sock.close()
         reject_handshake("HOST_HELLO_REJECTED reason=%s" % exc, 9)

@@ -32,8 +32,48 @@ jobs:
           yes | sdkmanager --licenses > /dev/null || true
           sdkmanager "platforms;android-35" "build-tools;35.0.0" > /dev/null
 
+      # Release signing secrets: SIDETAB_KEYSTORE_BASE64 (the release.keystore file),
+      # SIDETAB_KEYSTORE_PASSWORD, SIDETAB_KEY_ALIAS (defaults to sidetab) and
+      # SIDETAB_KEY_PASSWORD (defaults to the store password). Make the base64 with:
+      #   base64 -i ~/.config/sidetab/release.keystore | pbcopy
+      - name: Set up release signing
+        env:
+          SIDETAB_KEYSTORE_BASE64: ${{ secrets.SIDETAB_KEYSTORE_BASE64 }}
+          SIDETAB_KEYSTORE_PASSWORD: ${{ secrets.SIDETAB_KEYSTORE_PASSWORD }}
+          SIDETAB_KEY_ALIAS: ${{ secrets.SIDETAB_KEY_ALIAS }}
+          SIDETAB_KEY_PASSWORD: ${{ secrets.SIDETAB_KEY_PASSWORD }}
+        run: |
+          if [ -z "$SIDETAB_KEYSTORE_BASE64" ] || [ -z "$SIDETAB_KEYSTORE_PASSWORD" ]; then
+            echo "::error::Release signing secrets are missing; refusing to publish an APK signed with a throwaway key"
+            exit 1
+          fi
+          umask 077
+          dir="$HOME/.config/sidetab"
+          mkdir -p "$dir"
+          chmod 700 "$dir"
+          printf '%s' "$SIDETAB_KEYSTORE_BASE64" | base64 --decode > "$dir/release.keystore"
+          chmod 600 "$dir/release.keystore"
+          cat > "$dir/keystore.properties" <<EOF
+          storeFile=$dir/release.keystore
+          storePassword=$SIDETAB_KEYSTORE_PASSWORD
+          keyAlias=${SIDETAB_KEY_ALIAS:-sidetab}
+          keyPassword=${SIDETAB_KEY_PASSWORD:-$SIDETAB_KEYSTORE_PASSWORD}
+          EOF
+          chmod 600 "$dir/keystore.properties"
+
       - name: Build the tablet app
         run: ./scripts/build-android.sh
+
+      - name: Check the APK is not debuggable
+        run: |
+          bt="$ANDROID_HOME/build-tools/$(ls -1 "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
+          if "$bt/aapt2" dump badging dist/sidetab.apk | grep -q "application-debuggable"; then
+            echo "::error::dist/sidetab.apk is debuggable"; exit 1
+          fi
+          if "$bt/aapt2" dump xmltree --file AndroidManifest.xml dist/sidetab.apk | grep -E "debuggable" | grep -qE "true|0xffffffff"; then
+            echo "::error::dist/sidetab.apk manifest sets android:debuggable"; exit 1
+          fi
+          echo "dist/sidetab.apk is not debuggable"
 
       - name: Build the Mac app
         run: ./scripts/build-mac.sh

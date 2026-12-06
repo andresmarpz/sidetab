@@ -98,6 +98,15 @@ pub fn streaming_section(s: &State, k: &Kit) -> El {
             Some("Once the screen stops changing, the tablet shows the computer's exact pixels."),
             settings.idle_refresh,
             State::toggle_idle_refresh,
+        ))
+        .child(hairline(k))
+        .child(toggle_row(
+            k,
+            "dynamic-resolution-row",
+            "Lower resolution during motion",
+            Some("Faster and smoother while things move. Still screens stay pixel-exact."),
+            settings.dynamic_resolution,
+            State::toggle_dynamic_resolution,
         ));
     section(k, "streaming", "Streaming", body)
 }

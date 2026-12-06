@@ -71,9 +71,16 @@ pub struct Settings {
     pub bitrate_mbps: u32,
     pub prefer: Prefer,
     pub idle_refresh: bool,
+    /// Whether the engine may lower the stream resolution while the screen moves.
+    #[serde(default = "default_true")]
+    pub dynamic_resolution: bool,
     pub position: Position,
     /// Whether the Advanced disclosure stays open.
     pub advanced: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -84,6 +91,7 @@ impl Default for Settings {
             bitrate_mbps: 50,
             prefer: Prefer::Sharpness,
             idle_refresh: true,
+            dynamic_resolution: true,
             position: Position::Auto,
             advanced: false,
         }
@@ -213,12 +221,14 @@ mod tests {
         let empty: Settings = serde_json::from_str("{}").expect("missing fields fall back to defaults");
         assert_eq!((empty.scale, empty.fps, empty.bitrate_mbps), (2.0, 60, 50));
         assert_eq!((empty.prefer, empty.idle_refresh), (Prefer::Sharpness, true));
+        assert!(empty.dynamic_resolution, "settings from before the key let the engine scale");
         assert_eq!(empty.position, Position::Auto);
         assert!(!empty.advanced, "the Advanced disclosure starts closed");
 
-        let edited: Settings = serde_json::from_str(r#"{"scale":1.3,"fps":50,"bitrate_mbps":33,"prefer":"smoothness","position":"left","advanced":true}"#)
+        let edited: Settings = serde_json::from_str(r#"{"scale":1.3,"fps":50,"bitrate_mbps":33,"prefer":"smoothness","dynamic_resolution":false,"position":"left","advanced":true}"#)
             .expect("partial settings");
         assert_eq!((edited.prefer, edited.idle_refresh), (Prefer::Smoothness, true));
+        assert!(!edited.dynamic_resolution, "a saved off switch stays off");
         assert!(edited.advanced, "an open disclosure is remembered");
         let snapped = edited.sanitized();
         assert_eq!((snapped.scale, snapped.fps, snapped.bitrate_mbps), (1.25, 60, 30));

@@ -153,6 +153,7 @@ mod tests {
             assert!((tablets - width / 2.0).abs() < 1.0, "tablets card centred at {width}: {tablets}");
             assert!(rt.find("advanced-body").is_none(), "the old disclosure is gone");
             assert!(rt.find("streaming-card").is_some(), "streaming settings are a first-class section");
+            assert!(rt.find("dynamic-resolution-row-switch").is_some(), "the motion toggle sits in Streaming");
             rt.update(|state, _| state.settings.advanced = true);
             rt.frame(0.0);
             assert!(rt.find("streaming-card").is_some(), "a remembered disclosure changes nothing");

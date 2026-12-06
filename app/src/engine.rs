@@ -256,6 +256,7 @@ impl Engine {
             "prefer": settings.prefer.protocol(),
             "idleRefresh": settings.idle_refresh,
             "lossless": settings.idle_refresh,
+            "dynamicResolution": settings.dynamic_resolution,
         }));
     }
 
@@ -728,6 +729,7 @@ mod tests {
         assert!(sent.contains("\"prefer\":\"sharpness\""), "configure carries the priority: {sent}");
         assert!(sent.contains("\"idleRefresh\":true"), "configure carries the idle refresh: {sent}");
         assert!(sent.contains("\"lossless\":true"), "the same switch turns on lossless stills: {sent}");
+        assert!(sent.contains("\"dynamicResolution\":true"), "configure carries the motion resolution: {sent}");
 
         engine.shutdown();
         assert!(read_log(&log).contains("\"cmd\":\"quit\""), "quit is sent on shutdown");

@@ -2068,13 +2068,22 @@ final class Session {
         }
         if !coldRects.isEmpty { coldGroup = groups[groupIndex] }
 
-        let decision = planner.decide(
+        var decision = planner.decide(
             sticky: split.sticky,
             hotNew: split.hotNew,
             hotNewBytes: hotGroup?.compBytes ?? 0,
             cold: split.cold,
             coldBytes: coldGroup?.compBytes ?? 0
         )
+        // One capture, one path, copies included (spec 04 §5.4, spec 01 §4.4): when any of this
+        // capture goes video, no REGION goes out, so the copied blocks join the video too. Their
+        // reference already holds the current content, which is what the video shows.
+        var copiesToVideo = false
+        if !copies.isEmpty, !decision.video.isEmpty {
+            decision.video.formUnion(copyDestinationBlocks(copies))
+            copies = []
+            copiesToVideo = true
+        }
         let regionPts = nextPts(frame.pts).micros
         let flags: UInt8 = copies.isEmpty ? 0 : 0x02
         var queued = false
@@ -2164,6 +2173,11 @@ final class Session {
             )
             if !videoSubmitted { gpu.invalidate(blocks: decision.video) }
         }
+        if copiesToVideo, !videoSubmitted {
+            // The copy moved the reference and neither it nor the video reached the tablet:
+            // invalidate() above makes the next capture re-send those blocks.
+            lastShift = nil
+        }
         let videoOwned: BlockMask
         if videoSubmitted {
             videoOwned = decision.video
@@ -2177,6 +2191,21 @@ final class Session {
         }
         planner.commit(lossless: decision.lossless, video: videoOwned)
         flushReadySets()
+    }
+
+    /// Every block a copy's destination touches.
+    private func copyDestinationBlocks(_ copies: [RegionCopy]) -> BlockMask {
+        var mask = regionEmptyMask()
+        let block = RegionWire.blockSize
+        for copy in copies where copy.w > 0 && copy.h > 0 {
+            let c0 = copy.dx / block, c1 = min(mask.cols - 1, (copy.dx + copy.w - 1) / block)
+            let r0 = copy.dy / block, r1 = min(mask.rows - 1, (copy.dy + copy.h - 1) / block)
+            guard c0 <= c1, r0 <= r1 else { continue }
+            for row in r0...r1 {
+                for col in c0...c1 { mask.set(index: row * mask.cols + col) }
+            }
+        }
+        return mask
     }
 
     private func startRegionSettleTimer() {

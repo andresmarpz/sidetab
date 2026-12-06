@@ -306,6 +306,8 @@ final class WorkloadRunner {
     private var backdropWindow: NSWindow?
     private var activeWindow: NSWindow?
     private var timer: DispatchSourceTimer?
+    private var displayLink: CVDisplayLink?
+    private var tickBox: TickBox?
     private var frameCount = 0
     private var savedMouseLocation: CGPoint?
     private var mouseDown = false
@@ -648,17 +650,44 @@ final class WorkloadRunner {
         }
     }
 
+    /// Ticks once per refresh of the Sidetab display (CVDisplayLink), so every refresh carries a
+    /// change. A free-running 60 Hz timer beats against the display: two ticks land in one
+    /// refresh and the next has none, which caps capture at ~57 fps.
     private func start60HzTimer(_ handler: @escaping () -> Void) {
         stopTimer()
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now(), repeating: .microseconds(16_667), leeway: .nanoseconds(0))
-        timer.setEventHandler(handler: handler)
-        timer.resume()
-        self.timer = timer
+        var link: CVDisplayLink?
+        guard CVDisplayLinkCreateWithCGDisplay(display.displayID, &link) == kCVReturnSuccess, let link else {
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.schedule(deadline: .now(), repeating: .microseconds(16_667), leeway: .nanoseconds(0))
+            timer.setEventHandler(handler: handler)
+            timer.resume()
+            self.timer = timer
+            return
+        }
+        let box = TickBox(handler)
+        tickBox = box
+        CVDisplayLinkSetOutputHandler(link) { _, _, _, _, _ in
+            DispatchQueue.main.async { box.fire() }
+            return kCVReturnSuccess
+        }
+        CVDisplayLinkStart(link)
+        displayLink = link
     }
 
     private func stopTimer() {
         timer?.cancel()
         timer = nil
+        if let link = displayLink { CVDisplayLinkStop(link) }
+        displayLink = nil
+        tickBox?.cancelled = true
+        tickBox = nil
     }
+}
+
+/// Main-thread tick target for the display link; ignores ticks queued after a stop.
+private final class TickBox {
+    var cancelled = false
+    private let handler: () -> Void
+    init(_ handler: @escaping () -> Void) { self.handler = handler }
+    func fire() { if !cancelled { handler() } }
 }

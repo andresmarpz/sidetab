@@ -13,6 +13,7 @@ struct Options {
     var treatLoopbackAsWifi = false
     var qrTTLSeconds: TimeInterval = 120
     var checkVectorsPath: String?
+    var checkPolicyVectorsPath: String?
     var settings = Settings()
 }
 
@@ -1243,6 +1244,8 @@ private func parseOptions(_ arguments: [String]) -> Options {
             options.qrTTLSeconds = TimeInterval(seconds)
         case "--check-vectors":
             if let value = nextValue() { options.checkVectorsPath = value }
+        case "--check-policy-vectors":
+            if let value = nextValue() { options.checkPolicyVectorsPath = value }
         case "--scale":
             if let value = nextValue(), let scale = Double(value), scale >= 1, scale <= 4 {
                 options.settings.scale = scale
@@ -1299,6 +1302,9 @@ _ = latencyActivity
 let options = parseOptions(CommandLine.arguments)
 if let path = options.checkVectorsPath {
     exit(VectorCheck.run(path: path))
+}
+if let path = options.checkPolicyVectorsPath {
+    exit(MotionPolicyVectors.run(path: path))
 }
 let application = NSApplication.shared
 application.setActivationPolicy(.prohibited)

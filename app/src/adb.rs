@@ -455,6 +455,12 @@ fn is_signature_mismatch(error: &RunError) -> bool {
     matches!(error, RunError::Failed(line) if line.contains(SIGNATURE_MISMATCH))
 }
 
+/// The adb output line reporting a signature mismatch, wherever it is: some adb builds print a
+/// warning before it, and the error line normally kept is only the first one.
+fn signature_mismatch_line(stdout: &str, stderr: &str) -> Option<String> {
+    stderr.lines().chain(stdout.lines()).map(str::trim).find(|line| line.contains(SIGNATURE_MISMATCH)).map(str::to_owned)
+}
+
 /// The note shown when an install fails.
 fn install_failure_note(error: &RunError) -> String {
     if is_signature_mismatch(error) {
@@ -559,11 +565,8 @@ fn run_for(adb: &Path, args: &[&str], timeout: Duration) -> Result<String, RunEr
     let failure = || stdout.lines().find(|line| line.starts_with("Failure") || line.contains("error:")).map(|line| line.trim().to_owned());
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let line = stderr
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .map(str::to_owned)
+        let line = signature_mismatch_line(&stdout, &stderr)
+            .or_else(|| stderr.lines().map(str::trim).find(|line| !line.is_empty()).map(str::to_owned))
             .or_else(failure)
             .unwrap_or_else(|| "adb failed".to_owned());
         return Err(RunError::Failed(line));
@@ -1186,6 +1189,16 @@ fi
         assert!(!is_signature_mismatch(&RunError::Missing(
             "INSTALL_FAILED_UPDATE_INCOMPATIBLE".into(),
         )));
+    }
+
+    #[test]
+    fn a_signature_mismatch_is_found_after_other_output() {
+        let stderr = "WARNING: linker: unused DT entry\nadb: failed to install a.apk: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures do not match]\n";
+        let line = signature_mismatch_line("Performing Streamed Install\n", stderr).expect("found");
+        assert!(is_signature_mismatch(&RunError::Failed(line)));
+        let line = signature_mismatch_line("Performing Streamed Install\nFailure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]\n", "warning\n");
+        assert!(line.is_some());
+        assert_eq!(signature_mismatch_line("Success\n", "warning\n"), None);
     }
 
     #[test]

@@ -445,7 +445,8 @@ impl Session {
                 let target = payload.first().copied().unwrap_or(0x03);
                 if target & 0x01 != 0 {
                     let _ = self.cmd_tx.send(SessionCmd::KeyframeRequest);
-                } else if target & 0x02 != 0 {
+                }
+                if target & 0x02 != 0 {
                     let _ = self.cmd_tx.send(SessionCmd::ScaledKeyframeRequest);
                 }
             }
@@ -1187,17 +1188,14 @@ impl SessionWorker {
     }
 
     fn scaled_config(&self, plan: &HybridPlan, rung_index: usize) -> EncoderConfig {
+        // Spec §9.3: the full bitrate setting and the untiled high-quality default.
         let rung = plan.rungs[rung_index];
-        let canvas_area =
-            (plan.canvas_width as f64 * plan.canvas_height as f64).max(1.0);
-        let frac = rung.area() as f64 / canvas_area;
-        let bitrate = (self.settings.bitrate_mbps * frac).max(4.0);
         EncoderConfig {
             width: rung.width_px,
             height: rung.height_px,
             fps: plan.fps,
-            bitrate_mbps: bitrate,
-            high_quality_bitrate_mbps: (bitrate * 4.0).clamp(15.0, 50.0),
+            bitrate_mbps: self.settings.bitrate_mbps,
+            high_quality_bitrate_mbps: (self.settings.bitrate_mbps * 4.0).clamp(60.0, 200.0),
             max_qp: self.settings.max_allowed_frame_qp(),
             force_software: self.force_software_encoder,
         }

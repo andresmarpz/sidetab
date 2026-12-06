@@ -26,8 +26,18 @@ class RegionHelloTest {
         ),
     )
 
-    private fun hello(regions: Boolean): JSONObject =
-        JSONObject(String(Protocol.hello(device, active = true, hybrid = true, regions = regions).payload))
+    private fun hello(regions: Boolean, regionCopy: Boolean = false): JSONObject =
+        JSONObject(
+            String(
+                Protocol.hello(
+                    device,
+                    active = true,
+                    hybrid = true,
+                    regions = regions,
+                    regionCopy = regionCopy,
+                ).payload,
+            ),
+        )
 
     @Test
     fun `a tablet with the native decoder offers all three codecs`() {
@@ -35,6 +45,18 @@ class RegionHelloTest {
         val codecs = json.getJSONArray("codecs")
         assertEquals(listOf("zstd", "lz4", "raw"), (0 until codecs.length()).map { codecs.getString(it) })
         assertEquals(2400L * 1600 * 3, json.getLong("maxRawBytes"))
+        assertFalse("copy is off unless offered", json.has("copy"))
+    }
+
+    @Test
+    fun `copy is offered at version 1`() {
+        val json = hello(regions = true, regionCopy = true).getJSONObject("regions")
+        assertEquals(1, json.getInt("copy"))
+    }
+
+    @Test
+    fun `copy needs regions in the same hello`() {
+        assertFalse(hello(regions = false, regionCopy = true).has("regions"))
     }
 
     @Test

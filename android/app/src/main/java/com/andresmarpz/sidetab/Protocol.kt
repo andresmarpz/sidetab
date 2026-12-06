@@ -77,8 +77,10 @@ object Protocol {
     private const val REGION_HEADER = 12
     private const val REGION_RECT = 8
     private const val REGION_CHUNK = 8
+    private const val REGION_COPY = 12
     private const val REGION_MAX_RECTS = 2048
     private const val REGION_MAX_CHUNKS = 64
+    private const val REGION_MAX_COPIES = 64
     private const val REGION_MAX_CHUNK_RAW = 1_048_576
 
     const val REGION_CODEC_RAW = 0
@@ -87,6 +89,15 @@ object Protocol {
 
     /** REGION `flags` bit 0: the message carries every block of the canvas. */
     const val REGION_FLAG_REFRESH = 0x01
+
+    /** REGION `flags` bit 1: the copy table follows the header (docs/specs/04-region-copy.md §4.1). */
+    const val REGION_FLAG_COPIES = 0x02
+
+    /** REGION `flags` bits 2-7: zero, and rejected once the copy layout is negotiated. */
+    private const val REGION_UNKNOWN_FLAGS = 0xFC
+
+    /** The HELLO `regions.copy` feature version this tablet implements. */
+    const val REGION_COPY_VERSION = 1
 
     /** One wire message before encryption: the type byte and its payload. */
     class Message(val type: Int, val payload: ByteArray)
@@ -195,6 +206,7 @@ object Protocol {
         active: Boolean,
         hybrid: Boolean = false,
         regions: Boolean = false,
+        regionCopy: Boolean = false,
     ): Message {
         val json = StringBuilder()
         json.append("{\"protocol\":").append(VERSION)
@@ -246,6 +258,8 @@ object Protocol {
                 json.append(quote(codec))
             }
             json.append("],\"maxRawBytes\":").append(regionMaxRawBytes(info.widthPx, info.heightPx))
+            // COPY ops and fine rects (spec 04 §3): a host that wants them checks this version.
+            if (regionCopy) json.append(",\"copy\":").append(REGION_COPY_VERSION)
             json.append('}')
         }
         json.append('}')
@@ -425,8 +439,9 @@ object Protocol {
     }
 
     /**
-     * REGION: u64 pts, u8 flags, u8 codec, u16 rectCount, rects, u16 chunkCount, chunk table,
-     * chunk bytes (docs/specs/01-lossless-regions.md §3.1). Every rule of §3.1 is enforced here.
+     * REGION: u64 pts, u8 flags, u8 codec, [copies], u16 rectCount, rects, u16 chunkCount, chunk
+     * table, chunk bytes (docs/specs/01-lossless-regions.md §3.1, docs/specs/04-region-copy.md
+     * §4). Every rule of both is enforced here; [copyEnabled] is CONFIG `regions.copy`.
      */
     fun parseRegion(
         payload: ByteArray,
@@ -434,6 +449,7 @@ object Protocol {
         canvasW: Int,
         canvasH: Int,
         maxRawBytes: Int,
+        copyEnabled: Boolean = false,
     ): RegionUpdate {
         if (size < REGION_HEADER) throw Malformed("short REGION ($size bytes)")
         if (maxRawBytes <= 0) throw Malformed("REGION before CONFIG")
@@ -444,16 +460,59 @@ object Protocol {
         if (codec != REGION_CODEC_RAW && codec != REGION_CODEC_ZSTD && codec != REGION_CODEC_LZ4) {
             throw Malformed("unknown REGION codec $codec")
         }
-        val rectCount = buffer.short.toInt() and 0xFFFF
-        if (rectCount < 1 || rectCount > REGION_MAX_RECTS) {
-            throw Malformed("REGION lists $rectCount rectangles")
+        val hasCopies = (flags and REGION_FLAG_COPIES) != 0
+        // The layout changes with bit 1, so a receiver that did not negotiate it cannot skip it.
+        if (hasCopies && !copyEnabled) {
+            throw Malformed("REGION carries copies without CONFIG regions.copy")
         }
-        val tableEnd = REGION_HEADER + rectCount * REGION_RECT
-        if (size < tableEnd) throw Malformed("short REGION rectangle table")
+        if (copyEnabled && (flags and REGION_UNKNOWN_FLAGS) != 0) {
+            throw Malformed("REGION flags 0x${Integer.toHexString(flags)} have unknown bits")
+        }
         val blocksX = (canvasW + BLOCK - 1) / BLOCK
         val blocksY = (canvasH + BLOCK - 1) / BLOCK
         if (blocksX <= 0 || blocksY <= 0) throw Malformed("REGION before CONFIG")
-        val taken = BooleanArray(blocksX * blocksY)
+        val copies = ArrayList<RegionCopy>()
+        if (hasCopies) {
+            if ((flags and REGION_FLAG_REFRESH) != 0) {
+                throw Malformed("refresh REGION carries copies")
+            }
+            if (size < REGION_HEADER + 2) throw Malformed("short REGION copy table")
+            val copyCount = buffer.short.toInt() and 0xFFFF
+            if (copyCount < 1 || copyCount > REGION_MAX_COPIES) {
+                throw Malformed("REGION lists $copyCount copies")
+            }
+            if (size < REGION_HEADER + 2 + copyCount * REGION_COPY) {
+                throw Malformed("short REGION copy table")
+            }
+            for (index in 0 until copyCount) {
+                val copy = RegionCopy(
+                    sx = buffer.short.toInt() and 0xFFFF,
+                    sy = buffer.short.toInt() and 0xFFFF,
+                    dx = buffer.short.toInt() and 0xFFFF,
+                    dy = buffer.short.toInt() and 0xFFFF,
+                    width = buffer.short.toInt() and 0xFFFF,
+                    height = buffer.short.toInt() and 0xFFFF,
+                )
+                requireCopy(copy, canvasW, canvasH)
+                for (other in copies) {
+                    if (copyDestinationsOverlap(copy, other)) {
+                        throw Malformed("REGION copy destinations overlap")
+                    }
+                }
+                copies.add(copy)
+            }
+        }
+        val rectsAt = REGION_HEADER + if (hasCopies) 2 + copies.size * REGION_COPY else 0
+        if (size < rectsAt) throw Malformed("short REGION rectangle table")
+        val rectCount = buffer.short.toInt() and 0xFFFF
+        if (rectCount > REGION_MAX_RECTS || (rectCount < 1 && !hasCopies)) {
+            throw Malformed("REGION lists $rectCount rectangles")
+        }
+        val tableEnd = rectsAt + rectCount * REGION_RECT
+        if (size < tableEnd) throw Malformed("short REGION rectangle table")
+        // A copy-only REGION has no rectangles; with copies negotiated the check is row-precise,
+        // so a fine rect marks the segment grid instead of whole blocks (§4.3).
+        val taken = BooleanArray(if (copyEnabled) canvasH * blocksX else blocksX * blocksY)
         val rects = ArrayList<PixelRect>(rectCount)
         var pixelBytes = 0L
         for (index in 0 until rectCount) {
@@ -461,14 +520,21 @@ object Protocol {
             val y = buffer.short.toInt() and 0xFFFF
             val width = buffer.short.toInt() and 0xFFFF
             val height = buffer.short.toInt() and 0xFFFF
-            requireBlockRect(x, y, width, height, canvasW, canvasH, "REGION rectangle")
-            markBlocks(taken, blocksX, blocksY, x, y, width, height)
+            requireRegionRect(x, y, width, height, canvasW, canvasH, fineRows = copyEnabled)
+            if (copyEnabled) {
+                markSegments(taken, blocksX, x, y, width, height)
+            } else {
+                markBlocks(taken, blocksX, blocksY, x, y, width, height)
+            }
             pixelBytes += width.toLong() * height * 3L
             rects.add(PixelRect(x, y, width, height))
         }
         if (size < tableEnd + 2) throw Malformed("short REGION chunk table")
         val chunkCount = buffer.short.toInt() and 0xFFFF
-        if (chunkCount < 1 || chunkCount > REGION_MAX_CHUNKS) {
+        if (rectCount == 0) {
+            // A copy-only REGION carries no pixels at all.
+            if (chunkCount != 0) throw Malformed("REGION with no rectangles lists $chunkCount chunks")
+        } else if (chunkCount < 1 || chunkCount > REGION_MAX_CHUNKS) {
             throw Malformed("REGION lists $chunkCount chunks")
         }
         if (size < tableEnd + 2 + chunkCount * REGION_CHUNK) {
@@ -510,6 +576,7 @@ object Protocol {
             chunks = chunks,
             dataOffset = dataOffset,
             rawBytes = rawBytes.toInt(),
+            copies = copies,
         )
     }
 
@@ -533,6 +600,69 @@ object Protocol {
                 taken[index] = true
             }
         }
+    }
+
+    /** Marks a fine rect on the segment grid: one bit per pixel row and block column (§4.3). */
+    private fun markSegments(
+        taken: BooleanArray,
+        blocksX: Int,
+        x: Int,
+        y: Int,
+        width: Int,
+        height: Int,
+    ) {
+        val firstX = x / BLOCK
+        val lastX = (x + width - 1) / BLOCK
+        for (row in y until y + height) {
+            val base = row * blocksX
+            for (blockX in firstX..lastX) {
+                if (taken[base + blockX]) throw Malformed("REGION rectangles overlap")
+                taken[base + blockX] = true
+            }
+        }
+    }
+
+    /** The copy rules of §4.2: non-empty, source and destination inside the canvas. */
+    private fun requireCopy(copy: RegionCopy, canvasW: Int, canvasH: Int) {
+        if (copy.width < 1 || copy.height < 1) throw Malformed("REGION copy is empty")
+        if (copy.sx + copy.width > canvasW || copy.sy + copy.height > canvasH) {
+            throw Malformed("REGION copy source runs past the picture")
+        }
+        if (copy.dx + copy.width > canvasW || copy.dy + copy.height > canvasH) {
+            throw Malformed("REGION copy destination runs past the picture")
+        }
+    }
+
+    private fun copyDestinationsOverlap(a: RegionCopy, b: RegionCopy): Boolean =
+        a.dx < b.dx + b.width && b.dx < a.dx + a.width &&
+            a.dy < b.dy + b.height && b.dy < a.dy + a.height
+
+    private fun requireRegionRect(
+        x: Int,
+        y: Int,
+        width: Int,
+        height: Int,
+        canvasW: Int,
+        canvasH: Int,
+        fineRows: Boolean,
+    ) {
+        if (fineRows) {
+            // §4.3: the x rules stay, y and h are free.
+            if (canvasW <= 0 || canvasH <= 0) throw Malformed("REGION rectangle before CONFIG")
+            if (width <= 0 || height <= 0) throw Malformed("REGION rectangle is empty")
+            if (x < 0 || y < 0 || x >= canvasW || y >= canvasH) {
+                throw Malformed("REGION rectangle starts outside the picture")
+            }
+            if (x + width > canvasW || y + height > canvasH) {
+                throw Malformed("REGION rectangle runs past the picture")
+            }
+            if (x % BLOCK != 0) throw Malformed("REGION rectangle is not block-aligned")
+            if (x + width < canvasW && width % BLOCK != 0) {
+                throw Malformed("REGION rectangle width is not block-aligned")
+            }
+            return
+        }
+        requireBlockRect(x, y, width, height, canvasW, canvasH, "REGION rectangle")
     }
 
     private fun requireBlockRect(

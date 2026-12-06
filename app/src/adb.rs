@@ -510,13 +510,15 @@ fn run(adb: &Path, args: &[&str]) -> Result<String, RunError> {
 /// One adb call with a bound on how long it may take. A hung adb never stalls the caller past
 /// its budget: the child is killed and the call reports a timeout.
 fn run_for(adb: &Path, args: &[&str], timeout: Duration) -> Result<String, RunError> {
-    let mut child = Command::new(adb)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| RunError::Missing(error.to_string()))?;
+    let mut command = Command::new(adb);
+    command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // adb and `where` are console programs on Windows; never flash a terminal window.
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command.spawn().map_err(|error| RunError::Missing(error.to_string()))?;
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {

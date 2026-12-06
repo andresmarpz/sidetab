@@ -263,11 +263,18 @@ impl Engine {
 }
 
 fn force_kill(pid: u32) {
-    let _ = if cfg!(target_os = "windows") {
-        Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).status()
-    } else {
-        Command::new("/bin/kill").arg("-9").arg(pid.to_string()).status()
-    };
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .creation_flags(0x0800_0000)
+            .status();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = Command::new("/bin/kill").arg("-9").arg(pid.to_string()).status();
+    }
 }
 
 /// The last lines of stderr for one engine run. A new run starts with an empty ring so the exit

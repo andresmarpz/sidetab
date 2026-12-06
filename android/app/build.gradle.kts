@@ -26,11 +26,18 @@ android {
     signingConfigs {
         if (releaseKeystoreProperties.isFile) {
             val props = Properties().apply { releaseKeystoreProperties.inputStream().use { load(it) } }
-            create("release") {
-                storeFile = file(props.getProperty("storeFile"))
-                storePassword = props.getProperty("storePassword")
-                keyAlias = props.getProperty("keyAlias")
-                keyPassword = props.getProperty("keyPassword")
+            val required = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
+            val missing = required.filter { props.getProperty(it).isNullOrEmpty() }
+            if (missing.isEmpty()) {
+                create("release") {
+                    storeFile = file(props.getProperty("storeFile"))
+                    storePassword = props.getProperty("storePassword")
+                    keyAlias = props.getProperty("keyAlias")
+                    keyPassword = props.getProperty("keyPassword")
+                }
+            } else {
+                // Debug builds must keep working; the release APK just stays unsigned.
+                logger.warn("$releaseKeystoreProperties lacks ${missing.joinToString()}; release APK will be unsigned")
             }
         }
     }

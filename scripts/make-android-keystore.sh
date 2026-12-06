@@ -37,11 +37,20 @@ if ! command -v openssl >/dev/null 2>&1; then
     exit 1
 fi
 
+# Everything is written to temp files and moved into place at the end, so a failed or interrupted
+# run never leaves a keystore without the properties file that holds its password (which would
+# make every later run refuse to continue).
+cleanup() {
+    rm -f "$STORE.tmp" "$PROPS.tmp"
+}
+trap cleanup EXIT
+rm -f "$STORE.tmp" "$PROPS.tmp"
+
 SIDETAB_KEYSTORE_PASS="$(openssl rand -base64 24)"
 export SIDETAB_KEYSTORE_PASS
 
 # :env keeps the password out of ps. PKCS12 requires the same password for store and key.
-"$KEYTOOL" -genkeypair -keystore "$STORE" -storetype PKCS12 -alias sidetab \
+"$KEYTOOL" -genkeypair -keystore "$STORE.tmp" -storetype PKCS12 -alias sidetab \
     -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=Sidetab" \
     -storepass:env SIDETAB_KEYSTORE_PASS -keypass:env SIDETAB_KEYSTORE_PASS
 
@@ -51,9 +60,10 @@ storePassword=$SIDETAB_KEYSTORE_PASS
 keyAlias=sidetab
 keyPassword=$SIDETAB_KEYSTORE_PASS
 EOF
-chmod 600 "$PROPS.tmp"
+chmod 600 "$STORE.tmp" "$PROPS.tmp"
+mv "$STORE.tmp" "$STORE"
 mv "$PROPS.tmp" "$PROPS"
-chmod 600 "$STORE"
+trap - EXIT
 
 cat <<EOF
 Release keystore: $STORE

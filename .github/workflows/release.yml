@@ -36,6 +36,8 @@ jobs:
       # SIDETAB_KEYSTORE_PASSWORD, SIDETAB_KEY_ALIAS (defaults to sidetab) and
       # SIDETAB_KEY_PASSWORD (defaults to the store password). Make the base64 with:
       #   base64 -i ~/.config/sidetab/release.keystore | pbcopy
+      # The passwords go into a Java .properties file, so they must not contain a backslash
+      # (make-android-keystore.sh generates base64 passwords, which never do).
       - name: Set up release signing
         env:
           SIDETAB_KEYSTORE_BASE64: ${{ secrets.SIDETAB_KEYSTORE_BASE64 }}
@@ -67,10 +69,16 @@ jobs:
       - name: Check the APK is not debuggable
         run: |
           bt="$ANDROID_HOME/build-tools/$(ls -1 "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
-          if "$bt/aapt2" dump badging dist/sidetab.apk | grep -q "application-debuggable"; then
+          # Capture first: an aapt2 failure inside an `if` pipeline would read as "not debuggable".
+          badging="$("$bt/aapt2" dump badging dist/sidetab.apk)"
+          manifest="$("$bt/aapt2" dump xmltree --file AndroidManifest.xml dist/sidetab.apk)"
+          if [ -z "$badging" ] || [ -z "$manifest" ]; then
+            echo "::error::aapt2 printed nothing for dist/sidetab.apk"; exit 1
+          fi
+          if grep -q "application-debuggable" <<<"$badging"; then
             echo "::error::dist/sidetab.apk is debuggable"; exit 1
           fi
-          if "$bt/aapt2" dump xmltree --file AndroidManifest.xml dist/sidetab.apk | grep -E "debuggable" | grep -qE "true|0xffffffff"; then
+          if grep -E "debuggable" <<<"$manifest" | grep -qE "true|0xffffffff"; then
             echo "::error::dist/sidetab.apk manifest sets android:debuggable"; exit 1
           fi
           echo "dist/sidetab.apk is not debuggable"

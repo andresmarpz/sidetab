@@ -37,6 +37,7 @@ End-to-end latency is measured per frame from Mac capture callback to Android `r
 | Baseline (`cef4255` + telemetry) | Wi-Fi `drag` 30s | 46.5 | 72.4 / 107.8 / 167.7 / 320.3 | 91 / 20 | 19.6 / 42.5 | 9.7 / 40.0 | 6.6 / 10.9 | 16.1 / 31.3 | 14.8 / 29.5 | 339 / 0(38 late) / 88 | 0 KB | — |
 | Fix 1: App Nap off + `.userInteractive` QoS + parallel cut + per-tile encode queues + frame duration | USB `drag` 60s | 59.3 | 58.5 / 83.1 / 105.2 / 153.4 | 59 / 2 | 15.6 / 25.6 | 10.3 / 25.2 | 5.5 / 14.7 | 16.4 / 33.1 | 15.2 / 30.3 | 12 / 0(18 late) / 268 | 0 KB | — |
 | Fix 2: Batch `DIRTY` + all `TILE`s into one `NWConnection.send` | USB `drag` 60s | 58.1 | 49.3 / 74.5 / 90.4 / 208.9 | 23 / 1 | 12.9 / 24.9 | 3.2 / 23.4 | 5.1 / 8.1 | 15.5 / 30.6 | 14.1 / 26.8 | 10 / 0(15 late) / 114 | 0 KB | — |
+| Fix 3: `StillOverlay` skip already-clear blocks + coalesce `onPresented` + skip empty draw | USB `scroll` 15s | 57.6 | 50.0 / 75.0 / 102.5 / 179.5 | 11 / 1 | 14.2 / 17.8 | 4.9 / 23.4 | 4.7 / 9.0 | 16.4 / 34.2 | 15.5 / 31.0 | 10 / 0(10 late) / 43 | 1.78 MB (598 clears/5s vs 176k) | — |
 
 ### Key Baseline Findings
 

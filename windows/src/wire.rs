@@ -1,3 +1,5 @@
+use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD};
+use base64::Engine as _;
 use serde_json::{json, Value};
 
 pub const MAX_INCOMING_PAYLOAD: usize = 4 * 1024 * 1024;
@@ -27,6 +29,7 @@ pub mod msg {
     pub const DEACTIVATED: u8 = 0x89;
     pub const HOST_HELLO: u8 = 0x90;
     pub const PAIR_RESULT: u8 = 0x91;
+    pub const HOST_CONFIRM: u8 = 0x92;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,7 +72,7 @@ impl Hello {
     pub fn parse(data: &[u8]) -> Option<Self> {
         let value: Value = serde_json::from_slice(data).ok()?;
         let obj = value.as_object()?;
-        if obj.get("protocol")?.as_u64()? != 2 {
+        if obj.get("protocol")?.as_u64()? != 3 {
             return None;
         }
         let width = obj.get("widthPx")?.as_u64()? as u32;
@@ -196,7 +199,7 @@ impl Hello {
 
 pub fn config_payload(mode: &StreamMode, fps: u32, host_name: &str) -> Vec<u8> {
     serde_json::to_vec(&json!({
-        "protocol": 2,
+        "protocol": 3,
         "codec": "h264",
         "widthPx": mode.width_px,
         "heightPx": mode.height_px,
@@ -228,6 +231,69 @@ pub fn parse_activate(data: &[u8]) -> Option<bool> {
 pub fn parse_pair_confirm(data: &[u8]) -> Option<bool> {
     let v: Value = serde_json::from_slice(data).ok()?;
     v.get("accept")?.as_bool()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairMethod {
+    Code,
+    Usb,
+    Qr,
+}
+
+impl PairMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Usb => "usb",
+            Self::Qr => "qr",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairRequest {
+    pub method: PairMethod,
+    pub nonce: [u8; 32],
+    pub token_proof: Option<[u8; 32]>,
+}
+
+/// A `None` result means the payload is malformed: close without BYE and without an event.
+pub fn parse_pair_request(data: &[u8]) -> Option<PairRequest> {
+    let v: Value = serde_json::from_slice(data).ok()?;
+    let obj = v.as_object()?;
+    let method = match obj.get("method")?.as_str()? {
+        "code" => PairMethod::Code,
+        "usb" => PairMethod::Usb,
+        "qr" => PairMethod::Qr,
+        _ => return None,
+    };
+    let nonce_bytes = B64.decode(obj.get("nonce")?.as_str()?).ok()?;
+    let nonce: [u8; 32] = nonce_bytes.try_into().ok()?;
+    let token_proof = if method == PairMethod::Qr {
+        let proof_bytes = URL_SAFE_NO_PAD
+            .decode(obj.get("tokenProof")?.as_str()?)
+            .ok()?;
+        Some(proof_bytes.try_into().ok()?)
+    } else {
+        None
+    };
+    Some(PairRequest {
+        method,
+        nonce,
+        token_proof,
+    })
+}
+
+pub fn host_confirm_payload(known: bool) -> Vec<u8> {
+    if known {
+        br#"{"known":true}"#.to_vec()
+    } else {
+        br#"{"known":false}"#.to_vec()
+    }
+}
+
+pub fn cleartext_bye_payload(reason: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({ "protocol": 3, "reason": reason })).unwrap_or_default()
 }
 
 pub fn encode_cleartext_frame(msg_type: u8, payload: &[u8]) -> Vec<u8> {
@@ -272,9 +338,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_v2_hello_and_selects_modes() {
+    fn parses_v3_hello_and_selects_modes() {
         let raw = br#"{
-            "protocol": 2,
+            "protocol": 3,
             "device": "TCL TAB A1 Plus",
             "widthPx": 2400,
             "heightPx": 1600,
@@ -304,5 +370,61 @@ mod tests {
     fn rejects_v1_hello() {
         let raw = br#"{"protocol":1,"device":"old","widthPx":1920,"heightPx":1200}"#;
         assert!(Hello::parse(raw).is_none());
+    }
+
+    #[test]
+    fn parses_the_three_pair_request_methods() {
+        let nonce = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        let code = format!(r#"{{"method":"code","nonce":"{}"}}"#, nonce);
+        let parsed = parse_pair_request(code.as_bytes()).expect("code request");
+        assert_eq!(parsed.method, PairMethod::Code);
+        assert_eq!(parsed.nonce[0], 0);
+        assert_eq!(parsed.nonce[31], 0x1f);
+        assert!(parsed.token_proof.is_none());
+
+        let usb = format!(r#"{{"method":"usb","nonce":"{}"}}"#, nonce);
+        assert_eq!(parse_pair_request(usb.as_bytes()).unwrap().method, PairMethod::Usb);
+
+        let qr = format!(
+            r#"{{"method":"qr","nonce":"{}","tokenProof":"syE6eSgtpVVkEwpbFT8m_0re38FO1QfjTn2jOT5-As0"}}"#,
+            nonce
+        );
+        let parsed = parse_pair_request(qr.as_bytes()).expect("qr request");
+        assert_eq!(parsed.method, PairMethod::Qr);
+        assert!(parsed.token_proof.is_some());
+    }
+
+    #[test]
+    fn rejects_malformed_pair_requests() {
+        assert!(parse_pair_request(b"").is_none());
+        assert!(parse_pair_request(b"{}").is_none());
+        assert!(parse_pair_request(br#"{"method":"code"}"#).is_none());
+        assert!(parse_pair_request(br#"{"method":"other","nonce":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="}"#).is_none());
+        assert!(parse_pair_request(
+            br#"{"method":"code","nonce":"AAECAwQFBgcICQoLDA0ODw=="}"#
+        )
+        .is_none());
+        // Missing tokenProof on a qr request, padded or standard-alphabet proofs.
+        assert!(parse_pair_request(
+            br#"{"method":"qr","nonce":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="}"#
+        )
+        .is_none());
+        assert!(parse_pair_request(
+            br#"{"method":"qr","nonce":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=","tokenProof":"syE6eSgtpVVkEwpbFT8m/0re38FO1QfjTn2jOT5+As0="}"#
+        )
+        .is_none());
+        assert!(parse_pair_request(
+            br#"{"method":"qr","nonce":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=","tokenProof":"short"}"#
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn builds_host_confirm_and_cleartext_bye_payloads() {
+        assert_eq!(host_confirm_payload(true), b"{\"known\":true}".to_vec());
+        assert_eq!(host_confirm_payload(false), b"{\"known\":false}".to_vec());
+        let bye: Value = serde_json::from_slice(&cleartext_bye_payload("invalid handshake")).unwrap();
+        assert_eq!(bye["protocol"], json!(3));
+        assert_eq!(bye["reason"], json!("invalid handshake"));
     }
 }

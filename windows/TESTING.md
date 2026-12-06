@@ -78,7 +78,7 @@ Implementation details were derived directly from the upstream source at commit 
     --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60,"tilesX":2,"tilesY":2}]' `
     --keyframe-request-at 2 --png "$env:TEMP\probe-win.png"
   ```
-  - [ ] Exit code `0`, `CONFIG` has `"protocol": 2`, `tilesX: 2`, `tilesY: 2`, `partial > 0`, `stills > 0`, `dirty > 0`, `KEYFRAME_REQUEST` satisfied `< 500 ms`.
+  - [ ] Exit code `0`, `CONFIG` has `"protocol": 3`, `tilesX: 2`, `tilesY: 2`, `partial > 0`, `stills > 0`, `dirty > 0`, `KEYFRAME_REQUEST` satisfied `< 500 ms`.
   - [ ] Inspect `%TEMP%\probe-win.png`: sharp test pattern, no tile seam misalignment, no garbled colors.
 - [ ] Re-run `probe.py` with the same `--data-dir` and `--pair none`:
   - [ ] Confirm `HANDSHAKE ... known=True local_trust=True`, skips pairing, streams immediately.
@@ -89,7 +89,7 @@ Implementation details were derived directly from the upstream source at commit 
 - [ ] Run `adb reverse tcp:7878 tcp:7878` (or let `sidetab.exe` do it).
 - [ ] Start Sidetab (or `sidetab-engine.exe --data-dir "$env:APPDATA\Sidetab"`).
 - [ ] Confirm:
-  - [ ] USB auto-pairs without prompting (`pairRequest` with `"transport":"usb","auto":true`, `pairDone`, `trusted` updated in `%APPDATA%\Sidetab\trusted.json`).
+  - [ ] USB one-click pairing: the engine emits `usbPairRequest` with the tablet's id and name and **no code**; pressing **Pair** in the app emits `pairDone` (`"method":"usb"`) and updates `trusted.json`. Nothing pairs silently.
   - [ ] Virtual display attaches in Windows Settings → System → Display at `2400×1600` (native tablet resolution).
   - [ ] Check stderr log: confirms **hardware Media Foundation H.264 MFT** (NVIDIA / Intel / AMD) was selected with `d3d=true` (note if it fell back to `CMSH264EncoderMFT`).
   - [ ] Drag a window from the primary monitor onto the tablet screen — smooth motion, low latency, pointer crosses the edge cleanly.
@@ -98,9 +98,10 @@ Implementation details were derived directly from the upstream source at commit 
 ### 5. Wi-Fi Discovery, Pairing, Forget & Rename
 
 - [ ] Unplug USB; connect PC and tablet to the same local Wi-Fi network.
-- [ ] Confirm tablet discovers the PC via mDNS (`_sidetab._tcp`, TXT `os=windows`, `proto=2`, host name).
+- [ ] Confirm tablet discovers the PC via mDNS (`_sidetab._tcp`, TXT `os=windows`, `proto=3`, host name).
 - [ ] Test **Reject** first: tap Pair on tablet, verify identical 6-digit code (`XXX XXX`) on both screens, click **Don't pair** on PC → tablet shows declined and disconnects cleanly.
 - [ ] Test **Accept**: tap Pair again, verify 6-digit codes match, accept on both devices → pairs and starts streaming over Wi-Fi (`transport: "wifi"`).
+- [ ] Test **QR**: send `{"cmd":"pairQR"}`, scan the emitted URI from the tablet → `pairDone` with `"method":"qr"` and no code on screen. The token is single use and expires after 120 s (`--qr-ttl-seconds` shortens it).
 - [ ] Test **Rename** (`{"cmd":"rename","name":"My Studio PC"}`): confirm mDNS name and next `HOST_HELLO` update.
 - [ ] Test **Forget** (`{"cmd":"forget","id":"<tablet id>"}`): confirm tablet receives `BYE {"reason":"unpaired"}`, disconnects, and requires pairing again.
 

@@ -35,7 +35,7 @@ class ProtocolRegionTest {
         }
     }
 
-    private fun parse(entry: JSONObject): RegionUpdate {
+    private fun parse(entry: JSONObject, copyEnabled: Boolean = false): RegionUpdate {
         val payload = hex(entry.getString("payloadHex"))
         val width = entry.getInt("canvasW")
         val height = entry.getInt("canvasH")
@@ -45,6 +45,7 @@ class ProtocolRegionTest {
             width,
             height,
             regionMaxRawBytes(width, height),
+            copyEnabled = copyEnabled,
         )
     }
 
@@ -188,4 +189,122 @@ class ProtocolRegionTest {
         assertTrue(seenIncremental)
         assertFalse(parse(list.getJSONObject(1)).rects.isEmpty())
     }
+
+    @Test
+    fun `copy messages parse and apply to the expected canvas`() {
+        val list = vectors.getJSONArray("copyMessages")
+        assertTrue("copyMessages is empty", list.length() > 0)
+        for (index in 0 until list.length()) {
+            val entry = list.getJSONObject(index)
+            val name = entry.getString("name")
+            val payload = hex(entry.getString("payloadHex"))
+            val width = entry.getInt("canvasW")
+            val height = entry.getInt("canvasH")
+            val update = try {
+                parse(entry, copyEnabled = true)
+            } catch (t: Protocol.Malformed) {
+                fail("copyMessages $name: ${t.message}")
+                throw t
+            }
+            assertEquals(name, entry.getLong("ptsUs"), update.ptsUs)
+            assertEquals(name, entry.getInt("codec"), update.codec)
+            assertEquals(name, entry.getInt("rawBytes"), update.rawBytes)
+            assertEquals(name, (entry.getInt("flags") and Protocol.REGION_FLAG_COPIES) != 0, update.copies.isNotEmpty())
+            val copies = entry.getJSONArray("copies")
+            assertEquals(name, copies.length(), update.copies.size)
+            for (c in 0 until copies.length()) {
+                val values = copies.getJSONArray(c)
+                assertEquals(
+                    "$name copy $c",
+                    RegionCopy(
+                        values.getInt(0),
+                        values.getInt(1),
+                        values.getInt(2),
+                        values.getInt(3),
+                        values.getInt(4),
+                        values.getInt(5),
+                    ),
+                    update.copies[c],
+                )
+            }
+            val rects = entry.getJSONArray("rects")
+            assertEquals(name, rects.length(), update.rects.size)
+            for (r in 0 until rects.length()) {
+                val values = rects.getJSONArray(r)
+                assertEquals(
+                    "$name rect $r",
+                    PixelRect(values.getInt(0), values.getInt(1), values.getInt(2), values.getInt(3)),
+                    update.rects[r],
+                )
+            }
+            // Every copyMessages vector is raw codec, so the payload bytes are the rect pixels.
+            val rgb = payload.copyOfRange(update.dataOffset, payload.size)
+            assertEquals(name, entry.getString("rgbaSha256"), sha256(RegionCopyApply.rgba(rgb)))
+            val canvas = RegionCopyApply.apply(
+                RegionCopyApply.patternCanvas(width, height),
+                width,
+                update.copies,
+                update.rects,
+                rgb,
+            )
+            assertEquals(name, entry.getString("canvasRgbaSha256"), sha256(RegionCopyApply.rgba(canvas)))
+        }
+    }
+
+    @Test
+    fun `every copy invalid payload is rejected`() {
+        val list = vectors.getJSONArray("copyInvalid")
+        assertTrue("copyInvalid is empty", list.length() > 0)
+        for (index in 0 until list.length()) {
+            val entry = list.getJSONObject(index)
+            val name = entry.getString("name")
+            val payload = hex(entry.getString("payloadHex"))
+            try {
+                Protocol.parseRegion(
+                    payload,
+                    payload.size,
+                    entry.getInt("canvasW"),
+                    entry.getInt("canvasH"),
+                    entry.getInt("maxRawBytes"),
+                    copyEnabled = entry.getBoolean("copyEnabled"),
+                )
+                fail("$name parsed but must be rejected")
+            } catch (_: Protocol.Malformed) {
+            }
+        }
+    }
+
+    @Test
+    fun `block-aligned messages also parse with copy negotiated`() {
+        for (key in listOf("messages", "zstdMessages", "lz4Messages")) {
+            val list = vectors.getJSONArray(key)
+            for (index in 0 until list.length()) {
+                val entry = list.getJSONObject(index)
+                val name = entry.getString("name")
+                val update = try {
+                    parse(entry, copyEnabled = true)
+                } catch (t: Protocol.Malformed) {
+                    fail("$key $name with copy: ${t.message}")
+                    throw t
+                }
+                assertTrue("$key $name carries copies", update.copies.isEmpty())
+                assertEquals(name, entry.getJSONArray("rects").length(), update.rects.size)
+            }
+        }
+    }
+
+    @Test
+    fun `a copy message is rejected before copy is negotiated`() {
+        val entry = vectors.getJSONArray("copyMessages").getJSONObject(0)
+        try {
+            parse(entry)
+            fail("a copy message parsed without copy negotiated")
+        } catch (_: Protocol.Malformed) {
+        }
+    }
+
+    private fun sha256(bytes: ByteArray): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest(bytes)
+            .joinToString("") { "%02x".format(it.toInt() and 0xFF) }
 }

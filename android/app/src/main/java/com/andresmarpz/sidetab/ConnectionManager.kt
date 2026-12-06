@@ -118,6 +118,10 @@ class ConnectionManager(context: Context, private val listener: Listener) {
     @Volatile
     var debugRegionsAllowed = true
 
+    /** False when the debug extra `--ez regioncopy false` turned COPY ops off (spec 04 §3). */
+    @Volatile
+    var debugRegionCopyAllowed = true
+
     @Volatile
     private var activeHostId: String? = null
 
@@ -1073,8 +1077,15 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         @Volatile
         var regionsCodec: Int? = null
 
+        /** CONFIG `regions.copy`: REGIONs may carry copies and fine rects (spec 04 §3). */
+        @Volatile
+        var regionsCopy = false
+
         /** What the last HELLO offered; a CONFIG with `regions` is valid only when it is true. */
         private var regionsOffered = false
+
+        /** What the last HELLO offered for `regions.copy`; CONFIG `copy` requires it. */
+        private var regionCopyOffered = false
 
         /** Throttles the region refresh requests a malformed REGION or a decode failure causes. */
         private var lastRegionKeyframeAt = 0L
@@ -1459,12 +1470,14 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                         prefDisabled = prefs.getBoolean(PREF_REGIONS_DISABLED, false),
                         debugDisabled = !debugRegionsAllowed,
                     )
+                    regionCopyOffered = regionsOffered && debugRegionCopyAllowed
                     offer(
                         Protocol.hello(
                             info,
                             active,
                             hybrid = hybrid,
                             regions = regionsOffered,
+                            regionCopy = regionCopyOffered,
                         ),
                     )
                 }
@@ -1625,6 +1638,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     acksEnabled = config.acks
                     hybridConfig = config.hybrid
                     regionsCodec = config.regionsCodec
+                    regionsCopy = config.regionsCopy
                     live = true
                     socket?.soTimeout = LIVE_SO_TIMEOUT_MS
                     if (active) {
@@ -1747,6 +1761,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                             configWidth,
                             configHeight,
                             regionMaxRawBytes(configWidth, configHeight),
+                            copyEnabled = regionsCopy,
                         )
                     } catch (t: Protocol.Malformed) {
                         Log.w(TAG, "ignored REGION: ${t.message}")
@@ -2148,6 +2163,13 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     if (!regionsOffered || hybrid == null) return null
                     parseRegionCodec(regionsValue) ?: return null
                 }
+                val regionsCopy = if (regionsCodec == null) {
+                    false
+                } else {
+                    parseRegionCopy(regionsValue) ?: return null
+                }
+                // A host may not send copies to a tablet that did not offer them (spec 04 §3).
+                if (regionsCopy && !regionCopyOffered) return null
                 // A hybrid canvas is always the whole screen: STILL, DIRTY and input assume it.
                 val canvasOnScreen = hybrid == null || (width == screenW && height == screenH)
                 val valid = json.optInt("protocol", Protocol.VERSION) == Protocol.VERSION &&
@@ -2177,6 +2199,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                         acks = json.optBoolean("acks", false),
                         hybrid = hybrid,
                         regionsCodec = regionsCodec,
+                        regionsCopy = regionsCopy,
                     )
                 }
             } catch (t: Throwable) {
@@ -2210,6 +2233,16 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 "raw" -> Protocol.REGION_CODEC_RAW
                 "zstd" -> Protocol.REGION_CODEC_ZSTD
                 "lz4" -> Protocol.REGION_CODEC_LZ4
+                else -> null
+            }
+        }
+
+        /** CONFIG `regions.copy`; a missing key is false, any value but a boolean is invalid. */
+        private fun parseRegionCopy(value: Any): Boolean? {
+            val json = value as? org.json.JSONObject ?: return null
+            return when (val copy = json.opt("copy")) {
+                null, org.json.JSONObject.NULL -> false
+                is Boolean -> copy
                 else -> null
             }
         }

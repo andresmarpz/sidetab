@@ -67,6 +67,12 @@ object DebugHooks {
         return intent?.getBooleanExtra("regions", true) ?: true
     }
 
+    /** The `--ez regioncopy false` switch; COPY ops stay on unless the extra turns them off. */
+    fun regionCopyAllowed(context: Context, intent: Intent?): Boolean {
+        if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) return true
+        return intent?.getBooleanExtra("regioncopy", true) ?: true
+    }
+
     /** The `--es upscale linear|catmull5` choice, or null when absent or unknown. */
     fun upscale(context: Context, intent: Intent?): String? {
         if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) return null

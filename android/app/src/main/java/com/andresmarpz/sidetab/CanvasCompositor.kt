@@ -110,6 +110,13 @@ class CanvasCompositor private constructor(
     private var stillTexture = 0
     private var maskTexture = 0
 
+    // COPY ops (spec 04 §6): a canvas-size scratch texture and one FBO per side, made lazily.
+    private var copyProg: TexProgram? = null
+    private var copyScratch = 0
+    private var copyScratchFbo = 0
+    private var stillFbo = 0
+    private var copyTargetsFailed = false
+
     private var fbo = 0
     private var fboTexture = 0
     private var fboWidth = 0
@@ -161,6 +168,7 @@ class CanvasCompositor private constructor(
 
     private val texMatrix = FloatArray(16)
     private val rectMatrix = FloatArray(16)
+    private val copyMatrix = FloatArray(16)
     private val combinedMatrix = FloatArray(16)
     private val quad: FloatBuffer = ByteBuffer.allocateDirect(QUAD.size * 4)
         .order(ByteOrder.nativeOrder()).asFloatBuffer().apply { put(QUAD).position(0) }
@@ -180,7 +188,8 @@ class CanvasCompositor private constructor(
     /** A REGION decoded into [buffer]; [offsets] index each rect's RGBA pixels. */
     private class DecodedRegion(
         val update: RegionUpdate,
-        val buffer: ByteBuffer,
+        /** Null for a copy-only REGION: there are no pixels to decompress. */
+        val buffer: ByteBuffer?,
         val offsets: IntArray,
         val decodeUs: Long,
         val onShown: (Long, Long) -> Unit,
@@ -329,7 +338,10 @@ class CanvasCompositor private constructor(
                 var buffer: ByteBuffer? = null
                 var ok = false
                 try {
-                    if (length >= 0) {
+                    if (update.rects.isEmpty()) {
+                        // A copy-only REGION carries no chunk table and nothing to decompress.
+                        ok = true
+                    } else if (length >= 0) {
                         buffer = regionBuffers.acquire()
                         if (buffer != null) {
                             val written = RegionCodec.decode(
@@ -353,13 +365,14 @@ class CanvasCompositor private constructor(
                         finished?.let { regionBuffers.release(it) }
                         return@post
                     }
-                    decoded[seq] = if (ok && finished != null) {
+                    val usable = ok && (finished != null || update.rects.isEmpty())
+                    decoded[seq] = if (usable) {
                         DecodedRegion(update, finished, offsets, decodeUs, onShown)
                     } else {
                         finished?.let { regionBuffers.release(it) }
                         Skipped
                     }
-                    if (!ok) onRegionError?.invoke()
+                    if (!usable) onRegionError?.invoke()
                     requestRedraw()
                 }
             }
@@ -382,7 +395,7 @@ class CanvasCompositor private constructor(
             }
             for (entry in decoded.values) {
                 if (entry is DecodedStill) entry.bitmap?.recycle()
-                if (entry is DecodedRegion) regionBuffers.release(entry.buffer)
+                if (entry is DecodedRegion) entry.buffer?.let { regionBuffers.release(it) }
             }
             decoded.clear()
             regionShown.clear()
@@ -399,7 +412,7 @@ class CanvasCompositor private constructor(
             decodeThread.shutdownNow()
             for (entry in decoded.values) {
                 if (entry is DecodedStill) entry.bitmap?.recycle()
-                if (entry is DecodedRegion) regionBuffers.release(entry.buffer)
+                if (entry is DecodedRegion) entry.buffer?.let { regionBuffers.release(it) }
             }
             decoded.clear()
             regionShown.clear()
@@ -622,38 +635,115 @@ class CanvasCompositor private constructor(
         }
     }
 
-    /** Uploads a REGION's rectangles per rect and settles their blocks at once (§5.5). */
+    /** Uploads a REGION's copies and rectangles per rect and settles their blocks at once (§5.5). */
     private fun applyRegion(region: DecodedRegion) {
         val update = region.update
         val buffer = region.buffer
+        if (update.copies.isNotEmpty() && applyCopies(update.copies)) {
+            // §4.4 step 2: every touched block is region-owned, so a copy settles it like a rect.
+            for (copy in update.copies) {
+                val result = book.onStill(copy.dx, copy.dy, copy.width, copy.height, update.ptsUs)
+                for (block in result.settle) settleBlockNow(block)
+                for (block in result.clear) clearBlock(block)
+                maskDirty = true
+            }
+        }
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, stillTexture)
         GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4)
-        for (index in update.rects.indices) {
-            val rect = update.rects[index]
-            if (rect.x < 0 || rect.y < 0 || rect.x + rect.width > canvasW ||
-                rect.y + rect.height > canvasH
-            ) {
-                continue
+        if (buffer != null) {
+            for (index in update.rects.indices) {
+                val rect = update.rects[index]
+                if (rect.x < 0 || rect.y < 0 || rect.x + rect.width > canvasW ||
+                    rect.y + rect.height > canvasH
+                ) {
+                    continue
+                }
+                buffer.position(region.offsets[index])
+                GLES20.glTexSubImage2D(
+                    GLES20.GL_TEXTURE_2D,
+                    0,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    GLES20.GL_RGBA,
+                    GLES20.GL_UNSIGNED_BYTE,
+                    buffer,
+                )
+                val result = book.onStill(rect.x, rect.y, rect.width, rect.height, update.ptsUs)
+                for (block in result.settle) settleBlockNow(block)
+                for (block in result.clear) clearBlock(block)
+                maskDirty = true
             }
-            buffer.position(region.offsets[index])
-            GLES20.glTexSubImage2D(
-                GLES20.GL_TEXTURE_2D,
-                0,
-                rect.x,
-                rect.y,
-                rect.width,
-                rect.height,
-                GLES20.GL_RGBA,
-                GLES20.GL_UNSIGNED_BYTE,
-                buffer,
-            )
-            val result = book.onStill(rect.x, rect.y, rect.width, rect.height, update.ptsUs)
-            for (block in result.settle) settleBlockNow(block)
-            for (block in result.clear) clearBlock(block)
-            maskDirty = true
         }
-        regionBuffers.release(buffer)
+        buffer?.let { regionBuffers.release(it) }
         regionShown.add(ShownRegion(update.ptsUs, region.decodeUs, region.onShown))
+    }
+
+    /**
+     * Moves each copy's source pixels to its destination on the canvas texture with the GPU
+     * (spec 04 §6). Snapshot semantics: pass 1 blits every source into the scratch texture at the
+     * same place, pass 2 blits each scratch rect to its destination, so a copy never reads a
+     * destination an earlier copy wrote. False when the GL side is unavailable: the copies are
+     * skipped and the host is asked for a refresh.
+     */
+    private fun applyCopies(copies: List<RegionCopy>): Boolean {
+        if (copyTargetsFailed) return copyUnavailable()
+        val prog = copyProg ?: texProgram(COPY_FRAGMENT_SHADER).also { copyProg = it }
+        if (prog == null) return copyUnavailable("the passthrough program did not build")
+        if (!ensureCopyTargets()) return copyUnavailable("the scratch texture did not set up")
+        val startedNs = System.nanoTime()
+        GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glUseProgram(prog.id)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glUniform1i(prog.texture, 0)
+        bindQuad(prog.position, prog.texCoord)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, copyScratchFbo)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, stillTexture)
+        for (copy in copies) {
+            drawCopyRect(prog, copy.sx, copy.sy, copy.sx, copy.sy, copy.width, copy.height)
+        }
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, stillFbo)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, copyScratch)
+        for (copy in copies) {
+            drawCopyRect(prog, copy.sx, copy.sy, copy.dx, copy.dy, copy.width, copy.height)
+        }
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glViewport(0, 0, canvasW, canvasH)
+        StageStats.add(StageStats.COPY, (System.nanoTime() - startedNs) / 1000L)
+        return true
+    }
+
+    /** One pass-through blit: texture rect ([sx], [sy], [width], [height]) to ([dx], [dy]). */
+    private fun drawCopyRect(
+        prog: TexProgram,
+        sx: Int,
+        sy: Int,
+        dx: Int,
+        dy: Int,
+        width: Int,
+        height: Int,
+    ) {
+        // Texture row 0 is canvas row 0 on both sides of a copy, so neither the sampling nor the
+        // placement flips Y (spec 04 §6).
+        java.util.Arrays.fill(copyMatrix, 0f)
+        copyMatrix[0] = width.toFloat() / canvasW
+        copyMatrix[5] = height.toFloat() / canvasH
+        copyMatrix[10] = 1f
+        copyMatrix[12] = sx.toFloat() / canvasW
+        copyMatrix[13] = sy.toFloat() / canvasH
+        copyMatrix[15] = 1f
+        GLES20.glUniformMatrix4fv(prog.texMatrix, 1, false, copyMatrix, 0)
+        GLES20.glViewport(dx, dy, width, height)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+    }
+
+    /** COPY ops cannot run on this GPU: log once, give up on them and ask for a refresh. */
+    private fun copyUnavailable(reason: String? = null): Boolean {
+        if (reason != null && !copyTargetsFailed) Log.w(TAG, "COPY ops unavailable: $reason")
+        copyTargetsFailed = true
+        onRegionError?.invoke()
+        return false
     }
 
     private fun applyStill(still: DecodedStill, bitmap: Bitmap, now: Long) {
@@ -938,6 +1028,65 @@ class CanvasCompositor private constructor(
         fboReady = false
     }
 
+    /** Makes the copy scratch texture and its two FBOs once (spec 04 §6). */
+    private fun ensureCopyTargets(): Boolean {
+        if (copyScratchFbo != 0 && stillFbo != 0) return true
+        if (stillTexture == 0) return false
+        val texture = IntArray(1)
+        GLES20.glGenTextures(1, texture, 0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture[0])
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D,
+            0,
+            GLES20.GL_RGBA,
+            canvasW,
+            canvasH,
+            0,
+            GLES20.GL_RGBA,
+            GLES20.GL_UNSIGNED_BYTE,
+            null as Buffer?,
+        )
+        val targets = IntArray(2)
+        GLES20.glGenFramebuffers(2, targets, 0)
+        val ok = attachFbo(targets[0], texture[0]) && attachFbo(targets[1], stillTexture)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        if (!ok) {
+            GLES20.glDeleteFramebuffers(2, targets, 0)
+            GLES20.glDeleteTextures(1, texture, 0)
+            return false
+        }
+        copyScratch = texture[0]
+        copyScratchFbo = targets[0]
+        stillFbo = targets[1]
+        return true
+    }
+
+    private fun attachFbo(fbo: Int, texture: Int): Boolean {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
+        GLES20.glFramebufferTexture2D(
+            GLES20.GL_FRAMEBUFFER,
+            GLES20.GL_COLOR_ATTACHMENT0,
+            GLES20.GL_TEXTURE_2D,
+            texture,
+            0,
+        )
+        return GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) == GLES20.GL_FRAMEBUFFER_COMPLETE
+    }
+
+    private fun deleteCopyTargets() {
+        if (copyScratchFbo != 0 || stillFbo != 0) {
+            GLES20.glDeleteFramebuffers(2, intArrayOf(copyScratchFbo, stillFbo), 0)
+        }
+        if (copyScratch != 0) GLES20.glDeleteTextures(1, intArrayOf(copyScratch), 0)
+        copyScratch = 0
+        copyScratchFbo = 0
+        stillFbo = 0
+    }
+
     /** [left], [bottom], [width], [height] as a canvas fraction, for the scaled sampling. */
     private fun setTexRect(left: Int, bottom: Int, width: Int, height: Int) {
         java.util.Arrays.fill(rectMatrix, 0f)
@@ -1143,10 +1292,12 @@ class CanvasCompositor private constructor(
         if (stillTexture != 0) GLES20.glDeleteTextures(1, intArrayOf(stillTexture), 0)
         if (maskTexture != 0) GLES20.glDeleteTextures(1, intArrayOf(maskTexture), 0)
         deleteFbo()
+        deleteCopyTargets()
         extProg?.let { GLES20.glDeleteProgram(it.id) }
         fboProg?.let { GLES20.glDeleteProgram(it.id) }
         catmullProg?.let { GLES20.glDeleteProgram(it.id) }
         stillProg?.let { GLES20.glDeleteProgram(it.id) }
+        copyProg?.let { GLES20.glDeleteProgram(it.id) }
         scaledTexture = 0
         stillTexture = 0
         maskTexture = 0
@@ -1154,6 +1305,7 @@ class CanvasCompositor private constructor(
         fboProg = null
         catmullProg = null
         stillProg = null
+        copyProg = null
     }
 
     private fun buildProgram(vertex: String, fragment: String): Int {
@@ -1357,6 +1509,16 @@ class CanvasCompositor private constructor(
                 float mask = texture2D(uMask, (floor(px / 64.0) + 0.5) / uBlocks).r;
                 if (mask <= 0.0) discard;
                 gl_FragColor = vec4(texture2D(uStill, uv).rgb, mask);
+            }
+        """
+
+        /** COPY ops only move pixels: the fragment shader samples where the vertex shader maps. */
+        private const val COPY_FRAGMENT_SHADER = """
+            precision highp float;
+            varying vec2 vTexCoord;
+            uniform sampler2D uTexture;
+            void main() {
+                gl_FragColor = texture2D(uTexture, vTexCoord);
             }
         """
 

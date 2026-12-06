@@ -56,6 +56,8 @@ data class VideoConfig(
     val hybrid: HybridConfig? = null,
     /** The negotiated REGION codec (0 raw, 1 zstd, 2 lz4), or null when the host runs no regions. */
     val regionsCodec: Int? = null,
+    /** CONFIG `regions.copy`: REGIONs may carry COPY ops and fine rects (spec 04 §3). */
+    val regionsCopy: Boolean = false,
 ) {
     val tiles: Int
         get() = tilesX * tilesY
@@ -78,8 +80,22 @@ class StillRegion(
 data class DirtyUpdate(val ptsUs: Long, val rects: List<PixelRect>)
 
 /**
+ * One COPY op of a REGION (docs/specs/04-region-copy.md §4.2): the canvas pixels at
+ * ([sx], [sy]) move to ([dx], [dy]), both rectangles [width] by [height] pixels.
+ */
+data class RegionCopy(
+    val sx: Int,
+    val sy: Int,
+    val dx: Int,
+    val dy: Int,
+    val width: Int,
+    val height: Int,
+)
+
+/**
  * One REGION message: exact RGB24 pixels for [rects], in order, decompressed from [chunks].
  * [chunks] holds (rawLen, compLen) pairs; the bytes start at [dataOffset] in the payload.
+ * [copies] moves canvas pixels before the rects are uploaded.
  */
 class RegionUpdate(
     val ptsUs: Long,
@@ -90,6 +106,7 @@ class RegionUpdate(
     val dataOffset: Int,
     /** Σ rawLen: 3 bytes per pixel across every rectangle. */
     val rawBytes: Int,
+    val copies: List<RegionCopy> = emptyList(),
 )
 
 /** One paired computer as the host list and the switch overlay show it. */

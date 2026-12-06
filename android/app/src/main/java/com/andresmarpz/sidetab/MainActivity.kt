@@ -146,6 +146,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         }
         manager?.debugHybridAllowed = DebugHooks.hybridAllowed(this, intent)
         manager?.debugRegionsAllowed = DebugHooks.regionsAllowed(this, intent)
+        manager?.debugRegionCopyAllowed = DebugHooks.regionCopyAllowed(this, intent)
         upscaleMode = DebugHooks.upscale(this, intent) ?: "linear"
         touch = TouchInput(
             send = { manager?.send(it) },
@@ -166,6 +167,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         setIntent(intent)
         manager?.debugHybridAllowed = DebugHooks.hybridAllowed(this, intent)
         manager?.debugRegionsAllowed = DebugHooks.regionsAllowed(this, intent)
+        manager?.debugRegionCopyAllowed = DebugHooks.regionCopyAllowed(this, intent)
         upscaleMode = DebugHooks.upscale(this, intent) ?: "linear"
         val tiling = DebugHooks.tilingOverride(this, intent)
         if (tiling != null && tiling != tilingPref()) {

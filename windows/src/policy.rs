@@ -183,6 +183,14 @@ impl MotionPolicy {
         }
     }
 
+    /// Drops the rungs this policy may pick from `n` to `max_rungs`.
+    pub fn set_rung_limit(&mut self, max_rungs: usize) {
+        if max_rungs < self.n {
+            self.n = max_rungs.max(1);
+            self.k = self.k.min(self.n - 1);
+        }
+    }
+
     fn tab_prior(&self, rep: Rep, unit: usize, cls: usize) -> f64 {
         let f = AREA_F[cls];
         match rep {

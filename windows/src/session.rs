@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -12,13 +12,14 @@ use crate::platform::{
     BgraImage, CapturedFrame, DisplayGeometry, DisplayRequest, EncoderConfig, FrameSurface,
     PlatformFactory,
 };
+use crate::policy::{area_class, MotionPolicy, Rep as PolicyRep, Transport};
 use crate::server::ClientConn;
 use crate::slog;
 use crate::stills::{
     dirty_payload, encode_pngs_from_bgra, still_payload, BlockMask, BlockRect, StillTracker,
 };
 use crate::tiles::{DirtyRect, TileGrid};
-use crate::wire::{self, msg, Hello, PresentedAck, StreamMode};
+use crate::wire::{self, msg, Hello, HybridPlan, PresentedAck, ScaledRung, StreamMode};
 
 #[derive(Debug)]
 pub enum SessionNotification {
@@ -36,8 +37,40 @@ pub enum SessionNotification {
 
 /// Tiled sets allowed unacknowledged before captures wait (same value as the Mac engine).
 const MAX_UNACKED_SETS: usize = 4;
+/// Single-frame reps allowed unacknowledged before captures wait.
+const MAX_UNACKED_FRAMES: usize = 3;
 /// An unacknowledged set older than this was lost or dropped; stop waiting for it.
 const UNACKED_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How long after the last scaled frame a settled tile set refreshes the stills mask.
+const SETTLE_DELAY: Duration = Duration::from_millis(100);
+/// A native tile this old gets a keyframe when it re-enters the native stream.
+const TILE_KEYFRAME_REFRESH: Duration = Duration::from_secs(10);
+
+/// The stream rep a pending frame or ACK belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameKind {
+    Tiles,
+    Native,
+    Scaled(usize),
+}
+
+impl FrameKind {
+    fn policy_rep(self) -> PolicyRep {
+        match self {
+            Self::Scaled(_) => PolicyRep::Scaled,
+            _ => PolicyRep::Native,
+        }
+    }
+
+    /// Telemetry label: `n` for either native rep, `s<k>` for a scaled rung.
+    fn label(self) -> String {
+        match self {
+            Self::Scaled(rung) => format!("s{}", rung),
+            _ => "n".to_string(),
+        }
+    }
+}
 
 enum SessionCmd {
     WakeFrame,
@@ -55,6 +88,24 @@ enum SessionCmd {
     FrameDropped {
         generation: u64,
         pts_micros: u64,
+    },
+    ScaledEncoded {
+        generation: u64,
+        rung: usize,
+        pts_micros: u64,
+        keyframe: bool,
+        annex_b: Vec<u8>,
+    },
+    ScaledDropped {
+        generation: u64,
+        rung: usize,
+        pts_micros: u64,
+    },
+    /// A scaled rung's encoder finished creating (or failed) on its own thread.
+    ScaledEncoderReady {
+        generation: u64,
+        rung: usize,
+        ready: Result<(), String>,
     },
     TileEncoded {
         generation: u64,
@@ -130,13 +181,20 @@ struct LatestFrameSlot {
 }
 
 struct PendingSet {
+    kind: FrameKind,
     pts_micros: u64,
     mask: u8,
     keyframe: bool,
+    prime: bool,
     started: Instant,
     captured_at: Option<Instant>,
     dirty_blocks: Option<BlockMask>,
+    /// Tile payloads keyed by tile index (tile sets only).
     tiles: BTreeMap<usize, (Vec<u8>, bool)>,
+    /// The single encoded access unit (native and scaled reps).
+    frame: Option<(Vec<u8>, bool)>,
+    unit: usize,
+    cls: usize,
 }
 
 impl PendingSet {
@@ -145,8 +203,72 @@ impl PendingSet {
     }
 
     fn complete(&self) -> bool {
-        self.tiles.len() >= self.expected()
+        match self.kind {
+            FrameKind::Tiles => self.tiles.len() >= self.expected(),
+            _ => self.frame.is_some(),
+        }
     }
+}
+
+/// A frame sent but not yet acknowledged as shown (PRESENTED_ACK), with send time.
+struct UnackedFrame {
+    pts_micros: u64,
+    sent_at: Instant,
+    kind: FrameKind,
+    unit: usize,
+    cls: usize,
+    bytes: usize,
+}
+
+struct ScaledEncoder {
+    rung: usize,
+    sender: Option<mpsc::Sender<EncodeJob>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl ScaledEncoder {
+    fn stop(&mut self) {
+        self.sender.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+
+    /// Drops the job channel and joins the thread in the background.
+    fn stop_async(&mut self) {
+        self.sender.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = thread::Builder::new()
+                .name("encoder-retire".into())
+                .spawn(move || {
+                    let _ = handle.join();
+                });
+        }
+    }
+}
+
+/// Hybrid state: the plan, the motion policy, and the scaled encoder for the current rung.
+struct HybridRuntime {
+    plan: HybridPlan,
+    policy: MotionPolicy,
+    rungs: Vec<ScaledRung>,
+    has_native: bool,
+    /// The scaled rung whose encoder exists and accepts jobs.
+    live_rung: usize,
+    scaled: Option<ScaledEncoder>,
+    /// A scaled encoder being created on its own thread.
+    pending: Option<ScaledEncoder>,
+    /// Rungs whose encoder could not be created (that rung and every smaller one).
+    available: Vec<bool>,
+    tablet_rung: Option<usize>,
+    needs_prime: bool,
+    needs_key: bool,
+    last_key_at: Option<Instant>,
+    /// Tiles of the native stream that the scaled rep made stale.
+    tile_stale_mask: u8,
+    tile_key_at: Vec<Instant>,
+    last_rep: FrameKind,
+    settle_at: Option<(Instant, u64)>,
 }
 
 struct StillCaptureReq {
@@ -207,7 +329,17 @@ impl Session {
         emitter: Emitter,
         notify_tx: mpsc::Sender<SessionNotification>,
     ) -> Self {
-        let (stream_mode, stream_fps) = hello.select_mode(settings.fps, &settings.prefer);
+        let (mut stream_mode, mut stream_fps) = hello.select_mode(settings.fps, &settings.prefer);
+        if let Some(plan) = hello.hybrid_plan(settings.fps, settings.dynamic_resolution) {
+            stream_mode = plan.native.clone().unwrap_or(StreamMode {
+                width_px: plan.canvas_width,
+                height_px: plan.canvas_height,
+                max_fps: plan.fps,
+                tiles_x: 1,
+                tiles_y: 1,
+            });
+            stream_fps = plan.fps;
+        }
         let conn_id = client.id;
         let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCmd>();
         let (input_tx, input_rx) = mpsc::channel::<InputCmd>();
@@ -379,17 +511,20 @@ struct SessionWorker {
 
     still_tracker: Option<StillTracker>,
     pending_dirty_blocks: Option<BlockMask>,
-    untiled_pending_dirty: HashMap<u64, BlockMask>,
     still_in_flight: bool,
     logged_still_error: bool,
 
     pending_sets: VecDeque<PendingSet>,
-    /// Tiled sets sent but not yet acknowledged as shown (PRESENTED_ACK), with send time.
-    unacked_sets: VecDeque<(u64, Instant)>,
+    /// Frames sent but not yet acknowledged as shown (PRESENTED_ACK).
+    unacked_sets: VecDeque<UnackedFrame>,
     /// True once the tablet has sent an ACK; older tablets never do and are not paced.
     acks_seen: bool,
-    untiled_in_flight: usize,
-    untiled_encode_starts: HashMap<u64, Instant>,
+
+    hybrid: Option<HybridRuntime>,
+    /// Rep to replay when a deferred frame can go (see `run_congestion_retry`).
+    deferred_rep: Option<FrameKind>,
+    #[cfg(windows)]
+    gpu_device: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>,
 
     last_surface: Option<FrameSurface>,
     last_pts_micros: Option<u64>,
@@ -476,14 +611,15 @@ impl SessionWorker {
             has_sent_video_frame: false,
             still_tracker: None,
             pending_dirty_blocks: None,
-            untiled_pending_dirty: HashMap::new(),
             still_in_flight: false,
             logged_still_error: false,
             pending_sets: VecDeque::new(),
             unacked_sets: VecDeque::new(),
             acks_seen: false,
-            untiled_in_flight: 0,
-            untiled_encode_starts: HashMap::new(),
+            hybrid: None,
+            deferred_rep: None,
+            #[cfg(windows)]
+            gpu_device: None,
             last_surface: None,
             last_pts_micros: None,
             current_captured_at: None,
@@ -562,6 +698,11 @@ impl SessionWorker {
                 nearest = t;
             }
         }
+        if let Some((t, _)) = self.hybrid.as_ref().and_then(|h| h.settle_at) {
+            if t < nearest {
+                nearest = t;
+            }
+        }
         if let Some(t) = self.pace_wake_at {
             if t < nearest {
                 nearest = t;
@@ -585,6 +726,16 @@ impl SessionWorker {
             if now >= t {
                 self.congestion_retry_at = None;
                 self.run_congestion_retry();
+            }
+        }
+        if let Some((t, seq)) = self.hybrid.as_ref().and_then(|h| h.settle_at) {
+            if now >= t {
+                if let Some(h) = self.hybrid.as_mut() {
+                    h.settle_at = None;
+                }
+                if seq == self.frame_sequence {
+                    self.send_settle_set();
+                }
             }
         }
         if let Some((t, seq)) = self.idle_refresh_at {
@@ -655,6 +806,35 @@ impl SessionWorker {
                     self.handle_tile_drop(tile_index, pts_micros);
                 }
             }
+            SessionCmd::ScaledEncoded {
+                generation,
+                rung,
+                pts_micros,
+                keyframe,
+                annex_b,
+            } => {
+                if generation == self.pipeline_gen {
+                    self.handle_scaled_output(rung, annex_b, keyframe, pts_micros);
+                }
+            }
+            SessionCmd::ScaledDropped {
+                generation,
+                rung,
+                pts_micros,
+            } => {
+                if generation == self.pipeline_gen {
+                    self.handle_scaled_drop(rung, pts_micros);
+                }
+            }
+            SessionCmd::ScaledEncoderReady {
+                generation,
+                rung,
+                ready,
+            } => {
+                if generation == self.pipeline_gen {
+                    self.handle_scaled_encoder_ready(rung, ready);
+                }
+            }
             SessionCmd::StillEncoded {
                 generation,
                 still_gen,
@@ -702,13 +882,27 @@ impl SessionWorker {
         self.pipeline_gen = self.pipeline_gen.wrapping_add(1);
         let generation = self.pipeline_gen;
 
-        let (mode, fps) = self
+        let (classic_mode, classic_fps) = self
             .hello
             .select_mode(self.settings.fps, &self.settings.prefer);
+        let mut plan = self
+            .hello
+            .hybrid_plan(self.settings.fps, self.settings.dynamic_resolution);
+        let mut mode = match plan.as_ref() {
+            Some(p) => p.native.clone().unwrap_or(StreamMode {
+                width_px: p.canvas_width,
+                height_px: p.canvas_height,
+                max_fps: p.fps,
+                tiles_x: 1,
+                tiles_y: 1,
+            }),
+            None => classic_mode.clone(),
+        };
+        let mut fps = plan.as_ref().map_or(classic_fps, |p| p.fps);
         self.stream_mode = mode.clone();
         self.stream_fps = fps;
-        let stream_w = mode.width_px;
-        let stream_h = mode.height_px;
+        let mut stream_w = mode.width_px;
+        let mut stream_h = mode.height_px;
 
         let req = DisplayRequest {
             pixel_width: self.hello.width_px,
@@ -736,15 +930,64 @@ impl SessionWorker {
         self.active_geom = Some(geom.clone());
 
         // Start capture first so on Windows the D3D11 device can be shared with HW MFT encoders.
-        let capture_source = self
+        let mut capture_source = self
             .factory
             .create_capture(&geom, stream_w, stream_h, fps)?;
         #[cfg(windows)]
-        let gpu_dev = capture_source.gpu_device();
+        let mut gpu_dev = capture_source.gpu_device();
+
+        // Create rung 0's scaled encoder now; if it cannot exist the tablet gets the classic stream.
+        let mut scaled0 = None;
+        if let Some(p) = plan.as_ref() {
+            let cfg = self.scaled_config(p, 0);
+            match spawn_encoder_thread(
+                scaled_index(0),
+                EncoderRole::Scaled(0),
+                cfg,
+                Arc::clone(&self.factory),
+                #[cfg(windows)]
+                gpu_dev.clone(),
+                self.self_tx.clone(),
+            ) {
+                Ok(enc) => scaled0 = Some(enc),
+                Err(e) => {
+                    slog!(
+                        "[session] hybrid rung 0 encoder unavailable ({}); streaming classic",
+                        e
+                    );
+                    plan = None;
+                    mode = classic_mode.clone();
+                    fps = classic_fps;
+                    self.stream_mode = mode.clone();
+                    self.stream_fps = fps;
+                    if mode.width_px != stream_w || mode.height_px != stream_h {
+                        capture_source.stop();
+                        drop(capture_source);
+                        capture_source =
+                            self.factory
+                                .create_capture(&geom, mode.width_px, mode.height_px, fps)?;
+                        #[cfg(windows)]
+                        {
+                            gpu_dev = capture_source.gpu_device();
+                        }
+                        stream_w = mode.width_px;
+                        stream_h = mode.height_px;
+                        let _ = self.input_tx.send(InputCmd::SetDisplay {
+                            geom: Some(geom.clone()),
+                            video_height: stream_h,
+                        });
+                    }
+                }
+            }
+        }
 
         // Build encoders (1 per tile when tiled, else 1 full-frame encoder).
+        let has_native = plan.as_ref().is_none_or(|p| p.native.is_some());
         let max_qp = self.settings.max_allowed_frame_qp();
-        if mode.tiled() {
+        if !has_native {
+            self.tile_grid = None;
+            self.encoders = None;
+        } else if mode.tiled() {
             let grid = TileGrid::new(stream_w, stream_h, mode.tiles_x, mode.tiles_y)
                 .ok_or_else(|| "invalid tile grid dimensions".to_string())?;
             let tile_bitrate = self.settings.bitrate_mbps / grid.tile_count() as f64;
@@ -763,7 +1006,7 @@ impl SessionWorker {
                 };
                 let (tx, handle) = spawn_encoder_thread(
                     idx,
-                    true,
+                    EncoderRole::Tiles,
                     enc_cfg,
                     Arc::clone(&self.factory),
                     #[cfg(windows)]
@@ -788,11 +1031,11 @@ impl SessionWorker {
             };
             let (tx, handle) = spawn_encoder_thread(
                 0,
-                false,
+                EncoderRole::Native,
                 enc_cfg,
                 Arc::clone(&self.factory),
                 #[cfg(windows)]
-                gpu_dev,
+                gpu_dev.clone(),
                 self.self_tx.clone(),
             )?;
             self.tile_grid = None;
@@ -801,12 +1044,20 @@ impl SessionWorker {
                 handles: vec![handle],
             });
         }
+        #[cfg(windows)]
+        {
+            self.gpu_device = gpu_dev;
+        }
+
+        self.hybrid = plan
+            .as_ref()
+            .map(|p| self.make_hybrid_runtime(p.clone(), scaled0));
+        self.deferred_rep = None;
 
         // Reset still tracker & dirty state.
         let tracker = StillTracker::new(stream_w, stream_h, self.client.is_loopback, self.now_secs());
         self.pending_dirty_blocks = Some(tracker.empty_mask());
         self.still_tracker = Some(tracker);
-        self.untiled_pending_dirty.clear();
         self.still_in_flight = false;
         self.still_gen = self.still_gen.wrapping_add(1);
         self.has_sent_video_frame = false;
@@ -815,7 +1066,7 @@ impl SessionWorker {
         self.last_full_set_at = Instant::now();
 
         // Send CONFIG before any FRAME / TILE.
-        let cfg = wire::config_payload(&mode, fps, &self.host_name, None);
+        let cfg = wire::config_payload(&mode, fps, &self.host_name, plan.as_ref());
         self.client.send(msg::CONFIG, cfg);
 
         // Start capture thread.
@@ -832,7 +1083,19 @@ impl SessionWorker {
         }
         self.next_tick_at = Instant::now() + Duration::from_secs(1);
 
-        if mode.tiled() {
+        if let Some(p) = plan.as_ref() {
+            slog!(
+                "[session] hybrid {}x{}@{}fps native={} rungs={} ({:.1} Mbps, scale {}, lossless={})",
+                p.canvas_width,
+                p.canvas_height,
+                fps,
+                p.native.is_some(),
+                p.rungs.len(),
+                self.settings.bitrate_mbps,
+                self.settings.scale,
+                self.settings.lossless
+            );
+        } else if mode.tiled() {
             slog!(
                 "[session] streaming {}x{}@{}fps in {}x{} tiles ({:.1} Mbps, scale {}, lossless={})",
                 stream_w,
@@ -856,6 +1119,88 @@ impl SessionWorker {
             );
         }
         Ok(())
+    }
+
+    fn make_hybrid_runtime(
+        &self,
+        plan: HybridPlan,
+        scaled0: Option<(mpsc::Sender<EncodeJob>, thread::JoinHandle<()>)>,
+    ) -> HybridRuntime {
+        let has_native = plan.native.is_some();
+        let native_tiles = plan
+            .native
+            .as_ref()
+            .map_or(1, |m| m.tile_count());
+        let tile_mp = plan.native.as_ref().map_or(0.0, |m| {
+            let tw = m.width_px / m.tiles_x.max(1);
+            let th = m.height_px / m.tiles_y.max(1);
+            (tw as f64 * th as f64) / 1_000_000.0
+        });
+        let canvas_mp = (plan.canvas_width as f64 * plan.canvas_height as f64) / 1_000_000.0;
+        let untiled_mp = if has_native && native_tiles == 1 {
+            canvas_mp
+        } else {
+            0.0
+        };
+        let rung_mps: Vec<f64> = plan.rungs.iter().map(|r| r.megapixels()).collect();
+        let transport = if self.client.is_loopback {
+            Transport::Usb
+        } else {
+            Transport::Wifi
+        };
+        let policy = MotionPolicy::new(
+            plan.fps,
+            transport,
+            has_native,
+            native_tiles as u32,
+            tile_mp,
+            untiled_mp,
+            rung_mps,
+        );
+        let scaled = scaled0.map(|(sender, handle)| ScaledEncoder {
+            rung: 0,
+            sender: Some(sender),
+            handle: Some(handle),
+        });
+        HybridRuntime {
+            rungs: plan.rungs.clone(),
+            has_native,
+            live_rung: 0,
+            scaled,
+            pending: None,
+            available: vec![true; plan.rungs.len()],
+            tablet_rung: None,
+            needs_prime: true,
+            needs_key: true,
+            last_key_at: None,
+            tile_stale_mask: 0,
+            tile_key_at: vec![Instant::now(); native_tiles.max(1)],
+            last_rep: if has_native {
+                FrameKind::Native
+            } else {
+                FrameKind::Scaled(0)
+            },
+            settle_at: None,
+            plan,
+            policy,
+        }
+    }
+
+    fn scaled_config(&self, plan: &HybridPlan, rung_index: usize) -> EncoderConfig {
+        let rung = plan.rungs[rung_index];
+        let canvas_area =
+            (plan.canvas_width as f64 * plan.canvas_height as f64).max(1.0);
+        let frac = rung.area() as f64 / canvas_area;
+        let bitrate = (self.settings.bitrate_mbps * frac).max(4.0);
+        EncoderConfig {
+            width: rung.width_px,
+            height: rung.height_px,
+            fps: plan.fps,
+            bitrate_mbps: bitrate,
+            high_quality_bitrate_mbps: (bitrate * 4.0).clamp(15.0, 50.0),
+            max_qp: self.settings.max_allowed_frame_qp(),
+            force_software: self.force_software_encoder,
+        }
     }
 
     fn start_capture_thread(
@@ -961,7 +1306,6 @@ impl SessionWorker {
         self.still_in_flight = false;
         self.still_tracker = None;
         self.pending_dirty_blocks = None;
-        self.untiled_pending_dirty.clear();
         self.has_sent_video_frame = false;
 
         let _ = self.input_tx.send(InputCmd::ReleaseAll);
@@ -973,14 +1317,21 @@ impl SessionWorker {
         if let Some(mut cap) = self.capture.take() {
             cap.stop_and_wait();
         }
+        if let Some(mut hy) = self.hybrid.take() {
+            if let Some(mut enc) = hy.scaled.take() {
+                enc.stop();
+            }
+            if let Some(mut enc) = hy.pending.take() {
+                enc.stop();
+            }
+        }
+        self.deferred_rep = None;
         if let Some(enc) = self.encoders.take() {
             enc.stop_and_wait();
         }
         self.tile_grid = None;
         self.pending_sets.clear();
         self.unacked_sets.clear();
-        self.untiled_in_flight = 0;
-        self.untiled_encode_starts.clear();
         self.last_surface = None;
         self.last_pts_micros = None;
         self.deferred_frame_pending = false;
@@ -995,6 +1346,7 @@ impl SessionWorker {
         #[cfg(windows)]
         {
             self._timer_res = None;
+            self.gpu_device = None;
         }
     }
 
@@ -1138,7 +1490,10 @@ impl SessionWorker {
         if self.stopped {
             return;
         }
-        if self.stream_mode.tiled() {
+        if self.hybrid.is_some() {
+            self.maybe_prime_scaled(&frame.surface, frame.pts_micros);
+            self.handle_hybrid_frame(frame);
+        } else if self.stream_mode.tiled() {
             self.handle_tiled_frame(frame);
         } else {
             self.handle_untiled_frame(frame);
@@ -1175,47 +1530,459 @@ impl SessionWorker {
         Some(pending)
     }
 
+    fn class_for_mask(&self, mask: &BlockMask) -> usize {
+        let Some(tracker) = self.still_tracker.as_ref() else {
+            return 3;
+        };
+        let total = (tracker.cols * tracker.rows).max(1);
+        let mut set = 0usize;
+        mask.for_each_set_index(|_| set += 1);
+        area_class(set as f64 / total as f64)
+    }
+
+    /// Dirty-block fraction of the canvas, as the motion policy wants it.
+    fn dirty_area(&self, dirty: &[DirtyRect], unknown: bool) -> f64 {
+        let Some(tracker) = self.still_tracker.as_ref() else {
+            return 1.0;
+        };
+        let total = (tracker.cols * tracker.rows).max(1);
+        if unknown {
+            return 1.0;
+        }
+        let mask = tracker.mask_for_dirty_rects(dirty, false);
+        let mut set = 0usize;
+        mask.for_each_set_index(|_| set += 1);
+        set as f64 / total as f64
+    }
+
+    fn now_us(&self) -> i64 {
+        self.origin.elapsed().as_micros() as i64
+    }
+
+    /// The native stream's tile mask for one captured frame (1 for an untiled native stream).
+    fn tile_mask_for(&self, dirty: &[DirtyRect], unknown: bool) -> u8 {
+        match self.tile_grid {
+            Some(grid) => {
+                if unknown {
+                    grid.full_mask()
+                } else {
+                    grid.mask_for_dirty_rects(dirty)
+                }
+            }
+            None => 1,
+        }
+    }
+
+    /// Prime the scaled path once per pipeline: rung 0 keyframe before the first native set.
+    fn maybe_prime_scaled(&mut self, surface: &FrameSurface, raw_pts: u64) {
+        let rung = {
+            let Some(hy) = self.hybrid.as_mut() else {
+                return;
+            };
+            if !hy.needs_prime {
+                return;
+            }
+            hy.needs_prime = false;
+            if !hy.has_native || hy.scaled.is_none() || hy.tablet_rung.is_some() {
+                return;
+            }
+            hy.live_rung
+        };
+        let pts = self.next_pts(raw_pts);
+        if self.dispatch_scaled(surface, pts, rung, true, true, false, None) {
+            let now = Instant::now();
+            if let Some(hy) = self.hybrid.as_mut() {
+                hy.tablet_rung = Some(rung);
+                hy.last_key_at = Some(now);
+                hy.needs_key = false;
+                hy.last_rep = FrameKind::Scaled(rung);
+            }
+            self.idle_sent = false;
+            self.idle_retries = 0;
+            self.frame_sequence = self.frame_sequence.wrapping_add(1);
+            if let Some(hy) = self.hybrid.as_mut() {
+                hy.settle_at = Some((now + SETTLE_DELAY, self.frame_sequence));
+            }
+        }
+    }
+
+    fn handle_hybrid_frame(&mut self, frame: CapturedFrame) {
+        let now_us = self.now_us();
+        let a = self.dirty_area(&frame.dirty, frame.unknown_dirty);
+        let mut p = 1u32;
+        if self.stream_mode.tiled() {
+            p = self.tile_mask_for(&frame.dirty, frame.unknown_dirty).count_ones();
+        }
+        let (_, backlog_bytes) = self.client.backlog();
+        let Some(hy) = self.hybrid.as_mut() else {
+            return;
+        };
+        hy.policy.on_backlog(now_us, backlog_bytes.min(u32::MAX as usize) as u32);
+        let decision = hy.policy.decide(now_us, p, a, frame.unknown_dirty);
+        let kind = match decision.rep {
+            PolicyRep::Native => {
+                if self.stream_mode.tiled() {
+                    FrameKind::Tiles
+                } else {
+                    FrameKind::Native
+                }
+            }
+            PolicyRep::Scaled => {
+                let want = decision.rung.unwrap_or(0).min(hy.rungs.len().saturating_sub(1));
+                let live = hy.live_rung;
+                if want != live {
+                    self.ensure_scaled_encoder(want);
+                }
+                let rung = if self.hybrid.as_ref().is_some_and(|h| h.live_rung == want) {
+                    want
+                } else {
+                    self.hybrid
+                        .as_ref()
+                        .map_or(live, |h| h.live_rung)
+                };
+                FrameKind::Scaled(rung)
+            }
+        };
+        if let Some(hy) = self.hybrid.as_mut() {
+            if kind.label() != hy.last_rep.label() {
+                let from = hy.last_rep.label();
+                let to = kind.label();
+                self.emitter.emit(json!({
+                    "t": "switch",
+                    "tsUs": now_us,
+                    "from": from,
+                    "to": to,
+                    "reason": decision.reason,
+                }));
+            }
+            hy.last_rep = kind;
+        }
+        match kind {
+            FrameKind::Tiles => self.handle_tiled_frame(frame),
+            FrameKind::Native => self.handle_untiled_frame(frame),
+            FrameKind::Scaled(rung) => self.handle_scaled_frame(frame, rung),
+        }
+    }
+
+    fn ensure_scaled_encoder(&mut self, rung: usize) {
+        {
+            let Some(hy) = self.hybrid.as_ref() else {
+                return;
+            };
+            if hy.scaled.as_ref().map(|s| s.rung) == Some(rung)
+                || hy.pending.is_some()
+                || !hy.available.get(rung).copied().unwrap_or(false)
+            {
+                return;
+            }
+        }
+        let Some(plan) = self.hybrid.as_ref().map(|h| h.plan.clone()) else {
+            return;
+        };
+        let cfg = self.scaled_config(&plan, rung);
+        match start_scaled_encoder_thread(
+            rung,
+            cfg,
+            Arc::clone(&self.factory),
+            #[cfg(windows)]
+            self.gpu_device.clone(),
+            self.pipeline_gen,
+            self.self_tx.clone(),
+        ) {
+            Ok((sender, handle)) => {
+                if let Some(hy) = self.hybrid.as_mut() {
+                    hy.pending = Some(ScaledEncoder {
+                        rung,
+                        sender: Some(sender),
+                        handle: Some(handle),
+                    });
+                }
+            }
+            Err(e) => {
+                slog!("[session] hybrid rung {} encoder unavailable: {}", rung, e);
+                self.mark_rung_unavailable(rung);
+            }
+        }
+    }
+
+    fn handle_scaled_encoder_ready(&mut self, rung: usize, ready: Result<(), String>) {
+        let Some(hy) = self.hybrid.as_mut() else {
+            return;
+        };
+        if hy.pending.as_ref().map(|s| s.rung) != Some(rung) {
+            return;
+        }
+        match ready {
+            Ok(()) => {
+                if hy.live_rung == rung {
+                    hy.pending = None;
+                    return;
+                }
+                // Only one scaled encoder stays alive: retire the old rung now.
+                if let Some(mut old) = hy.scaled.take() {
+                    old.stop_async();
+                }
+                hy.scaled = hy.pending.take();
+                hy.live_rung = rung;
+            }
+            Err(e) => {
+                slog!("[session] hybrid rung {} encoder failed: {}", rung, e);
+                if let Some(mut failed) = hy.pending.take() {
+                    failed.stop_async();
+                }
+                hy.available[rung..].fill(false);
+                let limit = rung.max(1);
+                hy.policy.set_rung_limit(limit);
+                hy.live_rung = hy.live_rung.min(limit - 1);
+            }
+        }
+    }
+
+    fn mark_rung_unavailable(&mut self, rung: usize) {
+        let Some(hy) = self.hybrid.as_mut() else {
+            return;
+        };
+        hy.pending = None;
+        hy.available[rung..].fill(false);
+        let limit = rung.max(1);
+        hy.policy.set_rung_limit(limit);
+        hy.live_rung = hy.live_rung.min(limit - 1);
+    }
+
+    fn handle_scaled_frame(&mut self, frame: CapturedFrame, rung: usize) {
+        self.record_dirty_blocks(&frame.dirty, frame.unknown_dirty);
+        let stale = self.tile_mask_for(&frame.dirty, frame.unknown_dirty);
+        if let Some(hy) = self.hybrid.as_mut() {
+            hy.tile_stale_mask |= stale;
+        }
+        self.last_surface = Some(frame.surface.clone());
+        self.last_pts_micros = Some(frame.pts_micros);
+        self.drop_stalled_sets();
+
+        let (backlog_frames, backlog_bytes) = self.client.backlog();
+        if backlog_frames > 2 || backlog_bytes > 1_500_000 {
+            self.defer_scaled(rung);
+            return;
+        }
+        if self.tablet_behind(FrameKind::Scaled(rung)) {
+            let now_us = self.now_us();
+            if let Some(hy) = self.hybrid.as_mut() {
+                hy.policy.on_skip(now_us);
+            }
+            self.defer_scaled(rung);
+            return;
+        }
+        if self.scaled_in_flight() >= 2 || self.pending_sets.len() >= 2 {
+            self.defer_scaled(rung);
+            return;
+        }
+        self.congestion_retry_at = None;
+        self.deferred_frame_pending = false;
+
+        let pts = self.next_pts(frame.pts_micros);
+        self.last_pts_micros = Some(pts);
+        let dirty = self.take_pending_dirty_blocks();
+        if !self.dispatch_scaled(&frame.surface, pts, rung, false, false, false, dirty) {
+            self.defer_scaled(rung);
+            return;
+        }
+        self.idle_sent = false;
+        self.idle_retries = 0;
+        self.frame_sequence = self.frame_sequence.wrapping_add(1);
+        self.schedule_idle_refresh(150);
+        if let Some(hy) = self.hybrid.as_mut() {
+            hy.settle_at = Some((Instant::now() + SETTLE_DELAY, self.frame_sequence));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_scaled(
+        &mut self,
+        surface: &FrameSurface,
+        pts_micros: u64,
+        rung: usize,
+        prime: bool,
+        force_keyframe: bool,
+        high_quality: bool,
+        dirty_blocks: Option<BlockMask>,
+    ) -> bool {
+        let Some(hy) = self.hybrid.as_ref() else {
+            return false;
+        };
+        let Some(enc) = hy.scaled.as_ref() else {
+            return false;
+        };
+        // A rung change is still being created: the live encoder's rung wins until it is ready.
+        let rung = if enc.rung == rung { rung } else { enc.rung };
+        let Some(rung_spec) = hy.rungs.get(rung).copied() else {
+            return false;
+        };
+        let keyframe = force_keyframe
+            || hy.needs_key
+            || hy.tablet_rung != Some(rung)
+            || hy
+                .last_key_at
+                .is_none_or(|at| at.elapsed() > Duration::from_secs(10));
+        let cls = dirty_blocks
+            .as_ref()
+            .map_or(3, |m| self.class_for_mask(m));
+        self.pending_sets.push_back(PendingSet {
+            kind: FrameKind::Scaled(rung),
+            pts_micros,
+            mask: 0,
+            keyframe,
+            prime,
+            started: Instant::now(),
+            captured_at: self.current_captured_at.take(),
+            dirty_blocks,
+            tiles: BTreeMap::new(),
+            frame: None,
+            unit: rung,
+            cls,
+        });
+        let job = EncodeJob {
+            generation: self.pipeline_gen,
+            tile_index: scaled_index(rung),
+            surface: surface.clone(),
+            stream_width: rung_spec.width_px,
+            stream_height: rung_spec.height_px,
+            crop: None,
+            pts_micros,
+            force_keyframe: keyframe,
+            high_quality,
+        };
+        let Some(sender) = enc.sender.as_ref() else {
+            self.pending_sets.pop_back();
+            return false;
+        };
+        if sender.send(job).is_err() {
+            self.pending_sets.pop_back();
+            return false;
+        }
+        if let Some(hy) = self.hybrid.as_mut() {
+            if keyframe {
+                hy.needs_key = false;
+                hy.last_key_at = Some(Instant::now());
+            }
+        }
+        true
+    }
+
+    fn dispatch_native(
+        &mut self,
+        surface: FrameSurface,
+        pts_micros: u64,
+        keyframe: bool,
+        high_quality: bool,
+        dirty_blocks: Option<BlockMask>,
+    ) -> bool {
+        let Some(encs) = self.encoders.as_ref() else {
+            return false;
+        };
+        let Some(sender) = encs.senders.first() else {
+            return false;
+        };
+        let cls = dirty_blocks
+            .as_ref()
+            .map_or(3, |m| self.class_for_mask(m));
+        self.pending_sets.push_back(PendingSet {
+            kind: FrameKind::Native,
+            pts_micros,
+            mask: 0,
+            keyframe,
+            prime: false,
+            started: Instant::now(),
+            captured_at: self.current_captured_at.take(),
+            dirty_blocks,
+            tiles: BTreeMap::new(),
+            frame: None,
+            unit: 1,
+            cls,
+        });
+        let job = EncodeJob {
+            generation: self.pipeline_gen,
+            tile_index: 0,
+            surface,
+            stream_width: self.stream_mode.width_px,
+            stream_height: self.stream_mode.height_px,
+            crop: None,
+            pts_micros,
+            force_keyframe: keyframe,
+            high_quality,
+        };
+        if sender.send(job).is_err() {
+            self.pending_sets.pop_back();
+            return false;
+        }
+        true
+    }
+
+    fn scaled_in_flight(&self) -> usize {
+        self.pending_sets
+            .iter()
+            .filter(|s| matches!(s.kind, FrameKind::Scaled(_)))
+            .count()
+    }
+
+    fn native_in_flight(&self) -> usize {
+        self.pending_sets
+            .iter()
+            .filter(|s| matches!(s.kind, FrameKind::Native))
+            .count()
+    }
+
+    fn defer_scaled(&mut self, rung: usize) {
+        self.skipped_frames += 1;
+        self.deferred_frame_pending = true;
+        self.deferred_rep = Some(FrameKind::Scaled(rung));
+        self.schedule_congestion_retry();
+    }
+
     fn handle_untiled_frame(&mut self, frame: CapturedFrame) {
         self.record_dirty_blocks(&frame.dirty, frame.unknown_dirty);
         self.last_surface = Some(frame.surface.clone());
         self.last_pts_micros = Some(frame.pts_micros);
+        let stale = self
+            .hybrid
+            .as_ref()
+            .is_some_and(|h| h.tile_stale_mask != 0);
 
+        if self.hybrid.is_some() {
+            self.drop_stalled_sets();
+        }
         let (backlog_frames, backlog_bytes) = self.client.backlog();
-        if backlog_frames > 2 || backlog_bytes > 1_500_000 || self.untiled_in_flight >= 2 {
+        if backlog_frames > 2
+            || backlog_bytes > 1_500_000
+            || self.native_in_flight() >= 2
+            || self.tablet_behind(FrameKind::Native)
+        {
             self.skipped_frames += 1;
             self.deferred_frame_pending = true;
+            self.deferred_rep = Some(FrameKind::Native);
             self.schedule_congestion_retry();
             return;
         }
         self.congestion_retry_at = None;
         self.deferred_frame_pending = false;
 
-        let force = self.force_keyframe;
-        self.force_keyframe = false;
+        let force = self.force_keyframe || stale;
         let pts = self.next_pts(frame.pts_micros);
         self.last_pts_micros = Some(pts);
-        if let Some(dirty_for_frame) = self.take_pending_dirty_blocks() {
-            self.untiled_pending_dirty.insert(pts, dirty_for_frame);
+        let dirty_for_frame = self.take_pending_dirty_blocks();
+        if !self.dispatch_native(frame.surface, pts, force, false, dirty_for_frame) {
+            self.force_keyframe = true;
+            self.deferred_frame_pending = true;
+            self.deferred_rep = Some(FrameKind::Native);
+            self.schedule_congestion_retry();
+            return;
         }
-        self.untiled_encode_starts.insert(pts, Instant::now());
-        self.untiled_in_flight += 1;
+        self.force_keyframe = false;
         self.idle_sent = false;
         self.idle_retries = 0;
         self.frame_sequence = self.frame_sequence.wrapping_add(1);
         self.schedule_idle_refresh(150);
-
-        if let Some(encs) = self.encoders.as_ref() {
-            let _ = encs.senders[0].send(EncodeJob {
-                generation: self.pipeline_gen,
-                tile_index: 0,
-                surface: frame.surface,
-                stream_width: self.stream_mode.width_px,
-                stream_height: self.stream_mode.height_px,
-                crop: None,
-                pts_micros: pts,
-                force_keyframe: force,
-                high_quality: false,
-            });
+        if stale {
+            self.clear_stale_tiles(1);
         }
     }
 
@@ -1231,20 +1998,23 @@ impl SessionWorker {
         };
         self.last_surface = Some(frame.surface.clone());
         self.last_pts_micros = Some(frame.pts_micros);
+        let stale = self.hybrid.as_ref().map_or(0, |h| h.tile_stale_mask);
 
+        self.drop_stalled_sets();
         let (backlog_frames, backlog_bytes) = self.client.backlog();
         if backlog_frames > 2 || backlog_bytes > 1_500_000 {
             self.skipped_frames += 1;
             self.pending_dirty_mask |= dirty_mask;
             self.deferred_frame_pending = true;
+            self.deferred_rep = Some(FrameKind::Tiles);
             self.schedule_congestion_retry();
             return;
         }
-        self.drop_stalled_sets();
-        if self.pending_sets.len() >= 2 || self.tablet_behind(Instant::now()) {
+        if self.pending_sets.len() >= 2 || self.tablet_behind(FrameKind::Tiles) {
             self.skipped_frames += 1;
             self.pending_dirty_mask |= dirty_mask;
             self.deferred_frame_pending = true;
+            self.deferred_rep = Some(FrameKind::Tiles);
             self.schedule_congestion_retry();
             return;
         }
@@ -1258,8 +2028,9 @@ impl SessionWorker {
         let mask = if force {
             grid.full_mask()
         } else {
-            dirty_mask | self.pending_dirty_mask
+            dirty_mask | self.pending_dirty_mask | stale
         };
+        let key_mask = self.stale_key_mask(force, stale);
         let pts = self.next_pts(frame.pts_micros);
         self.last_pts_micros = Some(pts);
         self.idle_sent = false;
@@ -1268,10 +2039,19 @@ impl SessionWorker {
         self.schedule_idle_refresh(150);
 
         let dirty_for_set = self.take_pending_dirty_blocks();
-        if !self.dispatch_tiles(&frame.surface, pts, force, false, mask, dirty_for_set) {
+        if !self.dispatch_tiles(
+            &frame.surface,
+            pts,
+            force,
+            false,
+            mask,
+            dirty_for_set,
+            key_mask,
+        ) {
             self.force_keyframe = true;
             self.pending_dirty_mask |= mask;
             self.deferred_frame_pending = true;
+            self.deferred_rep = Some(FrameKind::Tiles);
             self.schedule_congestion_retry();
             return;
         }
@@ -1281,8 +2061,46 @@ impl SessionWorker {
         if force {
             self.last_full_set_at = Instant::now();
         }
+        if stale != 0 {
+            self.clear_stale_tiles(key_mask | if force { mask } else { 0 });
+        }
     }
 
+    /// Tiles that re-enter the native stream after the scaled rep get a keyframe.
+    fn stale_key_mask(&self, force: bool, stale: u8) -> u8 {
+        if stale == 0 {
+            return 0;
+        }
+        if force {
+            return stale;
+        }
+        let Some(hy) = self.hybrid.as_ref() else {
+            return 0;
+        };
+        let mut bits = 0u8;
+        for index in 0..hy.tile_key_at.len().min(8) {
+            if stale & (1u8 << index) != 0
+                && hy.tile_key_at[index].elapsed() > TILE_KEYFRAME_REFRESH
+            {
+                bits |= 1u8 << index;
+            }
+        }
+        bits
+    }
+
+    fn clear_stale_tiles(&mut self, key_mask: u8) {
+        if let Some(hy) = self.hybrid.as_mut() {
+            hy.tile_stale_mask = 0;
+            let now = Instant::now();
+            for index in 0..hy.tile_key_at.len().min(8) {
+                if key_mask & (1u8 << index) != 0 {
+                    hy.tile_key_at[index] = now;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_tiles(
         &mut self,
         surface: &FrameSurface,
@@ -1291,6 +2109,7 @@ impl SessionWorker {
         high_quality: bool,
         mask: u8,
         dirty_blocks: Option<BlockMask>,
+        key_mask: u8,
     ) -> bool {
         let (Some(grid), Some(encs)) = (self.tile_grid, self.encoders.as_ref()) else {
             return false;
@@ -1298,14 +2117,22 @@ impl SessionWorker {
         if encs.senders.len() != grid.tile_count() || mask == 0 {
             return false;
         }
+        let cls = dirty_blocks
+            .as_ref()
+            .map_or(3, |m| self.class_for_mask(m));
         self.pending_sets.push_back(PendingSet {
+            kind: FrameKind::Tiles,
             pts_micros,
             mask,
-            keyframe,
+            keyframe: keyframe || key_mask != 0,
+            prime: false,
             started: Instant::now(),
             captured_at: self.current_captured_at.take(),
             dirty_blocks,
             tiles: BTreeMap::new(),
+            frame: None,
+            unit: mask.count_ones() as usize,
+            cls,
         });
         for index in 0..grid.tile_count() {
             if (mask & (1u8 << index)) == 0 {
@@ -1320,10 +2147,11 @@ impl SessionWorker {
                 stream_height: self.stream_mode.height_px,
                 crop: Some((r.x as u32, r.y as u32, r.width as u32, r.height as u32)),
                 pts_micros,
-                force_keyframe: keyframe,
+                force_keyframe: keyframe || (key_mask & (1u8 << index)) != 0,
                 high_quality,
             };
             if encs.senders[index].send(job).is_err() {
+                self.pending_sets.pop_back();
                 return false;
             }
         }
@@ -1340,11 +2168,9 @@ impl SessionWorker {
         if self.stopped {
             return;
         }
-        let Some(pos) = self
-            .pending_sets
-            .iter()
-            .position(|s| s.pts_micros == pts_micros)
-        else {
+        let Some(pos) = self.pending_sets.iter().position(|s| {
+            s.pts_micros == pts_micros && s.kind == FrameKind::Tiles
+        }) else {
             return;
         };
         let set = &mut self.pending_sets[pos];
@@ -1355,72 +2181,177 @@ impl SessionWorker {
         self.flush_ready_sets();
     }
 
+    fn handle_frame_encoded(&mut self, annex_b: Vec<u8>, keyframe: bool, pts_micros: u64) {
+        if self.stopped {
+            return;
+        }
+        let Some(pos) = self.pending_sets.iter().position(|s| {
+            s.pts_micros == pts_micros && s.kind == FrameKind::Native
+        }) else {
+            return;
+        };
+        self.pending_sets[pos].frame = Some((annex_b, keyframe));
+        self.flush_ready_sets();
+    }
+
+    fn handle_scaled_output(
+        &mut self,
+        rung: usize,
+        annex_b: Vec<u8>,
+        keyframe: bool,
+        pts_micros: u64,
+    ) {
+        if self.stopped {
+            return;
+        }
+        let Some(pos) = self.pending_sets.iter().position(|s| {
+            s.pts_micros == pts_micros && s.kind == FrameKind::Scaled(rung)
+        }) else {
+            return;
+        };
+        self.pending_sets[pos].frame = Some((annex_b, keyframe));
+        self.flush_ready_sets();
+    }
+
     fn flush_ready_sets(&mut self) {
         while self.pending_sets.front().map(|s| s.complete()).unwrap_or(false) {
             if let Some(set) = self.pending_sets.pop_front() {
-                self.flush_set(set);
+                self.flush_entry(set);
             }
         }
     }
 
-    fn flush_set(&mut self, set: PendingSet) {
-        let Some(grid) = self.tile_grid else {
-            return;
-        };
-        let mut payloads = Vec::with_capacity(set.expected());
-        let mut bytes = 0usize;
-        for index in 0..grid.tile_count() {
-            if (set.mask & (1u8 << index)) == 0 {
-                continue;
+    fn dirty_bytes_for(&mut self, pts_micros: u64, mask: Option<&BlockMask>) -> Option<Vec<u8>> {
+        if !self.hello.supports_png_stills {
+            return None;
+        }
+        let mask = mask?;
+        let tracker = self.still_tracker.as_mut()?;
+        let rects = tracker.consume_dirty_for_send(mask)?;
+        Some(dirty_payload(pts_micros, &rects))
+    }
+
+    fn record_sent(
+        &mut self,
+        entry: &PendingSet,
+        frame_bytes: usize,
+        extra: usize,
+        encode_us: f64,
+        track_ack: bool,
+    ) {
+        if track_ack {
+            self.unacked_sets.push_back(UnackedFrame {
+                pts_micros: entry.pts_micros,
+                sent_at: Instant::now(),
+                kind: entry.kind,
+                unit: entry.unit,
+                cls: entry.cls,
+                bytes: frame_bytes,
+            });
+        }
+        self.has_sent_video_frame = true;
+        self.frames_sent += 1;
+        self.bytes_sent += frame_bytes + extra;
+        let encode_ms = encode_us / 1000.0;
+        crate::perf::record_ms("set.encode", encode_ms);
+        if let Some(at) = entry.captured_at {
+            crate::perf::since("set.e2e", at);
+        }
+        self.encode_ms_total += encode_ms;
+        self.encode_count += 1;
+    }
+
+    fn flush_entry(&mut self, entry: PendingSet) {
+        let encode_us = entry.started.elapsed().as_secs_f64() * 1_000_000.0;
+        match entry.kind {
+            FrameKind::Tiles => {
+                let mut payloads = Vec::with_capacity(entry.expected());
+                let mut bytes = 0usize;
+                for index in 0..8usize {
+                    if (entry.mask & (1u8 << index)) == 0 {
+                        continue;
+                    }
+                    if let Some((data, keyframe)) = entry.tiles.get(&index) {
+                        bytes += data.len();
+                        payloads.push(wire::encode_tile_payload(
+                            entry.pts_micros,
+                            *keyframe,
+                            index as u8,
+                            entry.mask,
+                            data,
+                        ));
+                    }
+                }
+                if payloads.is_empty() {
+                    return;
+                }
+                let dirty_bytes = self.dirty_bytes_for(entry.pts_micros, entry.dirty_blocks.as_ref());
+                let extra = dirty_bytes.as_ref().map(|d| d.len()).unwrap_or(0);
+                self.client.send_tiles(payloads, dirty_bytes);
+                self.record_sent(&entry, bytes, extra, encode_us, true);
+                if let Some(hy) = self.hybrid.as_mut() {
+                    hy.policy
+                        .on_encoded(PolicyRep::Native, entry.unit, encode_us, bytes as u32);
+                }
             }
-            if let Some((data, keyframe)) = set.tiles.get(&index) {
-                bytes += data.len();
-                payloads.push(wire::encode_tile_payload(
-                    set.pts_micros,
+            FrameKind::Native => {
+                let Some((annex_b, keyframe)) = entry.frame.as_ref() else {
+                    return;
+                };
+                let bytes = annex_b.len();
+                let payload = wire::encode_video_frame_payload(entry.pts_micros, *keyframe, annex_b);
+                let dirty_bytes = self.dirty_bytes_for(entry.pts_micros, entry.dirty_blocks.as_ref());
+                let extra = dirty_bytes.as_ref().map(|d| d.len()).unwrap_or(0);
+                self.client.send_frame(payload, dirty_bytes);
+                self.record_sent(&entry, bytes, extra, encode_us, true);
+                if let Some(hy) = self.hybrid.as_mut() {
+                    hy.policy
+                        .on_encoded(PolicyRep::Native, entry.unit, encode_us, bytes as u32);
+                }
+            }
+            FrameKind::Scaled(rung) => {
+                let Some((annex_b, keyframe)) = entry.frame.as_ref() else {
+                    return;
+                };
+                let bytes = annex_b.len();
+                let Some(rung_spec) = self.hybrid.as_ref().and_then(|h| h.rungs.get(rung).copied())
+                else {
+                    return;
+                };
+                let payload = wire::encode_scaled_frame_payload(
+                    entry.pts_micros,
                     *keyframe,
-                    index as u8,
-                    set.mask,
-                    data,
-                ));
-            }
-        }
-        if payloads.is_empty() {
-            return;
-        }
-        let mut dirty_bytes = None;
-        if self.hello.supports_png_stills {
-            if let (Some(tracker), Some(dirty_blocks)) =
-                (self.still_tracker.as_mut(), set.dirty_blocks.as_ref())
-            {
-                if let Some(rects) = tracker.consume_dirty_for_send(dirty_blocks) {
-                    dirty_bytes = Some(dirty_payload(set.pts_micros, &rects));
+                    entry.prime,
+                    rung as u8,
+                    rung_spec.width_px as u16,
+                    rung_spec.height_px as u16,
+                    annex_b,
+                );
+                let dirty_bytes = self.dirty_bytes_for(entry.pts_micros, entry.dirty_blocks.as_ref());
+                if let Some(d) = dirty_bytes {
+                    self.client.send(msg::DIRTY, d);
+                }
+                self.client.send(msg::SCALED_FRAME, payload);
+                self.record_sent(&entry, bytes, 0, encode_us, !entry.prime);
+                if let Some(hy) = self.hybrid.as_mut() {
+                    hy.policy
+                        .on_encoded(PolicyRep::Scaled, rung, encode_us, bytes as u32);
+                    hy.tablet_rung = Some(rung);
+                    if *keyframe {
+                        hy.last_key_at = Some(Instant::now());
+                    }
                 }
             }
         }
-        let extra = dirty_bytes.as_ref().map(|d| d.len()).unwrap_or(0);
-        self.client.send_tiles(payloads, dirty_bytes);
-        self.unacked_sets.push_back((set.pts_micros, Instant::now()));
-        self.has_sent_video_frame = true;
-        self.frames_sent += 1;
-        self.bytes_sent += bytes + extra;
-        let set_ms = set.started.elapsed().as_secs_f64() * 1000.0;
-        crate::perf::record_ms("set.encode", set_ms);
-        if let Some(at) = set.captured_at {
-            crate::perf::since("set.e2e", at);
-        }
-        self.encode_ms_total += set_ms;
-        self.encode_count += 1;
     }
 
     fn handle_tile_drop(&mut self, tile_index: usize, pts_micros: u64) {
         if self.stopped {
             return;
         }
-        if let Some(pos) = self
-            .pending_sets
-            .iter()
-            .position(|s| s.pts_micros == pts_micros)
-        {
+        if let Some(pos) = self.pending_sets.iter().position(|s| {
+            s.pts_micros == pts_micros && s.kind == FrameKind::Tiles
+        }) {
             self.discard_sets_from(pos, &format!("tile {} dropped by encoder", tile_index));
         }
     }
@@ -1429,17 +2360,23 @@ impl SessionWorker {
         if self.stopped {
             return;
         }
-        self.untiled_in_flight = self.untiled_in_flight.saturating_sub(1);
-        self.untiled_encode_starts.remove(&pts_micros);
-        if let Some(dropped) = self.untiled_pending_dirty.remove(&pts_micros) {
-            if let Some(pending) = self.pending_dirty_blocks.as_mut() {
-                pending.form_union(&dropped);
-            }
+        if let Some(pos) = self.pending_sets.iter().position(|s| {
+            s.pts_micros == pts_micros && s.kind == FrameKind::Native
+        }) {
+            self.discard_sets_from(pos, "frame dropped by encoder");
         }
-        self.force_keyframe = true;
-        if self.last_surface.is_some() {
-            self.deferred_frame_pending = true;
-            self.schedule_congestion_retry();
+    }
+
+    fn handle_scaled_drop(&mut self, rung: usize, pts_micros: u64) {
+        if self.stopped {
+            return;
+        }
+        if let Some(pos) = self
+            .pending_sets
+            .iter()
+            .position(|s| s.pts_micros == pts_micros && s.kind == FrameKind::Scaled(rung))
+        {
+            self.discard_sets_from(pos, "scaled frame dropped by encoder");
         }
     }
 
@@ -1451,15 +2388,28 @@ impl SessionWorker {
         while end_idx < self.pending_sets.len() && !self.pending_sets[end_idx].keyframe {
             end_idx += 1;
         }
+        let mut native = false;
+        let mut scaled = false;
         for set in self.pending_sets.drain(start_idx..end_idx) {
+            match set.kind {
+                FrameKind::Scaled(_) => scaled = true,
+                _ => native = true,
+            }
             if let Some(dropped) = set.dirty_blocks {
                 if let Some(pending) = self.pending_dirty_blocks.as_mut() {
                     pending.form_union(&dropped);
                 }
             }
         }
-        self.force_keyframe = true;
-        slog!("[session] dropped tile set(s) ({})", reason);
+        if native {
+            self.force_keyframe = true;
+        }
+        if scaled {
+            if let Some(hy) = self.hybrid.as_mut() {
+                hy.needs_key = true;
+            }
+        }
+        slog!("[session] dropped pending set(s) ({})", reason);
         self.flush_ready_sets();
         if self.last_surface.is_some() {
             self.deferred_frame_pending = true;
@@ -1477,33 +2427,6 @@ impl SessionWorker {
         }
     }
 
-    fn handle_frame_encoded(&mut self, annex_b: Vec<u8>, keyframe: bool, pts_micros: u64) {
-        if self.stopped {
-            return;
-        }
-        self.untiled_in_flight = self.untiled_in_flight.saturating_sub(1);
-        let payload = wire::encode_video_frame_payload(pts_micros, keyframe, &annex_b);
-        let mut dirty_bytes = None;
-        if let Some(dirty_blocks) = self.untiled_pending_dirty.remove(&pts_micros) {
-            if self.hello.supports_png_stills {
-                if let Some(tracker) = self.still_tracker.as_mut() {
-                    if let Some(rects) = tracker.consume_dirty_for_send(&dirty_blocks) {
-                        dirty_bytes = Some(dirty_payload(pts_micros, &rects));
-                    }
-                }
-            }
-        }
-        let extra = dirty_bytes.as_ref().map(|d| d.len()).unwrap_or(0);
-        self.client.send_frame(payload, dirty_bytes);
-        self.has_sent_video_frame = true;
-        self.frames_sent += 1;
-        self.bytes_sent += annex_b.len() + extra;
-        if let Some(started) = self.untiled_encode_starts.remove(&pts_micros) {
-            self.encode_ms_total += started.elapsed().as_secs_f64() * 1000.0;
-            self.encode_count += 1;
-        }
-    }
-
     fn send_immediate_keyframe_if_possible(&mut self) {
         let (Some(surface), Some(last_pts)) = (self.last_surface.clone(), self.last_pts_micros) else {
             return;
@@ -1513,55 +2436,125 @@ impl SessionWorker {
             self.schedule_congestion_retry();
             return;
         }
+        let scaled = self.immediate_scaled_target();
+        if let Some(rung) = scaled {
+            self.drop_stalled_sets();
+            if self.scaled_in_flight() >= 2
+                || self.pending_sets.len() >= 2
+                || self.tablet_behind(FrameKind::Scaled(rung))
+            {
+                self.schedule_congestion_retry();
+                return;
+            }
+            let pts = self.next_pts(last_pts);
+            self.last_pts_micros = Some(pts);
+            let dirty = self.take_pending_dirty_blocks();
+            if !self.dispatch_scaled(&surface, pts, rung, false, true, false, dirty) {
+                self.schedule_congestion_retry();
+                return;
+            }
+            self.force_keyframe = false;
+            self.deferred_frame_pending = false;
+            self.deferred_rep = None;
+            self.congestion_retry_at = None;
+            self.idle_sent = false;
+            self.idle_retries = 0;
+            self.frame_sequence = self.frame_sequence.wrapping_add(1);
+            self.schedule_idle_refresh(150);
+            if let Some(hy) = self.hybrid.as_mut() {
+                hy.settle_at = Some((Instant::now() + SETTLE_DELAY, self.frame_sequence));
+            }
+            return;
+        }
         if self.stream_mode.tiled() {
             self.drop_stalled_sets();
             let Some(grid) = self.tile_grid else {
                 return;
             };
-            if self.pending_sets.len() >= 2 {
+            if self.pending_sets.len() >= 2 || self.tablet_behind(FrameKind::Tiles) {
                 self.schedule_congestion_retry();
                 return;
             }
             let pts = self.next_pts(last_pts);
             self.last_pts_micros = Some(pts);
             let dirty_for_set = self.take_pending_dirty_blocks();
-            if !self.dispatch_tiles(&surface, pts, true, false, grid.full_mask(), dirty_for_set) {
+            let stale = self.hybrid.as_ref().map_or(0, |h| h.tile_stale_mask);
+            let key_mask = self.stale_key_mask(true, stale);
+            if !self.dispatch_tiles(
+                &surface,
+                pts,
+                true,
+                false,
+                grid.full_mask(),
+                dirty_for_set,
+                key_mask,
+            ) {
                 self.schedule_congestion_retry();
                 return;
             }
             self.force_keyframe = false;
             self.deferred_frame_pending = false;
+            self.deferred_rep = None;
             self.pending_dirty_mask = 0;
             self.last_full_set_at = Instant::now();
             self.congestion_retry_at = None;
+            if stale != 0 {
+                self.clear_stale_tiles(grid.full_mask());
+            }
         } else {
-            if self.untiled_in_flight >= 2 {
+            if self.native_in_flight() >= 2 || self.tablet_behind(FrameKind::Native) {
                 self.schedule_congestion_retry();
                 return;
             }
+            let stale = self
+                .hybrid
+                .as_ref()
+                .is_some_and(|h| h.tile_stale_mask != 0);
             let pts = self.next_pts(last_pts);
             self.last_pts_micros = Some(pts);
-            if let Some(dirty_for_frame) = self.take_pending_dirty_blocks() {
-                self.untiled_pending_dirty.insert(pts, dirty_for_frame);
+            let dirty_for_frame = self.take_pending_dirty_blocks();
+            if !self.dispatch_native(surface, pts, true, false, dirty_for_frame) {
+                self.schedule_congestion_retry();
+                return;
             }
-            self.untiled_encode_starts.insert(pts, Instant::now());
-            self.untiled_in_flight += 1;
             self.force_keyframe = false;
             self.deferred_frame_pending = false;
+            self.deferred_rep = None;
             self.congestion_retry_at = None;
-            if let Some(encs) = self.encoders.as_ref() {
-                let _ = encs.senders[0].send(EncodeJob {
-                    generation: self.pipeline_gen,
-                    tile_index: 0,
-                    surface,
-                    stream_width: self.stream_mode.width_px,
-                    stream_height: self.stream_mode.height_px,
-                    crop: None,
-                    pts_micros: pts,
-                    force_keyframe: true,
-                    high_quality: false,
-                });
+            if stale {
+                self.clear_stale_tiles(1);
             }
+        }
+    }
+
+    /// The scaled rung a keyframe request must use: a deferred scaled frame, or the only rep
+    /// when the tablet has no native stream. A native keyframe request keeps the native path.
+    fn immediate_scaled_target(&self) -> Option<usize> {
+        match self.deferred_rep {
+            Some(FrameKind::Scaled(rung)) => Some(rung),
+            Some(_) => None,
+            None => {
+                let hy = self.hybrid.as_ref()?;
+                if hy.has_native {
+                    return None;
+                }
+                match hy.last_rep {
+                    FrameKind::Scaled(rung) => Some(rung),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// The scaled rung a deferred or keyframe retry must use, if the scaled rep is current.
+    fn scaled_rep_target(&self) -> Option<usize> {
+        match self.deferred_rep {
+            Some(FrameKind::Scaled(rung)) => Some(rung),
+            Some(_) => None,
+            None => self.hybrid.as_ref().and_then(|h| match h.last_rep {
+                FrameKind::Scaled(rung) => Some(rung),
+                _ => None,
+            }),
         }
     }
 
@@ -1570,27 +2563,58 @@ impl SessionWorker {
     /// captures wait and the newest one goes when an ACK frees a slot. At 60 fps the tablet
     /// decodes a 4-tile set with almost no slack, so a Wi-Fi burst otherwise leaves a decoder
     /// backlog that never drains. Keyframe requests are not gated.
-    fn tablet_behind(&mut self, now: Instant) -> bool {
+    fn tablet_behind(&mut self, kind: FrameKind) -> bool {
         if !self.acks_seen {
             return false;
         }
-        while let Some(&(_, sent_at)) = self.unacked_sets.front() {
-            if now.duration_since(sent_at) > UNACKED_TIMEOUT {
+        let now = Instant::now();
+        while let Some(front) = self.unacked_sets.front() {
+            if now.duration_since(front.sent_at) > UNACKED_TIMEOUT {
                 self.unacked_sets.pop_front();
             } else {
                 break;
             }
         }
-        self.unacked_sets.len() >= MAX_UNACKED_SETS
+        let limit = if matches!(kind, FrameKind::Tiles) {
+            MAX_UNACKED_SETS
+        } else {
+            MAX_UNACKED_FRAMES
+        };
+        self.unacked_sets.len() >= limit
     }
 
     fn record_ack(&mut self, ack: PresentedAck) {
         self.acks_seen = true;
-        self.unacked_sets.retain(|&(p, _)| p > ack.pts_micros);
+        let sent = self
+            .unacked_sets
+            .iter()
+            .find(|e| e.pts_micros == ack.pts_micros)
+            .map(|e| (e.sent_at, e.kind, e.unit, e.cls, e.bytes));
+        if let (Some((sent_at, kind, unit, cls, bytes)), Some(stats)) = (sent, ack.stats) {
+            let turnaround_us = Instant::now().saturating_duration_since(sent_at).as_micros() as i64;
+            let now_us = self.now_us();
+            if let Some(hy) = self.hybrid.as_mut() {
+                hy.policy.on_ack(
+                    now_us,
+                    kind.policy_rep(),
+                    unit,
+                    cls,
+                    i64::from(stats.tablet_us),
+                    turnaround_us,
+                    bytes.min(u32::MAX as usize) as u32,
+                );
+            }
+        }
+        self.unacked_sets.retain(|e| e.pts_micros > ack.pts_micros);
+        let retry_kind = self.deferred_rep.unwrap_or(if self.stream_mode.tiled() {
+            FrameKind::Tiles
+        } else {
+            FrameKind::Native
+        });
         if self.deferred_frame_pending
             && !self.force_keyframe
             && self.congestion_retry_at.is_some()
-            && !self.tablet_behind(Instant::now())
+            && !self.tablet_behind(retry_kind)
         {
             self.congestion_retry_at = None;
             self.run_congestion_retry();
@@ -1619,62 +2643,96 @@ impl SessionWorker {
             self.schedule_congestion_retry();
             return;
         }
-        if self.stream_mode.tiled() {
+        if let Some(rung) = self.scaled_rep_target() {
             self.drop_stalled_sets();
-            let Some(grid) = self.tile_grid else {
-                return;
-            };
-            if self.pending_sets.len() >= 2 || self.tablet_behind(Instant::now()) {
+            if self.scaled_in_flight() >= 2
+                || self.pending_sets.len() >= 2
+                || self.tablet_behind(FrameKind::Scaled(rung))
+            {
                 self.schedule_congestion_retry();
                 return;
             }
-            let mask = if self.pending_dirty_mask == 0 {
-                grid.full_mask()
-            } else {
-                self.pending_dirty_mask
-            };
             let pts = self.next_pts(last_pts);
             self.last_pts_micros = Some(pts);
-            let dirty_for_set = self.take_pending_dirty_blocks();
-            if !self.dispatch_tiles(&surface, pts, false, false, mask, dirty_for_set) {
+            let dirty = self.take_pending_dirty_blocks();
+            if !self.dispatch_scaled(&surface, pts, rung, false, false, false, dirty) {
                 self.schedule_congestion_retry();
                 return;
             }
             self.deferred_frame_pending = false;
+            self.deferred_rep = None;
+            self.idle_sent = false;
+            self.idle_retries = 0;
+            self.frame_sequence = self.frame_sequence.wrapping_add(1);
+            self.schedule_idle_refresh(150);
+            if let Some(hy) = self.hybrid.as_mut() {
+                hy.settle_at = Some((Instant::now() + SETTLE_DELAY, self.frame_sequence));
+            }
+        } else if self.stream_mode.tiled() {
+            self.drop_stalled_sets();
+            let Some(grid) = self.tile_grid else {
+                return;
+            };
+            if self.pending_sets.len() >= 2 || self.tablet_behind(FrameKind::Tiles) {
+                self.schedule_congestion_retry();
+                return;
+            }
+            let stale = self.hybrid.as_ref().map_or(0, |h| h.tile_stale_mask);
+            let mask = if self.pending_dirty_mask == 0 {
+                grid.full_mask()
+            } else {
+                self.pending_dirty_mask
+            } | stale;
+            let key_mask = self.stale_key_mask(false, stale);
+            let pts = self.next_pts(last_pts);
+            self.last_pts_micros = Some(pts);
+            let dirty_for_set = self.take_pending_dirty_blocks();
+            if !self.dispatch_tiles(
+                &surface,
+                pts,
+                false,
+                false,
+                mask,
+                dirty_for_set,
+                key_mask,
+            ) {
+                self.schedule_congestion_retry();
+                return;
+            }
+            self.deferred_frame_pending = false;
+            self.deferred_rep = None;
             self.pending_dirty_mask = 0;
             self.idle_sent = false;
             self.idle_retries = 0;
             self.frame_sequence = self.frame_sequence.wrapping_add(1);
             self.schedule_idle_refresh(150);
+            if stale != 0 {
+                self.clear_stale_tiles(key_mask);
+            }
         } else {
-            if self.untiled_in_flight >= 2 {
+            if self.native_in_flight() >= 2 || self.tablet_behind(FrameKind::Native) {
                 self.schedule_congestion_retry();
                 return;
             }
+            let stale = self
+                .hybrid
+                .as_ref()
+                .is_some_and(|h| h.tile_stale_mask != 0);
             let pts = self.next_pts(last_pts);
             self.last_pts_micros = Some(pts);
-            if let Some(dirty_for_frame) = self.take_pending_dirty_blocks() {
-                self.untiled_pending_dirty.insert(pts, dirty_for_frame);
+            let dirty_for_frame = self.take_pending_dirty_blocks();
+            if !self.dispatch_native(surface, pts, stale, false, dirty_for_frame) {
+                self.schedule_congestion_retry();
+                return;
             }
-            self.untiled_encode_starts.insert(pts, Instant::now());
-            self.untiled_in_flight += 1;
             self.deferred_frame_pending = false;
+            self.deferred_rep = None;
             self.idle_sent = false;
             self.idle_retries = 0;
             self.frame_sequence = self.frame_sequence.wrapping_add(1);
             self.schedule_idle_refresh(150);
-            if let Some(encs) = self.encoders.as_ref() {
-                let _ = encs.senders[0].send(EncodeJob {
-                    generation: self.pipeline_gen,
-                    tile_index: 0,
-                    surface,
-                    stream_width: self.stream_mode.width_px,
-                    stream_height: self.stream_mode.height_px,
-                    crop: None,
-                    pts_micros: pts,
-                    force_keyframe: false,
-                    high_quality: false,
-                });
+            if stale {
+                self.clear_stale_tiles(1);
             }
         }
     }
@@ -1712,6 +2770,29 @@ impl SessionWorker {
             self.retry_idle_refresh();
             return;
         }
+        let scaled_only = self.hybrid.as_ref().is_some_and(|h| !h.has_native);
+        if scaled_only {
+            // No native stream exists: a high-quality IDR on the scaled rep settles stills.
+            let Some(rung) = self.scaled_rep_target() else {
+                return;
+            };
+            self.drop_stalled_sets();
+            if self.scaled_in_flight() >= 2 || self.pending_sets.len() >= 2 {
+                self.retry_idle_refresh();
+                return;
+            }
+            let pts = self.next_pts(last_pts);
+            self.last_pts_micros = Some(pts);
+            if !self.dispatch_scaled(&surface, pts, rung, false, true, true, None) {
+                self.retry_idle_refresh();
+                return;
+            }
+            self.idle_sent = true;
+            self.force_keyframe = false;
+            self.deferred_frame_pending = false;
+            self.deferred_rep = None;
+            return;
+        }
         if self.stream_mode.tiled() {
             self.drop_stalled_sets();
             let Some(grid) = self.tile_grid else {
@@ -1724,40 +2805,68 @@ impl SessionWorker {
             let pts = self.next_pts(last_pts);
             self.last_pts_micros = Some(pts);
             // Idle refresh sends NO DIRTY (nothing changed).
-            if !self.dispatch_tiles(&surface, pts, true, true, grid.full_mask(), None) {
+            if !self.dispatch_tiles(&surface, pts, true, true, grid.full_mask(), None, 0) {
                 self.retry_idle_refresh();
                 return;
             }
             self.idle_sent = true;
             self.force_keyframe = false;
             self.deferred_frame_pending = false;
+            self.deferred_rep = None;
             self.pending_dirty_mask = 0;
             self.last_full_set_at = Instant::now();
+            self.clear_stale_tiles(grid.full_mask());
         } else {
-            if self.untiled_in_flight >= 2 {
+            if self.native_in_flight() >= 2 {
                 self.retry_idle_refresh();
                 return;
             }
             let pts = self.next_pts(last_pts);
             self.last_pts_micros = Some(pts);
-            self.untiled_encode_starts.insert(pts, Instant::now());
-            self.untiled_in_flight += 1;
+            if !self.dispatch_native(surface, pts, true, true, None) {
+                self.retry_idle_refresh();
+                return;
+            }
             self.idle_sent = true;
             self.force_keyframe = false;
             self.deferred_frame_pending = false;
-            if let Some(encs) = self.encoders.as_ref() {
-                let _ = encs.senders[0].send(EncodeJob {
-                    generation: self.pipeline_gen,
-                    tile_index: 0,
-                    surface,
-                    stream_width: self.stream_mode.width_px,
-                    stream_height: self.stream_mode.height_px,
-                    crop: None,
-                    pts_micros: pts,
-                    force_keyframe: true,
-                    high_quality: true,
-                });
-            }
+            self.deferred_rep = None;
+            self.clear_stale_tiles(1);
+        }
+    }
+
+    /// After the scaled rep settles, refresh the native tiles it made stale so stills are current.
+    fn send_settle_set(&mut self) {
+        if self.stopped || !self.client.is_loopback {
+            return;
+        }
+        let (Some(surface), Some(last_pts)) = (self.last_surface.clone(), self.last_pts_micros) else {
+            return;
+        };
+        let Some(hy) = self.hybrid.as_ref() else {
+            return;
+        };
+        if !hy.has_native
+            || hy.tile_stale_mask == 0
+            || !matches!(hy.last_rep, FrameKind::Scaled(_))
+        {
+            return;
+        }
+        let stale = hy.tile_stale_mask;
+        let (backlog_frames, backlog_bytes) = self.client.backlog();
+        if backlog_frames > 2 || backlog_bytes > 1_500_000 || self.pending_sets.len() >= 2 {
+            return;
+        }
+        let pts = self.next_pts(last_pts);
+        self.last_pts_micros = Some(pts);
+        let key_mask = self.stale_key_mask(false, stale);
+        let sent = if self.stream_mode.tiled() {
+            self.dispatch_tiles(&surface, pts, false, false, stale, None, key_mask)
+        } else {
+            self.dispatch_native(surface, pts, key_mask != 0, false, None)
+        };
+        if sent {
+            self.clear_stale_tiles(key_mask);
         }
     }
 
@@ -1994,7 +3103,7 @@ impl SessionWorker {
             return;
         }
         self.poll_display_changes();
-        if self.stream_mode.tiled() {
+        if self.stream_mode.tiled() || self.hybrid.is_some() {
             self.drop_stalled_sets();
         }
 
@@ -2017,14 +3126,18 @@ impl SessionWorker {
             0.0
         };
         let mbps = (self.bytes_sent as f64 * 8.0) / 1_000_000.0;
-        self.emitter.emit(json!({
+        let mut stats = json!({
             "event": "stats",
             "fps": round1(self.frames_sent as f64),
             "mbps": round1(mbps),
             "encodeMs": round1(encode_ms),
             "rttMs": round1(self.client.latest_rtt_ms()),
             "skipped": self.skipped_frames,
-        }));
+        });
+        if let Some(hy) = self.hybrid.as_ref() {
+            stats["rep"] = json!(hy.last_rep.label());
+        }
+        self.emitter.emit(stats);
         self.frames_sent = 0;
         self.bytes_sent = 0;
         self.skipped_frames = 0;
@@ -2091,9 +3204,22 @@ impl SessionWorker {
     }
 }
 
+/// What an encoder thread's outputs represent.
+#[derive(Clone, Copy, Debug)]
+enum EncoderRole {
+    Tiles,
+    Native,
+    Scaled(usize),
+}
+
+/// Thread index of a scaled rung's encoder (native tiles stay below 100).
+fn scaled_index(rung: usize) -> usize {
+    100 + rung
+}
+
 fn spawn_encoder_thread(
-    tile_index: usize,
-    tiled: bool,
+    index: usize,
+    role: EncoderRole,
     config: EncoderConfig,
     factory: Arc<dyn PlatformFactory>,
     #[cfg(windows)] d3d_device: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>,
@@ -2103,92 +3229,22 @@ fn spawn_encoder_thread(
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
 
     let handle = thread::Builder::new()
-        .name(format!("encoder-{}", tile_index))
+        .name(format!("encoder-{}", index))
         .spawn(move || {
-            crate::perf::set_thread_tile(tile_index);
-            #[cfg(windows)]
-            let encoder_res = factory.create_encoder(config, d3d_device);
-            #[cfg(not(windows))]
-            let encoder_res = factory.create_encoder(config);
-
-            let mut encoder = match encoder_res {
-                Ok(enc) => {
-                    let _ = ready_tx.send(Ok(()));
-                    enc
-                }
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e));
-                    return;
-                }
-            };
-
-            while let Ok(job) = job_rx.recv() {
-                let encode_start = Instant::now();
-                let result = encoder.encode(
-                    &job.surface,
-                    job.stream_width,
-                    job.stream_height,
-                    job.crop,
-                    job.pts_micros,
-                    job.force_keyframe,
-                    job.high_quality,
-                );
-                crate::perf::record_tile("total", encode_start.elapsed());
-                match result {
-                    Ok(Some(sample)) => {
-                        let cmd = if tiled {
-                            SessionCmd::TileEncoded {
-                                generation: job.generation,
-                                tile_index: job.tile_index,
-                                pts_micros: job.pts_micros,
-                                keyframe: sample.keyframe,
-                                annex_b: sample.annex_b,
-                            }
-                        } else {
-                            SessionCmd::FrameEncoded {
-                                generation: job.generation,
-                                pts_micros: job.pts_micros,
-                                keyframe: sample.keyframe,
-                                annex_b: sample.annex_b,
-                            }
-                        };
-                        let _ = worker_tx.send(cmd);
-                    }
-                    Ok(None) => {
-                        let cmd = if tiled {
-                            SessionCmd::TileDropped {
-                                generation: job.generation,
-                                tile_index: job.tile_index,
-                                pts_micros: job.pts_micros,
-                            }
-                        } else {
-                            SessionCmd::FrameDropped {
-                                generation: job.generation,
-                                pts_micros: job.pts_micros,
-                            }
-                        };
-                        let _ = worker_tx.send(cmd);
-                    }
-                    Err(e) => {
-                        slog!("[encoder {}] encode error: {}", tile_index, e);
-                        let cmd = if tiled {
-                            SessionCmd::TileDropped {
-                                generation: job.generation,
-                                tile_index: job.tile_index,
-                                pts_micros: job.pts_micros,
-                            }
-                        } else {
-                            SessionCmd::FrameDropped {
-                                generation: job.generation,
-                                pts_micros: job.pts_micros,
-                            }
-                        };
-                        let _ = worker_tx.send(cmd);
-                    }
-                }
-            }
+            run_encoder_thread(
+                index,
+                role,
+                config,
+                factory,
+                #[cfg(windows)]
+                d3d_device,
+                worker_tx,
+                job_rx,
+                Some(ready_tx),
+                0,
+            );
         })
-        .map_err(|e| format!("could not spawn encoder thread {}: {}", tile_index, e))?;
+        .map_err(|e| format!("could not spawn encoder thread {}: {}", index, e))?;
 
     match ready_rx.recv() {
         Ok(Ok(())) => Ok((job_tx, handle)),
@@ -2198,7 +3254,157 @@ fn spawn_encoder_thread(
         }
         Err(_) => {
             let _ = handle.join();
-            Err(format!("encoder thread {} exited during init", tile_index))
+            Err(format!("encoder thread {} exited during init", index))
+        }
+    }
+}
+
+/// Starts a rung's encoder without blocking; readiness arrives as `SessionCmd::ScaledEncoderReady`.
+fn start_scaled_encoder_thread(
+    rung: usize,
+    config: EncoderConfig,
+    factory: Arc<dyn PlatformFactory>,
+    #[cfg(windows)] d3d_device: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>,
+    generation: u64,
+    worker_tx: mpsc::Sender<SessionCmd>,
+) -> Result<(mpsc::Sender<EncodeJob>, thread::JoinHandle<()>), String> {
+    let index = scaled_index(rung);
+    let (job_tx, job_rx) = mpsc::channel::<EncodeJob>();
+    let handle = thread::Builder::new()
+        .name(format!("encoder-{}", index))
+        .spawn(move || {
+            run_encoder_thread(
+                index,
+                EncoderRole::Scaled(rung),
+                config,
+                factory,
+                #[cfg(windows)]
+                d3d_device,
+                worker_tx,
+                job_rx,
+                None,
+                generation,
+            );
+        })
+        .map_err(|e| format!("could not spawn encoder thread {}: {}", index, e))?;
+    Ok((job_tx, handle))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_encoder_thread(
+    index: usize,
+    role: EncoderRole,
+    config: EncoderConfig,
+    factory: Arc<dyn PlatformFactory>,
+    #[cfg(windows)] d3d_device: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>,
+    worker_tx: mpsc::Sender<SessionCmd>,
+    job_rx: mpsc::Receiver<EncodeJob>,
+    ready_tx: Option<mpsc::Sender<Result<(), String>>>,
+    generation: u64,
+) {
+    crate::perf::set_thread_tile(index);
+    #[cfg(windows)]
+    let encoder_res = factory.create_encoder(config, d3d_device);
+    #[cfg(not(windows))]
+    let encoder_res = factory.create_encoder(config);
+
+    let mut encoder = match encoder_res {
+        Ok(enc) => {
+            match ready_tx {
+                Some(tx) => {
+                    let _ = tx.send(Ok(()));
+                }
+                None => {
+                    if let EncoderRole::Scaled(rung) = role {
+                        let _ = worker_tx.send(SessionCmd::ScaledEncoderReady {
+                            generation,
+                            rung,
+                            ready: Ok(()),
+                        });
+                    }
+                }
+            }
+            enc
+        }
+        Err(e) => {
+            match ready_tx {
+                Some(tx) => {
+                    let _ = tx.send(Err(e));
+                }
+                None => {
+                    if let EncoderRole::Scaled(rung) = role {
+                        let _ = worker_tx.send(SessionCmd::ScaledEncoderReady {
+                            generation,
+                            rung,
+                            ready: Err(e),
+                        });
+                    }
+                }
+            }
+            return;
+        }
+    };
+
+    while let Ok(job) = job_rx.recv() {
+        let encode_start = Instant::now();
+        let result = encoder.encode(
+            &job.surface,
+            job.stream_width,
+            job.stream_height,
+            job.crop,
+            job.pts_micros,
+            job.force_keyframe,
+            job.high_quality,
+        );
+        crate::perf::record_tile("total", encode_start.elapsed());
+        match result {
+            Ok(Some(sample)) => {
+                let cmd = match role {
+                    EncoderRole::Tiles => SessionCmd::TileEncoded {
+                        generation: job.generation,
+                        tile_index: job.tile_index,
+                        pts_micros: job.pts_micros,
+                        keyframe: sample.keyframe,
+                        annex_b: sample.annex_b,
+                    },
+                    EncoderRole::Native => SessionCmd::FrameEncoded {
+                        generation: job.generation,
+                        pts_micros: job.pts_micros,
+                        keyframe: sample.keyframe,
+                        annex_b: sample.annex_b,
+                    },
+                    EncoderRole::Scaled(rung) => SessionCmd::ScaledEncoded {
+                        generation: job.generation,
+                        rung,
+                        pts_micros: job.pts_micros,
+                        keyframe: sample.keyframe,
+                        annex_b: sample.annex_b,
+                    },
+                };
+                let _ = worker_tx.send(cmd);
+            }
+            dropped => {
+                if let Err(e) = &dropped {
+                    slog!("[encoder {}] encode error: {}", index, e);
+                }
+                let cmd = match role {
+                    EncoderRole::Tiles => SessionCmd::TileDropped {
+                        generation: job.generation,
+                        tile_index: job.tile_index,
+                        pts_micros: job.pts_micros,
+                    },
+                    EncoderRole::Native => SessionCmd::FrameDropped {
+                        generation: job.generation,
+                        pts_micros: job.pts_micros,
+                    },
+                    EncoderRole::Scaled(rung) => SessionCmd::ScaledDropped {
+                        generation: job.generation,
+                        rung,
+                        pts_micros: job.pts_micros,
+                    },
+                };
+                let _ = worker_tx.send(cmd);
+            }
         }
     }
 }

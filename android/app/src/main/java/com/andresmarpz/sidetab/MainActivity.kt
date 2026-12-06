@@ -22,7 +22,6 @@ import android.util.Log
 import android.util.TypedValue
 import android.view.Display
 import android.view.Gravity
-import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -576,31 +575,23 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             attributes.preferredDisplayModeId = target.modeId
             window.attributes = attributes
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            for (view in tileViews) {
-                val surface = view.holder.surface ?: continue
-                if (!surface.isValid) continue
-                try {
-                    surface.setFrameRate(
-                        fps.toFloat(),
-                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                    )
-                } catch (_: Throwable) {
-                }
-            }
-        }
+        // No Surface.setFrameRate(fps, FIXED_SOURCE) on the tiles: SurfaceFlinger would treat
+        // the app as a 60 Hz source, override its frame rate and keep the panel at 60 Hz.
     }
 
-    /** Smallest mode whose refresh rate is a whole multiple of the stream rate. */
+    /**
+     * Fastest mode whose refresh rate is a whole multiple of the stream rate. A 60 fps stream on
+     * a 120 Hz panel still gains: SurfaceFlinger wakes every 8.3 ms instead of 16.7, its
+     * deadline is shorter and scan-out takes half as long, so every frame reaches the glass
+     * sooner.
+     */
     private fun pickDisplayMode(modes: List<Display.Mode>, fps: Int): Display.Mode? {
         if (modes.isEmpty()) return null
         val multiples = modes.filter { mode ->
             val ratio = mode.refreshRate / fps
             mode.refreshRate >= fps - 0.5 && abs(ratio - ratio.roundToInt()) <= 0.02 * ratio
         }
-        if (multiples.isNotEmpty()) return multiples.minBy { it.refreshRate }
-        val faster = modes.filter { it.refreshRate >= fps - 0.5 }
-        if (faster.isNotEmpty()) return faster.minBy { it.refreshRate }
+        if (multiples.isNotEmpty()) return multiples.maxBy { it.refreshRate }
         return modes.maxBy { it.refreshRate }
     }
 

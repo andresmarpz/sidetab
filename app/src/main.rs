@@ -5,6 +5,7 @@
 
 mod adb;
 mod engine;
+mod login;
 mod mail;
 mod paths;
 mod settings;
@@ -13,7 +14,7 @@ mod view;
 
 use std::time::{Duration, Instant};
 
-use rune::{App, AppSpec, Cx, El, Tx, Waker};
+use rune::{App, AppSpec, Cx, El, LoginItemStatus, Tx, Waker};
 
 use view::HEADER;
 
@@ -58,6 +59,7 @@ fn standby(s: &mut State) {
     s.client = None;
     s.stats = None;
     s.display = None;
+    s.clear_presence();
 }
 
 fn tablet(id: &str, name: &str, last_seen: Option<&str>) -> PairedTablet {
@@ -175,19 +177,61 @@ const SCENES: &[(&str, fn(&mut State))] = &[
             url: Some("https://github.com/VirtualDrivers/Virtual-Display-Driver/releases".into()),
         });
     }),
+    ("streaming", |_| {}),
+    ("qr-pair-sheet", |s| s.qr_pair_open = true),
+    ("login-item-enabled", |s| s.login_item = Some(LoginItemStatus::Enabled)),
+    ("login-item-approval", |s| s.login_item = Some(LoginItemStatus::RequiresApproval)),
+    ("login-item-hidden", |s| s.login_item = Some(LoginItemStatus::Unsupported)),
 ];
+
+/// Whether this launch came from the login item, which starts the window minimized.
+fn launched_at_login<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().any(|arg| arg.as_ref() == "--login")
+}
 
 fn main() {
     rune::prewarm_gpu();
     rune::set_app_id("com.andresmarpz.sidetab");
     let spec = AppSpec::<State> {
-        min_size: Some((380.0, 420.0)),
+        min_size: Some((480.0, 440.0)),
         scenes: SCENES,
         setup: Some(build_setup),
         poll: Some(poll),
-        ..AppSpec::new("Sidetab", (460.0, 412.0), State::new, build_view)
+        ..AppSpec::new("Sidetab", (560.0, 680.0), State::new, build_view)
     };
-    let app = App::new(spec).titlebar(rune::Titlebar::new(HEADER)).on_quit(on_quit);
+    let mut app = App::new(spec).titlebar(rune::Titlebar::new(HEADER)).on_quit(on_quit);
+    #[cfg(target_os = "macos")]
+    {
+        app = app.font_smoothing(rune::FontSmoothing::Off);
+    }
+    if !rune::is_headless() && launched_at_login(std::env::args().skip(1)) {
+        let mut pending = true;
+        app = app.on_ready(move |_window| {
+            if std::mem::take(&mut pending)
+                && let Some(handle) = HANDLE.get()
+            {
+                handle.minimize();
+            }
+        });
+    }
     let _ = HANDLE.set(app.handle());
     app.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::launched_at_login;
+
+    #[test]
+    fn a_login_launch_is_recognised_among_other_arguments() {
+        assert!(launched_at_login(["--login"]), "the flag alone");
+        assert!(!launched_at_login(["--snap", "out.png"]), "a plain snapshot run");
+        assert!(launched_at_login(["--snap", "out.png", "--login"]), "the flag among others");
+        assert!(!launched_at_login(["--login=1"]), "no invented assignment form");
+        assert!(!launched_at_login(["login"]), "no missing dashes");
+    }
 }

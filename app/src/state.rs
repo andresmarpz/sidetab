@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use rune::{TextEdit, Waker};
+use rune::{LoginItemStatus, TextEdit, Waker};
 
 use crate::adb::Adb;
 use crate::engine::{Engine, Event};
-use crate::mail::Mailbox;
+use crate::mail::{Mailbox, Poster};
 use crate::settings::{BITRATES, FRAME_RATES, Position, Prefer, SCALES, Saver, Settings};
 
 /// How long a connected client may stay silent before the app says the engine is not answering.
@@ -159,10 +159,13 @@ pub enum Msg {
     /// A problem with the USB forwarding, or `None` when it recovers.
     UsbNotice(Option<String>),
     Note(String),
+    /// The open-at-login registration as the operating system reports it.
+    LoginItem(LoginItemStatus),
 }
 
 pub struct Backend {
     mailbox: Mailbox,
+    poster: Poster,
     pub engine: Engine,
     pub adb: Adb,
     saver: Saver,
@@ -175,7 +178,7 @@ impl Backend {
         let client_connected = Arc::new(AtomicBool::new(false));
         let engine = Engine::start(post.clone());
         let adb = Adb::start(post.clone(), Arc::clone(&engine.epoch), Arc::clone(&client_connected));
-        Backend { mailbox, engine, adb, saver: Saver::new(), client_connected }
+        Backend { mailbox, poster: post, engine, adb, saver: Saver::new(), client_connected }
     }
 }
 
@@ -220,6 +223,10 @@ pub struct State {
     pub confirm_forget: Option<String>,
     pub renaming: bool,
     pub rename_edit: TextEdit,
+    /// The QR pairing sheet is open.
+    pub qr_pair_open: bool,
+    /// The open-at-login registration; unknown until the operating system answers.
+    pub login_item: Option<LoginItemStatus>,
     backend: Option<Backend>,
     configure_pending: bool,
     last_stats_at: Option<Instant>,
@@ -252,6 +259,8 @@ impl State {
             confirm_forget: None,
             renaming: false,
             rename_edit: TextEdit::default(),
+            qr_pair_open: false,
+            login_item: None,
             backend: None,
             configure_pending: false,
             last_stats_at: None,
@@ -269,7 +278,9 @@ impl State {
         }
         let backend = Backend::start(waker);
         self.apk = crate::paths::apk();
+        let poster = backend.poster.clone();
         self.backend = Some(backend);
+        std::thread::spawn(move || poster.post(Msg::LoginItem(crate::login::read_status())));
     }
 
     /// Their absence is what the footer reports, so the fake connected look has none.
@@ -291,6 +302,13 @@ impl State {
         self.permissions = Some(Permissions { screen_recording: true, accessibility: true });
         self.tablet = Tablet::Found { model: "TCL TAB A1 Plus".into(), installed: true, installing: false };
         self.apk = Some(PathBuf::from("dist/sidetab.apk"));
+        self.tablets = vec![PairedTablet {
+            id: "8a41d0".into(),
+            name: "TCL TAB A1 Plus".into(),
+            last_seen: Some("2026-12-05T18:20:00Z".into()),
+        }];
+        self.set_presence("8a41d0", Presence::Active);
+        self.login_item = Some(LoginItemStatus::Disabled);
         self.last_stats_at = Some(Instant::now());
     }
 
@@ -436,6 +454,10 @@ impl State {
                 let changed = self.usb_notice != notice;
                 self.usb_notice = notice;
                 changed
+            }
+            Msg::LoginItem(status) => {
+                self.login_item = Some(status);
+                true
             }
             Msg::Event(event) => {
                 self.apply_event(event);
@@ -673,6 +695,11 @@ impl State {
         self.presence.insert(id.to_owned(), presence);
     }
 
+    /// Forgets which tablets are streaming; headless scenes use it too.
+    pub fn clear_presence(&mut self) {
+        self.presence.clear();
+    }
+
     /// "Connected", "Standby", or when the tablet was last seen.
     pub fn tablet_status(&self, tablet: &PairedTablet) -> String {
         match self.presence(&tablet.id) {
@@ -728,12 +755,37 @@ impl State {
         self.configure();
     }
 
-    /// Opens or closes the Advanced disclosure. It changes nothing the engine runs.
-    pub fn toggle_advanced(&mut self) {
-        self.settings.advanced = !self.settings.advanced;
-        if let Some(backend) = &self.backend {
-            backend.saver.save(&self.settings);
+    pub fn open_qr_pair(&mut self) {
+        self.qr_pair_open = true;
+    }
+
+    pub fn close_qr_pair(&mut self) {
+        self.qr_pair_open = false;
+    }
+
+    /// Shows the requested state at once, then lets the operating system confirm or correct it.
+    pub fn set_login_item(&mut self, enabled: bool) {
+        self.login_item = Some(if enabled { LoginItemStatus::Enabled } else { LoginItemStatus::Disabled });
+        let Some(backend) = &self.backend else { return };
+        let poster = backend.poster.clone();
+        std::thread::spawn(move || match crate::login::set(enabled) {
+            Ok(status) => poster.post(Msg::LoginItem(status)),
+            Err(error) => {
+                eprintln!("login item: {error}");
+                poster.post(Msg::LoginItem(crate::login::read_status()));
+            }
+        });
+    }
+
+    pub fn open_login_settings(&mut self) {
+        if self.backend.is_none() {
+            return;
         }
+        std::thread::spawn(|| {
+            if let Err(error) = crate::login::open_settings() {
+                eprintln!("login item settings: {error}");
+            }
+        });
     }
 
     pub fn set_bitrate(&mut self, index: usize) {

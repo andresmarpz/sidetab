@@ -239,6 +239,12 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         activeSession?.offer(message)
     }
 
+    /** The set with [ptsUs] was shown; the host paces encoding on these (CONFIG `acks`). */
+    fun sendPresentedAck(ptsUs: Long) {
+        val session = activeSession ?: return
+        if (session.acksEnabled) session.offer(Protocol.presentedAck(ptsUs))
+    }
+
     fun sendCursorShown(sampleUs: Long, tabletUs: Long) {
         val session = activeSession ?: return
         if (session.telemetryEnabled) session.offer(Protocol.cursorShown(sampleUs, tabletUs))
@@ -867,6 +873,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
 
         @Volatile
         var telemetryEnabled = false
+        @Volatile var acksEnabled = false
 
         val transport: String
             get() = if (endpoint.transport == "usb") "usb" else "wifi"
@@ -1207,6 +1214,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     }
                     configWidth = config.widthPx
                     configHeight = config.heightPx
+                    acksEnabled = config.acks
                     live = true
                     socket?.soTimeout = 0
                     if (active) {
@@ -1552,6 +1560,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     host = json.optString("host", hostName),
                     tilesX = tilesX,
                     tilesY = tilesY,
+                    acks = json.optBoolean("acks", false),
                 )
             }
         } catch (t: Throwable) {

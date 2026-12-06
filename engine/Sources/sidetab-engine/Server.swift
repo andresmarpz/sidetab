@@ -11,6 +11,7 @@ enum Wire {
     static let pong: UInt8 = 0x07
     static let activate: UInt8 = 0x08
     static let presented: UInt8 = 0x09
+    static let presentedAck: UInt8 = 0x0A
     static let clientHello: UInt8 = 0x10
     static let pairRequest: UInt8 = 0x11
     static let pairConfirm: UInt8 = 0x12
@@ -73,6 +74,8 @@ final class ClientConnection {
     var onClientHello: ((Data) -> Void)?
     var onMessage: ((UInt8, Data) -> Void)?
     var onPresented: ((Data, UInt64) -> Void)?
+    /// PRESENTED_ACK: the tablet showed the set with this pts. Called on the connection queue.
+    var onAck: ((UInt64) -> Void)?
     var onClosed: ((String) -> Void)?
 
     private static let maximumHandshakePayload = 64 * 1024
@@ -379,6 +382,7 @@ final class ClientConnection {
         onClientHello = nil
         onMessage = nil
         onPresented = nil
+        onAck = nil
         onClosed = nil
         connection.stateUpdateHandler = nil
         connection.cancel()
@@ -471,6 +475,14 @@ final class ClientConnection {
                 }
                 if type == Wire.presented {
                     self.onPresented?(plaintext, hostUptimeMicros())
+                    self.receiveHeader()
+                    return
+                }
+                if type == Wire.presentedAck {
+                    if plaintext.count >= 8 {
+                        let pts = plaintext.prefix(8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+                        self.onAck?(pts)
+                    }
                     self.receiveHeader()
                     return
                 }

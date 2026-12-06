@@ -40,6 +40,8 @@ data class VideoConfig(
     val host: String,
     val tilesX: Int = 1,
     val tilesY: Int = 1,
+    /** The host wants a PRESENTED_ACK for every set shown (CONFIG `"acks": true`). */
+    val acks: Boolean = false,
 ) {
     val tiles: Int
         get() = tilesX * tilesY

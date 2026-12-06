@@ -46,6 +46,7 @@ All integers are **big-endian**. All floats are IEEE-754 **f32 big-endian**. JSO
 | `0x06` | PING | `u64 clientTimeMicros`. The host answers with PONG `0x86`. |
 | `0x07` | PONG | the same 8 bytes as a host PING `0x88` |
 | `0x09` | PRESENTED | Optional latency telemetry (52 bytes; see "Latency telemetry"). Hosts that do not know it ignore it. |
+| `0x0A` | PRESENTED_ACK | `u64 ptsMicros` of a frame or tile set the tablet just showed. Sent only when CONFIG has `"acks": true`; see "Pacing on presentation". |
 
 HELLO JSON:
 
@@ -108,6 +109,7 @@ CONFIG JSON:
 - The stream has no B-frames, so decode order equals display order.
 - The host may skip captured frames when the network falls behind. Skipping **before** encoding keeps the H.264 reference chain intact, so no keyframe is needed; a frame dropped **after** encoding forces the next frame to be a keyframe.
 - The screen only produces frames when something on it changes. Long pauses with no FRAME are normal. The tablet keeps showing the last frame.
+- **Pacing on presentation (`"acks": true`, optional):** the tablet sends PRESENTED_ACK with the pts of every frame or tile set it shows, right after showing it. The host counts sets sent but not yet acknowledged; at 4 or more it holds new captures and sends only the newest one once an ACK frees a slot (a set unacknowledged for 0.5 s no longer counts). Without this, a burst on Wi-Fi leaves a decoder backlog that the tablet, decoding a 4-tile set in ~17-19 ms, never works off at 60 fps, and every later frame waits behind it. A tablet that ignores the key never sends an ACK, and the host doesn't pace it.
 
 ### Tiled streams (native resolution past the decoder's size limit)
 

@@ -16,6 +16,7 @@ object Protocol {
     const val PONG = 0x07
     const val ACTIVATE = 0x08
     const val PRESENTED = 0x09
+    const val PRESENTED_ACK = 0x0A
 
     const val CLIENT_HELLO = 0x10
     const val PAIR_REQUEST = 0x11
@@ -209,6 +210,8 @@ object Protocol {
     }
 
     fun keyframeRequest(): Message = Message(KEYFRAME_REQUEST, EMPTY)
+
+    fun presentedAck(ptsUs: Long): Message = frame(PRESENTED_ACK, 8) { it.putLong(ptsUs) }
 
     fun ping(clientTimeMicros: Long): Message = frame(PING, 8) { it.putLong(clientTimeMicros) }
 

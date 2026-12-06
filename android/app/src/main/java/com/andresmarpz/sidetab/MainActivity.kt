@@ -450,6 +450,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         val profile = device?.decoder
         val presented: (Long) -> Unit = { pts ->
             stillOverlay.onPresented(pts)
+            manager?.sendPresentedAck(pts)
             if (firstPresentationPending) {
                 firstPresentationPending = false
                 ui.post { onPictureShown() }

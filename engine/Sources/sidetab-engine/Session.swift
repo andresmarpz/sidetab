@@ -234,6 +234,18 @@ final class Session {
     private var pendingDirtyMask: UInt8 = 0
 
     private var pendingSets: [PendingSet] = []
+    /// Tiled sets sent but not yet acknowledged as shown by the tablet (PRESENTED_ACK).
+    private var unackedSets: [(pts: UInt64, sentAt: Double)] = []
+    /// True once the tablet has sent an ACK; older tablets never do, and are not gated.
+    private var acksSeen = false
+    /// Sets allowed between the socket and the tablet's screen. At 60 fps about 2.4 are in
+    /// flight (wire + decode + hold ~40 ms). The tablet decodes a 4-tile set in ~17-19 ms, so
+    /// a burst (Wi-Fi) leaves a decoder backlog that never drains; past this many, captures
+    /// wait and the newest one goes instead. Measured: 5 kept a set standing in the queue
+    /// (p50 +18 ms), 3 cost 2-5 fps, no gate let Wi-Fi back up for seconds.
+    private static let maxUnackedSets = 4
+    /// An unacknowledged set older than this was lost or dropped; stop waiting for it.
+    private static let unackedTimeout: Double = 0.5
     private var lastFullSetAt = 0.0
     /// When each tile last went out as a keyframe, for the staggered safety refresh.
     private var tileKeyframeAt: [Double] = []
@@ -315,6 +327,10 @@ final class Session {
         self.streamMode = selection.mode
         self.streamFps = selection.fps
         self.activeScale = settings.scale
+        client.onAck = { [weak self] pts in
+            guard let self else { return }
+            self.queue.async { self.recordAck(pts) }
+        }
         if let telemetry {
             client.onPresented = { data, hostRecvUs in
                 guard telemetry.isActive, let report = PresentedReport.parse(data) else { return }
@@ -562,6 +578,7 @@ final class Session {
         tileEncoders = []
         cutter = nil
         pendingSets.removeAll()
+        unackedSets.removeAll()
         untiledInFlight = 0
         untiledEncodeStarts.removeAll()
         untiledTimings.removeAll()
@@ -905,6 +922,7 @@ final class Session {
         tileEncoders = []
         cutter = nil
         pendingSets.removeAll()
+        unackedSets.removeAll()
         untiledInFlight = 0
         untiledEncodeStarts.removeAll()
         untiledTimings.removeAll()
@@ -933,6 +951,7 @@ final class Session {
             "host": hostName,
             "tilesX": streamMode.tilesX,
             "tilesY": streamMode.tilesY,
+            "acks": true,
         ]
         guard let payload = try? JSONSerialization.data(withJSONObject: config, options: [.sortedKeys, .withoutEscapingSlashes]) else { return }
         client.send(type: Wire.config, payload: payload)
@@ -1031,6 +1050,16 @@ final class Session {
             return
         }
         dropStalledSets()
+        if tabletBehind(now: now) {
+            skippedFrames += 1
+            if let telemetry, telemetry.isActive {
+                telemetry.emitLine("{\"t\":\"skip\",\"tsUs\":\(encStartUs),\"reason\":\"tabletBehind\",\"count\":1,\"blFrames\":\(backlog.frames),\"blBytes\":\(backlog.bytes),\"pendingSets\":\(unackedSets.count)}")
+            }
+            pendingDirtyMask |= dirtyMask
+            deferredFramePending = true
+            scheduleCongestionRetry()
+            return
+        }
         if pendingSets.count >= 2 {
             skippedFrames += 1
             if let telemetry, telemetry.isActive {
@@ -1076,6 +1105,24 @@ final class Session {
         } else if refreshMask != 0 {
             tileKeyframeAt[refreshMask.trailingZeroBitCount] = now
             lastTileRefreshAt = now
+        }
+    }
+
+    private func tabletBehind(now: Double) -> Bool {
+        guard acksSeen else { return false }
+        while let first = unackedSets.first, now - first.sentAt > Self.unackedTimeout {
+            unackedSets.removeFirst()
+        }
+        return unackedSets.count >= Self.maxUnackedSets
+    }
+
+    /// The tablet showed the set with [pts] (and so everything sent before it).
+    private func recordAck(_ pts: UInt64) {
+        acksSeen = true
+        unackedSets.removeAll { $0.pts <= pts }
+        if deferredFramePending, !forceKeyframe, retryTimer != nil, !tabletBehind(now: CACurrentMediaTime()) {
+            cancelCongestionRetry()
+            runCongestionRetry()
         }
     }
 
@@ -1253,6 +1300,7 @@ final class Session {
             sendCallback = nil
         }
         client.sendTiles(payloads, dirty: dirtyPayload, onSendComplete: sendCallback)
+        unackedSets.append((pts: set.ptsMicros, sentAt: CACurrentMediaTime()))
         hasSentVideoFrame = true
         framesSent += 1
         bytesSent += bytes + dirtyBytes
@@ -1406,7 +1454,7 @@ final class Session {
         }
         if tiled {
             dropStalledSets()
-            guard pendingSets.count < 2, let cutter else {
+            guard pendingSets.count < 2, !tabletBehind(now: CACurrentMediaTime()), let cutter else {
                 scheduleCongestionRetry()
                 return
             }
@@ -1509,6 +1557,7 @@ final class Session {
         cursorTracker?.stop()
         cursorTracker = nil
         pendingSets.removeAll()
+        unackedSets.removeAll()
         pendingDirtyMask = 0
         deferredFramePending = false
         lastBuffer = nil

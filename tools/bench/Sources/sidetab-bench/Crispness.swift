@@ -2,6 +2,53 @@ import Foundation
 import CoreGraphics
 import ImageIO
 
+/// Per-pixel difference accumulator shared by the full and masked measurements.
+struct DiffAccumulator {
+    let width: Int
+    let blocksX: Int
+    var sumDiff: UInt64 = 0
+    var diffPx = 0
+    var diffPxOver4 = 0
+    var maxDiff = 0
+    var counted = 0
+    var blockMax: [Int]
+
+    init(width: Int, height: Int) {
+        self.width = width
+        blocksX = (width + 63) / 64
+        blockMax = [Int](repeating: -1, count: blocksX * ((height + 63) / 64))
+    }
+
+    mutating func add(x: Int, y: Int, dr: Int, dg: Int, db: Int) {
+        sumDiff += UInt64(dr + dg + db)
+        let m = max(dr, max(dg, db))
+        if m > 0 { diffPx += 1 }
+        if m > 4 { diffPxOver4 += 1 }
+        if m > maxDiff { maxDiff = m }
+        counted += 1
+        let b = (y / 64) * blocksX + x / 64
+        if m > blockMax[b] { blockMax[b] = m }
+    }
+
+    func result(macWidth: Int, macHeight: Int, tabWidth: Int, tabHeight: Int, macPath: String, tabPath: String) -> CrispnessResult {
+        let n = Double(max(counted, 1))
+        return CrispnessResult(
+            macWidth: macWidth,
+            macHeight: macHeight,
+            tabWidth: tabWidth,
+            tabHeight: tabHeight,
+            maePercent: counted > 0 ? Double(sumDiff) / (n * 3) / 255.0 * 100.0 : 0,
+            diffPixelPercent: counted > 0 ? Double(diffPx) / n * 100.0 : 0,
+            maxChannelDiff: maxDiff,
+            diffPixelOver4Percent: counted > 0 ? Double(diffPxOver4) / n * 100.0 : 0,
+            badBlocks: blockMax.filter { $0 > 16 }.count,
+            countedBlocks: blockMax.filter { $0 >= 0 }.count,
+            macPath: macPath,
+            tabPath: tabPath
+        )
+    }
+}
+
 struct CrispnessResult {
     let macWidth: Int
     let macHeight: Int
@@ -10,6 +57,14 @@ struct CrispnessResult {
     let maePercent: Double
     let diffPixelPercent: Double
     let maxChannelDiff: Int
+    /// Pixels whose largest channel difference exceeds 4. Screencaps of an exact canvas still
+    /// differ by 1–3 per channel while video plays (the tablet's colour pipeline shifts the
+    /// whole panel), so `diffPixelPercent` alone reads as stale content when it is not.
+    let diffPixelOver4Percent: Double
+    /// 64 px blocks (of those with any counted pixel) whose largest channel difference
+    /// exceeds 16: wrong or stale content, as opposed to colour noise.
+    let badBlocks: Int
+    let countedBlocks: Int
     let macPath: String
     let tabPath: String
 }
@@ -61,39 +116,22 @@ enum ScreenCheck {
                 NSLocalizedDescriptionKey: "size mismatch: mac \(mw)x\(mh) vs tab \(tw)x\(th)"
             ])
         }
-        var sumDiff: UInt64 = 0
-        var diffPx = 0
-        var maxDiff = 0
-        let totalPx = mw * mh
+        var acc = DiffAccumulator(width: mw, height: mh)
         mb.withUnsafeBufferPointer { mp in
             tb.withUnsafeBufferPointer { tp in
-                var i = 0
-                let end = totalPx * 4
-                while i < end {
-                    let dr = abs(Int(mp[i]) - Int(tp[i]))
-                    let dg = abs(Int(mp[i + 1]) - Int(tp[i + 1]))
-                    let db = abs(Int(mp[i + 2]) - Int(tp[i + 2]))
-                    sumDiff += UInt64(dr + dg + db)
-                    let m = max(dr, max(dg, db))
-                    if m > 0 { diffPx += 1 }
-                    if m > maxDiff { maxDiff = m }
-                    i += 4
+                for y in 0..<mh {
+                    var i = y * mw * 4
+                    for x in 0..<mw {
+                        acc.add(x: x, y: y,
+                                dr: abs(Int(mp[i]) - Int(tp[i])),
+                                dg: abs(Int(mp[i + 1]) - Int(tp[i + 1])),
+                                db: abs(Int(mp[i + 2]) - Int(tp[i + 2])))
+                        i += 4
+                    }
                 }
             }
         }
-        let mae = Double(sumDiff) / Double(totalPx * 3) / 255.0 * 100.0
-        let diffPct = Double(diffPx) / Double(totalPx) * 100.0
-        return CrispnessResult(
-            macWidth: mw,
-            macHeight: mh,
-            tabWidth: tw,
-            tabHeight: th,
-            maePercent: mae,
-            diffPixelPercent: diffPct,
-            maxChannelDiff: maxDiff,
-            macPath: macPath,
-            tabPath: tabPath
-        )
+        return acc.result(macWidth: mw, macHeight: mh, tabWidth: tw, tabHeight: th, macPath: macPath, tabPath: tabPath)
     }
 
     /// MAE over every pixel outside `excludeRects` (display-local points, AppKit bottom-left
@@ -144,38 +182,19 @@ enum ScreenCheck {
             return false
         }
 
-        var sumDiff: UInt64 = 0
-        var diffPx = 0
-        var maxDiff = 0
-        var countedPx = 0
+        var acc = DiffAccumulator(width: mw, height: mh)
         for y in 0..<mh {
             var i = y * mw * 4
             for x in 0..<mw {
                 defer { i += 4 }
                 if excluded(x, y) { continue }
-                let dr = abs(Int(mb[i]) - Int(tb[i]))
-                let dg = abs(Int(mb[i + 1]) - Int(tb[i + 1]))
-                let db = abs(Int(mb[i + 2]) - Int(tb[i + 2]))
-                sumDiff += UInt64(dr + dg + db)
-                let m = max(dr, max(dg, db))
-                if m > 0 { diffPx += 1 }
-                if m > maxDiff { maxDiff = m }
-                countedPx += 1
+                acc.add(x: x, y: y,
+                        dr: abs(Int(mb[i]) - Int(tb[i])),
+                        dg: abs(Int(mb[i + 1]) - Int(tb[i + 1])),
+                        db: abs(Int(mb[i + 2]) - Int(tb[i + 2])))
             }
         }
-        let mae = countedPx > 0 ? Double(sumDiff) / Double(countedPx * 3) / 255.0 * 100.0 : 0
-        let diffPct = countedPx > 0 ? Double(diffPx) / Double(countedPx) * 100.0 : 0
-        return CrispnessResult(
-            macWidth: mw,
-            macHeight: mh,
-            tabWidth: tw,
-            tabHeight: th,
-            maePercent: mae,
-            diffPixelPercent: diffPct,
-            maxChannelDiff: maxDiff,
-            macPath: macPath,
-            tabPath: tabPath
-        )
+        return acc.result(macWidth: mw, macHeight: mh, tabWidth: tw, tabHeight: th, macPath: macPath, tabPath: tabPath)
     }
 
     private static func loadSRGB(_ path: String) throws -> (Int, Int, [UInt8]) {

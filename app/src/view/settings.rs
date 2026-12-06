@@ -125,6 +125,15 @@ pub fn streaming_section(s: &State, k: &Kit) -> El {
             Some("Draws straight into the tablet's screen buffer where the device supports it."),
             settings.front_buffer,
             State::toggle_front_buffer,
+        ))
+        .child(hairline(k))
+        .child(toggle_row(
+            k,
+            "high-refresh-row",
+            "120 Hz for small updates (experimental)",
+            Some("Typing and menus arrive sooner. Moving content stays at the normal rate."),
+            settings.high_refresh,
+            State::toggle_high_refresh,
         ));
     section(k, "streaming", "Streaming", body)
 }

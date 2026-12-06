@@ -35,7 +35,7 @@ SYNC_PAD_US = 120_000_000
 DIRTY_LIMIT = 30000
 
 KEEP_TYPES = ("hello", "app", "dec", "sync", "ping", "skip", "drop",
-              "keyframe", "still", "switch", "cur", "touch", "region", "link")
+              "keyframe", "still", "switch", "cur", "touch", "region", "link", "rate", "cap")
 
 STAGE_INDEX = {name: index for index, name in enumerate(STAGES)}
 
@@ -513,6 +513,7 @@ def read_data(paths, clock, host_lo, host_hi):
                 elif not host_lo <= host <= host_hi:
                     continue
                 if kind == "cap":
+                    events["cap"].append(obj)
                     if is_number(obj.get("ptsUs")):
                         caps[obj["ptsUs"]] = obj
                 elif kind == "dec":
@@ -802,6 +803,7 @@ def summary_lines(rec):
     if present_modes(frames):
         front = sum(1 for f in presented if f.front)
         out.append("present: front %d / queue %d" % (front, len(presented) - front))
+    out.extend(rate_lines(rec, start, end))
     out.append("")
     out.extend(stage_table(frames))
     out.append("")
@@ -939,6 +941,88 @@ def summary_lines(rec):
     scrolls = sum(1 for t in events["touch"] if in_range(t) and t.get("ph") == "scroll")
     out.append("activity: cursor %d s, touch %d s, scroll %d" % (cursor_seconds, touch_seconds, scrolls))
     return out
+
+
+def mode_at(changes, default, wall):
+    mode = default
+    if wall is None:
+        return mode
+    for moment, value in changes:
+        if moment <= wall:
+            mode = value
+        else:
+            break
+    return mode
+
+
+def capture_interval_stats(rec, changes, default):
+    """SCK capture interval p50/p95 per governor mode, from consecutive cap lines."""
+    clock = rec["clock"]
+    caps = sorted(rec["events"].get("cap", []), key=lambda cap: cap.get("cbUs") or 0)
+    grouped = {}
+    previous = None
+    for cap in caps:
+        disp, cb = cap.get("dispUs"), cap.get("cbUs")
+        if not is_number(disp) or not is_number(cb) or disp <= 0:
+            continue
+        if previous is not None and disp > previous:
+            mode = mode_at(changes, default, clock.wall_ms(cb)) or "fast"
+            grouped.setdefault(mode, []).append((disp - previous) / 1000.0)
+        previous = disp
+    result = {}
+    for mode, values in grouped.items():
+        summary = stats(values)
+        if summary:
+            result[mode] = summary
+    return result
+
+
+def rate_lines(rec, start, end):
+    """Rate governor switches, time share and capture intervals (spec 03 §5.2)."""
+    hello = rec.get("hello") or {}
+    clock = rec["clock"]
+    changes = []
+    for item in rec["events"].get("rate", []):
+        wall = clock.wall_ms(item.get("tsUs"))
+        if wall is not None and item.get("mode") in ("fast", "slow"):
+            changes.append((wall, item["mode"]))
+    changes.sort()
+    adaptive = bool(hello.get("adaptive"))
+    display_hz = hello.get("displayHz")
+    if not adaptive and not changes and not (is_number(display_hz) and display_hz > 60):
+        return []
+    default = "fast" if adaptive else None
+    in_range = [(wall, mode) for wall, mode in changes if start <= wall <= end]
+    span = max(1, end - start)
+    text = "rates: %d switches (%.1f/min)" % (len(in_range), len(in_range) / (span / 60000.0))
+    if adaptive:
+        markers = [(start, default)]
+        for wall, mode in changes:
+            if wall <= start:
+                markers = [(start, mode)]
+            elif wall < end:
+                markers.append((wall, mode))
+        markers.append((end, None))
+        fast = slow = 0
+        for (moment, mode), (next_moment, _) in zip(markers, markers[1:]):
+            duration = max(0, next_moment - moment)
+            if mode == "slow":
+                slow += duration
+            else:
+                fast += duration
+        total = max(1, fast + slow)
+        text += ", fast %d%% slow %d%%" % (round(100.0 * fast / total), round(100.0 * slow / total))
+    lines = [text]
+    intervals = capture_interval_stats(rec, changes, default)
+    parts = []
+    for mode in ("fast", "slow"):
+        summary = intervals.get(mode)
+        if summary:
+            parts.append("%s %.1f/%.1f ms (n=%d)" % (
+                mode, summary["p50"], summary["p95"], summary["n"]))
+    if parts:
+        lines.append("capture interval p50/p95: " + ", ".join(parts))
+    return lines
 
 
 def rep_index(rep):

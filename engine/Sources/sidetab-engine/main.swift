@@ -23,6 +23,7 @@ struct Options {
     var forceFront = false
     /// Wi-Fi link budget (`docs/specs/05-link-budget.md` §5.5). Off restores the old behaviour.
     var linkBudget = ProcessInfo.processInfo.environment["SIDETAB_LINK_BUDGET"] != "0"
+    var noHighRefresh = false
     var settings = Settings()
 }
 
@@ -264,7 +265,7 @@ final class Engine {
 
     private func handle(command: Command) {
         switch command {
-        case .configure(let scale, let fps, let bitrateMbps, let position, let prefer, let idleRefresh, let lossless, let dynamicResolution, let regions, let frontBuffer):
+        case .configure(let scale, let fps, let bitrateMbps, let position, let prefer, let idleRefresh, let lossless, let dynamicResolution, let regions, let frontBuffer, let highRefresh):
             applyConfiguration(
                 scale: scale,
                 fps: fps,
@@ -275,7 +276,8 @@ final class Engine {
                 lossless: lossless,
                 dynamicResolution: dynamicResolution,
                 regions: regions,
-                frontBuffer: frontBuffer
+                frontBuffer: frontBuffer,
+                highRefresh: highRefresh
             )
         case .disconnect(let id):
             handleDisconnect(id: id)
@@ -307,7 +309,8 @@ final class Engine {
         lossless: Bool?,
         dynamicResolution: Bool?,
         regions: Bool?,
-        frontBuffer: Bool?
+        frontBuffer: Bool?,
+        highRefresh: Bool?
     ) {
         let old = settings
         if let scale, scale >= 1, scale <= 4 {
@@ -346,8 +349,11 @@ final class Engine {
         if let frontBuffer {
             settings.frontBuffer = options.forceFront || frontBuffer
         }
+        if let highRefresh {
+            settings.highRefresh = options.noHighRefresh ? false : highRefresh
+        }
         guard settings != old else { return }
-        log("configure: scale \(settings.scale), \(settings.fps) fps, \(settings.bitrateMbps) Mbps, position \(settings.position), prefer \(settings.prefer), idleRefresh \(settings.idleRefresh), lossless \(settings.lossless), dynamicResolution \(settings.dynamicResolution), regions \(settings.regions), frontBuffer \(settings.frontBuffer)")
+        log("configure: scale \(settings.scale), \(settings.fps) fps, \(settings.bitrateMbps) Mbps, position \(settings.position), prefer \(settings.prefer), idleRefresh \(settings.idleRefresh), lossless \(settings.lossless), dynamicResolution \(settings.dynamicResolution), regions \(settings.regions), frontBuffer \(settings.frontBuffer), highRefresh \(settings.highRefresh)")
 
         let rebuild = settings.scale != old.scale
             || settings.fps != old.fps
@@ -356,6 +362,7 @@ final class Engine {
             || settings.dynamicResolution != old.dynamicResolution
             || settings.regions != old.regions
             || settings.frontBuffer != old.frontBuffer
+            || settings.highRefresh != old.highRefresh
         if let session {
             session.reconfigure(settings, rebuild: rebuild)
         }
@@ -1326,6 +1333,11 @@ func parseOptions(_ arguments: [String]) -> Options {
             options.settings.frontBuffer = true
         case "--no-link-budget":
             options.linkBudget = false
+        case "--high-refresh":
+            options.settings.highRefresh = true
+        case "--no-high-refresh":
+            options.noHighRefresh = true
+            options.settings.highRefresh = false
         default:
             break
         }

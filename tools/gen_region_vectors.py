@@ -26,6 +26,8 @@ Sections:
                 negotiated for that parse).
   copyPlanner   fineRects / copyRects / probePositions / voteShifts cases
                 (tools/region_copy.py is the reference).
+  rate          step sequences for RateGovernor (tools/region_planner.py is the reference).
+  displayHz     rows of the §3 enable condition, with the display rate it produces.
 
 Requires the `zstd` CLI (brew install zstd) to generate; --check needs it too.
 """
@@ -39,7 +41,15 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from region_planner import RegionPlanner  # noqa: E402
+from region_planner import (  # noqa: E402
+    DEFER,
+    FAST,
+    PROCESS,
+    SLOW,
+    RateGovernor,
+    RegionPlanner,
+    display_hz,
+)
 import region_copy as rc  # noqa: E402
 import link_budget as lb  # noqa: E402
 
@@ -856,6 +866,201 @@ def budget_vectors():
     return cases
 
 
+def rate_case(name, config, script, expect_checks=None):
+    """script: list of admit/didProcess/mode/reset steps. Expectations come from the reference."""
+    governor = RateGovernor(config["slowHz"], config["exitUs"], config["marginUs"], config["motionBlocks"])
+    steps = []
+    for op in script:
+        kind = op["op"]
+        step = dict(op)
+        if kind == "admit":
+            result, deadline = governor.admit(op["frameUs"])
+            step["expect"] = "process" if result == PROCESS else {"deferUntil": deadline}
+        elif kind == "didProcess":
+            step["expect"] = governor.did_process(op["frameUs"], bool(op["motion"]))
+        elif kind == "mode":
+            step["expect"] = governor.mode
+        elif kind == "reset":
+            governor.reset()
+        else:
+            raise ValueError(kind)
+        steps.append(step)
+    case = {"name": name, "config": config, "steps": steps}
+    if expect_checks:
+        expect_checks(steps)
+    return case
+
+
+def rate_vectors():
+    base = {"slowHz": 60, "exitUs": 250_000, "marginUs": 2_000, "motionBlocks": 66}
+    spacing = 1_000_000 // base["slowHz"] - base["marginUs"]
+    cases = []
+
+    # Typing: a keystroke every ~16.7 ms and caret blink are not motion, so nothing is deferred
+    # and the display rate is used for the whole run.
+    script = [{"op": "mode"}]
+    for frame_index in range(10):
+        moment = 1_000_000 + frame_index * 16_667
+        script += [{"op": "admit", "frameUs": moment},
+                   {"op": "didProcess", "frameUs": moment, "motion": False}]
+    script.append({"op": "mode"})
+
+    def check_typing(steps):
+        for step in steps:
+            if step["op"] == "admit":
+                assert step["expect"] == "process", step
+            if step["op"] == "didProcess":
+                assert step["expect"] is None, step
+        assert steps[-1]["expect"] == FAST, steps[-1]
+
+    cases.append(rate_case("typing stays fast", base, script, check_typing))
+
+    # A drag is motion from its first frame: the mode drops to slow at once, then only frames
+    # spacing apart are processed; the rest defer to the deadline of the last processed frame.
+    at = 2_000_000
+    script = [
+        {"op": "admit", "frameUs": at},
+        {"op": "didProcess", "frameUs": at, "motion": True},
+        {"op": "mode"},
+        {"op": "admit", "frameUs": at + 8_000},
+        {"op": "admit", "frameUs": at + 13_000},
+        {"op": "admit", "frameUs": at + spacing},
+        {"op": "didProcess", "frameUs": at + spacing, "motion": True},
+        {"op": "admit", "frameUs": at + spacing + 1_000},
+        {"op": "admit", "frameUs": at + 2 * spacing},
+        {"op": "didProcess", "frameUs": at + 2 * spacing, "motion": True},
+        {"op": "mode"},
+    ]
+
+    def check_drag(steps):
+        admits = [step for step in steps if step["op"] == "admit"]
+        assert admits[0]["expect"] == "process", admits[0]
+        assert admits[1]["expect"] == {"deferUntil": at + spacing}, admits[1]
+        assert admits[2]["expect"] == {"deferUntil": at + spacing}, admits[2]
+        assert admits[3]["expect"] == "process", admits[3]
+        assert admits[4]["expect"] == {"deferUntil": at + 2 * spacing}, admits[4]
+        assert admits[5]["expect"] == "process", admits[5]
+        assert steps[2]["expect"] == SLOW and steps[-1]["expect"] == SLOW
+        processed = [step["frameUs"] for step in steps if step["op"] == "didProcess"]
+        gaps = [later - earlier for earlier, later in zip(processed, processed[1:])]
+        assert all(gap >= 14_000 for gap in gaps), gaps
+
+    cases.append(rate_case("drag enters slow on its first frame and admits 14 ms apart", base, script,
+                           check_drag))
+
+    # Leaving slow needs 250 ms of quiet: exactly 249,999 us stays slow, 250,000 us goes fast.
+    at = 3_000_000
+    script = [
+        {"op": "admit", "frameUs": at},
+        {"op": "didProcess", "frameUs": at, "motion": True},
+        {"op": "admit", "frameUs": at + 200_000},
+        {"op": "didProcess", "frameUs": at + 200_000, "motion": False},
+        {"op": "admit", "frameUs": at + 235_333},
+        {"op": "didProcess", "frameUs": at + 235_333, "motion": False},
+        {"op": "admit", "frameUs": at + 249_999},
+        {"op": "didProcess", "frameUs": at + 249_999, "motion": False},
+        {"op": "mode"},
+        {"op": "admit", "frameUs": at + 264_665},
+        {"op": "didProcess", "frameUs": at + 264_665, "motion": False},
+        {"op": "mode"},
+    ]
+
+    def check_exit_249(steps):
+        assert steps[7]["expect"] is None, steps[7]
+        assert steps[8]["expect"] == SLOW, steps[8]
+        assert steps[10]["expect"] == "fast", steps[10]
+        assert steps[11]["expect"] == FAST, steps[11]
+
+    cases.append(rate_case("249,999 us of quiet stays slow", base, script, check_exit_249))
+
+    # Exactly exitUs of quiet leaves slow immediately.
+    at = 4_000_000
+    script = [
+        {"op": "admit", "frameUs": at},
+        {"op": "didProcess", "frameUs": at, "motion": True},
+        {"op": "admit", "frameUs": at + 235_333},
+        {"op": "didProcess", "frameUs": at + 235_333, "motion": False},
+        {"op": "admit", "frameUs": at + 250_000},
+        {"op": "didProcess", "frameUs": at + 250_000, "motion": False},
+        {"op": "mode"},
+    ]
+
+    def check_exit_exact(steps):
+        assert steps[5]["expect"] == "fast", steps[5]
+        assert steps[6]["expect"] == FAST, steps[6]
+
+    cases.append(rate_case("250,000 us of quiet goes fast", base, script, check_exit_exact))
+
+    # A motion frame during the exit wait restarts it.
+    at = 5_000_000
+    script = [
+        {"op": "admit", "frameUs": at},
+        {"op": "didProcess", "frameUs": at, "motion": True},
+        {"op": "admit", "frameUs": at + 200_000},
+        {"op": "didProcess", "frameUs": at + 200_000, "motion": False},
+        {"op": "admit", "frameUs": at + 240_000},
+        {"op": "didProcess", "frameUs": at + 240_000, "motion": True},
+        {"op": "admit", "frameUs": at + 400_000},
+        {"op": "didProcess", "frameUs": at + 400_000, "motion": False},
+        {"op": "admit", "frameUs": at + 475_333},
+        {"op": "didProcess", "frameUs": at + 475_333, "motion": False},
+        {"op": "mode"},
+        {"op": "admit", "frameUs": at + 490_000},
+        {"op": "didProcess", "frameUs": at + 490_000, "motion": False},
+        {"op": "mode"},
+    ]
+
+    def check_restart(steps):
+        assert steps[9]["expect"] is None, steps[9]
+        assert steps[10]["expect"] == SLOW, steps[10]
+        assert steps[12]["expect"] == "fast", steps[12]
+        assert steps[13]["expect"] == FAST, steps[13]
+
+    cases.append(rate_case("motion during the exit wait restarts it", base, script, check_restart))
+
+    # reset() is fast with no history: the very next capture processes, and motion enters slow again.
+    at = 6_000_000
+    script = [
+        {"op": "admit", "frameUs": at},
+        {"op": "didProcess", "frameUs": at, "motion": True},
+        {"op": "reset"},
+        {"op": "mode"},
+        {"op": "admit", "frameUs": at + 1},
+        {"op": "didProcess", "frameUs": at + 1, "motion": False},
+        {"op": "admit", "frameUs": at + 2},
+        {"op": "didProcess", "frameUs": at + 2, "motion": True},
+        {"op": "mode"},
+    ]
+
+    def check_reset(steps):
+        assert steps[3]["expect"] == FAST, steps[3]
+        assert steps[4]["expect"] == "process", steps[4]
+        assert steps[8]["expect"] == SLOW, steps[8]
+
+    cases.append(rate_case("reset clears the slow mode", base, script, check_reset))
+    return cases
+
+
+def display_hz_vectors():
+    rows = [
+        ("all conditions hold", True, True, 120, 60, False, 60),
+        ("high refresh off", False, True, 120, 60, False, 60),
+        ("regions off", True, False, 120, 60, False, 60),
+        ("tablet maxFps below 120", True, True, 90, 60, False, 60),
+        ("settings fps below 60", True, True, 120, 30, False, 60),
+        ("refused this session", True, True, 120, 60, True, 60),
+        ("stream already at 120", True, True, 120, 120, False, 120),
+        ("stream rate when the condition fails", True, False, 120, 30, False, 30),
+        ("stream 120 and condition fails", True, False, 120, 60, False, 120),
+    ]
+    return [
+        {"name": name, "highRefresh": high, "regionsActive": regions, "helloMaxFps": hello_max,
+         "settingsFps": fps, "refused": refused, "streamFps": stream,
+         "expect": display_hz(high, regions, hello_max, fps, refused, stream)}
+        for name, high, regions, hello_max, fps, refused, stream in rows
+    ]
+
+
 def generate():
     return {
         "version": 1,
@@ -879,6 +1084,8 @@ def generate():
         "bucket": bucket_vectors(),
         "settle": settle_vectors(),
         "budget": budget_vectors(),
+        "rate": rate_vectors(),
+        "displayHz": display_hz_vectors(),
     }
 
 

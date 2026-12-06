@@ -12,10 +12,12 @@ struct Settings: Equatable {
     var regions: Bool = true
     /// Ask a tablet that offers front-buffer present to draw into its scan-out buffer (spec 02).
     var frontBuffer: Bool = false
+    /// Use a 120 Hz virtual display while UI updates are small (spec 03). Default false.
+    var highRefresh: Bool = false
 }
 
 enum Command {
-    case configure(scale: Double?, fps: Int?, bitrateMbps: Double?, position: String?, prefer: String?, idleRefresh: Bool?, lossless: Bool?, dynamicResolution: Bool?, regions: Bool?, frontBuffer: Bool?)
+    case configure(scale: Double?, fps: Int?, bitrateMbps: Double?, position: String?, prefer: String?, idleRefresh: Bool?, lossless: Bool?, dynamicResolution: Bool?, regions: Bool?, frontBuffer: Bool?, highRefresh: Bool?)
     case disconnect(id: String?)
     case pair(id: String, accept: Bool)
     case pairQR
@@ -76,7 +78,8 @@ extension Command {
                 lossless: parseStrictBool(object["lossless"]),
                 dynamicResolution: parseStrictBool(object["dynamicResolution"]),
                 regions: parseStrictBool(object["regions"]),
-                frontBuffer: parseStrictBool(object["frontBuffer"])
+                frontBuffer: parseStrictBool(object["frontBuffer"]),
+                highRefresh: parseStrictBool(object["highRefresh"])
             )
         case "disconnect":
             return .disconnect(id: object["id"] as? String)

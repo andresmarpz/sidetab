@@ -27,6 +27,9 @@ enum RegionVectorCheck {
             try checkSettle(root["settle"])
             try checkBudget(root["budget"])
             try checkEncoderTargets()
+            try checkRate(root["rate"])
+            try checkDisplayHz(root["displayHz"])
+            try checkVideoPacer()
             print("REGION VECTORS OK")
             return 0
         } catch let failure as Failure {
@@ -611,6 +614,115 @@ enum RegionVectorCheck {
             let plan = Encoder.targetBitrates(normalBps: bps, highRatio: ratio)
             if plan.normal != expectNormal || plan.high != expectHigh {
                 throw Failure(step: "encoder target \(bps): \(plan) != (\(expectNormal), \(expectHigh))")
+            }
+        }
+    }
+
+    // MARK: - Rate governor and display rate
+
+    private static func checkRate(_ value: Any?) throws {
+        guard let cases = value as? [[String: Any]] else { throw Failure(step: "rate: read") }
+        for (caseIndex, entry) in cases.enumerated() {
+            let label = "rate[\(caseIndex)] \(entry["name"] as? String ?? "")"
+            guard let configObject = entry["config"] as? [String: Any],
+                  let steps = entry["steps"] as? [[String: Any]],
+                  let slowHz = int(configObject["slowHz"]), let exitUs = int64(configObject["exitUs"]),
+                  let marginUs = int64(configObject["marginUs"]),
+                  let motionBlocks = int(configObject["motionBlocks"]) else {
+                throw Failure(step: "\(label): config")
+            }
+            var config = RateGovernorConfig(motionBlocks: motionBlocks)
+            config.slowHz = slowHz
+            config.exitUs = exitUs
+            config.marginUs = marginUs
+            let governor = RateGovernor(config: config)
+
+            for step in steps {
+                guard let op = step["op"] as? String else { throw Failure(step: "\(label): step op") }
+                switch op {
+                case "admit":
+                    guard let frameUs = int64(step["frameUs"]) else {
+                        throw Failure(step: "\(label): admit fields")
+                    }
+                    let admit = governor.admit(frameUs: frameUs)
+                    if let expect = step["expect"] as? String {
+                        if expect != "process" || admit != .process {
+                            throw Failure(step: "\(label): admit output \(admit), expected \(expect)")
+                        }
+                    } else if let expect = step["expect"] as? [String: Any],
+                              let deadline = int64(expect["deferUntil"]) {
+                        if admit != .deferUntil(deadline) {
+                            throw Failure(step: "\(label): admit output \(admit), expected deferUntil \(deadline)")
+                        }
+                    } else {
+                        throw Failure(step: "\(label): admit expect")
+                    }
+                case "didProcess":
+                    guard let frameUs = int64(step["frameUs"]), let motion = step["motion"] as? Bool else {
+                        throw Failure(step: "\(label): didProcess fields")
+                    }
+                    let changed = governor.didProcess(frameUs: frameUs, motion: motion)
+                    let expected = (step["expect"] as? String).flatMap(RateMode.init(rawValue:))
+                    if changed != expected {
+                        throw Failure(step: "\(label): didProcess output \(String(describing: changed))")
+                    }
+                case "mode":
+                    guard let text = step["expect"] as? String, let expected = RateMode(rawValue: text),
+                          governor.mode == expected else {
+                        throw Failure(step: "\(label): mode output \(governor.mode)")
+                    }
+                case "reset":
+                    governor.reset()
+                default:
+                    throw Failure(step: "\(label): unknown op \(op)")
+                }
+            }
+        }
+    }
+
+    private static func checkDisplayHz(_ value: Any?) throws {
+        guard let cases = value as? [[String: Any]] else { throw Failure(step: "displayHz: read") }
+        for (index, entry) in cases.enumerated() {
+            let label = "displayHz[\(index)] \(entry["name"] as? String ?? "")"
+            guard let highRefresh = entry["highRefresh"] as? Bool,
+                  let regionsActive = entry["regionsActive"] as? Bool,
+                  let helloMaxFps = int(entry["helloMaxFps"]),
+                  let settingsFps = int(entry["settingsFps"]),
+                  let refused = entry["refused"] as? Bool,
+                  let streamFps = int(entry["streamFps"]),
+                  let expected = int(entry["expect"]) else {
+                throw Failure(step: "\(label): fields")
+            }
+            let rate = RateGovernor.displayHz(
+                highRefresh: highRefresh,
+                regionsActive: regionsActive,
+                helloMaxFps: helloMaxFps,
+                settingsFps: settingsFps,
+                refused: refused,
+                streamFps: streamFps
+            )
+            if rate != expected {
+                throw Failure(step: "\(label): got \(rate), expected \(expected)")
+            }
+        }
+    }
+
+    private static func checkVideoPacer() throws {
+        let cases: [(now: Int64, last: Int64, fps: Int, expected: Bool)] = [
+            (12_500, 0, 60, true),
+            (12_499, 0, 60, false),
+            (27_500, 15_000, 60, true),
+            (27_499, 15_000, 60, false),
+            (6_250, 0, 120, true),
+            (6_249, 0, 120, false),
+            (25_000, 0, 30, true),
+            (24_999, 0, 30, false),
+            (0, 0, 0, true),
+        ]
+        for item in cases {
+            let got = RateGovernor.shouldSubmitVideo(nowUs: item.now, lastUs: item.last, streamFps: item.fps)
+            if got != item.expected {
+                throw Failure(step: "video pacer: now \(item.now) last \(item.last) fps \(item.fps) got \(got)")
             }
         }
     }

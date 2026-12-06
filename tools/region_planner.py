@@ -1,4 +1,5 @@
-"""Reference implementation of the lossless-region planner (docs/specs/01-lossless-regions.md §4.4).
+"""Reference implementation of the lossless-region planner (docs/specs/01-lossless-regions.md §4.4)
+and the adaptive-capture rate governor (docs/specs/03-virtual-display-120hz.md §3-4).
 
 The Swift engine (RegionPlanner.swift) and the later Windows port must reproduce every result
 this module produces for docs/test-vectors/regions-v1.json. Blocks are indexed row-major on the
@@ -96,3 +97,71 @@ class RegionPlanner:
     def touch(self, blocks, now_us):
         for i in blocks:
             self.last_change[i] = now_us
+
+
+def display_hz(high_refresh, regions_active, hello_max_fps, settings_fps, refused, stream_fps):
+    """The virtual display and SCK rate (docs/specs/03-virtual-display-120hz.md §3).
+
+    120 only when every condition holds; otherwise the stream rate, so nothing changes for peers,
+    transports or settings that cannot use it.
+    """
+    if high_refresh and regions_active and hello_max_fps >= 120 and settings_fps >= 60 and not refused:
+        return 120
+    return stream_fps
+
+
+FAST = "fast"
+SLOW = "slow"
+PROCESS = "process"
+DEFER = "defer"
+
+
+class RateGovernor:
+    """Adaptive capture rate for a 120 Hz display (docs/specs/03-virtual-display-120hz.md §4).
+
+    The display stays at 120 Hz; only the captures the session processes are paced. In slow mode a
+    capture is admitted at most every 1e6/slow_hz - margin_us microseconds (integer division, like
+    Swift's Int64 math); anything sooner is deferred to that deadline. Entering slow is immediate
+    (protects the tablet on the first motion frame); leaving needs exit_us of quiet, which bounds
+    flapping to at most four round trips per second.
+
+    admit(frame_us) -> (PROCESS, None) | (DEFER, deadline_us)
+    did_process(frame_us, motion) -> FAST | SLOW | None (the new mode when it changed)
+    reset() -> fast, no history
+    """
+
+    def __init__(self, slow_hz=60, exit_us=250_000, margin_us=2_000, motion_blocks=0):
+        self.slow_hz = slow_hz
+        self.exit_us = exit_us
+        self.margin_us = margin_us
+        self.motion_blocks = motion_blocks
+        self.reset()
+
+    def reset(self):
+        self.mode = FAST
+        self.last_processed_us = None
+        self.last_motion_us = 0
+
+    def spacing_us(self):
+        return 1_000_000 // self.slow_hz - self.margin_us
+
+    def admit(self, frame_us):
+        if self.mode == FAST:
+            return PROCESS, None
+        spacing = self.spacing_us()
+        if self.last_processed_us is None or frame_us - self.last_processed_us >= spacing:
+            return PROCESS, None
+        return DEFER, self.last_processed_us + spacing
+
+    def did_process(self, frame_us, motion):
+        self.last_processed_us = frame_us
+        if motion:
+            self.last_motion_us = frame_us
+            if self.mode == FAST:
+                self.mode = SLOW
+                return SLOW
+            return None
+        if self.mode == SLOW and frame_us - self.last_motion_us >= self.exit_us:
+            self.mode = FAST
+            return FAST
+        return None

@@ -915,6 +915,11 @@ impl State {
         self.configure();
     }
 
+    pub fn toggle_high_refresh(&mut self) {
+        self.settings.high_refresh = !self.settings.high_refresh;
+        self.configure();
+    }
+
     /// Shows the requested state at once, then lets the operating system confirm or correct it.
     pub fn set_login_item(&mut self, enabled: bool) {
         self.login_item = Some(if enabled { LoginItemStatus::Enabled } else { LoginItemStatus::Disabled });

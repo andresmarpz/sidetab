@@ -18,15 +18,16 @@ Line types (fields you need):
 | --- | --- | --- |
 | `rec` | tsUs, event ("open"/"off") | recorder file opened/closed |
 | `clock` | tsUs, wallMs | wall clock (ms since epoch) at host time tsUs. Every 10 s and at file open. Map host µs → wall time with the nearest clock line: `wallMs + (us - tsUs)/1000`. |
-| `hello` | tsUs, transport, widthPx, heightPx, tilesX, tilesY, fps, hybrid, dynamic, rungs (["1632x1088",...]), present ("front"/"queue"), tabMax, tabUp, encMax, latMax (µs) | stream/pipeline config; re-emitted on settings change |
+| `hello` | tsUs, transport, widthPx, heightPx, tilesX, tilesY, fps, displayHz, adaptive, hybrid, dynamic, rungs (["1632x1088",...]), present ("front"/"queue"), tabMax, tabUp, encMax, latMax (µs) | stream/pipeline config; re-emitted on settings change. `displayHz` is the virtual display and capture rate, `adaptive` says a rate governor is pacing captures |
 | `app` | tsUs, name, bundle | frontmost Mac app changed |
 | `mark` | tsUs, wallMs, text | user marker |
 | `cap` | ptsUs, dispUs, cbUs | SCK capture: frame pts, composite (display) time, callback time |
 | `dec` | tsUs (drain time), capUs, scPtsUs, nRects, area (sum of dirty rect areas / canvas, may exceed 1), bb (bounding box fraction), box ([x,y,w,h] or null), full (bool: a single rect ≥95% of canvas), unk (bool: SCK gave no dirty rects → unknown), p (tiles touched), a (64px-block coverage 0..1), cls (0-3), rep ("n","s0","s1","s2"), why (policy reason), blBytes, pN ([tab,enc,lat] µs predictions for native, or null), pS ([[tab,enc,lat] per rung]), wire, skips, blBad | one per policy decision (hybrid only) |
 | `switch` | tsUs, from, to, reason | representation changed (rep labels as above) |
 | `sent` | pts, scPtsUs, capUs, encStartUs, cutDoneUs, encDoneUs, sendStartUs, sendDoneUs, bytes, wireBytes, dirtyBytes, mask, key, blFrames, blBytes, rep (optional; "s0".. for scaled; "r" for a lossless region; native lines may have no rep, or rep "n"), scaleUs (optional) | a frame/tile set handed to the socket |
-| `region` | pts, capUs, refresh, rects, blocksL, blocksV, blocksS, rawBytes, compBytes, diffUs, packUs, compUs, codec, why ("capture"/"settle"/"refresh"); with COPY negotiated also copies, copyPx, shift (null or [dx,dy]), detectUs, verifies, segs | one line per REGION queued (lossless region path). The copy fields are absent when that frame's change was too small to run detection |
+| `region` | pts, capUs, rate, refresh, rects, blocksL, blocksV, blocksS, rawBytes, compBytes, diffUs, packUs, compUs, codec, why ("capture"/"settle"/"refresh"); with COPY negotiated also copies, copyPx, shift (null or [dx,dy]), detectUs, verifies, segs | one line per REGION queued (lossless region path). The copy fields are absent when that frame's change was too small to run detection; `rate` is 120 in fast mode, 60 in slow |
 | `link` | tsUs, linkMbps, sampleMbps (or null), rttMs, minRttMs, videoMbps, regionMbps, rateMbps, tokens, encMbps, backlogLimit, overflow, overflowBytes, settleBlocks | once per second while streaming on Wi-Fi; counts are since the previous line |
+| `rate` | tsUs, mode ("fast"/"slow"), why ("hot"/"video"/"area"/"copy"/"quiet"), decimated | the capture rate governor changed mode (only while `hello.adaptive`); `decimated` is the running total of deferred captures |
 | `pres` | pts, ackRecvUs, tabPresentUs, tabRecvFirstUs, recvSpanUs, inputWaitUs, decodeUs, presentHoldUs, inc, key, late, flags, tilesPres, tilesExp, inFlight | tablet presented frame `pts` (tablet clock for tab* fields); `flags` bit 7 = shown by a front-buffer copy |
 | `sync` | hostSendUs, tabletUs, hostRecvUs, rttUs | clock sync sample (about 1/s) |
 | `ping` | tsUs, rttMs | |
@@ -93,6 +94,8 @@ then assume the last line's wall time is the file mtime and map host µs relativ
 ## `summary` output (plain text, stable format, ≤ ~60 lines)
 1. Range (wall clock), duration, files, transport/stream from latest hello.
 2. Presented fps: overall (presented frames / duration of active periods) and p50/p5 of per-second presented counts over seconds with ≥1 frame.
+   Then a `rates:` line: governor switches/min and the share of the range spent in fast and slow
+   (when `hello.adaptive`), and `capture interval p50/p95` per mode from consecutive `cap` lines.
 3. Stage table: rows = stages above in order capLag, queue, cut, scale, encode, send, wire, recvSpan, inputWait, decode, composite, e2e, glass; columns = n, p50, p95, max — computed overall and per rep (n, s0, s1, s2, r) as separate column groups (or separate small tables). When both present modes appear, add `front` and `queue` column groups so their glass can be compared.
 4. Rep share: % of sent frames per rep. Bytes per frame p50/p95 per rep. Skips by reason, drops, keyframes by reason, stills bytes.
 5. Link (when `link` lines exist): L p10/p50, rtt p50, overflow per minute, max `blBytes`, and settle convergence (from the last video frame before a settle to that settle's pts).

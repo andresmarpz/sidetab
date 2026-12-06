@@ -10,7 +10,7 @@ enum FrontBufferCheck {
             return 1
         }
 
-        guard case .configure(_, _, _, _, _, _, _, _, _, let configured)? =
+        guard case .configure(_, _, _, _, _, _, _, _, _, let configured, _)? =
             Command.parse(#"{"cmd":"configure","frontBuffer":true}"#) else {
             print("FRONT BUFFER FAIL: configure.frontBuffer does not parse")
             return 1
@@ -19,7 +19,7 @@ enum FrontBufferCheck {
             print("FRONT BUFFER FAIL: configure.frontBuffer parsed as \(String(describing: configured))")
             return 1
         }
-        guard case .configure(_, _, _, _, _, _, _, _, _, let missing)? = Command.parse(#"{"cmd":"configure"}"#),
+        guard case .configure(_, _, _, _, _, _, _, _, _, let missing, _)? = Command.parse(#"{"cmd":"configure"}"#),
               missing == nil else {
             print("FRONT BUFFER FAIL: a configure without frontBuffer did not stay nil")
             return 1

@@ -259,6 +259,7 @@ impl Engine {
             "dynamicResolution": settings.dynamic_resolution,
             "regions": settings.regions,
             "frontBuffer": settings.front_buffer,
+            "highRefresh": settings.high_refresh,
         }));
     }
 
@@ -739,6 +740,7 @@ mod tests {
         assert!(sent.contains("\"dynamicResolution\":true"), "configure carries the motion resolution: {sent}");
         assert!(sent.contains("\"regions\":true"), "configure carries the exact UI updates switch: {sent}");
         assert!(sent.contains("\"frontBuffer\":false"), "configure carries the low-latency present switch: {sent}");
+        assert!(sent.contains("\"highRefresh\":false"), "configure carries the 120 Hz switch: {sent}");
 
         engine.shutdown();
         assert!(read_log(&log).contains("\"cmd\":\"quit\""), "quit is sent on shutdown");

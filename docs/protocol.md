@@ -389,6 +389,35 @@ presents; it only turns the mode on or off.
 - The session `hello` telemetry line carries `"present":"front"|"queue"`; flight uses it for the stream
   line and the bench labels front-mode glass as `glass*` (estimated until run C films it).
 
+### High refresh (adaptive capture)
+
+Behind the `highRefresh` setting (default off), the virtual display and the SCK capture run at
+**120 Hz**, so a small UI change waits half as long for the composite. The extra captures are not
+free on the tablet, so the session processes them adaptively:
+
+- The display rate is 120 only when `highRefresh` is true, regions are active, HELLO `maxFps` is at
+  least 120, `fps` is at least 60, and macOS did not refuse 120 Hz this session. Otherwise it is the
+  stream rate, which is the old behaviour. `SIDETAB_DISPLAY_HZ`, `SIDETAB_CAPTURE_FPS` and
+  `SIDETAB_FORCE_DISPLAY_HZ` stay debug overrides.
+- A **rate governor** paces captures: fast mode processes every capture (120/s); slow mode admits
+  one capture every ~14.7 ms (60/s). A capture becomes motion when it has hot or sticky blocks, a
+  classified video set, a change of at least 7% of the canvas's blocks, or COPY rects. The first
+  motion frame enters slow at once; 250 ms of quiet returns to fast.
+- A deferred capture is processed when its deadline arrives unless a newer one was processed, so
+  the last change before the screen goes quiet always goes out.
+- With regions active, scaled video frames are submitted at most every 0.9 × 1/`fps`, and blocks
+  the refused frame would have carried are marked dirty for the next processed capture.
+- If macOS grants another refresh rate, the engine logs `virtual display refused X Hz (got Y)`,
+  falls back to the stream rate once, and keeps streaming.
+
+There is no wire-protocol change: CONFIG `fps` remains the H.264 rate and the tablet's panel
+already runs at 120 Hz.
+
+**Telemetry:** the `hello` line carries `displayHz` and `adaptive` (a governor is pacing captures).
+Each mode change emits `{"t":"rate","tsUs":…,"mode":"fast"|"slow","why":"hot"|"video"|"area"|"copy"|"quiet","decimated":N}`.
+Each `region` line carries the `rate` it was produced at (120 fast, 60 slow). Deferred captures
+emit no `skip` line, since they are not lost frames.
+
 ### Client-side cursor (optional)
 
 With the pointer baked into the video, every pointer move costs a capture, an encode, the wire and a decode before it shows (~85 ms to the tablet's glass on the TCL TAB A1 Plus). A client that draws the pointer itself gets it after one network hop instead (~35 ms to glass, ~5 ms to the tablet's draw).
@@ -469,13 +498,13 @@ If stdin reaches EOF, the engine shuts down cleanly: it removes the display, clo
 ### Commands (app -> engine)
 
 ```json
-{"cmd":"configure","scale":2.0,"fps":60,"bitrateMbps":50,"position":"auto","prefer":"sharpness","idleRefresh":true,"lossless":true,"dynamicResolution":true,"regions":true,"frontBuffer":false}
+{"cmd":"configure","scale":2.0,"fps":60,"bitrateMbps":50,"position":"auto","prefer":"sharpness","idleRefresh":true,"lossless":true,"dynamicResolution":true,"regions":true,"frontBuffer":false,"highRefresh":false}
 {"cmd":"disconnect"}
 {"cmd":"quit"}
 ```
 
 - `configure` may arrive at any time. All fields are optional, and a missing field keeps its current value.
-  - If a client is connected and `scale`, `fps`, `bitrateMbps`, `prefer`, `dynamicResolution` or `regions` changes, the engine rebuilds the display and stream for that client and sends a new CONFIG and a keyframe.
+  - If a client is connected and `scale`, `fps`, `bitrateMbps`, `prefer`, `dynamicResolution`, `regions` or `highRefresh` changes, the engine rebuilds the display and stream for that client and sends a new CONFIG and a keyframe.
   - If only `position` changes, the engine just moves the display.
 - `scale` is the HiDPI factor. It's always relative to the tablet's **physical screen** size (HELLO `widthPx` x `heightPx`), not the stream size:
   - `1.0`: the display is the screen's pixel size, not HiDPI.
@@ -489,6 +518,7 @@ If stdin reaches EOF, the engine shuts down cleanly: it removes the display, clo
 - `dynamicResolution`: bool, default true. Turns the hybrid scaled stream on or off. A change rebuilds the pipeline, like `prefer`. The engine option `--no-dynamic-resolution` turns it off for a whole run.
 - `regions`: bool, default true. Turns the exact lossless region path on or off (see "Lossless regions"). A change rebuilds the pipeline. It needs `lossless` and `dynamicResolution` on; otherwise the engine logs why and uses the old path. The engine option `--no-regions` forces it off for a whole run, and `--no-region-copy` (or `SIDETAB_REGION_COPY=0`) keeps the region path but without COPY ops, for A/B benchmarks. There is no setting for copy in this version.
 - `frontBuffer`: bool, default false. Asks a tablet that offered `present` in HELLO to draw into its scan-out buffer (see "Front-buffer present"). A change rebuilds the pipeline and sends a new CONFIG. The engine option `--front-buffer` forces it on for a whole run.
+- `highRefresh`: bool, default false. Runs the virtual display and SCK capture at 120 Hz while UI updates are small, and paces captures to 60/s while the screen moves (see "High refresh"). A change rebuilds the pipeline. The engine options `--high-refresh` and `--no-high-refresh` override it for a whole run.
 - `position` is one of:
   - `"auto"`: leave the placement to macOS, which remembers it per display serial number. This is the default.
   - `"left"`: put the display to the left of the leftmost display, top-aligned with the main display.
@@ -496,7 +526,7 @@ If stdin reaches EOF, the engine shuts down cleanly: it removes the display, clo
 - `disconnect` sends BYE `{"reason":"disconnected by host"}` to the current client.
 - `quit` shuts down cleanly and exits 0.
 
-Defaults are used until the first `configure` arrives: scale 2.0, fps 60, bitrate 50 Mbps, position auto, prefer sharpness, idleRefresh true, lossless true, dynamicResolution true, regions true, frontBuffer false.
+Defaults are used until the first `configure` arrives: scale 2.0, fps 60, bitrate 50 Mbps, position auto, prefer sharpness, idleRefresh true, lossless true, dynamicResolution true, regions true, frontBuffer false, highRefresh false.
 
 ### Events (engine -> app)
 

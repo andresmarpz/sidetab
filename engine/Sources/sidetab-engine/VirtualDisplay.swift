@@ -10,6 +10,7 @@ struct DisplayModeInfo {
     let pointHeight: Int
     let pixelWidth: Int
     let pixelHeight: Int
+    let refreshRate: Double
 }
 
 /// A real (virtual) macOS display that macOS arranges like a plugged-in monitor.
@@ -138,7 +139,8 @@ final class VirtualDisplay {
             pointWidth: mode.width,
             pointHeight: mode.height,
             pixelWidth: mode.pixelWidth,
-            pixelHeight: mode.pixelHeight
+            pixelHeight: mode.pixelHeight,
+            refreshRate: mode.refreshRate
         )
     }
 
@@ -248,13 +250,24 @@ final class VirtualDisplay {
             displayID,
             [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
         ) as? [CGDisplayMode] else { return nil }
-        if let exact = all.first(where: {
-            $0.width == points.width && $0.height == points.height
-                && $0.pixelWidth == backing.width && $0.pixelHeight == backing.height
+        let samePoints = all.filter { $0.width == points.width && $0.height == points.height }
+        // Prefer the rate this display was created with, so a 120 Hz display does not come up at 60.
+        let wanted = Double(fps)
+        if let exact = samePoints.first(where: {
+            $0.pixelWidth == backing.width && $0.pixelHeight == backing.height
+                && abs($0.refreshRate - wanted) <= 1
         }) {
             return exact
         }
-        return all.first { $0.width == points.width && $0.height == points.height }
+        if let rate = samePoints.first(where: { abs($0.refreshRate - wanted) <= 1 }) {
+            return rate
+        }
+        if let exact = samePoints.first(where: {
+            $0.pixelWidth == backing.width && $0.pixelHeight == backing.height
+        }) {
+            return exact
+        }
+        return samePoints.first
     }
 
     private func activeDisplays() -> [CGDirectDisplayID] {

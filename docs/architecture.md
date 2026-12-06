@@ -99,7 +99,7 @@ queues.
   - Options: `--control-stdio`, `--port N` (default 7878), `--serial N`, `--data-dir PATH`,
     `--treat-loopback-as-wifi`, `--scale F`, `--fps N`, `--bitrate MBPS`,
     `--position auto|left|right`, `--prefer sharpness|smoothness`, `--no-idle-refresh`,
-    `--no-lossless`, `--no-bonjour`.
+    `--no-lossless`, `--high-refresh`, `--no-high-refresh`, `--no-bonjour`.
   - `--data-dir` is required with `--control-stdio`; without control stdio it defaults to
     `~/Library/Application Support/Sidetab`. The engine creates the directory, loads or creates
     the identity, and loads `trusted.json` and the saved computer name.

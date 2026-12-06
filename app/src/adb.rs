@@ -27,7 +27,7 @@ const REVERSE_ATTEMPTS: u32 = 3;
 
 /// adb's refusal to update an app signed with another key (debug build → release build).
 const SIGNATURE_MISMATCH: &str = "INSTALL_FAILED_UPDATE_INCOMPATIBLE";
-const SIGNATURE_MISMATCH_NOTE: &str =
+pub const SIGNATURE_MISMATCH_NOTE: &str =
     "The tablet has a Sidetab build signed with a different key. Uninstall Sidetab on the tablet, then plug it in again.";
 
 #[derive(Clone)]
@@ -459,6 +459,11 @@ fn is_signature_mismatch(error: &RunError) -> bool {
 /// warning before it, and the error line normally kept is only the first one.
 fn signature_mismatch_line(stdout: &str, stderr: &str) -> Option<String> {
     stderr.lines().chain(stdout.lines()).map(str::trim).find(|line| line.contains(SIGNATURE_MISMATCH)).map(str::to_owned)
+}
+
+/// True for a note `install_failure_note` produced, so a later successful install can clear it.
+pub fn is_install_failure_note(note: &str) -> bool {
+    note == SIGNATURE_MISMATCH_NOTE || note.starts_with("Could not install the tablet app")
 }
 
 /// The note shown when an install fails.
@@ -1208,5 +1213,9 @@ fi
 
         let other = RunError::Failed("Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]".into());
         assert!(install_failure_note(&other).starts_with("Could not install the tablet app:"));
+
+        assert!(is_install_failure_note(&install_failure_note(&mismatch)), "a reinstall clears it");
+        assert!(is_install_failure_note(&install_failure_note(&other)));
+        assert!(!is_install_failure_note("Engine stopped (exit 1)"));
     }
 }

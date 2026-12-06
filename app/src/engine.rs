@@ -135,6 +135,12 @@ pub enum Event {
         #[serde(default)]
         clients: Vec<TrustedClient>,
     },
+    /// AirDrop discoverable by "Everyone": its AWDL radio stalls Wi-Fi streams.
+    #[serde(rename = "airdrop")]
+    AirDrop {
+        #[serde(default)]
+        everyone: bool,
+    },
     Driver {
         #[serde(default)]
         installed: bool,
@@ -644,6 +650,10 @@ mod tests {
                 assert_eq!(url.as_deref(), Some("https://example.com/driver"));
             }
             other => panic!("driver: {other:?}"),
+        }
+        match parse(r#"{"event":"airdrop","everyone":true}"#) {
+            Event::AirDrop { everyone } => assert!(everyone),
+            other => panic!("airdrop: {other:?}"),
         }
         match parse(r#"{"event":"client","id":"ab12","state":"standby","device":"TCL TAB A1 Plus"}"#) {
             Event::Client { id, state, .. } => {

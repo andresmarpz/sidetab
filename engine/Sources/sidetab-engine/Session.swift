@@ -167,11 +167,10 @@ struct Hello {
         let maxRaw = (object["maxRawBytes"] as? NSNumber)?.intValue ?? (canvasWidth * canvasHeight * 3)
         guard maxRaw > 0 else { return nil }
         let copy = (object["copy"] as? NSNumber)?.intValue ?? 0
-        guard copy >= 0 else { return nil }
         return RegionCaps(
             codecs: known,
             maxRawBytes: min(maxRaw, canvasWidth * canvasHeight * 3),
-            copy: min(copy, 255)
+            copy: max(0, min(copy, 255))
         )
     }
 
@@ -1978,6 +1977,12 @@ final class Session {
                 canvasH: canvas.height,
                 previous: lastShift
             )
+            guard !detected.applyFailed else {
+                // The reference did not move, so its residual is not this frame's either.
+                lastShift = nil
+                requestRegionRefresh()
+                return
+            }
             segments = detected.segments
             changed = detected.changed
             copies = detected.copies
@@ -2156,7 +2161,18 @@ final class Session {
             )
             if !videoSubmitted { gpu.invalidate(blocks: decision.video) }
         }
-        planner.commit(lossless: decision.lossless, video: videoSubmitted ? decision.video : regionEmptyMask())
+        let videoOwned: BlockMask
+        if videoSubmitted {
+            videoOwned = decision.video
+        } else if regionCopyActive, !decision.video.isEmpty {
+            // The tablet has neither the pixels nor the video for these blocks, so its still is
+            // stale there: keep them video-owned (sticky) until a settle REGION re-sends them whole,
+            // or a copy would read a stale source (§4.5).
+            videoOwned = decision.video
+        } else {
+            videoOwned = regionEmptyMask()
+        }
+        planner.commit(lossless: decision.lossless, video: videoOwned)
         flushReadySets()
     }
 
@@ -2981,6 +2997,7 @@ final class Session {
         }
         var droppedNative = false
         var droppedScaled = false
+        var droppedCopies = false
         for set in pendingSets[startIndex..<endIndex] {
             if let dropped = set.dirtyBlocks {
                 pendingDirtyBlocks?.formUnion(dropped)
@@ -2988,7 +3005,9 @@ final class Session {
             adjustInFlight(set.kind, delta: -1)
             switch set.kind {
             case .scaled: droppedScaled = true
-            case .tiles, .native, .region: droppedNative = true
+            case .tiles, .native, .region:
+                droppedNative = true
+                if (set.region?.copies ?? 0) > 0 { droppedCopies = true }
             }
         }
         let droppedCount = endIndex - startIndex
@@ -3008,6 +3027,10 @@ final class Session {
         if droppedScaled {
             scaledNeedsKey = true
             scaledKeyReason = "drop"
+        }
+        if droppedCopies {
+            // A dropped REGION with copies means the reference moved and the tablet did not.
+            requestRegionRefresh()
         }
         logMessage("dropped \(droppedCount) set(s) (\(reason))")
         flushReadySets()

@@ -325,7 +325,9 @@ enum RegionWire {
             cursor += header.compLen
         }
 
-        guard validateRects(rects, canvasW: canvasW, canvasH: canvasH, fine: hasCopies) else { return nil }
+        // Fine rects are a property of the negotiation, not of this message: a REGION with pixels
+        // only keeps them too.
+        guard validateRects(rects, canvasW: canvasW, canvasH: canvasH, fine: copyEnabled) else { return nil }
 
         let pixelBytes = rects.reduce(Int64(0)) { $0 + Int64($1.pixelBytes) }
         let rawTotal = chunks.reduce(Int64(0)) { $0 + Int64($1.rawLen) }

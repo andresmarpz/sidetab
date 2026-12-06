@@ -409,9 +409,12 @@ final class RegionGPU {
 
     /// Applies `copies` to the reference with snapshot semantics (§4.2): sources go to a private
     /// scratch texture first, then the scratch copies reach their destinations. Synchronous.
-    func applyCopies(_ copies: [RegionCopy]) {
-        guard !copies.isEmpty, let commandBuffer = queue.makeCommandBuffer() else { return }
-        guard let scratch = scratchTexture() else { return }
+    /// False when the reference may not have moved: the caller must refresh instead of trusting it.
+    func applyCopies(_ copies: [RegionCopy]) -> Bool {
+        guard !copies.isEmpty else { return true }
+        guard let commandBuffer = queue.makeCommandBuffer(), let scratch = scratchTexture() else {
+            return false
+        }
         if let blit = commandBuffer.makeBlitCommandEncoder() {
             for copy in copies {
                 blit.copy(
@@ -427,6 +430,8 @@ final class RegionGPU {
                 )
             }
             blit.endEncoding()
+        } else {
+            return false
         }
         if let blit = commandBuffer.makeBlitCommandEncoder() {
             for copy in copies {
@@ -443,9 +448,12 @@ final class RegionGPU {
                 )
             }
             blit.endEncoding()
+        } else {
+            return false
         }
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
+        return commandBuffer.error == nil
     }
 
     private func scratchTexture() -> MTLTexture? {

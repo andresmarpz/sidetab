@@ -448,6 +448,9 @@ enum RegionCopyCheck {
                     canvasH: RegionCopyCheck.height,
                     previous: lastShift
                 )
+                guard !detected.applyFailed else {
+                    throw Failure(step: "\(caseTitle): the GPU could not apply the copy")
+                }
                 stats.detectUs = hostUptimeMicros() - detectStart
                 stats.applyUs = detected.applyUs
                 stats.verifies = detected.verifies
@@ -558,6 +561,27 @@ enum RegionCopyCheck {
                 chunks: chunks
             )
             stats.bytes = payload.count
+            // The message this frame would put on the wire must parse back to what it says it is.
+            guard let parsed = RegionWire.parse(
+                payload: payload,
+                canvasW: RegionCopyCheck.width,
+                canvasH: RegionCopyCheck.height,
+                maxRawBytes: RegionCopyCheck.width * RegionCopyCheck.height * 3,
+                copyEnabled: true
+            ) else {
+                throw Failure(
+                    step: "\(caseTitle): the REGION does not parse back (\(sentRects.count) rects, "
+                        + "\(chunks.count) chunks, \(copies.count) copies)"
+                )
+            }
+            guard parsed.copies == copies, parsed.rects == sentRects.map(RegionRect.init),
+                  parsed.rawBytes == sentRects.reduce(0, { $0 + $1.pixelBytes }),
+                  parsed.chunks.map(\.rawLen) == chunks.map(\.rawLen) else {
+                throw Failure(
+                    step: "\(caseTitle): the parsed REGION differs (\(parsed.rects.count) of "
+                        + "\(sentRects.count) rects, \(parsed.copies.count) of \(copies.count) copies)"
+                )
+            }
             try verify()
             return stats
         }

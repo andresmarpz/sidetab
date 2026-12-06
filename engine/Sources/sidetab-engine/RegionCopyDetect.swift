@@ -20,6 +20,8 @@ enum RegionCopyDetect {
         var verifies: Int
         var detectUs: UInt64
         var applyUs: UInt64
+        /// The GPU could not move the reference for an accepted shift: the frame needs a refresh.
+        var applyFailed: Bool
         /// Share of the frame's changed segments the accepted shift explained.
         var ratio: Double
     }
@@ -48,6 +50,7 @@ enum RegionCopyDetect {
         var shift: (dx: Int, dy: Int)?
         var ratio = 0.0
         var applyUs: UInt64 = 0
+        var applyFailed = false
         var verifies = 0
         let totalSegments = segments.count
         let area = changedArea(changed, canvasW: canvasW, canvasH: canvasH)
@@ -64,8 +67,12 @@ enum RegionCopyDetect {
             guard matched.count >= needed,
                   let rects = copyRects(matched, shift: candidate, canvasW: canvasW) else { return false }
             let applyStart = hostUptimeMicros()
-            gpu.applyCopies(rects)
+            let applied = gpu.applyCopies(rects)
             applyUs = hostUptimeMicros() - applyStart
+            guard applied else {
+                applyFailed = true
+                return false
+            }
             copies = rects
             segments.formSubtract(matched)
             changed = segments.blocks(blocksY: planner.blocksY)
@@ -79,7 +86,7 @@ enum RegionCopyDetect {
                 return Result(
                     segments: segments, changed: changed, copies: copies, shift: shift,
                     verifies: verifies, detectUs: hostUptimeMicros() - started, applyUs: applyUs,
-                    ratio: ratio
+                    applyFailed: applyFailed, ratio: ratio
                 )
             }
             tried.append(RegionShift(dx: previous.shift.dx, dy: previous.shift.dy))
@@ -104,7 +111,7 @@ enum RegionCopyDetect {
         return Result(
             segments: segments, changed: changed, copies: copies, shift: shift,
             verifies: verifies, detectUs: hostUptimeMicros() - started, applyUs: applyUs,
-            ratio: ratio
+            applyFailed: applyFailed, ratio: ratio
         )
     }
 
@@ -123,15 +130,22 @@ enum RegionCopyDetect {
                 sticky: split.sticky.mergedRects().map { PixelRect($0) }
             )
         }
-        return (
-            hot: split.hotNew.isEmpty ? [] : fineRects(
-                segments, within: split.hotNew, canvasW: canvasW, canvasH: canvasH
-            ),
-            cold: split.cold.isEmpty ? [] : fineRects(
-                segments, within: split.cold, canvasW: canvasW, canvasH: canvasH
-            ),
-            sticky: split.sticky.mergedRects().map { PixelRect($0) }
+        let hot = split.hotNew.isEmpty ? [] : fineRects(
+            segments, within: split.hotNew, canvasW: canvasW, canvasH: canvasH
         )
+        let cold = split.cold.isEmpty ? [] : fineRects(
+            segments, within: split.cold, canvasW: canvasW, canvasH: canvasH
+        )
+        // One REGION carries both groups, and a fine-rect fallback is per group: 2,048 is a
+        // message limit, so both groups fall back together when their total would exceed it.
+        if hot.count + cold.count > RegionWire.maxRects {
+            return (
+                hot: split.hotNew.mergedRects().map { PixelRect($0) },
+                cold: split.cold.mergedRects().map { PixelRect($0) },
+                sticky: split.sticky.mergedRects().map { PixelRect($0) }
+            )
+        }
+        return (hot: hot, cold: cold, sticky: split.sticky.mergedRects().map { PixelRect($0) })
     }
 
     // MARK: - Probes
@@ -165,6 +179,9 @@ enum RegionCopyDetect {
             area: area,
             limit: probeMatchLimit
         )
+        // `truncated` only makes the vote sample partial. A vote is a candidate, and every
+        // candidate is verified per pixel, so a partial sample can cost a detection, never
+        // correctness.
         let matches = found.matches.map { match -> (x: Int32, y: Int32, probe: Int32) in
             let sorted = Int(match.probe)
             let probe = sorted < order.count ? Int32(order[sorted]) : -1

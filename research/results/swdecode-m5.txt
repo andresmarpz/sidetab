@@ -1,0 +1,7 @@
+codescroll_tile_vt.h264 1200x800 frames=25 I=6.08ms P p50=0.505 p95=1.692 max=3.036 ms
+hover_s2_vt.h264 1200x800 frames=21 I=2.47ms P p50=0.242 p95=0.941 max=0.941 ms
+hover_tile_vt.h264 1200x800 frames=21 I=1.56ms P p50=0.218 p95=0.555 max=0.555 ms
+hover_tile_x264.h264 1200x800 frames=21 I=0.68ms P p50=0.213 p95=0.280 max=0.280 ms
+typing_s2_vt.h264 1200x800 frames=41 I=6.11ms P p50=0.190 p95=1.308 max=1.367 ms
+typing_tile_vt.h264 1200x800 frames=41 I=3.44ms P p50=0.228 p95=0.641 max=1.274 ms
+typing_tile_x264.h264 1200x800 frames=41 I=1.29ms P p50=0.216 p95=0.777 max=0.866 ms

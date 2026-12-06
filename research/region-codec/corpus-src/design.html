@@ -1,0 +1,51 @@
+<!doctype html><html><head><meta charset=utf-8><style>
+*{box-sizing:border-box}body{margin:0;width:1200px;height:800px;overflow:hidden;font:11px -apple-system,Inter,sans-serif;color:#1e1e1e;background:#e5e5e5}
+#top{height:40px;background:#2c2c2c;color:#fff;display:flex;align-items:center;gap:14px;padding:0 12px}
+#top b{font-size:12px}.ic{width:24px;height:24px;border-radius:4px;background:#444}.ic.a{background:#0d99ff}
+#l{position:absolute;top:40px;left:0;width:240px;bottom:0;background:#fff;border-right:1px solid #e6e6e6}
+#l .h{padding:10px 12px;font-weight:600;border-bottom:1px solid #eee}
+.row{height:28px;display:flex;align-items:center;padding-left:12px;gap:6px}.row.hv{background:#f0f0f0}.row.sel{background:#daebf7}
+.sq{width:10px;height:10px;border:1.5px solid #888;border-radius:2px}
+#r{position:absolute;top:40px;right:0;width:260px;bottom:0;background:#fff;border-left:1px solid #e6e6e6;padding:10px 12px}
+.sec{border-bottom:1px solid #eee;padding:10px 0}.sec b{display:block;margin-bottom:8px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}.in{height:26px;border:1px solid #e6e6e6;border-radius:3px;padding:6px 7px;color:#333}
+.sw{display:inline-block;width:14px;height:14px;border-radius:2px;vertical-align:middle;margin-right:6px}
+#c{position:absolute;top:40px;left:240px;right:260px;bottom:0;overflow:hidden}
+.fr{position:absolute;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.15)}.fr .t{position:absolute;top:-16px;left:0;color:#666}
+.card{position:absolute;border-radius:12px;padding:14px;color:#fff}
+.btn{position:absolute;background:#0d99ff;color:#fff;border-radius:8px;padding:9px 16px;font-weight:600;font-size:12px}
+.sel-box{position:absolute;border:1.5px solid #0d99ff}.hd{position:absolute;width:7px;height:7px;background:#fff;border:1.5px solid #0d99ff}
+.txt{position:absolute;font-size:13px;line-height:18px;color:#333}
+</style></head><body>
+<div id=top><b>Sidetab — Design</b><div class="ic a"></div><div class=ic></div><div class=ic></div><div class=ic></div><div class=ic></div><span style="margin-left:auto">100%</span></div>
+<div id=l><div class=h>Layers</div><div id=layers></div></div>
+<div id=c>
+ <div class=fr style="left:40px;top:40px;width:390px;height:620px"><span class=t>iPhone 15 — Home</span>
+  <div class=txt style="left:24px;top:28px;font-size:22px;font-weight:700">Good morning</div>
+  <div class=txt style="left:24px;top:64px;width:330px">Your tablet is connected over USB. Latency 18 ms, 120 Hz, native resolution.</div>
+  <div class=card style="left:24px;top:120px;width:342px;height:150px;background:linear-gradient(135deg,#7b61ff,#0d99ff)"><b style="font-size:15px">Extended display</b><br><br>2400 × 1600 · 120 Hz<br>Exact pixels when still</div>
+  <div class=card style="left:24px;top:290px;width:165px;height:120px;background:#14ae5c">Wi-Fi<br><b style="font-size:20px">5 GHz</b></div>
+  <div class=card style="left:201px;top:290px;width:165px;height:120px;background:#f24822">Battery<br><b style="font-size:20px">82%</b></div>
+  <div id=btn class=btn style="left:24px;top:560px">Disconnect</div>
+ </div>
+ <div class=fr style="left:470px;top:40px;width:180px;height:300px"><span class=t>Component / Toast</span>
+  <div class=txt style="left:14px;top:14px;width:150px">Pairing code<br><b style="font-size:24px;letter-spacing:3px">482 913</b></div></div>
+ <div id=selbox></div>
+</div>
+<div id=r>
+ <div class=sec><b>Frame</b><div class=grid><div class=in id=X>X 40</div><div class=in id=Y>Y 40</div><div class=in>W 390</div><div class=in>H 620</div></div></div>
+ <div class=sec><b>Layout</b><div class=grid><div class=in>Auto</div><div class=in>Gap 12</div></div></div>
+ <div class=sec><b>Fill</b><div><span class=sw style="background:#fff;border:1px solid #ccc"></span>FFFFFF 100%</div></div>
+ <div class=sec><b>Stroke</b><div><span class=sw style="background:#0d99ff"></span>0D99FF 100%</div></div>
+ <div class=sec><b>Effects</b><div>Drop shadow 0 1 3 15%</div></div>
+ <div class=sec><b>Export</b><div class=in>2x PNG</div></div>
+</div>
+<script>
+const p=new URLSearchParams(location.hash.slice(1));const hv=+(p.get('hover')??-1);const dx=+(p.get('dx')||0);
+const names=["iPhone 15 — Home","Good morning","Subtitle","Extended display card","Wi-Fi card","Battery card","Disconnect button","Component / Toast","Pairing code","Background","Status bar","Nav bar","Icon / USB","Icon / Wi-Fi","Icon / Battery","Divider","Footer","Avatar","Badge","Shadow"];
+document.getElementById('layers').innerHTML=names.map((n,i)=>'<div class="row'+(i==hv?' hv':'')+(i==6?' sel':'')+'"><span class=sq></span>'+n+'</div>').join('');
+const b=document.getElementById('btn');const bx=24+dx,by=560;b.style.left=bx+'px';
+const s=document.getElementById('selbox');const L=40+bx-2,T=40+by-2,W=114,H=38;
+s.innerHTML='<div class=sel-box style="left:'+L+'px;top:'+T+'px;width:'+W+'px;height:'+H+'px"></div>'+[[0,0],[W,0],[0,H],[W,H]].map(([x,y])=>'<div class=hd style="left:'+(L+x-3)+'px;top:'+(T+y-3)+'px"></div>').join('');
+document.getElementById('X').textContent='X '+bx;
+</script></body></html>

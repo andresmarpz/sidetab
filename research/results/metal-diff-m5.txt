@@ -1,0 +1,2 @@
+pooled surfaces, cached textures: p50 0.959 ms  p95 1.033 ms  (600 diffs, 2400x1600, incl. commit+wait+readback)
+new surface+texture every frame:  p50 1.154 ms  p95 1.589 ms

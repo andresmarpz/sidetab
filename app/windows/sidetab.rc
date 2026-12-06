@@ -1,0 +1,30 @@
+// Windows resources for sidetab.exe, compiled by build.rs. The icon comes from
+// brand/app-icon.svg via scripts/make-windows-icon.py.
+#include <winver.h>
+
+1 ICON "sidetab.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     0,1,0,0
+PRODUCTVERSION  0,1,0,0
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "Sidetab"
+            VALUE "FileDescription",  "Sidetab"
+            VALUE "FileVersion",      "0.1.0"
+            VALUE "InternalName",     "sidetab"
+            VALUE "OriginalFilename", "sidetab.exe"
+            VALUE "ProductName",      "Sidetab"
+            VALUE "ProductVersion",   "0.1.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

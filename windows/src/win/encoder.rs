@@ -79,11 +79,21 @@ const CODECAPI_AV_ENC_MPV_GOP_SIZE: GUID = GUID::from_u128(0x95f31b26_95a4_41aa_
 const CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME: GUID =
     GUID::from_u128(0x398c1b98_8353_475a_9ef2_8f265d260345);
 const CODECAPI_AV_ENC_VIDEO_MAX_QP: GUID = GUID::from_u128(0xaa50c3e2_b207_402b_9557_74b9232320d1);
+const CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED: GUID =
+    GUID::from_u128(0x98332df8_03cd_476b_89fa_3f9e442dec9f);
 const CODECAPI_AV_ENC_H264_CABAC_ENABLE: GUID =
     GUID::from_u128(0xee6cad62_d305_4248_a50e_e1b255f7caf8);
 
 static MF_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 static LOGGED_MAX_QP_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+static LOGGED_CODEC_API: AtomicBool = AtomicBool::new(false);
+
+fn ok_str(r: &windows::core::Result<()>) -> String {
+    match r {
+        Ok(()) => "ok".to_string(),
+        Err(e) => format!("rejected({:#x})", e.code().0),
+    }
+}
 
 fn ensure_mf_started() -> Result<(), String> {
     unsafe {
@@ -994,15 +1004,14 @@ fn make_nv12_input_type(width: u32, height: u32, fps: u32) -> Result<IMFMediaTyp
 fn set_codec_api_pre(api: &ICodecAPI, config: EncoderConfig, bitrate_bps: u32) {
     unsafe {
         let _ = api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &VARIANT::from(true));
-        let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, &VARIANT::from(0u32));
-        if api
-            .SetValue(
-                &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
-                &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
-            )
-            .is_err()
-        {
-            let _ = api.SetValue(
+        let bframes =
+            api.SetValue(&CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, &VARIANT::from(0u32));
+        let mut rc = api.SetValue(
+            &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
+            &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
+        );
+        if rc.is_err() {
+            rc = api.SetValue(
                 &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
                 &VARIANT::from(eAVEncCommonRateControlMode_LowDelayVBR.0 as u32),
             );
@@ -1017,6 +1026,20 @@ fn set_codec_api_pre(api: &ICodecAPI, config: EncoderConfig, bitrate_bps: u32) {
             &VARIANT::from(config.fps.max(1).saturating_mul(30)),
         );
         let _ = api.SetValue(&CODECAPI_AV_ENC_H264_CABAC_ENABLE, &VARIANT::from(true));
+        // 0 = fastest preset. NVENC's default preset needed ~60% of the engine for four
+        // 1200x800 tiles at ~45 fps on real desktop content; the fastest preset roughly halves
+        // per-tile encode time (scroll set.encode 16 -> 9 ms p50) at the same bitrate.
+        let qvs = api.SetValue(&CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, &VARIANT::from(0u32));
+        let low_latency = api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &VARIANT::from(true));
+        if !LOGGED_CODEC_API.swap(true, Ordering::Relaxed) {
+            slog!(
+                "[encoder] codec api: lowLatency={} qualityVsSpeed=0 {} cbr={} bframes=0 {}",
+                ok_str(&low_latency),
+                ok_str(&qvs),
+                ok_str(&rc),
+                ok_str(&bframes)
+            );
+        }
     }
 }
 

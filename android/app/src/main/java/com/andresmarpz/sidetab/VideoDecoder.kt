@@ -10,6 +10,27 @@ import android.view.Surface
 import java.nio.ByteBuffer
 import java.util.Locale
 
+internal enum class SizeAction { SAME, ADAPTIVE_SWITCH, DROP_REQUEST_KEY, RECONFIGURE }
+
+/** What a frame of [newWidth] x [newHeight] needs from a decoder last coded at the current size. */
+internal fun sizeAction(
+    curWidth: Int,
+    curHeight: Int,
+    newWidth: Int,
+    newHeight: Int,
+    keyframe: Boolean,
+    adaptiveMaxWidth: Int,
+    adaptiveMaxHeight: Int,
+    adaptiveOk: Boolean,
+): SizeAction = when {
+    newWidth == curWidth && newHeight == curHeight -> SizeAction.SAME
+    curWidth <= 0 || curHeight <= 0 -> SizeAction.RECONFIGURE
+    adaptiveOk && adaptiveMaxWidth > 0 &&
+        newWidth <= adaptiveMaxWidth && newHeight <= adaptiveMaxHeight ->
+        if (keyframe) SizeAction.ADAPTIVE_SWITCH else SizeAction.DROP_REQUEST_KEY
+    else -> SizeAction.RECONFIGURE
+}
+
 /**
  * H.264 decoder feeding a Surface. The first keyframe carries SPS/PPS, which configure the
  * codec. In a tiled stream the output goes to a [TilePresenter] instead of straight to the
@@ -30,9 +51,13 @@ class VideoDecoder(
     private val requestKeyframe: () -> Unit,
     private val onPresented: (Long) -> Unit = {},
     private val onPresentedReport: ((PresentReport) -> Unit)? = null,
+    private val adaptiveMaxWidth: Int = 0,
+    private val adaptiveMaxHeight: Int = 0,
 ) : VideoPipeline {
 
     private class Teardown(val codec: MediaCodec, val thread: Thread?)
+
+    private class Attempt(val format: MediaFormat, val rate: Int, val adaptive: Boolean)
 
     private class FrameMeta(
         val queuedAtMs: Long,
@@ -40,6 +65,7 @@ class VideoDecoder(
         val recvUs: Long,
         val inputWaitUs: Long,
         val keyframe: Boolean,
+        val prime: Boolean,
     )
 
     private val lock = Any()
@@ -52,6 +78,10 @@ class VideoDecoder(
     private var released = false
     private var awaitingKeyframe = false
     private var maxInputSize = 0
+
+    /** False once a codec rejects the adaptive keys, or when no adaptive max was given. */
+    @Volatile
+    private var adaptiveOk = adaptiveMaxWidth > 0
 
     @Volatile
     private var codecGeneration = 0L
@@ -113,6 +143,70 @@ class VideoDecoder(
         ptsUs: Long,
         keyframe: Boolean,
         recvUs: Long,
+    ) = submit(data, offset, length, ptsUs, keyframe, prime = false, recvUs)
+
+    /**
+     * A frame that carries its own coded size, as the scaled stream does. A new size inside the
+     * adaptive maximum switches the running codec in place when it arrives as a keyframe.
+     */
+    fun onSizedFrame(
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+        ptsUs: Long,
+        keyframe: Boolean,
+        prime: Boolean,
+        recvUs: Long,
+        width: Int,
+        height: Int,
+    ) {
+        val action = synchronized(lock) {
+            sizeAction(
+                curWidth = this.width,
+                curHeight = this.height,
+                newWidth = width,
+                newHeight = height,
+                keyframe = keyframe,
+                adaptiveMaxWidth = adaptiveMaxWidth,
+                adaptiveMaxHeight = adaptiveMaxHeight,
+                adaptiveOk = adaptiveOk,
+            )
+        }
+        when (action) {
+            SizeAction.SAME -> Unit
+            SizeAction.DROP_REQUEST_KEY -> {
+                dropped++
+                requestKeyframe()
+                return
+            }
+            SizeAction.ADAPTIVE_SWITCH -> synchronized(lock) {
+                if (released) return
+                this.width = width
+                this.height = height
+            }
+            SizeAction.RECONFIGURE -> {
+                synchronized(lock) {
+                    if (released) return
+                    this.width = width
+                    this.height = height
+                    awaitingKeyframe = true
+                }
+                val handle = detach()
+                if (handle != null) scheduleRelease(handle)
+                if (!keyframe) requestKeyframe()
+            }
+        }
+        submit(data, offset, length, ptsUs, keyframe, prime, recvUs)
+    }
+
+    private fun submit(
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+        ptsUs: Long,
+        keyframe: Boolean,
+        prime: Boolean,
+        recvUs: Long,
     ) {
         // After a lost frame, later P-frames reference a picture this decoder never saw and
         // smear across the screen. Skip them until the requested keyframe arrives.
@@ -121,7 +215,7 @@ class VideoDecoder(
             return
         }
         if (!ensureCodec(data, offset, length, keyframe)) return
-        when (tryQueue(data, offset, length, ptsUs, keyframe, recvUs)) {
+        when (tryQueue(data, offset, length, ptsUs, keyframe, prime, recvUs)) {
             QueueResult.OK -> if (keyframe) synchronized(lock) { awaitingKeyframe = false }
             QueueResult.OVERFLOW -> {
                 if (!hasParameterSets(data, offset, length)) {
@@ -136,7 +230,7 @@ class VideoDecoder(
                     requestKeyframe()
                     return
                 }
-                if (tryQueue(data, offset, length, ptsUs, keyframe, recvUs) != QueueResult.OK) {
+                if (tryQueue(data, offset, length, ptsUs, keyframe, prime, recvUs) != QueueResult.OK) {
                     dropped++
                     requestKeyframe()
                 }
@@ -208,6 +302,7 @@ class VideoDecoder(
         length: Int,
         ptsUs: Long,
         keyframe: Boolean,
+        prime: Boolean,
         recvUs: Long,
     ): QueueResult {
         val active = synchronized(lock) { if (released) null else codec } ?: return QueueResult.ERROR
@@ -271,7 +366,7 @@ class VideoDecoder(
                 buffer.put(data, offset, length)
                 val now = SystemClock.uptimeMillis()
                 val nowUs = System.nanoTime() / 1000L
-                queued[ptsUs] = FrameMeta(now, nowUs, recvUs, inputWaitUs, keyframe)
+                queued[ptsUs] = FrameMeta(now, nowUs, recvUs, inputWaitUs, keyframe, prime)
                 // A frame the decoder discards never produces output; forget it after a while
                 // so the queue depth stays truthful.
                 queued.values.removeIf { now - it.queuedAtMs > STALE_QUEUED_MS }
@@ -296,22 +391,39 @@ class VideoDecoder(
         val size = inputSizeLocked()
         val maxRate = Short.MAX_VALUE.toInt()
         val fastRate = maxOf(fps * 4, 240)
-        val attempts = ArrayList<Pair<MediaFormat, Int>>(6)
-        attempts.add(codecFormat(sps, pps, hints = true, vendor = useVendorKeys, maxInputSize = size, operatingRate = maxRate) to maxRate)
+        val attempts = ArrayList<Attempt>(7)
+        if (adaptiveOk) {
+            attempts.add(
+                Attempt(
+                    codecFormat(
+                        sps,
+                        pps,
+                        hints = true,
+                        vendor = useVendorKeys,
+                        maxInputSize = size,
+                        operatingRate = maxRate,
+                        adaptive = true,
+                    ),
+                    maxRate,
+                    adaptive = true,
+                ),
+            )
+        }
+        attempts.add(Attempt(codecFormat(sps, pps, hints = true, vendor = useVendorKeys, maxInputSize = size, operatingRate = maxRate), maxRate, false))
         if (presenter != null) {
-            attempts.add(codecFormat(sps, pps, hints = true, vendor = useVendorKeys, maxInputSize = size, operatingRate = fastRate) to fastRate)
-            attempts.add(codecFormat(sps, pps, hints = true, vendor = useVendorKeys, maxInputSize = size, operatingRate = fps) to fps)
+            attempts.add(Attempt(codecFormat(sps, pps, hints = true, vendor = useVendorKeys, maxInputSize = size, operatingRate = fastRate), fastRate, false))
+            attempts.add(Attempt(codecFormat(sps, pps, hints = true, vendor = useVendorKeys, maxInputSize = size, operatingRate = fps), fps, false))
         }
         if (useVendorKeys) {
-            attempts.add(codecFormat(sps, pps, hints = true, vendor = false, maxInputSize = size, operatingRate = maxRate) to maxRate)
+            attempts.add(Attempt(codecFormat(sps, pps, hints = true, vendor = false, maxInputSize = size, operatingRate = maxRate), maxRate, false))
             if (presenter != null) {
-                attempts.add(codecFormat(sps, pps, hints = true, vendor = false, maxInputSize = size, operatingRate = fps) to fps)
+                attempts.add(Attempt(codecFormat(sps, pps, hints = true, vendor = false, maxInputSize = size, operatingRate = fps), fps, false))
             }
         }
-        attempts.add(codecFormat(sps, pps, hints = false, vendor = false, maxInputSize = size, operatingRate = 0) to 0)
-        attempts.add(codecFormat(sps, pps, hints = false, vendor = false, maxInputSize = 0, operatingRate = 0) to 0)
+        attempts.add(Attempt(codecFormat(sps, pps, hints = false, vendor = false, maxInputSize = size, operatingRate = 0), 0, false))
+        attempts.add(Attempt(codecFormat(sps, pps, hints = false, vendor = false, maxInputSize = 0, operatingRate = 0), 0, false))
         var failure: Throwable? = null
-        for ((format, chosenRate) in attempts) {
+        for (attempt in attempts) {
             val created = try {
                 createCodec()
             } catch (t: Throwable) {
@@ -319,7 +431,7 @@ class VideoDecoder(
                 null
             } ?: continue
             try {
-                created.configure(format, surface, null, 0)
+                created.configure(attempt.format, surface, null, 0)
                 created.start()
                 codec = created
                 codecGeneration++
@@ -331,11 +443,20 @@ class VideoDecoder(
                     TAG,
                     "codec ${created.name} ${width}x$height tile=$tile " +
                         "maxInput=$size capacity=${inputCapacity(created)} " +
-                        "operatingRate=$chosenRate",
+                        "operatingRate=${attempt.rate}" +
+                        if (attempt.adaptive) " adaptive=${adaptiveMaxWidth}x$adaptiveMaxHeight" else "",
                 )
                 return created
             } catch (t: Throwable) {
                 failure = t
+                if (attempt.adaptive && adaptiveOk) {
+                    adaptiveOk = false
+                    Log.w(
+                        TAG,
+                        "tile $tile adaptive ${adaptiveMaxWidth}x$adaptiveMaxHeight rejected, " +
+                            "reconfiguring on size changes: ${t.message}",
+                    )
+                }
                 try {
                     created.release()
                 } catch (_: Throwable) {
@@ -347,7 +468,9 @@ class VideoDecoder(
 
     private fun inputSizeLocked(): Int {
         if (maxInputSize > 0) return maxInputSize
-        val frame = width.toLong() * height * 3 / 2
+        val w = maxOf(width, adaptiveMaxWidth)
+        val h = maxOf(height, adaptiveMaxHeight)
+        val frame = w.toLong() * h * 3 / 2
         return maxOf(frame, MIN_INPUT_SIZE).toInt()
     }
 
@@ -387,6 +510,7 @@ class VideoDecoder(
         vendor: Boolean,
         maxInputSize: Int,
         operatingRate: Int,
+        adaptive: Boolean = false,
     ): MediaFormat {
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
         format.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
@@ -401,6 +525,10 @@ class VideoDecoder(
             }
         }
         if (maxInputSize > 0) format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxInputSize)
+        if (adaptive) {
+            format.setInteger(MediaFormat.KEY_MAX_WIDTH, adaptiveMaxWidth)
+            format.setInteger(MediaFormat.KEY_MAX_HEIGHT, adaptiveMaxHeight)
+        }
         if (vendor) {
             format.setInteger(VENDOR_LOW_LATENCY, 1)
             format.setInteger(VENDOR_PICTURE_ORDER, 1)
@@ -425,6 +553,8 @@ class VideoDecoder(
         val info = MediaCodec.BufferInfo()
         var windowStart = SystemClock.uptimeMillis()
         var windowFrames = 0
+        var outputWidth = -1
+        var outputHeight = -1
         while (codecGeneration == generation) {
             val index = try {
                 active.dequeueOutputBuffer(info, OUTPUT_TIMEOUT_US)
@@ -440,6 +570,14 @@ class VideoDecoder(
                     }
                 }
                 return
+            }
+            if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                val size = outputSize(active)
+                if (size != null && (size[0] != outputWidth || size[1] != outputHeight)) {
+                    outputWidth = size[0]
+                    outputHeight = size[1]
+                    Log.i(TAG, "output size ${size[0]}x${size[1]} tile=$tile")
+                }
             }
             if (index >= 0) {
                 val outUs = System.nanoTime() / 1000L
@@ -471,7 +609,11 @@ class VideoDecoder(
                             inputWaitUs = meta?.inputWaitUs ?: 0L,
                             decodeUs = decodeUs,
                             keyframe = meta?.keyframe == true,
+                            prime = meta?.prime == true,
                         )
+                    } else if (meta?.prime == true) {
+                        // A prime frame only warms the codec: no ack, no report, no pacing.
+                        active.releaseOutputBuffer(index, false)
                     } else {
                         // "Now", not the pts (Mac clock): see TilePresenter.release.
                         active.releaseOutputBuffer(index, System.nanoTime())
@@ -518,6 +660,21 @@ class VideoDecoder(
                 }
             }
         }
+    }
+
+    /** Coded size the codec reports for its output, or null when it reports none. */
+    private fun outputSize(active: MediaCodec): IntArray? = try {
+        val format = active.outputFormat
+        if (format.containsKey(MediaFormat.KEY_WIDTH) && format.containsKey(MediaFormat.KEY_HEIGHT)) {
+            intArrayOf(
+                format.getInteger(MediaFormat.KEY_WIDTH),
+                format.getInteger(MediaFormat.KEY_HEIGHT),
+            )
+        } else {
+            null
+        }
+    } catch (_: Throwable) {
+        null
     }
 
     private fun onCodecError(active: MediaCodec) {

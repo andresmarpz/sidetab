@@ -17,6 +17,8 @@ interface OutputPresenter {
         inputWaitUs: Long = 0L,
         decodeUs: Long = 0L,
         keyframe: Boolean = false,
+        /** The frame only warms the codec. Tiles are never prime, so this is ignored. */
+        prime: Boolean = false,
     )
 
     /** That codec is going away; the buffers it holds are released here. */
@@ -126,6 +128,7 @@ class TilePresenter(
         inputWaitUs: Long,
         decodeUs: Long,
         keyframe: Boolean,
+        prime: Boolean,
     ) {
         val now = SystemClock.uptimeMillis()
         val nowUs = System.nanoTime() / 1000L

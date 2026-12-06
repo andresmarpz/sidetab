@@ -525,6 +525,7 @@ impl NvEncH264Encoder {
         h264_flags &= !(0x0000_0080 | 0x0000_0040 | 0x0000_0020); // disableSPSPPS=0, outputAUD=0, outputPictureTimingSEI=0
         enc_config.write_u32(H264, h264_flags);
         enc_config.write_u32(H264 + 8, NVENC_INFINITE_GOPLENGTH); // idrPeriod
+        enc_config.write_u32(H264 + 44, 2); // entropyCodingMode = CAVLC (testing vs CABAC)
 
         // NV_ENC_CONFIG_H264_VUI_PARAMETERS at H264 + 72 (BT.709 studio range matching color.rs & stills):
         const VUI: usize = H264 + 72;

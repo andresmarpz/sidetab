@@ -247,6 +247,16 @@ final class Session {
 
     private(set) var streamMode: StreamMode
     private(set) var streamFps: Int
+    /// The virtual display's refresh rate. Equals streamFps unless SIDETAB_DISPLAY_HZ overrides it
+    /// (run D, docs/specs/03-virtual-display-120hz.md).
+    private var displayHz = 60
+
+    /// A debug rate from the environment (30...240), or nil.
+    private static func debugRate(_ name: String) -> Int? {
+        guard let text = ProcessInfo.processInfo.environment[name], let value = Int(text),
+              (30...240).contains(value) else { return nil }
+        return value
+    }
 
     private var hostName: String
     private let serial: UInt32
@@ -623,7 +633,7 @@ final class Session {
         } ?? ""
         let budgets = policy.map { "," + $0.budgetsJSON } ?? ""
         telemetry.emitLine(
-            "{\"t\":\"hello\",\"transport\":\"\(transport)\",\"peer\":\"\(peerEscaped)\",\"widthPx\":\(streamMode.widthPx),\"heightPx\":\(streamMode.heightPx),\"tilesX\":\(streamMode.tilesX),\"tilesY\":\(streamMode.tilesY),\"fps\":\(streamFps),\"bitrateMbps\":\(settings.bitrateMbps),\"lossless\":\(settings.lossless),\"idleRefresh\":\(settings.idleRefresh),\"tsUs\":\(hostUptimeMicros()),\"scale\":\(settings.scale),\"prefer\":\"\(settings.prefer)\",\"dynamic\":\(settings.dynamicResolution),\"hybrid\":\(hybridPlan != nil),\"rungs\":[\(rungsText)]\(budgets)}"
+            "{\"t\":\"hello\",\"transport\":\"\(transport)\",\"peer\":\"\(peerEscaped)\",\"widthPx\":\(streamMode.widthPx),\"heightPx\":\(streamMode.heightPx),\"tilesX\":\(streamMode.tilesX),\"tilesY\":\(streamMode.tilesY),\"fps\":\(streamFps),\"displayHz\":\(displayHz),\"bitrateMbps\":\(settings.bitrateMbps),\"lossless\":\(settings.lossless),\"idleRefresh\":\(settings.idleRefresh),\"tsUs\":\(hostUptimeMicros()),\"scale\":\(settings.scale),\"prefer\":\"\(settings.prefer)\",\"dynamic\":\(settings.dynamicResolution),\"hybrid\":\(hybridPlan != nil),\"rungs\":[\(rungsText)]\(budgets)}"
         )
     }
 
@@ -980,12 +990,13 @@ final class Session {
         let streamWidth = streamMode.widthPx
         let streamHeight = streamMode.heightPx
 
+        displayHz = Self.debugRate("SIDETAB_DISPLAY_HZ") ?? streamFps
         let display = VirtualDisplay(
             pixelWidth: hello.widthPx,
             pixelHeight: hello.heightPx,
             dpi: hello.densityDpi,
             scale: settings.scale,
-            fps: streamFps,
+            fps: displayHz,
             serial: serial
         )
         display.onModeChanged = { [weak self] in
@@ -1028,6 +1039,10 @@ final class Session {
         guard active else {
             fail("the virtual display did not become active")
             return
+        }
+        if displayHz != streamFps || Self.debugRate("SIDETAB_CAPTURE_FPS") != nil {
+            let mode = CGDisplayCopyDisplayMode(display.displayID)
+            logMessage("display refresh: asked \(displayHz) Hz, got \(mode.map { round1($0.refreshRate) } ?? -1) Hz; capture \(Self.debugRate("SIDETAB_CAPTURE_FPS") ?? streamFps) fps, video \(streamFps) fps")
         }
         DispatchQueue.main.sync {
             display.selectScale(self.settings.scale)
@@ -1224,7 +1239,7 @@ final class Session {
             displayID: display.displayID,
             width: streamMode.widthPx,
             height: streamMode.heightPx,
-            fps: streamFps,
+            fps: Self.debugRate("SIDETAB_CAPTURE_FPS") ?? streamFps,
             showsCursor: !hello.supportsCursor,
             pixelFormat: regionsActive ? .bgra : .yuv420v
         )

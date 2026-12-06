@@ -200,7 +200,14 @@ impl PlatformFactory for WindowsPlatformFactory {
         fps: u32,
     ) -> Result<Box<dyn CaptureSource>, String> {
         if self.fake_source {
-            Ok(Box::new(FakeCapture::new(stream_width, stream_height, fps)))
+            // The fake desktop is the virtual display (HELLO canvas), as DXGI duplication sees it.
+            Ok(Box::new(FakeCapture::new(
+                geom.pixel_width,
+                geom.pixel_height,
+                stream_width,
+                stream_height,
+                fps,
+            )))
         } else {
             Ok(Box::new(capture::DxgiCapture::new(
                 geom.device_name.clone(),

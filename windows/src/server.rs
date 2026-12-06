@@ -54,6 +54,7 @@ enum OutboundItem {
         est_bytes: usize,
     },
     VideoFrame {
+        msg_type: u8,
         dirty: Option<Vec<u8>>,
         frame: Vec<u8>,
         est_bytes: usize,
@@ -130,6 +131,11 @@ impl ClientConn {
     }
 
     pub fn send_frame(&self, frame: Vec<u8>, dirty: Option<Vec<u8>>) {
+        self.send_video_frame(msg::FRAME, frame, dirty);
+    }
+
+    /// Sends one video access unit (FRAME / SCALED_FRAME) with its DIRTY batched in one item.
+    pub fn send_video_frame(&self, msg_type: u8, frame: Vec<u8>, dirty: Option<Vec<u8>>) {
         if self.closed.load(Ordering::Relaxed) {
             return;
         }
@@ -139,6 +145,7 @@ impl ClientConn {
         if self
             .tx
             .send(OutboundItem::VideoFrame {
+                msg_type,
                 dirty,
                 frame,
                 est_bytes: est,
@@ -646,6 +653,7 @@ fn run_encrypted_writer(
                 }
             }
             OutboundItem::VideoFrame {
+                msg_type,
                 dirty,
                 frame,
                 est_bytes,
@@ -654,7 +662,7 @@ fn run_encrypted_writer(
                     if let Some(d) = dirty.as_deref() {
                         write_one(msg::DIRTY, d)?;
                     }
-                    write_one(msg::FRAME, &frame)
+                    write_one(msg_type, &frame)
                 })();
                 conn.pending_bytes.fetch_sub(est_bytes, Ordering::Relaxed);
                 conn.pending_frames.fetch_sub(1, Ordering::Relaxed);

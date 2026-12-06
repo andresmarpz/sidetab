@@ -101,8 +101,12 @@ impl VirtualDisplayBackend for FakeDisplay {
 /// - Periodically the square briefly pauses (triggering idle refresh) and visits a block
 ///   that has already settled (triggering DIRTY 0x85 right before the video frame/tile set).
 pub struct FakeCapture {
+    /// Size of the simulated desktop (the virtual display, i.e. the HELLO canvas).
     width: u32,
     height: u32,
+    /// Size of the stream the dirty rects are reported in.
+    stream_width: u32,
+    stream_height: u32,
     frame_interval: Duration,
     started_at: Instant,
     next_emit_at: Instant,
@@ -113,7 +117,7 @@ pub struct FakeCapture {
 }
 
 impl FakeCapture {
-    pub fn new(width: u32, height: u32, fps: u32) -> Self {
+    pub fn new(width: u32, height: u32, stream_width: u32, stream_height: u32, fps: u32) -> Self {
         let effective_fps = fps.clamp(10, 30);
         let mut buffer = vec![0u8; (width as usize) * (height as usize) * 4];
         draw_static_background(&mut buffer, width, height);
@@ -121,6 +125,8 @@ impl FakeCapture {
         Self {
             width,
             height,
+            stream_width,
+            stream_height,
             frame_interval: Duration::from_secs_f64(1.0 / effective_fps as f64),
             started_at: now,
             next_emit_at: now,
@@ -129,6 +135,15 @@ impl FakeCapture {
             last_box: None,
             stopped: AtomicBool::new(false),
         }
+    }
+
+    fn dirty_for_stream(&self, rect: DirtyRect) -> Option<DirtyRect> {
+        rect.scale_to(
+            self.width,
+            self.height,
+            self.stream_width,
+            self.stream_height,
+        )
     }
 
     fn current_box(&self, idx: u64) -> DirtyRect {
@@ -176,7 +191,9 @@ impl CaptureSource for FakeCapture {
 
         if let Some(prev) = self.last_box {
             restore_static_region(&mut self.buffer, self.width, self.height, prev);
-            dirty.push(prev);
+            if let Some(rect) = self.dirty_for_stream(prev) {
+                dirty.push(rect);
+            }
         }
 
         let next_box = self.current_box(self.frame_index);
@@ -184,7 +201,9 @@ impl CaptureSource for FakeCapture {
         let g = ((self.frame_index * 53 + 128) % 256) as u8;
         let b = ((self.frame_index * 97 + 32) % 256) as u8;
         fill_rect_bgra(&mut self.buffer, self.width, self.height, next_box, [b, g, r, 255]);
-        dirty.push(next_box);
+        if let Some(rect) = self.dirty_for_stream(next_box) {
+            dirty.push(rect);
+        }
         self.last_box = Some(next_box);
 
         let pts_micros = self.started_at.elapsed().as_micros() as u64;
@@ -368,6 +387,7 @@ pub struct SyntheticAnnexBEncoder {
     config: EncoderConfig,
     frame_num: u64,
     nv12_scratch: Vec<u8>,
+    scaled_bgra: Vec<u8>,
 }
 
 #[cfg(not(windows))]
@@ -377,6 +397,33 @@ impl SyntheticAnnexBEncoder {
             config,
             frame_num: 0,
             nv12_scratch: Vec::new(),
+            scaled_bgra: Vec::new(),
+        }
+    }
+}
+
+/// Nearest-neighbour BGRA downscale to the encoder size (the hybrid canvas is larger than a
+/// scaled rung).
+#[cfg(not(windows))]
+fn downscale_bgra_nearest(
+    src: &[u8],
+    src_stride: usize,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    dst: &mut Vec<u8>,
+) {
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    dst.resize(dw * dh * 4, 0);
+    for y in 0..dh {
+        let sy = y * src_h as usize / dh;
+        for x in 0..dw {
+            let sx = x * src_w as usize / dw;
+            let si = sy * src_stride + sx * 4;
+            let di = (y * dw + x) * 4;
+            dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
         }
     }
 }
@@ -405,10 +452,27 @@ impl VideoEncoder for SyntheticAnnexBEncoder {
                 ch,
                 &mut self.nv12_scratch,
             );
-        } else {
+        } else if img.width == self.config.width && img.height == self.config.height {
             crate::color::bgra_to_nv12(
                 &img.data,
                 img.stride,
+                self.config.width,
+                self.config.height,
+                &mut self.nv12_scratch,
+            );
+        } else {
+            downscale_bgra_nearest(
+                &img.data,
+                img.stride,
+                img.width,
+                img.height,
+                self.config.width,
+                self.config.height,
+                &mut self.scaled_bgra,
+            );
+            crate::color::bgra_to_nv12(
+                &self.scaled_bgra,
+                (self.config.width * 4) as usize,
                 self.config.width,
                 self.config.height,
                 &mut self.nv12_scratch,
@@ -450,12 +514,20 @@ impl PlatformFactory for HostFakePlatformFactory {
 
     fn create_capture(
         &self,
-        _geom: &DisplayGeometry,
+        geom: &DisplayGeometry,
         stream_width: u32,
         stream_height: u32,
         fps: u32,
     ) -> Result<Box<dyn CaptureSource>, String> {
-        Ok(Box::new(FakeCapture::new(stream_width, stream_height, fps)))
+        // The fake desktop matches the virtual display (the HELLO canvas); streams crop or
+        // downscale from it like DXGI duplication does.
+        Ok(Box::new(FakeCapture::new(
+            geom.pixel_width,
+            geom.pixel_height,
+            stream_width,
+            stream_height,
+            fps,
+        )))
     }
 
     fn create_encoder(&self, config: EncoderConfig) -> Result<Box<dyn VideoEncoder>, String> {

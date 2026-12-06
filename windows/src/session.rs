@@ -16,7 +16,9 @@ use crate::policy::{area_class, MotionPolicy, Rep as PolicyRep, Transport};
 use crate::server::ClientConn;
 use crate::slog;
 use crate::stills::{
-    dirty_payload, encode_pngs_from_bgra, still_payload, BlockMask, BlockRect, StillTracker,
+    dirty_payload, encode_pngs_from_bgra, sort_rects_by_focus, still_payload, BlockMask, BlockRect,
+    StillTracker, STILL_INFLIGHT_USB_BYTES, STILL_INFLIGHT_WIFI_BYTES,
+    STILL_MAX_BLOCK_ROWS_USB, STILL_MAX_BLOCK_ROWS_WIFI,
 };
 use crate::tiles::{DirtyRect, TileGrid};
 use crate::wire::{self, msg, Hello, HybridPlan, PresentedAck, ScaledRung, StreamMode};
@@ -46,6 +48,11 @@ const UNACKED_TIMEOUT: Duration = Duration::from_millis(500);
 const SETTLE_DELAY: Duration = Duration::from_millis(100);
 /// A native tile this old gets a keyframe when it re-enters the native stream.
 const TILE_KEYFRAME_REFRESH: Duration = Duration::from_secs(10);
+/// Hybrid stills wait 150 ms of quiet; classic keeps 200 ms (spec §7.2).
+const HYBRID_STILL_QUIET_SECONDS: f64 = 0.15;
+const CLASSIC_STILL_QUIET_SECONDS: f64 = 0.2;
+/// Drain interval of the hybrid still send queue (spec §7.2).
+const STILL_DRAIN_INTERVAL: Duration = Duration::from_millis(4);
 
 /// The stream rep a pending frame or ACK belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,6 +217,14 @@ impl PendingSet {
     }
 }
 
+/// One encoded still waiting for the 4 ms drain to send it (hybrid mode only).
+struct QueuedStill {
+    rect: BlockRect,
+    png: Vec<u8>,
+    pts_micros: u64,
+    snapshot_epoch: u64,
+}
+
 /// A frame sent but not yet acknowledged as shown (PRESENTED_ACK), with send time.
 struct UnackedFrame {
     pts_micros: u64,
@@ -313,6 +328,8 @@ pub struct Session {
     cmd_tx: mpsc::Sender<SessionCmd>,
     input_tx: mpsc::Sender<InputCmd>,
     cancelling: Arc<AtomicBool>,
+    /// Last injected pointer in normalized tablet coordinates (still focus in hybrid mode).
+    last_pointer: Arc<Mutex<Option<(f32, f32)>>>,
     worker_handle: Option<thread::JoinHandle<()>>,
     input_handle: Option<thread::JoinHandle<()>>,
 }
@@ -344,6 +361,7 @@ impl Session {
         let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCmd>();
         let (input_tx, input_rx) = mpsc::channel::<InputCmd>();
         let cancelling = Arc::new(AtomicBool::new(false));
+        let last_pointer = Arc::new(Mutex::new(None));
 
         let input_factory = Arc::clone(&factory);
         let input_handle = thread::Builder::new()
@@ -372,6 +390,7 @@ impl Session {
         let worker_input_tx = input_tx.clone();
         let worker_cancelling = Arc::clone(&cancelling);
         let worker_mode = stream_mode.clone();
+        let worker_pointer = Arc::clone(&last_pointer);
 
         let worker_handle = thread::Builder::new()
             .name("session-worker".into())
@@ -388,6 +407,7 @@ impl Session {
                     worker_tx,
                     worker_input_tx,
                     worker_cancelling,
+                    worker_pointer,
                     worker_mode,
                     stream_fps,
                 );
@@ -402,6 +422,7 @@ impl Session {
             cmd_tx,
             input_tx,
             cancelling,
+            last_pointer,
             worker_handle,
             input_handle,
         }
@@ -419,6 +440,11 @@ impl Session {
                     if let (Some(x), Some(y)) =
                         (wire::read_f32_be(payload, 1), wire::read_f32_be(payload, 5))
                     {
+                        let mut slot = self
+                            .last_pointer
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        *slot = Some((x, y));
                         let _ = self.input_tx.send(InputCmd::Pointer { phase, x, y });
                     }
                 }
@@ -491,6 +517,7 @@ struct SessionWorker {
     self_tx: mpsc::Sender<SessionCmd>,
     input_tx: mpsc::Sender<InputCmd>,
     cancelling: Arc<AtomicBool>,
+    last_pointer: Arc<Mutex<Option<(f32, f32)>>>,
 
     stream_mode: StreamMode,
     stream_fps: u32,
@@ -514,6 +541,9 @@ struct SessionWorker {
     pending_dirty_blocks: Option<BlockMask>,
     still_in_flight: bool,
     logged_still_error: bool,
+    /// Encoded stills waiting for the drain (hybrid mode only).
+    still_queue: VecDeque<QueuedStill>,
+    still_drain_at: Option<Instant>,
 
     pending_sets: VecDeque<PendingSet>,
     /// Frames sent but not yet acknowledged as shown (PRESENTED_ACK).
@@ -572,6 +602,7 @@ impl SessionWorker {
         self_tx: mpsc::Sender<SessionCmd>,
         input_tx: mpsc::Sender<InputCmd>,
         cancelling: Arc<AtomicBool>,
+        last_pointer: Arc<Mutex<Option<(f32, f32)>>>,
         stream_mode: StreamMode,
         stream_fps: u32,
     ) -> Self {
@@ -590,6 +621,7 @@ impl SessionWorker {
             self_tx,
             input_tx,
             cancelling,
+            last_pointer,
             stream_mode,
             stream_fps,
             tile_grid: None,
@@ -614,6 +646,8 @@ impl SessionWorker {
             pending_dirty_blocks: None,
             still_in_flight: false,
             logged_still_error: false,
+            still_queue: VecDeque::new(),
+            still_drain_at: None,
             pending_sets: VecDeque::new(),
             unacked_sets: VecDeque::new(),
             acks_seen: false,
@@ -651,6 +685,32 @@ impl SessionWorker {
 
     fn now_secs(&self) -> f64 {
         self.origin.elapsed().as_secs_f64()
+    }
+
+    /// The tablet canvas in pixels: the hybrid plan's canvas, else the classic stream size.
+    fn canvas_size(&self) -> (u32, u32) {
+        self.hybrid.as_ref().map_or(
+            (self.stream_mode.width_px, self.stream_mode.height_px),
+            |h| (h.plan.canvas_width, h.plan.canvas_height),
+        )
+    }
+
+    /// Still focus in canvas pixels: the last injected pointer, else the top centre (spec §7.3).
+    fn still_focus(&self) -> (f64, f64) {
+        let (width, height) = self.canvas_size();
+        let pointer = self
+            .last_pointer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .copied();
+        match pointer {
+            Some((x, y)) if x.is_finite() && y.is_finite() => (
+                (x as f64).clamp(0.0, 1.0) * width as f64,
+                (y as f64).clamp(0.0, 1.0) * height as f64,
+            ),
+            _ => (width as f64 / 2.0, 0.0),
+        }
     }
 
     fn run(&mut self, rx: mpsc::Receiver<SessionCmd>) {
@@ -695,6 +755,11 @@ impl SessionWorker {
             }
         }
         if let Some(t) = self.congestion_retry_at {
+            if t < nearest {
+                nearest = t;
+            }
+        }
+        if let Some(t) = self.still_drain_at {
             if t < nearest {
                 nearest = t;
             }
@@ -745,6 +810,12 @@ impl SessionWorker {
                 if seq == self.frame_sequence {
                     self.send_idle_refresh();
                 }
+            }
+        }
+        if let Some(t) = self.still_drain_at {
+            if now >= t {
+                self.still_drain_at = None;
+                self.drain_still_queue();
             }
         }
         if let Some(t) = self.next_still_at {
@@ -1055,12 +1126,16 @@ impl SessionWorker {
             .map(|p| self.make_hybrid_runtime(p.clone(), scaled0));
         self.deferred_rep = None;
 
-        // Reset still tracker & dirty state.
-        let tracker = StillTracker::new(stream_w, stream_h, self.client.is_loopback, self.now_secs());
+        // Reset still tracker & dirty state. The tracker matches the canvas, so hybrid stills
+        // cover the full tablet even when the native stream is the canvas too.
+        let (canvas_w, canvas_h) = self.canvas_size();
+        let tracker = StillTracker::new(canvas_w, canvas_h, self.client.is_loopback, self.now_secs());
         self.pending_dirty_blocks = Some(tracker.empty_mask());
         self.still_tracker = Some(tracker);
         self.still_in_flight = false;
         self.still_gen = self.still_gen.wrapping_add(1);
+        self.still_queue.clear();
+        self.still_drain_at = None;
         self.has_sent_video_frame = false;
         self.logged_still_error = false;
         self.force_keyframe = true;
@@ -1304,6 +1379,8 @@ impl SessionWorker {
         self.still_in_flight = false;
         self.still_tracker = None;
         self.pending_dirty_blocks = None;
+        self.still_queue.clear();
+        self.still_drain_at = None;
         self.has_sent_video_frame = false;
 
         let _ = self.input_tx.send(InputCmd::ReleaseAll);
@@ -2326,11 +2403,10 @@ impl SessionWorker {
                     annex_b,
                 );
                 let dirty_bytes = self.dirty_bytes_for(entry.pts_micros, entry.dirty_blocks.as_ref());
-                if let Some(d) = dirty_bytes {
-                    self.client.send(msg::DIRTY, d);
-                }
-                self.client.send(msg::SCALED_FRAME, payload);
-                self.record_sent(&entry, bytes, 0, encode_us, !entry.prime);
+                let extra = dirty_bytes.as_ref().map(|d| d.len()).unwrap_or(0);
+                self.client
+                    .send_video_frame(msg::SCALED_FRAME, payload, dirty_bytes);
+                self.record_sent(&entry, bytes, extra, encode_us, !entry.prime);
                 if let Some(hy) = self.hybrid.as_mut() {
                     hy.policy
                         .on_encoded(PolicyRep::Scaled, rung, encode_us, bytes as u32);
@@ -2885,6 +2961,8 @@ impl SessionWorker {
         self.next_still_at = None;
         self.still_gen = self.still_gen.wrapping_add(1);
         self.still_in_flight = false;
+        self.still_queue.clear();
+        self.still_drain_at = None;
         let settled_mask = self
             .still_tracker
             .as_ref()
@@ -2910,25 +2988,28 @@ impl SessionWorker {
     }
 
     fn still_tick(&mut self) {
+        let hybrid = self.hybrid.is_some();
         if self.stopped
             || !self.hello.supports_png_stills
             || !self.settings.lossless
             || self.still_in_flight
             || !self.has_sent_video_frame
-            || self.deferred_frame_pending
+            || (!hybrid && self.deferred_frame_pending)
         {
             return;
         }
+        let (canvas_w, canvas_h) = self.canvas_size();
         if let Some(geom) = self.active_geom.as_ref() {
-            if geom.pixel_width < self.stream_mode.width_px
-                || geom.pixel_height < self.stream_mode.height_px
-            {
+            if geom.pixel_width < canvas_w || geom.pixel_height < canvas_h {
                 return;
             }
         }
         if self.has_pending_latest_frame() {
             self.drain_latest_frame();
-            if self.stopped || self.deferred_frame_pending || self.has_pending_latest_frame() {
+            if self.stopped {
+                return;
+            }
+            if !hybrid && (self.deferred_frame_pending || self.has_pending_latest_frame()) {
                 return;
             }
         }
@@ -2942,15 +3023,29 @@ impl SessionWorker {
             return;
         }
         let now = self.now_secs();
+        let quiet = if hybrid {
+            HYBRID_STILL_QUIET_SECONDS
+        } else {
+            CLASSIC_STILL_QUIET_SECONDS
+        };
+        let max_rows = if hybrid && !self.client.is_loopback {
+            STILL_MAX_BLOCK_ROWS_WIFI
+        } else {
+            STILL_MAX_BLOCK_ROWS_USB
+        };
+        let focus = if hybrid { Some(self.still_focus()) } else { None };
         let Some(tracker) = self.still_tracker.as_mut() else {
             return;
         };
         if !tracker.has_budget(now) {
             return;
         }
-        let Some((rects, snapshot_epoch)) = tracker.ready_rects(now, 0.2) else {
+        let Some((mut rects, snapshot_epoch)) = tracker.ready_rects(now, quiet, max_rows) else {
             return;
         };
+        if let Some(focus) = focus {
+            sort_rects_by_focus(&mut rects, focus);
+        }
         let Some(cap) = self.capture.as_ref() else {
             return;
         };
@@ -2959,8 +3054,8 @@ impl SessionWorker {
         let still_pts = host_now.max(self.last_submitted_pts_micros + 1);
         let generation = self.pipeline_gen;
         let still_gen = self.still_gen;
-        let stream_w = self.stream_mode.width_px;
-        let stream_h = self.stream_mode.height_px;
+        let stream_w = canvas_w;
+        let stream_h = canvas_h;
         let still_req_tx = cap.still_req_tx.clone();
         let worker_tx = self.self_tx.clone();
         // Read stills straight from the last dispatched GPU frame on the still thread when we can
@@ -3062,6 +3157,18 @@ impl SessionWorker {
                 return;
             }
         }
+        if self.hybrid.is_some() {
+            for (rect, png) in encoded {
+                self.still_queue.push_back(QueuedStill {
+                    rect,
+                    png,
+                    pts_micros,
+                    snapshot_epoch,
+                });
+            }
+            self.schedule_still_drain();
+            return;
+        }
         let max_burst_backlog = if self.client.is_loopback {
             2_000_000
         } else {
@@ -3094,6 +3201,64 @@ impl SessionWorker {
             }
             tracker.mark_settled(&rect);
         }
+    }
+
+    fn schedule_still_drain(&mut self) {
+        if !self.still_queue.is_empty() && self.still_drain_at.is_none() {
+            self.still_drain_at = Some(Instant::now() + STILL_DRAIN_INTERVAL);
+        }
+    }
+
+    /// Sends queued hybrid stills while the link has room (spec §7.3); runs every 4 ms.
+    fn drain_still_queue(&mut self) {
+        if self.hybrid.is_none() || self.still_tracker.is_none() {
+            self.still_queue.clear();
+            self.still_drain_at = None;
+            return;
+        }
+        let inflight_limit = if self.client.is_loopback {
+            STILL_INFLIGHT_USB_BYTES
+        } else {
+            STILL_INFLIGHT_WIFI_BYTES
+        };
+        while let Some(front) = self.still_queue.front() {
+            let rect = front.rect;
+            let pts_micros = front.pts_micros;
+            let snapshot_epoch = front.snapshot_epoch;
+            let stale = self
+                .still_tracker
+                .as_ref()
+                .is_some_and(|tracker| !tracker.can_send_rect(&rect, snapshot_epoch));
+            if stale {
+                self.still_queue.pop_front();
+                continue;
+            }
+            let payload = still_payload(pts_micros, &rect, &front.png);
+            let wire_bytes = payload.len() + 5;
+            let (backlog_frames, backlog_bytes) = self.client.backlog();
+            if backlog_frames > 1 || backlog_bytes + wire_bytes > inflight_limit {
+                break;
+            }
+            let now = self.now_secs();
+            let Some(tracker) = self.still_tracker.as_mut() else {
+                break;
+            };
+            if !tracker.consume_budget(wire_bytes, now) {
+                break;
+            }
+            self.bytes_sent += payload.len();
+            self.client.send(msg::STILL, payload);
+            if pts_micros > self.last_submitted_pts_micros {
+                self.last_submitted_pts_micros = pts_micros;
+            }
+            tracker.mark_settled(&rect);
+            self.still_queue.pop_front();
+        }
+        self.still_drain_at = if self.still_queue.is_empty() {
+            None
+        } else {
+            Some(Instant::now() + STILL_DRAIN_INTERVAL)
+        };
     }
 
     fn tick_1s(&mut self) {

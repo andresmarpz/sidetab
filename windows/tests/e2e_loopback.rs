@@ -1583,3 +1583,183 @@ fn v3_hybrid_without_a_native_mode_streams_only_scaled_frames() {
     shutdown(&ctrl_tx, handle);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v3_hybrid_prime_switch_and_native_stills() {
+    let dir = temp_dir("hybrid-prime-switch");
+    let (port, ctrl_tx, rx, handle) = spawn_test_engine(dir.clone(), false);
+
+    let mut c = TestClient::connect(port, "HybridSwitch");
+    assert!(!c.known);
+    c.pair_usb(&rx, &ctrl_tx);
+
+    let hello = json!({
+        "protocol": 3,
+        "device": "HybridSwitch",
+        "widthPx": 1280,
+        "heightPx": 800,
+        "densityDpi": 240,
+        "maxFps": 60,
+        "active": true,
+        "stills": ["png"],
+        "modes": [
+            {"widthPx": 1280, "heightPx": 800, "maxFps": 60, "tilesX": 2, "tilesY": 2}
+        ],
+        "hybrid": {"adaptive": true, "scaled": [
+            {"widthPx": 960, "heightPx": 600, "maxFps": 60},
+            {"widthPx": 640, "heightPx": 400, "maxFps": 60}
+        ]}
+    });
+    c.send_enc(msg::HELLO, hello.to_string().as_bytes());
+
+    let (t, p) = c.recv_enc().expect("CONFIG");
+    assert_eq!(t, msg::CONFIG);
+    let cfg: Value = serde_json::from_slice(&p).unwrap();
+    assert_eq!(cfg["hybrid"]["native"], json!(true));
+    assert_eq!(cfg["hybrid"]["scaled"][0]["widthPx"], json!(960));
+    assert_eq!(cfg["hybrid"]["scaled"][0]["heightPx"], json!(600));
+
+    c.stream
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+
+    fn ack16(c: &mut TestClient, pts: u64) {
+        let mut payload = pts.to_be_bytes().to_vec();
+        payload.extend_from_slice(&1_500u32.to_be_bytes());
+        payload.extend_from_slice(&2_500u32.to_be_bytes());
+        c.send_enc(msg::PRESENTED_ACK, &payload);
+    }
+
+    let start = Instant::now();
+    let mut first_scaled: Option<Vec<u8>> = None;
+    let mut full_frame_scaled_pts: Option<u64> = None;
+    let mut one_tile_pts: Option<u64> = None;
+    let mut probe_a_verified = false;
+    let mut probe_b_verified = false;
+    let mut still_count = 0u32;
+    let mut cur_pts: Option<u64> = None;
+    let mut cur_mask = 0u8;
+    let mut cur_indices: Vec<u8> = Vec::new();
+
+    while start.elapsed() < Duration::from_secs(6) {
+        let (t, p) = match c.recv_enc() {
+            Ok(v) => v,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(e) => panic!("connection dropped: {}", e),
+        };
+        match t {
+            msg::HOST_PING => c.send_enc(msg::PONG, &p),
+            msg::SCALED_FRAME => {
+                assert!(p.len() > 14, "scaled frame header");
+                let pts = u64::from_be_bytes(p[..8].try_into().unwrap());
+                let flags = p[8];
+                let rung = p[9];
+                let width = u16::from_be_bytes(p[10..12].try_into().unwrap());
+                let height = u16::from_be_bytes(p[12..14].try_into().unwrap());
+                if first_scaled.is_none() {
+                    assert_eq!(flags & 0x03, 0x03, "the first 0x8D must be a prime keyframe");
+                    assert_eq!(rung, 0, "prime is rung 0");
+                    assert_eq!((width, height), (960, 600));
+                    first_scaled = Some(p.clone());
+                } else if flags & 0x02 == 0 && full_frame_scaled_pts.is_none() {
+                    // The full-frame change stayed on the scaled rep.
+                    assert_eq!((width, height), (960, 600));
+                    full_frame_scaled_pts = Some(pts);
+                }
+                ack16(&mut c, pts);
+            }
+            msg::TILE => {
+                assert!(p.len() > 11, "tile payload");
+                let pts = u64::from_be_bytes(p[0..8].try_into().unwrap());
+                let index = p[9];
+                let mask = p[10];
+                if cur_pts != Some(pts) {
+                    assert!(cur_pts.is_none(), "previous tile set was incomplete");
+                    cur_pts = Some(pts);
+                    cur_mask = mask;
+                    cur_indices.clear();
+                } else {
+                    assert_eq!(mask, cur_mask);
+                }
+                cur_indices.push(index);
+                if cur_indices.len() == cur_mask.count_ones() as usize {
+                    if cur_mask == 0x01 && one_tile_pts.is_none() {
+                        one_tile_pts = Some(pts);
+                    }
+                    ack16(&mut c, pts);
+                    cur_pts = None;
+                }
+            }
+            msg::STILL => {
+                assert!(p.len() > 17, "still payload");
+                let sx = u16::from_be_bytes(p[8..10].try_into().unwrap()) as u32;
+                let sy = u16::from_be_bytes(p[10..12].try_into().unwrap()) as u32;
+                let sw = u16::from_be_bytes(p[12..14].try_into().unwrap()) as u32;
+                let sh = u16::from_be_bytes(p[14..16].try_into().unwrap()) as u32;
+                assert_eq!(p[16], 1, "still format is PNG");
+                assert_eq!(sx % 64, 0, "still rects are canvas-aligned");
+                assert_eq!(sy % 64, 0, "still rects are canvas-aligned");
+                assert!(sx + sw <= 1280 && sy + sh <= 800, "still rect fits the canvas");
+                assert!(sh <= 5 * 64, "still rect respects the USB row cap");
+
+                let decoder = png::Decoder::new(&p[17..]);
+                let mut reader = decoder.read_info().expect("valid PNG header");
+                let mut rgb = vec![0; reader.output_buffer_size()];
+                let info = reader.next_frame(&mut rgb).expect("decode PNG");
+                assert_eq!((info.width, info.height), (sw, sh));
+
+                for (probe, flag) in [
+                    (STATIC_PROBE_A, &mut probe_a_verified),
+                    (STATIC_PROBE_B, &mut probe_b_verified),
+                ] {
+                    let (px, py, expected_rgb) = probe;
+                    let tx = px + 10;
+                    let ty = py + 10;
+                    if tx >= sx && tx < sx + sw && ty >= sy && ty < sy + sh {
+                        let idx = (((ty - sy) * sw + (tx - sx)) * 3) as usize;
+                        assert_eq!(
+                            &rgb[idx..idx + 3],
+                            &expected_rgb,
+                            "STILL pixel at ({},{}) must be bit-exact",
+                            tx,
+                            ty
+                        );
+                        *flag = true;
+                    }
+                }
+                still_count += 1;
+            }
+            _ => {}
+        }
+
+        if first_scaled.is_some()
+            && full_frame_scaled_pts.is_some()
+            && one_tile_pts.is_some()
+            && probe_a_verified
+            && probe_b_verified
+        {
+            break;
+        }
+    }
+
+    assert!(first_scaled.is_some(), "no scaled prime frame");
+    let full = full_frame_scaled_pts.expect("no non-prime scaled frame for the full-frame change");
+    let one_tile = one_tile_pts.expect("no single-tile native set after the rest");
+    assert!(
+        full < one_tile,
+        "full-frame change (pts {}) must precede the single-tile set (pts {})",
+        full,
+        one_tile
+    );
+    assert!(probe_a_verified && probe_b_verified, "probe pixels not verified via STILL PNGs");
+    assert!(still_count >= 2, "expected STILL PNGs at canvas size");
+
+    drop(c);
+    shutdown(&ctrl_tx, handle);
+    let _ = std::fs::remove_dir_all(&dir);
+}

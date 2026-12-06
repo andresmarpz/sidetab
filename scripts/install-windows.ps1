@@ -9,6 +9,8 @@ an entry in Settings > Apps. No administrator rights; safe to run again to updat
 2. Copies sidetab.exe, sidetab-engine.exe and sidetab.apk (if present) to the install folder.
 3. Creates "%APPDATA%\Microsoft\Windows\Start Menu\Programs\Sidetab.lnk".
 4. Registers an uninstall entry under HKCU (unless -NoUninstallEntry), backed by uninstall.ps1.
+5. Makes sure adb.exe exists for USB tablets (unless -NoAdb): if the app would not find one, downloads
+   Google's platform-tools into %LOCALAPPDATA%\Android\Sdk\platform-tools and adds it to the user PATH.
 
 It doesn't touch the Virtual Display Driver, firewall rules or anything else machine-wide.
 Settings, the host identity and paired tablets stay in %APPDATA%\Sidetab.
@@ -21,6 +23,9 @@ Default: this script's own folder if it holds them, else the repository's releas
 .PARAMETER Build
 Run scripts\build-windows.ps1 first (repository checkout only).
 
+.PARAMETER NoAdb
+Skip the adb check and download.
+
 .PARAMETER Launch
 Start Sidetab from the new shortcut when done.
 
@@ -32,7 +37,8 @@ param(
     [string]$From,
     [switch]$Build,
     [switch]$Launch,
-    [switch]$NoUninstallEntry
+    [switch]$NoUninstallEntry,
+    [switch]$NoAdb
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -166,6 +172,52 @@ if (-not $NoUninstallEntry) {
     }
     New-ItemProperty -Path $UninstallKey -Name 'EstimatedSize' -Value $sizeKb -PropertyType DWord -Force | Out-Null
     Write-Host '==> Registered in Settings > Apps > Installed apps'
+}
+
+# --- 5. adb for USB tablets ------------------------------------------------------------------
+# The app looks for adb.exe on PATH, in %ANDROID_HOME% / %ANDROID_SDK_ROOT%, then in
+# %LOCALAPPDATA%\Android\Sdk (app/src/adb.rs). Fetch Google's platform-tools there if none exists.
+function Find-Adb {
+    $dirs = @($env:PATH -split ';' | Where-Object { $_ })
+    foreach ($root in @($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT, (Join-Path $env:LOCALAPPDATA 'Android\Sdk'))) {
+        if ($root) { $dirs += (Join-Path $root 'platform-tools') }
+    }
+    foreach ($dir in $dirs) {
+        $candidate = Join-Path $dir 'adb.exe'
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    }
+    return $null
+}
+if (-not $NoAdb) {
+    $adb = Find-Adb
+    if ($adb) {
+        Write-Host "==> adb: $adb"
+    } else {
+        $sdk = Join-Path $env:LOCALAPPDATA 'Android\Sdk'
+        $tools = Join-Path $sdk 'platform-tools'
+        $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("sidetab-adb-" + [guid]::NewGuid().ToString('N'))
+        Write-Host "==> adb not found; downloading Android platform-tools to $tools"
+        try {
+            New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+            $zip = Join-Path $tmp 'platform-tools.zip'
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+            $ProgressPreference = 'SilentlyContinue'
+            Invoke-WebRequest -UseBasicParsing -Uri 'https://dl.google.com/android/repository/platform-tools-latest-windows.zip' -OutFile $zip
+            Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force
+            New-Item -ItemType Directory -Force -Path $sdk | Out-Null
+            if (Test-Path -LiteralPath $tools) { Remove-Item -LiteralPath $tools -Recurse -Force }
+            Move-Item -LiteralPath (Join-Path $tmp 'platform-tools') -Destination $tools
+            $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+            if (-not (($userPath -split ';') -contains $tools)) {
+                [Environment]::SetEnvironmentVariable('Path', ((@($userPath, $tools) | Where-Object { $_ }) -join ';'), 'User')
+            }
+            Write-Host "    $(& (Join-Path $tools 'adb.exe') version | Select-Object -First 1)"
+        } catch {
+            Write-Warning "Could not set up adb ($($_.Exception.Message)). USB tablets need it; Wi-Fi works without it."
+        } finally {
+            Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 Write-Host "==> Installed Sidetab $((Get-Item $InstalledApp).VersionInfo.ProductVersion). Open it from Start: type 'Sidetab'."

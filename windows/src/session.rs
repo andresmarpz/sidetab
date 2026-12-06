@@ -884,7 +884,9 @@ impl SessionWorker {
                                         dirty: merged,
                                         unknown_dirty: unknown,
                                     });
-                                    should_wake = false;
+                                    // Wake anyway: a frame held back by pacing should go out as
+                                    // soon as a token is free, and this one is fresher.
+                                    should_wake = true;
                                 } else {
                                     let unknown = frame.unknown_dirty || frame.dirty.is_empty();
                                     slot.frame = Some(CapturedFrame {
@@ -1077,12 +1079,17 @@ impl SessionWorker {
         if !self.has_pending_latest_frame() {
             return;
         }
-        if let Some(retry_at) = self.pace_admit(now) {
+        if let Some(token_at) = self.pace_admit(now) {
             // Over the stream rate: leave the frame in the latest-frame slot (newer captures
-            // coalesce into it, dirty rects merged) and dispatch it when a token is available.
-            self.pace_wake_at = Some(retry_at);
+            // coalesce into it, dirty rects merged). Normally the next capture arrives after the
+            // token is due and is dispatched fresh on arrival; the timer, half a frame late, only
+            // flushes the held frame if the source went quiet. Firing exactly at the token time
+            // shipped a frame ~8 ms old from a 120 Hz source every time.
+            let grace = Duration::from_secs_f64(0.5 / self.stream_fps.max(1) as f64);
+            self.pace_wake_at = Some(token_at + grace);
             return;
         }
+        self.pace_wake_at = None;
         let (frame, dropped, captured_at) = {
             let mut slot = self.latest_slot.lock().unwrap_or_else(|e| e.into_inner());
             let f = slot.frame.take();

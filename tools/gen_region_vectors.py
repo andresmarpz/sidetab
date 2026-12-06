@@ -18,6 +18,14 @@ Sections:
                 which Kotlin parseRegion, Swift parseRegion and Rust (header check) reject.
                 stage "decode": only fail at decompression (Rust and Swift decoders).
   planner       step sequences for RegionPlanner (tools/region_planner.py is the reference).
+  copyMessages  REGIONs with the copy layout and fine rects (spec 04 §4), raw codec. Swift must
+                encode them byte for byte (rect pixels from patternNext); parsers must accept
+                them; applying copies (snapshot) then rects to a canvas filled with `pattern`
+                must give canvasRgbaSha256.
+  copyInvalid   copy-layout payloads that must be rejected (copyEnabled says whether copy was
+                negotiated for that parse).
+  copyPlanner   fineRects / copyRects / probePositions / voteShifts cases
+                (tools/region_copy.py is the reference).
 
 Requires the `zstd` CLI (brew install zstd) to generate; --check needs it too.
 """
@@ -32,6 +40,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from region_planner import RegionPlanner  # noqa: E402
+import region_copy as rc  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_OUT = os.path.join(REPO, "docs", "test-vectors", "regions-v1.json")
@@ -51,6 +60,27 @@ def rects_rgb(rects):
             for xx in range(x, x + w):
                 out += bytes(pixel(xx, yy))
     return bytes(out)
+
+
+def pixel_next(x, y):
+    return ((5 * x + 11 * y) & 255, (x + 3 * y) & 255, ((7 * x) ^ y) & 255)
+
+
+def rects_rgb_next(rects):
+    out = bytearray()
+    for (x, y, w, h) in rects:
+        for yy in range(y, y + h):
+            for xx in range(x, x + w):
+                out += bytes(pixel_next(xx, yy))
+    return bytes(out)
+
+
+def canvas_rgb(w, h):
+    out = bytearray()
+    for y in range(h):
+        for x in range(w):
+            out += bytes(pixel(x, y))
+    return out
 
 
 def rgba_sha(rgb):
@@ -397,12 +427,161 @@ def planner_vectors():
     return cases
 
 
+COPY_MESSAGE_CASES = [
+    dict(name="scroll up 37 rows with the exposed strip as a fine rect", canvasW=192, canvasH=128,
+         ptsUs=5000, copies=[[0, 37, 0, 0, 192, 91]], rects=[[0, 91, 192, 37]], chunkRawBytes=10000),
+    dict(name="copy only", canvasW=192, canvasH=128, ptsUs=5001,
+         copies=[[64, 0, 0, 64, 64, 64]], rects=[], chunkRawBytes=262144),
+    dict(name="snapshot: a source overlaps an earlier destination; height-1 rects",
+         canvasW=192, canvasH=128, ptsUs=5002,
+         copies=[[0, 0, 64, 0, 64, 40], [64, 0, 128, 0, 64, 40]],
+         rects=[[0, 100, 64, 1], [0, 127, 192, 1]], chunkRawBytes=100),
+    dict(name="window move by (-23, +11) with an edge-column fine rect", canvasW=136, canvasH=72,
+         ptsUs=(1 << 40) + 9, copies=[[30, 5, 7, 16, 90, 40]], rects=[[128, 5, 8, 3]],
+         chunkRawBytes=262144),
+]
+
+
+def copy_messages():
+    out = []
+    for case in COPY_MESSAGE_CASES:
+        copies = [tuple(c) for c in case["copies"]]
+        rects = [tuple(r) for r in case["rects"]]
+        raw = rects_rgb_next(rects)
+        chunks = [] if not rects else [(len(p), p) for p in split(raw, case["chunkRawBytes"])]
+        payload = rc.build_copy_message(case["ptsUs"], 2, RAW, copies, rects, chunks)
+        canvas = canvas_rgb(case["canvasW"], case["canvasH"])
+        rc.apply_region(canvas, case["canvasW"], copies, rects, raw)
+        v = dict(case)
+        v.update(flags=2, codec=RAW, rawBytes=len(raw), payloadHex=payload.hex(),
+                 rgbaSha256=rgba_sha(raw), canvasRgbaSha256=rgba_sha(bytes(canvas)))
+        out.append(v)
+    return out
+
+
+def copy_invalid_vectors():
+    W, H = 192, 128
+    cases = []
+
+    def add(name, payload, copy_enabled=True):
+        cases.append(dict(name=name, stage="parse", canvasW=W, canvasH=H, maxRawBytes=W * H * 3,
+                          copyEnabled=copy_enabled, payloadHex=payload.hex()))
+
+    def msg(copies, rects, flags=2):
+        raw = rects_rgb_next(rects)
+        chunks = [(len(raw), raw)] if rects else []
+        return rc.build_copy_message(1, flags, RAW, copies, rects, chunks)
+
+    ok_copy = (0, 37, 0, 0, 192, 91)
+    ok_rect = (0, 91, 192, 37)
+    valid = msg([ok_copy], [ok_rect])
+    add("bit 1 without copy negotiated", valid, copy_enabled=False)
+    add("copyCount 0", msg([], [ok_rect]))
+    add("copyCount 65", struct.pack(">QBBH", 1, 2, RAW, 65) + struct.pack(">HHHHHH", 0, 0, 0, 0, 1, 1) * 65
+        + struct.pack(">HH", 0, 0))
+    add("truncated copy table", valid[:12 + 6])
+    add("copy source past the right edge", msg([(150, 0, 0, 0, 64, 10)], []))
+    add("copy destination past the bottom edge", msg([(0, 0, 0, 100, 64, 40)], []))
+    add("copy of zero width", msg([(0, 0, 10, 10, 0, 5)], []))
+    add("overlapping copy destinations", msg([(0, 0, 0, 50, 64, 20), (100, 0, 32, 60, 64, 20)], []))
+    add("refresh bit with copies", msg([ok_copy], [ok_rect], flags=3))
+    add("rectCount 0 without bit 1", rc.build_copy_message(1, 0, RAW, [], [], []))
+    add("rectCount 0 with a chunk", rc.build_copy_message(1, 2, RAW, [ok_copy], [], [(0, b"")]))
+    add("rects but chunkCount 0", rc.build_copy_message(1, 2, RAW, [ok_copy], [ok_rect], []))
+    add("fine rects overlap on the segment grid", msg([ok_copy], [(0, 10, 64, 5), (0, 12, 64, 5)]))
+    add("fine rect x not block aligned", msg([ok_copy], [(32, 3, 64, 2)]))
+    add("fine rect w not a multiple of 64 away from the right edge", msg([ok_copy], [(0, 3, 32, 2)]))
+    add("fine rect of zero height", rc.build_copy_message(1, 2, RAW, [ok_copy], [(0, 3, 64, 0)], [(0, b"")]))
+    add("unaligned y without copy negotiated",
+        build(1, 0, RAW, [(0, 3, 64, 2)], [(64 * 2 * 3, rects_rgb_next([(0, 3, 64, 2)]))]),
+        copy_enabled=False)
+    return cases
+
+
+def copy_planner_vectors():
+    cases = []
+
+    def fine(name, bx, by, w, h, segs, blocks, gap=3, max_rects=2048):
+        cases.append(dict(fn="fineRects", name=name, blocksX=bx, blocksY=by, canvasW=w, canvasH=h,
+                          segments=sorted(segs), blocks=sorted(blocks), gapRows=gap,
+                          maxRects=max_rects,
+                          expect=[list(r) for r in rc.fine_rects(set(segs), set(blocks), bx, by, w,
+                                                                h, gap, max_rects)]))
+
+    seg = lambda y, c, bx: y * bx + c  # noqa: E731
+    # 3x2 blocks on 192x128.
+    fine("one block, rows 10..20", 3, 2, 192, 128, [seg(y, 1, 3) for y in range(10, 21)], [1])
+    fine("two columns with the same rows merge", 3, 2, 192, 128,
+         [seg(y, c, 3) for y in range(5, 9) for c in (0, 1)], [0, 1])
+    fine("gap of 3 rows is bridged, 4 is not", 3, 2, 192, 128,
+         [seg(y, 0, 3) for y in (0, 1, 5, 6, 11)], [0])
+    fine("a gap crossing a block boundary inside the group is bridged", 3, 2, 192, 128,
+         [seg(62, 2, 3), seg(63, 2, 3), seg(65, 2, 3)], [2, 5])
+    fine("a segment in a block outside the group is dropped, so nothing is bridged", 3, 2, 192, 128,
+         [seg(62, 2, 3), seg(65, 2, 3)], [2])
+    fine("segments outside the group are ignored", 3, 2, 192, 128,
+         [seg(3, 0, 3), seg(3, 1, 3)], [1])
+    fine("more rects than maxRects falls back to merged block rects", 3, 2, 192, 128,
+         [seg(y, c, 3) for (y, c) in ((0, 0), (10, 1), (20, 2), (70, 0), (80, 1))],
+         [0, 1, 2, 3, 4], gap=0, max_rects=2)
+    fine("edge column 8 px wide on a 136 px canvas", 3, 2, 136, 72,
+         [seg(y, 2, 3) for y in range(5, 8)] + [seg(y, 1, 3) for y in range(5, 8)], [1, 2])
+    fine("different row ranges per column do not merge", 3, 2, 192, 128,
+         [seg(y, 0, 3) for y in range(0, 10)] + [seg(y, 1, 3) for y in range(0, 12)], [0, 1])
+
+    def copies(name, bx, w, h, segs, shift):
+        r = rc.copy_rects(set(segs), shift, bx, w, h)
+        cases.append(dict(fn="copyRects", name=name, blocksX=bx, canvasW=w, canvasH=h,
+                          segments=sorted(segs), shift=list(shift),
+                          expect=None if r is None else [list(c) for c in r]))
+
+    copies("scroll up 37 rows, full width", 3, 192, 128,
+           [seg(y, c, 3) for y in range(0, 91) for c in range(3)], (0, -37))
+    copies("window move with a hole", 3, 192, 128,
+           [seg(y, c, 3) for y in range(20, 60) for c in (0, 1, 2) if not (c == 1 and 30 <= y < 40)],
+           (-23, 11))
+    copies("65 runs is too many", 1, 64, 192, [seg(y, 0, 1) for y in range(0, 130, 2)], (0, 5))
+
+    def probes(name, bx, w, h, blocks, limit=512):
+        cases.append(dict(fn="probePositions", name=name, blocksX=bx, canvasW=w, canvasH=h,
+                          blocks=sorted(blocks), limit=limit,
+                          expect=[list(p) for p in rc.probe_positions(set(blocks), bx, w, h, limit)]))
+
+    probes("edge column and short bottom row are skipped where the window does not fit",
+           3, 136, 72, [0, 1, 2, 3, 4, 5])
+    probes("subsampled to the limit", 4, 256, 256, list(range(16)), limit=10)
+
+    def vote(name, prb, matches):
+        cases.append(dict(fn="voteShifts", name=name, probes=[list(p) for p in prb],
+                          matches=[list(m) for m in matches],
+                          expect=rc.vote_shifts(prb, matches)))
+
+    # 20 probes on a scroll by dy=-37 (content moved up): probe at (x, y) matches ref (x, y+37).
+    prb = [(64 * (i % 3), 16 + 32 * i, 1000 + i, False) for i in range(20)]
+    m = [(p[0], p[1] + 37, i) for i, p in enumerate(prb)]
+    vote("clean scroll", prb, m)
+    prb2 = prb + [(0, 900, 5555, True), (64, 901, 1003, False)]  # uniform probe; duplicate hash
+    m2 = m + [(0, 950, 20), (64, 950, 21), (5, 5, 21)]
+    vote("uniform and duplicate-hash probes are dropped", prb2, m2)
+    m3 = m + [(p[0] + 23, p[1] - 11, i) for i, p in enumerate(prb[:10])]
+    vote("two candidates, ranked by votes", prb, m3)
+    m4 = [(p[0], p[1] + 37, i) for i, p in enumerate(prb[:10])] + \
+         [(p[0], p[1] - 37, i + 10) for i, p in enumerate(prb[10:])]
+    vote("tie broken by dy", prb, m4)
+    m5 = m + [(p[0] + k, p[1] + 37, i) for i, p in enumerate(prb[:5]) for k in (1, 2, 3, 4)]
+    vote("probes with more than 4 matches do not vote", prb, m5)
+    vote("too few votes", prb[:5], m[:5])
+    return cases
+
+
 def generate():
     return {
         "version": 1,
         "spec": "docs/specs/01-lossless-regions.md",
         "pattern": {"R": "(7*x + 3*y) & 255", "G": "(x ^ y) & 255", "B": "(x*y + 11) & 255",
                     "note": "x, y are canvas pixel coordinates"},
+        "patternNext": {"R": "(5*x + 11*y) & 255", "G": "(x + 3*y) & 255", "B": "((7*x) ^ y) & 255",
+                        "note": "rect pixels of copyMessages; the starting canvas uses pattern"},
         "limits": {"block": 64, "maxRects": 2048, "maxChunks": 64, "maxChunkRaw": MAX_CHUNK_RAW,
                    "hostChunkRaw": 262144, "headerBytes": "12 + 8*rectCount + 2 + 8*chunkCount"},
         "messages": messages(RAW),
@@ -411,6 +590,9 @@ def generate():
         "lz4Messages": messages(LZ4),
         "invalid": invalid_vectors(),
         "planner": planner_vectors(),
+        "copyMessages": copy_messages(),
+        "copyInvalid": copy_invalid_vectors(),
+        "copyPlanner": copy_planner_vectors(),
     }
 
 

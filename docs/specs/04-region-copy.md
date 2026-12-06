@@ -188,11 +188,11 @@ All calls are synchronous (commit + wait) like the existing ones, and timed for 
 struct SegmentMask { let blocksX: Int; let height: Int; /* bitset */
     func blocks(blocksY: Int) -> BlockMask; var count: Int; func intersect/subtract(...) }
 struct RegionCopy: Equatable { let sx, sy, dx, dy, w, h: Int }
-/// Rows-precise rects covering `segs` restricted to `blocks`: per block column, runs of
-/// consecutive set rows; then merge horizontally adjacent columns whose runs have identical
-/// (y, h). A gap of at most `gapRows` unset rows inside a column run is bridged (the bridged
-/// rows are re-sent unchanged; default 3). Output in row-major order of (y, x). If the result
-/// exceeds `maxRects` (2048), return the block rects of `blocks` instead.
+/// Row-precise rects covering the segments of `segs` that lie in `blocks`: per block column,
+/// runs of consecutive set rows; a gap of at most `gapRows` unset rows is bridged only if every
+/// gap row's block is in `blocks` (bridged rows are re-sent unchanged; default 3). Then merge
+/// horizontally adjacent columns whose runs have identical (y, h). Output sorted by (y, x). If
+/// the result exceeds `maxRects` (2048), return `blocks.mergedRects()` instead.
 func fineRects(_ segs: SegmentMask, within blocks: BlockMask, canvasW: Int, canvasH: Int,
                gapRows: Int = 3, maxRects: Int = 2048) -> [PixelRect]
 /// Copy destinations for matched segments under shift d: the same run/merge procedure as
@@ -200,16 +200,21 @@ func fineRects(_ segs: SegmentMask, within blocks: BlockMask, canvasW: Int, canv
 /// dx: x, dy: y, w, h). nil if more than 64 rects.
 func copyRects(_ matched: SegmentMask, shift: (dx: Int, dy: Int), canvasW: Int) -> [RegionCopy]?
 /// Probe selection: for each block of `changed` (row-major), positions (bx*64, by*64+16) and
-/// (bx*64, by*64+48) where the window fits in the canvas; if more than 512, keep every k-th
-/// so 512 remain.
+/// (bx*64, by*64+48) where the window fits in the canvas; if n > 512, keep
+/// positions[(j * n) / 512] for j in 0..<512.
 func probePositions(_ changed: BlockMask, canvasW: Int, canvasH: Int) -> [(x: Int, y: Int)]
-/// Vote: drop uniform probes and probes whose hash occurs more than once among probes; for each
+/// `matches[i].probe` indexes `probes` (map the GPU's sorted-hash index back: hashes of valid
+/// probes are unique). Vote: drop uniform probes and probes whose hash occurs more than once
+/// among all probes; for each
 /// remaining probe with 1...4 reference matches, add one vote per match for d = probe - match,
 /// skipping d == (0, 0). Return up to 2 shifts with votes >= max(8, valid/10), most votes first
 /// (ties: smaller |dy|, then smaller |dx|, then dy, then dx).
 func voteShifts(probes: [(x: Int, y: Int, hash: UInt64, uniform: Bool)],
                 matches: [(x: Int32, y: Int32, probe: Int32)]) -> [(dx: Int, dy: Int)]
 ```
+
+`tools/region_copy.py` is the reference for every function here (including the exact
+merge order); the `copyPlanner[]` vectors pin it down.
 
 `PixelRect` is a plain `{x, y, w, h}` (add it if `BlockRect` cannot carry unaligned y/h;
 `BlockRect`'s users for video DIRTY stay block-based).

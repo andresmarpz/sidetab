@@ -275,7 +275,8 @@ struct HybridRuntime {
     pending: Option<ScaledEncoder>,
     /// Rungs whose encoder could not be created (that rung and every smaller one).
     available: Vec<bool>,
-    tablet_rung: Option<usize>,
+    /// The rung of the last scaled frame submitted to the encoder (spec §6.1-3).
+    submitted_rung: Option<usize>,
     needs_prime: bool,
     needs_key: bool,
     last_key_at: Option<Instant>,
@@ -534,7 +535,6 @@ struct SessionWorker {
     still_gen: u64,
     stopped: bool,
     force_keyframe: bool,
-    scaled_needs_key: bool,
     has_sent_video_frame: bool,
 
     still_tracker: Option<StillTracker>,
@@ -640,7 +640,6 @@ impl SessionWorker {
             still_gen: 0,
             stopped: false,
             force_keyframe: true,
-            scaled_needs_key: false,
             has_sent_video_frame: false,
             still_tracker: None,
             pending_dirty_blocks: None,
@@ -838,7 +837,11 @@ impl SessionWorker {
                 self.force_keyframe = true;
                 self.send_immediate_keyframe_if_possible();
             }
-            SessionCmd::ScaledKeyframeRequest => self.scaled_needs_key = true,
+            SessionCmd::ScaledKeyframeRequest => {
+                if let Some(hy) = self.hybrid.as_mut() {
+                    hy.needs_key = true;
+                }
+            }
             SessionCmd::PresentedAck(ack) => self.record_ack(ack),
             SessionCmd::FrameEncoded {
                 generation,
@@ -1245,7 +1248,7 @@ impl SessionWorker {
             scaled,
             pending: None,
             available: vec![true; plan.rungs.len()],
-            tablet_rung: None,
+            submitted_rung: None,
             needs_prime: true,
             needs_key: true,
             last_key_at: None,
@@ -1566,8 +1569,11 @@ impl SessionWorker {
             return;
         }
         if self.hybrid.is_some() {
-            self.maybe_prime_scaled(&frame.surface, frame.pts_micros);
-            self.handle_hybrid_frame(frame);
+            if self.maybe_prime_scaled(&frame.surface, frame.pts_micros) {
+                self.handle_prime_native_frame(frame);
+            } else {
+                self.handle_hybrid_frame(frame);
+            }
         } else if self.stream_mode.tiled() {
             self.handle_tiled_frame(frame);
         } else {
@@ -1649,17 +1655,18 @@ impl SessionWorker {
     }
 
     /// Prime the scaled path once per pipeline: rung 0 keyframe before the first native set.
-    fn maybe_prime_scaled(&mut self, surface: &FrameSurface, raw_pts: u64) {
+    /// Returns true when this frame primed the scaled decoder.
+    fn maybe_prime_scaled(&mut self, surface: &FrameSurface, raw_pts: u64) -> bool {
         let rung = {
             let Some(hy) = self.hybrid.as_mut() else {
-                return;
+                return false;
             };
             if !hy.needs_prime {
-                return;
+                return false;
             }
             hy.needs_prime = false;
-            if !hy.has_native || hy.scaled.is_none() || hy.tablet_rung.is_some() {
-                return;
+            if !hy.has_native || hy.scaled.is_none() || hy.submitted_rung.is_some() {
+                return false;
             }
             hy.live_rung
         };
@@ -1667,7 +1674,6 @@ impl SessionWorker {
         if self.dispatch_scaled(surface, pts, rung, true, true, false, None) {
             let now = Instant::now();
             if let Some(hy) = self.hybrid.as_mut() {
-                hy.tablet_rung = Some(rung);
                 hy.last_key_at = Some(now);
                 hy.needs_key = false;
                 hy.last_rep = FrameKind::Scaled(rung);
@@ -1677,6 +1683,27 @@ impl SessionWorker {
             self.frame_sequence = self.frame_sequence.wrapping_add(1);
             if let Some(hy) = self.hybrid.as_mut() {
                 hy.settle_at = Some((now + SETTLE_DELAY, self.frame_sequence));
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The frame that primes the scaled path also warms the tile decoders with a forced
+    /// keyframe set (spec §6.1-2), so the policy must not divert it to the scaled rep.
+    fn handle_prime_native_frame(&mut self, frame: CapturedFrame) {
+        let kind = if self.stream_mode.tiled() {
+            self.handle_tiled_frame(frame);
+            FrameKind::Tiles
+        } else {
+            self.handle_untiled_frame(frame);
+            FrameKind::Native
+        };
+        // A failed dispatch leaves force_keyframe set for the congestion retry.
+        if !self.force_keyframe {
+            if let Some(hy) = self.hybrid.as_mut() {
+                hy.last_rep = kind;
             }
         }
     }
@@ -1894,7 +1921,7 @@ impl SessionWorker {
         };
         let keyframe = force_keyframe
             || hy.needs_key
-            || hy.tablet_rung != Some(rung)
+            || hy.submitted_rung != Some(rung)
             || hy
                 .last_key_at
                 .is_none_or(|at| at.elapsed() > Duration::from_secs(10));
@@ -1935,6 +1962,7 @@ impl SessionWorker {
             return false;
         }
         if let Some(hy) = self.hybrid.as_mut() {
+            hy.submitted_rung = Some(rung);
             if keyframe {
                 hy.needs_key = false;
                 hy.last_key_at = Some(Instant::now());
@@ -2017,21 +2045,22 @@ impl SessionWorker {
         self.record_dirty_blocks(&frame.dirty, frame.unknown_dirty);
         self.last_surface = Some(frame.surface.clone());
         self.last_pts_micros = Some(frame.pts_micros);
-        let stale = self
-            .hybrid
-            .as_ref()
-            .is_some_and(|h| h.tile_stale_mask != 0);
+        let stale_mask = self.hybrid.as_ref().map_or(0, |h| h.tile_stale_mask);
 
         if self.hybrid.is_some() {
             self.drop_stalled_sets();
         }
         let (backlog_frames, backlog_bytes) = self.client.backlog();
-        if backlog_frames > 2
-            || backlog_bytes > 1_500_000
-            || self.native_in_flight() >= 2
-            || self.tablet_behind(FrameKind::Native)
-        {
+        let backlog_bad = backlog_frames > 2 || backlog_bytes > 1_500_000;
+        let behind = self.tablet_behind(FrameKind::Native);
+        if backlog_bad || self.native_in_flight() >= 2 || behind {
             self.skipped_frames += 1;
+            if behind {
+                let now_us = self.now_us();
+                if let Some(hy) = self.hybrid.as_mut() {
+                    hy.policy.on_skip(now_us);
+                }
+            }
             self.deferred_frame_pending = true;
             self.deferred_rep = Some(FrameKind::Native);
             self.schedule_congestion_retry();
@@ -2040,7 +2069,8 @@ impl SessionWorker {
         self.congestion_retry_at = None;
         self.deferred_frame_pending = false;
 
-        let force = self.force_keyframe || stale;
+        let key_mask = self.stale_key_mask(false, stale_mask);
+        let force = self.force_keyframe || key_mask != 0;
         let pts = self.next_pts(frame.pts_micros);
         self.last_pts_micros = Some(pts);
         let dirty_for_frame = self.take_pending_dirty_blocks();
@@ -2056,8 +2086,8 @@ impl SessionWorker {
         self.idle_retries = 0;
         self.frame_sequence = self.frame_sequence.wrapping_add(1);
         self.schedule_idle_refresh(150);
-        if stale {
-            self.clear_stale_tiles(1);
+        if stale_mask != 0 {
+            self.clear_stale_tiles(key_mask);
         }
     }
 
@@ -2085,8 +2115,15 @@ impl SessionWorker {
             self.schedule_congestion_retry();
             return;
         }
-        if self.pending_sets.len() >= 2 || self.tablet_behind(FrameKind::Tiles) {
+        let behind = self.tablet_behind(FrameKind::Tiles);
+        if self.pending_sets.len() >= 2 || behind {
             self.skipped_frames += 1;
+            if behind {
+                let now_us = self.now_us();
+                if let Some(hy) = self.hybrid.as_mut() {
+                    hy.policy.on_skip(now_us);
+                }
+            }
             self.pending_dirty_mask |= dirty_mask;
             self.deferred_frame_pending = true;
             self.deferred_rep = Some(FrameKind::Tiles);
@@ -2410,7 +2447,6 @@ impl SessionWorker {
                 if let Some(hy) = self.hybrid.as_mut() {
                     hy.policy
                         .on_encoded(PolicyRep::Scaled, rung, encode_us, bytes as u32);
-                    hy.tablet_rung = Some(rung);
                     if *keyframe {
                         hy.last_key_at = Some(Instant::now());
                     }
@@ -2601,22 +2637,21 @@ impl SessionWorker {
         }
     }
 
-    /// The scaled rung a keyframe request must use: a deferred scaled frame, or the only rep
-    /// when the tablet has no native stream. A native keyframe request keeps the native path.
+    /// The scaled rung an immediate keyframe must use, or `None` to keep the native path.
+    /// An owed native keyframe is satisfied only by an N keyframe, and an owed scaled one
+    /// only by a scaled IDR (spec §9.1), so the deferred rep alone does not decide it.
     fn immediate_scaled_target(&self) -> Option<usize> {
+        let hy = self.hybrid.as_ref()?;
+        if hy.has_native {
+            return None;
+        }
         match self.deferred_rep {
             Some(FrameKind::Scaled(rung)) => Some(rung),
             Some(_) => None,
-            None => {
-                let hy = self.hybrid.as_ref()?;
-                if hy.has_native {
-                    return None;
-                }
-                match hy.last_rep {
-                    FrameKind::Scaled(rung) => Some(rung),
-                    _ => None,
-                }
-            }
+            None => match hy.last_rep {
+                FrameKind::Scaled(rung) => Some(rung),
+                _ => None,
+            },
         }
     }
 
@@ -2788,14 +2823,12 @@ impl SessionWorker {
                 self.schedule_congestion_retry();
                 return;
             }
-            let stale = self
-                .hybrid
-                .as_ref()
-                .is_some_and(|h| h.tile_stale_mask != 0);
+            let stale_mask = self.hybrid.as_ref().map_or(0, |h| h.tile_stale_mask);
+            let key_mask = self.stale_key_mask(false, stale_mask);
             let pts = self.next_pts(last_pts);
             self.last_pts_micros = Some(pts);
             let dirty_for_frame = self.take_pending_dirty_blocks();
-            if !self.dispatch_native(surface, pts, stale, false, dirty_for_frame) {
+            if !self.dispatch_native(surface, pts, key_mask != 0, false, dirty_for_frame) {
                 self.schedule_congestion_retry();
                 return;
             }
@@ -2805,8 +2838,8 @@ impl SessionWorker {
             self.idle_retries = 0;
             self.frame_sequence = self.frame_sequence.wrapping_add(1);
             self.schedule_idle_refresh(150);
-            if stale {
-                self.clear_stale_tiles(1);
+            if stale_mask != 0 {
+                self.clear_stale_tiles(key_mask);
             }
         }
     }
@@ -2995,6 +3028,7 @@ impl SessionWorker {
             || self.still_in_flight
             || !self.has_sent_video_frame
             || (!hybrid && self.deferred_frame_pending)
+            || (hybrid && !self.still_queue.is_empty())
         {
             return;
         }
@@ -3236,7 +3270,9 @@ impl SessionWorker {
             let payload = still_payload(pts_micros, &rect, &front.png);
             let wire_bytes = payload.len() + 5;
             let (backlog_frames, backlog_bytes) = self.client.backlog();
-            if backlog_frames > 1 || backlog_bytes + wire_bytes > inflight_limit {
+            // A rect larger than the limit still goes out on an idle wire (spec §7.3).
+            if backlog_frames > 1 || (backlog_bytes > 0 && backlog_bytes + wire_bytes > inflight_limit)
+            {
                 break;
             }
             let now = self.now_secs();

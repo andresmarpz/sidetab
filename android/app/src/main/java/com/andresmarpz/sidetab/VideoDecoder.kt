@@ -3,6 +3,7 @@ package com.andresmarpz.sidetab
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
@@ -142,6 +143,15 @@ class VideoDecoder(
             }
             else -> Unit
         }
+    }
+
+    fun markDroppedAndRequestKeyframe() {
+        synchronized(lock) {
+            if (released) return
+            awaitingKeyframe = true
+        }
+        dropped++
+        requestKeyframe()
     }
 
     override fun takeDecodedCount(): Long {
@@ -284,15 +294,24 @@ class VideoDecoder(
     private fun startCodecLocked(sps: ByteArray, pps: ByteArray): MediaCodec {
         val useVendorKeys = vendorKeys || DecoderCaps.isQualcomm(decoderName)
         val size = inputSizeLocked()
-        val attempts = ArrayList<MediaFormat>(4)
-        attempts.add(codecFormat(sps, pps, hints = true, vendor = useVendorKeys, maxInputSize = size))
-        if (useVendorKeys) {
-            attempts.add(codecFormat(sps, pps, hints = true, vendor = false, maxInputSize = size))
+        val maxRate = Short.MAX_VALUE.toInt()
+        val fastRate = maxOf(fps * 4, 240)
+        val attempts = ArrayList<Pair<MediaFormat, Int>>(6)
+        attempts.add(codecFormat(sps, pps, hints = true, vendor = useVendorKeys, maxInputSize = size, operatingRate = maxRate) to maxRate)
+        if (presenter != null) {
+            attempts.add(codecFormat(sps, pps, hints = true, vendor = useVendorKeys, maxInputSize = size, operatingRate = fastRate) to fastRate)
+            attempts.add(codecFormat(sps, pps, hints = true, vendor = useVendorKeys, maxInputSize = size, operatingRate = fps) to fps)
         }
-        attempts.add(codecFormat(sps, pps, hints = false, vendor = false, maxInputSize = size))
-        attempts.add(codecFormat(sps, pps, hints = false, vendor = false, maxInputSize = 0))
+        if (useVendorKeys) {
+            attempts.add(codecFormat(sps, pps, hints = true, vendor = false, maxInputSize = size, operatingRate = maxRate) to maxRate)
+            if (presenter != null) {
+                attempts.add(codecFormat(sps, pps, hints = true, vendor = false, maxInputSize = size, operatingRate = fps) to fps)
+            }
+        }
+        attempts.add(codecFormat(sps, pps, hints = false, vendor = false, maxInputSize = size, operatingRate = 0) to 0)
+        attempts.add(codecFormat(sps, pps, hints = false, vendor = false, maxInputSize = 0, operatingRate = 0) to 0)
         var failure: Throwable? = null
-        for (format in attempts) {
+        for ((format, chosenRate) in attempts) {
             val created = try {
                 createCodec()
             } catch (t: Throwable) {
@@ -312,7 +331,7 @@ class VideoDecoder(
                     TAG,
                     "codec ${created.name} ${width}x$height tile=$tile " +
                         "maxInput=$size capacity=${inputCapacity(created)} " +
-                        "operatingRate=${if (presenter != null) fps else Short.MAX_VALUE}",
+                        "operatingRate=$chosenRate",
                 )
                 return created
             } catch (t: Throwable) {
@@ -367,6 +386,7 @@ class VideoDecoder(
         hints: Boolean,
         vendor: Boolean,
         maxInputSize: Int,
+        operatingRate: Int,
     ): MediaFormat {
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
         format.setByteBuffer("csd-0", ByteBuffer.wrap(sps))
@@ -375,11 +395,10 @@ class VideoDecoder(
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
-            // One instance per tile runs at the stream rate. A single decoder takes all it can get.
-            format.setInteger(
-                MediaFormat.KEY_OPERATING_RATE,
-                if (presenter != null) fps else Short.MAX_VALUE.toInt(),
-            )
+            format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+            if (operatingRate > 0) {
+                format.setInteger(MediaFormat.KEY_OPERATING_RATE, operatingRate)
+            }
         }
         if (maxInputSize > 0) format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxInputSize)
         if (vendor) {
@@ -390,7 +409,13 @@ class VideoDecoder(
     }
 
     private fun startOutputThreadLocked(active: MediaCodec, generation: Long) {
-        val thread = Thread({ outputLoop(active, generation) }, "sidetab-decode-out-$tile")
+        val thread = Thread({
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            } catch (_: Throwable) {
+            }
+            outputLoop(active, generation)
+        }, "sidetab-decode-out-$tile")
         thread.isDaemon = true
         outputThread = thread
         thread.start()

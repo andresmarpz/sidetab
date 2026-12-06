@@ -9,6 +9,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import java.io.BufferedInputStream
@@ -1049,6 +1050,10 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         }
 
         private fun writerLoop(output: OutputStream) {
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            } catch (_: Throwable) {
+            }
             var lastPingSentMs = SystemClock.uptimeMillis()
             try {
                 while (alive()) {
@@ -1107,6 +1112,10 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         }
 
         private fun readerLoop(input: InputStream) {
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            } catch (_: Throwable) {
+            }
             val secure = channel ?: return
             val header = ByteArray(Crypto.HEADER_SIZE)
             while (alive()) {

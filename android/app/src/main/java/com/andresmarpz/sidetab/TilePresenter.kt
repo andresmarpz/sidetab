@@ -3,6 +3,7 @@ package com.andresmarpz.sidetab
 import android.media.MediaCodec
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
 import android.os.SystemClock
 
 /** Decides when a decoded output buffer reaches its Surface. Called on the decoder's output thread. */
@@ -81,7 +82,10 @@ class TilePresenter(
     private val held = IntArray(tileCount)
     // Off the main thread: the UI thread also draws the stills overlay, and a late flush here
     // holds decoder output buffers, which stalls the decoders.
-    private val thread = HandlerThread("sidetab-present").apply { start() }
+    private val thread = HandlerThread(
+        "sidetab-present",
+        Process.THREAD_PRIORITY_URGENT_DISPLAY,
+    ).apply { start() }
     private val handler = Handler(thread.looper)
 
     private var released = false

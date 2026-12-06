@@ -38,6 +38,8 @@ End-to-end latency is measured per frame from Mac capture callback to Android `r
 | Fix 1: App Nap off + `.userInteractive` QoS + parallel cut + per-tile encode queues + frame duration | USB `drag` 60s | 59.3 | 58.5 / 83.1 / 105.2 / 153.4 | 59 / 2 | 15.6 / 25.6 | 10.3 / 25.2 | 5.5 / 14.7 | 16.4 / 33.1 | 15.2 / 30.3 | 12 / 0(18 late) / 268 | 0 KB | — |
 | Fix 2: Batch `DIRTY` + all `TILE`s into one `NWConnection.send` | USB `drag` 60s | 58.1 | 49.3 / 74.5 / 90.4 / 208.9 | 23 / 1 | 12.9 / 24.9 | 3.2 / 23.4 | 5.1 / 8.1 | 15.5 / 30.6 | 14.1 / 26.8 | 10 / 0(15 late) / 114 | 0 KB | — |
 | Fix 3: `StillOverlay` skip already-clear blocks + coalesce `onPresented` + skip empty draw | USB `scroll` 15s | 57.6 | 50.0 / 75.0 / 102.5 / 179.5 | 11 / 1 | 14.2 / 17.8 | 4.9 / 23.4 | 4.7 / 9.0 | 16.4 / 34.2 | 15.5 / 31.0 | 10 / 0(10 late) / 43 | 1.78 MB (598 clears/5s vs 176k) | — |
+| Fix 3 re-run (`e43dfdb`, same-session reference) | USB `drag` 60s | 57.8 | 40.7 / 66.9 / 81.8 / 143.1 | 9 / 0 | 8.2 / 17.4 | 2.9 / 22.5 | 5.5 / 8.3 | 15.4 / 28.9 | 14.5 / 25.8 | 1 / 0(16 late) / 80 | 0 KB | — |
+| Fix 4: per-tile decoder feed threads (reader never blocks on `dequeueInputBuffer`) + URGENT_DISPLAY priority + realtime codec priority/max operating rate | USB `drag` 60s | 57.1 | 39.9 / 61.7 / 69.5 / 83.1 | 0 / 0 | 8.2 / 16.9 | 3.0 / 20.2 | 1.0 / 3.9 | 17.2 / 26.8 | 14.8 / 18.9 | 2 / 0(0 late) / 2 | 0 KB | — |
 
 ### Key Baseline Findings
 

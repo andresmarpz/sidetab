@@ -20,7 +20,7 @@ change.
 | --- | --- |
 | `engine/` | Swift package. The macOS display, capture, encode, network and input engine. |
 | `app/` | Rust crate. The macOS control panel, built with [Rune](https://github.com/anomalyco/rune). |
-| `android/` | Kotlin Android app. Decoder, tiling, stills, touch input. |
+| `android/` | Kotlin Android app. Decoder, tiling, stills, lossless regions, touch input. `android/regions-rs/` is its Rust REGION decoder. |
 | `docs/` | Architecture and protocol contracts. |
 | `scripts/` | Build and packaging scripts. |
 | `tools/` | Python test tools: a wire-protocol probe and a fake host. |
@@ -77,15 +77,32 @@ README uses.
 Requirements: JDK 17, Android SDK platform 35 and build-tools 35. The project uses the Gradle
 wrapper; do not install Gradle globally.
 
+The region decoder is a Rust crate, `android/regions-rs`, built as a JNI library for
+`arm64-v8a`, `armeabi-v7a` and `x86_64`. `scripts/build-android.sh` builds it before Gradle and
+copies the `.so` files into `android/app/src/main/jniLibs/` (not committed). One-time setup:
+
+```sh
+sdkmanager "ndk;27.2.12479018"
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+cargo install cargo-ndk --version ^3
+```
+
+`cargo-ndk` finds the NDK at `ANDROID_NDK_HOME`; the script picks the newest one under
+`$ANDROID_HOME/ndk` when the variable is unset. Without the library the app still runs and
+simply does not offer lossless regions to the computer.
+
 ```sh
 ./scripts/build-android.sh
 # or
-cd android
-./gradlew assembleDebug
+cd android/regions-rs && cargo test && cargo clippy --all-targets -- -D warnings
+cd android/regions-rs && cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
+    -o ../app/src/main/jniLibs build --release
+cd android && ./gradlew assembleDebug
 ```
 
 The debug APK is `android/app/build/outputs/apk/debug/app-debug.apk`, and the script copies it to
-`dist/sidetab.apk`. JVM unit tests cover logic that does not need Android classes:
+`dist/sidetab.apk`. JVM unit tests cover logic that does not need Android classes; the REGION
+vectors in `docs/test-vectors/regions-v1.json` are read from the repository root:
 
 ```sh
 cd android
@@ -143,7 +160,8 @@ options, including resizing and changing the tile grid mid-session.
 4. Run the checks for the components you touched:
    - engine: `swift build -c release` (macOS 14+)
    - app: `cargo build --release && cargo test && cargo clippy --all-targets`
-   - android: `./gradlew testDebugUnitTest assembleDebug`
+   - android: `cargo test` and `cargo clippy --all-targets -- -D warnings` in
+     `android/regions-rs`, then `./gradlew testDebugUnitTest assembleDebug`
 5. If you change the wire protocol or the control protocol, update
    [docs/protocol.md](docs/protocol.md) and both sides of the connection in the same pull
    request. If you change the architecture, update

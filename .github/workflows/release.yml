@@ -30,7 +30,15 @@ jobs:
       - name: Install the SDK packages
         run: |
           yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" > /dev/null
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" > /dev/null
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --version ^3
 
       # Release signing secrets: SIDETAB_KEYSTORE_BASE64 (the release.keystore file),
       # SIDETAB_KEYSTORE_PASSWORD, SIDETAB_KEY_ALIAS (defaults to sidetab) and

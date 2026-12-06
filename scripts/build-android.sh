@@ -10,6 +10,18 @@ export PATH="$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$PATH"
 
 printf 'sdk.dir=%s\n' "$ANDROID_HOME" > "$ROOT/android/local.properties"
 
+# cargo-ndk needs an NDK path; take the newest one installed when the caller named none.
+if [ -z "${ANDROID_NDK_HOME:-}" ]; then
+    newest_ndk="$(ls -1 "$ANDROID_HOME/ndk" 2>/dev/null | sort -V | tail -n 1 || true)"
+    if [ -n "$newest_ndk" ]; then
+        export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$newest_ndk"
+    fi
+fi
+
+# The region decoder: a JNI cdylib for all three ABIs, packaged from app/src/main/jniLibs.
+(cd "$ROOT/android/regions-rs" && cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
+    -o ../app/src/main/jniLibs build --release)
+
 "$ROOT/scripts/make-android-keystore.sh"
 
 cd "$ROOT/android"

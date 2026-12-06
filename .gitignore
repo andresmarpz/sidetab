@@ -18,6 +18,8 @@ android/app/build/
 android/local.properties
 android/.idea/
 android/.kotlin/
+android/app/src/main/jniLibs/
+android/regions-rs/target/
 *.iml
 
 # Captures and scratch files

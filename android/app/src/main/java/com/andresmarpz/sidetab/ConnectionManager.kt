@@ -9,8 +9,11 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -778,6 +781,9 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         @Volatile
         var socket: Socket? = null
 
+        /** A duplicate of [socket]'s descriptor, for TCP_QUICKACK. Closed with the socket. */
+        @Volatile private var ackFd: ParcelFileDescriptor? = null
+
         @Volatile
         var closed = false
 
@@ -881,6 +887,12 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 target?.close()
             } catch (_: Throwable) {
             }
+            val fd = ackFd
+            ackFd = null
+            try {
+                fd?.close()
+            } catch (_: Throwable) {
+            }
             outgoing.offer(POISON)
             writer?.interrupt()
         }
@@ -900,6 +912,11 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     if (endpoint.transport == "usb") USB_CONNECT_MS else WIFI_CONNECT_MS,
                 )
                 connection.soTimeout = HELLO_TIMEOUT_MS
+                ackFd = try {
+                    ParcelFileDescriptor.fromSocket(connection)
+                } catch (_: Throwable) {
+                    null
+                }
                 val input = BufferedInputStream(connection.getInputStream(), 256 * 1024)
                 val output = BufferedOutputStream(connection.getOutputStream(), 128 * 1024)
                 if (!alive()) return
@@ -1128,6 +1145,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 }
                 if (cipherBuffer.size < length) cipherBuffer = ByteArray(length)
                 readFully(input, cipherBuffer, 0, length)
+                quickAck()
                 lastReceivedMs = SystemClock.uptimeMillis()
                 if (plainBuffer.size < length - Crypto.TAG_SIZE) {
                     plainBuffer = ByteArray(length - Crypto.TAG_SIZE)
@@ -1139,6 +1157,21 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 }
                 bytesTotal += length + Crypto.HEADER_SIZE
                 handle(type, plainBuffer, size)
+            }
+        }
+
+        /**
+         * Acknowledge received data at once. Over USB the peer is adbd on loopback, which leaves
+         * Nagle on: when it writes a set as two segments, the second waits for the ACK of the
+         * first, and Linux delays that ACK by tens of ms unless it rides on data we send. The
+         * kernel drops back to delayed ACKs on its own, so this is re-armed after every message.
+         */
+        private fun quickAck() {
+            val fd = ackFd ?: return
+            try {
+                Os.setsockoptInt(fd.fileDescriptor, OsConstants.IPPROTO_TCP, TCP_QUICKACK, 1)
+            } catch (_: Throwable) {
+                ackFd = null
             }
         }
 
@@ -1802,6 +1835,8 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         const val MAX_TILES = 8
 
         const val TICK_MS = 400L
+        /** Linux `TCP_QUICKACK` (not in [OsConstants]). */
+        const val TCP_QUICKACK = 12
         const val RETRY_MS = 2000L
         const val RETRY_MAX_MS = 16000L
         const val STARTUP_GRACE_MS = 2000L

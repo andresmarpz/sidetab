@@ -15,6 +15,12 @@ data class StreamMode(
         get() = tilesX * tilesY
 }
 
+/** One size of the scaled stream, and the highest frame rate the decoder can sustain at it. */
+data class ScaledRung(val widthPx: Int, val heightPx: Int, val maxFps: Int)
+
+/** The hybrid stream a CONFIG carries: the native picture, the scaled rungs, or both. */
+data class HybridConfig(val native: Boolean, val scaled: List<ScaledRung>)
+
 /** The decoder chosen for this device, and the sizes it can decode. */
 data class DecoderProfile(
     val name: String?,
@@ -22,6 +28,10 @@ data class DecoderProfile(
     val lowLatency: Boolean,
     val vendorKeys: Boolean,
     val modes: List<StreamMode>,
+    /** Sizes for the scaled stream of a hybrid session, largest first; empty when unsupported. */
+    val scaled: List<ScaledRung> = emptyList(),
+    /** The decoder supports FEATURE_AdaptivePlayback. */
+    val adaptive: Boolean = false,
 )
 
 data class DeviceInfo(
@@ -42,6 +52,8 @@ data class VideoConfig(
     val tilesY: Int = 1,
     /** The host wants a PRESENTED_ACK for every set shown (CONFIG `"acks": true`). */
     val acks: Boolean = false,
+    /** The host runs a hybrid stream, or null when it sends only the native picture. */
+    val hybrid: HybridConfig? = null,
 ) {
     val tiles: Int
         get() = tilesX * tilesY
@@ -147,6 +159,20 @@ interface FrameSink {
         recvUs: Long = 0L,
     ) {
         if (tileIndex == 0) onFrame(data, offset, length, ptsUs, keyframe, recvUs)
+    }
+
+    /** One access unit of the scaled stream, for rung [rung] of the CONFIG hybrid ladder. */
+    fun onScaledFrame(
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+        ptsUs: Long,
+        flags: Int,
+        rung: Int,
+        width: Int,
+        height: Int,
+        recvUs: Long = 0L,
+    ) {
     }
 }
 

@@ -131,6 +131,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             showIdentityUnavailable()
             null
         }
+        manager?.debugHybridAllowed = DebugHooks.hybridAllowed(this, intent)
         touch = TouchInput(
             send = { manager?.send(it) },
             onThreeFinger = { onThreeFinger(it) },
@@ -148,6 +149,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         super.onNewIntent(intent)
         if (intent == null) return
         setIntent(intent)
+        manager?.debugHybridAllowed = DebugHooks.hybridAllowed(this, intent)
         val tiling = DebugHooks.tilingOverride(this, intent)
         if (tiling != null && tiling != tilingPref()) {
             prefs().edit().putBoolean(PREF_TILING, tiling).apply()

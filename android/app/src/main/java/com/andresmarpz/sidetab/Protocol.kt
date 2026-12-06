@@ -34,6 +34,7 @@ object Protocol {
     const val TELEMETRY = 0x8A
     const val CURSOR_SHAPE = 0x8B
     const val CURSOR_POS = 0x8C
+    const val SCALED_FRAME = 0x8D
     const val HOST_HELLO = 0x90
     const val PAIR_RESULT = 0x91
     const val HOST_CONFIRM = 0x92
@@ -43,6 +44,7 @@ object Protocol {
     const val PRESENTED_FLAG_CLOCK_SYNC = 0x04
     const val PRESENTED_FLAG_LATE = 0x08
     const val PRESENTED_FLAG_CURSOR = 0x10
+    const val PRESENTED_FLAG_SCALED = 0x20
 
     const val PHASE_DOWN = 0
     const val PHASE_MOVE = 1
@@ -53,6 +55,11 @@ object Protocol {
 
     const val FRAME_HEADER = 9
     const val TILE_HEADER = 11
+    const val SCALED_HEADER = 14
+
+    /** SCALED_FRAME flag bits: the access unit is a keyframe, or primes the decoder unseen. */
+    const val SCALED_FLAG_KEY = 1
+    const val SCALED_FLAG_PRIME = 2
 
     private const val STILL_HEADER = 17
     private const val DIRTY_HEADER = 10
@@ -161,7 +168,7 @@ object Protocol {
         null to null
     }
 
-    fun hello(info: DeviceInfo, active: Boolean): Message {
+    fun hello(info: DeviceInfo, active: Boolean, hybrid: Boolean = false): Message {
         val json = StringBuilder()
         json.append("{\"protocol\":").append(VERSION)
         json.append(",\"device\":").append(quote(info.name))
@@ -192,6 +199,19 @@ object Protocol {
         }
         json.append(",\"stills\":[\"png\"]")
         json.append(",\"cursor\":[\"png\"]")
+        val scaled = profile?.scaled.orEmpty()
+        if (hybrid && scaled.isNotEmpty()) {
+            json.append(",\"hybrid\":{\"scaled\":[")
+            scaled.forEachIndexed { index, rung ->
+                if (index > 0) json.append(',')
+                json.append("{\"widthPx\":").append(rung.widthPx)
+                json.append(",\"heightPx\":").append(rung.heightPx)
+                json.append(",\"maxFps\":").append(rung.maxFps)
+                json.append('}')
+            }
+            json.append("],\"adaptive\":").append(profile?.adaptive == true)
+            json.append('}')
+        }
         json.append('}')
         return Message(HELLO, json.toString().toByteArray(Charsets.UTF_8))
     }
@@ -257,7 +277,21 @@ object Protocol {
 
     fun keyframeRequest(): Message = Message(KEYFRAME_REQUEST, EMPTY)
 
+    /** Asks for a keyframe of the streams named by [target]: bit 0 native, bit 1 scaled. */
+    fun keyframeRequest(target: Int): Message =
+        Message(KEYFRAME_REQUEST, byteArrayOf((target and 0xFF).toByte()))
+
     fun presentedAck(ptsUs: Long): Message = frame(PRESENTED_ACK, 8) { it.putLong(ptsUs) }
+
+    /** The ack hybrid mode sends: the pts, its presentation wait and its decode time, in µs. */
+    fun presentedAck(ptsUs: Long, tabletUs: Long, decodeUs: Long): Message =
+        frame(PRESENTED_ACK, 16) {
+            it.putLong(ptsUs)
+            it.putInt(tabletUs.saturatingU32())
+            it.putInt(decodeUs.saturatingU32())
+        }
+
+    private fun Long.saturatingU32(): Int = coerceIn(0L, 0xFFFF_FFFFL).toInt()
 
     fun ping(clientTimeMicros: Long): Message = frame(PING, 8) { it.putLong(clientTimeMicros) }
 

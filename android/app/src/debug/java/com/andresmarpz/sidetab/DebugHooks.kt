@@ -55,6 +55,12 @@ object DebugHooks {
         }
     }
 
+    /** The `--ez hybrid false` switch; hybrid stays on unless the extra turns it off. */
+    fun hybridAllowed(context: Context, intent: Intent?): Boolean {
+        if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) return true
+        return intent?.getBooleanExtra("hybrid", true) ?: true
+    }
+
     /** The `--es forceTiles 2x2` grid, or null. */
     fun forcedTiles(context: Context, intent: Intent?): Pair<Int, Int>? {
         if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) return null

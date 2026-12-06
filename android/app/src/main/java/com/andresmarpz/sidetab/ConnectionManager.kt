@@ -95,6 +95,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
     )
 
     private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private val identity = Identity.load(context)
     private val store = HostStore(context)
     private val main = Handler(Looper.getMainLooper())
@@ -108,6 +109,10 @@ class ConnectionManager(context: Context, private val listener: Listener) {
 
     @Volatile
     private var sink: FrameSink? = null
+
+    /** False when a debug extra turned the hybrid stream off; always true in release builds. */
+    @Volatile
+    var debugHybridAllowed = true
 
     @Volatile
     private var activeHostId: String? = null
@@ -1037,6 +1042,9 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         var configHeight = 0
 
         @Volatile
+        var hybridConfig: HybridConfig? = null
+
+        @Volatile
         var activationAt = 0L
 
         @Volatile
@@ -1409,7 +1417,14 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 }
                 if (sendHello) {
                     val info = device ?: return false
-                    offer(Protocol.hello(info, active))
+                    offer(
+                        Protocol.hello(
+                            info,
+                            active,
+                            hybrid = !prefs.getBoolean(PREF_HYBRID_DISABLED, false) &&
+                                debugHybridAllowed,
+                        ),
+                    )
                 }
                 if (targetHostId != null) retryAt.remove(targetHostId)
                 retryAt.remove(id)
@@ -1566,6 +1581,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     configWidth = config.widthPx
                     configHeight = config.heightPx
                     acksEnabled = config.acks
+                    hybridConfig = config.hybrid
                     live = true
                     socket?.soTimeout = LIVE_SO_TIMEOUT_MS
                     if (active) {
@@ -1606,6 +1622,50 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                             keyframe,
                             tileIndex,
                             tileMask,
+                            recvUs,
+                        )
+                    }
+                }
+                Protocol.SCALED_FRAME -> {
+                    val hybrid = hybridConfig
+                    if (hybrid == null) {
+                        Log.w(TAG, "ignored SCALED_FRAME: no hybrid CONFIG")
+                        return
+                    }
+                    if (size < Protocol.SCALED_HEADER) {
+                        Log.w(TAG, "ignored SCALED_FRAME: short (${size} bytes)")
+                        return
+                    }
+                    val recvUs = System.nanoTime() / 1000L
+                    val ptsUs = readLong(payload, 0)
+                    val flags = payload[8].toInt() and 0xFF
+                    val rung = payload[9].toInt() and 0xFF
+                    val width = readShort(payload, 10)
+                    val height = readShort(payload, 12)
+                    val expected = hybrid.scaled.getOrNull(rung)
+                    if (expected == null) {
+                        Log.w(TAG, "ignored SCALED_FRAME: rung $rung of ${hybrid.scaled.size}")
+                        return
+                    }
+                    if (width != expected.widthPx || height != expected.heightPx) {
+                        Log.w(
+                            TAG,
+                            "ignored SCALED_FRAME: ${width}x$height is not rung $rung " +
+                                "(${expected.widthPx}x${expected.heightPx})",
+                        )
+                        return
+                    }
+                    if ((flags and Protocol.SCALED_FLAG_PRIME) == 0) framesTotal++
+                    if (active) {
+                        sink?.onScaledFrame(
+                            payload,
+                            Protocol.SCALED_HEADER,
+                            size - Protocol.SCALED_HEADER,
+                            ptsUs,
+                            flags,
+                            rung,
+                            width,
+                            height,
                             recvUs,
                         )
                     }
@@ -1989,42 +2049,74 @@ class ConnectionManager(context: Context, private val listener: Listener) {
             publishHosts()
         }
 
-        private fun parseConfig(payload: ByteArray): VideoConfig? = try {
-            val json = org.json.JSONObject(String(payload, Charsets.UTF_8))
-            val width = json.optInt("widthPx", 0)
-            val height = json.optInt("heightPx", 0)
-            val tilesX = json.optInt("tilesX", 1)
-            val tilesY = json.optInt("tilesY", 1)
-            val fps = json.optInt("fps", 60)
-            val screenW = device?.widthPx ?: 0
-            val screenH = device?.heightPx ?: 0
-            val valid = json.optInt("protocol", Protocol.VERSION) == Protocol.VERSION &&
-                json.optString("codec", "h264") == "h264" &&
-                width >= 2 && height >= 2 &&
-                width <= screenW && height <= screenH &&
-                tilesX in 1..MAX_TILES && tilesY in 1..MAX_TILES &&
-                tilesX * tilesY <= MAX_TILES &&
-                width % tilesX == 0 && height % tilesY == 0
-            if (!valid) {
-                null
-            } else {
-                val modes = device?.decoder?.modes.orEmpty()
-                val offered = modes.isEmpty() || modes.any {
-                    it.widthPx == width && it.heightPx == height &&
-                        it.tilesX == tilesX && it.tilesY == tilesY
+        private fun parseConfig(payload: ByteArray): VideoConfig? {
+            return try {
+                val json = org.json.JSONObject(String(payload, Charsets.UTF_8))
+                val width = json.optInt("widthPx", 0)
+                val height = json.optInt("heightPx", 0)
+                val tilesX = json.optInt("tilesX", 1)
+                val tilesY = json.optInt("tilesY", 1)
+                val fps = json.optInt("fps", 60)
+                val screenW = device?.widthPx ?: 0
+                val screenH = device?.heightPx ?: 0
+                val hybridValue = json.opt("hybrid")
+                val hybrid = if (hybridValue == null || hybridValue == org.json.JSONObject.NULL) {
+                    null
+                } else {
+                    parseHybrid(hybridValue) ?: return null
                 }
-                if (!offered) null else VideoConfig(
-                    widthPx = width,
-                    heightPx = height,
-                    fps = fps.coerceIn(1, 240),
-                    host = json.optString("host", hostName),
-                    tilesX = tilesX,
-                    tilesY = tilesY,
-                    acks = json.optBoolean("acks", false),
+                // A hybrid canvas is always the whole screen: STILL, DIRTY and input assume it.
+                val canvasOnScreen = hybrid == null || (width == screenW && height == screenH)
+                val valid = json.optInt("protocol", Protocol.VERSION) == Protocol.VERSION &&
+                    json.optString("codec", "h264") == "h264" &&
+                    width >= 2 && height >= 2 &&
+                    width <= screenW && height <= screenH &&
+                    tilesX in 1..MAX_TILES && tilesY in 1..MAX_TILES &&
+                    tilesX * tilesY <= MAX_TILES &&
+                    width % tilesX == 0 && height % tilesY == 0 &&
+                    canvasOnScreen
+                if (!valid) {
+                    null
+                } else {
+                    val modes = device?.decoder?.modes.orEmpty()
+                    val scaledOnly = hybrid != null && !hybrid.native
+                    val offered = scaledOnly || modes.isEmpty() || modes.any {
+                        it.widthPx == width && it.heightPx == height &&
+                            it.tilesX == tilesX && it.tilesY == tilesY
+                    }
+                    if (!offered) null else VideoConfig(
+                        widthPx = width,
+                        heightPx = height,
+                        fps = fps.coerceIn(1, 240),
+                        host = json.optString("host", hostName),
+                        tilesX = tilesX,
+                        tilesY = tilesY,
+                        acks = json.optBoolean("acks", false),
+                        hybrid = hybrid,
+                    )
+                }
+            } catch (t: Throwable) {
+                null
+            }
+        }
+
+        /** Parses CONFIG `hybrid`; every rung must be one this tablet offered in HELLO. */
+        private fun parseHybrid(value: Any): HybridConfig? {
+            val json = value as? org.json.JSONObject ?: return null
+            val native = json.opt("native") as? Boolean ?: return null
+            val rungs = json.opt("scaled") as? org.json.JSONArray ?: return null
+            val offered = device?.decoder?.scaled.orEmpty()
+            val scaled = ArrayList<ScaledRung>(rungs.length())
+            for (index in 0 until rungs.length()) {
+                val rung = rungs.optJSONObject(index) ?: return null
+                val width = rung.optInt("widthPx")
+                val height = rung.optInt("heightPx")
+                scaled.add(
+                    offered.firstOrNull { it.widthPx == width && it.heightPx == height }
+                        ?: return null,
                 )
             }
-        } catch (t: Throwable) {
-            null
+            return HybridConfig(native, scaled)
         }
     }
 
@@ -2331,6 +2423,9 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         return value
     }
 
+    private fun readShort(buffer: ByteArray, offset: Int): Int =
+        ((buffer[offset].toInt() and 0xFF) shl 8) or (buffer[offset + 1].toInt() and 0xFF)
+
     private fun readFully(input: InputStream, buffer: ByteArray, offset: Int, length: Int) {
         var position = offset
         val end = offset + length
@@ -2357,6 +2452,8 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         const val USB_KEY = "usb"
         const val MANUAL_PREFIX = "manual:"
         const val MAX_MESSAGE = 16 * 1024 * 1024
+        const val PREFS = "sidetab"
+        const val PREF_HYBRID_DISABLED = "hybridDisabled"
         const val MAX_HANDSHAKE = 65_536
         const val MAX_QUEUED = 512
         const val MAX_TILES = 8

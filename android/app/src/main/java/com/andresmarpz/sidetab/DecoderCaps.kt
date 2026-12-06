@@ -7,6 +7,7 @@ import android.media.MediaFormat
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /** Picks the H.264 decoder to use and the stream sizes it can sustain on this panel. */
@@ -16,6 +17,10 @@ object DecoderCaps {
     private const val MIME = MediaFormat.MIMETYPE_VIDEO_AVC
     private const val VENDOR_LOW_LATENCY = "vendor.qti-ext-dec-low-latency.enable"
     private const val VENDOR_PICTURE_ORDER = "vendor.qti-ext-dec-picture-order.enable"
+
+    /** The scaled stream always runs at 60 fps, and never below 720 lines. */
+    private const val HYBRID_FPS = 60
+    private const val MIN_RUNG_HEIGHT = 720
 
     /** Grids to try when the screen size is past the decoder's limit, in this order. */
     private val GRIDS = listOf(2 to 1, 1 to 2, 2 to 2, 3 to 2, 2 to 3, 3 to 3)
@@ -29,6 +34,7 @@ object DecoderCaps {
         val lowLatency: Boolean,
         val instances: Int,
         val video: MediaCodecInfo.VideoCapabilities?,
+        val adaptive: Boolean,
     )
 
     fun probe(
@@ -58,6 +64,9 @@ object DecoderCaps {
                 capabilities?.isFeatureSupported(
                     MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency,
                 ) == true
+            val adaptive = capabilities?.isFeatureSupported(
+                MediaCodecInfo.CodecCapabilities.FEATURE_AdaptivePlayback,
+            ) == true
             Log.i(
                 TAG,
                 "decoder ${info.name} hw=$hardware lowLatency=$lowLatency " +
@@ -65,7 +74,16 @@ object DecoderCaps {
                     "points=${performancePoints(video)} " +
                     "hd1080=${frameRateRange(video, 1920, 1080)}",
             )
-            candidates.add(Candidate(info, hardware, lowLatency, capabilities?.maxSupportedInstances ?: 1, video))
+            candidates.add(
+                Candidate(
+                    info,
+                    hardware,
+                    lowLatency,
+                    capabilities?.maxSupportedInstances ?: 1,
+                    video,
+                    adaptive,
+                ),
+            )
         }
 
         val ordered = candidates.sortedWith(
@@ -97,6 +115,8 @@ object DecoderCaps {
         }
 
         val name = chosen?.info?.name
+        val scaled = scaledLadder(chosen, screenW, screenH)
+        val adaptive = chosen?.adaptive == true
         val vendorParameters = if (name != null) vendorParameters(name) else emptyList()
         val vendorKeys = name != null &&
             (
@@ -118,6 +138,10 @@ object DecoderCaps {
             TAG,
             "modes=${modes.joinToString(",") { modeLog(it) }}",
         )
+        Log.i(
+            TAG,
+            "scaled=${scaled.joinToString(",") { rungLog(it) }} adaptive=$adaptive",
+        )
 
         return DecoderProfile(
             name = name,
@@ -125,6 +149,8 @@ object DecoderCaps {
             lowLatency = chosen?.lowLatency == true,
             vendorKeys = vendorKeys,
             modes = modes,
+            scaled = scaled,
+            adaptive = adaptive,
         )
     }
 
@@ -134,6 +160,74 @@ object DecoderCaps {
     private fun modeLog(mode: StreamMode): String =
         "${mode.widthPx}x${mode.heightPx}@${mode.maxFps}" +
             if (mode.tiles > 1) "x${mode.tilesX}y${mode.tilesY}" else ""
+
+    private fun rungLog(rung: ScaledRung): String =
+        "${rung.widthPx}x${rung.heightPx}@${rung.maxFps}"
+
+    private fun scaledLadder(
+        candidate: Candidate?,
+        screenW: Int,
+        screenH: Int,
+    ): List<ScaledRung> {
+        val video = candidate?.video ?: return emptyList()
+        val fit = nativeFit(video, screenW, screenH) ?: return emptyList()
+        return ladderFor(screenW, screenH, fit.first, fit.second) { width, height ->
+            sizeSupported(video, width, height) &&
+                sizeAndRateSupported(video, width, height, HYBRID_FPS)
+        }.map { ScaledRung(it.first, it.second, HYBRID_FPS) }
+    }
+
+    /**
+     * Sizes at the screen's aspect ratio inside [capW] x [capH] that decode at 60 fps: the
+     * largest, then the ones nearest 88% and 75% of its height. Both dimensions are 16-aligned,
+     * or 8-aligned when no such size exists.
+     */
+    fun ladderFor(
+        screenW: Int,
+        screenH: Int,
+        capW: Int,
+        capH: Int,
+        accepts: (Int, Int) -> Boolean,
+    ): List<Pair<Int, Int>> {
+        val top = minOf(capH, screenH - 1)
+        var rungs = ladderCandidates(screenW, screenH, capW, top, 16, accepts)
+        if (rungs.isEmpty()) rungs = ladderCandidates(screenW, screenH, capW, top, 8, accepts)
+        if (rungs.isEmpty()) return emptyList()
+        // Ascending, so a tie at the same distance from a target keeps the smaller size.
+        val byHeight = rungs.sortedBy { it.second }
+        val largest = byHeight.last()
+        fun nearest(target: Double): Pair<Int, Int> =
+            byHeight.minBy { abs(it.second - target) }
+        return listOf(
+            largest,
+            nearest(0.88 * largest.second),
+            nearest(0.75 * largest.second),
+        ).distinct().take(3)
+    }
+
+    private fun ladderCandidates(
+        screenW: Int,
+        screenH: Int,
+        capW: Int,
+        top: Int,
+        step: Int,
+        accepts: (Int, Int) -> Boolean,
+    ): List<Pair<Int, Int>> {
+        val out = ArrayList<Pair<Int, Int>>()
+        var height = (top / step) * step
+        while (height >= MIN_RUNG_HEIGHT) {
+            val width = (height.toDouble() * screenW / screenH / step).roundToInt() * step
+            if (width <= capW &&
+                abs(width.toDouble() * screenH - height.toDouble() * screenW) <=
+                0.005 * height * screenW &&
+                accepts(width, height)
+            ) {
+                out.add(width to height)
+            }
+            height -= step
+        }
+        return out
+    }
 
     private fun modesFor(
         candidate: Candidate,
@@ -249,15 +343,21 @@ object DecoderCaps {
         height: Int,
         rates: List<Int>,
     ): Int? {
-        val sizeSupported = try {
-            video.isSizeSupported(width, height)
-        } catch (t: Throwable) {
-            false
-        }
+        val sizeSupported = sizeSupported(video, width, height)
         val fps = if (!sizeSupported) null else
             rates.firstOrNull { rate -> sizeAndRateSupported(video, width, height, rate) }
         Log.i(TAG, "mode ${width}x$height size=$sizeSupported fps=${fps ?: "-"}")
         return fps
+    }
+
+    private fun sizeSupported(
+        video: MediaCodecInfo.VideoCapabilities,
+        width: Int,
+        height: Int,
+    ): Boolean = try {
+        video.isSizeSupported(width, height)
+    } catch (t: Throwable) {
+        false
     }
 
     private fun candidateSizes(

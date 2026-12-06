@@ -13,5 +13,7 @@ object DebugHooks {
 
     fun tilingOverride(context: Context, intent: Intent?): Boolean? = null
 
+    fun hybridAllowed(context: Context, intent: Intent?): Boolean = true
+
     fun forcedTiles(context: Context, intent: Intent?): Pair<Int, Int>? = null
 }

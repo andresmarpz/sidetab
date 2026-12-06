@@ -675,9 +675,9 @@ impl State {
                 {
                     self.confirm_forget = None;
                 }
-                // A tablet is already paired, so the welcome screen has nothing left to teach.
+                // A tablet is already paired (an existing install), so skip onboarding entirely.
                 if !self.tablets.is_empty() && self.onboarding == Some(crate::nav::Step::Welcome) {
-                    self.onboarding = Some(crate::nav::Step::Success);
+                    self.finish_onboarding();
                 }
             }
             Event::AirDrop { everyone } => {

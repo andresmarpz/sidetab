@@ -266,7 +266,7 @@ fn login_row(s: &State, k: &Kit) -> Option<El> {
 /// There is no saved menu bar or Dock preference yet, so these switches show the design's default
 /// and their handlers store nothing.
 fn menu_bar_row(k: &Kit) -> El {
-    toggle_row(k, "menu-bar-row", "Show in menu bar", None, true, State::toggle_menu_bar).min_h(ROW_HEIGHT)
+    toggle_row(k, "menu-bar-row", "Show in menu bar", None, crate::tray::visible(), State::toggle_menu_bar).min_h(ROW_HEIGHT)
 }
 
 pub fn about_section(s: &State, k: &Kit) -> El {
@@ -348,8 +348,10 @@ fn control_row(k: &Kit, key: &str, label: &str, note: Option<String>, control: E
 }
 
 impl State {
-    /// No menu bar preference is saved yet; the switch keeps the design's default.
-    pub fn toggle_menu_bar(&mut self) {}
+    /// Shows or hides the tray icon for this session; not saved yet.
+    pub fn toggle_menu_bar(&mut self) {
+        crate::tray::set_visible(!crate::tray::visible());
+    }
 
     /// No Dock preference is saved yet; the switch keeps the design's default.
     #[cfg(target_os = "macos")]

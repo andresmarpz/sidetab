@@ -593,7 +593,7 @@ impl State {
                 // An engine restart drops the inline code; the Connect step asks for another.
                 if self.onboarding == Some(crate::nav::Step::Connect)
                     && self.connect_via == crate::nav::ConnectVia::Wifi
-                    && matches!(self.onboarding_qr, PairQrState::Idle)
+                    && matches!(self.onboarding_qr, PairQrState::Idle | PairQrState::Loading)
                 {
                     self.request_onboarding_qr();
                 }

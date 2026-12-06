@@ -139,7 +139,7 @@ mod tests {
     }
 
     #[test]
-    fn the_column_stays_centred_and_streaming_is_always_on_the_page() {
+    fn the_column_stays_centred_and_home_keeps_its_display_card() {
         for width in [380.0, 460.0, 1000.0] {
             let mut rt = connected((width, 700.0));
             let (column, _) = rt.find("content").expect("the content column");
@@ -149,10 +149,7 @@ mod tests {
             let (tablets, _) = rt.find("tablets-card").expect("the Tablets card");
             assert!((tablets - width / 2.0).abs() < 1.0, "tablets card centred at {width}: {tablets}");
             assert!(rt.find("advanced-body").is_none(), "the old disclosure is gone");
-            assert!(rt.find("streaming-card").is_some(), "streaming settings are a first-class section");
-            rt.update(|state, _| state.settings.advanced = true);
-            rt.frame(0.0);
-            assert!(rt.find("streaming-card").is_some(), "a remembered disclosure changes nothing");
+            assert!(rt.find("streaming-card").is_none(), "streaming settings live on Settings now");
         }
     }
 
@@ -250,12 +247,13 @@ mod tests {
     }
 
     #[test]
-    fn the_general_section_shows_only_where_the_login_item_is_known() {
-        let mut rt = connected((560.0, 680.0));
+    fn the_general_section_shows_the_login_row_only_where_the_login_item_is_known() {
+        let mut rt = connected((560.0, 900.0));
+        rt.update(|state, _| state.page = Page::Settings);
         for hidden in [None, Some(LoginItemStatus::NotFound), Some(LoginItemStatus::Unsupported)] {
             rt.update(|state, _| state.login_item = hidden);
             rt.frame(0.0);
-            assert!(rt.find("general-section").is_none(), "no General section for {hidden:?}");
+            assert!(rt.find("general-section").is_some(), "General keeps its other rows for {hidden:?}");
             assert!(rt.find("login-item-row").is_none(), "no login row for {hidden:?}");
         }
         for shown in [
@@ -273,7 +271,8 @@ mod tests {
 
     #[test]
     fn the_login_item_approval_link_appears_only_while_approval_is_pending() {
-        let mut rt = connected((560.0, 680.0));
+        let mut rt = connected((560.0, 900.0));
+        rt.update(|state, _| state.page = Page::Settings);
         rt.update(|state, _| state.login_item = Some(LoginItemStatus::RequiresApproval));
         rt.frame(0.0);
         assert!(rt.find("login-item-approval-link").is_some(), "pending approval offers the settings link");

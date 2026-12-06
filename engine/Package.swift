@@ -10,9 +10,14 @@ let package = Package(
             path: "Sources/CGVirtualDisplayPrivate",
             linkerSettings: [.linkedFramework("CoreGraphics"), .linkedFramework("Foundation")]
         ),
+        .target(
+            name: "CZstd",
+            path: "Sources/CZstd",
+            cSettings: [.unsafeFlags(["-O3"])]
+        ),
         .executableTarget(
             name: "sidetab-engine",
-            dependencies: ["CGVirtualDisplayPrivate"],
+            dependencies: ["CGVirtualDisplayPrivate", "CZstd"],
             path: "Sources/sidetab-engine",
             linkerSettings: [
                 .linkedFramework("ScreenCaptureKit"),
@@ -24,6 +29,7 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("UniformTypeIdentifiers"),
+                .linkedFramework("Metal"),
             ]
         ),
     ],

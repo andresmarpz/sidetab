@@ -512,7 +512,11 @@ object Protocol {
         if (size < tableEnd) throw Malformed("short REGION rectangle table")
         // A copy-only REGION has no rectangles; with copies negotiated the check is row-precise,
         // so a fine rect marks the segment grid instead of whole blocks (§4.3).
-        val taken = BooleanArray(if (copyEnabled) canvasH * blocksX else blocksX * blocksY)
+        val taken = if (rectCount == 0) {
+            NO_FLAGS
+        } else {
+            BooleanArray(if (copyEnabled) canvasH * blocksX else blocksX * blocksY)
+        }
         val rects = ArrayList<PixelRect>(rectCount)
         var pixelBytes = 0L
         for (index in 0 until rectCount) {
@@ -702,6 +706,9 @@ object Protocol {
     }
 
     private val EMPTY = ByteArray(0)
+
+    /** No rectangles to mark: nothing allocates the segment grid for a copy-only REGION. */
+    private val NO_FLAGS = BooleanArray(0)
 
     private fun frame(type: Int, size: Int, fill: (ByteBuffer) -> Unit): Message {
         val buffer = ByteBuffer.allocate(size).order(ByteOrder.BIG_ENDIAN)

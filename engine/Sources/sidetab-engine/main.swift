@@ -14,6 +14,9 @@ struct Options {
     var qrTTLSeconds: TimeInterval = 120
     var checkVectorsPath: String?
     var checkPolicyVectorsPath: String?
+    var checkRegionVectorsPath: String?
+    var checkRegionGPU = false
+    var noRegions = false
     var settings = Settings()
 }
 
@@ -255,7 +258,7 @@ final class Engine {
 
     private func handle(command: Command) {
         switch command {
-        case .configure(let scale, let fps, let bitrateMbps, let position, let prefer, let idleRefresh, let lossless, let dynamicResolution):
+        case .configure(let scale, let fps, let bitrateMbps, let position, let prefer, let idleRefresh, let lossless, let dynamicResolution, let regions):
             applyConfiguration(
                 scale: scale,
                 fps: fps,
@@ -264,7 +267,8 @@ final class Engine {
                 prefer: prefer,
                 idleRefresh: idleRefresh,
                 lossless: lossless,
-                dynamicResolution: dynamicResolution
+                dynamicResolution: dynamicResolution,
+                regions: regions
             )
         case .disconnect(let id):
             handleDisconnect(id: id)
@@ -294,7 +298,8 @@ final class Engine {
         prefer: String?,
         idleRefresh: Bool?,
         lossless: Bool?,
-        dynamicResolution: Bool?
+        dynamicResolution: Bool?,
+        regions: Bool?
     ) {
         let old = settings
         if let scale, scale >= 1, scale <= 4 {
@@ -327,14 +332,18 @@ final class Engine {
         if let dynamicResolution {
             settings.dynamicResolution = dynamicResolution
         }
+        if let regions {
+            settings.regions = options.noRegions ? false : regions
+        }
         guard settings != old else { return }
-        log("configure: scale \(settings.scale), \(settings.fps) fps, \(settings.bitrateMbps) Mbps, position \(settings.position), prefer \(settings.prefer), idleRefresh \(settings.idleRefresh), lossless \(settings.lossless), dynamicResolution \(settings.dynamicResolution)")
+        log("configure: scale \(settings.scale), \(settings.fps) fps, \(settings.bitrateMbps) Mbps, position \(settings.position), prefer \(settings.prefer), idleRefresh \(settings.idleRefresh), lossless \(settings.lossless), dynamicResolution \(settings.dynamicResolution), regions \(settings.regions)")
 
         let rebuild = settings.scale != old.scale
             || settings.fps != old.fps
             || settings.bitrateMbps != old.bitrateMbps
             || settings.prefer != old.prefer
             || settings.dynamicResolution != old.dynamicResolution
+            || settings.regions != old.regions
         if let session {
             session.reconfigure(settings, rebuild: rebuild)
         }
@@ -1261,6 +1270,10 @@ private func parseOptions(_ arguments: [String]) -> Options {
             if let value = nextValue() { options.checkVectorsPath = value }
         case "--check-policy-vectors":
             if let value = nextValue() { options.checkPolicyVectorsPath = value }
+        case "--check-region-vectors":
+            if let value = nextValue() { options.checkRegionVectorsPath = value }
+        case "--check-region-gpu":
+            options.checkRegionGPU = true
         case "--scale":
             if let value = nextValue(), let scale = Double(value), scale >= 1, scale <= 4 {
                 options.settings.scale = scale
@@ -1285,6 +1298,9 @@ private func parseOptions(_ arguments: [String]) -> Options {
             options.settings.lossless = false
         case "--no-dynamic-resolution":
             options.settings.dynamicResolution = false
+        case "--no-regions":
+            options.noRegions = true
+            options.settings.regions = false
         default:
             break
         }
@@ -1329,6 +1345,12 @@ if let path = options.checkVectorsPath {
 }
 if let path = options.checkPolicyVectorsPath {
     exit(MotionPolicyVectors.run(path: path))
+}
+if let path = options.checkRegionVectorsPath {
+    exit(RegionVectorCheck.run(path: path))
+}
+if options.checkRegionGPU {
+    exit(RegionGPUCheck.run())
 }
 let application = NSApplication.shared
 application.setActivationPolicy(.prohibited)

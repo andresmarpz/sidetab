@@ -26,6 +26,18 @@ private final class OnceSignal {
 
 /// Captures the virtual display with ScreenCaptureKit and hands complete frames to the encoder.
 final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
+    enum PixelFormat {
+        case yuv420v
+        case bgra
+
+        var cv: OSType {
+            switch self {
+            case .yuv420v: return kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            case .bgra: return kCVPixelFormatType_32BGRA
+            }
+        }
+    }
+
     /// Frames come with the regions that changed, in stream pixels. An empty list means
     /// "unknown", which callers treat as a fully changed picture.
     /// Pixel buffer, SCK pts, dirty rects, and the frame's display time (host uptime
@@ -37,6 +49,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private let width: Int
     private let height: Int
     private let fps: Int
+    /// The lossless region path captures BGRA; every other path captures 420v.
+    private let pixelFormat: PixelFormat
     private let queue = DispatchQueue(label: "com.andresmarpz.sidetab.capture", qos: .userInteractive)
     private let sampleQueue = DispatchQueue(label: "com.andresmarpz.sidetab.capture.samples", qos: .userInteractive)
 
@@ -51,12 +65,13 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     /// False when the tablet draws the cursor itself: it is left out of video and stills.
     private let showsCursor: Bool
 
-    init(displayID: CGDirectDisplayID, width: Int, height: Int, fps: Int, showsCursor: Bool = true) {
+    init(displayID: CGDirectDisplayID, width: Int, height: Int, fps: Int, showsCursor: Bool = true, pixelFormat: PixelFormat = .yuv420v) {
         self.displayID = displayID
         self.width = width
         self.height = height
         self.fps = fps
         self.showsCursor = showsCursor
+        self.pixelFormat = pixelFormat
     }
 
     func start() {
@@ -156,7 +171,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         // (vsync jitter) is dropped, which cost ~3 frames a second at 60 Hz. The display's own
         // refresh still caps delivery at its rate.
         configuration.minimumFrameInterval = CMTime(value: 10, timescale: CMTimeScale(fps * 11))
-        configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        configuration.pixelFormat = pixelFormat.cv
         configuration.showsCursor = self.showsCursor
         configuration.queueDepth = 5
         configuration.scalesToFit = true

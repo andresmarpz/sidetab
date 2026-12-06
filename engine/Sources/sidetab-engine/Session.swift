@@ -3,6 +3,7 @@ import CoreGraphics
 import CoreMedia
 import CoreVideo
 import QuartzCore
+import IOSurface
 
 struct StreamMode: Equatable {
     let widthPx: Int
@@ -37,6 +38,11 @@ struct HybridCaps {
     let adaptive: Bool
 }
 
+struct RegionCaps {
+    let codecs: [String]
+    let maxRawBytes: Int
+}
+
 struct HybridPlan {
     let canvasWidth: Int
     let canvasHeight: Int
@@ -55,6 +61,8 @@ struct Hello {
     let modes: [StreamMode]
     let supportsPngStills: Bool
     let hybrid: HybridCaps?
+    /// The tablet's lossless region capabilities, when it offers them.
+    let regions: RegionCaps?
     /// The tablet draws the pointer itself from CURSOR_SHAPE / CURSOR_POS.
     let supportsCursor: Bool
     let active: Bool
@@ -129,6 +137,9 @@ struct Hello {
         let hybrid = supportsPngStills
             ? parseHybrid(object["hybrid"], canvasWidth: landscapeWidth & ~1, canvasHeight: landscapeHeight & ~1)
             : nil
+        let regions = supportsPngStills
+            ? parseRegions(object["regions"], canvasWidth: landscapeWidth & ~1, canvasHeight: landscapeHeight & ~1)
+            : nil
 
         return Hello(
             device: device,
@@ -140,9 +151,20 @@ struct Hello {
             modes: modes,
             supportsPngStills: supportsPngStills,
             hybrid: hybrid,
+            regions: regions,
             supportsCursor: cursor.contains("png"),
             active: active
         )
+    }
+
+    private static func parseRegions(_ value: Any?, canvasWidth: Int, canvasHeight: Int) -> RegionCaps? {
+        guard let object = value as? [String: Any],
+              let codecs = object["codecs"] as? [String], !codecs.isEmpty else { return nil }
+        let known = codecs.filter { RegionCodec.named($0) != nil }
+        guard !known.isEmpty else { return nil }
+        let maxRaw = (object["maxRawBytes"] as? NSNumber)?.intValue ?? (canvasWidth * canvasHeight * 3)
+        guard maxRaw > 0 else { return nil }
+        return RegionCaps(codecs: known, maxRawBytes: min(maxRaw, canvasWidth * canvasHeight * 3))
     }
 
     private static func parseHybrid(_ value: Any?, canvasWidth: Int, canvasHeight: Int) -> HybridCaps? {
@@ -270,6 +292,21 @@ final class Session {
     private var scaledEncoders: [Encoder] = []
     private var scalers: [Scaler] = []
     private var cutter: TileCutter?
+    private var regionGPU: RegionGPU?
+    private var regionPlanner: RegionPlanner?
+    private var regionsActive = false
+    private var regionsUnavailable = false
+    private var regionCodec: RegionCodec = .raw
+    private var needsRegionRefresh = false
+    private var regionRefreshRequestedAt: CFTimeInterval = 0
+    private var lastRegionRefreshAt: CFTimeInterval = 0
+    private var loggedRegionNativeIgnored = false
+    private var regionSettleTimer: DispatchSourceTimer?
+    private let regionEncodeQueue = DispatchQueue(label: "com.andresmarpz.sidetab.regions", qos: .userInteractive)
+    /// Video regions go to the largest rung: 10.8 ms decode at s0 vs 8.5 ms at s2.
+    private static let regionVideoRung = 0
+    /// Stage 1A never classifies a hot group as video; 1B flips this to 2048.
+    private static let regionVideoBytesPerBlock: Int? = nil
     private var timer: DispatchSourceTimer?
     private var idleTimer: DispatchSourceTimer?
     private var settleTimer: DispatchSourceTimer?
@@ -393,6 +430,20 @@ final class Session {
             case tiles
             case scaled(rung: Int)
             case native
+            case region
+        }
+
+        struct RegionInfo {
+            var refresh = false
+            var rectCount = 0
+            var blocksL = 0
+            var blocksV = 0
+            var blocksS = 0
+            var rawBytes = 0
+            var compBytes = 0
+            var diffUs: UInt64 = 0
+            var packUs: UInt64 = 0
+            var compUs: UInt64 = 0
         }
 
         let kind: Kind
@@ -410,6 +461,7 @@ final class Session {
         var cls = 3
         var scaleUs: UInt64 = 0
         var tiles: [Int: (data: Data, keyframe: Bool)] = [:]
+        var region: RegionInfo?
 
         var expected: Int { kind == .tiles ? mask.nonzeroBitCount : 1 }
         var complete: Bool { tiles.count >= expected }
@@ -609,6 +661,8 @@ final class Session {
                 || newSettings.prefer != oldSettings.prefer
                 || newSettings.bitrateMbps != oldSettings.bitrateMbps
                 || newSettings.dynamicResolution != oldSettings.dynamicResolution
+                || newSettings.regions != oldSettings.regions
+                || (self.regionsActive && !newSettings.lossless)
             let scaleChanged = abs(newSettings.scale - self.activeScale) > 0.005
             let positionChanged = oldSettings.position != newSettings.position
             if heavy {
@@ -692,6 +746,17 @@ final class Session {
             let target = payload.first ?? 0x03
             queue.async {
                 guard !self.stopped else { return }
+                if self.regionsActive, target & 0x04 != 0 {
+                    let now = CACurrentMediaTime()
+                    if now - self.lastRegionRefreshAt >= Self.keyframeRequestCooldown {
+                        self.lastRegionRefreshAt = now
+                        self.requestRegionRefresh()
+                    }
+                }
+                if self.regionsActive, target & 0x01 != 0, !self.loggedRegionNativeIgnored {
+                    self.loggedRegionNativeIgnored = true
+                    self.logMessage("KEYFRAME_REQUEST bit 0 ignored: regions own the exact picture")
+                }
                 if target & 0x02 != 0 {
                     self.scaledNeedsKey = true
                     self.scaledKeyReason = "request"
@@ -702,7 +767,7 @@ final class Session {
                         self.retryScaledFrame(max(self.lastScaledSubmitRung, 0))
                     }
                 }
-                guard target & 0x01 != 0, self.hasNativePath else { return }
+                guard target & 0x01 != 0, self.hasNativePath, !self.regionsActive else { return }
                 // A keyframe already on its way answers this request. Full keyframe sets are
                 // large; answering every request during a burst of drops feeds a storm.
                 if CACurrentMediaTime() - self.lastNativeKeyAt < Self.keyframeRequestCooldown {
@@ -776,6 +841,7 @@ final class Session {
         cancelIdleRefresh()
         cancelCongestionRetry()
         stopStillTimer()
+        stopRegionSettleTimer()
         stillGeneration &+= 1
         stillInFlight = false
         stillTracker = nil
@@ -803,6 +869,10 @@ final class Session {
         scalers.forEach { $0.invalidate() }
         scalers = []
         cutter = nil
+        regionGPU = nil
+        regionPlanner = nil
+        regionsActive = false
+        needsRegionRefresh = false
         policy = nil
         contentProbe = nil
         hybridPlan = nil
@@ -850,6 +920,30 @@ final class Session {
         let generation = pipelineGeneration
 
         var plan = hello.hybridPlan(desiredFps: settings.fps, dynamic: settings.dynamicResolution)
+        regionsActive = false
+        if let caps = hello.regions, plan != nil, !regionsUnavailable {
+            if !settings.lossless {
+                logMessage("regions off: lossless is disabled")
+            } else if !settings.regions {
+                logMessage("regions off: the desktop app turned them off")
+            } else if !settings.dynamicResolution {
+                logMessage("regions off: dynamic resolution is disabled and the video path needs a rung")
+            } else if let codec = RegionCodec.choose(from: caps.codecs),
+                      let gpu = RegionGPU(width: hello.widthPx, height: hello.heightPx) {
+                regionGPU = gpu
+                regionCodec = codec
+                regionsActive = true
+                plan = HybridPlan(
+                    canvasWidth: plan!.canvasWidth,
+                    canvasHeight: plan!.canvasHeight,
+                    native: nil,
+                    rungs: plan!.rungs,
+                    fps: plan!.fps
+                )
+            } else {
+                logMessage("regions off: no Metal region path could be created")
+            }
+        }
         if let candidate = plan, createScaledPath(candidate, generation: generation) {
             plan = HybridPlan(
                 canvasWidth: candidate.canvasWidth,
@@ -867,6 +961,12 @@ final class Session {
             )
             streamFps = candidate.fps
         } else {
+            if regionsActive {
+                logMessage("the scaled path could not be created, regions are off")
+            }
+            regionsActive = false
+            regionGPU = nil
+            regionPlanner = nil
             if plan != nil {
                 logMessage("the scaled path could not be created, using the classic stream")
             }
@@ -1045,7 +1145,7 @@ final class Session {
         stillGeneration &+= 1
         hasSentVideoFrame = false
         loggedStillCaptureError = false
-        needsPrime = hasNative
+        needsPrime = hasNative || regionsActive
         tabletScaledRung = -1
         scaledLastKeyAt = 0
         scaledInFlight = 0
@@ -1061,7 +1161,21 @@ final class Session {
         contentProbe = nil
         lastPolicyRep = nil
         lastPolicyRung = nil
-        if let plan = hybridPlan {
+        if regionsActive {
+            let config = RegionPlannerConfig(
+                hotMin: 5,
+                settleUs: client.isLoopback ? 100_000 : 200_000,
+                budgetBytes: client.isLoopback ? 262_144 : 65_536,
+                videoBytesPerBlock: Self.regionVideoBytesPerBlock
+            )
+            regionPlanner = RegionPlanner(
+                blocksX: (hello.widthPx + RegionWire.blockSize - 1) / RegionWire.blockSize,
+                blocksY: (hello.heightPx + RegionWire.blockSize - 1) / RegionWire.blockSize,
+                config: config
+            )
+            policy = nil
+            contentProbe = nil
+        } else if let plan = hybridPlan {
             let nativeTileMp = tiled
                 ? Double(streamMode.widthPx / streamMode.tilesX)
                     * Double(streamMode.heightPx / streamMode.tilesY) / 1_000_000
@@ -1093,6 +1207,7 @@ final class Session {
         startCapture(display)
         startTimer()
         startStillTimer()
+        if regionsActive { startRegionSettleTimer() }
         if tiled {
             log("streaming \(streamWidth)x\(streamHeight) at \(streamFps) fps in \(streamMode.tilesX)x\(streamMode.tilesY) tiles of \(cutter?.tileWidth ?? 0)x\(cutter?.tileHeight ?? 0) (\(settings.fps) requested, \(settings.prefer)), scale \(settings.scale), \(settings.bitrateMbps) Mbps, display \(hello.widthPx)x\(hello.heightPx)")
         } else {
@@ -1100,7 +1215,7 @@ final class Session {
         }
         if let plan = hybridPlan {
             let rungs = scaledEncoders.indices.map { "\(plan.rungs[$0].widthPx)x\(plan.rungs[$0].heightPx)" }
-            log("hybrid: canvas \(plan.canvasWidth)x\(plan.canvasHeight), native \(hasNative ? (tiled ? "tiles" : "frame") : "none"), rungs \(rungs.joined(separator: " "))")
+            log("hybrid: canvas \(plan.canvasWidth)x\(plan.canvasHeight), native \(hasNative ? (tiled ? "tiles" : "frame") : "none"), rungs \(rungs.joined(separator: " "))\(regionsActive ? ", regions \(regionCodec.name)" : "")")
         }
     }
 
@@ -1110,7 +1225,8 @@ final class Session {
             width: streamMode.widthPx,
             height: streamMode.heightPx,
             fps: streamFps,
-            showsCursor: !hello.supportsCursor
+            showsCursor: !hello.supportsCursor,
+            pixelFormat: regionsActive ? .bgra : .yuv420v
         )
         if hello.supportsCursor {
             cursorTracker?.stop()
@@ -1142,6 +1258,11 @@ final class Session {
         }
         self.capture = capture
         nativeNeedsKey = hasNativePath
+        if regionsActive {
+            regionGPU?.invalidateReference()
+            regionPlanner?.reset()
+            requestRegionRefresh()
+        }
         capture.start()
     }
 
@@ -1199,6 +1320,14 @@ final class Session {
             }
         }
         guard let frame, !stopped, self.capture === frame.capture else { return }
+        if regionsActive {
+            if needsPrime {
+                needsPrime = false
+                primeScaled(frame.buffer, pts: frame.pts, scPtsUs: frame.scPtsUs, capUs: frame.capUs)
+            }
+            handleRegionFrame(frame)
+            return
+        }
         guard hybridPlan != nil else {
             if tiled {
                 handleTiledFrame(frame.buffer, pts: frame.pts, scPtsUs: frame.scPtsUs, capUs: frame.capUs, dirty: frame.dirty, unknownDirty: frame.unknownDirty, cls: 3)
@@ -1358,6 +1487,7 @@ final class Session {
         cancelIdleRefresh()
         cancelCongestionRetry()
         stopStillTimer()
+        stopRegionSettleTimer()
         stillGeneration &+= 1
         stillInFlight = false
         stillTracker = nil
@@ -1385,6 +1515,10 @@ final class Session {
         scalers.forEach { $0.invalidate() }
         scalers = []
         cutter = nil
+        regionGPU = nil
+        regionPlanner = nil
+        regionsActive = false
+        needsRegionRefresh = false
         policy = nil
         contentProbe = nil
         pendingSets.removeAll()
@@ -1461,6 +1595,7 @@ final class Session {
         discardSetsFrom(index, reason: "scaledEncoderDrop")
     }
 
+    @discardableResult
     private func handleScaledFrame(
         _ buffer: CVPixelBuffer,
         pts: CMTime,
@@ -1469,12 +1604,16 @@ final class Session {
         dirty: [CGRect],
         unknownDirty: Bool,
         rung: Int,
-        cls: Int
-    ) {
-        guard !stopped, hybridPlan != nil else { return }
+        cls: Int,
+        explicitDirty: BlockMask? = nil,
+        explicitPts: UInt64? = nil
+    ) -> Bool {
+        guard !stopped, hybridPlan != nil else { return false }
         let now = CACurrentMediaTime()
         let encStartUs = hostUptimeMicros()
-        recordDirtyBlocks(dirty, unknown: unknownDirty, now: now)
+        if explicitDirty == nil {
+            recordDirtyBlocks(dirty, unknown: unknownDirty, now: now)
+        }
         lastBuffer = buffer
         lastPTS = pts
         lastCapUs = capUs
@@ -1487,18 +1626,18 @@ final class Session {
         let backlog = client.backlog()
         if backlog.frames > 2 || backlog.bytes > 1_500_000 {
             skipScaled(reason: "backlog", backlog: backlog, encStartUs: encStartUs, rung: rung)
-            return
+            return false
         }
         if tabletBehind(.scaled(rung: rung)) {
             skipScaled(reason: "tabletBehind", backlog: backlog, encStartUs: encStartUs, rung: rung)
-            return
+            return false
         }
-        if scaledInFlight >= 2 || pendingSets.count >= 2 {
+        if explicitDirty == nil, scaledInFlight >= 2 || pendingSets.count >= 2 {
             skipScaled(reason: "pendingSets", backlog: backlog, encStartUs: encStartUs, rung: rung)
-            return
+            return false
         }
         let key = scaledKeyframe(now: now, rung: rung)
-        let dirtyForSet = (pendingDirtyBlocks?.isEmpty == false) ? pendingDirtyBlocks : nil
+        let dirtyForSet = explicitDirty ?? ((pendingDirtyBlocks?.isEmpty == false) ? pendingDirtyBlocks : nil)
         guard submitScaled(
             buffer,
             pts: pts,
@@ -1510,16 +1649,468 @@ final class Session {
             dirtyBlocks: dirtyForSet,
             keyReason: key.reason,
             cls: cls,
-            prime: false
+            prime: false,
+            explicitPts: explicitPts
         ) else {
             scaledNeedsKey = true
             scaledKeyReason = "scaleFailed"
-            deferScaled(rung: rung)
-            return
+            if explicitDirty == nil { deferScaled(rung: rung) }
+            return false
         }
-        if dirtyForSet != nil {
+        if explicitDirty == nil, dirtyForSet != nil {
             pendingDirtyBlocks = stillTracker?.emptyMask()
         }
+        return true
+    }
+
+    // MARK: - Regions
+
+    private struct RegionGroup {
+        let rects: [BlockRect]
+        let chunks: [RegionChunk]
+        let rawBytes: Int
+        let compBytes: Int
+    }
+
+    private func requestRegionRefresh() {
+        needsRegionRefresh = true
+        regionRefreshRequestedAt = CACurrentMediaTime()
+    }
+
+    private func regionCanvasSize() -> (width: Int, height: Int) {
+        (hybridPlan?.canvasWidth ?? hello.widthPx, hybridPlan?.canvasHeight ?? hello.heightPx)
+    }
+
+    private func regionEmptyMask() -> BlockMask {
+        let canvas = regionCanvasSize()
+        return BlockMask(
+            cols: (canvas.width + RegionWire.blockSize - 1) / RegionWire.blockSize,
+            rows: (canvas.height + RegionWire.blockSize - 1) / RegionWire.blockSize,
+            widthPx: canvas.width,
+            heightPx: canvas.height
+        )
+    }
+
+    private func regionCount(_ mask: BlockMask) -> Int {
+        var count = 0
+        mask.forEachSetIndex { _ in count += 1 }
+        return count
+    }
+
+    private func regionSurface(_ buffer: CVPixelBuffer) -> IOSurface? {
+        CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue()
+    }
+
+    private func compressRegionGroups(_ rectGroups: [[BlockRect]], raw: UnsafeRawBufferPointer) -> [RegionGroup]? {
+        let codec = regionCodec
+        return regionEncodeQueue.sync { () -> [RegionGroup]? in
+            var groups: [RegionGroup] = []
+            var offset = 0
+            for rects in rectGroups {
+                let rawBytes = rects.reduce(0) { $0 + $1.width * $1.height * 3 }
+                guard offset + rawBytes <= raw.count else { return nil }
+                let slice = UnsafeRawBufferPointer(rebasing: raw[offset..<(offset + rawBytes)])
+                guard let chunks = try? RegionWire.compress(slice, codec: codec, chunkRawBytes: RegionWire.hostChunkRawBytes) else {
+                    return nil
+                }
+                groups.append(RegionGroup(
+                    rects: rects,
+                    chunks: chunks,
+                    rawBytes: rawBytes,
+                    compBytes: chunks.reduce(0) { $0 + $1.comp.count }
+                ))
+                offset += rawBytes
+            }
+            return groups
+        }
+    }
+
+    private func refreshRects(width: Int, height: Int) -> [BlockRect] {
+        let blocksX = (width + RegionWire.blockSize - 1) / RegionWire.blockSize
+        let blocksY = (height + RegionWire.blockSize - 1) / RegionWire.blockSize
+        return (0..<blocksY).map { row in
+            let y = row * RegionWire.blockSize
+            return BlockRect(
+                colStart: 0,
+                colEnd: blocksX,
+                rowStart: row,
+                rowEnd: row + 1,
+                x: 0,
+                y: y,
+                width: width,
+                height: min(RegionWire.blockSize, height - y)
+            )
+        }
+    }
+
+    private func appendRegionSet(
+        ptsMicros: UInt64,
+        flags: UInt8,
+        rects: [BlockRect],
+        chunks: [RegionChunk],
+        rawBytes: Int,
+        compBytes: Int,
+        blocksL: Int,
+        blocksV: Int,
+        blocksS: Int,
+        diffUs: UInt64,
+        packUs: UInt64,
+        compUs: UInt64,
+        capUs: UInt64,
+        scPtsUs: UInt64,
+        encStartUs: UInt64,
+        started: Double
+    ) {
+        let payload = RegionWire.payload(
+            ptsMicros: ptsMicros,
+            flags: flags,
+            codec: regionCodec,
+            rects: rects.map(RegionRect.init),
+            chunks: chunks
+        )
+        var set = PendingSet(
+            kind: .region,
+            ptsMicros: ptsMicros,
+            mask: 1,
+            keyframe: false,
+            started: started,
+            scPtsUs: scPtsUs,
+            capUs: capUs,
+            encStartUs: encStartUs,
+            cutDoneUs: encStartUs,
+            keyReason: nil,
+            dirtyBlocks: nil,
+            cls: 0
+        )
+        set.region = PendingSet.RegionInfo(
+            refresh: flags & 0x01 != 0,
+            rectCount: rects.count,
+            blocksL: blocksL,
+            blocksV: blocksV,
+            blocksS: blocksS,
+            rawBytes: rawBytes,
+            compBytes: compBytes,
+            diffUs: diffUs,
+            packUs: packUs,
+            compUs: compUs
+        )
+        set.tiles[0] = (data: payload, keyframe: false)
+        pendingSets.append(set)
+    }
+
+    /// A whole-canvas refresh REGION: one rect per block row, flags bit 0, exempt from the budget.
+    private func sendRegionRefresh(
+        surface: IOSurface,
+        ptsMicros: UInt64,
+        capUs: UInt64,
+        scPtsUs: UInt64,
+        encStartUs: UInt64,
+        diffUs: UInt64,
+        started: Double
+    ) {
+        guard let gpu = regionGPU, let planner = regionPlanner else { return }
+        let canvas = regionCanvasSize()
+        let rects = refreshRects(width: canvas.width, height: canvas.height)
+        let packStart = hostUptimeMicros()
+        let raw = gpu.packAndCommit(surface, rects: rects, alsoCommit: [])
+        let packUs = hostUptimeMicros() - packStart
+        let compStart = hostUptimeMicros()
+        guard let group = compressRegionGroups([rects], raw: raw)?.first else {
+            requestRegionRefresh()
+            return
+        }
+        let compUs = hostUptimeMicros() - compStart
+        let all = gpu.fullMask()
+        appendRegionSet(
+            ptsMicros: ptsMicros,
+            flags: 0x01,
+            rects: rects,
+            chunks: group.chunks,
+            rawBytes: group.rawBytes,
+            compBytes: group.compBytes,
+            blocksL: regionCount(all),
+            blocksV: 0,
+            blocksS: 0,
+            diffUs: diffUs,
+            packUs: packUs,
+            compUs: compUs,
+            capUs: capUs,
+            scPtsUs: scPtsUs,
+            encStartUs: encStartUs,
+            started: started
+        )
+        planner.commit(lossless: all, video: regionEmptyMask())
+        needsRegionRefresh = false
+        flushReadySets()
+    }
+
+    private func handleRegionFrame(_ frame: LatestFrame) {
+        guard !stopped, regionsActive, let gpu = regionGPU, let planner = regionPlanner else { return }
+        lastBuffer = frame.buffer
+        lastPTS = frame.pts
+        lastCapUs = frame.capUs
+        lastScPtsUs = frame.scPtsUs
+        let started = CACurrentMediaTime()
+        let encStartUs = hostUptimeMicros()
+        let backlog = client.backlog()
+        if tabletBehind(.region) || pendingSets.count >= 3 || backlog.bytes > 1_500_000 {
+            skippedFrames += 1
+            if let telemetry, telemetry.isActive {
+                let reason = tabletBehind(.region) ? "tabletBehind" : (pendingSets.count >= 3 ? "pendingSets" : "backlog")
+                telemetry.emitLine("{\"t\":\"skip\",\"tsUs\":\(encStartUs),\"reason\":\"\(reason)\",\"count\":1,\"blFrames\":\(backlog.frames),\"blBytes\":\(backlog.bytes),\"pendingSets\":\(pendingSets.count)}")
+            }
+            return
+        }
+        guard let surface = regionSurface(frame.buffer) else {
+            if !regionsUnavailable {
+                regionsUnavailable = true
+                logMessage("regions off: the capture buffer is not IOSurface-backed")
+                needsRegionRefresh = false
+                teardownPipeline()
+                startPipeline()
+            }
+            return
+        }
+
+        var diffUs: UInt64 = 0
+        let changed: BlockMask
+        if needsRegionRefresh {
+            changed = gpu.fullMask()
+        } else {
+            let diffStart = hostUptimeMicros()
+            changed = gpu.changedBlocks(surface)
+            diffUs = hostUptimeMicros() - diffStart
+        }
+        if changed.isEmpty { return }
+
+        if needsRegionRefresh {
+            let pts = nextPts(frame.pts).micros
+            sendRegionRefresh(
+                surface: surface,
+                ptsMicros: pts,
+                capUs: frame.capUs,
+                scPtsUs: frame.scPtsUs,
+                encStartUs: encStartUs,
+                diffUs: diffUs,
+                started: started
+            )
+            return
+        }
+
+        let split = planner.observe(changed, nowUs: Int64(encStartUs))
+        let hotRects = split.hotNew.isEmpty ? [] : split.hotNew.mergedRects()
+        let coldRects = split.cold.isEmpty ? [] : split.cold.mergedRects()
+        let stickyRects = split.sticky.isEmpty ? [] : split.sticky.mergedRects()
+        let packedRects = hotRects + coldRects
+
+        let packStart = hostUptimeMicros()
+        let raw = gpu.packAndCommit(surface, rects: packedRects, alsoCommit: stickyRects)
+        let packUs = hostUptimeMicros() - packStart
+
+        var rectGroups: [[BlockRect]] = []
+        if !hotRects.isEmpty { rectGroups.append(hotRects) }
+        if !coldRects.isEmpty { rectGroups.append(coldRects) }
+        var groups: [RegionGroup] = []
+        var compUs: UInt64 = 0
+        if !rectGroups.isEmpty {
+            let compStart = hostUptimeMicros()
+            guard let compressed = compressRegionGroups(rectGroups, raw: raw) else {
+                requestRegionRefresh()
+                return
+            }
+            compUs = hostUptimeMicros() - compStart
+            groups = compressed
+        }
+        var groupIndex = 0
+        var hotGroup: RegionGroup?
+        var coldGroup: RegionGroup?
+        if !hotRects.isEmpty {
+            hotGroup = groups[groupIndex]
+            groupIndex += 1
+        }
+        if !coldRects.isEmpty { coldGroup = groups[groupIndex] }
+
+        let decision = planner.decide(
+            sticky: split.sticky,
+            hotNew: split.hotNew,
+            hotNewBytes: hotGroup?.compBytes ?? 0,
+            cold: split.cold,
+            coldBytes: coldGroup?.compBytes ?? 0
+        )
+        let regionPts = nextPts(frame.pts).micros
+
+        if !decision.lossless.isEmpty {
+            var firstHot: Int?
+            split.hotNew.forEachSetIndex { if firstHot == nil { firstHot = $0 } }
+            let includeHot = firstHot.map { decision.lossless.contains(index: $0) } ?? false
+            var rects: [BlockRect] = []
+            var chunks: [RegionChunk] = []
+            var rawBytes = 0
+            var compBytes = 0
+            if includeHot, let hotGroup {
+                rects += hotGroup.rects
+                chunks += hotGroup.chunks
+                rawBytes += hotGroup.rawBytes
+                compBytes += hotGroup.compBytes
+            }
+            if let coldGroup {
+                rects += coldGroup.rects
+                chunks += coldGroup.chunks
+                rawBytes += coldGroup.rawBytes
+                compBytes += coldGroup.compBytes
+            }
+            if !rects.isEmpty {
+                appendRegionSet(
+                    ptsMicros: regionPts,
+                    flags: 0,
+                    rects: rects,
+                    chunks: chunks,
+                    rawBytes: rawBytes,
+                    compBytes: compBytes,
+                    blocksL: regionCount(decision.lossless),
+                    blocksV: regionCount(decision.video),
+                    blocksS: 0,
+                    diffUs: diffUs,
+                    packUs: packUs,
+                    compUs: compUs,
+                    capUs: frame.capUs,
+                    scPtsUs: frame.scPtsUs,
+                    encStartUs: encStartUs,
+                    started: started
+                )
+            }
+        }
+
+        var videoSubmitted = false
+        if !decision.video.isEmpty {
+            videoSubmitted = handleScaledFrame(
+                frame.buffer,
+                pts: frame.pts,
+                scPtsUs: frame.scPtsUs,
+                capUs: frame.capUs,
+                dirty: frame.dirty,
+                unknownDirty: frame.unknownDirty,
+                rung: Self.regionVideoRung,
+                cls: 0,
+                explicitDirty: decision.video,
+                explicitPts: regionPts + 1
+            )
+            if !videoSubmitted { gpu.invalidate(blocks: decision.video) }
+        }
+        planner.commit(lossless: decision.lossless, video: videoSubmitted ? decision.video : regionEmptyMask())
+        flushReadySets()
+    }
+
+    private func startRegionSettleTimer() {
+        stopRegionSettleTimer()
+        guard regionsActive, !stopped else { return }
+        let generation = pipelineGeneration
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(25), repeating: .milliseconds(25), leeway: .milliseconds(5))
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.stopped, self.pipelineGeneration == generation else { return }
+            self.regionSettleTick()
+        }
+        timer.resume()
+        regionSettleTimer = timer
+    }
+
+    private func stopRegionSettleTimer() {
+        regionSettleTimer?.cancel()
+        regionSettleTimer = nil
+    }
+
+    private func regionSettleTick() {
+        guard !stopped, regionsActive, let gpu = regionGPU, let planner = regionPlanner,
+              let buffer = lastBuffer, let surface = regionSurface(buffer) else { return }
+        let started = CACurrentMediaTime()
+        if needsRegionRefresh {
+            guard CACurrentMediaTime() - regionRefreshRequestedAt >= 0.05 else { return }
+            let pts = nextPts(CMTime(value: Int64(hostUptimeMicros()), timescale: 1_000_000)).micros
+            sendRegionRefresh(
+                surface: surface,
+                ptsMicros: pts,
+                capUs: lastCapUs,
+                scPtsUs: lastScPtsUs,
+                encStartUs: hostUptimeMicros(),
+                diffUs: 0,
+                started: started
+            )
+            return
+        }
+        if tabletBehind(.region) || pendingSets.count >= 3 { return }
+        let due = planner.settleDue(nowUs: Int64(hostUptimeMicros()))
+        guard !due.isEmpty else { return }
+        let rects = due.mergedRects()
+        let packStart = hostUptimeMicros()
+        let raw = gpu.packAndCommit(surface, rects: rects, alsoCommit: [])
+        let packUs = hostUptimeMicros() - packStart
+        let compStart = hostUptimeMicros()
+        guard let group = compressRegionGroups([rects], raw: raw)?.first else {
+            requestRegionRefresh()
+            return
+        }
+        let compUs = hostUptimeMicros() - compStart
+        let pts = nextPts(CMTime(value: Int64(hostUptimeMicros()), timescale: 1_000_000)).micros
+        appendRegionSet(
+            ptsMicros: pts,
+            flags: 0,
+            rects: rects,
+            chunks: group.chunks,
+            rawBytes: group.rawBytes,
+            compBytes: group.compBytes,
+            blocksL: regionCount(due),
+            blocksV: 0,
+            blocksS: regionCount(due),
+            diffUs: 0,
+            packUs: packUs,
+            compUs: compUs,
+            capUs: lastCapUs,
+            scPtsUs: lastScPtsUs,
+            encStartUs: hostUptimeMicros(),
+            started: started
+        )
+        planner.commit(lossless: due, video: regionEmptyMask())
+        flushReadySets()
+    }
+
+    private func flushRegion(_ set: PendingSet) {
+        guard !stopped, let payload = set.tiles[0]?.data, let info = set.region else { return }
+        let ptsMicros = set.ptsMicros
+        let scPtsUs = set.scPtsUs
+        let capUs = set.capUs
+        let encStartUs = set.encStartUs
+        let encDoneUs = encStartUs &+ info.packUs &+ info.compUs
+        let sendCallback: ((UInt64, UInt64, Int) -> Void)?
+        if let telemetry, telemetry.isActive {
+            let bl = client.backlog()
+            telemetry.emitLine(
+                "{\"t\":\"region\",\"pts\":\(ptsMicros),\"capUs\":\(capUs),\"refresh\":\(info.refresh),\"rects\":\(info.rectCount),\"blocksL\":\(info.blocksL),\"blocksV\":\(info.blocksV),\"blocksS\":\(info.blocksS),\"rawBytes\":\(info.rawBytes),\"compBytes\":\(info.compBytes),\"diffUs\":\(info.diffUs),\"packUs\":\(info.packUs),\"compUs\":\(info.compUs),\"codec\":\"\(regionCodec.name)\"}"
+            )
+            sendCallback = { sendStartUs, sendDoneUs, wireBytes in
+                telemetry.emitLine(
+                    "{\"t\":\"sent\",\"pts\":\(ptsMicros),\"scPtsUs\":\(scPtsUs),\"capUs\":\(capUs),\"encStartUs\":\(encStartUs),\"cutDoneUs\":\(encStartUs),\"encDoneUs\":\(encDoneUs),\"sendStartUs\":\(sendStartUs),\"sendDoneUs\":\(sendDoneUs),\"bytes\":\(info.compBytes),\"wireBytes\":\(wireBytes),\"dirtyBytes\":0,\"mask\":1,\"key\":false,\"blFrames\":\(bl.frames),\"blBytes\":\(bl.bytes),\"rep\":\"r\",\"scaleUs\":0}"
+                )
+            }
+        } else {
+            sendCallback = nil
+        }
+        client.send(type: Wire.region, payload: payload, countAsFrame: true, onSendComplete: sendCallback)
+        let sentAtUs = Int64(hostUptimeMicros())
+        unackedSets.append(UnackedSet(
+            pts: set.ptsMicros,
+            sentAtUs: sentAtUs,
+            kind: .region,
+            unit: 1,
+            cls: set.cls,
+            bytes: info.compBytes,
+            encodeUs: Int64(info.packUs &+ info.compUs),
+            clean: false
+        ))
+        framesSent += 1
+        bytesSent += info.compBytes
+        encodeMsTotal += (CACurrentMediaTime() - set.started) * 1000
+        encodeCount += 1
     }
 
     /// Submits one scaled frame on the ordered send queue and encodes it off the session queue.
@@ -1535,10 +2126,17 @@ final class Session {
         dirtyBlocks: BlockMask?,
         keyReason: String?,
         cls: Int,
-        prime: Bool
+        prime: Bool,
+        explicitPts: UInt64? = nil
     ) -> Bool {
         guard hybridPlan != nil, rung >= 0, rung < scalers.count, rung < scaledEncoders.count else { return false }
-        let submitted = nextPts(pts)
+        let submitted: (cmTime: CMTime, micros: UInt64)
+        if let explicitPts {
+            submitted = (CMTime(value: Int64(explicitPts), timescale: 1_000_000), explicitPts)
+            lastSubmittedPtsMicros = max(lastSubmittedPtsMicros, explicitPts)
+        } else {
+            submitted = nextPts(pts)
+        }
         lastPTS = submitted.cmTime
         let now = CACurrentMediaTime()
         pendingSets.append(PendingSet(
@@ -1598,7 +2196,7 @@ final class Session {
     }
 
     private func primeScaled(_ buffer: CVPixelBuffer, pts: CMTime, scPtsUs: UInt64, capUs: UInt64) {
-        guard hasNative, !scalers.isEmpty, !scaledEncoders.isEmpty else { return }
+        guard hasNative || regionsActive, !scalers.isEmpty, !scaledEncoders.isEmpty else { return }
         submitScaled(
             buffer,
             pts: pts,
@@ -1686,7 +2284,7 @@ final class Session {
             untiledInFlight = max(0, untiledInFlight + delta)
         case .scaled:
             scaledInFlight = max(0, scaledInFlight + delta)
-        case .tiles:
+        case .tiles, .region:
             break
         }
     }
@@ -1782,6 +2380,11 @@ final class Session {
         ]
         if let plan = hybridPlan {
             config["hybrid"] = hybridConfigObject(plan)
+        }
+        if regionsActive {
+            config["tilesX"] = 1
+            config["tilesY"] = 1
+            config["regions"] = ["codec": regionCodec.name]
         }
         guard let payload = try? JSONSerialization.data(withJSONObject: config, options: [.sortedKeys, .withoutEscapingSlashes]) else { return }
         client.send(type: Wire.config, payload: payload)
@@ -2171,6 +2774,8 @@ final class Session {
                 flushScaled(first, rung: rung)
             case .native:
                 flushNative(first)
+            case .region:
+                flushRegion(first)
             }
         }
     }
@@ -2211,7 +2816,7 @@ final class Session {
             adjustInFlight(set.kind, delta: -1)
             switch set.kind {
             case .scaled: droppedScaled = true
-            case .tiles, .native: droppedNative = true
+            case .tiles, .native, .region: droppedNative = true
             }
         }
         let droppedCount = endIndex - startIndex
@@ -2656,7 +3261,12 @@ final class Session {
         untiledInFlight = 0
         scaledInFlight = 0
         tileStaleMask = 0
-        needsPrime = hasNative
+        needsPrime = hasNative || regionsActive
+        if regionsActive {
+            regionGPU?.invalidateReference()
+            regionPlanner?.reset()
+            requestRegionRefresh()
+        }
         if hybridPlan != nil {
             scaledNeedsKey = true
             scaledKeyReason = "restart"
@@ -2695,6 +3305,8 @@ final class Session {
     // MARK: - Idle refresh
 
     private func scheduleIdleRefresh(delayMs: Int = 150) {
+        // Regions replace stills, settle sets and idle refresh (spec §7).
+        if regionsActive { return }
         // The settle set belongs to the hybrid stream, not to the idle refresh (§7.4).
         scheduleSettle()
         guard settings.idleRefresh else { return }
@@ -2714,6 +3326,8 @@ final class Session {
     }
 
     private func sendIdleRefresh() {
+        // Regions replace idle refresh (spec §7).
+        if regionsActive { return }
         // The screen has been quiet for a moment: this is the picture the next change starts from.
         if !stopped, let buffer = lastBuffer {
             contentProbe?.refresh(buffer)
@@ -2833,6 +3447,8 @@ final class Session {
     // MARK: - Settle set
 
     private func scheduleSettle() {
+        // Regions have their own settle tick (spec §7).
+        if regionsActive { return }
         settleTimer?.cancel()
         guard hybridPlan != nil, hasNative, tiled, client.isLoopback else {
             settleTimer = nil
@@ -2854,6 +3470,8 @@ final class Session {
     }
 
     private func sendSettleSet() {
+        // Regions have their own settle tick (spec §7).
+        if regionsActive { return }
         guard !stopped, hybridPlan != nil, hasNative, tiled, client.isLoopback,
               tileStaleMask != 0, let buffer = lastBuffer, lastPTS.isValid,
               let cutter, case .scaled = lastFrameRep else { return }
@@ -2903,6 +3521,8 @@ final class Session {
     }
 
     private func startStillTimer() {
+        // Regions replace stills and their timers (spec §7).
+        if regionsActive { return }
         stopStillTimer()
         guard hello.supportsPngStills, settings.lossless else { return }
         let generation = pipelineGeneration
@@ -3085,6 +3705,8 @@ final class Session {
     private static let stillDrainInterval: DispatchTimeInterval = .milliseconds(4)
 
     private func startStillDrainTimer() {
+        // Regions never queue stills (spec §7).
+        if regionsActive { return }
         guard stillDrainTimer == nil, !stillQueue.isEmpty, !stopped else { return }
         let generation = pipelineGeneration
         let timer = DispatchSource.makeTimerSource(queue: queue)

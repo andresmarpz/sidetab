@@ -29,6 +29,7 @@ enum Wire {
     static let cursorShape: UInt8 = 0x8B
     static let cursorPosition: UInt8 = 0x8C
     static let scaledFrame: UInt8 = 0x8D
+    static let region: UInt8 = 0x8E
     static let hostHello: UInt8 = 0x90
     static let pairResult: UInt8 = 0x91
     static let hostConfirm: UInt8 = 0x92

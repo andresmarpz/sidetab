@@ -2,6 +2,9 @@
 //! and display settings. `cargo run -- --snap out.png` renders the connected look headlessly.
 
 #![forbid(unsafe_code)]
+// A release build is a GUI app on Windows: no console window opens beside it from the Start
+// menu. Debug builds keep the console for logs.
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 mod adb;
 mod engine;
@@ -261,6 +264,9 @@ where
 fn main() {
     rune::prewarm_gpu();
     rune::set_app_id("com.andresmarpz.sidetab");
+    // The icon embedded by build.rs (app/windows/sidetab.rc), for the title bar and taskbar.
+    #[cfg(target_os = "windows")]
+    rune::set_app_icon_resource(1);
     let spec = AppSpec::<State> {
         min_size: Some((480.0, 440.0)),
         scenes: SCENES,

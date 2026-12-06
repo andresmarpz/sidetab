@@ -310,11 +310,18 @@ impl Engine {
 }
 
 fn force_kill(pid: u32) {
-    let _ = if cfg!(target_os = "windows") {
-        Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).status()
-    } else {
-        Command::new("/bin/kill").arg("-9").arg(pid.to_string()).status()
-    };
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .creation_flags(0x0800_0000)
+            .status();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = Command::new("/bin/kill").arg("-9").arg(pid.to_string()).status();
+    }
 }
 
 /// The last lines of stderr for one engine run. A new run starts with an empty ring so the exit
@@ -499,6 +506,9 @@ fn cool_down(post: &Poster, reason: Option<String>, mut remaining: Duration, qui
 
 #[cfg(test)]
 mod tests {
+    // The process tests drive /bin/sh fakes; on Windows only the pure tests run.
+    #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
     use super::*;
     use rune::Waker;
     use std::path::Path;
@@ -676,6 +686,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // drives a /bin/sh fake
     fn a_fake_engine_reports_events_and_receives_configure_and_quit() {
         let script = fake_engine().expect("temp dir");
         let log = std::env::temp_dir().join("sidetab-engine-test.log");
@@ -725,6 +736,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // drives a /bin/sh fake
     fn the_engine_starts_with_a_data_dir_and_receives_the_pairing_commands() {
         let dir = unique("protocol-v2");
         let args = dir.join("args.log");
@@ -777,6 +789,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // drives a /bin/sh fake
     fn a_crash_loop_cools_down_for_the_window_then_resumes() {
         let dir = unique("cooling");
         let path = script(&dir, "exit 1\n");
@@ -802,6 +815,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // drives a /bin/sh fake
     fn the_exit_reason_comes_from_the_run_that_just_ended() {
         let dir = unique("stderr");
         let counter = dir.join("runs");

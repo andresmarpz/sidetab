@@ -12,21 +12,26 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use windows::core::{Interface, GUID, VARIANT};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
-    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
-    ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1,
+    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
+    D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
     D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+    DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::IDXGISurface;
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_LowDelayVBR,
@@ -38,12 +43,15 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFStartup, MFTEnumEx,
-    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    MFSampleExtension_CleanPoint, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-    MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+    MFT_REGISTER_TYPE_INFO, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, MFMediaType_Video,
+    MFNominalRange_16_235, MFSTARTUP_NOSOCKET, MFStartup, MFTEnumEx, MFVideoFormat_H264,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
+    MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, MFSampleExtension_CleanPoint,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE,
+    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+    MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
+    MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
+    MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
     METransformHaveOutput, METransformNeedInput,
 };
 use windows::Win32::System::Com::{
@@ -53,6 +61,7 @@ use windows::Win32::System::Com::{
 
 use crate::color::{bgra_region_to_nv12, bgra_to_nv12, resize_bgra};
 use crate::h264::AnnexBNormalizer;
+use crate::perf;
 use crate::platform::{EncodedSample, EncoderConfig, FrameSurface, GpuBgraFrame, VideoEncoder};
 use crate::slog;
 
@@ -70,11 +79,21 @@ const CODECAPI_AV_ENC_MPV_GOP_SIZE: GUID = GUID::from_u128(0x95f31b26_95a4_41aa_
 const CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME: GUID =
     GUID::from_u128(0x398c1b98_8353_475a_9ef2_8f265d260345);
 const CODECAPI_AV_ENC_VIDEO_MAX_QP: GUID = GUID::from_u128(0xaa50c3e2_b207_402b_9557_74b9232320d1);
+const CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED: GUID =
+    GUID::from_u128(0x98332df8_03cd_476b_89fa_3f9e442dec9f);
 const CODECAPI_AV_ENC_H264_CABAC_ENABLE: GUID =
     GUID::from_u128(0xee6cad62_d305_4248_a50e_e1b255f7caf8);
 
 static MF_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 static LOGGED_MAX_QP_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+static LOGGED_CODEC_API: AtomicBool = AtomicBool::new(false);
+
+fn ok_str(r: &windows::core::Result<()>) -> String {
+    match r {
+        Ok(()) => "ok".to_string(),
+        Err(e) => format!("rejected({:#x})", e.code().0),
+    }
+}
 
 fn ensure_mf_started() -> Result<(), String> {
     unsafe {
@@ -138,6 +157,36 @@ impl GpuNv12Converter {
             .map_err(|e| format!("CreateVideoProcessorEnumerator failed: {}", e))?;
         let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0) }
             .map_err(|e| format!("CreateVideoProcessor failed: {}", e))?;
+
+        // Configure explicit Full-range sRGB/BT.709 RGB input -> Studio-range BT.709 NV12 output,
+        // matching color.rs and H.264 BT.709 VUI so video matches lossless PNG stills accurately.
+        if let Ok(vc1) = video_context.cast::<ID3D11VideoContext1>() {
+            unsafe {
+                vc1.VideoProcessorSetStreamColorSpace1(
+                    &processor,
+                    0,
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                );
+                vc1.VideoProcessorSetOutputColorSpace1(
+                    &processor,
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                );
+            }
+        } else {
+            // Fallback D3D11.0 color space bitfield:
+            // Stream: RGB_Range=0 (full 0..255), YCbCr_Matrix=1 (BT.709), Nominal_Range=2 (0..255)
+            // Output: RGB_Range=0, YCbCr_Matrix=1 (BT.709), Nominal_Range=1 (16..235)
+            let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: (1 << 2) | (2 << 5),
+            };
+            let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                _bitfield: (1 << 2) | (1 << 5),
+            };
+            unsafe {
+                video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
+                video_context.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
+            }
+        }
 
         let nv12_desc = D3D11_TEXTURE2D_DESC {
             Width: dst_w,
@@ -219,12 +268,12 @@ impl GpuNv12Converter {
             right: self.dst_w as i32,
             bottom: self.dst_h as i32,
         };
-        let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+        let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
             pInputSurface: std::mem::ManuallyDrop::new(Some(input_view)),
             ..Default::default()
-        };
-        unsafe {
+        }];
+        let res = unsafe {
             self.video_context
                 .VideoProcessorSetStreamSourceRect(&self.processor, 0, true, Some(&src_rect));
             self.video_context
@@ -233,9 +282,11 @@ impl GpuNv12Converter {
                 .VideoProcessorSetOutputTargetRect(&self.processor, true, Some(&dst_rect));
             let res = self
                 .video_context
-                .VideoProcessorBlt(&self.processor, &self.output_view, 0, &[stream]);
-            res.map_err(|e| format!("VideoProcessorBlt failed: {}", e))?;
-        }
+                .VideoProcessorBlt(&self.processor, &self.output_view, 0, &streams);
+            std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
+            res
+        };
+        res.map_err(|e| format!("VideoProcessorBlt failed: {}", e))?;
         Ok(self.nv12_tex.clone())
     }
 
@@ -829,9 +880,11 @@ impl VideoEncoder for MfH264Encoder {
         force_keyframe: bool,
         high_quality: bool,
     ) -> Result<Option<EncodedSample>, String> {
+        let vp_start = Instant::now();
         let sample =
             self.build_input_sample(surface, stream_width, stream_height, crop, pts_micros)?;
         self.apply_per_frame_codec_api(force_keyframe, high_quality);
+        perf::record_tile("vp", vp_start.elapsed());
 
         if self.is_async {
             let gen = self
@@ -841,6 +894,7 @@ impl VideoEncoder for MfH264Encoder {
                 .clone();
 
             // Wait until the async MFT asks for input (draining any pending output along the way).
+            let wait_start = Instant::now();
             while self.pending_need_input == 0 {
                 let ev = unsafe { gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)) }
                     .map_err(|e| format!("async MFT GetEvent failed: {}", e))?;
@@ -852,7 +906,9 @@ impl VideoEncoder for MfH264Encoder {
                     let _ = self.pull_one_output(pts_micros)?;
                 }
             }
+            perf::record_tile("wait_in", wait_start.elapsed());
             self.pending_need_input -= 1;
+            let mft_start = Instant::now();
             unsafe { self.transform.ProcessInput(self.input_stream_id, &sample, 0) }
                 .map_err(|e| format!("async ProcessInput failed: {}", e))?;
 
@@ -866,18 +922,22 @@ impl VideoEncoder for MfH264Encoder {
                     self.pending_need_input += 1;
                 } else if et == METransformHaveOutput.0 as u32 {
                     if let Some(out) = self.pull_one_output(pts_micros)? {
+                        perf::record_tile("mft", mft_start.elapsed());
                         return Ok(Some(out));
                     }
                 }
             }
+            perf::record_tile("mft_noout", mft_start.elapsed());
             Ok(None)
         } else {
+            let mft_start = Instant::now();
             unsafe { self.transform.ProcessInput(self.input_stream_id, &sample, 0) }
                 .map_err(|e| format!("ProcessInput failed: {}", e))?;
             let mut latest = None;
             while let Some(out) = self.pull_one_output(pts_micros)? {
                 latest = Some(out);
             }
+            perf::record_tile("mft", mft_start.elapsed());
             Ok(latest)
         }
     }
@@ -910,6 +970,10 @@ fn make_h264_output_type(
         mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
             .map_err(|e| format!("SetUINT64(par): {}", e))?;
         let _ = mt.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
     }
     Ok(mt)
 }
@@ -929,6 +993,10 @@ fn make_nv12_input_type(width: u32, height: u32, fps: u32) -> Result<IMFMediaTyp
             .map_err(|e| format!("SetUINT64(fps): {}", e))?;
         mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))
             .map_err(|e| format!("SetUINT64(par): {}", e))?;
+        let _ = mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+        let _ = mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
     }
     Ok(mt)
 }
@@ -936,15 +1004,14 @@ fn make_nv12_input_type(width: u32, height: u32, fps: u32) -> Result<IMFMediaTyp
 fn set_codec_api_pre(api: &ICodecAPI, config: EncoderConfig, bitrate_bps: u32) {
     unsafe {
         let _ = api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &VARIANT::from(true));
-        let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, &VARIANT::from(0u32));
-        if api
-            .SetValue(
-                &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
-                &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
-            )
-            .is_err()
-        {
-            let _ = api.SetValue(
+        let bframes =
+            api.SetValue(&CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, &VARIANT::from(0u32));
+        let mut rc = api.SetValue(
+            &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
+            &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
+        );
+        if rc.is_err() {
+            rc = api.SetValue(
                 &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
                 &VARIANT::from(eAVEncCommonRateControlMode_LowDelayVBR.0 as u32),
             );
@@ -959,6 +1026,20 @@ fn set_codec_api_pre(api: &ICodecAPI, config: EncoderConfig, bitrate_bps: u32) {
             &VARIANT::from(config.fps.max(1).saturating_mul(30)),
         );
         let _ = api.SetValue(&CODECAPI_AV_ENC_H264_CABAC_ENABLE, &VARIANT::from(true));
+        // 0 = fastest preset. NVENC's default preset needed ~60% of the engine for four
+        // 1200x800 tiles at ~45 fps on real desktop content; the fastest preset roughly halves
+        // per-tile encode time (scroll set.encode 16 -> 9 ms p50) at the same bitrate.
+        let qvs = api.SetValue(&CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, &VARIANT::from(0u32));
+        let low_latency = api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &VARIANT::from(true));
+        if !LOGGED_CODEC_API.swap(true, Ordering::Relaxed) {
+            slog!(
+                "[encoder] codec api: lowLatency={} qualityVsSpeed=0 {} cbr={} bframes=0 {}",
+                ok_str(&low_latency),
+                ok_str(&qvs),
+                ok_str(&rc),
+                ok_str(&bframes)
+            );
+        }
     }
 }
 

@@ -34,10 +34,17 @@ pub enum SessionNotification {
     },
 }
 
+/// Tiled sets allowed unacknowledged before captures wait (same value as the Mac engine).
+const MAX_UNACKED_SETS: usize = 4;
+/// An unacknowledged set older than this was lost or dropped; stop waiting for it.
+const UNACKED_TIMEOUT: Duration = Duration::from_millis(500);
+
 enum SessionCmd {
     WakeFrame,
     Reconfigure(Settings),
     KeyframeRequest,
+    /// PRESENTED_ACK: the tablet showed the set with this pts (and everything before it).
+    PresentedAck(u64),
     FrameEncoded {
         generation: u64,
         pts_micros: u64,
@@ -117,6 +124,8 @@ struct LatestFrameSlot {
     generation: u64,
     frame: Option<CapturedFrame>,
     coalesced_skipped: u32,
+    /// When the frame currently in `frame` was captured (for the `slot` / `set.e2e` stages).
+    captured_at: Option<Instant>,
 }
 
 struct PendingSet {
@@ -124,6 +133,7 @@ struct PendingSet {
     mask: u8,
     keyframe: bool,
     started: Instant,
+    captured_at: Option<Instant>,
     dirty_blocks: Option<BlockMask>,
     tiles: BTreeMap<usize, (Vec<u8>, bool)>,
 }
@@ -301,6 +311,11 @@ impl Session {
             msg::KEYFRAME_REQUEST => {
                 let _ = self.cmd_tx.send(SessionCmd::KeyframeRequest);
             }
+            msg::PRESENTED_ACK => {
+                if let Some(pts) = wire::parse_presented_ack(payload) {
+                    let _ = self.cmd_tx.send(SessionCmd::PresentedAck(pts));
+                }
+            }
             _ => {}
         }
     }
@@ -362,11 +377,17 @@ struct SessionWorker {
     logged_still_error: bool,
 
     pending_sets: VecDeque<PendingSet>,
+    /// Tiled sets sent but not yet acknowledged as shown (PRESENTED_ACK), with send time.
+    unacked_sets: VecDeque<(u64, Instant)>,
+    /// True once the tablet has sent an ACK; older tablets never do and are not paced.
+    acks_seen: bool,
     untiled_in_flight: usize,
     untiled_encode_starts: HashMap<u64, Instant>,
 
     last_surface: Option<FrameSurface>,
     last_pts_micros: Option<u64>,
+    /// Capture instant of the frame being dispatched right now (consumed by `dispatch_tiles`).
+    current_captured_at: Option<Instant>,
     last_submitted_pts_micros: u64,
     frame_sequence: u64,
     idle_sent: bool,
@@ -380,6 +401,12 @@ struct SessionWorker {
     next_still_at: Option<Instant>,
     idle_refresh_at: Option<(Instant, u64)>,
     congestion_retry_at: Option<Instant>,
+    /// Frame pacing (token bucket, see `pace_admit`): tokens and when they were last refilled.
+    pace_tokens: f64,
+    pace_refilled_at: Instant,
+    pace_wake_at: Option<Instant>,
+    #[cfg(windows)]
+    _timer_res: Option<crate::win::HighResTimer>,
 
     frames_sent: u32,
     bytes_sent: usize,
@@ -430,6 +457,7 @@ impl SessionWorker {
                 generation: 0,
                 frame: None,
                 coalesced_skipped: 0,
+                captured_at: None,
             })),
             capture: None,
             encoders: None,
@@ -444,10 +472,13 @@ impl SessionWorker {
             still_in_flight: false,
             logged_still_error: false,
             pending_sets: VecDeque::new(),
+            unacked_sets: VecDeque::new(),
+            acks_seen: false,
             untiled_in_flight: 0,
             untiled_encode_starts: HashMap::new(),
             last_surface: None,
             last_pts_micros: None,
+            current_captured_at: None,
             last_submitted_pts_micros: 0,
             frame_sequence: 0,
             idle_sent: false,
@@ -460,6 +491,11 @@ impl SessionWorker {
             next_still_at: None,
             idle_refresh_at: None,
             congestion_retry_at: None,
+            pace_tokens: PACE_BURST,
+            pace_refilled_at: now,
+            pace_wake_at: None,
+            #[cfg(windows)]
+            _timer_res: None,
             frames_sent: 0,
             bytes_sent: 0,
             skipped_frames: 0,
@@ -518,6 +554,11 @@ impl SessionWorker {
                 nearest = t;
             }
         }
+        if let Some(t) = self.pace_wake_at {
+            if t < nearest {
+                nearest = t;
+            }
+        }
         nearest
             .saturating_duration_since(now)
             .min(Duration::from_millis(50))
@@ -525,6 +566,13 @@ impl SessionWorker {
 
     fn fire_timers(&mut self) {
         let now = Instant::now();
+        if let Some(t) = self.pace_wake_at {
+            if now >= t {
+                self.pace_wake_at = None;
+                crate::perf::record("pace.late", now - t);
+                self.drain_latest_frame();
+            }
+        }
         if let Some(t) = self.congestion_retry_at {
             if now >= t {
                 self.congestion_retry_at = None;
@@ -559,6 +607,7 @@ impl SessionWorker {
                 self.force_keyframe = true;
                 self.send_immediate_keyframe_if_possible();
             }
+            SessionCmd::PresentedAck(pts) => self.record_ack(pts),
             SessionCmd::FrameEncoded {
                 generation,
                 pts_micros,
@@ -756,12 +805,16 @@ impl SessionWorker {
         self.force_keyframe = true;
         self.last_full_set_at = Instant::now();
 
-        // Send CONFIG (protocol: 2) before any FRAME / TILE.
+        // Send CONFIG before any FRAME / TILE.
         let cfg = wire::config_payload(&mode, fps, &self.host_name);
         self.client.send(msg::CONFIG, cfg);
 
         // Start capture thread.
         self.start_capture_thread(capture_source, generation);
+        #[cfg(windows)]
+        {
+            self._timer_res = Some(crate::win::HighResTimer::new());
+        }
 
         if self.hello.supports_png_stills && self.settings.lossless {
             self.next_still_at = Some(Instant::now() + Duration::from_millis(50));
@@ -818,7 +871,9 @@ impl SessionWorker {
             .spawn(move || {
                 while !stop_clone.load(Ordering::Relaxed) {
                     while let Ok(req) = still_req_rx.try_recv() {
+                        let still_start = Instant::now();
                         let res = source.capture_still(req.stream_width, req.stream_height);
+                        crate::perf::since("cap.still", still_start);
                         let _ = req.reply.send(res);
                     }
                     match source.next_frame(20) {
@@ -829,6 +884,7 @@ impl SessionWorker {
                                 if slot.generation != generation {
                                     break;
                                 }
+                                slot.captured_at = Some(Instant::now());
                                 if let Some(mut existing) = slot.frame.take() {
                                     slot.coalesced_skipped += 1;
                                     let unknown = existing.unknown_dirty
@@ -847,7 +903,9 @@ impl SessionWorker {
                                         dirty: merged,
                                         unknown_dirty: unknown,
                                     });
-                                    should_wake = false;
+                                    // Wake anyway: a frame held back by pacing should go out as
+                                    // soon as a token is free, and this one is fresher.
+                                    should_wake = true;
                                 } else {
                                     let unknown = frame.unknown_dirty || frame.dirty.is_empty();
                                     slot.frame = Some(CapturedFrame {
@@ -889,6 +947,7 @@ impl SessionWorker {
         self.still_gen = self.still_gen.wrapping_add(1);
         self.idle_refresh_at = None;
         self.congestion_retry_at = None;
+        self.pace_wake_at = None;
         self.next_still_at = None;
         self.still_in_flight = false;
         self.still_tracker = None;
@@ -910,6 +969,7 @@ impl SessionWorker {
         }
         self.tile_grid = None;
         self.pending_sets.clear();
+        self.unacked_sets.clear();
         self.untiled_in_flight = 0;
         self.untiled_encode_starts.clear();
         self.last_surface = None;
@@ -923,6 +983,10 @@ impl SessionWorker {
 
         self.display.deactivate();
         self.active_geom = None;
+        #[cfg(windows)]
+        {
+            self._timer_res = None;
+        }
     }
 
     fn reconfigure(&mut self, new_settings: Settings) {
@@ -1011,14 +1075,52 @@ impl SessionWorker {
         }
     }
 
+    /// Frame pacing. DWM can hand the duplication frames much faster than the virtual
+    /// monitor's mode (~120/s on a 60 Hz VDD next to a 144 Hz primary), but CONFIG promises
+    /// `stream_fps` and the tablet's `maxFps` is what it can decode across all tiles.
+    ///
+    /// A token bucket (rate slightly above `stream_fps`, burst of 2) rather than a minimum
+    /// interval: a 60 Hz source delivers frames in uneven pairs, and a minimum interval held
+    /// ~30% of them for up to 11 ms. Returns `None` to dispatch now, or when to retry.
+    fn pace_admit(&mut self, now: Instant) -> Option<Instant> {
+        let rate = self.stream_fps.max(1) as f64 * 1.02;
+        let elapsed = now.saturating_duration_since(self.pace_refilled_at).as_secs_f64();
+        self.pace_tokens = (self.pace_tokens + elapsed * rate).min(PACE_BURST);
+        self.pace_refilled_at = now;
+        if self.pace_tokens >= 1.0 {
+            self.pace_tokens -= 1.0;
+            return None;
+        }
+        Some(now + Duration::from_secs_f64((1.0 - self.pace_tokens) / rate))
+    }
+
     fn drain_latest_frame(&mut self) {
-        let (frame, dropped) = {
+        let now = Instant::now();
+        if !self.has_pending_latest_frame() {
+            return;
+        }
+        if let Some(token_at) = self.pace_admit(now) {
+            // Over the stream rate: leave the frame in the latest-frame slot (newer captures
+            // coalesce into it, dirty rects merged). Normally the next capture arrives after the
+            // token is due and is dispatched fresh on arrival; the timer, half a frame late, only
+            // flushes the held frame if the source went quiet. Firing exactly at the token time
+            // shipped a frame ~8 ms old from a 120 Hz source every time.
+            let grace = Duration::from_secs_f64(0.5 / self.stream_fps.max(1) as f64);
+            self.pace_wake_at = Some(token_at + grace);
+            return;
+        }
+        self.pace_wake_at = None;
+        let (frame, dropped, captured_at) = {
             let mut slot = self.latest_slot.lock().unwrap_or_else(|e| e.into_inner());
             let f = slot.frame.take();
             let d = slot.coalesced_skipped;
             slot.coalesced_skipped = 0;
-            (f, d)
+            (f, d, slot.captured_at.take())
         };
+        if let (Some(_), Some(at)) = (frame.as_ref(), captured_at) {
+            crate::perf::since("slot", at);
+            self.current_captured_at = Some(at);
+        }
         self.skipped_frames += dropped;
         let Some(frame) = frame else {
             return;
@@ -1129,7 +1231,7 @@ impl SessionWorker {
             return;
         }
         self.drop_stalled_sets();
-        if self.pending_sets.len() >= 2 {
+        if self.pending_sets.len() >= 2 || self.tablet_behind(Instant::now()) {
             self.skipped_frames += 1;
             self.pending_dirty_mask |= dirty_mask;
             self.deferred_frame_pending = true;
@@ -1191,6 +1293,7 @@ impl SessionWorker {
             mask,
             keyframe,
             started: Instant::now(),
+            captured_at: self.current_captured_at.take(),
             dirty_blocks,
             tiles: BTreeMap::new(),
         });
@@ -1286,10 +1389,16 @@ impl SessionWorker {
         }
         let extra = dirty_bytes.as_ref().map(|d| d.len()).unwrap_or(0);
         self.client.send_tiles(payloads, dirty_bytes);
+        self.unacked_sets.push_back((set.pts_micros, Instant::now()));
         self.has_sent_video_frame = true;
         self.frames_sent += 1;
         self.bytes_sent += bytes + extra;
-        self.encode_ms_total += set.started.elapsed().as_secs_f64() * 1000.0;
+        let set_ms = set.started.elapsed().as_secs_f64() * 1000.0;
+        crate::perf::record_ms("set.encode", set_ms);
+        if let Some(at) = set.captured_at {
+            crate::perf::since("set.e2e", at);
+        }
+        self.encode_ms_total += set_ms;
         self.encode_count += 1;
     }
 
@@ -1446,6 +1555,38 @@ impl SessionWorker {
         }
     }
 
+    /// Presentation pacing (docs/protocol.md "Pacing on presentation"): once the tablet acks,
+    /// keep at most `MAX_UNACKED_SETS` tiled sets between the socket and its screen. Past that,
+    /// captures wait and the newest one goes when an ACK frees a slot. At 60 fps the tablet
+    /// decodes a 4-tile set with almost no slack, so a Wi-Fi burst otherwise leaves a decoder
+    /// backlog that never drains. Keyframe requests are not gated.
+    fn tablet_behind(&mut self, now: Instant) -> bool {
+        if !self.acks_seen {
+            return false;
+        }
+        while let Some(&(_, sent_at)) = self.unacked_sets.front() {
+            if now.duration_since(sent_at) > UNACKED_TIMEOUT {
+                self.unacked_sets.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.unacked_sets.len() >= MAX_UNACKED_SETS
+    }
+
+    fn record_ack(&mut self, pts: u64) {
+        self.acks_seen = true;
+        self.unacked_sets.retain(|&(p, _)| p > pts);
+        if self.deferred_frame_pending
+            && !self.force_keyframe
+            && self.congestion_retry_at.is_some()
+            && !self.tablet_behind(Instant::now())
+        {
+            self.congestion_retry_at = None;
+            self.run_congestion_retry();
+        }
+    }
+
     fn schedule_congestion_retry(&mut self) {
         if self.congestion_retry_at.is_none() && !self.stopped {
             self.congestion_retry_at = Some(Instant::now() + Duration::from_millis(25));
@@ -1473,7 +1614,7 @@ impl SessionWorker {
             let Some(grid) = self.tile_grid else {
                 return;
             };
-            if self.pending_sets.len() >= 2 {
+            if self.pending_sets.len() >= 2 || self.tablet_behind(Instant::now()) {
                 self.schedule_congestion_retry();
                 return;
             }
@@ -1670,7 +1811,7 @@ impl SessionWorker {
         }
         if self.has_pending_latest_frame() {
             self.drain_latest_frame();
-            if self.stopped || self.deferred_frame_pending {
+            if self.stopped || self.deferred_frame_pending || self.has_pending_latest_frame() {
                 return;
             }
         }
@@ -1705,11 +1846,43 @@ impl SessionWorker {
         let stream_h = self.stream_mode.height_px;
         let still_req_tx = cap.still_req_tx.clone();
         let worker_tx = self.self_tx.clone();
+        // Read stills straight from the last dispatched GPU frame on the still thread when we can
+        // (no capture-thread stall); otherwise ask the capture thread (fake source, CPU frames).
+        #[cfg(windows)]
+        let gpu_frame = match self.last_surface.as_ref() {
+            Some(FrameSurface::GpuBgra(g)) if g.shared_handle != 0 => Some(Arc::clone(g)),
+            _ => None,
+        };
         self.still_in_flight = true;
 
         let _ = thread::Builder::new()
             .name("still-encode".into())
             .spawn(move || {
+                #[cfg(windows)]
+                if let Some(frame) = gpu_frame {
+                    let start = Instant::now();
+                    let res = crate::win::capture::read_frame_bgra(&frame, stream_w, stream_h);
+                    drop(frame);
+                    crate::perf::since("still.read", start);
+                    let cmd = match res {
+                        Ok(img) => SessionCmd::StillEncoded {
+                            generation,
+                            still_gen,
+                            pts_micros: still_pts,
+                            snapshot_epoch,
+                            encoded: encode_pngs_from_bgra(
+                                &img.data, img.stride, img.width, img.height, &rects,
+                            ),
+                        },
+                        Err(error) => SessionCmd::StillFailed {
+                            generation,
+                            still_gen,
+                            error,
+                        },
+                    };
+                    let _ = worker_tx.send(cmd);
+                    return;
+                }
                 let (reply_tx, reply_rx) = mpsc::channel();
                 if still_req_tx
                     .send(StillCaptureReq {
@@ -1818,6 +1991,16 @@ impl SessionWorker {
         let ping_ts = self.client.now_micros().to_be_bytes().to_vec();
         self.client.send(msg::HOST_PING, ping_ts);
 
+        if let Some(line) = crate::perf::drain_line() {
+            slog!(
+                "[perf] fps={} skipped={} inflight={} {}",
+                self.frames_sent,
+                self.skipped_frames,
+                self.pending_sets.len(),
+                line
+            );
+        }
+
         let encode_ms = if self.encode_count > 0 {
             self.encode_ms_total / self.encode_count as f64
         } else {
@@ -1912,6 +2095,7 @@ fn spawn_encoder_thread(
     let handle = thread::Builder::new()
         .name(format!("encoder-{}", tile_index))
         .spawn(move || {
+            crate::perf::set_thread_tile(tile_index);
             #[cfg(windows)]
             let encoder_res = factory.create_encoder(config, d3d_device);
             #[cfg(not(windows))]
@@ -1929,7 +2113,8 @@ fn spawn_encoder_thread(
             };
 
             while let Ok(job) = job_rx.recv() {
-                match encoder.encode(
+                let encode_start = Instant::now();
+                let result = encoder.encode(
                     &job.surface,
                     job.stream_width,
                     job.stream_height,
@@ -1937,7 +2122,9 @@ fn spawn_encoder_thread(
                     job.pts_micros,
                     job.force_keyframe,
                     job.high_quality,
-                ) {
+                );
+                crate::perf::record_tile("total", encode_start.elapsed());
+                match result {
                     Ok(Some(sample)) => {
                         let cmd = if tiled {
                             SessionCmd::TileEncoded {
@@ -2005,6 +2192,9 @@ fn spawn_encoder_thread(
         }
     }
 }
+
+/// Frame pacing burst size (frames), see `SessionWorker::pace_admit`.
+const PACE_BURST: f64 = 2.0;
 
 fn round1(value: f64) -> f64 {
     (value * 10.0).round() / 10.0

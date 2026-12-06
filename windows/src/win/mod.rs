@@ -32,6 +32,36 @@ use crate::platform::{
 };
 use crate::slog;
 
+/// Raises the system timer resolution to 1 ms while alive (`timeBeginPeriod(1)`).
+///
+/// The session worker paces frames and fires its timers with `recv_timeout`; at the default
+/// 15.6 ms tick a paced frame could sit an extra frame interval (measured: pace overshoot p95
+/// 15.6 ms). Held only while a stream pipeline is running.
+pub struct HighResTimer;
+
+impl HighResTimer {
+    pub fn new() -> Self {
+        unsafe {
+            windows::Win32::Media::timeBeginPeriod(1);
+        }
+        HighResTimer
+    }
+}
+
+impl Default for HighResTimer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        unsafe {
+            windows::Win32::Media::timeEndPeriod(1);
+        }
+    }
+}
+
 static SHUTDOWN_FLAG: OnceLock<std::sync::Arc<AtomicBool>> = OnceLock::new();
 
 pub fn init_process_dpi_awareness() {

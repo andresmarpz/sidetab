@@ -1321,3 +1321,114 @@ fn control_stdio_binary_emits_v3_startup_events_and_exits_cleanly() {
     assert!(status.success(), "engine must exit 0 on quit");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Main's tablet (cursor opt-in, PRESENTED telemetry, PRESENTED_ACK) against this engine:
+/// new client messages are ignored without dropping the link, the host never sends the
+/// cursor messages it doesn't implement, and tiled sets are paced on acks.
+#[test]
+fn new_client_messages_ignored_and_sets_paced_on_acks() {
+    let dir = temp_dir("acks");
+    let (port, ctrl_tx, rx, handle) = spawn_test_engine(dir.clone(), false);
+
+    let mut c = TestClient::connect(port, "TabAcks");
+    c.pair_usb(&rx, &ctrl_tx);
+    let hello = json!({
+        "protocol": 3, "device": "TabAcks", "widthPx": 1280, "heightPx": 800,
+        "densityDpi": 240, "maxFps": 60, "active": true,
+        "stills": ["png"], "cursor": ["png"],
+        "modes": [{"widthPx": 1280, "heightPx": 800, "maxFps": 60, "tilesX": 2, "tilesY": 2}]
+    });
+    c.send_enc(msg::HELLO, hello.to_string().as_bytes());
+    let (t, p) = c.recv_enc().expect("CONFIG");
+    assert_eq!(t, msg::CONFIG);
+    let cfg: Value = serde_json::from_slice(&p).unwrap();
+    assert_eq!(cfg["acks"], json!(true));
+
+    c.stream
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+
+    // Reads for `dur`, returning the pts of each complete tile set (first tile of a pts).
+    // Fails on host messages this engine must never send.
+    fn read_sets(c: &mut TestClient, dur: Duration, mut ack: impl FnMut(&mut TestClient, u64)) -> Vec<u64> {
+        let start = Instant::now();
+        let mut sets = Vec::new();
+        let mut last_pts = None;
+        while start.elapsed() < dur {
+            let (t, p) = match c.recv_enc() {
+                Ok(v) => v,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                Err(e) => panic!("connection dropped: {}", e),
+            };
+            assert!(
+                !(0x8A..=0x8C).contains(&t),
+                "host sent 0x{:02x} (telemetry/cursor) it does not implement",
+                t
+            );
+            assert_ne!(t, msg::BYE, "host closed the connection");
+            if t == msg::TILE {
+                let pts = u64::from_be_bytes(p[0..8].try_into().unwrap());
+                if last_pts != Some(pts) {
+                    last_pts = Some(pts);
+                    sets.push(pts);
+                    ack(c, pts);
+                }
+            }
+        }
+        sets
+    }
+
+    // Unknown and telemetry messages mid-stream must not drop the connection.
+    let mut presented = Vec::with_capacity(52);
+    presented.extend_from_slice(&1u64.to_be_bytes());
+    presented.extend_from_slice(&[0u8; 44]);
+    c.send_enc(msg::PRESENTED, &presented);
+    c.send_enc(0x0B, b"future client message");
+    c.send_enc(0x7F, b"");
+    c.send_enc(msg::PRESENTED_ACK, &[1, 2, 3]); // short: ignored
+
+    // Before any ACK the host doesn't pace (older tablets never ack).
+    let warm = read_sets(&mut c, Duration::from_millis(800), |_, _| {});
+    assert!(warm.len() >= 8, "stream before acks: {} sets", warm.len());
+
+    // Ack the newest set, then go silent: at most 4 unacked sets (plus up to 2 already
+    // encoding) may go out before the 0.5 s timeout.
+    c.send_enc(msg::PRESENTED_ACK, &warm.last().unwrap().to_be_bytes());
+    let held = read_sets(&mut c, Duration::from_millis(400), |_, _| {});
+    assert!(held.len() <= 6, "host ignored ack pacing: {} sets in 400 ms", held.len());
+
+    // Unacked sets expire after 0.5 s, so the stream resumes even with no ACKs.
+    let resumed = read_sets(&mut c, Duration::from_millis(700), |_, _| {});
+    assert!(!resumed.is_empty(), "stream did not resume after the unacked timeout");
+
+    // Acking every set as the tablet does keeps the stream at full rate.
+    let acked = read_sets(&mut c, Duration::from_millis(1000), |c, pts| {
+        c.send_enc(msg::PRESENTED_ACK, &pts.to_be_bytes());
+        c.send_enc(msg::PRESENTED, &presented);
+    });
+    assert!(acked.len() >= 15, "acked stream too slow: {} sets in 1 s", acked.len());
+
+    // Still alive: PING answered.
+    c.send_enc(msg::PING, &42u64.to_be_bytes());
+    let start = Instant::now();
+    let mut ponged = false;
+    while start.elapsed() < Duration::from_secs(2) && !ponged {
+        match c.recv_enc() {
+            Ok((t, p)) => ponged = t == msg::HOST_PONG && p == 42u64.to_be_bytes(),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e) => panic!("connection dropped: {}", e),
+        }
+    }
+    assert!(ponged, "no HOST_PONG after new client messages");
+
+    drop(c);
+    shutdown(&ctrl_tx, handle);
+    let _ = std::fs::remove_dir_all(&dir);
+}

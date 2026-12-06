@@ -60,6 +60,8 @@ Windows can only add a real monitor through an **Indirect Display Driver** (IDD)
 - Handle `DXGI_ERROR_ACCESS_LOST` (mode changes, UAC secure desktop, lock screen) by recreating duplication.
   - During the secure desktop, send nothing new: the tablet keeps the last picture.
 - Wake: `AcquireNextFrame` with a timeout. The screen only produces frames when something changes, like on the Mac.
+- Duplication runs on its **own D3D11 device**. `AcquireNextFrame` holds its device's lock while it waits, so sharing the device with the VideoProcessor / MFTs stalls every encode. Frames reach the encode device through a small ring of shared textures.
+- Pace captured frames to the CONFIG fps (DWM can deliver more frames than the virtual monitor's refresh rate).
 
 ## Encode
 

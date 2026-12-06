@@ -59,12 +59,14 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, FlushFileBuffers, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ,
     FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
 };
-use windows::Win32::System::Pipes::WaitNamedPipeW;
+use windows::Win32::System::Pipes::{CallNamedPipeW, WaitNamedPipeW};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ,
     REG_VALUE_TYPE,
 };
-use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, OpenMutexW, SetEvent, SYNCHRONIZATION_SYNCHRONIZE,
+};
 
 use crate::platform::{
     DisplayGeometry, DisplayRequest, DriverStatus, VirtualDisplayBackend, VDD_RELEASE_URL,
@@ -77,6 +79,9 @@ const DRIVER_DLL: &str = r"C:\Windows\System32\drivers\UMDF\MttVDD.dll";
 const DEFAULT_CONF_DIR: &str = r"C:\VirtualDisplayDriver";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DISPLAYCONFIG_PATH_ACTIVE: u32 = 0x0000_0001;
+/// Held by an engine while its VDD path is attached. A stale attached path with no holder was
+/// left behind by an engine that died (the OS releases the mutex with the process).
+const OWNER_MUTEX: &str = r"Local\SidetabVddActive";
 
 /// Undocumented-but-standard Windows CCD DPI scale request types.
 const DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE: i32 = -3;
@@ -128,10 +133,23 @@ impl Drop for WatchdogHandle {
     }
 }
 
+struct OwnerMutex(HANDLE);
+
+unsafe impl Send for OwnerMutex {}
+
+impl Drop for OwnerMutex {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
 pub struct VddDisplay {
     target: Option<VddTargetId>,
     active_geom: Option<DisplayGeometry>,
     watchdog: Option<WatchdogHandle>,
+    owner: Option<OwnerMutex>,
 }
 
 impl VddDisplay {
@@ -140,6 +158,7 @@ impl VddDisplay {
             target: None,
             active_geom: None,
             watchdog: None,
+            owner: None,
         }
     }
 
@@ -227,16 +246,18 @@ impl Drop for VddDisplay {
 
 impl VirtualDisplayBackend for VddDisplay {
     fn check_driver(&self) -> DriverStatus {
-        let pipe_ok = pipe_ping();
+        let ping = pipe_ping();
+        let pipe_ok = ping != PipePing::Absent;
+        let pipe_desc = if ping == PipePing::Pong { "pipe PONG" } else { "pipe" };
         let target = find_vdd_target();
         let dll_exists = std::path::Path::new(DRIVER_DLL).exists();
         let installed = pipe_ok || target.is_some() || dll_exists;
         let detail = if pipe_ok && target.is_some() {
-            "Virtual Display Driver online (pipe + display target present)".to_string()
+            format!("Virtual Display Driver online ({} + display target present)", pipe_desc)
         } else if target.is_some() {
             "Virtual Display Driver display target present".to_string()
         } else if pipe_ok {
-            "Virtual Display Driver pipe responding".to_string()
+            format!("Virtual Display Driver {} responding", pipe_desc)
         } else if dll_exists {
             "Virtual Display Driver DLL found (device offline or disabled)".to_string()
         } else {
@@ -255,6 +276,12 @@ impl VirtualDisplayBackend for VddDisplay {
                 .to_string()
         })?;
         self.target = Some(target);
+        if self.owner.is_none() {
+            let name = to_wide(OWNER_MUTEX);
+            self.owner = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }
+                .ok()
+                .map(OwnerMutex);
+        }
 
         // Attach the VDD monitor path first so we can inspect its exposed display modes.
         attach_target(target)?;
@@ -347,17 +374,55 @@ impl VirtualDisplayBackend for VddDisplay {
 
     fn deactivate(&mut self) {
         if let Some(target) = self.target.take() {
-            detach_target(target);
+            let _ = detach_target(target);
         }
         if let Some(mut wd) = self.watchdog.take() {
             wd.disarm();
         }
+        self.owner = None;
         self.active_geom = None;
+    }
+
+    fn detach_stale(&mut self) -> Option<String> {
+        let target = find_vdd_target()?;
+        let (gdi, _) = active_source_for_target(target)?;
+        let name = to_wide(OWNER_MUTEX);
+        if let Ok(h) = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name.as_ptr())) } {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            return Some(format!(
+                "virtual display {} is attached by another running engine; leaving it",
+                gdi
+            ));
+        }
+        Some(match detach_target(target) {
+            DetachOutcome::Detached => {
+                format!("detached stale virtual display {} left by a previous run", gdi)
+            }
+            DetachOutcome::OnlyDisplay => format!(
+                "stale virtual display {} is the only active display; not detaching",
+                gdi
+            ),
+            DetachOutcome::NotActive => return None,
+            DetachOutcome::Failed(status) => format!(
+                "could not detach stale virtual display {} (SetDisplayConfig {})",
+                gdi, status
+            ),
+        })
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetachOutcome {
+    Detached,
+    NotActive,
+    OnlyDisplay,
+    Failed(i32),
+}
+
 pub fn detach_target_by_id(luid_low: u32, luid_high: i32, target_id: u32) {
-    detach_target(VddTargetId {
+    let _ = detach_target(VddTargetId {
         adapter_luid: LUID {
             LowPart: luid_low,
             HighPart: luid_high,
@@ -412,10 +477,50 @@ fn read_registry_vdd_path() -> Option<String> {
     None
 }
 
-/// Sends a UTF-16LE `PING` command to `\\.\pipe\MTTVirtualDisplayPipe`.
-/// Connect + write succeeding proves the VDD UMDF driver's pipe server is running.
-fn pipe_ping() -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PipePing {
+    /// No pipe server (driver not loaded / device disabled).
+    Absent,
+    /// The pipe accepted the command but no PONG came back.
+    Connected,
+    /// The driver's pipe thread answered PONG.
+    Pong,
+}
+
+/// Sends a UTF-16LE `PING` to `\\.\pipe\MTTVirtualDisplayPipe` and waits for the reply.
+///
+/// VDD 26.12.3 does answer: `HandleClient` writes ASCII `PONG` with `SendToPipe`, then calls
+/// `DisconnectNamedPipe` right away, which discards unread pipe data. A client that writes and
+/// only then starts a `ReadFile` loses that race and reads 0 bytes (what earlier bring-up saw).
+/// `CallNamedPipeW` writes and reads as one transaction, so its read is already pending when the
+/// driver writes and the PONG is delivered before the disconnect.
+///
+/// If the transaction fails (e.g. `SendLogsThroughPipe` + `<logging>` on, so log lines share the
+/// reply), fall back to connect + write, which still proves the pipe server is running.
+fn pipe_ping() -> PipePing {
     let pipe_wide = to_wide(PIPE_NAME);
+    let cmd: Vec<u16> = "PING".encode_utf16().collect();
+    let mut reply = [0u8; 512];
+    let mut read = 0u32;
+    let ok = unsafe {
+        CallNamedPipeW(
+            PCWSTR(pipe_wide.as_ptr()),
+            Some(cmd.as_ptr() as *const _),
+            (cmd.len() * 2) as u32,
+            Some(reply.as_mut_ptr() as *mut _),
+            reply.len() as u32,
+            &mut read,
+            500,
+        )
+    };
+    if ok.as_bool() {
+        let text = String::from_utf8_lossy(&reply[..(read as usize).min(reply.len())]);
+        return if text.contains("PONG") {
+            PipePing::Pong
+        } else {
+            PipePing::Connected
+        };
+    }
     unsafe {
         if WaitNamedPipeW(PCWSTR(pipe_wide.as_ptr()), 500).as_bool() {
             if let Ok(handle) = CreateFileW(
@@ -427,18 +532,18 @@ fn pipe_ping() -> bool {
                 FILE_ATTRIBUTE_NORMAL,
                 None,
             ) {
-                let cmd: Vec<u16> = "PING".encode_utf16().collect();
-                let bytes =
-                    std::slice::from_raw_parts(cmd.as_ptr() as *const u8, cmd.len() * 2);
+                let bytes = std::slice::from_raw_parts(cmd.as_ptr() as *const u8, cmd.len() * 2);
                 let mut written = 0u32;
                 let ok = WriteFile(handle, Some(bytes), Some(&mut written), None).is_ok();
                 let _ = FlushFileBuffers(handle);
                 let _ = CloseHandle(handle);
-                return ok;
+                if ok {
+                    return PipePing::Connected;
+                }
             }
         }
     }
-    false
+    PipePing::Absent
 }
 
 fn query_all_display_config() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>), String> {
@@ -660,9 +765,9 @@ fn attach_target(target: VddTargetId) -> Result<(), String> {
     Ok(())
 }
 
-fn detach_target(target: VddTargetId) {
+fn detach_target(target: VddTargetId) -> DetachOutcome {
     let Ok((paths, modes)) = query_all_display_config() else {
-        return;
+        return DetachOutcome::Failed(-1);
     };
     let active_paths: Vec<DISPLAYCONFIG_PATH_INFO> = paths
         .into_iter()
@@ -678,9 +783,12 @@ fn detach_target(target: VddTargetId) {
         })
         .collect();
 
+    if remaining.len() == active_paths.len() {
+        return DetachOutcome::NotActive;
+    }
     // Never detach if this is the only active display (headless PC safety).
-    if remaining.is_empty() || remaining.len() == active_paths.len() {
-        return;
+    if remaining.is_empty() {
+        return DetachOutcome::OnlyDisplay;
     }
 
     let status = unsafe {
@@ -692,8 +800,10 @@ fn detach_target(target: VddTargetId) {
     };
     if status != 0 {
         slog!("[vdd] SetDisplayConfig(detach) returned {}", status);
+        DetachOutcome::Failed(status)
     } else {
         slog!("[vdd] virtual display detached cleanly");
+        DetachOutcome::Detached
     }
 }
 

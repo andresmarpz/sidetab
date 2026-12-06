@@ -61,6 +61,9 @@ pub struct GpuBgraFrame {
     pub texture: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
     pub width: u32,
     pub height: u32,
+    /// Legacy DXGI shared handle of `texture` (0 if not shareable), so other devices can open it
+    /// (lossless-still readback on its own device).
+    pub shared_handle: isize,
 }
 
 #[cfg(windows)]
@@ -100,6 +103,13 @@ pub trait VirtualDisplayBackend: Send {
     fn set_position(&mut self, position: &str) -> Result<DisplayGeometry, String>;
     fn poll_geometry(&mut self) -> Option<DisplayGeometry>;
     fn deactivate(&mut self);
+
+    /// Called once at engine startup, before any client connects: removes a virtual display
+    /// that a previous engine run left attached (crash, force-kill with its watchdog). Returns a
+    /// log line describing what it did, if anything.
+    fn detach_stale(&mut self) -> Option<String> {
+        None
+    }
 }
 
 pub trait CaptureSource: Send {

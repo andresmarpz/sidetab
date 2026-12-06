@@ -14,6 +14,11 @@ pub mod msg {
     pub const PING: u8 = 0x06;
     pub const PONG: u8 = 0x07;
     pub const ACTIVATE: u8 = 0x08;
+    /// Optional latency telemetry (52 bytes). Sent only after the host enables it with
+    /// TELEMETRY 0x8A, which this engine never does; ignored if it arrives anyway.
+    pub const PRESENTED: u8 = 0x09;
+    /// `u64 ptsMicros` of a set the tablet just showed; sent when CONFIG has `"acks": true`.
+    pub const PRESENTED_ACK: u8 = 0x0A;
     pub const CLIENT_HELLO: u8 = 0x10;
     pub const PAIR_REQUEST: u8 = 0x11;
     pub const PAIR_CONFIRM: u8 = 0x12;
@@ -27,6 +32,9 @@ pub mod msg {
     pub const BYE: u8 = 0x87;
     pub const HOST_PING: u8 = 0x88;
     pub const DEACTIVATED: u8 = 0x89;
+    // Host -> client messages this engine does not send (see docs/protocol.md):
+    // TELEMETRY 0x8A, CURSOR_SHAPE 0x8B, CURSOR_POS 0x8C. Not sending CURSOR_SHAPE keeps a
+    // tablet that asked for `"cursor":["png"]` showing the pointer baked into the video.
     pub const HOST_HELLO: u8 = 0x90;
     pub const PAIR_RESULT: u8 = 0x91;
     pub const HOST_CONFIRM: u8 = 0x92;
@@ -207,6 +215,8 @@ pub fn config_payload(mode: &StreamMode, fps: u32, host_name: &str) -> Vec<u8> {
         "host": host_name,
         "tilesX": mode.tiles_x,
         "tilesY": mode.tiles_y,
+        // The session paces tiled sets on PRESENTED_ACK (see `SessionWorker::tablet_behind`).
+        "acks": true,
     }))
     .unwrap_or_default()
 }
@@ -333,9 +343,41 @@ pub fn read_f32_be(bytes: &[u8], offset: usize) -> Option<f32> {
     Some(f32::from_be_bytes(slice))
 }
 
+/// PRESENTED_ACK payload: the pts of the set the tablet showed.
+pub fn parse_presented_ack(payload: &[u8]) -> Option<u64> {
+    let bytes: [u8; 8] = payload.get(..8)?.try_into().ok()?;
+    Some(u64::from_be_bytes(bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_advertises_acks_and_parses_presented_ack() {
+        let mode = StreamMode {
+            width_px: 2400,
+            height_px: 1600,
+            max_fps: 60,
+            tiles_x: 2,
+            tiles_y: 2,
+        };
+        let v: Value = serde_json::from_slice(&config_payload(&mode, 60, "pc")).unwrap();
+        assert_eq!(v["acks"], Value::Bool(true));
+        assert_eq!(v.get("cursor"), None);
+        assert_eq!(
+            parse_presented_ack(&0x0102_0304_0506_0708u64.to_be_bytes()),
+            Some(0x0102_0304_0506_0708)
+        );
+        assert_eq!(parse_presented_ack(&[1, 2, 3]), None);
+    }
+
+    #[test]
+    fn hello_with_client_cursor_still_parses() {
+        let raw = br#"{"protocol":3,"device":"tab","widthPx":2400,"heightPx":1600,
+            "densityDpi":240,"maxFps":120,"stills":["png"],"cursor":["png"],"active":true}"#;
+        assert!(Hello::parse(raw).is_some());
+    }
 
     #[test]
     fn parses_v3_hello_and_selects_modes() {

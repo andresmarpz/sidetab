@@ -11,6 +11,7 @@ pub mod input_math;
 pub mod limiter;
 pub mod log;
 pub mod pair_qr;
+pub mod perf;
 pub mod platform;
 pub mod server;
 pub mod session;

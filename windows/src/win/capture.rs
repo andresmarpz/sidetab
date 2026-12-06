@@ -12,16 +12,20 @@ use windows::Win32::Foundation::{GENERIC_READ, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
+use windows::Win32::Foundation::BOOL;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Query,
+    ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
+    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
+    D3D11_RESOURCE_MISC_SHARED, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
-    IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_MORE_DATA, DXGI_ERROR_WAIT_TIMEOUT,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
+    IDXGIResource,
+    IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
     DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
@@ -33,9 +37,24 @@ use windows::Win32::System::StationsAndDesktops::{
 
 use crate::color::resize_bgra;
 use crate::cursor::{composite_cursor_bgra, CursorShape, CursorShapeKind, CursorState};
+use crate::perf;
 use crate::platform::{BgraImage, CaptureSource, CapturedFrame, FrameSurface, GpuBgraFrame};
 use crate::slog;
 use crate::tiles::DirtyRect;
+
+/// Most frames that can be in use at once: one being captured, the latest-frame slot, the
+/// session's `last_surface` (idle refresh / keyframe retries) and up to two tile sets in flight.
+/// The ring grows on demand up to this many; past that a frame is held back (dirty carried over).
+const MAX_RING_SLOTS: usize = 8;
+
+/// One shared BGRA texture: written on the capture device, read on the encode device.
+struct RingSlot {
+    /// The texture as seen by the capture device.
+    capture_tex: ID3D11Texture2D,
+    /// The same texture opened on the encode device. The ring keeps one reference, so the slot is
+    /// free for reuse once every encoder / session clone has been dropped (`strong_count == 1`).
+    frame: Arc<GpuBgraFrame>,
+}
 
 pub struct DxgiCapture {
     device_name: String,
@@ -43,16 +62,32 @@ pub struct DxgiCapture {
     stream_height: u32,
     start_instant: Instant,
 
+    /// Capture device: owns the desktop duplication. `AcquireNextFrame` holds this device's
+    /// (multithread-protected) lock for its whole wait, so nothing on the encode path may share
+    /// it: when the VideoProcessor and the MFTs used it, every Blt / ProcessInput stalled for up
+    /// to a full frame interval behind the capture thread (encode 80-420 ms on real capture).
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    /// Encode device (same adapter): VideoProcessor + MFT encoders, handed out by `gpu_device()`.
+    enc_device: ID3D11Device,
+    enc_context: ID3D11DeviceContext,
     duplication: Option<IDXGIOutputDuplication>,
     capture_width: u32,
     capture_height: u32,
 
     /// Clean desktop without cursor (pure GPU).
     desktop_bgra: Option<ID3D11Texture2D>,
-    /// Desktop with cursor composited (pure GPU, passed to GPU Video Processor / stills).
-    composited_bgra: Option<ID3D11Texture2D>,
+    /// Desktop + cursor, shared with the encode device. Each captured frame gets its own slot, so
+    /// encoders never read a texture the capture thread is overwriting.
+    ring: Vec<RingSlot>,
+    /// Ring slot holding the most recent composited frame (source for stills).
+    last_slot: Option<usize>,
+    /// Event query used to wait until the capture device's copies are complete before the
+    /// encode device reads a slot.
+    event_query: Option<ID3D11Query>,
+    /// Dirty rects of frames held back because every ring slot was busy.
+    carry_dirty: Vec<DirtyRect>,
+    carry_unknown: bool,
     /// Small reusable staging texture for cursor patch readback.
     cursor_staging: Option<(ID3D11Texture2D, u32, u32)>,
     /// Full-frame staging texture allocated lazily for lossless stills.
@@ -70,6 +105,7 @@ impl DxgiCapture {
     pub fn new(device_name: String, stream_width: u32, stream_height: u32) -> Result<Self, String> {
         let (adapter, _output) = find_output_by_name(&device_name)?;
         let (device, context) = create_d3d11_device(&adapter)?;
+        let (enc_device, enc_context) = create_d3d11_device(&adapter)?;
 
         let mut cap = Self {
             device_name,
@@ -78,11 +114,17 @@ impl DxgiCapture {
             start_instant: Instant::now(),
             device,
             context,
+            enc_device,
+            enc_context,
             duplication: None,
             capture_width: 0,
             capture_height: 0,
             desktop_bgra: None,
-            composited_bgra: None,
+            ring: Vec::new(),
+            last_slot: None,
+            event_query: None,
+            carry_dirty: Vec::new(),
+            carry_unknown: false,
             cursor_staging: None,
             still_staging: None,
             cursor: CursorState::default(),
@@ -97,13 +139,23 @@ impl DxgiCapture {
     fn recreate_duplication(&mut self) -> Result<(), String> {
         self.duplication = None;
         self.desktop_bgra = None;
-        self.composited_bgra = None;
+        // Slots still referenced by the session stay alive through their Arc; new frames use a
+        // fresh ring sized for the (possibly new) mode.
+        self.ring.clear();
+        self.last_slot = None;
+        self.carry_unknown = true;
         self.still_staging = None;
         self.has_desktop_frame = false;
 
         try_attach_input_desktop();
 
-        let (_adapter, output1) = find_output_by_name(&self.device_name)?;
+        let (adapter, output1) = find_output_by_name(&self.device_name)?;
+        let adapter_name = unsafe { adapter.GetDesc1() }
+            .map(|d| {
+                let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+                String::from_utf16_lossy(&d.Description[..end])
+            })
+            .unwrap_or_default();
         let duplication = unsafe {
             if let Ok(output5) = output1.cast::<IDXGIOutput5>() {
                 let formats = [DXGI_FORMAT_B8G8R8A8_UNORM];
@@ -131,28 +183,24 @@ impl DxgiCapture {
                 Quality: 0,
             },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
         let mut desktop_tex = None;
-        let mut comp_tex = None;
         unsafe {
             self.device
                 .CreateTexture2D(&tex_desc, None, Some(&mut desktop_tex))
                 .map_err(|e| format!("CreateTexture2D(desktop) failed: {}", e))?;
-            self.device
-                .CreateTexture2D(&tex_desc, None, Some(&mut comp_tex))
-                .map_err(|e| format!("CreateTexture2D(composited) failed: {}", e))?;
         }
 
         self.desktop_bgra = desktop_tex;
-        self.composited_bgra = comp_tex;
         self.duplication = Some(duplication);
         self.logged_access_lost = false;
         slog!(
-            "[capture] DXGI duplication active on {} ({}x{} -> stream {}x{})",
+            "[capture] DXGI duplication active on {} via '{}' ({}x{} -> stream {}x{})",
             self.device_name,
+            adapter_name,
             self.capture_width,
             self.capture_height,
             self.stream_width,
@@ -197,8 +245,118 @@ impl DxgiCapture {
         Ok(self.cursor_staging.as_ref().unwrap().0.clone())
     }
 
-    fn composite_cursor_onto_gpu(&mut self) -> Result<(), String> {
-        let (Some(desktop), Some(composited)) = (&self.desktop_bgra, &self.composited_bgra) else {
+    /// Allocates a shared texture on the capture device and opens it on the encode device.
+    fn new_ring_slot(&self) -> Result<RingSlot, String> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: self.capture_width,
+            Height: self.capture_height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+        };
+        let mut tex = None;
+        unsafe {
+            self.device
+                .CreateTexture2D(&desc, None, Some(&mut tex))
+                .map_err(|e| format!("CreateTexture2D(shared frame) failed: {}", e))?;
+        }
+        let capture_tex = tex.ok_or_else(|| "shared frame texture null".to_string())?;
+        let handle = unsafe {
+            capture_tex
+                .cast::<IDXGIResource>()
+                .and_then(|r| r.GetSharedHandle())
+        }
+        .map_err(|e| format!("GetSharedHandle failed: {}", e))?;
+        let mut opened: Option<ID3D11Texture2D> = None;
+        unsafe {
+            self.enc_device
+                .OpenSharedResource(handle, &mut opened)
+                .map_err(|e| format!("OpenSharedResource(frame) failed: {}", e))?;
+        }
+        let enc_tex = opened.ok_or_else(|| "opened shared frame texture null".to_string())?;
+        Ok(RingSlot {
+            capture_tex,
+            frame: Arc::new(GpuBgraFrame {
+                device: self.enc_device.clone(),
+                context: self.enc_context.clone(),
+                texture: enc_tex,
+                width: self.capture_width,
+                height: self.capture_height,
+                shared_handle: handle.0 as isize,
+            }),
+        })
+    }
+
+    /// Picks a ring slot no encoder or session clone still references, growing the ring if needed.
+    fn free_ring_slot(&mut self) -> Result<Option<usize>, String> {
+        if let Some(idx) = self
+            .ring
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != self.last_slot)
+            .find(|(_, s)| Arc::strong_count(&s.frame) == 1)
+            .map(|(i, _)| i)
+        {
+            return Ok(Some(idx));
+        }
+        if self.ring.len() < MAX_RING_SLOTS {
+            let slot = self.new_ring_slot()?;
+            self.ring.push(slot);
+            return Ok(Some(self.ring.len() - 1));
+        }
+        Ok(None)
+    }
+
+    /// Blocks until all work submitted on the capture device has finished, so the encode device
+    /// (which has its own queue) sees the finished copy. Typically well under 1 ms.
+    fn wait_for_capture_gpu(&mut self) {
+        if self.event_query.is_none() {
+            let desc = D3D11_QUERY_DESC {
+                Query: D3D11_QUERY_EVENT,
+                MiscFlags: 0,
+            };
+            let mut q = None;
+            if unsafe { self.device.CreateQuery(&desc, Some(&mut q)) }.is_err() {
+                unsafe { self.context.Flush() };
+                return;
+            }
+            self.event_query = q;
+        }
+        let Some(query) = self.event_query.clone() else {
+            return;
+        };
+        unsafe {
+            self.context.End(&query);
+            self.context.Flush();
+        }
+        let start = Instant::now();
+        loop {
+            let mut done = BOOL(0);
+            let res = unsafe {
+                self.context.GetData(
+                    &query,
+                    Some(&mut done as *mut BOOL as *mut _),
+                    size_of::<BOOL>() as u32,
+                    0,
+                )
+            };
+            if res.is_err() || done.as_bool() || start.elapsed() > Duration::from_millis(100) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    fn composite_cursor_onto_gpu(&mut self, composited: &ID3D11Texture2D) -> Result<(), String> {
+        let Some(desktop) = &self.desktop_bgra else {
             return Ok(());
         };
         unsafe {
@@ -217,7 +375,6 @@ impl DxgiCapture {
         let rh = rect.height as u32;
         let staging = self.ensure_cursor_staging(rw, rh)?;
         let desktop = self.desktop_bgra.as_ref().unwrap().clone();
-        let composited = self.composited_bgra.as_ref().unwrap().clone();
 
         let src_box = D3D11_BOX {
             left: rect.x as u32,
@@ -271,7 +428,7 @@ impl DxgiCapture {
 
         unsafe {
             self.context.UpdateSubresource(
-                &composited,
+                composited,
                 0,
                 Some(&src_box),
                 patch.as_ptr() as *const _,
@@ -333,63 +490,54 @@ impl DxgiCapture {
         shape_changed
     }
 
-    fn read_dirty_and_move_rects(&self, dupl: &IDXGIOutputDuplication) -> Vec<DirtyRect> {
+    /// Reads move rects (destinations become dirty) and dirty rects of the acquired frame.
+    ///
+    /// Buffers are sized from `TotalMetadataBufferSize`, like Microsoft's DesktopDuplication
+    /// sample. Probing the size with a null buffer does not work: the call fails without filling
+    /// in the required size, so every frame used to come back with zero rects and was treated as
+    /// "unknown dirty" (full tile sets, stills never settling).
+    fn read_dirty_and_move_rects(
+        &self,
+        dupl: &IDXGIOutputDuplication,
+        metadata_bytes: u32,
+    ) -> Option<Vec<DirtyRect>> {
         let mut out = Vec::new();
+        if metadata_bytes == 0 {
+            return Some(out);
+        }
         unsafe {
-            // Move rects -> destination rects become dirty.
-            let mut move_bytes = 0u32;
-            let _ = dupl.GetFrameMoveRects(0, std::ptr::null_mut(), &mut move_bytes);
-            if move_bytes > 0 {
-                let count = (move_bytes as usize).div_ceil(size_of::<DXGI_OUTDUPL_MOVE_RECT>());
-                let mut moves = vec![DXGI_OUTDUPL_MOVE_RECT::default(); count];
-                let mut got = 0u32;
-                if dupl
-                    .GetFrameMoveRects(
-                        (moves.len() * size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32,
-                        moves.as_mut_ptr(),
-                        &mut got,
-                    )
-                    .is_ok()
-                {
-                    let n = got as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>();
-                    for m in &moves[..n] {
-                        let r = m.DestinationRect;
-                        out.push(DirtyRect::new(
-                            r.left,
-                            r.top,
-                            r.right - r.left,
-                            r.bottom - r.top,
-                        ));
-                    }
-                }
+            let mut moves = vec![
+                DXGI_OUTDUPL_MOVE_RECT::default();
+                (metadata_bytes as usize).div_ceil(size_of::<DXGI_OUTDUPL_MOVE_RECT>())
+            ];
+            let mut got = 0u32;
+            dupl.GetFrameMoveRects(
+                (moves.len() * size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32,
+                moves.as_mut_ptr(),
+                &mut got,
+            )
+            .ok()?;
+            let n = (got as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>()).min(moves.len());
+            for m in &moves[..n] {
+                let r = m.DestinationRect;
+                out.push(DirtyRect::new(r.left, r.top, r.right - r.left, r.bottom - r.top));
             }
 
-            // Dirty rects.
-            let mut dirty_bytes = 0u32;
-            let _ = dupl.GetFrameDirtyRects(0, std::ptr::null_mut(), &mut dirty_bytes);
-            if dirty_bytes > 0 {
-                let count = (dirty_bytes as usize).div_ceil(size_of::<RECT>());
-                let mut rects = vec![RECT::default(); count];
-                let mut got = 0u32;
-                let res = dupl.GetFrameDirtyRects(
-                    (rects.len() * size_of::<RECT>()) as u32,
-                    rects.as_mut_ptr(),
-                    &mut got,
-                );
-                if res.is_ok() || res.err().map(|e| e.code()) == Some(DXGI_ERROR_MORE_DATA) {
-                    let n = got as usize / size_of::<RECT>();
-                    for r in &rects[..n] {
-                        out.push(DirtyRect::new(
-                            r.left,
-                            r.top,
-                            r.right - r.left,
-                            r.bottom - r.top,
-                        ));
-                    }
-                }
+            let mut rects =
+                vec![RECT::default(); (metadata_bytes as usize).div_ceil(size_of::<RECT>())];
+            let mut got = 0u32;
+            dupl.GetFrameDirtyRects(
+                (rects.len() * size_of::<RECT>()) as u32,
+                rects.as_mut_ptr(),
+                &mut got,
+            )
+            .ok()?;
+            let n = (got as usize / size_of::<RECT>()).min(rects.len());
+            for r in &rects[..n] {
+                out.push(DirtyRect::new(r.left, r.top, r.right - r.left, r.bottom - r.top));
             }
         }
-        out
+        Some(out)
     }
 }
 
@@ -413,7 +561,12 @@ impl CaptureSource for DxgiCapture {
         let dupl = self.duplication.as_ref().unwrap().clone();
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
+        let acquire_start = Instant::now();
         let acquire_res = unsafe { dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource) };
+        if acquire_res.is_ok() {
+            perf::since("cap.acquire", acquire_start);
+        }
+        let copy_start = Instant::now();
 
         if let Err(err) = acquire_res {
             let code = err.code();
@@ -442,7 +595,10 @@ impl CaptureSource for DxgiCapture {
         let first_frame = !self.has_desktop_frame;
 
         if had_image {
-            raw_dirty = self.read_dirty_and_move_rects(&dupl);
+            // None = metadata unreadable: treat the frame as fully dirty (empty list).
+            raw_dirty = self
+                .read_dirty_and_move_rects(&dupl, frame_info.TotalMetadataBufferSize)
+                .unwrap_or_default();
             if let (Some(res), Some(desktop)) = (resource.as_ref(), self.desktop_bgra.as_ref()) {
                 if let Ok(tex) = res.cast::<ID3D11Texture2D>() {
                     unsafe {
@@ -460,13 +616,33 @@ impl CaptureSource for DxgiCapture {
         if !self.has_desktop_frame || (!had_image && cursor_dirty.is_empty()) {
             return Ok(None);
         }
+        perf::since("cap.copy", copy_start);
 
-        self.composite_cursor_onto_gpu()?;
+        let mut raw_dirty: Vec<DirtyRect> = raw_dirty.into_iter().chain(cursor_dirty).collect();
+        let unknown_dirty =
+            first_frame || (had_image && raw_dirty.is_empty()) || self.carry_unknown;
+        let Some(slot_idx) = self.free_ring_slot()? else {
+            // Every slot is still being encoded: hold this frame back, the next one carries its
+            // dirty rects (the desktop texture already holds its pixels).
+            self.carry_dirty.append(&mut raw_dirty);
+            self.carry_unknown = unknown_dirty;
+            return Ok(None);
+        };
+        raw_dirty.append(&mut self.carry_dirty);
+        self.carry_unknown = false;
+        let target = self.ring[slot_idx].capture_tex.clone();
+
+        let cursor_start = Instant::now();
+        self.composite_cursor_onto_gpu(&target)?;
+        perf::since("cap.cursor", cursor_start);
+        let sync_start = Instant::now();
+        self.wait_for_capture_gpu();
+        perf::since("cap.sync", sync_start);
+        self.last_slot = Some(slot_idx);
 
         let mut scaled_dirty = Vec::new();
-        let unknown_dirty = first_frame || (had_image && raw_dirty.is_empty());
         if !unknown_dirty {
-            for r in raw_dirty.into_iter().chain(cursor_dirty.into_iter()) {
+            for r in raw_dirty.into_iter() {
                 if let Some(s) = r.scale_to(
                     self.capture_width,
                     self.capture_height,
@@ -478,21 +654,9 @@ impl CaptureSource for DxgiCapture {
             }
         }
 
-        let composited = self
-            .composited_bgra
-            .as_ref()
-            .ok_or_else(|| "missing composited texture".to_string())?
-            .clone();
-
         let pts_micros = self.start_instant.elapsed().as_micros() as u64;
         Ok(Some(CapturedFrame {
-            surface: FrameSurface::GpuBgra(Arc::new(GpuBgraFrame {
-                device: self.device.clone(),
-                context: self.context.clone(),
-                texture: composited,
-                width: self.capture_width,
-                height: self.capture_height,
-            })),
+            surface: FrameSurface::GpuBgra(Arc::clone(&self.ring[slot_idx].frame)),
             pts_micros,
             dirty: scaled_dirty,
             unknown_dirty,
@@ -501,10 +665,10 @@ impl CaptureSource for DxgiCapture {
 
     fn capture_still(&mut self, stream_width: u32, stream_height: u32) -> Result<BgraImage, String> {
         let composited = self
-            .composited_bgra
-            .as_ref()
-            .ok_or_else(|| "no captured frame available for still".to_string())?
-            .clone();
+            .last_slot
+            .and_then(|i| self.ring.get(i))
+            .map(|s| s.capture_tex.clone())
+            .ok_or_else(|| "no captured frame available for still".to_string())?;
         if !self.has_desktop_frame {
             return Err("desktop frame not ready".to_string());
         }
@@ -576,12 +740,141 @@ impl CaptureSource for DxgiCapture {
     }
 
     fn gpu_device(&self) -> Option<ID3D11Device> {
-        Some(self.device.clone())
+        Some(self.enc_device.clone())
     }
 
     fn stop(&mut self) {
         self.stopped = true;
         self.duplication = None;
+    }
+}
+
+/// Device used only for lossless-still readback, shared by the short-lived still threads.
+struct StillReader {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    staging: Option<(ID3D11Texture2D, u32, u32)>,
+}
+
+unsafe impl Send for StillReader {}
+
+fn still_reader() -> &'static std::sync::Mutex<Option<StillReader>> {
+    static READER: std::sync::OnceLock<std::sync::Mutex<Option<StillReader>>> =
+        std::sync::OnceLock::new();
+    READER.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Reads a captured frame back to CPU memory at `stream_width x stream_height` for stills.
+///
+/// Runs on the still-encode thread with its own D3D11 device that opens the frame's shared
+/// texture, so the readback (copy + Map wait + 15 MB memcpy, ~5 ms) neither stalls the capture
+/// thread nor takes the encode device's lock. The caller's `Arc<GpuBgraFrame>` keeps the ring slot
+/// from being reused meanwhile.
+pub fn read_frame_bgra(
+    frame: &GpuBgraFrame,
+    stream_width: u32,
+    stream_height: u32,
+) -> Result<BgraImage, String> {
+    if frame.shared_handle == 0 {
+        return Err("frame texture is not shareable".to_string());
+    }
+    let mut guard = still_reader().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        let adapter: IDXGIAdapter1 = unsafe {
+            frame
+                .device
+                .cast::<IDXGIDevice>()
+                .and_then(|d| d.GetAdapter())
+                .and_then(|a| a.cast::<IDXGIAdapter1>())
+        }
+        .map_err(|e| format!("still reader adapter lookup failed: {}", e))?;
+        let (device, context) = create_d3d11_device(&adapter)?;
+        *guard = Some(StillReader {
+            device,
+            context,
+            staging: None,
+        });
+    }
+    let reader = guard.as_mut().unwrap();
+    let (w, h) = (frame.width, frame.height);
+
+    let mut opened: Option<ID3D11Texture2D> = None;
+    unsafe {
+        reader
+            .device
+            .OpenSharedResource(windows::Win32::Foundation::HANDLE(frame.shared_handle as _), &mut opened)
+            .map_err(|e| format!("OpenSharedResource(still) failed: {}", e))?;
+    }
+    let src = opened.ok_or_else(|| "opened still texture null".to_string())?;
+
+    let need_staging = !matches!(&reader.staging, Some((_, sw, sh)) if *sw == w && *sh == h);
+    if need_staging {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut tex = None;
+        unsafe {
+            reader
+                .device
+                .CreateTexture2D(&desc, None, Some(&mut tex))
+                .map_err(|e| format!("CreateTexture2D(still staging) failed: {}", e))?;
+        }
+        reader.staging = tex.map(|t| (t, w, h));
+    }
+    let staging = reader
+        .staging
+        .as_ref()
+        .map(|(t, _, _)| t.clone())
+        .ok_or_else(|| "still staging texture null".to_string())?;
+
+    let stride = (w * 4) as usize;
+    let mut raw = vec![0u8; stride * h as usize];
+    unsafe {
+        reader.context.CopyResource(&staging, &src);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        reader
+            .context
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .map_err(|e| format!("Map(still staging) failed: {}", e))?;
+        let src_ptr = mapped.pData as *const u8;
+        let src_pitch = mapped.RowPitch as usize;
+        for row in 0..h as usize {
+            std::ptr::copy_nonoverlapping(
+                src_ptr.add(row * src_pitch),
+                raw.as_mut_ptr().add(row * stride),
+                stride,
+            );
+        }
+        reader.context.Unmap(&staging, 0);
+    }
+    drop(guard);
+
+    if w == stream_width && h == stream_height {
+        Ok(BgraImage {
+            width: w,
+            height: h,
+            stride,
+            data: raw,
+        })
+    } else {
+        Ok(BgraImage {
+            width: stream_width,
+            height: stream_height,
+            stride: (stream_width * 4) as usize,
+            data: resize_bgra(&raw, stride, w, h, stream_width, stream_height),
+        })
     }
 }
 

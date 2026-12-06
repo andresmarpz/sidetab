@@ -660,6 +660,12 @@ final class Session {
                 if target & 0x02 != 0 {
                     self.scaledNeedsKey = true
                     self.scaledKeyReason = "request"
+                    // With the scaled picture on screen and nothing new to capture, the next
+                    // scaled frame may never come: answer with an IDR of the last buffer now.
+                    if case .scaled = self.lastFrameRep,
+                       CACurrentMediaTime() - self.scaledLastKeyAt >= Self.keyframeRequestCooldown {
+                        self.retryScaledFrame(max(self.lastScaledSubmitRung, 0))
+                    }
                 }
                 guard target & 0x01 != 0, self.hasNativePath else { return }
                 // A keyframe already on its way answers this request. Full keyframe sets are
@@ -2629,7 +2635,8 @@ final class Session {
         guard !stopped, hybridPlan != nil, hasNative, tiled, client.isLoopback,
               tileStaleMask != 0, let buffer = lastBuffer, lastPTS.isValid,
               let cutter, case .scaled = lastFrameRep else { return }
-        guard !tabletBehind(.tiles), pendingSets.count < 2, !deferredFramePending else { return }
+        // An owed native keyframe is paid by the congestion retry's full keyframe set instead.
+        guard !nativeNeedsKey, !tabletBehind(.tiles), pendingSets.count < 2, !deferredFramePending else { return }
         let mask = tileStaleMask
         ensureTileKeyframeTimes(count: cutter.tileCount)
         let now = CACurrentMediaTime()

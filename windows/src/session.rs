@@ -46,6 +46,9 @@ const UNACKED_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// How long after the last scaled frame a settled tile set refreshes the stills mask.
 const SETTLE_DELAY: Duration = Duration::from_millis(100);
+/// A scaled keyframe request answered with an IDR of the last frame waits this long after the
+/// previous scaled IDR, so a burst of requests does not become a burst of IDRs.
+const SCALED_KEY_REQUEST_COOLDOWN: Duration = Duration::from_millis(400);
 /// A native tile this old gets a keyframe when it re-enters the native stream.
 const TILE_KEYFRAME_REFRESH: Duration = Duration::from_secs(10);
 /// Hybrid stills wait 150 ms of quiet; classic keeps 200 ms (spec §7.2).
@@ -840,6 +843,16 @@ impl SessionWorker {
             SessionCmd::ScaledKeyframeRequest => {
                 if let Some(hy) = self.hybrid.as_mut() {
                     hy.needs_key = true;
+                    // With the scaled picture on screen and nothing new to capture, the next
+                    // scaled frame may never come: answer with an IDR of the last frame now.
+                    let recent = hy
+                        .last_key_at
+                        .is_some_and(|at| at.elapsed() < SCALED_KEY_REQUEST_COOLDOWN);
+                    if !recent {
+                        if let Some(rung) = self.scaled_rep_target() {
+                            self.send_scaled_keyframe(rung);
+                        }
+                    }
                 }
             }
             SessionCmd::PresentedAck(ack) => self.record_ack(ack),
@@ -1878,7 +1891,12 @@ impl SessionWorker {
             self.defer_scaled(rung);
             return;
         }
-        self.congestion_retry_at = None;
+        if self.force_keyframe && self.hybrid.as_ref().is_some_and(|h| h.has_native) {
+            // A native keyframe is owed: keep its retry alive through the scaled motion.
+            self.schedule_congestion_retry();
+        } else {
+            self.congestion_retry_at = None;
+        }
         self.deferred_frame_pending = false;
 
         let pts = self.next_pts(frame.pts_micros);
@@ -2546,34 +2564,8 @@ impl SessionWorker {
             self.schedule_congestion_retry();
             return;
         }
-        let scaled = self.immediate_scaled_target();
-        if let Some(rung) = scaled {
-            self.drop_stalled_sets();
-            if self.scaled_in_flight() >= 2
-                || self.pending_sets.len() >= 2
-                || self.tablet_behind(FrameKind::Scaled(rung))
-            {
-                self.schedule_congestion_retry();
-                return;
-            }
-            let pts = self.next_pts(last_pts);
-            self.last_pts_micros = Some(pts);
-            let dirty = self.take_pending_dirty_blocks();
-            if !self.dispatch_scaled(&surface, pts, rung, false, true, false, dirty) {
-                self.schedule_congestion_retry();
-                return;
-            }
-            self.force_keyframe = false;
-            self.deferred_frame_pending = false;
-            self.deferred_rep = None;
-            self.congestion_retry_at = None;
-            self.idle_sent = false;
-            self.idle_retries = 0;
-            self.frame_sequence = self.frame_sequence.wrapping_add(1);
-            self.schedule_idle_refresh(150);
-            if let Some(hy) = self.hybrid.as_mut() {
-                hy.settle_at = Some((Instant::now() + SETTLE_DELAY, self.frame_sequence));
-            }
+        if let Some(rung) = self.immediate_scaled_target() {
+            self.send_scaled_keyframe(rung);
             return;
         }
         if self.stream_mode.tiled() {
@@ -2634,6 +2626,48 @@ impl SessionWorker {
             if stale {
                 self.clear_stale_tiles(1);
             }
+        }
+    }
+
+    /// Sends the last captured frame as a scaled IDR at `rung`, or schedules a retry.
+    fn send_scaled_keyframe(&mut self, rung: usize) {
+        let (Some(surface), Some(last_pts)) = (self.last_surface.clone(), self.last_pts_micros) else {
+            return;
+        };
+        let (backlog_frames, backlog_bytes) = self.client.backlog();
+        if backlog_frames > 2 || backlog_bytes > 1_500_000 {
+            self.schedule_congestion_retry();
+            return;
+        }
+        self.drop_stalled_sets();
+        if self.scaled_in_flight() >= 2
+            || self.pending_sets.len() >= 2
+            || self.tablet_behind(FrameKind::Scaled(rung))
+        {
+            self.schedule_congestion_retry();
+            return;
+        }
+        let pts = self.next_pts(last_pts);
+        self.last_pts_micros = Some(pts);
+        let dirty = self.take_pending_dirty_blocks();
+        if !self.dispatch_scaled(&surface, pts, rung, false, true, false, dirty) {
+            self.schedule_congestion_retry();
+            return;
+        }
+        let has_native = self.hybrid.as_ref().is_some_and(|h| h.has_native);
+        if !has_native {
+            // Scaled-only: the scaled stream is the picture, so this pays the whole debt.
+            self.force_keyframe = false;
+            self.congestion_retry_at = None;
+        }
+        self.deferred_frame_pending = false;
+        self.deferred_rep = None;
+        self.idle_sent = false;
+        self.idle_retries = 0;
+        self.frame_sequence = self.frame_sequence.wrapping_add(1);
+        self.schedule_idle_refresh(150);
+        if let Some(hy) = self.hybrid.as_mut() {
+            hy.settle_at = Some((Instant::now() + SETTLE_DELAY, self.frame_sequence));
         }
     }
 
@@ -2953,7 +2987,9 @@ impl SessionWorker {
         let Some(hy) = self.hybrid.as_ref() else {
             return;
         };
+        // An owed native keyframe is paid by the congestion retry's full keyframe set instead.
         if !hy.has_native
+            || self.force_keyframe
             || hy.tile_stale_mask == 0
             || !matches!(hy.last_rep, FrameKind::Scaled(_))
         {

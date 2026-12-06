@@ -79,7 +79,10 @@ final class ClientConnection {
     init(connection: NWConnection, treatLoopbackAsWifi: Bool = false) {
         self.connection = connection
         self.treatLoopbackAsWifi = treatLoopbackAsWifi
-        self.queue = DispatchQueue(label: "com.andresmarpz.sidetab.client.\(ObjectIdentifier(connection).hashValue)")
+        self.queue = DispatchQueue(
+            label: "com.andresmarpz.sidetab.client.\(ObjectIdentifier(connection).hashValue)",
+            qos: .userInteractive
+        )
         if case let .hostPort(host, port) = connection.endpoint {
             let hostText = "\(host)"
             _peer = "\(hostText):\(port.rawValue)"

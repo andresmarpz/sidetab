@@ -35,8 +35,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private let width: Int
     private let height: Int
     private let fps: Int
-    private let queue = DispatchQueue(label: "com.andresmarpz.sidetab.capture")
-    private let sampleQueue = DispatchQueue(label: "com.andresmarpz.sidetab.capture.samples")
+    private let queue = DispatchQueue(label: "com.andresmarpz.sidetab.capture", qos: .userInteractive)
+    private let sampleQueue = DispatchQueue(label: "com.andresmarpz.sidetab.capture.samples", qos: .userInteractive)
 
     private var stream: SCStream?
     private var filter: SCContentFilter?

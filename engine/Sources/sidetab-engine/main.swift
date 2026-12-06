@@ -1015,6 +1015,11 @@ func log(_ message: String) {
 }
 
 signal(SIGPIPE, SIG_IGN)
+let latencyActivity = ProcessInfo.processInfo.beginActivity(
+    options: [.userInitiated, .latencyCritical],
+    reason: "Sidetab real-time display streaming"
+)
+_ = latencyActivity
 let options = parseOptions(CommandLine.arguments)
 let application = NSApplication.shared
 application.setActivationPolicy(.prohibited)

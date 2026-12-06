@@ -139,10 +139,24 @@ final class Session {
     private var hostName: String
     private let serial: UInt32
     // One queue serializes virtual display teardown before a new client creates its display.
-    private static let sharedQueue = DispatchQueue(label: "com.andresmarpz.sidetab.session")
+    private static let sharedQueue = DispatchQueue(label: "com.andresmarpz.sidetab.session", qos: .userInteractive)
     private let queue = Session.sharedQueue
-    private let inputQueue = DispatchQueue(label: "com.andresmarpz.sidetab.input")
-    private let stillEncodeQueue = DispatchQueue(label: "com.andresmarpz.sidetab.stills", qos: .userInitiated, attributes: .concurrent)
+    private let inputQueue = DispatchQueue(label: "com.andresmarpz.sidetab.input", qos: .userInteractive)
+    private let stillEncodeQueue = DispatchQueue(label: "com.andresmarpz.sidetab.stills", qos: .utility, attributes: .concurrent)
+    private let untiledEncodeQueue = DispatchQueue(label: "com.andresmarpz.sidetab.encode.untiled", qos: .userInteractive)
+    private var tileEncodeQueues: [DispatchQueue] = []
+    private var encodeCancelFlag = CancelFlag()
+
+    private final class CancelFlag {
+        private let lock = NSLock()
+        private var _cancelled = false
+        var cancelled: Bool {
+            lock.lock(); let v = _cancelled; lock.unlock(); return v
+        }
+        func cancel() {
+            lock.lock(); _cancelled = true; lock.unlock()
+        }
+    }
     private let emitEvent: ([String: Any]) -> Void
     private let onScaleChanged: (Double) -> Void
     private let onStreamChanged: (StreamMode, Int) -> Void
@@ -522,6 +536,10 @@ final class Session {
         releasePointerAndDisableInput()
         capture?.stopAndWait()
         capture = nil
+        encodeCancelFlag.cancel()
+        untiledEncodeQueue.sync {}
+        tileEncodeQueues.forEach { $0.sync {} }
+        tileEncodeQueues = []
         encoder?.invalidate()
         encoder = nil
         tileEncoders.forEach { $0.invalidate() }
@@ -686,6 +704,10 @@ final class Session {
                 encoders.append(encoder)
             }
             self.tileEncoders = encoders
+            self.tileEncodeQueues = (0..<cutter.tileCount).map { idx in
+                DispatchQueue(label: "com.andresmarpz.sidetab.encode.tile.\(idx)", qos: .userInteractive)
+            }
+            self.encodeCancelFlag = CancelFlag()
         } else {
             guard let encoder = Encoder(
                 width: streamWidth,
@@ -711,6 +733,7 @@ final class Session {
                 self.logMessage("encoder: \(message)")
             }
             self.encoder = encoder
+            self.encodeCancelFlag = CancelFlag()
         }
 
         guard !isCancelling, !stopped else {
@@ -840,6 +863,10 @@ final class Session {
         releasePointerAndDisableInput()
         capture?.stopAndWait()
         capture = nil
+        encodeCancelFlag.cancel()
+        untiledEncodeQueue.sync {}
+        tileEncodeQueues.forEach { $0.sync {} }
+        tileEncodeQueues = []
         encoder?.invalidate()
         encoder = nil
         tileEncoders.forEach { $0.invalidate() }
@@ -943,7 +970,11 @@ final class Session {
         scheduleIdleRefresh()
 
         if force { lastKeyframeSubmittedAt = now }
-        encoder.encode(buffer, pts: submitted.cmTime, forceKeyframe: force)
+        let cancelFlag = encodeCancelFlag
+        untiledEncodeQueue.async {
+            guard !cancelFlag.cancelled else { return }
+            encoder.encode(buffer, pts: submitted.cmTime, forceKeyframe: force)
+        }
     }
 
     private func handleTiledFrame(_ buffer: CVPixelBuffer, pts: CMTime, scPtsUs: UInt64, capUs: UInt64, dirty: [CGRect], unknownDirty: Bool) {
@@ -1026,16 +1057,21 @@ final class Session {
         encStartUs: UInt64,
         keyReason: String?
     ) -> Bool {
-        guard let cutter, tileEncoders.count == cutter.tileCount else { return false }
+        guard let cutter, tileEncoders.count == cutter.tileCount,
+              tileEncodeQueues.count == cutter.tileCount else { return false }
         guard let copies = cutter.cut(buffer, mask: mask), copies.count == mask.nonzeroBitCount else {
             return false
         }
         let cutDoneUs = hostUptimeMicros()
         pendingSets.append(PendingSet(ptsMicros: ptsMicros, mask: mask, keyframe: keyframe, started: CACurrentMediaTime(), scPtsUs: scPtsUs, capUs: capUs, encStartUs: encStartUs, cutDoneUs: cutDoneUs, keyReason: keyReason, dirtyBlocks: dirtyBlocks))
         if keyframe { lastKeyframeSubmittedAt = CACurrentMediaTime() }
-        DispatchQueue.concurrentPerform(iterations: copies.count) { position in
-            let (index, tileBuffer) = copies[position]
-            tileEncoders[index].encode(tileBuffer, pts: pts, forceKeyframe: keyframe, highQuality: highQuality)
+        let cancelFlag = encodeCancelFlag
+        for (index, tileBuffer) in copies {
+            let encoder = tileEncoders[index]
+            tileEncodeQueues[index].async {
+                guard !cancelFlag.cancelled else { return }
+                encoder.encode(tileBuffer, pts: pts, forceKeyframe: keyframe, highQuality: highQuality)
+            }
         }
         return true
     }
@@ -1275,7 +1311,11 @@ final class Session {
             forceKeyframe = false
             deferredFramePending = false
             cancelCongestionRetry()
-            encoder.encode(buffer, pts: submitted.cmTime, forceKeyframe: true)
+            let cancelFlag = encodeCancelFlag
+            untiledEncodeQueue.async {
+                guard !cancelFlag.cancelled else { return }
+                encoder.encode(buffer, pts: submitted.cmTime, forceKeyframe: true)
+            }
         }
     }
 
@@ -1355,7 +1395,11 @@ final class Session {
             idleRetries = 0
             frameSequence &+= 1
             scheduleIdleRefresh()
-            encoder.encode(buffer, pts: submitted.cmTime, forceKeyframe: false)
+            let cancelFlag = encodeCancelFlag
+            untiledEncodeQueue.async {
+                guard !cancelFlag.cancelled else { return }
+                encoder.encode(buffer, pts: submitted.cmTime, forceKeyframe: false)
+            }
         }
     }
 
@@ -1516,7 +1560,11 @@ final class Session {
             stillSent = true
             forceKeyframe = false
             deferredFramePending = false
-            encoder.encode(buffer, pts: submitted.cmTime, forceKeyframe: true, highQuality: true)
+            let cancelFlag = encodeCancelFlag
+            untiledEncodeQueue.async {
+                guard !cancelFlag.cancelled else { return }
+                encoder.encode(buffer, pts: submitted.cmTime, forceKeyframe: true, highQuality: true)
+            }
         }
     }
 

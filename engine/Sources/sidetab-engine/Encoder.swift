@@ -10,6 +10,7 @@ final class Encoder {
     var onError: ((String) -> Void)?
 
     private let queue: DispatchQueue
+    private let frameDuration: CMTime
     private let normalBitrate: Int
     private let highQualityBitrate: Int
     private var session: VTCompressionSession?
@@ -30,6 +31,7 @@ final class Encoder {
         maxAllowedFrameQP: Int? = nil
     ) {
         self.queue = queue
+        self.frameDuration = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
         self.normalBitrate = max(1, Int((bitrateMbps * 1_000_000).rounded()))
         let highBits = highQualityBitrateMbps.map { $0 * 1_000_000 }
             ?? min(max(bitrateMbps * 1_000_000 * 4, 60_000_000), 200_000_000)
@@ -147,7 +149,7 @@ final class Encoder {
             session,
             imageBuffer: buffer,
             presentationTimeStamp: pts,
-            duration: .invalid,
+            duration: frameDuration,
             frameProperties: properties,
             sourceFrameRefcon: frameRefcon,
             infoFlagsOut: nil

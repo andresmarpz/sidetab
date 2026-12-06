@@ -16,7 +16,7 @@ Implementation details were derived directly from the upstream source at commit 
   - Config XML: `<confpath>\vdd_settings.xml` (`<monitors><count>`, `<global><g_refresh_rate>`, `<resolutions><resolution>`)
 - **Named pipe** (`Driver.cpp:52, 2180-2455`, `Virtual-Driver-Control/src/main/services/pipe-client.ts`):
   - Path: `\\.\pipe\MTTVirtualDisplayPipe`, SDDL `D:(A;;GA;;;WD)` (non-admin accessible), one-shot message pipe taking UTF-16LE commands (`PING`, `SETDISPLAYCOUNT`, etc.)
-  - Used for driver liveness detection (`PING`).
+  - Used for driver liveness detection (`PING` -> `PONG`, read with `CallNamedPipeW`: the driver disconnects right after replying, so a separate write-then-read loses the reply and sees 0 bytes).
   - `RELOAD_DRIVER` is **never** sent: upstream `ReloadDriver(HANDLE hPipe)` (`Driver.cpp:2171-2177`) passes the Win32 pipe handle to `WdfObjectGet_IndirectDeviceContextWrapper` (upstream issue #351; also blocked in `Virtual-Driver-Control`).
 - **Activate / deactivate without UAC**:
   - Upstream `loadSettings()` clamps `<count>0</count>` to `1` (`Driver.cpp:2743-2746`), and PnP device disable/restart requires administrator elevation.

@@ -59,7 +59,7 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, FlushFileBuffers, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ,
     FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
 };
-use windows::Win32::System::Pipes::WaitNamedPipeW;
+use windows::Win32::System::Pipes::{CallNamedPipeW, WaitNamedPipeW};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ,
     REG_VALUE_TYPE,
@@ -246,16 +246,18 @@ impl Drop for VddDisplay {
 
 impl VirtualDisplayBackend for VddDisplay {
     fn check_driver(&self) -> DriverStatus {
-        let pipe_ok = pipe_ping();
+        let ping = pipe_ping();
+        let pipe_ok = ping != PipePing::Absent;
+        let pipe_desc = if ping == PipePing::Pong { "pipe PONG" } else { "pipe" };
         let target = find_vdd_target();
         let dll_exists = std::path::Path::new(DRIVER_DLL).exists();
         let installed = pipe_ok || target.is_some() || dll_exists;
         let detail = if pipe_ok && target.is_some() {
-            "Virtual Display Driver online (pipe + display target present)".to_string()
+            format!("Virtual Display Driver online ({} + display target present)", pipe_desc)
         } else if target.is_some() {
             "Virtual Display Driver display target present".to_string()
         } else if pipe_ok {
-            "Virtual Display Driver pipe responding".to_string()
+            format!("Virtual Display Driver {} responding", pipe_desc)
         } else if dll_exists {
             "Virtual Display Driver DLL found (device offline or disabled)".to_string()
         } else {
@@ -475,10 +477,50 @@ fn read_registry_vdd_path() -> Option<String> {
     None
 }
 
-/// Sends a UTF-16LE `PING` command to `\\.\pipe\MTTVirtualDisplayPipe`.
-/// Connect + write succeeding proves the VDD UMDF driver's pipe server is running.
-fn pipe_ping() -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PipePing {
+    /// No pipe server (driver not loaded / device disabled).
+    Absent,
+    /// The pipe accepted the command but no PONG came back.
+    Connected,
+    /// The driver's pipe thread answered PONG.
+    Pong,
+}
+
+/// Sends a UTF-16LE `PING` to `\.\pipe\MTTVirtualDisplayPipe` and waits for the reply.
+///
+/// VDD 26.12.3 does answer: `HandleClient` writes ASCII `PONG` with `SendToPipe`, then calls
+/// `DisconnectNamedPipe` right away, which discards unread pipe data. A client that writes and
+/// only then starts a `ReadFile` loses that race and reads 0 bytes (what earlier bring-up saw).
+/// `CallNamedPipeW` writes and reads as one transaction, so its read is already pending when the
+/// driver writes and the PONG is delivered before the disconnect.
+///
+/// If the transaction fails (e.g. `SendLogsThroughPipe` + `<logging>` on, so log lines share the
+/// reply), fall back to connect + write, which still proves the pipe server is running.
+fn pipe_ping() -> PipePing {
     let pipe_wide = to_wide(PIPE_NAME);
+    let cmd: Vec<u16> = "PING".encode_utf16().collect();
+    let mut reply = [0u8; 512];
+    let mut read = 0u32;
+    let ok = unsafe {
+        CallNamedPipeW(
+            PCWSTR(pipe_wide.as_ptr()),
+            Some(cmd.as_ptr() as *const _),
+            (cmd.len() * 2) as u32,
+            Some(reply.as_mut_ptr() as *mut _),
+            reply.len() as u32,
+            &mut read,
+            500,
+        )
+    };
+    if ok.as_bool() {
+        let text = String::from_utf8_lossy(&reply[..(read as usize).min(reply.len())]);
+        return if text.contains("PONG") {
+            PipePing::Pong
+        } else {
+            PipePing::Connected
+        };
+    }
     unsafe {
         if WaitNamedPipeW(PCWSTR(pipe_wide.as_ptr()), 500).as_bool() {
             if let Ok(handle) = CreateFileW(
@@ -490,18 +532,18 @@ fn pipe_ping() -> bool {
                 FILE_ATTRIBUTE_NORMAL,
                 None,
             ) {
-                let cmd: Vec<u16> = "PING".encode_utf16().collect();
-                let bytes =
-                    std::slice::from_raw_parts(cmd.as_ptr() as *const u8, cmd.len() * 2);
+                let bytes = std::slice::from_raw_parts(cmd.as_ptr() as *const u8, cmd.len() * 2);
                 let mut written = 0u32;
                 let ok = WriteFile(handle, Some(bytes), Some(&mut written), None).is_ok();
                 let _ = FlushFileBuffers(handle);
                 let _ = CloseHandle(handle);
-                return ok;
+                if ok {
+                    return PipePing::Connected;
+                }
             }
         }
     }
-    false
+    PipePing::Absent
 }
 
 fn query_all_display_config() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>), String> {

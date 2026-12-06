@@ -291,6 +291,7 @@ Defaults are used until the first `configure` arrives: scale 2.0, fps 60, bitrat
 ```json
 {"event":"ready","port":7878,"service":"Ada's MacBook Pro"}
 {"event":"permissions","screenRecording":true,"accessibility":false}
+{"event":"airdrop","everyone":true}
 {"event":"client","state":"connected","device":"TCL TAB A1 Plus","peer":"127.0.0.1:53211","transport":"usb","widthPx":2400,"heightPx":1600,"streamWidthPx":2400,"streamHeightPx":1600,"fps":30}
 {"event":"display","displayId":4,"widthPt":1280,"heightPt":800,"x":-1280,"y":0}
 {"event":"scale","scale":1.25}
@@ -298,6 +299,8 @@ Defaults are used until the first `configure` arrives: scale 2.0, fps 60, bitrat
 {"event":"client","state":"disconnected","reason":"connection closed"}
 {"event":"error","message":"..."}
 ```
+
+- `airdrop` comes at startup and whenever the Mac's AirDrop setting changes between "Everyone" and anything else (checked every 5 s). With "Everyone", the AWDL radio leaves the Wi-Fi channel often enough to stall a Wi-Fi stream (41 instead of 56 fps in the bench). The app should suggest "Contacts Only" or "No One" only while a client is connected over Wi-Fi, never over USB.
 
 - `transport` is `"usb"` when the peer address is loopback, because adb reverse makes it so. Otherwise it's `"wifi"`.
 - `scale` is sent when the user picks another size for the display in **System Settings → Displays**. It carries the closest preset (`1.0`, `1.25`, `1.5`, `2.0`) to the new point size, so the app can update its own setting. The display keeps the size the user picked; the engine rebuilds capture for it and sends a keyframe, and the stream size does not change. A `configure` that arrives with the scale that is already live does nothing, which keeps the two sides from bouncing the display back and forth.

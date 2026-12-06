@@ -80,6 +80,7 @@ final class Engine {
     private var sigtermSource: DispatchSourceSignal?
     private var sigintSource: DispatchSourceSignal?
     private var lastPermissions: (screen: Bool, ax: Bool)?
+    private var lastAirDropEveryone: Bool?
     private var shuttingDown = false
     private var exited = false
     private var readyReported = false
@@ -135,6 +136,7 @@ final class Engine {
             screenRecording = CGRequestScreenCaptureAccess()
         }
         emitPermissions(force: true)
+        emitAirDrop()
         startPermissionsTimer()
 
         let telemetry = TelemetryHub(dataDir: dataDirURL)
@@ -875,7 +877,10 @@ final class Engine {
     private func startPermissionsTimer() {
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + 5, repeating: 5)
-        timer.setEventHandler { [weak self] in self?.emitPermissions(force: false) }
+        timer.setEventHandler { [weak self] in
+            self?.emitPermissions(force: false)
+            self?.emitAirDrop()
+        }
         timer.resume()
         permissionsTimer = timer
     }
@@ -890,6 +895,19 @@ final class Engine {
             emit(["event": "permissions", "screenRecording": screen, "accessibility": ax])
         }
         lastPermissions = (screen, ax)
+    }
+
+    /// AirDrop discoverable by "Everyone" keeps the Mac's AWDL radio hopping off channel, which
+    /// stalls Wi-Fi streams (benchmarks.md: 41 instead of 56 fps, E2E p95 147 instead of 93 ms).
+    /// Reported on change so the app can suggest "Contacts Only" while a tablet is on Wi-Fi.
+    private func emitAirDrop() {
+        let domain = "com.apple.sharingd" as CFString
+        CFPreferencesAppSynchronize(domain)
+        let mode = CFPreferencesCopyAppValue("DiscoverableMode" as CFString, domain) as? String
+        let everyone = mode == "Everyone"
+        guard everyone != lastAirDropEveryone else { return }
+        lastAirDropEveryone = everyone
+        emit(["event": "airdrop", "everyone": everyone])
     }
 
     private func shutdown(code: Int32) {

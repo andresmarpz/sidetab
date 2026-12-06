@@ -473,7 +473,8 @@ class VideoDecoder(
                             keyframe = meta?.keyframe == true,
                         )
                     } else {
-                        active.releaseOutputBuffer(index, true)
+                        // "Now", not the pts (Mac clock): see TilePresenter.release.
+                        active.releaseOutputBuffer(index, System.nanoTime())
                         val presentUs = System.nanoTime() / 1000L
                         onPresented(info.presentationTimeUs)
                         onPresentedReport?.invoke(

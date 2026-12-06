@@ -308,9 +308,18 @@ class TilePresenter(
     }
 
     private fun release(batch: List<Held>, reports: List<SetSummary>? = null) {
+        // An explicit "now" timestamp, not the stream pts: the pts is on the Mac's clock, which
+        // SurfaceFlinger reads as far in the future and then queues buffers strictly FIFO. With
+        // a due timestamp it latches the newest buffer and drops older ones, so a burst never
+        // turns into a standing one-frame queue. One timestamp per batch keeps a set together.
+        val renderNs = System.nanoTime()
         for (buffer in batch) {
             try {
-                buffer.codec.releaseOutputBuffer(buffer.index, buffer.render)
+                if (buffer.render) {
+                    buffer.codec.releaseOutputBuffer(buffer.index, renderNs)
+                } else {
+                    buffer.codec.releaseOutputBuffer(buffer.index, false)
+                }
             } catch (_: Throwable) {
             }
             if (buffer.render && buffer.ptsUs != PTS_NONE) onPresented(buffer.ptsUs)

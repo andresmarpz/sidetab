@@ -388,7 +388,7 @@ final class TelemetryClient {
         func scanoutUs(pts: UInt64, releaseUs: UInt64) -> Double? {
             if let exact = sfByDesired[Int64(pts) * 1000], let m = exact.max() { return Double(m) / 1000.0 }
             guard !sfSorted.isEmpty else { return nil }
-            let lo = Int64(releaseUs) * 1000 - 3_000_000
+            let lo = Int64(releaseUs) * 1000 - 8_000_000
             let hi = Int64(releaseUs) * 1000 + 200_000
             var l = 0, h = sfSorted.count
             while l < h { let mid = (l + h) / 2; if sfSorted[mid].desiredNs < lo { l = mid + 1 } else { h = mid } }

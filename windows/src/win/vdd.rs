@@ -487,7 +487,7 @@ enum PipePing {
     Pong,
 }
 
-/// Sends a UTF-16LE `PING` to `\.\pipe\MTTVirtualDisplayPipe` and waits for the reply.
+/// Sends a UTF-16LE `PING` to `\\.\pipe\MTTVirtualDisplayPipe` and waits for the reply.
 ///
 /// VDD 26.12.3 does answer: `HandleClient` writes ASCII `PONG` with `SendToPipe`, then calls
 /// `DisconnectNamedPipe` right away, which discards unread pipe data. A client that writes and

@@ -212,3 +212,37 @@ Tested on **Windows 11 (NT 10.0.26200)**, **NVIDIA GeForce RTX 2070 SUPER** (dri
 2. **Verify real-VDD path (checklist sections 2, 6, 7, 14)** once VDD is installed:
    - Run `sidetab-engine.exe --control-stdio --data-dir "$env:TEMP\st-vdd"` and connect `tools\probe.py` at `2400×1600` (`2×2` tiles) to verify CCD attach/detach, Settings → Display at `2400×1600`, DPI presets `100/125/150/200%`, `left`/`right`/`auto` placement, and `taskkill /F /PID <engine-pid>` watchdog detach.
 3. **Verify physical tablet tests (checklist sections 4, 5, 8–13)** over USB (`adb`) and Wi-Fi (including switching Ethernet/Wi-Fi profile to Private for firewall allow).
+
+---
+
+## Real-Capture Performance (2026-12-06)
+
+Measured with `tools/bench/real_capture.py` on the same PC (RTX 2070 SUPER, VDD 26.12.3 at 2400x1600@60, primary 3840x2160@144): engine + `probe.py` over loopback (2400x1600, 2x2 tiles, stills), while `tools/bench/workload.ps1` animates the VDD monitor.
+
+```powershell
+python tools/bench/real_capture.py --mode scroll --seconds 15 --label after   # whole screen scrolls at 60 Hz
+python tools/bench/real_capture.py --mode drag   --seconds 15 --label after   # 900x650 window dragged around
+```
+
+The engine logs one `[perf]` line per second while streaming (stderr): `stage=p50/p95/max(n)` in ms for `cap.acquire`, `cap.copy`, `cap.cursor`, `cap.sync`, `slot`, `pace.late`, per tile `tN.vp` / `tN.wait_in` / `tN.mft` / `tN.total`, `set.encode`, `set.e2e`, `send.write`, `still.read` (see `src/perf.rs`).
+
+| | before (f1ae577) | after |
+|---|---|---|
+| scroll: fps | 11 | 60 |
+| scroll: set.encode p50/p95 | 175 / 258 ms | 6.8 / 7.9 ms |
+| scroll: per-tile VP p50 | 17 ms | 0.0 ms |
+| scroll: per-tile MFT p50 | 50-67 ms | 3.6-4.4 ms |
+| drag: fps out | 19 | 61 (source ~120/s, paced) |
+| drag: set.encode p50/p95 | 105 / 160 ms | 5.7-7.4 / 10 ms |
+| drag: tile sets full/partial | 277 / 0 | 366 / 454 |
+| idle KEYFRAME_REQUEST | 313 ms | 12 ms |
+
+Root causes found:
+1. **Shared D3D11 device lock.** `AcquireNextFrame` holds the (multithread-protected) device lock while it waits, and the VideoProcessor and all four MFTs used that device. Capture now has its own device; frames go to the encode device through a ring of shared textures.
+2. **NVENC preset.** `CODECAPI_AVEncCommonQualityVsSpeed = 0` (fastest) about halves per-tile encode time on full-screen motion.
+3. **Dirty rects never read** (null-buffer size probe), so every set was full and stills never settled on a moving desktop.
+4. **No pacing.** DWM delivers ~120 frames/s to a 60 Hz VDD next to a 144 Hz primary. Frames are now admitted by a token bucket at the CONFIG fps, on frame arrival.
+5. **Stills read back on the capture thread** (~5 ms stalls). They now use a third device on the still thread.
+
+Also: the engine detaches a VDD path left attached by a dead engine at startup (named mutex `Local\SidetabVddActive` guards a live one), and the pipe `PING` gets its `PONG` via `CallNamedPipeW` (the driver disconnects right after replying, which discarded the reply for a write-then-read client).
+

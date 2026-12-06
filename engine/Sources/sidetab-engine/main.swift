@@ -241,7 +241,7 @@ final class Engine {
 
     private func handle(command: Command) {
         switch command {
-        case .configure(let scale, let fps, let bitrateMbps, let position, let prefer, let idleRefresh, let lossless):
+        case .configure(let scale, let fps, let bitrateMbps, let position, let prefer, let idleRefresh, let lossless, let dynamicResolution):
             applyConfiguration(
                 scale: scale,
                 fps: fps,
@@ -249,7 +249,8 @@ final class Engine {
                 position: position,
                 prefer: prefer,
                 idleRefresh: idleRefresh,
-                lossless: lossless
+                lossless: lossless,
+                dynamicResolution: dynamicResolution
             )
         case .disconnect(let id):
             handleDisconnect(id: id)
@@ -276,7 +277,8 @@ final class Engine {
         position: String?,
         prefer: String?,
         idleRefresh: Bool?,
-        lossless: Bool?
+        lossless: Bool?,
+        dynamicResolution: Bool?
     ) {
         let old = settings
         if let scale, scale >= 1, scale <= 4 {
@@ -306,13 +308,17 @@ final class Engine {
         if let lossless {
             settings.lossless = lossless
         }
+        if let dynamicResolution {
+            settings.dynamicResolution = dynamicResolution
+        }
         guard settings != old else { return }
-        log("configure: scale \(settings.scale), \(settings.fps) fps, \(settings.bitrateMbps) Mbps, position \(settings.position), prefer \(settings.prefer), idleRefresh \(settings.idleRefresh), lossless \(settings.lossless)")
+        log("configure: scale \(settings.scale), \(settings.fps) fps, \(settings.bitrateMbps) Mbps, position \(settings.position), prefer \(settings.prefer), idleRefresh \(settings.idleRefresh), lossless \(settings.lossless), dynamicResolution \(settings.dynamicResolution)")
 
         let rebuild = settings.scale != old.scale
             || settings.fps != old.fps
             || settings.bitrateMbps != old.bitrateMbps
             || settings.prefer != old.prefer
+            || settings.dynamicResolution != old.dynamicResolution
         if let session {
             session.reconfigure(settings, rebuild: rebuild)
         }
@@ -1259,6 +1265,8 @@ private func parseOptions(_ arguments: [String]) -> Options {
             options.settings.idleRefresh = false
         case "--no-lossless":
             options.settings.lossless = false
+        case "--no-dynamic-resolution":
+            options.settings.dynamicResolution = false
         default:
             break
         }

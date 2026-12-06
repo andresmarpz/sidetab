@@ -28,9 +28,15 @@ enum Wire {
     static let telemetry: UInt8 = 0x8A
     static let cursorShape: UInt8 = 0x8B
     static let cursorPosition: UInt8 = 0x8C
+    static let scaledFrame: UInt8 = 0x8D
     static let hostHello: UInt8 = 0x90
     static let pairResult: UInt8 = 0x91
     static let hostConfirm: UInt8 = 0x92
+}
+
+struct AckStats {
+    let tabletUs: UInt32
+    let decodeUs: UInt32
 }
 
 final class ClientConnection {
@@ -76,7 +82,7 @@ final class ClientConnection {
     var onMessage: ((UInt8, Data) -> Void)?
     var onPresented: ((Data, UInt64) -> Void)?
     /// PRESENTED_ACK: the tablet showed the set with this pts. Called on the connection queue.
-    var onAck: ((UInt64) -> Void)?
+    var onAck: ((UInt64, AckStats?) -> Void)?
     var onClosed: ((String) -> Void)?
 
     private static let maximumHandshakePayload = 64 * 1024
@@ -202,6 +208,7 @@ final class ClientConnection {
 
     func sendFrame(
         _ payload: Data,
+        type: UInt8 = Wire.frame,
         dirty dirtyPayload: Data? = nil,
         onSendComplete: ((UInt64, UInt64, Int) -> Void)? = nil
     ) {
@@ -220,7 +227,7 @@ final class ClientConnection {
                 if let dirtyPayload {
                     combined.append(try cipher.encrypt(type: Wire.dirty, payload: dirtyPayload))
                 }
-                combined.append(try cipher.encrypt(type: Wire.frame, payload: payload))
+                combined.append(try cipher.encrypt(type: type, payload: payload))
             } catch {
                 self.removeBacklog(bytes: totalTracked, frames: 1)
                 self.notifyClosed("encryption failed: \(error.localizedDescription)")
@@ -513,8 +520,16 @@ final class ClientConnection {
                 }
                 if type == Wire.presentedAck {
                     if plaintext.count >= 8 {
-                        let pts = plaintext.prefix(8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
-                        self.onAck?(pts)
+                        let bytes = [UInt8](plaintext)
+                        let pts = (0..<8).reduce(UInt64(0)) { ($0 << 8) | UInt64(bytes[$1]) }
+                        var stats: AckStats?
+                        if bytes.count >= 16 {
+                            stats = AckStats(
+                                tabletUs: (0..<4).reduce(UInt32(0)) { ($0 << 8) | UInt32(bytes[8 + $1]) },
+                                decodeUs: (0..<4).reduce(UInt32(0)) { ($0 << 8) | UInt32(bytes[12 + $1]) }
+                            )
+                        }
+                        self.onAck?(pts, stats)
                     }
                     self.receiveHeader()
                     return

@@ -24,6 +24,27 @@ struct StreamMode: Equatable {
     var tiled: Bool { tileCount > 1 }
 }
 
+struct ScaledRung: Equatable {
+    let widthPx: Int
+    let heightPx: Int
+    let maxFps: Int
+
+    var megapixels: Double { Double(widthPx) * Double(heightPx) / 1_000_000 }
+}
+
+struct HybridCaps {
+    let scaled: [ScaledRung]
+    let adaptive: Bool
+}
+
+struct HybridPlan {
+    let canvasWidth: Int
+    let canvasHeight: Int
+    let native: StreamMode?
+    let rungs: [ScaledRung]
+    let fps: Int
+}
+
 struct Hello {
     let device: String
     let widthPx: Int
@@ -33,6 +54,7 @@ struct Hello {
     let decoder: String?
     let modes: [StreamMode]
     let supportsPngStills: Bool
+    let hybrid: HybridCaps?
     /// The tablet draws the pointer itself from CURSOR_SHAPE / CURSOR_POS.
     let supportsCursor: Bool
     let active: Bool
@@ -103,6 +125,10 @@ struct Hello {
 
         let stills = (object["stills"] as? [String]) ?? []
         let cursor = (object["cursor"] as? [String]) ?? []
+        let supportsPngStills = stills.contains("png")
+        let hybrid = supportsPngStills
+            ? parseHybrid(object["hybrid"], canvasWidth: landscapeWidth & ~1, canvasHeight: landscapeHeight & ~1)
+            : nil
 
         return Hello(
             device: device,
@@ -112,9 +138,62 @@ struct Hello {
             maxFps: maxFps,
             decoder: decoder,
             modes: modes,
-            supportsPngStills: stills.contains("png"),
+            supportsPngStills: supportsPngStills,
+            hybrid: hybrid,
             supportsCursor: cursor.contains("png"),
             active: active
+        )
+    }
+
+    private static func parseHybrid(_ value: Any?, canvasWidth: Int, canvasHeight: Int) -> HybridCaps? {
+        guard let object = value as? [String: Any],
+              let entries = object["scaled"] as? [[String: Any]] else { return nil }
+        let canvasArea = Int64(canvasWidth) * Int64(canvasHeight)
+        let canvasAspect = Double(canvasWidth) / Double(canvasHeight)
+        var rungs: [ScaledRung] = []
+        for entry in entries {
+            let width = (entry["widthPx"] as? NSNumber)?.intValue ?? 0
+            let height = (entry["heightPx"] as? NSNumber)?.intValue ?? 0
+            guard width > 0, height > 0,
+                  width <= 4096, height <= 4096,
+                  width % 8 == 0, height % 8 == 0 else { continue }
+            guard Int64(width) * Int64(height) < canvasArea else { continue }
+            let aspect = Double(width) / Double(height)
+            guard abs(aspect - canvasAspect) <= canvasAspect * 0.01 else { continue }
+            let fps = (entry["maxFps"] as? NSNumber)?.intValue ?? 60
+            guard fps >= 30 else { continue }
+            rungs.append(ScaledRung(widthPx: width, heightPx: height, maxFps: fps))
+        }
+        rungs.sort { lhs, rhs in
+            if lhs.widthPx * lhs.heightPx != rhs.widthPx * rhs.heightPx {
+                return lhs.widthPx * lhs.heightPx > rhs.widthPx * rhs.heightPx
+            }
+            return lhs.widthPx > rhs.widthPx
+        }
+        var unique: [ScaledRung] = []
+        for rung in rungs where !unique.contains(where: { $0.widthPx == rung.widthPx && $0.heightPx == rung.heightPx }) {
+            unique.append(rung)
+            if unique.count == 4 { break }
+        }
+        guard !unique.isEmpty else { return nil }
+        return HybridCaps(scaled: unique, adaptive: parseStrictBool(object["adaptive"]) ?? false)
+    }
+
+    func hybridPlan(desiredFps: Int, dynamic: Bool) -> HybridPlan? {
+        guard dynamic, supportsPngStills, let hybrid else { return nil }
+        let native = modes.first.flatMap { mode in
+            mode.widthPx == widthPx && mode.heightPx == heightPx ? mode : nil
+        }
+        let eligible = hybrid.scaled.filter { $0.maxFps >= min(desiredFps, 60) }
+        let rungs = hybrid.adaptive ? eligible : Array(eligible.prefix(1))
+        guard let first = rungs.first else { return nil }
+        let fps = min(desiredFps, native?.maxFps ?? first.maxFps)
+        return HybridPlan(
+            canvasWidth: widthPx,
+            canvasHeight: heightPx,
+            native: native,
+            rungs: rungs,
+            fps: fps
         )
     }
 
@@ -131,6 +210,13 @@ struct Hello {
         let mode = modes[0]
         return (mode, min(desiredFps, mode.maxFps))
     }
+}
+
+func hybridConfigObject(_ plan: HybridPlan) -> [String: Any] {
+    [
+        "native": plan.native != nil,
+        "scaled": plan.rungs.map { ["widthPx": $0.widthPx, "heightPx": $0.heightPx] },
+    ]
 }
 
 final class Session {
@@ -199,6 +285,8 @@ final class Session {
     private var pipelineGeneration: UInt64 = 0
     private var forceKeyframe = true
     private var keyframeReason = "initial"
+    private var keyframeTarget: UInt8 = 0x03
+    private var scaledNeedsKey = false
     private var lastKeyframeSubmittedAt: CFTimeInterval = 0
     private static let keyframeRequestCooldown: CFTimeInterval = 0.4
 
@@ -327,9 +415,9 @@ final class Session {
         self.streamMode = selection.mode
         self.streamFps = selection.fps
         self.activeScale = settings.scale
-        client.onAck = { [weak self] pts in
+        client.onAck = { [weak self] pts, stats in
             guard let self else { return }
-            self.queue.async { self.recordAck(pts) }
+            self.queue.async { self.recordAck(pts, stats: stats) }
         }
         if let telemetry {
             client.onPresented = { data, hostRecvUs in
@@ -416,6 +504,7 @@ final class Session {
             let heavy = newSettings.fps != oldSettings.fps
                 || newSettings.prefer != oldSettings.prefer
                 || newSettings.bitrateMbps != oldSettings.bitrateMbps
+                || newSettings.dynamicResolution != oldSettings.dynamicResolution
             let scaleChanged = abs(newSettings.scale - self.activeScale) > 0.005
             let positionChanged = oldSettings.position != newSettings.position
             if heavy {
@@ -491,8 +580,14 @@ final class Session {
                 Input.rightClick(displayID: self.inputDisplayID, x: x, y: y)
             }
         case Wire.keyframeRequest:
+            let target = payload.first ?? 0x03
             queue.async {
                 guard !self.stopped else { return }
+                self.keyframeTarget |= target
+                if target & 0x02 != 0 {
+                    self.scaledNeedsKey = true
+                }
+                guard target & 0x01 != 0 else { return }
                 // A keyframe already on its way answers this request. Full keyframe sets are
                 // large; answering every request during a burst of drops feeds a storm.
                 if CACurrentMediaTime() - self.lastKeyframeSubmittedAt < Self.keyframeRequestCooldown {
@@ -1117,7 +1212,7 @@ final class Session {
     }
 
     /// The tablet showed the set with [pts] (and so everything sent before it).
-    private func recordAck(_ pts: UInt64) {
+    private func recordAck(_ pts: UInt64, stats: AckStats?) {
         acksSeen = true
         unackedSets.removeAll { $0.pts <= pts }
         if deferredFramePending, !forceKeyframe, retryTimer != nil, !tabletBehind(now: CACurrentMediaTime()) {

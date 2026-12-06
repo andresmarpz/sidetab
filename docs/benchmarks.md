@@ -339,3 +339,35 @@ All runs are on USB (the tablet was plugged in) with the panel verified at 120 H
 - **The 120 Hz cap.** The app already asks for 120 Hz with `preferredDisplayModeId`. When `system peak_refresh_rate` is 60, the user-setting vote in DisplayModeDirector outranks the app's request.
   - Android wrote the value back to 60 (`pkg:android`, `defaultSystemSet:true`) a few minutes after it was set to 120.
   - It didn't recur over 15 minutes in the foreground, or after an app restart or a reinstall.
+
+### Round 4 (2026-12-06): crisp-first policy, in-cutter tile skip, USB 120 Hz hold, display-pipeline study
+
+All runs on USB (serial `DEVICE_SERIAL`, TCL TAB A1 Plus, Android 16, SM4450 / Adreno 613) with panel verified at 120 Hz. Still MAE remained `0.0269%` across all kept commits.
+
+- **Bench typing fix (`e6f8b51`) + crisp-first motion policy (`1b4b973`) + in-cutter tile skip (`bd0caf0`).**
+  - `e6f8b51`: `TypingTextView` now draws and wraps inside top-left tile 0 instead of straddling `y=midY`.
+  - `1b4b973`: native stays default; leaving native requires sustained large-area motion (`>=500 ms`, `>=20` frames, `area>=0.50`) that native cannot sustain (`tab > 33.3 ms`, `enc > 20 ms`, or `lat > 75 ms` USB / `95 ms` Wi-Fi) with switch cost amortized (`80 ms / 8 frames`); once scaled, minimum dwell `3 s`, hold-up `1 s`; first 3 clean acks after any rep/rung switch warm decoders without updating EWMA; `Session` tracks per-rep idle gaps and only fires `onSkip` on real lost frames. All three implementations (Python, Swift, Rust) pass 16 vector cases (332 expectations).
+  - `bd0caf0`: `TileCutter.cut()` skips bit-identical non-required tiles (`memcmp` on Y/CbCr against the previous native buffer while already locked) before copy/encode/wire/decode, avoiding the 3–9 ms standalone probe cost (`tile cut` stays `0.6–0.8 ms`).
+
+  | Workload (USB, 120 Hz) | Base rep / fps / glass p50/p95 | Crisp policy (`1b4b973`) | + Tile skip (`bd0caf0`) |
+  |---|---|---|---|
+  | `typing` (8.3 fps) | 49% n / 51% s2 · 8.5 · 50.3/158.5 (s2 41.5/50.3) | 100% n · 8.5 · 51.9/60.2 | 100% n · 8.3 · **43.2/51.4** (e2e 26.7/33.8) |
+  | `scroll` | 99.9% s2 · 58.6 · 43.1/52.1 | 100% n · 59.0 · 50.7/59.2 | 100% n · 59.4 · 50.4/59.0 |
+  | `drag` | 100% s2 · 50.8 · 44.3/51.8 | 100% n · 50.0 · 53.8/58.0 | 100% n · 50.0 · **49.0/57.9** |
+  | `video` (static MAE) | 99.9% s2 · 59.0 · 42.3/49.8 (`2.97%`) | 100% n · 59.8 · 48.2/56.6 (`0.42%`) | 100% n · 60.0 · 47.8/56.2 (**`0.43%`**) |
+  | `fullvideo` | 99.9% s2 · 59.2 · 44.7/52.0 | 100% n · 59.5 · 50.7/59.8 | 100% n · 59.7 · 50.2/50.9 |
+  | `youtube` | 99.6% s2 · 57.8 · 46.8/57.4 | 100% n · 56.5 · 49.8/61.4 | 100% n · 56.8 · 52.7/61.6 |
+  | Switches/min | 12.0/min (48) | **0.0/min (0)** | **0.0/min (0)** |
+
+- **120 Hz over USB (`d29cb88`).**
+  - Root cause of drops back to 60 Hz: TCL's `TclRefreshRateForPenManagerImpl` drops `peak_refresh_rate` and `min_refresh_rate` to `60.0` two seconds after touch input when TCL's `fake_rate_settings=2` (Smart mode), and `DisplayModeDirector` sets `mIgnorePreferredRefreshRate: true`.
+  - `app/src/adb.rs` reads and saves `system peak_refresh_rate` on USB connect, sets `120.0`, polls every 4 s to re-apply if dropped, restores original value (or deletes if unset) on disconnect/quit, and logs every set/re-apply/restore in the flight recorder (`66/66` cargo tests + live connect/drop/disconnect/reconnect verified).
+
+- **Tablet `release -> on-screen` latency study (all experiments reverted).**
+  - SurfaceFlinger diagnostic: `SurfaceView` already runs on a dedicated HWC `DEVICE/DEVICE` overlay (`SDE Pipe 75`, `RGBX_8888_UBWC`, pre-rotated `transform: 0/0/0`, `Mode:Video`, `vsync_period = 8.333 ms`), with **`SF duration = 12.333 ms`** (1.48 vsyncs) and `latch_unsignaled = 1`. Any multi-buffered swap has a ~16.5 ms median (2-vsync) floor (`sf_r2s = 15.7–17.9 ms` p50, `17.5–20.8 ms` p95; 3-vsync tail when `typing`/`drag` GPU `swap->rdy` hits 9.7–16.9 ms).
+  - Reverted experiments:
+    - Omit `eglPresentationTimeANDROID`: `sf_r2s` 16.0 ms (same as baseline's 15.7–17.7 ms range), no glass win.
+    - `Choreographer.postVsyncCallback` + `SurfaceControl.Transaction.setFrameTimeline`: regressed all 3 workloads (`fullvideo` `sf_r2s 17.7→20.2 ms`, `glass 49.2/57.7→50.8/67.6 ms`, mostly 3 vsyncs).
+    - `EGL_IMG_context_priority` (`HIGH`, granted `0x3101`): 0 ms change in `swap->rdy` (`typing` 9.6 vs 9.7 ms, `drag` 5.1 vs 5.1 ms) or `sf_r2s`.
+    - `PerformanceHintManager` (ADPF): 0 ms change in `swap->rdy` (`typing` 9.6 vs 9.7 ms, `drag` 5.1 vs 5.1 ms) or `sf_r2s`.
+    - `EGL_KHR_mutable_render_buffer` + `EGL_ANDROID_front_buffer_auto_refresh` (single-buffer front-buffer rendering): activates on hardware (`renderBuf=0x3085`, 1 gralloc buffer, `MAE 0.0269%`), bypassing SF's 12.33 ms queue (`0..8.33 ms` scan-out wait; `typing` GPU `glFinish` drops `12.4→4.65 ms` with 1-tile redraw, estimated ~10–12 ms lower glass). Reverted because partial-tile redraw on `RGBX_8888_UBWC` duplicated `typing` text into tile 2 in `screencap`, full-frame `glFinish` cost 12.4 ms on `typing`, physical-panel tearing on 60 fps `fullvideo` cannot be checked over adb, and `dumpsys SurfaceFlinger --latency` stops logging per-frame fences (`frame=1`).

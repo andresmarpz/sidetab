@@ -2,6 +2,7 @@ package com.andresmarpz.sidetab
 
 import android.content.Context
 import android.util.Base64
+import android.util.Log
 import java.math.BigInteger
 import java.security.AlgorithmParameters
 import java.security.KeyFactory
@@ -340,7 +341,7 @@ object Crypto {
     private const val MAX_FRAMES = 1L shl 60
 }
 
-/** The tablet's long-term P-256 identity. The private key never leaves app-private storage. */
+/** The tablet's long-term P-256 identity. The private key is stored wrapped by an Android Keystore AES key. */
 class Identity(val privateKey: ECPrivateKey, val publicKey: ECPublicKey) {
 
     val publicKeyBytes: ByteArray = Crypto.encodePoint(publicKey)
@@ -349,48 +350,30 @@ class Identity(val privateKey: ECPrivateKey, val publicKey: ECPublicKey) {
 
     companion object {
         private const val PREFS = "sidetab_identity"
-        private const val KEY_PRIVATE = "private"
-        private const val KEY_PUBLIC = "public"
 
         fun load(context: Context): Identity {
-            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            val privateText = prefs.getString(KEY_PRIVATE, null)
-            val publicText = prefs.getString(KEY_PUBLIC, null)
-            if (privateText != null && publicText != null) {
-                val stored = parse(privateText, publicText)
-                if (stored != null) return stored
+            val shared = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val prefs = object : IdentityPrefs {
+                override fun get(key: String): String? = shared.getString(key, null)
+
+                override fun edit(put: Map<String, String>, remove: Set<String>): Boolean {
+                    val editor = shared.edit()
+                    for ((key, value) in put) editor.putString(key, value)
+                    for (key in remove) editor.remove(key)
+                    return editor.commit()
+                }
             }
-            val created = create()
-            prefs.edit()
-                .putString(
-                    KEY_PRIVATE,
-                    Crypto.b64(created.privateKey.encoded),
-                )
-                .putString(KEY_PUBLIC, created.publicKeyBase64)
-                .commit()
-            return created
+            val keys = IdentityVault(prefs, AndroidKeystoreWrapper(), log = { Log.w("Sidetab", it) }).load()
+            val privateKey = KeyFactory.getInstance("EC")
+                .generatePrivate(PKCS8EncodedKeySpec(keys.privatePkcs8)) as ECPrivateKey
+            val publicKey = Crypto.decodePoint(keys.publicPoint)
+                ?: throw IllegalStateException("stored identity has an invalid public key")
+            return Identity(privateKey, publicKey)
         }
 
         fun create(): Identity {
             val pair = Crypto.generateKeyPair()
             return Identity(pair.private as ECPrivateKey, pair.public as ECPublicKey)
-        }
-
-        private fun parse(privateText: String, publicText: String): Identity? {
-            val privateBytes = Crypto.unb64(privateText) ?: return null
-            val publicBytes = Crypto.unb64(publicText) ?: return null
-            val privateKey = try {
-                KeyFactory.getInstance("EC")
-                    .generatePrivate(PKCS8EncodedKeySpec(privateBytes)) as ECPrivateKey
-            } catch (t: Throwable) {
-                return null
-            }
-            val publicKey = Crypto.decodePoint(publicBytes) ?: return null
-            return try {
-                Identity(privateKey, publicKey)
-            } catch (t: Throwable) {
-                null
-            }
         }
     }
 }

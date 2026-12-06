@@ -33,6 +33,10 @@ The test pattern is made with ffmpeg (testsrc2) on first use and cached in the t
 Pass `--size WxH` to force a stream size, for example one smaller than the tablet screen.
 Taps, drags, long presses, scrolls, PINGs and ACTIVATE transitions are logged, so touch and
 switching can be checked without a real computer.
+
+`--hybrid` runs the §9.1 hybrid stream when the HELLO offers a valid `hybrid` ladder and
+`"stills":["png"]`: a prime SCALED_FRAME, then a 2 s native tile set, 2 s on each of the first
+two scaled rungs and 2 s of stills, repeating. The canvas is the HELLO screen size.
 """
 import argparse
 import base64
@@ -69,14 +73,23 @@ except ImportError:
     )
 
 HELLO, POINTER, SCROLL, RIGHT_CLICK, KEYFRAME_REQUEST, PING, PONG = 1, 2, 3, 4, 5, 6, 7
-ACTIVATE = 0x08
+ACTIVATE, PRESENTED_ACK = 0x08, 0x0A
 CLIENT_HELLO, PAIR_REQUEST, PAIR_CONFIRM = 0x10, 0x11, 0x12
 CONFIG, FRAME, TILE, STILL, DIRTY, HOST_PONG, BYE, HOST_PING = 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88
 DEACTIVATED, HOST_HELLO, PAIR_RESULT, HOST_CONFIRM = 0x89, 0x90, 0x91, 0x92
+SCALED_FRAME = 0x8D
 
 STILL_BLOCK = 64
 STILL_FORMAT_PNG = 1
 STILL_VERSION = 3
+HYBRID_VERSION = 1
+HYBRID_SECONDS = 2.0
+UNACKED_EXPIRY = 0.5
+HYBRID_ARGS = [
+    "-c:v", "libx264", "-profile:v", "high", "-preset", "veryfast", "-bf", "0",
+    "-tune", "zerolatency", "-g", "30", "-x264-params", "aud=1",
+    "-pix_fmt", "yuv420p", "-f", "h264",
+]
 GCM_TAG = 16
 
 PROTOCOL = 3
@@ -408,7 +421,10 @@ def split_access_units(data):
                 aus.append(current)
             current = []
             continue
-        current.append((kind, data[start:end]))
+        chunk = data[start:end]
+        if chunk.startswith(b"\x00\x00\x01"):
+            chunk = b"\x00" + chunk
+        current.append((kind, chunk))
     if current:
         aus.append(current)
     return aus
@@ -888,6 +904,166 @@ def ensure_stills_source(ffmpeg, width, height, fps, tiles_x, tiles_y, label):
     return directory, base, ball, positions, (base_frames, anim_frames, rest_frames), streams
 
 
+def choose_hybrid_rungs(hello, width, height):
+    """docs/protocol.md §9.1: validate the HELLO hybrid ladder. Returns [(widthPx, heightPx)]."""
+    stills = hello.get("stills")
+    if not isinstance(stills, list) or "png" not in stills:
+        return []
+    hybrid = hello.get("hybrid")
+    if not isinstance(hybrid, dict):
+        return []
+    entries = hybrid.get("scaled")
+    if not isinstance(entries, list) or not entries:
+        return []
+    if width <= 0 or height <= 0:
+        return []
+    aspect = width / height
+    rungs = []
+    for entry in entries[:4]:
+        if not isinstance(entry, dict):
+            continue
+        rung_width, rung_height = entry.get("widthPx"), entry.get("heightPx")
+        max_fps = entry.get("maxFps")
+        if not (is_json_int(rung_width) and is_json_int(rung_height) and is_json_int(max_fps)):
+            continue
+        if rung_width <= 0 or rung_height <= 0 or rung_width > 4096 or rung_height > 4096:
+            continue
+        if rung_width % 8 or rung_height % 8:
+            continue
+        if rung_width * rung_height >= width * height:
+            continue
+        if abs(rung_width / rung_height - aspect) / aspect > 0.01:
+            continue
+        if max_fps < 30:
+            continue
+        rungs.append((rung_width, rung_height))
+    return rungs
+
+
+def hybrid_tiles(requested, width, height):
+    """Native tile grid for hybrid: --tiles, else 2x2 when the canvas divides cleanly."""
+    if requested:
+        tiles_x, tiles_y = parse_tiles(requested)
+        if width % tiles_x or height % tiles_y:
+            raise SystemExit("--tiles %dx%d does not divide the %dx%d canvas" % (tiles_x, tiles_y, width, height))
+        if (width // tiles_x) % 2 or (height // tiles_y) % 2:
+            raise SystemExit("--tiles %dx%d gives odd tile sizes" % (tiles_x, tiles_y))
+        return tiles_x, tiles_y
+    tiles_x, tiles_y = 2, 2
+    if width % tiles_x or height % tiles_y:
+        return 1, 1
+    if (width // tiles_x) % 2 or (height // tiles_y) % 2:
+        return 1, 1
+    return tiles_x, tiles_y
+
+
+def encode_hybrid_pattern(ffmpeg, background, ball, fps, frames, path, positions,
+                          canvas_width, canvas_height, crop=None, scale=None):
+    x0, y0 = positions[0]
+    if len(positions) > 1:
+        step_x = positions[1][0] - x0
+        step_y = positions[1][1] - y0
+    else:
+        step_x, step_y = 0, 0
+    if scale:
+        target_width, target_height = scale
+        x0 = int(round(x0 * target_width / canvas_width))
+        y0 = int(round(y0 * target_height / canvas_height))
+        step_x = max(1, int(round(step_x * target_width / canvas_width)))
+        step_y = max(1, int(round(step_y * target_height / canvas_height)))
+        ball_width = max(2, int(round(BALL * target_width / canvas_width)))
+        ball_height = max(2, int(round(BALL * target_height / canvas_height)))
+        filters = (
+            "[0:v]scale=%d:%d[bg];[1:v]scale=%d:%d[ball];[bg][ball]"
+            % (target_width, target_height, ball_width, ball_height)
+        )
+    else:
+        filters = "[0:v][1:v]"
+    filters += "overlay=x='%d+n*%d':y='%d+n*%d':eval=frame" % (x0, step_x, y0, step_y)
+    if crop:
+        filters += ",crop=%d:%d:%d:%d" % crop
+    command = [
+        ffmpeg, "-y",
+        "-framerate", str(fps), "-loop", "1", "-i", background,
+        "-framerate", str(fps), "-loop", "1", "-i", ball,
+        "-filter_complex", filters + "[v]", "-map", "[v]",
+        "-frames:v", str(frames),
+    ] + HYBRID_ARGS + [path]
+    subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return path
+
+
+def ensure_hybrid_source(ffmpeg, width, height, fps, tiles_x, tiles_y, rungs, label):
+    """Native tile streams plus one scaled stream per rung, all with the same moving pattern."""
+    safe_label = "".join(c if c.isalnum() else "-" for c in label.lower())[:24] or "host"
+    rung_text = "-".join("%dx%d" % rung for rung in rungs[:2])
+    directory = os.path.join(
+        tempfile.gettempdir(),
+        "sidetab-hybrid-v%d-%dx%d-%d-%dx%d-%s-%s"
+        % (HYBRID_VERSION, width, height, fps, tiles_x, tiles_y, rung_text, safe_label),
+    )
+    os.makedirs(directory, exist_ok=True)
+    base_path = os.path.join(directory, "base.png")
+    ball_path = os.path.join(directory, "ball.png")
+    rest_path = os.path.join(directory, "rest.png")
+    marker = os.path.join(directory, "done")
+    frames = max(1, int(round(HYBRID_SECONDS * fps)))
+    if os.path.exists(marker):
+        with open(marker) as handle:
+            frames = int(handle.read().strip() or frames)
+    else:
+        base = render_pattern(width, height, label)
+        ball = ball_image()
+        positions = ball_positions(width, height, frames)
+        rest = bytearray(base)
+        paste_ball(rest, width, height, ball, positions[-1][0], positions[-1][1])
+        print("building hybrid test source in %s" % directory, flush=True)
+        write_png(base_path, width, height, base)
+        write_png(ball_path, BALL, BALL, ball)
+        write_png(rest_path, width, height, rest)
+        tile_width, tile_height = tile_grid(width, height, tiles_x, tiles_y)
+        for row in range(tiles_y):
+            for column in range(tiles_x):
+                encode_hybrid_pattern(
+                    ffmpeg, base_path, ball_path, fps, frames,
+                    os.path.join(directory, "n-%d-%d.h264" % (column, row)),
+                    positions, width, height,
+                    crop=(tile_width, tile_height, column * tile_width, row * tile_height),
+                )
+        for index, (rung_width, rung_height) in enumerate(rungs[:2]):
+            encode_hybrid_pattern(
+                ffmpeg, base_path, ball_path, fps, frames,
+                os.path.join(directory, "s%d.h264" % index),
+                positions, width, height,
+                scale=(rung_width, rung_height),
+            )
+        with open(marker, "w") as handle:
+            handle.write("%d\n" % frames)
+        print("hybrid test source ready", flush=True)
+
+    n_streams = []
+    for row in range(tiles_y):
+        for column in range(tiles_x):
+            n_streams.append(load_aus(os.path.join(directory, "n-%d-%d.h264" % (column, row))))
+    s_streams = []
+    for index in range(min(2, len(rungs))):
+        s_streams.append(load_aus(os.path.join(directory, "s%d.h264" % index)))
+    if len(s_streams) == 1:
+        s_streams.append(s_streams[0])
+    with open(rest_path, "rb") as handle:
+        rest_png = handle.read()
+    return {"frames": frames, "n": n_streams, "s": s_streams, "rest": rest_png}
+
+
+def load_hybrid_source(args, cache, lock, ffmpeg, width, height, fps, tiles_x, tiles_y, rungs, label):
+    key = ("hybrid", width, height, fps, tiles_x, tiles_y, tuple(rungs), label)
+    with lock:
+        if key not in cache:
+            cache[key] = ensure_hybrid_source(
+                ffmpeg, width, height, fps, tiles_x, tiles_y, rungs, label)
+        return cache[key]
+
+
 class StillsSender:
     """Tracks settled blocks and sends DIRTY before changed pictures and STILL for quiet ones."""
 
@@ -1060,6 +1236,143 @@ class StillsSender:
         self.stills_sent += 1
 
 
+class HybridSender:
+    """docs/protocol.md §9.1: prime, native tile sets, two scaled rungs, stills at rest."""
+
+    PHASES = (("n", None), ("s", 0), ("s", 1), ("rest", None))
+
+    def __init__(self, width, height, fps, tiles_x, tiles_y, rungs, source):
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.tiles_x = tiles_x
+        self.tiles_y = tiles_y
+        self.rungs = rungs
+        self.phase_frames = max(1, int(round(HYBRID_SECONDS * fps)))
+        self.n_streams = source["n"]
+        self.s_streams = source["s"]
+        self.rest_png = source["rest"]
+        self.tile_mask = (1 << len(self.n_streams)) - 1
+        self.reset()
+
+    def reset(self):
+        self.phase = 0
+        self.phase_index = 0
+        self.n_index = 0
+        self.s_index = [0, 0]
+        self.force_n_key = False
+        self.force_s_idr = False
+        self.rest_sent = False
+        self.pts_index = 0
+        self.scaled = 0
+        self.dirty = 0
+        self.stills = 0
+        self.keyframes = 0
+        self.pending = []      # (pts, sent_at) for units sent but not acked
+
+    def take_pts(self):
+        pts = int(self.pts_index * 1_000_000 / self.fps)
+        self.pts_index += 1
+        return pts
+
+    def start(self, link):
+        self.reset()
+        pts = self.take_pts()
+        payload, _ = self.s_streams[0][0]
+        rung_width, rung_height = self.rungs[0]
+        link.send(
+            SCALED_FRAME,
+            struct.pack(">QBBHH", pts, 0x03, 0, rung_width, rung_height) + payload,
+        )
+        self.keyframes += 1
+        print("hybrid prime pts=%d rung=0 %dx%d bytes=%d" % (
+            pts, rung_width, rung_height, len(payload)), flush=True)
+
+    def send_dirty(self, link, pts):
+        link.send(DIRTY, struct.pack(">QH", pts, 1) + struct.pack(">HHHH", 0, 0, self.width, self.height))
+        self.dirty += 1
+
+    def ack(self, pts):
+        self.pending = [entry for entry in self.pending if entry[0] != pts]
+
+    def has_room(self, limit, now):
+        self.pending = [entry for entry in self.pending if now - entry[1] <= UNACKED_EXPIRY]
+        return len(self.pending) < limit
+
+    def tick(self, link, now):
+        name, rung = self.PHASES[self.phase]
+        if name in ("n", "s") and not self.has_room(4 if name == "n" else 3, now):
+            return False
+        if name == "s":
+            rung = min(rung, len(self.rungs) - 1)
+        pts = self.take_pts()
+        if name == "n":
+            first = self.phase_index == 0
+            index = 0 if (first or self.force_n_key) else self.n_index
+            self.force_n_key = False
+            self.send_dirty(link, pts)
+            if len(self.n_streams) == 1:
+                payload, keyframe = self.n_streams[0][min(index, len(self.n_streams[0]) - 1)]
+                link.send(FRAME, struct.pack(">QB", pts, 1 if keyframe else 0) + payload)
+            else:
+                for tile, stream in enumerate(self.n_streams):
+                    payload, keyframe = stream[min(index, len(stream) - 1)]
+                    link.send(TILE, struct.pack(">QBBB", pts, 1 if keyframe else 0, tile, self.tile_mask) + payload)
+            if keyframe:
+                self.keyframes += 1
+            if first:
+                print("hybrid N set pts=%d keyframe=%s tiles=%d" % (
+                    pts, keyframe, len(self.n_streams)), flush=True)
+            self.n_index = (index + 1) % len(self.n_streams[0])
+            self.pending.append((pts, now))
+        elif name == "s":
+            first = self.phase_index == 0
+            index = 0 if (first or self.force_s_idr) else self.s_index[rung]
+            self.force_s_idr = False
+            stream = self.s_streams[rung]
+            payload, keyframe = stream[min(index, len(stream) - 1)]
+            self.send_dirty(link, pts)
+            rung_width, rung_height = self.rungs[rung]
+            link.send(
+                SCALED_FRAME,
+                struct.pack(">QBBHH", pts, 1 if keyframe else 0, rung, rung_width, rung_height) + payload,
+            )
+            self.s_index[rung] = (index + 1) % len(stream)
+            self.scaled += 1
+            if keyframe:
+                self.keyframes += 1
+            self.pending.append((pts, now))
+            if first:
+                print("hybrid S%d pts=%d keyframe=%s %dx%d" % (
+                    rung, pts, keyframe, rung_width, rung_height), flush=True)
+        elif not self.rest_sent:
+            self.rest_sent = True
+            link.send(
+                STILL,
+                struct.pack(">QHHHHB", pts, 0, 0, self.width, self.height, STILL_FORMAT_PNG)
+                + self.rest_png,
+            )
+            self.stills += 1
+        self.phase_index += 1
+        if self.phase_index >= self.phase_frames:
+            self.phase_index = 0
+            self.phase = (self.phase + 1) % len(self.PHASES)
+            next_name, next_rung = self.PHASES[self.phase]
+            if next_name == "n":
+                self.n_index = 0
+            elif next_name == "s":
+                self.s_index[next_rung] = 0
+            elif next_name == "rest":
+                self.rest_sent = False
+        return True
+
+    def request(self, target):
+        if target & 0x01:
+            self.force_n_key = True
+        if target & 0x02:
+            self.force_s_idr = True
+
+
 class StreamSession:
     """Everything needed to stream to one client at the size chosen from its HELLO."""
 
@@ -1067,48 +1380,85 @@ class StreamSession:
         self.connection = connection
         self.hello = hello
         args = connection.server.args
-        if args.size:
-            self.width, self.height, self.fps, self.tiles_x, self.tiles_y = parse_size(
-                args.size, args.fps, hello
+        self.hybrid = None
+        hybrid_rungs = []
+        canvas_width = int(hello.get("widthPx", 1920))
+        canvas_height = int(hello.get("heightPx", 1200))
+        if args.hybrid:
+            hybrid_rungs = choose_hybrid_rungs(hello, canvas_width, canvas_height)
+            if not hybrid_rungs:
+                print(
+                    "hybrid requested but the HELLO does not qualify "
+                    "(needs png stills and a valid ladder); streaming normally",
+                    flush=True,
+                )
+        if hybrid_rungs:
+            self.width, self.height = canvas_width, canvas_height
+            self.tiles_x, self.tiles_y = hybrid_tiles(args.tiles, self.width, self.height)
+            self.fps = min(args.fps, int(hello.get("maxFps", args.fps)))
+            self.tiled = self.tiles_x * self.tiles_y > 1
+            if args.size:
+                print("hybrid uses the HELLO canvas %dx%d; --size ignored" % (
+                    self.width, self.height), flush=True)
+            print(
+                "hybrid stream %dx%d @ %d fps tiles %dx%d rungs %s"
+                % (self.width, self.height, self.fps, self.tiles_x, self.tiles_y, hybrid_rungs),
+                flush=True,
             )
-        else:
-            self.width, self.height, self.fps, self.tiles_x, self.tiles_y = choose_stream(
-                hello, args.prefer, args.fps
-            )
-        if args.tiles:
-            self.tiles_x, self.tiles_y = parse_tiles(args.tiles)
-        self.tiled = self.tiles_x * self.tiles_y > 1
-        if self.tiled and args.file:
-            raise SystemExit("--file does not work with tiles")
-        print(
-            "stream %dx%d @ %d fps tiles %dx%d (prefer=%s desired=%d)"
-            % (self.width, self.height, self.fps, self.tiles_x, self.tiles_y, args.prefer, args.fps),
-            flush=True,
-        )
-        self.stills = None
-        if args.stills:
-            directory, base, ball, positions, frames, still_streams = ensure_stills_source(
-                args.ffmpeg, self.width, self.height, self.fps, self.tiles_x, self.tiles_y,
-                args.label or args.name,
-            )
-            self.stills = StillsSender(
-                self.width, self.height, frames, base, ball, positions, still_streams, self.tiled
-            )
-            print("stills source %s" % directory, flush=True)
-            self.streams = still_streams[0]
-        else:
-            self.streams = load_stream(
+            source = load_hybrid_source(
                 args, connection.server.stream_cache, connection.server.cache_lock,
-                args.ffmpeg, self.width, self.height, self.fps, self.tiles_x, self.tiles_y,
+                args.ffmpeg, self.width, self.height, self.fps,
+                self.tiles_x, self.tiles_y, hybrid_rungs, args.label or args.name,
             )
-        if not self.streams or not self.streams[0]:
-            raise ValueError("no access units for %dx%d" % (self.width, self.height))
-        if self.tiled:
-            lengths = {len(stream) for stream in self.streams}
-            if len(lengths) != 1:
-                raise ValueError("tiles have different lengths: %s" % sorted(lengths))
-            print("tile %dx%d" % tile_grid(self.width, self.height, self.tiles_x, self.tiles_y), flush=True)
-        self.mask = (1 << len(self.streams)) - 1
+            self.hybrid = HybridSender(
+                self.width, self.height, self.fps, self.tiles_x, self.tiles_y,
+                hybrid_rungs, source,
+            )
+            self.stills = None
+            self.streams = []
+        else:
+            if args.size:
+                self.width, self.height, self.fps, self.tiles_x, self.tiles_y = parse_size(
+                    args.size, args.fps, hello
+                )
+            else:
+                self.width, self.height, self.fps, self.tiles_x, self.tiles_y = choose_stream(
+                    hello, args.prefer, args.fps
+                )
+            if args.tiles:
+                self.tiles_x, self.tiles_y = parse_tiles(args.tiles)
+            self.tiled = self.tiles_x * self.tiles_y > 1
+            if self.tiled and args.file:
+                raise SystemExit("--file does not work with tiles")
+            print(
+                "stream %dx%d @ %d fps tiles %dx%d (prefer=%s desired=%d)"
+                % (self.width, self.height, self.fps, self.tiles_x, self.tiles_y, args.prefer, args.fps),
+                flush=True,
+            )
+            self.stills = None
+            if args.stills:
+                directory, base, ball, positions, frames, still_streams = ensure_stills_source(
+                    args.ffmpeg, self.width, self.height, self.fps, self.tiles_x, self.tiles_y,
+                    args.label or args.name,
+                )
+                self.stills = StillsSender(
+                    self.width, self.height, frames, base, ball, positions, still_streams, self.tiled
+                )
+                print("stills source %s" % directory, flush=True)
+                self.streams = still_streams[0]
+            else:
+                self.streams = load_stream(
+                    args, connection.server.stream_cache, connection.server.cache_lock,
+                    args.ffmpeg, self.width, self.height, self.fps, self.tiles_x, self.tiles_y,
+                )
+            if not self.streams or not self.streams[0]:
+                raise ValueError("no access units for %dx%d" % (self.width, self.height))
+            if self.tiled:
+                lengths = {len(stream) for stream in self.streams}
+                if len(lengths) != 1:
+                    raise ValueError("tiles have different lengths: %s" % sorted(lengths))
+                print("tile %dx%d" % tile_grid(self.width, self.height, self.tiles_x, self.tiles_y), flush=True)
+        self.mask = self.hybrid.tile_mask if self.hybrid is not None else (1 << len(self.streams)) - 1
         self.index = 0
         self.pace_start = time.time()
         self.pace_sent = 0
@@ -1132,6 +1482,13 @@ class StreamSession:
         if self.tiled:
             config["tilesX"] = self.tiles_x
             config["tilesY"] = self.tiles_y
+        if self.hybrid is not None:
+            config["acks"] = True
+            config["hybrid"] = {
+                "native": True,
+                "scaled": [{"widthPx": width, "heightPx": height}
+                           for width, height in self.hybrid.rungs],
+            }
         return config
 
     def activate(self, link):
@@ -1149,9 +1506,18 @@ class StreamSession:
         self.last_report = time.time()
         link.send(CONFIG, json.dumps(self.config()).encode())
         print("CONFIG", self.config(), flush=True)
+        if self.hybrid is not None:
+            self.hybrid.start(link)
 
     def tick(self, link, now):
         args = self.connection.server.args
+        if self.hybrid is not None:
+            sent = self.hybrid.tick(link, now)
+            self.pace_sent += 1
+            if sent:
+                self.sent += 1
+                self.keyframes = self.hybrid.keyframes
+            return 0.0
         if args.then_size and not self.switched and now - self.started >= args.then_after:
             self.switched = True
             self.width, self.height, self.fps, self.tiles_x, self.tiles_y = parse_size(
@@ -1212,7 +1578,10 @@ class StreamSession:
         line = "sent=%d keyframes=%d fps=%.1f rtt=%s" % (
             self.sent, self.keyframes, self.sent / max(elapsed, 0.001), rtt,
         )
-        if self.stills is not None:
+        if self.hybrid is not None:
+            line += " scaled=%d stills=%d dirty=%d" % (
+                self.hybrid.scaled, self.hybrid.stills, self.hybrid.dirty)
+        elif self.stills is not None:
             line += " stills=%d dirty=%d" % (self.stills.stills_sent, self.stills.dirty_sent)
         print(line, flush=True)
 
@@ -1652,10 +2021,24 @@ class ClientConnection(threading.Thread):
                 echoed = struct.unpack(">Q", payload[:8])[0]
                 self.stream.rtts.append(time.time() * 1e6 - echoed)
         elif kind == KEYFRAME_REQUEST:
-            self.log("KEYFRAME_REQUEST")
+            self.log("KEYFRAME_REQUEST %s" % payload.hex())
             if self.stream is not None:
-                if self.stream.stills is not None:
+                if self.stream.hybrid is not None:
+                    target = payload[0] if payload else 0x03
+                    self.stream.hybrid.request(target)
+                elif self.stream.stills is not None:
                     self.stream.stills.request_keyframe()
+        elif kind == PRESENTED_ACK:
+            if len(payload) >= 8:
+                pts = struct.unpack(">Q", payload[:8])[0]
+                if self.stream is not None and self.stream.hybrid is not None:
+                    self.stream.hybrid.ack(pts)
+                if len(payload) >= 16:
+                    tablet_us, decode_us = struct.unpack(">II", payload[8:16])
+                    self.log("PRESENTED_ACK pts=%d tabletUs=%d decodeUs=%d" % (
+                        pts, tablet_us, decode_us))
+                else:
+                    self.log("PRESENTED_ACK pts=%d bytes=%d" % (pts, len(payload)))
         elif kind == POINTER:
             phase, x, y = struct.unpack(">Bff", payload)
             if phase == 0:
@@ -2079,6 +2462,9 @@ def main():
     parser.add_argument("--then-tiles", default=None, help="grid for the second CONFIG, for example 2x2")
     parser.add_argument("--stills", action="store_true",
                         help="test lossless stills: a pixel-exact pattern, STILL and DIRTY messages")
+    parser.add_argument("--hybrid", action="store_true",
+                        help="test hybrid: a prime, a native tile stream and two scaled rungs, "
+                             "when the HELLO offers hybrid and png stills")
     parser.add_argument("--label", default=None,
                         help="draw this label into the stills pattern (default: the host name)")
     parser.add_argument("--delay-config", type=float, default=0.0,
@@ -2104,6 +2490,8 @@ def main():
         parser.error("--qr-max-attempts must be at least 1")
     if args.stills and (args.file or args.then_size):
         parser.error("--stills does not combine with --file or --then-size")
+    if args.hybrid and (args.file or args.then_size):
+        parser.error("--hybrid does not combine with --file or --then-size")
 
     FakeHost(args).serve()
     return 0

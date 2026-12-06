@@ -132,80 +132,185 @@ struct Identity {
     }
 }
 
+enum V3 {
+    static let protocolVersion = 3
+    static let commitLabel = Data("sidetab v3 commit".utf8)
+    static let infoC2H = Data("sidetab v3 client to host".utf8)
+    static let infoH2C = Data("sidetab v3 host to client".utf8)
+    static let pairCodeLabel = Data("sidetab v3 pair code".utf8)
+    static let qrProofLabel = Data("sidetab v3 qr pair".utf8)
+    static let nonceLength = 32
+    static let maxFrameCounter: UInt64 = 1 << 31
+}
+
+func constantTimeEquals(_ a: Data, _ b: Data) -> Bool {
+    guard a.count == b.count else { return false }
+    var difference: UInt8 = 0
+    for index in 0..<a.count {
+        difference |= a[a.startIndex + index] ^ b[b.startIndex + index]
+    }
+    return difference == 0
+}
+
+extension Data {
+    func base64URLEncodedString() -> String {
+        base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    init?(base64URLEncoded text: String) {
+        guard !text.isEmpty else { return nil }
+        var standard = ""
+        for character in text {
+            switch character {
+            case "A"..."Z", "a"..."z", "0"..."9":
+                standard.append(character)
+            case "-":
+                standard.append("+")
+            case "_":
+                standard.append("/")
+            default:
+                return nil
+            }
+        }
+        guard standard.count % 4 != 1 else { return nil }
+        let padding = (4 - standard.count % 4) % 4
+        standard.append(String(repeating: "=", count: padding))
+        guard let decoded = Data(base64Encoded: standard) else { return nil }
+        self = decoded
+    }
+}
+
 struct ClientHello {
     let id: String
     let name: String
     let publicKeyData: Data
     let publicKeyBase64: String
     let publicKey: P256.KeyAgreement.PublicKey
+    let ephemeralRaw: Data
     let ephemeralPublicKey: P256.KeyAgreement.PublicKey
-    let nonce: Data
+    let commit: Data
     let rawPayload: Data
+}
 
-    static func parse(_ data: Data) -> ClientHello? {
-        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let proto = parseStrictInt(object["protocol"]),
-              proto == 2,
-              let id = object["id"] as? String,
+enum ClientHelloParse {
+    case ok(ClientHello)
+    case outdated(protocol: Int, name: String)
+    case invalid
+}
+
+extension ClientHello {
+    static func parse(_ data: Data) -> ClientHelloParse {
+        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return .invalid
+        }
+        guard let proto = strictProtocol(object["protocol"]) else { return .invalid }
+        if proto != V3.protocolVersion {
+            return .outdated(protocol: proto, name: outdatedName(object["name"]))
+        }
+        guard let id = object["id"] as? String,
               let pubB64 = object["publicKey"] as? String,
               let ephB64 = object["ephemeral"] as? String,
-              let nonceB64 = object["nonce"] as? String,
+              let commitB64 = object["commit"] as? String,
               let pubData = Data(base64Encoded: pubB64),
               let ephData = Data(base64Encoded: ephB64),
-              let nonceData = Data(base64Encoded: nonceB64),
-              nonceData.count == 16,
+              let commitData = Data(base64Encoded: commitB64),
+              commitData.count == 32,
               let staticKey = Identity.parseUncompressedPublicKey(pubData),
-              let ephemeralKey = Identity.parseUncompressedPublicKey(ephData) else {
-            return nil
+              let ephemeralKey = Identity.parseUncompressedPublicKey(ephData),
+              id == Identity.deviceID(forPublicKey: pubData) else {
+            return .invalid
         }
-        let derivedID = Identity.deviceID(forPublicKey: pubData)
-        guard id == derivedID else { return nil }
 
         let rawName = (object["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let name = rawName.isEmpty ? "tablet" : rawName
+        let name = rawName.isEmpty ? "tablet" : String(rawName.prefix(64))
 
-        return ClientHello(
+        return .ok(ClientHello(
             id: id,
             name: name,
             publicKeyData: pubData,
             publicKeyBase64: pubData.base64EncodedString(),
             publicKey: staticKey,
+            ephemeralRaw: ephData,
             ephemeralPublicKey: ephemeralKey,
-            nonce: nonceData,
+            commit: commitData,
             rawPayload: data
-        )
+        ))
     }
+
+    private static func outdatedName(_ value: Any?) -> String {
+        let raw = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cut = String(raw.prefix(64))
+        return cut.isEmpty ? "a tablet" : cut
+    }
+
+    private static func strictProtocol(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        guard !CFNumberIsFloatType(number) else { return nil }
+        return number.intValue
+    }
+}
+
+struct HandshakeDerivation {
+    let transcript: Data
+    let prk: SymmetricKey
+    let kC2H: SymmetricKey
+    let kH2C: SymmetricKey
 }
 
 struct HandshakeResult {
     let hostHelloPayload: Data
     let cipher: WireCipher
-    let pairCode: String
+    let transcript: Data
+    let prk: SymmetricKey
+    let hostNonce: Data
 
     static func respond(
         to clientHello: ClientHello,
         identity: Identity,
-        hostName: String,
-        known: Bool
+        hostName: String
     ) throws -> HandshakeResult {
         let hostEphemeral = P256.KeyAgreement.PrivateKey()
-        let hostNonce = try randomBytes(count: 16)
+        let hostNonce = try randomBytes(count: V3.nonceLength)
 
         let hostHelloObject: [String: Any] = [
-            "protocol": 2,
+            "protocol": V3.protocolVersion,
             "id": identity.id,
             "name": hostName,
             "os": "macos",
             "publicKey": identity.publicKeyBase64,
             "ephemeral": hostEphemeral.publicKey.x963Representation.base64EncodedString(),
             "nonce": hostNonce.base64EncodedString(),
-            "known": known,
         ]
         let hostHelloPayload = try JSONSerialization.data(
             withJSONObject: hostHelloObject,
             options: [.sortedKeys, .withoutEscapingSlashes]
         )
 
+        let derivation = try derive(
+            clientHello: clientHello,
+            hostHelloPayload: hostHelloPayload,
+            hostEphemeral: hostEphemeral,
+            identity: identity
+        )
+
+        return HandshakeResult(
+            hostHelloPayload: hostHelloPayload,
+            cipher: WireCipher(sendKey: derivation.kH2C, recvKey: derivation.kC2H),
+            transcript: derivation.transcript,
+            prk: derivation.prk,
+            hostNonce: hostNonce
+        )
+    }
+
+    static func derive(
+        clientHello: ClientHello,
+        hostHelloPayload: Data,
+        hostEphemeral: P256.KeyAgreement.PrivateKey,
+        identity: Identity
+    ) throws -> HandshakeDerivation {
         let dh1 = try hostEphemeral.sharedSecretFromKeyAgreement(with: clientHello.ephemeralPublicKey)
         let dh2 = try hostEphemeral.sharedSecretFromKeyAgreement(with: clientHello.publicKey)
         let dh3 = try identity.privateKey.sharedSecretFromKeyAgreement(with: clientHello.ephemeralPublicKey)
@@ -216,42 +321,93 @@ struct HandshakeResult {
         dh3.withUnsafeBytes { ikmData.append(contentsOf: $0) }
 
         var transcriptHasher = SHA256()
+        var clientLength = UInt32(clientHello.rawPayload.count).bigEndian
+        var hostLength = UInt32(hostHelloPayload.count).bigEndian
+        withUnsafeBytes(of: &clientLength) { transcriptHasher.update(bufferPointer: $0) }
         transcriptHasher.update(data: clientHello.rawPayload)
+        withUnsafeBytes(of: &hostLength) { transcriptHasher.update(bufferPointer: $0) }
         transcriptHasher.update(data: hostHelloPayload)
         let transcript = Data(transcriptHasher.finalize())
 
-        let prk = HKDF<SHA256>.extract(inputKeyMaterial: SymmetricKey(data: ikmData), salt: transcript)
-        let kC2H = HKDF<SHA256>.expand(
-            pseudoRandomKey: prk,
-            info: Data("sidetab v2 client to host".utf8),
-            outputByteCount: 32
-        )
-        let kH2C = HKDF<SHA256>.expand(
-            pseudoRandomKey: prk,
-            info: Data("sidetab v2 host to client".utf8),
-            outputByteCount: 32
-        )
-        let pairCodeKey = HKDF<SHA256>.expand(
-            pseudoRandomKey: prk,
-            info: Data("sidetab v2 pair code".utf8),
-            outputByteCount: 4
-        )
-        let codeValue: UInt32 = pairCodeKey.withUnsafeBytes { raw in
-            (UInt32(raw[0]) << 24)
-                | (UInt32(raw[1]) << 16)
-                | (UInt32(raw[2]) << 8)
-                | UInt32(raw[3])
-        } % 1_000_000
-        let pairCode = String(format: "%03u %03u", codeValue / 1000, codeValue % 1000)
+        let prk = prkBytes(HKDF<SHA256>.extract(
+            inputKeyMaterial: SymmetricKey(data: ikmData),
+            salt: transcript
+        ))
+        ikmData.resetBytes(in: 0..<ikmData.count)
 
-        return HandshakeResult(
-            hostHelloPayload: hostHelloPayload,
-            cipher: WireCipher(sendKey: kH2C, recvKey: kC2H),
-            pairCode: pairCode
+        let kC2H = HKDF<SHA256>.expand(pseudoRandomKey: prk, info: V3.infoC2H, outputByteCount: 32)
+        let kH2C = HKDF<SHA256>.expand(pseudoRandomKey: prk, info: V3.infoH2C, outputByteCount: 32)
+
+        return HandshakeDerivation(
+            transcript: transcript,
+            prk: SymmetricKey(data: prk),
+            kC2H: kC2H,
+            kH2C: kH2C
         )
     }
 
-    private static func randomBytes(count: Int) throws -> Data {
+    static func commit(clientStatic: Data, clientEphemeral: Data, nonce: Data) -> Data {
+        var input = Data(capacity: V3.commitLabel.count + clientStatic.count + clientEphemeral.count + nonce.count)
+        input.append(V3.commitLabel)
+        input.append(clientStatic)
+        input.append(clientEphemeral)
+        input.append(nonce)
+        return Data(SHA256.hash(data: input))
+    }
+
+    static func pairCode(prk: SymmetricKey, clientNonce: Data, hostNonce: Data) -> String {
+        var info = Data(capacity: V3.pairCodeLabel.count + clientNonce.count + hostNonce.count)
+        info.append(V3.pairCodeLabel)
+        info.append(clientNonce)
+        info.append(hostNonce)
+        let okmKey = HKDF<SHA256>.expand(pseudoRandomKey: prk, info: info, outputByteCount: 8)
+        let okm = okmKey.withUnsafeBytes { Data($0) }
+        var value: UInt64 = 0
+        for byte in okm {
+            value = (value << 8) | UInt64(byte)
+        }
+        value %= 1_000_000
+        return String(format: "%03llu %03llu", value / 1000, value % 1000)
+    }
+
+    static func qrProof(token: Data, transcript: Data) -> Data {
+        var message = Data(capacity: V3.qrProofLabel.count + transcript.count)
+        message.append(V3.qrProofLabel)
+        message.append(transcript)
+        return Data(HMAC<SHA256>.authenticationCode(for: message, using: SymmetricKey(data: token)))
+    }
+
+    static func verifyQRProof(token: Data, transcript: Data, proof: Data) -> Bool {
+        guard proof.count == 32 else { return false }
+        var message = Data(capacity: V3.qrProofLabel.count + transcript.count)
+        message.append(V3.qrProofLabel)
+        message.append(transcript)
+        return HMAC<SHA256>.isValidAuthenticationCode(
+            proof,
+            authenticating: message,
+            using: SymmetricKey(data: token)
+        )
+    }
+
+    static func versionMismatchHello(identity: Identity, hostName: String) throws -> Data {
+        let object: [String: Any] = [
+            "protocol": V3.protocolVersion,
+            "id": identity.id,
+            "name": hostName,
+            "os": "macos",
+            "publicKey": identity.publicKeyBase64,
+            "ephemeral": identity.publicKeyBase64,
+            "nonce": Data(count: 16).base64EncodedString(),
+            "known": false,
+            "error": "update Sidetab on this tablet",
+        ]
+        return try JSONSerialization.data(
+            withJSONObject: object,
+            options: [.sortedKeys, .withoutEscapingSlashes]
+        )
+    }
+
+    static func randomBytes(count: Int) throws -> Data {
         var data = Data(count: count)
         let status = data.withUnsafeMutableBytes { raw -> OSStatus in
             guard let base = raw.baseAddress else { return errSecParam }
@@ -262,13 +418,17 @@ struct HandshakeResult {
         }
         return data
     }
+
+    private static func prkBytes<H: HashFunction>(_ code: HashedAuthenticationCode<H>) -> Data {
+        code.withUnsafeBytes { Data($0) }
+    }
 }
 
 /// Per-connection AES-256-GCM framer. Must be accessed only from its connection's serial queue.
 final class WireCipher {
     static let tagLength = 16
     static let headerLength = 5
-    static let maxCounter: UInt64 = 1 << 48
+    static let maxCounter: UInt64 = V3.maxFrameCounter
 
     private let sendKey: SymmetricKey
     private let recvKey: SymmetricKey

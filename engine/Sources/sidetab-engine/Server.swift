@@ -27,6 +27,7 @@ enum Wire {
     static let telemetry: UInt8 = 0x8A
     static let hostHello: UInt8 = 0x90
     static let pairResult: UInt8 = 0x91
+    static let hostConfirm: UInt8 = 0x92
 }
 
 final class ClientConnection {
@@ -109,7 +110,7 @@ final class ClientConnection {
         connection.start(queue: queue)
     }
 
-    func completeHandshake(hostHelloPayload: Data, cipher: WireCipher) {
+    func completeHandshake(hostHelloPayload: Data, cipher: WireCipher, hostConfirmPayload: Data) {
         queue.async {
             guard self.open, !self.closing, self.cipher == nil else { return }
             self.cancelHandshakeTimer()
@@ -122,7 +123,22 @@ final class ClientConnection {
                     self.notifyClosed("send failed: \(error.localizedDescription)")
                 }
             })
+            let confirm: Data
+            do {
+                confirm = try cipher.encrypt(type: Wire.hostConfirm, payload: hostConfirmPayload)
+            } catch {
+                self.cancelNow()
+                return
+            }
             self.cipher = cipher
+            self.addBacklog(bytes: confirm.count, frames: 0)
+            self.connection.send(content: confirm, completion: .contentProcessed { [weak self] error in
+                guard let self else { return }
+                self.removeBacklog(bytes: confirm.count, frames: 0)
+                if let error {
+                    self.notifyClosed("send failed: \(error.localizedDescription)")
+                }
+            })
             self.receiveHeader()
         }
     }
@@ -267,33 +283,49 @@ final class ClientConnection {
                 self.cancelNow()
                 return
             }
-            let payload = ClientConnection.reasonPayload(reason)
             let message: Data
             if let cipher = self.cipher {
                 do {
-                    message = try cipher.encrypt(type: Wire.bye, payload: payload)
+                    message = try cipher.encrypt(type: Wire.bye, payload: ClientConnection.reasonPayload(reason))
                 } catch {
                     self.cancelNow()
                     return
                 }
             } else {
-                message = ClientConnection.unencryptedFrame(type: Wire.bye, payload: payload)
+                message = ClientConnection.unencryptedFrame(
+                    type: Wire.bye,
+                    payload: ClientConnection.cleartextReasonPayload(reason)
+                )
             }
-            self.addBacklog(bytes: message.count, frames: 0)
-            self.connection.send(
-                content: message,
-                contentContext: .finalMessage,
-                isComplete: true,
-                completion: .contentProcessed { [weak self] _ in
-                    guard let self else { return }
-                    self.removeBacklog(bytes: message.count, frames: 0)
-                    self.queue.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
-                        self?.cancelNow()
-                    }
-                }
-            )
-            self.queue.asyncAfter(deadline: .now() + 1.0) { [weak self] in self?.cancelNow() }
+            self.finishAndClose(message: message)
         }
+    }
+
+    /// Sends a cleartext HOST_HELLO instead of HOST_HELLO, then closes. Used for a version mismatch.
+    func rejectHandshake(payload: Data) {
+        queue.async {
+            guard self.open, !self.closing else { return }
+            self.closing = true
+            self.cancelHandshakeTimer()
+            self.finishAndClose(message: ClientConnection.unencryptedFrame(type: Wire.hostHello, payload: payload))
+        }
+    }
+
+    private func finishAndClose(message: Data) {
+        addBacklog(bytes: message.count, frames: 0)
+        connection.send(
+            content: message,
+            contentContext: .finalMessage,
+            isComplete: true,
+            completion: .contentProcessed { [weak self] _ in
+                guard let self else { return }
+                self.removeBacklog(bytes: message.count, frames: 0)
+                self.queue.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
+                    self?.cancelNow()
+                }
+            }
+        )
+        queue.asyncAfter(deadline: .now() + 1.0) { [weak self] in self?.cancelNow() }
     }
 
     @discardableResult
@@ -420,7 +452,8 @@ final class ClientConnection {
                     return
                 }
                 guard length > 0, length <= ClientConnection.maximumHandshakePayload else {
-                    self.close(reason: "invalid handshake")
+                    // §4 step 1: an out-of-range CLIENT_HELLO length closes with no reply.
+                    self.close(reason: nil)
                     return
                 }
                 self.receiveExactly(length, accumulated: Data()) { [weak self] payload in
@@ -513,6 +546,13 @@ final class ClientConnection {
     static func reasonPayload(_ reason: String) -> Data {
         (try? JSONSerialization.data(
             withJSONObject: ["reason": reason],
+            options: [.sortedKeys, .withoutEscapingSlashes]
+        )) ?? Data()
+    }
+
+    static func cleartextReasonPayload(_ reason: String) -> Data {
+        (try? JSONSerialization.data(
+            withJSONObject: ["protocol": V3.protocolVersion, "reason": reason],
             options: [.sortedKeys, .withoutEscapingSlashes]
         )) ?? Data()
     }
@@ -621,7 +661,7 @@ final class Server {
         txt["id"] = hostId
         txt["name"] = serviceName
         txt["os"] = "macos"
-        txt["proto"] = "2"
+        txt["proto"] = "3"
         return NWListener.Service(name: serviceName, type: "_sidetab._tcp", txtRecord: txt)
     }
 

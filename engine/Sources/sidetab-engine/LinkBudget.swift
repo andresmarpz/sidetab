@@ -173,7 +173,8 @@ final class RungGovernor {
 
     func targetRung(targetBps: Double) -> Int {
         if targetBps >= config.rung0Bps { return 0 }
-        if targetBps >= config.rung1Bps { return 1 }
+        // A one-rung ladder has no rung 1: the last rung is the floor of every band.
+        if targetBps >= config.rung1Bps { return min(1, rungCount - 1) }
         return rungCount - 1
     }
 

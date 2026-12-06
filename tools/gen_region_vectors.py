@@ -960,6 +960,11 @@ def rung_vectors():
     cases.append(rung_case("a one-rung ladder stays at rung 0", 1, script,
                            expect([0, 0, 0, 0, 0], [None] * 5)))
 
+    # One rung and a 12-20 Mb/s target: rung 1 does not exist, so nothing moves or logs.
+    script = [rung_tick(0, 15 * Mbps), rung_tick(25_000, 15 * Mbps), rung_tick(3_025_000, 30 * Mbps)]
+    cases.append(rung_case("a one-rung ladder ignores the rung 1 band", 1, script,
+                           expect([0, 0, 0], [None] * 3)))
+
     # Two rungs: everything below 20 Mb/s maps to the last rung, 1.
     script = [rung_tick(0, 5 * Mbps), rung_tick(25_000, 15 * Mbps),
               rung_tick(50_000, 30 * Mbps), rung_tick(3_050_000, 30 * Mbps)]

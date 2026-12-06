@@ -232,7 +232,7 @@ class RungGovernor:
         if target_bps >= self.config["rung0Bps"]:
             return 0
         if target_bps >= self.config["rung1Bps"]:
-            return 1
+            return min(1, self.rung_count - 1)
         return self.rung_count - 1
 
     def on_skip(self, now_us):

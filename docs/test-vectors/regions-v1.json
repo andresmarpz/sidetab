@@ -8353,6 +8353,47 @@
     "skipWindowUs": 500000,
     "upDwellUs": 3000000
    },
+   "name": "a one-rung ladder ignores the rung 1 band",
+   "rungCount": 1,
+   "steps": [
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 0,
+     "expectWhy": null,
+     "nowUs": 0,
+     "op": "tick",
+     "targetBps": 15000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 0,
+     "expectWhy": null,
+     "nowUs": 25000,
+     "op": "tick",
+     "targetBps": 15000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 0,
+     "expectWhy": null,
+     "nowUs": 3025000,
+     "op": "tick",
+     "targetBps": 30000000.0
+    }
+   ]
+  },
+  {
+   "config": {
+    "backlogWindowUs": 500000,
+    "rung0Bps": 20000000.0,
+    "rung1Bps": 12000000.0,
+    "skipMax": 10,
+    "skipWindowUs": 500000,
+    "upDwellUs": 3000000
+   },
    "name": "a two-rung ladder maps both lower bands to rung 1",
    "rungCount": 2,
    "steps": [

@@ -15,6 +15,7 @@ object Protocol {
     const val PING = 0x06
     const val PONG = 0x07
     const val ACTIVATE = 0x08
+    const val PRESENTED = 0x09
 
     const val CLIENT_HELLO = 0x10
     const val PAIR_REQUEST = 0x11
@@ -29,8 +30,14 @@ object Protocol {
     const val BYE = 0x87
     const val HOST_PING = 0x88
     const val DEACTIVATED = 0x89
+    const val TELEMETRY = 0x8A
     const val HOST_HELLO = 0x90
     const val PAIR_RESULT = 0x91
+
+    const val PRESENTED_FLAG_INCOMPLETE = 0x01
+    const val PRESENTED_FLAG_KEYFRAME = 0x02
+    const val PRESENTED_FLAG_CLOCK_SYNC = 0x04
+    const val PRESENTED_FLAG_LATE = 0x08
 
     const val PHASE_DOWN = 0
     const val PHASE_MOVE = 1
@@ -202,6 +209,38 @@ object Protocol {
     fun ping(clientTimeMicros: Long): Message = frame(PING, 8) { it.putLong(clientTimeMicros) }
 
     fun pong(payload: ByteArray): Message = Message(PONG, payload)
+
+    fun presented(report: PresentReport): Message = frame(PRESENTED, 52) {
+        it.putLong(report.ptsUs)
+        it.putLong(report.tabletPresentUs)
+        it.putLong(report.tabletRecvFirstUs)
+        it.putInt(report.recvSpanUs.coerceIn(0L, 0xFFFF_FFFFL).toInt())
+        it.putInt(report.inputWaitUs.coerceIn(0L, 0xFFFF_FFFFL).toInt())
+        it.putInt(report.decodeUs.coerceIn(0L, 0xFFFF_FFFFL).toInt())
+        it.putInt(report.presentHoldUs.coerceIn(0L, 0xFFFF_FFFFL).toInt())
+        it.putInt(report.tabletDropped.coerceIn(0L, 0xFFFF_FFFFL).toInt())
+        it.putInt(report.tabletIncomplete.coerceIn(0L, 0xFFFF_FFFFL).toInt())
+        it.put((report.flags and 0xFF).toByte())
+        it.put(report.tilesPresented.coerceIn(0, 255).toByte())
+        it.put(report.tilesExpected.coerceIn(0, 255).toByte())
+        it.put(report.inFlight.coerceIn(0, 255).toByte())
+    }
+
+    fun clockSyncReply(hostTimeUs: Long, tabletNowUs: Long): Message = frame(PRESENTED, 52) {
+        it.putLong(hostTimeUs)
+        it.putLong(tabletNowUs)
+        it.putLong(0L)
+        it.putInt(0)
+        it.putInt(0)
+        it.putInt(0)
+        it.putInt(0)
+        it.putInt(0)
+        it.putInt(0)
+        it.put(PRESENTED_FLAG_CLOCK_SYNC.toByte())
+        it.put(0)
+        it.put(0)
+        it.put(0)
+    }
 
     // --- stills ---
 

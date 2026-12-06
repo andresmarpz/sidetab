@@ -1,0 +1,46 @@
+# Sidetab Latency Benchmarks
+
+Hardware: MacBook Pro M5 ↔ TCL TAB A1 Plus (Android 16, Qualcomm SM4450, 2400×1600, 2×2 1200×800 H.264 tiles @ 60 fps, 50 Mbps, lossless PNG stills enabled).
+
+## Targets
+
+- **USB (60 s of 60 Hz window drag, 3 consecutive runs):**
+  - End-to-end p95 ≤ 50 ms, p99 ≤ 80 ms, max ≤ 120 ms
+  - Zero frames > 150 ms
+  - Delivered ≥ 55 fps during motion
+  - Zero drops or visual corruption
+  - Idle crispness unchanged (MAE ≤ 0.24%)
+- **Wi-Fi (5 GHz LAN):** p95 ≤ 80 ms
+
+## Raw Transport Ceiling
+
+Measured with a raw TCP probe (`TCP_NODELAY`) outside Sidetab:
+
+| Transport | Sustained Throughput (RX) | 8 B Ping RTT (p50 / p95 / max) | 64 KB Chunk (p50 / p95) | 150 KB Chunk (p50 / p95) | 400 KB Keyframe (p50 / p95) | 2 MB Still Burst (p50 / p95) |
+| --- | --- | --- | --- | --- | --- | --- |
+| USB (`adb reverse`, USB 2.0 480 Mb/s) | 36.0 MB/s (288 Mbps) | 2.4 / 3.3 / 4.1 ms | 5.2 / 44.1 ms | 9.0 / 10.1 ms | 16.2 / 18.5 ms | 62.5 / 66.0 ms |
+| Wi-Fi (5 GHz LAN) | 11.1 MB/s (88.8 Mbps) | 9.2 / 13.0 / 44.7 ms | 12.5 / 19.9 ms | 18.9 / 30.1 ms | 40.0 / 52.6 ms | 185.8 / 243.5 ms |
+
+## Run Log
+
+End-to-end latency is measured per frame from Mac capture callback to Android `releaseOutputBuffer` using minimum-RTT clock sync (`0x8A TELEMETRY` / `0x09 PRESENTED`), cross-checked against ack-arrival minus `minRTT/2`.
+
+### USB 60s `drag` (primary target) & Wi-Fi `drag`
+
+| Step / Commit | Transport & Workload | FPS | E2E p50 / p95 / p99 / max (ms) | >100ms / >150ms | Encode p50 / p95 (ms) | Wire p50 / p95 (ms) | RecvSpan p50 / p95 (ms) | Decode p50 / p95 (ms) | Hold p50 / p95 (ms) | Skips / Drops / Inc | Stills (motion) | Idle MAE |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Baseline (`cef4255` + telemetry) | USB `drag` 60s | 38.8 | 81.8 / 116.5 / 126.8 / 163.0 | 489 / 5 | 28.7 / 44.5 | 10.3 / 43.3 | 7.4 / 39.4 | 15.6 / 24.6 | 16.0 / 52.9 | 796 / 0(8 late) / 71 | 0 KB | 0.184% |
+| Baseline (`cef4255` + telemetry) | USB `scroll` 15s | 40.1 | 90.3 / 122.8 / 132.7 / 200.0 | 179 / 2 | 36.8 / 45.2 | 9.5 / 42.0 | 6.6 / 38.0 | 23.1 / 39.3 | 24.9 / 54.7 | 262 / 0(31 late) / 45 | 0 KB (176k clears/5s!) | — |
+| Baseline (`cef4255` + telemetry) | USB `full` 15s | 38.5 | 86.7 / 119.6 / 132.3 / 146.1 | 191 / 0 | 42.5 / 45.2 | 10.4 / 45.8 | 7.2 / 40.8 | 15.5 / 24.5 | 15.9 / 54.0 | 277 / 0(1 late) / 23 | 0 KB | — |
+| Baseline (`cef4255` + telemetry) | USB `cgdrag` 10s | 39.8 | 87.0 / 120.2 / 129.2 / 134.9 | 94 / 0 | 43.1 / 44.7 | 8.8 / 42.4 | 6.8 / 39.6 | 16.1 / 27.2 | 16.5 / 53.0 | 178 / 0(4 late) / 21 | 0 KB | — |
+| Baseline (`cef4255` + telemetry) | USB `transitions` 20s | 42.1 | 83.8 / 114.1 / 124.4 / 135.7 | 97 / 0 | 40.5 / 44.7 | 9.7 / 42.6 | 7.1 / 39.0 | 15.6 / 25.1 | 16.2 / 50.7 | 214 / 0(1 late) / 11 | 4.54 MB | 0.098% |
+| Baseline (`cef4255` + telemetry) | Wi-Fi `drag` 30s | 46.5 | 72.4 / 107.8 / 167.7 / 320.3 | 91 / 20 | 19.6 / 42.5 | 9.7 / 40.0 | 6.6 / 10.9 | 16.1 / 31.3 | 14.8 / 29.5 | 339 / 0(38 late) / 88 | 0 KB | — |
+
+### Key Baseline Findings
+
+1. **VideoToolbox internal frame buffering (20–45 ms encode latency!):** `Encoder.swift` leaves `MaxFrameDelayCount` unset and never flushes, causing VideoToolbox to buffer 1–2 frames internally (~43 ms on even frames, ~20 ms on odd frames, popping pairs simultaneously). This alone causes 683 `pendingSets >= 2` skips in 60 s and caps delivered FPS at ~39 fps.
+2. **USB `adb reverse` 40 ms delayed-ACK / per-tile split (`tile recv span` p95 = 39.4 ms on USB vs 10.9 ms on Wi-Fi):** `Server.swift` calls `NWConnection.send` 4–5 separate times per tile set (`DIRTY` + 4 `TILE`s). Over `adb reverse`, tile 0 arrives in ~2 ms while tiles 1–3 stall ~40 ms behind a TCP delayed-ACK / adb packet boundary, causing `TilePresenter` to wait 50+ ms (`incomplete = 71`) and delaying the next frame on the wire (`wire` p95 = 43.3 ms).
+3. **`StillOverlay` redundant clears (176,400 clears / 5 s during `scroll`):** `StillOverlay.clearDirty` checks `if (stillPts[index] >= ptsUs) continue` without skipping `stillPts[index] == NONE`, so every `DIRTY` frame repaints and invalidates hundreds of already-transparent blocks on the UI thread, causing GPU texture re-uploads and `scroll` latency spikes up to 200 ms.
+4. **Stills bursts during motion / transitions:** `transitions` sent 4.54 MB of PNG stills during active/transitioning periods, and `stillTick` only checks `client.backlog()` (kernel send queue), not whether motion is active or whether the USB/Wi-Fi pipe is busy.
+5. **Android reader thread + MediaCodec decode skew:** `MediaCodec` decode averages 15.6 ms p50 / 24.6 ms p95 (with tiles 2 & 3 spiking to 47 ms under load), and `VideoDecoder.onFrame` runs synchronously on the socket reader thread (blocking reading of sibling tiles and pings).
+6. **Periodic 10 s full keyframes on Wi-Fi:** 548 KB full keyframe sets every 10 s cause 198–320 ms Wi-Fi stalls.

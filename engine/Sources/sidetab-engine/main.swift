@@ -72,6 +72,7 @@ final class Engine {
     private var trustStore: TrustStore!
     private var control: Control?
     private var server: Server?
+    private var telemetry: TelemetryHub?
     private var clients: [ObjectIdentifier: ClientRecord] = [:]
     private var pendingPairing: PendingPairing?
     private var session: Session?
@@ -135,6 +136,16 @@ final class Engine {
         }
         emitPermissions(force: true)
         startPermissionsTimer()
+
+        let telemetry = TelemetryHub(dataDir: dataDirURL)
+        telemetry.onActiveChanged = { [weak self] active in
+            self?.session?.setTelemetryEnabled(active)
+        }
+        telemetry.onCommand = { [weak self] cmd in
+            self?.session?.handleTelemetryCommand(cmd)
+        }
+        self.telemetry = telemetry
+        telemetry.start()
 
         let server = Server(
             hostId: identity.id,
@@ -705,6 +716,7 @@ final class Engine {
             settings: settings,
             hostName: hostName,
             serial: options.serial,
+            telemetry: telemetry,
             emit: { [weak self] event in self?.emit(event) },
             onScaleChanged: { [weak self] scale in
                 DispatchQueue.main.async { self?.settings.scale = scale }
@@ -908,6 +920,8 @@ final class Engine {
         pendingPairing?.timer?.cancel()
         pendingPairing = nil
         clients.removeAll()
+        telemetry?.stop()
+        telemetry = nil
         server?.stop()
         server = nil
 

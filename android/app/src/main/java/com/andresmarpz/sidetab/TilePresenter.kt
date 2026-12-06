@@ -7,7 +7,16 @@ import android.os.SystemClock
 
 /** Decides when a decoded output buffer reaches its Surface. Called on the decoder's output thread. */
 interface OutputPresenter {
-    fun present(codec: MediaCodec, index: Int, ptsUs: Long, tile: Int)
+    fun present(
+        codec: MediaCodec,
+        index: Int,
+        ptsUs: Long,
+        tile: Int,
+        recvUs: Long = 0L,
+        inputWaitUs: Long = 0L,
+        decodeUs: Long = 0L,
+        keyframe: Boolean = false,
+    )
 
     /** That codec is going away; the buffers it holds are released here. */
     fun onTileReset(tile: Int, codec: MediaCodec)
@@ -21,6 +30,7 @@ interface OutputPresenter {
 class TilePresenter(
     private val tileCount: Int,
     private val onPresented: (Long) -> Unit = {},
+    private val onPresentedReport: ((PresentReport) -> Unit)? = null,
 ) : OutputPresenter {
 
     private class Held(
@@ -30,10 +40,31 @@ class TilePresenter(
         val render: Boolean = true,
     )
 
+    private class SetSummary(
+        val ptsUs: Long,
+        val recvFirstUs: Long,
+        val recvSpanUs: Long,
+        val maxInputWaitUs: Long,
+        val maxDecodeUs: Long,
+        val firstOutUs: Long,
+        val incomplete: Boolean,
+        val keyframe: Boolean,
+        val late: Boolean,
+        val tilesPresented: Int,
+        val tilesExpected: Int,
+        val incompleteTotal: Long,
+    )
+
     private class Pending(val ptsUs: Long) {
         var mask = 0
         val buffers = HashMap<Int, Held>()
         var firstMs = 0L
+        var firstOutUs = 0L
+        var recvFirstUs = 0L
+        var recvLastUs = 0L
+        var maxInputWaitUs = 0L
+        var maxDecodeUs = 0L
+        var hadKeyframe = false
     }
 
     class Snapshot(
@@ -62,19 +93,53 @@ class TilePresenter(
     private var setLatencyMs = -1.0
 
     /** Remembers how many tiles this pts should have. TILE messages arrive before the decode. */
-    fun register(ptsUs: Long, mask: Int) {
+    fun register(ptsUs: Long, mask: Int, recvUs: Long = 0L) {
         synchronized(lock) {
             if (released) return
-            pending.getOrPut(ptsUs) { Pending(ptsUs) }.mask = mask
+            val set = pending.getOrPut(ptsUs) { Pending(ptsUs) }
+            set.mask = mask
+            if (recvUs > 0L) {
+                if (set.recvFirstUs == 0L || recvUs < set.recvFirstUs) set.recvFirstUs = recvUs
+                if (recvUs > set.recvLastUs) set.recvLastUs = recvUs
+            }
         }
     }
 
-    override fun present(codec: MediaCodec, index: Int, ptsUs: Long, tile: Int) {
+    override fun present(
+        codec: MediaCodec,
+        index: Int,
+        ptsUs: Long,
+        tile: Int,
+        recvUs: Long,
+        inputWaitUs: Long,
+        decodeUs: Long,
+        keyframe: Boolean,
+    ) {
         val now = SystemClock.uptimeMillis()
+        val nowUs = System.nanoTime() / 1000L
         val batch = ArrayList<Held>(tileCount)
+        val reports = if (onPresentedReport != null) ArrayList<SetSummary>(2) else null
         synchronized(lock) {
             if (released || ptsUs < releasedPts) {
-                if (!released) lateBuffers++
+                if (!released) {
+                    lateBuffers++
+                    reports?.add(
+                        SetSummary(
+                            ptsUs = ptsUs,
+                            recvFirstUs = recvUs,
+                            recvSpanUs = 0L,
+                            maxInputWaitUs = inputWaitUs,
+                            maxDecodeUs = decodeUs,
+                            firstOutUs = nowUs,
+                            incomplete = true,
+                            keyframe = keyframe,
+                            late = true,
+                            tilesPresented = 0,
+                            tilesExpected = tileCount,
+                            incompleteTotal = incompleteSets,
+                        ),
+                    )
+                }
                 // A picture older than one already shown must not reach the Surface.
                 batch.add(Held(codec, index, ptsUs, render = false))
             } else {
@@ -86,16 +151,26 @@ class TilePresenter(
                 }
                 set.buffers[tile] = Held(codec, index, ptsUs)
                 held[tile]++
-                if (set.buffers.size == 1) set.firstMs = now
+                if (set.buffers.size == 1) {
+                    set.firstMs = now
+                    set.firstOutUs = nowUs
+                }
+                if (recvUs > 0L) {
+                    if (set.recvFirstUs == 0L || recvUs < set.recvFirstUs) set.recvFirstUs = recvUs
+                    if (recvUs > set.recvLastUs) set.recvLastUs = recvUs
+                }
+                if (inputWaitUs > set.maxInputWaitUs) set.maxInputWaitUs = inputWaitUs
+                if (decodeUs > set.maxDecodeUs) set.maxDecodeUs = decodeUs
+                if (keyframe) set.hadKeyframe = true
                 val expected = if (set.mask != 0) Integer.bitCount(set.mask) else tileCount
                 if (set.buffers.size >= expected) {
-                    takeSet(set, complete = true, now, batch)
-                    takeOlderThan(ptsUs, now, batch)
+                    takeSet(set, complete = true, now, batch, reports)
+                    takeOlderThan(ptsUs, now, batch, reports)
                 } else {
                     while (held[tile] >= MAX_HELD) {
                         val oldest = pending.values.firstOrNull { it.buffers.containsKey(tile) }
                         if (oldest == null || oldest === set) break
-                        takeSet(oldest, oldest.buffers.size >= expectedOf(oldest), now, batch)
+                        takeSet(oldest, oldest.buffers.size >= expectedOf(oldest), now, batch, reports)
                     }
                 }
                 if (pending.containsKey(ptsUs) && scheduled.add(ptsUs)) {
@@ -103,7 +178,7 @@ class TilePresenter(
                 }
             }
         }
-        release(batch)
+        release(batch, reports)
     }
 
     override fun onTileReset(tile: Int, codec: MediaCodec) {
@@ -154,15 +229,16 @@ class TilePresenter(
     private fun flushIfExpired(ptsUs: Long) {
         val now = SystemClock.uptimeMillis()
         val batch = ArrayList<Held>()
+        val reports = if (onPresentedReport != null) ArrayList<SetSummary>(2) else null
         synchronized(lock) {
             scheduled.remove(ptsUs)
             if (released) return
             val set = pending[ptsUs] ?: return
             if (now - set.firstMs < FLUSH_MS - 5) return
-            takeSet(set, complete = false, now, batch)
-            takeOlderThan(ptsUs, now, batch)
+            takeSet(set, complete = false, now, batch, reports)
+            takeOlderThan(ptsUs, now, batch, reports)
         }
-        release(batch)
+        release(batch, reports)
     }
 
     private fun expectedOf(set: Pending): Int =
@@ -173,8 +249,11 @@ class TilePresenter(
         complete: Boolean,
         now: Long,
         out: MutableList<Held>,
+        reports: MutableList<SetSummary>? = null,
     ) {
         pending.remove(set.ptsUs)
+        val presentedCount = set.buffers.size
+        val expectedCount = expectedOf(set)
         for ((tile, buffer) in set.buffers) {
             held[tile]--
             out.add(buffer)
@@ -189,20 +268,80 @@ class TilePresenter(
         } else {
             incompleteSets++
         }
+        if (reports != null && presentedCount > 0) {
+            val span = if (set.recvFirstUs > 0L && set.recvLastUs >= set.recvFirstUs) {
+                set.recvLastUs - set.recvFirstUs
+            } else {
+                0L
+            }
+            reports.add(
+                SetSummary(
+                    ptsUs = set.ptsUs,
+                    recvFirstUs = set.recvFirstUs,
+                    recvSpanUs = span,
+                    maxInputWaitUs = set.maxInputWaitUs,
+                    maxDecodeUs = set.maxDecodeUs,
+                    firstOutUs = set.firstOutUs,
+                    incomplete = !complete,
+                    keyframe = set.hadKeyframe,
+                    late = false,
+                    tilesPresented = presentedCount,
+                    tilesExpected = expectedCount,
+                    incompleteTotal = incompleteSets,
+                ),
+            )
+        }
     }
 
-    private fun takeOlderThan(ptsUs: Long, now: Long, out: MutableList<Held>) {
+    private fun takeOlderThan(
+        ptsUs: Long,
+        now: Long,
+        out: MutableList<Held>,
+        reports: MutableList<SetSummary>? = null,
+    ) {
         val older = pending.values.filter { it.ptsUs < ptsUs }
-        for (set in older) takeSet(set, complete = false, now, out)
+        for (set in older) takeSet(set, complete = false, now, out, reports)
     }
 
-    private fun release(batch: List<Held>) {
+    private fun release(batch: List<Held>, reports: List<SetSummary>? = null) {
         for (buffer in batch) {
             try {
                 buffer.codec.releaseOutputBuffer(buffer.index, buffer.render)
             } catch (_: Throwable) {
             }
             if (buffer.render && buffer.ptsUs != PTS_NONE) onPresented(buffer.ptsUs)
+        }
+        val callback = onPresentedReport
+        if (callback != null && !reports.isNullOrEmpty()) {
+            val presentUs = System.nanoTime() / 1000L
+            for (summary in reports) {
+                val holdUs = if (summary.firstOutUs > 0L && presentUs >= summary.firstOutUs) {
+                    presentUs - summary.firstOutUs
+                } else {
+                    0L
+                }
+                var flags = 0
+                if (summary.incomplete) flags = flags or Protocol.PRESENTED_FLAG_INCOMPLETE
+                if (summary.keyframe) flags = flags or Protocol.PRESENTED_FLAG_KEYFRAME
+                if (summary.late) flags = flags or Protocol.PRESENTED_FLAG_LATE
+                callback(
+                    PresentReport(
+                        ptsUs = summary.ptsUs,
+                        tabletPresentUs = presentUs,
+                        tabletRecvFirstUs = summary.recvFirstUs,
+                        recvSpanUs = summary.recvSpanUs,
+                        inputWaitUs = summary.maxInputWaitUs,
+                        decodeUs = summary.maxDecodeUs,
+                        presentHoldUs = holdUs,
+                        tabletDropped = 0L,
+                        tabletIncomplete = summary.incompleteTotal,
+                        flags = flags,
+                        tilesPresented = summary.tilesPresented,
+                        tilesExpected = summary.tilesExpected,
+                        inFlight = 0,
+                    ),
+                )
+            }
         }
     }
 

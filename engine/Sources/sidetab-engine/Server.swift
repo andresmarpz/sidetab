@@ -10,6 +10,7 @@ enum Wire {
     static let ping: UInt8 = 0x06
     static let pong: UInt8 = 0x07
     static let activate: UInt8 = 0x08
+    static let presented: UInt8 = 0x09
     static let clientHello: UInt8 = 0x10
     static let pairRequest: UInt8 = 0x11
     static let pairConfirm: UInt8 = 0x12
@@ -23,6 +24,7 @@ enum Wire {
     static let bye: UInt8 = 0x87
     static let hostPing: UInt8 = 0x88
     static let deactivated: UInt8 = 0x89
+    static let telemetry: UInt8 = 0x8A
     static let hostHello: UInt8 = 0x90
     static let pairResult: UInt8 = 0x91
 }
@@ -68,6 +70,7 @@ final class ClientConnection {
 
     var onClientHello: ((Data) -> Void)?
     var onMessage: ((UInt8, Data) -> Void)?
+    var onPresented: ((Data, UInt64) -> Void)?
     var onClosed: ((String) -> Void)?
 
     private static let maximumHandshakePayload = 64 * 1024
@@ -140,29 +143,54 @@ final class ClientConnection {
         return value
     }
 
-    func send(type: UInt8, payload: Data, countAsFrame: Bool = false) {
+    func send(
+        type: UInt8,
+        payload: Data,
+        countAsFrame: Bool = false,
+        onSendComplete: ((UInt64, UInt64, Int) -> Void)? = nil
+    ) {
         let trackedBytes = payload.count + WireCipher.headerLength + WireCipher.tagLength
         let trackedFrames = countAsFrame ? 1 : 0
         addBacklog(bytes: trackedBytes, frames: trackedFrames)
         queue.async {
+            let startUs = onSendComplete != nil ? hostUptimeMicros() : 0
             self.sendEncryptedOnQueue(
                 type: type,
                 payload: payload,
                 trackedBytes: trackedBytes,
-                trackedFrames: trackedFrames
+                trackedFrames: trackedFrames,
+                onProcessed: onSendComplete.map { cb in
+                    { cb(startUs, hostUptimeMicros(), trackedBytes) }
+                }
             )
         }
     }
 
-    func sendFrame(_ payload: Data, dirty dirtyPayload: Data? = nil) {
+    func sendTelemetryControl(mode: UInt8, hostTimeMicros: UInt64? = nil) {
+        var payload = Data(capacity: hostTimeMicros != nil ? 9 : 1)
+        payload.append(mode)
+        if let ts = hostTimeMicros {
+            var be = ts.bigEndian
+            withUnsafeBytes(of: &be) { payload.append(contentsOf: $0) }
+        }
+        send(type: Wire.telemetry, payload: payload)
+    }
+
+    func sendFrame(
+        _ payload: Data,
+        dirty dirtyPayload: Data? = nil,
+        onSendComplete: ((UInt64, UInt64, Int) -> Void)? = nil
+    ) {
         let dirtyTracked = dirtyPayload.map { $0.count + WireCipher.headerLength + WireCipher.tagLength } ?? 0
         let frameTracked = payload.count + WireCipher.headerLength + WireCipher.tagLength
-        addBacklog(bytes: dirtyTracked + frameTracked, frames: 1)
+        let totalTracked = dirtyTracked + frameTracked
+        addBacklog(bytes: totalTracked, frames: 1)
         queue.async {
             guard self.open, !self.closing, self.cipher != nil else {
-                self.removeBacklog(bytes: dirtyTracked + frameTracked, frames: 1)
+                self.removeBacklog(bytes: totalTracked, frames: 1)
                 return
             }
+            let startUs = onSendComplete != nil ? hostUptimeMicros() : 0
             if let dirtyPayload {
                 let sentDirty = self.sendEncryptedOnQueue(
                     type: Wire.dirty,
@@ -179,12 +207,19 @@ final class ClientConnection {
                 type: Wire.frame,
                 payload: payload,
                 trackedBytes: frameTracked,
-                trackedFrames: 1
+                trackedFrames: 1,
+                onProcessed: onSendComplete.map { cb in
+                    { cb(startUs, hostUptimeMicros(), totalTracked) }
+                }
             )
         }
     }
 
-    func sendTiles(_ payloads: [Data], dirty dirtyPayload: Data? = nil) {
+    func sendTiles(
+        _ payloads: [Data],
+        dirty dirtyPayload: Data? = nil,
+        onSendComplete: ((UInt64, UInt64, Int) -> Void)? = nil
+    ) {
         guard !payloads.isEmpty else { return }
         let dirtyTracked = dirtyPayload.map { $0.count + WireCipher.headerLength + WireCipher.tagLength } ?? 0
         let tileTracked = payloads.map { $0.count + WireCipher.headerLength + WireCipher.tagLength }
@@ -195,6 +230,7 @@ final class ClientConnection {
                 self.removeBacklog(bytes: totalTracked, frames: 1)
                 return
             }
+            let startUs = onSendComplete != nil ? hostUptimeMicros() : 0
             var remainingBytes = totalTracked
             if let dirtyPayload {
                 remainingBytes -= dirtyTracked
@@ -217,7 +253,10 @@ final class ClientConnection {
                     type: Wire.tile,
                     payload: payload,
                     trackedBytes: bytes,
-                    trackedFrames: last ? 1 : 0
+                    trackedFrames: last ? 1 : 0,
+                    onProcessed: (last ? onSendComplete : nil).map { cb in
+                        { cb(startUs, hostUptimeMicros(), totalTracked) }
+                    }
                 )
                 guard ok else {
                     if !last {
@@ -272,7 +311,8 @@ final class ClientConnection {
         type: UInt8,
         payload: Data,
         trackedBytes: Int,
-        trackedFrames: Int
+        trackedFrames: Int,
+        onProcessed: (() -> Void)? = nil
     ) -> Bool {
         guard open, !closing, let cipher else {
             removeBacklog(bytes: trackedBytes, frames: trackedFrames)
@@ -291,6 +331,8 @@ final class ClientConnection {
             self.removeBacklog(bytes: trackedBytes, frames: trackedFrames)
             if let error {
                 self.notifyClosed("send failed: \(error.localizedDescription)")
+            } else {
+                onProcessed?()
             }
         })
         return true
@@ -344,6 +386,7 @@ final class ClientConnection {
         let handler = onClosed
         onClientHello = nil
         onMessage = nil
+        onPresented = nil
         onClosed = nil
         connection.stateUpdateHandler = nil
         connection.cancel()
@@ -431,6 +474,11 @@ final class ClientConnection {
                 }
                 if type == Wire.pong {
                     self.recordPong(plaintext, receivedMicros: DispatchTime.now().uptimeNanoseconds / 1000)
+                    self.receiveHeader()
+                    return
+                }
+                if type == Wire.presented {
+                    self.onPresented?(plaintext, hostUptimeMicros())
                     self.receiveHeader()
                     return
                 }

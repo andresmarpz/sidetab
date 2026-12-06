@@ -229,6 +229,13 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         activeSession?.offer(message)
     }
 
+    fun sendPresented(report: PresentReport) {
+        val session = activeSession ?: return
+        if (session.telemetryEnabled) {
+            session.offer(Protocol.presented(report))
+        }
+    }
+
     fun takeStats(): Stats {
         val session = activeSession
         if (session == null) {
@@ -830,6 +837,9 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         @Volatile
         var activationAt = 0L
 
+        @Volatile
+        var telemetryEnabled = false
+
         val transport: String
             get() = if (endpoint.transport == "usb") "usb" else "wifi"
 
@@ -1039,6 +1049,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         }
 
         private fun writerLoop(output: OutputStream) {
+            var lastPingSentMs = SystemClock.uptimeMillis()
             try {
                 while (alive()) {
                     val message = outgoing.poll(250, TimeUnit.MILLISECONDS)
@@ -1069,11 +1080,11 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     }
                     if (message != null) {
                         writeMessage(output, message)
-                    } else {
-                        val interval = if (active) PING_ACTIVE_MS else PING_STANDBY_MS
-                        if (now - lastSentMs >= interval) {
-                            writeMessage(output, Protocol.ping(System.nanoTime() / 1000))
-                        }
+                    }
+                    val interval = if (active) PING_ACTIVE_MS else PING_STANDBY_MS
+                    if (now - lastPingSentMs >= interval) {
+                        lastPingSentMs = now
+                        writeMessage(output, Protocol.ping(System.nanoTime() / 1000))
                     }
                 }
             } catch (t: Throwable) {
@@ -1148,15 +1159,17 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 }
                 Protocol.FRAME -> {
                     if (size < Protocol.FRAME_HEADER) throw IOException("short FRAME")
+                    val recvUs = System.nanoTime() / 1000L
                     val ptsUs = readLong(payload, 0)
                     val keyframe = (payload[8].toInt() and 0x01) != 0
                     framesTotal++
                     if (active) {
-                        sink?.onFrame(payload, Protocol.FRAME_HEADER, size - Protocol.FRAME_HEADER, ptsUs, keyframe)
+                        sink?.onFrame(payload, Protocol.FRAME_HEADER, size - Protocol.FRAME_HEADER, ptsUs, keyframe, recvUs)
                     }
                 }
                 Protocol.TILE -> {
                     if (size < Protocol.TILE_HEADER) throw IOException("short TILE")
+                    val recvUs = System.nanoTime() / 1000L
                     val ptsUs = readLong(payload, 0)
                     val keyframe = (payload[8].toInt() and 0x01) != 0
                     val tileIndex = payload[9].toInt() and 0xFF
@@ -1171,6 +1184,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                             keyframe,
                             tileIndex,
                             tileMask,
+                            recvUs,
                         )
                     }
                 }
@@ -1211,11 +1225,23 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 Protocol.DEACTIVATED -> {
                     takenOver = true
                     active = false
+                    telemetryEnabled = false
                     onActiveLost(
                         hostId ?: return,
                         Protocol.parseDeactivated(payload.copyOf(size)),
                         takenOver = true,
                     )
+                }
+                Protocol.TELEMETRY -> {
+                    if (size >= 1) {
+                        when (payload[0].toInt() and 0xFF) {
+                            0 -> telemetryEnabled = false
+                            1 -> telemetryEnabled = true
+                            2 -> if (size >= 9) {
+                                offer(Protocol.clockSyncReply(readLong(payload, 1), System.nanoTime() / 1000L))
+                            }
+                        }
+                    }
                 }
                 else -> Log.w(TAG, "ignored host message 0x%02x".format(type))
             }

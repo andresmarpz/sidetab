@@ -28,9 +28,18 @@ class VideoDecoder(
     private val onStartFailure: (() -> Unit)? = null,
     private val requestKeyframe: () -> Unit,
     private val onPresented: (Long) -> Unit = {},
+    private val onPresentedReport: ((PresentReport) -> Unit)? = null,
 ) : VideoPipeline {
 
     private class Teardown(val codec: MediaCodec, val thread: Thread?)
+
+    private class FrameMeta(
+        val queuedAtMs: Long,
+        val queuedAtUs: Long,
+        val recvUs: Long,
+        val inputWaitUs: Long,
+        val keyframe: Boolean,
+    )
 
     private val lock = Any()
 
@@ -46,7 +55,7 @@ class VideoDecoder(
     @Volatile
     private var codecGeneration = 0L
 
-    private val queued = HashMap<Long, Long>()
+    private val queued = HashMap<Long, FrameMeta>()
     private var latencySamples = 0L
 
     @Volatile
@@ -96,7 +105,14 @@ class VideoDecoder(
         }
     }
 
-    override fun onFrame(data: ByteArray, offset: Int, length: Int, ptsUs: Long, keyframe: Boolean) {
+    override fun onFrame(
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+        ptsUs: Long,
+        keyframe: Boolean,
+        recvUs: Long,
+    ) {
         // After a lost frame, later P-frames reference a picture this decoder never saw and
         // smear across the screen. Skip them until the requested keyframe arrives.
         if (!keyframe && synchronized(lock) { codec != null && awaitingKeyframe }) {
@@ -104,7 +120,7 @@ class VideoDecoder(
             return
         }
         if (!ensureCodec(data, offset, length, keyframe)) return
-        when (tryQueue(data, offset, length, ptsUs)) {
+        when (tryQueue(data, offset, length, ptsUs, keyframe, recvUs)) {
             QueueResult.OK -> if (keyframe) synchronized(lock) { awaitingKeyframe = false }
             QueueResult.OVERFLOW -> {
                 if (!hasParameterSets(data, offset, length)) {
@@ -119,7 +135,7 @@ class VideoDecoder(
                     requestKeyframe()
                     return
                 }
-                if (tryQueue(data, offset, length, ptsUs) != QueueResult.OK) {
+                if (tryQueue(data, offset, length, ptsUs, keyframe, recvUs) != QueueResult.OK) {
                     dropped++
                     requestKeyframe()
                 }
@@ -176,12 +192,20 @@ class VideoDecoder(
         return false
     }
 
-    private fun tryQueue(data: ByteArray, offset: Int, length: Int, ptsUs: Long): QueueResult {
+    private fun tryQueue(
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+        ptsUs: Long,
+        keyframe: Boolean,
+        recvUs: Long,
+    ): QueueResult {
         val active = synchronized(lock) { if (released) null else codec } ?: return QueueResult.ERROR
         // Wait for a free input buffer instead of dropping: blocking the reader pushes back on
         // the socket, and the Mac then skips frames before encoding them, which is harmless.
         // Dropping an encoded frame here breaks every frame after it until the next keyframe.
         // The lock is not held while waiting, so the output thread keeps freeing buffers.
+        val waitStartUs = System.nanoTime() / 1000L
         val deadline = SystemClock.uptimeMillis() + INPUT_WAIT_MS
         var index: Int
         while (true) {
@@ -201,6 +225,7 @@ class VideoDecoder(
                 return QueueResult.FULL
             }
         }
+        val inputWaitUs = (System.nanoTime() / 1000L - waitStartUs).coerceAtLeast(0L)
         var broken: MediaCodec? = null
         var result = QueueResult.ERROR
         synchronized(lock) {
@@ -235,10 +260,11 @@ class VideoDecoder(
                 buffer.clear()
                 buffer.put(data, offset, length)
                 val now = SystemClock.uptimeMillis()
-                queued[ptsUs] = now
+                val nowUs = System.nanoTime() / 1000L
+                queued[ptsUs] = FrameMeta(now, nowUs, recvUs, inputWaitUs, keyframe)
                 // A frame the decoder discards never produces output; forget it after a while
                 // so the queue depth stays truthful.
-                queued.values.removeIf { now - it > STALE_QUEUED_MS }
+                queued.values.removeIf { now - it.queuedAtMs > STALE_QUEUED_MS }
                 inFlight = queued.size
                 try {
                     active.queueInputBuffer(index, 0, length, ptsUs, 0)
@@ -391,24 +417,57 @@ class VideoDecoder(
                 return
             }
             if (index >= 0) {
+                val outUs = System.nanoTime() / 1000L
+                val meta: FrameMeta?
+                val decodeUs: Long
                 synchronized(lock) {
                     decodedCount++
                     totalDecoded++
-                    val queuedAt = queued.remove(info.presentationTimeUs)
+                    meta = queued.remove(info.presentationTimeUs)
                     inFlight = queued.size
-                    if (queuedAt != null) {
-                        val sample = (SystemClock.uptimeMillis() - queuedAt).toDouble()
+                    if (meta != null) {
+                        val sample = (SystemClock.uptimeMillis() - meta.queuedAtMs).toDouble()
                         averageDecodeMs = if (latencySamples == 0L) sample
                         else averageDecodeMs * 0.9 + sample * 0.1
                         latencySamples++
+                        decodeUs = (outUs - meta.queuedAtUs).coerceAtLeast(0L)
+                    } else {
+                        decodeUs = 0L
                     }
                 }
                 try {
                     if (presenter != null) {
-                        presenter.present(active, index, info.presentationTimeUs, tile)
+                        presenter.present(
+                            active,
+                            index,
+                            info.presentationTimeUs,
+                            tile,
+                            recvUs = meta?.recvUs ?: 0L,
+                            inputWaitUs = meta?.inputWaitUs ?: 0L,
+                            decodeUs = decodeUs,
+                            keyframe = meta?.keyframe == true,
+                        )
                     } else {
                         active.releaseOutputBuffer(index, true)
+                        val presentUs = System.nanoTime() / 1000L
                         onPresented(info.presentationTimeUs)
+                        onPresentedReport?.invoke(
+                            PresentReport(
+                                ptsUs = info.presentationTimeUs,
+                                tabletPresentUs = presentUs,
+                                tabletRecvFirstUs = meta?.recvUs ?: 0L,
+                                recvSpanUs = 0L,
+                                inputWaitUs = meta?.inputWaitUs ?: 0L,
+                                decodeUs = decodeUs,
+                                presentHoldUs = 0L,
+                                tabletDropped = dropped,
+                                tabletIncomplete = 0L,
+                                flags = if (meta?.keyframe == true) Protocol.PRESENTED_FLAG_KEYFRAME else 0,
+                                tilesPresented = 1,
+                                tilesExpected = 1,
+                                inFlight = inFlight,
+                            ),
+                        )
                     }
                 } catch (t: Throwable) {
                     onCodecError(active)

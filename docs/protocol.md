@@ -45,6 +45,7 @@ All integers are **big-endian**. All floats are IEEE-754 **f32 big-endian**. JSO
 | `0x05` | KEYFRAME_REQUEST | empty |
 | `0x06` | PING | `u64 clientTimeMicros`. The host answers with PONG `0x86`. |
 | `0x07` | PONG | the same 8 bytes as a host PING `0x88` |
+| `0x09` | PRESENTED | Optional latency telemetry (52 bytes; see "Latency telemetry"). Hosts that do not know it ignore it. |
 
 HELLO JSON:
 
@@ -88,6 +89,7 @@ Gesture semantics, recognized on the tablet:
 | `0x86` | PONG | the same 8 bytes the PING carried |
 | `0x87` | BYE | JSON `{"reason":"..."}`. The host closes the connection right after it. |
 | `0x88` | PING | `u64 hostTimeMicros`. The tablet answers with PONG `0x07`. |
+| `0x8A` | TELEMETRY | Optional telemetry control (`u8 mode`, optional `u64 hostTimeMicros`; see "Latency telemetry"). Clients that do not know it ignore it. |
 
 CONFIG JSON:
 
@@ -175,6 +177,37 @@ u8[] image bytes, exactly w x h pixels
 - DIRTY: when the video frame/set with that pts is **presented** (released to its Surface), clear the listed rectangles to transparent, but only in blocks whose still pts is **older** than the DIRTY pts.
 - CONFIG clears the whole overlay.
 - Draw at exactly 1:1: no scaling, no bitmap filtering, origin at the screen's top-left. The overlay must not take touches.
+
+### Latency telemetry (optional, benchmarking/diagnostics)
+
+Both messages are optional and safely ignored by peers that do not implement them. When inactive, no telemetry messages are sent.
+
+**TELEMETRY `0x8A`** (host → client):
+
+```
+u8  mode            0 = disable PRESENTED reports, 1 = enable PRESENTED reports,
+                    2 = clock-sync probe (followed by u64 hostTimeMicros, total 9 bytes)
+```
+
+On `mode = 2`, the client replies immediately with `PRESENTED` (`flags` bit 2 set), copying `hostTimeMicros` into `ptsMicros` and placing its own monotonic clock (`System.nanoTime() / 1000`) into `tabletPresentUs`, so the host can map clocks using minimum-RTT samples.
+
+**PRESENTED `0x09`** (client → host, 52 bytes big-endian):
+
+```
+u64 ptsMicros          frame/set pts (or echoed hostTimeMicros when flags bit 2 is set)
+u64 tabletPresentUs    tablet monotonic clock (microseconds) when released to Surface
+u64 tabletRecvFirstUs  tablet monotonic clock when the first tile/frame of this pts was read+decrypted
+u32 recvSpanUs         microseconds between first and last tile arrival for this pts
+u32 inputWaitUs        max microseconds spent waiting for a decoder input buffer across tiles
+u32 decodeUs           max microseconds from queueInputBuffer to dequeueOutputBuffer across tiles
+u32 presentHoldUs      microseconds from first tile decoded to releaseOutputBuffer in TilePresenter
+u32 tabletDropped      cumulative decoder drops
+u32 tabletIncomplete   cumulative incomplete sets in TilePresenter
+u8  flags              bit 0 = incomplete set, bit 1 = keyframe, bit 2 = clock-sync reply, bit 3 = late drop
+u8  tilesPresented     number of tiles released to Surface for this set
+u8  tilesExpected      popcount(tileMask) for this set (1 when untiled)
+u8  inFlight           total in-flight frames across decoders (clamped to 255)
+```
 
 ### Lifecycle
 

@@ -389,6 +389,9 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 ui.post { onPictureShown() }
             }
         }
+        val presentedReport: (PresentReport) -> Unit = { report ->
+            manager?.sendPresented(report)
+        }
         val created: VideoPipeline = if (tiled()) {
             TileStream(
                 surfaces = surfaces,
@@ -399,6 +402,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 onTilingFailed = { onTilingFailed() },
                 requestKeyframe = { requestKeyframe() },
                 onPresented = presented,
+                onPresentedReport = presentedReport,
             )
         } else {
             VideoDecoder(
@@ -407,6 +411,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 vendorKeys = profile?.vendorKeys == true,
                 requestKeyframe = { requestKeyframe() },
                 onPresented = presented,
+                onPresentedReport = presentedReport,
             )
         }
         created.onConfig(config)

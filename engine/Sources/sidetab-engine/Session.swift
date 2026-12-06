@@ -147,6 +147,7 @@ final class Session {
     private let onScaleChanged: (Double) -> Void
     private let onStreamChanged: (StreamMode, Int) -> Void
     private let onEnded: (Session, String) -> Void
+    private let telemetry: TelemetryHub?
 
     private let stateLock = NSLock()
     private var _cancelling = false
@@ -178,6 +179,7 @@ final class Session {
     private var stopped = false
     private var pipelineGeneration: UInt64 = 0
     private var forceKeyframe = true
+    private var keyframeReason = "initial"
     private var lastKeyframeSubmittedAt: CFTimeInterval = 0
     private static let keyframeRequestCooldown: CFTimeInterval = 0.4
 
@@ -199,9 +201,12 @@ final class Session {
     private var encodeCount = 0
     private var untiledInFlight = 0
     private var untiledEncodeStarts: [UInt64: Double] = [:]
+    private var untiledTimings: [UInt64: (scPtsUs: UInt64, capUs: UInt64, encStartUs: UInt64, keyReason: String?)] = [:]
 
     private var lastBuffer: CVPixelBuffer?
     private var lastPTS = CMTime.invalid
+    private var lastCapUs: UInt64 = 0
+    private var lastScPtsUs: UInt64 = 0
     private var lastSubmittedPtsMicros: UInt64 = 0
     private var frameSequence: UInt64 = 0
     private var stillSent = false
@@ -216,6 +221,8 @@ final class Session {
         let capture: Capture
         let buffer: CVPixelBuffer
         let pts: CMTime
+        let scPtsUs: UInt64
+        let capUs: UInt64
         var dirty: [CGRect]
         var unknownDirty: Bool
     }
@@ -225,6 +232,11 @@ final class Session {
         let mask: UInt8
         let keyframe: Bool
         let started: Double
+        let scPtsUs: UInt64
+        let capUs: UInt64
+        let encStartUs: UInt64
+        let cutDoneUs: UInt64
+        let keyReason: String?
         let dirtyBlocks: BlockMask?
         var tiles: [Int: (data: Data, keyframe: Bool)] = [:]
 
@@ -258,6 +270,7 @@ final class Session {
         settings: Settings,
         hostName: String,
         serial: UInt32 = 1,
+        telemetry: TelemetryHub? = nil,
         emit: @escaping ([String: Any]) -> Void,
         onScaleChanged: @escaping (Double) -> Void,
         onStreamChanged: @escaping (StreamMode, Int) -> Void,
@@ -268,6 +281,7 @@ final class Session {
         self.settings = settings
         self.hostName = hostName
         self.serial = serial
+        self.telemetry = telemetry
         self.emitEvent = emit
         self.onScaleChanged = onScaleChanged
         self.onStreamChanged = onStreamChanged
@@ -276,6 +290,68 @@ final class Session {
         self.streamMode = selection.mode
         self.streamFps = selection.fps
         self.activeScale = settings.scale
+        if let telemetry {
+            client.onPresented = { data, hostRecvUs in
+                guard telemetry.isActive, let report = PresentedReport.parse(data) else { return }
+                if report.isClockSync {
+                    let rttUs = hostRecvUs >= report.ptsMicros ? (hostRecvUs - report.ptsMicros) : 0
+                    telemetry.emitLine(
+                        "{\"t\":\"sync\",\"hostSendUs\":\(report.ptsMicros),\"tabletUs\":\(report.tabletPresentUs),\"hostRecvUs\":\(hostRecvUs),\"rttUs\":\(rttUs)}"
+                    )
+                } else {
+                    telemetry.emitLine(
+                        "{\"t\":\"pres\",\"pts\":\(report.ptsMicros),\"ackRecvUs\":\(hostRecvUs),\"tabPresentUs\":\(report.tabletPresentUs),\"tabRecvFirstUs\":\(report.tabletRecvFirstUs),\"recvSpanUs\":\(report.recvSpanUs),\"inputWaitUs\":\(report.inputWaitUs),\"decodeUs\":\(report.decodeUs),\"presentHoldUs\":\(report.presentHoldUs),\"tabDrop\":\(report.tabletDropped),\"tabInc\":\(report.tabletIncomplete),\"inc\":\(report.isIncomplete),\"key\":\(report.isKeyframe),\"late\":\(report.isLateDrop),\"tilesPres\":\(report.tilesPresented),\"tilesExp\":\(report.tilesExpected),\"inFlight\":\(report.inFlight)}"
+                    )
+                }
+            }
+        }
+    }
+
+    func setTelemetryEnabled(_ enabled: Bool) {
+        queue.async {
+            guard !self.stopped else { return }
+            self.client.sendTelemetryControl(mode: enabled ? 1 : 0)
+            if enabled {
+                self.emitTelemetryHello()
+                self.sendClockSyncBurst(count: 8)
+            }
+        }
+    }
+
+    func handleTelemetryCommand(_ cmd: String) {
+        queue.async {
+            guard !self.stopped else { return }
+            switch cmd {
+            case "sync":
+                self.sendClockSyncBurst(count: 8)
+            case "hello", "info":
+                self.emitTelemetryHello()
+            default:
+                break
+            }
+        }
+    }
+
+    private func emitTelemetryHello() {
+        guard let telemetry, telemetry.isActive else { return }
+        let transport = client.isLoopback ? "usb" : "wifi"
+        let peerEscaped = client.peer.replacingOccurrences(of: "\"", with: "\\\"")
+        telemetry.emitLine(
+            "{\"t\":\"hello\",\"transport\":\"\(transport)\",\"peer\":\"\(peerEscaped)\",\"widthPx\":\(streamMode.widthPx),\"heightPx\":\(streamMode.heightPx),\"tilesX\":\(streamMode.tilesX),\"tilesY\":\(streamMode.tilesY),\"fps\":\(streamFps),\"bitrateMbps\":\(settings.bitrateMbps),\"lossless\":\(settings.lossless),\"idleRefresh\":\(settings.idleRefresh),\"tsUs\":\(hostUptimeMicros())}"
+        )
+    }
+
+    private func sendClockSyncBurst(count: Int) {
+        guard !stopped else { return }
+        let generation = pipelineGeneration
+        for i in 0..<count {
+            let delayMs = i * 15
+            queue.asyncAfter(deadline: .now() + .milliseconds(delayMs)) { [weak self] in
+                guard let self, !self.stopped, self.pipelineGeneration == generation,
+                      self.telemetry?.isActive == true else { return }
+                self.client.sendTelemetryControl(mode: 2, hostTimeMicros: hostUptimeMicros())
+            }
+        }
     }
 
     func start() {
@@ -379,6 +455,7 @@ final class Session {
                     return
                 }
                 self.forceKeyframe = true
+                self.keyframeReason = "request"
                 self.sendImmediateKeyframeIfPossible()
             }
         case Wire.ping:
@@ -453,6 +530,8 @@ final class Session {
         pendingSets.removeAll()
         untiledInFlight = 0
         untiledEncodeStarts.removeAll()
+        untiledTimings.removeAll()
+        client.onPresented = nil
         lastBuffer = nil
         lastPTS = .invalid
         deferredFramePending = false
@@ -654,6 +733,11 @@ final class Session {
         loggedStillCaptureError = false
 
         sendConfig()
+        if telemetry?.isActive == true {
+            emitTelemetryHello()
+            client.sendTelemetryControl(mode: 1)
+            sendClockSyncBurst(count: 8)
+        }
         startCapture(display)
         startTimer()
         startStillTimer()
@@ -685,15 +769,17 @@ final class Session {
     }
 
     private func enqueueLatestFrame(capture: Capture, buffer: CVPixelBuffer, pts: CMTime, dirty: [CGRect]) {
+        let capUs = hostUptimeMicros()
+        let scPtsUs = Encoder.ptsMicros(from: pts)
         let shouldSchedule: Bool
         frameLock.lock()
         if let existing = latestFrame, existing.capture === capture {
             coalescedSkipped += 1
             let unknown = existing.unknownDirty || dirty.isEmpty
             let merged = unknown ? [] : (existing.dirty + dirty)
-            latestFrame = LatestFrame(capture: capture, buffer: buffer, pts: pts, dirty: merged, unknownDirty: unknown)
+            latestFrame = LatestFrame(capture: capture, buffer: buffer, pts: pts, scPtsUs: scPtsUs, capUs: capUs, dirty: merged, unknownDirty: unknown)
         } else {
-            latestFrame = LatestFrame(capture: capture, buffer: buffer, pts: pts, dirty: dirty, unknownDirty: dirty.isEmpty)
+            latestFrame = LatestFrame(capture: capture, buffer: buffer, pts: pts, scPtsUs: scPtsUs, capUs: capUs, dirty: dirty, unknownDirty: dirty.isEmpty)
         }
         if frameDrainScheduled {
             shouldSchedule = false
@@ -725,11 +811,15 @@ final class Session {
         frameLock.unlock()
 
         skippedFrames += dropped
+        if dropped > 0, let telemetry, telemetry.isActive {
+            let bl = client.backlog()
+            telemetry.emitLine("{\"t\":\"skip\",\"tsUs\":\(hostUptimeMicros()),\"reason\":\"coalesced\",\"count\":\(dropped),\"blFrames\":\(bl.frames),\"blBytes\":\(bl.bytes),\"pendingSets\":\(pendingSets.count)}")
+        }
         guard let frame, !stopped, self.capture === frame.capture else { return }
         if tiled {
-            handleTiledFrame(frame.buffer, pts: frame.pts, dirty: frame.dirty, unknownDirty: frame.unknownDirty)
+            handleTiledFrame(frame.buffer, pts: frame.pts, scPtsUs: frame.scPtsUs, capUs: frame.capUs, dirty: frame.dirty, unknownDirty: frame.unknownDirty)
         } else {
-            handleFrame(frame.buffer, pts: frame.pts, dirty: frame.dirty, unknownDirty: frame.unknownDirty)
+            handleFrame(frame.buffer, pts: frame.pts, scPtsUs: frame.scPtsUs, capUs: frame.capUs, dirty: frame.dirty, unknownDirty: frame.unknownDirty)
         }
     }
 
@@ -758,6 +848,7 @@ final class Session {
         pendingSets.removeAll()
         untiledInFlight = 0
         untiledEncodeStarts.removeAll()
+        untiledTimings.removeAll()
         lastBuffer = nil
         lastPTS = .invalid
         stillSent = false
@@ -810,15 +901,22 @@ final class Session {
         return pending
     }
 
-    private func handleFrame(_ buffer: CVPixelBuffer, pts: CMTime, dirty: [CGRect], unknownDirty: Bool) {
+    private func handleFrame(_ buffer: CVPixelBuffer, pts: CMTime, scPtsUs: UInt64, capUs: UInt64, dirty: [CGRect], unknownDirty: Bool) {
         guard !stopped, let encoder else { return }
         let now = CACurrentMediaTime()
+        let encStartUs = hostUptimeMicros()
         recordDirtyBlocks(dirty, unknown: unknownDirty, now: now)
         lastBuffer = buffer
         lastPTS = pts
+        lastCapUs = capUs
+        lastScPtsUs = scPtsUs
         let backlog = client.backlog()
         if backlog.frames > 2 || backlog.bytes > 1_500_000 || untiledInFlight >= 2 {
             skippedFrames += 1
+            if let telemetry, telemetry.isActive {
+                let reason = untiledInFlight >= 2 ? "inFlight" : "backlog"
+                telemetry.emitLine("{\"t\":\"skip\",\"tsUs\":\(encStartUs),\"reason\":\"\(reason)\",\"count\":1,\"blFrames\":\(backlog.frames),\"blBytes\":\(backlog.bytes),\"pendingSets\":\(untiledInFlight)}")
+            }
             deferredFramePending = true
             scheduleCongestionRetry()
             return
@@ -826,6 +924,7 @@ final class Session {
         cancelCongestionRetry()
         deferredFramePending = false
         let force = forceKeyframe
+        let reason = force ? keyframeReason : nil
         forceKeyframe = false
         let submitted = nextPts(pts)
         lastPTS = submitted.cmTime
@@ -833,6 +932,9 @@ final class Session {
             untiledPendingDirty[submitted.micros] = dirtyForFrame
         }
         untiledEncodeStarts[submitted.micros] = now
+        if telemetry?.isActive == true {
+            untiledTimings[submitted.micros] = (scPtsUs: scPtsUs, capUs: capUs, encStartUs: encStartUs, keyReason: reason)
+        }
         untiledInFlight += 1
 
         stillSent = false
@@ -844,16 +946,22 @@ final class Session {
         encoder.encode(buffer, pts: submitted.cmTime, forceKeyframe: force)
     }
 
-    private func handleTiledFrame(_ buffer: CVPixelBuffer, pts: CMTime, dirty: [CGRect], unknownDirty: Bool) {
+    private func handleTiledFrame(_ buffer: CVPixelBuffer, pts: CMTime, scPtsUs: UInt64, capUs: UInt64, dirty: [CGRect], unknownDirty: Bool) {
         guard !stopped, let cutter else { return }
         let now = CACurrentMediaTime()
+        let encStartUs = hostUptimeMicros()
         recordDirtyBlocks(dirty, unknown: unknownDirty, now: now)
         let dirtyMask = cutter.mask(forDirtyRects: unknownDirty ? [] : dirty)
         lastBuffer = buffer
         lastPTS = pts
+        lastCapUs = capUs
+        lastScPtsUs = scPtsUs
         let backlog = client.backlog()
         if backlog.frames > 2 || backlog.bytes > 1_500_000 {
             skippedFrames += 1
+            if let telemetry, telemetry.isActive {
+                telemetry.emitLine("{\"t\":\"skip\",\"tsUs\":\(encStartUs),\"reason\":\"backlog\",\"count\":1,\"blFrames\":\(backlog.frames),\"blBytes\":\(backlog.bytes),\"pendingSets\":\(pendingSets.count)}")
+            }
             pendingDirtyMask |= dirtyMask
             deferredFramePending = true
             scheduleCongestionRetry()
@@ -862,6 +970,9 @@ final class Session {
         dropStalledSets()
         if pendingSets.count >= 2 {
             skippedFrames += 1
+            if let telemetry, telemetry.isActive {
+                telemetry.emitLine("{\"t\":\"skip\",\"tsUs\":\(encStartUs),\"reason\":\"pendingSets\",\"count\":1,\"blFrames\":\(backlog.frames),\"blBytes\":\(backlog.bytes),\"pendingSets\":\(pendingSets.count)}")
+            }
             pendingDirtyMask |= dirtyMask
             deferredFramePending = true
             scheduleCongestionRetry()
@@ -869,8 +980,10 @@ final class Session {
         }
         cancelCongestionRetry()
         var force = forceKeyframe
+        var reason: String? = force ? keyframeReason : nil
         if !force, now - lastFullSetAt > 10 {
             force = true
+            reason = "periodic"
         }
         let mask = force ? cutter.fullMask : (dirtyMask | pendingDirtyMask)
         let submitted = nextPts(pts)
@@ -880,8 +993,9 @@ final class Session {
         frameSequence &+= 1
         scheduleIdleRefresh()
         let dirtyForSet = (pendingDirtyBlocks?.isEmpty == false) ? pendingDirtyBlocks : nil
-        guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: force, highQuality: false, mask: mask, dirtyBlocks: dirtyForSet) else {
+        guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: force, highQuality: false, mask: mask, dirtyBlocks: dirtyForSet, scPtsUs: scPtsUs, capUs: capUs, encStartUs: encStartUs, keyReason: reason) else {
             forceKeyframe = true
+            keyframeReason = "cutFailed"
             pendingDirtyMask |= mask
             deferredFramePending = true
             scheduleCongestionRetry()
@@ -906,13 +1020,18 @@ final class Session {
         keyframe: Bool,
         highQuality: Bool,
         mask: UInt8,
-        dirtyBlocks: BlockMask?
+        dirtyBlocks: BlockMask?,
+        scPtsUs: UInt64,
+        capUs: UInt64,
+        encStartUs: UInt64,
+        keyReason: String?
     ) -> Bool {
         guard let cutter, tileEncoders.count == cutter.tileCount else { return false }
         guard let copies = cutter.cut(buffer, mask: mask), copies.count == mask.nonzeroBitCount else {
             return false
         }
-        pendingSets.append(PendingSet(ptsMicros: ptsMicros, mask: mask, keyframe: keyframe, started: CACurrentMediaTime(), dirtyBlocks: dirtyBlocks))
+        let cutDoneUs = hostUptimeMicros()
+        pendingSets.append(PendingSet(ptsMicros: ptsMicros, mask: mask, keyframe: keyframe, started: CACurrentMediaTime(), scPtsUs: scPtsUs, capUs: capUs, encStartUs: encStartUs, cutDoneUs: cutDoneUs, keyReason: keyReason, dirtyBlocks: dirtyBlocks))
         if keyframe { lastKeyframeSubmittedAt = CACurrentMediaTime() }
         DispatchQueue.concurrentPerform(iterations: copies.count) { position in
             let (index, tileBuffer) = copies[position]
@@ -947,10 +1066,15 @@ final class Session {
         guard !stopped else { return }
         if untiledInFlight > 0 { untiledInFlight -= 1 }
         untiledEncodeStarts.removeValue(forKey: ptsMicros)
+        untiledTimings.removeValue(forKey: ptsMicros)
+        if let telemetry, telemetry.isActive {
+            telemetry.emitLine("{\"t\":\"drop\",\"tsUs\":\(hostUptimeMicros()),\"pts\":\(ptsMicros),\"reason\":\"untiledEncoderDrop\"}")
+        }
         if let dropped = untiledPendingDirty.removeValue(forKey: ptsMicros) {
             pendingDirtyBlocks?.formUnion(dropped)
         }
         forceKeyframe = true
+        keyframeReason = "drop"
         if lastBuffer != nil {
             deferredFramePending = true
             scheduleCongestionRetry()
@@ -969,8 +1093,16 @@ final class Session {
             }
         }
         let droppedCount = endIndex - startIndex
+        if let telemetry, telemetry.isActive {
+            let nowUs = hostUptimeMicros()
+            let safeReason = reason.replacingOccurrences(of: "\"", with: "'")
+            for set in pendingSets[startIndex..<endIndex] {
+                telemetry.emitLine("{\"t\":\"drop\",\"tsUs\":\(nowUs),\"pts\":\(set.ptsMicros),\"reason\":\"\(safeReason)\"}")
+            }
+        }
         pendingSets.removeSubrange(startIndex..<endIndex)
         forceKeyframe = true
+        keyframeReason = "drop"
         logMessage("dropped \(droppedCount) tile set(s) (\(reason))")
         flushReadySets()
         if lastBuffer != nil {
@@ -1004,10 +1136,36 @@ final class Session {
            !rects.isEmpty {
             dirtyPayload = StillTracker.dirtyPayload(ptsMicros: set.ptsMicros, rects: rects)
         }
-        client.sendTiles(payloads, dirty: dirtyPayload)
+        let encDoneUs = hostUptimeMicros()
+        let dirtyBytes = dirtyPayload?.count ?? 0
+        let sendCallback: ((UInt64, UInt64, Int) -> Void)?
+        if let telemetry, telemetry.isActive {
+            let bl = client.backlog()
+            let ptsMicros = set.ptsMicros
+            let scPtsUs = set.scPtsUs
+            let capUs = set.capUs
+            let encStartUs = set.encStartUs
+            let cutDoneUs = set.cutDoneUs
+            let mask = set.mask
+            let key = set.keyframe
+            let keyReason = set.keyReason
+            let frameBytes = bytes
+            if key {
+                let r = keyReason ?? "unknown"
+                telemetry.emitLine("{\"t\":\"keyframe\",\"tsUs\":\(encDoneUs),\"pts\":\(ptsMicros),\"reason\":\"\(r)\",\"bytes\":\(frameBytes)}")
+            }
+            sendCallback = { sendStartUs, sendDoneUs, wireBytes in
+                telemetry.emitLine(
+                    "{\"t\":\"sent\",\"pts\":\(ptsMicros),\"scPtsUs\":\(scPtsUs),\"capUs\":\(capUs),\"encStartUs\":\(encStartUs),\"cutDoneUs\":\(cutDoneUs),\"encDoneUs\":\(encDoneUs),\"sendStartUs\":\(sendStartUs),\"sendDoneUs\":\(sendDoneUs),\"bytes\":\(frameBytes),\"wireBytes\":\(wireBytes),\"dirtyBytes\":\(dirtyBytes),\"mask\":\(mask),\"key\":\(key),\"blFrames\":\(bl.frames),\"blBytes\":\(bl.bytes)}"
+                )
+            }
+        } else {
+            sendCallback = nil
+        }
+        client.sendTiles(payloads, dirty: dirtyPayload, onSendComplete: sendCallback)
         hasSentVideoFrame = true
         framesSent += 1
-        bytesSent += bytes + (dirtyPayload?.count ?? 0)
+        bytesSent += bytes + dirtyBytes
         encodeMsTotal += (CACurrentMediaTime() - set.started) * 1000
         encodeCount += 1
     }
@@ -1036,11 +1194,33 @@ final class Session {
            !rects.isEmpty {
             dirtyPayload = StillTracker.dirtyPayload(ptsMicros: ptsMicros, rects: rects)
         }
-        client.sendFrame(payload, dirty: dirtyPayload)
+        let encDoneUs = hostUptimeMicros()
+        let dirtyBytes = dirtyPayload?.count ?? 0
+        let timing = untiledTimings.removeValue(forKey: ptsMicros)
+        let sendCallback: ((UInt64, UInt64, Int) -> Void)?
+        if let telemetry, telemetry.isActive {
+            let bl = client.backlog()
+            let frameBytes = data.count
+            if keyframe {
+                let r = timing?.keyReason ?? "unknown"
+                telemetry.emitLine("{\"t\":\"keyframe\",\"tsUs\":\(encDoneUs),\"pts\":\(ptsMicros),\"reason\":\"\(r)\",\"bytes\":\(frameBytes)}")
+            }
+            let scPtsUs = timing?.scPtsUs ?? ptsMicros
+            let capUs = timing?.capUs ?? encDoneUs
+            let encStartUs = timing?.encStartUs ?? encDoneUs
+            sendCallback = { sendStartUs, sendDoneUs, wireBytes in
+                telemetry.emitLine(
+                    "{\"t\":\"sent\",\"pts\":\(ptsMicros),\"scPtsUs\":\(scPtsUs),\"capUs\":\(capUs),\"encStartUs\":\(encStartUs),\"cutDoneUs\":\(encStartUs),\"encDoneUs\":\(encDoneUs),\"sendStartUs\":\(sendStartUs),\"sendDoneUs\":\(sendDoneUs),\"bytes\":\(frameBytes),\"wireBytes\":\(wireBytes),\"dirtyBytes\":\(dirtyBytes),\"mask\":1,\"key\":\(keyframe),\"blFrames\":\(bl.frames),\"blBytes\":\(bl.bytes)}"
+                )
+            }
+        } else {
+            sendCallback = nil
+        }
+        client.sendFrame(payload, dirty: dirtyPayload, onSendComplete: sendCallback)
         hasSentVideoFrame = true
 
         framesSent += 1
-        bytesSent += data.count + (dirtyPayload?.count ?? 0)
+        bytesSent += data.count + dirtyBytes
         if let started = untiledEncodeStarts.removeValue(forKey: ptsMicros) {
             encodeMsTotal += (CACurrentMediaTime() - started) * 1000
             encodeCount += 1
@@ -1063,7 +1243,8 @@ final class Session {
             let submitted = nextPts(lastPTS)
             lastPTS = submitted.cmTime
             let dirtyForSet = (pendingDirtyBlocks?.isEmpty == false) ? pendingDirtyBlocks : nil
-            guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: true, highQuality: false, mask: cutter.fullMask, dirtyBlocks: dirtyForSet) else {
+            let nowUs = hostUptimeMicros()
+            guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: true, highQuality: false, mask: cutter.fullMask, dirtyBlocks: dirtyForSet, scPtsUs: lastScPtsUs, capUs: lastCapUs > 0 ? lastCapUs : nowUs, encStartUs: nowUs, keyReason: keyframeReason) else {
                 scheduleCongestionRetry()
                 return
             }
@@ -1086,6 +1267,10 @@ final class Session {
                 untiledPendingDirty[submitted.micros] = dirtyForFrame
             }
             untiledEncodeStarts[submitted.micros] = CACurrentMediaTime()
+            if telemetry?.isActive == true {
+                let nowUs = hostUptimeMicros()
+                untiledTimings[submitted.micros] = (scPtsUs: lastScPtsUs, capUs: lastCapUs > 0 ? lastCapUs : nowUs, encStartUs: nowUs, keyReason: keyframeReason)
+            }
             untiledInFlight += 1
             forceKeyframe = false
             deferredFramePending = false
@@ -1135,7 +1320,8 @@ final class Session {
             let submitted = nextPts(lastPTS)
             lastPTS = submitted.cmTime
             let dirtyForSet = (pendingDirtyBlocks?.isEmpty == false) ? pendingDirtyBlocks : nil
-            guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: false, highQuality: false, mask: mask, dirtyBlocks: dirtyForSet) else {
+            let nowUs = hostUptimeMicros()
+            guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: false, highQuality: false, mask: mask, dirtyBlocks: dirtyForSet, scPtsUs: lastScPtsUs, capUs: lastCapUs > 0 ? lastCapUs : nowUs, encStartUs: nowUs, keyReason: nil) else {
                 scheduleCongestionRetry()
                 return
             }
@@ -1159,6 +1345,10 @@ final class Session {
                 untiledPendingDirty[submitted.micros] = dirtyForFrame
             }
             untiledEncodeStarts[submitted.micros] = CACurrentMediaTime()
+            if telemetry?.isActive == true {
+                let nowUs = hostUptimeMicros()
+                untiledTimings[submitted.micros] = (scPtsUs: lastScPtsUs, capUs: lastCapUs > 0 ? lastCapUs : nowUs, encStartUs: nowUs, keyReason: nil)
+            }
             untiledInFlight += 1
             deferredFramePending = false
             stillSent = false
@@ -1299,7 +1489,8 @@ final class Session {
             }
             let submitted = nextPts(lastPTS)
             lastPTS = submitted.cmTime
-            guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: true, highQuality: true, mask: cutter.fullMask, dirtyBlocks: nil) else {
+            let nowUs = hostUptimeMicros()
+            guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: true, highQuality: true, mask: cutter.fullMask, dirtyBlocks: nil, scPtsUs: lastScPtsUs, capUs: nowUs, encStartUs: nowUs, keyReason: "idleRefresh") else {
                 retryIdleRefresh()
                 return
             }
@@ -1317,6 +1508,10 @@ final class Session {
             let submitted = nextPts(lastPTS)
             lastPTS = submitted.cmTime
             untiledEncodeStarts[submitted.micros] = CACurrentMediaTime()
+            if telemetry?.isActive == true {
+                let nowUs = hostUptimeMicros()
+                untiledTimings[submitted.micros] = (scPtsUs: lastScPtsUs, capUs: nowUs, encStartUs: nowUs, keyReason: "idleRefresh")
+            }
             untiledInFlight += 1
             stillSent = true
             forceKeyframe = false
@@ -1398,10 +1593,12 @@ final class Session {
         let sGen = stillGeneration
         let targetWidth = streamMode.widthPx
         let targetHeight = streamMode.heightPx
+        let captureStartUs = hostUptimeMicros()
         stillInFlight = true
 
         capture.captureStill { [weak self] image, error in
             guard let self else { return }
+            let captureDoneUs = hostUptimeMicros()
             guard let image else {
                 self.queue.async {
                     guard self.pipelineGeneration == generation, self.stillGeneration == sGen else { return }
@@ -1426,13 +1623,16 @@ final class Session {
             }
             self.stillEncodeQueue.async {
                 let encoded = StillTracker.encodePNGs(image: image, rects: batch.rects)
+                let encodeDoneUs = hostUptimeMicros()
                 self.queue.async {
                     self.handleStillEncoded(
                         encoded,
                         ptsMicros: stillPts,
                         snapshotEpoch: batch.snapshotEpoch,
                         generation: generation,
-                        stillGeneration: sGen
+                        stillGeneration: sGen,
+                        captureUs: captureDoneUs >= captureStartUs ? (captureDoneUs - captureStartUs) : 0,
+                        encodeUs: encodeDoneUs >= captureDoneUs ? (encodeDoneUs - captureDoneUs) : 0
                     )
                 }
             }
@@ -1444,7 +1644,9 @@ final class Session {
         ptsMicros: UInt64,
         snapshotEpoch: UInt64,
         generation: UInt64,
-        stillGeneration sGen: UInt64
+        stillGeneration sGen: UInt64,
+        captureUs: UInt64 = 0,
+        encodeUs: UInt64 = 0
     ) {
         guard !stopped, pipelineGeneration == generation, stillGeneration == sGen else { return }
         stillInFlight = false
@@ -1454,6 +1656,9 @@ final class Session {
             guard !stopped, pipelineGeneration == generation, stillGeneration == sGen else { return }
         }
         let maxBurstBacklog = client.isLoopback ? 2_000_000 : 512_000
+        var sentRects = 0
+        var sentBytes = 0
+        var sentWireBytes = 0
         for item in encoded {
             guard tracker.canSendRect(item.rect, snapshotEpoch: snapshotEpoch) else { continue }
             let backlog = client.backlog()
@@ -1468,6 +1673,15 @@ final class Session {
             }
             tracker.markSettled(item.rect)
             bytesSent += payload.count
+            sentRects += 1
+            sentBytes += payload.count
+            sentWireBytes += wireBytes
+        }
+        if sentRects > 0, let telemetry, telemetry.isActive {
+            let bl = client.backlog()
+            telemetry.emitLine(
+                "{\"t\":\"still\",\"tsUs\":\(hostUptimeMicros()),\"pts\":\(ptsMicros),\"rects\":\(sentRects),\"bytes\":\(sentBytes),\"wireBytes\":\(sentWireBytes),\"captureUs\":\(captureUs),\"encodeUs\":\(encodeUs),\"blFrames\":\(bl.frames),\"blBytes\":\(bl.bytes)}"
+            )
         }
     }
 
@@ -1503,6 +1717,10 @@ final class Session {
         var bigEndian = now.bigEndian
         withUnsafeBytes(of: &bigEndian) { ping.append(contentsOf: $0) }
         client.send(type: Wire.hostPing, payload: ping)
+        if let telemetry, telemetry.isActive {
+            telemetry.emitLine("{\"t\":\"ping\",\"tsUs\":\(now),\"rttMs\":\(round2(client.latestRttMs))}")
+            client.sendTelemetryControl(mode: 2, hostTimeMicros: hostUptimeMicros())
+        }
 
         let encodeMs = encodeCount > 0 ? encodeMsTotal / Double(encodeCount) : 0
         emitEvent([

@@ -1,0 +1,624 @@
+import AppKit
+import CoreGraphics
+import Foundation
+
+struct SidetabDisplay {
+    let screen: NSScreen
+    let displayID: CGDirectDisplayID
+    let captureIndex: Int // 1-based index for `screencapture -D`
+    let appKitFrame: NSRect
+    let cgBounds: CGRect
+    let primaryHeight: CGFloat
+
+    func appKitToCG(_ pt: NSPoint) -> CGPoint {
+        CGPoint(x: pt.x, y: primaryHeight - pt.y)
+    }
+}
+
+func findSidetabDisplay() -> SidetabDisplay? {
+    let screens = NSScreen.screens
+    guard !screens.isEmpty else { return nil }
+    let primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
+
+    var activeCount: UInt32 = 0
+    var activeIDs = [CGDirectDisplayID](repeating: 0, count: 16)
+    CGGetActiveDisplayList(16, &activeIDs, &activeCount)
+    let orderedIDs = Array(activeIDs.prefix(Int(activeCount)))
+
+    for screen in screens {
+        if screen.localizedName.localizedCaseInsensitiveContains("sidetab") {
+            let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+            let idx = (orderedIDs.firstIndex(of: id) ?? 0) + 1
+            return SidetabDisplay(
+                screen: screen,
+                displayID: id,
+                captureIndex: idx,
+                appKitFrame: screen.frame,
+                cgBounds: CGDisplayBounds(id),
+                primaryHeight: primaryHeight
+            )
+        }
+    }
+    return nil
+}
+
+/// Non-activating panel so benchmark windows never steal focus from the user's main displays.
+final class BenchPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+/// Rich stationary desktop-like backdrop with crisp colored text, 1px lines, and cards
+/// so both lossless-still crispness and real-world still byte sizes are accurately tested.
+final class RichBackdropView: NSView {
+    override var isOpaque: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor(calibratedRed: 0.09, green: 0.10, blue: 0.13, alpha: 1.0).setFill()
+        bounds.fill()
+
+        // Subtle 1px grid across all 4 tiles
+        NSColor(calibratedRed: 0.16, green: 0.18, blue: 0.22, alpha: 1.0).setStroke()
+        let grid = NSBezierPath()
+        grid.lineWidth = 1.0
+        var x: CGFloat = 0
+        while x <= bounds.width {
+            grid.move(to: NSPoint(x: x + 0.5, y: 0))
+            grid.line(to: NSPoint(x: x + 0.5, y: bounds.height))
+            x += 40
+        }
+        var y: CGFloat = 0
+        while y <= bounds.height {
+            grid.move(to: NSPoint(x: 0, y: y + 0.5))
+            grid.line(to: NSPoint(x: bounds.width, y: y + 0.5))
+            y += 40
+        }
+        grid.stroke()
+
+        // Tile boundary crosshairs (visual aid in screencaps)
+        NSColor(calibratedRed: 0.28, green: 0.34, blue: 0.45, alpha: 1.0).setStroke()
+        let cross = NSBezierPath()
+        cross.lineWidth = 1.0
+        cross.move(to: NSPoint(x: bounds.midX + 0.5, y: 0))
+        cross.line(to: NSPoint(x: bounds.midX + 0.5, y: bounds.height))
+        cross.move(to: NSPoint(x: 0, y: bounds.midY + 0.5))
+        cross.line(to: NSPoint(x: bounds.width, y: bounds.midY + 0.5))
+        cross.stroke()
+
+        // Four rich cards, one in each quadrant (code, terminal, colored badges, fine red/blue text)
+        let margin: CGFloat = 28
+        let cw = (bounds.width - margin * 3) / 2
+        let ch = (bounds.height - margin * 3) / 2
+        let cards: [(NSRect, NSColor, String)] = [
+            (NSRect(x: margin, y: margin + ch + margin, width: cw, height: ch), NSColor(calibratedRed: 0.12, green: 0.13, blue: 0.17, alpha: 1), "Tile 0 · Code Editor"),
+            (NSRect(x: margin * 2 + cw, y: margin + ch + margin, width: cw, height: ch), NSColor(calibratedRed: 0.96, green: 0.97, blue: 0.99, alpha: 1), "Tile 1 · Light Document"),
+            (NSRect(x: margin, y: margin, width: cw, height: ch), NSColor(calibratedRed: 0.10, green: 0.12, blue: 0.15, alpha: 1), "Tile 2 · Metrics & Chroma"),
+            (NSRect(x: margin * 2 + cw, y: margin, width: cw, height: ch), NSColor(calibratedRed: 0.14, green: 0.12, blue: 0.16, alpha: 1), "Tile 3 · Inspector"),
+        ]
+        let codeLines = [
+            ("func ", NSColor.systemPink, "encodeFrame(_ buffer: CVPixelBuffer, pts: CMTime) -> Bool {"),
+            ("    let ", NSColor.systemCyan, "dirty = cutter.mask(forDirtyRects: rects)"),
+            ("    guard ", NSColor.systemOrange, "backlog.frames <= 2 && backlog.bytes < 1_500_000 else { return false }"),
+            ("    for ", NSColor.systemPink, "tile in 0..<tileCount where (mask & (1 << tile)) != 0 {"),
+            ("        // ", NSColor.systemGreen, "Sharp colored text stresses 4:2:0 chroma & PNG stills"),
+            ("        tileEncoders[tile]", NSColor.systemYellow, ".encode(copy, pts: pts, forceKeyframe: key)"),
+            ("    }", NSColor.systemPink, " // tile boundary alignment check 0x83 0x84 0x85"),
+            ("    return ", NSColor.systemCyan, "true // p95 <= 50ms, p99 <= 80ms, max <= 120ms"),
+        ]
+        let mono = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        let titleFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
+
+        for (idx, (rect, bg, title)) in cards.enumerated() {
+            let path = NSBezierPath(roundedRect: rect, xRadius: 10, yRadius: 10)
+            bg.setFill()
+            path.fill()
+            NSColor(calibratedWhite: idx == 1 ? 0.8 : 0.28, alpha: 1).setStroke()
+            path.lineWidth = 1.0
+            path.stroke()
+
+            let isLight = idx == 1
+            let fg: NSColor = isLight ? .black : NSColor(calibratedWhite: 0.90, alpha: 1)
+            (title as NSString).draw(
+                at: NSPoint(x: rect.minX + 16, y: rect.maxY - 30),
+                withAttributes: [.font: titleFont, .foregroundColor: fg]
+            )
+
+            // Draw colorful status pills
+            let pillColors: [NSColor] = [.systemRed, .systemOrange, .systemGreen, .systemBlue, .systemPurple]
+            for (pIdx, col) in pillColors.enumerated() {
+                let pr = NSRect(x: rect.minX + 16 + CGFloat(pIdx) * 84, y: rect.maxY - 58, width: 74, height: 18)
+                col.setFill()
+                NSBezierPath(roundedRect: pr, xRadius: 4, yRadius: 4).fill()
+                ("TAG-\(idx)\(pIdx)" as NSString).draw(
+                    at: NSPoint(x: pr.minX + 14, y: pr.minY + 2),
+                    withAttributes: [.font: NSFont.monospacedSystemFont(ofSize: 10, weight: .bold), .foregroundColor: NSColor.white]
+                )
+            }
+
+            // Draw dense colored text lines
+            var lineY = rect.maxY - 84
+            var row = 0
+            while lineY > rect.minY + 14 {
+                let (kw, kwColor, rest) = codeLines[row % codeLines.count]
+                let lineNum = String(format: "%02d ", row + 1)
+                (lineNum as NSString).draw(
+                    at: NSPoint(x: rect.minX + 14, y: lineY),
+                    withAttributes: [.font: mono, .foregroundColor: NSColor.gray]
+                )
+                let kwAttr: [NSAttributedString.Key: Any] = [.font: mono, .foregroundColor: isLight ? NSColor.systemBlue : kwColor]
+                let kwSize = (kw as NSString).size(withAttributes: kwAttr)
+                (kw as NSString).draw(at: NSPoint(x: rect.minX + 42, y: lineY), withAttributes: kwAttr)
+                (rest as NSString).draw(
+                    at: NSPoint(x: rect.minX + 42 + kwSize.width, y: lineY),
+                    withAttributes: [.font: mono, .foregroundColor: fg]
+                )
+                lineY -= 18
+                row += 1
+            }
+        }
+    }
+}
+
+/// Foreground draggable window with realistic UI chrome, text, and frame ticker.
+final class DragCardView: NSView {
+    var frameNumber: Int = 0
+    override var isOpaque: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor(calibratedRed: 0.16, green: 0.17, blue: 0.21, alpha: 1.0).setFill()
+        bounds.fill()
+
+        // Title bar
+        let titleRect = NSRect(x: 0, y: bounds.height - 32, width: bounds.width, height: 32)
+        NSColor(calibratedRed: 0.22, green: 0.24, blue: 0.29, alpha: 1.0).setFill()
+        titleRect.fill()
+
+        let dots: [NSColor] = [.systemRed, .systemYellow, .systemGreen]
+        for (i, c) in dots.enumerated() {
+            c.setFill()
+            NSBezierPath(ovalIn: NSRect(x: 12 + CGFloat(i) * 18, y: bounds.height - 22, width: 12, height: 12)).fill()
+        }
+        ("Sidetab Benchmark Window · Frame #\(frameNumber)" as NSString).draw(
+            at: NSPoint(x: 78, y: bounds.height - 24),
+            withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: NSColor.white]
+        )
+
+        // Crisp high-detail interior
+        let bodyFont = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        let lines = [
+            "Latency benchmark: crossing all 4 tile seams (2x2 @ 1200x800)",
+            "Color edge check: R=255 G=0 B=0 | R=0 G=255 B=0 | R=0 G=128 B=255",
+            "Target USB: p95 <= 50ms, p99 <= 80ms, max <= 120ms, >= 55 fps",
+            "Checking tearing, streaking, stale stills, and head-of-line blocks",
+        ]
+        for i in 0..<14 {
+            let y = bounds.height - 56 - CGFloat(i) * 20
+            if y < 12 { break }
+            let col: NSColor = [NSColor.white, NSColor.systemCyan, NSColor.systemYellow, NSColor.systemGreen][i % 4]
+            let text = String(format: "[%04d] %@", frameNumber + i, lines[i % lines.count])
+            (text as NSString).draw(at: NSPoint(x: 14, y: y), withAttributes: [.font: bodyFont, .foregroundColor: col])
+        }
+
+        // Moving phase bar inside window so even single-pixel checks catch stalls
+        let barW: CGFloat = 80
+        let barX = CGFloat((frameNumber * 11) % max(1, Int(bounds.width - barW - 28))) + 14
+        NSColor.systemOrange.setFill()
+        NSBezierPath(roundedRect: NSRect(x: barX, y: 12, width: barW, height: 10), xRadius: 3, yRadius: 3).fill()
+
+        NSColor(calibratedWhite: 0.45, alpha: 1).setStroke()
+        let border = NSBezierPath(rect: bounds.insetBy(dx: 0.5, dy: 0.5))
+        border.lineWidth = 1
+        border.stroke()
+    }
+}
+
+/// Continuously scrolling sharp syntax-highlighted text view covering all 4 tiles.
+final class ScrollingTextView: NSView {
+    var scrollOffset: CGFloat = 0
+    override var isOpaque: Bool { true }
+
+    private let mono = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+    private let colors: [NSColor] = [
+        .white,
+        NSColor(calibratedRed: 0.45, green: 0.85, blue: 1.0, alpha: 1),
+        NSColor(calibratedRed: 0.65, green: 0.95, blue: 0.55, alpha: 1),
+        NSColor(calibratedRed: 1.0, green: 0.78, blue: 0.40, alpha: 1),
+        NSColor(calibratedRed: 1.0, green: 0.55, blue: 0.65, alpha: 1),
+    ]
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor(calibratedRed: 0.08, green: 0.09, blue: 0.11, alpha: 1).setFill()
+        bounds.fill()
+
+        let rowH: CGFloat = 22
+        let firstLine = Int(floor(scrollOffset / rowH))
+        let frac = scrollOffset - CGFloat(firstLine) * rowH
+        let visibleRows = Int(ceil(bounds.height / rowH)) + 2
+
+        for i in 0..<visibleRows {
+            let lineIdx = firstLine + i
+            let y = bounds.height - CGFloat(i) * rowH + frac
+            if lineIdx % 2 == 0 {
+                NSColor(calibratedWhite: 1.0, alpha: 0.03).setFill()
+                NSRect(x: 0, y: y - 3, width: bounds.width, height: rowH).fill()
+            }
+            let badgeColor = colors[lineIdx % colors.count]
+            badgeColor.setFill()
+            NSRect(x: 16, y: y + 1, width: 8, height: 12).fill()
+
+            let text = String(
+                format: "%06d | tile-scroll | pts=%08d | func renderTile(index: %d, mask: 0x0F, qp: 36) -> latency=%.1f ms | ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789",
+                lineIdx, lineIdx * 16667, lineIdx % 4, Double(lineIdx % 50) * 0.7
+            )
+            (text as NSString).draw(
+                at: NSPoint(x: 34, y: y),
+                withAttributes: [.font: mono, .foregroundColor: badgeColor]
+            )
+        }
+    }
+}
+
+/// Full-screen 60 Hz animation stressing all 4 tiles simultaneously.
+final class FullAreaAnimView: NSView {
+    var phase: Double = 0
+    var frameNumber: Int = 0
+    override var isOpaque: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let w = bounds.width
+        let h = bounds.height
+        // Animated high-frequency stripes + moving geometric blocks across entire 2400x1600 area
+        let stripeCount = 24
+        let stripeW = w / CGFloat(stripeCount)
+        let shift = CGFloat(fmod(phase * 140.0, Double(stripeW * 2)))
+        for i in -2..<(stripeCount + 2) {
+            let hue = CGFloat(fmod(Double(i) / Double(stripeCount) + phase * 0.12, 1.0))
+            let safeHue = hue < 0 ? hue + 1 : hue
+            NSColor(calibratedHue: safeHue, saturation: 0.55, brightness: (i & 1) == 0 ? 0.28 : 0.18, alpha: 1).setFill()
+            NSRect(x: CGFloat(i) * stripeW + shift, y: 0, width: stripeW + 1, height: h).fill()
+        }
+
+        // Moving horizontal bars & crisp text in all 4 quadrants
+        let font = NSFont.monospacedSystemFont(ofSize: 16, weight: .bold)
+        for q in 0..<4 {
+            let cx = (q % 2 == 0 ? w * 0.25 : w * 0.75) + CGFloat(sin(phase * 2.3 + Double(q)) * 180)
+            let cy = (q < 2 ? h * 0.75 : h * 0.25) + CGFloat(cos(phase * 1.9 + Double(q) * 1.4) * 130)
+            NSColor(calibratedHue: CGFloat(q) * 0.25, saturation: 0.85, brightness: 0.9, alpha: 1).setFill()
+            NSBezierPath(roundedRect: NSRect(x: cx - 120, y: cy - 50, width: 240, height: 100), xRadius: 12, yRadius: 12).fill()
+            ("FULL ANIM Q\(q) #\(frameNumber)" as NSString).draw(
+                at: NSPoint(x: cx - 95, y: cy - 10),
+                withAttributes: [.font: font, .foregroundColor: NSColor.black]
+            )
+        }
+
+        // Sweeping vertical tear-detection line
+        let lineX = CGFloat(fmod(phase * 620.0, Double(w)))
+        NSColor.white.setFill()
+        NSRect(x: lineX, y: 0, width: 6, height: h).fill()
+    }
+}
+
+final class WorkloadRunner {
+    let display: SidetabDisplay
+    private var backdropWindow: NSWindow?
+    private var activeWindow: NSWindow?
+    private var timer: DispatchSourceTimer?
+    private var frameCount = 0
+    private var savedMouseLocation: CGPoint?
+    private var mouseDown = false
+
+    init(display: SidetabDisplay) {
+        self.display = display
+    }
+
+    func showBackdrop() {
+        let win = BenchPanel(
+            contentRect: display.appKitFrame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        win.isReleasedWhenClosed = false
+        win.level = .floating
+        win.hidesOnDeactivate = false
+        win.collectionBehavior = [.canJoinAllSpaces, .stationary]
+        win.contentView = RichBackdropView(frame: NSRect(origin: .zero, size: display.appKitFrame.size))
+        win.setFrame(display.appKitFrame, display: true)
+        win.orderFrontRegardless()
+        self.backdropWindow = win
+    }
+
+    func startWorkload(
+        _ name: String,
+        durationSec: Double,
+        onMotionStart: (() -> Void)? = nil,
+        onScreencapMid: (() -> Void)?,
+        onFinished: @escaping (_ activeMotionSec: Double) -> Void
+    ) {
+        let frame = display.appKitFrame
+        var midCapDone = false
+
+        switch name {
+        case "drag":
+            showBackdrop()
+            let winSize = NSSize(width: 500, height: 340)
+            let startOrigin = NSPoint(x: frame.midX - winSize.width / 2, y: frame.midY - winSize.height / 2)
+            let win = BenchPanel(
+                contentRect: NSRect(origin: startOrigin, size: winSize),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            win.isReleasedWhenClosed = false
+            win.level = .statusBar
+            win.hidesOnDeactivate = false
+            win.hasShadow = true
+            let card = DragCardView(frame: NSRect(origin: .zero, size: winSize))
+            win.contentView = card
+            win.setFrameOrigin(startOrigin)
+            win.orderFrontRegardless()
+            self.activeWindow = win
+
+            let ax = (frame.width - winSize.width) * 0.45
+            let ay = (frame.height - winSize.height) * 0.45
+            let cx = frame.minX + (frame.width - winSize.width) * 0.5
+            let cy = frame.minY + (frame.height - winSize.height) * 0.5
+
+            // Wait 500ms so the static backdrop settles into lossless stills before motion starts.
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self] in
+                guard let self else { return }
+                let startedAt = CACurrentMediaTime()
+                onMotionStart?()
+                self.start60HzTimer { [weak self] in
+                    guard let self else { return }
+                    let t = CACurrentMediaTime() - startedAt
+                    if !midCapDone && t >= durationSec * 0.5 {
+                        midCapDone = true
+                        onScreencapMid?()
+                    }
+                    if t >= durationSec {
+                        self.stopTimer()
+                        onFinished(t)
+                        return
+                    }
+                    self.frameCount += 1
+                    let x = (cx + ax * CGFloat(sin(t * 2.0 * .pi * 0.37))).rounded()
+                    let y = (cy + ay * CGFloat(cos(t * 2.0 * .pi * 0.53))).rounded()
+                    win.setFrameOrigin(NSPoint(x: x, y: y))
+                    card.frameNumber = self.frameCount
+                    card.needsDisplay = true
+                }
+            }
+
+        case "scroll":
+            let startedAt = CACurrentMediaTime()
+            onMotionStart?()
+            let insetRect = frame.insetBy(dx: 60, dy: 40)
+            let win = BenchPanel(
+                contentRect: insetRect,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            win.isReleasedWhenClosed = false
+            win.level = .statusBar
+            win.hidesOnDeactivate = false
+            let view = ScrollingTextView(frame: NSRect(origin: .zero, size: insetRect.size))
+            win.contentView = view
+            win.orderFrontRegardless()
+            self.activeWindow = win
+
+            start60HzTimer { [weak self] in
+                guard let self else { return }
+                let t = CACurrentMediaTime() - startedAt
+                if !midCapDone && t >= durationSec * 0.5 {
+                    midCapDone = true
+                    onScreencapMid?()
+                }
+                if t >= durationSec {
+                    self.stopTimer()
+                    onFinished(t)
+                    return
+                }
+                self.frameCount += 1
+                view.scrollOffset = CGFloat(t * 360.0)
+                view.needsDisplay = true
+            }
+
+        case "full":
+            let startedAt = CACurrentMediaTime()
+            onMotionStart?()
+            let win = BenchPanel(
+                contentRect: frame,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            win.isReleasedWhenClosed = false
+            win.level = .statusBar
+            win.hidesOnDeactivate = false
+            let view = FullAreaAnimView(frame: NSRect(origin: .zero, size: frame.size))
+            win.contentView = view
+            win.orderFrontRegardless()
+            self.activeWindow = win
+
+            start60HzTimer { [weak self] in
+                guard let self else { return }
+                let t = CACurrentMediaTime() - startedAt
+                if !midCapDone && t >= durationSec * 0.5 {
+                    midCapDone = true
+                    onScreencapMid?()
+                }
+                if t >= durationSec {
+                    self.stopTimer()
+                    onFinished(t)
+                    return
+                }
+                self.frameCount += 1
+                view.phase = t
+                view.frameNumber = self.frameCount
+                view.needsDisplay = true
+            }
+
+        case "cgdrag":
+            showBackdrop()
+            let winSize = NSSize(width: 480, height: 320)
+            let startOrigin = NSPoint(x: frame.midX - winSize.width / 2, y: frame.midY - winSize.height / 2)
+            let win = NSPanel(
+                contentRect: NSRect(origin: startOrigin, size: winSize),
+                styleMask: [.titled, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            win.title = "Sidetab CGEvent Drag Test"
+            win.isReleasedWhenClosed = false
+            win.hidesOnDeactivate = false
+            win.level = .statusBar
+            let card = DragCardView(frame: NSRect(origin: .zero, size: winSize))
+            win.contentView = card
+            win.setFrameOrigin(startOrigin)
+            win.orderFrontRegardless()
+            self.activeWindow = win
+
+            // Save user's cursor, wait 500ms for backdrop stills to settle, then drag title bar
+            self.savedMouseLocation = CGEvent(source: nil)?.location
+            let titleAppKitPt = NSPoint(x: win.frame.midX, y: win.frame.maxY - 12)
+            let startCG = display.appKitToCG(titleAppKitPt)
+            let dragRadiusX = min(300.0, Double(frame.width - winSize.width) * 0.44)
+            let dragRadiusY = min(190.0, Double(frame.height - winSize.height) * 0.42)
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self] in
+                guard let self else { return }
+                let dragStart = CACurrentMediaTime()
+                onMotionStart?()
+                CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: startCG, mouseButton: .left)?.post(tap: .cghidEventTap)
+                usleep(20_000)
+                CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: startCG, mouseButton: .left)?.post(tap: .cghidEventTap)
+                self.mouseDown = true
+
+                self.start60HzTimer { [weak self] in
+                    guard let self else { return }
+                    let t = CACurrentMediaTime() - dragStart
+                    if !midCapDone && t >= durationSec * 0.5 {
+                        midCapDone = true
+                        onScreencapMid?()
+                    }
+                    if t >= durationSec {
+                        self.stopTimer()
+                        self.releaseCGMouse(at: CGPoint(
+                            x: startCG.x + dragRadiusX * sin(t * 2.0 * .pi * 0.4),
+                            y: startCG.y + dragRadiusY * sin(t * 2.0 * .pi * 0.65)
+                        ))
+                        onFinished(t)
+                        return
+                    }
+                    self.frameCount += 1
+                    let pt = CGPoint(
+                        x: (startCG.x + dragRadiusX * sin(t * 2.0 * .pi * 0.4)).rounded(),
+                        y: (startCG.y + dragRadiusY * sin(t * 2.0 * .pi * 0.65)).rounded()
+                    )
+                    CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+                }
+            }
+
+        case "transitions":
+            let startedAt = CACurrentMediaTime()
+            onMotionStart?()
+            // Cycles of 2.0s idle -> 3.0s drag -> 2.0s idle ...
+            showBackdrop()
+            let winSize = NSSize(width: 500, height: 340)
+            let startOrigin = NSPoint(x: frame.midX - winSize.width / 2, y: frame.midY - winSize.height / 2)
+            let win = BenchPanel(
+                contentRect: NSRect(origin: startOrigin, size: winSize),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            win.isReleasedWhenClosed = false
+            win.level = .statusBar
+            win.hidesOnDeactivate = false
+            win.hasShadow = true
+            let card = DragCardView(frame: NSRect(origin: .zero, size: winSize))
+            win.contentView = card
+            win.orderFrontRegardless()
+            self.activeWindow = win
+
+            let ax = (frame.width - winSize.width) * 0.45
+            let ay = (frame.height - winSize.height) * 0.45
+            let cx = frame.minX + (frame.width - winSize.width) * 0.5
+            let cy = frame.minY + (frame.height - winSize.height) * 0.5
+            var activeSeconds = 0.0
+            var lastTick = startedAt
+
+            start60HzTimer { [weak self] in
+                guard let self else { return }
+                let now = CACurrentMediaTime()
+                let t = now - startedAt
+                let dt = now - lastTick
+                lastTick = now
+                if t >= durationSec {
+                    self.stopTimer()
+                    onFinished(max(0.1, activeSeconds))
+                    return
+                }
+                let phaseInCycle = fmod(t, 5.0)
+                let moving = phaseInCycle >= 2.0 // 2s idle, 3s motion
+                if !midCapDone && t >= durationSec * 0.55 && moving {
+                    midCapDone = true
+                    onScreencapMid?()
+                }
+                if moving {
+                    activeSeconds += dt
+                    self.frameCount += 1
+                    let x = (cx + ax * CGFloat(sin(t * 2.0 * .pi * 0.41))).rounded()
+                    let y = (cy + ay * CGFloat(cos(t * 2.0 * .pi * 0.57))).rounded()
+                    win.setFrameOrigin(NSPoint(x: x, y: y))
+                    card.frameNumber = self.frameCount
+                    card.needsDisplay = true
+                }
+            }
+
+        default:
+            onFinished(0)
+        }
+    }
+
+    func teardown() {
+        stopTimer()
+        if mouseDown {
+            releaseCGMouse(at: CGEvent(source: nil)?.location ?? .zero)
+        }
+        activeWindow?.orderOut(nil)
+        activeWindow?.close()
+        activeWindow = nil
+        backdropWindow?.orderOut(nil)
+        backdropWindow?.close()
+        backdropWindow = nil
+    }
+
+    private func releaseCGMouse(at pt: CGPoint) {
+        if mouseDown {
+            mouseDown = false
+            CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+        }
+        if let saved = savedMouseLocation {
+            savedMouseLocation = nil
+            usleep(15_000)
+            CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: saved, mouseButton: .left)?.post(tap: .cghidEventTap)
+        }
+    }
+
+    private func start60HzTimer(_ handler: @escaping () -> Void) {
+        stopTimer()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now(), repeating: .microseconds(16_667), leeway: .nanoseconds(0))
+        timer.setEventHandler(handler: handler)
+        timer.resume()
+        self.timer = timer
+    }
+
+    private func stopTimer() {
+        timer?.cancel()
+        timer = nil
+    }
+}

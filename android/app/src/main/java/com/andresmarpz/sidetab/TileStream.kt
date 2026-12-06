@@ -20,9 +20,34 @@ class TileStream(
     onTilingFailed: () -> Unit,
     requestKeyframe: () -> Unit,
     onPresented: (Long) -> Unit = {},
+    private val onPresentedReport: ((PresentReport) -> Unit)? = null,
 ) : VideoPipeline {
 
-    private val presenter = TilePresenter(surfaces.size, onPresented)
+    private val presenter = TilePresenter(
+        surfaces.size,
+        onPresented,
+        onPresentedReport = onPresentedReport?.let { cb ->
+            { report ->
+                cb(
+                    PresentReport(
+                        ptsUs = report.ptsUs,
+                        tabletPresentUs = report.tabletPresentUs,
+                        tabletRecvFirstUs = report.tabletRecvFirstUs,
+                        recvSpanUs = report.recvSpanUs,
+                        inputWaitUs = report.inputWaitUs,
+                        decodeUs = report.decodeUs,
+                        presentHoldUs = report.presentHoldUs,
+                        tabletDropped = dropped,
+                        tabletIncomplete = report.tabletIncomplete,
+                        flags = report.flags,
+                        tilesPresented = report.tilesPresented,
+                        tilesExpected = report.tilesExpected,
+                        inFlight = inFlight,
+                    ),
+                )
+            }
+        },
+    )
 
     private val failureLock = Any()
     private var startFailures = 0
@@ -88,7 +113,14 @@ class TileStream(
         for (decoder in decoders) decoder.onConfig(tile)
     }
 
-    override fun onFrame(data: ByteArray, offset: Int, length: Int, ptsUs: Long, keyframe: Boolean) = Unit
+    override fun onFrame(
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+        ptsUs: Long,
+        keyframe: Boolean,
+        recvUs: Long,
+    ) = Unit
 
     override fun onTile(
         data: ByteArray,
@@ -98,10 +130,11 @@ class TileStream(
         keyframe: Boolean,
         tileIndex: Int,
         tileMask: Int,
+        recvUs: Long,
     ) {
         if (tileIndex !in decoders.indices) return
-        presenter.register(ptsUs, tileMask)
-        decoders[tileIndex].onFrame(data, offset, length, ptsUs, keyframe)
+        presenter.register(ptsUs, tileMask, recvUs)
+        decoders[tileIndex].onFrame(data, offset, length, ptsUs, keyframe, recvUs)
     }
 
     override fun takeDecodedCount(): Long = decoders.sumOf { it.takeDecodedCount() }

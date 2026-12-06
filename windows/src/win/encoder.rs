@@ -15,12 +15,17 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use windows::core::{Interface, GUID, VARIANT};
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{HANDLE, RECT};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+};
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1,
-    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
-    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
-    D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
+    ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
+    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+    ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
     D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
@@ -32,7 +37,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
     DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
 };
-use windows::Win32::Graphics::Dxgi::IDXGISurface;
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter1, IDXGIDevice, IDXGISurface};
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_LowDelayVBR,
     eAVEncH264VProfile_High, CLSID_MSH264EncoderMFT, ICodecAPI, IMFActivate, IMFMediaBuffer,
@@ -111,6 +116,12 @@ fn pack_u64(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 32) | (lo as u64)
 }
 
+struct CachedInput {
+    shared_handle: isize,
+    _tex: ID3D11Texture2D,
+    view: ID3D11VideoProcessorInputView,
+}
+
 struct GpuNv12Converter {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -118,8 +129,10 @@ struct GpuNv12Converter {
     video_context: ID3D11VideoContext,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
-    nv12_tex: ID3D11Texture2D,
-    output_view: ID3D11VideoProcessorOutputView,
+    nv12_ring: [(ID3D11Texture2D, ID3D11VideoProcessorOutputView); 2],
+    nv12_slot: usize,
+    input_cache: Vec<CachedInput>,
+    last_src_rect: Option<RECT>,
     staging_nv12: Option<ID3D11Texture2D>,
     src_w: u32,
     src_h: u32,
@@ -157,6 +170,20 @@ impl GpuNv12Converter {
             .map_err(|e| format!("CreateVideoProcessorEnumerator failed: {}", e))?;
         let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0) }
             .map_err(|e| format!("CreateVideoProcessor failed: {}", e))?;
+
+        // Disable automatic driver post-processing (noise reduction, edge enhancement, etc.)
+        // and configure constant destination/output rects once.
+        let dst_rect = RECT {
+            left: 0,
+            top: 0,
+            right: dst_w as i32,
+            bottom: dst_h as i32,
+        };
+        unsafe {
+            video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
+            video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dst_rect));
+        }
 
         // Configure explicit Full-range sRGB/BT.709 RGB input -> Studio-range BT.709 NV12 output,
         // matching color.rs and H.264 BT.709 VUI so video matches lossless PNG stills accurately.
@@ -203,27 +230,30 @@ impl GpuNv12Converter {
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
-        let mut nv12_tex = None;
-        unsafe {
-            device
-                .CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex))
-                .map_err(|e| format!("CreateTexture2D(NV12) failed: {}", e))?;
-        }
-        let nv12_tex = nv12_tex.ok_or_else(|| "NV12 texture null".to_string())?;
-
         let ov_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
             ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
             Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
                 Texture2D: Default::default(),
             },
         };
-        let mut output_view = None;
-        unsafe {
-            video_device
-                .CreateVideoProcessorOutputView(&nv12_tex, &enumerator, &ov_desc, Some(&mut output_view))
-                .map_err(|e| format!("CreateVideoProcessorOutputView failed: {}", e))?;
-        }
-        let output_view = output_view.ok_or_else(|| "output view null".to_string())?;
+        let make_nv12_slot = || -> Result<(ID3D11Texture2D, ID3D11VideoProcessorOutputView), String> {
+            let mut tex = None;
+            unsafe {
+                device
+                    .CreateTexture2D(&nv12_desc, None, Some(&mut tex))
+                    .map_err(|e| format!("CreateTexture2D(NV12) failed: {}", e))?;
+            }
+            let tex = tex.ok_or_else(|| "NV12 texture null".to_string())?;
+            let mut ov = None;
+            unsafe {
+                video_device
+                    .CreateVideoProcessorOutputView(&tex, &enumerator, &ov_desc, Some(&mut ov))
+                    .map_err(|e| format!("CreateVideoProcessorOutputView failed: {}", e))?;
+            }
+            let ov = ov.ok_or_else(|| "output view null".to_string())?;
+            Ok((tex, ov))
+        };
+        let nv12_ring = [make_nv12_slot()?, make_nv12_slot()?];
 
         Ok(Self {
             device: device.clone(),
@@ -232,8 +262,10 @@ impl GpuNv12Converter {
             video_context,
             enumerator,
             processor,
-            nv12_tex,
-            output_view,
+            nv12_ring,
+            nv12_slot: 0,
+            input_cache: Vec::new(),
+            last_src_rect: None,
             staging_nv12: None,
             src_w,
             src_h,
@@ -242,7 +274,43 @@ impl GpuNv12Converter {
         })
     }
 
-    fn convert(&mut self, bgra_tex: &ID3D11Texture2D, src_rect: RECT) -> Result<ID3D11Texture2D, String> {
+    fn input_view_for(&mut self, gpu: &GpuBgraFrame, use_shared: bool) -> Result<ID3D11VideoProcessorInputView, String> {
+        if use_shared && gpu.shared_handle != 0 {
+            if let Some(entry) = self.input_cache.iter().find(|c| c.shared_handle == gpu.shared_handle) {
+                return Ok(entry.view.clone());
+            }
+            let mut opened: Option<ID3D11Texture2D> = None;
+            unsafe {
+                self.device
+                    .OpenSharedResource(HANDLE(gpu.shared_handle as _), &mut opened)
+                    .map_err(|e| format!("OpenSharedResource(tile) failed: {}", e))?;
+            }
+            let tex = opened.ok_or_else(|| "opened tile texture null".to_string())?;
+            let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: Default::default(),
+                },
+            };
+            let mut iv: Option<ID3D11VideoProcessorInputView> = None;
+            unsafe {
+                self.video_device
+                    .CreateVideoProcessorInputView(&tex, &self.enumerator, &iv_desc, Some(&mut iv))
+                    .map_err(|e| format!("CreateVideoProcessorInputView failed: {}", e))?;
+            }
+            let view = iv.ok_or_else(|| "input view null".to_string())?;
+            if self.input_cache.len() >= 16 {
+                self.input_cache.clear();
+            }
+            self.input_cache.push(CachedInput {
+                shared_handle: gpu.shared_handle,
+                _tex: tex,
+                view: view.clone(),
+            });
+            return Ok(view);
+        }
+
         let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             FourCC: 0,
             ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -254,43 +322,43 @@ impl GpuNv12Converter {
         unsafe {
             self.video_device
                 .CreateVideoProcessorInputView(
-                    bgra_tex,
+                    &gpu.texture,
                     &self.enumerator,
                     &iv_desc,
                     Some(&mut input_view),
                 )
                 .map_err(|e| format!("CreateVideoProcessorInputView failed: {}", e))?;
         }
-        let input_view = input_view.ok_or_else(|| "input view null".to_string())?;
-        let dst_rect = RECT {
-            left: 0,
-            top: 0,
-            right: self.dst_w as i32,
-            bottom: self.dst_h as i32,
-        };
+        input_view.ok_or_else(|| "input view null".to_string())
+    }
+
+    fn convert(&mut self, gpu: &GpuBgraFrame, src_rect: RECT, use_shared: bool) -> Result<ID3D11Texture2D, String> {
+        let input_view = self.input_view_for(gpu, use_shared)?;
+        let slot = self.nv12_slot;
+        self.nv12_slot ^= 1;
+        let (nv12_tex, output_view) = &self.nv12_ring[slot];
         let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
             pInputSurface: std::mem::ManuallyDrop::new(Some(input_view)),
             ..Default::default()
         }];
         let res = unsafe {
-            self.video_context
-                .VideoProcessorSetStreamSourceRect(&self.processor, 0, true, Some(&src_rect));
-            self.video_context
-                .VideoProcessorSetStreamDestRect(&self.processor, 0, true, Some(&dst_rect));
-            self.video_context
-                .VideoProcessorSetOutputTargetRect(&self.processor, true, Some(&dst_rect));
+            if self.last_src_rect != Some(src_rect) {
+                self.video_context
+                    .VideoProcessorSetStreamSourceRect(&self.processor, 0, true, Some(&src_rect));
+                self.last_src_rect = Some(src_rect);
+            }
             let res = self
                 .video_context
-                .VideoProcessorBlt(&self.processor, &self.output_view, 0, &streams);
+                .VideoProcessorBlt(&self.processor, output_view, 0, &streams);
             std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
             res
         };
         res.map_err(|e| format!("VideoProcessorBlt failed: {}", e))?;
-        Ok(self.nv12_tex.clone())
+        Ok(nv12_tex.clone())
     }
 
-    fn copy_nv12_to_cpu(&mut self, dst: &mut Vec<u8>) -> Result<(), String> {
+    fn copy_nv12_to_cpu(&mut self, nv12_tex: &ID3D11Texture2D, dst: &mut Vec<u8>) -> Result<(), String> {
         if self.staging_nv12.is_none() {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: self.dst_w,
@@ -320,7 +388,7 @@ impl GpuNv12Converter {
         let h = self.dst_h as usize;
         dst.resize(w * h + w * (h / 2), 0);
         unsafe {
-            self.context.CopyResource(&staging, &self.nv12_tex);
+            self.context.CopyResource(&staging, nv12_tex);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
@@ -341,6 +409,46 @@ impl GpuNv12Converter {
     }
 }
 
+fn create_private_encoder_device(
+    parent: &ID3D11Device,
+) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+    let adapter: IDXGIAdapter1 = unsafe {
+        parent
+            .cast::<IDXGIDevice>()
+            .ok()?
+            .GetAdapter()
+            .ok()?
+            .cast::<IDXGIAdapter1>()
+            .ok()?
+    };
+    let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+    let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    let mut device = None;
+    let mut context = None;
+    unsafe {
+        D3D11CreateDevice(
+            &adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            None,
+            flags,
+            Some(&levels),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+        .ok()?;
+    }
+    let device = device?;
+    let context = context?;
+    if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+        unsafe {
+            let _ = mt.SetMultithreadProtected(true);
+        }
+    }
+    Some((device, context))
+}
+
 pub struct MfH264Encoder {
     config: EncoderConfig,
     backend_name: String,
@@ -349,6 +457,7 @@ pub struct MfH264Encoder {
     event_gen: Option<IMFMediaEventGenerator>,
     is_async: bool,
     uses_d3d_manager: bool,
+    private_device: Option<(ID3D11Device, ID3D11DeviceContext)>,
     _dxgi_manager: Option<IMFDXGIDeviceManager>,
     input_stream_id: u32,
     output_stream_id: u32,
@@ -500,13 +609,24 @@ impl MfH264Encoder {
 
         let mut uses_d3d_manager = false;
         let mut dxgi_manager = None;
+        let mut private_device = None;
         if d3d11_aware {
-            if let Some(dev) = d3d_device {
+            if let Some(parent_dev) = d3d_device {
+                // Give each encoder its own D3D11 device + context on the same adapter so parallel
+                // tile encoders do not serialize on a single ID3D11Multithread / DXGIDeviceManager lock.
+                let (enc_dev, enc_ctx_opt) = match create_private_encoder_device(&parent_dev) {
+                    Some((dev, ctx)) => {
+                        private_device = Some((dev.clone(), ctx.clone()));
+                        (dev, Some(ctx))
+                    }
+                    None => (parent_dev, None),
+                };
+                let _ = enc_ctx_opt;
                 let mut reset_token = 0u32;
                 let mut mgr: Option<IMFDXGIDeviceManager> = None;
                 if unsafe { MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr) }.is_ok() {
                     if let Some(mgr) = mgr {
-                        if unsafe { mgr.ResetDevice(&dev, reset_token) }.is_ok()
+                        if unsafe { mgr.ResetDevice(&enc_dev, reset_token) }.is_ok()
                             && unsafe {
                                 transform.ProcessMessage(
                                     MFT_MESSAGE_SET_D3D_MANAGER,
@@ -519,6 +639,9 @@ impl MfH264Encoder {
                             dxgi_manager = Some(mgr);
                         }
                     }
+                }
+                if !uses_d3d_manager {
+                    private_device = None;
                 }
             }
         }
@@ -599,6 +722,7 @@ impl MfH264Encoder {
             event_gen,
             is_async,
             uses_d3d_manager,
+            private_device,
             _dxgi_manager: dxgi_manager,
             input_stream_id,
             output_stream_id,
@@ -683,6 +807,7 @@ impl MfH264Encoder {
         stream_height: u32,
         crop: Option<(u32, u32, u32, u32)>,
     ) -> Result<(), String> {
+        let use_shared = self.private_device.is_some() && gpu.shared_handle != 0;
         let need_new = match &self.gpu_converter {
             Some(conv) => {
                 conv.src_w != gpu.width
@@ -693,9 +818,13 @@ impl MfH264Encoder {
             None => true,
         };
         if need_new {
+            let (dev, ctx) = match &self.private_device {
+                Some((d, c)) if use_shared => (d, c),
+                _ => (&gpu.device, &gpu.context),
+            };
             self.gpu_converter = Some(GpuNv12Converter::new(
-                &gpu.device,
-                &gpu.context,
+                dev,
+                ctx,
                 gpu.width,
                 gpu.height,
                 self.config.width,
@@ -722,7 +851,7 @@ impl MfH264Encoder {
         };
 
         let conv = self.gpu_converter.as_mut().unwrap();
-        let nv12_tex = conv.convert(&gpu.texture, src_rect)?;
+        let nv12_tex = conv.convert(gpu, src_rect, use_shared)?;
 
         if self.uses_d3d_manager {
             let surface: IDXGISurface = nv12_tex
@@ -738,7 +867,7 @@ impl MfH264Encoder {
                     .map_err(|e| format!("AddBuffer(DXGI) failed: {}", e))?;
             }
         } else {
-            conv.copy_nv12_to_cpu(&mut self.nv12_scratch)?;
+            conv.copy_nv12_to_cpu(&nv12_tex, &mut self.nv12_scratch)?;
             let buf = make_memory_buffer(&self.nv12_scratch)?;
             unsafe {
                 sample

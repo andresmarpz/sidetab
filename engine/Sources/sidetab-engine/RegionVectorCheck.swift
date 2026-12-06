@@ -19,6 +19,9 @@ enum RegionVectorCheck {
             try checkMessages(root["lz4Messages"], name: "lz4Messages", codec: .lz4)
             try checkInvalid(root["invalid"])
             try checkPlanner(root["planner"])
+            try checkCopyMessages(root["copyMessages"])
+            try checkCopyInvalid(root["copyInvalid"])
+            try checkCopyPlanner(root["copyPlanner"])
             print("REGION VECTORS OK")
             return 0
         } catch let failure as Failure {
@@ -224,6 +227,202 @@ enum RegionVectorCheck {
         }
     }
 
+    // MARK: - Copy messages
+
+    /// `copyMessages[]`: encode byte for byte, parse, and apply copies then rects to a canvas.
+    private static func checkCopyMessages(_ value: Any?) throws {
+        guard let entries = value as? [[String: Any]] else { throw Failure(step: "copyMessages: read") }
+        for (index, entry) in entries.enumerated() {
+            let label = "copyMessages[\(index)] \(entry["name"] as? String ?? "")"
+            guard let canvasW = int(entry["canvasW"]), let canvasH = int(entry["canvasH"]),
+                  let pts = uint64(entry["ptsUs"]), let flags = uint8(entry["flags"]),
+                  let entryCodec = int(entry["codec"]).flatMap(UInt8.init).flatMap(RegionCodec.init(rawValue:)),
+                  let copies = copies(entry["copies"]),
+                  let rects = rects(entry["rects"]),
+                  let chunkRawBytes = int(entry["chunkRawBytes"]),
+                  let payloadHex = entry["payloadHex"] as? String,
+                  let payload = hex(payloadHex),
+                  let expectedSHA = entry["rgbaSha256"] as? String,
+                  let expectedCanvasSHA = entry["canvasRgbaSha256"] as? String else {
+                throw Failure(step: "\(label): fields")
+            }
+            let rgb = RegionWire.patternNextRGB(width: canvasW, height: canvasH, rects: rects)
+            guard let encoded = try? rgb.withUnsafeBytes({ buffer in
+                try RegionWire.encode(
+                    ptsMicros: pts, flags: flags, codec: entryCodec, copies: copies, rects: rects,
+                    rgb: buffer, chunkRawBytes: chunkRawBytes
+                )
+            }) else {
+                throw Failure(step: "\(label): encode")
+            }
+            if entryCodec == .raw, encoded != payload {
+                throw Failure(step: "\(label): encoded payload differs from payloadHex")
+            }
+
+            guard let parsed = RegionWire.parse(
+                payload: payload, canvasW: canvasW, canvasH: canvasH,
+                maxRawBytes: canvasW * canvasH * 3, copyEnabled: true
+            ) else {
+                throw Failure(step: "\(label): parse")
+            }
+            guard parsed.ptsMicros == pts, parsed.flags == flags, parsed.codec == entryCodec,
+                  parsed.copies == copies, parsed.rects == rects, parsed.hasCopies else {
+                throw Failure(step: "\(label): parsed fields differ")
+            }
+            if let expectedRaw = int(entry["rawBytes"]), parsed.rawBytes != expectedRaw {
+                throw Failure(step: "\(label): parsed rawBytes \(parsed.rawBytes) != \(expectedRaw)")
+            }
+            guard let decoded = RegionWire.decode(parsed) else {
+                throw Failure(step: "\(label): decode")
+            }
+            guard sha256RGBA(decoded) == expectedSHA else {
+                throw Failure(step: "\(label): decoded RGBA SHA differs")
+            }
+
+            // The tablet: copies with snapshot semantics first, then the rects' pixels.
+            var canvas = RegionWire.patternRGB(
+                width: canvasW, height: canvasH, rects: [RegionRect(0, 0, canvasW, canvasH)]
+            )
+            RegionCopyCPU.apply(copies, to: &canvas, width: canvasW, height: canvasH)
+            var offset = 0
+            for rect in rects {
+                let length = rect.pixelBytes
+                guard offset + length <= decoded.count else {
+                    throw Failure(step: "\(label): decoded pixels are short")
+                }
+                let slice = Array(decoded[offset..<(offset + length)])
+                RegionCopyCPU.upload(
+                    ArraySlice(slice), rect: PixelRect(rect), to: &canvas, width: canvasW, height: canvasH
+                )
+                offset += length
+            }
+            guard sha256RGBA(Data(canvas)) == expectedCanvasSHA else {
+                throw Failure(step: "\(label): canvas SHA after copies and rects differs")
+            }
+        }
+    }
+
+    private static func checkCopyInvalid(_ value: Any?) throws {
+        guard let entries = value as? [[String: Any]] else { throw Failure(step: "copyInvalid: read") }
+        for (index, entry) in entries.enumerated() {
+            let label = "copyInvalid[\(index)] \(entry["name"] as? String ?? "")"
+            guard let canvasW = int(entry["canvasW"]), let canvasH = int(entry["canvasH"]),
+                  let maxRaw = int(entry["maxRawBytes"]), let stage = entry["stage"] as? String,
+                  let copyEnabled = entry["copyEnabled"] as? Bool,
+                  let payloadHex = entry["payloadHex"] as? String,
+                  let payload = hex(payloadHex) else {
+                throw Failure(step: "\(label): fields")
+            }
+            let parsed = RegionWire.parse(
+                payload: payload, canvasW: canvasW, canvasH: canvasH, maxRawBytes: maxRaw,
+                copyEnabled: copyEnabled
+            )
+            switch stage {
+            case "parse":
+                if parsed != nil { throw Failure(step: "\(label): accepted by parse") }
+            case "decode":
+                guard let parsed else { throw Failure(step: "\(label): rejected by parse, expected a decode failure") }
+                if RegionWire.decode(parsed) != nil {
+                    throw Failure(step: "\(label): decoded, expected a decode failure")
+                }
+            default:
+                throw Failure(step: "\(label): unknown stage \(stage)")
+            }
+        }
+    }
+
+    // MARK: - Copy planner
+
+    private static func checkCopyPlanner(_ value: Any?) throws {
+        guard let cases = value as? [[String: Any]] else { throw Failure(step: "copyPlanner: read") }
+        for (index, entry) in cases.enumerated() {
+            let label = "copyPlanner[\(index)] \(entry["name"] as? String ?? "")"
+            guard let function = entry["fn"] as? String else {
+                throw Failure(step: "\(label): fn")
+            }
+            switch function {
+            case "fineRects":
+                guard let blocksX = int(entry["blocksX"]), let canvasW = int(entry["canvasW"]),
+                      let canvasH = int(entry["canvasH"]),
+                      let blocksY = int(entry["blocksY"]), let segments = list(entry["segments"]),
+                      let blocks = list(entry["blocks"]), let gapRows = int(entry["gapRows"]),
+                      let maxRects = int(entry["maxRects"]), let expect = rectList(entry["expect"]) else {
+                    throw Failure(step: "\(label): fields")
+                }
+                let mask = segmentMask(segments, blocksX: blocksX, height: canvasH)
+                let within = blockMask(blocks, blocksX: blocksX, blocksY: blocksY, canvasW: canvasW, canvasH: canvasH)
+                let result = fineRects(
+                    mask, within: within, canvasW: canvasW, canvasH: canvasH,
+                    gapRows: gapRows, maxRects: maxRects
+                )
+                guard result == expect else {
+                    throw Failure(step: "\(label): got \(result), expected \(expect)")
+                }
+            case "copyRects":
+                guard let blocksX = int(entry["blocksX"]), let canvasW = int(entry["canvasW"]),
+                      let canvasH = int(entry["canvasH"]),
+                      let segments = list(entry["segments"]), let shift = list(entry["shift"]),
+                      shift.count == 2 else { throw Failure(step: "\(label): fields") }
+                let mask = segmentMask(segments, blocksX: blocksX, height: canvasH)
+                let result = copyRects(mask, shift: (dx: shift[0], dy: shift[1]), canvasW: canvasW)
+                let expected: [RegionCopy]?
+                if entry["expect"] is NSNull {
+                    expected = nil
+                } else {
+                    guard let values = copies(entry["expect"]) else { throw Failure(step: "\(label): expect") }
+                    expected = values
+                }
+                guard result == expected else {
+                    throw Failure(step: "\(label): got \(String(describing: result)), expected \(String(describing: expected))")
+                }
+            case "probePositions":
+                guard let blocksX = int(entry["blocksX"]), let canvasW = int(entry["canvasW"]),
+                      let canvasH = int(entry["canvasH"]),
+                      let blocks = list(entry["blocks"]), let limit = int(entry["limit"]),
+                      let expect = points(entry["expect"]) else {
+                    throw Failure(step: "\(label): fields")
+                }
+                let within = blockMask(
+                    blocks, blocksX: blocksX, blocksY: (canvasH + 63) / 64, canvasW: canvasW, canvasH: canvasH
+                )
+                let result = probePositions(within, canvasW: canvasW, canvasH: canvasH, limit: limit)
+                guard result.map({ [$0.x, $0.y] }) == expect else {
+                    throw Failure(step: "\(label): got \(result), expected \(expect)")
+                }
+            case "voteShifts":
+                guard let rawProbes = entry["probes"] as? [[Any]] else {
+                    throw Failure(step: "\(label): probes")
+                }
+                guard let rawMatches = entry["matches"] as? [[Any]] else {
+                    throw Failure(step: "\(label): matches")
+                }
+                guard let expect = points(entry["expect"]) else {
+                    throw Failure(step: "\(label): expect")
+                }
+                var probes: [(x: Int, y: Int, hash: UInt64, uniform: Bool)] = []
+                for probe in rawProbes {
+                    guard probe.count == 4, let x = int(probe[0]), let y = int(probe[1]),
+                          let hash = uint64(probe[2]), let uniform = probe[3] as? Bool else {
+                        throw Failure(step: "\(label): probe")
+                    }
+                    probes.append((x: x, y: y, hash: hash, uniform: uniform))
+                }
+                var matches: [(x: Int32, y: Int32, probe: Int32)] = []
+                for match in rawMatches {
+                    guard match.count == 3, let x = int(match[0]), let y = int(match[1]),
+                          let probe = int(match[2]) else { throw Failure(step: "\(label): match") }
+                    matches.append((x: Int32(x), y: Int32(y), probe: Int32(probe)))
+                }
+                let result = voteShifts(probes: probes, matches: matches).map { [$0.dx, $0.dy] }
+                guard result == expect else {
+                    throw Failure(step: "\(label): got \(result), expected \(expect)")
+                }
+            default:
+                throw Failure(step: "\(label): unknown fn \(function)")
+            }
+        }
+    }
+
     // MARK: - Helpers
 
     private static func mask(_ indices: [Int], _ dims: (Int, Int)) -> BlockMask {
@@ -258,6 +457,53 @@ enum RegionVectorCheck {
     private static func list(_ value: Any?) -> [Int]? {
         guard let numbers = value as? [Any] else { return nil }
         return numbers.compactMap { int($0) }
+    }
+
+    private static func points(_ value: Any?) -> [[Int]]? {
+        guard let entries = value as? [[Any]] else { return nil }
+        var result: [[Int]] = []
+        for entry in entries {
+            guard entry.count == 2, let x = int(entry[0]), let y = int(entry[1]) else { return nil }
+            result.append([x, y])
+        }
+        return result
+    }
+
+    private static func rectList(_ value: Any?) -> [PixelRect]? {
+        guard let entries = value as? [[Any]] else { return nil }
+        var result: [PixelRect] = []
+        for entry in entries {
+            guard entry.count == 4, let x = int(entry[0]), let y = int(entry[1]),
+                  let width = int(entry[2]), let height = int(entry[3]) else { return nil }
+            result.append(PixelRect(x, y, width, height))
+        }
+        return result
+    }
+
+    private static func copies(_ value: Any?) -> [RegionCopy]? {
+        guard let entries = value as? [[Any]] else { return nil }
+        var result: [RegionCopy] = []
+        for entry in entries {
+            guard entry.count == 6, let sx = int(entry[0]), let sy = int(entry[1]),
+                  let dx = int(entry[2]), let dy = int(entry[3]),
+                  let w = int(entry[4]), let h = int(entry[5]) else { return nil }
+            result.append(RegionCopy(sx: sx, sy: sy, dx: dx, dy: dy, w: w, h: h))
+        }
+        return result
+    }
+
+    private static func segmentMask(_ segments: [Int], blocksX: Int, height: Int) -> SegmentMask {
+        var mask = SegmentMask(blocksX: blocksX, height: height)
+        for segment in segments { mask.set(index: segment) }
+        return mask
+    }
+
+    private static func blockMask(
+        _ blocks: [Int], blocksX: Int, blocksY: Int, canvasW: Int, canvasH: Int
+    ) -> BlockMask {
+        var mask = BlockMask(cols: blocksX, rows: blocksY, widthPx: canvasW, heightPx: canvasH)
+        for block in blocks { mask.set(index: block) }
+        return mask
     }
 
     private static func int(_ value: Any?) -> Int? {

@@ -41,6 +41,8 @@ struct HybridCaps {
 struct RegionCaps {
     let codecs: [String]
     let maxRawBytes: Int
+    /// 1 when the tablet implements COPY ops (`docs/specs/04-region-copy.md` §3).
+    let copy: Int
 }
 
 struct HybridPlan {
@@ -164,7 +166,13 @@ struct Hello {
         guard !known.isEmpty else { return nil }
         let maxRaw = (object["maxRawBytes"] as? NSNumber)?.intValue ?? (canvasWidth * canvasHeight * 3)
         guard maxRaw > 0 else { return nil }
-        return RegionCaps(codecs: known, maxRawBytes: min(maxRaw, canvasWidth * canvasHeight * 3))
+        let copy = (object["copy"] as? NSNumber)?.intValue ?? 0
+        guard copy >= 0 else { return nil }
+        return RegionCaps(
+            codecs: known,
+            maxRawBytes: min(maxRaw, canvasWidth * canvasHeight * 3),
+            copy: min(copy, 255)
+        )
     }
 
     private static func parseHybrid(_ value: Any?, canvasWidth: Int, canvasHeight: Int) -> HybridCaps? {
@@ -306,6 +314,13 @@ final class Session {
     private var regionPlanner: RegionPlanner?
     private var regionsActive = false
     private var regionsUnavailable = false
+    /// The engine was started without `--no-region-copy` and SIDETAB_REGION_COPY is not 0.
+    private let regionCopyAllowed: Bool
+    /// CONFIG advertised `regions.copy`: the tablet offered the feature and we allow it.
+    private var regionCopyNegotiated = false
+    /// Copy detection only runs when both hold, so the spec 01 path stays bit-identical otherwise.
+    private var regionCopyActive: Bool { regionsActive && regionCopyNegotiated }
+    private var lastShift: RegionCopyDetect.Previous?
     private var regionCodec: RegionCodec = .raw
     private var needsRegionRefresh = false
     private var regionRefreshRequestedAt: CFTimeInterval = 0
@@ -446,6 +461,13 @@ final class Session {
         struct RegionInfo {
             var refresh = false
             var rectCount = 0
+            var copies = 0
+            var copyPixels = 0
+            var shift: (dx: Int, dy: Int)?
+            var detectUs: UInt64 = 0
+            var verifies = 0
+            var segments = 0
+            var copyDetected = false
             var blocksL = 0
             var blocksV = 0
             var blocksS = 0
@@ -544,6 +566,7 @@ final class Session {
         settings: Settings,
         hostName: String,
         serial: UInt32 = 1,
+        regionCopyAllowed: Bool = true,
         telemetry: TelemetryHub? = nil,
         emit: @escaping ([String: Any]) -> Void,
         onScaleChanged: @escaping (Double) -> Void,
@@ -555,6 +578,7 @@ final class Session {
         self.settings = settings
         self.hostName = hostName
         self.serial = serial
+        self.regionCopyAllowed = regionCopyAllowed && ProcessInfo.processInfo.environment["SIDETAB_REGION_COPY"] != "0"
         self.telemetry = telemetry
         self.emitEvent = emit
         self.onScaleChanged = onScaleChanged
@@ -882,6 +906,8 @@ final class Session {
         regionGPU = nil
         regionPlanner = nil
         regionsActive = false
+        regionCopyNegotiated = false
+        lastShift = nil
         needsRegionRefresh = false
         policy = nil
         contentProbe = nil
@@ -989,6 +1015,8 @@ final class Session {
         }
         let streamWidth = streamMode.widthPx
         let streamHeight = streamMode.heightPx
+        regionCopyNegotiated = regionsActive && regionCopyAllowed && (hello.regions?.copy ?? 0) >= 1
+        lastShift = nil
 
         displayHz = Self.debugRate("SIDETAB_DISPLAY_HZ") ?? streamFps
         let display = VirtualDisplay(
@@ -1534,6 +1562,8 @@ final class Session {
         regionGPU = nil
         regionPlanner = nil
         regionsActive = false
+        regionCopyNegotiated = false
+        lastShift = nil
         needsRegionRefresh = false
         policy = nil
         contentProbe = nil
@@ -1682,7 +1712,7 @@ final class Session {
     // MARK: - Regions
 
     private struct RegionGroup {
-        let rects: [BlockRect]
+        let rects: [PixelRect]
         let chunks: [RegionChunk]
         let rawBytes: Int
         let compBytes: Int
@@ -1717,7 +1747,7 @@ final class Session {
         CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue()
     }
 
-    private func compressRegionGroups(_ rectGroups: [[BlockRect]], raw: UnsafeRawBufferPointer) -> [RegionGroup]? {
+    private func compressRegionGroups(_ rectGroups: [[PixelRect]], raw: UnsafeRawBufferPointer) -> [RegionGroup]? {
         let codec = regionCodec
         return regionEncodeQueue.sync { () -> [RegionGroup]? in
             var groups: [RegionGroup] = []
@@ -1741,28 +1771,29 @@ final class Session {
         }
     }
 
-    private func refreshRects(width: Int, height: Int) -> [BlockRect] {
-        let blocksX = (width + RegionWire.blockSize - 1) / RegionWire.blockSize
+    private func refreshRects(width: Int, height: Int) -> [PixelRect] {
         let blocksY = (height + RegionWire.blockSize - 1) / RegionWire.blockSize
         return (0..<blocksY).map { row in
             let y = row * RegionWire.blockSize
-            return BlockRect(
-                colStart: 0,
-                colEnd: blocksX,
-                rowStart: row,
-                rowEnd: row + 1,
-                x: 0,
-                y: y,
-                width: width,
-                height: min(RegionWire.blockSize, height - y)
-            )
+            return PixelRect(0, y, width, min(RegionWire.blockSize, height - y))
         }
+    }
+
+    /// Copy fields of the REGION being queued (`docs/specs/04-region-copy.md` §5.5).
+    private struct RegionDetectInfo {
+        let copies: Int
+        let copyPixels: Int
+        let shift: (dx: Int, dy: Int)?
+        let detectUs: UInt64
+        let verifies: Int
+        let segments: Int
     }
 
     private func appendRegionSet(
         ptsMicros: UInt64,
         flags: UInt8,
-        rects: [BlockRect],
+        copies: [RegionCopy] = [],
+        rects: [PixelRect],
         chunks: [RegionChunk],
         rawBytes: Int,
         compBytes: Int,
@@ -1775,12 +1806,14 @@ final class Session {
         capUs: UInt64,
         scPtsUs: UInt64,
         encStartUs: UInt64,
-        started: Double
+        started: Double,
+        detect: RegionDetectInfo? = nil
     ) {
         let payload = RegionWire.payload(
             ptsMicros: ptsMicros,
             flags: flags,
             codec: regionCodec,
+            copies: copies,
             rects: rects.map(RegionRect.init),
             chunks: chunks
         )
@@ -1798,7 +1831,7 @@ final class Session {
             dirtyBlocks: nil,
             cls: 0
         )
-        set.region = PendingSet.RegionInfo(
+        var info = PendingSet.RegionInfo(
             refresh: flags & 0x01 != 0,
             rectCount: rects.count,
             blocksL: blocksL,
@@ -1810,6 +1843,16 @@ final class Session {
             packUs: packUs,
             compUs: compUs
         )
+        if let detect {
+            info.copyDetected = true
+            info.copies = detect.copies
+            info.copyPixels = detect.copyPixels
+            info.shift = detect.shift
+            info.detectUs = detect.detectUs
+            info.verifies = detect.verifies
+            info.segments = detect.segments
+        }
+        set.region = info
         set.tiles[0] = (data: payload, keyframe: false)
         pendingSets.append(set)
     }
@@ -1889,9 +1932,16 @@ final class Session {
         }
 
         var diffUs: UInt64 = 0
-        let changed: BlockMask
+        var changed: BlockMask
+        var segments: SegmentMask?
         if needsRegionRefresh {
             changed = gpu.fullMask()
+        } else if regionCopyActive {
+            let diffStart = hostUptimeMicros()
+            let fresh = gpu.changedSegments(surface)
+            diffUs = hostUptimeMicros() - diffStart
+            segments = fresh
+            changed = fresh.blocks(blocksY: gpu.blocksY)
         } else {
             let diffStart = hostUptimeMicros()
             changed = gpu.changedBlocks(surface)
@@ -1913,17 +1963,79 @@ final class Session {
             return
         }
 
+        let canvas = regionCanvasSize()
+        var copies: [RegionCopy] = []
+        var detectInfo: RegionDetectInfo?
+        if regionCopyActive, let fresh = segments, regionCount(changed) >= RegionCopyDetect.minBlocks {
+            let detected = RegionCopyDetect.detect(
+                surface: surface,
+                segments: fresh,
+                gpu: gpu,
+                planner: planner,
+                canvasW: canvas.width,
+                canvasH: canvas.height,
+                previous: lastShift
+            )
+            segments = detected.segments
+            changed = detected.changed
+            copies = detected.copies
+            lastShift = detected.shift.map { RegionCopyDetect.Previous(shift: $0, ratio: detected.ratio) }
+            detectInfo = RegionDetectInfo(
+                copies: detected.copies.count,
+                copyPixels: detected.copies.reduce(0) { $0 + $1.pixelCount },
+                shift: detected.shift,
+                detectUs: detected.detectUs,
+                verifies: detected.verifies,
+                segments: detected.segments.count
+            )
+        }
+
         let split = planner.observe(changed, nowUs: Int64(encStartUs))
-        let hotRects = split.hotNew.isEmpty ? [] : split.hotNew.mergedRects()
-        let coldRects = split.cold.isEmpty ? [] : split.cold.mergedRects()
-        let stickyRects = split.sticky.isEmpty ? [] : split.sticky.mergedRects()
+        if changed.isEmpty {
+            // The copy explained every changed pixel: one REGION with copies and nothing else.
+            if !copies.isEmpty {
+                let pts = nextPts(frame.pts).micros
+                appendRegionSet(
+                    ptsMicros: pts,
+                    flags: 0x02,
+                    copies: copies,
+                    rects: [],
+                    chunks: [],
+                    rawBytes: 0,
+                    compBytes: 0,
+                    blocksL: 0,
+                    blocksV: 0,
+                    blocksS: 0,
+                    diffUs: diffUs,
+                    packUs: 0,
+                    compUs: 0,
+                    capUs: frame.capUs,
+                    scPtsUs: frame.scPtsUs,
+                    encStartUs: encStartUs,
+                    started: started,
+                    detect: detectInfo
+                )
+            }
+            flushReadySets()
+            return
+        }
+
+        let rowRects = RegionCopyDetect.rects(
+            segments: regionCopyActive ? segments : nil,
+            split: split,
+            canvasW: canvas.width,
+            canvasH: canvas.height
+        )
+        let hotRects = rowRects.hot
+        let coldRects = rowRects.cold
+        let stickyRects = rowRects.sticky
         let packedRects = hotRects + coldRects
 
         let packStart = hostUptimeMicros()
         let raw = gpu.packAndCommit(surface, rects: packedRects, alsoCommit: stickyRects)
         let packUs = hostUptimeMicros() - packStart
 
-        var rectGroups: [[BlockRect]] = []
+        var rectGroups: [[PixelRect]] = []
         if !hotRects.isEmpty { rectGroups.append(hotRects) }
         if !coldRects.isEmpty { rectGroups.append(coldRects) }
         var groups: [RegionGroup] = []
@@ -1954,12 +2066,14 @@ final class Session {
             coldBytes: coldGroup?.compBytes ?? 0
         )
         let regionPts = nextPts(frame.pts).micros
+        let flags: UInt8 = copies.isEmpty ? 0 : 0x02
+        var queued = false
 
         if !decision.lossless.isEmpty {
             var firstHot: Int?
             split.hotNew.forEachSetIndex { if firstHot == nil { firstHot = $0 } }
             let includeHot = firstHot.map { decision.lossless.contains(index: $0) } ?? false
-            var rects: [BlockRect] = []
+            var rects: [PixelRect] = []
             var chunks: [RegionChunk] = []
             var rawBytes = 0
             var compBytes = 0
@@ -1978,7 +2092,8 @@ final class Session {
             if !rects.isEmpty {
                 appendRegionSet(
                     ptsMicros: regionPts,
-                    flags: 0,
+                    flags: flags,
+                    copies: copies,
                     rects: rects,
                     chunks: chunks,
                     rawBytes: rawBytes,
@@ -1992,9 +2107,35 @@ final class Session {
                     capUs: frame.capUs,
                     scPtsUs: frame.scPtsUs,
                     encStartUs: encStartUs,
-                    started: started
+                    started: started,
+                    detect: detectInfo
                 )
+                queued = true
             }
+        }
+        if !queued, !copies.isEmpty {
+            // The lossless set went to video, but the copy has already moved the reference: it must
+            // reach the tablet or the two pictures drift apart.
+            appendRegionSet(
+                ptsMicros: regionPts,
+                flags: flags,
+                copies: copies,
+                rects: [],
+                chunks: [],
+                rawBytes: 0,
+                compBytes: 0,
+                blocksL: 0,
+                blocksV: regionCount(decision.video),
+                blocksS: 0,
+                diffUs: diffUs,
+                packUs: packUs,
+                compUs: compUs,
+                capUs: frame.capUs,
+                scPtsUs: frame.scPtsUs,
+                encStartUs: encStartUs,
+                started: started,
+                detect: detectInfo
+            )
         }
 
         var videoSubmitted = false
@@ -2057,7 +2198,7 @@ final class Session {
         if tabletBehind(.region) || pendingSets.count >= 3 { return }
         let due = planner.settleDue(nowUs: Int64(hostUptimeMicros()))
         guard !due.isEmpty else { return }
-        let rects = due.mergedRects()
+        let rects = due.mergedRects().map { PixelRect($0) }
         let packStart = hostUptimeMicros()
         let raw = gpu.packAndCommit(surface, rects: rects, alsoCommit: [])
         let packUs = hostUptimeMicros() - packStart
@@ -2100,8 +2241,13 @@ final class Session {
         let sendCallback: ((UInt64, UInt64, Int) -> Void)?
         if let telemetry, telemetry.isActive {
             let bl = client.backlog()
+            var copyFields = ""
+            if info.copyDetected {
+                let shift = info.shift.map { "[\($0.dx),\($0.dy)]" } ?? "null"
+                copyFields = ",\"copies\":\(info.copies),\"copyPx\":\(info.copyPixels),\"shift\":\(shift),\"detectUs\":\(info.detectUs),\"verifies\":\(info.verifies),\"segs\":\(info.segments)"
+            }
             telemetry.emitLine(
-                "{\"t\":\"region\",\"pts\":\(ptsMicros),\"capUs\":\(capUs),\"refresh\":\(info.refresh),\"rects\":\(info.rectCount),\"blocksL\":\(info.blocksL),\"blocksV\":\(info.blocksV),\"blocksS\":\(info.blocksS),\"rawBytes\":\(info.rawBytes),\"compBytes\":\(info.compBytes),\"diffUs\":\(info.diffUs),\"packUs\":\(info.packUs),\"compUs\":\(info.compUs),\"codec\":\"\(regionCodec.name)\"}"
+                "{\"t\":\"region\",\"pts\":\(ptsMicros),\"capUs\":\(capUs),\"refresh\":\(info.refresh),\"rects\":\(info.rectCount),\"blocksL\":\(info.blocksL),\"blocksV\":\(info.blocksV),\"blocksS\":\(info.blocksS),\"rawBytes\":\(info.rawBytes),\"compBytes\":\(info.compBytes),\"diffUs\":\(info.diffUs),\"packUs\":\(info.packUs),\"compUs\":\(info.compUs),\"codec\":\"\(regionCodec.name)\"\(copyFields)}"
             )
             sendCallback = { sendStartUs, sendDoneUs, wireBytes in
                 telemetry.emitLine(
@@ -2406,7 +2552,9 @@ final class Session {
         if regionsActive {
             config["tilesX"] = 1
             config["tilesY"] = 1
-            config["regions"] = ["codec": regionCodec.name]
+            var regions: [String: Any] = ["codec": regionCodec.name]
+            if regionCopyActive { regions["copy"] = true }
+            config["regions"] = regions
         }
         guard let payload = try? JSONSerialization.data(withJSONObject: config, options: [.sortedKeys, .withoutEscapingSlashes]) else { return }
         client.send(type: Wire.config, payload: payload)

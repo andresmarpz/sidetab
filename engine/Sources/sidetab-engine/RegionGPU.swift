@@ -13,13 +13,23 @@ final class RegionGPU {
 
     private let device: MTLDevice
     private let queue: MTLCommandQueue
-    private let diffPipeline: MTLComputePipelineState
+    private let segmentDiffPipeline: MTLComputePipelineState
+    private let shiftMismatchPipeline: MTLComputePipelineState
+    private let probeHashPipeline: MTLComputePipelineState
+    private let referenceMatchPipeline: MTLComputePipelineState
     private let packPipeline: MTLComputePipelineState
     private let reference: MTLTexture
-    private let flagsBuffer: MTLBuffer
-    private let flagsLength: Int
+    private let segmentBits: MTLBuffer
+    private let segmentBitsLength: Int
+    private let probePositionsBuffer: MTLBuffer
+    private let probeHashesBuffer: MTLBuffer
+    private let probeUniformsBuffer: MTLBuffer
+    private let sortedHashesBuffer: MTLBuffer
+    private let matchCountBuffer: MTLBuffer
+    private let matchesBuffer: MTLBuffer
     private let staging: MTLBuffer
     private let stagingLength: Int
+    private var scratch: MTLTexture?
 
     private var surfaceTextures: [IOSurfaceID: MTLTexture] = [:]
     private var surfaceOrder: [IOSurfaceID] = []
@@ -43,15 +53,90 @@ final class RegionGPU {
         #include <metal_stdlib>
         using namespace metal;
 
-        kernel void regionDiff(texture2d<uint, access::read> current [[texture(0)]],
-                               texture2d<uint, access::read> reference [[texture(1)]],
-                               device atomic_uint *flags [[buffer(0)]],
-                               constant uint &blocksX [[buffer(1)]],
-                               uint2 gid [[thread_position_in_grid]]) {
+        // One bit per (pixel row, 64 px block column), set when any pixel of the segment changed.
+        kernel void regionSegmentDiff(texture2d<uint, access::read> current [[texture(0)]],
+                                      texture2d<uint, access::read> reference [[texture(1)]],
+                                      device atomic_uint *bits [[buffer(0)]],
+                                      constant uint &blocksX [[buffer(1)]],
+                                      uint2 gid [[thread_position_in_grid]]) {
             if (gid.x >= current.get_width() || gid.y >= current.get_height()) { return; }
             if (current.read(gid).r != reference.read(gid).r) {
-                uint index = (gid.y >> 6) * blocksX + (gid.x >> 6);
-                atomic_store_explicit(&flags[index], 1u, memory_order_relaxed);
+                uint index = gid.y * blocksX + (gid.x >> 6);
+                atomic_fetch_or_explicit(&bits[index >> 5], 1u << (index & 31), memory_order_relaxed);
+            }
+        }
+
+        // Segments of `area` where content is not the reference moved by `shift`.
+        kernel void regionShiftMismatch(texture2d<uint, access::read> current [[texture(0)]],
+                                        texture2d<uint, access::read> reference [[texture(1)]],
+                                        device atomic_uint *bits [[buffer(0)]],
+                                        constant uint2 &origin [[buffer(1)]],
+                                        constant int2 &shift [[buffer(2)]],
+                                        constant uint &blocksX [[buffer(3)]],
+                                        uint2 gid [[thread_position_in_grid]]) {
+            uint2 p = origin + gid;
+            if (p.x >= current.get_width() || p.y >= current.get_height()) { return; }
+            int2 s = int2(p) - shift;
+            bool mismatch = s.x < 0 || s.y < 0
+                || s.x + 1 > int(current.get_width()) || s.y + 1 > int(current.get_height());
+            if (!mismatch) {
+                mismatch = current.read(p).r != reference.read(uint2(s)).r;
+            }
+            if (mismatch) {
+                uint index = p.y * blocksX + (p.x >> 6);
+                atomic_fetch_or_explicit(&bits[index >> 5], 1u << (index & 31), memory_order_relaxed);
+            }
+        }
+
+        constant ulong kHashPrime = 0x100000001B3ul;
+
+        // 64-bit polynomial hash of a 64 px row window, and whether all its pixels are equal.
+        kernel void regionProbeHash(texture2d<uint, access::read> current [[texture(0)]],
+                                    device ulong *hashes [[buffer(0)]],
+                                    device uint *uniforms [[buffer(1)]],
+                                    constant uint2 *positions [[buffer(2)]],
+                                    constant uint &count [[buffer(3)]],
+                                    uint gid [[thread_position_in_grid]]) {
+            if (gid >= count) { return; }
+            uint2 p = positions[gid];
+            uint first = current.read(p).r;
+            ulong h = 0;
+            uint uniform = 1;
+            for (uint k = 0; k < 64; ++k) {
+                uint v = current.read(uint2(p.x + k, p.y)).r;
+                if (v != first) { uniform = 0; }
+                h = h * kHashPrime + ulong(v);
+            }
+            hashes[gid] = h;
+            uniforms[gid] = uniform;
+        }
+
+        // Reference positions whose row-window hash is in `sortedHashes`, appended until `limit`.
+        kernel void regionReferenceMatch(texture2d<uint, access::read> reference [[texture(0)]],
+                                         device const ulong *sortedHashes [[buffer(0)]],
+                                         constant uint &hashCount [[buffer(1)]],
+                                         constant uint2 &areaOrigin [[buffer(2)]],
+                                         constant uint2 &areaSize [[buffer(3)]],
+                                         device atomic_uint *matchCount [[buffer(4)]],
+                                         device int3 *matches [[buffer(5)]],
+                                         constant uint &limit [[buffer(6)]],
+                                         uint2 gid [[thread_position_in_grid]]) {
+            if (gid.x + 64 > areaSize.x || gid.y >= areaSize.y) { return; }
+            uint2 p = areaOrigin + gid;
+            ulong h = 0;
+            for (uint k = 0; k < 64; ++k) {
+                h = h * kHashPrime + ulong(reference.read(uint2(p.x + k, p.y)).r);
+            }
+            uint lo = 0;
+            uint hi = hashCount;
+            while (lo < hi) {
+                uint mid = (lo + hi) >> 1;
+                if (sortedHashes[mid] < h) { lo = mid + 1; } else { hi = mid; }
+            }
+            if (lo >= hashCount || sortedHashes[lo] != h) { return; }
+            uint slot = atomic_fetch_add_explicit(matchCount, 1u, memory_order_relaxed);
+            if (slot < limit) {
+                matches[slot] = int3(int(p.x), int(p.y), int(lo));
             }
         }
 
@@ -70,11 +155,20 @@ final class RegionGPU {
         }
         """
         guard let library = try? device.makeLibrary(source: source, options: nil),
-              let diff = library.makeFunction(name: "regionDiff"),
+              let segmentDiff = library.makeFunction(name: "regionSegmentDiff"),
+              let shiftMismatch = library.makeFunction(name: "regionShiftMismatch"),
+              let probeHash = library.makeFunction(name: "regionProbeHash"),
+              let referenceMatch = library.makeFunction(name: "regionReferenceMatch"),
               let pack = library.makeFunction(name: "regionPack"),
-              let diffPipeline = try? device.makeComputePipelineState(function: diff),
+              let segmentDiffPipeline = try? device.makeComputePipelineState(function: segmentDiff),
+              let shiftMismatchPipeline = try? device.makeComputePipelineState(function: shiftMismatch),
+              let probeHashPipeline = try? device.makeComputePipelineState(function: probeHash),
+              let referenceMatchPipeline = try? device.makeComputePipelineState(function: referenceMatch),
               let packPipeline = try? device.makeComputePipelineState(function: pack) else { return nil }
-        self.diffPipeline = diffPipeline
+        self.segmentDiffPipeline = segmentDiffPipeline
+        self.shiftMismatchPipeline = shiftMismatchPipeline
+        self.probeHashPipeline = probeHashPipeline
+        self.referenceMatchPipeline = referenceMatchPipeline
         self.packPipeline = packPipeline
 
         let referenceDescriptor = MTLTextureDescriptor.texture2DDescriptor(
@@ -88,11 +182,31 @@ final class RegionGPU {
         guard let reference = device.makeTexture(descriptor: referenceDescriptor) else { return nil }
         self.reference = reference
 
-        let blocks = self.blocksX * self.blocksY
-        let flagsLength = max(16, blocks * MemoryLayout<UInt32>.stride)
-        guard let flags = device.makeBuffer(length: flagsLength, options: .storageModeShared) else { return nil }
-        self.flagsBuffer = flags
-        self.flagsLength = flagsLength
+        let segments = width * self.blocksX
+        let segmentBitsLength = max(16, ((segments + 31) / 32) * MemoryLayout<UInt32>.stride)
+        guard let bits = device.makeBuffer(length: segmentBitsLength, options: .storageModeShared) else { return nil }
+        self.segmentBits = bits
+        self.segmentBitsLength = segmentBitsLength
+
+        // Copy detection works on at most 512 probes and 65,536 reference matches (§5.2).
+        guard let positions = device.makeBuffer(length: 512 * MemoryLayout<SIMD2<UInt32>>.stride,
+                                                options: .storageModeShared),
+              let hashes = device.makeBuffer(length: 512 * MemoryLayout<UInt64>.stride,
+                                             options: .storageModeShared),
+              let uniforms = device.makeBuffer(length: 512 * MemoryLayout<UInt32>.stride,
+                                               options: .storageModeShared),
+              let sorted = device.makeBuffer(length: 512 * MemoryLayout<UInt64>.stride,
+                                             options: .storageModeShared),
+              let matchCount = device.makeBuffer(length: MemoryLayout<UInt32>.stride,
+                                                options: .storageModeShared),
+              let matches = device.makeBuffer(length: 65_536 * MemoryLayout<SIMD3<Int32>>.stride,
+                                              options: .storageModeShared) else { return nil }
+        self.probePositionsBuffer = positions
+        self.probeHashesBuffer = hashes
+        self.probeUniformsBuffer = uniforms
+        self.sortedHashesBuffer = sorted
+        self.matchCountBuffer = matchCount
+        self.matchesBuffer = matches
 
         let stagingLength = width * height * 3
         guard let staging = device.makeBuffer(length: stagingLength, options: .storageModeShared) else { return nil }
@@ -117,55 +231,237 @@ final class RegionGPU {
 
     /// Blocks that differ between `surface` and the reference. Synchronous.
     func changedBlocks(_ surface: IOSurface) -> BlockMask {
-        var result = BlockMask(cols: blocksX, rows: blocksY, widthPx: width, heightPx: height)
+        changedSegments(surface).blocks(blocksY: blocksY)
+    }
+
+    /// Segments (pixel rows of 64 px block columns) that differ between `surface` and the
+    /// reference. Synchronous.
+    func changedSegments(_ surface: IOSurface) -> SegmentMask {
+        var result = SegmentMask(blocksX: blocksX, height: height, widthPx: width)
         if referenceInvalid {
             result.setAll()
             forceDirty.clear()
             return result
         }
-        guard let source = sourceTexture(surface) else {
+        guard let source = sourceTexture(surface), let commandBuffer = queue.makeCommandBuffer(),
+              let blit = commandBuffer.makeBlitCommandEncoder() else {
             result.setAll()
             return result
         }
-        guard let commandBuffer = queue.makeCommandBuffer() else {
-            result.setAll()
-            return result
-        }
-        guard let blit = commandBuffer.makeBlitCommandEncoder() else {
-            result.setAll()
-            return result
-        }
-        blit.fill(buffer: flagsBuffer, range: 0..<flagsLength, value: 0)
+        blit.fill(buffer: segmentBits, range: 0..<segmentBitsLength, value: 0)
         blit.endEncoding()
         guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
             result.setAll()
             return result
         }
-        encoder.setComputePipelineState(diffPipeline)
+        encoder.setComputePipelineState(segmentDiffPipeline)
         encoder.setTexture(source, index: 0)
         encoder.setTexture(reference, index: 1)
-        encoder.setBuffer(flagsBuffer, offset: 0, index: 0)
+        encoder.setBuffer(segmentBits, offset: 0, index: 0)
         var blocksXValue = UInt32(blocksX)
         encoder.setBytes(&blocksXValue, length: MemoryLayout<UInt32>.size, index: 1)
-        let threadgroup = MTLSize(width: 32, height: 8, depth: 1)
-        let grid = MTLSize(width: width, height: height, depth: 1)
-        encoder.dispatchThreads(grid, threadsPerThreadgroup: threadgroup)
+        encoder.dispatchThreads(
+            MTLSize(width: width, height: height, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 8, depth: 1)
+        )
         encoder.endEncoding()
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
 
-        let flags = flagsBuffer.contents().bindMemory(to: UInt32.self, capacity: blocksX * blocksY)
-        for index in 0..<(blocksX * blocksY) where flags[index] != 0 {
-            result.set(index: index)
+        let words = segmentBits.contents().bindMemory(to: UInt32.self, capacity: segmentBitsLength / 4)
+        for wordIndex in 0..<(segmentBitsLength / 4) where words[wordIndex] != 0 {
+            var word = words[wordIndex]
+            while word != 0 {
+                let index = wordIndex * 32 + word.trailingZeroBitCount
+                result.set(index: index)
+                word &= word - 1
+            }
         }
-        result.formUnion(forceDirty)
+        forceDirty.forEachSetIndex { result.setBlock($0) }
         forceDirty.clear()
         return result
     }
 
+    /// Segments in `area`, with block-column aligned x, where a pixel `p` has `p - shift` outside
+    /// the canvas or `current[p] != reference[p - shift]`. Segments outside `area` stay 0.
+    func shiftMismatch(_ surface: IOSurface, shift: (dx: Int, dy: Int), area: PixelRect) -> SegmentMask {
+        var result = SegmentMask(blocksX: blocksX, height: height, widthPx: width)
+        guard area.width > 0, area.height > 0, let source = sourceTexture(surface),
+              let commandBuffer = queue.makeCommandBuffer(),
+              let blit = commandBuffer.makeBlitCommandEncoder() else { return result }
+        blit.fill(buffer: segmentBits, range: 0..<segmentBitsLength, value: 0)
+        blit.endEncoding()
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return result }
+        encoder.setComputePipelineState(shiftMismatchPipeline)
+        encoder.setTexture(source, index: 0)
+        encoder.setTexture(reference, index: 1)
+        encoder.setBuffer(segmentBits, offset: 0, index: 0)
+        var origin = SIMD2<UInt32>(UInt32(area.x), UInt32(area.y))
+        encoder.setBytes(&origin, length: MemoryLayout<SIMD2<UInt32>>.size, index: 1)
+        var shiftValue = SIMD2<Int32>(Int32(shift.dx), Int32(shift.dy))
+        encoder.setBytes(&shiftValue, length: MemoryLayout<SIMD2<Int32>>.size, index: 2)
+        var blocksXValue = UInt32(blocksX)
+        encoder.setBytes(&blocksXValue, length: MemoryLayout<UInt32>.size, index: 3)
+        encoder.dispatchThreads(
+            MTLSize(width: area.width, height: area.height, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 8, depth: 1)
+        )
+        encoder.endEncoding()
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+
+        let words = segmentBits.contents().bindMemory(to: UInt32.self, capacity: segmentBitsLength / 4)
+        for wordIndex in 0..<(segmentBitsLength / 4) where words[wordIndex] != 0 {
+            var word = words[wordIndex]
+            while word != 0 {
+                let index = wordIndex * 32 + word.trailingZeroBitCount
+                result.set(index: index)
+                word &= word - 1
+            }
+        }
+        return result
+    }
+
+    /// 64-bit hashes of the current frame's 64 px row windows at `positions`, plus a uniform flag
+    /// (every pixel equal). Synchronous.
+    func probeHashes(_ surface: IOSurface, positions: [(x: Int, y: Int)]) -> [(hash: UInt64, uniform: Bool)] {
+        guard !positions.isEmpty, positions.count <= 512, let source = sourceTexture(surface),
+              let commandBuffer = queue.makeCommandBuffer() else { return [] }
+        let count = positions.count
+        let positionValues = probePositionsBuffer.contents().bindMemory(
+            to: SIMD2<UInt32>.self,
+            capacity: count
+        )
+        for (index, position) in positions.enumerated() {
+            positionValues[index] = SIMD2<UInt32>(UInt32(position.x), UInt32(position.y))
+        }
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return [] }
+        encoder.setComputePipelineState(probeHashPipeline)
+        encoder.setTexture(source, index: 0)
+        encoder.setBuffer(probeHashesBuffer, offset: 0, index: 0)
+        encoder.setBuffer(probeUniformsBuffer, offset: 0, index: 1)
+        encoder.setBuffer(probePositionsBuffer, offset: 0, index: 2)
+        var countValue = UInt32(count)
+        encoder.setBytes(&countValue, length: MemoryLayout<UInt32>.size, index: 3)
+        encoder.dispatchThreads(
+            MTLSize(width: count, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: min(64, count), height: 1, depth: 1)
+        )
+        encoder.endEncoding()
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+
+        let hashes = probeHashesBuffer.contents().bindMemory(to: UInt64.self, capacity: count)
+        let uniforms = probeUniformsBuffer.contents().bindMemory(to: UInt32.self, capacity: count)
+        return (0..<count).map { (hash: hashes[$0], uniform: uniforms[$0] != 0) }
+    }
+
+    /// Every reference position in `area` whose 64 px row window hash is in `sortedHashes`, as
+    /// (x, y, index into sortedHashes). Stops storing at `limit` matches and reports truncation.
+    func referenceMatches(
+        sortedHashes: [UInt64],
+        area: PixelRect,
+        limit: Int
+    ) -> (matches: [(x: Int32, y: Int32, probe: Int32)], truncated: Bool) {
+        guard !sortedHashes.isEmpty, sortedHashes.count <= 512,
+              area.width >= 64, area.height >= 1,
+              let commandBuffer = queue.makeCommandBuffer() else { return ([], false) }
+        let hashValues = sortedHashesBuffer.contents().bindMemory(to: UInt64.self, capacity: sortedHashes.count)
+        for (index, hash) in sortedHashes.enumerated() {
+            hashValues[index] = hash
+        }
+        matchCountBuffer.contents().bindMemory(to: UInt32.self, capacity: 1)[0] = 0
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return ([], false) }
+        encoder.setComputePipelineState(referenceMatchPipeline)
+        encoder.setTexture(reference, index: 0)
+        encoder.setBuffer(sortedHashesBuffer, offset: 0, index: 0)
+        var hashCount = UInt32(sortedHashes.count)
+        encoder.setBytes(&hashCount, length: MemoryLayout<UInt32>.size, index: 1)
+        var origin = SIMD2<UInt32>(UInt32(area.x), UInt32(area.y))
+        encoder.setBytes(&origin, length: MemoryLayout<SIMD2<UInt32>>.size, index: 2)
+        var size = SIMD2<UInt32>(UInt32(area.width), UInt32(area.height))
+        encoder.setBytes(&size, length: MemoryLayout<SIMD2<UInt32>>.size, index: 3)
+        encoder.setBuffer(matchCountBuffer, offset: 0, index: 4)
+        encoder.setBuffer(matchesBuffer, offset: 0, index: 5)
+        var limitValue = UInt32(limit)
+        encoder.setBytes(&limitValue, length: MemoryLayout<UInt32>.size, index: 6)
+        encoder.dispatchThreads(
+            MTLSize(width: area.width, height: area.height, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 32, height: 8, depth: 1)
+        )
+        encoder.endEncoding()
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+
+        let total = Int(matchCountBuffer.contents().bindMemory(to: UInt32.self, capacity: 1)[0])
+        let stored = min(total, limit)
+        let values = matchesBuffer.contents().bindMemory(to: SIMD3<Int32>.self, capacity: max(1, stored))
+        let matches = (0..<stored).map { (x: values[$0].x, y: values[$0].y, probe: values[$0].z) }
+        return (matches, total > limit)
+    }
+
+    /// Applies `copies` to the reference with snapshot semantics (§4.2): sources go to a private
+    /// scratch texture first, then the scratch copies reach their destinations. Synchronous.
+    func applyCopies(_ copies: [RegionCopy]) {
+        guard !copies.isEmpty, let commandBuffer = queue.makeCommandBuffer() else { return }
+        guard let scratch = scratchTexture() else { return }
+        if let blit = commandBuffer.makeBlitCommandEncoder() {
+            for copy in copies {
+                blit.copy(
+                    from: reference,
+                    sourceSlice: 0,
+                    sourceLevel: 0,
+                    sourceOrigin: MTLOrigin(x: copy.sx, y: copy.sy, z: 0),
+                    sourceSize: MTLSize(width: copy.w, height: copy.h, depth: 1),
+                    to: scratch,
+                    destinationSlice: 0,
+                    destinationLevel: 0,
+                    destinationOrigin: MTLOrigin(x: copy.sx, y: copy.sy, z: 0)
+                )
+            }
+            blit.endEncoding()
+        }
+        if let blit = commandBuffer.makeBlitCommandEncoder() {
+            for copy in copies {
+                blit.copy(
+                    from: scratch,
+                    sourceSlice: 0,
+                    sourceLevel: 0,
+                    sourceOrigin: MTLOrigin(x: copy.sx, y: copy.sy, z: 0),
+                    sourceSize: MTLSize(width: copy.w, height: copy.h, depth: 1),
+                    to: reference,
+                    destinationSlice: 0,
+                    destinationLevel: 0,
+                    destinationOrigin: MTLOrigin(x: copy.dx, y: copy.dy, z: 0)
+                )
+            }
+            blit.endEncoding()
+        }
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+    }
+
+    private func scratchTexture() -> MTLTexture? {
+        if let scratch { return scratch }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r32Uint,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        descriptor.usage = [.shaderRead, .renderTarget]
+        descriptor.storageMode = .private
+        scratch = device.makeTexture(descriptor: descriptor)
+        return scratch
+    }
+
     /// Packs `rects` as RGB24 into the staging buffer, in order, and copies `rects` plus
     /// `alsoCommit` into the reference. Synchronous; the returned view is valid until the next call.
-    func packAndCommit(_ surface: IOSurface, rects: [BlockRect], alsoCommit: [BlockRect]) -> UnsafeRawBufferPointer {
+    func packAndCommit<Rect: PixelGeometry>(
+        _ surface: IOSurface,
+        rects: [Rect],
+        alsoCommit: [Rect]
+    ) -> UnsafeRawBufferPointer {
         guard let source = sourceTexture(surface), let commandBuffer = queue.makeCommandBuffer() else {
             return UnsafeRawBufferPointer(start: nil, count: 0)
         }
@@ -198,7 +494,7 @@ final class RegionGPU {
     }
 
     /// Copies `rects` of `surface` into the reference without packing (video-path blocks).
-    func commit(_ surface: IOSurface, rects: [BlockRect]) {
+    func commit<Rect: PixelGeometry>(_ surface: IOSurface, rects: [Rect]) {
         guard !rects.isEmpty, let source = sourceTexture(surface),
               let commandBuffer = queue.makeCommandBuffer() else { return }
         copy(rects, from: source, in: commandBuffer)
@@ -207,7 +503,7 @@ final class RegionGPU {
         referenceInvalid = false
     }
 
-    private func copy(_ rects: [BlockRect], from source: MTLTexture, in commandBuffer: MTLCommandBuffer) {
+    private func copy<Rect: PixelGeometry>(_ rects: [Rect], from source: MTLTexture, in commandBuffer: MTLCommandBuffer) {
         guard !rects.isEmpty, let blit = commandBuffer.makeBlitCommandEncoder() else { return }
         for rect in rects {
             blit.copy(

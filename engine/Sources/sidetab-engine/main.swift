@@ -16,7 +16,9 @@ struct Options {
     var checkPolicyVectorsPath: String?
     var checkRegionVectorsPath: String?
     var checkRegionGPU = false
+    var checkRegionCopy = false
     var noRegions = false
+    var noRegionCopy = false
     var settings = Settings()
 }
 
@@ -978,6 +980,7 @@ final class Engine {
             settings: settings,
             hostName: hostName,
             serial: options.serial,
+            regionCopyAllowed: !options.noRegionCopy,
             telemetry: telemetry,
             emit: { [weak self] event in self?.emit(event) },
             onScaleChanged: { [weak self] scale in
@@ -1274,6 +1277,8 @@ private func parseOptions(_ arguments: [String]) -> Options {
             if let value = nextValue() { options.checkRegionVectorsPath = value }
         case "--check-region-gpu":
             options.checkRegionGPU = true
+        case "--check-region-copy":
+            options.checkRegionCopy = true
         case "--scale":
             if let value = nextValue(), let scale = Double(value), scale >= 1, scale <= 4 {
                 options.settings.scale = scale
@@ -1301,6 +1306,8 @@ private func parseOptions(_ arguments: [String]) -> Options {
         case "--no-regions":
             options.noRegions = true
             options.settings.regions = false
+        case "--no-region-copy":
+            options.noRegionCopy = true
         default:
             break
         }
@@ -1351,6 +1358,9 @@ if let path = options.checkRegionVectorsPath {
 }
 if options.checkRegionGPU {
     exit(RegionGPUCheck.run())
+}
+if options.checkRegionCopy {
+    exit(RegionCopyCheck.run())
 }
 let application = NSApplication.shared
 application.setActivationPolicy(.prohibited)

@@ -48,7 +48,7 @@ struct RegionRect: Equatable {
         self.height = height
     }
 
-    init(_ rect: BlockRect) {
+    init<Rect: PixelGeometry>(_ rect: Rect) {
         self.init(rect.x, rect.y, rect.width, rect.height)
     }
 
@@ -64,10 +64,12 @@ struct ParsedRegion {
     let ptsMicros: UInt64
     let flags: UInt8
     let codec: RegionCodec
+    let copies: [RegionCopy]
     let rects: [RegionRect]
     let chunks: [RegionChunk]
     let rawBytes: Int
 
+    var hasCopies: Bool { flags & 0x02 != 0 }
     var isRefresh: Bool { flags & 0x01 != 0 }
     var compBytes: Int { chunks.reduce(0) { $0 + $1.comp.count } }
 }
@@ -83,6 +85,7 @@ enum RegionWire {
     static let hostChunkRawBytes = 262_144
     static let maxChunkRawBytes = 1_048_576
     static let maxRects = 2048
+    static let maxCopies = 64
     static let maxChunks = 64
 
     // MARK: - Encoding
@@ -91,16 +94,24 @@ enum RegionWire {
         ptsMicros: UInt64,
         flags: UInt8,
         codec: RegionCodec,
+        copies: [RegionCopy] = [],
         rects: [RegionRect],
         rgb: UnsafeRawBufferPointer,
         chunkRawBytes: Int = hostChunkRawBytes
     ) throws -> Data {
         let chunks = try compress(rgb, codec: codec, chunkRawBytes: chunkRawBytes)
-        return payload(ptsMicros: ptsMicros, flags: flags, codec: codec, rects: rects, chunks: chunks)
+        return payload(
+            ptsMicros: ptsMicros,
+            flags: flags,
+            codec: codec,
+            copies: copies,
+            rects: rects,
+            chunks: chunks
+        )
     }
 
-    /// Splits the raw RGB stream exactly as the reference generator does: host-sized chunks, the
-    /// last one shorter, and one empty chunk for an empty stream.
+    /// Splits the raw RGB stream exactly as the reference generator does: host-sized chunks and a
+    /// shorter last one. A copy-only message has no pixels at all and therefore no chunks.
     static func chunkBounds(rawBytes: Int, chunkRawBytes: Int) -> [(offset: Int, length: Int)] {
         guard rawBytes > 0 else { return [(0, 0)] }
         let size = max(1, min(chunkRawBytes, maxChunkRawBytes))
@@ -119,6 +130,7 @@ enum RegionWire {
         codec: RegionCodec,
         chunkRawBytes: Int = hostChunkRawBytes
     ) throws -> [RegionChunk] {
+        guard rgb.count > 0 else { return [] }
         var chunks: [RegionChunk] = []
         for bound in chunkBounds(rawBytes: rgb.count, chunkRawBytes: chunkRawBytes) {
             let slice = UnsafeRawBufferPointer(rebasing: rgb[bound.offset..<(bound.offset + bound.length)])
@@ -165,13 +177,29 @@ enum RegionWire {
         ptsMicros: UInt64,
         flags: UInt8,
         codec: RegionCodec,
+        copies: [RegionCopy] = [],
         rects: [RegionRect],
         chunks: [RegionChunk]
     ) -> Data {
-        var data = Data(capacity: 12 + 8 * rects.count + 2 + 8 * chunks.count + chunks.reduce(0) { $0 + $1.comp.count })
+        let copyHeader = flags & 0x02 != 0 ? 2 + 12 * copies.count : 0
+        var data = Data(
+            capacity: 12 + copyHeader + 8 * rects.count + 2 + 8 * chunks.count
+                + chunks.reduce(0) { $0 + $1.comp.count }
+        )
         append(&data, ptsMicros)
         data.append(flags)
         data.append(codec.rawValue)
+        if flags & 0x02 != 0 {
+            append(&data, UInt16(copies.count))
+            for copy in copies {
+                append(&data, UInt16(copy.sx))
+                append(&data, UInt16(copy.sy))
+                append(&data, UInt16(copy.dx))
+                append(&data, UInt16(copy.dy))
+                append(&data, UInt16(copy.w))
+                append(&data, UInt16(copy.h))
+            }
+        }
         append(&data, UInt16(rects.count))
         for rect in rects {
             append(&data, UInt16(rect.x))
@@ -192,8 +220,15 @@ enum RegionWire {
 
     // MARK: - Parsing
 
-    /// Validates every rule of §3.1. nil means the message must be rejected.
-    static func parse(payload: Data, canvasW: Int, canvasH: Int, maxRawBytes: Int) -> ParsedRegion? {
+    /// Validates every rule of §3.1 and, when the copy layout is negotiated, §4. nil means the
+    /// message must be rejected.
+    static func parse(
+        payload: Data,
+        canvasW: Int,
+        canvasH: Int,
+        maxRawBytes: Int,
+        copyEnabled: Bool = false
+    ) -> ParsedRegion? {
         let bytes = [UInt8](payload)
         guard canvasW > 0, canvasH > 0, bytes.count >= 12 else { return nil }
 
@@ -225,10 +260,31 @@ enum RegionWire {
             return value
         }
 
-        guard let pts = u64(), let flags = u8(), let rawCodec = u8(), let rawRectCount = u16(),
+        guard let pts = u64(), let flags = u8(), let rawCodec = u8(),
               let codec = RegionCodec(rawValue: rawCodec) else { return nil }
+        let hasCopies = flags & 0x02 != 0
+        // A receiver that did not negotiate copy cannot read this layout, and a refresh never
+        // carries copies (§4.1, §4.2).
+        if hasCopies, !copyEnabled || flags & 0x01 != 0 { return nil }
+
+        var copies: [RegionCopy] = []
+        if hasCopies {
+            guard let rawCopyCount = u16(), rawCopyCount >= 1, rawCopyCount <= maxCopies else { return nil }
+            copies.reserveCapacity(Int(rawCopyCount))
+            for _ in 0..<Int(rawCopyCount) {
+                guard let sx = u16(), let sy = u16(), let dx = u16(), let dy = u16(),
+                      let width = u16(), let height = u16() else { return nil }
+                copies.append(RegionCopy(
+                    sx: Int(sx), sy: Int(sy), dx: Int(dx), dy: Int(dy), w: Int(width), h: Int(height)
+                ))
+            }
+            guard validateCopies(copies, canvasW: canvasW, canvasH: canvasH) else { return nil }
+        }
+
+        guard let rawRectCount = u16() else { return nil }
         let rectCount = Int(rawRectCount)
-        guard rectCount >= 1, rectCount <= maxRects else { return nil }
+        guard rectCount <= maxRects else { return nil }
+        if !hasCopies, rectCount < 1 { return nil }
 
         var rects: [RegionRect] = []
         rects.reserveCapacity(rectCount)
@@ -239,7 +295,12 @@ enum RegionWire {
 
         guard let rawChunkCount = u16() else { return nil }
         let chunkCount = Int(rawChunkCount)
-        guard chunkCount >= 1, chunkCount <= maxChunks else { return nil }
+        if rectCount == 0 {
+            // A copy-only message has no pixels at all.
+            guard hasCopies, chunkCount == 0 else { return nil }
+        } else {
+            guard chunkCount >= 1, chunkCount <= maxChunks else { return nil }
+        }
 
         var headers: [(rawLen: Int, compLen: Int)] = []
         headers.reserveCapacity(chunkCount)
@@ -264,7 +325,7 @@ enum RegionWire {
             cursor += header.compLen
         }
 
-        guard validateRects(rects, canvasW: canvasW, canvasH: canvasH) else { return nil }
+        guard validateRects(rects, canvasW: canvasW, canvasH: canvasH, fine: hasCopies) else { return nil }
 
         let pixelBytes = rects.reduce(Int64(0)) { $0 + Int64($1.pixelBytes) }
         let rawTotal = chunks.reduce(Int64(0)) { $0 + Int64($1.rawLen) }
@@ -275,17 +336,61 @@ enum RegionWire {
             ptsMicros: pts,
             flags: flags,
             codec: codec,
+            copies: copies,
             rects: rects,
             chunks: chunks,
             rawBytes: Int(rawTotal)
         )
     }
 
-    static func validateRects(_ rects: [RegionRect], canvasW: Int, canvasH: Int) -> Bool {
+    /// Every copy stays inside the canvas and destinations do not overlap (§4.2).
+    static func validateCopies(_ copies: [RegionCopy], canvasW: Int, canvasH: Int) -> Bool {
+        for copy in copies {
+            guard copy.w >= 1, copy.h >= 1, copy.sx >= 0, copy.sy >= 0, copy.dx >= 0, copy.dy >= 0 else {
+                return false
+            }
+            guard copy.sx + copy.w <= canvasW, copy.sy + copy.h <= canvasH,
+                  copy.dx + copy.w <= canvasW, copy.dy + copy.h <= canvasH else { return false }
+        }
+        for index in 0..<copies.count {
+            for other in (index + 1)..<copies.count {
+                let lhs = copies[index]
+                let rhs = copies[other]
+                if lhs.dx < rhs.dx + rhs.w, rhs.dx < lhs.dx + lhs.w,
+                   lhs.dy < rhs.dy + rhs.h, rhs.dy < lhs.dy + lhs.h {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    static func validateRects(_ rects: [RegionRect], canvasW: Int, canvasH: Int, fine: Bool = false) -> Bool {
         let blocksX = (canvasW + blockSize - 1) / blockSize
         let blocksY = (canvasH + blockSize - 1) / blockSize
+        guard blocksX > 0, blocksY > 0 else { return false }
+        if fine {
+            // y and h are free; overlap is checked per (row, block column) segment (§4.3).
+            var occupied = [UInt64](repeating: 0, count: (canvasH * blocksX + 63) / 64)
+            for rect in rects {
+                guard rect.x >= 0, rect.y >= 0, rect.width >= 1, rect.height >= 1,
+                      rect.x % blockSize == 0,
+                      rect.x + rect.width <= canvasW, rect.y + rect.height <= canvasH else { return false }
+                if rect.x + rect.width != canvasW, rect.width % blockSize != 0 { return false }
+                let c0 = rect.x / blockSize
+                let c1 = (rect.x + rect.width + blockSize - 1) / blockSize
+                for row in rect.y..<(rect.y + rect.height) {
+                    for col in c0..<c1 {
+                        let index = row * blocksX + col
+                        let bit = UInt64(1) << UInt64(index & 63)
+                        if occupied[index >> 6] & bit != 0 { return false }
+                        occupied[index >> 6] |= bit
+                    }
+                }
+            }
+            return true
+        }
         let blockCount = blocksX * blocksY
-        guard blockCount > 0 else { return false }
         var occupied = [UInt64](repeating: 0, count: (blockCount + 63) / 64)
         for rect in rects {
             guard rect.x >= 0, rect.y >= 0, rect.width >= 1, rect.height >= 1 else { return false }
@@ -366,6 +471,22 @@ enum RegionWire {
                     rgb.append(UInt8((7 * x + 3 * y) & 255))
                     rgb.append(UInt8((x ^ y) & 255))
                     rgb.append(UInt8((x * y + 11) & 255))
+                }
+            }
+        }
+        return rgb
+    }
+
+    /// The `patternNext` pixels of the copy vectors (`docs/test-vectors/regions-v1.json`).
+    static func patternNextRGB(width: Int, height: Int, rects: [RegionRect]) -> [UInt8] {
+        var rgb = [UInt8]()
+        rgb.reserveCapacity(rects.reduce(0) { $0 + $1.pixelBytes })
+        for rect in rects {
+            for y in rect.y..<(rect.y + rect.height) {
+                for x in rect.x..<(rect.x + rect.width) {
+                    rgb.append(UInt8((5 * x + 11 * y) & 255))
+                    rgb.append(UInt8((x + 3 * y) & 255))
+                    rgb.append(UInt8(((7 * x) ^ y) & 255))
                 }
             }
         }

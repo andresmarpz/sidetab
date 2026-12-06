@@ -125,6 +125,12 @@ final class RegionPlanner {
         return mask(indices: due, like: template)
     }
 
+    /// Whether the tablet sees this block through video, so its still is not exact.
+    func isVideoOwned(block: Int) -> Bool {
+        guard block >= 0, block < blockCount else { return false }
+        return videoOwned[block]
+    }
+
     // MARK: - Mask helpers
 
     func emptyLike(_ mask: BlockMask?) -> BlockMask {

@@ -4,7 +4,11 @@ use std::collections::HashMap;
 
 const ALPHA: f64 = 0.2;
 pub const REST_GAP: i64 = 250_000;
-const HOLD_UP_NATIVE: i64 = 300_000;
+const ONSET_DWELL: i64 = 500_000;
+const ONSET_MIN_FRAMES: u32 = 20;
+const ONSET_MIN_AREA: f64 = 0.50;
+const MIN_DWELL_SCALED: i64 = 3_000_000;
+const HOLD_UP_NATIVE: i64 = 1_000_000;
 const MIN_DWELL_RUNG: i64 = 3_000_000;
 const HOLD_UP_RUNG: i64 = 2_000_000;
 const DOWN_GAP: i64 = 250_000;
@@ -16,8 +20,9 @@ const SKIP_MAX: usize = 3;
 const BACKLOG_BAD: u32 = 262_144;
 const BACKLOG_BAD_US: i64 = 200_000;
 const AREA_F: [f64; 4] = [0.45, 0.65, 0.85, 1.0];
-/// When no rung fits either, native stays if it costs at most this much more than the rung.
-const NATIVE_NEAR: i64 = 3_000;
+const SWITCH_COST: i64 = 80_000;
+const SWITCH_HORIZON_FRAMES: i64 = 8;
+const SWITCH_WARMUP: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
@@ -86,6 +91,9 @@ struct Constants {
     tab_up: i64,
     enc_max: i64,
     lat_max: i64,
+    native_tab_max: i64,
+    native_enc_max: i64,
+    native_lat_max: i64,
     probe_interval: i64,
     wire_prior: f64,
     us_per_byte: f64,
@@ -94,15 +102,18 @@ struct Constants {
 impl Constants {
     fn new(fps: u32, transport: Transport) -> Self {
         let frame = 1_000_000.0 / f64::from(fps);
-        let (lat_max, probe_interval, wire_prior, us_per_byte) = match transport {
-            Transport::Usb => (30_000, 10_000_000, 1_500.0, 0.028),
-            Transport::Wifi => (42_000, 30_000_000, 5_000.0, 0.091),
+        let (lat_max, native_lat_max, probe_interval, wire_prior, us_per_byte) = match transport {
+            Transport::Usb => (30_000, 75_000, 10_000_000, 1_500.0, 0.028),
+            Transport::Wifi => (42_000, 95_000, 30_000_000, 5_000.0, 0.091),
         };
         Self {
             tab_max: rnd(0.80 * frame),
             tab_up: rnd(0.65 * frame),
             enc_max: rnd(0.80 * frame),
             lat_max,
+            native_tab_max: rnd(2.0 * frame),
+            native_enc_max: rnd(1.2 * frame),
+            native_lat_max,
             probe_interval,
             wire_prior,
             us_per_byte,
@@ -123,6 +134,9 @@ pub struct MotionPolicy {
     k: usize,
     started: bool,
     last_frame_at: Option<i64>,
+    onset_since: Option<i64>,
+    onset_frames: u32,
+    scaled_since: Option<i64>,
     up_native_since: Option<i64>,
     up_rung_since: Option<i64>,
     rung_changed_at: Option<i64>,
@@ -130,6 +144,7 @@ pub struct MotionPolicy {
     probe_left: u32,
     probe_acks: u32,
     probe_samples_bad: bool,
+    warmup_left: u32,
 
     skips: Vec<i64>,
     backlog_bad_since: Option<i64>,
@@ -171,6 +186,9 @@ impl MotionPolicy {
             k: 0,
             started: false,
             last_frame_at: None,
+            onset_since: None,
+            onset_frames: 0,
+            scaled_since: None,
             up_native_since: None,
             up_rung_since: None,
             rung_changed_at: None,
@@ -178,6 +196,7 @@ impl MotionPolicy {
             probe_left: 0,
             probe_acks: 0,
             probe_samples_bad: false,
+            warmup_left: 0,
             skips: Vec::new(),
             backlog_bad_since: None,
             tab_n: Table::new(),
@@ -343,14 +362,43 @@ impl MotionPolicy {
             && rnd(self.pred_lat(rep, unit, cls)) <= self.c.lat_max - 3_000
     }
 
-    /// Native costs about what rung `k` costs, and rung `k` doesn't fit the budget either.
-    fn native_near(&self, p: usize, cls: usize, k: usize) -> bool {
-        !self.allowed(Rep::Scaled, k, cls)
-            && rnd(self.pred_enc(Rep::Native, p)) <= self.c.enc_max
-            && rnd(self.pred_stg(Rep::Native, p, cls))
-                <= rnd(self.pred_stg(Rep::Scaled, k, cls)) + NATIVE_NEAR
-            && rnd(self.pred_lat(Rep::Native, p, cls))
-                <= rnd(self.pred_lat(Rep::Scaled, k, cls)) + NATIVE_NEAR
+    fn native_sustainable(&self, p: usize, cls: usize) -> bool {
+        rnd(self.pred_stg(Rep::Native, p, cls)) <= self.c.native_tab_max
+            && rnd(self.pred_enc(Rep::Native, p)) <= self.c.native_enc_max
+            && rnd(self.pred_lat(Rep::Native, p, cls)) <= self.c.native_lat_max
+    }
+
+    fn switch_worth(&self, p: usize, cls: usize, k: usize, pressure: bool) -> bool {
+        if pressure {
+            return true;
+        }
+        let saving =
+            rnd(self.pred_lat(Rep::Native, p, cls)) - rnd(self.pred_lat(Rep::Scaled, k, cls));
+        saving * SWITCH_HORIZON_FRAMES >= SWITCH_COST
+    }
+
+    fn enter_scaled(&mut self, now_us: i64, k: usize) {
+        self.rep = Rep::Scaled;
+        self.k = k;
+        self.scaled_since = Some(now_us);
+        self.rung_changed_at = Some(now_us);
+        self.onset_since = None;
+        self.onset_frames = 0;
+        self.up_native_since = None;
+        self.up_rung_since = None;
+        self.warmup_left = SWITCH_WARMUP;
+        self.clear_pressure();
+    }
+
+    fn enter_native(&mut self) {
+        self.rep = Rep::Native;
+        self.scaled_since = None;
+        self.onset_since = None;
+        self.onset_frames = 0;
+        self.up_native_since = None;
+        self.up_rung_since = None;
+        self.warmup_left = SWITCH_WARMUP;
+        self.clear_pressure();
     }
 
     fn pressure(&mut self, now_us: i64) -> bool {
@@ -385,8 +433,10 @@ impl MotionPolicy {
                 .is_some_and(|last| now_us - last >= REST_GAP)
         {
             if self.rep != Rep::Native {
-                self.rep = Rep::Native;
-                self.clear_pressure();
+                self.enter_native();
+            } else {
+                self.onset_since = None;
+                self.onset_frames = 0;
             }
             self.up_native_since = None;
             self.probe_left = 0;
@@ -395,9 +445,7 @@ impl MotionPolicy {
 
         if !self.has_native && !self.started {
             self.started = true;
-            self.rep = Rep::Scaled;
-            self.k = 0;
-            self.rung_changed_at = Some(now_us);
+            self.enter_scaled(now_us, 0);
             return Decision {
                 rep: Rep::Scaled,
                 rung: Some(0),
@@ -410,6 +458,7 @@ impl MotionPolicy {
             if self.probe_samples_bad {
                 self.probe_left = 0;
                 self.rep = Rep::Scaled;
+                self.warmup_left = SWITCH_WARMUP;
                 return Decision {
                     rep: Rep::Scaled,
                     rung: Some(self.k),
@@ -417,9 +466,8 @@ impl MotionPolicy {
                 };
             }
             if self.probe_left == 0 {
-                if self.allowed(Rep::Native, p, cls) {
-                    self.rep = Rep::Native;
-                    self.clear_pressure();
+                if self.native_sustainable(p, cls) {
+                    self.enter_native();
                     return Decision {
                         rep: Rep::Native,
                         rung: None,
@@ -427,6 +475,7 @@ impl MotionPolicy {
                     };
                 }
                 self.rep = Rep::Scaled;
+                self.warmup_left = SWITCH_WARMUP;
                 return Decision {
                     rep: Rep::Scaled,
                     rung: Some(self.k),
@@ -442,7 +491,11 @@ impl MotionPolicy {
 
         if self.rep == Rep::Native {
             let pressure = self.pressure(now_us);
-            if self.allowed(Rep::Native, p, cls) && !pressure {
+            let heavy = unknown || a >= ONSET_MIN_AREA;
+            let overloaded = pressure || !self.native_sustainable(p, cls);
+            if !heavy || !overloaded {
+                self.onset_since = None;
+                self.onset_frames = 0;
                 return Decision {
                     rep: Rep::Native,
                     rung: None,
@@ -456,19 +509,34 @@ impl MotionPolicy {
                     break;
                 }
             }
-            if !pressure && self.native_near(p, cls, k) {
+            if !self.switch_worth(p, cls, k, pressure) {
+                self.onset_since = None;
+                self.onset_frames = 0;
                 return Decision {
                     rep: Rep::Native,
                     rung: None,
                     reason: "near",
                 };
             }
-            self.rep = Rep::Scaled;
-            self.k = k;
-            self.rung_changed_at = Some(now_us);
-            self.up_native_since = None;
-            self.up_rung_since = None;
-            self.clear_pressure();
+            match self.onset_since {
+                None => {
+                    self.onset_since = Some(now_us);
+                    self.onset_frames = 1;
+                }
+                Some(_) => {
+                    self.onset_frames += 1;
+                }
+            }
+            if now_us - self.onset_since.unwrap() < ONSET_DWELL
+                || self.onset_frames < ONSET_MIN_FRAMES
+            {
+                return Decision {
+                    rep: Rep::Native,
+                    rung: None,
+                    reason: "dwell",
+                };
+            }
+            self.enter_scaled(now_us, k);
             return Decision {
                 rep: Rep::Scaled,
                 rung: Some(k),
@@ -492,6 +560,7 @@ impl MotionPolicy {
             self.rung_changed_at = Some(now_us);
             self.up_native_since = None;
             self.up_rung_since = None;
+            self.warmup_left = SWITCH_WARMUP;
             self.clear_pressure();
             return Decision {
                 rep: Rep::Scaled,
@@ -500,15 +569,15 @@ impl MotionPolicy {
             };
         }
 
-        if self.has_native
-            && (self.allowed_up(Rep::Native, p, cls) || self.native_near(p, cls, self.k))
-        {
+        let can_leave_scaled = self
+            .scaled_since
+            .is_none_or(|since| now_us - since >= MIN_DWELL_SCALED);
+        if self.has_native && can_leave_scaled && !unknown && a < ONSET_MIN_AREA {
             if self.up_native_since.is_none() {
                 self.up_native_since = Some(now_us);
             }
             if now_us - self.up_native_since.unwrap() >= HOLD_UP_NATIVE {
-                self.rep = Rep::Native;
-                self.clear_pressure();
+                self.enter_native();
                 return Decision {
                     rep: Rep::Native,
                     rung: None,
@@ -530,6 +599,7 @@ impl MotionPolicy {
                 self.k -= 1;
                 self.rung_changed_at = Some(now_us);
                 self.up_rung_since = None;
+                self.warmup_left = SWITCH_WARMUP;
                 self.clear_pressure();
                 return Decision {
                     rep: Rep::Scaled,
@@ -542,14 +612,17 @@ impl MotionPolicy {
         }
 
         if self.has_native
+            && can_leave_scaled
+            && !unknown
             && a < PROBE_MAX_AREA
             && now_us - self.last_probe_at.unwrap_or(now_us) >= self.c.probe_interval
-            && rnd(self.pred_stg(Rep::Native, p, cls)) as f64 <= 1.3 * self.c.tab_max as f64
+            && rnd(self.pred_stg(Rep::Native, p, cls)) as f64 <= 1.3 * self.c.native_tab_max as f64
         {
             self.last_probe_at = Some(now_us);
             self.probe_left = PROBE_FRAMES;
             self.probe_acks = 0;
             self.probe_samples_bad = false;
+            self.warmup_left = SWITCH_WARMUP;
             return Decision {
                 rep: Rep::Native,
                 rung: None,
@@ -585,29 +658,32 @@ impl MotionPolicy {
         decode_us: Option<i64>,
     ) {
         let stage = decode_us.map_or(tablet_us, |d| d.max(tablet_us - d));
-        // An unclean ack (keyframe, or first frame after a pause) says nothing about steady
-        // motion cost and doesn't feed the tables.
-        if clean {
-            match rep {
-                Rep::Native => {
-                    record(&mut self.tab_n, (unit, Some(cls)), tablet_us as f64);
-                    record(&mut self.stg_n, (unit, Some(cls)), stage as f64);
-                    record(&mut self.bytes_n, (unit, Some(cls)), bytes as f64);
+        let is_current = rep == self.rep || (self.probe_left > 0 && rep == Rep::Native);
+        if clean && is_current {
+            if self.warmup_left > 0 {
+                self.warmup_left -= 1;
+            } else {
+                match rep {
+                    Rep::Native => {
+                        record(&mut self.tab_n, (unit, Some(cls)), tablet_us as f64);
+                        record(&mut self.stg_n, (unit, Some(cls)), stage as f64);
+                        record(&mut self.bytes_n, (unit, Some(cls)), bytes as f64);
+                    }
+                    Rep::Scaled => {
+                        record(&mut self.tab_s, (unit, Some(cls)), tablet_us as f64);
+                        record(&mut self.stg_s, (unit, Some(cls)), stage as f64);
+                        record(&mut self.bytes_s, (unit, Some(cls)), bytes as f64);
+                    }
                 }
-                Rep::Scaled => {
-                    record(&mut self.tab_s, (unit, Some(cls)), tablet_us as f64);
-                    record(&mut self.stg_s, (unit, Some(cls)), stage as f64);
-                    record(&mut self.bytes_s, (unit, Some(cls)), bytes as f64);
-                }
+                let wire_us = (turnaround_us - tablet_us).max(0) as f64;
+                let target = wire_us - bytes as f64 * self.c.us_per_byte;
+                self.wire_base = (self.wire_base + ALPHA * (target - self.wire_base)).max(0.0);
             }
-            let wire_us = (turnaround_us - tablet_us).max(0) as f64;
-            let target = wire_us - bytes as f64 * self.c.us_per_byte;
-            self.wire_base = (self.wire_base + ALPHA * (target - self.wire_base)).max(0.0);
         }
         if self.probe_left > 0 && rep == Rep::Native {
             self.probe_acks += 1;
             if self.probe_acks > PROBE_SKIP
-                && (stage > self.c.tab_max || turnaround_us > self.c.lat_max)
+                && (stage > self.c.native_tab_max || turnaround_us > self.c.native_lat_max)
             {
                 self.probe_samples_bad = true;
             }

@@ -436,14 +436,20 @@ final class Session {
         let clean: Bool
     }
 
-    /// Host time of the last video frame handed to the socket, for `UnackedSet.clean`.
-    private var lastVideoSentUs: Int64 = 0
+    /// Host time of the last video frame handed to the socket per path, for `UnackedSet.clean`.
+    private var lastNativeSentUs: Int64 = 0
+    private var lastScaledSentUs: Int64 = 0
 
     /// A frame says something about steady motion cost unless it is a keyframe or follows a
-    /// pause (the tablet's radio, decoder and compositor wake up for it).
-    private func cleanSample(keyframe: Bool, sentAtUs: Int64) -> Bool {
-        let afterPause = sentAtUs - lastVideoSentUs >= PolicyConstants.restGap
-        lastVideoSentUs = sentAtUs
+    /// pause on its own path (that decoder wakes up cold for it).
+    private func cleanSample(rep: Rep, keyframe: Bool, sentAtUs: Int64) -> Bool {
+        let last = rep == .native ? lastNativeSentUs : lastScaledSentUs
+        let afterPause = sentAtUs - last >= PolicyConstants.restGap
+        if rep == .native {
+            lastNativeSentUs = sentAtUs
+        } else {
+            lastScaledSentUs = sentAtUs
+        }
         return !keyframe && !afterPause
     }
 
@@ -1180,9 +1186,15 @@ final class Session {
         frameLock.unlock()
 
         skippedFrames += dropped
-        if dropped > 0, let telemetry, telemetry.isActive {
-            let bl = client.backlog()
-            telemetry.emitLine("{\"t\":\"skip\",\"tsUs\":\(hostUptimeMicros()),\"reason\":\"coalesced\",\"count\":\(dropped),\"blFrames\":\(bl.frames),\"blBytes\":\(bl.bytes),\"pendingSets\":\(pendingSets.count)}")
+        if dropped > 0 {
+            let nowUs = hostUptimeMicros()
+            for _ in 0..<dropped {
+                policy?.onSkip(now: Int64(nowUs))
+            }
+            if let telemetry, telemetry.isActive {
+                let bl = client.backlog()
+                telemetry.emitLine("{\"t\":\"skip\",\"tsUs\":\(nowUs),\"reason\":\"coalesced\",\"count\":\(dropped),\"blFrames\":\(bl.frames),\"blBytes\":\(bl.bytes),\"pendingSets\":\(pendingSets.count)}")
+            }
         }
         guard let frame, !stopped, self.capture === frame.capture else { return }
         guard hybridPlan != nil else {
@@ -1466,13 +1478,15 @@ final class Session {
         lastScPtsUs = scPtsUs
         let staleMask = cutter?.mask(forDirtyRects: unknownDirty ? [] : dirty) ?? 1
         tileStaleMask |= staleMask
+        if deferredFramePending {
+            policy?.onSkip(now: Int64(encStartUs))
+        }
         let backlog = client.backlog()
         if backlog.frames > 2 || backlog.bytes > 1_500_000 {
             skipScaled(reason: "backlog", backlog: backlog, encStartUs: encStartUs, rung: rung)
             return
         }
         if tabletBehind(.scaled(rung: rung)) {
-            policy?.onSkip(now: Int64(encStartUs))
             skipScaled(reason: "tabletBehind", backlog: backlog, encStartUs: encStartUs, rung: rung)
             return
         }
@@ -1736,7 +1750,7 @@ final class Session {
                 cls: set.cls,
                 bytes: tile.data.count,
                 encodeUs: encodeUs,
-                clean: cleanSample(keyframe: tile.keyframe, sentAtUs: sentAtUs)
+                clean: cleanSample(rep: .scaled, keyframe: tile.keyframe, sentAtUs: sentAtUs)
             ))
         }
         hasSentVideoFrame = true
@@ -1806,6 +1820,9 @@ final class Session {
         lastPTS = pts
         lastCapUs = capUs
         lastScPtsUs = scPtsUs
+        if deferredFramePending {
+            policy?.onSkip(now: Int64(encStartUs))
+        }
         let backlog = client.backlog()
         if backlog.frames > 2 || backlog.bytes > 1_500_000 || untiledInFlight >= 2 {
             skippedFrames += 1
@@ -1820,7 +1837,6 @@ final class Session {
         }
         if tabletBehind(.native) {
             skippedFrames += 1
-            policy?.onSkip(now: Int64(encStartUs))
             if let telemetry, telemetry.isActive {
                 telemetry.emitLine("{\"t\":\"skip\",\"tsUs\":\(encStartUs),\"reason\":\"tabletBehind\",\"count\":1,\"blFrames\":\(backlog.frames),\"blBytes\":\(backlog.bytes),\"pendingSets\":\(unackedSets.count)}")
             }
@@ -1886,6 +1902,9 @@ final class Session {
         lastPTS = pts
         lastCapUs = capUs
         lastScPtsUs = scPtsUs
+        if deferredFramePending {
+            policy?.onSkip(now: Int64(encStartUs))
+        }
         let backlog = client.backlog()
         if backlog.frames > 2 || backlog.bytes > 1_500_000 {
             skippedFrames += 1
@@ -1901,7 +1920,6 @@ final class Session {
         dropStalledSets()
         if tabletBehind(.tiles) {
             skippedFrames += 1
-            policy?.onSkip(now: Int64(encStartUs))
             if let telemetry, telemetry.isActive {
                 telemetry.emitLine("{\"t\":\"skip\",\"tsUs\":\(encStartUs),\"reason\":\"tabletBehind\",\"count\":1,\"blFrames\":\(backlog.frames),\"blBytes\":\(backlog.bytes),\"pendingSets\":\(unackedSets.count)}")
             }
@@ -2227,7 +2245,7 @@ final class Session {
             cls: set.cls,
             bytes: bytes,
             encodeUs: encodeUs,
-            clean: cleanSample(keyframe: set.tiles.values.contains { $0.keyframe }, sentAtUs: sentAtUs)
+            clean: cleanSample(rep: .native, keyframe: set.tiles.values.contains { $0.keyframe }, sentAtUs: sentAtUs)
         ))
         policy?.onEncoded(rep: .native, unit: set.mask.nonzeroBitCount, encodeUs: encodeUs, bytes: Int64(bytes))
         hasSentVideoFrame = true
@@ -2299,7 +2317,7 @@ final class Session {
             cls: set.cls,
             bytes: tile.data.count,
             encodeUs: encodeUs,
-            clean: cleanSample(keyframe: tile.keyframe, sentAtUs: sentAtUs)
+            clean: cleanSample(rep: .native, keyframe: tile.keyframe, sentAtUs: sentAtUs)
         ))
         policy?.onEncoded(rep: .native, unit: 1, encodeUs: encodeUs, bytes: Int64(tile.data.count))
         hasSentVideoFrame = true

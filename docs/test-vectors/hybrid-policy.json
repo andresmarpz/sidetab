@@ -30,23 +30,23 @@
           "unknown": false
         },
         {
-          "a": 0.3,
+          "a": 0.24,
           "now": 33334,
-          "p": 1,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.9,
-          "now": 50001,
-          "p": 1,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.05,
-          "now": 66668,
           "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.35,
+          "now": 50001,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.49,
+          "now": 66668,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
@@ -96,7 +96,7 @@
           "rung": null
         }
       ],
-      "name": "small edits stay native"
+      "name": "small edits and panel drags stay native"
     },
     {
       "config": {
@@ -135,97 +135,135 @@
           "unit": 0
         },
         {
-          "a": 0.9,
-          "now": 100000,
-          "p": 4,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.04,
-          "now": 116667,
-          "p": 1,
-          "type": "decide",
-          "unknown": false
-        }
-      ],
-      "expect": [
-        {
-          "index": 3,
-          "reason": "onset",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 4,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        }
-      ],
-      "name": "onset to scaled rung 0 on a full frame"
-    },
-    {
-      "config": {
-        "fps": 60,
-        "has_native": true,
-        "native_tile_mp": 0.96,
-        "native_tiles": 4,
-        "native_untiled_mp": 0.0,
-        "rung_mps": [
-          1.775616,
-          1.3824,
-          0.96
-        ],
-        "transport": "usb"
-      },
-      "events": [
-        {
-          "bytes": 40000,
-          "encodeUs": 12000,
-          "rep": "s",
-          "type": "encoded",
-          "unit": 0
-        },
-        {
-          "bytes": 40000,
-          "encodeUs": 12000,
-          "rep": "s",
-          "type": "encoded",
-          "unit": 0
-        },
-        {
-          "bytes": 40000,
-          "encodeUs": 12000,
-          "rep": "s",
-          "type": "encoded",
-          "unit": 0
-        },
-        {
-          "a": 0.04,
+          "a": 1.0,
           "now": 0,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.01,
+          "now": 120000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.01,
+          "now": 240000,
           "p": 1,
           "type": "decide",
           "unknown": false
         },
         {
           "a": 0.9,
-          "now": 100000,
+          "now": 500000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.04,
-          "now": 350000,
-          "p": 1,
+          "a": 0.9,
+          "now": 516667,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.04,
-          "now": 366667,
-          "p": 1,
+          "a": 0.9,
+          "now": 533334,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 550001,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 566668,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 583335,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 600002,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 616669,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 633336,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 650003,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 666670,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 683337,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 700004,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 716671,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 733338,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 1000000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         }
@@ -233,15 +271,15 @@
       "expect": [
         {
           "index": 3,
-          "reason": "fits",
+          "reason": "dwell",
           "rep": "n",
           "rung": null
         },
         {
           "index": 4,
-          "reason": "onset",
-          "rep": "s",
-          "rung": 0
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 5,
@@ -251,131 +289,102 @@
         },
         {
           "index": 6,
-          "reason": "fits",
+          "reason": "dwell",
           "rep": "n",
           "rung": null
-        }
-      ],
-      "name": "rest gap returns to native"
-    },
-    {
-      "config": {
-        "fps": 60,
-        "has_native": true,
-        "native_tile_mp": 0.96,
-        "native_tiles": 4,
-        "native_untiled_mp": 0.0,
-        "rung_mps": [
-          1.775616,
-          1.3824,
-          0.96
-        ],
-        "transport": "usb"
-      },
-      "events": [
-        {
-          "bytes": 40000,
-          "encodeUs": 12000,
-          "rep": "s",
-          "type": "encoded",
-          "unit": 0
-        },
-        {
-          "bytes": 40000,
-          "encodeUs": 12000,
-          "rep": "s",
-          "type": "encoded",
-          "unit": 0
-        },
-        {
-          "bytes": 40000,
-          "encodeUs": 12000,
-          "rep": "s",
-          "type": "encoded",
-          "unit": 0
-        },
-        {
-          "a": 0.9,
-          "now": 0,
-          "p": 4,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.04,
-          "now": 16667,
-          "p": 1,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.9,
-          "now": 33334,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.04,
-          "now": 50001,
-          "p": 1,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.04,
-          "now": 200000,
-          "p": 1,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.04,
-          "now": 350001,
-          "p": 1,
-          "type": "decide",
-          "unknown": false
-        }
-      ],
-      "expect": [
-        {
-          "index": 3,
-          "reason": "onset",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 4,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 5,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 6,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
         },
         {
           "index": 7,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 8,
-          "reason": "motionEnded",
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 9,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 10,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 11,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 12,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 13,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 14,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 15,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 16,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 17,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 18,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 19,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 20,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 21,
+          "reason": "dwell",
           "rep": "n",
           "rung": null
         }
       ],
-      "name": "hold up native after mixed frames"
+      "name": "short full-screen blip and slow typing stay native"
     },
     {
       "config": {
@@ -415,87 +424,56 @@
         },
         {
           "a": 0.9,
-          "now": 0,
-          "p": 4,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "bytes": 40000,
-          "clean": true,
-          "cls": 3,
-          "now": 10000,
-          "rep": "s",
-          "tabletUs": 20000,
-          "turnaroundUs": 22000,
-          "type": "ack",
-          "unit": 0
-        },
-        {
-          "bytes": 40000,
-          "clean": true,
-          "cls": 3,
-          "now": 20000,
-          "rep": "s",
-          "tabletUs": 20000,
-          "turnaroundUs": 22000,
-          "type": "ack",
-          "unit": 0
-        },
-        {
-          "bytes": 40000,
-          "clean": true,
-          "cls": 3,
-          "now": 30000,
-          "rep": "s",
-          "tabletUs": 20000,
-          "turnaroundUs": 22000,
-          "type": "ack",
-          "unit": 0
-        },
-        {
-          "a": 0.9,
           "now": 100000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "bytes": 40000,
-          "clean": true,
-          "cls": 3,
-          "now": 120000,
-          "rep": "s",
-          "tabletUs": 20000,
-          "turnaroundUs": 22000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "bytes": 40000,
-          "clean": true,
-          "cls": 3,
-          "now": 130000,
-          "rep": "s",
-          "tabletUs": 20000,
-          "turnaroundUs": 22000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "bytes": 40000,
-          "clean": true,
-          "cls": 3,
-          "now": 140000,
-          "rep": "s",
-          "tabletUs": 20000,
-          "turnaroundUs": 22000,
-          "type": "ack",
-          "unit": 1
+          "a": 0.9,
+          "now": 125000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
         },
         {
           "a": 0.9,
-          "now": 270000,
+          "now": 150000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 175000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 200000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 225000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 250000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 275000,
           "p": 4,
           "type": "decide",
           "unknown": false
@@ -509,7 +487,77 @@
         },
         {
           "a": 0.9,
-          "now": 530000,
+          "now": 325000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 350000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 375000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 400000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 425000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 450000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 475000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 500000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 525000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 550000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 575000,
           "p": 4,
           "type": "decide",
           "unknown": false
@@ -520,41 +568,1631 @@
           "p": 4,
           "type": "decide",
           "unknown": false
+        },
+        {
+          "a": 0.04,
+          "now": 625000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
         }
       ],
       "expect": [
         {
           "index": 3,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 4,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 5,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 6,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 7,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 8,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 9,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 10,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 11,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 12,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 13,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 14,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 15,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 16,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 17,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 18,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 19,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 20,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 21,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 22,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 23,
           "reason": "onset",
           "rep": "s",
           "rung": 0
         },
         {
+          "index": 24,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        }
+      ],
+      "name": "sustained heavy motion onsets to scaled rung 0 after dwell"
+    },
+    {
+      "config": {
+        "fps": 60,
+        "has_native": true,
+        "native_tile_mp": 0.96,
+        "native_tiles": 4,
+        "native_untiled_mp": 0.0,
+        "rung_mps": [
+          1.775616,
+          1.3824,
+          0.96
+        ],
+        "transport": "usb"
+      },
+      "events": [
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "a": 0.9,
+          "now": 0,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 25000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 50000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 75000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 100000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 125000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 150000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 175000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 200000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 225000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 250000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 275000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 300000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 325000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 350000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 375000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 400000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 425000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 450000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 475000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 500000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.04,
+          "now": 750000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "bytes": 2000,
+          "clean": true,
+          "cls": 0,
+          "decodeUs": 45000,
+          "now": 760000,
+          "rep": "n",
+          "tabletUs": 55000,
+          "turnaroundUs": 60000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 2000,
+          "clean": true,
+          "cls": 0,
+          "decodeUs": 45000,
+          "now": 770000,
+          "rep": "n",
+          "tabletUs": 55000,
+          "turnaroundUs": 60000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 2000,
+          "clean": true,
+          "cls": 0,
+          "decodeUs": 45000,
+          "now": 780000,
+          "rep": "n",
+          "tabletUs": 55000,
+          "turnaroundUs": 60000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "a": 0.04,
+          "now": 800000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 816667,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        }
+      ],
+      "expect": [
+        {
+          "index": 3,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 4,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 5,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 6,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
           "index": 7,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 8,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 9,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 10,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 11,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 12,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 13,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 14,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 15,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 16,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 17,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 18,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 19,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 20,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 21,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 22,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 23,
+          "reason": "onset",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 24,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 28,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 29,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        }
+      ],
+      "name": "rest gap returns to native and ignores cold-decoder warmup acks"
+    },
+    {
+      "config": {
+        "fps": 60,
+        "has_native": true,
+        "native_tile_mp": 0.96,
+        "native_tiles": 4,
+        "native_untiled_mp": 0.0,
+        "rung_mps": [
+          1.775616,
+          1.3824,
+          0.96
+        ],
+        "transport": "usb"
+      },
+      "events": [
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "a": 0.9,
+          "now": 0,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 25000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 50000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 75000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 100000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 125000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 150000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 175000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 200000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 225000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 250000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 275000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 300000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 325000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 350000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 375000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 400000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 425000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 450000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 475000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 500000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 700000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 900000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 1100000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 1300000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 1500000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 1700000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 1900000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 2100000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 2300000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 2500000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 2700000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 2900000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 3100000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 3300000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 3500000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.04,
+          "now": 3700000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.04,
+          "now": 3900000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.04,
+          "now": 4100000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.04,
+          "now": 4300000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.04,
+          "now": 4500000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.04,
+          "now": 4700000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        }
+      ],
+      "expect": [
+        {
+          "index": 3,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 4,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 5,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 6,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 7,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 8,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 9,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 10,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 11,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 12,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 13,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 14,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 15,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 16,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 17,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 18,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 19,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 20,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 21,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 22,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 23,
+          "reason": "onset",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 24,
           "reason": "hold",
           "rep": "s",
           "rung": 0
         },
         {
+          "index": 25,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 26,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 27,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 28,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 29,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 30,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 31,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 32,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 33,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 34,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 35,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 36,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 37,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 38,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 39,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 40,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 41,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 42,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 43,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 44,
+          "reason": "motionEnded",
+          "rep": "n",
+          "rung": null
+        }
+      ],
+      "name": "stay scaled during video without flip-flop then return when motion ends"
+    },
+    {
+      "config": {
+        "fps": 60,
+        "has_native": true,
+        "native_tile_mp": 0.96,
+        "native_tiles": 4,
+        "native_untiled_mp": 0.0,
+        "rung_mps": [
+          1.775616,
+          1.3824,
+          0.96
+        ],
+        "transport": "usb"
+      },
+      "events": [
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "a": 0.9,
+          "now": 0,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 25000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 50000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 75000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 100000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 125000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 150000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 175000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 200000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 225000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 250000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 275000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 300000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 325000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 350000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 375000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 400000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 425000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 450000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 475000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 500000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "bytes": 40000,
+          "clean": true,
+          "cls": 3,
+          "now": 510000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "clean": true,
+          "cls": 3,
+          "now": 511000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "clean": true,
+          "cls": 3,
+          "now": 512000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "clean": true,
+          "cls": 3,
+          "now": 513000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "clean": true,
+          "cls": 3,
+          "now": 514000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "clean": true,
+          "cls": 3,
+          "now": 515000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "a": 0.9,
+          "now": 600000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 750000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "bytes": 40000,
+          "clean": true,
+          "cls": 3,
+          "now": 760000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 40000,
+          "clean": true,
+          "cls": 3,
+          "now": 761000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 40000,
+          "clean": true,
+          "cls": 3,
+          "now": 762000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 40000,
+          "clean": true,
+          "cls": 3,
+          "now": 763000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 40000,
+          "clean": true,
+          "cls": 3,
+          "now": 764000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 40000,
+          "clean": true,
+          "cls": 3,
+          "now": 765000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "a": 0.9,
+          "now": 950000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 1000000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 1050000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        }
+      ],
+      "expect": [
+        {
+          "index": 3,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 4,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 5,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 6,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 7,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 8,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 9,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 10,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
           "index": 11,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 12,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 13,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 14,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 15,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 16,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 17,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 18,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 19,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 20,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 21,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 22,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 23,
+          "reason": "onset",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 30,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 31,
           "reason": "down",
           "rep": "s",
           "rung": 1
         },
         {
-          "index": 12,
+          "index": 38,
           "reason": "hold",
           "rep": "s",
           "rung": 1
         },
         {
-          "index": 13,
+          "index": 39,
           "reason": "down",
           "rep": "s",
           "rung": 2
         },
         {
-          "index": 14,
+          "index": 40,
           "reason": "hold",
           "rep": "s",
           "rung": 2
@@ -585,62 +2223,106 @@
           "unknown": false
         },
         {
-          "bytes": 40000,
-          "encodeUs": 12000,
-          "rep": "s",
-          "type": "encoded",
-          "unit": 0
+          "a": 0.9,
+          "now": 25000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
         },
         {
-          "bytes": 40000,
-          "encodeUs": 12000,
-          "rep": "s",
-          "type": "encoded",
-          "unit": 0
+          "a": 0.9,
+          "now": 50000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
         },
         {
-          "bytes": 40000,
-          "encodeUs": 12000,
-          "rep": "s",
-          "type": "encoded",
-          "unit": 0
+          "a": 0.9,
+          "now": 75000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
         },
         {
-          "bytes": 20000,
-          "clean": true,
-          "cls": 3,
+          "a": 0.9,
           "now": 100000,
-          "rep": "s",
-          "tabletUs": 8000,
-          "turnaroundUs": 9000,
-          "type": "ack",
-          "unit": 0
+          "p": 4,
+          "type": "decide",
+          "unknown": false
         },
         {
-          "bytes": 20000,
-          "clean": true,
-          "cls": 3,
-          "now": 110000,
-          "rep": "s",
-          "tabletUs": 8000,
-          "turnaroundUs": 9000,
-          "type": "ack",
-          "unit": 0
+          "a": 0.9,
+          "now": 125000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
         },
         {
-          "bytes": 20000,
-          "clean": true,
-          "cls": 3,
-          "now": 120000,
-          "rep": "s",
-          "tabletUs": 8000,
-          "turnaroundUs": 9000,
-          "type": "ack",
-          "unit": 0
+          "a": 0.9,
+          "now": 150000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 175000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
         },
         {
           "a": 0.9,
           "now": 200000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 225000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 250000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 275000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 300000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 325000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 350000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 375000,
           "p": 4,
           "type": "decide",
           "unknown": false
@@ -654,168 +2336,297 @@
         },
         {
           "a": 0.9,
-          "now": 600000,
+          "now": 425000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
           "a": 0.9,
-          "now": 800000,
+          "now": 450000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
           "a": 0.9,
-          "now": 1000000,
+          "now": 475000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
           "a": 0.9,
-          "now": 1200000,
+          "now": 500000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 20000,
+          "clean": true,
+          "cls": 3,
+          "now": 520000,
+          "rep": "s",
+          "tabletUs": 8000,
+          "turnaroundUs": 9000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "bytes": 20000,
+          "clean": true,
+          "cls": 3,
+          "now": 521000,
+          "rep": "s",
+          "tabletUs": 8000,
+          "turnaroundUs": 9000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "bytes": 20000,
+          "clean": true,
+          "cls": 3,
+          "now": 522000,
+          "rep": "s",
+          "tabletUs": 8000,
+          "turnaroundUs": 9000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "bytes": 20000,
+          "clean": true,
+          "cls": 3,
+          "now": 523000,
+          "rep": "s",
+          "tabletUs": 8000,
+          "turnaroundUs": 9000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "bytes": 20000,
+          "clean": true,
+          "cls": 3,
+          "now": 524000,
+          "rep": "s",
+          "tabletUs": 8000,
+          "turnaroundUs": 9000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "bytes": 20000,
+          "clean": true,
+          "cls": 3,
+          "now": 525000,
+          "rep": "s",
+          "tabletUs": 8000,
+          "turnaroundUs": 9000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "a": 0.9,
+          "now": 700000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
           "a": 0.9,
-          "now": 1400000,
+          "now": 900000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
           "a": 0.9,
-          "now": 1600000,
+          "now": 1100000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
           "a": 0.9,
-          "now": 1800000,
+          "now": 1300000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
           "a": 0.9,
-          "now": 2000000,
+          "now": 1500000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
           "a": 0.9,
-          "now": 2200000,
+          "now": 1700000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
           "a": 0.9,
-          "now": 2400000,
+          "now": 1900000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
           "a": 0.9,
-          "now": 2600000,
+          "now": 2100000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
           "a": 0.9,
-          "now": 2800000,
+          "now": 2300000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
           "a": 0.9,
-          "now": 3000000,
+          "now": 2500000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
           "a": 0.9,
-          "now": 3200000,
+          "now": 2700000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
           "a": 0.9,
-          "now": 3400000,
+          "now": 2900000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
           "a": 0.9,
-          "now": 3600000,
+          "now": 3100000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
           "a": 0.9,
-          "now": 3800000,
+          "now": 3300000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
           "a": 0.9,
-          "now": 4000000,
+          "now": 3500000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
           "a": 0.9,
-          "now": 4200000,
+          "now": 3700000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
           "a": 0.9,
-          "now": 4400000,
+          "now": 3900000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
           "a": 0.9,
-          "now": 4600000,
+          "now": 4100000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
           "a": 0.9,
-          "now": 4800000,
+          "now": 4300000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
           "a": 0.9,
-          "now": 5000000,
+          "now": 4500000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
           "a": 0.9,
-          "now": 5200000,
+          "now": 4700000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 4900000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 5100000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 5300000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 5500000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 5700000,
           "p": 4,
           "type": "decide",
           "unknown": false
@@ -824,145 +2635,127 @@
       "expect": [
         {
           "index": 0,
-          "reason": "onset",
-          "rep": "s",
-          "rung": 1
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 1,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 2,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 3,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 4,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 5,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 6,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 7,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 8,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 9,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 10,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 11,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 12,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 13,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 14,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 15,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 16,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 17,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 18,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 19,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 20,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
-        },
-        {
-          "index": 21,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
-        },
-        {
-          "index": 22,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
-        },
-        {
-          "index": 23,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
-        },
-        {
-          "index": 24,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
-        },
-        {
-          "index": 25,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
-        },
-        {
-          "index": 26,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
-        },
-        {
-          "index": 27,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
-        },
-        {
-          "index": 28,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
-        },
-        {
-          "index": 29,
-          "reason": "hold",
+          "reason": "onset",
           "rep": "s",
           "rung": 1
         },
@@ -974,12 +2767,150 @@
         },
         {
           "index": 31,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 32,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 33,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 34,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 35,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 36,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 37,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 38,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 39,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 40,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 41,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 42,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 43,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 44,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 45,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 46,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 47,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 48,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 49,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 50,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 51,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 52,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 53,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 54,
           "reason": "up",
           "rep": "s",
           "rung": 0
         },
         {
-          "index": 32,
+          "index": 55,
           "reason": "hold",
           "rep": "s",
           "rung": 0
@@ -1003,1519 +2934,194 @@
       },
       "events": [
         {
-          "bytes": 40000,
+          "bytes": 30000,
           "encodeUs": 12000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 4
+        },
+        {
+          "bytes": 30000,
+          "encodeUs": 12000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 4
+        },
+        {
+          "bytes": 30000,
+          "encodeUs": 12000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 4
+        },
+        {
+          "bytes": 30000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 34000,
+          "now": 1000,
+          "rep": "n",
+          "tabletUs": 34000,
+          "turnaroundUs": 40000,
+          "type": "ack",
+          "unit": 4
+        },
+        {
+          "bytes": 30000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 34000,
+          "now": 1001,
+          "rep": "n",
+          "tabletUs": 34000,
+          "turnaroundUs": 40000,
+          "type": "ack",
+          "unit": 4
+        },
+        {
+          "bytes": 30000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 34000,
+          "now": 1002,
+          "rep": "n",
+          "tabletUs": 34000,
+          "turnaroundUs": 40000,
+          "type": "ack",
+          "unit": 4
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 30000,
           "rep": "s",
           "type": "encoded",
           "unit": 0
         },
         {
           "bytes": 40000,
-          "encodeUs": 12000,
+          "encodeUs": 30000,
           "rep": "s",
           "type": "encoded",
           "unit": 0
         },
         {
           "bytes": 40000,
-          "encodeUs": 12000,
+          "encodeUs": 30000,
           "rep": "s",
           "type": "encoded",
           "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 30000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 1
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 30000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 1
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 30000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 1
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 35000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 35000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 35000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 2
         },
         {
           "a": 0.9,
-          "now": 0,
+          "now": 100000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.12,
-          "now": 249000,
-          "p": 2,
+          "a": 0.9,
+          "now": 125000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.12,
-          "now": 498000,
-          "p": 2,
+          "a": 0.9,
+          "now": 150000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.12,
-          "now": 747000,
-          "p": 2,
+          "a": 0.9,
+          "now": 175000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.12,
-          "now": 996000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 1245000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 1494000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 1743000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 1992000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 2241000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 2490000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 2739000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 2988000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 3237000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 3486000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 3735000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 3984000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 4233000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 4482000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 4731000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 4980000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 5229000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 5478000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 5727000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 5976000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 6225000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 6474000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 6723000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 6972000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 7221000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 7470000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 7719000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 7968000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 8217000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 8466000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 8715000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 8964000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 9213000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 9462000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 9711000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 9960000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10000000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "encodeUs": 5000,
-          "rep": "n",
-          "type": "encoded",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10001000,
-          "rep": "n",
-          "tabletUs": 20000,
-          "turnaroundUs": 22000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10002000,
-          "rep": "n",
-          "tabletUs": 20000,
-          "turnaroundUs": 22000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10003000,
-          "rep": "n",
-          "tabletUs": 20000,
-          "turnaroundUs": 22000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10004000,
-          "rep": "n",
-          "tabletUs": 20000,
-          "turnaroundUs": 22000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10005000,
-          "rep": "n",
-          "tabletUs": 20000,
-          "turnaroundUs": 22000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10006000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10007000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10008000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10009000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10010000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10011000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10012000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10013000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10014000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10015000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10016000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10017000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10018000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10019000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10020000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10021000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10022000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10023000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10024000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10025000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10026000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10027000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10028000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10029000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10030000,
-          "rep": "n",
-          "tabletUs": 5000,
-          "turnaroundUs": 8000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "a": 0.12,
-          "now": 10016667,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10033334,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10050001,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10066668,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10083335,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10100002,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10116669,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10133336,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10150003,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10166670,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10183337,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10200004,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10216671,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10233338,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10250005,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10266672,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10283339,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10300006,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10316673,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10333340,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10350007,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10366674,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10383341,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10400008,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10416675,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10433342,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10450009,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10466676,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10483343,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10500010,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10516677,
-          "p": 2,
+          "a": 0.9,
+          "now": 200000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         }
       ],
       "expect": [
         {
-          "index": 3,
-          "reason": "onset",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 4,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 5,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 6,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 7,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 8,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 9,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 10,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 11,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 12,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 13,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 14,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
           "index": 15,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
+          "reason": "near",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 16,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
+          "reason": "near",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 17,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
+          "reason": "near",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 18,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
+          "reason": "near",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 19,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 20,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 21,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 22,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 23,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 24,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 25,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 26,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 27,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 28,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 29,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 30,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 31,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 32,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 33,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 34,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 35,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 36,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 37,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 38,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 39,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 40,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 41,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 42,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 43,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 44,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 105,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 106,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 107,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 108,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 109,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 110,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 111,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 112,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 113,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 114,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 115,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 116,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 117,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 118,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 119,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 120,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 121,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 122,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 123,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 124,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 125,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 126,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 127,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 128,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 129,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 130,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 131,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 132,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 133,
-          "reason": "probe",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 134,
-          "reason": "probeOk",
-          "rep": "n",
-          "rung": null
-        },
-        {
-          "index": 135,
-          "reason": "fits",
+          "reason": "near",
           "rep": "n",
           "rung": null
         }
       ],
-      "name": "probe succeeds after the native budget"
+      "name": "switch cost blocks onset when saving does not pay back switch hitch"
     },
     {
       "config": {
@@ -2533,668 +3139,339 @@
       },
       "events": [
         {
-          "bytes": 40000,
-          "encodeUs": 12000,
-          "rep": "s",
+          "bytes": 20000,
+          "encodeUs": 14000,
+          "rep": "n",
           "type": "encoded",
-          "unit": 0
+          "unit": 4
         },
         {
-          "bytes": 40000,
-          "encodeUs": 12000,
-          "rep": "s",
+          "bytes": 20000,
+          "encodeUs": 14000,
+          "rep": "n",
           "type": "encoded",
-          "unit": 0
+          "unit": 4
         },
         {
-          "bytes": 40000,
-          "encodeUs": 12000,
-          "rep": "s",
+          "bytes": 20000,
+          "encodeUs": 14000,
+          "rep": "n",
           "type": "encoded",
-          "unit": 0
+          "unit": 4
+        },
+        {
+          "bytes": 20000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 21000,
+          "now": 1000,
+          "rep": "n",
+          "tabletUs": 28000,
+          "turnaroundUs": 32000,
+          "type": "ack",
+          "unit": 4
+        },
+        {
+          "bytes": 20000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 21000,
+          "now": 1001,
+          "rep": "n",
+          "tabletUs": 28000,
+          "turnaroundUs": 32000,
+          "type": "ack",
+          "unit": 4
+        },
+        {
+          "bytes": 20000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 21000,
+          "now": 1002,
+          "rep": "n",
+          "tabletUs": 28000,
+          "turnaroundUs": 32000,
+          "type": "ack",
+          "unit": 4
         },
         {
           "a": 0.9,
-          "now": 0,
+          "now": 100000,
           "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.12,
-          "now": 249000,
-          "p": 2,
+          "a": 0.9,
+          "now": 125000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.12,
-          "now": 498000,
-          "p": 2,
+          "a": 0.9,
+          "now": 150000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.12,
-          "now": 747000,
-          "p": 2,
+          "a": 0.9,
+          "now": 175000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.12,
-          "now": 996000,
-          "p": 2,
+          "a": 0.9,
+          "now": 200000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.12,
-          "now": 1245000,
-          "p": 2,
+          "a": 0.9,
+          "now": 225000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.12,
-          "now": 1494000,
-          "p": 2,
+          "a": 0.9,
+          "now": 250000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.12,
-          "now": 1743000,
-          "p": 2,
+          "a": 0.9,
+          "now": 275000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.12,
-          "now": 1992000,
-          "p": 2,
+          "a": 0.9,
+          "now": 300000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.12,
-          "now": 2241000,
-          "p": 2,
+          "a": 0.9,
+          "now": 325000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.12,
-          "now": 2490000,
-          "p": 2,
+          "a": 0.9,
+          "now": 350000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.12,
-          "now": 2739000,
-          "p": 2,
+          "a": 0.9,
+          "now": 375000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.12,
-          "now": 2988000,
-          "p": 2,
+          "a": 0.9,
+          "now": 400000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.12,
-          "now": 3237000,
-          "p": 2,
+          "a": 0.9,
+          "now": 425000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.12,
-          "now": 3486000,
-          "p": 2,
+          "a": 0.9,
+          "now": 450000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.12,
-          "now": 3735000,
-          "p": 2,
+          "a": 0.9,
+          "now": 475000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.12,
-          "now": 3984000,
-          "p": 2,
+          "a": 0.9,
+          "now": 500000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.12,
-          "now": 4233000,
-          "p": 2,
+          "a": 0.9,
+          "now": 525000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.12,
-          "now": 4482000,
-          "p": 2,
+          "a": 0.9,
+          "now": 550000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.12,
-          "now": 4731000,
-          "p": 2,
+          "a": 0.9,
+          "now": 575000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.12,
-          "now": 4980000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 5229000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 5478000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 5727000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 5976000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 6225000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 6474000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 6723000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 6972000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 7221000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 7470000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 7719000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 7968000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 8217000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 8466000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 8715000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 8964000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 9213000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 9462000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 9711000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 9960000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10000000,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10001000,
-          "rep": "n",
-          "tabletUs": 20000,
-          "turnaroundUs": 22000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10002000,
-          "rep": "n",
-          "tabletUs": 20000,
-          "turnaroundUs": 22000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10003000,
-          "rep": "n",
-          "tabletUs": 20000,
-          "turnaroundUs": 22000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10004000,
-          "rep": "n",
-          "tabletUs": 20000,
-          "turnaroundUs": 22000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10005000,
-          "rep": "n",
-          "tabletUs": 20000,
-          "turnaroundUs": 22000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 6000,
-          "clean": true,
-          "cls": 1,
-          "now": 10006000,
-          "rep": "n",
-          "tabletUs": 20000,
-          "turnaroundUs": 22000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "a": 0.12,
-          "now": 10016667,
-          "p": 2,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.12,
-          "now": 10033334,
-          "p": 2,
+          "a": 0.9,
+          "now": 600000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         }
       ],
       "expect": [
         {
-          "index": 3,
-          "reason": "onset",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 4,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 5,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
           "index": 6,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 7,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 8,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 9,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 10,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 11,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 12,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 13,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 14,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 15,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 16,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 17,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 18,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 19,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 20,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 21,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 22,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 23,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 24,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 25,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 26,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 27,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 28,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 29,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 30,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 31,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 32,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 33,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 34,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 35,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 36,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 37,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 38,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 39,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 40,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 41,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 42,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 43,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
-        },
-        {
-          "index": 44,
-          "reason": "probe",
+          "reason": "fits",
           "rep": "n",
           "rung": null
         },
         {
-          "index": 51,
-          "reason": "probeFailed",
-          "rep": "s",
-          "rung": 0
+          "index": 7,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
         },
         {
-          "index": 52,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
+          "index": 8,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 9,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 10,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 11,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 12,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 13,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 14,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 15,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 16,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 17,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 18,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 19,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 20,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 21,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 22,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 23,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 24,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 25,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 26,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
         }
       ],
-      "name": "probe fails after probe skip"
+      "name": "sustainable native full-screen motion stays native"
     },
     {
       "config": {
@@ -3248,8 +3525,12 @@
           "type": "skip"
         },
         {
-          "a": 0.04,
           "now": 200000,
+          "type": "skip"
+        },
+        {
+          "a": 0.04,
+          "now": 220000,
           "p": 1,
           "type": "decide",
           "unknown": false
@@ -3259,23 +3540,165 @@
           "type": "skip"
         },
         {
-          "a": 0.04,
+          "a": 0.9,
+          "now": 250000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 275000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
           "now": 300000,
-          "p": 1,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.04,
-          "now": 316667,
-          "p": 1,
+          "a": 0.9,
+          "now": 325000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.04,
-          "now": 557000,
-          "p": 1,
+          "a": 0.9,
+          "now": 350000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "now": 375000,
+          "type": "skip"
+        },
+        {
+          "a": 0.9,
+          "now": 375000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 400000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 425000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 450000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 475000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "now": 500000,
+          "type": "skip"
+        },
+        {
+          "a": 0.9,
+          "now": 500000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 525000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 550000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 575000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 600000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "now": 625000,
+          "type": "skip"
+        },
+        {
+          "a": 0.9,
+          "now": 625000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 650000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 675000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 700000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "now": 725000,
+          "type": "skip"
+        },
+        {
+          "a": 0.9,
+          "now": 725000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 750000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         }
@@ -3288,31 +3711,139 @@
           "rung": null
         },
         {
-          "index": 6,
+          "index": 7,
           "reason": "fits",
           "rep": "n",
           "rung": null
         },
         {
-          "index": 8,
-          "reason": "onset",
-          "rep": "s",
-          "rung": 0
-        },
-        {
           "index": 9,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 10,
-          "reason": "hold",
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 11,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 12,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 13,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 15,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 16,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 17,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 18,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 19,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 21,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 22,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 23,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 24,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 25,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 27,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 28,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 29,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 30,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 32,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 33,
+          "reason": "onset",
           "rep": "s",
           "rung": 0
         }
       ],
-      "name": "pressure from skips"
+      "name": "pressure from skips triggers scaled only on sustained heavy area"
     },
     {
       "config": {
@@ -3364,41 +3895,155 @@
         },
         {
           "a": 0.04,
-          "now": 200000,
-          "p": 1,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.04,
-          "now": 300000,
-          "p": 1,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "bytes": 262144,
           "now": 350000,
-          "type": "backlog"
+          "p": 1,
+          "type": "decide",
+          "unknown": false
         },
         {
-          "a": 0.04,
+          "a": 0.9,
+          "now": 400000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 425000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
           "now": 450000,
-          "p": 1,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.04,
+          "a": 0.9,
+          "now": 475000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 500000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 525000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 550000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 575000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
           "now": 600000,
-          "p": 1,
+          "p": 4,
           "type": "decide",
           "unknown": false
         },
         {
-          "a": 0.04,
+          "a": 0.9,
+          "now": 625000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 650000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 675000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 700000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 725000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
           "now": 750000,
-          "p": 1,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 775000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 800000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 825000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 850000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 875000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 900000,
+          "p": 4,
           "type": "decide",
           "unknown": false
         }
@@ -3418,30 +4063,132 @@
         },
         {
           "index": 6,
-          "reason": "onset",
-          "rep": "s",
-          "rung": 0
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 7,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 8,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 9,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 0
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 10,
-          "reason": "motionEnded",
+          "reason": "dwell",
           "rep": "n",
           "rung": null
+        },
+        {
+          "index": 11,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 12,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 13,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 14,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 15,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 16,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 17,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 18,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 19,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 20,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 21,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 22,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 23,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 24,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 25,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 26,
+          "reason": "onset",
+          "rep": "s",
+          "rung": 0
         }
       ],
-      "name": "pressure from backlog"
+      "name": "pressure from backlog triggers scaled on sustained heavy area"
     },
     {
       "config": {
@@ -3578,37 +4325,25 @@
           "unknown": false
         },
         {
-          "bytes": 40000,
-          "clean": true,
-          "cls": 3,
-          "now": 10000,
-          "rep": "s",
-          "tabletUs": 20000,
-          "turnaroundUs": 22000,
-          "type": "ack",
-          "unit": 0
+          "a": 0.9,
+          "now": 25000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
         },
         {
-          "bytes": 40000,
-          "clean": true,
-          "cls": 3,
-          "now": 20000,
-          "rep": "s",
-          "tabletUs": 20000,
-          "turnaroundUs": 22000,
-          "type": "ack",
-          "unit": 0
+          "a": 0.9,
+          "now": 50000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
         },
         {
-          "bytes": 40000,
-          "clean": true,
-          "cls": 3,
-          "now": 30000,
-          "rep": "s",
-          "tabletUs": 20000,
-          "turnaroundUs": 22000,
-          "type": "ack",
-          "unit": 0
+          "a": 0.9,
+          "now": 75000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
         },
         {
           "a": 0.9,
@@ -3619,7 +4354,192 @@
         },
         {
           "a": 0.9,
+          "now": 125000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 150000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 175000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 200000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 225000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 250000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 275000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
           "now": 300000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 325000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 350000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 375000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 400000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 425000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 450000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 475000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 500000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "bytes": 40000,
+          "clean": true,
+          "cls": 3,
+          "now": 510000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "clean": true,
+          "cls": 3,
+          "now": 511000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "clean": true,
+          "cls": 3,
+          "now": 512000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "clean": true,
+          "cls": 3,
+          "now": 513000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "clean": true,
+          "cls": 3,
+          "now": 514000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "clean": true,
+          "cls": 3,
+          "now": 515000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "a": 0.9,
+          "now": 600000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 800000,
           "p": 4,
           "type": "decide",
           "unknown": false
@@ -3628,18 +4548,138 @@
       "expect": [
         {
           "index": 3,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 4,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 5,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 6,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 7,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 8,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 9,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 10,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 11,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 12,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 13,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 14,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 15,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 16,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 17,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 18,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 19,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 20,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 21,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 22,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 23,
           "reason": "onset",
           "rep": "s",
           "rung": 0
         },
         {
-          "index": 7,
+          "index": 30,
           "reason": "hold",
           "rep": "s",
           "rung": 0
         },
         {
-          "index": 8,
+          "index": 31,
           "reason": "hold",
           "rep": "s",
           "rung": 0
@@ -3731,23 +4771,72 @@
           "unknown": false
         },
         {
-          "now": 200000,
+          "now": 150000,
           "type": "skip"
         },
         {
-          "now": 250000,
+          "now": 160000,
+          "type": "skip"
+        },
+        {
+          "now": 170000,
           "type": "skip"
         },
         {
           "a": 1.0,
-          "now": 260000,
+          "now": 200000,
           "p": 1,
           "type": "decide",
           "unknown": false
         },
         {
+          "a": 1.0,
+          "now": 225000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 1.0,
+          "now": 250000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 1.0,
+          "now": 275000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 1.0,
           "now": 300000,
-          "type": "skip"
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 1.0,
+          "now": 325000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 1.0,
+          "now": 350000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 1.0,
+          "now": 375000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
         },
         {
           "a": 1.0,
@@ -3758,7 +4847,91 @@
         },
         {
           "a": 1.0,
-          "now": 416667,
+          "now": 425000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 1.0,
+          "now": 450000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 1.0,
+          "now": 475000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 1.0,
+          "now": 500000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 1.0,
+          "now": 525000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 1.0,
+          "now": 550000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 1.0,
+          "now": 575000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 1.0,
+          "now": 600000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 1.0,
+          "now": 625000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 1.0,
+          "now": 650000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 1.0,
+          "now": 675000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 1.0,
+          "now": 700000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 1.0,
+          "now": 725000,
           "p": 1,
           "type": "decide",
           "unknown": false
@@ -3778,19 +4951,133 @@
           "rung": null
         },
         {
-          "index": 10,
-          "reason": "fits",
+          "index": 11,
+          "reason": "dwell",
           "rep": "n",
           "rung": null
         },
         {
           "index": 12,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 13,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 14,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 15,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 16,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 17,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 18,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 19,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 20,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 21,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 22,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 23,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 24,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 25,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 26,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 27,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 28,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 29,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 30,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 31,
           "reason": "onset",
           "rep": "s",
           "rung": 1
         },
         {
-          "index": 13,
+          "index": 32,
           "reason": "hold",
           "rep": "s",
           "rung": 1
@@ -3822,7 +5109,49 @@
         },
         {
           "a": 0.0,
+          "now": 25000,
+          "p": 0,
+          "type": "decide",
+          "unknown": true
+        },
+        {
+          "a": 0.0,
+          "now": 50000,
+          "p": 0,
+          "type": "decide",
+          "unknown": true
+        },
+        {
+          "a": 0.0,
+          "now": 75000,
+          "p": 0,
+          "type": "decide",
+          "unknown": true
+        },
+        {
+          "a": 0.0,
           "now": 100000,
+          "p": 0,
+          "type": "decide",
+          "unknown": true
+        },
+        {
+          "a": 0.0,
+          "now": 125000,
+          "p": 0,
+          "type": "decide",
+          "unknown": true
+        },
+        {
+          "a": 0.0,
+          "now": 150000,
+          "p": 0,
+          "type": "decide",
+          "unknown": true
+        },
+        {
+          "a": 0.0,
+          "now": 175000,
           "p": 0,
           "type": "decide",
           "unknown": true
@@ -3833,1063 +5162,234 @@
           "p": 0,
           "type": "decide",
           "unknown": true
+        },
+        {
+          "a": 0.0,
+          "now": 225000,
+          "p": 0,
+          "type": "decide",
+          "unknown": true
+        },
+        {
+          "a": 0.0,
+          "now": 250000,
+          "p": 0,
+          "type": "decide",
+          "unknown": true
+        },
+        {
+          "a": 0.0,
+          "now": 275000,
+          "p": 0,
+          "type": "decide",
+          "unknown": true
+        },
+        {
+          "a": 0.0,
+          "now": 300000,
+          "p": 0,
+          "type": "decide",
+          "unknown": true
+        },
+        {
+          "a": 0.0,
+          "now": 325000,
+          "p": 0,
+          "type": "decide",
+          "unknown": true
+        },
+        {
+          "a": 0.0,
+          "now": 350000,
+          "p": 0,
+          "type": "decide",
+          "unknown": true
+        },
+        {
+          "a": 0.0,
+          "now": 375000,
+          "p": 0,
+          "type": "decide",
+          "unknown": true
+        },
+        {
+          "a": 0.0,
+          "now": 400000,
+          "p": 0,
+          "type": "decide",
+          "unknown": true
+        },
+        {
+          "a": 0.0,
+          "now": 425000,
+          "p": 0,
+          "type": "decide",
+          "unknown": true
+        },
+        {
+          "a": 0.0,
+          "now": 450000,
+          "p": 0,
+          "type": "decide",
+          "unknown": true
+        },
+        {
+          "a": 0.0,
+          "now": 475000,
+          "p": 0,
+          "type": "decide",
+          "unknown": true
+        },
+        {
+          "a": 0.0,
+          "now": 500000,
+          "p": 0,
+          "type": "decide",
+          "unknown": true
+        },
+        {
+          "a": 0.0,
+          "now": 525000,
+          "p": 0,
+          "type": "decide",
+          "unknown": true
         }
       ],
       "expect": [
         {
           "index": 0,
-          "reason": "onset",
-          "rep": "s",
-          "rung": 1
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 1,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
-        },
-        {
-          "index": 2,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
-        }
-      ],
-      "name": "unknown dirty info"
-    },
-    {
-      "config": {
-        "fps": 60,
-        "has_native": true,
-        "native_tile_mp": 0.0,
-        "native_tiles": 1,
-        "native_untiled_mp": 1.775616,
-        "rung_mps": [
-          1.775616,
-          1.3824,
-          0.96
-        ],
-        "transport": "usb"
-      },
-      "events": [
-        {
-          "a": 0.9,
-          "now": 0,
-          "p": 1,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "bytes": 40000,
-          "clean": true,
-          "cls": 3,
-          "now": 10000,
-          "rep": "n",
-          "tabletUs": 8000,
-          "turnaroundUs": 12000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "a": 0.95,
-          "now": 100000,
-          "p": 1,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "now": 150000,
-          "type": "skip"
-        },
-        {
-          "now": 200000,
-          "type": "skip"
-        },
-        {
-          "now": 250000,
-          "type": "skip"
-        },
-        {
-          "a": 0.9,
-          "now": 300000,
-          "p": 1,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.9,
-          "now": 316667,
-          "p": 1,
-          "type": "decide",
-          "unknown": false
-        }
-      ],
-      "expect": [
-        {
-          "index": 0,
-          "reason": "fits",
+          "reason": "dwell",
           "rep": "n",
           "rung": null
         },
         {
           "index": 2,
-          "reason": "fits",
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 3,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 4,
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 5,
+          "reason": "dwell",
           "rep": "n",
           "rung": null
         },
         {
           "index": 6,
-          "reason": "onset",
-          "rep": "s",
-          "rung": 1
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 7,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 1
-        }
-      ],
-      "name": "untiled native"
-    },
-    {
-      "config": {
-        "fps": 60,
-        "has_native": true,
-        "native_tile_mp": 0.24,
-        "native_tiles": 4,
-        "native_untiled_mp": 0.0,
-        "rung_mps": [
-          1.775616,
-          1.3824,
-          0.96
-        ],
-        "transport": "wifi"
-      },
-      "events": [
-        {
-          "bytes": 8000,
-          "clean": true,
-          "cls": 0,
-          "now": 1000,
-          "rep": "s",
-          "tabletUs": 16500,
-          "turnaroundUs": 30000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 8000,
-          "clean": true,
-          "cls": 0,
-          "now": 1001,
-          "rep": "s",
-          "tabletUs": 16500,
-          "turnaroundUs": 30000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 8000,
-          "clean": true,
-          "cls": 0,
-          "now": 1002,
-          "rep": "s",
-          "tabletUs": 16500,
-          "turnaroundUs": 30000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 20000,
-          "clean": true,
-          "cls": 3,
-          "now": 2000,
-          "rep": "s",
-          "tabletUs": 16500,
-          "turnaroundUs": 30000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 20000,
-          "clean": true,
-          "cls": 3,
-          "now": 2001,
-          "rep": "s",
-          "tabletUs": 16500,
-          "turnaroundUs": 30000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 20000,
-          "clean": true,
-          "cls": 3,
-          "now": 2002,
-          "rep": "s",
-          "tabletUs": 16500,
-          "turnaroundUs": 30000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 1000,
-          "clean": true,
-          "cls": 0,
-          "now": 3000,
+          "reason": "dwell",
           "rep": "n",
-          "tabletUs": 18000,
-          "turnaroundUs": 30000,
-          "type": "ack",
-          "unit": 1
+          "rung": null
         },
         {
-          "bytes": 1000,
-          "clean": true,
-          "cls": 0,
-          "now": 3001,
+          "index": 8,
+          "reason": "dwell",
           "rep": "n",
-          "tabletUs": 18000,
-          "turnaroundUs": 30000,
-          "type": "ack",
-          "unit": 1
+          "rung": null
         },
         {
-          "bytes": 1000,
-          "clean": true,
-          "cls": 0,
-          "now": 3002,
+          "index": 9,
+          "reason": "dwell",
           "rep": "n",
-          "tabletUs": 18000,
-          "turnaroundUs": 30000,
-          "type": "ack",
-          "unit": 1
+          "rung": null
         },
         {
-          "bytes": 60000,
-          "clean": true,
-          "cls": 3,
-          "now": 4000,
+          "index": 10,
+          "reason": "dwell",
           "rep": "n",
-          "tabletUs": 35000,
-          "turnaroundUs": 50000,
-          "type": "ack",
-          "unit": 4
+          "rung": null
         },
         {
-          "bytes": 60000,
-          "clean": true,
-          "cls": 3,
-          "now": 4001,
+          "index": 11,
+          "reason": "dwell",
           "rep": "n",
-          "tabletUs": 35000,
-          "turnaroundUs": 50000,
-          "type": "ack",
-          "unit": 4
+          "rung": null
         },
-        {
-          "bytes": 60000,
-          "clean": true,
-          "cls": 3,
-          "now": 4002,
-          "rep": "n",
-          "tabletUs": 35000,
-          "turnaroundUs": 50000,
-          "type": "ack",
-          "unit": 4
-        },
-        {
-          "a": 0.01,
-          "now": 100000,
-          "p": 1,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.01,
-          "now": 220000,
-          "p": 1,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.9,
-          "now": 340000,
-          "p": 4,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.01,
-          "now": 356667,
-          "p": 1,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.01,
-          "now": 500000,
-          "p": 1,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.01,
-          "now": 660000,
-          "p": 1,
-          "type": "decide",
-          "unknown": false
-        },
-        {
-          "a": 0.01,
-          "now": 700000,
-          "p": 1,
-          "type": "decide",
-          "unknown": false
-        }
-      ],
-      "expect": [
         {
           "index": 12,
-          "reason": "near",
+          "reason": "dwell",
           "rep": "n",
           "rung": null
         },
         {
           "index": 13,
-          "reason": "near",
+          "reason": "dwell",
           "rep": "n",
           "rung": null
         },
         {
           "index": 14,
-          "reason": "onset",
-          "rep": "s",
-          "rung": 2
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 15,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 2
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 16,
-          "reason": "hold",
-          "rep": "s",
-          "rung": 2
+          "reason": "dwell",
+          "rep": "n",
+          "rung": null
         },
         {
           "index": 17,
-          "reason": "motionEnded",
+          "reason": "dwell",
           "rep": "n",
           "rung": null
         },
         {
           "index": 18,
-          "reason": "near",
+          "reason": "dwell",
           "rep": "n",
           "rung": null
-        }
-      ],
-      "name": "native near the only rung stays native"
-    },
-    {
-      "config": {
-        "fps": 60,
-        "has_native": true,
-        "native_tile_mp": 0.24,
-        "native_tiles": 4,
-        "native_untiled_mp": 0.0,
-        "rung_mps": [
-          1.775616,
-          1.3824,
-          0.96
-        ],
-        "transport": "wifi"
-      },
-      "events": [
-        {
-          "bytes": 24000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 8800,
-          "now": 1000,
-          "rep": "s",
-          "tabletUs": 15600,
-          "turnaroundUs": 30000,
-          "type": "ack",
-          "unit": 2
         },
         {
-          "bytes": 24000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 8800,
-          "now": 1001,
-          "rep": "s",
-          "tabletUs": 15600,
-          "turnaroundUs": 30000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 24000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 8800,
-          "now": 1002,
-          "rep": "s",
-          "tabletUs": 15600,
-          "turnaroundUs": 30000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 34000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 10600,
-          "now": 2000,
-          "rep": "s",
-          "tabletUs": 18600,
-          "turnaroundUs": 33000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "bytes": 34000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 10600,
-          "now": 2001,
-          "rep": "s",
-          "tabletUs": 18600,
-          "turnaroundUs": 33000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "bytes": 34000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 10600,
-          "now": 2002,
-          "rep": "s",
-          "tabletUs": 18600,
-          "turnaroundUs": 33000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "bytes": 60000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 20200,
-          "now": 3000,
+          "index": 19,
+          "reason": "dwell",
           "rep": "n",
-          "tabletUs": 30500,
-          "turnaroundUs": 45000,
-          "type": "ack",
-          "unit": 4
+          "rung": null
         },
         {
-          "bytes": 60000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 20200,
-          "now": 3001,
-          "rep": "n",
-          "tabletUs": 30500,
-          "turnaroundUs": 45000,
-          "type": "ack",
-          "unit": 4
-        },
-        {
-          "bytes": 60000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 20200,
-          "now": 3002,
-          "rep": "n",
-          "tabletUs": 30500,
-          "turnaroundUs": 45000,
-          "type": "ack",
-          "unit": 4
-        },
-        {
-          "bytes": 2000,
-          "clean": true,
-          "cls": 0,
-          "decodeUs": 11000,
-          "now": 4000,
-          "rep": "n",
-          "tabletUs": 18000,
-          "turnaroundUs": 26000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "bytes": 2000,
-          "clean": true,
-          "cls": 0,
-          "decodeUs": 11000,
-          "now": 4001,
-          "rep": "n",
-          "tabletUs": 18000,
-          "turnaroundUs": 26000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "bytes": 2000,
-          "clean": true,
-          "cls": 0,
-          "decodeUs": 11000,
-          "now": 4002,
-          "rep": "n",
-          "tabletUs": 18000,
-          "turnaroundUs": 26000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "a": 0.9,
-          "now": 100000,
-          "p": 4,
-          "type": "decide",
-          "unknown": false
-        }
-      ],
-      "expect": [
-        {
-          "index": 12,
+          "index": 20,
           "reason": "onset",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 21,
+          "reason": "hold",
           "rep": "s",
           "rung": 1
         }
       ],
-      "name": "pipelined: a rung whose slowest stage fits is used"
-    },
-    {
-      "config": {
-        "fps": 60,
-        "has_native": true,
-        "native_tile_mp": 0.24,
-        "native_tiles": 4,
-        "native_untiled_mp": 0.0,
-        "rung_mps": [
-          1.775616,
-          1.3824,
-          0.96
-        ],
-        "transport": "wifi"
-      },
-      "events": [
-        {
-          "bytes": 24000,
-          "clean": true,
-          "cls": 3,
-          "now": 1000,
-          "rep": "s",
-          "tabletUs": 15600,
-          "turnaroundUs": 30000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 24000,
-          "clean": true,
-          "cls": 3,
-          "now": 1001,
-          "rep": "s",
-          "tabletUs": 15600,
-          "turnaroundUs": 30000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 24000,
-          "clean": true,
-          "cls": 3,
-          "now": 1002,
-          "rep": "s",
-          "tabletUs": 15600,
-          "turnaroundUs": 30000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 34000,
-          "clean": true,
-          "cls": 3,
-          "now": 2000,
-          "rep": "s",
-          "tabletUs": 18600,
-          "turnaroundUs": 33000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "bytes": 34000,
-          "clean": true,
-          "cls": 3,
-          "now": 2001,
-          "rep": "s",
-          "tabletUs": 18600,
-          "turnaroundUs": 33000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "bytes": 34000,
-          "clean": true,
-          "cls": 3,
-          "now": 2002,
-          "rep": "s",
-          "tabletUs": 18600,
-          "turnaroundUs": 33000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "bytes": 60000,
-          "clean": true,
-          "cls": 3,
-          "now": 3000,
-          "rep": "n",
-          "tabletUs": 30500,
-          "turnaroundUs": 45000,
-          "type": "ack",
-          "unit": 4
-        },
-        {
-          "bytes": 60000,
-          "clean": true,
-          "cls": 3,
-          "now": 3001,
-          "rep": "n",
-          "tabletUs": 30500,
-          "turnaroundUs": 45000,
-          "type": "ack",
-          "unit": 4
-        },
-        {
-          "bytes": 60000,
-          "clean": true,
-          "cls": 3,
-          "now": 3002,
-          "rep": "n",
-          "tabletUs": 30500,
-          "turnaroundUs": 45000,
-          "type": "ack",
-          "unit": 4
-        },
-        {
-          "bytes": 2000,
-          "clean": true,
-          "cls": 0,
-          "now": 4000,
-          "rep": "n",
-          "tabletUs": 18000,
-          "turnaroundUs": 26000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "bytes": 2000,
-          "clean": true,
-          "cls": 0,
-          "now": 4001,
-          "rep": "n",
-          "tabletUs": 18000,
-          "turnaroundUs": 26000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "bytes": 2000,
-          "clean": true,
-          "cls": 0,
-          "now": 4002,
-          "rep": "n",
-          "tabletUs": 18000,
-          "turnaroundUs": 26000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "a": 0.9,
-          "now": 100000,
-          "p": 4,
-          "type": "decide",
-          "unknown": false
-        }
-      ],
-      "expect": [
-        {
-          "index": 12,
-          "reason": "onset",
-          "rep": "s",
-          "rung": 2
-        }
-      ],
-      "name": "pipelined: without decode times the whole tablet time gates"
-    },
-    {
-      "config": {
-        "fps": 60,
-        "has_native": true,
-        "native_tile_mp": 0.24,
-        "native_tiles": 4,
-        "native_untiled_mp": 0.0,
-        "rung_mps": [
-          1.775616,
-          1.3824,
-          0.96
-        ],
-        "transport": "usb"
-      },
-      "events": [
-        {
-          "bytes": 24000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 8800,
-          "now": 1000,
-          "rep": "s",
-          "tabletUs": 15600,
-          "turnaroundUs": 30000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 24000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 8800,
-          "now": 1001,
-          "rep": "s",
-          "tabletUs": 15600,
-          "turnaroundUs": 30000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 24000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 8800,
-          "now": 1002,
-          "rep": "s",
-          "tabletUs": 15600,
-          "turnaroundUs": 30000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 34000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 10600,
-          "now": 2000,
-          "rep": "s",
-          "tabletUs": 18600,
-          "turnaroundUs": 33000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "bytes": 34000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 10600,
-          "now": 2001,
-          "rep": "s",
-          "tabletUs": 18600,
-          "turnaroundUs": 33000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "bytes": 34000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 10600,
-          "now": 2002,
-          "rep": "s",
-          "tabletUs": 18600,
-          "turnaroundUs": 33000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "bytes": 60000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 20200,
-          "now": 3000,
-          "rep": "n",
-          "tabletUs": 30500,
-          "turnaroundUs": 45000,
-          "type": "ack",
-          "unit": 4
-        },
-        {
-          "bytes": 60000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 20200,
-          "now": 3001,
-          "rep": "n",
-          "tabletUs": 30500,
-          "turnaroundUs": 45000,
-          "type": "ack",
-          "unit": 4
-        },
-        {
-          "bytes": 60000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 20200,
-          "now": 3002,
-          "rep": "n",
-          "tabletUs": 30500,
-          "turnaroundUs": 45000,
-          "type": "ack",
-          "unit": 4
-        },
-        {
-          "bytes": 2000,
-          "clean": true,
-          "cls": 0,
-          "decodeUs": 11000,
-          "now": 4000,
-          "rep": "n",
-          "tabletUs": 18000,
-          "turnaroundUs": 26000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "bytes": 2000,
-          "clean": true,
-          "cls": 0,
-          "decodeUs": 11000,
-          "now": 4001,
-          "rep": "n",
-          "tabletUs": 18000,
-          "turnaroundUs": 26000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "bytes": 2000,
-          "clean": true,
-          "cls": 0,
-          "decodeUs": 11000,
-          "now": 4002,
-          "rep": "n",
-          "tabletUs": 18000,
-          "turnaroundUs": 26000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "a": 0.9,
-          "now": 100000,
-          "p": 4,
-          "type": "decide",
-          "unknown": false
-        }
-      ],
-      "expect": [
-        {
-          "index": 12,
-          "reason": "onset",
-          "rep": "s",
-          "rung": 2
-        }
-      ],
-      "name": "pipelined: latency still gates the rung"
-    },
-    {
-      "config": {
-        "fps": 60,
-        "has_native": true,
-        "native_tile_mp": 0.24,
-        "native_tiles": 4,
-        "native_untiled_mp": 0.0,
-        "rung_mps": [
-          1.775616,
-          1.3824,
-          0.96
-        ],
-        "transport": "wifi"
-      },
-      "events": [
-        {
-          "bytes": 24000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 8800,
-          "now": 1000,
-          "rep": "s",
-          "tabletUs": 15600,
-          "turnaroundUs": 30000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 24000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 8800,
-          "now": 1001,
-          "rep": "s",
-          "tabletUs": 15600,
-          "turnaroundUs": 30000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 24000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 8800,
-          "now": 1002,
-          "rep": "s",
-          "tabletUs": 15600,
-          "turnaroundUs": 30000,
-          "type": "ack",
-          "unit": 2
-        },
-        {
-          "bytes": 34000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 10600,
-          "now": 2000,
-          "rep": "s",
-          "tabletUs": 18600,
-          "turnaroundUs": 33000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "bytes": 34000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 10600,
-          "now": 2001,
-          "rep": "s",
-          "tabletUs": 18600,
-          "turnaroundUs": 33000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "bytes": 34000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 10600,
-          "now": 2002,
-          "rep": "s",
-          "tabletUs": 18600,
-          "turnaroundUs": 33000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "bytes": 60000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 20200,
-          "now": 3000,
-          "rep": "n",
-          "tabletUs": 30500,
-          "turnaroundUs": 45000,
-          "type": "ack",
-          "unit": 4
-        },
-        {
-          "bytes": 60000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 20200,
-          "now": 3001,
-          "rep": "n",
-          "tabletUs": 30500,
-          "turnaroundUs": 45000,
-          "type": "ack",
-          "unit": 4
-        },
-        {
-          "bytes": 60000,
-          "clean": true,
-          "cls": 3,
-          "decodeUs": 20200,
-          "now": 3002,
-          "rep": "n",
-          "tabletUs": 30500,
-          "turnaroundUs": 45000,
-          "type": "ack",
-          "unit": 4
-        },
-        {
-          "bytes": 2000,
-          "clean": true,
-          "cls": 0,
-          "decodeUs": 11000,
-          "now": 4000,
-          "rep": "n",
-          "tabletUs": 18000,
-          "turnaroundUs": 26000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "bytes": 2000,
-          "clean": true,
-          "cls": 0,
-          "decodeUs": 11000,
-          "now": 4001,
-          "rep": "n",
-          "tabletUs": 18000,
-          "turnaroundUs": 26000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "bytes": 2000,
-          "clean": true,
-          "cls": 0,
-          "decodeUs": 11000,
-          "now": 4002,
-          "rep": "n",
-          "tabletUs": 18000,
-          "turnaroundUs": 26000,
-          "type": "ack",
-          "unit": 1
-        },
-        {
-          "a": 0.01,
-          "now": 100000,
-          "p": 1,
-          "type": "decide",
-          "unknown": false
-        }
-      ],
-      "expect": [
-        {
-          "index": 12,
-          "reason": "fits",
-          "rep": "n",
-          "rung": null
-        }
-      ],
-      "name": "pipelined: a small native update fits on its slowest stage"
+      "name": "unknown dirty info requires sustained dwell"
     },
     {
       "config": {
@@ -4955,7 +5455,7 @@
           "rung": null
         }
       ],
-      "name": "unclean acks don't feed the tables"
+      "name": "unclean acks do not feed the tables"
     }
   ],
   "version": 1

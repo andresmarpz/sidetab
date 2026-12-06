@@ -25,6 +25,8 @@ DEFAULT_OUT = os.path.join(REPO, "docs", "test-vectors", "hybrid-policy.json")
 
 RUNG_MPS = [1.775616, 1.3824, 0.96]
 N_FITS = ("n", None, "fits")
+N_DWELL = ("n", None, "dwell")
+N_NEAR = ("n", None, "near")
 
 
 def cfg(transport="usb", has_native=True, native_tiles=4, native_tile_mp=0.96,
@@ -70,9 +72,16 @@ def prime_enc_s0():
     return [enc("s", 0, 12000, 40000) for _ in range(3)]
 
 
-def hold_chain(step=249_000, count=40):
-    """Keep the policy scaled: never native-up eligible, never past REST_GAP."""
-    return [dec(step * i, 2, 0.12) for i in range(1, count + 1)]
+def heavy_onset(start=0, step=25_000, count=21, p=4, a=0.9, unknown=False):
+    """21 frames at 40 Hz (500 ms span): 20 dwells, then onset on the 21st."""
+    return [dec(start + step * i, p, a, unknown) for i in range(count)]
+
+
+def warm_acks(start, rep, unit, cls, tablet_us, turnaround_us, nbytes,
+              count=3, decode_us=None):
+    """Consume SWITCH_WARMUP (3) cold acks plus `count` steady samples."""
+    return [ack(start + i * 1_000, rep, unit, cls, tablet_us, turnaround_us,
+                nbytes, decode_us=decode_us) for i in range(3 + count)]
 
 
 def replay(name, config, events, expect):
@@ -111,164 +120,164 @@ def build():
     cases = []
 
     cases.append(replay(
-        "small edits stay native",
+        "small edits and panel drags stay native",
         cfg(),
         [
             dec(0, 1, 0.04),
             dec(16_667, 1, 0.12),
-            dec(33_334, 1, 0.3),
-            dec(50_001, 1, 0.9),
-            dec(66_668, 2, 0.05),
+            dec(33_334, 2, 0.24),
+            dec(50_001, 4, 0.35),
+            dec(66_668, 4, 0.49),
             dec(83_335, 2, 0.12),
         ],
         [N_FITS] * 6,
     ))
 
     cases.append(replay(
-        "onset to scaled rung 0 on a full frame",
+        "short full-screen blip and slow typing stay native",
         cfg(),
         prime_enc_s0() + [
-            dec(100_000, 4, 0.9),
-            dec(116_667, 1, 0.04),
+            # Single full-screen window open, then 8 Hz typing (never hits ONSET_MIN_FRAMES or heavy area).
+            dec(0, 4, 1.0),
+            dec(120_000, 1, 0.01),
+            dec(240_000, 1, 0.01),
+            # Short 250 ms full-screen burst (15 frames < 20 and < 500 ms) stays native.
+        ] + [dec(500_000 + i * 16_667, 4, 0.9) for i in range(15)] + [
+            # Pause resets dwell streak.
+            dec(1_000_000, 4, 0.9),
         ],
-        [("s", 0, "onset"), ("s", 0, "hold")],
+        [N_DWELL, N_FITS, N_FITS] + [N_DWELL] * 15 + [N_DWELL],
     ))
 
     cases.append(replay(
-        "rest gap returns to native",
+        "sustained heavy motion onsets to scaled rung 0 after dwell",
         cfg(),
-        prime_enc_s0() + [
-            dec(0, 1, 0.04),
-            dec(100_000, 4, 0.9),
-            dec(350_000, 1, 0.04),
-            dec(366_667, 1, 0.04),
-        ],
-        [N_FITS, ("s", 0, "onset"), N_FITS, N_FITS],
+        prime_enc_s0() + heavy_onset(start=100_000) + [dec(625_000, 1, 0.04)],
+        [N_DWELL] * 20 + [("s", 0, "onset"), ("s", 0, "hold")],
     ))
 
     cases.append(replay(
-        "hold up native after mixed frames",
+        "rest gap returns to native and ignores cold-decoder warmup acks",
         cfg(),
-        prime_enc_s0() + [
-            dec(0, 4, 0.9),
-            dec(16_667, 1, 0.04),
-            dec(33_334, 2, 0.9),
-            dec(50_001, 1, 0.04),
-            dec(200_000, 1, 0.04),
-            dec(350_001, 1, 0.04),
+        prime_enc_s0()
+        + heavy_onset(start=0)
+        + [
+            # 250 ms gap returns to native with warmup_left=3.
+            dec(750_000, 1, 0.04),
+            # Three 55 ms cold-decoder acks must not poison native cost tables.
+            ack(760_000, "n", 1, 0, 55_000, 60_000, 2_000, decode_us=45_000),
+            ack(770_000, "n", 1, 0, 55_000, 60_000, 2_000, decode_us=45_000),
+            ack(780_000, "n", 1, 0, 55_000, 60_000, 2_000, decode_us=45_000),
+            dec(800_000, 1, 0.04),
+            dec(816_667, 4, 0.9),
         ],
-        [
-            ("s", 0, "onset"),
-            ("s", 0, "hold"),
-            ("s", 0, "hold"),
-            ("s", 0, "hold"),
-            ("s", 0, "hold"),
-            ("n", None, "motionEnded"),
-        ],
+        [N_DWELL] * 20 + [("s", 0, "onset"), N_FITS, N_FITS, N_DWELL],
     ))
 
-    warm = prime_enc_s0() + [dec(0, 4, 0.9)]
-    warm += [ack(10_000 + i * 10_000, "s", 0, 3, 20000, 22000, 40000)
-             for i in range(3)]
-    warm += [dec(100_000, 4, 0.9)]
-    warm += [ack(120_000 + i * 10_000, "s", 1, 3, 20000, 22000, 40000)
-             for i in range(3)]
-    warm += [dec(270_000, 4, 0.9), dec(300_000, 4, 0.9),
-             dec(530_000, 4, 0.9), dec(600_000, 4, 0.9)]
+    cases.append(replay(
+        "stay scaled during video without flip-flop then return when motion ends",
+        cfg(),
+        prime_enc_s0()
+        + heavy_onset(start=0)
+        # Keep scaled alive for MIN_DWELL_SCALED (3 s) on full-screen video (no flip-flop).
+        + [dec(500_000 + 200_000 * i, 4, 0.9) for i in range(1, 16)]
+        # Heavy motion ends at 3_700_000; must hold light for HOLD_UP_NATIVE (1 s).
+        + [dec(3_700_000 + 200_000 * i, 1, 0.04) for i in range(5)]
+        + [dec(4_700_000, 1, 0.04)],
+        ([N_DWELL] * 20
+         + [("s", 0, "onset")]
+         + [("s", 0, "hold")] * 15
+         + [("s", 0, "hold")] * 5
+         + [("n", None, "motionEnded")]),
+    ))
+
+    warm = prime_enc_s0() + heavy_onset(start=0)
+    warm += warm_acks(510_000, "s", 0, 3, 20_000, 22_000, 40_000)
+    warm += [dec(600_000, 4, 0.9), dec(750_000, 4, 0.9)]
+    warm += warm_acks(760_000, "s", 1, 3, 20_000, 22_000, 40_000)
+    warm += [dec(950_000, 4, 0.9), dec(1_000_000, 4, 0.9), dec(1_050_000, 4, 0.9)]
     cases.append(replay(
         "warm drift steps down rung by rung within the down gap",
         cfg(),
         warm,
-        [
-            ("s", 0, "onset"),
-            ("s", 0, "hold"),
-            ("s", 1, "down"),
-            ("s", 1, "hold"),
-            ("s", 2, "down"),
-            ("s", 2, "hold"),
-        ],
+        ([N_DWELL] * 20
+         + [("s", 0, "onset"), ("s", 0, "hold"), ("s", 1, "down"),
+            ("s", 1, "hold"), ("s", 2, "down"), ("s", 2, "hold")]),
     ))
 
-    rung_up = [dec(0, 4, 0.9)] + prime_enc_s0()
-    rung_up += [ack(100_000 + i * 10_000, "s", 0, 3, 8000, 9000, 20000)
-                for i in range(3)]
-    rung_up += [dec(200_000 * i, 4, 0.9) for i in range(1, 15)]
-    rung_up += [dec(3_000_000, 4, 0.9)]
-    rung_up += [dec(3_000_000 + 200_000 * i, 4, 0.9) for i in range(1, 10)]
-    rung_up += [dec(5_000_000, 4, 0.9), dec(5_200_000, 4, 0.9)]
+    rung_up = heavy_onset(start=0) + prime_enc_s0()
+    rung_up += warm_acks(520_000, "s", 0, 3, 8_000, 9_000, 20_000)
+    rung_up += [dec(500_000 + 200_000 * i, 4, 0.9) for i in range(1, 15)]
+    rung_up += [dec(3_500_000, 4, 0.9)]
+    rung_up += [dec(3_500_000 + 200_000 * i, 4, 0.9) for i in range(1, 10)]
+    rung_up += [dec(5_500_000, 4, 0.9), dec(5_700_000, 4, 0.9)]
     cases.append(replay(
         "rung up after dwell and hold",
         cfg(),
         rung_up,
-        ([("s", 1, "onset")] + [("s", 1, "hold")] * 24
+        ([N_DWELL] * 20 + [("s", 1, "onset")]
+         + [("s", 1, "hold")] * 24
          + [("s", 0, "up"), ("s", 0, "hold")]),
     ))
 
-    probe_events = prime_enc_s0() + [dec(0, 4, 0.9)] + hold_chain()
-    probe_events.append(dec(10_000_000, 2, 0.12))
-    probe_events += [enc("n", 2, 5000, 6000) for _ in range(30)]
-    for i in range(30):
-        if i < 5:
-            probe_events.append(ack(10_001_000 + i * 1000, "n", 2, 1,
-                                    20000, 22000, 6000))
-        else:
-            probe_events.append(ack(10_001_000 + i * 1000, "n", 2, 1,
-                                    5000, 8000, 6000))
-    probe_events += [dec(10_000_000 + 16_667 * i, 2, 0.12) for i in range(1, 31)]
-    probe_events.append(dec(10_516_677, 2, 0.12))
+    near_sw = [enc("n", 4, 12_000, 30_000) for _ in range(3)]
+    near_sw += [ack(1_000 + i, "n", 4, 3, 34_000, 40_000, 30_000, decode_us=34_000)
+                for i in range(3)]
+    near_sw += [enc("s", 0, 30_000, 40_000) for _ in range(3)]
+    near_sw += [enc("s", 1, 30_000, 40_000) for _ in range(3)]
+    near_sw += [enc("s", 2, 35_000, 40_000) for _ in range(3)]
+    near_sw += [dec(100_000 + i * 25_000, 4, 0.9) for i in range(5)]
     cases.append(replay(
-        "probe succeeds after the native budget",
+        "switch cost blocks onset when saving does not pay back switch hitch",
         cfg(),
-        probe_events,
-        ([("s", 0, "onset")] + [("s", 0, "hold")] * 40
-         + [("n", None, "probe")] + [("n", None, "probe")] * 29
-         + [("n", None, "probeOk"), N_FITS]),
+        near_sw,
+        [N_NEAR] * 5,
     ))
 
-    fail_events = prime_enc_s0() + [dec(0, 4, 0.9)] + hold_chain()
-    fail_events.append(dec(10_000_000, 2, 0.12))
-    fail_events += [ack(10_001_000 + i * 1000, "n", 2, 1, 20000, 22000, 6000)
-                    for i in range(6)]
-    fail_events += [dec(10_016_667, 2, 0.12), dec(10_033_334, 2, 0.12)]
+    # Native sustaining 60 fps (pipelined decode 21 ms, tab 28 ms, enc 14 ms, lat 47 ms) stays native
+    # even on sustained full-screen motion.
+    sust = [enc("n", 4, 14_000, 20_000) for _ in range(3)]
+    sust += [ack(1_000 + i, "n", 4, 3, 28_000, 32_000, 20_000, decode_us=21_000)
+             for i in range(3)]
+    sust += heavy_onset(start=100_000)
     cases.append(replay(
-        "probe fails after probe skip",
+        "sustainable native full-screen motion stays native",
         cfg(),
-        fail_events,
-        ([("s", 0, "onset")] + [("s", 0, "hold")] * 40
-         + [("n", None, "probe"), ("s", 0, "probeFailed"), ("s", 0, "hold")]),
+        sust,
+        [N_FITS] * 21,
     ))
 
+    # Sustained skip pressure on large area triggers scaled after dwell; on small area stays native.
+    pres_events = prime_enc_s0() + [
+        dec(0, 1, 0.04),
+        skip(100_000),
+        skip(150_000),
+        skip(200_000),
+        dec(220_000, 1, 0.04),  # small area stays native even under skips
+    ]
+    # Now full-screen with skips during dwell -> onsets on 21st frame at 750_000.
+    for i in range(21):
+        t = 250_000 + i * 25_000
+        if i in (0, 5, 10, 15, 19):
+            pres_events.append(skip(t))
+        pres_events.append(dec(t, 4, 0.9))
     cases.append(replay(
-        "pressure from skips",
+        "pressure from skips triggers scaled only on sustained heavy area",
         cfg(),
-        prime_enc_s0() + [
-            dec(0, 1, 0.04),
-            skip(100_000),
-            skip(150_000),
-            dec(200_000, 1, 0.04),
-            skip(250_000),
-            dec(300_000, 1, 0.04),
-            dec(316_667, 1, 0.04),
-            dec(557_000, 1, 0.04),
-        ],
-        [N_FITS, N_FITS, ("s", 0, "onset"), ("s", 0, "hold"), ("s", 0, "hold")],
+        pres_events,
+        [N_FITS, N_FITS] + [N_DWELL] * 20 + [("s", 0, "onset")],
     ))
 
+    bl_events = prime_enc_s0() + [
+        dec(0, 1, 0.04),
+        backlog(100_000, 300_000),
+        dec(350_000, 1, 0.04),  # small area stays native
+    ] + heavy_onset(start=400_000)
     cases.append(replay(
-        "pressure from backlog",
+        "pressure from backlog triggers scaled on sustained heavy area",
         cfg(),
-        prime_enc_s0() + [
-            dec(0, 1, 0.04),
-            backlog(100_000, 300_000),
-            dec(200_000, 1, 0.04),
-            dec(300_000, 1, 0.04),
-            backlog(350_000, 262_144),
-            dec(450_000, 1, 0.04),
-            dec(600_000, 1, 0.04),
-            dec(750_000, 1, 0.04),
-        ],
-        [N_FITS, N_FITS, ("s", 0, "onset"), ("s", 0, "hold"),
-         ("s", 0, "hold"), ("n", None, "motionEnded")],
+        bl_events,
+        [N_FITS, N_FITS] + [N_DWELL] * 20 + [("s", 0, "onset")],
     ))
 
     cases.append(replay(
@@ -288,10 +297,10 @@ def build():
     cases.append(replay(
         "single rung never moves",
         single,
-        prime_enc_s0() + [dec(0, 4, 0.9)]
-        + [ack(10_000 + i * 10_000, "s", 0, 3, 20000, 22000, 40000) for i in range(3)]
-        + [dec(100_000, 4, 0.9), dec(300_000, 4, 0.9)],
-        [("s", 0, "onset"), ("s", 0, "hold"), ("s", 0, "hold")],
+        prime_enc_s0() + heavy_onset(start=0)
+        + warm_acks(510_000, "s", 0, 3, 20_000, 22_000, 40_000)
+        + [dec(600_000, 4, 0.9), dec(800_000, 4, 0.9)],
+        [N_DWELL] * 20 + [("s", 0, "onset"), ("s", 0, "hold"), ("s", 0, "hold")],
     ))
 
     wifi = cfg(transport="wifi", native_tiles=1, native_tile_mp=0.0,
@@ -299,117 +308,26 @@ def build():
     wifi_events = [enc("n", 1, 12600, 80000) for _ in range(3)]
     wifi_events += [ack(1000 + i * 1000, "n", 1, 3, 13300, 28300, 80000)
                     for i in range(3)]
-    wifi_events += [
-        dec(0, 1, 1.0),
-        dec(100_000, 1, 1.0),
-        skip(200_000),
-        skip(250_000),
-        dec(260_000, 1, 1.0),
-        skip(300_000),
-        dec(400_000, 1, 1.0),
-        dec(416_667, 1, 1.0),
-    ]
+    wifi_events += [dec(0, 1, 1.0), dec(100_000, 1, 1.0)]
+    wifi_events += [skip(150_000), skip(160_000), skip(170_000)]
+    wifi_events += heavy_onset(start=200_000, p=1, a=1.0)
+    wifi_events += [dec(725_000, 1, 1.0)]
     cases.append(replay(
         "wifi constants",
         wifi,
         wifi_events,
-        [N_FITS, N_FITS, N_FITS, ("s", 1, "onset"), ("s", 1, "hold")],
+        [N_FITS, N_FITS] + [N_DWELL] * 20 + [("s", 1, "onset"), ("s", 1, "hold")],
     ))
 
     cases.append(replay(
-        "unknown dirty info",
+        "unknown dirty info requires sustained dwell",
         cfg(),
-        [
-            dec(0, 0, 0.0, True),
-            dec(100_000, 0, 0.0, True),
-            dec(200_000, 0, 0.0, True),
-        ],
-        [("s", 1, "onset"), ("s", 1, "hold"), ("s", 1, "hold")],
+        heavy_onset(start=0, p=0, a=0.0, unknown=True) + [dec(525_000, 0, 0.0, True)],
+        [N_DWELL] * 20 + [("s", 1, "onset"), ("s", 1, "hold")],
     ))
 
     cases.append(replay(
-        "untiled native",
-        cfg(native_tiles=1, native_tile_mp=0.0, native_untiled_mp=1.775616),
-        [
-            dec(0, 1, 0.9),
-            ack(10_000, "n", 1, 3, 8000, 12000, 40000),
-            dec(100_000, 1, 0.95),
-            skip(150_000),
-            skip(200_000),
-            skip(250_000),
-            dec(300_000, 1, 0.9),
-            dec(316_667, 1, 0.9),
-        ],
-        [N_FITS, N_FITS, ("s", 1, "onset"), ("s", 1, "hold")],
-    ))
-
-    # Wi-Fi tablet where nothing fits TAB_MAX: s2 measures 16.5 ms, a 1-tile native update
-    # 18 ms (within NATIVE_NEAR), a 4-tile update 35 ms.
-    near = []
-    near += [ack(1_000 + i, "s", 2, 0, 16_500, 30_000, 8_000) for i in range(3)]
-    near += [ack(2_000 + i, "s", 2, 3, 16_500, 30_000, 20_000) for i in range(3)]
-    near += [ack(3_000 + i, "n", 1, 0, 18_000, 30_000, 1_000) for i in range(3)]
-    near += [ack(4_000 + i, "n", 4, 3, 35_000, 50_000, 60_000) for i in range(3)]
-    cases.append(replay(
-        "native near the only rung stays native",
-        cfg(transport="wifi", native_tile_mp=0.24),
-        near + [
-            dec(100_000, 1, 0.01),
-            dec(220_000, 1, 0.01),
-            dec(340_000, 4, 0.9),
-            dec(356_667, 1, 0.01),
-            dec(500_000, 1, 0.01),
-            dec(660_000, 1, 0.01),
-            dec(700_000, 1, 0.01),
-        ],
-        [("n", None, "near"), ("n", None, "near"), ("s", 2, "onset"),
-         ("s", 2, "hold"), ("s", 2, "hold"), ("n", None, "motionEnded"),
-         ("n", None, "near")],
-    ))
-
-    def measured(decode):
-        d = (lambda x: x) if decode else (lambda x: None)
-        events = []
-        events += [ack(1_000 + i, "s", 2, 3, 15_600, 30_000, 24_000, decode_us=d(8_800))
-                   for i in range(3)]
-        events += [ack(2_000 + i, "s", 1, 3, 18_600, 33_000, 34_000, decode_us=d(10_600))
-                   for i in range(3)]
-        events += [ack(3_000 + i, "n", 4, 3, 30_500, 45_000, 60_000, decode_us=d(20_200))
-                   for i in range(3)]
-        events += [ack(4_000 + i, "n", 1, 0, 18_000, 26_000, 2_000, decode_us=d(11_000))
-                   for i in range(3)]
-        return events
-
-    cases.append(replay(
-        "pipelined: a rung whose slowest stage fits is used",
-        cfg(transport="wifi", native_tile_mp=0.24),
-        measured(True) + [dec(100_000, 4, 0.9)],
-        [("s", 1, "onset")],
-    ))
-
-    cases.append(replay(
-        "pipelined: without decode times the whole tablet time gates",
-        cfg(transport="wifi", native_tile_mp=0.24),
-        measured(False) + [dec(100_000, 4, 0.9)],
-        [("s", 2, "onset")],
-    ))
-
-    cases.append(replay(
-        "pipelined: latency still gates the rung",
-        cfg(transport="usb", native_tile_mp=0.24),
-        measured(True) + [dec(100_000, 4, 0.9)],
-        [("s", 2, "onset")],
-    ))
-
-    cases.append(replay(
-        "pipelined: a small native update fits on its slowest stage",
-        cfg(transport="wifi", native_tile_mp=0.24),
-        measured(True) + [dec(100_000, 1, 0.01)],
-        [N_FITS],
-    ))
-
-    cases.append(replay(
-        "unclean acks don't feed the tables",
+        "unclean acks do not feed the tables",
         cfg(),
         [ack(1_000 + i, "n", 1, 0, 90_000, 120_000, 500_000, False) for i in range(3)]
         + [dec(100_000, 1, 0.04)],

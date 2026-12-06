@@ -779,6 +779,30 @@ mod tests {
     }
 
     #[test]
+    fn the_launch_frame_is_empty_and_the_next_one_mounts_the_entrance() {
+        use rune::{App, AppSpec};
+        let spec = AppSpec::<State> {
+            poll: Some(crate::poll),
+            ..AppSpec::new(
+                "Sidetab",
+                (520.0, 720.0),
+                || {
+                    let mut state = State::new();
+                    state.settings = crate::settings::Settings::default();
+                    state.start_onboarding(Step::Welcome);
+                    state
+                },
+                crate::build_view,
+            )
+        };
+        let mut rt = App::new(spec).headless_runtime((520.0, 720.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.find("onboarding-title").is_none(), "the launch frame is the empty page");
+        rt.frame(0.02);
+        assert!(rt.find("onboarding-title").is_some(), "the next frame mounts the entrance");
+    }
+
+    #[test]
     fn connect_later_finishes_onboarding() {
         let mut rt = runtime(Step::Connect, |_| {});
         rt.click("onboarding-connect-later");

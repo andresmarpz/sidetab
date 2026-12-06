@@ -299,11 +299,14 @@ final class Session {
     private var lastFrameRep: PendingSet.Kind = .native
     private var lastPolicyRep: Rep?
     private var lastPolicyRung: Int?
-    private var forceKeyframe = true
-    private var keyframeReason = "initial"
-    private var keyframeTarget: UInt8 = 0x03
+    /// Each path owes its own keyframe, and only its own path answers it.
+    private var nativeNeedsKey = true
+    private var nativeKeyReason = "initial"
     private var scaledNeedsKey = false
-    private var lastKeyframeSubmittedAt: CFTimeInterval = 0
+    private var scaledKeyReason = "initial"
+    /// The rung last handed to a scaled encoder, so a switch sends one IDR, not one per frame in flight.
+    private var lastScaledSubmitRung = -1
+    private var lastNativeKeyAt: CFTimeInterval = 0
     private static let keyframeRequestCooldown: CFTimeInterval = 0.4
 
     private var inputDisplayID: CGDirectDisplayID = 0
@@ -427,6 +430,8 @@ final class Session {
     }
 
     private var tiled: Bool { streamMode.tiled }
+    /// A native path exists: always in classic, and in hybrid only when the plan has one.
+    private var hasNativePath: Bool { hybridPlan == nil || hasNative }
     private var maxAllowedFrameQP: Int {
         if settings.bitrateMbps >= 40 { return 36 }
         if settings.bitrateMbps >= 20 { return 38 }
@@ -652,21 +657,18 @@ final class Session {
             let target = payload.first ?? 0x03
             queue.async {
                 guard !self.stopped else { return }
-                self.keyframeTarget |= target
                 if target & 0x02 != 0 {
                     self.scaledNeedsKey = true
+                    self.scaledKeyReason = "request"
                 }
-                guard target & 0x01 != 0, self.hybridPlan == nil || self.hasNative else { return }
+                guard target & 0x01 != 0, self.hasNativePath else { return }
                 // A keyframe already on its way answers this request. Full keyframe sets are
                 // large; answering every request during a burst of drops feeds a storm.
-                if CACurrentMediaTime() - self.lastKeyframeSubmittedAt < Self.keyframeRequestCooldown {
+                if CACurrentMediaTime() - self.lastNativeKeyAt < Self.keyframeRequestCooldown {
                     return
                 }
-                self.forceKeyframe = true
-                self.keyframeReason = "request"
-                if self.hybridPlan != nil {
-                    self.deferredRep = self.tiled ? .tiles : .native
-                }
+                self.nativeNeedsKey = true
+                self.nativeKeyReason = "request"
                 self.sendImmediateKeyframeIfPossible()
             }
         case Wire.ping:
@@ -993,6 +995,11 @@ final class Session {
         scaledLastKeyAt = 0
         scaledInFlight = 0
         tileStaleMask = 0
+        nativeNeedsKey = hasNativePath
+        nativeKeyReason = "initial"
+        scaledNeedsKey = false
+        scaledKeyReason = "initial"
+        lastScaledSubmitRung = -1
         deferredRep = hybridPlan == nil ? .native : (hasNative ? (tiled ? .tiles : .native) : .scaled(rung: 0))
         lastFrameRep = deferredRep
         policy = nil
@@ -1070,7 +1077,7 @@ final class Session {
             self?.handleCaptureError(message, generation: generation)
         }
         self.capture = capture
-        forceKeyframe = true
+        nativeNeedsKey = hasNativePath
         capture.start()
     }
 
@@ -1247,7 +1254,6 @@ final class Session {
             DispatchQueue.main.sync { display.destroy() }
         }
         started = false
-        forceKeyframe = true
         hybridPlan = nil
         hasNative = false
         deferredRep = .native
@@ -1301,7 +1307,6 @@ final class Session {
         guard !stopped else { return }
         guard let index = pendingSets.firstIndex(where: { $0.isScaled && $0.ptsMicros == ptsMicros }) else { return }
         discardSetsFrom(index, reason: "scaledEncoderDrop")
-        scaledNeedsKey = true
     }
 
     private func handleScaledFrame(
@@ -1353,8 +1358,8 @@ final class Session {
             cls: cls,
             prime: false
         ) else {
-            forceKeyframe = true
-            keyframeReason = "scaleFailed"
+            scaledNeedsKey = true
+            scaledKeyReason = "scaleFailed"
             deferScaled(rung: rung)
             return
         }
@@ -1398,22 +1403,26 @@ final class Session {
             cls: cls
         ))
         scaledInFlight += 1
+        lastScaledSubmitRung = rung
         lastFrameRep = .scaled(rung: rung)
         if keyframe {
             scaledNeedsKey = false
             markScaledKeyframe(at: now)
-            lastKeyframeSubmittedAt = now
         }
         if !prime {
             deferredRep = .scaled(rung: rung)
-            forceKeyframe = false
         }
         stillSent = false
         idleRetries = 0
         frameSequence &+= 1
         scheduleIdleRefresh()
-        cancelCongestionRetry()
         deferredFramePending = false
+        if nativeNeedsKey {
+            // A native keyframe is still owed; keep the retry alive to send it.
+            scheduleCongestionRetry()
+        } else {
+            cancelCongestionRetry()
+        }
         let scaler = scalers[rung]
         let encoder = scaledEncoders[rung]
         let cancelFlag = encodeCancelFlag
@@ -1462,8 +1471,8 @@ final class Session {
             let rung = pendingSets[index].scaledRung
             adjustInFlight(pendingSets[index].kind, delta: -1)
             pendingSets.remove(at: index)
-            forceKeyframe = true
-            keyframeReason = "scaleFailed"
+            scaledNeedsKey = true
+            scaledKeyReason = "scaleFailed"
             if let rung {
                 deferScaled(rung: rung)
             } else {
@@ -1472,8 +1481,8 @@ final class Session {
             }
         } else {
             adjustInFlight(.scaled(rung: 0), delta: -1)
-            forceKeyframe = true
-            keyframeReason = "scaleFailed"
+            scaledNeedsKey = true
+            scaledKeyReason = "scaleFailed"
             if lastBuffer != nil {
                 deferredFramePending = true
                 scheduleCongestionRetry()
@@ -1498,14 +1507,11 @@ final class Session {
     }
 
     private func scaledKeyframe(now: Double, rung: Int) -> (needed: Bool, reason: String?) {
-        if forceKeyframe, keyframeTarget & 0x02 != 0 {
-            return (true, keyframeReason)
-        }
         if scaledNeedsKey {
-            return (true, "scaledRequest")
+            return (true, scaledKeyReason)
         }
-        if rung != tabletScaledRung {
-            return (true, tabletScaledRung < 0 ? "initial" : "rung")
+        if rung != lastScaledSubmitRung {
+            return (true, lastScaledSubmitRung < 0 ? "initial" : "rung")
         }
         if now - scaledLastKeyAt > Self.scaledKeyframeInterval {
             return (true, "periodic")
@@ -1686,9 +1692,9 @@ final class Session {
         }
         cancelCongestionRetry()
         deferredFramePending = false
-        let force = forceKeyframe
-        let reason = force ? keyframeReason : nil
-        forceKeyframe = false
+        let force = nativeNeedsKey
+        let reason = force ? nativeKeyReason : nil
+        nativeNeedsKey = false
         let submitted = nextPts(pts)
         lastPTS = submitted.cmTime
         let dirtyForFrame = takePendingDirtyBlocks()
@@ -1715,7 +1721,7 @@ final class Session {
         frameSequence &+= 1
         scheduleIdleRefresh()
 
-        if force { lastKeyframeSubmittedAt = now }
+        if force { lastNativeKeyAt = now }
         let cancelFlag = encodeCancelFlag
         untiledEncodeQueue.async {
             guard !cancelFlag.cancelled else { return }
@@ -1778,8 +1784,8 @@ final class Session {
             return
         }
         cancelCongestionRetry()
-        let force = forceKeyframe
-        var reason: String? = force ? keyframeReason : nil
+        let force = nativeNeedsKey
+        var reason: String? = force ? nativeKeyReason : nil
         var refreshMask: UInt8 = 0
         if !force, let tile = staleTile(now: now, count: cutter.tileCount) {
             refreshMask = 1 << tile
@@ -1804,8 +1810,8 @@ final class Session {
         scheduleIdleRefresh()
         let dirtyForSet = (pendingDirtyBlocks?.isEmpty == false) ? pendingDirtyBlocks : nil
         guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: force, keyMask: keyMask, highQuality: false, mask: mask, dirtyBlocks: dirtyForSet, scPtsUs: scPtsUs, capUs: capUs, encStartUs: encStartUs, keyReason: reason, cls: cls) else {
-            forceKeyframe = true
-            keyframeReason = "cutFailed"
+            nativeNeedsKey = true
+            nativeKeyReason = "cutFailed"
             pendingDirtyMask |= mask
             deferredFramePending = true
             deferredRep = .tiles
@@ -1815,7 +1821,7 @@ final class Session {
         if dirtyForSet != nil {
             pendingDirtyBlocks = stillTracker?.emptyMask()
         }
-        forceKeyframe = false
+        nativeNeedsKey = false
         deferredFramePending = false
         pendingDirtyMask = 0
         lastFrameRep = .tiles
@@ -1872,7 +1878,7 @@ final class Session {
             )
         }
         unackedSets.removeAll { $0.pts <= pts }
-        if deferredFramePending, !forceKeyframe, retryTimer != nil, !tabletBehind(deferredRep) {
+        if deferredFramePending, !nativeNeedsKey, retryTimer != nil, !tabletBehind(deferredRep) {
             cancelCongestionRetry()
             runCongestionRetry()
         }
@@ -1918,7 +1924,7 @@ final class Session {
         }
         let cutDoneUs = hostUptimeMicros()
         pendingSets.append(PendingSet(kind: .tiles, ptsMicros: ptsMicros, mask: mask, keyframe: keyframe, started: CACurrentMediaTime(), scPtsUs: scPtsUs, capUs: capUs, encStartUs: encStartUs, cutDoneUs: cutDoneUs, keyReason: keyReason, dirtyBlocks: dirtyBlocks, cls: cls))
-        if keyframe { lastKeyframeSubmittedAt = CACurrentMediaTime() }
+        if keyframe { lastNativeKeyAt = CACurrentMediaTime() }
         let cancelFlag = encodeCancelFlag
         for (index, tileBuffer) in copies {
             let encoder = tileEncoders[index]
@@ -1962,8 +1968,8 @@ final class Session {
     private func handleUntiledDrop(ptsMicros: UInt64) {
         guard !stopped else { return }
         guard let index = pendingSets.firstIndex(where: { $0.kind == .native && $0.ptsMicros == ptsMicros }) else {
-            forceKeyframe = true
-            keyframeReason = "drop"
+            nativeNeedsKey = true
+            nativeKeyReason = "drop"
             if lastBuffer != nil {
                 deferredFramePending = true
                 deferredRep = .native
@@ -1980,11 +1986,17 @@ final class Session {
         while endIndex < pendingSets.count, !pendingSets[endIndex].keyframe {
             endIndex += 1
         }
+        var droppedNative = false
+        var droppedScaled = false
         for set in pendingSets[startIndex..<endIndex] {
             if let dropped = set.dirtyBlocks {
                 pendingDirtyBlocks?.formUnion(dropped)
             }
             adjustInFlight(set.kind, delta: -1)
+            switch set.kind {
+            case .scaled: droppedScaled = true
+            case .tiles, .native: droppedNative = true
+            }
         }
         let droppedCount = endIndex - startIndex
         if let telemetry, telemetry.isActive {
@@ -1995,8 +2007,14 @@ final class Session {
             }
         }
         pendingSets.removeSubrange(startIndex..<endIndex)
-        forceKeyframe = true
-        keyframeReason = "drop"
+        if droppedNative {
+            nativeNeedsKey = true
+            nativeKeyReason = "drop"
+        }
+        if droppedScaled {
+            scaledNeedsKey = true
+            scaledKeyReason = "drop"
+        }
         logMessage("dropped \(droppedCount) set(s) (\(reason))")
         flushReadySets()
         if lastBuffer != nil {
@@ -2148,14 +2166,10 @@ final class Session {
     }
 
     private func sendImmediateKeyframeIfPossible() {
-        guard !stopped, let buffer = lastBuffer, lastPTS.isValid else { return }
+        guard !stopped, hasNativePath, let buffer = lastBuffer, lastPTS.isValid else { return }
         let backlog = client.backlog()
         if backlog.frames > 2 || backlog.bytes > 1_500_000 {
             scheduleCongestionRetry()
-            return
-        }
-        if hybridPlan != nil, case let .scaled(rung) = deferredRep {
-            retryScaledFrame(rung, forceKey: true)
             return
         }
         if tiled {
@@ -2168,14 +2182,14 @@ final class Session {
             lastPTS = submitted.cmTime
             let dirtyForSet = (pendingDirtyBlocks?.isEmpty == false) ? pendingDirtyBlocks : nil
             let nowUs = hostUptimeMicros()
-            guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: true, highQuality: false, mask: cutter.fullMask, dirtyBlocks: dirtyForSet, scPtsUs: lastScPtsUs, capUs: lastCapUs > 0 ? lastCapUs : nowUs, encStartUs: nowUs, keyReason: keyframeReason) else {
+            guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: true, highQuality: false, mask: cutter.fullMask, dirtyBlocks: dirtyForSet, scPtsUs: lastScPtsUs, capUs: lastCapUs > 0 ? lastCapUs : nowUs, encStartUs: nowUs, keyReason: nativeKeyReason) else {
                 scheduleCongestionRetry()
                 return
             }
             if dirtyForSet != nil {
                 pendingDirtyBlocks = stillTracker?.emptyMask()
             }
-            forceKeyframe = false
+            nativeNeedsKey = false
             deferredFramePending = false
             pendingDirtyMask = 0
             lastFrameRep = .tiles
@@ -2204,12 +2218,12 @@ final class Session {
                 capUs: lastCapUs > 0 ? lastCapUs : nowUs,
                 encStartUs: nowUs,
                 cutDoneUs: 0,
-                keyReason: keyframeReason,
+                keyReason: nativeKeyReason,
                 dirtyBlocks: dirtyForFrame
             ))
             untiledInFlight += 1
             lastFrameRep = .native
-            forceKeyframe = false
+            nativeNeedsKey = false
             deferredFramePending = false
             cancelCongestionRetry()
             let cancelFlag = encodeCancelFlag
@@ -2241,13 +2255,13 @@ final class Session {
     }
 
     private func runCongestionRetry() {
-        guard !stopped, (deferredFramePending || forceKeyframe), let buffer = lastBuffer, lastPTS.isValid else { return }
-        if forceKeyframe {
+        guard !stopped, (deferredFramePending || nativeNeedsKey), let buffer = lastBuffer, lastPTS.isValid else { return }
+        if nativeNeedsKey {
             sendImmediateKeyframeIfPossible()
             return
         }
         if hybridPlan != nil, case let .scaled(rung) = deferredRep {
-            retryScaledFrame(rung, forceKey: false)
+            retryScaledFrame(rung)
             return
         }
         let backlog = client.backlog()
@@ -2318,7 +2332,7 @@ final class Session {
         }
     }
 
-    private func retryScaledFrame(_ rung: Int, forceKey: Bool) {
+    private func retryScaledFrame(_ rung: Int) {
         guard !stopped, hybridPlan != nil, let buffer = lastBuffer, lastPTS.isValid,
               rung >= 0, rung < scalers.count, rung < scaledEncoders.count else { return }
         let now = CACurrentMediaTime()
@@ -2329,10 +2343,7 @@ final class Session {
             scheduleCongestionRetry()
             return
         }
-        var key = scaledKeyframe(now: now, rung: rung)
-        if forceKey, !key.needed {
-            key = (true, forceKeyframe ? keyframeReason : "retry")
-        }
+        let key = scaledKeyframe(now: now, rung: rung)
         let dirtyForSet = (pendingDirtyBlocks?.isEmpty == false) ? pendingDirtyBlocks : nil
         guard submitScaled(
             buffer,
@@ -2423,7 +2434,10 @@ final class Session {
         scaledInFlight = 0
         tileStaleMask = 0
         needsPrime = hasNative
-        forceKeyframe = true
+        if hybridPlan != nil {
+            scaledNeedsKey = true
+            scaledKeyReason = "restart"
+        }
         if let tracker = stillTracker {
             let all = tracker.markAllDirty(now: CACurrentMediaTime())
             pendingDirtyBlocks?.formUnion(all)
@@ -2458,6 +2472,8 @@ final class Session {
     // MARK: - Idle refresh
 
     private func scheduleIdleRefresh(delayMs: Int = 150) {
+        // The settle set belongs to the hybrid stream, not to the idle refresh (§7.4).
+        scheduleSettle()
         guard settings.idleRefresh else { return }
         idleTimer?.cancel()
         let generation = pipelineGeneration
@@ -2472,7 +2488,6 @@ final class Session {
         }
         timer.resume()
         idleTimer = timer
-        scheduleSettle()
     }
 
     private func sendIdleRefresh() {
@@ -2506,7 +2521,7 @@ final class Session {
                 return
             }
             stillSent = true
-            forceKeyframe = false
+            nativeNeedsKey = false
             deferredFramePending = false
             pendingDirtyMask = 0
             lastFrameRep = .tiles
@@ -2540,7 +2555,7 @@ final class Session {
             untiledInFlight += 1
             lastFrameRep = .native
             stillSent = true
-            forceKeyframe = false
+            nativeNeedsKey = false
             deferredFramePending = false
             let cancelFlag = encodeCancelFlag
             untiledEncodeQueue.async {
@@ -2686,7 +2701,7 @@ final class Session {
 
     private func stillTick() {
         guard !stopped, hello.supportsPngStills, settings.lossless, !stillInFlight,
-              hasSentVideoFrame,
+              hasSentVideoFrame, stillQueue.isEmpty,
               let tracker = stillTracker, let capture else { return }
         let hybrid = hybridPlan != nil
         if !hybrid, deferredFramePending {

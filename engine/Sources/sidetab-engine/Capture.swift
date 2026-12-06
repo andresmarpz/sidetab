@@ -152,7 +152,10 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let configuration = SCStreamConfiguration()
         configuration.width = width
         configuration.height = height
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
+        // 10% under the frame period: at exactly 1/fps, a composite that lands a little early
+        // (vsync jitter) is dropped, which cost ~3 frames a second at 60 Hz. The display's own
+        // refresh still caps delivery at its rate.
+        configuration.minimumFrameInterval = CMTime(value: 10, timescale: CMTimeScale(fps * 11))
         configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         configuration.showsCursor = self.showsCursor
         configuration.queueDepth = 5

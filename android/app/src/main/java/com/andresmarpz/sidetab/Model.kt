@@ -188,6 +188,13 @@ interface VideoPipeline : FrameSink {
     /** True while a decoder waits for its first keyframe and should ask for one again. */
     val needsKeyframe: Boolean
 
+    /**
+     * The KEYFRAME_REQUEST targets to retry, or null for the classic empty request that names
+     * both streams. Zero when no decoder of a hybrid pipeline waits.
+     */
+    val keyframeTargets: Int?
+        get() = null
+
     /** Extra overlay line, or null for a single stream. */
     fun extraStats(): String?
 }

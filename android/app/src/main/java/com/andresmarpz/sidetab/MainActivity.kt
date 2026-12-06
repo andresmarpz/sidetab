@@ -115,7 +115,11 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     /** Asks again while a decoder waits for a keyframe, independent of the drop throttle. */
     private val keyframeTick = object : Runnable {
         override fun run() {
-            if (pipeline?.needsKeyframe == true) manager?.send(Protocol.keyframeRequest())
+            val targets = pipeline?.keyframeTargets
+            when {
+                targets == null -> if (pipeline?.needsKeyframe == true) manager?.send(Protocol.keyframeRequest())
+                targets != 0 -> requestKeyframe(targets)
+            }
             ui.postDelayed(this, KEYFRAME_RETRY_MS)
         }
     }

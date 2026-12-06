@@ -7,6 +7,7 @@ mod adb;
 mod engine;
 mod mail;
 mod paths;
+mod qr;
 mod settings;
 mod state;
 mod view;
@@ -18,7 +19,8 @@ use rune::{App, AppSpec, Cx, El, Tx, Waker};
 use view::HEADER;
 
 use state::{
-    Driver, EngineState, PairedTablet, PairRequest, Permissions, Presence, State, Tablet, Transport,
+    Driver, EngineState, PairedTablet, PairKind, PairQr, PairQrState, PairRequest, Permissions,
+    Presence, State, Tablet, Transport,
 };
 
 /// The running window, so a pairing request can bring it forward.
@@ -63,6 +65,9 @@ fn standby(s: &mut State) {
 fn tablet(id: &str, name: &str, last_seen: Option<&str>) -> PairedTablet {
     PairedTablet { id: id.into(), name: name.into(), last_seen: last_seen.map(str::to_owned) }
 }
+
+/// A sample pairing URI for the headless scenes; never shown outside them.
+const SAMPLE_QR_URI: &str = "sidetab://pair?v=1&id=0123456789abcdef0123456789abcdef&n=Ada%27s%20MacBook%20Pro&a=192.168.1.42&p=7878&t=AAECAwQFBgcICQoLDA0ODw";
 
 const SCENES: &[(&str, fn(&mut State))] = &[
     ("connected-usb", |_| {}),
@@ -137,9 +142,59 @@ const SCENES: &[(&str, fn(&mut State))] = &[
             name: "TCL TAB A1 Plus".into(),
             code: "042 917".into(),
             transport: Transport::Wifi,
-            auto: false,
+            kind: PairKind::Code,
+            adb_model: None,
             expires_at: Instant::now() + Duration::from_secs(48),
         });
+    }),
+    ("pairing-usb", |s| {
+        standby(s);
+        s.tablet = Tablet::Found { model: "TCL TAB A1 Plus".into(), installed: true, installing: false };
+        s.pair_request = Some(PairRequest {
+            id: "8a41d0".into(),
+            name: "TCL TAB A1 Plus".into(),
+            code: String::new(),
+            transport: Transport::Usb,
+            kind: PairKind::Usb,
+            adb_model: Some("TCL TAB A1 Plus".into()),
+            expires_at: Instant::now() + Duration::from_secs(48),
+        });
+    }),
+    ("pairing-usb-no-device", |s| {
+        standby(s);
+        s.tablet = Tablet::NoDevice;
+        s.pair_request = Some(PairRequest {
+            id: "8a41d0".into(),
+            name: "TCL TAB A1 Plus".into(),
+            code: String::new(),
+            transport: Transport::Usb,
+            kind: PairKind::Usb,
+            adb_model: None,
+            expires_at: Instant::now() + Duration::from_secs(48),
+        });
+    }),
+    ("pair-qr", |s| {
+        standby(s);
+        s.tablet = Tablet::NoDevice;
+        s.pair_qr = PairQrState::Ready(PairQr {
+            uri: SAMPLE_QR_URI.into(),
+            addresses: vec!["192.168.1.42".into()],
+            port: 7878,
+            expires_at: Instant::now() + Duration::from_secs(118),
+            image: qr::QrImage::encode(SAMPLE_QR_URI).expect("the sample QR code encodes"),
+        });
+    }),
+    ("pair-qr-expired", |s| {
+        standby(s);
+        s.tablet = Tablet::NoDevice;
+        s.pair_qr = PairQrState::Expired { reason: "timed out".into() };
+    }),
+    ("pair-qr-error", |s| {
+        standby(s);
+        s.tablet = Tablet::NoDevice;
+        s.pair_qr = PairQrState::Error(
+            "No local network address found. Connect to Wi-Fi or Ethernet and try again.".into(),
+        );
     }),
     ("paired-usb-toast", |s| {
         s.tablets = vec![tablet("8a41d0", "TCL TAB A1 Plus", Some("2026-12-05T18:20:00Z"))];
@@ -190,4 +245,154 @@ fn main() {
     let app = App::new(spec).titlebar(rune::Titlebar::new(HEADER)).on_quit(on_quit);
     let _ = HANDLE.set(app.handle());
     app.run();
+}
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+    use rune::{App, ElementInfo, Env, Runtime};
+
+    /// A headless window tall enough to show every card, drawn once.
+    fn window() -> Runtime<State> {
+        let spec = AppSpec::<State>::new("Sidetab", (460.0, 900.0), State::new, crate::build_view);
+        let mut rt = App::new(spec).headless_runtime((460.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    fn element(rt: &Runtime<State>, key: &str) -> Option<ElementInfo> {
+        rt.elements().into_iter().find(|node| node.key.as_deref() == Some(key))
+    }
+
+    fn text_of(rt: &Runtime<State>, key: &str) -> String {
+        element(rt, key).and_then(|node| node.text).unwrap_or_else(|| panic!("no text at {key}"))
+    }
+
+    fn labels(rt: &Runtime<State>) -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter(|node| node.role == "button")
+            .filter_map(|node| node.label)
+            .collect()
+    }
+
+    #[test]
+    fn the_code_card_shows_the_code_and_its_own_buttons() {
+        let mut rt = window();
+        rt.update(|state, _| {
+            state.pair_request = Some(PairRequest {
+                id: "8a41d0".into(),
+                name: "TCL TAB A1 Plus".into(),
+                code: "042 917".into(),
+                transport: Transport::Wifi,
+                kind: PairKind::Code,
+                adb_model: None,
+                expires_at: Instant::now() + Duration::from_secs(50),
+            });
+        });
+        rt.frame(0.0);
+        assert_eq!(text_of(&rt, "pairing-title"), "Pair with TCL TAB A1 Plus?");
+        assert_eq!(text_of(&rt, "pairing-detail"), "Make sure the tablet shows the same code.");
+        assert_eq!(text_of(&rt, "pairing-code"), "042 917");
+        let buttons = labels(&rt);
+        assert!(buttons.contains(&"Don't pair".to_owned()), "{buttons:?}");
+        assert!(buttons.contains(&"Pair".to_owned()), "{buttons:?}");
+    }
+
+    #[test]
+    fn the_usb_card_names_the_adb_model_and_has_no_code() {
+        let mut rt = window();
+        rt.update(|state, _| {
+            state.tablet =
+                Tablet::Found { model: "TCL TAB A1 Plus".into(), installed: true, installing: false };
+            state.pair_request = Some(PairRequest {
+                id: "8a41d0".into(),
+                name: "TCL TAB A1 Plus".into(),
+                code: String::new(),
+                transport: Transport::Usb,
+                kind: PairKind::Usb,
+                adb_model: Some("TCL TAB A1 Plus".into()),
+                expires_at: Instant::now() + Duration::from_secs(50),
+            });
+        });
+        rt.frame(0.0);
+        assert_eq!(text_of(&rt, "pairing-detail"), "Connected over USB · TCL TAB A1 Plus");
+        assert!(element(&rt, "pairing-code").is_none(), "a USB card never shows a code");
+        let buttons = labels(&rt);
+        assert!(buttons.contains(&"Not now".to_owned()), "{buttons:?}");
+        assert!(buttons.contains(&"Pair".to_owned()), "{buttons:?}");
+    }
+
+    #[test]
+    fn the_usb_card_warns_when_no_tablet_is_attached() {
+        let mut rt = window();
+        rt.update(|state, _| {
+            state.tablet = Tablet::NoDevice;
+            state.pair_request = Some(PairRequest {
+                id: "8a41d0".into(),
+                name: "TCL TAB A1 Plus".into(),
+                code: String::new(),
+                transport: Transport::Usb,
+                kind: PairKind::Usb,
+                adb_model: None,
+                expires_at: Instant::now() + Duration::from_secs(50),
+            });
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            text_of(&rt, "pairing-detail"),
+            "Connected over USB. No tablet is attached through adb — only pair if you just plugged one in."
+        );
+        assert!(element(&rt, "pairing-code").is_none());
+    }
+
+    fn ready_qr(state: &mut State) {
+        state.pair_qr = PairQrState::Ready(PairQr {
+            uri: SAMPLE_QR_URI.into(),
+            addresses: vec!["192.168.1.42".into()],
+            port: 7878,
+            expires_at: Instant::now() + Duration::from_secs(118),
+            image: qr::QrImage::encode(SAMPLE_QR_URI).expect("the sample QR code encodes"),
+        });
+    }
+
+    #[test]
+    fn the_qr_sheet_shows_the_code_and_a_countdown() {
+        let mut rt = window();
+        rt.update(|state, _| ready_qr(state));
+        rt.frame(0.0);
+        assert!(element(&rt, "pair-qr-card").is_some(), "the sheet shows");
+        assert!(element(&rt, "pair-qr-code").is_some(), "the QR widget shows");
+        let countdown = text_of(&rt, "pair-qr-countdown");
+        assert!(countdown.starts_with("Expires in "), "{countdown}");
+        assert!(element(&rt, "pair-qr-button").is_some(), "the button stays in the tablets card");
+        assert!(labels(&rt).contains(&"Close".to_owned()));
+    }
+
+    #[test]
+    fn the_expired_qr_sheet_offers_a_new_code() {
+        let mut rt = window();
+        rt.update(|state, _| state.pair_qr = PairQrState::Expired { reason: "timed out".into() });
+        rt.frame(0.0);
+        assert!(element(&rt, "pair-qr-code").is_none(), "an expired code is gone");
+        assert_eq!(text_of(&rt, "pair-qr-status"), "This code expired.");
+        assert!(labels(&rt).contains(&"New code".to_owned()));
+    }
+
+    #[test]
+    fn the_qr_sheet_repeats_the_engine_error_and_offers_close() {
+        let mut rt = window();
+        rt.update(|state, _| {
+            state.pair_qr = PairQrState::Error(
+                "No local network address found. Connect to Wi-Fi or Ethernet and try again.".into(),
+            );
+        });
+        rt.frame(0.0);
+        assert!(element(&rt, "pair-qr-code").is_none());
+        assert_eq!(
+            text_of(&rt, "pair-qr-status"),
+            "No local network address found. Connect to Wi-Fi or Ethernet and try again."
+        );
+        assert!(labels(&rt).contains(&"Close".to_owned()));
+    }
 }

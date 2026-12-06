@@ -120,8 +120,9 @@ enters slow on its first frame and admits ≥ 14 ms apart; exit after exactly 25
   - Call `didProcess(frameUs, motion)` on every path after admission except the skip path
     (`tabletBehind`/`pendingSets`/backlog skips are not processed; the next capture is
     admitted again). The "no change" early return counts as processed with `motion = false`.
-- **Video pacer:** when regions run, `handleScaledFrame` refuses (returns false) when
-  `now − lastScaledSubmitUs < 0.9 × 1e6/streamFps`; spec 01 then calls
+- **Video pacer:** when regions run and `displayHz > streamFps`, `handleScaledFrame` refuses
+  (returns false) when `now − lastScaledSubmitUs < 0.75 × 1e6/streamFps` (12.5 ms at 60; it
+  must stay below the governor's 14.67 ms slow spacing, or it refuses admitted frames); spec 01 then calls
   `regionGPU.invalidate(blocks: V)` so V is re-sent with the next processed capture. Pure
   helper `shouldSubmitVideo(nowUs:lastUs:streamFps:)`.
 - After `waitForActive`, verify the mode: if `currentMode()?.refreshRate` is not within 1 Hz

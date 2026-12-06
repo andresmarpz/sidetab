@@ -1744,7 +1744,9 @@ final class Session {
         explicitPts: UInt64? = nil
     ) -> Bool {
         guard !stopped, hybridPlan != nil else { return false }
-        if regionsActive,
+        // Only on a display faster than the video rate: at 60/60 capture already paces video, and
+        // a pacer there would only drop frames on capture jitter.
+        if regionsActive, displayHz > streamFps,
            !RateGovernor.shouldSubmitVideo(nowUs: Int64(hostUptimeMicros()), lastUs: lastScaledSubmitUs, streamFps: streamFps) {
             return false
         }

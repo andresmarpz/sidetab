@@ -53,11 +53,13 @@ final class RateGovernor {
         return 120
     }
 
-    /// The video pacer for the region path: one H.264 frame per 0.9 display intervals, so video
-    /// regions never arrive faster than the decoder can show them.
+    /// The video pacer for the region path on a 120 Hz display: at most one H.264 frame per 0.75
+    /// stream intervals (12.5 ms at 60 fps). It is a guard behind the governor, so it must stay
+    /// below the slow-mode spacing (14.67 ms): a stricter pacer would refuse frames the governor
+    /// admitted, and capture jitter would turn 60 fps video into a stutter.
     static func shouldSubmitVideo(nowUs: Int64, lastUs: Int64, streamFps: Int) -> Bool {
         guard streamFps > 0 else { return true }
-        return Double(nowUs - lastUs) >= 0.9 * 1_000_000.0 / Double(streamFps)
+        return (nowUs - lastUs) * Int64(streamFps) * 4 >= 3_000_000
     }
 
     private var spacingUs: Int64 {

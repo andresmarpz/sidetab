@@ -318,14 +318,14 @@ enum RegionVectorCheck {
 
     private static func checkVideoPacer() throws {
         let cases: [(now: Int64, last: Int64, fps: Int, expected: Bool)] = [
-            (15_000, 0, 60, true),
-            (14_999, 0, 60, false),
-            (30_000, 15_000, 60, true),
-            (29_999, 15_000, 60, false),
-            (7_500, 0, 120, true),
-            (7_499, 0, 120, false),
-            (30_000, 0, 30, true),
-            (29_999, 0, 30, false),
+            (12_500, 0, 60, true),
+            (12_499, 0, 60, false),
+            (27_500, 15_000, 60, true),
+            (27_499, 15_000, 60, false),
+            (6_250, 0, 120, true),
+            (6_249, 0, 120, false),
+            (25_000, 0, 30, true),
+            (24_999, 0, 30, false),
             (0, 0, 0, true),
         ]
         for item in cases {

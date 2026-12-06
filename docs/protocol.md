@@ -42,11 +42,11 @@ All integers are **big-endian**. All floats are IEEE-754 **f32 big-endian**. JSO
 | `0x02` | POINTER | `u8 phase` (0=down, 1=move, 2=up), `f32 x`, `f32 y` |
 | `0x03` | SCROLL | `f32 dx`, `f32 dy` |
 | `0x04` | RIGHT_CLICK | `f32 x`, `f32 y` |
-| `0x05` | KEYFRAME_REQUEST | empty |
+| `0x05` | KEYFRAME_REQUEST | optional `u8 target` (bit 0 = native stream, bit 1 = scaled; empty = both); see "Hybrid motion stream" |
 | `0x06` | PING | `u64 clientTimeMicros`. The host answers with PONG `0x86`. |
 | `0x07` | PONG | the same 8 bytes as a host PING `0x88` |
 | `0x09` | PRESENTED | Optional latency telemetry (52 bytes; see "Latency telemetry"). Hosts that do not know it ignore it. |
-| `0x0A` | PRESENTED_ACK | `u64 ptsMicros` of a frame or tile set the tablet just showed. Sent only when CONFIG has `"acks": true`; see "Pacing on presentation". |
+| `0x0A` | PRESENTED_ACK | `u64 ptsMicros` of a frame or tile set the tablet just showed; in hybrid, 16 bytes with the present and decode times (see "Hybrid motion stream"). Sent only when CONFIG has `"acks": true`; see "Pacing on presentation". |
 
 HELLO JSON:
 
@@ -93,6 +93,7 @@ Gesture semantics, recognized on the tablet:
 | `0x8A` | TELEMETRY | Optional telemetry control (`u8 mode`, optional `u64 hostTimeMicros`; see "Latency telemetry"). Clients that do not know it ignore it. |
 | `0x8B` | CURSOR_SHAPE | The pointer image, for clients that draw the cursor; see "Client-side cursor" |
 | `0x8C` | CURSOR_POS | Where the pointer is, for clients that draw the cursor; see "Client-side cursor" |
+| `0x8D` | SCALED_FRAME | One frame of a scaled rung in a hybrid stream; see "Hybrid motion stream" |
 
 CONFIG JSON:
 
@@ -101,15 +102,16 @@ CONFIG JSON:
 ```
 
 - `widthPx`, `heightPx` and `fps` are the chosen stream mode (see "Stream mode selection"). The tablet scales that size to its full screen.
+- `hybrid` (optional) turns on the hybrid motion stream (see "Hybrid motion stream"). When it is present, `widthPx` and `heightPx` are the **canvas**, not the stream size.
 - **Idle refresh:** when the screen hasn't produced a new frame for about 150 ms after a change, the host may send one extra **keyframe** of the same picture at much higher quality, so static text ends up crisp. To the tablet it's just another keyframe.
 - Every FRAME carries one complete access unit in Annex-B format, with 4-byte start codes `00 00 00 01`.
 - **Keyframes** start with the SPS and PPS NAL units, then the IDR slice(s).
 - The first FRAME after a CONFIG is always a keyframe.
-- When the tablet sends KEYFRAME_REQUEST, the next encoded frame is a keyframe.
+- When the tablet sends KEYFRAME_REQUEST, the next encoded frame is a keyframe (see "Hybrid motion stream" for the targeted form).
 - The stream has no B-frames, so decode order equals display order.
 - The host may skip captured frames when the network falls behind. Skipping **before** encoding keeps the H.264 reference chain intact, so no keyframe is needed; a frame dropped **after** encoding forces the next frame to be a keyframe.
 - The screen only produces frames when something on it changes. Long pauses with no FRAME are normal. The tablet keeps showing the last frame.
-- **Pacing on presentation (`"acks": true`, optional):** the tablet sends PRESENTED_ACK with the pts of every frame or tile set it shows, right after showing it. The host counts sets sent but not yet acknowledged; at 4 or more it holds new captures and sends only the newest one once an ACK frees a slot (a set unacknowledged for 0.5 s no longer counts). Without this, a burst on Wi-Fi leaves a decoder backlog that the tablet, decoding a 4-tile set in ~17-19 ms, never works off at 60 fps, and every later frame waits behind it. A tablet that ignores the key never sends an ACK, and the host doesn't pace it.
+- **Pacing on presentation (`"acks": true`, optional):** the tablet sends PRESENTED_ACK with the pts of every frame or tile set it shows, right after showing it. The host counts sets sent but not yet acknowledged; at 4 or more it holds new captures and sends only the newest one once an ACK frees a slot (a set unacknowledged for 0.5 s no longer counts). In hybrid the limit is 4 unacknowledged tile sets, or 3 unacknowledged scaled or untiled frames. Without this, a burst on Wi-Fi leaves a decoder backlog that the tablet, decoding a 4-tile set in ~17-19 ms, never works off at 60 fps, and every later frame waits behind it. A tablet that ignores the key never sends an ACK, and the host doesn't pace it.
 
 ### Tiled streams (native resolution past the decoder's size limit)
 
@@ -182,6 +184,69 @@ u8[] image bytes, exactly w x h pixels
 - CONFIG clears the whole overlay.
 - Draw at exactly 1:1: no scaling, no bitmap filtering, origin at the screen's top-left. The overlay must not take touches.
 
+### Hybrid motion stream (scaled frames under the native stream)
+
+Wire v3 assumes all ends ship together. This change is still negotiated by capability, so a mixed build falls back to the classic stream with no version bump.
+
+Hybrid puts a smaller, quickly decodable **scaled** picture under the native stream. While the screen moves, the tablet shows the scaled picture; as regions settle, the native path catches up at full resolution.
+
+**HELLO `hybrid`** (tablet → host), an optional key:
+
+```json
+"hybrid":{"scaled":[{"widthPx":1632,"heightPx":1088,"maxFps":60},{"widthPx":1440,"heightPx":960,"maxFps":60},{"widthPx":1200,"heightPx":800,"maxFps":60}],"adaptive":true}
+```
+
+- The tablet sends it only if all of these hold: the ladder is non-empty; stills are offered; the `hybridDisabled` pref is false; the debug extra `--ez hybrid false` is not given.
+- Host validation, per entry: width and height are > 0, ≤ 4096 and multiples of 8; the area is smaller than the canvas; the aspect is within 1% of the canvas; `maxFps >= 30`. Keep ≤ 4 entries, largest first, without duplicates. `adaptive` defaults to false.
+
+**CONFIG `hybrid`** (host → tablet), an optional key, present only when the host runs hybrid:
+
+```json
+{"protocol":3,"codec":"h264","widthPx":2400,"heightPx":1600,"fps":60,"host":"...","tilesX":2,"tilesY":2,"acks":true,
+ "hybrid":{"native":true,"scaled":[{"widthPx":1632,"heightPx":1088},{"widthPx":1440,"heightPx":960},{"widthPx":1200,"heightPx":800}]}}
+```
+
+- `widthPx`/`heightPx` are the **canvas**. In hybrid they are always the HELLO screen size. They define the STILL and DIRTY space, input normalization and the cursor scale.
+- `native: true`: N exists. `tilesX`/`tilesY` describe it: TILE when tiled, FRAME when 1x1.
+- `native: false`: there is no FRAME or TILE (no N). `tilesX` and `tilesY` are 1 and ignored.
+- `scaled` lists the rungs the host may use. A rung's id is its index.
+- Tablet validation: the canvas equals the device size; if `native`, the (canvas, tiles) pair is an offered mode; every scaled entry equals one of its HELLO rungs. On failure, close the connection, as today.
+
+**SCALED_FRAME `0x8D`** (host → tablet), sent only after a hybrid CONFIG:
+
+```
+u64 ptsMicros
+u8  flags      bit 0 = keyframe, bit 1 = prime (decode, do not show, do not ack)
+u8  rung       index into CONFIG hybrid.scaled
+u16 widthPx    must equal scaled[rung].widthPx
+u16 heightPx   must equal scaled[rung].heightPx
+u8[] Annex-B access unit (same rules as FRAME: 4-byte start codes, keyframes start with SPS+PPS)
+```
+
+- The header is 14 bytes.
+- The tablet ignores, with a log line, any message that is short, has a bad rung or has mismatched dimensions.
+- **Priming:** after CONFIG, the host's first capture goes through scaled rung 0 as an IDR, sent with flags `keyframe|prime`. The tablet decodes it and discards the output. A prime frame is not acked, not paced and not shown, and has no DIRTY. The full tile keyframe set follows with a later pts.
+- **Composition:** the tablet shows, per native region, whichever path holds the newer pts: tile i iff it has a frame and its pts is greater than the scaled pts, otherwise the scaled picture. The host sends all video (TILE sets, FRAME, SCALED_FRAME) in strictly increasing pts order.
+
+**DIRTY `0x85`:** in hybrid it also precedes a non-prime SCALED_FRAME. The layout is unchanged.
+
+**PRESENTED_ACK `0x0A`:** in hybrid the tablet sends 16 bytes:
+
+```
+u64 ptsMicros
+u32 tabletUs   present (swap) − first receive of this pts, µs, saturating
+u32 decodeUs   max queue→output across the pts's units, µs, saturating
+```
+
+- Hosts read the first 8 bytes as before, and the stats when `count >= 16`.
+
+**KEYFRAME_REQUEST `0x05`:** the payload is an optional 1-byte target. Bit 0 = N (the native stream), bit 1 = scaled; an empty payload means both, the old meaning.
+
+- N targeted: as today. Scaled targeted: the next scaled frame is an IDR.
+- The 0.4 s cooldown applies per target.
+
+**PRESENTED `0x09`:** `flags` bit 5 = scaled frame, and `tilesExpected` is 1 for a scaled frame.
+
 ### Client-side cursor (optional)
 
 With the pointer baked into the video, every pointer move costs a capture, an encode, the wire and a decode before it shows (~85 ms to the tablet's glass on the TCL TAB A1 Plus). A client that draws the pointer itself gets it after one network hop instead (~35 ms to glass, ~5 ms to the tablet's draw).
@@ -232,9 +297,9 @@ u32 presentHoldUs      microseconds from first tile decoded to releaseOutputBuff
 u32 tabletDropped      cumulative decoder drops
 u32 tabletIncomplete   cumulative incomplete sets in TilePresenter
 u8  flags              bit 0 = incomplete set, bit 1 = keyframe, bit 2 = clock-sync reply, bit 3 = late drop,
-                       bit 4 = client-side cursor draw (see "Client-side cursor")
+                       bit 4 = client-side cursor draw (see "Client-side cursor"), bit 5 = scaled frame
 u8  tilesPresented     number of tiles released to Surface for this set
-u8  tilesExpected      popcount(tileMask) for this set (1 when untiled)
+u8  tilesExpected      popcount(tileMask) for this set (1 when untiled or scaled)
 u8  inFlight           total in-flight frames across decoders (clamped to 255)
 ```
 
@@ -260,13 +325,13 @@ If stdin reaches EOF, the engine shuts down cleanly: it removes the display, clo
 ### Commands (app -> engine)
 
 ```json
-{"cmd":"configure","scale":2.0,"fps":60,"bitrateMbps":50,"position":"auto","prefer":"sharpness","idleRefresh":true,"lossless":true}
+{"cmd":"configure","scale":2.0,"fps":60,"bitrateMbps":50,"position":"auto","prefer":"sharpness","idleRefresh":true,"lossless":true,"dynamicResolution":true}
 {"cmd":"disconnect"}
 {"cmd":"quit"}
 ```
 
 - `configure` may arrive at any time. All fields are optional, and a missing field keeps its current value.
-  - If a client is connected and `scale`, `fps`, `bitrateMbps` or `prefer` changes, the engine rebuilds the display and stream for that client and sends a new CONFIG and a keyframe.
+  - If a client is connected and `scale`, `fps`, `bitrateMbps`, `prefer` or `dynamicResolution` changes, the engine rebuilds the display and stream for that client and sends a new CONFIG and a keyframe.
   - If only `position` changes, the engine just moves the display.
 - `scale` is the HiDPI factor. It's always relative to the tablet's **physical screen** size (HELLO `widthPx` x `heightPx`), not the stream size:
   - `1.0`: the display is the screen's pixel size, not HiDPI.
@@ -277,6 +342,7 @@ If stdin reaches EOF, the engine shuts down cleanly: it removes the display, clo
 - `prefer`: `"sharpness"` (default) or `"smoothness"`.
 - `idleRefresh`: bool, default true. Turns the idle high-quality keyframe on or off.
 - `lossless`: bool, default true. Turns lossless stills on or off (see "Lossless stills").
+- `dynamicResolution`: bool, default true. Turns the hybrid scaled stream on or off. A change rebuilds the pipeline, like `prefer`. The engine option `--no-dynamic-resolution` turns it off for a whole run.
 - `position` is one of:
   - `"auto"`: leave the placement to macOS, which remembers it per display serial number. This is the default.
   - `"left"`: put the display to the left of the leftmost display, top-aligned with the main display.
@@ -284,7 +350,7 @@ If stdin reaches EOF, the engine shuts down cleanly: it removes the display, clo
 - `disconnect` sends BYE `{"reason":"disconnected by host"}` to the current client.
 - `quit` shuts down cleanly and exits 0.
 
-Defaults are used until the first `configure` arrives: scale 2.0, fps 60, bitrate 50 Mbps, position auto, prefer sharpness, idleRefresh true, lossless true.
+Defaults are used until the first `configure` arrives: scale 2.0, fps 60, bitrate 50 Mbps, position auto, prefer sharpness, idleRefresh true, lossless true, dynamicResolution true.
 
 ### Events (engine -> app)
 

@@ -7794,6 +7794,607 @@
    ]
   }
  ],
+ "rung": [
+  {
+   "config": {
+    "backlogWindowUs": 500000,
+    "rung0Bps": 20000000.0,
+    "rung1Bps": 12000000.0,
+    "skipMax": 10,
+    "skipWindowUs": 500000,
+    "upDwellUs": 3000000
+   },
+   "name": "target rung at the 12 and 20 Mb/s edges",
+   "rungCount": 3,
+   "steps": [
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 2,
+     "expectWhy": "link",
+     "nowUs": 0,
+     "op": "tick",
+     "targetBps": 11999999.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 2,
+     "expectWhy": null,
+     "nowUs": 25000,
+     "op": "tick",
+     "targetBps": 12000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 1,
+     "expectWhy": "up",
+     "nowUs": 3025000,
+     "op": "tick",
+     "targetBps": 12000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 1,
+     "expectWhy": null,
+     "nowUs": 3050000,
+     "op": "tick",
+     "targetBps": 19999999.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 1,
+     "expectWhy": null,
+     "nowUs": 3075000,
+     "op": "tick",
+     "targetBps": 20000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 1,
+     "expectWhy": null,
+     "nowUs": 6050000,
+     "op": "tick",
+     "targetBps": 20000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 0,
+     "expectWhy": "up",
+     "nowUs": 6075000,
+     "op": "tick",
+     "targetBps": 20000000.0
+    }
+   ]
+  },
+  {
+   "config": {
+    "backlogWindowUs": 500000,
+    "rung0Bps": 20000000.0,
+    "rung1Bps": 12000000.0,
+    "skipMax": 10,
+    "skipWindowUs": 500000,
+    "upDwellUs": 3000000
+   },
+   "name": "immediate downshift on the 11th skip",
+   "rungCount": 3,
+   "steps": [
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 0,
+     "expectWhy": null,
+     "nowUs": 0,
+     "op": "tick",
+     "targetBps": 30000000.0
+    },
+    {
+     "nowUs": 20000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 40000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 60000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 80000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 100000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 120000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 140000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 160000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 180000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 200000,
+     "op": "skip"
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 0,
+     "expectWhy": null,
+     "nowUs": 250000,
+     "op": "tick",
+     "targetBps": 30000000.0
+    },
+    {
+     "nowUs": 275000,
+     "op": "skip"
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 1,
+     "expectWhy": "skips",
+     "nowUs": 300000,
+     "op": "tick",
+     "targetBps": 30000000.0
+    }
+   ]
+  },
+  {
+   "config": {
+    "backlogWindowUs": 500000,
+    "rung0Bps": 20000000.0,
+    "rung1Bps": 12000000.0,
+    "skipMax": 10,
+    "skipWindowUs": 500000,
+    "upDwellUs": 3000000
+   },
+   "name": "downshift on a sustained backlog",
+   "rungCount": 3,
+   "steps": [
+    {
+     "backlogLimit": 100000,
+     "blBytes": 200000,
+     "expectRung": 0,
+     "expectWhy": null,
+     "nowUs": 0,
+     "op": "tick",
+     "targetBps": 30000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 200000,
+     "expectRung": 0,
+     "expectWhy": null,
+     "nowUs": 499999,
+     "op": "tick",
+     "targetBps": 30000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 200000,
+     "expectRung": 1,
+     "expectWhy": "backlog",
+     "nowUs": 500000,
+     "op": "tick",
+     "targetBps": 30000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 50000,
+     "expectRung": 1,
+     "expectWhy": null,
+     "nowUs": 525000,
+     "op": "tick",
+     "targetBps": 30000000.0
+    }
+   ]
+  },
+  {
+   "config": {
+    "backlogWindowUs": 500000,
+    "rung0Bps": 20000000.0,
+    "rung1Bps": 12000000.0,
+    "skipMax": 10,
+    "skipWindowUs": 500000,
+    "upDwellUs": 3000000
+   },
+   "name": "upshift after exactly 3 s, one rung per dwell",
+   "rungCount": 3,
+   "steps": [
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 2,
+     "expectWhy": "link",
+     "nowUs": 0,
+     "op": "tick",
+     "targetBps": 10000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 2,
+     "expectWhy": null,
+     "nowUs": 25000,
+     "op": "tick",
+     "targetBps": 30000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 2,
+     "expectWhy": null,
+     "nowUs": 3024999,
+     "op": "tick",
+     "targetBps": 30000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 1,
+     "expectWhy": "up",
+     "nowUs": 3025000,
+     "op": "tick",
+     "targetBps": 30000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 1,
+     "expectWhy": null,
+     "nowUs": 3050000,
+     "op": "tick",
+     "targetBps": 30000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 0,
+     "expectWhy": "up",
+     "nowUs": 6050000,
+     "op": "tick",
+     "targetBps": 30000000.0
+    }
+   ]
+  },
+  {
+   "config": {
+    "backlogWindowUs": 500000,
+    "rung0Bps": 20000000.0,
+    "rung1Bps": 12000000.0,
+    "skipMax": 10,
+    "skipWindowUs": 500000,
+    "upDwellUs": 3000000
+   },
+   "name": "a skip during the wait restarts it",
+   "rungCount": 3,
+   "steps": [
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 2,
+     "expectWhy": "link",
+     "nowUs": 0,
+     "op": "tick",
+     "targetBps": 10000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 2,
+     "expectWhy": null,
+     "nowUs": 25000,
+     "op": "tick",
+     "targetBps": 30000000.0
+    },
+    {
+     "nowUs": 2000000,
+     "op": "skip"
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 2,
+     "expectWhy": null,
+     "nowUs": 2025000,
+     "op": "tick",
+     "targetBps": 30000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 2,
+     "expectWhy": null,
+     "nowUs": 2525000,
+     "op": "tick",
+     "targetBps": 30000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 2,
+     "expectWhy": null,
+     "nowUs": 3024999,
+     "op": "tick",
+     "targetBps": 30000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 1,
+     "expectWhy": "up",
+     "nowUs": 5525000,
+     "op": "tick",
+     "targetBps": 30000000.0
+    }
+   ]
+  },
+  {
+   "config": {
+    "backlogWindowUs": 500000,
+    "rung0Bps": 20000000.0,
+    "rung1Bps": 12000000.0,
+    "skipMax": 10,
+    "skipWindowUs": 500000,
+    "upDwellUs": 3000000
+   },
+   "name": "skips step down one rung when the target does not move",
+   "rungCount": 3,
+   "steps": [
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 2,
+     "expectWhy": "link",
+     "nowUs": 0,
+     "op": "tick",
+     "targetBps": 10000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 2,
+     "expectWhy": null,
+     "nowUs": 25000,
+     "op": "tick",
+     "targetBps": 15000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 1,
+     "expectWhy": "up",
+     "nowUs": 3025000,
+     "op": "tick",
+     "targetBps": 15000000.0
+    },
+    {
+     "nowUs": 3050000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 3070000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 3090000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 3110000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 3130000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 3150000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 3170000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 3190000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 3210000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 3230000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 3250000,
+     "op": "skip"
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 2,
+     "expectWhy": "skips",
+     "nowUs": 3300000,
+     "op": "tick",
+     "targetBps": 15000000.0
+    }
+   ]
+  },
+  {
+   "config": {
+    "backlogWindowUs": 500000,
+    "rung0Bps": 20000000.0,
+    "rung1Bps": 12000000.0,
+    "skipMax": 10,
+    "skipWindowUs": 500000,
+    "upDwellUs": 3000000
+   },
+   "name": "a one-rung ladder stays at rung 0",
+   "rungCount": 1,
+   "steps": [
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 0,
+     "expectWhy": null,
+     "nowUs": 0,
+     "op": "tick",
+     "targetBps": 10000000.0
+    },
+    {
+     "nowUs": 20000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 40000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 60000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 80000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 100000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 120000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 140000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 160000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 180000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 200000,
+     "op": "skip"
+    },
+    {
+     "nowUs": 220000,
+     "op": "skip"
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 0,
+     "expectWhy": null,
+     "nowUs": 250000,
+     "op": "tick",
+     "targetBps": 10000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 200000,
+     "expectRung": 0,
+     "expectWhy": null,
+     "nowUs": 800000,
+     "op": "tick",
+     "targetBps": 10000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 200000,
+     "expectRung": 0,
+     "expectWhy": null,
+     "nowUs": 1300000,
+     "op": "tick",
+     "targetBps": 10000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 0,
+     "expectWhy": null,
+     "nowUs": 4300000,
+     "op": "tick",
+     "targetBps": 30000000.0
+    }
+   ]
+  },
+  {
+   "config": {
+    "backlogWindowUs": 500000,
+    "rung0Bps": 20000000.0,
+    "rung1Bps": 12000000.0,
+    "skipMax": 10,
+    "skipWindowUs": 500000,
+    "upDwellUs": 3000000
+   },
+   "name": "a two-rung ladder maps both lower bands to rung 1",
+   "rungCount": 2,
+   "steps": [
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 1,
+     "expectWhy": "link",
+     "nowUs": 0,
+     "op": "tick",
+     "targetBps": 5000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 1,
+     "expectWhy": null,
+     "nowUs": 25000,
+     "op": "tick",
+     "targetBps": 15000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 1,
+     "expectWhy": null,
+     "nowUs": 50000,
+     "op": "tick",
+     "targetBps": 30000000.0
+    },
+    {
+     "backlogLimit": 100000,
+     "blBytes": 0,
+     "expectRung": 0,
+     "expectWhy": "up",
+     "nowUs": 3050000,
+     "op": "tick",
+     "targetBps": 30000000.0
+    }
+   ]
+  }
+ ],
  "settle": [
   {
    "estBytesPerBlock": 6144,

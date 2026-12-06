@@ -1,0 +1,374 @@
+# Research log (experiment ledger)
+
+Every experiment, kept or not, with its numbers, so nothing gets retried blindly.
+
+- **Read this before** writing a spec, briefing a delegate, or starting an experiment.
+- **Append an entry** when an experiment ends (newest first, in "Entries" below). A delegate
+  that ran something appends its own entry in the same commit.
+- Results tables stay in [`benchmarks.md`](benchmarks.md) and `research/results/`; this file
+  records the decision and why, and links there.
+- Product decisions from the user: `~/dev/sidetab-notes/decisions.md` (outside the repo).
+  Key ones: crisp first, then lowest latency, then a steady 60 fps; native typing is worth up
+  to +3 ms of typing glass p95; the tablet is dedicated to Sidetab while it runs.
+
+Verdicts: **KEPT** (in the product), **REVERTED** (tried, measured, removed), **DEAD END**
+(do not retry without new evidence), **OPEN** (in progress or not yet measured).
+
+Entry template:
+
+```
+### YYYY-MM-DD: title
+- Hypothesis:
+- Method: what changed (file, branch)
+- Numbers: before → after
+- Verdict: KEPT | REVERTED | DEAD END | OPEN
+- Commit/branch:
+- Why:
+```
+
+## Hard facts about the hardware (measured; do not re-measure)
+
+Tablet: TCL TAB A1 Plus, Android 16, SM4450 / Adreno 613, 2400×1600 panel (natively
+portrait), serial `DEVICE_SERIAL`. Mac: MacBook Pro M5.
+
+**Decode** (run A, `research/results/stage1a-device.md`; architecture review §2.2)
+- HW AVC `c2.qti.avc.decoder.low_latency`: **~8.5–8.8 ms per P-frame regardless of size**
+  (Surface output; ByteBuffer 11.4 ms). It is Codec2 pipeline depth, not macroblock work.
+  IDR 87–130 ms on a 1200×800 tile.
+- **Decoder instances serialize on the VPU**: a 2-tile set costs twice one tile; 4 tiles
+  ~17–20 ms. More, smaller tiles add latency.
+- Hardware decoder sessions are exclusive: a lab run must stop Sidetab first (`c2.qti` err 12).
+- HW HEVC low-latency: 8.1–8.3 ms, but **drops frames** on hover and code scroll.
+- SW AVC `c2.android.avc.decoder`: ~116 ms and a 7-frame output delay even with
+  `KEY_LOW_LATENCY`. **DEAD END.**
+- AVC/HEVC/VP9 hardware capped at 1920×1088. AV1 software only. Not an option.
+- No root (`ro.debuggable=0`): the decoder HAL cannot be patched or replaced. NDK
+  `AMediaCodec` uses the same Codec2 path (same fixed cost).
+- Lossless region decode (`regions-rs`, one core): typing 0.05 ms zstd, drag 0.34 ms,
+  full-page scroll 20 ms zstd / 8 ms LZ4 without scroll detection, ~1 ms with it.
+
+**Upload and present** (run B, Neon round 4)
+- `glTexSubImage2D` on the Adreno 613: ~3.5 ms floor per synced call; full 2400×1600 8.7 ms;
+  PBO never wins (2400×1600 13.0 ms). Fullscreen textured draw 4.5 ms.
+- The SurfaceView already composes as a **HWC DEVICE overlay** (pre-rotated, UBWC, no GPU
+  composition). Nothing left to gain in SF composition.
+- **SF duration 12.33 ms** at 120 Hz (1.48 vsyncs); swap → present ~16–18 ms p50 for any
+  multi-buffered swap (2-vsync floor).
+- A full-frame `glFinish` costs ~12.4 ms on `typing`.
+- At 120 Hz the panel's vsync period is 8.33 ms.
+
+**Transport**
+- USB 2.0 HS via `adb reverse`: **~35–36 MB/s** (288 Mb/s), RTT 2.4 ms p50 (raw probe).
+- Wi-Fi 5 GHz LAN (raw probe): 11.1 MB/s (89 Mb/s), RTT 9.2 / 13.0 ms p50/p95.
+- adbd → app is loopback TCP with Nagle on: the app must set `TCP_QUICKACK` after every
+  message (step 6a) or a delayed ACK stalls sets 25–40 ms.
+- Wi-Fi has ~110 receive-stall episodes per minute (radio jitter; AWDL suspected, needs root
+  to disable). AirDrop "Everyone" is very harmful (41 fps); Contacts Only / Off are fine.
+
+**Display rate**
+- The panel reaches 120 Hz only if `system peak_refresh_rate` is 120 (a user-setting vote
+  outranks the app). TCL Smart mode (`fake_rate_settings=2`) drops peak and min to 60
+  **two seconds after a touch**. The desktop app sets 120 over adb on USB connect, re-applies
+  every 4 s, and restores on disconnect (`d29cb88`).
+
+**Mac side**
+- **SCK dirty rects lie**: Chrome's window comes back as one whole-window rect every 1–13 s
+  with nothing changed; a change inside a large window reports the whole canvas. A pointer
+  move reports the whole display dirty. SCK has no move rects (`SCStreamFrameInfo` carries
+  `dirtyRects` only).
+- Reading a fresh SCK surface from the CPU costs 3–9 ms (first-touch mapping);
+  `CVPixelBufferLockBaseAddress` waits on WindowServer's GPU composite (3–5.5 ms). A Metal
+  64 px block diff of 2400×1600 costs ~1 ms p50 on pooled textures.
+- VideoToolbox low-latency H.264: ~4 ms per tile, serialized; varies 8–17 ms p50 for 4 tiles
+  between sessions. Only `Profile`, `MaxAllowedFrameQP`, `MinAllowedFrameQP` and
+  `DataRateLimits` are accepted on a low-latency session; `MaxFrameDelayCount`,
+  `PrioritizeEncodingSpeedOverQuality` and `MaxH264SliceBytes` return -12900.
+- SCK `minimumFrameInterval` exactly 1/60 on a 60 Hz display drops early composites
+  (~57 fps); ask for 1/66.
+- macOS accepts a 1200×800 @ 120 Hz virtual display.
+- Long tablet uptime (≈11 h, 1.4 GB swap) slows decode 19 → 26 ms; compare tablet stages only
+  back to back.
+
+## Entries (newest first)
+
+### 2026-12-06: Wi-Fi video rung governor (spec 05 §5.5)
+- Hypothesis: the region video path can pick its H.264 rung from the measured link instead
+  of pinning s0, so video stops saturating a Wi-Fi link and starving the lossless updates.
+- Method: `rung-governor` off `link-budget` (`78156f1`). Pure `RungGovernor` (Python
+  `tools/link_budget.py`, Swift `LinkBudget.swift`) over `rung[]` vectors in
+  `docs/test-vectors/regions-v1.json`, checked by `--check-region-vectors`. Target rung from
+  `videoTargetBps` (0 at ≥ 20 Mb/s, 1 at ≥ 12 Mb/s, else the last rung). A worse target moves
+  the rung down at once (`why:"link"`); > 10 scaled video skips (`tabletBehind`/`backlog`) in
+  500 ms or `blBytes` above `backlogLimit` for 500 ms step it down one rung
+  (`why:"skips"`/`"backlog"`); a better target steps it up one rung after a 3 s clean dwell
+  (`why:"up"`). Session feeds skips from `skipScaled`, samples backlog on the 25 ms link
+  tick, and submits region video frames at the governor's rung, so the existing scaled
+  switching sends one IDR and sets `tabletScaledRung`. USB and `SIDETAB_LINK_BUDGET=0` keep
+  rung 0. New `rung` flight line.
+- Numbers: none yet (no device work): vectors and release builds only. Baseline, before:
+  video pinned s0 at 50 Mb/s (Neon: `scroll` 39.5 Mbps / 46.8 uFPS, `youtube` 7.6 MB
+  backlog / 2.25 s max glass). After: unmeasured.
+- Verdict: **OPEN** until the §9 Wi-Fi bench.
+- Commit/branch: `rung-governor`.
+- Why: Neon's blocker 2 is the fixed rung; the governor is the smallest fix that keeps the
+  video inside the link while lossless updates keep their budget (spec 05 §4). Down fast,
+  up slow: a rung change costs one IDR, and climbing too early re-creates the backlog.
+  Deviation from the §5.5 text: the link target alone moves the rung down at once (that is
+  `why:"link"`); the 500 ms rules only add a step when the target did not move.
+
+### 2026-12-06: stage 1 integration: COPY + front buffer on one branch
+- Hypothesis: spec 04 (COPY) and spec 02 (front buffer) compose without behaviour changes,
+  given front damage for copy destinations.
+- Method: `stage1-integration` = `regions-copy` (`e92f12e`) merged with `front-buffer`
+  (`b1add42`). Both feature sets kept (HELLO/CONFIG, engine flags, probe, flight). Fixes:
+  copy destinations add front damage; one shared `copyProg`/`COPY_FRAGMENT_SHADER` (both
+  branches added an identical one); the front FBO also needs the fence waiter, because COPY
+  builds `copyProg` lazily and `copyProg != null` no longer means "front-capable"; StageStats
+  `COPY = 7`, `FRONT_GPU = 8`.
+- Numbers: unit tests 130 (`regions-copy`) → 142, 0 failures; debug + release APK build;
+  engine self-checks REGION VECTORS / REGION COPY / FRONT BUFFER / REGION GPU OK;
+  `gen_region_vectors --check` ok; `frontdup_test --self-check` OK. No bench (tablet and
+  Mac on hold).
+- Verdict: **OPEN** until benched (spec 02 and 04 acceptance on the device).
+- Commit/branch: `stage1-integration` `948eb79`. `link-budget`/`rung-governor` not merged yet.
+- Why: both stages touch `CanvasCompositor.applyRegion`; without the copy damage a front
+  present would leave scrolled content stale on screen until the next full damage.
+
+### 2026-12-06: Stage 1A independent validation (Neon, `0d52673`)
+- Hypothesis: regions can ship default-on.
+- Method: detached `0d52673`, all six workloads regions off vs on, USB and real Wi-Fi, panel
+  120 Hz; 656 s mixed soak; true unique capture fps (uFPS) from flight `capUs`. Full report:
+  `~/dev/sidetab-notes/bench/regions-validation.md`.
+- Numbers (USB glass p50/p95 ms, off → on): typing 43.8/52.1 → 24.5/32.8 (input glass
+  67.5/76.1 → 49.0/57.5); scroll 63.5/80.0 → 43.3/51.3 (58.6 uFPS); drag 48.9/57.9 →
+  41.8/50.6 (46.4 → 44.4 uFPS, 6.8× Mbps); video 67.9/77.0 → 44.1/45.1; fullvideo 59.1 →
+  43.9 uFPS (checkerboard); youtube 59.0 → 50.8 uFPS. Wi-Fi: typing 48.9/65.5 → 27.0/43.7,
+  video 57.0/81.6 → 39.4/55.7, scroll/drag/fullvideo/youtube regress (entries below).
+  Soak: 0 switches, stills, drops, errors or refresh storms; Mac and tablet memory flat; 20/20
+  at-rest captures identical (MAE 0.2736%, only the Android edge pill differs).
+- Verdict: **OPEN** — NO-GO for default-on until the checkerboard fix is benched (USB);
+  Wi-Fi needs spec 05 or a USB-only default. Soak and at-rest correctness: **KEPT**.
+- Commit/branch: fixes on `regions-fix` (`ce14c5c`, `d684a65`, `a17cebf`); `link-budget`.
+- Why: big latency wins everywhere on USB, but dual emit broke frame coherence and pacing.
+
+### 2026-12-06: Wi-Fi with regions collapses (Neon, `0d52673`)
+- Hypothesis: regions on Wi-Fi behave like USB.
+- Method: Neon's Wi-Fi runs (192.0.2.1, 120 Hz panel), flight log
+  `flight-20261206-172917.jsonl`.
+- Numbers: `youtube` max glass 2.25 s, 7.6 MB backlog, ~23 unique fps; `scroll` 46.8 fps;
+  `drag` 38.4 fps with 78% of frames split `r+s0`. Settle REGIONs up to 7,385 KB; refresh
+  0.8–1.5 MB; REGION traffic 64–78 Mb/s during scroll/drag beside ~48 Mb/s video.
+- Verdict: **OPEN.** Spec 05 (link-aware budget: meter, token bucket, chunked settle,
+  progressive refresh, video bitrate from the link, and since Neon's report a Wi-Fi video
+  rung governor, §5.5) written; implementation on `link-budget`.
+- Commit/branch: spec `25b6ea0` on `regions`; `link-budget` `78156f1` (§3–§5.4, reviewed;
+  review fixed a meter that jumped to its 300 Mb/s ceiling on the first tick because its
+  timestamps started at 0 against host uptime); §5.5 rung governor on `rung-governor`
+  (in progress). Not benched.
+- Why: settle and refresh REGIONs were unbudgeted, the 64 KB budget was per update not per
+  second, the 1.5 MB backlog limit is ~300 ms of Wi-Fi queue, and the region video path is
+  pinned at rung 0 (1632×1088, `regionVideoRung = 0`) with no downshift (Neon).
+
+### 2026-12-06: static area beside `video` shows 78.78% diffPx (Neon)
+- Hypothesis: stale or wrong content in the static area.
+- Method: per-64-block diff map of the Mac and tablet screencaps (`video_mid_*`).
+- Numbers: every static block max channel diff ≤ 3 (text edges included); 9.9% of pixels
+  exact, 50.4% off by exactly 1. Regions off shows 72%.
+- Verdict: **DEAD END** (measurement artifact). Bench now also prints `diffPx>4` and
+  `badBlocks>16`.
+- Commit/branch: `d684a65` on `regions-fix`.
+- Why: a global ±1–3 colour shift on the tablet while video plays; H.264 or stale content
+  would show large errors at edges.
+- Correction (Neon's full report): the **diffPx** figure is the colour noise above, but the
+  **0.44% static MAE** comes from a real **64 px halo**: blocks straddling the video edge are
+  video-owned (upscaled s0) for their whole 64 px, blurring the static text inside them
+  (MAE 2.0–3.5%, maxDiff 185 in those strips; static UI away from the video 0.11%,
+  maxDiff 2). OPEN idea: segment-level (row-precise) ownership like spec 04's segments, or a
+  per-block sub-rect mask, so only the moving pixels go video.
+
+### 2026-12-06: fullvideo checkerboard: one capture, one path
+- Hypothesis: REGION updates get ahead of SCALED_FRAME for the same capture.
+- Method: planner rule `exclusive`: if any block of a capture goes video, all its changed
+  blocks do (`tools/region_planner.py`, `RegionPlanner.swift`, `Session.swift`; new vector
+  case).
+- Numbers: Neon's screencap mixed frames #608/#610 in a 64×64 checkerboard; dual emit on 96%
+  of `fullvideo` captures (840/876), 78% of `youtube` (1289/1648) and Wi-Fi `drag`
+  (610/786); `fullvideo` 59.1 → 43.9 uFPS with 346 tabletBehind skips, `youtube` 59.0 →
+  50.8. Neon traced it to `decide` checking `hotBlocksMax` against `hotNew` only. Planner
+  simulation (Python reference, 600 frames, split captures): full-canvas animation —
+  `0d52673` 596, Neon's `count(sticky ∪ hotNew) > hotBlocksMax` 17, `exclusive` 0;
+  windowed video (300 blocks, under the cap) beside UI changes — `0d52673` 599, union cap
+  599, `exclusive` 0. Vectors pass; not yet benched on the tablet.
+- Verdict: **KEPT** (pending bench).
+- Commit/branch: `ce14c5c` on `regions-fix` (was `ac8bdb0` before a rebase).
+- Why: the tablet applies a REGION at its next draw but shows video only after decode, so a
+  split capture shows capture N beside video of capture N−2. The union cap only covers
+  full-canvas motion; any video beside a lossless change splits, so the rule has to be per
+  capture. Cost: a UI change next to playing video goes video and sharpens at settle
+  (100 ms USB). Stage 1B will need a tablet barrier instead (spec 01). Bench fps now counts
+  unique captures (`a17cebf`), so dual emit no longer inflates it (Neon saw 91–95 "fps").
+
+### 2026-12-06: region COPY for scroll and move (spec 04, stage 1C)
+- Hypothesis: shift detection plus a GPU copy makes full-page scroll < 20 KB/frame and
+  region decode < 1 ms.
+- Method: Metal probe-hash shift vote + per-pixel verification, COPY ops in REGION,
+  row-precise fine rects. Python reference `tools/region_copy.py`, vectors.
+- Numbers: lab (M5 corpus) pagescroll40 zstd 225 KB → 10 KB with scroll detection; tablet
+  decode 20 ms → 1.2 ms. Mac end-to-end self-test (`--check-region-copy`, M5, 2400×1600,
+  p50): vertical scroll 37 px 16.8 KB/frame (max 19.9 KB), horizontal −52 px 66.6 KB, window
+  move 52 B (copy only), not-a-shift 132 KB with no copy; segment diff 0.6–0.9 ms, detection
+  0.6–1.7 ms, `applyCopies` 0.24–0.64 ms (target 0.5, borderline). Not benched on the tablet.
+- Verdict: **OPEN** (implemented, reviewed, merged; tablet bench pending).
+- Commit/branch: `regions-copy` `e92f12e` = Mac + `regions-copy-android` + `regions-fix`,
+  with the one-capture-one-path amendment (a capture with video sends no REGION; copied blocks
+  join the video). Engine checks and 130 Android tests pass.
+- Dead ends inside the stage: SCK move rects (do not exist); probing uniform windows flooded
+  the 65,536-entry match buffer with zero votes, so uniform and duplicate-hash probes are
+  filtered before the search; fine-rect validation must follow negotiation, not the message's
+  copy bit (a pixel-only REGION may carry fine rects).
+- Why: full-page changes are only affordable lossless with scroll detection.
+
+### 2026-12-06: Stage 1A hot-area cap (`hotBlocksMax`)
+- Hypothesis: full-screen animation goes lossless because it compresses to ~30 B/block, and
+  the tablet can't decode + upload the full canvas every frame.
+- Method: a hot set larger than 40% of the canvas (380 of 950 blocks) goes video.
+- Numbers: fullvideo glass 87.7 / 107.2 ms, 33.2 fps → 36.8 / 53.4 ms. Drag (232–245 hot
+  blocks) stays lossless.
+- Verdict: **KEPT.**
+- Commit/branch: `31c8d87` on `regions` (`research/results/stage1a-device.md`).
+- Why: tablet cost is per block (zstd ~8 ms + upload ~9 ms for a full canvas), not per byte.
+
+### 2026-12-06: Stage 1A lossless regions
+- Hypothesis: sending changed 64 px blocks lossless (Metal diff, zstd, REGION `0x8E`) beats
+  any H.264 path for UI updates, since the HW decoder costs ~8.5 ms flat.
+- Method: spec 01 stage 1A. `regions-rs` caps a REGION's raw size at the 4096×4096
+  protocol maximum, not the TCL canvas (`103b032`), so larger canvases still decode.
+- Numbers (USB, glass p50/p95 ms, off → on): typing 40.1/45.1 → 27.3/35.2 (input glass
+  63.8/72.2 → 51.0/59.6, 100% `r`, MAE 0.0108%); scroll 63.3/68.1 → 42.4/50.8; drag
+  48.5/57.9 → 40.6/56.3; video 64.4/72.2 → 39.2/47.4; fullvideo 65.9/73.5 → 36.8/53.4;
+  youtube 67.5/83.7 → 38.1/54.9. Region decode 0.28 / 0.45 ms on typing.
+- Verdict: **KEPT** (default on). Wi-Fi is OPEN (entry above).
+- Commit/branch: `regions` up to `0d52673`.
+- Why: removes the decoder's fixed cost from every UI update.
+
+### 2026-12-06: 120 Hz Mac virtual display (run D)
+- Hypothesis: a 120 Hz virtual display halves the Mac composite wait.
+- Method: `SIDETAB_DISPLAY_HZ=120`, `SIDETAB_CAPTURE_FPS=120`.
+- Numbers: typing input glass, regions off 64.9/72.0 → 57.4/65.7; regions on 51.0/59.6 →
+  42.3/53.1 (−7–9 ms). Motion overloads the tablet: regions drag 40.6 → 48.2 ms p50 with
+  1147 tabletBehind skips; hybrid drag 56.7 → 73.9 ms, 1935 skips.
+- Verdict: **OPEN** as spec 03 adaptive capture (120 while updates are small, 60 on motion),
+  behind `highRefresh` (default false).
+- Commit/branch: `adaptive-capture` (`cca7110`).
+- Why: the typing gain is real, but the tablet can't absorb 120 motion frames/s.
+
+### 2026-12-06: present-lab upload (run B)
+- Hypothesis: a PBO upload is cheaper than direct `glTexSubImage2D`.
+- Numbers: see Hard facts; PBO 13.0 vs direct 8.7 ms at 2400×1600.
+- Verdict: **DEAD END** (direct upload stays).
+- Why: a per-call sync floor of ~3.5 ms dominates; PBO adds a copy.
+
+### 2026-12-06: tablet present experiments (Neon round 4)
+- Hypothesis: the ~16.5 ms swap → scan-out can be cut on the tablet.
+- Method and numbers (all against the same baseline, `sf_r2s` 15.7–17.9 ms p50):
+  - omit `eglPresentationTimeANDROID`: 16.0 ms, no glass win. **REVERTED.**
+  - `Choreographer.postVsyncCallback` + `setFrameTimeline`: fullvideo `sf_r2s` 17.7 → 20.2,
+    glass 49.2/57.7 → 50.8/67.6. **REVERTED.**
+  - `EGL_IMG_context_priority` HIGH: 0 ms change. **REVERTED.**
+  - ADPF `PerformanceHintManager`: 0 ms change. **REVERTED.**
+  - front buffer (`EGL_KHR_mutable_render_buffer` + auto-refresh), partial tile redraw:
+    activates (1 buffer), `glFinish` 12.4 → 4.65 ms with 1-tile redraw, est. −10–12 ms glass;
+    but partial redraw on `RGBX_8888_UBWC` **duplicated typing text into tile 2**, a full
+    `glFinish` costs 12.4 ms, tearing is unverifiable over adb, SF fences stop logging.
+    **REVERTED.**
+- Verdict: the front buffer is **OPEN** as spec 02 (offscreen canvas FBO, copy only damaged
+  rects, fence-waiter thread instead of `glFinish`, screencap duplication test), default off.
+- Commit/branch: `front-buffer` `b1add42` (implemented and reviewed; unit tests, engine
+  check and `frontdup_test.py --self-check` pass; device pass pending: whether the TCL grants
+  `EGL_SINGLE_BUFFER` in the app, the `damage` vs `full` duplication verdict, cross-thread
+  `eglClientWaitSync`, and a queue-mode bench against the pre-branch build, because a device
+  whose probe passed now always uses the mutable-render-buffer EGL config).
+- Why: SF's 12.33 ms queue is the largest single tablet stage; the only bypass is a front
+  buffer.
+
+### 2026-12-06: crisp-first policy, in-cutter tile skip, bench typing fix (round 4)
+- Hypothesis: native should be the default; leave it only for sustained large motion.
+- Method: `1b4b973` policy (≥ 500 ms, ≥ 20 frames, area ≥ 0.5, native can't sustain it;
+  3 s dwell); `bd0caf0` memcmp of each tile against the previous buffer inside the cutter;
+  `e6f8b51` typing line inside tile 0.
+- Numbers: switches 12/min → 0; typing 49% n → 100% n, glass 50.3/158.5 → 43.2/51.4;
+  video static MAE 2.97% → 0.43%; drag 44.3/51.8 (s2) → 49.0/57.9 (n).
+- Verdict: **KEPT** (all three).
+- Commit/branch: `1b4b973`, `bd0caf0`, `e6f8b51`.
+- Why: matches the user's crisp-first decision; the memcmp runs on an already-locked buffer,
+  so it costs nothing extra.
+
+### 2026-12-06: exact tile diff on whole-window claims (round 3)
+- Hypothesis: diffing tiles on SCK's whole-window claims makes typing go native.
+- Method: full-frame tile diff before encode.
+- Numbers: 3–9 ms per frame on SCK surfaces (0.35 ms on fresh IOSurfaces); drag glass p95
+  39.3 → 43.9 ms; typing still didn't go native.
+- Verdict: **REVERTED.** (Superseded by the in-cutter memcmp and later the Metal diff.)
+- Why: first-touch mapping of each new SCK surface; cold native decoders after a scaled
+  stretch poisoned the cost cells.
+
+### 2026-12-06: per-block frame diff to narrow SCK rects (hybrid B2)
+- Hypothesis: narrowing SCK's whole-canvas dirty rects lets stills flow during motion.
+- Numbers: video static MAE 2.97% → 0.42%, but ~3 ms CPU per frame, compositor hold 4 →
+  8–10 ms, drag glass p95 41 → 50.5, video 39.6 → 48.6; typing unchanged.
+- Verdict: **REVERTED.**
+- Why: CPU reads of capture surfaces are slow, and PNG stills during motion overloaded the
+  tablet compositor.
+
+### 2026-12-06: luma content probe for SCK claims
+- Hypothesis: SCK's whole-window claims are mostly false.
+- Method: compare a luma grid on claimed full-screen updates; `976534c` checks only at an
+  onset. The first probe version fell back to "all changed" (bug, fixed).
+- Numbers: 5 of 5 claimed full-screen updates had 0 changed blocks; still-screen onsets
+  24/min → 0.
+- Verdict: **KEPT.**
+- Commit/branch: `976534c`.
+- Why: SCK dirty rects lie (Hard facts).
+
+### 2026-12-06: near-native policy and rung tweaks (round 2)
+- `3fd450c` stay native within 3 ms of the rung: typing glass p95 50.0 → 38.1, drag 55.9 →
+  46.0. **KEPT.** "Near" never fired while scaled (SCK claims p=4).
+- "Rung near the smallest" rule: **REVERTED** before measuring (s1 predicted ~6 ms over s2).
+- Encoding only probed tiles + probing sparse frames in scaled mode: typing stayed 94% s2.
+  **REVERTED.**
+- Policy forced to s0: drag glass 42.4/46.3 vs 34–37/41–43 at s2. **REVERTED.**
+- 2×1 portrait rung: slower than S0, **not added.**
+
+### 2026-12-06: hybrid motion stream (B2)
+- Hypothesis: one scaled decoder during motion beats 2×2 tiles.
+- Numbers: USB drag glass 56.8/65.3 → 34.1/42.4; video 56.7/70.9 → 31.3/39.6; typing worse
+  (s2 51%, p95 162 ms) until the round 2–4 policy work.
+- Verdict: **KEPT** (with the crisp-first policy on top).
+- Why: one decoder instance avoids VPU serialization.
+
+### Undated (earlier rounds, `benchmarks.md` run log)
+- VideoToolbox buffered 1–2 frames (20–45 ms encode); fixed with low-latency encode. **KEPT.**
+- App Nap off, `.userInteractive` QoS, parallel cut, per-tile encode queues: drag 38.8 → 59.3
+  fps, E2E p50 81.8 → 58.5. **KEPT.**
+- One `NWConnection.send` per set (DIRTY + tiles): E2E p50 → 49.3. **KEPT.**
+- StillOverlay skips already-clear blocks (176k → 598 clears/5 s on scroll). **KEPT.**
+- Per-tile decoder feed threads + URGENT_DISPLAY: E2E p95 61.7, max 83. **KEPT.**
+- Panel 120 Hz: glass 82.2 → 77.8. **KEPT.**
+- GL compositor into one SurfaceView (3b): glass 78.3/96.0 → 64.3/87.5. **KEPT.**
+- Constrained High profile: latency-neutral, kept for no reorder buffering. **KEPT.**
+- `TCP_QUICKACK` on the tablet socket: wire p95 18.7 → 4.0, glass p95 → 77.7. **KEPT.**
+- Staggered safety keyframes (one tile per 2.5 s): largest set 421 → 172 KB. **KEPT.**
+- SCK `minimumFrameInterval` 1/66: 57 → 60 fps, glass p95 78.8 → 64.2. **KEPT.**
+- PRESENTED_ACK pacing, ≤ 4 sets in flight: Wi-Fi no-pacing E2E p95 1828 ms → ~91 ms. 5 in
+  flight queued for good; 3 lost fps. **KEPT** (4).
+- Standard rate control + `MaxFrameDelayCount` 0 + speed priority: no faster, sets twice as
+  big. **REVERTED.**
+- GPU (Metal) tile cut: no E2E change; the wait is WindowServer's composite. **REVERTED.**
+- VT pixel-transfer crop for tile cut: not exact (chroma filtered). **DEAD END.**
+- Driving the bench from CVDisplayLink: no change. **DEAD END.**
+- Low-latency Wi-Fi lock on the tablet: within noise, kept as practice. **KEPT.**
+- Client-side cursor: move → scan-out 83.7/100.0 → 35.8/44.4. **KEPT.**
+- `requestUnbufferedDispatch` + historical touch samples: oldest sample age 7.4 → 2.2 ms.
+  **KEPT.**
+- Untiled 1632×1088 single stream: glass 37.2/44.6 vs 78.5/87.0 for 2×2 (decision led to the
+  hybrid stream).

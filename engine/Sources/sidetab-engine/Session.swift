@@ -275,6 +275,8 @@ final class Session {
     private var settleTimer: DispatchSourceTimer?
     private var retryTimer: DispatchSourceTimer?
     private var stillTimer: DispatchSourceTimer?
+    private var stillDrainTimer: DispatchSourceTimer?
+    private var stillQueue: [StillItem] = []
     private var stillTracker: StillTracker?
     private var pendingDirtyBlocks: BlockMask?
     private var stillInFlight = false
@@ -365,6 +367,16 @@ final class Session {
         let capUs: UInt64
         var dirty: [CGRect]
         var unknownDirty: Bool
+    }
+
+    /// A still rect encoded off the session queue, waiting for wire room in hybrid mode.
+    private struct StillItem {
+        let rect: BlockRect
+        let png: Data
+        let ptsMicros: UInt64
+        let snapshotEpoch: UInt64
+        let captureUs: UInt64
+        let encodeUs: UInt64
     }
 
     private struct PendingSet {
@@ -713,6 +725,7 @@ final class Session {
         stillInFlight = false
         stillTracker = nil
         pendingDirtyBlocks = nil
+        clearStillQueue()
         hasSentVideoFrame = false
         timer?.cancel()
         timer = nil
@@ -1192,6 +1205,7 @@ final class Session {
         stillInFlight = false
         stillTracker = nil
         pendingDirtyBlocks = nil
+        clearStillQueue()
         hasSentVideoFrame = false
         timer?.cancel()
         timer = nil
@@ -1588,6 +1602,8 @@ final class Session {
     }
 
     private func sendConfig() {
+        // A CONFIG starts a new still space, so no still encoded against the old one may follow it.
+        clearStillQueue()
         var config: [String: Any] = [
             "protocol": 3,
             "codec": "h264",
@@ -2402,6 +2418,7 @@ final class Session {
         idleRetries = 0
         stillGeneration &+= 1
         stillInFlight = false
+        clearStillQueue()
         untiledInFlight = 0
         scaledInFlight = 0
         tileStaleMask = 0
@@ -2632,6 +2649,7 @@ final class Session {
         stopStillTimer()
         stillGeneration &+= 1
         stillInFlight = false
+        clearStillQueue()
         guard let tracker = stillTracker, tracker.settledCount > 0 else { return }
         pendingDirtyBlocks?.formUnion(tracker.settledMask())
         if lastBuffer != nil {
@@ -2668,22 +2686,33 @@ final class Session {
 
     private func stillTick() {
         guard !stopped, hello.supportsPngStills, settings.lossless, !stillInFlight,
-              hasSentVideoFrame, !deferredFramePending,
+              hasSentVideoFrame,
               let tracker = stillTracker, let capture else { return }
+        let hybrid = hybridPlan != nil
+        if !hybrid, deferredFramePending {
+            return
+        }
+        let canvasWidth = hybridPlan?.canvasWidth ?? streamMode.widthPx
+        let canvasHeight = hybridPlan?.canvasHeight ?? streamMode.heightPx
         if activePixelWidth > 0, activePixelHeight > 0,
-           (activePixelWidth < streamMode.widthPx || activePixelHeight < streamMode.heightPx) {
+           (activePixelWidth < canvasWidth || activePixelHeight < canvasHeight) {
             return
         }
         if hasPendingLatestFrame() {
             drainLatestFrame()
-            guard !stopped, !deferredFramePending else { return }
+            guard !stopped, hybrid || !deferredFramePending else { return }
         }
         let backlog = client.backlog()
         let maxStartBacklog = client.isLoopback ? 512_000 : 256_000
         guard backlog.frames <= 1, backlog.bytes <= maxStartBacklog else { return }
         let now = CACurrentMediaTime()
         guard tracker.hasBudget(now: now) else { return }
-        guard let batch = tracker.readyRects(now: now, quietSeconds: 0.2) else { return }
+        guard let batch = tracker.readyRects(
+            now: now,
+            quietSeconds: hybrid ? 0.15 : 0.2,
+            maxBlockRows: hybrid ? stillMaxBlockRows : StillTracker.maxStillBlockRows
+        ) else { return }
+        let rects = hybrid ? orderByFocus(batch.rects) : batch.rects
 
         let hostNow = Encoder.ptsMicros(from: CMClockGetTime(CMClockGetHostTimeClock()))
         let stillPts = max(hostNow, lastSubmittedPtsMicros + 1)
@@ -2720,7 +2749,7 @@ final class Session {
                 return
             }
             self.stillEncodeQueue.async {
-                let encoded = StillTracker.encodePNGs(image: image, rects: batch.rects)
+                let encoded = StillTracker.encodePNGs(image: image, rects: rects)
                 let encodeDoneUs = hostUptimeMicros()
                 self.queue.async {
                     self.handleStillEncoded(
@@ -2753,6 +2782,20 @@ final class Session {
             drainLatestFrame()
             guard !stopped, pipelineGeneration == generation, stillGeneration == sGen else { return }
         }
+        if hybridPlan != nil {
+            for item in encoded {
+                stillQueue.append(StillItem(
+                    rect: item.rect,
+                    png: item.png,
+                    ptsMicros: ptsMicros,
+                    snapshotEpoch: snapshotEpoch,
+                    captureUs: captureUs,
+                    encodeUs: encodeUs
+                ))
+            }
+            startStillDrainTimer()
+            return
+        }
         let maxBurstBacklog = client.isLoopback ? 2_000_000 : 512_000
         var sentRects = 0
         var sentBytes = 0
@@ -2781,6 +2824,140 @@ final class Session {
                 "{\"t\":\"still\",\"tsUs\":\(hostUptimeMicros()),\"pts\":\(ptsMicros),\"rects\":\(sentRects),\"bytes\":\(sentBytes),\"wireBytes\":\(sentWireBytes),\"captureUs\":\(captureUs),\"encodeUs\":\(encodeUs),\"blFrames\":\(bl.frames),\"blBytes\":\(bl.bytes)}"
             )
         }
+    }
+
+    /// The row cap keeps each still rect small enough to slip between video frames.
+    private var stillMaxBlockRows: Int {
+        client.isLoopback ? StillTracker.maxStillBlockRows : StillTracker.maxStillBlockRowsWifi
+    }
+
+    /// Wire backlog a still may join after sending: 384 KiB on USB (~11 ms), 128 KiB on Wi-Fi (~12 ms).
+    private var stillInflightBytes: Int {
+        client.isLoopback ? Self.stillInflightBytesUSB : Self.stillInflightBytesWifi
+    }
+
+    private static let stillInflightBytesUSB = 393_216
+    private static let stillInflightBytesWifi = 131_072
+    private static let stillDrainInterval: DispatchTimeInterval = .milliseconds(4)
+
+    private func startStillDrainTimer() {
+        guard stillDrainTimer == nil, !stillQueue.isEmpty, !stopped else { return }
+        let generation = pipelineGeneration
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(
+            deadline: .now() + Self.stillDrainInterval,
+            repeating: Self.stillDrainInterval,
+            leeway: .microseconds(500)
+        )
+        timer.setEventHandler { [weak self] in
+            self?.drainStillQueue(generation: generation)
+        }
+        timer.resume()
+        stillDrainTimer = timer
+    }
+
+    private func stopStillDrainTimer() {
+        stillDrainTimer?.cancel()
+        stillDrainTimer = nil
+    }
+
+    private func clearStillQueue() {
+        stillQueue.removeAll()
+        stopStillDrainTimer()
+    }
+
+    /// Sends queued stills while the wire has room, dropping rects the screen has changed since.
+    private func drainStillQueue(generation: UInt64) {
+        guard !stopped, pipelineGeneration == generation, hybridPlan != nil,
+              let tracker = stillTracker else {
+            clearStillQueue()
+            return
+        }
+        let limit = stillInflightBytes
+        var sentRects = 0
+        var sentBytes = 0
+        var sentWireBytes = 0
+        var sentPts: UInt64 = 0
+        var captureUs: UInt64 = 0
+        var encodeUs: UInt64 = 0
+        while let item = stillQueue.first {
+            guard tracker.canSendRect(item.rect, snapshotEpoch: item.snapshotEpoch) else {
+                stillQueue.removeFirst()
+                continue
+            }
+            let payload = StillTracker.stillPayload(ptsMicros: item.ptsMicros, rect: item.rect, png: item.png)
+            let wireBytes = payload.count + WireCipher.headerLength + WireCipher.tagLength
+            let backlog = client.backlog()
+            // A rect larger than the limit still goes out on an idle wire, so it cannot stall the queue.
+            guard backlog.frames <= 1,
+                  (backlog.bytes == 0 || backlog.bytes + wireBytes <= limit),
+                  tracker.consumeBudget(bytes: wireBytes, now: CACurrentMediaTime()) else { break }
+            client.send(type: Wire.still, payload: payload)
+            if item.ptsMicros > lastSubmittedPtsMicros {
+                lastSubmittedPtsMicros = item.ptsMicros
+            }
+            tracker.markSettled(item.rect)
+            stillQueue.removeFirst()
+            sentRects += 1
+            sentBytes += payload.count
+            sentWireBytes += wireBytes
+            sentPts = item.ptsMicros
+            captureUs = item.captureUs
+            encodeUs = item.encodeUs
+        }
+        if sentRects > 0, let telemetry, telemetry.isActive {
+            let bl = client.backlog()
+            telemetry.emitLine(
+                "{\"t\":\"still\",\"tsUs\":\(hostUptimeMicros()),\"pts\":\(sentPts),\"rects\":\(sentRects),\"bytes\":\(sentBytes),\"wireBytes\":\(sentWireBytes),\"captureUs\":\(captureUs),\"encodeUs\":\(encodeUs),\"blFrames\":\(bl.frames),\"blBytes\":\(bl.bytes)}"
+            )
+        }
+        if stillQueue.isEmpty {
+            stopStillDrainTimer()
+        }
+    }
+
+    /// Ready rects nearest the pointer first, so text near the user's focus sharpens first.
+    private func orderByFocus(_ rects: [BlockRect]) -> [BlockRect] {
+        let focus = focusPoint()
+        return rects.enumerated().sorted { lhs, rhs in
+            let left = squaredDistance(lhs.element, from: focus)
+            let right = squaredDistance(rhs.element, from: focus)
+            return left == right ? lhs.offset < rhs.offset : left < right
+        }.map(\.element)
+    }
+
+    private func squaredDistance(_ rect: BlockRect, from point: CGPoint) -> Double {
+        let dx = Double(rect.x) + Double(rect.width) / 2 - Double(point.x)
+        let dy = Double(rect.y) + Double(rect.height) / 2 - Double(point.y)
+        return dx * dx + dy * dy
+    }
+
+    /// The last pointer position in canvas pixels: injected input, else the cursor tracker, else the top middle.
+    private func focusPoint() -> CGPoint {
+        let canvasWidth = Double(hybridPlan?.canvasWidth ?? streamMode.widthPx)
+        let canvasHeight = Double(hybridPlan?.canvasHeight ?? streamMode.heightPx)
+        let injected: (point: CGPoint, displayID: CGDirectDisplayID)? = inputQueue.sync {
+            guard let point = self.lastPointerPoint, self.inputDisplayID != 0 else { return nil }
+            return (point, self.inputDisplayID)
+        }
+        if let injected {
+            let bounds = CGDisplayBounds(injected.displayID)
+            if bounds.width > 0, bounds.height > 0 {
+                let normalizedX = (injected.point.x - bounds.minX) / bounds.width
+                let normalizedY = (injected.point.y - bounds.minY) / bounds.height
+                return CGPoint(
+                    x: min(max(Double(normalizedX), 0), 1) * canvasWidth,
+                    y: min(max(Double(normalizedY), 0), 1) * canvasHeight
+                )
+            }
+        }
+        if let normalized = cursorTracker?.lastNormalizedPoint {
+            return CGPoint(
+                x: Double(normalized.x) * canvasWidth,
+                y: Double(normalized.y) * canvasHeight
+            )
+        }
+        return CGPoint(x: canvasWidth / 2, y: 0)
     }
 
     private func retryIdleRefresh() {

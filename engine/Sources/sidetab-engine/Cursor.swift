@@ -73,6 +73,14 @@ final class CursorTracker {
         queue.async { self.samplePosition() }
     }
 
+    /// The last sampled position in display-normalized coordinates, when it was inside the display.
+    var lastNormalizedPoint: (x: Float, y: Float)? {
+        queue.sync {
+            guard let last = lastPosition, last.visible else { return nil }
+            return (last.x, last.y)
+        }
+    }
+
     private func samplePosition() {
         guard !stopped, let global = CGEvent(source: nil)?.location else { return }
         let bounds = CGDisplayBounds(displayID)

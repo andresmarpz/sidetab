@@ -1,7 +1,10 @@
 //! The window: one scrolling column of status, settings and permissions.
 
 mod chrome;
+mod device_art;
+mod home;
 mod layout;
+mod onboarding;
 mod pairing;
 mod settings;
 mod status;
@@ -12,6 +15,7 @@ pub use chrome::HEADER;
 use rune::{Cx, El, ScrollSpec, col};
 use rune_kit::Kit;
 
+use crate::nav::Page;
 use crate::state::State;
 use layout::{PAGE_GUTTER, PAGE_MAX_WIDTH, SCROLL_FADE};
 
@@ -20,54 +24,47 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let mut layer = Vec::new();
     pairing::qr_pair_sheet(s, &k, &mut layer);
 
+    let body = match s.onboarding {
+        Some(step) => onboarding::view(s, step, &k, cx),
+        None => scrolling_page(match s.page {
+            Page::Home => home::sections(s, &k),
+            Page::Settings => settings::page_sections(s, &k),
+        }),
+    };
+
     let window = col()
         .key("window")
         .w_full()
         .h_full()
         .fill(k.c.bg_deep)
-        .child(chrome::titlebar(&k, cx.chrome_insets()))
-        .child(
-            col()
-                .key("viewport")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .min_w(0.0)
-                .items_center()
-                .scroll(ScrollSpec { stick_bottom: false })
-                .scroll_edge_fade(SCROLL_FADE)
-                .child(
-                    col()
-                        .key("content")
-                        .w_full()
-                        .max_w(PAGE_MAX_WIDTH)
-                        .px(PAGE_GUTTER)
-                        .pt(16.0)
-                        .pb(24.0)
-                        .gap(16.0)
-                        .instant_changes()
-                        .children(sections(s, &k)),
-                ),
-        );
+        .child(chrome::titlebar(s, &k, cx.chrome_insets()))
+        .child(body);
 
     rune_kit::root(window, layer)
 }
 
-fn sections(s: &State, k: &Kit) -> Vec<El> {
-    let mut out = Vec::new();
-    if let Some(request) = &s.pair_request {
-        out.push(pairing::pairing_card(request, k));
-    }
-    out.push(status::status_card(s, k));
-    #[cfg(target_os = "macos")]
-    out.extend(status::permissions_section(s, k));
-    out.extend(status::driver_section(s, k));
-    out.push(tablets::tablets_section(s, k));
-    out.push(settings::display_section(s, k));
-    out.push(settings::streaming_section(s, k));
-    out.extend(settings::general_section(s, k));
-    out.push(settings::about_section(s, k));
-    out
+fn scrolling_page(sections: Vec<El>) -> El {
+    col()
+        .key("viewport")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .items_center()
+        .scroll(ScrollSpec { stick_bottom: false })
+        .scroll_edge_fade(SCROLL_FADE)
+        .child(
+            col()
+                .key("content")
+                .w_full()
+                .max_w(PAGE_MAX_WIDTH)
+                .px(PAGE_GUTTER)
+                .pt(16.0)
+                .pb(24.0)
+                .gap(16.0)
+                .instant_changes()
+                .children(sections),
+        )
 }
 
 #[cfg(test)]

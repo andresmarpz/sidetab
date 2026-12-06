@@ -74,6 +74,8 @@ pub struct Settings {
     pub position: Position,
     /// Whether the Advanced disclosure stays open.
     pub advanced: bool,
+    /// Onboarding finished (or skipped because tablets were already paired).
+    pub onboarded: bool,
 }
 
 impl Default for Settings {
@@ -86,6 +88,7 @@ impl Default for Settings {
             idle_refresh: true,
             position: Position::Auto,
             advanced: false,
+            onboarded: false,
         }
     }
 }

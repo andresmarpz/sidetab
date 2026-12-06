@@ -205,3 +205,11 @@ pub fn about_section(s: &State, k: &Kit) -> El {
     }
     section(k, "about", "About", body)
 }
+
+/// The Settings page (pushed from the gear). STUB from the scaffold: the Settings worker owns it.
+pub fn page_sections(s: &State, k: &Kit) -> Vec<El> {
+    let mut out = vec![display_section(s, k), streaming_section(s, k)];
+    out.extend(general_section(s, k));
+    out.push(about_section(s, k));
+    out
+}

@@ -10,10 +10,12 @@ mod adb;
 mod engine;
 mod login;
 mod mail;
+mod nav;
 mod paths;
 mod qr;
 mod settings;
 mod state;
+mod tray;
 mod view;
 
 use std::time::{Duration, Instant};

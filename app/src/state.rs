@@ -271,6 +271,14 @@ pub struct State {
     pub rename_edit: TextEdit,
     /// The open-at-login registration; unknown until the operating system answers.
     pub login_item: Option<LoginItemStatus>,
+    /// Home or Settings (v2 navigation).
+    pub page: crate::nav::Page,
+    /// The onboarding step on screen; `None` once onboarding is done.
+    pub onboarding: Option<crate::nav::Step>,
+    /// The transport tab picked on the Connect step.
+    pub connect_via: crate::nav::ConnectVia,
+    /// The paired tablet whose "…" menu is open on Home.
+    pub tablet_menu: Option<String>,
     backend: Option<Backend>,
     configure_pending: bool,
     last_stats_at: Option<Instant>,
@@ -307,6 +315,10 @@ impl State {
             renaming: false,
             rename_edit: TextEdit::default(),
             login_item: None,
+            page: crate::nav::Page::Home,
+            onboarding: None,
+            connect_via: crate::nav::ConnectVia::Wifi,
+            tablet_menu: None,
             backend: None,
             configure_pending: false,
             last_stats_at: None,

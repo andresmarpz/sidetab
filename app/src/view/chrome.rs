@@ -14,7 +14,7 @@ pub static LOGO: Icon = Icon {
     body: r#"<rect x="3.5" y="1.5" width="9" height="13" rx="1.75" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M6.5 12H9.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#,
 };
 
-pub fn titlebar(k: &Kit, insets: ChromeInsets) -> El {
+pub fn titlebar(_s: &crate::state::State, k: &Kit, insets: ChromeInsets) -> El {
     let start = if insets.leading > 0.0 {
         insets.leading + 12.0
     } else {

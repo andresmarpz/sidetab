@@ -79,6 +79,34 @@ cat > "$contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+echo "==> Login item"
+agents="$contents/Library/LaunchAgents"
+mkdir -p "$agents"
+cat > "$agents/com.andresmarpz.sidetab.login.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.andresmarpz.sidetab.login</string>
+	<key>BundleProgram</key>
+	<string>Contents/MacOS/sidetab</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>sidetab</string>
+		<string>--login</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>com.andresmarpz.sidetab</string>
+	</array>
+</dict>
+</plist>
+PLIST
+plutil -lint "$agents/com.andresmarpz.sidetab.login.plist"
+
 echo "==> Sign"
 # A stable identity keeps macOS privacy approvals across rebuilds; ad-hoc signatures change
 # every build, so macOS treats each build as a new app. Create one with make-signing-cert.sh.

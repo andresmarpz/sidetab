@@ -104,7 +104,7 @@ chunkCount x { u32 rawLen, u32 compLen }
 u8[] data              the chunks' compressed bytes, concatenated in order
 ```
 
-Header size: `14 + 8*rectCount + 2 + 8*chunkCount`.
+Header size: `12 + 8*rectCount + 2 + 8*chunkCount`.
 
 **Rects:**
 

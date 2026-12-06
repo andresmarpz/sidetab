@@ -23,9 +23,16 @@ final class SurfaceFlingerSampler {
     private var layers: [String] = []
     private let exited = DispatchSemaphore(value: 0)
 
-    init(serial: String, interval: Double = 1.2) {
+    /// Layer names to sample (regex). Default: the tile/compositor SurfaceViews.
+    private let pattern: String
+    static let videoLayers = #"[0-9a-f]+ SurfaceView\[com\.andresmarpz\.sidetab/[^\]]+\]\(BLAST\)#[0-9]+"#
+    /// The activity window, where the tablet draws the client-side cursor.
+    static let windowLayer = #"(?<=\{)com\.andresmarpz\.sidetab/com\.andresmarpz\.sidetab\.MainActivity#[0-9]+"#
+
+    init(serial: String, interval: Double = 1.2, pattern: String = SurfaceFlingerSampler.videoLayers) {
         self.serial = serial
         self.interval = interval
+        self.pattern = pattern
     }
 
     func start() {
@@ -99,7 +106,6 @@ final class SurfaceFlingerSampler {
     private func listLayers() -> [String] {
         guard let out = adb(["shell", "dumpsys SurfaceFlinger --list"]) else { return [] }
         var names = Set<String>()
-        let pattern = #"[0-9a-f]+ SurfaceView\[com\.andresmarpz\.sidetab/[^\]]+\]\(BLAST\)#[0-9]+"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
         let range = NSRange(out.startIndex..., in: out)
         for match in regex.matches(in: out, range: range) {

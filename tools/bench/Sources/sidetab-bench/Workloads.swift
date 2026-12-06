@@ -309,6 +309,8 @@ final class WorkloadRunner {
     private var frameCount = 0
     private var savedMouseLocation: CGPoint?
     private var mouseDown = false
+    /// `cursor` workload: when each mouse move was posted (host uptime µs).
+    private(set) var cursorEventsUs: [UInt64] = []
 
     init(display: SidetabDisplay) {
         self.display = display
@@ -521,6 +523,41 @@ final class WorkloadRunner {
                         y: (startCG.y + dragRadiusY * sin(t * 2.0 * .pi * 0.65)).rounded()
                     )
                     CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+                }
+            }
+
+        case "cursor":
+            // Pointer-only motion: mouse moves over a static backdrop, no button held. Measures
+            // how long a move takes to show on the tablet (baked into the video, or drawn by
+            // the tablet when the client-side cursor is on).
+            showBackdrop()
+            savedMouseLocation = CGEvent(source: nil)?.location
+            let center = display.appKitToCG(NSPoint(x: frame.midX, y: frame.midY))
+            let radiusX = Double(frame.width) * 0.4
+            let radiusY = Double(frame.height) * 0.4
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self] in
+                guard let self else { return }
+                let start = CACurrentMediaTime()
+                onMotionStart?()
+                self.start60HzTimer { [weak self] in
+                    guard let self else { return }
+                    let t = CACurrentMediaTime() - start
+                    if !midCapDone && t >= durationSec * 0.5 {
+                        midCapDone = true
+                        onScreencapMid?()
+                    }
+                    if t >= durationSec {
+                        self.stopTimer()
+                        self.releaseCGMouse(at: center)
+                        onFinished(t)
+                        return
+                    }
+                    let pt = CGPoint(
+                        x: (center.x + radiusX * sin(t * 2.0 * .pi * 0.4)).rounded(),
+                        y: (center.y + radiusY * sin(t * 2.0 * .pi * 0.65)).rounded()
+                    )
+                    CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
+                    self.cursorEventsUs.append(nowUptimeUs())
                 }
             }
 

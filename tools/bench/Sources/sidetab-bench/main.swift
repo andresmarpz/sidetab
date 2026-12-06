@@ -46,7 +46,7 @@ func parseCLI() -> CLIOptions {
         case "--help", "-h":
             print("""
             Usage: sidetab-bench [options]
-              --workload drag|scroll|full|cgdrag|transitions|crispness  (default: drag)
+              --workload drag|scroll|full|cgdrag|cursor|transitions|crispness  (default: drag)
               --duration <sec>        Workload duration in seconds (default: 15)
               --serial <adb-serial>   Android adb serial (default: DEVICE_SERIAL)
               --socket <path>         Engine telemetry.sock path
@@ -117,6 +117,8 @@ if opts.workload == "crispness" {
 
 let telemetry = TelemetryClient(socketPath: opts.socketPath, saveRaw: opts.saveTracePath != nil)
 let sfSampler = opts.surfaceFlinger ? SurfaceFlingerSampler(serial: opts.serial) : nil
+let windowSampler = opts.surfaceFlinger && opts.workload == "cursor"
+    ? SurfaceFlingerSampler(serial: opts.serial, pattern: SurfaceFlingerSampler.windowLayer) : nil
 do {
     try telemetry.connect()
 } catch {
@@ -144,6 +146,7 @@ DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
         }
 
         sfSampler?.start()
+        windowSampler?.start()
         runner.startWorkload(
             opts.workload,
             durationSec: opts.duration,
@@ -154,6 +157,7 @@ DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
         ) { activeSec in
             let windowEndUs = nowUptimeUs()
             sfSampler?.stop()
+            windowSampler?.stop()
             // Wait 400ms for in-flight PRESENTED acks to return, then run a final idle sync
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                 telemetry.sendCommand("sync")
@@ -166,7 +170,15 @@ DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                         sfRows: sfSampler?.snapshot().rows ?? []
                     )
                     if let sfSampler { fputs("SurfaceFlinger rows sampled: \(sfSampler.snapshot().rows.count)\n", stderr) }
+                    if let windowSampler { fputs("SurfaceFlinger window rows sampled: \(windowSampler.snapshot().rows.count)\n", stderr) }
                     print(summary.formatReport(workload: opts.workload, durationSec: measuredMotionSec))
+                    if opts.workload == "cursor" {
+                        print(telemetry.cursorReport(
+                            eventsUs: runner.cursorEventsUs.filter { $0 >= windowStartUs },
+                            videoSF: sfSampler?.snapshot().rows ?? [],
+                            windowSF: windowSampler?.snapshot().rows ?? []
+                        ))
+                    }
 
                     if let tracePath = opts.saveTracePath {
                         try? telemetry.writeRawTrace(to: tracePath)

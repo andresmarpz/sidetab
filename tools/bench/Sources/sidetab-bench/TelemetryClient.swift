@@ -128,6 +128,8 @@ final class TelemetryClient {
     private var pings: [PingEvent] = []
     private var drops: [DropEvent] = []
     private var caps: [UInt64: CapEvent] = [:]
+    /// Client-side cursor draws reported by the tablet: host sample time, tablet draw time.
+    private var cursorDraws: [(sampleUs: UInt64, tabDrawUs: UInt64)] = []
 
     init(socketPath: String, saveRaw: Bool = false) {
         self.socketPath = socketPath
@@ -205,6 +207,7 @@ final class TelemetryClient {
         pings.removeAll()
         drops.removeAll()
         caps.removeAll()
+        cursorDraws.removeAll()
         lock.unlock()
     }
 
@@ -358,6 +361,8 @@ final class TelemetryClient {
         case "cap":
             let ev = CapEvent(ptsUs: u64("ptsUs"), dispUs: u64("dispUs"), cbUs: u64("cbUs"))
             caps[ev.ptsUs] = ev
+        case "curp":
+            cursorDraws.append((sampleUs: u64("sampleUs"), tabDrawUs: u64("tabDrawUs")))
         case "drop":
             drops.append(DropEvent(tsUs: u64("tsUs"), pts: u64("pts"), reason: str("reason")))
         default:
@@ -739,5 +744,96 @@ struct BenchSummary {
         lines.append("Incomplete sets: inWindow=\(incompletePresented) tabDelta=\(tabletIncDelta) | Keyframes: \(keyframesTotal) (\(kfStr.isEmpty ? "none" : kfStr))")
         lines.append(String(format: "Stills during motion: %d batches, %d rects, %.1f KB (%.2f MB wire)", stillBatches, stillRects, Double(stillBytes) / 1024.0, Double(stillWireBytes) / 1_000_000.0))
         return lines.joined(separator: "\n")
+    }
+}
+
+extension TelemetryClient {
+    /// Pointer latency for the `cursor` workload: from each posted mouse move (host clock) to
+    /// the tablet showing it. With the cursor in the video, that is the first captured frame
+    /// composited after the move, to its present fence. With the client-side cursor, it is the
+    /// first cursor position sampled after the move, to the tablet's draw and (when sampled) the
+    /// activity window's present fence.
+    func cursorReport(eventsUs: [UInt64], videoSF: [SurfaceFlingerSampler.Row], windowSF: [SurfaceFlingerSampler.Row]) -> String {
+        lock.lock()
+        let curSyncs = syncs
+        let curPresents = presents
+        let curCaps = caps
+        let draws = cursorDraws
+        lock.unlock()
+
+        let valid = curSyncs.filter { $0.rttUs > 0 && $0.rttUs < 500_000 }.sorted { $0.rttUs < $1.rttUs }
+        let best = Array(valid.prefix(max(1, min(6, valid.count))))
+        guard !best.isEmpty, !eventsUs.isEmpty else { return "Cursor latency: no data" }
+        let offsets = best.map(\.offsetUs).sorted()
+        let offsetUs = offsets[offsets.count / 2]
+        func hostUs(_ tabletUs: Double) -> Double { tabletUs - offsetUs }
+
+        func firstIndex<T>(_ array: [T], atLeast value: Int64, key: (T) -> Int64) -> Int {
+            var l = 0, h = array.count
+            while l < h { let m = (l + h) / 2; if key(array[m]) < value { l = m + 1 } else { h = m } }
+            return l
+        }
+        /// Present fence of the first buffer whose desired time is at or after `tabletUs`.
+        func fence(_ rows: [SurfaceFlingerSampler.Row], tabletUs: UInt64, within: Int64) -> Double? {
+            let start = Int64(tabletUs) * 1000
+            let i = firstIndex(rows, atLeast: start) { $0.desiredNs }
+            guard i < rows.count, rows[i].desiredNs - start <= within else { return nil }
+            return Double(rows[i].actualNs) / 1000
+        }
+        func line(_ name: String, _ values: [Double]) -> String {
+            guard !values.isEmpty else { return "  \(name): no samples" }
+            let v = values.sorted()
+            func q(_ p: Double) -> Double { v[min(v.count - 1, Int(Double(v.count - 1) * p))] }
+            return String(format: "  %@ p50=%5.1f p95=%5.1f p99=%5.1f max=%5.1f ms (n=%d)", name, q(0.5), q(0.95), q(0.99), v.last!, v.count)
+        }
+
+        var out = ["Cursor latency (mouse move posted -> shown on the tablet):"]
+        if !draws.isEmpty {
+            let sorted = draws.sorted { $0.sampleUs < $1.sampleUs }
+            let windowRows = windowSF.sorted { $0.desiredNs < $1.desiredNs }
+            var toDraw: [Double] = []
+            var toScan: [Double] = []
+            for ev in eventsUs {
+                let i = firstIndex(sorted, atLeast: Int64(ev)) { Int64($0.sampleUs) }
+                guard i < sorted.count, sorted[i].sampleUs - ev < 200_000 else { continue }
+                toDraw.append((hostUs(Double(sorted[i].tabDrawUs)) - Double(ev)) / 1000)
+                if let f = fence(windowRows, tabletUs: sorted[i].tabDrawUs, within: 60_000_000) {
+                    toScan.append((hostUs(f) - Double(ev)) / 1000)
+                }
+            }
+            out.append("  mode: client-side cursor (\(draws.count) draws reported)")
+            out.append(line("move -> tablet draw  ", toDraw))
+            out.append(line("move -> scan-out (SF)", toScan))
+        } else {
+            // Video: captured frames sorted by display time, those that were presented.
+            let presentedAt = Dictionary(curPresents.filter { !$0.late }.map { ($0.pts, $0.tabPresentUs) }, uniquingKeysWith: { a, _ in a })
+            let frames = curCaps.values.filter { $0.dispUs > 0 && presentedAt[$0.ptsUs] != nil }.sorted { $0.dispUs < $1.dispUs }
+            let videoRows = videoSF.sorted { $0.desiredNs < $1.desiredNs }
+            var toPresent: [Double] = []
+            var toScan: [Double] = []
+            for ev in eventsUs {
+                let i = firstIndex(frames, atLeast: Int64(ev)) { Int64($0.dispUs) }
+                guard i < frames.count, frames[i].dispUs - ev < 200_000, let release = presentedAt[frames[i].ptsUs] else { continue }
+                toPresent.append((hostUs(Double(release)) - Double(ev)) / 1000)
+                // The compositor presents at the swap with desired = swap time, so the first
+                // video buffer at or after the release is this frame's.
+                // The compositor stamps a buffer just before its swap and reports the time after
+                // it, so this frame's buffer is the latest one desired in [release - 8 ms, release].
+                let lo = Int64(release) * 1000 - 8_000_000
+                var j = firstIndex(videoRows, atLeast: lo) { $0.desiredNs }
+                var match: Int64?
+                while j < videoRows.count, videoRows[j].desiredNs <= Int64(release) * 1000 + 200_000 {
+                    match = videoRows[j].actualNs
+                    j += 1
+                }
+                if let f = match.map({ Double($0) / 1000 }) {
+                    toScan.append((hostUs(f) - Double(ev)) / 1000)
+                }
+            }
+            out.append("  mode: cursor in the video")
+            out.append(line("move -> tablet present", toPresent))
+            out.append(line("move -> scan-out (SF) ", toScan))
+        }
+        return out.joined(separator: "\n")
     }
 }

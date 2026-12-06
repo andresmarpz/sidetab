@@ -333,6 +333,7 @@ final class Session {
     private var untiledInFlight = 0
 
     private var lastBuffer: CVPixelBuffer?
+    private var lastNativeBuffer: CVPixelBuffer?
     private var lastPTS = CMTime.invalid
     private var lastCapUs: UInt64 = 0
     private var lastScPtsUs: UInt64 = 0
@@ -814,6 +815,7 @@ final class Session {
         needsPrime = false
         client.onPresented = nil
         lastBuffer = nil
+        lastNativeBuffer = nil
         lastPTS = .invalid
         deferredFramePending = false
         pendingDirtyMask = 0
@@ -1392,6 +1394,7 @@ final class Session {
         tileStaleMask = 0
         needsPrime = false
         lastBuffer = nil
+        lastNativeBuffer = nil
         lastPTS = .invalid
         stillSent = false
         idleRetries = 0
@@ -1556,6 +1559,9 @@ final class Session {
         scaledInFlight += 1
         lastScaledSubmitRung = rung
         lastFrameRep = .scaled(rung: rung)
+        if !prime {
+            lastNativeBuffer = nil
+        }
         if keyframe {
             scaledNeedsKey = false
             markScaledKeyframe(at: now)
@@ -1896,7 +1902,6 @@ final class Session {
         guard !stopped, let cutter else { return }
         let now = CACurrentMediaTime()
         let encStartUs = hostUptimeMicros()
-        recordDirtyBlocks(dirty, unknown: unknownDirty, now: now)
         let dirtyMask = cutter.mask(forDirtyRects: unknownDirty ? [] : dirty)
         lastBuffer = buffer
         lastPTS = pts
@@ -1907,6 +1912,7 @@ final class Session {
         }
         let backlog = client.backlog()
         if backlog.frames > 2 || backlog.bytes > 1_500_000 {
+            recordDirtyBlocks(dirty, unknown: unknownDirty, now: now)
             skippedFrames += 1
             if let telemetry, telemetry.isActive {
                 telemetry.emitLine("{\"t\":\"skip\",\"tsUs\":\(encStartUs),\"reason\":\"backlog\",\"count\":1,\"blFrames\":\(backlog.frames),\"blBytes\":\(backlog.bytes),\"pendingSets\":\(pendingSets.count)}")
@@ -1919,6 +1925,7 @@ final class Session {
         }
         dropStalledSets()
         if tabletBehind(.tiles) {
+            recordDirtyBlocks(dirty, unknown: unknownDirty, now: now)
             skippedFrames += 1
             if let telemetry, telemetry.isActive {
                 telemetry.emitLine("{\"t\":\"skip\",\"tsUs\":\(encStartUs),\"reason\":\"tabletBehind\",\"count\":1,\"blFrames\":\(backlog.frames),\"blBytes\":\(backlog.bytes),\"pendingSets\":\(unackedSets.count)}")
@@ -1930,6 +1937,7 @@ final class Session {
             return
         }
         if pendingSets.count >= 2 {
+            recordDirtyBlocks(dirty, unknown: unknownDirty, now: now)
             skippedFrames += 1
             if let telemetry, telemetry.isActive {
                 telemetry.emitLine("{\"t\":\"skip\",\"tsUs\":\(encStartUs),\"reason\":\"pendingSets\",\"count\":1,\"blFrames\":\(backlog.frames),\"blBytes\":\(backlog.bytes),\"pendingSets\":\(pendingSets.count)}")
@@ -1949,7 +1957,44 @@ final class Session {
             reason = "periodic"
         }
         let staleMask = hybridPlan != nil ? tileStaleMask : 0
-        let mask = force ? cutter.fullMask : (dirtyMask | pendingDirtyMask | refreshMask | staleMask)
+        let requiredMask = force ? cutter.fullMask : (pendingDirtyMask | refreshMask | staleMask)
+        let candidateMask = force ? cutter.fullMask : (dirtyMask | requiredMask)
+        guard let cutResult = cutter.cut(buffer, mask: candidateMask, previous: lastNativeBuffer, requiredMask: requiredMask) else {
+            recordDirtyBlocks(dirty, unknown: unknownDirty, now: now)
+            nativeNeedsKey = true
+            nativeKeyReason = "cutFailed"
+            pendingDirtyMask |= candidateMask
+            deferredFramePending = true
+            deferredRep = .tiles
+            scheduleCongestionRetry()
+            return
+        }
+        let cutDoneUs = hostUptimeMicros()
+        let mask = cutResult.mask
+        if mask == 0 {
+            return
+        }
+        if mask == cutter.fullMask {
+            recordDirtyBlocks(dirty, unknown: unknownDirty, now: now)
+        } else {
+            let changedRects = (0..<cutter.tileCount)
+                .filter { mask & (1 << $0) != 0 }
+                .map { cutter.rect(forTile: $0) }
+            if unknownDirty || dirty.isEmpty {
+                recordDirtyBlocks(changedRects, unknown: false, now: now)
+            } else {
+                var clipped: [CGRect] = []
+                for d in dirty {
+                    for tileRect in changedRects {
+                        let inter = d.intersection(tileRect)
+                        if !inter.isNull && !inter.isEmpty {
+                            clipped.append(inter)
+                        }
+                    }
+                }
+                recordDirtyBlocks(clipped.isEmpty ? changedRects : clipped, unknown: false, now: now)
+            }
+        }
         var keyMask = refreshMask
         if hybridPlan != nil {
             ensureTileKeyframeTimes(count: cutter.tileCount)
@@ -1966,7 +2011,7 @@ final class Session {
         frameSequence &+= 1
         scheduleIdleRefresh()
         let dirtyForSet = (pendingDirtyBlocks?.isEmpty == false) ? pendingDirtyBlocks : nil
-        guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: force, keyMask: keyMask, highQuality: false, mask: mask, dirtyBlocks: dirtyForSet, scPtsUs: scPtsUs, capUs: capUs, encStartUs: encStartUs, keyReason: reason, cls: cls) else {
+        guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: force, keyMask: keyMask, highQuality: false, mask: mask, dirtyBlocks: dirtyForSet, scPtsUs: scPtsUs, capUs: capUs, encStartUs: encStartUs, keyReason: reason, cls: cls, precut: (cutResult.copies, cutDoneUs)) else {
             nativeNeedsKey = true
             nativeKeyReason = "cutFailed"
             pendingDirtyMask |= mask
@@ -1975,6 +2020,7 @@ final class Session {
             scheduleCongestionRetry()
             return
         }
+        lastNativeBuffer = buffer
         if dirtyForSet != nil {
             pendingDirtyBlocks = stillTracker?.emptyMask()
         }
@@ -2074,14 +2120,25 @@ final class Session {
         capUs: UInt64,
         encStartUs: UInt64,
         keyReason: String?,
-        cls: Int = 3
+        cls: Int = 3,
+        precut: (copies: [(index: Int, buffer: CVPixelBuffer)], cutDoneUs: UInt64)? = nil
     ) -> Bool {
         guard let cutter, tileEncoders.count == cutter.tileCount,
               tileEncodeQueues.count == cutter.tileCount else { return false }
-        guard let copies = cutter.cut(buffer, mask: mask), copies.count == mask.nonzeroBitCount else {
-            return false
+        let copies: [(index: Int, buffer: CVPixelBuffer)]
+        let cutDoneUs: UInt64
+        if let precut {
+            copies = precut.copies
+            cutDoneUs = precut.cutDoneUs
+        } else {
+            guard let cutResult = cutter.cut(buffer, mask: mask),
+                  cutResult.copies.count == mask.nonzeroBitCount else {
+                return false
+            }
+            copies = cutResult.copies
+            cutDoneUs = hostUptimeMicros()
         }
-        let cutDoneUs = hostUptimeMicros()
+        guard copies.count == mask.nonzeroBitCount else { return false }
         pendingSets.append(PendingSet(kind: .tiles, ptsMicros: ptsMicros, mask: mask, keyframe: keyframe, started: CACurrentMediaTime(), scPtsUs: scPtsUs, capUs: capUs, encStartUs: encStartUs, cutDoneUs: cutDoneUs, keyReason: keyReason, dirtyBlocks: dirtyBlocks, cls: cls))
         if keyframe { lastNativeKeyAt = CACurrentMediaTime() }
         let cancelFlag = encodeCancelFlag
@@ -2169,6 +2226,7 @@ final class Session {
         if droppedNative {
             nativeNeedsKey = true
             nativeKeyReason = "drop"
+            lastNativeBuffer = nil
         }
         if droppedScaled {
             scaledNeedsKey = true
@@ -2356,6 +2414,7 @@ final class Session {
             deferredFramePending = false
             pendingDirtyMask = 0
             lastFrameRep = .tiles
+            lastNativeBuffer = buffer
             if hybridPlan != nil {
                 tileStaleMask = 0
             }
@@ -2587,6 +2646,7 @@ final class Session {
         pendingDirtyMask = 0
         deferredFramePending = false
         lastBuffer = nil
+        lastNativeBuffer = nil
         lastPTS = .invalid
         stillSent = false
         idleRetries = 0
@@ -2692,6 +2752,7 @@ final class Session {
             deferredFramePending = false
             pendingDirtyMask = 0
             lastFrameRep = .tiles
+            lastNativeBuffer = buffer
             if hybridPlan != nil {
                 tileStaleMask = 0
             }

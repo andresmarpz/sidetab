@@ -117,6 +117,8 @@ struct LatestFrameSlot {
     generation: u64,
     frame: Option<CapturedFrame>,
     coalesced_skipped: u32,
+    /// When the frame currently in `frame` was captured (for the `slot` / `set.e2e` stages).
+    captured_at: Option<Instant>,
 }
 
 struct PendingSet {
@@ -124,6 +126,7 @@ struct PendingSet {
     mask: u8,
     keyframe: bool,
     started: Instant,
+    captured_at: Option<Instant>,
     dirty_blocks: Option<BlockMask>,
     tiles: BTreeMap<usize, (Vec<u8>, bool)>,
 }
@@ -367,6 +370,8 @@ struct SessionWorker {
 
     last_surface: Option<FrameSurface>,
     last_pts_micros: Option<u64>,
+    /// Capture instant of the frame being dispatched right now (consumed by `dispatch_tiles`).
+    current_captured_at: Option<Instant>,
     last_submitted_pts_micros: u64,
     frame_sequence: u64,
     idle_sent: bool,
@@ -430,6 +435,7 @@ impl SessionWorker {
                 generation: 0,
                 frame: None,
                 coalesced_skipped: 0,
+                captured_at: None,
             })),
             capture: None,
             encoders: None,
@@ -448,6 +454,7 @@ impl SessionWorker {
             untiled_encode_starts: HashMap::new(),
             last_surface: None,
             last_pts_micros: None,
+            current_captured_at: None,
             last_submitted_pts_micros: 0,
             frame_sequence: 0,
             idle_sent: false,
@@ -818,7 +825,9 @@ impl SessionWorker {
             .spawn(move || {
                 while !stop_clone.load(Ordering::Relaxed) {
                     while let Ok(req) = still_req_rx.try_recv() {
+                        let still_start = Instant::now();
                         let res = source.capture_still(req.stream_width, req.stream_height);
+                        crate::perf::since("cap.still", still_start);
                         let _ = req.reply.send(res);
                     }
                     match source.next_frame(20) {
@@ -829,6 +838,7 @@ impl SessionWorker {
                                 if slot.generation != generation {
                                     break;
                                 }
+                                slot.captured_at = Some(Instant::now());
                                 if let Some(mut existing) = slot.frame.take() {
                                     slot.coalesced_skipped += 1;
                                     let unknown = existing.unknown_dirty
@@ -1012,13 +1022,17 @@ impl SessionWorker {
     }
 
     fn drain_latest_frame(&mut self) {
-        let (frame, dropped) = {
+        let (frame, dropped, captured_at) = {
             let mut slot = self.latest_slot.lock().unwrap_or_else(|e| e.into_inner());
             let f = slot.frame.take();
             let d = slot.coalesced_skipped;
             slot.coalesced_skipped = 0;
-            (f, d)
+            (f, d, slot.captured_at.take())
         };
+        if let (Some(_), Some(at)) = (frame.as_ref(), captured_at) {
+            crate::perf::since("slot", at);
+            self.current_captured_at = Some(at);
+        }
         self.skipped_frames += dropped;
         let Some(frame) = frame else {
             return;
@@ -1191,6 +1205,7 @@ impl SessionWorker {
             mask,
             keyframe,
             started: Instant::now(),
+            captured_at: self.current_captured_at.take(),
             dirty_blocks,
             tiles: BTreeMap::new(),
         });
@@ -1289,7 +1304,12 @@ impl SessionWorker {
         self.has_sent_video_frame = true;
         self.frames_sent += 1;
         self.bytes_sent += bytes + extra;
-        self.encode_ms_total += set.started.elapsed().as_secs_f64() * 1000.0;
+        let set_ms = set.started.elapsed().as_secs_f64() * 1000.0;
+        crate::perf::record_ms("set.encode", set_ms);
+        if let Some(at) = set.captured_at {
+            crate::perf::since("set.e2e", at);
+        }
+        self.encode_ms_total += set_ms;
         self.encode_count += 1;
     }
 
@@ -1818,6 +1838,16 @@ impl SessionWorker {
         let ping_ts = self.client.now_micros().to_be_bytes().to_vec();
         self.client.send(msg::HOST_PING, ping_ts);
 
+        if let Some(line) = crate::perf::drain_line() {
+            slog!(
+                "[perf] fps={} skipped={} inflight={} {}",
+                self.frames_sent,
+                self.skipped_frames,
+                self.pending_sets.len(),
+                line
+            );
+        }
+
         let encode_ms = if self.encode_count > 0 {
             self.encode_ms_total / self.encode_count as f64
         } else {
@@ -1912,6 +1942,7 @@ fn spawn_encoder_thread(
     let handle = thread::Builder::new()
         .name(format!("encoder-{}", tile_index))
         .spawn(move || {
+            crate::perf::set_thread_tile(tile_index);
             #[cfg(windows)]
             let encoder_res = factory.create_encoder(config, d3d_device);
             #[cfg(not(windows))]
@@ -1929,7 +1960,8 @@ fn spawn_encoder_thread(
             };
 
             while let Ok(job) = job_rx.recv() {
-                match encoder.encode(
+                let encode_start = Instant::now();
+                let result = encoder.encode(
                     &job.surface,
                     job.stream_width,
                     job.stream_height,
@@ -1937,7 +1969,9 @@ fn spawn_encoder_thread(
                     job.pts_micros,
                     job.force_keyframe,
                     job.high_quality,
-                ) {
+                );
+                crate::perf::record_tile("total", encode_start.elapsed());
+                match result {
                     Ok(Some(sample)) => {
                         let cmd = if tiled {
                             SessionCmd::TileEncoded {

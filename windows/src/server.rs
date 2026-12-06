@@ -585,6 +585,7 @@ fn run_encrypted_writer(
                 tiles,
                 est_bytes,
             } => {
+                let write_start = std::time::Instant::now();
                 let res = (|| -> Result<(), String> {
                     if let Some(d) = dirty.as_deref() {
                         write_one(msg::DIRTY, d)?;
@@ -594,6 +595,7 @@ fn run_encrypted_writer(
                     }
                     Ok(())
                 })();
+                crate::perf::since("send.write", write_start);
                 conn.pending_bytes.fetch_sub(est_bytes, Ordering::Relaxed);
                 conn.pending_frames.fetch_sub(1, Ordering::Relaxed);
                 if res.is_err() {

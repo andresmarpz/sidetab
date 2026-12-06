@@ -34,6 +34,7 @@ use windows::Win32::System::StationsAndDesktops::{
 
 use crate::color::resize_bgra;
 use crate::cursor::{composite_cursor_bgra, CursorShape, CursorShapeKind, CursorState};
+use crate::perf;
 use crate::platform::{BgraImage, CaptureSource, CapturedFrame, FrameSurface, GpuBgraFrame};
 use crate::slog;
 use crate::tiles::DirtyRect;
@@ -104,7 +105,13 @@ impl DxgiCapture {
 
         try_attach_input_desktop();
 
-        let (_adapter, output1) = find_output_by_name(&self.device_name)?;
+        let (adapter, output1) = find_output_by_name(&self.device_name)?;
+        let adapter_name = unsafe { adapter.GetDesc1() }
+            .map(|d| {
+                let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+                String::from_utf16_lossy(&d.Description[..end])
+            })
+            .unwrap_or_default();
         let duplication = unsafe {
             if let Ok(output5) = output1.cast::<IDXGIOutput5>() {
                 let formats = [DXGI_FORMAT_B8G8R8A8_UNORM];
@@ -152,8 +159,9 @@ impl DxgiCapture {
         self.duplication = Some(duplication);
         self.logged_access_lost = false;
         slog!(
-            "[capture] DXGI duplication active on {} ({}x{} -> stream {}x{})",
+            "[capture] DXGI duplication active on {} via '{}' ({}x{} -> stream {}x{})",
             self.device_name,
+            adapter_name,
             self.capture_width,
             self.capture_height,
             self.stream_width,
@@ -414,7 +422,12 @@ impl CaptureSource for DxgiCapture {
         let dupl = self.duplication.as_ref().unwrap().clone();
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
+        let acquire_start = Instant::now();
         let acquire_res = unsafe { dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource) };
+        if acquire_res.is_ok() {
+            perf::since("cap.acquire", acquire_start);
+        }
+        let copy_start = Instant::now();
 
         if let Err(err) = acquire_res {
             let code = err.code();
@@ -461,8 +474,11 @@ impl CaptureSource for DxgiCapture {
         if !self.has_desktop_frame || (!had_image && cursor_dirty.is_empty()) {
             return Ok(None);
         }
+        perf::since("cap.copy", copy_start);
 
+        let cursor_start = Instant::now();
         self.composite_cursor_onto_gpu()?;
+        perf::since("cap.cursor", cursor_start);
 
         let mut scaled_dirty = Vec::new();
         let unknown_dirty = first_frame || (had_image && raw_dirty.is_empty());

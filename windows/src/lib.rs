@@ -9,6 +9,7 @@ pub mod h264;
 pub mod identity;
 pub mod input_math;
 pub mod log;
+pub mod perf;
 pub mod platform;
 pub mod server;
 pub mod session;

@@ -12,6 +12,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use windows::core::{Interface, GUID, VARIANT};
 use windows::Win32::Foundation::RECT;
@@ -60,6 +61,7 @@ use windows::Win32::System::Com::{
 
 use crate::color::{bgra_region_to_nv12, bgra_to_nv12, resize_bgra};
 use crate::h264::AnnexBNormalizer;
+use crate::perf;
 use crate::platform::{EncodedSample, EncoderConfig, FrameSurface, GpuBgraFrame, VideoEncoder};
 use crate::slog;
 
@@ -868,9 +870,11 @@ impl VideoEncoder for MfH264Encoder {
         force_keyframe: bool,
         high_quality: bool,
     ) -> Result<Option<EncodedSample>, String> {
+        let vp_start = Instant::now();
         let sample =
             self.build_input_sample(surface, stream_width, stream_height, crop, pts_micros)?;
         self.apply_per_frame_codec_api(force_keyframe, high_quality);
+        perf::record_tile("vp", vp_start.elapsed());
 
         if self.is_async {
             let gen = self
@@ -880,6 +884,7 @@ impl VideoEncoder for MfH264Encoder {
                 .clone();
 
             // Wait until the async MFT asks for input (draining any pending output along the way).
+            let wait_start = Instant::now();
             while self.pending_need_input == 0 {
                 let ev = unsafe { gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)) }
                     .map_err(|e| format!("async MFT GetEvent failed: {}", e))?;
@@ -891,7 +896,9 @@ impl VideoEncoder for MfH264Encoder {
                     let _ = self.pull_one_output(pts_micros)?;
                 }
             }
+            perf::record_tile("wait_in", wait_start.elapsed());
             self.pending_need_input -= 1;
+            let mft_start = Instant::now();
             unsafe { self.transform.ProcessInput(self.input_stream_id, &sample, 0) }
                 .map_err(|e| format!("async ProcessInput failed: {}", e))?;
 
@@ -905,18 +912,22 @@ impl VideoEncoder for MfH264Encoder {
                     self.pending_need_input += 1;
                 } else if et == METransformHaveOutput.0 as u32 {
                     if let Some(out) = self.pull_one_output(pts_micros)? {
+                        perf::record_tile("mft", mft_start.elapsed());
                         return Ok(Some(out));
                     }
                 }
             }
+            perf::record_tile("mft_noout", mft_start.elapsed());
             Ok(None)
         } else {
+            let mft_start = Instant::now();
             unsafe { self.transform.ProcessInput(self.input_stream_id, &sample, 0) }
                 .map_err(|e| format!("ProcessInput failed: {}", e))?;
             let mut latest = None;
             while let Some(out) = self.pull_one_output(pts_micros)? {
                 latest = Some(out);
             }
+            perf::record_tile("mft", mft_start.elapsed());
             Ok(latest)
         }
     }

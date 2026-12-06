@@ -110,6 +110,7 @@ TELEMETRY = 0x8A
 CURSOR_SHAPE = 0x8B
 CURSOR_POS = 0x8C
 SCALED_FRAME = 0x8D
+REGION = 0x8E
 HOST_HELLO = 0x90
 PAIR_RESULT = 0x91
 HOST_CONFIRM = 0x92
@@ -1106,6 +1107,78 @@ def validate_block_rect(x, y, w, h, stream_w, stream_h, label):
     return None
 
 
+def parse_region_payload(payload, canvas_w, canvas_h, max_raw):
+    """Validates a REGION 0x8E payload (docs/protocol.md, "Lossless regions")."""
+    if len(payload) < 12:
+        raise ValueError("header shorter than 12 bytes")
+    pts, flags, codec, rect_count = struct.unpack(">QBBH", payload[:12])
+    if codec not in (0, 1, 2):
+        raise ValueError("unknown codec %d" % codec)
+    if not 1 <= rect_count <= 2048:
+        raise ValueError("rectCount %d out of range" % rect_count)
+    offset = 12
+    if len(payload) < offset + rect_count * 8 + 2:
+        raise ValueError("truncated rect table")
+    rects = []
+    for _ in range(rect_count):
+        rects.append(struct.unpack(">HHHH", payload[offset:offset + 8]))
+        offset += 8
+    (chunk_count,) = struct.unpack(">H", payload[offset:offset + 2])
+    offset += 2
+    if not 1 <= chunk_count <= 64:
+        raise ValueError("chunkCount %d out of range" % chunk_count)
+    if len(payload) < offset + chunk_count * 8:
+        raise ValueError("truncated chunk table")
+    chunks = []
+    for _ in range(chunk_count):
+        raw_len, comp_len = struct.unpack(">II", payload[offset:offset + 8])
+        offset += 8
+        if raw_len > 1048576:
+            raise ValueError("chunk rawLen %d over 1 MiB" % raw_len)
+        chunks.append((raw_len, comp_len))
+    data_len = len(payload) - offset
+    if sum(comp for _, comp in chunks) != data_len:
+        raise ValueError("sum compLen %d != %d data bytes" % (
+            sum(comp for _, comp in chunks), data_len))
+    pixel_bytes = sum(w * h * 3 for _, _, w, h in rects)
+    raw_total = sum(raw for raw, _ in chunks)
+    if raw_total != pixel_bytes:
+        raise ValueError("sum rawLen %d != %d pixel bytes" % (raw_total, pixel_bytes))
+    if raw_total > max_raw:
+        raise ValueError("sum rawLen %d over maxRawBytes %d" % (raw_total, max_raw))
+    if codec == 0:
+        for raw_len, comp_len in chunks:
+            if raw_len != comp_len:
+                raise ValueError("raw chunk compLen %d != rawLen %d" % (comp_len, raw_len))
+
+    blocks_x = (canvas_w + BLOCK_SIZE - 1) // BLOCK_SIZE
+    blocks_y = (canvas_h + BLOCK_SIZE - 1) // BLOCK_SIZE
+    covered = set()
+    for x, y, rw, rh in rects:
+        if rw < 1 or rh < 1:
+            raise ValueError("rect %d,%d,%d,%d has zero size" % (x, y, rw, rh))
+        if x % BLOCK_SIZE or y % BLOCK_SIZE:
+            raise ValueError("rect %d,%d is not block aligned" % (x, y))
+        if x + rw > canvas_w or y + rh > canvas_h:
+            raise ValueError("rect %d,%d,%d,%d is outside the canvas" % (x, y, rw, rh))
+        if x + rw != canvas_w and rw % BLOCK_SIZE:
+            raise ValueError("rect width %d is not a block multiple" % rw)
+        if y + rh != canvas_h and rh % BLOCK_SIZE:
+            raise ValueError("rect height %d is not a block multiple" % rh)
+        c0, r0 = x // BLOCK_SIZE, y // BLOCK_SIZE
+        c1 = (x + rw + BLOCK_SIZE - 1) // BLOCK_SIZE
+        r1 = (y + rh + BLOCK_SIZE - 1) // BLOCK_SIZE
+        for row in range(r0, r1):
+            for col in range(c0, c1):
+                index = row * blocks_x + col
+                if index in covered:
+                    raise ValueError("overlapping rects")
+                covered.add(index)
+    return {"pts": pts, "flags": flags, "codec": codec, "rects": rects,
+            "chunks": chunks, "rawBytes": raw_total, "covered": covered,
+            "blocks": blocks_x * blocks_y}
+
+
 def parse_png_dimensions(data):
     if len(data) < 33 or not data.startswith(PNG_SIG):
         return None
@@ -1249,7 +1322,7 @@ def composite_overlay(base_png, out_png, stream_w, stream_h, block_owner, still_
     return None
 
 
-def make_hello(name, w, h, modes_json, stills, active, hybrid=False):
+def make_hello(name, w, h, modes_json, stills, active, hybrid=False, regions=False):
     hello = {
         "protocol": PROTOCOL,
         "device": name,
@@ -1265,6 +1338,8 @@ def make_hello(name, w, h, modes_json, stills, active, hybrid=False):
         hello["stills"] = ["png"]
     if hybrid:
         hello["hybrid"] = {"scaled": HYBRID_SCALED, "adaptive": True}
+    if regions:
+        hello["regions"] = {"codecs": ["raw"], "maxRawBytes": w * h * 3}
     # Like the current tablet: ask for the client-side cursor. A host that doesn't draw it
     # (the Windows engine) must ignore the key and keep the pointer in the video.
     hello["cursor"] = ["png"]
@@ -1548,6 +1623,8 @@ def main():
     ap.add_argument("--png", default=os.path.join(default_tmp, "sidetab-probe.png"))
     ap.add_argument("--video-png", default=None, help="optional path to save un-composited video PNG")
     ap.add_argument("--stills", action="store_true", help='send "stills":["png"] in HELLO and validate/composite stills')
+    ap.add_argument("--regions", action="store_true",
+                    help='offer lossless regions (raw codec) with hybrid and validate REGION stream')
     ap.add_argument("--tap", default=None, help="x,y normalized: send a tap after 1s")
     ap.add_argument("--no-acks", action="store_true",
                     help="never send PRESENTED_ACK even when CONFIG has \"acks\": true (an older tablet)")
@@ -1557,6 +1634,8 @@ def main():
     ap.add_argument("--expect-configs", type=int, default=1,
                     help="minimum number of CONFIG messages expected")
     a = ap.parse_args()
+    if a.regions:
+        a.hybrid = True
     if a.size is None:
         a.size = "2400x1600" if a.hybrid else "1920x1200"
 
@@ -1583,8 +1662,9 @@ def main():
 
     initial_active = not (a.standby or a.activate_after is not None)
     conn.send(HELLO, make_hello(a.name, w, h, a.modes, a.stills, active=initial_active,
-                                hybrid=a.hybrid))
-    print("sent HELLO protocol=3 active=%s hybrid=%s" % (initial_active, a.hybrid), flush=True)
+                                hybrid=a.hybrid, regions=a.regions))
+    print("sent HELLO protocol=3 active=%s hybrid=%s regions=%s" % (
+        initial_active, a.hybrid, a.regions), flush=True)
     if a.hybrid and abs(3 / 2 - w / h) / (w / h) > 0.01:
         print("note: the hybrid ladder is 3:2; a host may reject it for a %dx%d canvas" % (w, h), flush=True)
     if a.hybrid and a.keyframe_request_at is not None:
@@ -1621,8 +1701,16 @@ def main():
     kr_scaled_at = None
     kr_scaled_next = False
     kr_scaled_ok = None
+    regions_active = False
+    regions_codec = None
+    region_msgs = 0
+    region_bytes = 0
+    region_refresh_count = 0
+    first_region_checked = False
+    kr_region_sent_at = None
+    kr_region_satisfied_ms = None
 
-    def ack(pts, scaled=False):
+    def ack(pts, scaled=False, region=False):
         nonlocal acks_sent, presented_sent
         unacked[:] = [entry for entry in unacked if entry[0] != pts]
         if acks_on and not a.no_acks:
@@ -1632,7 +1720,7 @@ def main():
                 conn.send(PRESENTED_ACK, struct.pack(">Q", pts))
             acks_sent += 1
         if not presented_sent:
-            flags = 0x20 if scaled else 0
+            flags = 0x40 if region else (0x20 if scaled else 0)
             conn.send(PRESENTED, struct.pack(">QQQ6IBBBB", pts, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, flags))
             presented_sent = True
 
@@ -1827,8 +1915,14 @@ def main():
             conn.send(KEYFRAME_REQUEST, b"")
             kr_sent_at = time.time()
             print("sent KEYFRAME_REQUEST at %.2fs" % (kr_sent_at - start), flush=True)
+        if (a.regions and regions_active and is_currently_active
+                and kr_region_sent_at is None and region_msgs >= 1 and elapsed >= 1.0):
+            conn.send(KEYFRAME_REQUEST, b"\x04")
+            kr_region_sent_at = time.time()
+            print("sent KEYFRAME_REQUEST [0x04] at %.2fs" % (kr_region_sent_at - start), flush=True)
         try:
-            timeout = 0.05 if (a.keyframe_request_at is not None or elapsed >= total_duration) else 0.2
+            timeout = 0.05 if (a.keyframe_request_at is not None or kr_region_sent_at is not None
+                               or elapsed >= total_duration) else 0.2
             t, p = conn.recv(timeout=timeout)
         except socket.timeout:
             continue
@@ -1893,6 +1987,23 @@ def main():
                             hybrid_config.append((rw, rh))
             elif isinstance(config.get("hybrid"), dict):
                 fail("CONFIG has hybrid but HELLO did not offer hybrid")
+            region_config = config.get("regions")
+            regions_active = isinstance(region_config, dict)
+            regions_codec = None
+            if a.regions:
+                if not regions_active:
+                    fail("CONFIG has no regions but HELLO offered them")
+                else:
+                    regions_codec = region_config.get("codec")
+                    if regions_codec not in ("raw",):
+                        fail("CONFIG regions codec %r was not offered" % (regions_codec,))
+                    if hybrid_native is not False:
+                        fail("CONFIG hybrid.native must be false when regions run")
+                    if tiles_x * tiles_y != 1:
+                        fail("CONFIG tiles must be 1x1 when regions run")
+            elif regions_active:
+                fail("CONFIG has regions but HELLO did not offer them")
+            first_region_checked = False
             reset_overlay(stream_w, stream_h)
             first_checked = False
             config_first_set_checked = False
@@ -1941,6 +2052,49 @@ def main():
             dirty_msgs += 1
             dirty_rects_total += count
             dirty_log.append((recv_time - start, d_pts, rects))
+        elif t == REGION:
+            if not is_currently_active:
+                if not deactivated_sent:
+                    fail("received REGION while in standby")
+                continue
+            if not a.regions:
+                fail("received REGION 0x8E without --regions")
+                continue
+            if not regions_active:
+                fail("received REGION without regions in CONFIG")
+                continue
+            if config is None:
+                fail("received REGION before CONFIG")
+                continue
+            if set_pts is not None:
+                fail("REGION interleaved inside TILE set pts=%d" % set_pts)
+                continue
+            try:
+                info = parse_region_payload(p, stream_w, stream_h, w * h * 3)
+            except ValueError as exc:
+                fail("REGION: %s" % exc)
+                continue
+            pts = info["pts"]
+            note_hybrid_pts(pts, "REGION")
+            if not first_region_checked:
+                first_region_checked = True
+                if not (info["flags"] & 1):
+                    fail("first REGION after CONFIG must have the refresh flag")
+                if len(info["covered"]) != info["blocks"]:
+                    fail("first REGION refresh covers %d of %d blocks" % (
+                        len(info["covered"]), info["blocks"]))
+            if info["flags"] & 1:
+                region_refresh_count += 1
+                if len(info["covered"]) != info["blocks"]:
+                    fail("refresh REGION covers %d of %d blocks" % (
+                        len(info["covered"]), info["blocks"]))
+                if kr_region_sent_at is not None and kr_region_satisfied_ms is None:
+                    kr_region_satisfied_ms = (time.time() - kr_region_sent_at) * 1000.0
+                    print("refresh REGION after KEYFRAME_REQUEST [0x04] in %.1f ms" % (
+                        kr_region_satisfied_ms), flush=True)
+            region_msgs += 1
+            region_bytes += len(p)
+            ack(pts, region=True)
         elif t == STILL:
             if not is_currently_active:
                 if not deactivated_sent:
@@ -1948,6 +2102,9 @@ def main():
                 continue
             if not stills_offered:
                 fail("received STILL 0x84 without stills in HELLO")
+                continue
+            if regions_active:
+                fail("received STILL 0x84 while regions run")
                 continue
             if config is None:
                 fail("received STILL before CONFIG")
@@ -2240,7 +2397,21 @@ def main():
         print("hybrid: canvas=%dx%d native=%s rungs=%s prime_pts=%s scaled=%d max_unacked=%d acks=%d" % (
             stream_w, stream_h, hybrid_native, hybrid_config, prime_pts,
             scaled_frames, max_unacked, acks_sent))
-    elif a.keyframe_request_at is not None:
+    if a.regions:
+        if not regions_active:
+            fail("no regions in CONFIG")
+        if region_msgs == 0:
+            fail("no REGION 0x8E after regions CONFIG")
+        if kr_region_sent_at is None:
+            fail("could not exercise KEYFRAME_REQUEST bit 2")
+        elif kr_region_satisfied_ms is None:
+            fail("no refresh REGION after KEYFRAME_REQUEST bit 2")
+        elif kr_region_satisfied_ms > 200.0:
+            fail("refresh REGION after KEYFRAME_REQUEST took %.1f ms (> 200 ms)" % kr_region_satisfied_ms)
+        print("regions: codec=%s count=%d refresh=%d bytes=%d kr_ms=%s" % (
+            regions_codec, region_msgs, region_refresh_count, region_bytes,
+            ("%.1f" % kr_region_satisfied_ms) if kr_region_satisfied_ms is not None else "n/a"))
+    elif not a.hybrid and a.keyframe_request_at is not None:
         if kr_sent_at is None:
             fail("never reached --keyframe-request-at %.2fs" % a.keyframe_request_at)
         elif kr_satisfied_ms is None:

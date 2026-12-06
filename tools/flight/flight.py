@@ -21,10 +21,10 @@ SOCKET_PATH = os.path.expanduser("~/Library/Application Support/Sidetab/telemetr
 
 STAGES = ("capLag", "queue", "cut", "scale", "encode", "send", "wire",
           "recvSpan", "inputWait", "decode", "composite", "e2e", "glass")
-REPS = ("n", "s0", "s1", "s2")
+REPS = ("n", "s0", "s1", "s2", "r")
 VIEW_STAGES = ("capLag", "queue", "cut+scale", "encode", "send",
                "wire", "decode", "composite", "tablet wait")
-REP_COLORS = ("#31a354", "#3182bd", "#e6a817", "#d62728")
+REP_COLORS = ("#31a354", "#3182bd", "#e6a817", "#d62728", "#17becf")
 STAGE_COLORS = ("#9ecae1", "#6baed6", "#fdae6b", "#fd8d3c", "#e6550d",
                 "#756bb1", "#31a354", "#a1d99b", "#969696")
 REASON_COLORS = ("#cf222e", "#e6a817", "#6baed6", "#8250df", "#6e7781")
@@ -1119,7 +1119,7 @@ def legend_html(data):
     parts = ['<div class="legend">']
     for name, color in zip(data["stages"]["names"], STAGE_COLORS):
         parts.append('<span><i style="background:%s"></i>%s</span>' % (color, html.escape(name)))
-    for label, color in zip(("native", "s0", "s1", "s2"), REP_COLORS):
+    for label, color in zip(("native", "s0", "s1", "s2", "region"), REP_COLORS):
         parts.append('<span><i style="background:%s"></i>%s</span>' % (color, label))
     for label, color in (("unk", "#8250df"), ("full / drops", "#cf222e"),
                          ("backlog / cursor", "#0969da"), ("touch", "#1a7f37"),
@@ -1361,7 +1361,7 @@ const LANES=[
  {id:"rep",h:34},{id:"dirty",h:68},{id:"act",h:60},{id:"net",h:64}];
 const TITLES={mark:"markers & apps",fps:"presented fps",lat:"glass p50 / p95 (e2e faint)",
  stages:"stage breakdown (ms)",rep:"representation",dirty:"dirty input",act:"activity",net:"network"};
-const REP_LABELS=["n","s0","s1","s2"];
+const REP_LABELS=["n","s0","s1","s2","r"];
 const APP_COLORS=["#8250df","#1a7f37","#9a6700","#0969da","#cf222e","#6e7781"];
 const media=window.matchMedia("(prefers-color-scheme: dark)");
 let C=colors();

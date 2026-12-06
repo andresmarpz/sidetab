@@ -24,7 +24,8 @@ Line types (fields you need):
 | `cap` | ptsUs, dispUs, cbUs | SCK capture: frame pts, composite (display) time, callback time |
 | `dec` | tsUs (drain time), capUs, scPtsUs, nRects, area (sum of dirty rect areas / canvas, may exceed 1), bb (bounding box fraction), box ([x,y,w,h] or null), full (bool: a single rect ≥95% of canvas), unk (bool: SCK gave no dirty rects → unknown), p (tiles touched), a (64px-block coverage 0..1), cls (0-3), rep ("n","s0","s1","s2"), why (policy reason), blBytes, pN ([tab,enc,lat] µs predictions for native, or null), pS ([[tab,enc,lat] per rung]), wire, skips, blBad | one per policy decision (hybrid only) |
 | `switch` | tsUs, from, to, reason | representation changed (rep labels as above) |
-| `sent` | pts, scPtsUs, capUs, encStartUs, cutDoneUs, encDoneUs, sendStartUs, sendDoneUs, bytes, wireBytes, dirtyBytes, mask, key, blFrames, blBytes, rep (optional; "s0".. for scaled; native lines may have no rep, or rep "n"), scaleUs (optional) | a frame/tile set handed to the socket |
+| `sent` | pts, scPtsUs, capUs, encStartUs, cutDoneUs, encDoneUs, sendStartUs, sendDoneUs, bytes, wireBytes, dirtyBytes, mask, key, blFrames, blBytes, rep (optional; "s0".. for scaled; "r" for a lossless region; native lines may have no rep, or rep "n"), scaleUs (optional) | a frame/tile set handed to the socket |
+| `region` | pts, capUs, refresh, rects, blocksL, blocksV, blocksS, rawBytes, compBytes, diffUs, packUs, compUs, codec | one line per REGION queued (lossless region path) |
 | `pres` | pts, ackRecvUs, tabPresentUs, tabRecvFirstUs, recvSpanUs, inputWaitUs, decodeUs, presentHoldUs, inc, key, late, tilesPres, tilesExp, inFlight | tablet presented frame `pts` (tablet clock for tab* fields) |
 | `sync` | hostSendUs, tabletUs, hostRecvUs, rttUs | clock sync sample (about 1/s) |
 | `ping` | tsUs, rttMs | |
@@ -58,7 +59,7 @@ Per-frame stages (ms, null when an input is missing):
 - `recvSpan` = pres.recvSpanUs, `inputWait` = pres.inputWaitUs, `decode` = pres.decodeUs, `composite` = pres.presentHoldUs (all /1000)
 - `e2e` = map(pres.tabPresentUs) − sent.capUs
 - `glass` = map(pres.tabPresentUs) − cap.dispUs (if no cap line, null)
-- `rep` = sent.rep or "n" when missing; `bytes`, `key`, `blBytes` from sent.
+- `rep` = sent.rep or "n" when missing; `bytes`, `key`, `blBytes` from sent. For `rep:"r"`, `encode` is `packUs + compUs` (taken from the `region` line) and `decode` is the ACK's `decodeUs`.
 Discard stage values that are negative by more than 2 ms or > 5000 ms (clock glitch) by setting them null.
 
 ## CLI
@@ -89,7 +90,7 @@ then assume the last line's wall time is the file mtime and map host µs relativ
 ## `summary` output (plain text, stable format, ≤ ~60 lines)
 1. Range (wall clock), duration, files, transport/stream from latest hello.
 2. Presented fps: overall (presented frames / duration of active periods) and p50/p5 of per-second presented counts over seconds with ≥1 frame.
-3. Stage table: rows = stages above in order capLag, queue, cut, scale, encode, send, wire, recvSpan, inputWait, decode, composite, e2e, glass; columns = n, p50, p95, max — computed overall and per rep (n, s0, s1, s2) as separate column groups (or separate small tables).
+3. Stage table: rows = stages above in order capLag, queue, cut, scale, encode, send, wire, recvSpan, inputWait, decode, composite, e2e, glass; columns = n, p50, p95, max — computed overall and per rep (n, s0, s1, s2, r) as separate column groups (or separate small tables).
 4. Rep share: % of sent frames per rep. Bytes per frame p50/p95 per rep. Skips by reason, drops, keyframes by reason, stills bytes.
 5. Switches: total, per minute, count by `from→to (reason)`.
 6. **Suspicious switches**: for each `switch` whose `to` is scaled (s*), classify the context in the

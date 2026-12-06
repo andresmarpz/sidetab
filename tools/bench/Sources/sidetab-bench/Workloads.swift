@@ -262,7 +262,65 @@ final class ScrollingTextView: NSView {
     }
 }
 
-/// Full-screen 60 Hz animation stressing all 4 tiles simultaneously.
+/// Long code lines moving sideways at a constant speed, for the horizontal COPY workload. Every row
+/// moves by the same offset, so the frame is a pure horizontal shift of the previous one.
+final class HorizontalScrollingTextView: NSView {
+    var scrollOffset: CGFloat = 0
+    override var isOpaque: Bool { true }
+
+    private let mono = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+    private let colors: [NSColor] = [
+        .white,
+        NSColor(calibratedRed: 0.45, green: 0.85, blue: 1.0, alpha: 1),
+        NSColor(calibratedRed: 0.65, green: 0.95, blue: 0.55, alpha: 1),
+        NSColor(calibratedRed: 1.0, green: 0.78, blue: 0.40, alpha: 1),
+    ]
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor(calibratedRed: 0.08, green: 0.09, blue: 0.11, alpha: 1).setFill()
+        bounds.fill()
+
+        let rowH: CGFloat = 22
+        let rows = Int(ceil(bounds.height / rowH)) + 1
+        for row in 0..<rows {
+            let y = bounds.height - CGFloat(row) * rowH + 3
+            if row % 2 == 0 {
+                NSColor(calibratedWhite: 1.0, alpha: 0.03).setFill()
+                NSRect(x: 0, y: y - 3, width: bounds.width, height: rowH).fill()
+            }
+            let color = colors[row % colors.count]
+            (HorizontalScrollingTextView.line(row) as NSString).draw(
+                at: NSPoint(x: 16 - scrollOffset, y: y),
+                withAttributes: [.font: mono, .foregroundColor: color]
+            )
+        }
+
+        // Bottom scrollbar: the thumb position follows the offset, so it moves horizontally too.
+        let track = NSRect(x: 16, y: 8, width: bounds.width - 32, height: 8)
+        NSColor(calibratedWhite: 0.25, alpha: 1).setFill()
+        NSBezierPath(roundedRect: track, xRadius: 4, yRadius: 4).fill()
+        let span = CGFloat(HorizontalScrollingTextView.lineWidth)
+        let thumbWidth = max(120, track.width * track.width / span)
+        let travel = track.width - thumbWidth
+        let fraction = min(1.0, scrollOffset / max(1, span - track.width))
+        NSColor(calibratedWhite: 0.6, alpha: 1).setFill()
+        NSBezierPath(
+            roundedRect: NSRect(x: track.minX + travel * fraction, y: track.minY, width: thumbWidth, height: track.height),
+            xRadius: 4,
+            yRadius: 4
+        ).fill()
+    }
+
+    /// One long line per row, about 9,000 px wide, unique per row so no shift matches by accident.
+    static func line(_ row: Int) -> String {
+        (0..<70).map { token in
+            "t\(row)_\(token)·render(pass: \(token * 37 % 97), mask: 0x\(String(token * 13 % 255, radix: 16)))"
+        }.joined(separator: " ")
+    }
+
+    static let lineWidth = 9000
+}
+
 final class FullAreaAnimView: NSView {
     var phase: Double = 0
     var frameNumber: Int = 0
@@ -575,6 +633,41 @@ final class WorkloadRunner {
                 }
                 self.frameCount += 1
                 view.scrollOffset = CGFloat(t * 360.0)
+                view.needsDisplay = true
+            }
+
+        case "hscroll":
+            let startedAt = CACurrentMediaTime()
+            onMotionStart?()
+            let insetRect = frame.insetBy(dx: 60, dy: 40)
+            let win = BenchPanel(
+                contentRect: insetRect,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            win.isReleasedWhenClosed = false
+            win.level = .statusBar
+            win.hidesOnDeactivate = false
+            let view = HorizontalScrollingTextView(frame: NSRect(origin: .zero, size: insetRect.size))
+            win.contentView = view
+            win.orderFrontRegardless()
+            self.activeWindow = win
+
+            start60HzTimer { [weak self] in
+                guard let self else { return }
+                let t = CACurrentMediaTime() - startedAt
+                if !midCapDone && t >= durationSec * 0.5 {
+                    midCapDone = true
+                    onScreencapMid?()
+                }
+                if t >= durationSec {
+                    self.stopTimer()
+                    onFinished(t)
+                    return
+                }
+                self.frameCount += 1
+                view.scrollOffset = CGFloat(t * 140.0)
                 view.needsDisplay = true
             }
 

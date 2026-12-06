@@ -76,6 +76,14 @@ struct PresEvent {
     let inFlight: Int
 }
 
+struct RegionEvent {
+    let pts: UInt64
+    let copies: Int
+    let copyPixels: Int
+    let compBytes: Int
+    let detected: Bool
+}
+
 struct StillEvent {
     let tsUs: UInt64
     let pts: UInt64
@@ -135,6 +143,7 @@ final class TelemetryClient {
     private var sents: [SentEvent] = []
     private var presents: [PresEvent] = []
     private var stills: [StillEvent] = []
+    private var regions: [RegionEvent] = []
     private var skips: [SkipEvent] = []
     private var keyframes: [KeyframeEvent] = []
     private var pings: [PingEvent] = []
@@ -344,6 +353,14 @@ final class TelemetryClient {
                 tilesExp: int("tilesExp"),
                 inFlight: int("inFlight")
             ))
+        case "region":
+            regions.append(RegionEvent(
+                pts: u64("pts"),
+                copies: int("copies"),
+                copyPixels: int("copyPx"),
+                compBytes: int("compBytes"),
+                detected: obj["copies"] != nil
+            ))
         case "still":
             stills.append(StillEvent(
                 tsUs: u64("tsUs"),
@@ -404,6 +421,7 @@ final class TelemetryClient {
         let curSents = sents
         let curPresents = presents
         let curStills = stills
+        let curRegions = regions
         let curSkips = skips
         let curKeyframes = keyframes
         let curPings = pings
@@ -715,6 +733,15 @@ final class TelemetryClient {
             }
         }
 
+        let windowRegions = curRegions.filter { $0.pts >= windowStartUs && $0.pts <= windowEndUs }
+        let regionStats = RegionStats(
+            messages: windowRegions.count,
+            copyMessages: windowRegions.filter { $0.detected && $0.copies > 0 }.count,
+            copies: windowRegions.reduce(0) { $0 + $1.copies },
+            copyPixels: DistStats(windowRegions.filter { $0.detected }.map { Double($0.copyPixels) }),
+            compBytes: DistStats(windowRegions.map { Double($0.compBytes) })
+        )
+
         return BenchSummary(
             hello: curHello,
             syncSamples: validSyncs.count,
@@ -757,6 +784,7 @@ final class TelemetryClient {
             tabletIncDelta: tabIncDelta,
             keyframesTotal: windowKeyframes.count,
             keyframesByReason: kfByReason,
+            regions: regionStats,
             stillBatches: windowStills.count,
             stillRects: stillRects,
             stillBytes: stillBytes,
@@ -830,6 +858,15 @@ struct RepStats {
     let hold: DistStats
 }
 
+/// Lossless REGION traffic in the window, including the COPY ops of spec 04 when present.
+struct RegionStats {
+    let messages: Int
+    let copyMessages: Int
+    let copies: Int
+    let copyPixels: DistStats
+    let compBytes: DistStats
+}
+
 struct BenchSummary {
     let hello: TelemetryHello?
     let syncSamples: Int
@@ -872,6 +909,7 @@ struct BenchSummary {
     let tabletIncDelta: Int
     let keyframesTotal: Int
     let keyframesByReason: [String: Int]
+    let regions: RegionStats
     let stillBatches: Int
     let stillRects: Int
     let stillBytes: Int
@@ -936,6 +974,19 @@ struct BenchSummary {
         lines.append("Skips: \(skipTotal) (\(skipsStr.isEmpty ? "none" : skipsStr)) | Drops: host=\(hostDrops) tabDelta=\(tabletDropDelta) late=\(lateDrops)")
         lines.append("Incomplete sets: inWindow=\(incompletePresented) tabDelta=\(tabletIncDelta) | Keyframes: \(keyframesTotal) (\(kfStr.isEmpty ? "none" : kfStr))")
         lines.append(String(format: "Stills during motion: %d batches, %d rects, %.1f KB (%.2f MB wire)", stillBatches, stillRects, Double(stillBytes) / 1024.0, Double(stillWireBytes) / 1_000_000.0))
+
+        if regions.messages > 0 {
+            let perSecond = durationSec > 0 ? Double(regions.copies) / durationSec : 0
+            var text = String(
+                format: "REGIONs: %d messages (%d with copies, %.1f copies/s, %d copies) | copyPx p50=%.0f | compBytes p50=%.0f p95=%.0f",
+                regions.messages, regions.copyMessages, perSecond, regions.copies,
+                regions.copyPixels.p50, regions.compBytes.p50, regions.compBytes.p95
+            )
+            if regions.copyMessages == 0 {
+                text += " | no copies: detection did not fire"
+            }
+            lines.append(text)
+        }
 
         if !reps.isEmpty {
             let totalRepFrames = reps.reduce(0) { $0 + $1.frames }

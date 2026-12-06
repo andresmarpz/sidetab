@@ -35,7 +35,7 @@ SYNC_PAD_US = 120_000_000
 DIRTY_LIMIT = 30000
 
 KEEP_TYPES = ("hello", "app", "dec", "sync", "ping", "skip", "drop",
-              "keyframe", "still", "switch", "cur", "touch")
+              "keyframe", "still", "region", "switch", "cur", "touch")
 
 STAGE_INDEX = {name: index for index, name in enumerate(STAGES)}
 
@@ -377,7 +377,7 @@ def event_host_time(obj, kind):
         return (send + recv) / 2.0 if is_number(send) and is_number(recv) else None
     if kind == "cap":
         return obj.get("ptsUs")
-    if kind in ("sent", "pres"):
+    if kind in ("sent", "pres", "region"):
         return obj.get("pts")
     return obj.get("tsUs")
 
@@ -738,6 +738,9 @@ def event_wall(clock, item):
     if isinstance(item, dict):
         wall = item.get("wallMs")
         moment = item.get("tsUs")
+        if moment is None:
+            # `region` lines carry the REGION pts instead of tsUs.
+            moment = item.get("pts")
     else:
         wall = getattr(item, "wallMs", None)
         moment = item.tsUs
@@ -810,6 +813,19 @@ def summary_lines(rec):
     stills = [s for s in events["still"] if in_range(s)]
     out.append("stills: %d, %s" % (len(stills),
                                    human_size(sum(s.get("bytes") or 0 for s in stills))))
+
+    regions = [r for r in events["region"] if in_range(r)]
+    copied = [r for r in regions if "copies" in r]
+    if copied:
+        seconds = max(1e-6, span / 1000.0)
+        ops = sum(r.get("copies") or 0 for r in copied)
+        pixels = stats([r.get("copyPx") or 0 for r in copied])
+        comp = stats([r.get("compBytes") or 0 for r in regions])
+        out.append("region copies: %.1f copies/s, %d messages, %.1f%% of REGIONs, "
+                   "copyPx p50 %d, REGION compBytes p50/p95 %.0f/%.0fB"
+                   % (ops / seconds, len(copied), 100.0 * len(copied) / max(1, len(regions)),
+                      pixels["p50"] if pixels else 0,
+                      comp["p50"] if comp else 0, comp["p95"] if comp else 0))
     out.append("")
 
     switches = [s for s in events["switch"] if in_range(s)]

@@ -258,6 +258,9 @@ hardware decoder, no stills, no settle sets. A tablet offers it in HELLO:
 "regions":{"codecs":["zstd","lz4","raw"],"maxRawBytes":11520000}
 ```
 
+A tablet that offers COPY ops (spec 04) adds `"copy":1` (the feature version) to `regions`; it
+omits the key when the debug extra `--ez regioncopy false` is present.
+
 - `codecs`: the decoders it has, in preference order. `raw` exists for tests and the probe.
 - `maxRawBytes`: `canvasW * canvasH * 3`.
 - The host runs regions only when HELLO has `regions` with a codec it knows, a hybrid plan exists,
@@ -271,37 +274,66 @@ CONFIG then carries:
 "regions":{"codec":"zstd"}
 ```
 
-A tablet that receives `regions` without offering it, or a codec it did not list, closes the connection.
+`"copy":true` is added when the tablet offered `copy >= 1`, the engine was not started with
+`--no-region-copy`, `SIDETAB_REGION_COPY` is not `0` and regions run:
+
+```json
+"regions":{"codec":"zstd","copy":true}
+```
+
+A missing `copy` key means false: the spec 01 layout and rules apply unchanged. A tablet that receives
+`copy:true` without offering it closes the connection, and the same holds for a codec it did not list.
+A tablet that negotiated copy and then receives a REGION with the copy bit set uses the layout below.
 
 **REGION `0x8E`** (host → tablet):
 
 ```
 u64 ptsMicros          same clock and monotonic sequence as video pts
 u8  flags              bit 0 = refresh (every block of the canvas is in this message)
+                       bit 1 = copies present (only when copy is negotiated, never with bit 0)
 u8  codec              0 = raw, 1 = zstd, 2 = lz4 (raw LZ4 block, no frame header)
-u16 rectCount          1..2048
+[if bit 1] u16 copyCount           1..64
+[if bit 1] copyCount x { u16 sx, u16 sy, u16 dx, u16 dy, u16 w, u16 h }
+u16 rectCount          0..2048 (0 only with bit 1)
 rectCount x { u16 x, u16 y, u16 w, u16 h }
-u16 chunkCount         1..64
+u16 chunkCount         0..64 (0 iff rectCount == 0)
 chunkCount x { u32 rawLen, u32 compLen }
 u8[] data              the chunks' compressed bytes, concatenated in order
 ```
 
-- The header is `12 + 8*rectCount + 2 + 8*chunkCount` bytes, big-endian.
-- Rects are block-aligned exactly like STILL/DIRTY: `x % 64 == 0`, `y % 64 == 0`; `w % 64 == 0` unless
-  `x + w == canvasW`; `h % 64 == 0` unless `y + h == canvasH`. They are inside the canvas and must not
-  overlap. Their order defines the pixel order below.
+- The header is `12 + (bit 1 ? 2 + 12*copyCount : 0) + 8*rectCount + 2 + 8*chunkCount` bytes, big-endian.
+- The copies move pixels the tablet already has; the rects are the residual. Within one REGION, copies
+  apply first, then the rects' pixels, and both follow the rules below.
+- Without `copy` negotiated the host never sets bit 1 and the old rules below apply unchanged; a receiver
+  that sees bit 1 without negotiating it rejects the message (the layout differs, so "ignore unknown
+  bits" cannot apply).
+
+- Rects follow spec 01's x rules: `x % 64 == 0`; `w % 64 == 0` unless `x + w == canvasW`. Without copy
+  they also keep `y % 64 == 0` and `h % 64 == 0` unless `y + h == canvasH`. With copy negotiated y and h
+  are free (`h >= 1`): a rect is row-precise and "fine". Rects are inside the canvas and must not overlap:
+  without copy the block grid is marked (as before), with copy the segment grid (pixel row × 64 px block
+  column) is marked, and a rect that hits a marked segment is rejected. An aligned rect is just a fine rect
+  that covers whole blocks. Their order defines the pixel order below.
+- Copies: `w, h >= 1`, source `(sx, sy, w, h)` and destination `(dx, dy, w, h)` inside the canvas, no
+  alignment requirement. **Snapshot semantics**: every copy reads the canvas as it was before this
+  message's first copy. Destinations are pairwise non-overlapping (receivers check all pairs); sources may
+  overlap anything, including destinations. `(dx, dy)` is the destination's top-left, not the shift.
+  A refresh REGION never carries copies, and bit 0 with bit 1 together is invalid.
 - The decompressed chunks concatenated are the pixels of every rect in order: each rect row-major, top row
   first, 3 bytes per pixel, R, G, B (sRGB, alpha dropped). `Σ rawLen == Σ w*h*3`.
 - Each chunk is independent: zstd = one complete frame, lz4 = one LZ4 block, raw = the bytes
   (`compLen == rawLen`). Chunk boundaries are arbitrary byte offsets. Hosts cut at 262,144 raw bytes;
-  receivers accept `rawLen <= 1,048,576`. `Σ compLen == data.length`.
-- A receiver rejects a short or inconsistent header, a rect rule failure, `Σ rawLen > maxRawBytes`, or a
-  chunk that fails to decode, logs `ignored REGION: <reason>`, requests a refresh and keeps the connection.
+  receivers accept `rawLen <= 1,048,576`. `Σ compLen == data.length`. A copy-only REGION has
+  `rectCount 0` and `chunkCount 0`.
+- A receiver rejects a short or inconsistent header, a rect or copy rule failure, `Σ rawLen > maxRawBytes`,
+  or a chunk that fails to decode, logs `ignored REGION: <reason>`, requests a refresh and keeps the
+  connection.
 - REGION, SCALED_FRAME and DIRTY share one ordered queue and pts are strictly increasing across REGION and
   SCALED_FRAME. When one capture produces both, the REGION carries pts P and the video frame `P + 1`.
   No DIRTY precedes a REGION: a REGION settles its blocks immediately.
 - Refresh REGIONs are one rect per 64 px block row and cover the whole canvas. They are exempt from the
   update budget and are sent at pipeline start, on a display mode change, and on KEYFRAME_REQUEST bit 2.
+  Settle REGIONs and refresh REGIONs never carry copies or fine rects.
 
 **Pacing:** the tablet sends the usual 16-byte PRESENTED_ACK after showing a REGION, with the REGION pts.
 Unacknowledged REGIONs and scaled frames both count toward the 3-set single-stream limit. PRESENTED flags
@@ -312,7 +344,18 @@ An empty payload still means bits 0|1 and never requests regions.
 
 **Telemetry:** each REGION queued produces a `region` flight line (`refresh`, `rects`, `blocksL`,
 `blocksV`, `blocksS`, `rawBytes`, `compBytes`, `diffUs`, `packUs`, `compUs`, `codec`), and its `sent`
-line uses `rep:"r"`.
+line uses `rep:"r"`. When copy is negotiated every REGION whose frame ran detection adds `copies`
+(the copy ops in the message), `copyPx` (Σ w*h), `shift` (`[dx,dy]` of the accepted shift, or `null`),
+`detectUs`, `verifies` (candidates verified per pixel) and `segs` (changed segments left after the
+copy). A frame with too little change to detect carries none of them.
+
+**Copy detection (host).** A full-page scroll, a horizontal scroll or a window move re-sends every block
+it touches. With copy negotiated the host instead detects that the changed content is the reference
+shifted by `(dx, dy)`, verifies the candidate per pixel, sends a COPY for the matched segments and only
+the residual (newly exposed rows, scrollbar, shadows) as fine rects. The host guarantees that a copy's
+source and destination touch only region-owned blocks (never video-owned ones) and that a fine rect
+covers region-owned blocks only; video-owned blocks keep whole-block rects. The tablet applies the copies
+to the still texture and settles their destination rects as REGION rects do.
 
 **Tablet side.** The tablet offers `regions` only when all of these hold: it offers `hybrid`, its native
 decoder library (`android/regions-rs`) loaded, the `regionsDisabled` pref is false, and the debug extra
@@ -419,7 +462,7 @@ If stdin reaches EOF, the engine shuts down cleanly: it removes the display, clo
 - `idleRefresh`: bool, default true. Turns the idle high-quality keyframe on or off.
 - `lossless`: bool, default true. Turns lossless stills on or off (see "Lossless stills").
 - `dynamicResolution`: bool, default true. Turns the hybrid scaled stream on or off. A change rebuilds the pipeline, like `prefer`. The engine option `--no-dynamic-resolution` turns it off for a whole run.
-- `regions`: bool, default true. Turns the exact lossless region path on or off (see "Lossless regions"). A change rebuilds the pipeline. It needs `lossless` and `dynamicResolution` on; otherwise the engine logs why and uses the old path. The engine option `--no-regions` forces it off for a whole run.
+- `regions`: bool, default true. Turns the exact lossless region path on or off (see "Lossless regions"). A change rebuilds the pipeline. It needs `lossless` and `dynamicResolution` on; otherwise the engine logs why and uses the old path. The engine option `--no-regions` forces it off for a whole run, and `--no-region-copy` (or `SIDETAB_REGION_COPY=0`) keeps the region path but without COPY ops, for A/B benchmarks. There is no setting for copy in this version.
 - `position` is one of:
   - `"auto"`: leave the placement to macOS, which remembers it per display serial number. This is the default.
   - `"left"`: put the display to the left of the leftmost display, top-aligned with the main display.

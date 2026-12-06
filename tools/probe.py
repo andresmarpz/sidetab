@@ -1107,16 +1107,60 @@ def validate_block_rect(x, y, w, h, stream_w, stream_h, label):
     return None
 
 
-def parse_region_payload(payload, canvas_w, canvas_h, max_raw):
-    """Validates a REGION 0x8E payload (docs/protocol.md, "Lossless regions")."""
+MAX_COPIES = 64
+
+
+def parse_region_payload(payload, canvas_w, canvas_h, max_raw, copy_enabled=False):
+    """Validates a REGION 0x8E payload (docs/protocol.md, "Lossless regions").
+
+    With copy negotiated the layout carries copy ops and the rects keep only the x rules
+    (docs/specs/04-region-copy.md §4).
+    """
     if len(payload) < 12:
         raise ValueError("header shorter than 12 bytes")
-    pts, flags, codec, rect_count = struct.unpack(">QBBH", payload[:12])
+    pts, flags, codec = struct.unpack(">QBB", payload[:10])
+    has_copies = bool(flags & 2)
+    if has_copies and not copy_enabled:
+        raise ValueError("copies without the copy layout negotiated")
+    if has_copies and flags & 1:
+        raise ValueError("a refresh REGION carries copies")
     if codec not in (0, 1, 2):
         raise ValueError("unknown codec %d" % codec)
-    if not 1 <= rect_count <= 2048:
+    offset = 10
+    copies = []
+    if has_copies:
+        if len(payload) < offset + 2:
+            raise ValueError("truncated copy table")
+        (copy_count,) = struct.unpack(">H", payload[offset:offset + 2])
+        offset += 2
+        if not 1 <= copy_count <= MAX_COPIES:
+            raise ValueError("copyCount %d out of range" % copy_count)
+        if len(payload) < offset + copy_count * 12:
+            raise ValueError("truncated copy table")
+        for _ in range(copy_count):
+            copies.append(struct.unpack(">HHHHHH", payload[offset:offset + 12]))
+            offset += 12
+        for sx, sy, dx, dy, cw, ch in copies:
+            if cw < 1 or ch < 1:
+                raise ValueError("copy %d,%d has zero size" % (sx, sy))
+            if sx + cw > canvas_w or sy + ch > canvas_h:
+                raise ValueError("copy source %d,%d,%d,%d is outside the canvas" % (sx, sy, cw, ch))
+            if dx + cw > canvas_w or dy + ch > canvas_h:
+                raise ValueError("copy destination %d,%d,%d,%d is outside the canvas" % (dx, dy, cw, ch))
+        for i in range(len(copies)):
+            for j in range(i + 1, len(copies)):
+                _, _, ax, ay, aw, ah = copies[i]
+                _, _, bx, by, bw, bh = copies[j]
+                if ax < bx + bw and bx < ax + aw and ay < by + bh and by < ay + ah:
+                    raise ValueError("overlapping copy destinations")
+    if len(payload) < offset + 2:
+        raise ValueError("truncated rect table")
+    (rect_count,) = struct.unpack(">H", payload[offset:offset + 2])
+    offset += 2
+    if rect_count > 2048:
         raise ValueError("rectCount %d out of range" % rect_count)
-    offset = 12
+    if rect_count == 0 and not has_copies:
+        raise ValueError("rectCount 0 without copies")
     if len(payload) < offset + rect_count * 8 + 2:
         raise ValueError("truncated rect table")
     rects = []
@@ -1125,7 +1169,10 @@ def parse_region_payload(payload, canvas_w, canvas_h, max_raw):
         offset += 8
     (chunk_count,) = struct.unpack(">H", payload[offset:offset + 2])
     offset += 2
-    if not 1 <= chunk_count <= 64:
+    if rect_count == 0:
+        if chunk_count != 0:
+            raise ValueError("chunkCount %d on a copy-only REGION" % chunk_count)
+    elif not 1 <= chunk_count <= 64:
         raise ValueError("chunkCount %d out of range" % chunk_count)
     if len(payload) < offset + chunk_count * 8:
         raise ValueError("truncated chunk table")
@@ -1154,27 +1201,48 @@ def parse_region_payload(payload, canvas_w, canvas_h, max_raw):
     blocks_x = (canvas_w + BLOCK_SIZE - 1) // BLOCK_SIZE
     blocks_y = (canvas_h + BLOCK_SIZE - 1) // BLOCK_SIZE
     covered = set()
-    for x, y, rw, rh in rects:
-        if rw < 1 or rh < 1:
-            raise ValueError("rect %d,%d,%d,%d has zero size" % (x, y, rw, rh))
-        if x % BLOCK_SIZE or y % BLOCK_SIZE:
-            raise ValueError("rect %d,%d is not block aligned" % (x, y))
-        if x + rw > canvas_w or y + rh > canvas_h:
-            raise ValueError("rect %d,%d,%d,%d is outside the canvas" % (x, y, rw, rh))
-        if x + rw != canvas_w and rw % BLOCK_SIZE:
-            raise ValueError("rect width %d is not a block multiple" % rw)
-        if y + rh != canvas_h and rh % BLOCK_SIZE:
-            raise ValueError("rect height %d is not a block multiple" % rh)
-        c0, r0 = x // BLOCK_SIZE, y // BLOCK_SIZE
-        c1 = (x + rw + BLOCK_SIZE - 1) // BLOCK_SIZE
-        r1 = (y + rh + BLOCK_SIZE - 1) // BLOCK_SIZE
-        for row in range(r0, r1):
-            for col in range(c0, c1):
-                index = row * blocks_x + col
-                if index in covered:
-                    raise ValueError("overlapping rects")
-                covered.add(index)
-    return {"pts": pts, "flags": flags, "codec": codec, "rects": rects,
+    if copy_enabled:
+        segments = set()
+        for x, y, rw, rh in rects:
+            if rw < 1 or rh < 1:
+                raise ValueError("rect %d,%d,%d,%d has zero size" % (x, y, rw, rh))
+            if x % BLOCK_SIZE:
+                raise ValueError("rect x %d is not block aligned" % x)
+            if x + rw > canvas_w or y + rh > canvas_h:
+                raise ValueError("rect %d,%d,%d,%d is outside the canvas" % (x, y, rw, rh))
+            if x + rw != canvas_w and rw % BLOCK_SIZE:
+                raise ValueError("rect width %d is not a block multiple" % rw)
+            c0 = x // BLOCK_SIZE
+            c1 = (x + rw + BLOCK_SIZE - 1) // BLOCK_SIZE
+            for row in range(y, y + rh):
+                for col in range(c0, c1):
+                    segment = row * blocks_x + col
+                    if segment in segments:
+                        raise ValueError("overlapping rects")
+                    segments.add(segment)
+                    covered.add((row // BLOCK_SIZE) * blocks_x + col)
+    else:
+        for x, y, rw, rh in rects:
+            if rw < 1 or rh < 1:
+                raise ValueError("rect %d,%d,%d,%d has zero size" % (x, y, rw, rh))
+            if x % BLOCK_SIZE or y % BLOCK_SIZE:
+                raise ValueError("rect %d,%d is not block aligned" % (x, y))
+            if x + rw > canvas_w or y + rh > canvas_h:
+                raise ValueError("rect %d,%d,%d,%d is outside the canvas" % (x, y, rw, rh))
+            if x + rw != canvas_w and rw % BLOCK_SIZE:
+                raise ValueError("rect width %d is not a block multiple" % rw)
+            if y + rh != canvas_h and rh % BLOCK_SIZE:
+                raise ValueError("rect height %d is not a block multiple" % rh)
+            c0, r0 = x // BLOCK_SIZE, y // BLOCK_SIZE
+            c1 = (x + rw + BLOCK_SIZE - 1) // BLOCK_SIZE
+            r1 = (y + rh + BLOCK_SIZE - 1) // BLOCK_SIZE
+            for row in range(r0, r1):
+                for col in range(c0, c1):
+                    index = row * blocks_x + col
+                    if index in covered:
+                        raise ValueError("overlapping rects")
+                    covered.add(index)
+    return {"pts": pts, "flags": flags, "codec": codec, "copies": copies, "rects": rects,
             "chunks": chunks, "rawBytes": raw_total, "covered": covered,
             "blocks": blocks_x * blocks_y}
 
@@ -1322,7 +1390,7 @@ def composite_overlay(base_png, out_png, stream_w, stream_h, block_owner, still_
     return None
 
 
-def make_hello(name, w, h, modes_json, stills, active, hybrid=False, regions=False):
+def make_hello(name, w, h, modes_json, stills, active, hybrid=False, regions=False, copy=False):
     hello = {
         "protocol": PROTOCOL,
         "device": name,
@@ -1340,6 +1408,8 @@ def make_hello(name, w, h, modes_json, stills, active, hybrid=False, regions=Fal
         hello["hybrid"] = {"scaled": HYBRID_SCALED, "adaptive": True}
     if regions:
         hello["regions"] = {"codecs": ["raw"], "maxRawBytes": w * h * 3}
+        if copy:
+            hello["regions"]["copy"] = 1
     # Like the current tablet: ask for the client-side cursor. A host that doesn't draw it
     # (the Windows engine) must ignore the key and keep the pointer in the video.
     hello["cursor"] = ["png"]
@@ -1625,6 +1695,8 @@ def main():
     ap.add_argument("--stills", action="store_true", help='send "stills":["png"] in HELLO and validate/composite stills')
     ap.add_argument("--regions", action="store_true",
                     help='offer lossless regions (raw codec) with hybrid and validate REGION stream')
+    ap.add_argument("--copy", action="store_true",
+                    help='offer region COPY ops (implies --regions) and validate the copy layout')
     ap.add_argument("--tap", default=None, help="x,y normalized: send a tap after 1s")
     ap.add_argument("--no-acks", action="store_true",
                     help="never send PRESENTED_ACK even when CONFIG has \"acks\": true (an older tablet)")
@@ -1634,6 +1706,8 @@ def main():
     ap.add_argument("--expect-configs", type=int, default=1,
                     help="minimum number of CONFIG messages expected")
     a = ap.parse_args()
+    if a.copy:
+        a.regions = True
     if a.regions:
         a.hybrid = True
     if a.size is None:
@@ -1662,7 +1736,7 @@ def main():
 
     initial_active = not (a.standby or a.activate_after is not None)
     conn.send(HELLO, make_hello(a.name, w, h, a.modes, a.stills, active=initial_active,
-                                hybrid=a.hybrid, regions=a.regions))
+                                hybrid=a.hybrid, regions=a.regions, copy=a.copy))
     print("sent HELLO protocol=3 active=%s hybrid=%s regions=%s" % (
         initial_active, a.hybrid, a.regions), flush=True)
     if a.hybrid and abs(3 / 2 - w / h) / (w / h) > 0.01:
@@ -1703,9 +1777,13 @@ def main():
     kr_scaled_ok = None
     regions_active = False
     regions_codec = None
+    regions_copy = False
     region_msgs = 0
     region_bytes = 0
     region_refresh_count = 0
+    region_copy_msgs = 0
+    region_copy_ops = 0
+    region_copy_px = 0
     first_region_checked = False
     kr_region_sent_at = None
     kr_region_satisfied_ms = None
@@ -1990,6 +2068,7 @@ def main():
             region_config = config.get("regions")
             regions_active = isinstance(region_config, dict)
             regions_codec = None
+            regions_copy = False
             if a.regions:
                 if not regions_active:
                     fail("CONFIG has no regions but HELLO offered them")
@@ -1997,6 +2076,12 @@ def main():
                     regions_codec = region_config.get("codec")
                     if regions_codec not in ("raw",):
                         fail("CONFIG regions codec %r was not offered" % (regions_codec,))
+                    regions_copy = region_config.get("copy") is True
+                    if a.copy and not regions_copy:
+                        fail("CONFIG regions.copy is missing though HELLO offered copy")
+                    if not a.copy and "copy" in region_config:
+                        fail("CONFIG regions.copy %r but HELLO did not offer copy" % (
+                            region_config.get("copy"),))
                     if hybrid_native is not False:
                         fail("CONFIG hybrid.native must be false when regions run")
                     if tiles_x * tiles_y != 1:
@@ -2070,7 +2155,8 @@ def main():
                 fail("REGION interleaved inside TILE set pts=%d" % set_pts)
                 continue
             try:
-                info = parse_region_payload(p, stream_w, stream_h, w * h * 3)
+                info = parse_region_payload(p, stream_w, stream_h, w * h * 3,
+                                            copy_enabled=regions_copy)
             except ValueError as exc:
                 fail("REGION: %s" % exc)
                 continue
@@ -2092,6 +2178,10 @@ def main():
                     kr_region_satisfied_ms = (time.time() - kr_region_sent_at) * 1000.0
                     print("refresh REGION after KEYFRAME_REQUEST [0x04] in %.1f ms" % (
                         kr_region_satisfied_ms), flush=True)
+            if info["copies"]:
+                region_copy_msgs += 1
+                region_copy_ops += len(info["copies"])
+                region_copy_px += sum(cw * ch for _, _, _, _, cw, ch in info["copies"])
             region_msgs += 1
             region_bytes += len(p)
             ack(pts, region=True)
@@ -2411,6 +2501,11 @@ def main():
         print("regions: codec=%s count=%d refresh=%d bytes=%d kr_ms=%s" % (
             regions_codec, region_msgs, region_refresh_count, region_bytes,
             ("%.1f" % kr_region_satisfied_ms) if kr_region_satisfied_ms is not None else "n/a"))
+        if a.copy:
+            print("region copies: msgs=%d ops=%d px=%d" % (
+                region_copy_msgs, region_copy_ops, region_copy_px))
+            if region_copy_msgs == 0:
+                print("region copies: no REGION carried a copy in this run (content may not scroll)")
     elif not a.hybrid and a.keyframe_request_at is not None:
         if kr_sent_at is None:
             fail("never reached --keyframe-request-at %.2fs" % a.keyframe_request_at)

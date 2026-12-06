@@ -553,8 +553,9 @@ struct SessionWorker {
     pending_sets: VecDeque<PendingSet>,
     /// Frames sent but not yet acknowledged as shown (PRESENTED_ACK).
     unacked_sets: VecDeque<UnackedFrame>,
-    /// When the last video frame went to the socket, for `UnackedFrame::clean`.
-    last_video_sent: Option<Instant>,
+    /// When the last video frame went to the socket per path, for `UnackedFrame::clean`.
+    last_native_sent: Option<Instant>,
+    last_scaled_sent: Option<Instant>,
     /// True once the tablet has sent an ACK; older tablets never do and are not paced.
     acks_seen: bool,
 
@@ -656,7 +657,8 @@ impl SessionWorker {
             still_drain_at: None,
             pending_sets: VecDeque::new(),
             unacked_sets: VecDeque::new(),
-            last_video_sent: None,
+            last_native_sent: None,
+            last_scaled_sent: None,
             acks_seen: false,
             hybrid: None,
             deferred_rep: None,
@@ -1879,16 +1881,18 @@ impl SessionWorker {
         self.last_pts_micros = Some(frame.pts_micros);
         self.drop_stalled_sets();
 
+        if self.deferred_frame_pending {
+            let now_us = self.now_us();
+            if let Some(hy) = self.hybrid.as_mut() {
+                hy.policy.on_skip(now_us);
+            }
+        }
         let (backlog_frames, backlog_bytes) = self.client.backlog();
         if backlog_frames > 2 || backlog_bytes > 1_500_000 {
             self.defer_scaled(rung);
             return;
         }
         if self.tablet_behind(FrameKind::Scaled(rung)) {
-            let now_us = self.now_us();
-            if let Some(hy) = self.hybrid.as_mut() {
-                hy.policy.on_skip(now_us);
-            }
             self.defer_scaled(rung);
             return;
         }
@@ -2073,17 +2077,17 @@ impl SessionWorker {
         if self.hybrid.is_some() {
             self.drop_stalled_sets();
         }
+        if self.deferred_frame_pending {
+            let now_us = self.now_us();
+            if let Some(hy) = self.hybrid.as_mut() {
+                hy.policy.on_skip(now_us);
+            }
+        }
         let (backlog_frames, backlog_bytes) = self.client.backlog();
         let backlog_bad = backlog_frames > 2 || backlog_bytes > 1_500_000;
         let behind = self.tablet_behind(FrameKind::Native);
         if backlog_bad || self.native_in_flight() >= 2 || behind {
             self.skipped_frames += 1;
-            if behind {
-                let now_us = self.now_us();
-                if let Some(hy) = self.hybrid.as_mut() {
-                    hy.policy.on_skip(now_us);
-                }
-            }
             self.deferred_frame_pending = true;
             self.deferred_rep = Some(FrameKind::Native);
             self.schedule_congestion_retry();
@@ -2140,13 +2144,13 @@ impl SessionWorker {
         }
         let behind = self.tablet_behind(FrameKind::Tiles);
         if self.pending_sets.len() >= 2 || behind {
-            self.skipped_frames += 1;
-            if behind {
+            if self.deferred_frame_pending {
                 let now_us = self.now_us();
                 if let Some(hy) = self.hybrid.as_mut() {
                     hy.policy.on_skip(now_us);
                 }
             }
+            self.skipped_frames += 1;
             self.pending_dirty_mask |= dirty_mask;
             self.deferred_frame_pending = true;
             self.deferred_rep = Some(FrameKind::Tiles);
@@ -2377,10 +2381,14 @@ impl SessionWorker {
         let now = Instant::now();
         let keyframe = entry.tiles.values().any(|(_, key)| *key)
             || entry.frame.as_ref().is_some_and(|(_, key)| *key);
-        let after_pause = self.last_video_sent.map_or(true, |last| {
+        let last_slot = match entry.kind {
+            FrameKind::Scaled(_) => &mut self.last_scaled_sent,
+            FrameKind::Native | FrameKind::Tiles => &mut self.last_native_sent,
+        };
+        let after_pause = last_slot.map_or(true, |last| {
             now.saturating_duration_since(last).as_micros() as i64 >= crate::policy::REST_GAP
         });
-        self.last_video_sent = Some(now);
+        *last_slot = Some(now);
         if track_ack {
             self.unacked_sets.push_back(UnackedFrame {
                 pts_micros: entry.pts_micros,

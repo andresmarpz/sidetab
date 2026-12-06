@@ -201,6 +201,8 @@ pub enum Msg {
     Note(String),
     /// The open-at-login registration as the operating system reports it.
     LoginItem(LoginItemStatus),
+    /// A marker forwarded to the engine's flight recorder.
+    FlightMark(String),
 }
 
 pub struct Backend {
@@ -509,6 +511,12 @@ impl State {
             Msg::LoginItem(status) => {
                 self.login_item = Some(status);
                 true
+            }
+            Msg::FlightMark(text) => {
+                if let Some(backend) = &self.backend {
+                    backend.engine.mark(&text);
+                }
+                false
             }
             Msg::Event(event) => {
                 self.apply_event(event);
@@ -948,6 +956,12 @@ impl State {
             return;
         }
         if let Some(mut backend) = self.backend.take() {
+            drop(backend.adb);
+            for msg in backend.mailbox.drain() {
+                if let Msg::FlightMark(text) = msg {
+                    backend.engine.mark(&text);
+                }
+            }
             backend.engine.shutdown();
         }
         self.settings.save();

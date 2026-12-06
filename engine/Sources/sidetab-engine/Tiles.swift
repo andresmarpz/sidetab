@@ -64,7 +64,12 @@ final class TileCutter {
         return mask == 0 ? fullMask : mask
     }
 
-    func cut(_ source: CVPixelBuffer, mask: UInt8) -> [(index: Int, buffer: CVPixelBuffer)]? {
+    func cut(
+        _ source: CVPixelBuffer,
+        mask: UInt8,
+        previous: CVPixelBuffer? = nil,
+        requiredMask: UInt8 = 0xFF
+    ) -> (copies: [(index: Int, buffer: CVPixelBuffer)], mask: UInt8)? {
         guard CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
               CVPixelBufferGetPlaneCount(source) >= 2,
               CVPixelBufferGetWidth(source) == width,
@@ -72,32 +77,108 @@ final class TileCutter {
               CVPixelBufferLockBaseAddress(source, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(source, .readOnly) }
 
+        var compareBuffer: CVPixelBuffer?
+        if let prev = previous,
+           prev !== source,
+           mask & ~requiredMask != 0,
+           CVPixelBufferGetPixelFormatType(prev) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+           CVPixelBufferGetPlaneCount(prev) >= 2,
+           CVPixelBufferGetWidth(prev) == width,
+           CVPixelBufferGetHeight(prev) == height,
+           CVPixelBufferLockBaseAddress(prev, .readOnly) == kCVReturnSuccess {
+            compareBuffer = prev
+        }
+        defer {
+            if let compareBuffer {
+                CVPixelBufferUnlockBaseAddress(compareBuffer, .readOnly)
+            }
+        }
+
         var indices: [Int] = []
         indices.reserveCapacity(mask.nonzeroBitCount)
         for index in 0..<tileCount where mask & (1 << index) != 0 {
             indices.append(index)
         }
-        if indices.count <= 1 {
-            var result: [(index: Int, buffer: CVPixelBuffer)] = []
-            for index in indices {
-                guard let tile = makeTile(source, index: index) else { return nil }
-                result.append((index, tile))
-            }
-            return result
-        }
         var buffers = [CVPixelBuffer?](repeating: nil, count: indices.count)
-        buffers.withUnsafeMutableBufferPointer { ptr in
-            DispatchQueue.concurrentPerform(iterations: indices.count) { pos in
-                ptr[pos] = makeTile(source, index: indices[pos])
+        var unchanged = [Bool](repeating: false, count: indices.count)
+        if indices.count <= 1 {
+            for (pos, index) in indices.enumerated() {
+                if let prev = compareBuffer,
+                   requiredMask & (1 << index) == 0,
+                   tilesEqual(source, prev, index: index) {
+                    unchanged[pos] = true
+                    continue
+                }
+                guard let tile = makeTile(source, index: index) else { return nil }
+                buffers[pos] = tile
+            }
+        } else {
+            buffers.withUnsafeMutableBufferPointer { bufPtr in
+                unchanged.withUnsafeMutableBufferPointer { samePtr in
+                    DispatchQueue.concurrentPerform(iterations: indices.count) { pos in
+                        let index = indices[pos]
+                        if let prev = compareBuffer,
+                           requiredMask & (1 << index) == 0,
+                           tilesEqual(source, prev, index: index) {
+                            samePtr[pos] = true
+                            return
+                        }
+                        bufPtr[pos] = makeTile(source, index: index)
+                    }
+                }
             }
         }
         var result: [(index: Int, buffer: CVPixelBuffer)] = []
         result.reserveCapacity(indices.count)
+        var outMask: UInt8 = 0
         for (pos, index) in indices.enumerated() {
+            if unchanged[pos] { continue }
             guard let tile = buffers[pos] else { return nil }
             result.append((index, tile))
+            outMask |= UInt8(1 << index)
         }
-        return result
+        return (result, outMask)
+    }
+
+    func rect(forTile index: Int) -> CGRect {
+        let column = index % tilesX
+        let row = index / tilesX
+        return CGRect(
+            x: column * tileWidth,
+            y: row * tileHeight,
+            width: tileWidth,
+            height: tileHeight
+        )
+    }
+
+    private func tilesEqual(_ a: CVPixelBuffer, _ b: CVPixelBuffer, index: Int) -> Bool {
+        let column = index % tilesX
+        let row = index / tilesX
+        for plane in 0..<2 {
+            guard let aBase = CVPixelBufferGetBaseAddressOfPlane(a, plane),
+                  let bBase = CVPixelBufferGetBaseAddressOfPlane(b, plane) else { return false }
+            let aStride = CVPixelBufferGetBytesPerRowOfPlane(a, plane)
+            let bStride = CVPixelBufferGetBytesPerRowOfPlane(b, plane)
+            let aRows = CVPixelBufferGetHeightOfPlane(a, plane)
+            let bRows = CVPixelBufferGetHeightOfPlane(b, plane)
+            let rows = aRows / tilesY
+            let startRow = row * rows
+            let startCol = column * tileWidth
+            guard aStride >= startCol + tileWidth,
+                  bStride >= startCol + tileWidth,
+                  aRows >= startRow + rows,
+                  bRows >= startRow + rows else { return false }
+            for line in 0..<rows {
+                if memcmp(
+                    aBase.advanced(by: (startRow + line) * aStride + startCol),
+                    bBase.advanced(by: (startRow + line) * bStride + startCol),
+                    tileWidth
+                ) != 0 {
+                    return false
+                }
+            }
+        }
+        return true
     }
 
     private func makeTile(_ source: CVPixelBuffer, index: Int) -> CVPixelBuffer? {

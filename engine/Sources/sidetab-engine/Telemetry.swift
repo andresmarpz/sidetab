@@ -96,6 +96,11 @@ final class TelemetryHub {
         }
     }
 
+    func emitMark(_ text: String) {
+        let wallMs = Int64(Date().timeIntervalSince1970 * 1000)
+        emitLine("{\"t\":\"mark\",\"tsUs\":\(hostUptimeMicros()),\"wallMs\":\(wallMs),\"text\":\(TelemetryHub.quote(text))}")
+    }
+
     private func writeLocked(_ line: String) {
         let payload = line.hasSuffix("\n") ? line : (line + "\n")
         let bytes = Array(payload.utf8)

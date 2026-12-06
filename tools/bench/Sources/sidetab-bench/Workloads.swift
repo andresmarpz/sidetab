@@ -394,11 +394,11 @@ final class ChatColumnView: NSView {
     }
 }
 
-/// Single-line text view that appends one character every 120 ms.
+/// Text view that appends one character every 120 ms strictly inside the top-left tile.
 final class TypingTextView: NSView {
     private(set) var text = ""
-    private static let mono = NSFont.monospacedSystemFont(ofSize: 28, weight: .regular)
-    private static let sample = "The quick brown fox jumps over the lazy dog. 0123456789 — typing keeps one line dirty. "
+    private static let mono = NSFont.monospacedSystemFont(ofSize: 22, weight: .regular)
+    private static let sample = "The quick brown fox jumps over the lazy dog. 0123456789 - typing stays inside tile zero. "
     override var isOpaque: Bool { true }
 
     func appendNext() {
@@ -410,18 +410,34 @@ final class TypingTextView: NSView {
         NSColor(calibratedWhite: 0.97, alpha: 1.0).setFill()
         bounds.fill()
         let attrs: [NSAttributedString.Key: Any] = [.font: TypingTextView.mono, .foregroundColor: NSColor.black]
-        let charW = ("M" as NSString).size(withAttributes: attrs).width
-        let maxChars = max(1, Int((bounds.width - 120) / max(1, charW)))
-        var visible = text
-        if visible.count > maxChars {
-            visible = String(visible.suffix(maxChars))
+        let charW = max(1, ("M" as NSString).size(withAttributes: attrs).width)
+        let left: CGFloat = 40
+        let rightLimit = max(left + charW * 4, bounds.midX - 40)
+        let topY = bounds.height - 64
+        let bottomLimit = bounds.midY + 48
+        let lineH: CGFloat = 30
+        let cols = max(1, Int((rightLimit - left) / charW))
+        let rows = max(1, Int((topY - bottomLimit) / lineH) + 1)
+        let pageCap = cols * rows
+        let offset = text.isEmpty ? 0 : ((text.count - 1) / pageCap) * pageCap
+        let page = String(text.dropFirst(offset))
+
+        var idx = page.startIndex
+        var row = 0
+        var caretX = left
+        var caretY = topY
+        while idx < page.endIndex && row < rows {
+            let end = page.index(idx, offsetBy: cols, limitedBy: page.endIndex) ?? page.endIndex
+            let line = String(page[idx..<end])
+            let y = topY - CGFloat(row) * lineH
+            (line as NSString).draw(at: NSPoint(x: left, y: y), withAttributes: attrs)
+            caretX = left + CGFloat(line.count) * charW
+            caretY = y
+            idx = end
+            row += 1
         }
-        (visible as NSString).draw(
-            at: NSPoint(x: 60, y: bounds.midY - 16),
-            withAttributes: attrs
-        )
         NSColor.systemBlue.setFill()
-        NSRect(x: 60 + CGFloat(visible.count) * charW, y: bounds.midY - 18, width: 2, height: 32).fill()
+        NSRect(x: caretX, y: caretY - 2, width: 2, height: 26).fill()
     }
 }
 

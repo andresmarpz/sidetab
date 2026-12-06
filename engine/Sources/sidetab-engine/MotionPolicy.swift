@@ -24,7 +24,11 @@ private func rnd(_ x: Double) -> Int64 {
 enum PolicyConstants {
     static let alpha = 0.2
     static let restGap: Int64 = 250_000
-    static let holdUpNative: Int64 = 300_000
+    static let onsetDwell: Int64 = 500_000
+    static let onsetMinFrames = 20
+    static let onsetMinArea = 0.50
+    static let minDwellScaled: Int64 = 3_000_000
+    static let holdUpNative: Int64 = 1_000_000
     static let minDwellRung: Int64 = 3_000_000
     static let holdUpRung: Int64 = 2_000_000
     static let downGap: Int64 = 250_000
@@ -36,8 +40,9 @@ enum PolicyConstants {
     static let backlogBad: Int64 = 262_144
     static let backlogBadUs: Int64 = 200_000
     static let areaF = [0.45, 0.65, 0.85, 1.0]
-    /// When no rung fits either, native stays if it costs at most this much more than the rung.
-    static let nativeNear: Int64 = 3_000
+    static let switchCost: Int64 = 80_000
+    static let switchHorizonFrames: Int64 = 8
+    static let switchWarmup = 3
 
     /// The frame-derived and transport-dependent values, filled in per instance.
     struct Frame {
@@ -48,6 +53,9 @@ enum PolicyConstants {
         let tabUp: Int64
         let encMax: Int64
         let latMax: Int64
+        let nativeTabMax: Int64
+        let nativeEncMax: Int64
+        let nativeLatMax: Int64
         let probeInterval: Int64
         let wirePrior: Double
         let usPerByte: Double
@@ -61,6 +69,9 @@ enum PolicyConstants {
             self.tabUp = rnd(0.65 * frame)
             self.encMax = rnd(0.80 * frame)
             self.latMax = transport == .usb ? 30_000 : 42_000
+            self.nativeTabMax = rnd(2.0 * frame)
+            self.nativeEncMax = rnd(1.2 * frame)
+            self.nativeLatMax = transport == .usb ? 75_000 : 95_000
             self.probeInterval = transport == .usb ? 10_000_000 : 30_000_000
             self.wirePrior = transport == .usb ? 1_500.0 : 5_000.0
             self.usPerByte = transport == .usb ? 0.028 : 0.091
@@ -92,6 +103,9 @@ final class MotionPolicy {
     private var k = 0
     private var started = false
     private var lastFrameAt: Int64?
+    private var onsetSince: Int64?
+    private var onsetFrames = 0
+    private var scaledSince: Int64?
     private var upNativeSince: Int64?
     private var upRungSince: Int64?
     private var rungChangedAt: Int64?
@@ -99,6 +113,7 @@ final class MotionPolicy {
     private var probeLeft = 0
     private var probeAcks = 0
     private var probeSamplesBad = false
+    private var warmupLeft = 0
 
     private var skips: [Int64] = []
     private var backlogBadSince: Int64?
@@ -263,14 +278,40 @@ final class MotionPolicy {
             && rnd(predLat(rep, unit: unit, cls: c)) <= self.c.latMax - 3_000
     }
 
-    /// Native costs about what rung k costs, and rung k doesn't fit the budget either.
-    private func nativeNear(p: Int, cls c: Int, rung k: Int) -> Bool {
-        !allowed(.scaled, unit: k, cls: c)
-            && rnd(predEnc(.native, unit: p)) <= self.c.encMax
-            && rnd(predStg(.native, unit: p, cls: c))
-                <= rnd(predStg(.scaled, unit: k, cls: c)) + PolicyConstants.nativeNear
-            && rnd(predLat(.native, unit: p, cls: c))
-                <= rnd(predLat(.scaled, unit: k, cls: c)) + PolicyConstants.nativeNear
+    private func nativeSustainable(p: Int, cls c: Int) -> Bool {
+        rnd(predStg(.native, unit: p, cls: c)) <= self.c.nativeTabMax
+            && rnd(predEnc(.native, unit: p)) <= self.c.nativeEncMax
+            && rnd(predLat(.native, unit: p, cls: c)) <= self.c.nativeLatMax
+    }
+
+    private func switchWorth(p: Int, cls c: Int, rung k: Int, pressure: Bool) -> Bool {
+        if pressure { return true }
+        let saving = rnd(predLat(.native, unit: p, cls: c)) - rnd(predLat(.scaled, unit: k, cls: c))
+        return saving * PolicyConstants.switchHorizonFrames >= PolicyConstants.switchCost
+    }
+
+    private func enterScaled(now: Int64, rung: Int) {
+        rep = .scaled
+        k = rung
+        scaledSince = now
+        rungChangedAt = now
+        onsetSince = nil
+        onsetFrames = 0
+        upNativeSince = nil
+        upRungSince = nil
+        warmupLeft = PolicyConstants.switchWarmup
+        clearPressure()
+    }
+
+    private func enterNative() {
+        rep = .native
+        scaledSince = nil
+        onsetSince = nil
+        onsetFrames = 0
+        upNativeSince = nil
+        upRungSince = nil
+        warmupLeft = PolicyConstants.switchWarmup
+        clearPressure()
     }
 
     // MARK: - Pressure
@@ -305,8 +346,10 @@ final class MotionPolicy {
 
         if hasNative, let last = lastFrameAt, now - last >= PolicyConstants.restGap {
             if rep != .native {
-                rep = .native
-                clearPressure()
+                enterNative()
+            } else {
+                onsetSince = nil
+                onsetFrames = 0
             }
             upNativeSince = nil
             probeLeft = 0
@@ -315,9 +358,7 @@ final class MotionPolicy {
 
         if !hasNative && !started {
             started = true
-            rep = .scaled
-            k = 0
-            rungChangedAt = now
+            enterScaled(now: now, rung: 0)
             return PolicyDecision(rep: .scaled, rung: 0, reason: "onset")
         }
 
@@ -326,15 +367,16 @@ final class MotionPolicy {
             if probeSamplesBad {
                 probeLeft = 0
                 rep = .scaled
+                warmupLeft = PolicyConstants.switchWarmup
                 return PolicyDecision(rep: .scaled, rung: k, reason: "probeFailed")
             }
             if probeLeft == 0 {
-                if allowed(.native, unit: p, cls: c) {
-                    rep = .native
-                    clearPressure()
+                if nativeSustainable(p: p, cls: c) {
+                    enterNative()
                     return PolicyDecision(rep: .native, rung: nil, reason: "probeOk")
                 }
                 rep = .scaled
+                warmupLeft = PolicyConstants.switchWarmup
                 return PolicyDecision(rep: .scaled, rung: k, reason: "probeEnd")
             }
             return PolicyDecision(rep: .native, rung: nil, reason: "probe")
@@ -342,7 +384,11 @@ final class MotionPolicy {
 
         if rep == .native {
             let pressure = pressure(now)
-            if allowed(.native, unit: p, cls: c) && !pressure {
+            let heavy = unknown || a >= PolicyConstants.onsetMinArea
+            let overloaded = pressure || !nativeSustainable(p: p, cls: c)
+            if !heavy || !overloaded {
+                onsetSince = nil
+                onsetFrames = 0
                 return PolicyDecision(rep: .native, rung: nil, reason: "fits")
             }
             var rung = n - 1
@@ -350,15 +396,22 @@ final class MotionPolicy {
                 rung = r
                 break
             }
-            if !pressure && nativeNear(p: p, cls: c, rung: rung) {
+            if !switchWorth(p: p, cls: c, rung: rung, pressure: pressure) {
+                onsetSince = nil
+                onsetFrames = 0
                 return PolicyDecision(rep: .native, rung: nil, reason: "near")
             }
-            rep = .scaled
-            k = rung
-            rungChangedAt = now
-            upNativeSince = nil
-            upRungSince = nil
-            clearPressure()
+            if onsetSince == nil {
+                onsetSince = now
+                onsetFrames = 1
+            } else {
+                onsetFrames += 1
+            }
+            if now - (onsetSince ?? now) < PolicyConstants.onsetDwell
+                || onsetFrames < PolicyConstants.onsetMinFrames {
+                return PolicyDecision(rep: .native, rung: nil, reason: "dwell")
+            }
+            enterScaled(now: now, rung: rung)
             return PolicyDecision(rep: .scaled, rung: k, reason: "onset")
         }
 
@@ -377,17 +430,18 @@ final class MotionPolicy {
             rungChangedAt = now
             upNativeSince = nil
             upRungSince = nil
+            warmupLeft = PolicyConstants.switchWarmup
             clearPressure()
             return PolicyDecision(rep: .scaled, rung: k, reason: "down")
         }
 
-        if hasNative && (allowedUp(.native, unit: p, cls: c) || nativeNear(p: p, cls: c, rung: k)) {
+        let canLeaveScaled = scaledSince.map { now - $0 >= PolicyConstants.minDwellScaled } ?? true
+        if hasNative && canLeaveScaled && !unknown && a < PolicyConstants.onsetMinArea {
             if upNativeSince == nil {
                 upNativeSince = now
             }
             if now - (upNativeSince ?? now) >= PolicyConstants.holdUpNative {
-                rep = .native
-                clearPressure()
+                enterNative()
                 return PolicyDecision(rep: .native, rung: nil, reason: "motionEnded")
             }
         } else {
@@ -403,6 +457,7 @@ final class MotionPolicy {
                 k -= 1
                 rungChangedAt = now
                 upRungSince = nil
+                warmupLeft = PolicyConstants.switchWarmup
                 clearPressure()
                 return PolicyDecision(rep: .scaled, rung: k, reason: "up")
             }
@@ -410,13 +465,14 @@ final class MotionPolicy {
             upRungSince = nil
         }
 
-        if hasNative && a < PolicyConstants.probeMaxArea
+        if hasNative && canLeaveScaled && !unknown && a < PolicyConstants.probeMaxArea
             && now - (lastProbeAt ?? 0) >= self.c.probeInterval
-            && Double(rnd(predStg(.native, unit: p, cls: c))) <= 1.3 * Double(self.c.tabMax) {
+            && Double(rnd(predStg(.native, unit: p, cls: c))) <= 1.3 * Double(self.c.nativeTabMax) {
             lastProbeAt = now
             probeLeft = PolicyConstants.probeFrames
             probeAcks = 0
             probeSamplesBad = false
+            warmupLeft = PolicyConstants.switchWarmup
             return PolicyDecision(rep: .native, rung: nil, reason: "probe")
         }
         return PolicyDecision(rep: .scaled, rung: k, reason: "hold")
@@ -463,25 +519,30 @@ final class MotionPolicy {
     /// (nil when unknown) splits the tablet time into its two pipelined stages.
     func onAck(now: Int64, rep: Rep, unit: Int, cls: Int, tabletUs: Int64, turnaroundUs: Int64, bytes: Int64, clean: Bool = true, decodeUs: Int64? = nil) {
         let stage = decodeUs.map { max($0, tabletUs - $0) } ?? tabletUs
-        if clean {
-            let key = CellKey(unit: unit, cls: cls)
-            if rep == .native {
-                record(&tabN, key: key, Double(tabletUs))
-                record(&stgN, key: key, Double(stage))
-                record(&bytesN, key: key, Double(bytes))
+        let isCurrent = rep == self.rep || (probeLeft > 0 && rep == .native)
+        if clean && isCurrent {
+            if warmupLeft > 0 {
+                warmupLeft -= 1
             } else {
-                record(&tabS, key: key, Double(tabletUs))
-                record(&stgS, key: key, Double(stage))
-                record(&bytesS, key: key, Double(bytes))
+                let key = CellKey(unit: unit, cls: cls)
+                if rep == .native {
+                    record(&tabN, key: key, Double(tabletUs))
+                    record(&stgN, key: key, Double(stage))
+                    record(&bytesN, key: key, Double(bytes))
+                } else {
+                    record(&tabS, key: key, Double(tabletUs))
+                    record(&stgS, key: key, Double(stage))
+                    record(&bytesS, key: key, Double(bytes))
+                }
+                let wireUs = max(0, turnaroundUs - tabletUs)
+                let target = Double(wireUs) - Double(bytes) * self.c.usPerByte
+                wireBase = max(0.0, wireBase + PolicyConstants.alpha * (target - wireBase))
             }
-            let wireUs = max(0, turnaroundUs - tabletUs)
-            let target = Double(wireUs) - Double(bytes) * self.c.usPerByte
-            wireBase = max(0.0, wireBase + PolicyConstants.alpha * (target - wireBase))
         }
         if probeLeft > 0 && rep == .native {
             probeAcks += 1
             if probeAcks > PolicyConstants.probeSkip
-                && (stage > self.c.tabMax || turnaroundUs > self.c.latMax) {
+                && (stage > self.c.nativeTabMax || turnaroundUs > self.c.nativeLatMax) {
                 probeSamplesBad = true
             }
         }

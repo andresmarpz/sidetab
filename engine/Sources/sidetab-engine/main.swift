@@ -278,6 +278,8 @@ final class Engine {
             handleForget(id: id)
         case .rename(let name):
             handleRename(name: name)
+        case .mark(let text):
+            telemetry?.emitMark(text)
         case .quit:
             log("quit requested")
             shutdown(code: 0)

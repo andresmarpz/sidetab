@@ -289,6 +289,11 @@ impl Engine {
         self.send(json!({"cmd": "rename", "name": name}));
     }
 
+    /// Writes a marker line to the engine's flight recorder.
+    pub fn mark(&self, text: &str) {
+        self.send(json!({"cmd": "mark", "text": text}));
+    }
+
     /// Sends `quit`, closes stdin for a clean EOF, and kills the process after two seconds.
     pub fn shutdown(&mut self) {
         self.quitting.store(true, Ordering::SeqCst);

@@ -17,7 +17,12 @@ const ACTIVITY: &str = "com.andresmarpz.sidetab/.MainActivity";
 const SCAN_INTERVAL: Duration = Duration::from_secs(2);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
+const RESTORE_TIMEOUT: Duration = Duration::from_millis(800);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Watcher ticks between `peak_refresh_rate` polls while connected (2 ticks = 4 s).
+const REFRESH_POLL_TICKS: u32 = 2;
+const TARGET_REFRESH_RATE: &str = "120.0";
+const MIN_HOLD_HZ: f64 = 119.5;
 /// Consecutive failed `adb devices` calls before the last device list is dropped.
 const TRANSIENT_TOLERANCE: u32 = 2;
 /// Probe attempts per attach, so a device that never answers cannot stall every scan.
@@ -131,12 +136,27 @@ impl Drop for Adb {
     fn drop(&mut self) {
         self.quit.store(true, Ordering::SeqCst);
         let Some(worker) = self.worker.take() else { return };
-        let deadline = Instant::now() + Duration::from_millis(300);
+        let deadline = Instant::now() + Duration::from_millis(1500);
         while !worker.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
         if worker.is_finished() {
             let _ = worker.join();
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum SavedRefreshRate {
+    Unset,
+    Value(String),
+}
+
+impl SavedRefreshRate {
+    fn label(&self) -> &str {
+        match self {
+            SavedRefreshRate::Unset => "unset",
+            SavedRefreshRate::Value(value) => value.as_str(),
         }
     }
 }
@@ -158,6 +178,9 @@ struct Managed {
     reversed_epoch: u64,
     reverse_failures: u32,
     reverse_notified: bool,
+    /// Original `system peak_refresh_rate` read before raising to 120 Hz; `Some` while held.
+    saved_peak_refresh: Option<SavedRefreshRate>,
+    refresh_poll_countdown: u32,
 }
 
 impl Managed {
@@ -176,6 +199,8 @@ impl Managed {
             reversed_epoch: u64::MAX,
             reverse_failures: 0,
             reverse_notified: false,
+            saved_peak_refresh: None,
+            refresh_poll_countdown: 0,
         }
     }
 
@@ -208,6 +233,7 @@ impl Watcher {
         let mut reported: Option<Tablet> = None;
         loop {
             if quit.load(Ordering::Relaxed) {
+                self.restore_all_refresh_rates();
                 return;
             }
             let tablet = self.tick();
@@ -218,6 +244,7 @@ impl Watcher {
             let deadline = Instant::now() + SCAN_INTERVAL;
             while Instant::now() < deadline {
                 if quit.load(Ordering::Relaxed) {
+                    self.restore_all_refresh_rates();
                     return;
                 }
                 thread::sleep(Duration::from_millis(100));
@@ -285,6 +312,7 @@ impl Watcher {
         self.probe(&adb);
         self.forward(&adb);
         self.install_and_launch(&adb);
+        self.manage_refresh_rate(&adb);
 
         let chosen = self
             .managed
@@ -446,6 +474,115 @@ impl Watcher {
                 managed.launched = true;
             }
         }
+    }
+
+    fn manage_refresh_rate(&mut self, adb: &Path) {
+        let connected = self.client_connected.load(Ordering::Relaxed);
+        for managed in &mut self.managed {
+            if managed.tablet != Some(true) {
+                continue;
+            }
+            if !connected {
+                if let Some(saved) = managed.saved_peak_refresh.take() {
+                    managed.refresh_poll_countdown = 0;
+                    if restore_peak_refresh(adb, &managed.serial, &saved, RESTORE_TIMEOUT) {
+                        self.post.post(Msg::FlightMark(format!(
+                            "adb 120Hz: restored peak_refresh_rate -> {} ({})",
+                            saved.label(),
+                            managed.serial
+                        )));
+                    }
+                }
+                continue;
+            }
+            if managed.saved_peak_refresh.is_none() {
+                let Ok(raw) = read_peak_refresh(adb, &managed.serial) else { continue };
+                let saved = parse_refresh_rate(&raw);
+                managed.saved_peak_refresh = Some(saved.clone());
+                managed.refresh_poll_countdown = REFRESH_POLL_TICKS;
+                if is_at_least_120(&raw) {
+                    self.post.post(Msg::FlightMark(format!(
+                        "adb 120Hz: peak_refresh_rate already {} ({})",
+                        saved.label(),
+                        managed.serial
+                    )));
+                } else if set_peak_refresh(adb, &managed.serial, TARGET_REFRESH_RATE, PROBE_TIMEOUT).is_ok() {
+                    self.post.post(Msg::FlightMark(format!(
+                        "adb 120Hz: set peak_refresh_rate {} -> {} ({})",
+                        saved.label(),
+                        TARGET_REFRESH_RATE,
+                        managed.serial
+                    )));
+                }
+                continue;
+            }
+            if managed.refresh_poll_countdown > 1 {
+                managed.refresh_poll_countdown -= 1;
+                continue;
+            }
+            managed.refresh_poll_countdown = REFRESH_POLL_TICKS;
+            let Ok(raw) = read_peak_refresh(adb, &managed.serial) else { continue };
+            if !is_at_least_120(&raw)
+                && set_peak_refresh(adb, &managed.serial, TARGET_REFRESH_RATE, PROBE_TIMEOUT).is_ok()
+            {
+                self.post.post(Msg::FlightMark(format!(
+                    "adb 120Hz: re-applied peak_refresh_rate {} -> {} ({})",
+                    parse_refresh_rate(&raw).label(),
+                    TARGET_REFRESH_RATE,
+                    managed.serial
+                )));
+            }
+        }
+    }
+
+    fn restore_all_refresh_rates(&mut self) {
+        let Some(adb) = self.adb.clone() else { return };
+        for managed in &mut self.managed {
+            if let Some(saved) = managed.saved_peak_refresh.take() {
+                managed.refresh_poll_countdown = 0;
+                if restore_peak_refresh(&adb, &managed.serial, &saved, RESTORE_TIMEOUT) {
+                    self.post.post(Msg::FlightMark(format!(
+                        "adb 120Hz: restored peak_refresh_rate -> {} ({})",
+                        saved.label(),
+                        managed.serial
+                    )));
+                }
+            }
+        }
+    }
+}
+
+fn read_peak_refresh(adb: &Path, serial: &str) -> Result<String, RunError> {
+    run(adb, &["-s", serial, "shell", "settings", "get", "system", "peak_refresh_rate"])
+}
+
+fn set_peak_refresh(adb: &Path, serial: &str, value: &str, timeout: Duration) -> Result<String, RunError> {
+    run_for(adb, &["-s", serial, "shell", "settings", "put", "system", "peak_refresh_rate", value], timeout)
+}
+
+fn parse_refresh_rate(raw: &str) -> SavedRefreshRate {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        SavedRefreshRate::Unset
+    } else {
+        SavedRefreshRate::Value(trimmed.to_owned())
+    }
+}
+
+fn is_at_least_120(raw: &str) -> bool {
+    raw.trim().parse::<f64>().is_ok_and(|hz| hz >= MIN_HOLD_HZ)
+}
+
+fn restore_peak_refresh(adb: &Path, serial: &str, saved: &SavedRefreshRate, timeout: Duration) -> bool {
+    match saved {
+        SavedRefreshRate::Unset => run_for(
+            adb,
+            &["-s", serial, "shell", "settings", "delete", "system", "peak_refresh_rate"],
+            timeout,
+        )
+        .is_ok(),
+        SavedRefreshRate::Value(value) if is_at_least_120(value) => true,
+        SavedRefreshRate::Value(value) => set_peak_refresh(adb, serial, value, timeout).is_ok(),
     }
 }
 
@@ -805,6 +942,19 @@ if [ "$1" = "-s" ]; then
         am)
           touch "$dir/launched-$serial"
           echo "Starting: Intent { cmp=com.andresmarpz.sidetab/.MainActivity }"
+          ;;
+        settings)
+          case "$2" in
+            get)
+              if [ -f "$dir/refresh-$serial" ]; then cat "$dir/refresh-$serial"; else echo "null"; fi
+              ;;
+            put)
+              printf '%s\n' "$5" > "$dir/refresh-$serial"
+              ;;
+            delete)
+              rm -f "$dir/refresh-$serial"
+              ;;
+          esac
           ;;
       esac
       ;;
@@ -1230,5 +1380,64 @@ fi
         assert!(is_install_failure_note(&install_failure_note(&mismatch)), "a reinstall clears it");
         assert!(is_install_failure_note(&install_failure_note(&other)));
         assert!(!is_install_failure_note("Engine stopped (exit 1)"));
+    }
+
+    #[test]
+    #[cfg(unix)] // drives a /bin/sh fake
+    fn peak_refresh_rate_is_held_at_120_reapplied_and_restored_on_disconnect() {
+        let fake = Fake::new("refresh-hold", TABLET);
+        fake.set("characteristics-R58M12345", "tablet");
+        fake.touch("installed-R58M12345");
+        fake.set("refresh-R58M12345", "60.0");
+        let (mailbox, post) = open();
+        let mut watcher = watcher(post, fake.adb.clone());
+        watcher.client_connected.store(true, Ordering::Relaxed);
+
+        watcher.tick();
+        let current = std::fs::read_to_string(fake.dir.join("refresh-R58M12345")).unwrap_or_default();
+        assert_eq!(current.trim(), "120.0", "connect raises peak_refresh_rate to 120.0");
+        assert!(mailbox.drain().iter().any(|m| matches!(m, Msg::FlightMark(t) if t.contains("set peak_refresh_rate 60.0 -> 120.0"))));
+
+        // Simulate TclRefreshRateForPenManagerImpl dropping it back to 60.0.
+        fake.set("refresh-R58M12345", "60.0");
+        watcher.tick(); // countdown 2 -> 1
+        watcher.tick(); // poll fires and re-applies 120.0
+        let reapplied = std::fs::read_to_string(fake.dir.join("refresh-R58M12345")).unwrap_or_default();
+        assert_eq!(reapplied.trim(), "120.0", "watcher re-applies 120.0 after vendor reset");
+        assert!(mailbox.drain().iter().any(|m| matches!(m, Msg::FlightMark(t) if t.contains("re-applied peak_refresh_rate 60.0 -> 120.0"))));
+
+        // Disconnect restores the original 60.0 once (idempotent on further ticks).
+        watcher.client_connected.store(false, Ordering::Relaxed);
+        watcher.tick();
+        let restored = std::fs::read_to_string(fake.dir.join("refresh-R58M12345")).unwrap_or_default();
+        assert_eq!(restored.trim(), "60.0", "disconnect restores saved peak_refresh_rate");
+        let puts_after_restore = fake.count("settings put system peak_refresh_rate");
+        watcher.tick();
+        assert_eq!(fake.count("settings put system peak_refresh_rate"), puts_after_restore, "restore is idempotent");
+        fake.cleanup();
+    }
+
+    #[test]
+    #[cfg(unix)] // drives a /bin/sh fake
+    fn unset_peak_refresh_rate_is_deleted_on_quit_and_unplug_is_safe() {
+        let fake = Fake::new("refresh-quit", TABLET);
+        fake.set("characteristics-R58M12345", "tablet");
+        fake.touch("installed-R58M12345");
+        let (_mailbox, post) = open();
+        let mut watcher = watcher(post, fake.adb.clone());
+        watcher.client_connected.store(true, Ordering::Relaxed);
+
+        watcher.tick();
+        assert!(fake.has("refresh-R58M12345"), "unset peak_refresh_rate is set to 120.0");
+        watcher.restore_all_refresh_rates();
+        assert!(!fake.has("refresh-R58M12345"), "quit deletes an originally unset peak_refresh_rate");
+
+        // Reconnect then vanish (unplug): no panic or stale restore.
+        watcher.tick();
+        fake.set("devices.txt", "List of devices attached\n");
+        watcher.tick();
+        assert!(watcher.managed.is_empty());
+        watcher.restore_all_refresh_rates();
+        fake.cleanup();
     }
 }

@@ -19,6 +19,7 @@ enum Command {
     case cancelPairQR
     case forget(id: String)
     case rename(name: String)
+    case mark(text: String)
     case quit
 }
 
@@ -88,6 +89,9 @@ extension Command {
         case "rename":
             guard let newName = object["name"] as? String else { return nil }
             return .rename(name: newName)
+        case "mark":
+            guard let text = object["text"] as? String else { return nil }
+            return .mark(text: text)
         case "quit":
             return .quit
         default:

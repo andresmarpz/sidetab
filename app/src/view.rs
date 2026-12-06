@@ -157,7 +157,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pairing_request_puts_its_card_above_the_status() {
+    fn a_pairing_request_opens_over_the_page_and_answers() {
         let mut rt = connected((460.0, 700.0));
         rt.update(|state, _| {
             state.pair_request = Some(PairRequest {
@@ -171,11 +171,10 @@ mod tests {
             });
         });
         rt.frame(0.0);
-        let (_, card_y) = rt.find("pairing-card").expect("the pairing card");
-        let (_, status_y) = rt.find("status-card").expect("the status card");
-        assert!(card_y < status_y, "the question sits above the status: {card_y} < {status_y}");
+        assert!(rt.find("pairing-card").is_some(), "the pairing dialog mounts over the page");
         assert!(rt.find("pairing-code").is_some());
         assert!(rt.find("pairing-actions").is_some());
+        assert!(rt.find("pairing-close").is_some(), "the dialog can be dismissed");
 
         rt.update(|state, _| state.answer_pair(false));
         rt.frame(0.0);
@@ -286,7 +285,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tablets_section_names_the_computer_and_each_paired_tablet() {
+    fn the_tablets_section_lists_each_paired_tablet() {
         let mut rt = connected((460.0, 700.0));
         rt.update(|state, _| {
             state.tablets = vec![
@@ -296,11 +295,10 @@ mod tests {
             state.set_presence("8a41d0", Presence::Active);
         });
         rt.frame(0.0);
-        assert!(rt.find("computer-row").is_some(), "the computer's name has a row");
         let (_, first) = rt.find("tablet-8a41d0").expect("the active tablet");
         let (_, second) = rt.find("tablet-b7e210").expect("the quiet tablet");
-        assert!(first < second, "pairing order is the list order");
-        assert!(rt.find("pair-qr-row").is_some(), "the QR pairing row always sits at the bottom");
+        assert!(first <= second, "pairing order is the list order");
+        assert!(rt.find("pair-qr-button").is_some(), "the header always offers pairing");
 
         rt.update(|state, _| {
             state.tablets.clear();

@@ -1,6 +1,6 @@
-//! Shared layout pieces: the page measure, cards, rows, pills and notice bands.
+//! Shared layout pieces: the page measure, raised cards, rows, headings and notice bands.
 
-use rune::{Color, El, col, el, row, text};
+use rune::{El, TextStyle, col, el, row, text};
 use rune_kit::{Kit, StateColors, Switch};
 
 use crate::state::State;
@@ -8,34 +8,38 @@ use crate::state::State;
 /// The content column stops here, so a wide window keeps one readable measure.
 pub const PAGE_MAX_WIDTH: f32 = 560.0;
 pub const PAGE_GUTTER: f32 = 20.0;
-pub const CARD_RADIUS: f32 = 10.0;
+pub const CARD_RADIUS: f32 = 12.0;
 pub const SCROLL_FADE: f32 = 20.0;
 
+/// A raised page surface: the kit's card fill, rounded, with a hairline ring and a soft shadow
+/// in both appearances, so it never blends into the page behind it.
 pub fn card(k: &Kit) -> El {
-    col()
-        .w_full()
-        .fill(k.c.bg_base)
-        .radius(CARD_RADIUS)
-        .border(1.0, k.c.border_base)
+    k.elevate(
+        col().w_full().fill(k.c.bg_base).radius(CARD_RADIUS),
+        &k.elevation.raised,
+    )
 }
 
 pub fn hairline(k: &Kit) -> El {
     el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden()
 }
 
+/// A section's caption above its card, in the muted medium weight the v2 pages use.
+pub fn heading(k: &Kit, key: &str, title: &str) -> El {
+    text(title.to_owned())
+        .key(format!("{key}-header"))
+        .font(TextStyle { size: 15.0, line_height: 20.0, ..k.ty.ui_medium })
+        .color(k.c.text_muted)
+        .px(8.0)
+        .a11y_hidden()
+}
+
 pub fn section(k: &Kit, key: &str, title: &str, card_el: El) -> El {
     col()
         .key(format!("{key}-section"))
         .w_full()
-        .gap(8.0)
-        .child(
-            text(title)
-                .key("header")
-                .font(k.ty.ui_medium)
-                .color(k.c.text_muted)
-                .px(4.0)
-                .a11y_hidden(),
-        )
+        .gap(12.0)
+        .child(heading(k, key, title))
         .child(card_el)
 }
 
@@ -99,22 +103,6 @@ pub fn toggle_row(
     setting_row(k, key, label, description, switch)
 }
 
-pub fn dot(color: Color) -> El {
-    el().size(8.0, 8.0).radius(4.0).fill(color).a11y_hidden()
-}
-
-pub fn status_pill(k: &Kit, label: impl Into<String>, bg: Color, fg: Color, dot_color: Option<Color>) -> El {
-    let mut pill = row().h(22.0).px(10.0).gap(6.0).center_y().radius(11.0).fill(bg);
-    if let Some(color) = dot_color {
-        pill = pill.child(el().size(7.0, 7.0).radius(3.5).fill(color).a11y_hidden());
-    }
-    pill.child(text(label.into()).font(k.ty.small_medium).color(fg))
-}
-
-pub fn state_pill(k: &Kit, label: impl Into<String>, colors: StateColors, with_dot: bool) -> El {
-    status_pill(k, label, colors.bg, colors.fg, with_dot.then_some(colors.icon))
-}
-
 /// A tinted band along the bottom of a card: one message, and an action when there is one.
 pub fn notice_band(k: &Kit, key: &str, colors: StateColors, message: &str, action: Option<El>) -> El {
     let mut band = row()
@@ -126,22 +114,16 @@ pub fn notice_band(k: &Kit, key: &str, colors: StateColors, message: &str, actio
         .center_y()
         .justify_between()
         .fill(colors.bg)
-        .corners([0.0, 0.0, 9.0, 9.0])
+        .corners([0.0, 0.0, CARD_RADIUS, CARD_RADIUS])
         .child(
-            row()
+            text(message.to_owned())
+                .key("message")
+                .font(k.ty.small)
+                .color(colors.fg)
+                .wrap()
+                .w_full()
                 .grow(1.0)
-                .min_w(0.0)
-                .gap(8.0)
-                .items_start()
-                .child(dot(colors.icon).mt(2.0))
-                .child(
-                    text(message.to_owned())
-                        .key("message")
-                        .font(k.ty.small)
-                        .color(colors.fg)
-                        .wrap()
-                        .w_full(),
-                ),
+                .min_w(0.0),
         );
     if let Some(action) = action {
         band = band.child(action);

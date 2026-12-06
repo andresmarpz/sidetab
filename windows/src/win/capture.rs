@@ -23,7 +23,8 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5, IDXGIResource,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
+    IDXGIResource,
     IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
     DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
@@ -289,6 +290,7 @@ impl DxgiCapture {
                 texture: enc_tex,
                 width: self.capture_width,
                 height: self.capture_height,
+                shared_handle: handle.0 as isize,
             }),
         })
     }
@@ -744,6 +746,135 @@ impl CaptureSource for DxgiCapture {
     fn stop(&mut self) {
         self.stopped = true;
         self.duplication = None;
+    }
+}
+
+/// Device used only for lossless-still readback, shared by the short-lived still threads.
+struct StillReader {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    staging: Option<(ID3D11Texture2D, u32, u32)>,
+}
+
+unsafe impl Send for StillReader {}
+
+fn still_reader() -> &'static std::sync::Mutex<Option<StillReader>> {
+    static READER: std::sync::OnceLock<std::sync::Mutex<Option<StillReader>>> =
+        std::sync::OnceLock::new();
+    READER.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Reads a captured frame back to CPU memory at `stream_width x stream_height` for stills.
+///
+/// Runs on the still-encode thread with its own D3D11 device that opens the frame's shared
+/// texture, so the readback (copy + Map wait + 15 MB memcpy, ~5 ms) neither stalls the capture
+/// thread nor takes the encode device's lock. The caller's `Arc<GpuBgraFrame>` keeps the ring slot
+/// from being reused meanwhile.
+pub fn read_frame_bgra(
+    frame: &GpuBgraFrame,
+    stream_width: u32,
+    stream_height: u32,
+) -> Result<BgraImage, String> {
+    if frame.shared_handle == 0 {
+        return Err("frame texture is not shareable".to_string());
+    }
+    let mut guard = still_reader().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        let adapter: IDXGIAdapter1 = unsafe {
+            frame
+                .device
+                .cast::<IDXGIDevice>()
+                .and_then(|d| d.GetAdapter())
+                .and_then(|a| a.cast::<IDXGIAdapter1>())
+        }
+        .map_err(|e| format!("still reader adapter lookup failed: {}", e))?;
+        let (device, context) = create_d3d11_device(&adapter)?;
+        *guard = Some(StillReader {
+            device,
+            context,
+            staging: None,
+        });
+    }
+    let reader = guard.as_mut().unwrap();
+    let (w, h) = (frame.width, frame.height);
+
+    let mut opened: Option<ID3D11Texture2D> = None;
+    unsafe {
+        reader
+            .device
+            .OpenSharedResource(windows::Win32::Foundation::HANDLE(frame.shared_handle as _), &mut opened)
+            .map_err(|e| format!("OpenSharedResource(still) failed: {}", e))?;
+    }
+    let src = opened.ok_or_else(|| "opened still texture null".to_string())?;
+
+    let need_staging = !matches!(&reader.staging, Some((_, sw, sh)) if *sw == w && *sh == h);
+    if need_staging {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut tex = None;
+        unsafe {
+            reader
+                .device
+                .CreateTexture2D(&desc, None, Some(&mut tex))
+                .map_err(|e| format!("CreateTexture2D(still staging) failed: {}", e))?;
+        }
+        reader.staging = tex.map(|t| (t, w, h));
+    }
+    let staging = reader
+        .staging
+        .as_ref()
+        .map(|(t, _, _)| t.clone())
+        .ok_or_else(|| "still staging texture null".to_string())?;
+
+    let stride = (w * 4) as usize;
+    let mut raw = vec![0u8; stride * h as usize];
+    unsafe {
+        reader.context.CopyResource(&staging, &src);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        reader
+            .context
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .map_err(|e| format!("Map(still staging) failed: {}", e))?;
+        let src_ptr = mapped.pData as *const u8;
+        let src_pitch = mapped.RowPitch as usize;
+        for row in 0..h as usize {
+            std::ptr::copy_nonoverlapping(
+                src_ptr.add(row * src_pitch),
+                raw.as_mut_ptr().add(row * stride),
+                stride,
+            );
+        }
+        reader.context.Unmap(&staging, 0);
+    }
+    drop(guard);
+
+    if w == stream_width && h == stream_height {
+        Ok(BgraImage {
+            width: w,
+            height: h,
+            stride,
+            data: raw,
+        })
+    } else {
+        Ok(BgraImage {
+            width: stream_width,
+            height: stream_height,
+            stride: (stream_width * 4) as usize,
+            data: resize_bgra(&raw, stride, w, h, stream_width, stream_height),
+        })
     }
 }
 

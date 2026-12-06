@@ -61,6 +61,9 @@ pub struct GpuBgraFrame {
     pub texture: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
     pub width: u32,
     pub height: u32,
+    /// Legacy DXGI shared handle of `texture` (0 if not shareable), so other devices can open it
+    /// (lossless-still readback on its own device).
+    pub shared_handle: isize,
 }
 
 #[cfg(windows)]

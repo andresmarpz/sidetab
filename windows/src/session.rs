@@ -1786,11 +1786,43 @@ impl SessionWorker {
         let stream_h = self.stream_mode.height_px;
         let still_req_tx = cap.still_req_tx.clone();
         let worker_tx = self.self_tx.clone();
+        // Read stills straight from the last dispatched GPU frame on the still thread when we can
+        // (no capture-thread stall); otherwise ask the capture thread (fake source, CPU frames).
+        #[cfg(windows)]
+        let gpu_frame = match self.last_surface.as_ref() {
+            Some(FrameSurface::GpuBgra(g)) if g.shared_handle != 0 => Some(Arc::clone(g)),
+            _ => None,
+        };
         self.still_in_flight = true;
 
         let _ = thread::Builder::new()
             .name("still-encode".into())
             .spawn(move || {
+                #[cfg(windows)]
+                if let Some(frame) = gpu_frame {
+                    let start = Instant::now();
+                    let res = crate::win::capture::read_frame_bgra(&frame, stream_w, stream_h);
+                    drop(frame);
+                    crate::perf::since("still.read", start);
+                    let cmd = match res {
+                        Ok(img) => SessionCmd::StillEncoded {
+                            generation,
+                            still_gen,
+                            pts_micros: still_pts,
+                            snapshot_epoch,
+                            encoded: encode_pngs_from_bgra(
+                                &img.data, img.stride, img.width, img.height, &rects,
+                            ),
+                        },
+                        Err(error) => SessionCmd::StillFailed {
+                            generation,
+                            still_gen,
+                            error,
+                        },
+                    };
+                    let _ = worker_tx.send(cmd);
+                    return;
+                }
                 let (reply_tx, reply_rx) = mpsc::channel();
                 if still_req_tx
                     .send(StillCaptureReq {

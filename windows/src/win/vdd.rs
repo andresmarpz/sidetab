@@ -64,7 +64,9 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ,
     REG_VALUE_TYPE,
 };
-use windows::Win32::System::Threading::{CreateEventW, SetEvent};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, OpenMutexW, SetEvent, SYNCHRONIZATION_SYNCHRONIZE,
+};
 
 use crate::platform::{
     DisplayGeometry, DisplayRequest, DriverStatus, VirtualDisplayBackend, VDD_RELEASE_URL,
@@ -77,6 +79,9 @@ const DRIVER_DLL: &str = r"C:\Windows\System32\drivers\UMDF\MttVDD.dll";
 const DEFAULT_CONF_DIR: &str = r"C:\VirtualDisplayDriver";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DISPLAYCONFIG_PATH_ACTIVE: u32 = 0x0000_0001;
+/// Held by an engine while its VDD path is attached. A stale attached path with no holder was
+/// left behind by an engine that died (the OS releases the mutex with the process).
+const OWNER_MUTEX: &str = r"Local\SidetabVddActive";
 
 /// Undocumented-but-standard Windows CCD DPI scale request types.
 const DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE: i32 = -3;
@@ -128,10 +133,23 @@ impl Drop for WatchdogHandle {
     }
 }
 
+struct OwnerMutex(HANDLE);
+
+unsafe impl Send for OwnerMutex {}
+
+impl Drop for OwnerMutex {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
 pub struct VddDisplay {
     target: Option<VddTargetId>,
     active_geom: Option<DisplayGeometry>,
     watchdog: Option<WatchdogHandle>,
+    owner: Option<OwnerMutex>,
 }
 
 impl VddDisplay {
@@ -140,6 +158,7 @@ impl VddDisplay {
             target: None,
             active_geom: None,
             watchdog: None,
+            owner: None,
         }
     }
 
@@ -255,6 +274,12 @@ impl VirtualDisplayBackend for VddDisplay {
                 .to_string()
         })?;
         self.target = Some(target);
+        if self.owner.is_none() {
+            let name = to_wide(OWNER_MUTEX);
+            self.owner = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }
+                .ok()
+                .map(OwnerMutex);
+        }
 
         // Attach the VDD monitor path first so we can inspect its exposed display modes.
         attach_target(target)?;
@@ -347,17 +372,55 @@ impl VirtualDisplayBackend for VddDisplay {
 
     fn deactivate(&mut self) {
         if let Some(target) = self.target.take() {
-            detach_target(target);
+            let _ = detach_target(target);
         }
         if let Some(mut wd) = self.watchdog.take() {
             wd.disarm();
         }
+        self.owner = None;
         self.active_geom = None;
+    }
+
+    fn detach_stale(&mut self) -> Option<String> {
+        let target = find_vdd_target()?;
+        let (gdi, _) = active_source_for_target(target)?;
+        let name = to_wide(OWNER_MUTEX);
+        if let Ok(h) = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name.as_ptr())) } {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            return Some(format!(
+                "virtual display {} is attached by another running engine; leaving it",
+                gdi
+            ));
+        }
+        Some(match detach_target(target) {
+            DetachOutcome::Detached => {
+                format!("detached stale virtual display {} left by a previous run", gdi)
+            }
+            DetachOutcome::OnlyDisplay => format!(
+                "stale virtual display {} is the only active display; not detaching",
+                gdi
+            ),
+            DetachOutcome::NotActive => return None,
+            DetachOutcome::Failed(status) => format!(
+                "could not detach stale virtual display {} (SetDisplayConfig {})",
+                gdi, status
+            ),
+        })
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetachOutcome {
+    Detached,
+    NotActive,
+    OnlyDisplay,
+    Failed(i32),
+}
+
 pub fn detach_target_by_id(luid_low: u32, luid_high: i32, target_id: u32) {
-    detach_target(VddTargetId {
+    let _ = detach_target(VddTargetId {
         adapter_luid: LUID {
             LowPart: luid_low,
             HighPart: luid_high,
@@ -660,9 +723,9 @@ fn attach_target(target: VddTargetId) -> Result<(), String> {
     Ok(())
 }
 
-fn detach_target(target: VddTargetId) {
+fn detach_target(target: VddTargetId) -> DetachOutcome {
     let Ok((paths, modes)) = query_all_display_config() else {
-        return;
+        return DetachOutcome::Failed(-1);
     };
     let active_paths: Vec<DISPLAYCONFIG_PATH_INFO> = paths
         .into_iter()
@@ -678,9 +741,12 @@ fn detach_target(target: VddTargetId) {
         })
         .collect();
 
+    if remaining.len() == active_paths.len() {
+        return DetachOutcome::NotActive;
+    }
     // Never detach if this is the only active display (headless PC safety).
-    if remaining.is_empty() || remaining.len() == active_paths.len() {
-        return;
+    if remaining.is_empty() {
+        return DetachOutcome::OnlyDisplay;
     }
 
     let status = unsafe {
@@ -692,8 +758,10 @@ fn detach_target(target: VddTargetId) {
     };
     if status != 0 {
         slog!("[vdd] SetDisplayConfig(detach) returned {}", status);
+        DetachOutcome::Failed(status)
     } else {
         slog!("[vdd] virtual display detached cleanly");
+        DetachOutcome::Detached
     }
 }
 

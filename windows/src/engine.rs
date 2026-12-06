@@ -194,6 +194,9 @@ impl Engine {
             .unwrap_or_else(|e| e.into_inner())
             .event_payload();
         self.emitter.emit(trusted_ev);
+        if let Some(msg) = self.factory.create_display().detach_stale() {
+            slog!("[vdd] {}", msg);
+        }
         self.emit_driver_status(true);
         self.emitter.emit(json!({
             "event": "ready",

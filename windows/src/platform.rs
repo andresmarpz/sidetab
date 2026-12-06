@@ -100,6 +100,13 @@ pub trait VirtualDisplayBackend: Send {
     fn set_position(&mut self, position: &str) -> Result<DisplayGeometry, String>;
     fn poll_geometry(&mut self) -> Option<DisplayGeometry>;
     fn deactivate(&mut self);
+
+    /// Called once at engine startup, before any client connects: removes a virtual display
+    /// that a previous engine run left attached (crash, force-kill with its watchdog). Returns a
+    /// log line describing what it did, if anything.
+    fn detach_stale(&mut self) -> Option<String> {
+        None
+    }
 }
 
 pub trait CaptureSource: Send {

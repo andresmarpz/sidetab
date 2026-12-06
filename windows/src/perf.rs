@@ -110,6 +110,29 @@ pub fn tile_stage(tile: usize, stage: &str) -> String {
     format!("t{}.{}", tile, stage)
 }
 
+/// Fast static lookup for common tile stage names to avoid per-frame heap allocations.
+fn static_tile_stage(tile: usize, stage: &str) -> Option<&'static str> {
+    match (tile, stage) {
+        (0, "vp") => Some("t0.vp"),
+        (0, "wait_in") => Some("t0.wait_in"),
+        (0, "mft") => Some("t0.mft"),
+        (0, "total") => Some("t0.total"),
+        (1, "vp") => Some("t1.vp"),
+        (1, "wait_in") => Some("t1.wait_in"),
+        (1, "mft") => Some("t1.mft"),
+        (1, "total") => Some("t1.total"),
+        (2, "vp") => Some("t2.vp"),
+        (2, "wait_in") => Some("t2.wait_in"),
+        (2, "mft") => Some("t2.mft"),
+        (2, "total") => Some("t2.total"),
+        (3, "vp") => Some("t3.vp"),
+        (3, "wait_in") => Some("t3.wait_in"),
+        (3, "mft") => Some("t3.mft"),
+        (3, "total") => Some("t3.total"),
+        _ => None,
+    }
+}
+
 thread_local! {
     static THREAD_TILE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
@@ -123,7 +146,13 @@ pub fn set_thread_tile(tile: usize) {
 /// Records `stage` for the current thread's tile (`tN.stage`), or `enc.stage` if untagged.
 pub fn record_tile(stage: &str, d: Duration) {
     match THREAD_TILE.with(|t| t.get()) {
-        Some(tile) => record(&tile_stage(tile, stage), d),
+        Some(tile) => {
+            if let Some(name) = static_tile_stage(tile, stage) {
+                record(name, d);
+            } else {
+                record(&tile_stage(tile, stage), d);
+            }
+        }
         None => record(&format!("enc.{}", stage), d),
     }
 }

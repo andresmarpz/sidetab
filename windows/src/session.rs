@@ -2405,6 +2405,9 @@ impl SessionWorker {
         self.bytes_sent += frame_bytes + extra;
         let encode_ms = encode_us / 1000.0;
         crate::perf::record_ms("set.encode", encode_ms);
+        if keyframe {
+            crate::perf::record_ms("set.key", encode_ms);
+        }
         if let Some(at) = entry.captured_at {
             crate::perf::since("set.e2e", at);
         }
@@ -3170,15 +3173,20 @@ impl SessionWorker {
                     drop(frame);
                     crate::perf::since("still.read", start);
                     let cmd = match res {
-                        Ok(img) => SessionCmd::StillEncoded {
-                            generation,
-                            still_gen,
-                            pts_micros: still_pts,
-                            snapshot_epoch,
-                            encoded: encode_pngs_from_bgra(
+                        Ok(img) => {
+                            let png_start = Instant::now();
+                            let encoded = encode_pngs_from_bgra(
                                 &img.data, img.stride, img.width, img.height, &rects,
-                            ),
-                        },
+                            );
+                            crate::perf::since("still.png", png_start);
+                            SessionCmd::StillEncoded {
+                                generation,
+                                still_gen,
+                                pts_micros: still_pts,
+                                snapshot_epoch,
+                                encoded,
+                            }
+                        }
                         Err(error) => SessionCmd::StillFailed {
                             generation,
                             still_gen,

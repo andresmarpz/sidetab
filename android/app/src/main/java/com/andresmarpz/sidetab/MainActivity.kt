@@ -9,6 +9,7 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -22,7 +23,6 @@ import android.util.Log
 import android.util.TypedValue
 import android.view.Display
 import android.view.Gravity
-import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -43,6 +43,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     private lateinit var videoLayer: FrameLayout
     private lateinit var inputView: View
     private lateinit var stillOverlay: StillOverlay
+    private lateinit var cursorOverlay: CursorOverlay
     private lateinit var statusPanel: LinearLayout
     private lateinit var statusTitle: TextView
     private lateinit var statusDetail: TextView
@@ -61,6 +62,12 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     private var layoutGeneration = 0
     private var surfacesReady = 0
     private var tileViews: List<SurfaceView> = emptyList()
+    /** Draws the tile decoders into the single surface in [tileViews] when the stream is tiled. */
+    private var compositor: TileCompositor? = null
+    /** `--ez compose false` keeps one SurfaceView per tile, for A/B tests. */
+    private var composeTiles = true
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var composeFailed = false
     private var session = false
     private var statsVisible = false
     private var statusGeneration = 0
@@ -142,7 +149,41 @@ class MainActivity : Activity(), ConnectionManager.Listener {
 
     override fun onStart() {
         super.onStart()
+        acquireWifiLock()
         startSession()
+    }
+
+    /**
+     * Wi-Fi power save holds downlink packets until the radio's next wake (tens of ms), which
+     * shows up as wire-time spikes. The low-latency lock turns power save off while this
+     * activity is in the foreground with the screen on; the system ignores it otherwise.
+     */
+    private fun acquireWifiLock() {
+        if (wifiLock?.isHeld == true) return
+        wifiLock = try {
+            val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            @Suppress("DEPRECATION")
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifi.createWifiLock(mode, "sidetab:stream").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "wifi lock: ${t.message}")
+            null
+        }
+    }
+
+    private fun releaseWifiLock() {
+        try {
+            wifiLock?.takeIf { it.isHeld }?.release()
+        } catch (_: Throwable) {
+        }
+        wifiLock = null
     }
 
     override fun onResume() {
@@ -157,6 +198,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         identityDialog?.dismiss()
         identityDialog = null
         stopSession()
+        releaseWifiLock()
     }
 
     override fun onDestroy() {
@@ -375,19 +417,47 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         return config.tilesX * config.tilesY > 1
     }
 
+    /** Tiled, and the tiles are drawn into one surface by [TileCompositor]. */
+    private fun composited(): Boolean = tiled() && composeTiles && !composeFailed
+
     private fun maybeStartPipeline() {
         if (pipeline != null) return
         val config = lastConfig ?: return
         if (tileViews.isEmpty() || surfacesReady < tileViews.size) return
-        val surfaces = tileViews.map { it.holder.surface }
+        var surfaces = tileViews.map { it.holder.surface }
         if (surfaces.any { !it.isValid }) return
+        var composer: TileCompositor? = null
+        if (composited()) {
+            val tilesX = config.tilesX
+            val tilesY = config.tilesY
+            composer = TileCompositor.create(
+                surfaces.first(),
+                tilesX,
+                tilesY,
+                config.widthPx / tilesX,
+                config.heightPx / tilesY,
+            )
+            if (composer == null) {
+                // No GL: fall back to one SurfaceView per tile.
+                composeFailed = true
+                buildVideoViews()
+                applyVideoLayout(config)
+                return
+            }
+            compositor = composer
+            surfaces = composer.tileSurfaces
+        }
         val profile = device?.decoder
         val presented: (Long) -> Unit = { pts ->
             stillOverlay.onPresented(pts)
+            manager?.sendPresentedAck(pts)
             if (firstPresentationPending) {
                 firstPresentationPending = false
                 ui.post { onPictureShown() }
             }
+        }
+        val presentedReport: (PresentReport) -> Unit = { report ->
+            manager?.sendPresented(report)
         }
         val created: VideoPipeline = if (tiled()) {
             TileStream(
@@ -399,6 +469,8 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 onTilingFailed = { onTilingFailed() },
                 requestKeyframe = { requestKeyframe() },
                 onPresented = presented,
+                onPresentedReport = presentedReport,
+                compositor = composer,
             )
         } else {
             VideoDecoder(
@@ -407,6 +479,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 vendorKeys = profile?.vendorKeys == true,
                 requestKeyframe = { requestKeyframe() },
                 onPresented = presented,
+                onPresentedReport = presentedReport,
             )
         }
         created.onConfig(config)
@@ -418,6 +491,8 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         manager?.setSink(null)
         pipeline?.release()
         pipeline = null
+        compositor?.release()
+        compositor = null
     }
 
     private fun onPictureShown() {
@@ -439,10 +514,16 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         val tileHeight = (config.heightPx / tilesY).coerceAtLeast(2)
         videoLayer.removeAllViews()
         surfacesReady = 0
-        tileViews = (0 until tilesX * tilesY).map { index ->
+        val composed = composited()
+        val viewCount = if (composed) 1 else tilesX * tilesY
+        tileViews = (0 until viewCount).map { index ->
             val view = SurfaceView(this).apply {
                 holder.setFormat(PixelFormat.OPAQUE)
-                holder.setFixedSize(tileWidth, tileHeight)
+                if (composed) {
+                    holder.setFixedSize(config.widthPx, config.heightPx)
+                } else {
+                    holder.setFixedSize(tileWidth, tileHeight)
+                }
             }
             view.holder.addCallback(object : SurfaceHolder.Callback {
                 override fun surfaceCreated(holder: SurfaceHolder) {
@@ -475,6 +556,14 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 FrameLayout.LayoutParams.MATCH_PARENT,
             ),
         )
+        videoLayer.addView(
+            cursorOverlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START,
+            ),
+        )
     }
 
     // --- video layout ---
@@ -504,7 +593,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
 
         val tilesX = config.tilesX.coerceAtLeast(1)
         val tilesY = config.tilesY.coerceAtLeast(1)
-        if (tilesX * tilesY <= 1) {
+        if (tilesX * tilesY <= 1 || tileViews.size == 1) {
             val view = tileViews.firstOrNull() ?: return
             val params = view.layoutParams
             if (params.width != FrameLayout.LayoutParams.MATCH_PARENT ||
@@ -571,31 +660,23 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             attributes.preferredDisplayModeId = target.modeId
             window.attributes = attributes
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            for (view in tileViews) {
-                val surface = view.holder.surface ?: continue
-                if (!surface.isValid) continue
-                try {
-                    surface.setFrameRate(
-                        fps.toFloat(),
-                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-                    )
-                } catch (_: Throwable) {
-                }
-            }
-        }
+        // No Surface.setFrameRate(fps, FIXED_SOURCE) on the tiles: SurfaceFlinger would treat
+        // the app as a 60 Hz source, override its frame rate and keep the panel at 60 Hz.
     }
 
-    /** Smallest mode whose refresh rate is a whole multiple of the stream rate. */
+    /**
+     * Fastest mode whose refresh rate is a whole multiple of the stream rate. A 60 fps stream on
+     * a 120 Hz panel still gains: SurfaceFlinger wakes every 8.3 ms instead of 16.7, its
+     * deadline is shorter and scan-out takes half as long, so every frame reaches the glass
+     * sooner.
+     */
     private fun pickDisplayMode(modes: List<Display.Mode>, fps: Int): Display.Mode? {
         if (modes.isEmpty()) return null
         val multiples = modes.filter { mode ->
             val ratio = mode.refreshRate / fps
             mode.refreshRate >= fps - 0.5 && abs(ratio - ratio.roundToInt()) <= 0.02 * ratio
         }
-        if (multiples.isNotEmpty()) return multiples.minBy { it.refreshRate }
-        val faster = modes.filter { it.refreshRate >= fps - 0.5 }
-        if (faster.isNotEmpty()) return faster.minBy { it.refreshRate }
+        if (multiples.isNotEmpty()) return multiples.maxBy { it.refreshRate }
         return modes.maxBy { it.refreshRate }
     }
 
@@ -625,6 +706,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         val previous = lastConfig
         lastConfig = config
         stillOverlay.setPicture(config.widthPx, config.heightPx)
+        cursorOverlay.setPicture(config.widthPx)
         touch?.setVideoSize(config.widthPx, config.heightPx)
         if (rebuild) {
             releasePipeline()
@@ -648,6 +730,14 @@ class MainActivity : Activity(), ConnectionManager.Listener {
 
     override fun onDirty(dirty: DirtyUpdate) {
         stillOverlay.submitDirty(dirty)
+    }
+
+    override fun onCursorShape(hotspotX: Int, hotspotY: Int, png: ByteArray) {
+        cursorOverlay.submitShape(hotspotX, hotspotY, png)
+    }
+
+    override fun onCursorPosition(visible: Boolean, x: Float, y: Float, sampleUs: Long) {
+        cursorOverlay.submitPosition(visible, x, y, sampleUs)
     }
 
     override fun onPairPrompt(prompt: PairPrompt) {
@@ -852,6 +942,16 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 FrameLayout.LayoutParams.MATCH_PARENT,
             ),
         )
+        cursorOverlay = CursorOverlay(this)
+        cursorOverlay.onShown = { sampleUs, tabletUs -> manager?.sendCursorShown(sampleUs, tabletUs) }
+        videoLayer.addView(
+            cursorOverlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START,
+            ),
+        )
 
         inputView = View(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
@@ -1006,6 +1106,8 @@ class MainActivity : Activity(), ConnectionManager.Listener {
 
     private fun handleDebugIntent(intent: Intent?, initial: Boolean) {
         if (intent == null) return
+        if (intent.hasExtra(EXTRA_COMPOSE)) composeTiles = intent.getBooleanExtra(EXTRA_COMPOSE, true)
+        if (intent.hasExtra(EXTRA_USB)) manager?.setUsbEnabled(intent.getBooleanExtra(EXTRA_USB, true))
         if (intent.getBooleanExtra("cryptoBench", false)) {
             Thread {
                 Log.i(TAG, Crypto.benchmark())
@@ -1132,6 +1234,8 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         const val PREF_BATTERY_ASKED = "batteryAsked"
         const val PREF_TILING = "tiling"
         const val EXTRA_TILING = "tiling"
+        const val EXTRA_COMPOSE = "compose"
+        const val EXTRA_USB = "usb"
         const val EXTRA_FORCE_TILES = "forceTiles"
         const val PREFS = "sidetab"
         const val KEYFRAME_MIN_MS = 250L

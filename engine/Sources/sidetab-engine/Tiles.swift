@@ -72,10 +72,29 @@ final class TileCutter {
               CVPixelBufferLockBaseAddress(source, .readOnly) == kCVReturnSuccess else { return nil }
         defer { CVPixelBufferUnlockBaseAddress(source, .readOnly) }
 
-        var result: [(index: Int, buffer: CVPixelBuffer)] = []
-        result.reserveCapacity(mask.nonzeroBitCount)
+        var indices: [Int] = []
+        indices.reserveCapacity(mask.nonzeroBitCount)
         for index in 0..<tileCount where mask & (1 << index) != 0 {
-            guard let tile = makeTile(source, index: index) else { return nil }
+            indices.append(index)
+        }
+        if indices.count <= 1 {
+            var result: [(index: Int, buffer: CVPixelBuffer)] = []
+            for index in indices {
+                guard let tile = makeTile(source, index: index) else { return nil }
+                result.append((index, tile))
+            }
+            return result
+        }
+        var buffers = [CVPixelBuffer?](repeating: nil, count: indices.count)
+        buffers.withUnsafeMutableBufferPointer { ptr in
+            DispatchQueue.concurrentPerform(iterations: indices.count) { pos in
+                ptr[pos] = makeTile(source, index: indices[pos])
+            }
+        }
+        var result: [(index: Int, buffer: CVPixelBuffer)] = []
+        result.reserveCapacity(indices.count)
+        for (pos, index) in indices.enumerated() {
+            guard let tile = buffers[pos] else { return nil }
             result.append((index, tile))
         }
         return result

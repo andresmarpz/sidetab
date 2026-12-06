@@ -18,6 +18,7 @@ import java.util.Locale
 import java.util.TreeMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -90,6 +91,8 @@ class StillOverlay(context: Context) : View(context) {
 
     @Volatile
     private var pendingDirty = false
+    private val presentedQueued = AtomicBoolean(false)
+    private var settledCount = 0
 
     private val stillsTotal = AtomicLong()
     private val bytesTotal = AtomicLong()
@@ -138,7 +141,9 @@ class StillOverlay(context: Context) : View(context) {
         dirtyPts = LongArray(blocksX * blocksY) { NONE }
         pending.clear()
         pendingDirty = false
+        presentedQueued.set(false)
         presentedPts = NONE
+        settledCount = 0
         val previous = bitmap
         val created = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         bitmap = created
@@ -163,7 +168,9 @@ class StillOverlay(context: Context) : View(context) {
         Arrays.fill(dirtyPts, NONE)
         pending.clear()
         pendingDirty = false
+        presentedQueued.set(false)
         presentedPts = NONE
+        settledCount = 0
         invalidate()
     }
 
@@ -202,7 +209,12 @@ class StillOverlay(context: Context) : View(context) {
     fun onPresented(ptsUs: Long) {
         if (ptsUs > presentedPts) presentedPts = ptsUs
         if (!pendingDirty || released) return
-        ui.post { if (!released) applyPresented(ptsUs) }
+        if (presentedQueued.compareAndSet(false, true)) {
+            ui.post {
+                presentedQueued.set(false)
+                if (!released) applyPresented(presentedPts)
+            }
+        }
     }
 
     fun release() {
@@ -225,6 +237,7 @@ class StillOverlay(context: Context) : View(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
+        if (settledCount <= 0) return
         val current = bitmap ?: return
         if (current.width == width && current.height == height) {
             canvas.drawBitmap(current, 0f, 0f, drawPaint)
@@ -318,6 +331,7 @@ class StillOverlay(context: Context) : View(context) {
                     // The block changed after this capture: the video for that change is newer.
                     clearBlock(canvas, blockX, blockY, still.x, still.y, right, bottom)
                 } else {
+                    if (stillPts[index] == NONE) settledCount++
                     stillPts[index] = still.ptsUs
                 }
             }
@@ -342,7 +356,11 @@ class StillOverlay(context: Context) : View(context) {
         val bottom = minOf((blockY + 1) * Protocol.BLOCK, clipBottom)
         if (left >= right || top >= bottom) return
         canvas.drawRect(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat(), clearPaint)
-        stillPts[blockY * blocksX + blockX] = NONE
+        val index = blockY * blocksX + blockX
+        if (stillPts[index] != NONE) {
+            stillPts[index] = NONE
+            if (settledCount > 0) settledCount--
+        }
         clearsTotal++
     }
 
@@ -404,7 +422,8 @@ class StillOverlay(context: Context) : View(context) {
             for (blockY in blockY0..blockY1) {
                 for (blockX in blockX0..blockX1) {
                     val index = blockY * blocksX + blockX
-                    if (stillPts[index] >= ptsUs) continue
+                    val currentStill = stillPts[index]
+                    if (currentStill == NONE || currentStill >= ptsUs) continue
                     clearBlock(canvas, blockX, blockY, rect.x, rect.y, rectRight, rectBottom)
                     val blockLeft = blockX * Protocol.BLOCK
                     val blockTop = blockY * Protocol.BLOCK

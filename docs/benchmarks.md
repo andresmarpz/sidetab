@@ -1,0 +1,131 @@
+# Sidetab Latency Benchmarks
+
+Hardware: MacBook Pro M5 ↔ TCL TAB A1 Plus (Android 16, Qualcomm SM4450, 2400×1600, 2×2 1200×800 H.264 tiles @ 60 fps, 50 Mbps, lossless PNG stills enabled).
+
+## Targets
+
+- **USB (60 s of 60 Hz window drag, 3 consecutive runs):**
+  - End-to-end p95 ≤ 50 ms, p99 ≤ 80 ms, max ≤ 120 ms
+  - Zero frames > 150 ms
+  - Delivered ≥ 55 fps during motion
+  - Zero drops or visual corruption
+  - Idle crispness unchanged (MAE ≤ 0.24%)
+- **Wi-Fi (5 GHz LAN):** p95 ≤ 80 ms
+
+## Raw Transport Ceiling
+
+Measured with a raw TCP probe (`TCP_NODELAY`) outside Sidetab:
+
+| Transport | Sustained Throughput (RX) | 8 B Ping RTT (p50 / p95 / max) | 64 KB Chunk (p50 / p95) | 150 KB Chunk (p50 / p95) | 400 KB Keyframe (p50 / p95) | 2 MB Still Burst (p50 / p95) |
+| --- | --- | --- | --- | --- | --- | --- |
+| USB (`adb reverse`, USB 2.0 480 Mb/s) | 36.0 MB/s (288 Mbps) | 2.4 / 3.3 / 4.1 ms | 5.2 / 44.1 ms | 9.0 / 10.1 ms | 16.2 / 18.5 ms | 62.5 / 66.0 ms |
+| Wi-Fi (5 GHz LAN) | 11.1 MB/s (88.8 Mbps) | 9.2 / 13.0 / 44.7 ms | 12.5 / 19.9 ms | 18.9 / 30.1 ms | 40.0 / 52.6 ms | 185.8 / 243.5 ms |
+
+## Run Log
+
+End-to-end latency is measured per frame from Mac capture callback to Android `releaseOutputBuffer` using minimum-RTT clock sync (`0x8A TELEMETRY` / `0x09 PRESENTED`), cross-checked against ack-arrival minus `minRTT/2`.
+
+### USB 60s `drag` (primary target) & Wi-Fi `drag`
+
+| Step / Commit | Transport & Workload | FPS | E2E p50 / p95 / p99 / max (ms) | >100ms / >150ms | Encode p50 / p95 (ms) | Wire p50 / p95 (ms) | RecvSpan p50 / p95 (ms) | Decode p50 / p95 (ms) | Hold p50 / p95 (ms) | Skips / Drops / Inc | Stills (motion) | Idle MAE |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Baseline (`cef4255` + telemetry) | USB `drag` 60s | 38.8 | 81.8 / 116.5 / 126.8 / 163.0 | 489 / 5 | 28.7 / 44.5 | 10.3 / 43.3 | 7.4 / 39.4 | 15.6 / 24.6 | 16.0 / 52.9 | 796 / 0(8 late) / 71 | 0 KB | 0.184% |
+| Baseline (`cef4255` + telemetry) | USB `scroll` 15s | 40.1 | 90.3 / 122.8 / 132.7 / 200.0 | 179 / 2 | 36.8 / 45.2 | 9.5 / 42.0 | 6.6 / 38.0 | 23.1 / 39.3 | 24.9 / 54.7 | 262 / 0(31 late) / 45 | 0 KB (176k clears/5s!) | — |
+| Baseline (`cef4255` + telemetry) | USB `full` 15s | 38.5 | 86.7 / 119.6 / 132.3 / 146.1 | 191 / 0 | 42.5 / 45.2 | 10.4 / 45.8 | 7.2 / 40.8 | 15.5 / 24.5 | 15.9 / 54.0 | 277 / 0(1 late) / 23 | 0 KB | — |
+| Baseline (`cef4255` + telemetry) | USB `cgdrag` 10s | 39.8 | 87.0 / 120.2 / 129.2 / 134.9 | 94 / 0 | 43.1 / 44.7 | 8.8 / 42.4 | 6.8 / 39.6 | 16.1 / 27.2 | 16.5 / 53.0 | 178 / 0(4 late) / 21 | 0 KB | — |
+| Baseline (`cef4255` + telemetry) | USB `transitions` 20s | 42.1 | 83.8 / 114.1 / 124.4 / 135.7 | 97 / 0 | 40.5 / 44.7 | 9.7 / 42.6 | 7.1 / 39.0 | 15.6 / 25.1 | 16.2 / 50.7 | 214 / 0(1 late) / 11 | 4.54 MB | 0.098% |
+| Baseline (`cef4255` + telemetry) | Wi-Fi `drag` 30s | 46.5 | 72.4 / 107.8 / 167.7 / 320.3 | 91 / 20 | 19.6 / 42.5 | 9.7 / 40.0 | 6.6 / 10.9 | 16.1 / 31.3 | 14.8 / 29.5 | 339 / 0(38 late) / 88 | 0 KB | — |
+| Fix 1: App Nap off + `.userInteractive` QoS + parallel cut + per-tile encode queues + frame duration | USB `drag` 60s | 59.3 | 58.5 / 83.1 / 105.2 / 153.4 | 59 / 2 | 15.6 / 25.6 | 10.3 / 25.2 | 5.5 / 14.7 | 16.4 / 33.1 | 15.2 / 30.3 | 12 / 0(18 late) / 268 | 0 KB | — |
+| Fix 2: Batch `DIRTY` + all `TILE`s into one `NWConnection.send` | USB `drag` 60s | 58.1 | 49.3 / 74.5 / 90.4 / 208.9 | 23 / 1 | 12.9 / 24.9 | 3.2 / 23.4 | 5.1 / 8.1 | 15.5 / 30.6 | 14.1 / 26.8 | 10 / 0(15 late) / 114 | 0 KB | — |
+| Fix 3: `StillOverlay` skip already-clear blocks + coalesce `onPresented` + skip empty draw | USB `scroll` 15s | 57.6 | 50.0 / 75.0 / 102.5 / 179.5 | 11 / 1 | 14.2 / 17.8 | 4.9 / 23.4 | 4.7 / 9.0 | 16.4 / 34.2 | 15.5 / 31.0 | 10 / 0(10 late) / 43 | 1.78 MB (598 clears/5s vs 176k) | — |
+| Fix 3 re-run (`e43dfdb`, same-session reference) | USB `drag` 60s | 57.8 | 40.7 / 66.9 / 81.8 / 143.1 | 9 / 0 | 8.2 / 17.4 | 2.9 / 22.5 | 5.5 / 8.3 | 15.4 / 28.9 | 14.5 / 25.8 | 1 / 0(16 late) / 80 | 0 KB | — |
+| Fix 4: per-tile decoder feed threads (reader never blocks on `dequeueInputBuffer`) + URGENT_DISPLAY priority + realtime codec priority/max operating rate | USB `drag` 60s | 57.1 | 39.9 / 61.7 / 69.5 / 83.1 | 0 / 0 | 8.2 / 16.9 | 3.0 / 20.2 | 1.0 / 3.9 | 17.2 / 26.8 | 14.8 / 18.9 | 2 / 0(0 late) / 2 | 0 KB | — |
+
+
+### Glass-to-glass era (from step 1 of the latency-floor plan)
+
+The run-log table above stops at `releaseOutputBuffer`. From here on the bench also reports:
+
+- **display -> capCb**: `SCStreamFrameInfo.displayTime` (when WindowServer composited the frame on the virtual display) to the SCK callback, from a per-frame `cap` telemetry line. On this Mac SCK's pts equals `displayTime`, so this matches `scPts -> capCb`. The wait between an app's change and that composite (mean half a virtual-display refresh, ~8 ms at 60 Hz) is still not visible to telemetry.
+- **release -> scan-out (SF)**: the bench polls `dumpsys SurfaceFlinger --latency` for the four tile layers every 1.2 s over adb (SF keeps ~127 frames per layer) and joins each set to its present fence, the time it starts scanning out. That's either by the stream pts, for builds that release with the pts, or by the release timestamp, for builds that release with `System.nanoTime()`. A set's scan-out is the latest of its tiles. `--no-sf` turns the polling off; it doesn't change the other stages measurably.
+- **Glass (disp->scan)**: display time on the Mac to present fence on the tablet, through the clock mapping. This is the closest telemetry gets to glass-to-glass; LCD response and the composite wait above come on top.
+
+Note on noise: VideoToolbox encode time on this Mac varies between sessions (8 ms p50 for 4 tiles in the Fix 4 run, 16-18 ms later the same evening with other screen-capture clients running). Compare changes against a reference run taken back to back, and read tablet-side changes from the tablet-side stages.
+
+| Step / Commit | Transport & Workload | FPS | E2E p50 / p95 / p99 / max (ms) | Glass p50 / p95 / p99 / max (ms) | Release -> scan-out p50 / p95 | Encode p50 / p95 | Wire p50 / p95 | Decode p50 / p95 | Hold p50 / p95 | Skips / Drops / Inc |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Step 1 reference: Fix 4 + new probes, panel 60 Hz, release with pts | USB `drag` 60s | 56.8 | 50.0 / 72.0 / 78.9 / 89.3 | 82.2 / 104.2 / 110.7 / 127.2 | 37.1 / 45.0 | 16.4 / 27.0 | 3.2 / 22.3 | 17.1 / 28.8 | 14.0 / 20.4 | 21 / 0 / 2 |
+| Step 2: panel at 120 Hz (highest multiple of the stream rate, no `setFrameRate(60, FIXED_SOURCE)`; tablet setting `peak_refresh_rate` raised from 60 to 120) | USB `drag` 60s | 57.1 | 50.1 / 72.1 / 80.3 / 123.8 | 77.8 / 98.9 / 107.2 / 136.1 | 33.5 / 42.0 | 13.2 / 27.0 | 2.9 / 20.9 | 18.5 / 33.7 | 14.7 / 24.7 | 21 / 0 / 22 |
+| Step 3a: release with `System.nanoTime()` instead of the stream pts (Mac clock) | USB `drag` 60s | 56.9 | 53.4 / 72.3 / 79.0 / 95.3 | 78.3 / 96.0 / 104.3 / 129.4 | 32.5 / 40.9 | — | — | 19.1 / 31.1 | 18.5 / 33.5 | 21 / 0 / 4 |
+| Step 3b: compose the four tiles with OpenGL ES into one SurfaceView (`TileCompositor`) | USB `drag` 60s | 56.8 | 54.3 / 74.6 / 83.2 / 93.1 | **64.3 / 87.5 / 96.7 / 112.6** | 16.4 / 20.6 | 15.3 / 27.9 | 2.9 / 16.5 | 20.1 / 34.0 | 18.4 / 26.9 | 25 / 0 / 0 |
+| Step 5 reference (step 4 build, back to back) | USB `drag` 60s | 56.9 | 54.1 / 73.6 / 80.6 / 96.0 | 65.0 / 83.3 / 90.3 / 106.9 | 16.5 / 20.6 | 15.7 / 27.7 | 3.1 / 17.1 | 20.2 / 34.0 | 17.9 / 24.8 | 17 / 0 / 0 |
+| Step 5: Constrained High profile | USB `drag` 60s | 56.9 | 52.2 / 74.7 / 84.1 / 121.0 | 64.5 / 83.9 / 93.9 / 125.1 | 16.9 / 20.6 | 16.0 / 27.0 | 2.8 / 18.7 | 19.8 / 33.6 | 17.4 / 23.9 | 21 / 0 / 0 |
+| Step 6a: TCP_QUICKACK on the tablet socket after every message | USB `drag` 60s | 56.9 | 54.7 / 65.7 / 70.5 / 80.5 | **65.3 / 77.7 / 82.6 / 94.8** | 16.0 / 20.5 | 15.2 / 26.8 | **2.5 / 4.0** | 20.0 / 27.3 | 20.8 / 34.1 | 19 / 0 / 0 |
+| Step 6b: safety keyframe staggered one tile at a time (each tile every 10 s, one every 2.5 s) | USB `drag` 60s | 57.0 | 55.0 / 65.5 / 70.3 / 95.9 | 64.5 / 78.8 / 83.7 / 94.0 | 16.0 / 20.5 | 15.2 / 27.0 | 2.7 / 4.3 | 19.4 / 26.6 | 20.6 / 34.4 | 13 / 0 / 2 |
+| SCK `minimumFrameInterval` 10% under the frame period | USB `drag` 60s | **60.1** | 52.6 / 57.2 / 59.9 / 76.1 | **57.4 / 64.2 / 67.9 / 82.2** | 17.0 / 20.6 | 15.7 / 17.6 | 2.6 / 3.9 | 19.3 / 24.1 | 17.1 / 20.4 | **0** / 0 / 0 |
+| Step 6c reference: no pacing, tablet freshly rebooted (back to back) | USB `drag` 30s | 59.3 | 54.8 / 199.5 / 210.8 / 220.4 | 86.4 / 207.2 / 219.7 / 236.5 | 37.8 / 49.9 | 16.9 / 24.1 | 2.4 / 4.0 | 19.9 / 68.8 | 17.2 / 29.4 | 53 / 0 / 0 |
+| Step 6c: pace on PRESENTED_ACK, at most 4 sets unacknowledged, run 1 | USB `drag` 30s | 58.6 | 57.2 / 67.8 / 74.0 / 80.0 | 62.0 / 74.2 / 82.3 / 86.4 | 16.9 / 20.6 | 17.2 / 25.5 | 2.4 / 3.8 | 21.0 / 33.0 | 18.1 / 22.0 | 95 / 0 / 0 |
+| Step 6c, run 2 | USB `drag` 30s | 58.0 | 57.9 / 88.7 / 102.8 / 115.6 | 63.5 / 97.1 / 108.6 / 122.2 | 17.0 / 21.3 | 16.8 / 24.2 | 2.7 / 4.5 | 21.4 / 53.6 | 18.4 / 25.2 | 236 / 0 / 0 |
+
+Step 2 notes: the app cannot raise the panel above the tablet's own *peak refresh rate* setting (`settings system peak_refresh_rate`, a user-setting vote above app requests); it was 60 on this tablet. At 120 Hz SurfaceFlinger runs with app/SF durations of 11.7/12.3 ms (16.7/15.7 at 60 Hz). Release -> scan-out improved less than expected (~19 ms floor) because composition falls back to the GPU: the panel is natively portrait, every landscape YUV tile needs a 90° rotation, and the display processor has a single offline rotator. `dumpsys SurfaceFlinger` shows one tile on `Rot-off-1` + a pipe and the other three tiles, the app window and the system overlays in the GPU target; the HWC missed-frame counter climbs by thousands per minute of streaming.
+
+Step 3a notes: latency-neutral, as expected; it removes the hazard of SurfaceFlinger holding frames whose Mac-clock pts happens to fall within 1 s ahead of the tablet clock. TCL's `TctRefreshRatePolicy` rewrites `peak_refresh_rate` whenever another activity resumes (the launcher gets 60), so runs set it to 120 with Sidetab in the foreground; for users the TCL refresh-rate setting decides.
+
+Step 3b notes: the decoders now render into four SurfaceTextures, and a compose thread draws them 1:1 into one RGBX SurfaceView sized to the picture, then swaps (`eglSwapInterval 0`, presentation time = now). SurfaceFlinger gets one layer, which the system pre-rotates: SDM shows it as a device layer on a pipe with no rotator, and the GPU target holds only the static window and system bars. Release -> scan-out here is compositor swap -> present fence, 32.5 -> 16.4 ms p50 (at 120 Hz with SF's 12.3 ms duration, about one SF cycle). A set is also presented atomically now: all tiles in one buffer. E2E and hold now end at the swap rather than at `releaseOutputBuffer`, so they include the draw (~2 ms p50, 4.5 ms p95); glass is the number to compare, down ~14 ms p50 and ~9 ms p95. The first version waited for each tile's arrival count to reach the frames released, and every draw ran into its 8 ms deadline: a decoder's output queue drops a frame that a newer one replaces before it is acquired and signals `onFrameAvailable` only once, so counts undercount. Latching on arrival and comparing the buffer timestamp with the batch's release timestamp fixed it (submit -> draw 0.07 ms p50). Idle crispness is unchanged by the compositor: 0.430% composited vs 0.438% with four SurfaceViews back to back (`--ez compose false`); both are above the earlier 0.24% because of live content on the Sidetab display this session.
+
+Step 5 notes: of the planned encoder flags, the low-latency H.264 encoder on this Mac accepts only the profile. `MaxFrameDelayCount`, `PrioritizeEncodingSpeedOverQuality` and `MaxH264SliceBytes` return `kVTPropertyNotSupportedErr` (-12900) on a low-latency session (checked with a standalone session; `MaxAllowedFrameQP`, `MinAllowedFrameQP` and `DataRateLimits` are accepted). Low-latency mode is already one frame in, one out, so there is no delay to remove, and the 4-slice A/B isn't possible through VT. Constrained High is latency-neutral here, within run noise; it stays because it lets the decoder skip reorder buffering. The "cheaper motion frames" idea doesn't apply to this workload: a full 4-tile motion set is 23 KB p50 / 40 KB p95 (11 Mbps against a 50 Mbps budget), so neither the bitrate nor the QP-36 cap binds, and a 25 Mbps run was the same. Encode (~4 ms per tile, serialized) and decode (~5 ms per tile, serialized on the VPU) cost per macroblock, not per bit; only fewer or smaller tiles (or HEVC on the tablet) move them.
+
+Step 6a notes: the USB wire tail was not adb's speed or the tablet's load. During a stream the tablet's receive stalled for 25-30 ms about twice a second, in episodes that came at multiples of ~0.28 s, independent of set size; then the backlog arrived in a burst. The reader thread never blocked (≤3 ms per message). A raw 25 KB / 60 Hz echo through `adb shell -T cat` stayed clean (p50 5 ms, max 12-32 ms) both idle and during a stream, and adding 120 small upstream writes per second didn't disturb it. The difference is Sidetab's last hop: adbd talks to the app over loopback TCP with Nagle on. When adbd writes a set as two segments, the second waits for the app's ACK of the first, and Linux delays that ACK (min 40 ms timer) unless it rides on data the app sends. The app can't change adbd's socket, so it sets `TCP_QUICKACK` on its own socket after every message (the kernel drops back to delayed ACKs on its own). Wire went from 2.8 / 18.7 to 2.5 / 4.0 ms (p50 / p95), p99 from 27 to 6.8 ms, stall episodes from ~120 to ~2 per minute, and RTT p95 from 24.5 to 9.7 ms. Over Wi-Fi the setting does the same for the Mac's own segments and costs a few extra ACKs.
+
+Step 6b notes: the 10 s safety refresh used to re-send all four tiles as keyframes in one set (up to 420-550 KB, the Wi-Fi stall in key finding 6). Now each tile is refreshed on its own once it is 10 s old, at most one tile every 2.5 s, so a refresh set is one keyframe tile plus whatever else is dirty. The biggest set in a minute of drag fell from 421 to 172 KB; on USB the latency is unchanged, as expected, since 420 KB is ~12 ms of USB bandwidth. Recovery keyframes (drops, decoder resets, the tablet's requests) and the idle refresh still send the whole picture.
+
+Frame-rate notes: every workload ran at 56.5-57.5 fps with no skips, so the pipeline sent every frame it captured; the shortfall was ScreenCaptureKit. With `minimumFrameInterval` at exactly 1/60 on a 60 Hz display, a composite that lands a little early (vsync jitter) is dropped: the drag trace had 147 double-length capture gaps in 50 s. Driving the bench from the display's CVDisplayLink instead of a timer didn't change it. Asking for 1/66 s (the display still caps delivery at 60) gives 60.0 fps in `full` and `drag` with zero skips, and the missing 33 ms gaps take ~14 ms off glass p95 (78.8 -> 64.2) and ~10 ms off p99. 20 s checks: `full` 60.0 fps, E2E 47.7 / 55.2 / 57.8 / 67.7, glass 52.5 / 68.1; `drag` 60.2 fps, glass 58.6 / 63.8. Earlier 20 s runs at 1/60 (`scroll` 57.2, `cgdrag` 56.6, `full` 57.4 fps) had the same ~57 ceiling. Tile cut rose to ~7 ms p50 in this run (1.5 before) while encode p95 fell from 27 to 18 ms, so cut + encode is about the same; the split moved with 60 sets/s, not investigated further.
+
+Step 6c notes: at a full 60 fps the tablet has almost no decode slack (a 4-tile set takes ~17-19 ms on the VPU, serialized), so once a burst queues a set or two behind the decoder, the queue never drains and every later frame waits behind it. On USB that shows as runs with a bimodal tail (decode p95 65-69 ms, E2E p95 ~200 ms while p50 stays ~55). On Wi-Fi, where bursts are constant, it runs away: the stream backs up into the TCP buffers for 1-2 s, every set arrives incomplete, and the decoder stays saturated (77 ms per set). The tablet now sends PRESENTED_ACK (8-byte pts) for every set it shows, when CONFIG has `"acks": true`, and the host keeps at most 4 sets between the socket and the tablet's screen; past that, captures wait and only the newest goes. The steady state is ~2.4 sets in flight (wire + decode + hold ~40 ms). With 5 a set stood in the queue for good (USB p50 75-77 ms, decode 27-30, hold 32-34). With 3 the latency matched 4 (USB p50 59, p95 71) but fps fell to 56.8 on USB and 51.7 on Wi-Fi. Older tablets never send the ACK and aren't paced. Unlike Wi-Fi, USB pays ~1-2 fps for the bounded tail; the best ungated USB run (the SCK row, 60.1 fps, p95 57) came from a tablet in a better state, so it isn't a back-to-back comparison.
+
+Tablet state matters at this margin: after ~11 h of uptime and many app restarts (1.4 GB in swap) the same build decoded at 26 ms p50 instead of 19-20 (hold 35 instead of 17), with no thermal throttling and the panel at 120 Hz. A reboot restored it, after ~5 min of post-boot background work during which decode was ~90 ms. Compare tablet-side stages only between runs taken back to back.
+
+#### Pointer latency (step 7, `-w cursor`, USB, panel 120 Hz)
+
+Probe: the bench posts a mouse move every 16.7 ms over a static backdrop and joins each one to the first picture that shows it. With the cursor in the video, that's the first captured frame whose display time is after the move, to its present fence. With the client-side cursor, it's the first CURSOR_POS sampled after the move, to the tablet applying it and to the activity window's present fence.
+
+| Step / Commit | Move -> tablet present/draw p50 / p95 / p99 (ms) | Move -> scan-out p50 / p95 / p99 / max (ms) |
+| --- | --- | --- |
+| Before: cursor baked into the video | 65.5 / 81.1 / 85.8 | 83.7 / 100.0 / 101.7 / 110.5 |
+| Step 7: client-side cursor (CURSOR_SHAPE / CURSOR_POS) | 5.4 / 8.8 / 11.2 | 35.8 / 44.4 / 45.4 / 60.1 |
+
+Step 7 notes: the host leaves the pointer out of the video and stills, polls its position every 4 ms (and right after injected touches), and sends CURSOR_POS when it moves; CURSOR_SHAPE carries the image (re-rendered at stream scale, compared by pixels every 50 ms). The tablet moves a small view's translation, so a move redraws nothing but the window's composition. What's left after the draw (~30 ms) is the ordinary window path: UI thread -> RenderThread -> SurfaceFlinger at 120 Hz (app 11.7 + SF 12.3 ms durations). Drawing the cursor in the GL compositor instead (swap -> scan-out ~16 ms) would take ~10-15 ms more off; not done yet. Capturing without the cursor doesn't make pointer-only motion free: ScreenCaptureKit reports the whole virtual display dirty on every pointer move, with or without the cursor, so ~58 identical 2 KB sets per second are still encoded and decoded. The parked exact frame diff would skip them; it no longer affects pointer latency.
+
+#### Wi-Fi (5 GHz LAN, `--ez usb false`)
+
+| Step / Commit | Transport & Workload | FPS | E2E p50 / p95 / p99 / max (ms) | Glass p50 / p95 / p99 / max (ms) | Wire p50 / p95 / p99 | Decode p50 / p95 | Hold p50 / p95 | RTT p50 / p95 | Inc |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Baseline (`cef4255`, from the first table) | Wi-Fi `drag` 30s | 46.5 | 72.4 / 107.8 / 167.7 / 320.3 | — | 9.7 / 40.0 | 16.1 / 31.3 | 14.8 / 29.5 | — | 88 |
+| After steps 3b-6b | Wi-Fi `drag` 60s | 56.8 | 64.3 / 91.3 / 116.5 / 136.0 | 75.0 / 105.9 / 125.7 / 155.9 | 6.4 / 19.6 / 38.9 | 20.8 / 43.9 | 23.0 / 40.7 | 12.6 / 24.9 | 76 |
+| + low-latency Wi-Fi lock, run 1 | Wi-Fi `drag` 60s | 56.7 | 62.5 / 86.9 / 98.3 / 126.2 | 73.0 / 100.0 / 109.1 / 138.6 | 6.4 / 18.4 / 37.2 | 20.7 / 40.8 | 21.4 / 38.7 | 12.9 / 20.1 | 22 |
+| + low-latency Wi-Fi lock, run 2 | Wi-Fi `drag` 60s | 56.7 | 64.5 / 95.5 / 112.3 / 160.8 | 75.9 / 105.7 / 128.4 / 163.1 | 6.7 / 20.0 / 39.9 | 21.0 / 43.6 | 21.9 / 41.5 | 12.4 / 46.0 | 101 |
+| After the SCK interval fix (60 fps), no pacing (step 6c build with the gate disabled) | Wi-Fi `drag` 30s | 59.1 | 555 / 1828 / 1920 / 1965 | 499 / 1762 / 1854 / 1895 | 241 / 1499 / 1603 | 77.4 / 82.3 | 43.7 / 51.1 | 13.5 / 1133 | 1712 |
+| Step 6c: pace on PRESENTED_ACK (at most 4 sets unacknowledged), run 1 | Wi-Fi `drag` 30s | 56.3 | 70.4 / 90.2 / 103.9 / 148.2 | 74.2 / 95.0 / 107.2 / 123.8 | 5.9 / 14.7 / 38.5 | 23.5 / 41.2 | 22.0 / 35.2 | 13.3 / 51.6 | 8 |
+| Step 6c, run 2 | Wi-Fi `drag` 30s | 56.4 | 70.4 / 92.2 / 106.6 / 153.8 | 75.1 / 96.7 / 109.1 / 155.2 | 6.4 / 15.9 / 41.8 | 23.7 / 40.6 | 22.2 / 36.2 | 13.5 / 30.5 | 0 |
+
+The periodic keyframe stalls are gone (max 320 -> 126-161 ms; largest set ~160 KB instead of ~550 KB). At 57 fps the decoder could still catch up between bursts; at 60 fps (after the SCK interval fix) it can't, and without pacing the stream backs up for seconds (step 6c rows). With pacing, Wi-Fi holds 56.4 fps at p95 ~91 and max ~150 ms. The p95 target (≤80 ms) is not met. What's left is radio jitter: ~110 receive-stall episodes per minute, 0.2-0.5 s apart, wire p99 ~38 ms, and bursty arrivals that push decode p95 to ~43 ms. The tablet's `WIFI_MODE_FULL_LOW_LATENCY` lock (power save off while Sidetab is in the foreground) is kept as standard practice, but two runs can't separate it from run-to-run noise. The Mac's `awdl0` (AirDrop/Continuity) interface is up, and AWDL's periodic off-channel dwells are a known source of exactly this pattern; disabling it needs root and changes the user's system, so it wasn't tried.
+
+#### Touch input (step 4)
+
+Probe: age of each pointer sample when `TouchInput` handles it (`uptimeNanos()` minus the sample's event time), for 10 injected 1.5 s swipes (`adb shell input touchscreen swipe`) while a bench window covers the Sidetab display. A batched sample's age is the delay it adds before the pointer message is sent; the wire and the Mac's CGEvent post come on top.
+
+| Step / Commit | Samples per MOVE event | Newest sample age p50 / p95 (µs) | Oldest sample age p50 / p95 (µs) |
+| --- | --- | --- | --- |
+| Before: vsync-batched MOVEs, only the newest sample sent | 2 (1 dropped) | 3,190 / 5,890 | 7,420 / 9,500 |
+| Step 4: `requestUnbufferedDispatch` on down, and batched (historical) samples sent oldest first | 1 | 2,230 / 3,320 | 2,230 / 3,320 |
+
+The remaining ~2.2 ms is the system's input path (reader, dispatcher, app looper) for injected events. Two-finger scrolls still accumulate deltas per event; they gain the unbuffered dispatch but send no historical samples, since the delta sum is the same.
+
+### Key Baseline Findings
+
+1. **VideoToolbox internal frame buffering (20–45 ms encode latency!):** `Encoder.swift` leaves `MaxFrameDelayCount` unset and never flushes, causing VideoToolbox to buffer 1–2 frames internally (~43 ms on even frames, ~20 ms on odd frames, popping pairs simultaneously). This alone causes 683 `pendingSets >= 2` skips in 60 s and caps delivered FPS at ~39 fps.
+2. **USB `adb reverse` 40 ms delayed-ACK / per-tile split (`tile recv span` p95 = 39.4 ms on USB vs 10.9 ms on Wi-Fi):** `Server.swift` calls `NWConnection.send` 4–5 separate times per tile set (`DIRTY` + 4 `TILE`s). Over `adb reverse`, tile 0 arrives in ~2 ms while tiles 1–3 stall ~40 ms behind a TCP delayed-ACK / adb packet boundary, causing `TilePresenter` to wait 50+ ms (`incomplete = 71`) and delaying the next frame on the wire (`wire` p95 = 43.3 ms).
+3. **`StillOverlay` redundant clears (176,400 clears / 5 s during `scroll`):** `StillOverlay.clearDirty` checks `if (stillPts[index] >= ptsUs) continue` without skipping `stillPts[index] == NONE`, so every `DIRTY` frame repaints and invalidates hundreds of already-transparent blocks on the UI thread, causing GPU texture re-uploads and `scroll` latency spikes up to 200 ms.
+4. **Stills bursts during motion / transitions:** `transitions` sent 4.54 MB of PNG stills during active/transitioning periods, and `stillTick` only checks `client.backlog()` (kernel send queue), not whether motion is active or whether the USB/Wi-Fi pipe is busy.
+5. **Android reader thread + MediaCodec decode skew:** `MediaCodec` decode averages 15.6 ms p50 / 24.6 ms p95 (with tiles 2 & 3 spiking to 47 ms under load), and `VideoDecoder.onFrame` runs synchronously on the socket reader thread (blocking reading of sibling tiles and pings).
+6. **Periodic 10 s full keyframes on Wi-Fi:** 548 KB full keyframe sets every 10 s cause 198–320 ms Wi-Fi stalls.

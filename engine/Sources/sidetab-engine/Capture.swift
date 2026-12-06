@@ -28,15 +28,17 @@ private final class OnceSignal {
 final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Frames come with the regions that changed, in stream pixels. An empty list means
     /// "unknown", which callers treat as a fully changed picture.
-    var onFrame: ((CVPixelBuffer, CMTime, [CGRect]) -> Void)?
+    /// Pixel buffer, SCK pts, dirty rects, and the frame's display time (host uptime
+    /// microseconds, 0 when ScreenCaptureKit did not attach one).
+    var onFrame: ((CVPixelBuffer, CMTime, [CGRect], UInt64) -> Void)?
     var onError: ((String) -> Void)?
 
     private let displayID: CGDirectDisplayID
     private let width: Int
     private let height: Int
     private let fps: Int
-    private let queue = DispatchQueue(label: "com.andresmarpz.sidetab.capture")
-    private let sampleQueue = DispatchQueue(label: "com.andresmarpz.sidetab.capture.samples")
+    private let queue = DispatchQueue(label: "com.andresmarpz.sidetab.capture", qos: .userInteractive)
+    private let sampleQueue = DispatchQueue(label: "com.andresmarpz.sidetab.capture.samples", qos: .userInteractive)
 
     private var stream: SCStream?
     private var filter: SCContentFilter?
@@ -46,12 +48,15 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stopWaiters: [OnceSignal] = []
     private var deadline = Date()
     private var lastCursorPoint: CGPoint?
+    /// False when the tablet draws the cursor itself: it is left out of video and stills.
+    private let showsCursor: Bool
 
-    init(displayID: CGDirectDisplayID, width: Int, height: Int, fps: Int) {
+    init(displayID: CGDirectDisplayID, width: Int, height: Int, fps: Int, showsCursor: Bool = true) {
         self.displayID = displayID
         self.width = width
         self.height = height
         self.fps = fps
+        self.showsCursor = showsCursor
     }
 
     func start() {
@@ -131,7 +136,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             configuration.width = self.width
             configuration.height = self.height
             configuration.pixelFormat = kCVPixelFormatType_32BGRA
-            configuration.showsCursor = true
+            configuration.showsCursor = self.showsCursor
             configuration.scalesToFit = true
             configuration.colorSpaceName = CGColorSpace.sRGB
             configuration.captureResolution = .best
@@ -147,9 +152,12 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let configuration = SCStreamConfiguration()
         configuration.width = width
         configuration.height = height
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
+        // 10% under the frame period: at exactly 1/fps, a composite that lands a little early
+        // (vsync jitter) is dropped, which cost ~3 frames a second at 60 Hz. The display's own
+        // refresh still caps delivery at its rate.
+        configuration.minimumFrameInterval = CMTime(value: 10, timescale: CMTimeScale(fps * 11))
         configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        configuration.showsCursor = true
+        configuration.showsCursor = self.showsCursor
         configuration.queueDepth = 5
         configuration.scalesToFit = true
         configuration.colorSpaceName = CGColorSpace.sRGB
@@ -213,8 +221,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 CGRect(x: $0.origin.x * sx, y: $0.origin.y * sy, width: $0.width * sx, height: $0.height * sy)
             }
         }
-        let cursor = cursorStreamPoint(attachments: first)
-        if !dirty.isEmpty, cursor != lastCursorPoint {
+        let cursor = showsCursor ? cursorStreamPoint(attachments: first) : nil
+        if showsCursor, !dirty.isEmpty, cursor != lastCursorPoint {
             if let previous = lastCursorPoint, !dirty.contains(where: { $0.contains(previous) }) {
                 dirty.append(Capture.cursorRect(around: previous))
             }
@@ -223,7 +231,22 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         }
         lastCursorPoint = cursor
-        onFrame?(pixelBuffer, CMSampleBufferGetPresentationTimeStamp(sampleBuffer), dirty)
+        onFrame?(pixelBuffer, CMSampleBufferGetPresentationTimeStamp(sampleBuffer), dirty, Capture.displayMicros(first))
+    }
+
+    private static let timebase: mach_timebase_info_data_t = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        return info
+    }()
+
+    /// `displayTime` is in mach absolute time units; converted to the same microsecond clock
+    /// as `hostUptimeMicros()`.
+    private static func displayMicros(_ attachments: [SCStreamFrameInfo: Any]) -> UInt64 {
+        guard let raw = attachments[.displayTime] as? NSNumber else { return 0 }
+        let ticks = raw.uint64Value
+        guard ticks > 0, timebase.denom > 0 else { return 0 }
+        return ticks / 1000 * UInt64(timebase.numer) / UInt64(timebase.denom)
     }
 
     private func cursorStreamPoint(attachments: [SCStreamFrameInfo: Any]) -> CGPoint? {

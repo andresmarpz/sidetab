@@ -2,10 +2,13 @@ package com.andresmarpz.sidetab
 
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 
 /**
  * One decoder per tile, each rendering to its own Surface. A tile's output is not shown until
@@ -20,9 +23,40 @@ class TileStream(
     onTilingFailed: () -> Unit,
     requestKeyframe: () -> Unit,
     onPresented: (Long) -> Unit = {},
+    private val onPresentedReport: ((PresentReport) -> Unit)? = null,
+    /** Draws the tiles into one surface; [surfaces] are then its tile inputs. */
+    compositor: TileCompositor? = null,
 ) : VideoPipeline {
 
-    private val presenter = TilePresenter(surfaces.size, onPresented)
+    private val presenter = TilePresenter(
+        surfaces.size,
+        onPresented,
+        onPresentedReport = onPresentedReport?.let { cb ->
+            { report ->
+                cb(
+                    PresentReport(
+                        ptsUs = report.ptsUs,
+                        tabletPresentUs = report.tabletPresentUs,
+                        tabletRecvFirstUs = report.tabletRecvFirstUs,
+                        recvSpanUs = report.recvSpanUs,
+                        inputWaitUs = report.inputWaitUs,
+                        decodeUs = report.decodeUs,
+                        presentHoldUs = report.presentHoldUs,
+                        tabletDropped = dropped,
+                        tabletIncomplete = report.tabletIncomplete,
+                        flags = report.flags,
+                        tilesPresented = report.tilesPresented,
+                        tilesExpected = report.tilesExpected,
+                        inFlight = inFlight,
+                    ),
+                )
+            }
+        },
+    )
+
+    init {
+        presenter.compositor = compositor
+    }
 
     private val failureLock = Any()
     private var startFailures = 0
@@ -39,6 +73,69 @@ class TileStream(
             onStartFailure = { onTileFailed(onTilingFailed) },
             requestKeyframe = requestKeyframe,
         )
+    }
+
+    private class QueuedTile(
+        val data: ByteArray,
+        val ptsUs: Long,
+        val keyframe: Boolean,
+        val recvUs: Long,
+    )
+
+    private inner class TileFeeder(
+        private val index: Int,
+        private val decoder: VideoDecoder,
+    ) {
+        private val queue = ArrayBlockingQueue<QueuedTile>(FEED_QUEUE_CAPACITY)
+        private val thread = Thread({ loop() }, "sidetab-decode-in-$index").apply {
+            isDaemon = true
+            start()
+        }
+
+        fun enqueue(item: QueuedTile): Boolean {
+            if (released) return false
+            return try {
+                queue.offer(item, FEED_OFFER_MS, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                false
+            }
+        }
+
+        fun clear() {
+            queue.clear()
+        }
+
+        fun stop() {
+            queue.clear()
+            queue.offer(POISON)
+            thread.interrupt()
+            try {
+                thread.join(FEED_JOIN_MS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+
+        private fun loop() {
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            } catch (_: Throwable) {
+            }
+            while (!released) {
+                val item = try {
+                    queue.take()
+                } catch (_: InterruptedException) {
+                    if (released) return
+                    continue
+                }
+                if (item === POISON || released) return
+                decoder.onFrame(item.data, 0, item.data.size, item.ptsUs, item.keyframe, item.recvUs)
+            }
+        }
+    }
+
+    private val feeders: List<TileFeeder> = decoders.mapIndexed { index, decoder ->
+        TileFeeder(index, decoder)
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -85,10 +182,18 @@ class TileStream(
             fps = config.fps,
             host = config.host,
         )
+        for (feeder in feeders) feeder.clear()
         for (decoder in decoders) decoder.onConfig(tile)
     }
 
-    override fun onFrame(data: ByteArray, offset: Int, length: Int, ptsUs: Long, keyframe: Boolean) = Unit
+    override fun onFrame(
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+        ptsUs: Long,
+        keyframe: Boolean,
+        recvUs: Long,
+    ) = Unit
 
     override fun onTile(
         data: ByteArray,
@@ -98,10 +203,14 @@ class TileStream(
         keyframe: Boolean,
         tileIndex: Int,
         tileMask: Int,
+        recvUs: Long,
     ) {
         if (tileIndex !in decoders.indices) return
-        presenter.register(ptsUs, tileMask)
-        decoders[tileIndex].onFrame(data, offset, length, ptsUs, keyframe)
+        presenter.register(ptsUs, tileMask, recvUs)
+        val copy = data.copyOfRange(offset, offset + length)
+        if (!feeders[tileIndex].enqueue(QueuedTile(copy, ptsUs, keyframe, recvUs))) {
+            decoders[tileIndex].markDroppedAndRequestKeyframe()
+        }
     }
 
     override fun takeDecodedCount(): Long = decoders.sumOf { it.takeDecodedCount() }
@@ -146,6 +255,7 @@ class TileStream(
         if (released) return
         released = true
         handler.removeCallbacksAndMessages(null)
+        for (feeder in feeders) feeder.stop()
         for (decoder in decoders) decoder.release()
         presenter.release()
     }
@@ -187,5 +297,9 @@ class TileStream(
     private companion object {
         const val TAG = "Sidetab"
         const val MAX_START_FAILURES = 2
+        const val FEED_QUEUE_CAPACITY = 8
+        const val FEED_OFFER_MS = 100L
+        const val FEED_JOIN_MS = 300L
+        val POISON = QueuedTile(ByteArray(0), 0L, false, 0L)
     }
 }

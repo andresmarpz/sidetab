@@ -6,6 +6,8 @@
 /dist/
 engine/.build/
 engine/.swiftpm/
+tools/bench/.build/
+tools/bench/.swiftpm/
 app/target/
 windows/target/
 

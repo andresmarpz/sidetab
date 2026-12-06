@@ -9,7 +9,11 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.os.SystemClock
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -51,6 +55,12 @@ class ConnectionManager(context: Context, private val listener: Listener) {
 
         /** Called on the reader thread. */
         fun onDirty(dirty: DirtyUpdate)
+
+        /** Called on the reader thread: the pointer image (PNG), hotspot in image pixels. */
+        fun onCursorShape(hotspotX: Int, hotspotY: Int, png: ByteArray)
+
+        /** Called on the reader thread: pointer position, normalized in the picture. */
+        fun onCursorPosition(visible: Boolean, x: Float, y: Float, sampleUs: Long)
 
         /** Called on the main thread: show the numeric-comparison dialog. */
         fun onPairPrompt(prompt: PairPrompt)
@@ -227,6 +237,24 @@ class ConnectionManager(context: Context, private val listener: Listener) {
 
     fun send(message: Protocol.Message) {
         activeSession?.offer(message)
+    }
+
+    /** The set with [ptsUs] was shown; the host paces encoding on these (CONFIG `acks`). */
+    fun sendPresentedAck(ptsUs: Long) {
+        val session = activeSession ?: return
+        if (session.acksEnabled) session.offer(Protocol.presentedAck(ptsUs))
+    }
+
+    fun sendCursorShown(sampleUs: Long, tabletUs: Long) {
+        val session = activeSession ?: return
+        if (session.telemetryEnabled) session.offer(Protocol.cursorShown(sampleUs, tabletUs))
+    }
+
+    fun sendPresented(report: PresentReport) {
+        val session = activeSession ?: return
+        if (session.telemetryEnabled) {
+            session.offer(Protocol.presented(report))
+        }
     }
 
     fun takeStats(): Stats {
@@ -425,6 +453,16 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         }
     }
 
+    /** Debug: when false, USB (adb reverse) is not dialed, so a run can measure Wi-Fi. */
+    @Volatile private var usbEnabled = true
+
+    fun setUsbEnabled(enabled: Boolean) {
+        usbEnabled = enabled
+        if (enabled) return
+        val usb = synchronized(lock) { sessions.values.filter { it.endpoint.transport == "usb" } }
+        for (session in usb) session.closeSocket()
+    }
+
     private fun reconcile(gen: Long) {
         if (device == null || !current(gen)) return
         val now = SystemClock.uptimeMillis()
@@ -433,7 +471,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
             usbBusy = attempts.containsKey(USB_KEY) ||
                 sessions.values.any { it.endpoint.transport == "usb" }
         }
-        if (!usbBusy && now >= usbRetryAt) {
+        if (usbEnabled && !usbBusy && now >= usbRetryAt) {
             startSession(
                 Candidate(USB_KEY, "usb", LOOPBACK, PORT, null, null, null, null),
                 Purpose.USB,
@@ -770,6 +808,9 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         @Volatile
         var socket: Socket? = null
 
+        /** A duplicate of [socket]'s descriptor, for TCP_QUICKACK. Closed with the socket. */
+        @Volatile private var ackFd: ParcelFileDescriptor? = null
+
         @Volatile
         var closed = false
 
@@ -830,6 +871,10 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         @Volatile
         var activationAt = 0L
 
+        @Volatile
+        var telemetryEnabled = false
+        @Volatile var acksEnabled = false
+
         val transport: String
             get() = if (endpoint.transport == "usb") "usb" else "wifi"
 
@@ -870,6 +915,12 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 target?.close()
             } catch (_: Throwable) {
             }
+            val fd = ackFd
+            ackFd = null
+            try {
+                fd?.close()
+            } catch (_: Throwable) {
+            }
             outgoing.offer(POISON)
             writer?.interrupt()
         }
@@ -889,6 +940,11 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     if (endpoint.transport == "usb") USB_CONNECT_MS else WIFI_CONNECT_MS,
                 )
                 connection.soTimeout = HELLO_TIMEOUT_MS
+                ackFd = try {
+                    ParcelFileDescriptor.fromSocket(connection)
+                } catch (_: Throwable) {
+                    null
+                }
                 val input = BufferedInputStream(connection.getInputStream(), 256 * 1024)
                 val output = BufferedOutputStream(connection.getOutputStream(), 128 * 1024)
                 if (!alive()) return
@@ -1040,6 +1096,11 @@ class ConnectionManager(context: Context, private val listener: Listener) {
 
         private fun writerLoop(output: OutputStream) {
             try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            } catch (_: Throwable) {
+            }
+            var lastPingSentMs = SystemClock.uptimeMillis()
+            try {
                 while (alive()) {
                     val message = outgoing.poll(250, TimeUnit.MILLISECONDS)
                     if (!alive()) return
@@ -1069,11 +1130,11 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     }
                     if (message != null) {
                         writeMessage(output, message)
-                    } else {
-                        val interval = if (active) PING_ACTIVE_MS else PING_STANDBY_MS
-                        if (now - lastSentMs >= interval) {
-                            writeMessage(output, Protocol.ping(System.nanoTime() / 1000))
-                        }
+                    }
+                    val interval = if (active) PING_ACTIVE_MS else PING_STANDBY_MS
+                    if (now - lastPingSentMs >= interval) {
+                        lastPingSentMs = now
+                        writeMessage(output, Protocol.ping(System.nanoTime() / 1000))
                     }
                 }
             } catch (t: Throwable) {
@@ -1096,6 +1157,10 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         }
 
         private fun readerLoop(input: InputStream) {
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            } catch (_: Throwable) {
+            }
             val secure = channel ?: return
             val header = ByteArray(Crypto.HEADER_SIZE)
             while (alive()) {
@@ -1108,6 +1173,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 }
                 if (cipherBuffer.size < length) cipherBuffer = ByteArray(length)
                 readFully(input, cipherBuffer, 0, length)
+                quickAck()
                 lastReceivedMs = SystemClock.uptimeMillis()
                 if (plainBuffer.size < length - Crypto.TAG_SIZE) {
                     plainBuffer = ByteArray(length - Crypto.TAG_SIZE)
@@ -1122,6 +1188,21 @@ class ConnectionManager(context: Context, private val listener: Listener) {
             }
         }
 
+        /**
+         * Acknowledge received data at once. Over USB the peer is adbd on loopback, which leaves
+         * Nagle on: when it writes a set as two segments, the second waits for the ACK of the
+         * first, and Linux delays that ACK by tens of ms unless it rides on data we send. The
+         * kernel drops back to delayed ACKs on its own, so this is re-armed after every message.
+         */
+        private fun quickAck() {
+            val fd = ackFd ?: return
+            try {
+                Os.setsockoptInt(fd.fileDescriptor, OsConstants.IPPROTO_TCP, TCP_QUICKACK, 1)
+            } catch (_: Throwable) {
+                ackFd = null
+            }
+        }
+
         private fun handle(type: Int, payload: ByteArray, size: Int) {
             when (type) {
                 Protocol.CONFIG -> {
@@ -1133,6 +1214,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     }
                     configWidth = config.widthPx
                     configHeight = config.heightPx
+                    acksEnabled = config.acks
                     live = true
                     socket?.soTimeout = 0
                     if (active) {
@@ -1148,15 +1230,17 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 }
                 Protocol.FRAME -> {
                     if (size < Protocol.FRAME_HEADER) throw IOException("short FRAME")
+                    val recvUs = System.nanoTime() / 1000L
                     val ptsUs = readLong(payload, 0)
                     val keyframe = (payload[8].toInt() and 0x01) != 0
                     framesTotal++
                     if (active) {
-                        sink?.onFrame(payload, Protocol.FRAME_HEADER, size - Protocol.FRAME_HEADER, ptsUs, keyframe)
+                        sink?.onFrame(payload, Protocol.FRAME_HEADER, size - Protocol.FRAME_HEADER, ptsUs, keyframe, recvUs)
                     }
                 }
                 Protocol.TILE -> {
                     if (size < Protocol.TILE_HEADER) throw IOException("short TILE")
+                    val recvUs = System.nanoTime() / 1000L
                     val ptsUs = readLong(payload, 0)
                     val keyframe = (payload[8].toInt() and 0x01) != 0
                     val tileIndex = payload[9].toInt() and 0xFF
@@ -1171,6 +1255,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                             keyframe,
                             tileIndex,
                             tileMask,
+                            recvUs,
                         )
                     }
                 }
@@ -1194,6 +1279,21 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     }
                     if (dirty != null) listener.onDirty(dirty)
                 }
+                Protocol.CURSOR_SHAPE -> {
+                    if (!active || size < 5) return
+                    val hotX = ((payload[0].toInt() and 0xFF) shl 8) or (payload[1].toInt() and 0xFF)
+                    val hotY = ((payload[2].toInt() and 0xFF) shl 8) or (payload[3].toInt() and 0xFF)
+                    listener.onCursorShape(hotX, hotY, payload.copyOfRange(4, size))
+                }
+                Protocol.CURSOR_POS -> {
+                    if (!active || size < 17) return
+                    val buffer = java.nio.ByteBuffer.wrap(payload, 0, size)
+                    val visible = (buffer.get().toInt() and 0x01) != 0
+                    val x = buffer.float
+                    val y = buffer.float
+                    val sampleUs = buffer.long
+                    if (x.isFinite() && y.isFinite()) listener.onCursorPosition(visible, x, y, sampleUs)
+                }
                 Protocol.HOST_PONG -> {
                     if (size >= 8) {
                         val rtt = (System.nanoTime() / 1000 - readLong(payload, 0)) / 1000.0
@@ -1211,11 +1311,23 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 Protocol.DEACTIVATED -> {
                     takenOver = true
                     active = false
+                    telemetryEnabled = false
                     onActiveLost(
                         hostId ?: return,
                         Protocol.parseDeactivated(payload.copyOf(size)),
                         takenOver = true,
                     )
+                }
+                Protocol.TELEMETRY -> {
+                    if (size >= 1) {
+                        when (payload[0].toInt() and 0xFF) {
+                            0 -> telemetryEnabled = false
+                            1 -> telemetryEnabled = true
+                            2 -> if (size >= 9) {
+                                offer(Protocol.clockSyncReply(readLong(payload, 1), System.nanoTime() / 1000L))
+                            }
+                        }
+                    }
                 }
                 else -> Log.w(TAG, "ignored host message 0x%02x".format(type))
             }
@@ -1448,6 +1560,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     host = json.optString("host", hostName),
                     tilesX = tilesX,
                     tilesY = tilesY,
+                    acks = json.optBoolean("acks", false),
                 )
             }
         } catch (t: Throwable) {
@@ -1767,6 +1880,8 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         const val MAX_TILES = 8
 
         const val TICK_MS = 400L
+        /** Linux `TCP_QUICKACK` (not in [OsConstants]). */
+        const val TCP_QUICKACK = 12
         const val RETRY_MS = 2000L
         const val RETRY_MAX_MS = 16000L
         const val STARTUP_GRACE_MS = 2000L

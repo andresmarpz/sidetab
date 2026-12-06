@@ -10,6 +10,7 @@ final class Encoder {
     var onError: ((String) -> Void)?
 
     private let queue: DispatchQueue
+    private let frameDuration: CMTime
     private let normalBitrate: Int
     private let highQualityBitrate: Int
     private var session: VTCompressionSession?
@@ -30,6 +31,7 @@ final class Encoder {
         maxAllowedFrameQP: Int? = nil
     ) {
         self.queue = queue
+        self.frameDuration = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
         self.normalBitrate = max(1, Int((bitrateMbps * 1_000_000).rounded()))
         let highBits = highQualityBitrateMbps.map { $0 * 1_000_000 }
             ?? min(max(bitrateMbps * 1_000_000 * 4, 60_000_000), 200_000_000)
@@ -79,7 +81,11 @@ final class Encoder {
         let properties: [(CFString, Any)] = [
             (kVTCompressionPropertyKey_RealTime, kCFBooleanTrue as Any),
             (kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse as Any),
-            (kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel as Any),
+            // Constrained High promises the decoder no B-frames, so it never buffers for reordering.
+            // (The low-latency encoder is already one frame in, one out: it rejects
+            // MaxFrameDelayCount, PrioritizeEncodingSpeedOverQuality and MaxH264SliceBytes with
+            // kVTPropertyNotSupportedErr, so they are not set.)
+            (kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_ConstrainedHigh_AutoLevel as Any),
             (kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: normalBitrate)),
             (kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps)),
             (kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: fps * 30)),
@@ -147,7 +153,7 @@ final class Encoder {
             session,
             imageBuffer: buffer,
             presentationTimeStamp: pts,
-            duration: .invalid,
+            duration: frameDuration,
             frameProperties: properties,
             sourceFrameRefcon: frameRefcon,
             infoFlagsOut: nil

@@ -40,6 +40,8 @@ data class VideoConfig(
     val host: String,
     val tilesX: Int = 1,
     val tilesY: Int = 1,
+    /** The host wants a PRESENTED_ACK for every set shown (CONFIG `"acks": true`). */
+    val acks: Boolean = false,
 ) {
     val tiles: Int
         get() = tilesX * tilesY
@@ -100,12 +102,36 @@ data class PairPrompt(
 /** A known host id answered with a different static key. */
 data class IdentityChange(val hostId: String, val name: String)
 
+/** Per-frame presentation telemetry report sent when host telemetry is enabled. */
+class PresentReport(
+    val ptsUs: Long,
+    val tabletPresentUs: Long,
+    val tabletRecvFirstUs: Long,
+    val recvSpanUs: Long,
+    val inputWaitUs: Long,
+    val decodeUs: Long,
+    val presentHoldUs: Long,
+    val tabletDropped: Long,
+    val tabletIncomplete: Long,
+    val flags: Int,
+    val tilesPresented: Int,
+    val tilesExpected: Int,
+    val inFlight: Int,
+)
+
 /** Receives the decoded video pipeline's instructions. */
 interface FrameSink {
     fun onConfig(config: VideoConfig)
 
     /** [data] holds one Annex-B access unit from [offset] to [offset]+[length]. */
-    fun onFrame(data: ByteArray, offset: Int, length: Int, ptsUs: Long, keyframe: Boolean)
+    fun onFrame(
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+        ptsUs: Long,
+        keyframe: Boolean,
+        recvUs: Long = 0L,
+    )
 
     /** One tile of a tiled stream. A single-decoder sink shows tile 0 only. */
     fun onTile(
@@ -116,8 +142,9 @@ interface FrameSink {
         keyframe: Boolean,
         tileIndex: Int,
         tileMask: Int,
+        recvUs: Long = 0L,
     ) {
-        if (tileIndex == 0) onFrame(data, offset, length, ptsUs, keyframe)
+        if (tileIndex == 0) onFrame(data, offset, length, ptsUs, keyframe, recvUs)
     }
 }
 

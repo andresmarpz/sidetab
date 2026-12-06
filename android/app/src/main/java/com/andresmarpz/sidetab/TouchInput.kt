@@ -84,6 +84,8 @@ class TouchInput(
         gesture.cancel()
         travel.fill(0f)
         trackPointers(event, reset = true)
+        // Deliver this gesture's moves as they arrive instead of batched once per vsync.
+        v.requestUnbufferedDispatch(event)
         sendPointer(Protocol.PHASE_DOWN, event.x, event.y)
         v.postDelayed(longPress, LONG_PRESS_MS)
     }
@@ -113,6 +115,10 @@ class TouchInput(
             return
         }
         if (mode == Mode.POINTER) {
+            // Samples batched into this event, oldest first, then the current one.
+            for (h in 0 until event.historySize) {
+                sendPointer(Protocol.PHASE_MOVE, event.getHistoricalX(h), event.getHistoricalY(h))
+            }
             val x = event.x
             val y = event.y
             if (hypot(x - downX, y - downY) > SLOP_PX) moved = true

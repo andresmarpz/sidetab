@@ -77,7 +77,9 @@ pub fn pairing_card(request: &PairRequest, k: &Kit) -> El {
 
 /// The QR sheet, mounted above the window while a code is being made, shown, or has failed.
 pub fn qr_pair_sheet(s: &State, k: &Kit, layer: &mut Vec<El>) {
-    if matches!(s.pair_qr, PairQrState::Idle) {
+    // A pairing card (USB one-click or a code) needs an answer, and the modal sheet would cover
+    // it; the sheet comes back once the card is answered.
+    if matches!(s.pair_qr, PairQrState::Idle) || s.pair_request.is_some() {
         return;
     }
     Dialog::new("qr-pair", "Pair a tablet")

@@ -1955,6 +1955,14 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 target?.close()
             } catch (_: Throwable) {
             }
+            // The QUICKACK descriptor is a dup of the socket's; until it closes the connection
+            // stays open (no FIN) on the host.
+            val fd = ackFd
+            ackFd = null
+            try {
+                fd?.close()
+            } catch (_: Throwable) {
+            }
             outgoing.offer(POISON)
             writer?.interrupt()
             Log.i(

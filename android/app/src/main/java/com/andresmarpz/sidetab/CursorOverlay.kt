@@ -56,6 +56,18 @@ class CursorOverlay(context: Context) : View(context) {
 
     /** Reader thread: a new pointer image, hotspot in image pixels. */
     fun submitShape(hotspotX: Int, hotspotY: Int, png: ByteArray) {
+        // A tiny PNG can declare a huge size; check the header before BitmapFactory allocates it.
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        try {
+            BitmapFactory.decodeByteArray(png, 0, png.size, bounds)
+        } catch (t: Throwable) {
+            Log.w(TAG, "cursor shape: the PNG header did not decode")
+            return
+        }
+        if (bounds.outWidth !in 1..MAX_CURSOR_PX || bounds.outHeight !in 1..MAX_CURSOR_PX) {
+            Log.w(TAG, "ignored cursor shape: PNG declares ${bounds.outWidth}x${bounds.outHeight}")
+            return
+        }
         val decoded = try {
             BitmapFactory.decodeByteArray(png, 0, png.size)
         } catch (t: Throwable) {
@@ -142,5 +154,8 @@ class CursorOverlay(context: Context) : View(context) {
 
     private companion object {
         const val TAG = "Sidetab"
+
+        /** Larger than any macOS pointer at the biggest accessibility size, in stream pixels. */
+        const val MAX_CURSOR_PX = 512
     }
 }

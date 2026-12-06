@@ -91,10 +91,10 @@ object PairUriParser {
             ?: return PairUriResult.Invalid("Bad token")
         if (tokenBytes.size != 16) return PairUriResult.Invalid("Bad token")
 
-        val name = params["n"].orEmpty()
-            .filter { it.code >= 0x20 && it.code !in 0x7f..0x9f }
-            .trim()
-            .take(MAX_NAME_CHARS)
+        // Same cleaning as mDNS names: drops bidi overrides and zero-width characters too.
+        val name = DiscoveryRules.sanitizeName(
+            params["n"].orEmpty().filter { it.code >= 0x20 && it.code !in 0x7f..0x9f },
+        ).take(MAX_NAME_CHARS)
 
         return PairUriResult.Ok(
             PairUri(

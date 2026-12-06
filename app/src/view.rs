@@ -229,6 +229,24 @@ mod tests {
         assert!(rt.find("qr-pair-dialog").is_some(), "Show QR code opens the sheet");
         assert!(rt.find("qr-pair-slot").is_some(), "the sheet reserves the QR slot");
 
+        rt.update(|state, _| {
+            state.pair_request = Some(PairRequest {
+                id: "8a41d0".into(),
+                name: "TCL TAB A1 Plus".into(),
+                code: String::new(),
+                transport: Transport::Usb,
+                kind: PairKind::Usb,
+                adb_model: Some("TCL TAB A1 Plus".into()),
+                expires_at: std::time::Instant::now() + std::time::Duration::from_secs(50),
+            });
+        });
+        rt.frame(0.0);
+        assert!(rt.find("qr-pair-dialog").is_none(), "a pairing card is never hidden behind the sheet");
+        assert!(rt.find("pair-accept").is_some(), "and it can be answered");
+        rt.update(|state, _| state.pair_request = None);
+        rt.frame(0.0);
+        assert!(rt.find("qr-pair-dialog").is_some(), "the sheet returns after the answer");
+
         rt.update(|state, _| state.close_pair_qr());
         rt.frame(0.0);
         assert!(rt.find("qr-pair-dialog").is_none(), "closing the sheet unmounts it");

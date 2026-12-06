@@ -143,4 +143,13 @@ class PairUriTest {
         val raw = "sidetab://pair?v=1&id=$hostId&a=192.168.1.42&p=70000&t=QEFCQ0RFRkdISUpLTE1OTw"
         assertTrue(PairUriParser.parse(raw) is PairUriResult.Invalid)
     }
+
+    @Test
+    fun nameDropsBidiOverridesAndZeroWidthCharacters() {
+        val uri = ok(
+            "sidetab://pair?v=1&id=0123456789abcdef0123456789abcdef&n=Ada%E2%80%AE%E2%80%8Bs%20Mac" +
+                "&a=192.168.1.42&p=7878&t=AAECAwQFBgcICQoLDA0ODw",
+        )
+        assertEquals("Adas Mac", uri.name)
+    }
 }

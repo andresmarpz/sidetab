@@ -24,6 +24,8 @@ class TileStream(
     requestKeyframe: () -> Unit,
     onPresented: (Long) -> Unit = {},
     private val onPresentedReport: ((PresentReport) -> Unit)? = null,
+    /** Draws the tiles into one surface; [surfaces] are then its tile inputs. */
+    compositor: TileCompositor? = null,
 ) : VideoPipeline {
 
     private val presenter = TilePresenter(
@@ -51,6 +53,10 @@ class TileStream(
             }
         },
     )
+
+    init {
+        presenter.compositor = compositor
+    }
 
     private val failureLock = Any()
     private var startFailures = 0

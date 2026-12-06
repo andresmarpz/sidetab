@@ -39,6 +39,7 @@ class TilePresenter(
         val index: Int,
         val ptsUs: Long,
         val render: Boolean = true,
+        val tile: Int = -1,
     )
 
     private class SetSummary(
@@ -87,6 +88,13 @@ class TilePresenter(
         Process.THREAD_PRIORITY_URGENT_DISPLAY,
     ).apply { start() }
     private val handler = Handler(thread.looper)
+
+    /**
+     * When set, rendered buffers go to the compositor's tile surfaces and a set counts as
+     * presented once the compositor has drawn and queued it, not at release.
+     */
+    @Volatile
+    var compositor: TileCompositor? = null
 
     private var released = false
     private var releasedPts = Long.MIN_VALUE
@@ -153,7 +161,7 @@ class TilePresenter(
                     held[tile]--
                     batch.add(Held(replaced.codec, replaced.index, ptsUs, render = false))
                 }
-                set.buffers[tile] = Held(codec, index, ptsUs)
+                set.buffers[tile] = Held(codec, index, ptsUs, tile = tile)
                 held[tile]++
                 if (set.buffers.size == 1) {
                     set.firstMs = now
@@ -195,7 +203,7 @@ class TilePresenter(
                 if (removed.codec !== codec) continue
                 set.buffers.remove(tile)
                 held[tile]--
-                batch.add(Held(removed.codec, removed.index, PTS_NONE))
+                batch.add(Held(removed.codec, removed.index, PTS_NONE, tile = tile))
                 if (set.buffers.isEmpty()) iterator.remove()
             }
         }
@@ -309,10 +317,12 @@ class TilePresenter(
 
     private fun release(batch: List<Held>, reports: List<SetSummary>? = null) {
         // An explicit "now" timestamp, not the stream pts: the pts is on the Mac's clock, which
-        // SurfaceFlinger reads as far in the future and then queues buffers strictly FIFO. With
-        // a due timestamp it latches the newest buffer and drops older ones, so a burst never
-        // turns into a standing one-frame queue. One timestamp per batch keeps a set together.
+        // SurfaceFlinger can read as up to a second in the future and hold the frame. One
+        // timestamp per batch keeps a set together.
         val renderNs = System.nanoTime()
+        val composer = compositor
+        val frames = if (composer != null) IntArray(tileCount) else null
+        val shownPts = ArrayList<Long>(2)
         for (buffer in batch) {
             try {
                 if (buffer.render) {
@@ -321,12 +331,23 @@ class TilePresenter(
                     buffer.codec.releaseOutputBuffer(buffer.index, false)
                 }
             } catch (_: Throwable) {
+                continue
             }
-            if (buffer.render && buffer.ptsUs != PTS_NONE) onPresented(buffer.ptsUs)
+            if (!buffer.render) continue
+            if (frames != null && buffer.tile in 0 until tileCount) frames[buffer.tile]++
+            if (buffer.ptsUs != PTS_NONE && buffer.ptsUs !in shownPts) shownPts.add(buffer.ptsUs)
         }
+        if (composer != null && frames != null && frames.any { it > 0 }) {
+            composer.submit(frames, renderNs) { presentUs -> announce(shownPts, reports, presentUs) }
+        } else {
+            announce(shownPts, reports, System.nanoTime() / 1000L)
+        }
+    }
+
+    private fun announce(shownPts: List<Long>, reports: List<SetSummary>?, presentUs: Long) {
+        for (pts in shownPts) onPresented(pts)
         val callback = onPresentedReport
         if (callback != null && !reports.isNullOrEmpty()) {
-            val presentUs = System.nanoTime() / 1000L
             for (summary in reports) {
                 val holdUs = if (summary.firstOutUs > 0L && presentUs >= summary.firstOutUs) {
                     presentUs - summary.firstOutUs

@@ -61,6 +61,8 @@ keyAlias=sidetab
 keyPassword=$SIDETAB_KEYSTORE_PASS
 EOF
 chmod 600 "$STORE.tmp" "$PROPS.tmp"
+# No interruption between the two moves, or the EXIT trap could delete the only password copy.
+trap '' INT TERM HUP
 mv "$STORE.tmp" "$STORE"
 mv "$PROPS.tmp" "$PROPS"
 trap - EXIT

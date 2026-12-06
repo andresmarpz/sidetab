@@ -571,7 +571,7 @@ fn run_for(adb: &Path, args: &[&str], timeout: Duration) -> Result<String, RunEr
             .unwrap_or_else(|| "adb failed".to_owned());
         return Err(RunError::Failed(line));
     }
-    if let Some(line) = failure() {
+    if let Some(line) = signature_mismatch_line(&stdout, "").or_else(failure) {
         return Err(RunError::Failed(line));
     }
     Ok(stdout)

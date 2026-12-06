@@ -34,10 +34,17 @@ pub enum SessionNotification {
     },
 }
 
+/// Tiled sets allowed unacknowledged before captures wait (same value as the Mac engine).
+const MAX_UNACKED_SETS: usize = 4;
+/// An unacknowledged set older than this was lost or dropped; stop waiting for it.
+const UNACKED_TIMEOUT: Duration = Duration::from_millis(500);
+
 enum SessionCmd {
     WakeFrame,
     Reconfigure(Settings),
     KeyframeRequest,
+    /// PRESENTED_ACK: the tablet showed the set with this pts (and everything before it).
+    PresentedAck(u64),
     FrameEncoded {
         generation: u64,
         pts_micros: u64,
@@ -304,6 +311,11 @@ impl Session {
             msg::KEYFRAME_REQUEST => {
                 let _ = self.cmd_tx.send(SessionCmd::KeyframeRequest);
             }
+            msg::PRESENTED_ACK => {
+                if let Some(pts) = wire::parse_presented_ack(payload) {
+                    let _ = self.cmd_tx.send(SessionCmd::PresentedAck(pts));
+                }
+            }
             _ => {}
         }
     }
@@ -365,6 +377,10 @@ struct SessionWorker {
     logged_still_error: bool,
 
     pending_sets: VecDeque<PendingSet>,
+    /// Tiled sets sent but not yet acknowledged as shown (PRESENTED_ACK), with send time.
+    unacked_sets: VecDeque<(u64, Instant)>,
+    /// True once the tablet has sent an ACK; older tablets never do and are not paced.
+    acks_seen: bool,
     untiled_in_flight: usize,
     untiled_encode_starts: HashMap<u64, Instant>,
 
@@ -456,6 +472,8 @@ impl SessionWorker {
             still_in_flight: false,
             logged_still_error: false,
             pending_sets: VecDeque::new(),
+            unacked_sets: VecDeque::new(),
+            acks_seen: false,
             untiled_in_flight: 0,
             untiled_encode_starts: HashMap::new(),
             last_surface: None,
@@ -589,6 +607,7 @@ impl SessionWorker {
                 self.force_keyframe = true;
                 self.send_immediate_keyframe_if_possible();
             }
+            SessionCmd::PresentedAck(pts) => self.record_ack(pts),
             SessionCmd::FrameEncoded {
                 generation,
                 pts_micros,
@@ -950,6 +969,7 @@ impl SessionWorker {
         }
         self.tile_grid = None;
         self.pending_sets.clear();
+        self.unacked_sets.clear();
         self.untiled_in_flight = 0;
         self.untiled_encode_starts.clear();
         self.last_surface = None;
@@ -1211,7 +1231,7 @@ impl SessionWorker {
             return;
         }
         self.drop_stalled_sets();
-        if self.pending_sets.len() >= 2 {
+        if self.pending_sets.len() >= 2 || self.tablet_behind(Instant::now()) {
             self.skipped_frames += 1;
             self.pending_dirty_mask |= dirty_mask;
             self.deferred_frame_pending = true;
@@ -1369,6 +1389,7 @@ impl SessionWorker {
         }
         let extra = dirty_bytes.as_ref().map(|d| d.len()).unwrap_or(0);
         self.client.send_tiles(payloads, dirty_bytes);
+        self.unacked_sets.push_back((set.pts_micros, Instant::now()));
         self.has_sent_video_frame = true;
         self.frames_sent += 1;
         self.bytes_sent += bytes + extra;
@@ -1534,6 +1555,38 @@ impl SessionWorker {
         }
     }
 
+    /// Presentation pacing (docs/protocol.md "Pacing on presentation"): once the tablet acks,
+    /// keep at most `MAX_UNACKED_SETS` tiled sets between the socket and its screen. Past that,
+    /// captures wait and the newest one goes when an ACK frees a slot. At 60 fps the tablet
+    /// decodes a 4-tile set with almost no slack, so a Wi-Fi burst otherwise leaves a decoder
+    /// backlog that never drains. Keyframe requests are not gated.
+    fn tablet_behind(&mut self, now: Instant) -> bool {
+        if !self.acks_seen {
+            return false;
+        }
+        while let Some(&(_, sent_at)) = self.unacked_sets.front() {
+            if now.duration_since(sent_at) > UNACKED_TIMEOUT {
+                self.unacked_sets.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.unacked_sets.len() >= MAX_UNACKED_SETS
+    }
+
+    fn record_ack(&mut self, pts: u64) {
+        self.acks_seen = true;
+        self.unacked_sets.retain(|&(p, _)| p > pts);
+        if self.deferred_frame_pending
+            && !self.force_keyframe
+            && self.congestion_retry_at.is_some()
+            && !self.tablet_behind(Instant::now())
+        {
+            self.congestion_retry_at = None;
+            self.run_congestion_retry();
+        }
+    }
+
     fn schedule_congestion_retry(&mut self) {
         if self.congestion_retry_at.is_none() && !self.stopped {
             self.congestion_retry_at = Some(Instant::now() + Duration::from_millis(25));
@@ -1561,7 +1614,7 @@ impl SessionWorker {
             let Some(grid) = self.tile_grid else {
                 return;
             };
-            if self.pending_sets.len() >= 2 {
+            if self.pending_sets.len() >= 2 || self.tablet_behind(Instant::now()) {
                 self.schedule_congestion_retry();
                 return;
             }

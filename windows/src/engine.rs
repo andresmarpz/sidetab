@@ -407,13 +407,18 @@ impl Engine {
         match msg_type {
             msg::HELLO => self.handle_hello(conn_id, &payload),
             msg::ACTIVATE => self.handle_activate(conn_id, &payload),
-            msg::POINTER | msg::SCROLL | msg::RIGHT_CLICK | msg::KEYFRAME_REQUEST => {
+            msg::POINTER
+            | msg::SCROLL
+            | msg::RIGHT_CLICK
+            | msg::KEYFRAME_REQUEST
+            | msg::PRESENTED_ACK => {
                 if let Some(sess) = self.active_session.as_ref() {
                     if sess.conn_id == conn_id {
                         sess.handle_message(msg_type, &payload);
                     }
                 }
             }
+            // PRESENTED (telemetry) and any type a newer tablet adds: ignore, keep the link.
             _ => {}
         }
     }

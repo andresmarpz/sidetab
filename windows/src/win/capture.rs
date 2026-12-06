@@ -24,7 +24,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5, IDXGIResource,
-    IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_MORE_DATA, DXGI_ERROR_WAIT_TIMEOUT,
+    IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT,
     DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
@@ -488,63 +488,54 @@ impl DxgiCapture {
         shape_changed
     }
 
-    fn read_dirty_and_move_rects(&self, dupl: &IDXGIOutputDuplication) -> Vec<DirtyRect> {
+    /// Reads move rects (destinations become dirty) and dirty rects of the acquired frame.
+    ///
+    /// Buffers are sized from `TotalMetadataBufferSize`, like Microsoft's DesktopDuplication
+    /// sample. Probing the size with a null buffer does not work: the call fails without filling
+    /// in the required size, so every frame used to come back with zero rects and was treated as
+    /// "unknown dirty" (full tile sets, stills never settling).
+    fn read_dirty_and_move_rects(
+        &self,
+        dupl: &IDXGIOutputDuplication,
+        metadata_bytes: u32,
+    ) -> Option<Vec<DirtyRect>> {
         let mut out = Vec::new();
+        if metadata_bytes == 0 {
+            return Some(out);
+        }
         unsafe {
-            // Move rects -> destination rects become dirty.
-            let mut move_bytes = 0u32;
-            let _ = dupl.GetFrameMoveRects(0, std::ptr::null_mut(), &mut move_bytes);
-            if move_bytes > 0 {
-                let count = (move_bytes as usize).div_ceil(size_of::<DXGI_OUTDUPL_MOVE_RECT>());
-                let mut moves = vec![DXGI_OUTDUPL_MOVE_RECT::default(); count];
-                let mut got = 0u32;
-                if dupl
-                    .GetFrameMoveRects(
-                        (moves.len() * size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32,
-                        moves.as_mut_ptr(),
-                        &mut got,
-                    )
-                    .is_ok()
-                {
-                    let n = got as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>();
-                    for m in &moves[..n] {
-                        let r = m.DestinationRect;
-                        out.push(DirtyRect::new(
-                            r.left,
-                            r.top,
-                            r.right - r.left,
-                            r.bottom - r.top,
-                        ));
-                    }
-                }
+            let mut moves = vec![
+                DXGI_OUTDUPL_MOVE_RECT::default();
+                (metadata_bytes as usize).div_ceil(size_of::<DXGI_OUTDUPL_MOVE_RECT>())
+            ];
+            let mut got = 0u32;
+            dupl.GetFrameMoveRects(
+                (moves.len() * size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32,
+                moves.as_mut_ptr(),
+                &mut got,
+            )
+            .ok()?;
+            let n = (got as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>()).min(moves.len());
+            for m in &moves[..n] {
+                let r = m.DestinationRect;
+                out.push(DirtyRect::new(r.left, r.top, r.right - r.left, r.bottom - r.top));
             }
 
-            // Dirty rects.
-            let mut dirty_bytes = 0u32;
-            let _ = dupl.GetFrameDirtyRects(0, std::ptr::null_mut(), &mut dirty_bytes);
-            if dirty_bytes > 0 {
-                let count = (dirty_bytes as usize).div_ceil(size_of::<RECT>());
-                let mut rects = vec![RECT::default(); count];
-                let mut got = 0u32;
-                let res = dupl.GetFrameDirtyRects(
-                    (rects.len() * size_of::<RECT>()) as u32,
-                    rects.as_mut_ptr(),
-                    &mut got,
-                );
-                if res.is_ok() || res.err().map(|e| e.code()) == Some(DXGI_ERROR_MORE_DATA) {
-                    let n = got as usize / size_of::<RECT>();
-                    for r in &rects[..n] {
-                        out.push(DirtyRect::new(
-                            r.left,
-                            r.top,
-                            r.right - r.left,
-                            r.bottom - r.top,
-                        ));
-                    }
-                }
+            let mut rects =
+                vec![RECT::default(); (metadata_bytes as usize).div_ceil(size_of::<RECT>())];
+            let mut got = 0u32;
+            dupl.GetFrameDirtyRects(
+                (rects.len() * size_of::<RECT>()) as u32,
+                rects.as_mut_ptr(),
+                &mut got,
+            )
+            .ok()?;
+            let n = (got as usize / size_of::<RECT>()).min(rects.len());
+            for r in &rects[..n] {
+                out.push(DirtyRect::new(r.left, r.top, r.right - r.left, r.bottom - r.top));
             }
         }
-        out
+        Some(out)
     }
 }
 
@@ -602,7 +593,10 @@ impl CaptureSource for DxgiCapture {
         let first_frame = !self.has_desktop_frame;
 
         if had_image {
-            raw_dirty = self.read_dirty_and_move_rects(&dupl);
+            // None = metadata unreadable: treat the frame as fully dirty (empty list).
+            raw_dirty = self
+                .read_dirty_and_move_rects(&dupl, frame_info.TotalMetadataBufferSize)
+                .unwrap_or_default();
             if let (Some(res), Some(desktop)) = (resource.as_ref(), self.desktop_bgra.as_ref()) {
                 if let Ok(tex) = res.cast::<ID3D11Texture2D>() {
                     unsafe {

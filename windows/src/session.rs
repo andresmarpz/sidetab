@@ -385,6 +385,12 @@ struct SessionWorker {
     next_still_at: Option<Instant>,
     idle_refresh_at: Option<(Instant, u64)>,
     congestion_retry_at: Option<Instant>,
+    /// Frame pacing (token bucket, see `pace_admit`): tokens and when they were last refilled.
+    pace_tokens: f64,
+    pace_refilled_at: Instant,
+    pace_wake_at: Option<Instant>,
+    #[cfg(windows)]
+    _timer_res: Option<crate::win::HighResTimer>,
 
     frames_sent: u32,
     bytes_sent: usize,
@@ -467,6 +473,11 @@ impl SessionWorker {
             next_still_at: None,
             idle_refresh_at: None,
             congestion_retry_at: None,
+            pace_tokens: PACE_BURST,
+            pace_refilled_at: now,
+            pace_wake_at: None,
+            #[cfg(windows)]
+            _timer_res: None,
             frames_sent: 0,
             bytes_sent: 0,
             skipped_frames: 0,
@@ -525,6 +536,11 @@ impl SessionWorker {
                 nearest = t;
             }
         }
+        if let Some(t) = self.pace_wake_at {
+            if t < nearest {
+                nearest = t;
+            }
+        }
         nearest
             .saturating_duration_since(now)
             .min(Duration::from_millis(50))
@@ -532,6 +548,13 @@ impl SessionWorker {
 
     fn fire_timers(&mut self) {
         let now = Instant::now();
+        if let Some(t) = self.pace_wake_at {
+            if now >= t {
+                self.pace_wake_at = None;
+                crate::perf::record("pace.late", now - t);
+                self.drain_latest_frame();
+            }
+        }
         if let Some(t) = self.congestion_retry_at {
             if now >= t {
                 self.congestion_retry_at = None;
@@ -769,6 +792,10 @@ impl SessionWorker {
 
         // Start capture thread.
         self.start_capture_thread(capture_source, generation);
+        #[cfg(windows)]
+        {
+            self._timer_res = Some(crate::win::HighResTimer::new());
+        }
 
         if self.hello.supports_png_stills && self.settings.lossless {
             self.next_still_at = Some(Instant::now() + Duration::from_millis(50));
@@ -899,6 +926,7 @@ impl SessionWorker {
         self.still_gen = self.still_gen.wrapping_add(1);
         self.idle_refresh_at = None;
         self.congestion_retry_at = None;
+        self.pace_wake_at = None;
         self.next_still_at = None;
         self.still_in_flight = false;
         self.still_tracker = None;
@@ -933,6 +961,10 @@ impl SessionWorker {
 
         self.display.deactivate();
         self.active_geom = None;
+        #[cfg(windows)]
+        {
+            self._timer_res = None;
+        }
     }
 
     fn reconfigure(&mut self, new_settings: Settings) {
@@ -1021,7 +1053,36 @@ impl SessionWorker {
         }
     }
 
+    /// Frame pacing. DWM can hand the duplication frames much faster than the virtual
+    /// monitor's mode (~120/s on a 60 Hz VDD next to a 144 Hz primary), but CONFIG promises
+    /// `stream_fps` and the tablet's `maxFps` is what it can decode across all tiles.
+    ///
+    /// A token bucket (rate slightly above `stream_fps`, burst of 2) rather than a minimum
+    /// interval: a 60 Hz source delivers frames in uneven pairs, and a minimum interval held
+    /// ~30% of them for up to 11 ms. Returns `None` to dispatch now, or when to retry.
+    fn pace_admit(&mut self, now: Instant) -> Option<Instant> {
+        let rate = self.stream_fps.max(1) as f64 * 1.02;
+        let elapsed = now.saturating_duration_since(self.pace_refilled_at).as_secs_f64();
+        self.pace_tokens = (self.pace_tokens + elapsed * rate).min(PACE_BURST);
+        self.pace_refilled_at = now;
+        if self.pace_tokens >= 1.0 {
+            self.pace_tokens -= 1.0;
+            return None;
+        }
+        Some(now + Duration::from_secs_f64((1.0 - self.pace_tokens) / rate))
+    }
+
     fn drain_latest_frame(&mut self) {
+        let now = Instant::now();
+        if !self.has_pending_latest_frame() {
+            return;
+        }
+        if let Some(retry_at) = self.pace_admit(now) {
+            // Over the stream rate: leave the frame in the latest-frame slot (newer captures
+            // coalesce into it, dirty rects merged) and dispatch it when a token is available.
+            self.pace_wake_at = Some(retry_at);
+            return;
+        }
         let (frame, dropped, captured_at) = {
             let mut slot = self.latest_slot.lock().unwrap_or_else(|e| e.into_inner());
             let f = slot.frame.take();
@@ -1690,7 +1751,7 @@ impl SessionWorker {
         }
         if self.has_pending_latest_frame() {
             self.drain_latest_frame();
-            if self.stopped || self.deferred_frame_pending {
+            if self.stopped || self.deferred_frame_pending || self.has_pending_latest_frame() {
                 return;
             }
         }
@@ -2039,6 +2100,9 @@ fn spawn_encoder_thread(
         }
     }
 }
+
+/// Frame pacing burst size (frames), see `SessionWorker::pace_admit`.
+const PACE_BURST: f64 = 2.0;
 
 fn round1(value: f64) -> f64 {
     (value * 10.0).round() / 10.0

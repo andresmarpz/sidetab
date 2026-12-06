@@ -290,6 +290,7 @@ final class Session {
     private var hybridPlan: HybridPlan?
     private var hasNative = false
     private var policy: MotionPolicy?
+    private var contentProbe: ContentProbe?
     private let cursorLog = ActivityBucket(kind: "cur")
     private let touchLog = ActivityBucket(kind: "touch")
     private let scrollLog = ActivityBucket(kind: "touch")
@@ -783,6 +784,7 @@ final class Session {
         scalers = []
         cutter = nil
         policy = nil
+        contentProbe = nil
         hybridPlan = nil
         hasNative = false
         pendingSets.removeAll()
@@ -1035,6 +1037,7 @@ final class Session {
         deferredRep = hybridPlan == nil ? .native : (hasNative ? (tiled ? .tiles : .native) : .scaled(rung: 0))
         lastFrameRep = deferredRep
         policy = nil
+        contentProbe = nil
         lastPolicyRep = nil
         lastPolicyRung = nil
         if let plan = hybridPlan {
@@ -1055,6 +1058,7 @@ final class Session {
                 rungMps: scaledEncoders.indices.map { plan.rungs[$0].megapixels }
             )
             policy = createdPolicy
+            contentProbe = hasNative ? ContentProbe(width: streamMode.widthPx, height: streamMode.heightPx) : nil
             lastPolicyRep = hasNative ? .native : .scaled
             lastPolicyRung = hasNative ? nil : 0
         }
@@ -1186,7 +1190,7 @@ final class Session {
             }
             return
         }
-        let decision = decide(frame.dirty, unknown: frame.unknownDirty, capUs: frame.capUs, scPtsUs: frame.scPtsUs)
+        let decision = decide(frame.dirty, unknown: frame.unknownDirty, buffer: frame.buffer, capUs: frame.capUs, scPtsUs: frame.scPtsUs)
         switch decision.rep {
         case .native:
             if tiled {
@@ -1221,17 +1225,32 @@ final class Session {
         return (p, a)
     }
 
-    private func decide(_ dirty: [CGRect], unknown: Bool, capUs: UInt64, scPtsUs: UInt64) -> (rep: Rep, rung: Int?, cls: Int) {
-        let (p, a) = policyArea(dirty, unknown: unknown)
+    private func decide(_ dirty: [CGRect], unknown claimedUnknown: Bool, buffer: CVPixelBuffer, capUs: UInt64, scPtsUs: UInt64) -> (rep: Rep, rung: Int?, cls: Int) {
+        var (p, a) = policyArea(dirty, unknown: claimedUnknown)
+        var unknown = claimedUnknown
         guard let policy else { return (.scaled, 0, 3) }
         let nowUs = Int64(hostUptimeMicros())
+        // A (near) whole-picture claim at an onset: check what really changed before leaving
+        // native. Only at onsets, so continuous motion never pays for it.
+        var check: (us: UInt64, blocks: Int)?
+        if let probe = contentProbe, unknown || MotionPolicy.areaClass(a) == 3, policy.startsNative(now: nowUs) {
+            let t0 = hostUptimeMicros()
+            if let changed = probe.changedRects(buffer) {
+                // Nothing changed at all: the smallest native update, not "unknown".
+                (p, a) = changed.isEmpty ? (1, 0) : policyArea(changed, unknown: false)
+                unknown = false
+                check = (hostUptimeMicros() - t0, changed.count)
+            } else {
+                check = (hostUptimeMicros() - t0, -1)
+            }
+        }
         let backlog = client.backlog()
         policy.onBacklog(now: nowUs, bytes: Int64(backlog.bytes))
         let decision = policy.decide(now: nowUs, p: p, a: a, unknown: unknown)
         emitSwitch(decision)
         let cls = unknown ? 3 : MotionPolicy.areaClass(a)
         if let telemetry, telemetry.isActive {
-            emitDecision(telemetry, policy: policy, decision: decision, dirty: dirty, unknown: unknown,
+            emitDecision(telemetry, policy: policy, decision: decision, dirty: dirty, claimedUnknown: claimedUnknown, unknown: unknown, check: check,
                          p: p, a: a, cls: cls, capUs: capUs, scPtsUs: scPtsUs, drainUs: UInt64(nowUs), backlog: backlog)
         }
         return (decision.rep, decision.rung, cls)
@@ -1245,7 +1264,9 @@ final class Session {
         policy: MotionPolicy,
         decision: PolicyDecision,
         dirty: [CGRect],
+        claimedUnknown: Bool,
         unknown: Bool,
+        check: (us: UInt64, blocks: Int)?,
         p: Int,
         a: Double,
         cls: Int,
@@ -1269,9 +1290,10 @@ final class Session {
         }
         let area = w * h > 0 ? sum / (w * h) : 0
         let bb = (w * h > 0 && !box.isNull) ? Double(box.width * box.height) / (w * h) : 0
+        let checkText = check.map { "\"chkUs\":\($0.us),\"chkBlocks\":\($0.blocks)," } ?? ""
         let boxText = box.isNull ? "null" : "[\(Int(box.minX)),\(Int(box.minY)),\(Int(box.width)),\(Int(box.height))]"
         telemetry.emitLine(
-            "{\"t\":\"dec\",\"tsUs\":\(drainUs),\"capUs\":\(capUs),\"scPtsUs\":\(scPtsUs),\"nRects\":\(dirty.count),\"area\":\(round4(area)),\"bb\":\(round4(bb)),\"box\":\(boxText),\"full\":\(full),\"unk\":\(unknown),\"p\":\(p),\"a\":\(round4(a)),\"cls\":\(cls),\"rep\":\"\(repLabel(decision.rep, decision.rung))\",\"why\":\"\(decision.reason)\",\"blBytes\":\(backlog.bytes),\(policy.explainJSON(p: p, cls: cls, unknown: unknown))}"
+            "{\"t\":\"dec\",\"tsUs\":\(drainUs),\"capUs\":\(capUs),\"scPtsUs\":\(scPtsUs),\"nRects\":\(dirty.count),\"area\":\(round4(area)),\"bb\":\(round4(bb)),\"box\":\(boxText),\"full\":\(full),\"unk\":\(claimedUnknown),\(checkText)\"p\":\(p),\"a\":\(round4(a)),\"cls\":\(cls),\"rep\":\"\(repLabel(decision.rep, decision.rung))\",\"why\":\"\(decision.reason)\",\"blBytes\":\(backlog.bytes),\(policy.explainJSON(p: p, cls: cls, unknown: unknown))}"
         )
     }
 
@@ -1337,6 +1359,7 @@ final class Session {
         scalers = []
         cutter = nil
         policy = nil
+        contentProbe = nil
         pendingSets.removeAll()
         unackedSets.removeAll()
         untiledInFlight = 0
@@ -2592,6 +2615,10 @@ final class Session {
     }
 
     private func sendIdleRefresh() {
+        // The screen has been quiet for a moment: this is the picture the next change starts from.
+        if !stopped, let buffer = lastBuffer {
+            contentProbe?.refresh(buffer)
+        }
         guard !stopped, settings.idleRefresh, !stillSent, let buffer = lastBuffer else { return }
         guard lastPTS.isValid else { return }
         if deferredFramePending {

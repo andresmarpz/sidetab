@@ -392,6 +392,15 @@ final class MotionPolicy {
         return PolicyDecision(rep: .scaled, rung: k, reason: "hold")
     }
 
+    /// Whether the next decision starts from native (native now, or a rest gap will return
+    /// it there). Read-only; for callers that refine inputs only at an onset.
+    func startsNative(now: Int64) -> Bool {
+        guard hasNative, probeLeft == 0 else { return false }
+        if rep == .native { return true }
+        if let last = lastFrameAt, now - last >= PolicyConstants.restGap { return true }
+        return false
+    }
+
     /// Flight-recorder view of the predictions behind a decision; reads state, changes nothing.
     /// `[tab, enc, lat]` in µs for native at `p` tiles and for every rung, at area class `cls`.
     func explainJSON(p: Int, cls: Int, unknown: Bool) -> String {

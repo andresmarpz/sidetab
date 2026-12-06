@@ -1432,3 +1432,154 @@ fn new_client_messages_ignored_and_sets_paced_on_acks() {
     shutdown(&ctrl_tx, handle);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v3_hybrid_plan_primes_the_scaled_stream() {
+    let dir = temp_dir("hybrid-prime");
+    let (port, ctrl_tx, rx, handle) = spawn_test_engine(dir.clone(), false);
+
+    let mut c = TestClient::connect(port, "HybridTab");
+    assert!(!c.known);
+    c.pair_usb(&rx, &ctrl_tx);
+
+    let hello = json!({
+        "protocol": 3,
+        "device": "HybridTab",
+        "widthPx": 1280,
+        "heightPx": 800,
+        "densityDpi": 240,
+        "maxFps": 60,
+        "active": true,
+        "stills": ["png"],
+        "modes": [
+            {"widthPx": 1280, "heightPx": 800, "maxFps": 60, "tilesX": 2, "tilesY": 2}
+        ],
+        "hybrid": {"adaptive": true, "scaled": [
+            {"widthPx": 960, "heightPx": 600, "maxFps": 60},
+            {"widthPx": 640, "heightPx": 400, "maxFps": 60}
+        ]}
+    });
+    c.send_enc(msg::HELLO, hello.to_string().as_bytes());
+
+    let (t, p) = c.recv_enc().expect("CONFIG");
+    assert_eq!(t, msg::CONFIG);
+    let cfg: Value = serde_json::from_slice(&p).unwrap();
+    assert_eq!(cfg["widthPx"], json!(1280));
+    assert_eq!(cfg["heightPx"], json!(800));
+    assert_eq!(cfg["hybrid"]["native"], json!(true));
+    assert_eq!(cfg["hybrid"]["scaled"][0]["widthPx"], json!(960));
+    assert_eq!(cfg["hybrid"]["scaled"][1]["widthPx"], json!(640));
+
+    let start = Instant::now();
+    let mut prime: Option<Vec<u8>> = None;
+    let mut native_pts: Option<u64> = None;
+    while start.elapsed() < Duration::from_secs(3) && (prime.is_none() || native_pts.is_none()) {
+        let Ok((t, p)) = c.recv_enc() else {
+            continue;
+        };
+        match t {
+            msg::SCALED_FRAME if prime.is_none() => prime = Some(p),
+            msg::TILE | msg::FRAME => {
+                let pts = u64::from_be_bytes(p[..8].try_into().unwrap());
+                native_pts = Some(native_pts.map_or(pts, |v| v.min(pts)));
+            }
+            msg::HOST_PING => c.send_enc(msg::PONG, &p),
+            _ => {}
+        }
+    }
+
+    let prime = prime.expect("no SCALED_FRAME prime after CONFIG");
+    let pts = u64::from_be_bytes(prime[..8].try_into().unwrap());
+    assert_eq!(prime[8] & 0x03, 0x03, "prime flags: keyframe + prime");
+    assert_eq!(prime[9], 0, "prime is rung 0");
+    assert_eq!(
+        u16::from_be_bytes(prime[10..12].try_into().unwrap()),
+        960
+    );
+    assert_eq!(
+        u16::from_be_bytes(prime[12..14].try_into().unwrap()),
+        600
+    );
+    if let Some(native) = native_pts {
+        assert!(
+            pts < native,
+            "prime pts {} must precede native pts {}",
+            pts,
+            native
+        );
+    }
+
+    drop(c);
+    shutdown(&ctrl_tx, handle);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3_hybrid_without_a_native_mode_streams_only_scaled_frames() {
+    let dir = temp_dir("hybrid-scaled-only");
+    let (port, ctrl_tx, rx, handle) = spawn_test_engine(dir.clone(), false);
+
+    let mut c = TestClient::connect(port, "ScaledOnly");
+    assert!(!c.known);
+    c.pair_usb(&rx, &ctrl_tx);
+
+    let hello = json!({
+        "protocol": 3,
+        "device": "ScaledOnly",
+        "widthPx": 1280,
+        "heightPx": 800,
+        "densityDpi": 240,
+        "maxFps": 60,
+        "active": true,
+        "stills": ["png"],
+        "modes": [
+            {"widthPx": 1024, "heightPx": 640, "maxFps": 60, "tilesX": 2, "tilesY": 2}
+        ],
+        "hybrid": {"adaptive": true, "scaled": [
+            {"widthPx": 960, "heightPx": 600, "maxFps": 60}
+        ]}
+    });
+    c.send_enc(msg::HELLO, hello.to_string().as_bytes());
+
+    let (t, p) = c.recv_enc().expect("CONFIG");
+    assert_eq!(t, msg::CONFIG);
+    let cfg: Value = serde_json::from_slice(&p).unwrap();
+    assert_eq!(cfg["widthPx"], json!(1280));
+    assert_eq!(cfg["hybrid"]["native"], json!(false));
+    assert_eq!(cfg["hybrid"]["scaled"].as_array().unwrap().len(), 1);
+
+    let start = Instant::now();
+    let mut first: Option<Vec<u8>> = None;
+    let mut scaled_frames = 0u32;
+    while start.elapsed() < Duration::from_secs(2) {
+        let Ok((t, p)) = c.recv_enc() else {
+            continue;
+        };
+        match t {
+            msg::SCALED_FRAME => {
+                if first.is_none() {
+                    first = Some(p);
+                }
+                scaled_frames += 1;
+            }
+            msg::FRAME | msg::TILE => panic!("native frame in a scaled-only hybrid stream"),
+            msg::HOST_PING => c.send_enc(msg::PONG, &p),
+            _ => {}
+        }
+        if scaled_frames >= 5 {
+            break;
+        }
+    }
+    let first = first.expect("no scaled frame");
+    assert_eq!(
+        first[8] & 0x01,
+        0x01,
+        "the first scaled frame is a non-prime keyframe"
+    );
+    assert_eq!(first[8] & 0x02, 0, "no prime without a native stream");
+    assert!(scaled_frames >= 5, "scaled stream stalled at {} frames", scaled_frames);
+
+    drop(c);
+    shutdown(&ctrl_tx, handle);
+    let _ = std::fs::remove_dir_all(&dir);
+}

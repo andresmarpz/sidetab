@@ -1,9 +1,11 @@
 package com.andresmarpz.sidetab
 
+import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
@@ -33,6 +35,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.view.inputmethod.EditorInfo
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -78,6 +81,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     private var pairingName = ""
     private var identityDialog: PanelDialog? = null
     private var switchSafety: Runnable? = null
+    private var pendingQrPair: PairUri? = null
 
     @Volatile
     private var firstPresentationPending = false
@@ -143,6 +147,60 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     override fun onStart() {
         super.onStart()
         startSession()
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_SCAN_QR) return
+        when (resultCode) {
+            RESULT_OK -> {
+                val raw = data?.getStringExtra(QrScanActivity.EXTRA_QR_URI) ?: return
+                when (val parsed = PairUriParser.parse(raw)) {
+                    is PairUriResult.Ok -> {
+                        pendingQrPair = parsed.uri
+                        if (session) drainPendingQrPair()
+                    }
+                    PairUriResult.NotSidetab -> showQrIssue("Not a Sidetab pairing QR code")
+                    is PairUriResult.UnsupportedVersion ->
+                        showQrIssue("Update Sidetab to scan this QR code")
+                    is PairUriResult.Invalid -> showQrIssue("This QR code is damaged or incomplete")
+                }
+            }
+            RESULT_FIRST_USER -> showCameraProblem()
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_CAMERA_PERMISSION) return
+        if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+            launchQrScan()
+            return
+        }
+        if (shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)) {
+            PanelDialog(this)
+                .title("Camera access needed")
+                .body("Sidetab uses the camera only to scan the pairing QR code on your computer.")
+                .action("Allow camera", Color.WHITE, Palette.ACCENT) { startQrScanFlow() }
+                .action("Add by IP") { showAddByIpDialog() }
+                .action("Cancel", Palette.MUTED) { }
+                .show()
+        } else {
+            PanelDialog(this)
+                .title("Camera permission is off")
+                .body(
+                    "Turn on Camera for Sidetab in Android Settings to scan QR codes, " +
+                        "or add your computer by IP.",
+                )
+                .action("Open Settings", Color.WHITE, Palette.ACCENT) { openCameraSettings() }
+                .action("Add by IP") { showAddByIpDialog() }
+                .action("Cancel", Palette.MUTED) { }
+                .show()
+        }
     }
 
     override fun onResume() {
@@ -258,6 +316,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         if (info != null) {
             manager?.start(info)
             maybeStartPipeline()
+            drainPendingQrPair()
             return
         }
         if (!probing) startProbe()
@@ -324,10 +383,150 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 if (!session) return@post
                 manager?.start(info)
                 maybeStartPipeline()
+                drainPendingQrPair()
             }
         }, "sidetab-caps")
         worker.isDaemon = true
         worker.start()
+    }
+
+    private fun drainPendingQrPair() {
+        val qr = pendingQrPair ?: return
+        if (device == null) return
+        pendingQrPair = null
+        manager?.pairFromQr(qr)
+    }
+
+    private fun startQrScanFlow() {
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+            PanelDialog(this)
+                .title("No camera available")
+                .body(
+                    "This tablet has no camera to scan a QR code. " +
+                        "Add your computer by IP instead.",
+                )
+                .action("Add by IP", Color.WHITE, Palette.ACCENT) { showAddByIpDialog() }
+                .action("Close", Palette.MUTED) { }
+                .show()
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            launchQrScan()
+        } else {
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_CAMERA_PERMISSION)
+        }
+    }
+
+    private fun launchQrScan() {
+        try {
+            startActivityForResult(Intent(this, QrScanActivity::class.java), REQ_SCAN_QR)
+        } catch (t: Throwable) {
+            showCameraProblem()
+        }
+    }
+
+    private fun showCameraProblem() {
+        PanelDialog(this)
+            .title("Could not open camera")
+            .body("Try again, or add your computer by IP.")
+            .action("Try again", Color.WHITE, Palette.ACCENT) { startQrScanFlow() }
+            .action("Add by IP") { showAddByIpDialog() }
+            .action("Cancel", Palette.MUTED) { }
+            .show()
+    }
+
+    private fun showQrIssue(message: String) {
+        PanelDialog(this)
+            .title("Could not use that QR code")
+            .body(message)
+            .action("Try again", Color.WHITE, Palette.ACCENT) { startQrScanFlow() }
+            .action("Add by IP") { showAddByIpDialog() }
+            .action("Cancel", Palette.MUTED) { }
+            .show()
+    }
+
+    private fun openCameraSettings() {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:$packageName"),
+        )
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+        }
+    }
+
+    private fun showAddByIpDialog() {
+        val dialog = PanelDialog(this)
+            .title("Add computer by IP")
+            .body("Use this when your computer doesn't appear automatically on this network.")
+        val hostField = dialog.addField(
+            label = "IP address or hostname",
+            hint = "192.168.1.42 or my-mac.local",
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_VARIATION_URI or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
+            imeOptions = EditorInfo.IME_ACTION_NEXT,
+        )
+        val portField = dialog.addField(
+            label = "Port (optional)",
+            hint = "7878",
+            inputType = InputType.TYPE_CLASS_NUMBER,
+            imeOptions = EditorInfo.IME_ACTION_DONE,
+        )
+        portField.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                submitAddByIp(dialog, hostField, portField)
+                true
+            } else {
+                false
+            }
+        }
+        dialog.action(
+            "Pair",
+            Color.WHITE,
+            Palette.ACCENT,
+            dismissOnClick = false,
+        ) { submitAddByIp(dialog, hostField, portField) }
+        dialog.action("Cancel", Palette.MUTED) { }
+        dialog.show()
+    }
+
+    private fun submitAddByIp(dialog: PanelDialog, hostField: EditText, portField: EditText) {
+        dialog.clearError()
+        val text = hostField.text.toString().trim()
+        if (text.startsWith("sidetab://", ignoreCase = true)) {
+            when (val parsed = PairUriParser.parse(text)) {
+                is PairUriResult.Ok -> {
+                    dialog.dismiss()
+                    pendingQrPair = parsed.uri
+                    drainPendingQrPair()
+                }
+                PairUriResult.NotSidetab -> dialog.showError("Not a Sidetab pairing QR code")
+                is PairUriResult.UnsupportedVersion ->
+                    dialog.showError("Update Sidetab to scan this QR code")
+                is PairUriResult.Invalid -> dialog.showError("This QR code is damaged or incomplete")
+            }
+            return
+        }
+        when (val parsed = ManualAddress.parse(text, portField.text.toString())) {
+            is AddressParseResult.Error -> dialog.showError(parsed.message)
+            is AddressParseResult.Ok -> {
+                dialog.dismiss()
+                manager?.addAndPairManualHost(parsed.parsed.address, parsed.parsed.port)
+            }
+        }
+    }
+
+    private fun showManualAddressMenu(entry: AvailableEntry) {
+        PanelDialog(this)
+            .title(entry.name)
+            .action("Pair", Color.WHITE, Palette.ACCENT) { manager?.pair(entry.key) }
+            .action("Remove address", Palette.RED, 0x2A1519) {
+                manager?.removeManualHost(entry.key)
+            }
+            .action("Cancel", Palette.MUTED) { }
+            .show()
     }
 
     /**
@@ -682,10 +881,12 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             val declined = text.isBlank() ||
                 text.contains("declined", ignoreCase = true) ||
                 text.equals("Pairing was declined", ignoreCase = true)
-            if (declined) {
-                postStatus("Pairing was declined", "", false)
-            } else {
-                postStatus("Could not pair", text, false)
+            val who = pairingName.ifEmpty { "The computer" }
+            when {
+                text == "busy pairing" ->
+                    postStatus("$who is busy — try again in a few seconds", "", false)
+                declined -> postStatus("Pairing was declined", "", false)
+                else -> postStatus("Could not pair", text, false)
             }
         }
     }
@@ -693,17 +894,13 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     override fun onIdentityChanged(change: IdentityChange) {
         identityDialog?.dismiss()
         val dialog = PanelDialog(this)
-            .title("This computer's identity changed")
-            .body(
-                "${change.name} answered with a different key than the one you paired with. " +
-                    "That happens after a reset, or when another computer uses the same name. " +
-                    "Only pair again if you expect this.",
-            )
-            .action("Forget and pair again") {
+            .title("${change.name} forgot this tablet")
+            .body("Pair again to keep using it.")
+            .action("Pair again", Color.WHITE, Palette.ACCENT) {
                 identityDialog = null
                 manager?.forgetAndPair(change.hostId)
             }
-            .action("Keep old pairing", Palette.MUTED) {
+            .action("Not now", Palette.MUTED) {
                 identityDialog = null
             }
         dialog.setOnDismissListener { identityDialog = null }
@@ -931,6 +1128,13 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 manager?.pair(entry.key)
             }
 
+            override fun onAvailableLongPressed(entry: AvailableEntry) =
+                showManualAddressMenu(entry)
+
+            override fun onScanQrTapped() = startQrScanFlow()
+
+            override fun onAddByIpTapped() = showAddByIpDialog()
+
             override fun onCloseTapped() = hideHostList()
         })
         root.addView(
@@ -1142,5 +1346,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         const val KEYFRAME_MIN_MS = 250L
         const val KEYFRAME_RETRY_MS = 500L
         const val SWITCH_SAFETY_MS = 6000L
+        const val REQ_SCAN_QR = 41
+        const val REQ_CAMERA_PERMISSION = 42
     }
 }

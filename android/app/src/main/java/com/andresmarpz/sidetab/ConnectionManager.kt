@@ -58,7 +58,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         /** Called on the main thread when a pairing attempt that had a dialog ends. */
         fun onPairDone(accept: Boolean, reason: String?)
 
-        /** Called on the main thread when a known host id presents a new static key. */
+        /** Called on the main thread when a paired host answers that it forgot this tablet. */
         fun onIdentityChanged(change: IdentityChange)
 
         /** Called on the main thread when the active computer changes, or is lost (entry null). */
@@ -68,7 +68,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         fun onSwitchOverlay(entry: HostEntry)
     }
 
-    private enum class Purpose { AUTO, PAIR, USB }
+    private enum class Purpose { AUTO, PAIR, USB, QR }
 
     private class Candidate(
         val key: String,
@@ -79,6 +79,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         val os: String?,
         val hostId: String?,
         val serviceName: String?,
+        var outdated: Boolean = false,
     )
 
     private val appContext = context.applicationContext
@@ -117,6 +118,9 @@ class ConnectionManager(context: Context, private val listener: Listener) {
     private val identityEndpoints = HashMap<String, Candidate>()
     private val retryAt = HashMap<String, Long>()
     private val retryCounts = HashMap<String, Int>()
+    private val usbPairDeclined = HashSet<String>()
+    private val outdatedHosts = HashSet<String>()
+    private val outdatedNotified = HashSet<String>()
 
     private var usbRetryAt = 0L
     private var usbBackoff = 1000L
@@ -167,6 +171,9 @@ class ConnectionManager(context: Context, private val listener: Listener) {
             retryCounts.clear()
             conflicts.clear()
             identityEndpoints.clear()
+            usbPairDeclined.clear()
+            outdatedHosts.clear()
+            outdatedNotified.clear()
             usbRetryAt = 0
             usbBackoff = 1000
             refreshManualCandidatesLocked()
@@ -262,7 +269,13 @@ class ConnectionManager(context: Context, private val listener: Listener) {
     }
 
     /** Activates a paired, online host. Returns false when it is not connected. */
-    fun activateHost(hostId: String): Boolean = activate(hostId)
+    fun activateHost(hostId: String): Boolean {
+        synchronized(lock) {
+            usbPairDeclined.remove(hostId)
+            conflicts.remove(hostId)
+        }
+        return activate(hostId)
+    }
 
     /** Moves to the next (+1) or previous (-1) online paired host in the user's order. */
     fun switchHost(direction: Int): Boolean {
@@ -295,19 +308,95 @@ class ConnectionManager(context: Context, private val listener: Listener) {
             return false
         }
         val paired = candidate.hostId?.let { store.find(it) }
+        val outdated = synchronized(lock) { candidateOutdatedLocked(candidate) }
+        if (outdated) {
+            val name = candidate.name ?: candidate.address
+            showStatus("Update Sidetab on $name to pair", "", false)
+            return false
+        }
+        synchronized(lock) {
+            candidate.hostId?.let {
+                usbPairDeclined.remove(it)
+                conflicts.remove(it)
+            }
+        }
         if (paired != null) return activate(paired.id)
         synchronized(lock) {
-            if (pairingSession != null || attempts.values.any { it.purpose == Purpose.PAIR }) {
+            if (pairingSession != null ||
+                attempts.values.any { it.purpose == Purpose.PAIR || it.purpose == Purpose.QR }
+            ) {
                 showStatus("Another pairing is in progress", "", false)
                 return false
             }
         }
-        val session = startSession(candidate, Purpose.PAIR, generation, candidate.hostId)
+        val gen = synchronized(lock) { generation }
+        val session = startSession(candidate, Purpose.PAIR, gen, candidate.hostId)
         if (session == null) {
             showStatus("Could not reach ${candidate.name ?: candidate.address}", "", false)
             return false
         }
         showStatus("Connecting to ${candidate.name ?: candidate.address}…", "Pairing", false)
+        return true
+    }
+
+    /** Adds a manual address and starts pairing, or activates an already paired one. */
+    fun addAndPairManualHost(address: String, port: Int): Boolean {
+        val key = addManualHost(address, port)
+        if (device == null) {
+            showStatus("Still checking this tablet's display…", "", false)
+            return false
+        }
+        val hostId = synchronized(lock) { candidates[key]?.hostId }
+        if (hostId != null && synchronized(lock) { sessions[hostId] != null }) {
+            return activate(hostId)
+        }
+        return pair(key)
+    }
+
+    fun removeManualHost(key: String) {
+        store.removeManualByKey(key.removePrefix(MANUAL_PREFIX))
+        refreshManualCandidates()
+    }
+
+    /** Starts pairing from a scanned QR code. */
+    fun pairFromQr(qr: PairUri): Boolean {
+        if (device == null) {
+            showStatus("Still checking this tablet's display…", "", false)
+            return false
+        }
+        val alreadyOnline: Boolean
+        synchronized(lock) {
+            alreadyOnline = sessions[qr.hostId] != null
+            if (!alreadyOnline &&
+                (pairingSession != null ||
+                    attempts.values.any { it.purpose == Purpose.PAIR || it.purpose == Purpose.QR })
+            ) {
+                showStatus("Another pairing is in progress", "", false)
+                return false
+            }
+        }
+        if (alreadyOnline) return activate(qr.hostId)
+        val candidate = Candidate(
+            key = "qr:${qr.hostId}",
+            transport = "wifi",
+            address = qr.addresses.firstOrNull().orEmpty(),
+            port = qr.port,
+            name = qr.name.ifEmpty { null },
+            os = null,
+            hostId = qr.hostId,
+            serviceName = null,
+        )
+        val gen = synchronized(lock) { generation }
+        val session = startSession(candidate, Purpose.QR, gen, qr.hostId, qrUri = qr)
+        if (session == null) {
+            showStatus("Could not reach ${qr.name.ifEmpty { "the computer" }}", "", false)
+            return false
+        }
+        showStatus(
+            "Connecting to ${qr.name.ifEmpty { "computer" }}…",
+            "Pairing with QR code",
+            false,
+        )
         return true
     }
 
@@ -342,9 +431,13 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         }
     }
 
-    /** "Forget and pair again" on the identity-changed dialog. */
+    /** "Forget and pair again" on the forgot-this-tablet dialog. */
     fun forgetAndPair(hostId: String) {
-        val endpoint = synchronized(lock) { identityEndpoints.remove(hostId) }
+        val endpoint = synchronized(lock) {
+            usbPairDeclined.remove(hostId)
+            conflicts.remove(hostId)
+            identityEndpoints.remove(hostId)
+        }
         forgetHost(hostId)
         if (endpoint == null) return
         if (endpoint.transport == "usb") {
@@ -465,13 +558,15 @@ class ConnectionManager(context: Context, private val listener: Listener) {
     }
 
     private fun endpointFor(host: HostStore.HostInfo): Candidate? {
-        synchronized(lock) {
+        val chosen = synchronized(lock) {
             candidates.values.firstOrNull {
                 it.transport == "wifi" && it.hostId == host.id
-            }?.let { return it }
-            candidates.values.firstOrNull {
+            } ?: candidates.values.firstOrNull {
                 it.transport == "manual" && it.hostId == host.id
-            }?.let { return it }
+            }
+        }
+        if (chosen != null) {
+            return if (synchronized(lock) { candidateOutdatedLocked(chosen) }) null else chosen
         }
         if (host.lastAddress.isNotEmpty() &&
             host.lastAddress != LOOPBACK &&
@@ -496,6 +591,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         purpose: Purpose,
         gen: Long,
         targetHostId: String?,
+        qrUri: PairUri? = null,
     ): Session? {
         val session: Session
         synchronized(lock) {
@@ -507,7 +603,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
             ) {
                 return null
             }
-            session = Session(endpoint, gen, purpose, targetHostId)
+            session = Session(endpoint, gen, purpose, targetHostId, qrUri)
             attempts[endpoint.key] = session
             threads.add(session.thread)
         }
@@ -515,6 +611,11 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         publishHosts()
         return session
     }
+
+    private fun candidateOutdatedLocked(candidate: Candidate): Boolean =
+        candidate.outdated ||
+            outdatedHosts.contains(candidate.key) ||
+            (candidate.hostId != null && outdatedHosts.contains(candidate.hostId))
 
     private fun retryDelay(hostId: String): Long {
         val exponent = (retryCounts[hostId] ?: 0).coerceAtMost(3)
@@ -675,21 +776,25 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 val pairing = attempts.values.any {
                     it.endpoint.key == candidate.key && it.purpose == Purpose.PAIR
                 }
+                val outdated = candidateOutdatedLocked(candidate)
+                val manual = candidate.transport == "manual"
                 list.add(
                     AvailableEntry(
                         key = candidate.key,
-                        name = if (candidate.transport == "manual") {
-                            "${candidate.address}:${candidate.port}"
+                        name = if (manual) {
+                            ManualAddress.formatHostPort(candidate.address, candidate.port)
                         } else {
                             candidate.name ?: candidate.serviceName ?: candidate.address
                         },
                         os = candidate.os.orEmpty(),
-                        detail = if (candidate.transport == "manual") {
-                            "Manual address"
-                        } else {
-                            "Wi-Fi"
+                        detail = when {
+                            outdated -> "Needs a Sidetab update"
+                            manual -> "Manual address"
+                            else -> "Wi-Fi"
                         },
-                        pairing = pairing,
+                        pairing = pairing && !outdated,
+                        pairable = !outdated,
+                        manual = manual,
                     ),
                 )
             }
@@ -766,11 +871,26 @@ class ConnectionManager(context: Context, private val listener: Listener) {
 
     // --- one connection ---
 
+    private class Handshake(
+        val hostHello: Protocol.HostHello,
+        val hostHelloPayload: ByteArray,
+        val clientHello: Protocol.Message,
+        val input: InputStream,
+        val output: OutputStream,
+    )
+
+    private class HostConfirmException : IOException("could not verify the computer")
+
+    private class OutdatedHostException(val name: String?) : IOException("needs a Sidetab update")
+
+    private class HandshakeRefusedException(message: String) : IOException(message)
+
     private inner class Session(
         val endpoint: Candidate,
         val gen: Long,
         val purpose: Purpose,
         val targetHostId: String?,
+        val qrUri: PairUri? = null,
     ) {
         val thread = Thread({ run() }, "sidetab-host-${endpoint.key.hashCode()}")
 
@@ -845,6 +965,10 @@ class ConnectionManager(context: Context, private val listener: Listener) {
 
         private var channel: Crypto.SecureChannel? = null
         private var pairCode = ""
+        private var clientNonce: ByteArray? = null
+        private var connectedAddress = endpoint.address
+        private var connectedPort = endpoint.port
+        private var pairingMethod: String? = null
 
         @Volatile
         private var pairing = false
@@ -890,98 +1014,212 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         private fun run() {
             var reason = "connection closed"
             try {
-                val connection = Socket()
-                socket = connection
-                connection.tcpNoDelay = true
-                connection.keepAlive = true
-                connection.connect(
-                    InetSocketAddress(endpoint.address, endpoint.port),
-                    if (endpoint.transport == "usb") USB_CONNECT_MS else WIFI_CONNECT_MS,
-                )
-                connection.soTimeout = HELLO_TIMEOUT_MS
-                val input = BufferedInputStream(connection.getInputStream(), 256 * 1024)
-                val output = BufferedOutputStream(connection.getOutputStream(), 128 * 1024)
-                if (!alive()) return
-
                 val ephemeral = Crypto.generateKeyPair()
+                val nonce = Crypto.randomBytes(Crypto.NONCE_LEN)
+                clientNonce = nonce
+                val ephemeralPublic = Crypto.encodePoint(ephemeral.public as java.security.interfaces.ECPublicKey)
+                val commit = Crypto.commit(identity.publicKeyBytes, ephemeralPublic, nonce)
                 val clientHello = Protocol.clientHello(
                     id = identity.id,
                     name = device?.name ?: "tablet",
                     publicKey = identity.publicKeyBase64,
-                    ephemeral = Crypto.b64(Crypto.encodePoint(ephemeral.public as java.security.interfaces.ECPublicKey)),
-                    nonce = Crypto.b64(Crypto.randomBytes(16)),
+                    ephemeral = Crypto.b64(ephemeralPublic),
+                    commit = Crypto.b64(commit),
                 )
-                output.write(Protocol.encode(clientHello))
-                output.flush()
+                Log.i(TAG, "session ${endpoint.key}: hello sent (purpose=$purpose)")
 
-                val hello = readHandshake(input)
-                if (hello.type != Protocol.HOST_HELLO) {
-                    throw IOException("expected HOST_HELLO, got 0x%02x".format(hello.type))
-                }
-                val hostHello = Protocol.parseHostHello(hello.payload)
-                    ?: throw IOException("unreadable HOST_HELLO")
-                if (hostHello.protocol != Protocol.VERSION) {
-                    throw IOException("computer speaks protocol ${hostHello.protocol}")
+                val handshake = selectHandshake(clientHello)
+                val hostHello = handshake.hostHello
+                val expectedHostId = targetHostId
+                if (expectedHostId != null && hostHello.id != expectedHostId) {
+                    throw IOException("a different computer answered at this address")
                 }
                 val keys = Crypto.deriveSession(
                     identity = identity,
                     ephemeralPrivate = ephemeral.private as ECPrivateKey,
-                    clientHelloPayload = clientHello.payload,
-                    hostHelloPayload = hello.payload,
+                    clientHelloPayload = handshake.clientHello.payload,
+                    hostHelloPayload = handshake.hostHelloPayload,
                     hostPublicKey = hostHello.publicKey,
                     hostEphemeralKey = hostHello.ephemeral,
+                    clientNonce = nonce,
+                    hostNonce = hostHello.nonce,
                 ) ?: throw IOException("computer sent an invalid key (or this tablet cannot derive the session)")
                 channel = Crypto.SecureChannel(keys.clientToHost, keys.hostToClient)
                 pairCode = keys.pairCode
+
+                val connection = socket ?: throw IOException("connection closed")
+                connection.soTimeout = Crypto.HOST_CONFIRM_TIMEOUT_MS
+                val known = readHostConfirm(handshake.input)
+                connection.soTimeout = LIVE_SO_TIMEOUT_MS
+
                 hostId = hostHello.id
                 hostName = hostHello.name
                 hostOs = hostHello.os
                 hostPublicKey = hostHello.publicKeyBase64
-                knownToHost = hostHello.known
+                knownToHost = known
                 Log.i(
                     TAG,
                     "session ${endpoint.key}: host ${hostHello.id} ${hostHello.name} " +
-                        "os=${hostHello.os} known=${hostHello.known} " +
-                        "record=${store.find(hostHello.id) != null}",
+                        "os=${hostHello.os} known=$known record=${store.find(hostHello.id) != null}",
                 )
-                connection.soTimeout = LIVE_TIMEOUT_MS
-
-                if (endpoint.transport == "manual") {
-                    store.setManualHost(endpoint.address, endpoint.port, hostHello.id)
-                    refreshManualCandidates()
-                }
 
                 val record = store.find(hostHello.id)
                 if (record != null && record.publicKey != hostHello.publicKeyBase64) {
-                    identityConflict()
+                    dropReason = "stored key mismatch"
+                    Log.w(TAG, "session ${endpoint.key}: stored key mismatch for ${hostHello.id}")
                     return
                 }
-                if (record == null && purpose == Purpose.AUTO) {
-                    // This address now belongs to a computer we have not paired with.
-                    throw IOException("not paired")
-                }
+                val paired = record != null
+                val usb = endpoint.transport == "usb"
+                val declined = synchronized(lock) { usbPairDeclined.contains(hostHello.id) }
 
-                if (record != null) {
-                    if (!adopt(sendHello = true)) return
-                    connection.soTimeout = 0
-                    startWriter(output)
-                    readerLoop(input)
-                } else if (endpoint.transport == "usb") {
-                    startWriter(output)
-                    startPairing(auto = true)
-                    readerLoop(input)
-                } else if (purpose == Purpose.PAIR) {
-                    startWriter(output)
-                    startPairing(auto = false)
-                    readerLoop(input)
-                } else {
-                    throw IOException("not paired")
+                when {
+                    paired && known -> {
+                        if (!adopt(sendHello = true)) return
+                        if (endpoint.transport == "manual") {
+                            store.setManualHost(connectedAddress, connectedPort, hostHello.id)
+                            refreshManualCandidates()
+                        }
+                        connection.soTimeout = LIVE_SO_TIMEOUT_MS
+                        startWriter(handshake.output)
+                        if (purpose == Purpose.QR) activate(hostHello.id)
+                        readerLoop(handshake.input)
+                    }
+                    purpose == Purpose.QR -> {
+                        val qr = qrUri ?: throw IOException("missing QR code")
+                        startWriter(handshake.output)
+                        startQrPairing(Crypto.qrTokenProof(qr.tokenBytes, keys.transcript))
+                        readerLoop(handshake.input)
+                    }
+                    purpose == Purpose.PAIR -> {
+                        startWriter(handshake.output)
+                        startCodePairing()
+                        readerLoop(handshake.input)
+                    }
+                    usb && !declined -> {
+                        startWriter(handshake.output)
+                        startUsbPairing()
+                        readerLoop(handshake.input)
+                    }
+                    paired -> hostForgotUs()
+                    else -> throw IOException("not paired")
                 }
+            } catch (t: OutdatedHostException) {
+                reason = onOutdated(t.name)
+                Log.i(TAG, "session ${endpoint.key}: outdated host")
+            } catch (t: HandshakeRefusedException) {
+                reason = t.message ?: "connection refused"
+                if (purpose != Purpose.PAIR) showStatus(reason, "", false)
+                Log.i(TAG, "session ${endpoint.key}: handshake refused")
             } catch (t: Throwable) {
                 reason = dropReason ?: sessionDescribe(t)
                 Log.w(TAG, "session ${endpoint.key} failed: ${t.javaClass.simpleName} ${t.message}")
             } finally {
                 cleanup(dropReason ?: reason)
+            }
+        }
+
+        private fun connectTimeoutMs(): Int =
+            if (endpoint.transport == "usb") USB_CONNECT_MS else WIFI_CONNECT_MS
+
+        /** Opens a socket and runs CLIENT_HELLO/HOST_HELLO, including every pre-key check. */
+        private fun handshakeOnce(address: String, port: Int, clientHello: Protocol.Message): Handshake {
+            val connection = Socket()
+            socket = connection
+            connection.tcpNoDelay = true
+            connection.keepAlive = true
+            try {
+                connection.connect(InetSocketAddress(address, port), connectTimeoutMs())
+            } catch (t: Throwable) {
+                if (endpoint.transport == "usb") {
+                    synchronized(lock) { usbPairDeclined.clear() }
+                }
+                throw t
+            }
+            connection.soTimeout = HELLO_TIMEOUT_MS
+            val input = BufferedInputStream(connection.getInputStream(), 256 * 1024)
+            val output = BufferedOutputStream(connection.getOutputStream(), 128 * 1024)
+            if (!alive()) throw IOException("connection closed")
+            output.write(Protocol.encode(clientHello))
+            output.flush()
+
+            val hello = readHandshake(input)
+            if (hello.type == Protocol.BYE) {
+                val (protocol, why) = Protocol.parseCleartextBye(hello.payload)
+                if (protocol == Protocol.VERSION) {
+                    val who = endpoint.name?.takeIf { it.isNotBlank() } ?: endpoint.address
+                    val text = when (why) {
+                        "too many pairing attempts" -> "$who is busy — try again in a few seconds"
+                        "invalid handshake" -> "could not connect: invalid handshake"
+                        else -> why ?: "connection refused"
+                    }
+                    throw HandshakeRefusedException(text)
+                }
+                throw OutdatedHostException(null)
+            }
+            if (hello.type != Protocol.HOST_HELLO) {
+                throw IOException("expected HOST_HELLO, got 0x%02x".format(hello.type))
+            }
+            val hostHello = Protocol.parseHostHello(hello.payload)
+                ?: throw IOException("computer sent an invalid handshake")
+            if (hostHello.protocol != Protocol.VERSION) {
+                throw OutdatedHostException(hostHello.name)
+            }
+            return Handshake(hostHello, hello.payload, clientHello, input, output)
+        }
+
+        /** For a QR code, dials every address in order and keeps the first matching host. */
+        private fun selectHandshake(clientHello: Protocol.Message): Handshake {
+            val qr = qrUri
+            if (purpose != Purpose.QR || qr == null) {
+                val handshake = handshakeOnce(endpoint.address, endpoint.port, clientHello)
+                connectedAddress = endpoint.address
+                connectedPort = endpoint.port
+                return handshake
+            }
+            var wrongHost = false
+            var last: Throwable? = null
+            var refusal: HandshakeRefusedException? = null
+            var outdated: OutdatedHostException? = null
+            for (address in qr.addresses) {
+                try {
+                    val handshake = handshakeOnce(address, qr.port, clientHello)
+                    if (handshake.hostHello.id != qr.hostId) {
+                        wrongHost = true
+                        discardSocket()
+                        continue
+                    }
+                    connectedAddress = address
+                    connectedPort = qr.port
+                    return handshake
+                } catch (t: OutdatedHostException) {
+                    outdated = t
+                    discardSocket()
+                    break
+                } catch (t: HandshakeRefusedException) {
+                    refusal = t
+                    discardSocket()
+                    break
+                } catch (t: Throwable) {
+                    last = t
+                    discardSocket()
+                }
+            }
+            outdated?.let { throw it }
+            refusal?.let { throw it }
+            if (wrongHost) throw IOException("a different computer answered at this address")
+            throw IOException(
+                "could not reach ${qr.name.ifEmpty { "the computer" }} — " +
+                    "check that both devices are on the same Wi-Fi",
+            )
+        }
+
+        private fun discardSocket() {
+            val target = socket
+            socket = null
+            try {
+                target?.close()
+            } catch (_: Throwable) {
             }
         }
 
@@ -994,6 +1232,31 @@ class ConnectionManager(context: Context, private val listener: Listener) {
             val payload = ByteArray(length)
             readFully(input, payload, 0, length)
             return Protocol.Message(type, payload)
+        }
+
+        /** Reads HOST_CONFIRM within the timeout, or throws a silent confirmation failure. */
+        private fun readHostConfirm(input: InputStream): Boolean = try {
+            val header = ByteArray(Crypto.HEADER_SIZE)
+            readFully(input, header, 0, header.size)
+            val type = header[0].toInt() and 0xFF
+            val length = Crypto.readLength(header)
+            if (type != Protocol.HOST_CONFIRM || length < Crypto.TAG_SIZE || length > MAX_MESSAGE) {
+                throw HostConfirmException()
+            }
+            val ciphertext = ByteArray(length)
+            readFully(input, ciphertext, 0, length)
+            val plain = ByteArray(length - Crypto.TAG_SIZE)
+            val size = try {
+                channel?.openInto(type, header, ciphertext, length, plain)
+                    ?: throw HostConfirmException()
+            } catch (t: AEADBadTagException) {
+                throw HostConfirmException()
+            }
+            Protocol.parseHostConfirm(plain.copyOf(size)) ?: throw HostConfirmException()
+        } catch (t: HostConfirmException) {
+            throw t
+        } catch (t: Throwable) {
+            throw HostConfirmException()
         }
 
         private fun adopt(sendHello: Boolean = false): Boolean {
@@ -1033,8 +1296,9 @@ class ConnectionManager(context: Context, private val listener: Listener) {
             if (endpoint.transport == "usb") {
                 store.markSeen(id, "", 0)
             } else {
-                store.markSeen(id, endpoint.address, endpoint.port)
+                store.markSeen(id, connectedAddress, connectedPort)
             }
+            lastReceivedMs = SystemClock.uptimeMillis()
             publishHosts()
             maybeActivateAfterConnect(this)
             return true
@@ -1058,7 +1322,13 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     val now = SystemClock.uptimeMillis()
                     if (pairing && now >= pairDeadline) {
                         dropReason = "pairing timed out"
-                        failPairing("Pairing timed out")
+                        reportPairingReject("timed out")
+                        failPairing("timed out", notify = pairingMethod == "code")
+                        closeSocket()
+                        return
+                    }
+                    if (adopted && !active && now - lastReceivedMs > SILENCE_STANDBY_MS) {
+                        dropReason = "the connection went quiet"
                         closeSocket()
                         return
                     }
@@ -1145,7 +1415,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     configWidth = config.widthPx
                     configHeight = config.heightPx
                     live = true
-                    socket?.soTimeout = 0
+                    socket?.soTimeout = LIVE_SO_TIMEOUT_MS
                     if (active) {
                         showStatus(
                             "Connected",
@@ -1218,7 +1488,12 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     if (size > 0) offer(Protocol.pong(payload.copyOf(size)))
                 }
                 Protocol.BYE -> {
-                    dropReason = Protocol.parseBye(payload.copyOf(size))
+                    val byeReason = Protocol.parseBye(payload.copyOf(size))
+                    dropReason = byeReason
+                    if (pairing) {
+                        if (byeReason == "busy pairing") reportPairingReject(byeReason)
+                        failPairing(byeReason, notify = pairingMethod == "code")
+                    }
                     closeSocket()
                 }
                 Protocol.PAIR_RESULT -> onPairResult(Protocol.parsePairResult(payload.copyOf(size)))
@@ -1249,50 +1524,66 @@ class ConnectionManager(context: Context, private val listener: Listener) {
 
         // --- pairing ---
 
-        private fun startPairing(auto: Boolean) {
-            var busy = false
-            synchronized(lock) {
+        private fun acquirePairingSession(): Boolean {
+            val busy = synchronized(lock) {
                 if (pairingSession != null && pairingSession !== this) {
-                    busy = true
+                    true
                 } else {
                     pairingSession = this
-                    pairing = true
-                    completedPairing = false
-                    pairDeadline = SystemClock.uptimeMillis() + PAIR_TIMEOUT_MS
-                    socket?.soTimeout = PAIR_READ_TIMEOUT_MS
-                    if (auto) {
-                        userAnswer = true
-                        pairConfirmSent = true
-                    } else {
-                        pairingNotified = true
-                    }
+                    false
                 }
             }
             if (busy) {
                 dropReason = "another pairing is in progress"
                 closeSocket()
-                return
             }
-            offer(Protocol.pairRequest())
-            if (auto) {
-                offer(Protocol.pairConfirm(true))
-            } else {
-                val prompt = PairPrompt(
-                    hostId = hostId.orEmpty(),
-                    name = hostName,
-                    os = hostOs,
-                    code = pairCode,
-                    transport = transport,
-                )
-                main.post { listener.onPairPrompt(prompt) }
-            }
+            return !busy
+        }
+
+        private fun beginPairing(method: String) {
+            pairing = true
+            completedPairing = false
+            pairingMethod = method
+            pairDeadline = SystemClock.uptimeMillis() + PAIR_TIMEOUT_MS
+            socket?.soTimeout = PAIR_READ_TIMEOUT_MS
+        }
+
+        private fun startCodePairing() {
+            if (!acquirePairingSession()) return
+            beginPairing("code")
+            pairingNotified = true
+            val nonce = clientNonce ?: return
+            offer(Protocol.pairRequest("code", nonce))
+            val prompt = PairPrompt(
+                hostId = hostId.orEmpty(),
+                name = hostName,
+                os = hostOs,
+                code = pairCode,
+                transport = transport,
+            )
+            main.post { listener.onPairPrompt(prompt) }
+        }
+
+        private fun startUsbPairing() {
+            if (!acquirePairingSession()) return
+            beginPairing("usb")
+            val nonce = clientNonce ?: return
+            offer(Protocol.pairRequest("usb", nonce))
+            showStatus("Click Pair on $hostName to finish", "", false)
+        }
+
+        private fun startQrPairing(proof: ByteArray) {
+            if (!acquirePairingSession()) return
+            beginPairing("qr")
+            val nonce = clientNonce ?: return
+            offer(Protocol.pairRequest("qr", nonce, proof))
         }
 
         fun answerPairing(accept: Boolean) {
             if (!pairing || completedPairing) return
             if (!accept) {
                 offer(Protocol.pairConfirm(false))
-                failPairing("Pairing was declined")
+                failPairing("declined by tablet", notify = pairingMethod == "code")
                 main.postDelayed({ closeSocket() }, 400)
                 return
             }
@@ -1307,20 +1598,52 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         }
 
         private fun onPairResult(result: Protocol.PairResult) {
-            if (!result.accept) {
-                failPairing(result.reason ?: "Pairing was declined")
-                closeSocket()
+            if (result.accept) {
+                synchronized(lock) { pairResult = true }
+                maybeCompletePairing()
                 return
             }
-            synchronized(lock) { pairResult = true }
-            maybeCompletePairing()
+            val reason = result.reason.orEmpty()
+            reportPairingReject(reason)
+            failPairing(reason.ifEmpty { "pairing failed" }, notify = pairingMethod == "code")
+            closeSocket()
+        }
+
+        private fun reportPairingReject(reason: String) {
+            when (pairingMethod) {
+                "usb" -> {
+                    if (reason == "declined by host" || reason == "timed out") {
+                        hostId?.let { id -> synchronized(lock) { usbPairDeclined.add(id) } }
+                        showStatus("Not paired with $hostName", "", false)
+                    } else {
+                        showStatus(pairRejectText(reason), "", false)
+                    }
+                }
+                "qr" -> showStatus(qrRejectText(reason), "", false)
+            }
+        }
+
+        private fun pairRejectText(reason: String): String = when (reason) {
+            "busy pairing" -> "$hostName is busy — try again in a few seconds"
+            else -> reason.ifEmpty { "Not paired with $hostName" }
+        }
+
+        private fun qrRejectText(reason: String): String = when (reason) {
+            "qr code expired or invalid" ->
+                "QR code expired or invalid — show a new one on your computer"
+            "busy pairing" -> "$hostName is busy — try again in a few seconds"
+            else -> reason.ifEmpty { "QR pairing failed" }
         }
 
         private fun maybeCompletePairing() {
             val complete: Boolean
             synchronized(lock) {
                 if (completedPairing) return
-                complete = pairing && pairResult == true && pairConfirmSent && userAnswer == true
+                complete = pairing && pairResult == true &&
+                    (
+                        pairingMethod != "code" ||
+                            (pairConfirmSent && userAnswer == true)
+                        )
                 if (!complete) return
                 completedPairing = true
                 if (pairingSession === this) pairingSession = null
@@ -1330,11 +1653,11 @@ class ConnectionManager(context: Context, private val listener: Listener) {
 
         private fun completePairing() {
             val id = hostId ?: return
-            val address = if (endpoint.transport == "usb") "" else endpoint.address
-            val port = if (endpoint.transport == "usb") 0 else endpoint.port
+            val address = if (endpoint.transport == "usb") "" else connectedAddress
+            val port = if (endpoint.transport == "usb") 0 else connectedPort
             store.upsert(id, hostName, hostOs, hostPublicKey, address, port)
             if (endpoint.transport == "manual") {
-                store.setManualHost(endpoint.address, endpoint.port, id)
+                store.setManualHost(connectedAddress, connectedPort, id)
                 refreshManualCandidates()
             }
             synchronized(lock) {
@@ -1346,34 +1669,64 @@ class ConnectionManager(context: Context, private val listener: Listener) {
             main.post { listener.onPairDone(true, null) }
             if (endpoint.transport == "usb") {
                 showStatus("Paired over USB", hostName, true)
+            } else if (purpose == Purpose.QR) {
+                showStatus("Paired with $hostName", "It is in your list", true)
             }
             publishHosts()
-            maybeActivateAfterConnect(this)
+            if (purpose == Purpose.QR) {
+                activate(id)
+            } else {
+                maybeActivateAfterConnect(this)
+            }
         }
 
-        private fun failPairing(reason: String) {
-            val notify: Boolean
+        private fun failPairing(reason: String, notify: Boolean) {
+            var shouldNotify = false
             synchronized(lock) {
                 if (completedPairing) return
                 completedPairing = true
                 if (pairingSession === this) pairingSession = null
-                notify = pairingNotified || purpose == Purpose.PAIR
+                shouldNotify = notify
                 pairing = false
             }
             dropReason = reason
-            if (notify) main.post { listener.onPairDone(false, reason) }
+            if (shouldNotify) main.post { listener.onPairDone(false, reason) }
         }
 
-        private fun identityConflict() {
+        private fun hostForgotUs() {
             val id = hostId ?: return
-            dropReason = "identity changed"
+            dropReason = "$hostName forgot this tablet — pair again"
             synchronized(lock) {
                 conflicts.add(id)
                 identityEndpoints[id] = endpoint
                 if (pairingSession === this) pairingSession = null
             }
+            showStatus("$hostName forgot this tablet — pair again", "", false)
             main.post { listener.onIdentityChanged(IdentityChange(id, hostName)) }
             publishHosts()
+        }
+
+        private fun onOutdated(name: String?): String {
+            val shown = name?.takeIf { it.isNotBlank() }
+                ?: endpoint.name?.takeIf { it.isNotBlank() }
+                ?: endpoint.address
+            val notifyKey: String
+            synchronized(lock) {
+                outdatedHosts.add(endpoint.key)
+                candidates[endpoint.key]?.outdated = true
+                val id = hostId ?: endpoint.hostId
+                if (id != null) outdatedHosts.add(id)
+                notifyKey = id ?: endpoint.key
+            }
+            when (purpose) {
+                Purpose.AUTO -> {
+                    val first = synchronized(lock) { outdatedNotified.add(notifyKey) }
+                    if (first) showStatus("$shown needs a Sidetab update", "", false)
+                }
+                else -> showStatus("Update Sidetab on $shown to pair", "", false)
+            }
+            publishHosts()
+            return "needs a Sidetab update"
         }
 
         private fun cleanup(reason: String) {
@@ -1389,7 +1742,8 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     activeSession = null
                     activeHostId = null
                 }
-                notifyPairFailed = !completedPairing && (pairingNotified || purpose == Purpose.PAIR)
+                notifyPairFailed = !completedPairing &&
+                    (pairingNotified || purpose == Purpose.PAIR || purpose == Purpose.QR)
                 notifyPairReason = reason
                 if (pairingSession === this) pairingSession = null
                 threads.remove(thread)
@@ -1408,7 +1762,11 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     !conflicts.contains(retryId)
                 ) {
                     retryCounts[retryId] = ((retryCounts[retryId] ?: 0) + 1).coerceAtMost(3)
-                    retryAt[retryId] = SystemClock.uptimeMillis() + retryDelay(retryId)
+                    val delay = retryDelay(retryId)
+                    val outdated = outdatedHosts.contains(retryId) ||
+                        outdatedHosts.contains(endpoint.key)
+                    retryAt[retryId] = SystemClock.uptimeMillis() +
+                        if (outdated) maxOf(delay, RETRY_MAX_MS) else delay
                 }
             }
             val target = socket
@@ -1694,11 +2052,6 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     ?: addresses.firstOrNull { !it.isLoopbackAddress }
                 val txt = txtRecords(info)
                 val proto = txt["proto"]
-                if (proto != null && proto != Protocol.VERSION.toString()) {
-                    Log.i(TAG, "discovery: ${info.serviceName} speaks protocol $proto")
-                    pumpResolve()
-                    return
-                }
                 val hostId = txt["id"]?.lowercase()?.takeIf {
                     it.length == 32 && it.all { c -> c in '0'..'9' || c in 'a'..'f' }
                 }
@@ -1720,6 +2073,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                             os = os,
                             hostId = hostId,
                             serviceName = info.serviceName,
+                            outdated = proto != Protocol.VERSION.toString(),
                         )
                         if (hostId != null) {
                             retryAt.remove(hostId)
@@ -1774,6 +2128,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
     }
 
     private fun sessionDescribe(t: Throwable): String = when (t) {
+        is java.net.UnknownHostException -> "could not find that hostname"
         is java.net.SocketTimeoutException -> "no answer from the computer"
         is java.net.ConnectException -> "could not reach the computer"
         is IOException -> t.message ?: "connection lost"
@@ -1788,7 +2143,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         const val USB_KEY = "usb"
         const val MANUAL_PREFIX = "manual:"
         const val MAX_MESSAGE = 16 * 1024 * 1024
-        const val MAX_HANDSHAKE = 1024 * 1024
+        const val MAX_HANDSHAKE = 65_536
         const val MAX_QUEUED = 512
         const val MAX_TILES = 8
 
@@ -1799,11 +2154,12 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         const val USB_CONNECT_MS = 500
         const val WIFI_CONNECT_MS = 2500
         const val HELLO_TIMEOUT_MS = 20_000
-        const val LIVE_TIMEOUT_MS = 25_000
+        const val LIVE_SO_TIMEOUT_MS = 10_000
         const val ACTIVATION_TIMEOUT_MS = 25_000L
         const val PAIR_READ_TIMEOUT_MS = 95_000
         const val PAIR_TIMEOUT_MS = 90_000L
         const val SILENCE_MS = 4_000L
+        const val SILENCE_STANDBY_MS = 8_000L
         const val PING_ACTIVE_MS = 1_000L
         const val PING_STANDBY_MS = 2_000L
         const val USB_BACKOFF_MAX_MS = 5_000L

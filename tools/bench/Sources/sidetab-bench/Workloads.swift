@@ -162,6 +162,8 @@ final class RichBackdropView: NSView {
 /// Foreground draggable window with realistic UI chrome, text, and frame ticker.
 final class DragCardView: NSView {
     var frameNumber: Int = 0
+    private static let titleFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
+    private static let bodyFont = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
     override var isOpaque: Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -180,11 +182,11 @@ final class DragCardView: NSView {
         }
         ("Sidetab Benchmark Window · Frame #\(frameNumber)" as NSString).draw(
             at: NSPoint(x: 78, y: bounds.height - 24),
-            withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: NSColor.white]
+            withAttributes: [.font: DragCardView.titleFont, .foregroundColor: NSColor.white]
         )
 
         // Crisp high-detail interior
-        let bodyFont = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        let bodyFont = DragCardView.bodyFont
         let lines = [
             "Latency benchmark: crossing all 4 tile seams (2x2 @ 1200x800)",
             "Color edge check: R=255 G=0 B=0 | R=0 G=255 B=0 | R=0 G=128 B=255",
@@ -195,7 +197,8 @@ final class DragCardView: NSView {
             let y = bounds.height - 56 - CGFloat(i) * 20
             if y < 12 { break }
             let col: NSColor = [NSColor.white, NSColor.systemCyan, NSColor.systemYellow, NSColor.systemGreen][i % 4]
-            let text = String(format: "[%04d] %@", frameNumber + i, lines[i % lines.count])
+            let n = frameNumber + i
+            let text = "[" + String(repeating: "0", count: max(0, 4 - String(n).count)) + String(n) + "] " + lines[i % lines.count]
             (text as NSString).draw(at: NSPoint(x: 14, y: y), withAttributes: [.font: bodyFont, .foregroundColor: col])
         }
 

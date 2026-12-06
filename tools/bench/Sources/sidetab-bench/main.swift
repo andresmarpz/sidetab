@@ -11,6 +11,7 @@ struct CLIOptions {
     var crispnessCheck = false
     var warmupSec: Double = 0.6
     var settleSec: Double = 1.5
+    var surfaceFlinger = true
 }
 
 func parseCLI() -> CLIOptions {
@@ -36,6 +37,8 @@ func parseCLI() -> CLIOptions {
             if let v = next() { opts.screencapDir = v }
         case "--save-trace":
             if let v = next() { opts.saveTracePath = v }
+        case "--no-sf":
+            opts.surfaceFlinger = false
         case "--crispness":
             opts.crispnessCheck = true
         case "--warmup":
@@ -50,6 +53,7 @@ func parseCLI() -> CLIOptions {
               --screencap-dir <dir>   Save mid-motion & post-motion tablet screencaps
               --save-trace <path>     Save raw NDJSON telemetry trace
               --crispness             Run idle crispness MAE check after workload settles
+              --no-sf                 Skip sampling SurfaceFlinger present fences over adb
             """)
             exit(0)
         default:
@@ -112,6 +116,7 @@ if opts.workload == "crispness" {
 }
 
 let telemetry = TelemetryClient(socketPath: opts.socketPath, saveRaw: opts.saveTracePath != nil)
+let sfSampler = opts.surfaceFlinger ? SurfaceFlingerSampler(serial: opts.serial) : nil
 do {
     try telemetry.connect()
 } catch {
@@ -138,6 +143,7 @@ DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             }
         }
 
+        sfSampler?.start()
         runner.startWorkload(
             opts.workload,
             durationSec: opts.duration,
@@ -147,6 +153,7 @@ DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             onScreencapMid: midCap
         ) { activeSec in
             let windowEndUs = nowUptimeUs()
+            sfSampler?.stop()
             // Wait 400ms for in-flight PRESENTED acks to return, then run a final idle sync
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                 telemetry.sendCommand("sync")
@@ -155,8 +162,10 @@ DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                     let summary = telemetry.summarize(
                         windowStartUs: windowStartUs,
                         windowEndUs: windowEndUs,
-                        motionSeconds: measuredMotionSec
+                        motionSeconds: measuredMotionSec,
+                        sfRows: sfSampler?.snapshot().rows ?? []
                     )
+                    if let sfSampler { fputs("SurfaceFlinger rows sampled: \(sfSampler.snapshot().rows.count)\n", stderr) }
                     print(summary.formatReport(workload: opts.workload, durationSec: measuredMotionSec))
 
                     if let tracePath = opts.saveTracePath {

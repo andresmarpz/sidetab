@@ -97,6 +97,12 @@ struct PingEvent {
     let rttMs: Double
 }
 
+struct CapEvent {
+    let ptsUs: UInt64
+    let dispUs: UInt64
+    let cbUs: UInt64
+}
+
 struct DropEvent {
     let tsUs: UInt64
     let pts: UInt64
@@ -121,6 +127,7 @@ final class TelemetryClient {
     private var keyframes: [KeyframeEvent] = []
     private var pings: [PingEvent] = []
     private var drops: [DropEvent] = []
+    private var caps: [UInt64: CapEvent] = [:]
 
     init(socketPath: String, saveRaw: Bool = false) {
         self.socketPath = socketPath
@@ -197,6 +204,7 @@ final class TelemetryClient {
         keyframes.removeAll()
         pings.removeAll()
         drops.removeAll()
+        caps.removeAll()
         lock.unlock()
     }
 
@@ -347,6 +355,9 @@ final class TelemetryClient {
             ))
         case "ping":
             pings.append(PingEvent(tsUs: u64("tsUs"), rttMs: dbl("rttMs")))
+        case "cap":
+            let ev = CapEvent(ptsUs: u64("ptsUs"), dispUs: u64("dispUs"), cbUs: u64("cbUs"))
+            caps[ev.ptsUs] = ev
         case "drop":
             drops.append(DropEvent(tsUs: u64("tsUs"), pts: u64("pts"), reason: str("reason")))
         default:
@@ -355,7 +366,7 @@ final class TelemetryClient {
         lock.unlock()
     }
 
-    func summarize(windowStartUs: UInt64, windowEndUs: UInt64, motionSeconds: Double) -> BenchSummary {
+    func summarize(windowStartUs: UInt64, windowEndUs: UInt64, motionSeconds: Double, sfRows: [SurfaceFlingerSampler.Row] = []) -> BenchSummary {
         lock.lock()
         let curHello = hello
         let curSyncs = syncs
@@ -366,7 +377,29 @@ final class TelemetryClient {
         let curKeyframes = keyframes
         let curPings = pings
         let curDrops = drops
+        let curCaps = caps
         lock.unlock()
+
+        // SurfaceFlinger rows: by exact desired time (builds that release with the stream pts)
+        // and sorted by desired time (builds that release with a tablet-clock timestamp).
+        var sfByDesired: [Int64: [Int64]] = [:]
+        for r in sfRows { sfByDesired[r.desiredNs, default: []].append(r.actualNs) }
+        let sfSorted = sfRows.sorted { $0.desiredNs < $1.desiredNs }
+        func scanoutUs(pts: UInt64, releaseUs: UInt64) -> Double? {
+            if let exact = sfByDesired[Int64(pts) * 1000], let m = exact.max() { return Double(m) / 1000.0 }
+            guard !sfSorted.isEmpty else { return nil }
+            let lo = Int64(releaseUs) * 1000 - 3_000_000
+            let hi = Int64(releaseUs) * 1000 + 200_000
+            var l = 0, h = sfSorted.count
+            while l < h { let mid = (l + h) / 2; if sfSorted[mid].desiredNs < lo { l = mid + 1 } else { h = mid } }
+            var best: Int64?
+            var i = l
+            while i < sfSorted.count, sfSorted[i].desiredNs <= hi {
+                best = max(best ?? sfSorted[i].actualNs, sfSorted[i].actualNs)
+                i += 1
+            }
+            return best.map { Double($0) / 1000.0 }
+        }
 
         // Use min-RTT sync samples (lowest 25% of RTTs, at least 1) for clock offset.
         // If we have syncs both before and after the run, also compute linear drift!
@@ -431,6 +464,9 @@ final class TelemetryClient {
         var blBytesArr: [Double] = []
         var frameBytesArr: [Double] = []
         var inFlightArr: [Double] = []
+        var dispToCbMs: [Double] = []
+        var releaseToScanoutMs: [Double] = []
+        var glassMs: [Double] = []
 
         var prevPresentUs: UInt64?
         var over100 = 0
@@ -449,6 +485,15 @@ final class TelemetryClient {
             if e2e > 100.0 { over100 += 1 }
             if e2e > 150.0 { over150 += 1 }
 
+            let cap = curCaps[s.scPtsUs]
+            if let cap, cap.dispUs > 0, cap.cbUs >= cap.dispUs, cap.cbUs - cap.dispUs < 500_000 {
+                dispToCbMs.append(Double(cap.cbUs - cap.dispUs) / 1000.0)
+            }
+            if let scan = scanoutUs(pts: p.pts, releaseUs: p.tabPresentUs), scan >= Double(p.tabPresentUs) {
+                releaseToScanoutMs.append((scan - Double(p.tabPresentUs)) / 1000.0)
+                let startUs = (cap?.dispUs ?? 0) > 0 ? Double(cap!.dispUs) : Double(s.capUs)
+                glassMs.append((scan - clockOffsetUs - startUs) / 1000.0)
+            }
             if s.capUs >= s.scPtsUs && (s.capUs - s.scPtsUs) < 500_000 {
                 scToCapMs.append(Double(s.capUs - s.scPtsUs) / 1000.0)
             }
@@ -557,7 +602,10 @@ final class TelemetryClient {
             stillBatches: windowStills.count,
             stillRects: stillRects,
             stillBytes: stillBytes,
-            stillWireBytes: stillWireBytes
+            stillWireBytes: stillWireBytes,
+            dispToCb: DistStats(dispToCbMs),
+            releaseToScanout: DistStats(releaseToScanoutMs),
+            glass: DistStats(glassMs)
         )
     }
 }
@@ -641,6 +689,9 @@ struct BenchSummary {
     let stillRects: Int
     let stillBytes: Int
     let stillWireBytes: Int
+    let dispToCb: DistStats
+    let releaseToScanout: DistStats
+    let glass: DistStats
 
     func formatReport(workload: String, durationSec: Double) -> String {
         var lines: [String] = []
@@ -655,12 +706,17 @@ struct BenchSummary {
                             e2e.p50, e2e.p95, e2e.p99, e2e.max, over50, over80, over100, over150))
         lines.append(String(format: "E2E (ack - rtt/2) : p50=%5.1f  p95=%5.1f  p99=%5.1f  max=%6.1f ms",
                             e2eAck.p50, e2eAck.p95, e2eAck.p99, e2eAck.max))
+        if glass.count > 0 {
+            lines.append(String(format: "Glass (disp->scan): p50=%5.1f  p95=%5.1f  p99=%5.1f  max=%6.1f ms  (n=%d, display time -> present fence)",
+                                glass.p50, glass.p95, glass.p99, glass.max, glass.count))
+        }
         lines.append(String(format: "Present interval  : p50=%5.1f  p95=%5.1f  p99=%5.1f  max=%6.1f ms  stddev=%.1f ms",
                             presentInterval.p50, presentInterval.p95, presentInterval.p99, presentInterval.max, presentInterval.stddev))
         lines.append("Stage breakdown (ms):        p50     p95     p99     max")
         func row(_ name: String, _ d: DistStats) {
             lines.append(String(format: "  %-24s %6.2f  %6.2f  %6.2f  %6.2f", (name as NSString).utf8String!, d.p50, d.p95, d.p99, d.max))
         }
+        if dispToCb.count > 0 { row("display -> capCb", dispToCb) }
         row("scPts -> capCb", scToCap)
         row("cap -> encStart", capToEncStart)
         row("tile cut", cut)
@@ -671,6 +727,7 @@ struct BenchSummary {
         row("decoder input wait", inputWait)
         row("MediaCodec decode", decode)
         row("TilePresenter hold", presentHold)
+        if releaseToScanout.count > 0 { row("release -> scan-out (SF)", releaseToScanout) }
         lines.append(String(format: "Frame size: p50=%.0f KB p95=%.0f KB max=%.0f KB | Backlog: p95=%.0f fr/%.0f KB max=%.0f fr/%.0f KB | Dec inFlight: p95=%.0f max=%.0f",
                             frameBytes.p50 / 1024, frameBytes.p95 / 1024, frameBytes.max / 1024,
                             blFrames.p95, blBytes.p95 / 1024, blFrames.max, blBytes.max / 1024,

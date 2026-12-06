@@ -779,8 +779,12 @@ final class Session {
             fps: streamFps
         )
         let generation = pipelineGeneration
-        capture.onFrame = { [weak self, weak capture] buffer, pts, dirty in
+        capture.onFrame = { [weak self, weak capture] buffer, pts, dirty, displayUs in
             guard let self, let capture else { return }
+            if let telemetry = self.telemetry, telemetry.isActive {
+                // Capture lag: display (composite) time -> SCK callback, joined on the pts.
+                telemetry.emitLine("{\"t\":\"cap\",\"ptsUs\":\(Encoder.ptsMicros(from: pts)),\"dispUs\":\(displayUs),\"cbUs\":\(hostUptimeMicros())}")
+            }
             self.enqueueLatestFrame(capture: capture, buffer: buffer, pts: pts, dirty: dirty)
         }
         capture.onError = { [weak self] message in

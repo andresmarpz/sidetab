@@ -41,6 +41,21 @@ End-to-end latency is measured per frame from Mac capture callback to Android `r
 | Fix 3 re-run (`e43dfdb`, same-session reference) | USB `drag` 60s | 57.8 | 40.7 / 66.9 / 81.8 / 143.1 | 9 / 0 | 8.2 / 17.4 | 2.9 / 22.5 | 5.5 / 8.3 | 15.4 / 28.9 | 14.5 / 25.8 | 1 / 0(16 late) / 80 | 0 KB | — |
 | Fix 4: per-tile decoder feed threads (reader never blocks on `dequeueInputBuffer`) + URGENT_DISPLAY priority + realtime codec priority/max operating rate | USB `drag` 60s | 57.1 | 39.9 / 61.7 / 69.5 / 83.1 | 0 / 0 | 8.2 / 16.9 | 3.0 / 20.2 | 1.0 / 3.9 | 17.2 / 26.8 | 14.8 / 18.9 | 2 / 0(0 late) / 2 | 0 KB | — |
 
+
+### Glass-to-glass era (from step 1 of the latency-floor plan)
+
+The run-log table above stops at `releaseOutputBuffer`. From here on the bench also reports:
+
+- **display -> capCb**: `SCStreamFrameInfo.displayTime` (when WindowServer composited the frame on the virtual display) to the SCK callback, from a per-frame `cap` telemetry line. On this Mac SCK's pts equals `displayTime`, so this matches `scPts -> capCb`. The wait between an app's change and that composite (mean half a virtual-display refresh, ~8 ms at 60 Hz) is still not visible to telemetry.
+- **release -> scan-out (SF)**: the bench polls `dumpsys SurfaceFlinger --latency` for the four tile layers every 1.2 s over adb (SF keeps ~127 frames per layer) and joins each set to its present fence, the time it starts scanning out. That's either by the stream pts, for builds that release with the pts, or by the release timestamp, for builds that release with `System.nanoTime()`. A set's scan-out is the latest of its tiles. `--no-sf` turns the polling off; it doesn't change the other stages measurably.
+- **Glass (disp->scan)**: display time on the Mac to present fence on the tablet, through the clock mapping. This is the closest telemetry gets to glass-to-glass; LCD response and the composite wait above come on top.
+
+Note on noise: VideoToolbox encode time on this Mac varies between sessions (8 ms p50 for 4 tiles in the Fix 4 run, 16-18 ms later the same evening with other screen-capture clients running). Compare changes against a reference run taken back to back, and read tablet-side changes from the tablet-side stages.
+
+| Step / Commit | Transport & Workload | FPS | E2E p50 / p95 / p99 / max (ms) | Glass p50 / p95 / p99 / max (ms) | Release -> scan-out p50 / p95 | Encode p50 / p95 | Wire p50 / p95 | Decode p50 / p95 | Hold p50 / p95 | Skips / Drops / Inc |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Step 1 reference: Fix 4 + new probes, panel 60 Hz, release with pts | USB `drag` 60s | 56.8 | 50.0 / 72.0 / 78.9 / 89.3 | 82.2 / 104.2 / 110.7 / 127.2 | 37.1 / 45.0 | 16.4 / 27.0 | 3.2 / 22.3 | 17.1 / 28.8 | 14.0 / 20.4 | 21 / 0 / 2 |
+
 ### Key Baseline Findings
 
 1. **VideoToolbox internal frame buffering (20–45 ms encode latency!):** `Encoder.swift` leaves `MaxFrameDelayCount` unset and never flushes, causing VideoToolbox to buffer 1–2 frames internally (~43 ms on even frames, ~20 ms on odd frames, popping pairs simultaneously). This alone causes 683 `pendingSets >= 2` skips in 60 s and caps delivered FPS at ~39 fps.

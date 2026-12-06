@@ -713,6 +713,9 @@ fn login_shell_adb() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    // The process tests drive /bin/sh fakes; on Windows only the pure tests run.
+    #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
     use super::*;
     use crate::mail::Mailbox;
     use rune::Waker;
@@ -943,6 +946,7 @@ fi
     }
 
     #[test]
+    #[cfg(unix)] // drives a /bin/sh fake
     fn usb_forwarding_is_reapplied_while_no_client_is_connected_and_only_success_is_remembered() {
         let fake = Fake::new("reverse", TABLET);
         fake.set("characteristics-R58M12345", "tablet");
@@ -976,6 +980,7 @@ fi
     }
 
     #[test]
+    #[cfg(unix)] // drives a /bin/sh fake
     fn a_persistent_forwarding_failure_is_reported_once() {
         let fake = Fake::new("reverse-notice", TABLET);
         fake.set("characteristics-R58M12345", "tablet");
@@ -1005,6 +1010,7 @@ fi
     }
 
     #[test]
+    #[cfg(unix)] // drives a /bin/sh fake
     fn an_install_runs_off_the_watcher_then_relaunches_the_app() {
         let fake = Fake::new("install", TABLET);
         fake.set("characteristics-R58M12345", "tablet");
@@ -1032,6 +1038,7 @@ fi
     }
 
     #[test]
+    #[cfg(unix)] // drives a /bin/sh fake
     fn only_tablets_are_installed_and_launched_but_every_device_gets_forwarding() {
         let fake = Fake::new(
             "two-devices",
@@ -1064,6 +1071,7 @@ fi
     }
 
     #[test]
+    #[cfg(unix)] // drives a /bin/sh fake
     fn a_probe_that_fails_while_adbd_wakes_up_is_retried_without_installing() {
         let fake = Fake::new("probe-retry", TABLET);
         fake.set("characteristics-R58M12345", "tablet");
@@ -1088,6 +1096,7 @@ fi
     }
 
     #[test]
+    #[cfg(unix)] // drives a /bin/sh fake
     fn a_reinstall_relaunches_an_app_that_was_already_launched() {
         let fake = Fake::new("reinstall", TABLET);
         fake.set("characteristics-R58M12345", "tablet");
@@ -1119,6 +1128,7 @@ fi
     }
 
     #[test]
+    #[cfg(unix)] // drives a /bin/sh fake
     fn a_hung_adb_call_is_killed_at_its_timeout() {
         let fake = Fake::new("timeout", TABLET);
         fake.touch("slow-devices");
@@ -1130,6 +1140,7 @@ fi
     }
 
     #[test]
+    #[cfg(unix)] // drives a /bin/sh fake
     fn a_failing_adb_server_keeps_the_last_attach_state_but_a_missing_adb_does_not() {
         let fake = Fake::new("transient", TABLET);
         fake.set("characteristics-R58M12345", "tablet");

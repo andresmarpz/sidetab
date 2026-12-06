@@ -96,7 +96,7 @@ class TilePresenter(
      * presented once the compositor has drawn and queued it, not at release.
      */
     @Volatile
-    var compositor: TileCompositor? = null
+    var compositor: SetCompositor? = null
 
     private var released = false
     private var releasedPts = Long.MIN_VALUE
@@ -341,7 +341,9 @@ class TilePresenter(
             if (buffer.ptsUs != PTS_NONE && buffer.ptsUs !in shownPts) shownPts.add(buffer.ptsUs)
         }
         if (composer != null && frames != null && frames.any { it > 0 }) {
-            composer.submit(frames, renderNs) { presentUs -> announce(shownPts, reports, presentUs) }
+            // The newest pts of the batch names the picture that replaces the stills.
+            val ptsUs = shownPts.maxOrNull() ?: PTS_NONE
+            composer.submit(frames, renderNs, ptsUs) { presentUs -> announce(shownPts, reports, presentUs) }
         } else {
             announce(shownPts, reports, System.nanoTime() / 1000L)
         }

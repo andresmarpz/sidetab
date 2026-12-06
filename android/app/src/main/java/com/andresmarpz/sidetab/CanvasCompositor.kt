@@ -1,0 +1,1190 @@
+package com.andresmarpz.sidetab
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.SurfaceTexture
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLExt
+import android.opengl.EGLSurface
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
+import android.opengl.GLUtils
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process
+import android.os.SystemClock
+import android.util.Log
+import android.view.Surface
+import java.nio.Buffer
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import java.util.TreeMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** A region drawn from its own tile: has the frame and it is newer than the scaled frame. */
+internal const val REGION_TILE = 0
+
+/** A region drawn from the scaled picture, upscaled to the region's canvas rect. */
+internal const val REGION_SCALED = 1
+
+/** A region with no frame yet. */
+internal const val REGION_BLACK = 2
+
+/**
+ * Which source a canvas region draws: its tile while that tile is the newest picture there, the
+ * scaled frame otherwise, and black until any frame arrives.
+ */
+internal fun regionSource(hasTile: Boolean, tilePts: Long, hasScaled: Boolean, scaledPts: Long): Int =
+    when {
+        hasTile && tilePts > scaledPts -> REGION_TILE
+        hasScaled -> REGION_SCALED
+        else -> REGION_BLACK
+    }
+
+/** 0..255 mask value of a fade that started at [startMs] and lasts [fadeMs]. */
+internal fun fadeValue(startMs: Long, nowMs: Long, fadeMs: Long): Int {
+    if (fadeMs <= 0L) return 255
+    val elapsed = nowMs - startMs
+    if (elapsed <= 0L) return 0
+    if (elapsed >= fadeMs) return 255
+    return (elapsed * 255L / fadeMs).toInt()
+}
+
+/**
+ * Presents the tablet picture as one SurfaceView: one native tile per region where that tile has
+ * the newest frame, the scaled stream upscaled everywhere else, and the lossless stills as a layer
+ * over both.
+ *
+ * The classic [TileCompositor] draws only tiles at 1:1. This one also holds the scaled stream and
+ * the still book, so a still, the video that replaced it and the next set all land in the same
+ * buffer: no flash of an old still or of a soft frame.
+ *
+ * Decoders render into [tileSurfaces] and [scaledSurface]; frames latch as they arrive. A set is
+ * drawn once every included source has latched its frame, or after a short deadline. Still PNGs
+ * decode on two threads and are uploaded in arrival order on the compose thread. The mask bytes are
+ * cleared at the swap that carries the video replacing them.
+ */
+class CanvasCompositor private constructor(
+    private val canvasW: Int,
+    private val canvasH: Int,
+    private val tilesX: Int,
+    private val tilesY: Int,
+    private val nativePresent: Boolean,
+    private val upscale: String,
+) : SetCompositor {
+    private val tileCount = tilesX * tilesY
+    private val regionCount = if (nativePresent) tileCount else 1
+    private val tileWidth = if (nativePresent) canvasW / tilesX else canvasW
+    private val tileHeight = if (nativePresent) canvasH / tilesY else canvasH
+    private val catmull = upscale == "catmull5"
+
+    private val thread = HandlerThread("sidetab-compose", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
+    private val handler = Handler(thread.looper)
+    private val decodeThread: ExecutorService = Executors.newFixedThreadPool(DECODE_THREADS) { task ->
+        Thread(task, "sidetab-still").apply { isDaemon = true }
+    }
+
+    private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
+    private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
+    private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+
+    private var extProg: TexProgram? = null
+    private var fboProg: TexProgram? = null
+    private var catmullProg: TexProgram? = null
+    private var stillProg: StillProgram? = null
+
+    private val tileTextures = IntArray(tileCount)
+    private val tileSurfaceTextures = arrayOfNulls<SurfaceTexture>(tileCount)
+    private val tileSurfaceList = arrayOfNulls<Surface>(tileCount)
+    private var scaledTexture = 0
+    private var scaledSurfaceTexture: SurfaceTexture? = null
+    private var scaledSurfaceRef: Surface? = null
+    private var stillTexture = 0
+    private var maskTexture = 0
+
+    private var fbo = 0
+    private var fboTexture = 0
+    private var fboWidth = 0
+    private var fboHeight = 0
+    private var fboReady = false
+    private var upscaleFallback = false
+
+    /** Per tile, the newest pts drawn from it. */
+    private val tilePts = LongArray(tileCount) { NONE }
+
+    /** The newest pts drawn from the scaled stream. */
+    private var scaledPts = NONE
+    private val hasFrame = BooleanArray(tileCount)
+    private var hasScaled = false
+
+    // Per source, the timestamp of the latched frame. Frames are latched as they arrive: the
+    // decoders' queues drop a frame that a newer one replaces before it is acquired.
+    private val latchedNs = LongArray(tileCount) { NONE }
+    private var scaledLatchedNs = NONE
+    private var scaledWidth = 0
+    private var scaledHeight = 0
+
+    private val book = StillBook()
+    private var mask = ByteArray(0)
+    private var maskBuffer: ByteBuffer? = null
+
+    /** Per block, when its fade started, or [NO_FADE]. Compose thread only. */
+    private var fadeStart = LongArray(0)
+    private var fading = 0
+    private var maskDirty = false
+
+    /** Decoded stills waiting for their turn, by sequence number. Compose thread only. */
+    private val decoded = TreeMap<Long, DecodedStill>()
+    private var nextSeq = 0L
+
+    /** Guards [generation] and [seqIssued], which the reader thread and a CONFIG both touch. */
+    private val stillLock = Any()
+    private var generation = 0L
+    private var seqIssued = 0L
+
+    private val texMatrix = FloatArray(16)
+    private val rectMatrix = FloatArray(16)
+    private val combinedMatrix = FloatArray(16)
+    private val quad: FloatBuffer = ByteBuffer.allocateDirect(QUAD.size * 4)
+        .order(ByteOrder.nativeOrder()).asFloatBuffer().apply { put(QUAD).position(0) }
+
+    private class DecodedStill(
+        val x: Int,
+        val y: Int,
+        val width: Int,
+        val height: Int,
+        val ptsUs: Long,
+        val bitmap: Bitmap?,
+    )
+
+    /** A draw waiting for its sources' frames. [tiles] is null for a scaled submission. */
+    private class Submission(
+        val tiles: BooleanArray?,
+        val renderNs: Long,
+        val deadlineMs: Long,
+        val ptsUs: Long,
+        val width: Int,
+        val height: Int,
+        val onShown: (Long) -> Unit,
+    )
+
+    private class TexProgram(
+        val id: Int,
+        val position: Int,
+        val texCoord: Int,
+        val texMatrix: Int,
+        val texture: Int,
+        val texel: Int,
+    )
+
+    private class StillProgram(val id: Int, val position: Int, val still: Int, val mask: Int, val canvas: Int)
+
+    /** Draws waiting for their sources, oldest first. Touched only on the compose thread. */
+    private val waiting = ArrayDeque<Submission>()
+    private var released = false
+    private val redrawQueued = AtomicBoolean(false)
+    private var fadeQueued = false
+
+    /** One input Surface per tile, in tile order. Empty when the native picture is not drawn. */
+    val tileSurfaces: List<Surface>
+        get() = tileSurfaceList.filterNotNull()
+
+    /** The input Surface of the scaled stream. Valid until [release]. */
+    val scaledSurface: Surface
+        get() = scaledSurfaceRef!!
+
+    /**
+     * A batch of buffers was released to [tileSurfaces] with timestamp [renderNs], [frames] per
+     * tile. [ptsUs] is the newest pts in the batch; the still book decides at the swap which
+     * blocks it clears.
+     */
+    override fun submit(frames: IntArray, renderNs: Long, ptsUs: Long, onShown: (Long) -> Unit) {
+        if (!nativePresent) return
+        val tiles = BooleanArray(tileCount) { frames.getOrElse(it) { 0 } > 0 }
+        handler.post {
+            if (released) return@post
+            enqueue(Submission(tiles, renderNs, SystemClock.uptimeMillis() + FRAME_WAIT_MS, ptsUs, 0, 0, onShown))
+        }
+    }
+
+    /** A buffer of the scaled stream was released with timestamp [renderNs]. */
+    fun submitScaled(renderNs: Long, ptsUs: Long, width: Int, height: Int, onShown: (Long) -> Unit) {
+        handler.post {
+            if (released) return@post
+            enqueue(Submission(null, renderNs, SystemClock.uptimeMillis() + FRAME_WAIT_MS, ptsUs, width, height, onShown))
+        }
+    }
+
+    /** A STILL message. Called on the reader thread; the PNG decodes in the background. */
+    fun submitStill(still: StillRegion) {
+        if (released) return
+        val gen: Long
+        val seq: Long
+        synchronized(stillLock) {
+            gen = generation
+            seq = seqIssued++
+        }
+        try {
+            decodeThread.execute {
+                val bitmap = try {
+                    decodeStill(still)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "ignored STILL: ${t.message}")
+                    null
+                }
+                handler.post {
+                    if (released || gen != generation) {
+                        bitmap?.recycle()
+                        return@post
+                    }
+                    decoded[seq] = DecodedStill(still.x, still.y, still.width, still.height, still.ptsUs, bitmap)
+                    requestRedraw()
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "still decode rejected: ${t.message}")
+        }
+    }
+
+    /** A DIRTY message. Called on the reader thread. */
+    fun submitDirty(dirty: DirtyUpdate) {
+        if (released) return
+        handler.post {
+            if (released) return@post
+            val cleared = book.onDirty(dirty.ptsUs, dirty.rects)
+            if (cleared.isEmpty()) return@post
+            for (index in cleared) clearBlock(index)
+            requestRedraw()
+        }
+    }
+
+    /** Drops every still and starts the book over at the canvas size. A CONFIG calls this. */
+    fun clearStills() {
+        if (released) return
+        handler.post {
+            if (released) return@post
+            // Under the same lock as submitStill, so no sequence falls between the reset and the
+            // stills that arrive after it.
+            synchronized(stillLock) {
+                generation++
+                nextSeq = seqIssued
+            }
+            for (entry in decoded.values) entry.bitmap?.recycle()
+            decoded.clear()
+            resetBook()
+            requestRedraw()
+        }
+    }
+
+    fun release() {
+        val done = CountDownLatch(1)
+        handler.post {
+            released = true
+            waiting.clear()
+            decodeThread.shutdownNow()
+            for (entry in decoded.values) entry.bitmap?.recycle()
+            decoded.clear()
+            for (st in tileSurfaceTextures) st?.setOnFrameAvailableListener(null)
+            for (surface in tileSurfaceList) surface?.release()
+            for (st in tileSurfaceTextures) st?.release()
+            scaledSurfaceTexture?.setOnFrameAvailableListener(null)
+            scaledSurfaceRef?.release()
+            scaledSurfaceTexture?.release()
+            scaledSurfaceTexture = null
+            scaledSurfaceRef = null
+            if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                deleteGl()
+                EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface)
+                if (eglContext != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(eglDisplay, eglContext)
+                EGL14.eglReleaseThread()
+                EGL14.eglTerminate(eglDisplay)
+            }
+            eglDisplay = EGL14.EGL_NO_DISPLAY
+            eglContext = EGL14.EGL_NO_CONTEXT
+            eglSurface = EGL14.EGL_NO_SURFACE
+            done.countDown()
+        }
+        // The output Surface belongs to a SurfaceView being destroyed: let go of it before
+        // surfaceDestroyed returns.
+        done.await(RELEASE_WAIT_MS, TimeUnit.MILLISECONDS)
+        thread.quitSafely()
+    }
+
+    private fun enqueue(submission: Submission) {
+        waiting.addLast(submission)
+        drain()
+        if (waiting.isNotEmpty()) handler.postDelayed({ drain(force = true) }, FRAME_WAIT_MS)
+    }
+
+    private fun onTileFrameAvailable(tile: Int) {
+        if (released) return
+        val st = tileSurfaceTextures[tile] ?: return
+        if (!updateTexImage(st, tile)) return
+        hasFrame[tile] = true
+        latchedNs[tile] = st.timestamp
+        drain()
+    }
+
+    private fun onScaledFrameAvailable() {
+        if (released) return
+        val st = scaledSurfaceTexture ?: return
+        if (!updateTexImage(st, -1)) return
+        hasScaled = true
+        scaledLatchedNs = st.timestamp
+        drain()
+    }
+
+    private fun updateTexImage(st: SurfaceTexture, tile: Int): Boolean = try {
+        st.updateTexImage()
+        true
+    } catch (t: Throwable) {
+        Log.w(TAG, "updateTexImage ${if (tile < 0) "scaled" else "tile $tile"}: ${t.message}")
+        false
+    }
+
+    /** Draws the oldest waiting submission once its frames are in (or its deadline passed). */
+    private fun drain(force: Boolean = false) {
+        while (waiting.isNotEmpty()) {
+            val next = waiting.first()
+            val now = SystemClock.uptimeMillis()
+            if (!isReady(next) && now < next.deadlineMs && !(force && now >= next.deadlineMs - 1)) return
+            // Fold submissions queued behind it whose frames are also in: only the newest picture
+            // matters, and the draw latches every arrived frame anyway.
+            val folded = ArrayList<Submission>(2)
+            folded.add(waiting.removeFirst())
+            while (waiting.isNotEmpty() && isReady(waiting.first())) folded.add(waiting.removeFirst())
+            drawAndSwap(folded)
+        }
+    }
+
+    private fun isReady(submission: Submission): Boolean {
+        val tiles = submission.tiles ?: return scaledLatchedNs >= submission.renderNs
+        for (tile in 0 until tileCount) {
+            if (tiles[tile] && latchedNs[tile] < submission.renderNs) return false
+        }
+        return true
+    }
+
+    /** Draws the current textures and swaps. [folded] is null for a redraw with nothing new. */
+    private fun drawAndSwap(folded: List<Submission>?) {
+        val now = SystemClock.uptimeMillis()
+        GLES20.glDisable(GLES20.GL_DITHER)
+
+        var drawPts = NONE
+        if (folded != null) {
+            for (submission in folded) {
+                if (submission.ptsUs > drawPts) drawPts = submission.ptsUs
+                val tiles = submission.tiles
+                if (tiles != null) {
+                    for (tile in 0 until tileCount) {
+                        if (tiles[tile] && submission.ptsUs > tilePts[tile]) tilePts[tile] = submission.ptsUs
+                    }
+                } else {
+                    if (submission.ptsUs > scaledPts) scaledPts = submission.ptsUs
+                    scaledWidth = submission.width
+                    scaledHeight = submission.height
+                }
+            }
+        }
+
+        applyQueuedStills(now)
+        // DIRTY at the swap: the blocks this picture replaces are cleared in the same buffer.
+        if (drawPts != NONE) {
+            for (index in book.onPresented(drawPts)) clearBlock(index)
+        }
+        advanceFades(now)
+        if (maskDirty) {
+            uploadMask()
+            maskDirty = false
+        }
+        drawBase()
+        drawStill()
+        EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, System.nanoTime())
+        if (!EGL14.eglSwapBuffers(eglDisplay, eglSurface)) {
+            Log.w(TAG, "eglSwapBuffers failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
+        }
+        val presentUs = System.nanoTime() / 1000L
+        if (folded != null) for (submission in folded) submission.onShown(presentUs)
+        if (fading > 0) scheduleFade()
+        if (!decoded.isEmpty() && decoded.firstKey() == nextSeq) requestRedraw()
+    }
+
+    /** Coalesced: draws the current textures with no updateTexImage and no ack. */
+    private fun requestRedraw() {
+        if (released) return
+        if (!redrawQueued.compareAndSet(false, true)) return
+        handler.post {
+            redrawQueued.set(false)
+            if (released) return@post
+            drawAndSwap(null)
+        }
+    }
+
+    /** Redraws every [STILL_FADE_STEP_MS] until no block is fading. */
+    private fun scheduleFade() {
+        if (fadeQueued) return
+        fadeQueued = true
+        handler.postDelayed({
+            fadeQueued = false
+            if (!released) drawAndSwap(null)
+        }, STILL_FADE_STEP_MS)
+    }
+
+    /**
+     * Uploads decoded stills in sequence order, up to the upload cap. The rest stays queued for
+     * the next redraw.
+     */
+    private fun applyQueuedStills(now: Long) {
+        val cap = if (waiting.isNotEmpty()) UPLOAD_BUSY_BYTES else UPLOAD_IDLE_BYTES
+        var used = 0L
+        while (true) {
+            val entry = decoded.firstEntry() ?: break
+            if (entry.key != nextSeq) break
+            val still = entry.value
+            val bitmap = still.bitmap
+            val cost = if (bitmap == null) 0L else bitmap.width.toLong() * bitmap.height * 4L
+            // Always make progress: one region can be larger than the whole cap.
+            if (used > 0L && used + cost > cap) break
+            decoded.remove(entry.key)
+            nextSeq++
+            if (bitmap == null) continue
+            applyStill(still, bitmap, now)
+            bitmap.recycle()
+            used += cost
+        }
+    }
+
+    private fun applyStill(still: DecodedStill, bitmap: Bitmap, now: Long) {
+        val right = still.x + bitmap.width
+        val bottom = still.y + bitmap.height
+        if (still.x < 0 || still.y < 0 || right > canvasW || bottom > canvasH) {
+            Log.w(TAG, "ignored STILL: rectangle outside the ${canvasW}x$canvasH picture")
+            return
+        }
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, stillTexture)
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4)
+        GLUtils.texSubImage2D(GLES20.GL_TEXTURE_2D, 0, still.x, still.y, bitmap)
+        val result = book.onStill(still.x, still.y, bitmap.width, bitmap.height, still.ptsUs)
+        for (index in result.settle) settleBlock(index, now)
+        for (index in result.clear) clearBlock(index)
+        maskDirty = true
+    }
+
+    /** A still settles a block: instant on a tile, a fade where the scaled picture shows. */
+    private fun settleBlock(index: Int, now: Long) {
+        val region = regionAt(index)
+        val scaledHere = regionSource(hasFrame[region], tilePts[region], hasScaled, scaledPts) != REGION_TILE
+        if (scaledHere) {
+            if (fadeStart[index] == NO_FADE) fading++
+            fadeStart[index] = now
+            mask[index] = 0
+        } else {
+            stopFade(index)
+            mask[index] = 255.toByte()
+        }
+        maskDirty = true
+    }
+
+    /** The block shows video again. A clear wins over a fade in progress. */
+    private fun clearBlock(index: Int) {
+        stopFade(index)
+        mask[index] = 0
+        maskDirty = true
+    }
+
+    private fun stopFade(index: Int) {
+        if (fadeStart[index] == NO_FADE) return
+        fadeStart[index] = NO_FADE
+        if (fading > 0) fading--
+    }
+
+    private fun advanceFades(now: Long) {
+        if (fading <= 0) return
+        for (index in mask.indices) {
+            val start = fadeStart[index]
+            if (start == NO_FADE) continue
+            val value = fadeValue(start, now, STILL_FADE_MS)
+            mask[index] = value.toByte()
+            maskDirty = true
+            if (value >= 255) stopFade(index)
+        }
+    }
+
+    private fun regionAt(blockIndex: Int): Int {
+        if (!nativePresent) return 0
+        val blockX = blockIndex % book.blocksX
+        val blockY = blockIndex / book.blocksX
+        val column = minOf(blockX * Protocol.BLOCK / tileWidth, tilesX - 1)
+        val row = minOf(blockY * Protocol.BLOCK / tileHeight, tilesY - 1)
+        return row * tilesX + column
+    }
+
+    private fun regionLeft(region: Int): Int = if (nativePresent) (region % tilesX) * tileWidth else 0
+
+    private fun regionTop(region: Int): Int = if (nativePresent) (region / tilesX) * tileHeight else 0
+
+    private fun regionWidth(region: Int): Int = if (nativePresent) tileWidth else canvasW
+
+    private fun regionHeight(region: Int): Int = if (nativePresent) tileHeight else canvasH
+
+    private fun drawBase() {
+        GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glViewport(0, 0, canvasW, canvasH)
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        fboReady = false
+        if (catmull && hasScaled && scaledWidth > 0 && scaledHeight > 0) prepareUpscale()
+        for (region in 0 until regionCount) {
+            val left = regionLeft(region)
+            val height = regionHeight(region)
+            // GL's origin is bottom-left; regions count their rows from the top.
+            val bottom = canvasH - (regionTop(region) + height)
+            val width = regionWidth(region)
+            when (regionSource(hasFrame[region], tilePts[region], hasScaled, scaledPts)) {
+                REGION_TILE -> drawTile(region, left, bottom, width, height)
+                REGION_SCALED -> drawScaledRegion(left, bottom, width, height)
+            }
+        }
+    }
+
+    private fun drawTile(region: Int, left: Int, bottom: Int, width: Int, height: Int) {
+        val prog = extProg ?: return
+        val st = tileSurfaceTextures[region] ?: return
+        st.getTransformMatrix(texMatrix)
+        GLES20.glUseProgram(prog.id)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glUniform1i(prog.texture, 0)
+        GLES20.glUniformMatrix4fv(prog.texMatrix, 1, false, texMatrix, 0)
+        bindQuad(prog.position, prog.texCoord)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, tileTextures[region])
+        GLES20.glViewport(left, bottom, width, height)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+    }
+
+    private fun drawScaledRegion(left: Int, bottom: Int, width: Int, height: Int) {
+        if (catmull && fboReady) {
+            drawCatmullRegion(left, bottom, width, height)
+            return
+        }
+        // The Catmull pass could not set its FBO up: smooth samples beat nearest ones there.
+        if (catmull && !upscaleFallback) {
+            upscaleFallback = true
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, scaledTexture)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        }
+        val prog = extProg ?: return
+        val st = scaledSurfaceTexture ?: return
+        st.getTransformMatrix(texMatrix)
+        setTexRect(left, bottom, width, height)
+        multiply(combinedMatrix, texMatrix, rectMatrix)
+        GLES20.glUseProgram(prog.id)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glUniform1i(prog.texture, 0)
+        GLES20.glUniformMatrix4fv(prog.texMatrix, 1, false, combinedMatrix, 0)
+        bindQuad(prog.position, prog.texCoord)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, scaledTexture)
+        GLES20.glViewport(left, bottom, width, height)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+    }
+
+    /** Pass A: the scaled frame, 1:1, into an RGBA FBO of its own size. */
+    private fun prepareUpscale() {
+        val prog = fboProg ?: return
+        val st = scaledSurfaceTexture ?: return
+        if (!ensureFbo(scaledWidth, scaledHeight)) return
+        st.getTransformMatrix(texMatrix)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
+        GLES20.glViewport(0, 0, fboWidth, fboHeight)
+        GLES20.glUseProgram(prog.id)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glUniform1i(prog.texture, 0)
+        GLES20.glUniformMatrix4fv(prog.texMatrix, 1, false, texMatrix, 0)
+        bindQuad(prog.position, prog.texCoord)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, scaledTexture)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        fboReady = true
+    }
+
+    /** Pass B: the 5-tap Catmull-Rom upscale of the FBO into the region. */
+    private fun drawCatmullRegion(left: Int, bottom: Int, width: Int, height: Int) {
+        val prog = catmullProg ?: return
+        setTexRect(left, bottom, width, height)
+        GLES20.glUseProgram(prog.id)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glUniform1i(prog.texture, 0)
+        GLES20.glUniformMatrix4fv(prog.texMatrix, 1, false, rectMatrix, 0)
+        GLES20.glUniform2f(prog.texel, fboWidth.toFloat(), fboHeight.toFloat())
+        bindQuad(prog.position, prog.texCoord)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fboTexture)
+        GLES20.glViewport(left, bottom, width, height)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+    }
+
+    private fun drawStill() {
+        val prog = stillProg ?: return
+        if (!maskHasBytes()) return
+        GLES20.glViewport(0, 0, canvasW, canvasH)
+        GLES20.glUseProgram(prog.id)
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, stillTexture)
+        GLES20.glUniform1i(prog.still, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexture)
+        GLES20.glUniform1i(prog.mask, 1)
+        GLES20.glUniform2f(prog.canvas, canvasW.toFloat(), canvasH.toFloat())
+        bindQuad(prog.position, -1)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+    }
+
+    private fun maskHasBytes(): Boolean {
+        for (value in mask) if (value.toInt() != 0) return true
+        return false
+    }
+
+    private fun uploadMask() {
+        val buffer = maskBuffer ?: return
+        val blocksX = book.blocksX
+        val blocksY = book.blocksY
+        if (blocksX <= 0 || blocksY <= 0) return
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexture)
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+        buffer.position(0)
+        buffer.put(mask, 0, mask.size)
+        buffer.position(0)
+        GLES20.glTexSubImage2D(
+            GLES20.GL_TEXTURE_2D,
+            0,
+            0,
+            0,
+            blocksX,
+            blocksY,
+            GLES20.GL_LUMINANCE,
+            GLES20.GL_UNSIGNED_BYTE,
+            buffer,
+        )
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4)
+    }
+
+    private fun ensureFbo(width: Int, height: Int): Boolean {
+        if (fbo != 0 && fboWidth == width && fboHeight == height) return true
+        deleteFbo()
+        val texture = IntArray(1)
+        GLES20.glGenTextures(1, texture, 0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture[0])
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D,
+            0,
+            GLES20.GL_RGBA,
+            width,
+            height,
+            0,
+            GLES20.GL_RGBA,
+            GLES20.GL_UNSIGNED_BYTE,
+            null as Buffer?,
+        )
+        val target = IntArray(1)
+        GLES20.glGenFramebuffers(1, target, 0)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, target[0])
+        GLES20.glFramebufferTexture2D(
+            GLES20.GL_FRAMEBUFFER,
+            GLES20.GL_COLOR_ATTACHMENT0,
+            GLES20.GL_TEXTURE_2D,
+            texture[0],
+            0,
+        )
+        val status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        if (status != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+            Log.w(TAG, "upscale FBO incomplete: 0x${Integer.toHexString(status)}")
+            GLES20.glDeleteFramebuffers(1, target, 0)
+            GLES20.glDeleteTextures(1, texture, 0)
+            return false
+        }
+        fbo = target[0]
+        fboTexture = texture[0]
+        fboWidth = width
+        fboHeight = height
+        return true
+    }
+
+    private fun deleteFbo() {
+        if (fbo != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(fbo), 0)
+        if (fboTexture != 0) GLES20.glDeleteTextures(1, intArrayOf(fboTexture), 0)
+        fbo = 0
+        fboTexture = 0
+        fboWidth = 0
+        fboHeight = 0
+        fboReady = false
+    }
+
+    /** [left], [bottom], [width], [height] as a canvas fraction, for the scaled sampling. */
+    private fun setTexRect(left: Int, bottom: Int, width: Int, height: Int) {
+        java.util.Arrays.fill(rectMatrix, 0f)
+        rectMatrix[0] = width.toFloat() / canvasW
+        rectMatrix[5] = height.toFloat() / canvasH
+        rectMatrix[10] = 1f
+        rectMatrix[12] = left.toFloat() / canvasW
+        rectMatrix[13] = bottom.toFloat() / canvasH
+        rectMatrix[15] = 1f
+    }
+
+    /** Column-major [out] = [a] * [b]. */
+    private fun multiply(out: FloatArray, a: FloatArray, b: FloatArray) {
+        for (column in 0 until 4) {
+            for (row in 0 until 4) {
+                var sum = 0f
+                for (k in 0 until 4) sum += a[k * 4 + row] * b[column * 4 + k]
+                out[column * 4 + row] = sum
+            }
+        }
+    }
+
+    private fun bindQuad(positionLoc: Int, texCoordLoc: Int) {
+        quad.position(0)
+        GLES20.glVertexAttribPointer(positionLoc, 2, GLES20.GL_FLOAT, false, 16, quad)
+        GLES20.glEnableVertexAttribArray(positionLoc)
+        if (texCoordLoc < 0) return
+        quad.position(2)
+        GLES20.glVertexAttribPointer(texCoordLoc, 2, GLES20.GL_FLOAT, false, 16, quad)
+        GLES20.glEnableVertexAttribArray(texCoordLoc)
+    }
+
+    private fun resetBook() {
+        book.reset(canvasW, canvasH)
+        val blocks = book.blocksX * book.blocksY
+        mask = ByteArray(blocks)
+        maskBuffer = ByteBuffer.allocateDirect(blocks).order(ByteOrder.nativeOrder())
+        fadeStart = LongArray(blocks) { NO_FADE }
+        fading = 0
+        maskDirty = true
+    }
+
+    private fun setUp(output: Surface, scaledMaxW: Int, scaledMaxH: Int): Boolean {
+        eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        if (eglDisplay == EGL14.EGL_NO_DISPLAY) return false
+        val version = IntArray(2)
+        if (!EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) return false
+        val attribs = intArrayOf(
+            EGL14.EGL_RED_SIZE, 8,
+            EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8,
+            EGL14.EGL_ALPHA_SIZE, 0,
+            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+            EGL14.EGL_NONE,
+        )
+        val configs = arrayOfNulls<EGLConfig>(1)
+        val count = IntArray(1)
+        if (!EGL14.eglChooseConfig(eglDisplay, attribs, 0, configs, 0, 1, count, 0) || count[0] < 1) return false
+        val config = configs[0] ?: return false
+        eglContext = EGL14.eglCreateContext(
+            eglDisplay,
+            config,
+            EGL14.EGL_NO_CONTEXT,
+            intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE),
+            0,
+        )
+        if (eglContext == EGL14.EGL_NO_CONTEXT) return false
+        eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, config, output, intArrayOf(EGL14.EGL_NONE), 0)
+        if (eglSurface == EGL14.EGL_NO_SURFACE) return false
+        if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) return false
+        // Never wait for vsync in eglSwapBuffers: SurfaceFlinger latches the newest buffer.
+        EGL14.eglSwapInterval(eglDisplay, 0)
+
+        val maxTexture = IntArray(1)
+        GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, maxTexture, 0)
+        if (maxTexture[0] < maxOf(canvasW, canvasH)) {
+            Log.w(TAG, "canvas ${canvasW}x$canvasH exceeds GL_MAX_TEXTURE_SIZE ${maxTexture[0]}")
+            return false
+        }
+
+        extProg = texProgram(EXT_FRAGMENT_SHADER) ?: return false
+        stillProg = stillProgram() ?: return false
+        if (catmull) {
+            fboProg = texProgram(EXT_FRAGMENT_SHADER) ?: return false
+            catmullProg = texProgram(CATMULL_FRAGMENT_SHADER) ?: return false
+        }
+
+        if (nativePresent) {
+            GLES20.glGenTextures(tileCount, tileTextures, 0)
+            for (tile in 0 until tileCount) {
+                GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, tileTextures[tile])
+                // Tiles are drawn 1:1, so nearest sampling is exact.
+                GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+                GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+                GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                val st = SurfaceTexture(tileTextures[tile])
+                st.setDefaultBufferSize(tileWidth, tileHeight)
+                st.setOnFrameAvailableListener({ onTileFrameAvailable(tile) }, handler)
+                tileSurfaceTextures[tile] = st
+                tileSurfaceList[tile] = Surface(st)
+            }
+        }
+
+        val ids = IntArray(1)
+        GLES20.glGenTextures(1, ids, 0)
+        scaledTexture = ids[0]
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, scaledTexture)
+        // The scaled picture is enlarged, so it is smoothed unless the Catmull pass does it.
+        val filter = if (catmull) GLES20.GL_NEAREST else GLES20.GL_LINEAR
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, filter)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, filter)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        val scaled = SurfaceTexture(scaledTexture)
+        if (scaledMaxW > 0 && scaledMaxH > 0) scaled.setDefaultBufferSize(scaledMaxW, scaledMaxH)
+        scaled.setOnFrameAvailableListener({ onScaledFrameAvailable() }, handler)
+        scaledSurfaceTexture = scaled
+        scaledSurfaceRef = Surface(scaled)
+
+        GLES20.glGenTextures(1, ids, 0)
+        stillTexture = ids[0]
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, stillTexture)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D,
+            0,
+            GLES20.GL_RGBA,
+            canvasW,
+            canvasH,
+            0,
+            GLES20.GL_RGBA,
+            GLES20.GL_UNSIGNED_BYTE,
+            null as Buffer?,
+        )
+
+        resetBook()
+        GLES20.glGenTextures(1, ids, 0)
+        maskTexture = ids[0]
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexture)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D,
+            0,
+            GLES20.GL_LUMINANCE,
+            book.blocksX,
+            book.blocksY,
+            0,
+            GLES20.GL_LUMINANCE,
+            GLES20.GL_UNSIGNED_BYTE,
+            maskBuffer,
+        )
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4)
+        maskDirty = false
+
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+        GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glDisable(GLES20.GL_DITHER)
+        GLES20.glViewport(0, 0, canvasW, canvasH)
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+        return true
+    }
+
+    private fun texProgram(fragment: String): TexProgram? {
+        val id = buildProgram(VERTEX_SHADER, fragment)
+        if (id == 0) return null
+        return TexProgram(
+            id = id,
+            position = GLES20.glGetAttribLocation(id, "aPosition"),
+            texCoord = GLES20.glGetAttribLocation(id, "aTexCoord"),
+            texMatrix = GLES20.glGetUniformLocation(id, "uTexMatrix"),
+            texture = GLES20.glGetUniformLocation(id, "uTexture"),
+            texel = GLES20.glGetUniformLocation(id, "uTexel"),
+        )
+    }
+
+    private fun stillProgram(): StillProgram? {
+        val id = buildProgram(STILL_VERTEX_SHADER, STILL_FRAGMENT_SHADER)
+        if (id == 0) return null
+        return StillProgram(
+            id = id,
+            position = GLES20.glGetAttribLocation(id, "aPosition"),
+            still = GLES20.glGetUniformLocation(id, "uStill"),
+            mask = GLES20.glGetUniformLocation(id, "uMask"),
+            canvas = GLES20.glGetUniformLocation(id, "uCanvas"),
+        )
+    }
+
+    private fun deleteGl() {
+        if (tileTextures.any { it != 0 }) GLES20.glDeleteTextures(tileCount, tileTextures, 0)
+        if (scaledTexture != 0) GLES20.glDeleteTextures(1, intArrayOf(scaledTexture), 0)
+        if (stillTexture != 0) GLES20.glDeleteTextures(1, intArrayOf(stillTexture), 0)
+        if (maskTexture != 0) GLES20.glDeleteTextures(1, intArrayOf(maskTexture), 0)
+        deleteFbo()
+        extProg?.let { GLES20.glDeleteProgram(it.id) }
+        fboProg?.let { GLES20.glDeleteProgram(it.id) }
+        catmullProg?.let { GLES20.glDeleteProgram(it.id) }
+        stillProg?.let { GLES20.glDeleteProgram(it.id) }
+        scaledTexture = 0
+        stillTexture = 0
+        maskTexture = 0
+        extProg = null
+        fboProg = null
+        catmullProg = null
+        stillProg = null
+    }
+
+    private fun buildProgram(vertex: String, fragment: String): Int {
+        fun compile(type: Int, source: String): Int {
+            val shader = GLES20.glCreateShader(type)
+            GLES20.glShaderSource(shader, source)
+            GLES20.glCompileShader(shader)
+            val ok = IntArray(1)
+            GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, ok, 0)
+            if (ok[0] == 0) {
+                Log.w(TAG, "shader: ${GLES20.glGetShaderInfoLog(shader)}")
+                GLES20.glDeleteShader(shader)
+                return 0
+            }
+            return shader
+        }
+        val vs = compile(GLES20.GL_VERTEX_SHADER, vertex)
+        val fs = compile(GLES20.GL_FRAGMENT_SHADER, fragment)
+        if (vs == 0 || fs == 0) return 0
+        val prog = GLES20.glCreateProgram()
+        GLES20.glAttachShader(prog, vs)
+        GLES20.glAttachShader(prog, fs)
+        GLES20.glLinkProgram(prog)
+        val ok = IntArray(1)
+        GLES20.glGetProgramiv(prog, GLES20.GL_LINK_STATUS, ok, 0)
+        if (ok[0] == 0) {
+            Log.w(TAG, "program: ${GLES20.glGetProgramInfoLog(prog)}")
+            return 0
+        }
+        return prog
+    }
+
+    private fun decodeStill(still: StillRegion): Bitmap? {
+        // A tiny PNG can declare a huge size; check the header's size before BitmapFactory allocates it.
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        try {
+            BitmapFactory.decodeByteArray(still.png, 0, still.png.size, bounds)
+        } catch (t: Throwable) {
+            Log.w(TAG, "ignored STILL: the PNG header did not decode")
+            return null
+        }
+        if (bounds.outWidth != still.width || bounds.outHeight != still.height) {
+            Log.w(
+                TAG,
+                "ignored STILL: PNG declares ${bounds.outWidth}x${bounds.outHeight}, " +
+                    "expected ${still.width}x${still.height}",
+            )
+            return null
+        }
+        // Not premultiplied, so the alpha channel never darkens the RGB values, and mutable so
+        // the alpha can be forced to 255. The protocol says alpha is ignored.
+        val options = BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inPremultiplied = false
+            inScaled = false
+            inMutable = true
+        }
+        val decoded = try {
+            BitmapFactory.decodeByteArray(still.png, 0, still.png.size, options)
+        } catch (t: Throwable) {
+            null
+        }
+        if (decoded == null) {
+            Log.w(TAG, "ignored STILL: the PNG did not decode")
+            return null
+        }
+        if (decoded.width != still.width || decoded.height != still.height) {
+            Log.w(
+                TAG,
+                "ignored STILL: PNG is ${decoded.width}x${decoded.height}, " +
+                    "expected ${still.width}x${still.height}",
+            )
+            decoded.recycle()
+            return null
+        }
+        if (decoded.hasAlpha()) makeOpaque(decoded)
+        // Every alpha byte is 255 by now; the texture upload reads them as opaque.
+        decoded.setHasAlpha(false)
+        return decoded
+    }
+
+    /** Writes 255 into every alpha byte while keeping the RGB values. */
+    private fun makeOpaque(bitmap: Bitmap) {
+        val width = bitmap.width
+        val height = bitmap.height
+        val count = width * height
+        val pixels = IntArray(count)
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        var changed = false
+        for (index in 0 until count) {
+            val value = pixels[index]
+            if (value ushr 24 != 0xFF) {
+                pixels[index] = value or OPAQUE
+                changed = true
+            }
+        }
+        if (changed) bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
+    }
+
+    companion object {
+        private const val TAG = "Sidetab"
+
+        /** Longest a submission waits for its sources' frames before it is drawn as is. */
+        private const val FRAME_WAIT_MS = 8L
+        private const val RELEASE_WAIT_MS = 1000L
+        private const val SETUP_WAIT_MS = 2000L
+        private const val DECODE_THREADS = 2
+
+        /** A block on the scaled base fades its still in over this long. */
+        private const val STILL_FADE_MS = 100L
+        private const val STILL_FADE_STEP_MS = 8L
+        private const val NO_FADE = -1L
+
+        /** Texels uploaded per draw while video submissions wait, and otherwise. */
+        private const val UPLOAD_BUSY_BYTES = 512L * 1024L
+        private const val UPLOAD_IDLE_BYTES = 1536L * 1024L
+
+        private const val NONE = Long.MIN_VALUE
+        private const val OPAQUE = -0x1000000
+
+        // x, y, s, t: a full-viewport strip; the texture matrix maps s,t into the buffer.
+        private val QUAD = floatArrayOf(
+            -1f, -1f, 0f, 0f,
+            1f, -1f, 1f, 0f,
+            -1f, 1f, 0f, 1f,
+            1f, 1f, 1f, 1f,
+        )
+
+        private const val VERTEX_SHADER = """
+            attribute vec4 aPosition;
+            attribute vec4 aTexCoord;
+            uniform mat4 uTexMatrix;
+            varying vec2 vTexCoord;
+            void main() {
+                gl_Position = aPosition;
+                vTexCoord = (uTexMatrix * aTexCoord).xy;
+            }
+        """
+
+        private const val EXT_FRAGMENT_SHADER = """
+            #extension GL_OES_EGL_image_external : require
+            precision highp float;
+            varying vec2 vTexCoord;
+            uniform samplerExternalOES uTexture;
+            void main() {
+                gl_FragColor = texture2D(uTexture, vTexCoord);
+            }
+        """
+
+        private const val CATMULL_FRAGMENT_SHADER = """
+            precision highp float;
+            varying vec2 vTexCoord;
+            uniform sampler2D uTexture;
+            uniform vec2 uTexel;
+            vec4 catmull5(sampler2D tex, vec2 uv, vec2 size) {
+                vec2 p = uv * size;
+                vec2 t1 = floor(p - 0.5) + 0.5;
+                vec2 f = p - t1;
+                vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+                vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+                vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+                vec2 w3 = f * f * (-0.5 + 0.5 * f);
+                vec2 w12 = w1 + w2;
+                vec2 t0 = (t1 - 1.0) / size;
+                vec2 t3 = (t1 + 2.0) / size;
+                vec2 t12 = (t1 + w2 / w12) / size;
+                vec4 c = texture2D(tex, vec2(t12.x, t0.y)) * (w12.x * w0.y)
+                       + texture2D(tex, vec2(t0.x, t12.y)) * (w0.x * w12.y)
+                       + texture2D(tex, t12)               * (w12.x * w12.y)
+                       + texture2D(tex, vec2(t3.x, t12.y)) * (w3.x * w12.y)
+                       + texture2D(tex, vec2(t12.x, t3.y)) * (w12.x * w3.y);
+                float w = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+                return c / w;
+            }
+            void main() {
+                gl_FragColor = catmull5(uTexture, vTexCoord, uTexel);
+            }
+        """
+
+        private const val STILL_VERTEX_SHADER = """
+            attribute vec4 aPosition;
+            void main() {
+                gl_Position = aPosition;
+            }
+        """
+
+        private const val STILL_FRAGMENT_SHADER = """
+            precision highp float;
+            uniform sampler2D uStill;
+            uniform sampler2D uMask;
+            uniform vec2 uCanvas;
+            void main() {
+                vec2 uv = vec2(gl_FragCoord.x, uCanvas.y - gl_FragCoord.y) / uCanvas;
+                float mask = texture2D(uMask, uv).r;
+                if (mask <= 0.0) discard;
+                gl_FragColor = vec4(texture2D(uStill, uv).rgb, mask);
+            }
+        """
+
+        /**
+         * Builds a compositor drawing into [output] (sized canvasW by canvasH). Returns null when
+         * EGL setup fails or the canvas does not fit a texture; the caller then falls back.
+         */
+        fun create(
+            output: Surface,
+            canvasW: Int,
+            canvasH: Int,
+            tilesX: Int,
+            tilesY: Int,
+            nativePresent: Boolean,
+            scaledMaxW: Int,
+            scaledMaxH: Int,
+            upscale: String,
+        ): CanvasCompositor? {
+            if (canvasW <= 0 || canvasH <= 0 || tilesX <= 0 || tilesY <= 0) return null
+            val compositor = CanvasCompositor(canvasW, canvasH, tilesX, tilesY, nativePresent, upscale)
+            val latch = CountDownLatch(1)
+            var ok = false
+            compositor.handler.post {
+                ok = try {
+                    compositor.setUp(output, scaledMaxW, scaledMaxH)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "canvas compositor setup failed: ${t.message}")
+                    false
+                }
+                latch.countDown()
+            }
+            if (!latch.await(SETUP_WAIT_MS, TimeUnit.MILLISECONDS) || !ok) {
+                Log.w(TAG, "canvas compositor unavailable; falling back")
+                compositor.release()
+                return null
+            }
+            Log.i(TAG, "canvas compositor ${canvasW}x$canvasH ${tilesX}x$tilesY native=$nativePresent upscale=$upscale")
+            return compositor
+        }
+    }
+}

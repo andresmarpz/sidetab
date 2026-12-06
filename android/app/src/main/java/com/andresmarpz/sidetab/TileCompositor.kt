@@ -41,7 +41,7 @@ class TileCompositor private constructor(
     private val tilesY: Int,
     private val tileWidth: Int,
     private val tileHeight: Int,
-) {
+) : SetCompositor {
     private val tileCount = tilesX * tilesY
     private val thread = HandlerThread("sidetab-compose", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     private val handler = Handler(thread.looper)
@@ -90,6 +90,11 @@ class TileCompositor private constructor(
             drain()
             if (waiting.isNotEmpty()) handler.postDelayed({ drain(force = true) }, FRAME_WAIT_MS)
         }
+    }
+
+    /** The tiles carry their own pts; the still bookkeeping is only used by the canvas compositor. */
+    override fun submit(frames: IntArray, renderNs: Long, ptsUs: Long, onShown: (Long) -> Unit) {
+        submit(frames, renderNs, onShown)
     }
 
     fun release() {

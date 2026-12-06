@@ -446,7 +446,11 @@ mod jni_impl {
     use jni::sys::jint;
     use jni::JNIEnv;
 
-    const MAX_RAW: u64 = 11_520_000;
+    /// Largest canvas the protocol allows (4096x4096) as RGB24. The Kotlin parser already holds a
+    /// REGION to the advertised `maxRawBytes` (W*H*3), and `dst` (canvas-sized RGBA) bounds the
+    /// write, so this only stops absurd chunk tables. A fixed 2400x1600 cap would reject every
+    /// refresh on a larger tablet and re-request it forever.
+    const MAX_RAW: u64 = 4096 * 4096 * 3;
 
     thread_local! {
         /// Scratch source bytes for the JNI entry, reused across calls and never shrunk.

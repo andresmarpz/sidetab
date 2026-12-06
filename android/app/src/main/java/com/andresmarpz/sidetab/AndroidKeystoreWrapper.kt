@@ -1,22 +1,22 @@
 package com.andresmarpz.sidetab
 
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import java.security.KeyStore
-import java.security.UnrecoverableKeyException
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** AES-256-GCM with a non-exportable key in Android Keystore. Blob = 12-byte IV || ciphertext+tag. */
-class AndroidKeystoreWrapper(private val alias: String = ALIAS) : KeyWrapper {
+/** AES-256-GCM with non-exportable keys in Android Keystore. Blob = 12-byte IV || ciphertext+tag. */
+class AndroidKeystoreWrapper : KeyWrapper {
 
-    override fun wrap(plain: ByteArray, aad: ByteArray): ByteArray {
+    override fun wrap(alias: String, plain: ByteArray, aad: ByteArray): ByteArray {
         val cipher = Cipher.getInstance(TRANSFORM)
-        cipher.init(Cipher.ENCRYPT_MODE, key(create = true))
+        cipher.init(Cipher.ENCRYPT_MODE, existingKey(alias) ?: createKey(alias))
         cipher.updateAAD(aad)
         val iv = cipher.iv
         if (iv.size != IV_SIZE) throw IllegalStateException("unexpected GCM IV length ${iv.size}")
@@ -28,17 +28,19 @@ class AndroidKeystoreWrapper(private val alias: String = ALIAS) : KeyWrapper {
     }
 
     /**
-     * Only a missing/unusable key or a failed GCM tag is reported as [WrappedKeyLost]; anything
-     * else (a keystore2 binder hiccup after an OTA, say) propagates so the caller retries rather
-     * than replacing the tablet's identity.
+     * Reports [WrappedKeyLost] only for a failed GCM tag, an invalidated key, or a missing key.
+     * Everything else propagates as a transient failure, including UnrecoverableKeyException:
+     * keystore2 (API 31+) turns every getKey error, "could not connect to Keystore" included, into
+     * that exception, and these keys have no user-auth binding that could make it permanent.
+     * Below API 31 a Keystore that cannot be reached reports the key as absent, so "missing" is
+     * only certain from API 31 on; the vault confirms an uncertain loss over several launches.
      */
-    override fun unwrap(blob: ByteArray, aad: ByteArray): ByteArray {
+    override fun unwrap(alias: String, blob: ByteArray, aad: ByteArray): ByteArray {
         if (blob.size <= IV_SIZE + TAG_SIZE) throw WrappedKeyLost("identity blob is too short")
-        val key = try {
-            key(create = false)
-        } catch (e: UnrecoverableKeyException) {
-            throw WrappedKeyLost("identity wrap key is unrecoverable", e)
-        } ?: throw WrappedKeyLost("identity wrap key missing")
+        val key = existingKey(alias) ?: throw WrappedKeyLost(
+            "identity wrap key $alias missing",
+            certain = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S,
+        )
         val cipher = Cipher.getInstance(TRANSFORM)
         try {
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, blob.copyOfRange(0, IV_SIZE)))
@@ -51,10 +53,12 @@ class AndroidKeystoreWrapper(private val alias: String = ALIAS) : KeyWrapper {
         }
     }
 
-    private fun key(create: Boolean): SecretKey? {
+    private fun existingKey(alias: String): SecretKey? {
         val store = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        (store.getKey(alias, null) as? SecretKey)?.let { return it }
-        if (!create) return null
+        return store.getKey(alias, null) as? SecretKey
+    }
+
+    private fun createKey(alias: String): SecretKey {
         // No user-auth requirement: the app must reconnect unattended.
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         generator.init(
@@ -70,11 +74,10 @@ class AndroidKeystoreWrapper(private val alias: String = ALIAS) : KeyWrapper {
         return generator.generateKey()
     }
 
-    companion object {
-        const val ALIAS = "sidetab-identity-wrap"
-        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
-        private const val TRANSFORM = "AES/GCM/NoPadding"
-        private const val IV_SIZE = 12
-        private const val TAG_SIZE = 16
+    private companion object {
+        const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        const val TRANSFORM = "AES/GCM/NoPadding"
+        const val IV_SIZE = 12
+        const val TAG_SIZE = 16
     }
 }

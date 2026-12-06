@@ -24,7 +24,7 @@ class IdentityVaultTest {
     )
 
     private fun wrappedEntry(keys: IdentityVault.Keys, wrapper: KeyWrapper): String =
-        b64(wrapper.wrap(keys.privatePkcs8, IdentityVault.aad(keys.publicPoint)))
+        b64(wrapper.wrap(IdentityVault.DEFAULT_ALIAS, keys.privatePkcs8, IdentityVault.aad(keys.publicPoint)))
 
     @Test
     fun `legacy plaintext key migrates to a wrapped key`() {
@@ -160,7 +160,7 @@ class IdentityVaultTest {
         val thrown = try {
             IdentityVault(prefs, flaky, pause = {}).load()
             null
-        } catch (e: IllegalStateException) {
+        } catch (e: IdentityUnavailable) {
             e
         }
 
@@ -213,7 +213,73 @@ class IdentityVaultTest {
         assertNotEquals(Crypto.idFor(first.publicPoint), Crypto.idFor(second.publicPoint))
         assertEquals(oldBlob, prefs.values[IdentityVault.KEY_WRAPPED_OLD])
         assertEquals(oldPublic, prefs.values[IdentityVault.KEY_PUBLIC_OLD])
+        assertEquals(IdentityVault.DEFAULT_ALIAS, prefs.values[IdentityVault.KEY_WRAP_ALIAS_OLD])
         assertNotEquals(oldBlob, prefs.values[IdentityVault.KEY_WRAPPED])
+        // The new key lives under a fresh alias, so the old blob's key is never regenerated.
+        val alias = prefs.values[IdentityVault.KEY_WRAP_ALIAS]
+        assertNotNull(alias)
+        assertNotEquals(IdentityVault.DEFAULT_ALIAS, alias)
+        val reloaded = IdentityVault(prefs, software).load()
+        assertArrayEquals(second.publicPoint, reloaded.publicPoint)
+    }
+
+    @Test
+    fun `an uncertain missing key needs several loads in a row before a new identity`() {
+        val prefs = MapPrefs()
+        val software = SoftwareWrapper()
+        val first = IdentityVault(prefs, software).load()
+        val unreachable = SoftwareWrapper(missingIsCertain = false) // knows no keys: "missing"
+
+        repeat(IdentityVault.LOST_STRIKES - 1) {
+            val thrown = try {
+                IdentityVault(prefs, unreachable, pause = {}).load()
+                null
+            } catch (e: IdentityUnavailable) {
+                e
+            }
+            assertNotNull(thrown)
+        }
+        assertEquals((IdentityVault.LOST_STRIKES - 1).toString(), prefs.values[IdentityVault.KEY_LOST_STRIKES])
+
+        // Keystore answers again: the same identity, and the strikes are cleared.
+        val back = IdentityVault(prefs, software).load()
+        assertArrayEquals(first.publicPoint, back.publicPoint)
+        assertNull(prefs.values[IdentityVault.KEY_LOST_STRIKES])
+
+        repeat(IdentityVault.LOST_STRIKES - 1) {
+            try {
+                IdentityVault(prefs, unreachable, pause = {}).load()
+            } catch (_: IdentityUnavailable) {
+            }
+        }
+        val replaced = IdentityVault(prefs, unreachable, pause = {}).load()
+        assertNotEquals(Crypto.idFor(first.publicPoint), Crypto.idFor(replaced.publicPoint))
+        assertNotNull(prefs.values[IdentityVault.KEY_WRAPPED_OLD])
+        assertNull(prefs.values[IdentityVault.KEY_LOST_STRIKES])
+    }
+
+    @Test
+    fun `reset replaces the identity and keeps the first one for recovery`() {
+        val prefs = MapPrefs()
+        val software = SoftwareWrapper()
+        val first = IdentityVault(prefs, software).load()
+        val firstBlob = prefs.values[IdentityVault.KEY_WRAPPED]
+
+        val second = IdentityVault(prefs, software).reset()
+        val third = IdentityVault(prefs, software).reset()
+
+        assertNotEquals(Crypto.idFor(first.publicPoint), Crypto.idFor(second.publicPoint))
+        assertNotEquals(Crypto.idFor(second.publicPoint), Crypto.idFor(third.publicPoint))
+        assertEquals(firstBlob, prefs.values[IdentityVault.KEY_WRAPPED_OLD])
+        assertArrayEquals(third.publicPoint, IdentityVault(prefs, software).load().publicPoint)
+        // The first identity is still recoverable with its saved alias and public key.
+        val oldPublic = Base64.getDecoder().decode(prefs.values[IdentityVault.KEY_PUBLIC_OLD])
+        val oldPrivate = software.unwrap(
+            prefs.values[IdentityVault.KEY_WRAP_ALIAS_OLD]!!,
+            Base64.getDecoder().decode(firstBlob),
+            IdentityVault.aad(oldPublic),
+        )
+        assertArrayEquals(first.privatePkcs8, oldPrivate)
     }
 
     @Test
@@ -241,18 +307,20 @@ class IdentityVaultTest {
         }
     }
 
-    /** The same blob format as the Android wrapper: 12-byte IV || ciphertext+tag. */
-    private class SoftwareWrapper : KeyWrapper {
-        private val key = SecretKeySpec(Crypto.randomBytes(32), "AES")
+    /** The same blob format as the Android wrapper: 12-byte IV || ciphertext+tag, one key per alias. */
+    private class SoftwareWrapper(var missingIsCertain: Boolean = true) : KeyWrapper {
+        val keys = HashMap<String, SecretKeySpec>()
 
-        override fun wrap(plain: ByteArray, aad: ByteArray): ByteArray {
+        override fun wrap(alias: String, plain: ByteArray, aad: ByteArray): ByteArray {
+            val key = keys.getOrPut(alias) { SecretKeySpec(Crypto.randomBytes(32), "AES") }
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, key)
             cipher.updateAAD(aad)
             return cipher.iv + cipher.doFinal(plain)
         }
 
-        override fun unwrap(blob: ByteArray, aad: ByteArray): ByteArray {
+        override fun unwrap(alias: String, blob: ByteArray, aad: ByteArray): ByteArray {
+            val key = keys[alias] ?: throw WrappedKeyLost("no key $alias", certain = missingIsCertain)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, blob.copyOfRange(0, 12)))
             cipher.updateAAD(aad)
@@ -272,30 +340,31 @@ class IdentityVaultTest {
     ) : KeyWrapper {
         var unwrapCalls = 0
 
-        override fun wrap(plain: ByteArray, aad: ByteArray): ByteArray = inner.wrap(plain, aad)
+        override fun wrap(alias: String, plain: ByteArray, aad: ByteArray): ByteArray =
+            inner.wrap(alias, plain, aad)
 
-        override fun unwrap(blob: ByteArray, aad: ByteArray): ByteArray {
+        override fun unwrap(alias: String, blob: ByteArray, aad: ByteArray): ByteArray {
             unwrapCalls++
             if (failures > 0) {
                 failures--
                 throw error()
             }
-            return inner.unwrap(blob, aad)
+            return inner.unwrap(alias, blob, aad)
         }
     }
 
     private class FailingWrapper : KeyWrapper {
-        override fun wrap(plain: ByteArray, aad: ByteArray): ByteArray =
+        override fun wrap(alias: String, plain: ByteArray, aad: ByteArray): ByteArray =
             throw IllegalStateException("keystore unavailable")
 
-        override fun unwrap(blob: ByteArray, aad: ByteArray): ByteArray =
+        override fun unwrap(alias: String, blob: ByteArray, aad: ByteArray): ByteArray =
             throw IllegalStateException("keystore unavailable")
     }
 
     private class CorruptingWrapper : KeyWrapper {
-        override fun wrap(plain: ByteArray, aad: ByteArray): ByteArray = plain.copyOf()
+        override fun wrap(alias: String, plain: ByteArray, aad: ByteArray): ByteArray = plain.copyOf()
 
-        override fun unwrap(blob: ByteArray, aad: ByteArray): ByteArray = blob.copyOf().also {
+        override fun unwrap(alias: String, blob: ByteArray, aad: ByteArray): ByteArray = blob.copyOf().also {
             it[0] = (it[0].toInt() xor 1).toByte()
         }
     }

@@ -351,7 +351,16 @@ class Identity(val privateKey: ECPrivateKey, val publicKey: ECPublicKey) {
     companion object {
         private const val PREFS = "sidetab_identity"
 
-        fun load(context: Context): Identity {
+        /**
+         * The stored identity (migrating or creating it as needed).
+         * Throws [IdentityUnavailable] when it exists but cannot be read right now.
+         */
+        fun load(context: Context): Identity = fromKeys(vault(context).load())
+
+        /** Replaces the identity: only on an explicit user choice, computers must pair again. */
+        fun reset(context: Context): Identity = fromKeys(vault(context).reset())
+
+        private fun vault(context: Context): IdentityVault {
             val shared = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             val prefs = object : IdentityPrefs {
                 override fun get(key: String): String? = shared.getString(key, null)
@@ -363,7 +372,10 @@ class Identity(val privateKey: ECPrivateKey, val publicKey: ECPublicKey) {
                     return editor.commit()
                 }
             }
-            val keys = IdentityVault(prefs, AndroidKeystoreWrapper(), log = { Log.w("Sidetab", it) }).load()
+            return IdentityVault(prefs, AndroidKeystoreWrapper(), log = { Log.w("Sidetab", it) })
+        }
+
+        private fun fromKeys(keys: IdentityVault.Keys): Identity {
             val privateKey = KeyFactory.getInstance("EC")
                 .generatePrivate(PKCS8EncodedKeySpec(keys.privatePkcs8)) as ECPrivateKey
             val publicKey = Crypto.decodePoint(keys.publicPoint)

@@ -77,6 +77,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     private var pairingDialog: PairingDialog? = null
     private var pairingName = ""
     private var identityDialog: PanelDialog? = null
+    private var identityErrorDialog: PanelDialog? = null
     private var switchSafety: Runnable? = null
 
     @Volatile
@@ -112,7 +113,13 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         buildUi()
         hideSystemBars()
 
-        manager = ConnectionManager(this, this)
+        manager = try {
+            ConnectionManager(this, this)
+        } catch (e: IdentityUnavailable) {
+            Log.e(TAG, "tablet identity unavailable", e)
+            showIdentityUnavailable()
+            null
+        }
         touch = TouchInput(
             send = { manager?.send(it) },
             onThreeFinger = { onThreeFinger(it) },
@@ -163,6 +170,8 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         ui.removeCallbacks(keyframeTick)
         switchSafety?.let { ui.removeCallbacks(it) }
         stopSession()
+        identityErrorDialog?.dismiss()
+        identityErrorDialog = null
         stillOverlay.release()
         super.onDestroy()
     }
@@ -687,6 +696,50 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 postStatus("Could not pair", text, false)
             }
         }
+    }
+
+    /**
+     * Android's key storage could not open this tablet's identity. It is never replaced on its own
+     * (every computer would have to pair again), so the user retries or resets it on purpose.
+     */
+    private fun showIdentityUnavailable() {
+        identityErrorDialog?.dismiss()
+        val dialog = PanelDialog(this)
+            .title("Sidetab can't open this tablet's identity")
+            .body(
+                "Android's key storage did not answer. Try again in a moment, or restart the " +
+                    "tablet. Resetting creates a new identity, and every computer will have to " +
+                    "pair with this tablet again.",
+            )
+            .action("Try again") {
+                identityErrorDialog = null
+                recreate()
+            }
+            .action("Reset identity", Palette.RED, 0x2A1519) {
+                identityErrorDialog = null
+                confirmIdentityReset()
+            }
+        dialog.setCancelable(false)
+        identityErrorDialog = dialog
+        dialog.show()
+    }
+
+    private fun confirmIdentityReset() {
+        val dialog = PanelDialog(this)
+            .title("Reset this tablet's identity?")
+            .body("Every computer paired with this tablet will have to pair with it again.")
+            .action("Reset", Palette.RED, 0x2A1519) {
+                try {
+                    Identity.reset(this)
+                } catch (t: Throwable) {
+                    Log.e(TAG, "identity reset failed", t)
+                }
+                recreate()
+            }
+            .action("Cancel", Palette.MUTED) { showIdentityUnavailable() }
+        dialog.setCancelable(false)
+        identityErrorDialog = dialog
+        dialog.show()
     }
 
     override fun onIdentityChanged(change: IdentityChange) {

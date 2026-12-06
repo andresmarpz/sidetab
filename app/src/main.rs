@@ -345,7 +345,10 @@ mod render_tests {
         });
         rt.frame(0.0);
         assert_eq!(text_of(&rt, "pairing-title"), "Pair with TCL TAB A1 Plus?");
-        assert_eq!(text_of(&rt, "pairing-detail"), "Make sure the tablet shows the same code.");
+        assert_eq!(
+            text_of(&rt, "pairing-detail"),
+            "TCL TAB A1 Plus on your Wi-Fi. Check the code matches the tablet."
+        );
         assert_eq!(text_of(&rt, "pairing-code"), "042 917");
         let buttons = labels(&rt);
         assert!(buttons.contains(&"Don't pair".to_owned()), "{buttons:?}");

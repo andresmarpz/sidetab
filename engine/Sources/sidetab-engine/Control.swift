@@ -10,10 +10,12 @@ struct Settings: Equatable {
     var lossless: Bool = true
     var dynamicResolution: Bool = true
     var regions: Bool = true
+    /// Use a 120 Hz virtual display while UI updates are small (spec 03). Default false.
+    var highRefresh: Bool = false
 }
 
 enum Command {
-    case configure(scale: Double?, fps: Int?, bitrateMbps: Double?, position: String?, prefer: String?, idleRefresh: Bool?, lossless: Bool?, dynamicResolution: Bool?, regions: Bool?)
+    case configure(scale: Double?, fps: Int?, bitrateMbps: Double?, position: String?, prefer: String?, idleRefresh: Bool?, lossless: Bool?, dynamicResolution: Bool?, regions: Bool?, highRefresh: Bool?)
     case disconnect(id: String?)
     case pair(id: String, accept: Bool)
     case pairQR
@@ -73,7 +75,8 @@ extension Command {
                 idleRefresh: parseStrictBool(object["idleRefresh"]),
                 lossless: parseStrictBool(object["lossless"]),
                 dynamicResolution: parseStrictBool(object["dynamicResolution"]),
-                regions: parseStrictBool(object["regions"])
+                regions: parseStrictBool(object["regions"]),
+                highRefresh: parseStrictBool(object["highRefresh"])
             )
         case "disconnect":
             return .disconnect(id: object["id"] as? String)

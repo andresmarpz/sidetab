@@ -1,4 +1,96 @@
 {
+ "displayHz": [
+  {
+   "expect": 120,
+   "helloMaxFps": 120,
+   "highRefresh": true,
+   "name": "all conditions hold",
+   "refused": false,
+   "regionsActive": true,
+   "settingsFps": 60,
+   "streamFps": 60
+  },
+  {
+   "expect": 60,
+   "helloMaxFps": 120,
+   "highRefresh": false,
+   "name": "high refresh off",
+   "refused": false,
+   "regionsActive": true,
+   "settingsFps": 60,
+   "streamFps": 60
+  },
+  {
+   "expect": 60,
+   "helloMaxFps": 120,
+   "highRefresh": true,
+   "name": "regions off",
+   "refused": false,
+   "regionsActive": false,
+   "settingsFps": 60,
+   "streamFps": 60
+  },
+  {
+   "expect": 60,
+   "helloMaxFps": 90,
+   "highRefresh": true,
+   "name": "tablet maxFps below 120",
+   "refused": false,
+   "regionsActive": true,
+   "settingsFps": 60,
+   "streamFps": 60
+  },
+  {
+   "expect": 60,
+   "helloMaxFps": 120,
+   "highRefresh": true,
+   "name": "settings fps below 60",
+   "refused": false,
+   "regionsActive": true,
+   "settingsFps": 30,
+   "streamFps": 60
+  },
+  {
+   "expect": 60,
+   "helloMaxFps": 120,
+   "highRefresh": true,
+   "name": "refused this session",
+   "refused": true,
+   "regionsActive": true,
+   "settingsFps": 60,
+   "streamFps": 60
+  },
+  {
+   "expect": 120,
+   "helloMaxFps": 120,
+   "highRefresh": true,
+   "name": "stream already at 120",
+   "refused": false,
+   "regionsActive": true,
+   "settingsFps": 120,
+   "streamFps": 120
+  },
+  {
+   "expect": 30,
+   "helloMaxFps": 120,
+   "highRefresh": true,
+   "name": "stream rate when the condition fails",
+   "refused": false,
+   "regionsActive": false,
+   "settingsFps": 30,
+   "streamFps": 30
+  },
+  {
+   "expect": 120,
+   "helloMaxFps": 120,
+   "highRefresh": true,
+   "name": "stream 120 and condition fails",
+   "refused": false,
+   "regionsActive": false,
+   "settingsFps": 60,
+   "streamFps": 120
+  }
+ ],
  "invalid": [
   {
    "canvasH": 8,
@@ -4109,6 +4201,472 @@
      ],
      "op": "commit",
      "video": []
+    }
+   ]
+  }
+ ],
+ "rate": [
+  {
+   "config": {
+    "exitUs": 250000,
+    "marginUs": 2000,
+    "motionBlocks": 66,
+    "slowHz": 60
+   },
+   "name": "typing stays fast",
+   "steps": [
+    {
+     "expect": "fast",
+     "op": "mode"
+    },
+    {
+     "expect": "process",
+     "frameUs": 1000000,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 1000000,
+     "motion": false,
+     "op": "didProcess"
+    },
+    {
+     "expect": "process",
+     "frameUs": 1016667,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 1016667,
+     "motion": false,
+     "op": "didProcess"
+    },
+    {
+     "expect": "process",
+     "frameUs": 1033334,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 1033334,
+     "motion": false,
+     "op": "didProcess"
+    },
+    {
+     "expect": "process",
+     "frameUs": 1050001,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 1050001,
+     "motion": false,
+     "op": "didProcess"
+    },
+    {
+     "expect": "process",
+     "frameUs": 1066668,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 1066668,
+     "motion": false,
+     "op": "didProcess"
+    },
+    {
+     "expect": "process",
+     "frameUs": 1083335,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 1083335,
+     "motion": false,
+     "op": "didProcess"
+    },
+    {
+     "expect": "process",
+     "frameUs": 1100002,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 1100002,
+     "motion": false,
+     "op": "didProcess"
+    },
+    {
+     "expect": "process",
+     "frameUs": 1116669,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 1116669,
+     "motion": false,
+     "op": "didProcess"
+    },
+    {
+     "expect": "process",
+     "frameUs": 1133336,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 1133336,
+     "motion": false,
+     "op": "didProcess"
+    },
+    {
+     "expect": "process",
+     "frameUs": 1150003,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 1150003,
+     "motion": false,
+     "op": "didProcess"
+    },
+    {
+     "expect": "fast",
+     "op": "mode"
+    }
+   ]
+  },
+  {
+   "config": {
+    "exitUs": 250000,
+    "marginUs": 2000,
+    "motionBlocks": 66,
+    "slowHz": 60
+   },
+   "name": "drag enters slow on its first frame and admits 14 ms apart",
+   "steps": [
+    {
+     "expect": "process",
+     "frameUs": 2000000,
+     "op": "admit"
+    },
+    {
+     "expect": "slow",
+     "frameUs": 2000000,
+     "motion": true,
+     "op": "didProcess"
+    },
+    {
+     "expect": "slow",
+     "op": "mode"
+    },
+    {
+     "expect": {
+      "deferUntil": 2014666
+     },
+     "frameUs": 2008000,
+     "op": "admit"
+    },
+    {
+     "expect": {
+      "deferUntil": 2014666
+     },
+     "frameUs": 2013000,
+     "op": "admit"
+    },
+    {
+     "expect": "process",
+     "frameUs": 2014666,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 2014666,
+     "motion": true,
+     "op": "didProcess"
+    },
+    {
+     "expect": {
+      "deferUntil": 2029332
+     },
+     "frameUs": 2015666,
+     "op": "admit"
+    },
+    {
+     "expect": "process",
+     "frameUs": 2029332,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 2029332,
+     "motion": true,
+     "op": "didProcess"
+    },
+    {
+     "expect": "slow",
+     "op": "mode"
+    }
+   ]
+  },
+  {
+   "config": {
+    "exitUs": 250000,
+    "marginUs": 2000,
+    "motionBlocks": 66,
+    "slowHz": 60
+   },
+   "name": "249,999 us of quiet stays slow",
+   "steps": [
+    {
+     "expect": "process",
+     "frameUs": 3000000,
+     "op": "admit"
+    },
+    {
+     "expect": "slow",
+     "frameUs": 3000000,
+     "motion": true,
+     "op": "didProcess"
+    },
+    {
+     "expect": "process",
+     "frameUs": 3200000,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 3200000,
+     "motion": false,
+     "op": "didProcess"
+    },
+    {
+     "expect": "process",
+     "frameUs": 3235333,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 3235333,
+     "motion": false,
+     "op": "didProcess"
+    },
+    {
+     "expect": "process",
+     "frameUs": 3249999,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 3249999,
+     "motion": false,
+     "op": "didProcess"
+    },
+    {
+     "expect": "slow",
+     "op": "mode"
+    },
+    {
+     "expect": "process",
+     "frameUs": 3264665,
+     "op": "admit"
+    },
+    {
+     "expect": "fast",
+     "frameUs": 3264665,
+     "motion": false,
+     "op": "didProcess"
+    },
+    {
+     "expect": "fast",
+     "op": "mode"
+    }
+   ]
+  },
+  {
+   "config": {
+    "exitUs": 250000,
+    "marginUs": 2000,
+    "motionBlocks": 66,
+    "slowHz": 60
+   },
+   "name": "250,000 us of quiet goes fast",
+   "steps": [
+    {
+     "expect": "process",
+     "frameUs": 4000000,
+     "op": "admit"
+    },
+    {
+     "expect": "slow",
+     "frameUs": 4000000,
+     "motion": true,
+     "op": "didProcess"
+    },
+    {
+     "expect": "process",
+     "frameUs": 4235333,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 4235333,
+     "motion": false,
+     "op": "didProcess"
+    },
+    {
+     "expect": "process",
+     "frameUs": 4250000,
+     "op": "admit"
+    },
+    {
+     "expect": "fast",
+     "frameUs": 4250000,
+     "motion": false,
+     "op": "didProcess"
+    },
+    {
+     "expect": "fast",
+     "op": "mode"
+    }
+   ]
+  },
+  {
+   "config": {
+    "exitUs": 250000,
+    "marginUs": 2000,
+    "motionBlocks": 66,
+    "slowHz": 60
+   },
+   "name": "motion during the exit wait restarts it",
+   "steps": [
+    {
+     "expect": "process",
+     "frameUs": 5000000,
+     "op": "admit"
+    },
+    {
+     "expect": "slow",
+     "frameUs": 5000000,
+     "motion": true,
+     "op": "didProcess"
+    },
+    {
+     "expect": "process",
+     "frameUs": 5200000,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 5200000,
+     "motion": false,
+     "op": "didProcess"
+    },
+    {
+     "expect": "process",
+     "frameUs": 5240000,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 5240000,
+     "motion": true,
+     "op": "didProcess"
+    },
+    {
+     "expect": "process",
+     "frameUs": 5400000,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 5400000,
+     "motion": false,
+     "op": "didProcess"
+    },
+    {
+     "expect": "process",
+     "frameUs": 5475333,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 5475333,
+     "motion": false,
+     "op": "didProcess"
+    },
+    {
+     "expect": "slow",
+     "op": "mode"
+    },
+    {
+     "expect": "process",
+     "frameUs": 5490000,
+     "op": "admit"
+    },
+    {
+     "expect": "fast",
+     "frameUs": 5490000,
+     "motion": false,
+     "op": "didProcess"
+    },
+    {
+     "expect": "fast",
+     "op": "mode"
+    }
+   ]
+  },
+  {
+   "config": {
+    "exitUs": 250000,
+    "marginUs": 2000,
+    "motionBlocks": 66,
+    "slowHz": 60
+   },
+   "name": "reset clears the slow mode",
+   "steps": [
+    {
+     "expect": "process",
+     "frameUs": 6000000,
+     "op": "admit"
+    },
+    {
+     "expect": "slow",
+     "frameUs": 6000000,
+     "motion": true,
+     "op": "didProcess"
+    },
+    {
+     "op": "reset"
+    },
+    {
+     "expect": "fast",
+     "op": "mode"
+    },
+    {
+     "expect": "process",
+     "frameUs": 6000001,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 6000001,
+     "motion": false,
+     "op": "didProcess"
+    },
+    {
+     "expect": "process",
+     "frameUs": 6000002,
+     "op": "admit"
+    },
+    {
+     "expect": "slow",
+     "frameUs": 6000002,
+     "motion": true,
+     "op": "didProcess"
+    },
+    {
+     "expect": "slow",
+     "op": "mode"
     }
    ]
   }

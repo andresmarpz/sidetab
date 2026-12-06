@@ -247,9 +247,19 @@ final class Session {
 
     private(set) var streamMode: StreamMode
     private(set) var streamFps: Int
-    /// The virtual display's refresh rate. Equals streamFps unless SIDETAB_DISPLAY_HZ overrides it
-    /// (run D, docs/specs/03-virtual-display-120hz.md).
+    /// The virtual display's refresh rate: 120 while `highRefresh` holds (spec 03), else the
+    /// stream rate. `SIDETAB_DISPLAY_HZ` and `SIDETAB_FORCE_DISPLAY_HZ` override it for experiments.
     private var displayHz = 60
+    /// macOS refused the requested rate once this session: stay at the stream rate.
+    private var highRefreshRefused = false
+    /// Paces the captures processed on a 120 Hz display; nil at the stream rate or with an env override.
+    private var rateGovernor: RateGovernor?
+    private var deferredRegionFrame: (frame: LatestFrame, frameUs: Int64)?
+    private var deferredRegionTimer: DispatchSourceTimer?
+    private var lastRegionProcessedCapUs: UInt64 = 0
+    private var decimatedFrames = 0
+    /// Host time of the last scaled frame handed to an encoder, for the region video pacer.
+    private var lastScaledSubmitUs: Int64 = 0
 
     /// A debug rate from the environment (30...240), or nil.
     private static func debugRate(_ name: String) -> Int? {
@@ -421,6 +431,8 @@ final class Session {
         let pts: CMTime
         let scPtsUs: UInt64
         let capUs: UInt64
+        /// Composite (display) time in the same microsecond clock; 0 when SCK gave none.
+        let displayUs: UInt64
         var dirty: [CGRect]
         var unknownDirty: Bool
     }
@@ -445,6 +457,8 @@ final class Session {
 
         struct RegionInfo {
             var refresh = false
+            /// The capture rate this REGION was produced at: displayHz in fast mode, slowHz in slow.
+            var rate = 60
             var rectCount = 0
             var blocksL = 0
             var blocksV = 0
@@ -633,7 +647,7 @@ final class Session {
         } ?? ""
         let budgets = policy.map { "," + $0.budgetsJSON } ?? ""
         telemetry.emitLine(
-            "{\"t\":\"hello\",\"transport\":\"\(transport)\",\"peer\":\"\(peerEscaped)\",\"widthPx\":\(streamMode.widthPx),\"heightPx\":\(streamMode.heightPx),\"tilesX\":\(streamMode.tilesX),\"tilesY\":\(streamMode.tilesY),\"fps\":\(streamFps),\"displayHz\":\(displayHz),\"bitrateMbps\":\(settings.bitrateMbps),\"lossless\":\(settings.lossless),\"idleRefresh\":\(settings.idleRefresh),\"tsUs\":\(hostUptimeMicros()),\"scale\":\(settings.scale),\"prefer\":\"\(settings.prefer)\",\"dynamic\":\(settings.dynamicResolution),\"hybrid\":\(hybridPlan != nil),\"rungs\":[\(rungsText)]\(budgets)}"
+            "{\"t\":\"hello\",\"transport\":\"\(transport)\",\"peer\":\"\(peerEscaped)\",\"widthPx\":\(streamMode.widthPx),\"heightPx\":\(streamMode.heightPx),\"tilesX\":\(streamMode.tilesX),\"tilesY\":\(streamMode.tilesY),\"fps\":\(streamFps),\"displayHz\":\(displayHz),\"adaptive\":\(rateGovernor != nil),\"bitrateMbps\":\(settings.bitrateMbps),\"lossless\":\(settings.lossless),\"idleRefresh\":\(settings.idleRefresh),\"tsUs\":\(hostUptimeMicros()),\"scale\":\(settings.scale),\"prefer\":\"\(settings.prefer)\",\"dynamic\":\(settings.dynamicResolution),\"hybrid\":\(hybridPlan != nil),\"rungs\":[\(rungsText)]\(budgets)}"
         )
     }
 
@@ -667,11 +681,13 @@ final class Session {
             if !newSettings.idleRefresh {
                 self.cancelIdleRefresh()
             }
+            self.rateGovernor?.reset()
             let heavy = newSettings.fps != oldSettings.fps
                 || newSettings.prefer != oldSettings.prefer
                 || newSettings.bitrateMbps != oldSettings.bitrateMbps
                 || newSettings.dynamicResolution != oldSettings.dynamicResolution
                 || newSettings.regions != oldSettings.regions
+                || newSettings.highRefresh != oldSettings.highRefresh
                 || (self.regionsActive && !newSettings.lossless)
             let scaleChanged = abs(newSettings.scale - self.activeScale) > 0.005
             let positionChanged = oldSettings.position != newSettings.position
@@ -883,6 +899,11 @@ final class Session {
         regionPlanner = nil
         regionsActive = false
         needsRegionRefresh = false
+        cancelDeferredRegionFrame()
+        rateGovernor = nil
+        decimatedFrames = 0
+        lastRegionProcessedCapUs = 0
+        lastScaledSubmitUs = 0
         policy = nil
         contentProbe = nil
         hybridPlan = nil
@@ -990,65 +1011,28 @@ final class Session {
         let streamWidth = streamMode.widthPx
         let streamHeight = streamMode.heightPx
 
-        displayHz = Self.debugRate("SIDETAB_DISPLAY_HZ") ?? streamFps
-        let display = VirtualDisplay(
-            pixelWidth: hello.widthPx,
-            pixelHeight: hello.heightPx,
-            dpi: hello.densityDpi,
-            scale: settings.scale,
-            fps: displayHz,
-            serial: serial
+        let captureOverride = Self.debugRate("SIDETAB_CAPTURE_FPS")
+        let displayOverride = Self.debugRate("SIDETAB_FORCE_DISPLAY_HZ")
+            ?? Self.debugRate("SIDETAB_DISPLAY_HZ")
+        displayHz = displayOverride ?? RateGovernor.displayHz(
+            highRefresh: settings.highRefresh,
+            regionsActive: regionsActive,
+            helloMaxFps: hello.maxFps,
+            settingsFps: settings.fps,
+            refused: highRefreshRefused,
+            streamFps: streamFps
         )
-        display.onModeChanged = { [weak self] in
-            self?.queue.async { self?.pollDisplayMode() }
+        guard let display = openDisplay(streamFps: streamFps) else { return }
+        if displayHz > 60, captureOverride == nil, displayOverride == nil {
+            let blocksX = (hello.widthPx + RegionWire.blockSize - 1) / RegionWire.blockSize
+            let blocksY = (hello.heightPx + RegionWire.blockSize - 1) / RegionWire.blockSize
+            rateGovernor = RateGovernor(config: RateGovernorConfig(
+                motionBlocks: max(1, blocksX * blocksY * 7 / 100)
+            ))
+        } else {
+            rateGovernor = nil
         }
-        self.display = display
-        var active = false
-        for attempt in 1...3 {
-            if isCancelling || stopped { break }
-            let created = DispatchQueue.main.sync(execute: { display.create() })
-            if created, display.waitForActive(timeout: 1.2, isCancelled: { [weak self] in self?.isCancelling ?? true }) {
-                active = true
-                break
-            }
-            if isCancelling || stopped {
-                DispatchQueue.main.sync { display.destroy() }
-                break
-            }
-            if created {
-                logMessage("display \(display.displayID) did not activate, applying settings again")
-                _ = DispatchQueue.main.sync { display.reapply() }
-                if display.waitForActive(timeout: 1.5, isCancelled: { [weak self] in self?.isCancelling ?? true }) {
-                    active = true
-                    break
-                }
-            }
-            logMessage("virtual display attempt \(attempt) did not activate")
-            DispatchQueue.main.sync { display.destroy() }
-            if isCancelling || stopped { break }
-            Thread.sleep(forTimeInterval: 0.3)
-        }
-        if isCancelling || stopped {
-            if self.display === display {
-                self.display = nil
-                DispatchQueue.main.sync { display.destroy() }
-            }
-            started = false
-            return
-        }
-        guard active else {
-            fail("the virtual display did not become active")
-            return
-        }
-        if displayHz != streamFps || Self.debugRate("SIDETAB_CAPTURE_FPS") != nil {
-            let mode = CGDisplayCopyDisplayMode(display.displayID)
-            logMessage("display refresh: asked \(displayHz) Hz, got \(mode.map { round1($0.refreshRate) } ?? -1) Hz; capture \(Self.debugRate("SIDETAB_CAPTURE_FPS") ?? streamFps) fps, video \(streamFps) fps")
-        }
-        DispatchQueue.main.sync {
-            display.selectScale(self.settings.scale)
-            display.startWatchingMode()
-            display.position(self.settings.position)
-        }
+        logMessage("display \(displayHz) Hz, capture \(captureOverride ?? displayHz) fps, video \(streamFps) fps, adaptive \(rateGovernor != nil)")
         inputQueue.sync {
             self.inputDisplayID = display.displayID
             self.inputVideoHeight = streamHeight
@@ -1235,12 +1219,93 @@ final class Session {
         }
     }
 
+    /// Creates the virtual display, verifies the granted refresh rate, and falls back once to the
+    /// stream rate when macOS will not grant the requested one (spec 03 §5.1).
+    private func openDisplay(streamFps: Int) -> VirtualDisplay? {
+        var askedHz = displayHz
+        var fallbackTried = false
+        while true {
+            guard let display = createVirtualDisplay(fps: askedHz) else { return nil }
+            DispatchQueue.main.sync {
+                display.selectScale(self.settings.scale)
+                display.startWatchingMode()
+                display.position(self.settings.position)
+            }
+            if askedHz > streamFps, !fallbackTried,
+               let granted = display.currentMode()?.refreshRate,
+               abs(granted - Double(askedHz)) > 1 {
+                logMessage("virtual display refused \(askedHz) Hz (got \(round1(granted)))")
+                highRefreshRefused = true
+                fallbackTried = true
+                askedHz = streamFps
+                displayHz = streamFps
+                self.display = nil
+                DispatchQueue.main.sync { display.destroy() }
+                continue
+            }
+            return display
+        }
+    }
+
+    private func createVirtualDisplay(fps: Int) -> VirtualDisplay? {
+        let display = VirtualDisplay(
+            pixelWidth: hello.widthPx,
+            pixelHeight: hello.heightPx,
+            dpi: hello.densityDpi,
+            scale: settings.scale,
+            fps: fps,
+            serial: serial
+        )
+        display.onModeChanged = { [weak self] in
+            self?.queue.async { self?.pollDisplayMode() }
+        }
+        self.display = display
+        var active = false
+        for attempt in 1...3 {
+            if isCancelling || stopped { break }
+            let created = DispatchQueue.main.sync(execute: { display.create() })
+            if created, display.waitForActive(timeout: 1.2, isCancelled: { [weak self] in self?.isCancelling ?? true }) {
+                active = true
+                break
+            }
+            if isCancelling || stopped {
+                DispatchQueue.main.sync { display.destroy() }
+                break
+            }
+            if created {
+                logMessage("display \(display.displayID) did not activate, applying settings again")
+                _ = DispatchQueue.main.sync { display.reapply() }
+                if display.waitForActive(timeout: 1.5, isCancelled: { [weak self] in self?.isCancelling ?? true }) {
+                    active = true
+                    break
+                }
+            }
+            logMessage("virtual display attempt \(attempt) did not activate")
+            DispatchQueue.main.sync { display.destroy() }
+            if isCancelling || stopped { break }
+            Thread.sleep(forTimeInterval: 0.3)
+        }
+        if isCancelling || stopped {
+            if self.display === display {
+                self.display = nil
+                DispatchQueue.main.sync { display.destroy() }
+            }
+            started = false
+            return nil
+        }
+        guard active else {
+            fail("the virtual display did not become active")
+            return nil
+        }
+        return display
+    }
+
     private func startCapture(_ display: VirtualDisplay) {
         let capture = Capture(
             displayID: display.displayID,
             width: streamMode.widthPx,
             height: streamMode.heightPx,
-            fps: Self.debugRate("SIDETAB_CAPTURE_FPS") ?? streamFps,
+            fps: Self.debugRate("SIDETAB_CAPTURE_FPS") ?? displayHz,
             showsCursor: !hello.supportsCursor,
             pixelFormat: regionsActive ? .bgra : .yuv420v
         )
@@ -1267,7 +1332,7 @@ final class Session {
                 // Capture lag: display (composite) time -> SCK callback, joined on the pts.
                 telemetry.emitLine("{\"t\":\"cap\",\"ptsUs\":\(Encoder.ptsMicros(from: pts)),\"dispUs\":\(displayUs),\"cbUs\":\(hostUptimeMicros())}")
             }
-            self.enqueueLatestFrame(capture: capture, buffer: buffer, pts: pts, dirty: dirty)
+            self.enqueueLatestFrame(capture: capture, buffer: buffer, pts: pts, dirty: dirty, displayUs: displayUs)
         }
         capture.onError = { [weak self] message in
             self?.handleCaptureError(message, generation: generation)
@@ -1277,12 +1342,20 @@ final class Session {
         if regionsActive {
             regionGPU?.invalidateReference()
             regionPlanner?.reset()
+            rateGovernor?.reset()
+            cancelDeferredRegionFrame()
             requestRegionRefresh()
         }
         capture.start()
     }
 
-    private func enqueueLatestFrame(capture: Capture, buffer: CVPixelBuffer, pts: CMTime, dirty: [CGRect]) {
+    private func enqueueLatestFrame(
+        capture: Capture,
+        buffer: CVPixelBuffer,
+        pts: CMTime,
+        dirty: [CGRect],
+        displayUs: UInt64
+    ) {
         let capUs = hostUptimeMicros()
         let scPtsUs = Encoder.ptsMicros(from: pts)
         let shouldSchedule: Bool
@@ -1291,9 +1364,9 @@ final class Session {
             coalescedSkipped += 1
             let unknown = existing.unknownDirty || dirty.isEmpty
             let merged = unknown ? [] : (existing.dirty + dirty)
-            latestFrame = LatestFrame(capture: capture, buffer: buffer, pts: pts, scPtsUs: scPtsUs, capUs: capUs, dirty: merged, unknownDirty: unknown)
+            latestFrame = LatestFrame(capture: capture, buffer: buffer, pts: pts, scPtsUs: scPtsUs, capUs: capUs, displayUs: displayUs, dirty: merged, unknownDirty: unknown)
         } else {
-            latestFrame = LatestFrame(capture: capture, buffer: buffer, pts: pts, scPtsUs: scPtsUs, capUs: capUs, dirty: dirty, unknownDirty: dirty.isEmpty)
+            latestFrame = LatestFrame(capture: capture, buffer: buffer, pts: pts, scPtsUs: scPtsUs, capUs: capUs, displayUs: displayUs, dirty: dirty, unknownDirty: dirty.isEmpty)
         }
         if frameDrainScheduled {
             shouldSchedule = false
@@ -1535,6 +1608,11 @@ final class Session {
         regionPlanner = nil
         regionsActive = false
         needsRegionRefresh = false
+        cancelDeferredRegionFrame()
+        rateGovernor = nil
+        decimatedFrames = 0
+        lastRegionProcessedCapUs = 0
+        lastScaledSubmitUs = 0
         policy = nil
         contentProbe = nil
         pendingSets.removeAll()
@@ -1625,6 +1703,10 @@ final class Session {
         explicitPts: UInt64? = nil
     ) -> Bool {
         guard !stopped, hybridPlan != nil else { return false }
+        if regionsActive,
+           !RateGovernor.shouldSubmitVideo(nowUs: Int64(hostUptimeMicros()), lastUs: lastScaledSubmitUs, streamFps: streamFps) {
+            return false
+        }
         let now = CACurrentMediaTime()
         let encStartUs = hostUptimeMicros()
         if explicitDirty == nil {
@@ -1695,6 +1777,12 @@ final class Session {
 
     private func regionCanvasSize() -> (width: Int, height: Int) {
         (hybridPlan?.canvasWidth ?? hello.widthPx, hybridPlan?.canvasHeight ?? hello.heightPx)
+    }
+
+    /// The rate the session is processing at, for the `region` flight line.
+    private var currentRegionRate: Int {
+        guard let governor = rateGovernor, governor.mode == .slow else { return displayHz }
+        return governor.config.slowHz
     }
 
     private func regionEmptyMask() -> BlockMask {
@@ -1800,6 +1888,7 @@ final class Session {
         )
         set.region = PendingSet.RegionInfo(
             refresh: flags & 0x01 != 0,
+            rate: currentRegionRate,
             rectCount: rects.count,
             blocksL: blocksL,
             blocksV: blocksV,
@@ -1861,11 +1950,28 @@ final class Session {
     }
 
     private func handleRegionFrame(_ frame: LatestFrame) {
-        guard !stopped, regionsActive, let gpu = regionGPU, let planner = regionPlanner else { return }
+        guard !stopped, regionsActive else { return }
         lastBuffer = frame.buffer
         lastPTS = frame.pts
         lastCapUs = frame.capUs
         lastScPtsUs = frame.scPtsUs
+        let frameUs = Int64(frame.displayUs != 0 ? frame.displayUs : frame.capUs)
+        if let governor = rateGovernor {
+            switch governor.admit(frameUs: frameUs) {
+            case .process:
+                break
+            case .deferUntil(let deadlineUs):
+                deferRegionFrame(frame, frameUs: frameUs, deadlineUs: deadlineUs)
+                return
+            }
+        }
+        processRegionFrame(frame, frameUs: frameUs)
+    }
+
+    /// A capture that `admit` let through. Skipping here does not count as processed: the next
+    /// capture is admitted again and the change is still waiting to be sent.
+    private func processRegionFrame(_ frame: LatestFrame, frameUs: Int64) {
+        guard !stopped, regionsActive, let gpu = regionGPU, let planner = regionPlanner else { return }
         let started = CACurrentMediaTime()
         let encStartUs = hostUptimeMicros()
         let backlog = client.backlog()
@@ -1897,7 +2003,10 @@ final class Session {
             changed = gpu.changedBlocks(surface)
             diffUs = hostUptimeMicros() - diffStart
         }
-        if changed.isEmpty { return }
+        if changed.isEmpty {
+            finishRegionFrame(frameUs: frameUs, capUs: frame.capUs, motion: false, why: "quiet")
+            return
+        }
 
         if needsRegionRefresh {
             let pts = nextPts(frame.pts).micros
@@ -1910,6 +2019,7 @@ final class Session {
                 diffUs: diffUs,
                 started: started
             )
+            finishRegionFrame(frameUs: frameUs, capUs: frame.capUs, motion: false, why: "quiet")
             return
         }
 
@@ -2015,6 +2125,65 @@ final class Session {
         }
         planner.commit(lossless: decision.lossless, video: videoSubmitted ? decision.video : regionEmptyMask())
         flushReadySets()
+        let motion = regionMotion(split: split, decision: decision, changed: changed)
+        finishRegionFrame(frameUs: frameUs, capUs: frame.capUs, motion: motion.motion, why: motion.why)
+    }
+
+    /// Motion for the rate governor (spec 03 §4): hot or sticky blocks, classified video, a
+    /// large change, or a COPY. Typing, caret blink and small UI changes are not motion.
+    private func regionMotion(
+        split: (sticky: BlockMask, hotNew: BlockMask, cold: BlockMask),
+        decision: (lossless: BlockMask, video: BlockMask),
+        changed: BlockMask
+    ) -> (motion: Bool, why: String) {
+        if !split.hotNew.isEmpty { return (true, "hot") }
+        if !split.sticky.isEmpty { return (true, "video") }
+        if !decision.video.isEmpty { return (true, "video") }
+        // Spec 04: a frame that carries COPY rects is motion too.
+        let limit = rateGovernor?.config.motionBlocks ?? Int.max
+        if regionCount(changed) >= limit { return (true, "area") }
+        return (false, "quiet")
+    }
+
+    private func finishRegionFrame(frameUs: Int64, capUs: UInt64, motion: Bool, why: String) {
+        lastRegionProcessedCapUs = capUs
+        guard let governor = rateGovernor,
+              let changed = governor.didProcess(frameUs: frameUs, motion: motion) else { return }
+        guard let telemetry, telemetry.isActive else { return }
+        let reason = changed == .slow ? why : "quiet"
+        telemetry.emitLine("{\"t\":\"rate\",\"tsUs\":\(hostUptimeMicros()),\"mode\":\"\(changed.rawValue)\",\"why\":\"\(reason)\",\"decimated\":\(decimatedFrames)}")
+    }
+
+    /// Defers this capture to `deadlineUs`; a newer frame replaces it and is admitted itself, so
+    /// the last change before the screen goes quiet is always processed.
+    private func deferRegionFrame(_ frame: LatestFrame, frameUs: Int64, deadlineUs: Int64) {
+        decimatedFrames += 1
+        deferredRegionFrame = (frame, frameUs)
+        let delayUs = max(0, deadlineUs - Int64(hostUptimeMicros()))
+        let timer = deferredRegionTimer ?? DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .microseconds(Int(delayUs)))
+        if deferredRegionTimer == nil {
+            let generation = pipelineGeneration
+            timer.setEventHandler { [weak self] in
+                guard let self, !self.stopped, self.pipelineGeneration == generation else { return }
+                self.fireDeferredRegionFrame()
+            }
+            timer.resume()
+            deferredRegionTimer = timer
+        }
+    }
+
+    private func cancelDeferredRegionFrame() {
+        deferredRegionFrame = nil
+        deferredRegionTimer?.cancel()
+        deferredRegionTimer = nil
+    }
+
+    private func fireDeferredRegionFrame() {
+        guard let pending = deferredRegionFrame else { return }
+        deferredRegionFrame = nil
+        guard pending.frame.capUs > lastRegionProcessedCapUs else { return }
+        processRegionFrame(pending.frame, frameUs: pending.frameUs)
     }
 
     private func startRegionSettleTimer() {
@@ -2101,7 +2270,7 @@ final class Session {
         if let telemetry, telemetry.isActive {
             let bl = client.backlog()
             telemetry.emitLine(
-                "{\"t\":\"region\",\"pts\":\(ptsMicros),\"capUs\":\(capUs),\"refresh\":\(info.refresh),\"rects\":\(info.rectCount),\"blocksL\":\(info.blocksL),\"blocksV\":\(info.blocksV),\"blocksS\":\(info.blocksS),\"rawBytes\":\(info.rawBytes),\"compBytes\":\(info.compBytes),\"diffUs\":\(info.diffUs),\"packUs\":\(info.packUs),\"compUs\":\(info.compUs),\"codec\":\"\(regionCodec.name)\"}"
+                "{\"t\":\"region\",\"pts\":\(ptsMicros),\"capUs\":\(capUs),\"rate\":\(info.rate),\"refresh\":\(info.refresh),\"rects\":\(info.rectCount),\"blocksL\":\(info.blocksL),\"blocksV\":\(info.blocksV),\"blocksS\":\(info.blocksS),\"rawBytes\":\(info.rawBytes),\"compBytes\":\(info.compBytes),\"diffUs\":\(info.diffUs),\"packUs\":\(info.packUs),\"compUs\":\(info.compUs),\"codec\":\"\(regionCodec.name)\"}"
             )
             sendCallback = { sendStartUs, sendDoneUs, wireBytes in
                 telemetry.emitLine(
@@ -2172,6 +2341,7 @@ final class Session {
         ))
         scaledInFlight += 1
         lastScaledSubmitRung = rung
+        lastScaledSubmitUs = Int64(hostUptimeMicros())
         lastFrameRep = .scaled(rung: rung)
         if !prime {
             lastNativeBuffer = nil

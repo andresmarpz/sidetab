@@ -17,6 +17,7 @@ struct Options {
     var checkRegionVectorsPath: String?
     var checkRegionGPU = false
     var noRegions = false
+    var noHighRefresh = false
     var settings = Settings()
 }
 
@@ -258,7 +259,7 @@ final class Engine {
 
     private func handle(command: Command) {
         switch command {
-        case .configure(let scale, let fps, let bitrateMbps, let position, let prefer, let idleRefresh, let lossless, let dynamicResolution, let regions):
+        case .configure(let scale, let fps, let bitrateMbps, let position, let prefer, let idleRefresh, let lossless, let dynamicResolution, let regions, let highRefresh):
             applyConfiguration(
                 scale: scale,
                 fps: fps,
@@ -268,7 +269,8 @@ final class Engine {
                 idleRefresh: idleRefresh,
                 lossless: lossless,
                 dynamicResolution: dynamicResolution,
-                regions: regions
+                regions: regions,
+                highRefresh: highRefresh
             )
         case .disconnect(let id):
             handleDisconnect(id: id)
@@ -299,7 +301,8 @@ final class Engine {
         idleRefresh: Bool?,
         lossless: Bool?,
         dynamicResolution: Bool?,
-        regions: Bool?
+        regions: Bool?,
+        highRefresh: Bool?
     ) {
         let old = settings
         if let scale, scale >= 1, scale <= 4 {
@@ -335,8 +338,11 @@ final class Engine {
         if let regions {
             settings.regions = options.noRegions ? false : regions
         }
+        if let highRefresh {
+            settings.highRefresh = options.noHighRefresh ? false : highRefresh
+        }
         guard settings != old else { return }
-        log("configure: scale \(settings.scale), \(settings.fps) fps, \(settings.bitrateMbps) Mbps, position \(settings.position), prefer \(settings.prefer), idleRefresh \(settings.idleRefresh), lossless \(settings.lossless), dynamicResolution \(settings.dynamicResolution), regions \(settings.regions)")
+        log("configure: scale \(settings.scale), \(settings.fps) fps, \(settings.bitrateMbps) Mbps, position \(settings.position), prefer \(settings.prefer), idleRefresh \(settings.idleRefresh), lossless \(settings.lossless), dynamicResolution \(settings.dynamicResolution), regions \(settings.regions), highRefresh \(settings.highRefresh)")
 
         let rebuild = settings.scale != old.scale
             || settings.fps != old.fps
@@ -344,6 +350,7 @@ final class Engine {
             || settings.prefer != old.prefer
             || settings.dynamicResolution != old.dynamicResolution
             || settings.regions != old.regions
+            || settings.highRefresh != old.highRefresh
         if let session {
             session.reconfigure(settings, rebuild: rebuild)
         }
@@ -1301,6 +1308,11 @@ private func parseOptions(_ arguments: [String]) -> Options {
         case "--no-regions":
             options.noRegions = true
             options.settings.regions = false
+        case "--high-refresh":
+            options.settings.highRefresh = true
+        case "--no-high-refresh":
+            options.noHighRefresh = true
+            options.settings.highRefresh = false
         default:
             break
         }

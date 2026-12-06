@@ -43,6 +43,18 @@ struct SentEvent {
     let key: Bool
     let blFrames: Int
     let blBytes: Int
+    /// Hybrid engine: representation in use for this frame ("n" = native, "s0".."s3" = scaled).
+    let rep: String
+    /// Hybrid engine: raw `scaleUs` from the sent line; 0 when absent.
+    let scaleUs: UInt64
+}
+
+/// A hybrid-engine representation switch between frames.
+struct SwitchEvent {
+    let tsUs: UInt64
+    let from: String
+    let to: String
+    let reason: String
 }
 
 struct PresEvent {
@@ -127,6 +139,7 @@ final class TelemetryClient {
     private var keyframes: [KeyframeEvent] = []
     private var pings: [PingEvent] = []
     private var drops: [DropEvent] = []
+    private var switches: [SwitchEvent] = []
     private var caps: [UInt64: CapEvent] = [:]
     /// Client-side cursor draws reported by the tablet: host sample time, tablet draw time.
     private var cursorDraws: [(sampleUs: UInt64, tabDrawUs: UInt64)] = []
@@ -206,6 +219,7 @@ final class TelemetryClient {
         keyframes.removeAll()
         pings.removeAll()
         drops.removeAll()
+        switches.removeAll()
         caps.removeAll()
         cursorDraws.removeAll()
         lock.unlock()
@@ -307,7 +321,9 @@ final class TelemetryClient {
                 mask: int("mask"),
                 key: bool("key"),
                 blFrames: int("blFrames"),
-                blBytes: int("blBytes")
+                blBytes: int("blBytes"),
+                rep: str("rep").isEmpty ? "n" : str("rep"),
+                scaleUs: u64("scaleUs")
             ))
         case "pres":
             presents.append(PresEvent(
@@ -365,13 +381,22 @@ final class TelemetryClient {
             cursorDraws.append((sampleUs: u64("sampleUs"), tabDrawUs: u64("tabDrawUs")))
         case "drop":
             drops.append(DropEvent(tsUs: u64("tsUs"), pts: u64("pts"), reason: str("reason")))
+        case "switch":
+            switches.append(SwitchEvent(tsUs: u64("tsUs"), from: str("from"), to: str("to"), reason: str("reason")))
         default:
             break
         }
         lock.unlock()
     }
 
-    func summarize(windowStartUs: UInt64, windowEndUs: UInt64, motionSeconds: Double, sfRows: [SurfaceFlingerSampler.Row] = []) -> BenchSummary {
+    func summarize(
+        windowStartUs: UInt64,
+        windowEndUs: UInt64,
+        motionSeconds: Double,
+        sfRows: [SurfaceFlingerSampler.Row] = [],
+        onsetOnsetsUs: [UInt64] = [],
+        onsetStopsUs: [UInt64] = []
+    ) -> BenchSummary {
         lock.lock()
         let curHello = hello
         let curSyncs = syncs
@@ -382,6 +407,7 @@ final class TelemetryClient {
         let curKeyframes = keyframes
         let curPings = pings
         let curDrops = drops
+        let curSwitches = switches
         let curCaps = caps
         lock.unlock()
 
@@ -473,6 +499,20 @@ final class TelemetryClient {
         var releaseToScanoutMs: [Double] = []
         var glassMs: [Double] = []
 
+        // Same stages split by hybrid representation ("n", "s0".."s3").
+        var repE2E: [String: [Double]] = [:]
+        var repScToCap: [String: [Double]] = [:]
+        var repCapToEncStart: [String: [Double]] = [:]
+        var repCut: [String: [Double]] = [:]
+        var repEncode: [String: [Double]] = [:]
+        var repEncToSendDone: [String: [Double]] = [:]
+        var repWire: [String: [Double]] = [:]
+        var repRecvSpan: [String: [Double]] = [:]
+        var repInputWait: [String: [Double]] = [:]
+        var repDecode: [String: [Double]] = [:]
+        var repHold: [String: [Double]] = [:]
+        var repGlass: [String: [Double]] = [:]
+
         var prevPresentUs: UInt64?
         var over100 = 0
         var over150 = 0
@@ -484,6 +524,7 @@ final class TelemetryClient {
             let e2e = (mappedPresentUs - Double(s.capUs)) / 1000.0
             let ackE2e = (Double(Int64(p.ackRecvUs) - Int64(s.capUs)) - Double(minRttUs) * 0.5) / 1000.0
             e2eMs.append(e2e)
+            repE2E[s.rep, default: []].append(e2e)
             e2eAckMs.append(ackE2e)
             if e2e > 50.0 { over50 += 1 }
             if e2e > 80.0 { over80 += 1 }
@@ -497,31 +538,43 @@ final class TelemetryClient {
             if let scan = scanoutUs(pts: p.pts, releaseUs: p.tabPresentUs), scan >= Double(p.tabPresentUs) {
                 releaseToScanoutMs.append((scan - Double(p.tabPresentUs)) / 1000.0)
                 let startUs = (cap?.dispUs ?? 0) > 0 ? Double(cap!.dispUs) : Double(s.capUs)
-                glassMs.append((scan - clockOffsetUs - startUs) / 1000.0)
+                let glass = (scan - clockOffsetUs - startUs) / 1000.0
+                glassMs.append(glass)
+                repGlass[s.rep, default: []].append(glass)
             }
             if s.capUs >= s.scPtsUs && (s.capUs - s.scPtsUs) < 500_000 {
                 scToCapMs.append(Double(s.capUs - s.scPtsUs) / 1000.0)
+                repScToCap[s.rep, default: []].append(Double(s.capUs - s.scPtsUs) / 1000.0)
             }
             if s.encStartUs >= s.capUs {
                 capToEncStartMs.append(Double(s.encStartUs - s.capUs) / 1000.0)
+                repCapToEncStart[s.rep, default: []].append(Double(s.encStartUs - s.capUs) / 1000.0)
             }
             if s.cutDoneUs >= s.encStartUs {
                 cutMs.append(Double(s.cutDoneUs - s.encStartUs) / 1000.0)
+                repCut[s.rep, default: []].append(Double(s.cutDoneUs - s.encStartUs) / 1000.0)
             }
             if s.encDoneUs >= s.cutDoneUs {
                 encodeMs.append(Double(s.encDoneUs - s.cutDoneUs) / 1000.0)
+                repEncode[s.rep, default: []].append(Double(s.encDoneUs - s.cutDoneUs) / 1000.0)
             }
             if s.sendDoneUs >= s.encDoneUs {
                 encToSendDoneMs.append(Double(s.sendDoneUs - s.encDoneUs) / 1000.0)
+                repEncToSendDone[s.rep, default: []].append(Double(s.sendDoneUs - s.encDoneUs) / 1000.0)
             }
             if p.tabRecvFirstUs > 0 {
                 let mappedRecvFirstUs = Double(p.tabRecvFirstUs) - clockOffsetUs
                 wireMs.append((mappedRecvFirstUs - Double(s.sendStartUs)) / 1000.0)
+                repWire[s.rep, default: []].append((mappedRecvFirstUs - Double(s.sendStartUs)) / 1000.0)
             }
             recvSpanMs.append(Double(p.recvSpanUs) / 1000.0)
             inputWaitMs.append(Double(p.inputWaitUs) / 1000.0)
             decodeMs.append(Double(p.decodeUs) / 1000.0)
             presentHoldMs.append(Double(p.presentHoldUs) / 1000.0)
+            repRecvSpan[s.rep, default: []].append(Double(p.recvSpanUs) / 1000.0)
+            repInputWait[s.rep, default: []].append(Double(p.inputWaitUs) / 1000.0)
+            repDecode[s.rep, default: []].append(Double(p.decodeUs) / 1000.0)
+            repHold[s.rep, default: []].append(Double(p.presentHoldUs) / 1000.0)
             blFramesArr.append(Double(s.blFrames))
             blBytesArr.append(Double(s.blBytes))
             frameBytesArr.append(Double(s.bytes))
@@ -561,6 +614,91 @@ final class TelemetryClient {
         let deliveredFps = motionSeconds > 0 ? Double(matchedPresents.count) / motionSeconds : 0
         let sentFps = motionSeconds > 0 ? Double(windowSents.count) / motionSeconds : 0
         let videoMbps = motionSeconds > 0 ? Double(windowSents.reduce(0) { $0 + $1.wireBytes }) * 8.0 / motionSeconds / 1_000_000.0 : 0
+
+        // Hybrid reps: frame counts and the same stages per representation.
+        func repRank(_ rep: String) -> Int {
+            switch rep {
+            case "n": return 0
+            case "s0": return 1
+            case "s1": return 2
+            case "s2": return 3
+            case "s3": return 4
+            default: return 5
+            }
+        }
+        var repFrameCounts: [String: Int] = [:]
+        var scaleByRep: [String: [Double]] = [:]
+        for s in windowSents {
+            repFrameCounts[s.rep, default: 0] += 1
+            if s.scaleUs > 0 { scaleByRep[s.rep, default: []].append(Double(s.scaleUs)) }
+        }
+        let repStats = repFrameCounts.keys.sorted { repRank($0) < repRank($1) }.map { rep in
+            RepStats(
+                rep: rep,
+                frames: repFrameCounts[rep] ?? 0,
+                scale: DistStats(scaleByRep[rep] ?? []),
+                e2e: DistStats(repE2E[rep] ?? []),
+                glass: DistStats(repGlass[rep] ?? []),
+                scToCap: DistStats(repScToCap[rep] ?? []),
+                capToEncStart: DistStats(repCapToEncStart[rep] ?? []),
+                cut: DistStats(repCut[rep] ?? []),
+                encode: DistStats(repEncode[rep] ?? []),
+                encToSendDone: DistStats(repEncToSendDone[rep] ?? []),
+                wire: DistStats(repWire[rep] ?? []),
+                recvSpan: DistStats(repRecvSpan[rep] ?? []),
+                inputWait: DistStats(repInputWait[rep] ?? []),
+                decode: DistStats(repDecode[rep] ?? []),
+                hold: DistStats(repHold[rep] ?? [])
+            )
+        }
+        let allClassic = !repFrameCounts.isEmpty && repFrameCounts.count == 1 && repFrameCounts["n"] != nil
+        let anyScale = repStats.contains { $0.scale.count > 0 }
+
+        // Representation switches, and how often they reverse direction within 3 s.
+        let windowSwitches = curSwitches.filter { $0.tsUs >= windowStartUs && $0.tsUs <= windowEndUs }
+            .sorted { $0.tsUs < $1.tsUs }
+        var oscillations = 0
+        if windowSwitches.count >= 2 {
+            for i in 1..<windowSwitches.count {
+                let a = windowSwitches[i - 1]
+                let b = windowSwitches[i]
+                let dirA = repRank(a.to) - repRank(a.from)
+                let dirB = repRank(b.to) - repRank(b.from)
+                if dirA != 0, dirB != 0, (dirA > 0) != (dirB > 0), b.tsUs - a.tsUs <= 3_000_000 {
+                    oscillations += 1
+                }
+            }
+        }
+
+        // Onset frames: the first captured frame after each motion onset, with its glass time.
+        let onsets = onsetOnsetsUs.sorted()
+        let matchedByCap = matchedPresents.sorted { $0.0.capUs < $1.0.capUs }
+        var onsetE2EMs: [Double] = []
+        var onsetGlassMs: [Double] = []
+        for onset in onsets where onset >= windowStartUs && onset <= windowEndUs {
+            guard let (s, p) = matchedByCap.first(where: { $0.0.capUs >= onset && $0.0.capUs - onset <= 250_000 }) else { continue }
+            let mappedPresentUs = Double(p.tabPresentUs) - clockOffsetUs
+            onsetE2EMs.append((mappedPresentUs - Double(s.capUs)) / 1000.0)
+            let cap = curCaps[s.scPtsUs]
+            if let scan = scanoutUs(pts: p.pts, releaseUs: p.tabPresentUs), scan >= Double(p.tabPresentUs) {
+                let startUs = (cap?.dispUs ?? 0) > 0 ? Double(cap!.dispUs) : Double(s.capUs)
+                onsetGlassMs.append((scan - clockOffsetUs - startUs) / 1000.0)
+            }
+        }
+
+        // Time to exact: stop -> the last still before the next onset. The existing still lines
+        // carry no block ids, so this is the available approximation of the exact-ceiling settle.
+        let stillTimestamps = windowStills.map(\.tsUs).sorted()
+        var timeToExactMs: [Double] = []
+        var timeToExactNoStill = 0
+        for stop in onsetStopsUs.sorted() where stop >= windowStartUs && stop <= windowEndUs {
+            let nextOnset = onsets.first(where: { $0 > stop }) ?? UInt64.max
+            if let lastStill = stillTimestamps.last(where: { $0 > stop && $0 <= nextOnset }) {
+                timeToExactMs.append(Double(lastStill - stop) / 1000.0)
+            } else {
+                timeToExactNoStill += 1
+            }
+        }
 
         return BenchSummary(
             hello: curHello,
@@ -610,7 +748,17 @@ final class TelemetryClient {
             stillWireBytes: stillWireBytes,
             dispToCb: DistStats(dispToCbMs),
             releaseToScanout: DistStats(releaseToScanoutMs),
-            glass: DistStats(glassMs)
+            glass: DistStats(glassMs),
+            reps: repStats,
+            anyScale: anyScale,
+            allClassic: allClassic,
+            switches: windowSwitches,
+            oscillations: oscillations,
+            onsetE2E: DistStats(onsetE2EMs),
+            onsetGlass: DistStats(onsetGlassMs),
+            timeToExact: DistStats(timeToExactMs),
+            timeToExactNoStill: timeToExactNoStill,
+            settledWithin250: timeToExactMs.filter { $0 <= 250 }.count
         )
     }
 }
@@ -646,6 +794,24 @@ struct DistStats {
         let variance = s.reduce(0.0) { $0 + ($1 - m) * ($1 - m) } / Double(s.count)
         self.stddev = sqrt(variance)
     }
+}
+
+struct RepStats {
+    let rep: String
+    let frames: Int
+    let scale: DistStats
+    let e2e: DistStats
+    let glass: DistStats
+    let scToCap: DistStats
+    let capToEncStart: DistStats
+    let cut: DistStats
+    let encode: DistStats
+    let encToSendDone: DistStats
+    let wire: DistStats
+    let recvSpan: DistStats
+    let inputWait: DistStats
+    let decode: DistStats
+    let hold: DistStats
 }
 
 struct BenchSummary {
@@ -697,6 +863,16 @@ struct BenchSummary {
     let dispToCb: DistStats
     let releaseToScanout: DistStats
     let glass: DistStats
+    let reps: [RepStats]
+    let anyScale: Bool
+    let allClassic: Bool
+    let switches: [SwitchEvent]
+    let oscillations: Int
+    let onsetE2E: DistStats
+    let onsetGlass: DistStats
+    let timeToExact: DistStats
+    let timeToExactNoStill: Int
+    let settledWithin250: Int
 
     func formatReport(workload: String, durationSec: Double) -> String {
         var lines: [String] = []
@@ -743,6 +919,68 @@ struct BenchSummary {
         lines.append("Skips: \(skipTotal) (\(skipsStr.isEmpty ? "none" : skipsStr)) | Drops: host=\(hostDrops) tabDelta=\(tabletDropDelta) late=\(lateDrops)")
         lines.append("Incomplete sets: inWindow=\(incompletePresented) tabDelta=\(tabletIncDelta) | Keyframes: \(keyframesTotal) (\(kfStr.isEmpty ? "none" : kfStr))")
         lines.append(String(format: "Stills during motion: %d batches, %d rects, %.1f KB (%.2f MB wire)", stillBatches, stillRects, Double(stillBytes) / 1024.0, Double(stillWireBytes) / 1_000_000.0))
+
+        if !reps.isEmpty {
+            let totalRepFrames = reps.reduce(0) { $0 + $1.frames }
+            if allClassic {
+                lines.append("reps: n=100%")
+            } else {
+                let distribution = reps.map { r in
+                    "\(r.rep)=" + String(format: "%.1f%%", totalRepFrames > 0 ? Double(r.frames) / Double(totalRepFrames) * 100.0 : 0)
+                }.joined(separator: " ")
+                lines.append("reps: \(distribution)")
+                lines.append("Per-rep stages (p50/p95 ms):")
+                for r in reps {
+                    var head = "  rep \(r.rep) (\(r.frames) fr)"
+                    if anyScale { head += String(format: " scaleUs %.0f/%.0f", r.scale.p50, r.scale.p95) }
+                    head += String(format: ": e2e %.1f/%.1f  glass %.1f/%.1f  sc->cap %.1f/%.1f  cap->enc %.1f/%.1f  cut %.1f/%.1f",
+                                   r.e2e.p50, r.e2e.p95, r.glass.p50, r.glass.p95,
+                                   r.scToCap.p50, r.scToCap.p95, r.capToEncStart.p50, r.capToEncStart.p95,
+                                   r.cut.p50, r.cut.p95)
+                    lines.append(head)
+                    lines.append(String(format: "      encode %.1f/%.1f  enc->send %.1f/%.1f  wire %.1f/%.1f  recvSpan %.1f/%.1f  inputWait %.1f/%.1f  decode %.1f/%.1f  hold %.1f/%.1f",
+                                        r.encode.p50, r.encode.p95, r.encToSendDone.p50, r.encToSendDone.p95,
+                                        r.wire.p50, r.wire.p95, r.recvSpan.p50, r.recvSpan.p95,
+                                        r.inputWait.p50, r.inputWait.p95, r.decode.p50, r.decode.p95,
+                                        r.hold.p50, r.hold.p95))
+                }
+            }
+        }
+
+        if !switches.isEmpty {
+            var switchReasons: [String: Int] = [:]
+            var switchPairs: [String: Int] = [:]
+            for s in switches {
+                switchReasons[s.reason.isEmpty ? "unknown" : s.reason, default: 0] += 1
+                switchPairs["\(s.from)->\(s.to)", default: 0] += 1
+            }
+            let reasons = switchReasons.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ", ")
+            let pairs = switchPairs.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: ", ")
+            lines.append("Switches: \(switches.count) | reasons: \(reasons) | transitions: \(pairs)")
+        }
+        if workload == "fullvideo" {
+            let per10 = durationSec > 0 ? Double(switches.count) / (durationSec / 10.0) : 0
+            lines.append(String(format: "Rung changes: %d (%.1f per 10 s) | oscillations (direction reversals within 3 s): %d", switches.count, per10, oscillations))
+        }
+        if workload == "typing", let n = reps.first(where: { $0.rep == "n" }) {
+            let total = reps.reduce(0) { $0 + $1.frames }
+            let pct = total > 0 ? Double(n.frames) / Double(total) * 100.0 : 0
+            lines.append(String(format: "Frames on N: %.1f%% (%d of %d)", pct, n.frames, total))
+        }
+        if workload == "onset" {
+            if onsetE2E.count > 0 {
+                lines.append(String(format: "Onset frames: e2e p50=%5.1f p95=%5.1f | glass p50=%5.1f p95=%5.1f ms (n=%d, first frame after each onset)",
+                                    onsetE2E.p50, onsetE2E.p95, onsetGlass.p50, onsetGlass.p95, onsetE2E.count))
+            } else {
+                lines.append("Onset frames: no samples")
+            }
+            if timeToExact.count > 0 {
+                lines.append(String(format: "Time-to-exact: p50=%5.1f p95=%5.1f max=%6.1f ms | within 250 ms: %d/%d | %d stops without a still (excluded)",
+                                    timeToExact.p50, timeToExact.p95, timeToExact.max,
+                                    settledWithin250, timeToExact.count, timeToExactNoStill))
+                lines.append("  (time-to-exact = stop -> last still line before the next onset; telemetry has no exact block tracking)")
+            }
+        }
         return lines.joined(separator: "\n")
     }
 }

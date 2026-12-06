@@ -96,6 +96,88 @@ enum ScreenCheck {
         )
     }
 
+    /// MAE over every pixel outside `excludeRects` (display-local points, AppKit bottom-left
+    /// origin). Used by the `video` workload: the animated panel and chat column change between
+    /// the Mac and tablet captures, so only the static backdrop is compared.
+    static func measureMaskedCrispness(
+        displayIndex1Based: Int,
+        serial: String,
+        outDir: String,
+        tag: String = "masked",
+        displaySize: CGSize,
+        excludeRects: [CGRect]
+    ) throws -> CrispnessResult {
+        try FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+        let macPath = (outDir as NSString).appendingPathComponent("\(tag)_mac.png")
+        let tabPath = (outDir as NSString).appendingPathComponent("\(tag)_tab.png")
+        try captureMac(displayIndex1Based: displayIndex1Based, to: macPath)
+        try captureTablet(serial: serial, to: tabPath)
+
+        let (mw, mh, mb) = try loadSRGB(macPath)
+        let (tw, th, tb) = try loadSRGB(tabPath)
+        guard mw == tw, mh == th, mw > 0, mh > 0 else {
+            throw NSError(domain: "ScreenCheck", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "size mismatch: mac \(mw)x\(mh) vs tab \(tw)x\(th)"
+            ])
+        }
+        guard displaySize.width > 0, displaySize.height > 0 else {
+            throw NSError(domain: "ScreenCheck", code: 4, userInfo: [
+                NSLocalizedDescriptionKey: "empty display size"
+            ])
+        }
+
+        // Display points -> image pixels (top-left origin), with a margin for window edges.
+        let sx = Double(mw) / Double(displaySize.width)
+        let sy = Double(mh) / Double(displaySize.height)
+        let pixelRects = excludeRects.map { r -> (Double, Double, Double, Double) in
+            let padded = r.insetBy(dx: -8, dy: -8)
+            let x0 = max(0, Double(padded.minX) * sx)
+            let x1 = min(Double(mw), Double(padded.maxX) * sx)
+            let y0 = max(0, Double(displaySize.height - padded.maxY) * sy)
+            let y1 = min(Double(mh), Double(displaySize.height - padded.minY) * sy)
+            return (x0, y0, x1, y1)
+        }
+        func excluded(_ x: Int, _ y: Int) -> Bool {
+            for r in pixelRects where Double(x) >= r.0 && Double(x) < r.2 && Double(y) >= r.1 && Double(y) < r.3 {
+                return true
+            }
+            return false
+        }
+
+        var sumDiff: UInt64 = 0
+        var diffPx = 0
+        var maxDiff = 0
+        var countedPx = 0
+        for y in 0..<mh {
+            var i = y * mw * 4
+            for x in 0..<mw {
+                defer { i += 4 }
+                if excluded(x, y) { continue }
+                let dr = abs(Int(mb[i]) - Int(tb[i]))
+                let dg = abs(Int(mb[i + 1]) - Int(tb[i + 1]))
+                let db = abs(Int(mb[i + 2]) - Int(tb[i + 2]))
+                sumDiff += UInt64(dr + dg + db)
+                let m = max(dr, max(dg, db))
+                if m > 0 { diffPx += 1 }
+                if m > maxDiff { maxDiff = m }
+                countedPx += 1
+            }
+        }
+        let mae = countedPx > 0 ? Double(sumDiff) / Double(countedPx * 3) / 255.0 * 100.0 : 0
+        let diffPct = countedPx > 0 ? Double(diffPx) / Double(countedPx) * 100.0 : 0
+        return CrispnessResult(
+            macWidth: mw,
+            macHeight: mh,
+            tabWidth: tw,
+            tabHeight: th,
+            maePercent: mae,
+            diffPixelPercent: diffPct,
+            maxChannelDiff: maxDiff,
+            macPath: macPath,
+            tabPath: tabPath
+        )
+    }
+
     private static func loadSRGB(_ path: String) throws -> (Int, Int, [UInt8]) {
         let url = URL(fileURLWithPath: path)
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),

@@ -301,10 +301,134 @@ final class FullAreaAnimView: NSView {
     }
 }
 
+/// Display-local layout of the `video` workload's two animated regions, so the static mask
+/// used for the mid-run MAE matches what is actually on screen.
+struct VideoLayout {
+    let panelRect: NSRect
+    let chatRect: NSRect
+
+    static func make(for frame: NSRect) -> VideoLayout {
+        VideoLayout(
+            panelRect: NSRect(x: 40, y: (frame.height - 450) / 2, width: 800, height: 450),
+            chatRect: NSRect(x: frame.width - 300, y: 0, width: 300, height: frame.height)
+        )
+    }
+}
+
+/// Animated 800x450 gradient panel with a moving highlight band and a text ticker.
+final class VideoPanelView: NSView {
+    var phase: Double = 0
+    override var isOpaque: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let base = CGFloat(fmod(phase * 0.07, 1.0))
+        let colors = (0..<4).map { i -> NSColor in
+            NSColor(
+                calibratedHue: CGFloat(fmod(Double(base) + Double(i) * 0.11, 1.0)),
+                saturation: 0.62,
+                brightness: i % 2 == 0 ? 0.52 : 0.28,
+                alpha: 1
+            )
+        }
+        NSGradient(colors: colors)?.draw(in: bounds, angle: CGFloat(fmod(phase * 23.0, 360.0)))
+
+        let bandW = bounds.width * 0.3
+        let bandX = CGFloat(fmod(phase * 260.0, Double(bounds.width + bandW))) - bandW
+        NSColor(calibratedWhite: 1.0, alpha: 0.14).setFill()
+        NSRect(x: bandX, y: 0, width: bandW, height: bounds.height).fill()
+
+        NSColor(calibratedWhite: 1.0, alpha: 0.5).setStroke()
+        NSBezierPath(rect: bounds.insetBy(dx: 0.5, dy: 0.5)).stroke()
+
+        let mono = NSFont.monospacedSystemFont(ofSize: 18, weight: .bold)
+        let ticker = String(
+            format: "TICKER %06d · gradient %5.1f° · video workload · moving content stays inside this panel",
+            Int(phase * 60) + 1, fmod(phase * 23.0, 360.0)
+        )
+        let width = (ticker as NSString).size(withAttributes: [.font: mono]).width
+        let x = bounds.width + 20 - CGFloat(fmod(phase * 140.0, Double(width + bounds.width + 40)))
+        (ticker as NSString).draw(
+            at: NSPoint(x: x, y: bounds.midY - 10),
+            withAttributes: [.font: mono, .foregroundColor: NSColor.white]
+        )
+    }
+}
+
+/// 300 pt chat column that appends one line every 1.2 s.
+final class ChatColumnView: NSView {
+    private var lines: [String] = []
+    private var seq = 0
+    private static let titleFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
+    private static let bodyFont = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+    override var isOpaque: Bool { true }
+
+    func appendLine() {
+        seq += 1
+        let stamp = String(format: "%02d:%02d", seq / 60, seq % 60)
+        lines.append("\(stamp) user\(seq): overlapping work \(seq * 137 % 997) ms")
+        let maxLines = max(1, Int((bounds.height - 64) / 20))
+        if lines.count > maxLines { lines.removeFirst(lines.count - maxLines) }
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor(calibratedRed: 0.12, green: 0.13, blue: 0.17, alpha: 1.0).setFill()
+        bounds.fill()
+        NSColor(calibratedRed: 0.20, green: 0.22, blue: 0.28, alpha: 1.0).setFill()
+        NSRect(x: 0, y: bounds.height - 36, width: bounds.width, height: 36).fill()
+        ("Chat · online" as NSString).draw(
+            at: NSPoint(x: 14, y: bounds.height - 25),
+            withAttributes: [.font: ChatColumnView.titleFont, .foregroundColor: NSColor.white]
+        )
+        var y = bounds.height - 62
+        for (i, line) in lines.reversed().enumerated() {
+            let color = i % 2 == 0 ? NSColor(calibratedWhite: 0.88, alpha: 1) : NSColor(calibratedRed: 0.55, green: 0.80, blue: 1.0, alpha: 1)
+            (line as NSString).draw(
+                at: NSPoint(x: 14, y: y),
+                withAttributes: [.font: ChatColumnView.bodyFont, .foregroundColor: color]
+            )
+            y -= 20
+            if y < 10 { break }
+        }
+    }
+}
+
+/// Single-line text view that appends one character every 120 ms.
+final class TypingTextView: NSView {
+    private(set) var text = ""
+    private static let mono = NSFont.monospacedSystemFont(ofSize: 28, weight: .regular)
+    private static let sample = "The quick brown fox jumps over the lazy dog. 0123456789 — typing keeps one line dirty. "
+    override var isOpaque: Bool { true }
+
+    func appendNext() {
+        text.append(TypingTextView.sample[TypingTextView.sample.index(TypingTextView.sample.startIndex, offsetBy: text.count % TypingTextView.sample.count)])
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor(calibratedWhite: 0.97, alpha: 1.0).setFill()
+        bounds.fill()
+        let attrs: [NSAttributedString.Key: Any] = [.font: TypingTextView.mono, .foregroundColor: NSColor.black]
+        let charW = ("M" as NSString).size(withAttributes: attrs).width
+        let maxChars = max(1, Int((bounds.width - 120) / max(1, charW)))
+        var visible = text
+        if visible.count > maxChars {
+            visible = String(visible.suffix(maxChars))
+        }
+        (visible as NSString).draw(
+            at: NSPoint(x: 60, y: bounds.midY - 16),
+            withAttributes: attrs
+        )
+        NSColor.systemBlue.setFill()
+        NSRect(x: 60 + CGFloat(visible.count) * charW, y: bounds.midY - 18, width: 2, height: 32).fill()
+    }
+}
+
 final class WorkloadRunner {
     let display: SidetabDisplay
     private var backdropWindow: NSWindow?
     private var activeWindow: NSWindow?
+    private var secondWindow: NSWindow?
     private var timer: DispatchSourceTimer?
     private var displayLink: CVDisplayLink?
     private var tickBox: TickBox?
@@ -313,6 +437,9 @@ final class WorkloadRunner {
     private var mouseDown = false
     /// `cursor` workload: when each mouse move was posted (host uptime µs).
     private(set) var cursorEventsUs: [UInt64] = []
+    /// `onset` workload: when each motion burst started and stopped (host uptime µs).
+    private(set) var onsetOnsetsUs: [UInt64] = []
+    private(set) var onsetStopsUs: [UInt64] = []
 
     init(display: SidetabDisplay) {
         self.display = display
@@ -432,7 +559,7 @@ final class WorkloadRunner {
                 view.needsDisplay = true
             }
 
-        case "full":
+        case "full", "fullvideo":
             let startedAt = CACurrentMediaTime()
             onMotionStart?()
             let win = BenchPanel(
@@ -465,6 +592,170 @@ final class WorkloadRunner {
                 view.phase = t
                 view.frameNumber = self.frameCount
                 view.needsDisplay = true
+            }
+
+        case "video":
+            showBackdrop()
+            let layout = VideoLayout.make(for: frame)
+            let panelOrigin = NSPoint(x: frame.minX + layout.panelRect.minX, y: frame.minY + layout.panelRect.minY)
+            let panel = BenchPanel(
+                contentRect: NSRect(origin: panelOrigin, size: layout.panelRect.size),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            panel.isReleasedWhenClosed = false
+            panel.level = .statusBar
+            panel.hidesOnDeactivate = false
+            panel.hasShadow = false
+            let panelView = VideoPanelView(frame: NSRect(origin: .zero, size: layout.panelRect.size))
+            panel.contentView = panelView
+            panel.setFrameOrigin(panelOrigin)
+            panel.orderFrontRegardless()
+            self.activeWindow = panel
+
+            let chatOrigin = NSPoint(x: frame.minX + layout.chatRect.minX, y: frame.minY + layout.chatRect.minY)
+            let chat = BenchPanel(
+                contentRect: NSRect(origin: chatOrigin, size: layout.chatRect.size),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            chat.isReleasedWhenClosed = false
+            chat.level = .statusBar
+            chat.hidesOnDeactivate = false
+            chat.hasShadow = false
+            let chatView = ChatColumnView(frame: NSRect(origin: .zero, size: layout.chatRect.size))
+            chat.contentView = chatView
+            chat.setFrameOrigin(chatOrigin)
+            chat.orderFrontRegardless()
+            self.secondWindow = chat
+
+            // Wait 500ms so the static backdrop settles into lossless stills before motion starts.
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self] in
+                guard let self else { return }
+                let startedAt = CACurrentMediaTime()
+                onMotionStart?()
+                var lastChatAppend = 0.0
+                self.start60HzTimer { [weak self] in
+                    guard let self else { return }
+                    let t = CACurrentMediaTime() - startedAt
+                    if !midCapDone && t >= durationSec * 0.5 {
+                        midCapDone = true
+                        onScreencapMid?()
+                    }
+                    if t >= durationSec {
+                        self.stopTimer()
+                        onFinished(t)
+                        return
+                    }
+                    self.frameCount += 1
+                    panelView.phase = t
+                    panelView.needsDisplay = true
+                    if t - lastChatAppend >= 1.2 {
+                        lastChatAppend = t
+                        chatView.appendLine()
+                    }
+                }
+            }
+
+        case "typing":
+            let startedAt = CACurrentMediaTime()
+            onMotionStart?()
+            let win = BenchPanel(
+                contentRect: frame,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            win.isReleasedWhenClosed = false
+            win.level = .statusBar
+            win.hidesOnDeactivate = false
+            let view = TypingTextView(frame: NSRect(origin: .zero, size: frame.size))
+            win.contentView = view
+            win.orderFrontRegardless()
+            self.activeWindow = win
+
+            var charactersAppended = 0
+            start60HzTimer { [weak self] in
+                guard let self else { return }
+                let t = CACurrentMediaTime() - startedAt
+                if !midCapDone && t >= durationSec * 0.5 {
+                    midCapDone = true
+                    onScreencapMid?()
+                }
+                if t >= durationSec {
+                    self.stopTimer()
+                    onFinished(t)
+                    return
+                }
+                let due = Int(t / 0.12)
+                while charactersAppended < due {
+                    charactersAppended += 1
+                    view.appendNext()
+                }
+            }
+
+        case "onset":
+            showBackdrop()
+            let winSize = NSSize(width: 500, height: 340)
+            let startOrigin = NSPoint(x: frame.midX - winSize.width / 2, y: frame.midY - winSize.height / 2)
+            let win = BenchPanel(
+                contentRect: NSRect(origin: startOrigin, size: winSize),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            win.isReleasedWhenClosed = false
+            win.level = .statusBar
+            win.hidesOnDeactivate = false
+            win.hasShadow = true
+            let card = DragCardView(frame: NSRect(origin: .zero, size: winSize))
+            win.contentView = card
+            win.setFrameOrigin(startOrigin)
+            win.orderFrontRegardless()
+            self.activeWindow = win
+
+            let ax = (frame.width - winSize.width) * 0.45
+            let ay = (frame.height - winSize.height) * 0.45
+            let cx = frame.minX + (frame.width - winSize.width) * 0.5
+            let cy = frame.minY + (frame.height - winSize.height) * 0.5
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self] in
+                guard let self else { return }
+                let startedAt = CACurrentMediaTime()
+                onMotionStart?()
+                var moving = false
+                self.start60HzTimer { [weak self] in
+                    guard let self else { return }
+                    let t = CACurrentMediaTime() - startedAt
+                    if t >= durationSec {
+                        if moving { self.onsetStopsUs.append(nowUptimeUs()) }
+                        self.stopTimer()
+                        onFinished(t)
+                        return
+                    }
+                    let shouldMove = fmod(t, 2.0) < 1.0
+                    if shouldMove && !moving {
+                        moving = true
+                        self.onsetOnsetsUs.append(nowUptimeUs())
+                    } else if !shouldMove && moving {
+                        moving = false
+                        self.onsetStopsUs.append(nowUptimeUs())
+                    }
+                    if !midCapDone && t >= durationSec * 0.5 && shouldMove {
+                        midCapDone = true
+                        onScreencapMid?()
+                    }
+                    if shouldMove {
+                        self.frameCount += 1
+                        let x = (cx + ax * CGFloat(sin(t * 2.0 * .pi * 0.37))).rounded()
+                        let y = (cy + ay * CGFloat(cos(t * 2.0 * .pi * 0.53))).rounded()
+                        win.setFrameOrigin(NSPoint(x: x, y: y))
+                        card.frameNumber = self.frameCount
+                        card.needsDisplay = true
+                    }
+                }
             }
 
         case "cgdrag":
@@ -633,6 +924,9 @@ final class WorkloadRunner {
         activeWindow?.orderOut(nil)
         activeWindow?.close()
         activeWindow = nil
+        secondWindow?.orderOut(nil)
+        secondWindow?.close()
+        secondWindow = nil
         backdropWindow?.orderOut(nil)
         backdropWindow?.close()
         backdropWindow = nil

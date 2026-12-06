@@ -75,6 +75,17 @@ Step 6a notes: the USB wire tail was not adb's speed or the tablet's load. Durin
 
 Step 6b notes: the 10 s safety refresh used to re-send all four tiles as keyframes in one set (up to 420-550 KB, the Wi-Fi stall in key finding 6). Now each tile is refreshed on its own once it is 10 s old, at most one tile every 2.5 s, so a refresh set is one keyframe tile plus whatever else is dirty. The biggest set in a minute of drag fell from 421 to 172 KB; on USB the latency is unchanged, as expected, since 420 KB is ~12 ms of USB bandwidth. Recovery keyframes (drops, decoder resets, the tablet's requests) and the idle refresh still send the whole picture.
 
+#### Wi-Fi (5 GHz LAN, `--ez usb false`)
+
+| Step / Commit | Transport & Workload | FPS | E2E p50 / p95 / p99 / max (ms) | Glass p50 / p95 / p99 / max (ms) | Wire p50 / p95 / p99 | Decode p50 / p95 | Hold p50 / p95 | RTT p50 / p95 | Inc |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Baseline (`cef4255`, from the first table) | Wi-Fi `drag` 30s | 46.5 | 72.4 / 107.8 / 167.7 / 320.3 | — | 9.7 / 40.0 | 16.1 / 31.3 | 14.8 / 29.5 | — | 88 |
+| After steps 3b-6b | Wi-Fi `drag` 60s | 56.8 | 64.3 / 91.3 / 116.5 / 136.0 | 75.0 / 105.9 / 125.7 / 155.9 | 6.4 / 19.6 / 38.9 | 20.8 / 43.9 | 23.0 / 40.7 | 12.6 / 24.9 | 76 |
+| + low-latency Wi-Fi lock, run 1 | Wi-Fi `drag` 60s | 56.7 | 62.5 / 86.9 / 98.3 / 126.2 | 73.0 / 100.0 / 109.1 / 138.6 | 6.4 / 18.4 / 37.2 | 20.7 / 40.8 | 21.4 / 38.7 | 12.9 / 20.1 | 22 |
+| + low-latency Wi-Fi lock, run 2 | Wi-Fi `drag` 60s | 56.7 | 64.5 / 95.5 / 112.3 / 160.8 | 75.9 / 105.7 / 128.4 / 163.1 | 6.7 / 20.0 / 39.9 | 21.0 / 43.6 | 21.9 / 41.5 | 12.4 / 46.0 | 101 |
+
+The periodic keyframe stalls are gone (max 320 -> 126-161 ms; largest set ~160 KB instead of ~550 KB). The p95 target (≤80 ms) is not met. What's left is radio jitter: ~110 receive-stall episodes per minute, 0.2-0.5 s apart, wire p99 ~38 ms, and bursty arrivals that push decode p95 to ~43 ms. The tablet's `WIFI_MODE_FULL_LOW_LATENCY` lock (power save off while Sidetab is in the foreground) is kept as standard practice, but two runs can't separate it from run-to-run noise. The Mac's `awdl0` (AirDrop/Continuity) interface is up, and AWDL's periodic off-channel dwells are a known source of exactly this pattern; disabling it needs root and changes the user's system, so it wasn't tried.
+
 #### Touch input (step 4)
 
 Probe: age of each pointer sample when `TouchInput` handles it (`uptimeNanos()` minus the sample's event time), for 10 injected 1.5 s swipes (`adb shell input touchscreen swipe`) while a bench window covers the Sidetab display. A batched sample's age is the delay it adds before the pointer message is sent; the wire and the Mac's CGEvent post come on top.

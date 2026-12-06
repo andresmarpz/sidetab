@@ -9,6 +9,7 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -64,6 +65,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     private var compositor: TileCompositor? = null
     /** `--ez compose false` keeps one SurfaceView per tile, for A/B tests. */
     private var composeTiles = true
+    private var wifiLock: WifiManager.WifiLock? = null
     private var composeFailed = false
     private var session = false
     private var statsVisible = false
@@ -146,7 +148,41 @@ class MainActivity : Activity(), ConnectionManager.Listener {
 
     override fun onStart() {
         super.onStart()
+        acquireWifiLock()
         startSession()
+    }
+
+    /**
+     * Wi-Fi power save holds downlink packets until the radio's next wake (tens of ms), which
+     * shows up as wire-time spikes. The low-latency lock turns power save off while this
+     * activity is in the foreground with the screen on; the system ignores it otherwise.
+     */
+    private fun acquireWifiLock() {
+        if (wifiLock?.isHeld == true) return
+        wifiLock = try {
+            val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            @Suppress("DEPRECATION")
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifi.createWifiLock(mode, "sidetab:stream").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "wifi lock: ${t.message}")
+            null
+        }
+    }
+
+    private fun releaseWifiLock() {
+        try {
+            wifiLock?.takeIf { it.isHeld }?.release()
+        } catch (_: Throwable) {
+        }
+        wifiLock = null
     }
 
     override fun onResume() {
@@ -161,6 +197,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         identityDialog?.dismiss()
         identityDialog = null
         stopSession()
+        releaseWifiLock()
     }
 
     override fun onDestroy() {

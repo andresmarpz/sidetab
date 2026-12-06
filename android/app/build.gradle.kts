@@ -1,7 +1,15 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+// Release signing comes from a keystore.properties file outside the repo, written by
+// scripts/make-android-keystore.sh (or by CI from secrets). Without it there is no release
+// signing config, and the release APK stays unsigned instead of failing the build.
+val releaseKeystoreProperties =
+    File(System.getProperty("user.home"), ".config/sidetab/keystore.properties")
 
 android {
     namespace = "com.andresmarpz.sidetab"
@@ -12,7 +20,26 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = 1
-        versionName = "1.0"
+        versionName = "0.1.0"
+    }
+
+    signingConfigs {
+        if (releaseKeystoreProperties.isFile) {
+            val props = Properties().apply { releaseKeystoreProperties.inputStream().use { load(it) } }
+            val required = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
+            val missing = required.filter { props.getProperty(it).isNullOrEmpty() }
+            if (missing.isEmpty()) {
+                create("release") {
+                    storeFile = file(props.getProperty("storeFile"))
+                    storePassword = props.getProperty("storePassword")
+                    keyAlias = props.getProperty("keyAlias")
+                    keyPassword = props.getProperty("keyPassword")
+                }
+            } else {
+                // Debug builds must keep working; the release APK just stays unsigned.
+                logger.warn("$releaseKeystoreProperties lacks ${missing.joinToString()}; release APK will be unsigned")
+            }
+        }
     }
 
     buildTypes {
@@ -20,7 +47,10 @@ android {
             isMinifyEnabled = false
         }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfig = signingConfigs.findByName("release")
         }
     }
 

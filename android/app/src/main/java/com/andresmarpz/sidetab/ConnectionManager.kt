@@ -89,6 +89,8 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         val os: String?,
         val hostId: String?,
         val serviceName: String?,
+        /** When mDNS last resolved this endpoint (uptime ms); 0 for non-NSD candidates. */
+        val resolvedAt: Long = 0L,
     )
 
     private val appContext = context.applicationContext
@@ -127,6 +129,9 @@ class ConnectionManager(context: Context, private val listener: Listener) {
     private val identityEndpoints = HashMap<String, Candidate>()
     private val retryAt = HashMap<String, Long>()
     private val retryCounts = HashMap<String, Int>()
+
+    /** Endpoints that just failed, so the next attempt prefers another route to the same host. */
+    private val endpointCooldown = HashMap<String, Long>()
 
     private var usbRetryAt = 0L
     private var usbBackoff = 1000L
@@ -215,6 +220,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
             sessions.clear()
             attempts.clear()
             candidates.clear()
+            endpointCooldown.clear()
             join = threads.toList()
             threads.clear()
             publishQueued = false
@@ -496,30 +502,43 @@ class ConnectionManager(context: Context, private val listener: Listener) {
     }
 
     private fun endpointFor(host: HostStore.HostInfo): Candidate? {
+        val options = ArrayList<Candidate>()
         synchronized(lock) {
-            candidates.values.firstOrNull {
-                it.transport == "wifi" && it.hostId == host.id
-            }?.let { return it }
-            candidates.values.firstOrNull {
+            // Newest resolve first: entries are keyed by endpoint, so a host that moved to a new
+            // address leaves its old entry behind until onServiceLost, which may never come.
+            options.addAll(
+                candidates.values
+                    .filter { it.transport == "wifi" && it.hostId == host.id }
+                    .sortedByDescending { it.resolvedAt },
+            )
+            options.addAll(candidates.values.filter {
                 it.transport == "manual" && it.hostId == host.id
-            }?.let { return it }
-        }
-        if (host.lastAddress.isNotEmpty() &&
-            host.lastAddress != LOOPBACK &&
-            host.lastPort in 1..65535
-        ) {
-            return Candidate(
-                key = "last:${host.id}",
-                transport = "wifi",
-                address = host.lastAddress,
-                port = host.lastPort,
-                name = host.name,
-                os = host.os,
-                hostId = host.id,
-                serviceName = null,
+            })
+            if (host.lastAddress.isNotEmpty() &&
+                host.lastAddress != LOOPBACK &&
+                host.lastPort in 1..65535
+            ) {
+                val last = Candidate(
+                    key = "last:${host.id}",
+                    transport = "wifi",
+                    address = host.lastAddress,
+                    port = host.lastPort,
+                    name = host.name,
+                    os = host.os,
+                    hostId = host.id,
+                    serviceName = null,
+                )
+                if (options.none { it.address == last.address && it.port == last.port }) {
+                    options.add(last)
+                }
+            }
+            return DiscoveryRules.pick(
+                options,
+                { DiscoveryRules.endpointKey(host.id, it.address, it.port) },
+                endpointCooldown,
+                SystemClock.uptimeMillis(),
             )
         }
-        return null
     }
 
     private fun startSession(
@@ -1072,6 +1091,8 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 if (targetHostId != null) retryAt.remove(targetHostId)
                 retryAt.remove(id)
                 retryCounts.remove(id)
+                // Only the route that worked: a dead old address must stay cooled down.
+                endpointCooldown.remove(DiscoveryRules.endpointKey(id, endpoint.address, endpoint.port))
                 if (endpoint.transport == "usb") {
                     usbBackoff = 1000
                 }
@@ -1301,7 +1322,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     }
                 }
                 Protocol.HOST_PING -> {
-                    if (size > 0) offer(Protocol.pong(payload.copyOf(size)))
+                    if (size == 8) offer(Protocol.pong(payload.copyOf(size)))
                 }
                 Protocol.BYE -> {
                     dropReason = Protocol.parseBye(payload.copyOf(size))
@@ -1496,6 +1517,17 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     retryCounts[retryId] = ((retryCounts[retryId] ?: 0) + 1).coerceAtMost(3)
                     retryAt[retryId] = SystemClock.uptimeMillis() + retryDelay(retryId)
                 }
+                val now = SystemClock.uptimeMillis()
+                if (purpose == Purpose.AUTO &&
+                    targetHostId != null &&
+                    !adopted &&
+                    endpoint.transport != "usb"
+                ) {
+                    endpointCooldown[
+                        DiscoveryRules.endpointKey(targetHostId, endpoint.address, endpoint.port)
+                    ] = now + DiscoveryRules.ENDPOINT_COOLDOWN_MS
+                }
+                endpointCooldown.entries.removeAll { it.value <= now }
             }
             val target = socket
             socket = null
@@ -1730,6 +1762,10 @@ class ConnectionManager(context: Context, private val listener: Listener) {
 
     private fun enqueueResolve(serviceInfo: NsdServiceInfo) {
         if (resolveQueue.any { it.info.serviceName == serviceInfo.serviceName }) return
+        if (resolveQueue.size >= DiscoveryRules.MAX_RESOLVE_QUEUE) {
+            Log.i(TAG, "discovery: ignored ${serviceInfo.serviceName}: resolve queue is full")
+            return
+        }
         resolveQueue.addLast(ResolveJob(serviceInfo))
         pumpResolve()
     }
@@ -1777,8 +1813,21 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     @Suppress("DEPRECATION")
                     listOfNotNull(info.host)
                 }
-                val address = addresses.firstOrNull { !it.isLoopbackAddress && it.address.size == 4 }
-                    ?: addresses.firstOrNull { !it.isLoopbackAddress }
+                val address = addresses.filter(DiscoveryRules::usableAddress)
+                    .let { usable ->
+                        usable.firstOrNull { it.address.size == 4 } ?: usable.firstOrNull()
+                    }
+                if (address == null || !DiscoveryRules.validPort(info.port)) {
+                    Log.i(TAG, "discovery: ignored ${info.serviceName}: unusable address or port")
+                    pumpResolve()
+                    return
+                }
+                val hostAddress = address.hostAddress
+                if (hostAddress == null) {
+                    Log.i(TAG, "discovery: ignored ${info.serviceName}: no address text")
+                    pumpResolve()
+                    return
+                }
                 val txt = txtRecords(info)
                 val proto = txt["proto"]
                 if (proto != null && proto != Protocol.VERSION.toString()) {
@@ -1789,24 +1838,31 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 val hostId = txt["id"]?.lowercase()?.takeIf {
                     it.length == 32 && it.all { c -> c in '0'..'9' || c in 'a'..'f' }
                 }
-                val name = txt["name"] ?: info.serviceName
+                val name = txt["name"]?.let(DiscoveryRules::sanitizeName)
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: DiscoveryRules.sanitizeName(info.serviceName)
                 val os = txt["os"].orEmpty()
                 Log.i(
                     TAG,
-                    "discovery: resolved ${info.serviceName} at ${address?.hostAddress}:${info.port} id=$hostId",
+                    "discovery: resolved ${info.serviceName} at $hostAddress:${info.port} id=$hostId",
                 )
+                val key = DiscoveryRules.nsdKey(info.serviceName, hostAddress, info.port)
                 synchronized(lock) {
-                    candidates.remove("nsd:${info.serviceName}")
-                    if (address != null) {
-                        candidates["nsd:${info.serviceName}"] = Candidate(
-                            key = "nsd:${info.serviceName}",
+                    val known = candidates.containsKey(key)
+                    val nsdCount = candidates.values.count { it.serviceName != null }
+                    if (!known && nsdCount >= DiscoveryRules.MAX_NSD_CANDIDATES) {
+                        Log.i(TAG, "discovery: ignored ${info.serviceName}: too many candidates")
+                    } else {
+                        candidates[key] = Candidate(
+                            key = key,
                             transport = "wifi",
-                            address = address.hostAddress ?: return@synchronized,
+                            address = hostAddress,
                             port = info.port,
                             name = name,
                             os = os,
                             hostId = hostId,
                             serviceName = info.serviceName,
+                            resolvedAt = SystemClock.uptimeMillis(),
                         )
                         if (hostId != null) {
                             retryAt.remove(hostId)
@@ -1837,6 +1893,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         val out = HashMap<String, String>()
         try {
             for ((key, value) in info.attributes) {
+                if (value == null) continue
                 out[key.lowercase()] = String(value, Charsets.UTF_8)
             }
         } catch (_: Throwable) {

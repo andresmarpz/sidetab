@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The tablet identity (wrapped private key) and the paired-computer list must never leave this
+     device: a copy would let another device impersonate this tablet, and the Keystore wrap key
+     does not travel anyway. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="sidetab_identity.xml" />
+        <exclude domain="sharedpref" path="sidetab_hosts.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="sidetab_identity.xml" />
+        <exclude domain="sharedpref" path="sidetab_hosts.xml" />
+    </device-transfer>
+</data-extraction-rules>

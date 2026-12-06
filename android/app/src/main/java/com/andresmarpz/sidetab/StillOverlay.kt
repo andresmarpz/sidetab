@@ -237,6 +237,22 @@ class StillOverlay(context: Context) : View(context) {
     }
 
     private fun decode(still: StillRegion): Bitmap? {
+        // A tiny PNG can declare a huge size; check the header's size before BitmapFactory allocates it.
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        try {
+            BitmapFactory.decodeByteArray(still.png, 0, still.png.size, bounds)
+        } catch (t: Throwable) {
+            Log.w(TAG, "ignored STILL: the PNG header did not decode")
+            return null
+        }
+        if (bounds.outWidth != still.width || bounds.outHeight != still.height) {
+            Log.w(
+                TAG,
+                "ignored STILL: PNG declares ${bounds.outWidth}x${bounds.outHeight}, " +
+                    "expected ${still.width}x${still.height}",
+            )
+            return null
+        }
         // Not premultiplied, so the alpha channel never darkens the RGB values, and mutable so
         // the alpha can be forced to 255. The protocol says alpha is ignored.
         val options = BitmapFactory.Options().apply {

@@ -311,3 +311,31 @@ Findings:
   - One c2.qti.avc.decoder.low_latency per tile, each fed by its own input thread. Output threads run at URGENT_DISPLAY. KEY_LOW_LATENCY, PRIORITY 0, OPERATING_RATE and the qti low-latency and picture-order keys are set, with surface output to a SurfaceTexture.
   - The compositor swaps with interval 0 and presentation time "now", so it never waits for a vsync.
   - "hold" spans: release → BufferQueue → onFrameAvailable on the compose thread → updateTexImage → a full 2400x1600 draw → eglSwapBuffers. The display present after that (the next 120 Hz latch) is not in tabletUs.
+
+### Round 3 (2026-12-06): USB, 120 Hz, tablet stages, pipelined budget
+
+All runs are on USB (the tablet was plugged in) with the panel verified at 120 Hz before and after each workload. Glass is the SurfaceFlinger present fence.
+
+- **Tablet stages** for s2, p50 ms, from `adb logcat -s SidetabStages`:
+
+  | Stage | p50 ms |
+  |---|---|
+  | decode | 8.2–9.5 |
+  | releaseOutputBuffer | 1.1–1.4 |
+  | release → onFrameAvailable | 0.9 |
+  | updateTexImage | 0.5–0.7 |
+  | wait | 0.8 |
+  | draw | 1.6–2.7 |
+  | swap | 1.0–1.6 |
+  | release → swap (p95 8–9) | 4.9–6.6 |
+
+  - SurfaceFlinger measures release → scan-out at about 29 ms p50, so most of the time after the swap is the display pipeline.
+  - "hold" doubles under continuous video (8.5–9.2 ms) against drag (4.0 ms).
+- **Pipelined budget (b1e00b9).** Motion stays s2 on USB. s1's predicted latency is about 49 ms, past USB's LAT_MAX of 30 ms, and the s2 stage sits at the budget.
+- **Exact tile diff on whole-window claims: reverted.**
+  - It cost 3–9 ms per frame on ScreenCaptureKit surfaces, against 0.35 ms on fresh IOSurfaces. Likely first-touch mapping of each new surface.
+  - Drag glass p95 went 39.3 → 43.9 ms.
+  - Typing still didn't go native, for two reasons. First, native tile decoders go cold while the stream is scaled: the first native sets after a scaled stretch cost about 55 ms tablet time and poison the native cells. Second, the bench's typing line sits on the tile seam and scrolls once it's full, which changes 2–4 tiles per keystroke.
+- **The 120 Hz cap.** The app already asks for 120 Hz with `preferredDisplayModeId`. When `system peak_refresh_rate` is 60, the user-setting vote in DisplayModeDirector outranks the app's request.
+  - Android wrote the value back to 60 (`pkg:android`, `defaultSystemSet:true`) a few minutes after it was set to 120.
+  - It didn't recur over 15 minutes in the foreground, or after an app restart or a reinstall.

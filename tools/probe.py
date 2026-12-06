@@ -73,6 +73,8 @@ KEYFRAME_REQUEST = 0x05
 PING = 0x06
 PONG = 0x07
 ACTIVATE = 0x08
+PRESENTED = 0x09
+PRESENTED_ACK = 0x0A
 CLIENT_HELLO = 0x10
 PAIR_REQUEST = 0x11
 PAIR_CONFIRM = 0x12
@@ -86,6 +88,9 @@ HOST_PONG = 0x86
 BYE = 0x87
 HOST_PING = 0x88
 DEACTIVATED = 0x89
+TELEMETRY = 0x8A
+CURSOR_SHAPE = 0x8B
+CURSOR_POS = 0x8C
 HOST_HELLO = 0x90
 PAIR_RESULT = 0x91
 
@@ -662,6 +667,9 @@ def make_hello(name, w, h, modes_json, stills, active):
         hello["modes"] = json.loads(modes_json)
     if stills:
         hello["stills"] = ["png"]
+    # Like the current tablet: ask for the client-side cursor. A host that doesn't draw it
+    # (the Windows engine) must ignore the key and keep the pointer in the video.
+    hello["cursor"] = ["png"]
     return json.dumps(hello).encode("utf-8")
 
 
@@ -907,6 +915,8 @@ def main():
     ap.add_argument("--video-png", default=None, help="optional path to save un-composited video PNG")
     ap.add_argument("--stills", action="store_true", help='send "stills":["png"] in HELLO and validate/composite stills')
     ap.add_argument("--tap", default=None, help="x,y normalized: send a tap after 1s")
+    ap.add_argument("--no-acks", action="store_true",
+                    help="never send PRESENTED_ACK even when CONFIG has \"acks\": true (an older tablet)")
     ap.add_argument("--modes", default=None, help="JSON array used as HELLO modes")
     ap.add_argument("--keyframe-request-at", type=float, default=None,
                     help="send KEYFRAME_REQUEST (0x05) at N seconds and assert a full keyframe arrives within 500 ms")
@@ -955,6 +965,19 @@ def main():
     first_checked, rtts = False, []
     config = None
     configs_seen = 0
+    acks_on = False          # CONFIG "acks": true -> PRESENTED_ACK every shown set, like the tablet
+    acks_sent = 0
+    presented_sent = False   # one unsolicited PRESENTED: hosts must ignore it
+    cursor_msgs = 0
+
+    def ack(pts):
+        nonlocal acks_sent, presented_sent
+        if acks_on and not a.no_acks:
+            conn.send(PRESENTED_ACK, struct.pack(">Q", pts))
+            acks_sent += 1
+        if not presented_sent:
+            conn.send(PRESENTED, struct.pack(">QQQ6IBBBB", pts, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0))
+            presented_sent = True
     stream_w, stream_h = 0, 0
     tiles_x, tiles_y = 1, 1
     start = time.time()
@@ -1157,6 +1180,7 @@ def main():
             stream_h = int(config.get("heightPx", 0))
             tiles_x = int(config.get("tilesX", 1))
             tiles_y = int(config.get("tilesY", 1))
+            acks_on = bool(config.get("acks", False))
             reset_overlay(stream_w, stream_h)
             first_checked = False
             config_first_set_checked = False
@@ -1257,6 +1281,7 @@ def main():
                 continue
             pts, flags = struct.unpack(">QB", p[:9])
             data = p[9:]
+            ack(pts)
             if pending_dirty is not None:
                 d_pts, d_rects = pending_dirty
                 pending_dirty = None
@@ -1348,6 +1373,7 @@ def main():
             set_all_sps_pps = set_all_sps_pps and has_sps_pps
             set_indices.append(index)
             if len(set_indices) == popcount(mask):
+                ack(pts)
                 if first_still_at is None:
                     last_video_before_first_still = recv_time
                 close_set()
@@ -1364,6 +1390,8 @@ def main():
                 standby_pongs += 1
         elif t == HOST_PING:
             conn.send(PONG, p)
+        elif t in (CURSOR_SHAPE, CURSOR_POS, TELEMETRY):
+            cursor_msgs += 1
         elif t == DEACTIVATED:
             print("DEACTIVATED", p.decode("utf-8", "replace"), flush=True)
             is_currently_active = False
@@ -1378,6 +1406,8 @@ def main():
     if frames_write:
         frames_write.close()
     close_handles()
+    print("acks: config=%s sent=%d presented_sent=%s cursor/telemetry msgs=%d" % (
+        acks_on, acks_sent, presented_sent, cursor_msgs), flush=True)
     el = max(0.001, time.time() - (stream_start or start))
 
     if a.standby:

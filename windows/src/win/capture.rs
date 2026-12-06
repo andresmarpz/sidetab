@@ -884,21 +884,19 @@ pub fn read_frame_bgra_region(
     let stride = (bw * 4) as usize;
     let mut raw = vec![0u8; stride * bh as usize];
     unsafe {
-        if bx == 0 && by == 0 && bw == w && bh == h {
-            reader.context.CopyResource(&staging, &src);
-        } else {
-            let src_box = D3D11_BOX {
-                left: bx,
-                top: by,
-                front: 0,
-                right: bx + bw,
-                bottom: by + bh,
-                back: 1,
-            };
-            reader
-                .context
-                .CopySubresourceRegion(&staging, 0, 0, 0, 0, &src, 0, Some(&src_box));
-        }
+        // Always a boxed copy: the staging texture may be larger than this frame (it only grows),
+        // and CopyResource requires identical dimensions.
+        let src_box = D3D11_BOX {
+            left: bx,
+            top: by,
+            front: 0,
+            right: bx + bw,
+            bottom: by + bh,
+            back: 1,
+        };
+        reader
+            .context
+            .CopySubresourceRegion(&staging, 0, 0, 0, 0, &src, 0, Some(&src_box));
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         reader
             .context

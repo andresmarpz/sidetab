@@ -33,7 +33,7 @@ because:
 Add `windows/src/win/nvenc.rs` implementing `VideoEncoder` via direct runtime loading of
 `nvEncodeAPI64.dll` (shipped in `System32` with all NVIDIA display drivers):
 
-- **Zero build/packaging dependencies**: Loaded dynamically with `LoadLibraryW("nvEncodeAPI64.dll")`
+- **Zero build/packaging dependencies**: Loaded dynamically from System32 with `LoadLibraryExW("nvEncodeAPI64.dll", LOAD_LIBRARY_SEARCH_SYSTEM32)`
   and `GetProcAddress("NvEncodeAPICreateInstance")`. Struct layouts follow NVENC API v11.1 / v12.x
   (supported by driver 520+, verified on `610.88`). Cross-compiles with `cargo xwin` unchanged.
 - **Fallback chain**:
@@ -76,8 +76,13 @@ Add `windows/src/win/nvenc.rs` implementing `VideoEncoder` via direct runtime lo
   tiles + 1 hybrid scaled rung = 5 sessions). If a background app (OBS, ShadowPlay) exhausts
   sessions, `nvEncOpenEncodeSessionEx` fails with `NV_ENC_ERR_OUT_OF_MEMORY` /
   `NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY`, and Sidetab transparently falls back to `MfH264Encoder`.
-- **NVENC API version drift**: Query `NvEncodeAPIGetMaxSupportedVersion` at runtime and request
-  API v11.1 (`NVENCAPI_VERSION = (11) | (1 << 24)`), which NVIDIA maintains backward-compatible
-  across all R520–R610+ drivers.
+- **NVENC API version drift**: The encoder requests API v11.1 (`NVENCAPI_VERSION = (11) | (1 << 24)`),
+  which NVIDIA keeps backward-compatible on R470+ drivers. It does not call
+  `NvEncodeAPIGetMaxSupportedVersion`: an older driver fails `NvEncodeAPICreateInstance` or the session
+  open, and Sidetab falls back to the MFT.
+- **Hand-written struct layouts**: No SDK headers are vendored. Struct sizes, field offsets and the
+  function-list offsets in `nvenc.rs` are transcribed from `nvEncodeAPI.h` v11.1 (x86_64), so a change
+  of `NVENCAPI_VERSION` means re-checking every offset.
+- **DLL loading**: `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`, never the exe directory.
 - **Color accuracy on `NV_ENC_BUFFER_FORMAT_ARGB`**: Verify with `ffmpeg` decode + pixel delta
   check against lossless stills (max RGB delta ≤ 3/255, matching VideoProcessor BT.709 output).

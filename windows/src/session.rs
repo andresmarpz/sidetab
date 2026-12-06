@@ -18,7 +18,7 @@ use crate::stills::{
     dirty_payload, encode_pngs_from_bgra, still_payload, BlockMask, BlockRect, StillTracker,
 };
 use crate::tiles::{DirtyRect, TileGrid};
-use crate::wire::{self, msg, Hello, StreamMode};
+use crate::wire::{self, msg, Hello, PresentedAck, StreamMode};
 
 #[derive(Debug)]
 pub enum SessionNotification {
@@ -43,8 +43,9 @@ enum SessionCmd {
     WakeFrame,
     Reconfigure(Settings),
     KeyframeRequest,
+    ScaledKeyframeRequest,
     /// PRESENTED_ACK: the tablet showed the set with this pts (and everything before it).
-    PresentedAck(u64),
+    PresentedAck(PresentedAck),
     FrameEncoded {
         generation: u64,
         pts_micros: u64,
@@ -309,11 +310,16 @@ impl Session {
                 }
             }
             msg::KEYFRAME_REQUEST => {
-                let _ = self.cmd_tx.send(SessionCmd::KeyframeRequest);
+                let target = payload.first().copied().unwrap_or(0x03);
+                if target & 0x01 != 0 {
+                    let _ = self.cmd_tx.send(SessionCmd::KeyframeRequest);
+                } else if target & 0x02 != 0 {
+                    let _ = self.cmd_tx.send(SessionCmd::ScaledKeyframeRequest);
+                }
             }
             msg::PRESENTED_ACK => {
-                if let Some(pts) = wire::parse_presented_ack(payload) {
-                    let _ = self.cmd_tx.send(SessionCmd::PresentedAck(pts));
+                if let Some(ack) = wire::parse_presented_ack(payload) {
+                    let _ = self.cmd_tx.send(SessionCmd::PresentedAck(ack));
                 }
             }
             _ => {}
@@ -368,6 +374,7 @@ struct SessionWorker {
     still_gen: u64,
     stopped: bool,
     force_keyframe: bool,
+    scaled_needs_key: bool,
     has_sent_video_frame: bool,
 
     still_tracker: Option<StillTracker>,
@@ -465,6 +472,7 @@ impl SessionWorker {
             still_gen: 0,
             stopped: false,
             force_keyframe: true,
+            scaled_needs_key: false,
             has_sent_video_frame: false,
             still_tracker: None,
             pending_dirty_blocks: None,
@@ -607,7 +615,8 @@ impl SessionWorker {
                 self.force_keyframe = true;
                 self.send_immediate_keyframe_if_possible();
             }
-            SessionCmd::PresentedAck(pts) => self.record_ack(pts),
+            SessionCmd::ScaledKeyframeRequest => self.scaled_needs_key = true,
+            SessionCmd::PresentedAck(ack) => self.record_ack(ack),
             SessionCmd::FrameEncoded {
                 generation,
                 pts_micros,
@@ -806,7 +815,7 @@ impl SessionWorker {
         self.last_full_set_at = Instant::now();
 
         // Send CONFIG before any FRAME / TILE.
-        let cfg = wire::config_payload(&mode, fps, &self.host_name);
+        let cfg = wire::config_payload(&mode, fps, &self.host_name, None);
         self.client.send(msg::CONFIG, cfg);
 
         // Start capture thread.
@@ -1001,6 +1010,7 @@ impl SessionWorker {
 
         let heavy = new_settings.fps != old.fps
             || new_settings.prefer != old.prefer
+            || new_settings.dynamic_resolution != old.dynamic_resolution
             || (new_settings.bitrate_mbps - old.bitrate_mbps).abs() > 0.01;
         let scale_changed = (new_settings.scale - self.active_scale).abs() > 0.005;
         let position_changed = new_settings.position != old.position;
@@ -1574,9 +1584,9 @@ impl SessionWorker {
         self.unacked_sets.len() >= MAX_UNACKED_SETS
     }
 
-    fn record_ack(&mut self, pts: u64) {
+    fn record_ack(&mut self, ack: PresentedAck) {
         self.acks_seen = true;
-        self.unacked_sets.retain(|&(p, _)| p > pts);
+        self.unacked_sets.retain(|&(p, _)| p > ack.pts_micros);
         if self.deferred_frame_pending
             && !self.force_keyframe
             && self.congestion_retry_at.is_some()

@@ -16,6 +16,7 @@ pub enum ControlCommand {
         prefer: Option<String>,
         idle_refresh: Option<bool>,
         lossless: Option<bool>,
+        dynamic_resolution: Option<bool>,
     },
     Disconnect,
     Quit,
@@ -57,6 +58,7 @@ impl ControlCommand {
                     .map(ToString::to_string),
                 idle_refresh: obj.get("idleRefresh").and_then(Value::as_bool),
                 lossless: obj.get("lossless").and_then(Value::as_bool),
+                dynamic_resolution: obj.get("dynamicResolution").and_then(Value::as_bool),
             }),
             "disconnect" => Some(Self::Disconnect),
             "quit" => Some(Self::Quit),
@@ -164,7 +166,7 @@ mod tests {
     fn parses_v1_and_v2_commands() {
         assert_eq!(
             ControlCommand::parse(
-                r#"{"cmd":"configure","scale":1.5,"fps":120,"bitrateMbps":40,"position":"left","prefer":"smoothness","idleRefresh":false,"lossless":true}"#
+                r#"{"cmd":"configure","scale":1.5,"fps":120,"bitrateMbps":40,"position":"left","prefer":"smoothness","idleRefresh":false,"lossless":true,"dynamicResolution":false}"#
             ),
             Some(ControlCommand::Configure {
                 scale: Some(1.5),
@@ -174,6 +176,7 @@ mod tests {
                 prefer: Some("smoothness".into()),
                 idle_refresh: Some(false),
                 lossless: Some(true),
+                dynamic_resolution: Some(false),
             })
         );
         assert_eq!(

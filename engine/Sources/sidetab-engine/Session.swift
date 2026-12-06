@@ -267,6 +267,8 @@ final class Session {
     private var cursorTracker: CursorTracker?
     private var encoder: Encoder?
     private var tileEncoders: [Encoder] = []
+    private var scaledEncoders: [Encoder] = []
+    private var scalers: [Scaler] = []
     private var cutter: TileCutter?
     private var timer: DispatchSourceTimer?
     private var idleTimer: DispatchSourceTimer?
@@ -1015,6 +1017,10 @@ final class Session {
         encoder = nil
         tileEncoders.forEach { $0.invalidate() }
         tileEncoders = []
+        scaledEncoders.forEach { $0.invalidate() }
+        scaledEncoders = []
+        scalers.forEach { $0.invalidate() }
+        scalers = []
         cutter = nil
         pendingSets.removeAll()
         unackedSets.removeAll()
@@ -1034,6 +1040,51 @@ final class Session {
         }
         started = false
         forceKeyframe = true
+    }
+
+    func createScaledPath(_ plan: HybridPlan, generation: UInt64) -> Bool {
+        var encoders: [Encoder] = []
+        var scalers: [Scaler] = []
+        for (index, rung) in plan.rungs.enumerated() {
+            guard let encoder = Encoder(
+                width: rung.widthPx,
+                height: rung.heightPx,
+                fps: plan.fps,
+                bitrateMbps: settings.bitrateMbps,
+                queue: queue,
+                highQualityBitrateMbps: nil,
+                maxAllowedFrameQP: maxAllowedFrameQP
+            ), let scaler = Scaler(width: rung.widthPx, height: rung.heightPx) else {
+                log("scaled path: rung \(rung.widthPx)x\(rung.heightPx) could not be created")
+                break
+            }
+            encoder.onSample = { [weak self] data, keyframe, pts in
+                guard let self, !self.stopped, self.pipelineGeneration == generation else { return }
+                self.handleScaledOutput(rung: index, data: data, keyframe: keyframe, ptsMicros: pts)
+            }
+            encoder.onDrop = { [weak self] pts in
+                guard let self, !self.stopped, self.pipelineGeneration == generation else { return }
+                self.handleScaledDrop(rung: index, ptsMicros: pts)
+            }
+            encoder.onError = { [weak self] message in
+                guard let self, !self.stopped, self.pipelineGeneration == generation else { return }
+                self.logMessage("scaled rung \(index) encoder: \(message)")
+            }
+            encoders.append(encoder)
+            scalers.append(scaler)
+        }
+        guard !encoders.isEmpty else { return false }
+        scaledEncoders = encoders
+        self.scalers = scalers
+        return true
+    }
+
+    private func handleScaledOutput(rung: Int, data: Data, keyframe: Bool, ptsMicros: UInt64) {
+        guard !stopped else { return }
+    }
+
+    private func handleScaledDrop(rung: Int, ptsMicros: UInt64) {
+        guard !stopped else { return }
     }
 
     private func sendConfig() {

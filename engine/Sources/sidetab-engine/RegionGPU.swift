@@ -286,12 +286,19 @@ final class RegionGPU {
     /// the canvas or `current[p] != reference[p - shift]`. Segments outside `area` stay 0.
     func shiftMismatch(_ surface: IOSurface, shift: (dx: Int, dy: Int), area: PixelRect) -> SegmentMask {
         var result = SegmentMask(blocksX: blocksX, height: height, widthPx: width)
-        guard area.width > 0, area.height > 0, let source = sourceTexture(surface),
-              let commandBuffer = queue.makeCommandBuffer(),
-              let blit = commandBuffer.makeBlitCommandEncoder() else { return result }
+        guard area.width > 0, area.height > 0 else { return result }
+        // A failure here must not read as "nothing mismatched": that would copy unverified pixels.
+        guard let source = sourceTexture(surface), let commandBuffer = queue.makeCommandBuffer(),
+              let blit = commandBuffer.makeBlitCommandEncoder() else {
+            result.setAll()
+            return result
+        }
         blit.fill(buffer: segmentBits, range: 0..<segmentBitsLength, value: 0)
         blit.endEncoding()
-        guard let encoder = commandBuffer.makeComputeCommandEncoder() else { return result }
+        guard let encoder = commandBuffer.makeComputeCommandEncoder() else {
+            result.setAll()
+            return result
+        }
         encoder.setComputePipelineState(shiftMismatchPipeline)
         encoder.setTexture(source, index: 0)
         encoder.setTexture(reference, index: 1)

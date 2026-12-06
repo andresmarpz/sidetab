@@ -37,15 +37,26 @@ public class SidetabWorkload : Form {
         ShowInTaskbar = false;
         if (mode == "scroll") Bounds = s; else Bounds = new Rectangle(s.X + 50, s.Y + 50, 900, 650);
     }
-    protected override void OnPaint(PaintEventArgs e) {
-        var g = e.Graphics;
-        g.Clear(Color.White);
-        int lineH = 34, off = (frame * 9) % lineH;
-        for (int i = -1; i * lineH < ClientSize.Height + lineH; i++) {
-            int n = i + frame * 9 / lineH;
-            g.DrawString("line " + n + "  The quick brown fox jumps over the lazy dog 0123456789",
-                font, (n % 3 == 0) ? Brushes.DarkRed : Brushes.Black, 10, i * lineH - off);
+    Bitmap page;
+    void BuildPage() {
+        // Pre-render a tall page once; each frame only blits it at a new offset (cheap enough
+        // for 60 Hz at 2400x1600, unlike re-drawing the text every frame).
+        int w = Math.Max(ClientSize.Width, 1), h = ClientSize.Height * 2;
+        page = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+        using (var g = Graphics.FromImage(page)) {
+            g.Clear(Color.White);
+            for (int i = 0; i * 34 < h; i++)
+                g.DrawString("line " + i + "  The quick brown fox jumps over the lazy dog 0123456789",
+                    font, (i % 3 == 0) ? Brushes.DarkRed : Brushes.Black, 10, i * 34);
         }
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        if (page == null || page.Width < ClientSize.Width) BuildPage();
+        var g = e.Graphics;
+        g.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;
+        int off = (frame * 9) % (page.Height / 2);
+        g.DrawImageUnscaled(page, 0, -off);
+        g.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceOver;
         int bx = (int)((Math.Sin(frame / 30.0) * 0.45 + 0.5) * (ClientSize.Width - 160));
         g.FillRectangle(Brushes.RoyalBlue, bx, ClientSize.Height / 2 - 80, 160, 160);
     }

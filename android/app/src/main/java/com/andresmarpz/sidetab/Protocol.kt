@@ -39,6 +39,10 @@ object Protocol {
     const val PAIR_RESULT = 0x91
     const val HOST_CONFIRM = 0x92
 
+    /** KEYFRAME_REQUEST target bits: the native stream and the scaled stream. */
+    const val KEYFRAME_TARGET_NATIVE = 0x01
+    const val KEYFRAME_TARGET_SCALED = 0x02
+
     const val PRESENTED_FLAG_INCOMPLETE = 0x01
     const val PRESENTED_FLAG_KEYFRAME = 0x02
     const val PRESENTED_FLAG_CLOCK_SYNC = 0x04
@@ -280,6 +284,10 @@ object Protocol {
     /** Asks for a keyframe of the streams named by [target]: bit 0 native, bit 1 scaled. */
     fun keyframeRequest(target: Int): Message =
         Message(KEYFRAME_REQUEST, byteArrayOf((target and 0xFF).toByte()))
+
+    /** The KEYFRAME_REQUEST target mask for the streams that are waiting for a keyframe. */
+    fun keyframeTargets(native: Boolean, scaled: Boolean): Int =
+        (if (native) KEYFRAME_TARGET_NATIVE else 0) or (if (scaled) KEYFRAME_TARGET_SCALED else 0)
 
     fun presentedAck(ptsUs: Long): Message = frame(PRESENTED_ACK, 8) { it.putLong(ptsUs) }
 

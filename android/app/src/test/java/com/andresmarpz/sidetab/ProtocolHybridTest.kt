@@ -18,6 +18,14 @@ class ProtocolHybridTest {
     }
 
     @Test
+    fun `keyframe targets name only the stream that waits`() {
+        assertEquals(0, Protocol.keyframeTargets(native = false, scaled = false))
+        assertEquals(0x01, Protocol.keyframeTargets(native = true, scaled = false))
+        assertEquals(0x02, Protocol.keyframeTargets(native = false, scaled = true))
+        assertEquals(0x03, Protocol.keyframeTargets(native = true, scaled = true))
+    }
+
+    @Test
     fun `hello offers the hybrid rungs only when hybrid is allowed`() {
         val profile = DecoderProfile(
             name = "decoder",

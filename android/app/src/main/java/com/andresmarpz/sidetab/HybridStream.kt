@@ -44,7 +44,7 @@ class HybridStream(
             decoderName = profile?.name,
             vendorKeys = profile?.vendorKeys == true,
             onTilingFailed = onTilingFailed,
-            requestKeyframe = { requestKeyframe(TARGET_NATIVE) },
+            requestKeyframe = { requestKeyframe(Protocol.KEYFRAME_TARGET_NATIVE) },
             onPresented = onPresented,
             onPresentedReport = onPresentedReport,
             compositor = compositor,
@@ -62,7 +62,7 @@ class HybridStream(
                 },
             ).apply { this.compositor = compositor },
             logStats = false,
-            requestKeyframe = { requestKeyframe(TARGET_NATIVE) },
+            requestKeyframe = { requestKeyframe(Protocol.KEYFRAME_TARGET_NATIVE) },
         )
     }
 
@@ -81,7 +81,7 @@ class HybridStream(
                 },
             ),
             logStats = false,
-            requestKeyframe = { requestKeyframe(TARGET_SCALED) },
+            requestKeyframe = { requestKeyframe(Protocol.KEYFRAME_TARGET_SCALED) },
             adaptiveMaxWidth = rung.widthPx,
             adaptiveMaxHeight = rung.heightPx,
         )
@@ -224,6 +224,12 @@ class HybridStream(
     override val needsKeyframe: Boolean
         get() = native?.needsKeyframe == true || scaled?.needsKeyframe == true
 
+    override val keyframeTargets: Int
+        get() = Protocol.keyframeTargets(
+            native = native?.needsKeyframe == true,
+            scaled = scaled?.needsKeyframe == true,
+        )
+
     override val averageDecodeMs: Double
         get() {
             val samples = listOfNotNull(native, scaled)
@@ -280,10 +286,6 @@ class HybridStream(
     )
 
     private companion object {
-        /** KEYFRAME_REQUEST target bits: the native stream and the scaled stream. */
-        const val TARGET_NATIVE = 0x01
-        const val TARGET_SCALED = 0x02
-
         const val FEED_QUEUE_CAPACITY = 4
         const val FEED_OFFER_MS = 100L
         const val FEED_JOIN_MS = 300L

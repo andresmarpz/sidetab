@@ -6,9 +6,10 @@ own branch with its own acceptance.
 
 | Spec | Stages | Gate |
 |---|---|---|
-| [01 Lossless regions](01-lossless-regions.md) | 1A UI regions, 1B video classification, 1C scroll COPY (sketch), 1W Windows port (later) | Tablet run A (on-device decode and upload timing) refines the numbers. Implementation can start now. |
-| [02 Front-buffered present](02-front-buffer.md) | One stage; optional 2b scan-line avoidance | Tablet run B before the default turns on; run C (240 fps filming, with the user) for the tearing review |
-| [03 120 Hz virtual display](03-virtual-display-120hz.md) | One stage | Run D before the default turns on; depends on 01 |
+| [01 Lossless regions](01-lossless-regions.md) | 1A UI regions (landed, measured), 1B video classification, 1W Windows port (later) | 1A met on the tablet (`research/results/stage1a-device.md`) |
+| [02 Front-buffered present](02-front-buffer.md) | One stage, default off; optional 2b scan-line avoidance | Duplication test §8.1 and production bench; run C (240 fps filming, with the user) before the default turns on |
+| [03 120 Hz display, adaptive capture](03-virtual-display-120hz.md) | One stage behind `highRefresh` | Bench §7 before the default turns on; depends on 01 |
+| [04 Region COPY](04-region-copy.md) | 01's stage 1C: scroll and move detection | Bench §10 on USB and Wi-Fi |
 
 Rules for every stage:
 

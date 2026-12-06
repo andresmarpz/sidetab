@@ -778,7 +778,7 @@ Acceptance:
   - typing glass p50 ≤ 25 ms.
 - All stage 1A acceptance numbers still hold.
 
-### Stage 1C: scroll COPY (separate message; spec to be detailed after 1B is measured)
+### Stage 1C: scroll COPY (now specified in `docs/specs/04-region-copy.md`; the sketch below is superseded)
 
 Sketch, for planning:
 

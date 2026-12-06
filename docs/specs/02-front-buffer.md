@@ -1,13 +1,24 @@
 # Spec 02: front-buffered present (negotiated, reversible)
 
-Status: **run B done; still gated.** Neon round 4: front buffer works on the device
-(config 0x3085), but a partial redraw duplicated text into tile 2, a full-frame `glFinish` costs
-12.4 ms and per-frame SF fences stop. Upload cost (2026-12-06,
-`research/results/stage1a-device.md`): a 3.5 ms floor per synced `glTexSubImage2D`, 8.7 ms
-for 2400x1600 direct, PBO slower. The duplication under the offscreen-FBO design is not
-retested. Was: gated on tablet run B (present-lab, `research/present-lab/`). Implement it behind
-the switch now; only flip the default after the acceptance in §8. Basis: architecture review
-§2.3.
+Status: **ready for implementation behind the negotiated switch, default OFF** (2026-12-06).
+Branch: `front-buffer` off `regions`. Basis: architecture review §2.3.
+
+What run B and Neon's round 4 established on the TCL (Adreno 613):
+
+- Front buffer works: `EGL_SINGLE_BUFFER` is granted (config 0x3085), one gralloc buffer, and
+  the SurfaceView stays a DEVICE layer. Queue mode's swap → present is 15.7–17.9 ms.
+- Neon reverted it because (1) a partial redraw (one tile) in single-buffer mode on the
+  `RGBX_8888_UBWC` buffer **duplicated typing text into tile 2** in `screencap`; (2) a
+  full-frame `glFinish` cost 12.4 ms; (3) tearing cannot be checked over adb; (4) SF stops
+  logging per-frame fences (`dumpsys SurfaceFlinger --latency` shows `frame=1`).
+- Upload/draw cost (present-lab `mode=upload`): fullscreen textured draw 4.5/5.0 ms p50/p95
+  including a ~3.5 ms sync floor; synced `glTexSubImage2D` 2400×1600 8.7 ms.
+
+How this design answers each: (1) all composition is offscreen and the front buffer only
+gets whole damaged rects, *and* a `full` copy mode exists as a fallback; the duplication test
+in §8.1 decides between them on the device; (2) never `glFinish`: completion is a fence on a
+waiter thread (§5.3); (3) run C (filming) stays a later gate for the default; (4) the bench
+uses PRESENTED's GPU-done time for front frames (§7).
 
 ## 1. Why
 
@@ -184,6 +195,20 @@ When `frontActive` (and, for simplicity, also when merely requested):
     queue).
 - Clear `damage` after the copy.
 
+**Copy modes.** `frontCopy = "damage"` (default) copies the merged damage rects as above.
+`frontCopy = "full"` copies the whole canvas every draw (one quad, no scissor). `full`
+exists because Neon's duplication appeared with partial writes into the UBWC scan-out
+buffer; if §8.1 shows duplication in `damage` mode and not in `full` mode, `full` becomes
+the front default. Selected by the debug extra `--es frontcopy full|damage` and a pref
+`frontCopy`; reported in the overlay and in the HELLO-time log line. The host does not know
+or care.
+
+**Buffer format.** The app cannot see the gralloc format, so it logs the `SurfaceHolder`
+format and the EGL config id when front becomes active. The §8.1 script records the SF layer's buffer
+format (`dumpsys SurfaceFlinger | grep -A20 SurfaceView`) next to each result, so a later
+attempt to avoid UBWC (e.g. `holder.setFormat(PixelFormat.RGBA_8888)` or a CPU-usage flag)
+can be compared. Do not change the format in this stage unless §8.1 fails in both modes.
+
 **Why not draw directly into the front buffer.** `drawBase` covers the whole screen with the
 blurrier video picture before `drawStill` puts exact pixels back. Drawn into the scan-out
 buffer, the scan line could catch that intermediate state: a visible flash of blur. The FBO
@@ -265,7 +290,50 @@ No other host change: the host does not care how the tablet presents.
 
 ## 8. Acceptance
 
-### Run B (present-lab, before turning the default on)
+### 8.1 Duplication test (Neon's scenario, on the device, `tools/frontdup_test.py`)
+
+A deterministic on-device self-test plus a host script. It needs the tablet, so it runs when
+the orchestrator hands it back; the implementation lands now.
+
+**Tablet:** `MainActivity` debug extra `--es selftest frontdup` (also accepts
+`--es frontcopy …` and `--ez front true|false`). It does not connect to any host. It builds
+a `CanvasCompositor` on its SurfaceView in the regions configuration (canvas = the display
+size the app would use, 2×2 tile geometry for reference only) and feeds it synthetic
+REGIONs through the normal `submitRegion` path with the `raw` codec:
+
+1. step 0: a refresh REGION of a uniform background `#202428`;
+2. steps 1–12 ("typing"): each a 64×64 block in the **top-left quadrant** (tile 0), moving
+   right one block per step along row 2 then row 3, containing a glyph pattern: background
+   with three solid bars in `#E8E8E8` at fixed offsets that depend on the step number
+   (`bars(step)` defined identically in the app and the script);
+3. step 13: one block in the bottom-right quadrant (tile 3), to prove non-tile-0 writes work.
+
+After each step's GPU fence (front) or swap (queue) plus 100 ms, it logs
+`FRONTDUP step=<n> ready front=<bool> copy=<mode> buffer=0x<renderBuffer>` with tag
+`SidetabSelfTest`, then holds the picture for 1.5 s before the next step (the script takes
+its screencap inside that window). At the end it logs `FRONTDUP done` and finishes the
+activity.
+
+**Host script** `tools/frontdup_test.py --serial <s> [--modes queue,damage,full]`:
+
+- for each mode: `adb shell am start -n com.andresmarpz.sidetab/.MainActivity --es selftest
+  frontdup …`, follow `adb logcat -s SidetabSelfTest`, and on each `ready` line run
+  `adb exec-out screencap -p` and keep the PNG in a temp dir;
+- rotate/scale the screencap to canvas orientation if needed (it may be portrait 1600×2400);
+- build the expected canvas from the same `bars(step)` definition and compare: every 64×64
+  block outside the blocks written so far must equal the background (max channel diff ≤ 2
+  over ≥ 99.9% of its pixels); written blocks must match their glyphs (MAE ≤ 1%);
+- report per mode: PASS, or FAIL with the first step and the blocks where unexpected glyph
+  pixels appeared ("duplication") or expected ones are missing;
+- also save `dumpsys SurfaceFlinger` output once per mode (layer composition type and
+  buffer format) beside the report;
+- never installs, uninstalls or clears anything.
+
+Acceptance for this stage: the script runs end to end in `queue` mode (sanity; must PASS)
+and reports both front modes. Turning front on by default requires PASS in the chosen copy
+mode plus §8.2–8.3.
+
+### 8.2 Run B (done)
 
 Run B uses the separate package `com.andresmarpz.sidetab.presentlab`; uninstall only that
 package afterwards.
@@ -277,10 +345,11 @@ package afterwards.
 - `mode=upload`: full-screen 2400×1600 textured draw p95 ≤ 1.5 ms. This bounds the copy pass
   and the tear window.
 
-If any of these fail, the spec stops at the negotiated switch with the default false, and the
-review records why.
+Results: render buffer SINGLE granted, layer DEVICE (Neon round 4). The 1.5 ms fullscreen
+draw bound was not met as measured (4.5 ms p50 including the ~3.5 ms sync floor of the
+measurement); the `FRONT_GPU` stage in production (§5.3) is the real bound.
 
-### Production (USB, 120 Hz, back to back front on/off via `frontBuffer`)
+### 8.3 Production (USB, 120 Hz, back to back front on/off via `frontBuffer`)
 
 - `sidetab-bench -w typing -d 30 --crispness` (with spec 01 regions on): `glass*` p50 ≤ the
   queue-mode glass p50 − 8 ms, and crispness unchanged (MAE within ±0.01%).
@@ -298,6 +367,9 @@ review records why.
 
 ## 9. Tests
 
+- **Host script self-check:** `python3 tools/frontdup_test.py --self-check` compares two
+  synthetic images (one clean, one with a duplicated glyph) without a device and must report
+  PASS/FAIL correctly.
 - **JVM:**
   - `ProtocolFrontTest`: HELLO includes `present` only when the probe passed and SDK ≥ 29; a
     CONFIG with `present:"front"` that wasn't offered is rejected; a missing key means queue.

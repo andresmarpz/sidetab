@@ -1,123 +1,188 @@
-# Spec 03: 120 Hz virtual display and capture
+# Spec 03: 120 Hz virtual display with adaptive capture rate
 
-Status: **run D done (2026-12-06, `research/results/stage1a-device.md`).** macOS
-accepts 1200x800 @ 120 Hz. Display and capture at 120 save 7–9 ms of typing input glass
-(regions on: 51.0/59.6 → 42.3/53.1 ms), but motion at 120 fps overloads the tablet: hybrid
-drag goes 56.7 → 73.9 ms, regions drag 40.6 → 48.2 ms p50. Capture must drop to 60 fps
-during motion. Debug knobs: `SIDETAB_DISPLAY_HZ`, `SIDETAB_CAPTURE_FPS`. Was: gated on
-tablet run D. Implement it behind the setting; flip the default after the
-acceptance in §7. Depends on spec 01 for the main gain: with regions, capture and region
-updates run at 120 Hz while H.264 video stays at its rung rate. Basis: architecture review
-budget, first row.
+Status: **reworked after run D (2026-12-06), ready for implementation.** Branch:
+`adaptive-capture` off `regions`. Stays behind the `highRefresh` setting (default false)
+until benched.
+
+Run D (`research/results/stage1a-device.md`): macOS accepts a 1200×800 @ 120 Hz virtual
+display. Display and capture at 120 save 7–9 ms of typing input glass (regions on: 51.0/59.6
+→ 42.3/53.1 ms). Motion at 120 fps overloads the tablet: regions drag p50 40.6 → 48.2 ms
+with 1147 tabletBehind skips; hybrid drag 56.7 → 73.9 ms. So: 120 while updates are small,
+60 while things move.
 
 ## 1. Why
 
-The Mac composites the virtual display at its refresh rate. A UI change waits on average half a
-frame for the composite, then up to one frame for SCK delivery (`capLag`). At 60 Hz this stage
-is ~8.3 ms p50; at 120 Hz it is ~4.2 ms.
+The Mac composites the virtual display at its refresh rate. A UI change waits on average half
+a frame for the composite, then up to one frame for SCK delivery. At 60 Hz this is ~8 ms p50,
+at 120 Hz ~4 ms, plus the region path is fast enough for small updates at 120/s. Large or
+continuous updates (drag, video, scroll) cost the tablet a decode + upload each; at 120/s the
+tablet falls behind and latency grows.
 
-Today, the display's refresh equals `streamFps` (`VirtualDisplay(fps: streamFps)`), and
-`streamFps` is capped by what the tablet can *decode* (hybrid rung `maxFps` 60). The
-compositor rate is therefore tied to the decoder, which spec 01 makes unnecessary for UI.
-
-## 2. Model: three rates
+## 2. Rates
 
 | Name | Meaning | Value |
 |---|---|---|
-| `displayHz` | `CGVirtualDisplayMode.refreshRate` and the SCK capture rate | 120 when §3 allows it, else `streamFps` |
-| `streamFps` | H.264 frame rate (encoder `ExpectedFrameRate`, CONFIG `fps`) | unchanged: `min(settings.fps, rung/mode maxFps)` |
-| region rate | REGION updates | up to `displayHz`, gated by ACK pacing (spec 01) |
+| `displayHz` | `CGVirtualDisplayMode.refreshRate` and the SCK capture rate | 120 when §3 holds, else `streamFps` |
+| process rate | captures the region path actually processes | `displayHz` in **fast** mode, 60 in **slow** mode (§4) |
+| `streamFps` | H.264 rate (encoder, CONFIG `fps`) | unchanged |
+
+The display and SCK stay at 120 the whole session. Switching the virtual display's mode or
+reconfiguring SCK (`updateConfiguration`) is asynchronous and can drop frames, so the rate
+change is done in software: in slow mode the session skips captures to at most 60/s. A
+skipped capture commits nothing, so the next processed one still diffs against the reference
+and carries the change (spec 01 §4.3 correctness rule).
 
 ## 3. Enable condition
 
-The host uses `displayHz = 120` iff all of these hold:
+`displayHz = 120` iff all hold:
 
-- `settings.highRefresh == true` (new setting, **default false** until run D passes, then
-  true);
+- `settings.highRefresh == true` (new, **default false**);
+- regions are active (spec 01). Without regions, 120 Hz capture only feeds frames the 60 fps
+  decoders cannot take (run D), so it is never used there;
 - `hello.maxFps >= 120`;
-- `settings.fps >= 60`. A user who picked 30 fps wants low power, so keep the display at
-  `streamFps`.
-- **either** regions are active (spec 01), **or** the classic/hybrid path's own `streamFps` is
-  already 120. On the hybrid path without regions, 120 Hz capture only produces frames the
-  60 fps decoders can't take, so it is not used there.
+- `settings.fps >= 60`;
+- `highRefreshRefused` is false for this session (§5.3).
 
-Otherwise `displayHz = streamFps`, which is exactly today's behaviour.
+Otherwise `displayHz = streamFps` (today's behaviour). The `SIDETAB_DISPLAY_HZ` and
+`SIDETAB_CAPTURE_FPS` env knobs keep overriding both for experiments; when either is set the
+governor (§4) is off (always process), so run D stays reproducible.
 
-## 4. Host changes
+Pure function for tests:
+`func displayHz(highRefresh: Bool, regionsActive: Bool, helloMaxFps: Int, settingsFps: Int,
+refused: Bool, streamFps: Int) -> Int`.
 
-| File | Change |
-|---|---|
-| `Session.swift` | New `private(set) var displayHz: Int`, computed in `startPipeline` after the plan/mode selection. Pass `displayHz` (not `streamFps`) to `VirtualDisplay(fps:)` and `Capture(fps:)`. Encoders keep `streamFps`. |
-| `Session.swift` | **Video pacer** for the region path. `handleScaledFrame` (called from `handleRegionFrame` with V) refuses to submit when `now - lastScaledSubmitUs < 0.9 / streamFps`, returning false. Spec 01 then calls `regionGPU.invalidate(blocks: V)`, so V is retried on the next capture. No reference drift, at most one capture period of extra delay for video regions. |
-| `Session.swift` | Telemetry `hello` line adds `"displayHz":…`. Log line: `streaming … video \(streamFps) fps, display \(displayHz) Hz`. |
-| `VirtualDisplay.swift` | Nothing in creation (`refreshRate: Double(fps)` already). Add `refreshRate` to `DisplayModeInfo` from `CGDisplayModeGetRefreshRate(mode)`. |
-| `Session.swift` (`startPipeline`, after `waitForActive`) | Verify: if `display.currentMode()?.refreshRate` is not within 1 Hz of `displayHz`, log `virtual display refused 120 Hz (got X)`. Rebuild once with `displayHz = streamFps` (`highRefreshRefused = true` for the session), so there is no retry loop. |
-| `Capture.swift` | Nothing: `minimumFrameInterval = 10/(fps*11)` gives 1/132 s at 120. Keep it. |
-| `Control.swift`, `main.swift` | `configure.highRefresh: Bool`; `--high-refresh` / `--no-high-refresh`. |
-| `app/src/settings.rs`, `app/src/view.rs` | Persisted `high_refresh: bool` (default per §3), Advanced toggle "120 Hz display (when supported)". Add a migration test. |
-| `docs/protocol.md` | Document the `configure` field and the `displayHz` telemetry. The wire protocol is unchanged: CONFIG `fps` stays the video rate, and the tablet's panel-mode choice is already 120 Hz for a 60 fps stream (`MainActivity.pickDisplayMode`). |
+## 4. Rate governor (pure; Python reference + vectors)
 
-**Cursor.** No change. The cursor tracker (`Cursor.swift`) already polls on its own timer, at
-an interval well under one 120 Hz frame, independent of `streamFps`.
+```swift
+struct RateGovernorConfig {
+    var slowHz = 60
+    var exitUs: Int64 = 250_000     // quiet time before going back to fast
+    var marginUs: Int64 = 2_000     // slow-mode spacing = 1e6/slowHz − marginUs
+    var motionBlocks: Int           // 7% of the canvas's blocks (66 of 950 on the TCL)
+}
+enum RateMode { case fast, slow }
+enum Admit: Equatable { case process; case deferUntil(Int64) }
+final class RateGovernor {
+    init(config: RateGovernorConfig)
+    private(set) var mode: RateMode          // starts fast
+    /// Called for every capture with its display time.
+    func admit(frameUs: Int64) -> Admit
+    /// Called after a capture was processed (including ones with no change).
+    /// Returns the new mode when it changed.
+    func didProcess(frameUs: Int64, motion: Bool) -> RateMode?
+    func reset()                             // fast, no history
+}
+```
 
-**MotionPolicy / classic paths.** They are unaffected, because §3 never raises `displayHz`
-above `streamFps` for them unless `streamFps` itself is 120.
+Semantics:
 
-## 5. Edge cases
+- `admit`: fast → `.process`. Slow → `.process` if `frameUs − lastProcessedUs >=
+  1e6/slowHz − marginUs`, else `.deferUntil(lastProcessedUs + 1e6/slowHz − marginUs)`.
+- `didProcess`: `lastProcessedUs = frameUs`. If `motion`: `lastMotionUs = frameUs`; fast →
+  slow (return `.slow`). Else if slow and `frameUs − lastMotionUs >= exitUs` → fast (return
+  `.fast`).
+- Entering slow is immediate (protects the tablet on the first motion frame); leaving needs
+  250 ms of quiet, which bounds flapping to ≤ 4 round trips per second.
 
-1. **macOS rejects 120 Hz for a virtual display.** `apply(settings)` fails, or the mode reports
-   60. Fall back per §4, once per session. Run D determines which happens on the M5/macOS
-   version in use.
-2. **The display reports 120 but SCK delivers ~60.** Visible in flight (capture interval
-   p50). Accept the session but log `capture at X fps on a 120 Hz display`. The §7 acceptance
-   fails, so the default stays false.
-3. **ProMotion / VRR interplay.** The virtual display's mode is fixed rate. Nothing to do; note
-   it in the log.
-4. **Wi-Fi.** Region bytes per second roughly double for continuous changes (drag), so the
-   spec 01 budget per update stays the same but per-second load rises. ACK pacing
-   (`maxUnackedSingle`) bounds it. If Wi-Fi drag acceptance fails, gate §3 on
-   `transport == usb` and document it.
-5. **Power.** WindowServer composites the virtual display at 120 Hz only while content
-   changes; idle cost is unchanged. Record Mac CPU (`top -l` samples of WindowServer and
-   sidetab-engine) in the bench notes for drag at 60 vs 120.
-6. **Mode changes and reconfigures.** `pollDisplayMode` and the pipeline rebuild recompute
-   `displayHz`.
+**Motion** for a processed capture (computed in `handleRegionFrame`):
 
-## 6. Run D (approved; runs when the orchestrator releases the tablet and the Mac display)
+- `hotNew` or `sticky` non-empty, or
+- `decision.video` non-empty, or
+- `changed.count >= motionBlocks`, or
+- the REGION carries copies (spec 04, if merged; leave a hook if not).
 
-1. `sidetab-engine` with `--high-refresh` (or a debug build that hardcodes 120 for the virtual
-   display) on the current branch. With the hybrid path (no regions yet), stream at 60 so the
-   tablet side is unchanged.
-2. Check:
-   - `system_profiler SPDisplaysDataType | grep -A3 Sidetab` lists 120 Hz;
-   - the engine log line from §4 (`currentMode().refreshRate`);
-   - flight `cap` line: capture interval p50 ≈ 8.3 ms with the bench `drag` workload running;
-   - `capLag` p50 (flight summary).
-3. `sidetab-bench -w drag -d 30` and `-w typing -d 30`, 60 vs 120 back to back. Record glass
-   p50/p95. Expected: −3 to −4 ms p50 on frames that are sent, even though video fps stays 60
-   (the newest composite is fresher).
-4. Results go to `research/results/run-d-120hz.md`, and the go/no-go goes to this spec's
-   status line.
+Typing (2–26 cold blocks), caret blink and small UI changes are not motion.
 
-## 7. Acceptance (production, with spec 01 regions on; USB; tablet panel 120 Hz)
+`tools/region_planner.py` gets a `RateGovernor` class with these exact semantics, and
+`tools/gen_region_vectors.py` emits `rate[]` cases (script of `admit`/`didProcess` calls with
+expected results) and `displayHz[]` cases (every row of §3). Cover: typing stays fast; a drag
+enters slow on its first frame and admits ≥ 14 ms apart; exit after exactly 250 ms of quiet
+(249,999 stays slow); defer deadline; a motion frame during the exit wait restarts it.
 
-- `highRefresh` true vs false, back to back:
-  - `-w typing -d 30`: glass p50 ≤ the 60 Hz p50 − 3 ms; ≥ 95% of frames `rep r`.
-  - `-w drag -d 30`: region updates ≥ 100/s while dragging a text window (flight summary,
-    `rep r` rate); glass p95 ≤ the 60 Hz p95.
-  - `-w youtube -d 40`: video fps ≥ 60 Hz-run − 1. The pacer holds video at `streamFps`, and
-    no frame is double-sent.
-  - Capture interval p50 8.0–8.7 ms during drag.
-- The fallback path is exercised once (forced with a debug env var
-  `SIDETAB_FORCE_DISPLAY_HZ=144`, which macOS should refuse or round): the session falls back
-  to 60 Hz and keeps streaming.
+## 5. Host changes
+
+### 5.1 Session
+
+- `displayHz` computed per §3 in `startPipeline` (replace today's debug-only assignment);
+  pass it to `VirtualDisplay(fps:)` and `startCapture` (capture fps = `displayHz`, or the env
+  override).
+- `rateGovernor: RateGovernor?`, non-nil iff `displayHz > 60` and no env override. Reset on
+  pipeline start, refresh and reconfigure.
+- `handleRegionFrame`: after updating `lastBuffer`/`lastPTS`/… and **before** the skip
+  checks, `admit(frameUs)` with the frame's display time:
+  - `.process`: continue.
+  - `.deferUntil(t)`: store the frame as `deferredRegionFrame`, arm a one-shot
+    `DispatchSourceTimer` on the session queue for `t` (re-arm if already armed), count
+    `decimated += 1`, return. When it fires: if `deferredRegionFrame` is still the newest
+    frame and nothing was processed since, process it (bypassing `admit`). A newer frame
+    replaces the stored one and is admitted itself. This guarantees the last change before
+    the screen goes quiet is always processed.
+  - Call `didProcess(frameUs, motion)` on every path after admission except the skip path
+    (`tabletBehind`/`pendingSets`/backlog skips are not processed; the next capture is
+    admitted again). The "no change" early return counts as processed with `motion = false`.
+- **Video pacer:** when regions run, `handleScaledFrame` refuses (returns false) when
+  `now − lastScaledSubmitUs < 0.9 × 1e6/streamFps`; spec 01 then calls
+  `regionGPU.invalidate(blocks: V)` so V is re-sent with the next processed capture. Pure
+  helper `shouldSubmitVideo(nowUs:lastUs:streamFps:)`.
+- After `waitForActive`, verify the mode: if `currentMode()?.refreshRate` is not within 1 Hz
+  of `displayHz`, log `virtual display refused \(displayHz) Hz (got X)`, set
+  `highRefreshRefused = true` and rebuild once with `displayHz = streamFps`.
+- Log line: `display \(displayHz) Hz, capture \(captureFps) fps, video \(streamFps) fps,
+  adaptive \(rateGovernor != nil)`.
+
+### 5.2 Telemetry
+
+- `hello` line: `"displayHz"` (exists), `"adaptive":true|false`.
+- New line on each mode change: `{"t":"rate","tsUs":…,"mode":"slow"|"fast",
+  "why":"hot"|"video"|"area"|"copy"|"quiet"}` (first reason that applied).
+- `region` line: `"rate":120|60` (the mode when it was produced).
+- Decimated captures emit no `skip` line (they are not lost frames); a `decimated` counter
+  goes in the existing periodic stats line if there is one, otherwise in each `rate` line.
+- `tools/flight/flight summary`: rate switches/min, time share in fast/slow, and the capture
+  interval split by mode. Update `tools/flight/SPEC.md`.
+
+### 5.3 Settings and control
+
+- `Control.swift`: `configure.highRefresh: Bool` (default false). A change rebuilds the
+  pipeline.
+- `main.swift`: `--high-refresh` / `--no-high-refresh`.
+- `app/src/settings.rs`: persisted `high_refresh: bool`, default false, sent in every
+  `configure`; migration test (missing key → false). `app/src/view.rs`: Advanced toggle
+  "120 Hz for small updates (experimental)".
+- `docs/protocol.md`: the `configure` field and the telemetry lines.
+
+No wire protocol change: CONFIG `fps` stays the video rate; the tablet already runs the panel
+at 120 Hz.
+
+## 6. Edge cases
+
+1. **macOS refuses 120 Hz**: fallback per §5.1, once per session.
+2. **SCK delivers ~60 at a 120 Hz display**: visible as capture interval p50 ≈ 16.7 ms in
+   fast mode; log `capture at X fps on a 120 Hz display` after 2 s of typing-rate frames.
+3. **Video playing beside typing**: sticky/video blocks make every frame motion, so the
+   session stays at 60. Accepted for this stage (typing next to a video is no worse than
+   today).
+4. **Wi-Fi**: fast mode only ever sends small updates, so bytes/s stay low. No transport
+   gate unless the Wi-Fi bench says otherwise.
+5. **Settle and refresh** run from timers, not captures; the governor does not gate them.
+6. **Power**: WindowServer composites at 120 Hz only while content changes. Record Mac CPU
+   (WindowServer + sidetab-engine) for drag and typing, 60 vs adaptive.
+
+## 7. Acceptance (bench after the tablet is handed back; USB; panel 120 Hz; regions on; `highRefresh` true vs false, back to back)
+
+- `-w typing -d 30 --crispness`: **input glass p50 ≤ off − 6 ms** (target −7), p95 ≤ off;
+  ≥ 95% `rep r`; zero `rate` switches to slow; capture interval p50 ≤ 9 ms.
+- `-w drag -d 30`, `-w video -d 30`, `-w fullvideo -d 30`, `-w youtube -d 40`,
+  `-w scroll -d 20`: glass p50 and p95 ≤ off + 1 ms; fps ≥ off − 1; tabletBehind skips ≤
+  1.2 × off; ≤ 2 rate switches per run segment of continuous motion.
+- Fallback exercised once with `SIDETAB_FORCE_DISPLAY_HZ=144` (debug env, forces §3's value):
+  the session logs the refusal or rounding and keeps streaming at the granted rate.
+- Wi-Fi `typing` and `drag`: same rules as USB, informative only.
 
 ## 8. Tests
 
-- **Swift:** a pure `func displayHz(settingsHighRefresh:, helloMaxFps:, settingsFps:,
-  regionsActive:, streamFps:) -> Int` with a table test covering every row of §3. Run it
-  through `--check-region-vectors`: add a `displayHz[]` section to
-  `docs/test-vectors/regions-v1.json`.
-- **Swift:** a video pacer unit test (pure helper `shouldSubmitVideo(nowUs:, lastUs:,
-  streamFps:)`).
-- **Rust app:** settings migration test.
+- Vectors: `rate[]` and `displayHz[]` in `regions-v1.json`, generated from the Python
+  reference, run by Swift `--check-region-vectors`.
+- Swift: `shouldSubmitVideo` cases inside the same check (a small inline table is fine).
+- Rust app: settings migration test for `high_refresh`.
+- `swift build -c release` (engine, bench), `cd app && cargo test`.

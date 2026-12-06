@@ -16,7 +16,7 @@ technical contracts here.
   Start here before changing the implementation.
 - [protocol.md](protocol.md) — the wire protocol between the Mac/Windows engine and the tablet,
   and the control protocol between the desktop app and the engine.
-- [pairing.md](pairing.md) — wire protocol v2: pairing, AES-GCM encryption and multiple
+- [pairing.md](pairing.md) — wire protocol v3: pairing, AES-GCM encryption and multiple
   computers per tablet. **In progress; not part of the 0.1.0 release.**
 - [windows.md](windows.md) — the Windows host design. **In progress.**
 

@@ -6,8 +6,8 @@ it, and the pointer crosses the screen edge naturally. The tablet shows that mon
 with low latency and sends touches back.
 
 This file describes the implementation as it exists in `main`, and marks the parts that are
-still designs. The wire contract lives in [protocol.md](protocol.md); the v2 design lives in
-[pairing.md](pairing.md); the Windows host design lives in [windows.md](windows.md).
+still designs. The wire contract lives in [protocol.md](protocol.md); the v3 pairing and encryption
+design lives in [pairing.md](pairing.md); the Windows host design lives in [windows.md](windows.md).
 
 ## Status
 
@@ -17,16 +17,19 @@ still designs. The wire contract lives in [protocol.md](protocol.md); the v2 des
 | Tiled native-resolution streams | Implemented |
 | Lossless stills | Implemented |
 | Control panel | Implemented |
-| Wire protocol v2: pairing, encryption, multi-computer switching | Implemented in the engine and desktop app; tablet integration in progress |
+| Wire protocol v3: commit-reveal pairing, one-click USB, QR, encryption, multi-computer switching | Designed ([pairing.md](pairing.md)); replaces the v2 code in the engines, desktop app and tablet |
 | Windows host (`windows/`) | In progress (crate scaffold; design in [windows.md](windows.md)) |
 
 The 0.1.0 version speaks wire protocol **v1**: no handshake, no trust store, no encryption.
-`main` now starts the engine in **v2** mode. The engine loads or creates its P-256 identity,
+`main` starts the engine in **v2** mode: the engine loads or creates its P-256 identity,
 keeps `trusted.json`, requires CLIENT_HELLO/HOST_HELLO, encrypts every later frame with
-AES-256-GCM, handles pairing and keeps standby clients. The desktop app has the pairing and
-Tablets screens. The tablet app has the crypto and host store and is being wired end to end.
-Until a release announces v2 and the tablet side is verified, treat 0.1.0 behavior as what
-users get; [pairing.md](pairing.md) is the contract being implemented.
+AES-256-GCM, handles pairing and keeps standby clients. **v3** replaces v2 with no fallback:
+CLIENT_HELLO commits to a secret nonce that is revealed only inside the encrypted
+PAIR_REQUEST, the host proves its key with an encrypted HOST_CONFIRM before the tablet records
+anything, USB pairing needs one click in the desktop app instead of pairing silently, and a
+short-lived QR code can pair without comparing digits. Until a release announces v3 and the
+tablet side is verified, treat 0.1.0 behavior as what users get; [pairing.md](pairing.md) is
+the contract being implemented.
 
 ## Overview
 
@@ -99,13 +102,17 @@ queues.
   - `--data-dir` is required with `--control-stdio`; without control stdio it defaults to
     `~/Library/Application Support/Sidetab`. The engine creates the directory, loads or creates
     the identity, and loads `trusted.json` and the saved computer name.
-  - v2 client states: awaiting handshake, untrusted, awaiting HELLO, standby, active. Only one
+  - Client states: awaiting handshake, untrusted, awaiting HELLO, standby, active. Only one
     client is active; other paired clients stay connected in standby. A second connection from
     the same client id replaces the older one.
-  - Pairing: a Wi-Fi request opens one pending pairing at a time with a 60 s timeout; the host
-    accepts or rejects it with the app. A USB connection over loopback auto-pairs. The trust
-    store is updated only after both sides accept.
-  - Emits `identity`, `trusted`, `pairRequest`, `pairDone`, `ready`, `permissions`, `client`
+  - Pairing: a numeric-comparison (`code`) or USB (`usb`) request opens one pending pairing
+    at a time with a 60 s timeout; the host accepts or rejects it with the app. USB pairing is
+    allowed only from loopback and still needs one click in the app (`usbPairRequest`); nothing
+    pairs silently. A QR request is checked against a single-use 120 s token and needs no
+    click. Handshakes from unknown keys are rate limited. The trust store is updated only after
+    pairing succeeds.
+  - Emits `identity`, `trusted`, `pairRequest`, `usbPairRequest`, `pairDone`, `pairQR`,
+    `outdatedClient`, `ready`, `permissions`, `client`
     (connected/standby/disconnected), `display`, `scale`, `stats` and `error` events.
     `stats` is once per second while a client is active.
   - A permissions timer re-emits while Screen Recording or Accessibility is missing.
@@ -113,7 +120,8 @@ queues.
     close clients, flush stdout and exit. On control stdin EOF it shuts down cleanly.
 - **`Control.swift`** — reads one JSON command per line from stdin on a background thread,
   dispatches to the main queue, and writes one JSON event per line to stdout under a lock.
-  Supported commands: `configure`, `disconnect`, `pair`, `forget`, `rename`, `quit`.
+  Supported commands: `configure`, `disconnect`, `pair`, `pairQR`, `cancelPairQR`, `forget`,
+  `rename`, `quit`.
 - **`VirtualDisplay.swift`** — wraps `CGVirtualDisplay`.
   - Descriptor: name "Sidetab", vendorID `0x5354`, productID `0x7462`, a configurable serial
     (default 1), size in millimetres from the tablet's dpi (`px / dpi * 25.4`), and
@@ -155,7 +163,8 @@ queues.
     with the host id, name, OS and protocol version in its TXT record.
   - 5-byte framing: `u8 type`, `u32` big-endian length. The first frame must be an unencrypted
     CLIENT_HELLO (at most 64 KiB). After HOST_HELLO, every frame is AES-256-GCM with a 16-byte
-    tag; a failed authentication closes the connection without BYE.
+    tag, starting with the host's HOST_CONFIRM; a failed authentication closes the connection
+    without BYE, and a direction closes before its counter reaches 2^31.
   - One active client; other paired clients can stay in standby. Handles PING/PONG on the socket
     queue; all other messages go to the engine.
   - Backpressure: counts queued frames and bytes. When more than 2 frames or more than 1.5 MB
@@ -188,9 +197,9 @@ queues.
   - The still is a fresh full-color capture at stream size with the cursor, cropped and encoded
     as PNG (ImageIO). Blocks are settled only after the send succeeds.
   - Token buckets limit stills to 24 MB/s over USB and 8 MB/s over Wi-Fi, with a 0.2 s burst.
-- **`Crypto.swift` and `TrustStore.swift`** — the v2 layer. `Crypto.swift` parses
-  CLIENT_HELLO/HOST_HELLO, performs the triple-DH P-256 handshake, derives the pair code and
-  the per-direction AES-256-GCM keys, and encrypts/decrypts framed messages. `TrustStore.swift`
+- **`Crypto.swift` and `TrustStore.swift`** — the v3 layer. `Crypto.swift` parses
+  CLIENT_HELLO/HOST_HELLO, checks the commit-reveal, performs the triple-DH P-256 handshake,
+  derives the 6-digit pair code, the QR token proof and the per-direction AES-256-GCM keys, and encrypts/decrypts framed messages. `TrustStore.swift`
   owns `identity.key`, `trusted.json` and the host display name under the data directory, with
   atomic writes and `0600` permissions. See [pairing.md](pairing.md) for the contract.
 - **`Input.swift`** — CGEvent injection.
@@ -274,11 +283,13 @@ Behavior:
 - **UI details.** "Exact pixels when still" maps to `idleRefresh`, not to lossless stills; the
   lossless toggle is a separate `configure` field. Size presets map to scale 1.0, 1.25, 1.5 and
   2.0; position is Remember/Left/Right. Advanced exposes Priority, Frame rate and Quality.
-  A pairing card shows the numeric code with Pair / Don't pair. A Tablets section shows the
+  A pairing card shows the numeric code with Pair / Don't pair, or, for a USB request, the
+  tablet name and adb model with a single Pair button. A "Pair with QR code" sheet shows a
+  short-lived QR code. A Tablets section shows the
   computer's own name (renamable, which changes the Bonjour/HOST_HELLO name) and the paired
   tablets with their connection state, standby/active state and a Forget action. On Windows the
-  same section reports a missing display driver and links to it. These screens depend on v2
-  control events that are still being completed.
+  same section reports a missing display driver and links to it. These screens depend on the v3
+  control events in [pairing.md](pairing.md) §6.
 
 ## Tablet app (`android/`, Kotlin)
 
@@ -330,8 +341,8 @@ Classes:
 - **`TouchInput` / `ThreeFingerGesture`** — one finger is a direct pointer; a 500 ms hold with
   little movement is a right click; two fingers scroll; a three-finger tap toggles the stats
   overlay. Coordinates are normalized inside the video picture. If POINTER down was already sent
-  for a gesture that turns into a long press or scroll, it sends POINTER up first. The v2 work
-  adds three-finger horizontal swipes to switch computers and a swipe down for the host list;
+  for a gesture that turns into a long press or scroll, it sends POINTER up first. Multi-computer
+  support adds three-finger horizontal swipes to switch computers and a swipe down for the host list;
   `ThreeFingerGesture` is the JVM-testable recognizer.
 - **`Protocol`** — framing, HELLO JSON, CONFIG parsing, STILL/DIRTY parsing with block-rectangle
   validation, and the input message encoders.
@@ -356,7 +367,7 @@ Classes:
 - `app/` has Rust unit tests (`cargo test`), including engine-event parsing, adb watcher
   behavior, settings migration and headless UI layout checks.
 - `engine/` has no Swift test target. Use `tools/probe.py` against a live engine; it performs
-  the v2 handshake, checks pairing and encrypted framing, validates CONFIG, frames, tiles,
+  the v3 handshake, checks every pairing method and rejection path and encrypted framing, validates CONFIG, frames, tiles,
   keyframes, stills, dirty rectangles, ACTIVATE/standby, PING/PONG and touch messages, and exits
   non-zero on a protocol violation. It needs the `cryptography` Python package.
 - `android/` has JVM unit tests for logic that does not need Android classes (the three-finger
@@ -368,8 +379,10 @@ Classes:
 
 ## Known gaps and next steps
 
-- Finish wire protocol v2 from [pairing.md](pairing.md), including the tablet side, trust
-  storage, the numeric-comparison pairing UI and standby connections, then test the whole flow.
+- Implement wire protocol v3 from [pairing.md](pairing.md) on every component, including the
+  tablet side, trust storage, the three pairing methods and standby connections, then run the
+  interop matrix (`tools/interop_v3.py`) and the shared test vectors in
+  `docs/test-vectors/pairing-v3.json`.
 - Finish the Windows host from [windows.md](windows.md): virtual display, capture, encode,
   network, input and packaging.
 - Add automated protocol tests around the engine, and move the current manual probe checks into

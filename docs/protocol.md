@@ -5,7 +5,7 @@ There are two protocols:
 1. **Wire protocol**: between the Mac engine (`engine/`, Swift) and the tablet app (`android/`, Kotlin). It runs over TCP.
 2. **Control protocol**: between the desktop app (`app/`, Rust + Rune) and the engine. The engine runs as a child process and they talk over its stdin and stdout.
 
-**Wire protocol v2** adds pairing, encryption, several computers per tablet and the Windows host. Read `pairing.md` together with this file: where they disagree, `pairing.md` wins. The Windows engine (`windows/`, see `windows.md`) speaks exactly the same protocols as the Mac engine.
+**Wire protocol v3** adds pairing (numeric comparison with commit-reveal, one-click USB, QR code), encryption, several computers per tablet and the Windows host. There is no fallback to older versions: HELLO and CONFIG carry `"protocol":3`, and a peer that speaks another version is told to update (`pairing.md` §2.6). Read `pairing.md` together with this file: where they disagree, `pairing.md` wins. The Windows engine (`windows/`, see `windows.md`) speaks exactly the same protocols as the Mac engine.
 
 Both sides MUST follow this file exactly. If something is unclear, choose the simplest option and write it down in your final report.
 
@@ -50,7 +50,7 @@ All integers are **big-endian**. All floats are IEEE-754 **f32 big-endian**. JSO
 HELLO JSON:
 
 ```json
-{"protocol":1,"device":"TCL TAB A1 Plus","widthPx":2400,"heightPx":1600,"densityDpi":240,"maxFps":120,
+{"protocol":3,"device":"TCL TAB A1 Plus","widthPx":2400,"heightPx":1600,"densityDpi":240,"maxFps":120,
  "decoder":"c2.qti.avc.decoder.low_latency",
  "modes":[{"widthPx":2400,"heightPx":1600,"maxFps":30},{"widthPx":1920,"heightPx":1280,"maxFps":60},{"widthPx":1600,"heightPx":1066,"maxFps":120}]}
 ```
@@ -94,7 +94,7 @@ Gesture semantics, recognized on the tablet:
 CONFIG JSON:
 
 ```json
-{"protocol":1,"codec":"h264","widthPx":1920,"heightPx":1200,"fps":60,"host":"Ada's MacBook Pro"}
+{"protocol":3,"codec":"h264","widthPx":1920,"heightPx":1200,"fps":60,"host":"Ada's MacBook Pro"}
 ```
 
 - `widthPx`, `heightPx` and `fps` are the chosen stream mode (see "Stream mode selection"). The tablet scales that size to its full screen.

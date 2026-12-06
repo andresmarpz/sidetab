@@ -123,8 +123,6 @@ class ConnectionManager(context: Context, private val listener: Listener) {
     private val outdatedNotified = HashSet<String>()
 
     private var usbRetryAt = 0L
-    /** Host id that answered known:false over USB; USB is not redialed while it is in [conflicts]. */
-    private var usbForgotHostId: String? = null
     private var usbBackoff = 1000L
     private var pairingSession: Session? = null
     private var publishQueued = false
@@ -310,7 +308,13 @@ class ConnectionManager(context: Context, private val listener: Listener) {
             return false
         }
         val paired = candidate.hostId?.let { store.find(it) }
-        val outdated = synchronized(lock) { candidateOutdatedLocked(candidate) }
+        val outdated = synchronized(lock) {
+            // The user tapped Pair: forget a handshake-derived "needs an update" mark (the computer may
+            // have been updated since) and only trust the current mDNS TXT `proto`.
+            outdatedHosts.remove(candidate.key)
+            candidate.hostId?.let { outdatedHosts.remove(it) }
+            candidate.outdated
+        }
         if (outdated) {
             val name = candidate.name ?: candidate.address
             showStatus("Update Sidetab on $name to pair", "", false)
@@ -551,8 +555,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
             usbBusy = attempts.containsKey(USB_KEY) ||
                 sessions.values.any { it.endpoint.transport == "usb" }
         }
-        val usbParked = synchronized(lock) { usbForgotHostId?.let { conflicts.contains(it) } == true }
-        if (!usbBusy && !usbParked && now >= usbRetryAt) {
+        if (!usbBusy && now >= usbRetryAt) {
             startSession(
                 Candidate(USB_KEY, "usb", LOOPBACK, PORT, null, null, null, null),
                 Purpose.USB,
@@ -1121,7 +1124,17 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                         startUsbPairing()
                         readerLoop(handshake.input)
                     }
-                    paired -> hostForgotUs()
+                    paired -> {
+                        val alreadyTold = usb && synchronized(lock) { conflicts.contains(hostHello.id) }
+                        if (alreadyTold) {
+                            // USB keeps being dialed (a different computer or a re-plugged cable must
+                            // still connect), but a host that already said "forgot this tablet" and was
+                            // declined is closed quietly instead of re-opening the dialog every retry.
+                            dropReason = "${hostHello.name} forgot this tablet"
+                        } else {
+                            hostForgotUs()
+                        }
+                    }
                     else -> throw IOException("not paired")
                 }
             } catch (t: OutdatedHostException) {
@@ -1740,7 +1753,6 @@ class ConnectionManager(context: Context, private val listener: Listener) {
             synchronized(lock) {
                 conflicts.add(id)
                 identityEndpoints[id] = endpoint
-                if (endpoint.transport == "usb") usbForgotHostId = id
                 if (pairingSession === this) pairingSession = null
             }
             showStatus("$hostName forgot this tablet — pair again", "", false)
@@ -1755,7 +1767,6 @@ class ConnectionManager(context: Context, private val listener: Listener) {
             val notifyKey: String
             synchronized(lock) {
                 outdatedHosts.add(endpoint.key)
-                candidates[endpoint.key]?.outdated = true
                 val id = hostId ?: endpoint.hostId
                 if (id != null) outdatedHosts.add(id)
                 notifyKey = id ?: endpoint.key

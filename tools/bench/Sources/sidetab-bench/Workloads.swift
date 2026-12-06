@@ -282,7 +282,7 @@ final class FullAreaAnimView: NSView {
         }
 
         // Moving horizontal bars & crisp text in all 4 quadrants
-        let font = NSFont.monospacedSystemFont(ofSize: 16, weight: .bold)
+        let font = NSFont(name: "Menlo-Bold", size: 16) ?? NSFont.boldSystemFont(ofSize: 16)
         for q in 0..<4 {
             let cx = (q % 2 == 0 ? w * 0.25 : w * 0.75) + CGFloat(sin(phase * 2.3 + Double(q)) * 180)
             let cy = (q < 2 ? h * 0.75 : h * 0.25) + CGFloat(cos(phase * 1.9 + Double(q) * 1.4) * 130)

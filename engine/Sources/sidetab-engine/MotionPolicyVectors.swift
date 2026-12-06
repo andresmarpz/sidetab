@@ -114,7 +114,8 @@ enum MotionPolicyVectors {
                     cls: cls,
                     tabletUs: tabletUs,
                     turnaroundUs: turnaroundUs,
-                    bytes: bytes
+                    bytes: bytes,
+                    clean: event["clean"] as? Bool ?? true
                 )
             case "skip":
                 guard let now = int64(event["now"]) else {

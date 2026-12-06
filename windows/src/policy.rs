@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 const ALPHA: f64 = 0.2;
-const REST_GAP: i64 = 250_000;
+pub const REST_GAP: i64 = 250_000;
 const HOLD_UP_NATIVE: i64 = 300_000;
 const MIN_DWELL_RUNG: i64 = 3_000_000;
 const HOLD_UP_RUNG: i64 = 2_000_000;
@@ -16,6 +16,8 @@ const SKIP_MAX: usize = 3;
 const BACKLOG_BAD: u32 = 262_144;
 const BACKLOG_BAD_US: i64 = 200_000;
 const AREA_F: [f64; 4] = [0.45, 0.65, 0.85, 1.0];
+/// When no rung fits either, native stays if it costs at most this much more than the rung.
+const NATIVE_NEAR: i64 = 3_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
@@ -322,6 +324,16 @@ impl MotionPolicy {
             && rnd(self.pred_lat(rep, unit, cls)) <= self.c.lat_max - 3_000
     }
 
+    /// Native costs about what rung `k` costs, and rung `k` doesn't fit the budget either.
+    fn native_near(&self, p: usize, cls: usize, k: usize) -> bool {
+        !self.allowed(Rep::Scaled, k, cls)
+            && rnd(self.pred_enc(Rep::Native, p)) <= self.c.enc_max
+            && rnd(self.pred_tab(Rep::Native, p, cls))
+                <= rnd(self.pred_tab(Rep::Scaled, k, cls)) + NATIVE_NEAR
+            && rnd(self.pred_lat(Rep::Native, p, cls))
+                <= rnd(self.pred_lat(Rep::Scaled, k, cls)) + NATIVE_NEAR
+    }
+
     fn pressure(&mut self, now_us: i64) -> bool {
         self.skips.retain(|&t| now_us - t < SKIP_WINDOW);
         if self.skips.len() >= SKIP_MAX {
@@ -425,6 +437,13 @@ impl MotionPolicy {
                     break;
                 }
             }
+            if !pressure && self.native_near(p, cls, k) {
+                return Decision {
+                    rep: Rep::Native,
+                    rung: None,
+                    reason: "near",
+                };
+            }
             self.rep = Rep::Scaled;
             self.k = k;
             self.rung_changed_at = Some(now_us);
@@ -462,7 +481,9 @@ impl MotionPolicy {
             };
         }
 
-        if self.has_native && self.allowed_up(Rep::Native, p, cls) {
+        if self.has_native
+            && (self.allowed_up(Rep::Native, p, cls) || self.native_near(p, cls, self.k))
+        {
             if self.up_native_since.is_none() {
                 self.up_native_since = Some(now_us);
             }
@@ -541,20 +562,25 @@ impl MotionPolicy {
         tablet_us: i64,
         turnaround_us: i64,
         bytes: u32,
+        clean: bool,
     ) {
-        match rep {
-            Rep::Native => {
-                record(&mut self.tab_n, (unit, Some(cls)), tablet_us as f64);
-                record(&mut self.bytes_n, (unit, Some(cls)), bytes as f64);
+        // An unclean ack (keyframe, or first frame after a pause) says nothing about steady
+        // motion cost and doesn't feed the tables.
+        if clean {
+            match rep {
+                Rep::Native => {
+                    record(&mut self.tab_n, (unit, Some(cls)), tablet_us as f64);
+                    record(&mut self.bytes_n, (unit, Some(cls)), bytes as f64);
+                }
+                Rep::Scaled => {
+                    record(&mut self.tab_s, (unit, Some(cls)), tablet_us as f64);
+                    record(&mut self.bytes_s, (unit, Some(cls)), bytes as f64);
+                }
             }
-            Rep::Scaled => {
-                record(&mut self.tab_s, (unit, Some(cls)), tablet_us as f64);
-                record(&mut self.bytes_s, (unit, Some(cls)), bytes as f64);
-            }
+            let wire_us = (turnaround_us - tablet_us).max(0) as f64;
+            let target = wire_us - bytes as f64 * self.c.us_per_byte;
+            self.wire_base = (self.wire_base + ALPHA * (target - self.wire_base)).max(0.0);
         }
-        let wire_us = (turnaround_us - tablet_us).max(0) as f64;
-        let target = wire_us - bytes as f64 * self.c.us_per_byte;
-        self.wire_base = (self.wire_base + ALPHA * (target - self.wire_base)).max(0.0);
         if self.probe_left > 0 && rep == Rep::Native {
             self.probe_acks += 1;
             if self.probe_acks > PROBE_SKIP

@@ -49,9 +49,10 @@ def enc(rep, unit, encode_us, nbytes):
             "bytes": nbytes}
 
 
-def ack(now, rep, unit, cls, tablet_us, turnaround_us, nbytes):
+def ack(now, rep, unit, cls, tablet_us, turnaround_us, nbytes, clean=True):
     return {"type": "ack", "now": now, "rep": rep, "unit": unit, "cls": cls,
-            "tabletUs": tablet_us, "turnaroundUs": turnaround_us, "bytes": nbytes}
+            "tabletUs": tablet_us, "turnaroundUs": turnaround_us, "bytes": nbytes,
+            "clean": clean}
 
 
 def skip(now):
@@ -92,7 +93,8 @@ def replay(name, config, events, expect):
                               event["bytes"])
         elif kind == "ack":
             policy.on_ack(event["now"], event["rep"], event["unit"], event["cls"],
-                          event["tabletUs"], event["turnaroundUs"], event["bytes"])
+                          event["tabletUs"], event["turnaroundUs"], event["bytes"],
+                          event["clean"])
         elif kind == "skip":
             policy.on_skip(event["now"])
         elif kind == "backlog":
@@ -336,6 +338,38 @@ def build():
             dec(316_667, 1, 0.9),
         ],
         [N_FITS, N_FITS, ("s", 1, "onset"), ("s", 1, "hold")],
+    ))
+
+    # Wi-Fi tablet where nothing fits TAB_MAX: s2 measures 16.5 ms, a 1-tile native update
+    # 18 ms (within NATIVE_NEAR), a 4-tile update 35 ms.
+    near = []
+    near += [ack(1_000 + i, "s", 2, 0, 16_500, 30_000, 8_000) for i in range(3)]
+    near += [ack(2_000 + i, "s", 2, 3, 16_500, 30_000, 20_000) for i in range(3)]
+    near += [ack(3_000 + i, "n", 1, 0, 18_000, 30_000, 1_000) for i in range(3)]
+    near += [ack(4_000 + i, "n", 4, 3, 35_000, 50_000, 60_000) for i in range(3)]
+    cases.append(replay(
+        "native near the only rung stays native",
+        cfg(transport="wifi", native_tile_mp=0.24),
+        near + [
+            dec(100_000, 1, 0.01),
+            dec(220_000, 1, 0.01),
+            dec(340_000, 4, 0.9),
+            dec(356_667, 1, 0.01),
+            dec(500_000, 1, 0.01),
+            dec(660_000, 1, 0.01),
+            dec(700_000, 1, 0.01),
+        ],
+        [("n", None, "near"), ("n", None, "near"), ("s", 2, "onset"),
+         ("s", 2, "hold"), ("s", 2, "hold"), ("n", None, "motionEnded"),
+         ("n", None, "near")],
+    ))
+
+    cases.append(replay(
+        "unclean acks don't feed the tables",
+        cfg(),
+        [ack(1_000 + i, "n", 1, 0, 90_000, 120_000, 500_000, False) for i in range(3)]
+        + [dec(100_000, 1, 0.04)],
+        [N_FITS],
     ))
 
     return {"version": 1, "cases": cases}

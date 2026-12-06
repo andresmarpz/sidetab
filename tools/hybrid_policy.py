@@ -9,7 +9,11 @@ microseconds first with `rnd` (`floor(x + 0.5)`).
     policy = MotionPolicy(60, "usb", True, 4, 0.96, 0.0, [1.775616, 1.3824, 0.96])
     rep, rung, reason = policy.decide(now_us, popcount, dirty_fraction, unknown)
     policy.on_encoded(rep, unit, encode_us, nbytes)
-    policy.on_ack(now_us, rep, unit, cls, tablet_us, turnaround_us, nbytes)
+    policy.on_ack(now_us, rep, unit, cls, tablet_us, turnaround_us, nbytes, clean)
+
+`clean` is False for an ack whose frame says nothing about steady motion cost: a keyframe,
+or a frame sent after a pause of at least REST_GAP (the tablet's radio, decoder and
+compositor wake up for it). Such acks don't feed the cost tables or the wire estimate.
 """
 import math
 
@@ -49,6 +53,10 @@ class C:
     BACKLOG_BAD = 262_144
     BACKLOG_BAD_US = 200_000
     AREA_F = (0.45, 0.65, 0.85, 1.0)
+    # When no rung fits the budget either, native stays (or comes back) if it is predicted to
+    # cost at most this much more than the rung the policy would use: the smaller picture
+    # would buy no latency, only softness.
+    NATIVE_NEAR = 3_000
 
     def __init__(self, fps, transport):
         if transport not in ("usb", "wifi"):
@@ -197,6 +205,15 @@ class MotionPolicy:
                 and rnd(self._pred_enc(rep, unit)) <= self.C.ENC_MAX
                 and rnd(self._pred_lat(rep, unit, c)) <= self.C.LAT_MAX - 3_000)
 
+    def _native_near(self, p, c, k):
+        """Native costs about what rung k costs, and rung k doesn't fit the budget either."""
+        return (not self._allowed("s", k, c)
+                and rnd(self._pred_enc("n", p)) <= self.C.ENC_MAX
+                and rnd(self._pred_tab("n", p, c))
+                <= rnd(self._pred_tab("s", k, c)) + self.C.NATIVE_NEAR
+                and rnd(self._pred_lat("n", p, c))
+                <= rnd(self._pred_lat("s", k, c)) + self.C.NATIVE_NEAR)
+
     # --- pressure ---
 
     def _pressure(self, now):
@@ -259,6 +276,8 @@ class MotionPolicy:
                 if self._allowed("s", r, c):
                     k = r
                     break
+            if not pressure and self._native_near(p, c, k):
+                return ("n", None, "near")
             self.rep = "s"
             self.k = k
             self.rung_changed_at = now
@@ -282,7 +301,8 @@ class MotionPolicy:
             self._clear_pressure()
             return ("s", self.k, "down")
 
-        if self.has_native and self._allowed_up("n", p, c):
+        if self.has_native and (self._allowed_up("n", p, c)
+                                or self._native_near(p, c, self.k)):
             if self.up_native_since is None:
                 self.up_native_since = now
             if now - self.up_native_since >= self.C.HOLD_UP_NATIVE:
@@ -318,12 +338,13 @@ class MotionPolicy:
     def on_encoded(self, rep, unit, encodeUs, bytes):
         self._record(self.enc_n if rep == "n" else self.enc_s, (unit,), encodeUs)
 
-    def on_ack(self, now, rep, unit, cls, tabletUs, turnaroundUs, bytes):
-        self._record(self.tab_n if rep == "n" else self.tab_s, (unit, cls), tabletUs)
-        self._record(self.bytes_n if rep == "n" else self.bytes_s, (unit, cls), bytes)
-        wire_us = max(0, turnaroundUs - tabletUs)
-        target = wire_us - bytes * self.C.US_PER_BYTE
-        self.wire_base = max(0.0, self.wire_base + self.C.ALPHA * (target - self.wire_base))
+    def on_ack(self, now, rep, unit, cls, tabletUs, turnaroundUs, bytes, clean=True):
+        if clean:
+            self._record(self.tab_n if rep == "n" else self.tab_s, (unit, cls), tabletUs)
+            self._record(self.bytes_n if rep == "n" else self.bytes_s, (unit, cls), bytes)
+            wire_us = max(0, turnaroundUs - tabletUs)
+            target = wire_us - bytes * self.C.US_PER_BYTE
+            self.wire_base = max(0.0, self.wire_base + self.C.ALPHA * (target - self.wire_base))
         if self.probe_left > 0 and rep == "n":
             self.probe_acks += 1
             if (self.probe_acks > self.C.PROBE_SKIP

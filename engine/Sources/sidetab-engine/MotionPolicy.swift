@@ -36,6 +36,8 @@ enum PolicyConstants {
     static let backlogBad: Int64 = 262_144
     static let backlogBadUs: Int64 = 200_000
     static let areaF = [0.45, 0.65, 0.85, 1.0]
+    /// When no rung fits either, native stays if it costs at most this much more than the rung.
+    static let nativeNear: Int64 = 3_000
 
     /// The frame-derived and transport-dependent values, filled in per instance.
     struct Frame {
@@ -246,6 +248,16 @@ final class MotionPolicy {
             && rnd(predLat(rep, unit: unit, cls: c)) <= self.c.latMax - 3_000
     }
 
+    /// Native costs about what rung k costs, and rung k doesn't fit the budget either.
+    private func nativeNear(p: Int, cls c: Int, rung k: Int) -> Bool {
+        !allowed(.scaled, unit: k, cls: c)
+            && rnd(predEnc(.native, unit: p)) <= self.c.encMax
+            && rnd(predTab(.native, unit: p, cls: c))
+                <= rnd(predTab(.scaled, unit: k, cls: c)) + PolicyConstants.nativeNear
+            && rnd(predLat(.native, unit: p, cls: c))
+                <= rnd(predLat(.scaled, unit: k, cls: c)) + PolicyConstants.nativeNear
+    }
+
     // MARK: - Pressure
 
     private func pressure(_ now: Int64) -> Bool {
@@ -323,6 +335,9 @@ final class MotionPolicy {
                 rung = r
                 break
             }
+            if !pressure && nativeNear(p: p, cls: c, rung: rung) {
+                return PolicyDecision(rep: .native, rung: nil, reason: "near")
+            }
             rep = .scaled
             k = rung
             rungChangedAt = now
@@ -351,7 +366,7 @@ final class MotionPolicy {
             return PolicyDecision(rep: .scaled, rung: k, reason: "down")
         }
 
-        if hasNative && allowedUp(.native, unit: p, cls: c) {
+        if hasNative && (allowedUp(.native, unit: p, cls: c) || nativeNear(p: p, cls: c, rung: k)) {
             if upNativeSince == nil {
                 upNativeSince = now
             }
@@ -428,18 +443,22 @@ final class MotionPolicy {
         }
     }
 
-    func onAck(now: Int64, rep: Rep, unit: Int, cls: Int, tabletUs: Int64, turnaroundUs: Int64, bytes: Int64) {
-        let key = CellKey(unit: unit, cls: cls)
-        if rep == .native {
-            record(&tabN, key: key, Double(tabletUs))
-            record(&bytesN, key: key, Double(bytes))
-        } else {
-            record(&tabS, key: key, Double(tabletUs))
-            record(&bytesS, key: key, Double(bytes))
+    /// `clean` is false for a keyframe or a frame sent after a pause of at least `restGap`:
+    /// it says nothing about steady motion cost, so it doesn't feed the tables.
+    func onAck(now: Int64, rep: Rep, unit: Int, cls: Int, tabletUs: Int64, turnaroundUs: Int64, bytes: Int64, clean: Bool = true) {
+        if clean {
+            let key = CellKey(unit: unit, cls: cls)
+            if rep == .native {
+                record(&tabN, key: key, Double(tabletUs))
+                record(&bytesN, key: key, Double(bytes))
+            } else {
+                record(&tabS, key: key, Double(tabletUs))
+                record(&bytesS, key: key, Double(bytes))
+            }
+            let wireUs = max(0, turnaroundUs - tabletUs)
+            let target = Double(wireUs) - Double(bytes) * self.c.usPerByte
+            wireBase = max(0.0, wireBase + PolicyConstants.alpha * (target - wireBase))
         }
-        let wireUs = max(0, turnaroundUs - tabletUs)
-        let target = Double(wireUs) - Double(bytes) * self.c.usPerByte
-        wireBase = max(0.0, wireBase + PolicyConstants.alpha * (target - wireBase))
         if probeLeft > 0 && rep == .native {
             probeAcks += 1
             if probeAcks > PolicyConstants.probeSkip

@@ -432,6 +432,19 @@ final class Session {
         let cls: Int
         let bytes: Int
         let encodeUs: Int64
+        /// Feeds the policy's cost tables: not a keyframe, not the first frame after a pause.
+        let clean: Bool
+    }
+
+    /// Host time of the last video frame handed to the socket, for `UnackedSet.clean`.
+    private var lastVideoSentUs: Int64 = 0
+
+    /// A frame says something about steady motion cost unless it is a keyframe or follows a
+    /// pause (the tablet's radio, decoder and compositor wake up for it).
+    private func cleanSample(keyframe: Bool, sentAtUs: Int64) -> Bool {
+        let afterPause = sentAtUs - lastVideoSentUs >= PolicyConstants.restGap
+        lastVideoSentUs = sentAtUs
+        return !keyframe && !afterPause
     }
 
     private var tiled: Bool { streamMode.tiled }
@@ -1714,14 +1727,16 @@ final class Session {
         if tile.keyframe { markScaledKeyframe(at: CACurrentMediaTime()) }
         policy?.onEncoded(rep: .scaled, unit: rung, encodeUs: encodeUs, bytes: Int64(tile.data.count))
         if !set.prime {
+            let sentAtUs = Int64(hostUptimeMicros())
             unackedSets.append(UnackedSet(
                 pts: set.ptsMicros,
-                sentAtUs: Int64(hostUptimeMicros()),
+                sentAtUs: sentAtUs,
                 kind: set.kind,
                 unit: rung,
                 cls: set.cls,
                 bytes: tile.data.count,
-                encodeUs: encodeUs
+                encodeUs: encodeUs,
+                clean: cleanSample(keyframe: tile.keyframe, sentAtUs: sentAtUs)
             ))
         }
         hasSentVideoFrame = true
@@ -1998,7 +2013,8 @@ final class Session {
                 cls: entry.cls,
                 tabletUs: Int64(stats.tabletUs),
                 turnaroundUs: max(0, nowUs - entry.sentAtUs),
-                bytes: Int64(entry.bytes)
+                bytes: Int64(entry.bytes),
+                clean: entry.clean
             )
         }
         unackedSets.removeAll { $0.pts <= pts }
@@ -2201,14 +2217,16 @@ final class Session {
         }
         client.sendTiles(payloads, dirty: dirtyPayload, onSendComplete: sendCallback)
         let encodeUs = Int64(max(0, (CACurrentMediaTime() - set.started) * 1_000_000))
+        let sentAtUs = Int64(hostUptimeMicros())
         unackedSets.append(UnackedSet(
             pts: set.ptsMicros,
-            sentAtUs: Int64(hostUptimeMicros()),
+            sentAtUs: sentAtUs,
             kind: .tiles,
             unit: set.mask.nonzeroBitCount,
             cls: set.cls,
             bytes: bytes,
-            encodeUs: encodeUs
+            encodeUs: encodeUs,
+            clean: cleanSample(keyframe: set.tiles.values.contains { $0.keyframe }, sentAtUs: sentAtUs)
         ))
         policy?.onEncoded(rep: .native, unit: set.mask.nonzeroBitCount, encodeUs: encodeUs, bytes: Int64(bytes))
         hasSentVideoFrame = true
@@ -2271,14 +2289,16 @@ final class Session {
             sendCallback = nil
         }
         client.sendFrame(payload, dirty: dirtyPayload, onSendComplete: sendCallback)
+        let sentAtUs = Int64(hostUptimeMicros())
         unackedSets.append(UnackedSet(
             pts: set.ptsMicros,
-            sentAtUs: Int64(hostUptimeMicros()),
+            sentAtUs: sentAtUs,
             kind: .native,
             unit: 1,
             cls: set.cls,
             bytes: tile.data.count,
-            encodeUs: encodeUs
+            encodeUs: encodeUs,
+            clean: cleanSample(keyframe: tile.keyframe, sentAtUs: sentAtUs)
         ))
         policy?.onEncoded(rep: .native, unit: 1, encodeUs: encodeUs, bytes: Int64(tile.data.count))
         hasSentVideoFrame = true

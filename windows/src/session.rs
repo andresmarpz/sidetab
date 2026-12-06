@@ -236,6 +236,8 @@ struct UnackedFrame {
     unit: usize,
     cls: usize,
     bytes: usize,
+    /// Feeds the policy's cost tables: not a keyframe, not the first frame after a pause.
+    clean: bool,
 }
 
 struct ScaledEncoder {
@@ -551,6 +553,8 @@ struct SessionWorker {
     pending_sets: VecDeque<PendingSet>,
     /// Frames sent but not yet acknowledged as shown (PRESENTED_ACK).
     unacked_sets: VecDeque<UnackedFrame>,
+    /// When the last video frame went to the socket, for `UnackedFrame::clean`.
+    last_video_sent: Option<Instant>,
     /// True once the tablet has sent an ACK; older tablets never do and are not paced.
     acks_seen: bool,
 
@@ -652,6 +656,7 @@ impl SessionWorker {
             still_drain_at: None,
             pending_sets: VecDeque::new(),
             unacked_sets: VecDeque::new(),
+            last_video_sent: None,
             acks_seen: false,
             hybrid: None,
             deferred_rep: None,
@@ -2369,14 +2374,22 @@ impl SessionWorker {
         encode_us: f64,
         track_ack: bool,
     ) {
+        let now = Instant::now();
+        let keyframe = entry.tiles.values().any(|(_, key)| *key)
+            || entry.frame.as_ref().is_some_and(|(_, key)| *key);
+        let after_pause = self.last_video_sent.map_or(true, |last| {
+            now.saturating_duration_since(last).as_micros() as i64 >= crate::policy::REST_GAP
+        });
+        self.last_video_sent = Some(now);
         if track_ack {
             self.unacked_sets.push_back(UnackedFrame {
                 pts_micros: entry.pts_micros,
-                sent_at: Instant::now(),
+                sent_at: now,
                 kind: entry.kind,
                 unit: entry.unit,
                 cls: entry.cls,
                 bytes: frame_bytes,
+                clean: !keyframe && !after_pause,
             });
         }
         self.has_sent_video_frame = true;
@@ -2732,8 +2745,8 @@ impl SessionWorker {
             .unacked_sets
             .iter()
             .find(|e| e.pts_micros == ack.pts_micros)
-            .map(|e| (e.sent_at, e.kind, e.unit, e.cls, e.bytes));
-        if let (Some((sent_at, kind, unit, cls, bytes)), Some(stats)) = (sent, ack.stats) {
+            .map(|e| (e.sent_at, e.kind, e.unit, e.cls, e.bytes, e.clean));
+        if let (Some((sent_at, kind, unit, cls, bytes, clean)), Some(stats)) = (sent, ack.stats) {
             let turnaround_us = Instant::now().saturating_duration_since(sent_at).as_micros() as i64;
             let now_us = self.now_us();
             if let Some(hy) = self.hybrid.as_mut() {
@@ -2745,6 +2758,7 @@ impl SessionWorker {
                     i64::from(stats.tablet_us),
                     turnaround_us,
                     bytes.min(u32::MAX as usize) as u32,
+                    clean,
                 );
             }
         }

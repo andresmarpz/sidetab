@@ -52,6 +52,8 @@ New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 
 Copy-Item $AppExe (Join-Path $Stage 'sidetab.exe')
 Copy-Item $EngineExe (Join-Path $Stage 'sidetab-engine.exe')
+Copy-Item (Join-Path $PSScriptRoot 'install-windows.ps1') (Join-Path $Stage 'install-windows.ps1')
+Copy-Item (Join-Path $PSScriptRoot 'uninstall-windows.ps1') (Join-Path $Stage 'uninstall-windows.ps1')
 
 $ApkPath = Join-Path $Dist 'sidetab.apk'
 if (Test-Path $ApkPath) {
@@ -70,6 +72,13 @@ Contents
 - sidetab.exe         Desktop app (system tray / controls)
 - sidetab-engine.exe  Host streaming engine (spawned by sidetab.exe)
 - sidetab.apk         Android tablet app (install via adb install sidetab.apk)
+- install-windows.ps1 Installs Sidetab for this user (Start menu, Settings > Apps)
+
+0. Install (no administrator rights)
+------------------------------------
+  powershell -ExecutionPolicy Bypass -File install-windows.ps1 -Launch
+
+Then open Sidetab from Start like any app. Run it again to update.
 
 1. Install the Virtual Display Driver (one-time)
 ------------------------------------------------

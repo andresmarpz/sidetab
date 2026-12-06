@@ -1429,7 +1429,7 @@ class ClientConnection(threading.Thread):
             if kind == PONG:
                 continue
             if kind == PAIR_CONFIRM:
-                if not self.known:
+                if not self.server.trusted.has(self.client_id, b64(self.client_public)):
                     self.bye("not paired")
                     return
                 continue

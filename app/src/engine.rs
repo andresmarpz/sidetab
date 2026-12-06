@@ -86,8 +86,13 @@ pub enum Event {
         code: String,
         #[serde(default)]
         transport: Option<String>,
+    },
+    #[serde(rename = "usbPairRequest")]
+    UsbPairRequest {
         #[serde(default)]
-        auto: bool,
+        id: String,
+        #[serde(default)]
+        name: String,
     },
     #[serde(rename = "pairDone")]
     PairDone {
@@ -99,6 +104,32 @@ pub enum Event {
         accept: bool,
         #[serde(default)]
         reason: Option<String>,
+        #[serde(default)]
+        method: Option<String>,
+    },
+    #[serde(rename = "pairQR")]
+    PairQr {
+        #[serde(default)]
+        uri: Option<String>,
+        #[serde(default)]
+        addresses: Vec<String>,
+        #[serde(default)]
+        port: Option<u16>,
+        #[serde(rename = "ttlSec", default)]
+        ttl_sec: Option<u64>,
+        #[serde(default)]
+        expired: bool,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    #[serde(rename = "outdatedClient")]
+    OutdatedClient {
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        protocol: i64,
     },
     Trusted {
         #[serde(default)]
@@ -229,6 +260,16 @@ impl Engine {
     /// The user's or the tablet's answer to the open pairing request.
     pub fn pair(&self, id: &str, accept: bool) {
         self.send(json!({"cmd": "pair", "id": id, "accept": accept}));
+    }
+
+    /// Makes a fresh single-use QR token; the engine answers with a `pairQR` event.
+    pub fn pair_qr(&self) {
+        self.send(json!({"cmd": "pairQR"}));
+    }
+
+    /// Invalidates the QR token; the engine sends no event.
+    pub fn cancel_pair_qr(&self) {
+        self.send(json!({"cmd": "cancelPairQR"}));
     }
 
     /// Removes a tablet from `trusted.json`; the engine says BYE to it if it is connected.
@@ -530,28 +571,63 @@ mod tests {
             Event::Identity { id, name } => assert_eq!((id.as_str(), name.as_str()), ("ab12", "Ada's MacBook Pro")),
             other => panic!("identity: {other:?}"),
         }
-        match parse(r#"{"event":"pairRequest","id":"ab12","name":"TCL TAB A1 Plus","code":"042 917","transport":"wifi","auto":false}"#) {
-            Event::PairRequest { id, name, code, transport, auto } => {
+        match parse(r#"{"event":"pairRequest","id":"ab12","name":"TCL TAB A1 Plus","code":"042 917","transport":"wifi"}"#) {
+            Event::PairRequest { id, name, code, transport } => {
                 assert_eq!((id.as_str(), name.as_str()), ("ab12", "TCL TAB A1 Plus"));
                 assert_eq!(code, "042 917");
                 assert_eq!(transport.as_deref(), Some("wifi"));
-                assert!(!auto);
             }
             other => panic!("pairRequest: {other:?}"),
         }
         match parse(r#"{"event":"pairRequest","id":"ab12","name":"TCL TAB A1 Plus","code":"042 917","transport":"usb","auto":true}"#) {
-            Event::PairRequest { auto, transport, .. } => {
-                assert!(auto, "USB pairing needs no answer");
-                assert_eq!(transport.as_deref(), Some("usb"));
+            Event::PairRequest { transport, .. } => {
+                assert_eq!(transport.as_deref(), Some("usb"), "an older engine's auto field is ignored");
             }
             other => panic!("pairRequest: {other:?}"),
         }
-        match parse(r#"{"event":"pairDone","id":"ab12","name":"TCL TAB A1 Plus","accept":true,"reason":"paired"}"#) {
-            Event::PairDone { id, name, accept, reason } => {
+        match parse(r#"{"event":"usbPairRequest","id":"ab12","name":"TCL TAB A1 Plus"}"#) {
+            Event::UsbPairRequest { id, name } => assert_eq!((id.as_str(), name.as_str()), ("ab12", "TCL TAB A1 Plus")),
+            other => panic!("usbPairRequest: {other:?}"),
+        }
+        match parse(r#"{"event":"pairDone","id":"ab12","name":"TCL TAB A1 Plus","accept":true,"reason":"accepted","method":"usb"}"#) {
+            Event::PairDone { id, name, accept, reason, method } => {
                 assert_eq!((id.as_str(), name.as_str(), accept), ("ab12", "TCL TAB A1 Plus", true));
-                assert_eq!(reason.as_deref(), Some("paired"));
+                assert_eq!(reason.as_deref(), Some("accepted"));
+                assert_eq!(method.as_deref(), Some("usb"));
             }
             other => panic!("pairDone: {other:?}"),
+        }
+        match parse(r#"{"event":"pairDone","id":"ab12","name":"TCL TAB A1 Plus","accept":false,"reason":"timed out"}"#) {
+            Event::PairDone { method, .. } => assert_eq!(method, None, "an older engine omits method"),
+            other => panic!("pairDone: {other:?}"),
+        }
+        match parse(r#"{"event":"pairQR","uri":"sidetab://pair?v=1&id=ab12&a=192.168.1.42&p=7878&t=AAECAwQFBgcICQoLDA0ODw","addresses":["192.168.1.42"],"port":7878,"ttlSec":120}"#) {
+            Event::PairQr { uri, addresses, port, ttl_sec, expired, reason, error } => {
+                assert_eq!(uri.as_deref(), Some("sidetab://pair?v=1&id=ab12&a=192.168.1.42&p=7878&t=AAECAwQFBgcICQoLDA0ODw"));
+                assert_eq!(addresses, vec!["192.168.1.42".to_owned()]);
+                assert_eq!((port, ttl_sec, expired), (Some(7878), Some(120), false));
+                assert_eq!((reason, error), (None, None));
+            }
+            other => panic!("pairQR: {other:?}"),
+        }
+        match parse(r#"{"event":"pairQR","error":"No local network address found. Connect to Wi-Fi or Ethernet and try again."}"#) {
+            Event::PairQr { error, uri, expired, .. } => {
+                assert_eq!(error.as_deref(), Some("No local network address found. Connect to Wi-Fi or Ethernet and try again."));
+                assert_eq!((uri, expired), (None, false));
+            }
+            other => panic!("pairQR: {other:?}"),
+        }
+        match parse(r#"{"event":"pairQR","expired":true,"reason":"too many failed attempts"}"#) {
+            Event::PairQr { expired, reason, uri, .. } => {
+                assert!(expired);
+                assert_eq!(reason.as_deref(), Some("too many failed attempts"));
+                assert!(uri.is_none());
+            }
+            other => panic!("pairQR: {other:?}"),
+        }
+        match parse(r#"{"event":"outdatedClient","name":"Old Tablet","protocol":2}"#) {
+            Event::OutdatedClient { name, protocol } => assert_eq!((name.as_str(), protocol), ("Old Tablet", 2)),
+            other => panic!("outdatedClient: {other:?}"),
         }
         match parse(r#"{"event":"trusted","clients":[{"id":"ab12","name":"TCL TAB A1 Plus","pairedAt":"2026-12-05T18:00:00Z","lastSeen":"2026-12-05T18:20:00Z"}]}"#) {
             Event::Trusted { clients } => {
@@ -668,8 +744,10 @@ mod tests {
         engine.pair("cd34", false);
         engine.forget("ab12");
         engine.rename("Ada's MacBook Pro");
+        engine.pair_qr();
+        engine.cancel_pair_qr();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !read_log(&stdin).contains("\"cmd\":\"rename\"") {
+        while !read_log(&stdin).contains("\"cmd\":\"cancelPairQR\"") {
             assert!(Instant::now() < deadline, "the commands never reached the engine's stdin");
             thread::sleep(Duration::from_millis(20));
         }
@@ -681,6 +759,8 @@ mod tests {
         assert!(sent.contains(&json!({"cmd": "pair", "id": "cd34", "accept": false})));
         assert!(sent.contains(&json!({"cmd": "forget", "id": "ab12"})));
         assert!(sent.contains(&json!({"cmd": "rename", "name": "Ada's MacBook Pro"})));
+        assert!(sent.contains(&json!({"cmd": "pairQR"})));
+        assert!(sent.contains(&json!({"cmd": "cancelPairQR"})));
 
         engine.shutdown();
         let _ = std::fs::remove_dir_all(&dir);

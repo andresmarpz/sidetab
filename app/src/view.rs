@@ -6,7 +6,10 @@ use rune_kit::{
 };
 
 use crate::settings::{BITRATES, FRAME_RATES, Prefer, QUALITY_LABELS};
-use crate::state::{Client, EngineState, PairedTablet, PairRequest, Presence, State, Tablet, Transport};
+use crate::state::{
+    Client, EngineState, PairedTablet, PairKind, PairQrState, PairRequest, Presence, State, Tablet,
+    Transport,
+};
 
 /// The content column stops here, so a wide window keeps one readable measure.
 const COLUMN: f32 = 480.0;
@@ -47,9 +50,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let hair = 1.0 / cx.env().scale;
 
     let mut content = col().key("content").w_full().max_w(COLUMN).gap(16.0);
-    if let Some(request) = &s.pair_request
-        && !request.auto
-    {
+    if let Some(request) = &s.pair_request {
         content = content.child(pairing_card(request, &k, hair));
     }
     content = content.child(status_card(s, &k, hair));
@@ -57,10 +58,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.permissions.is_some_and(|permissions| permissions.missing()) {
         content = content.child(permissions_section(s, &k, hair));
     }
-    content = content
-        .child(display_section(s, &segments, hair))
-        .child(tablets_section(s, &k, hair))
-        .child(advanced_section(s, &segments, hair));
+    content = content.child(display_section(s, &segments, hair));
+    if !matches!(s.pair_qr, PairQrState::Idle) {
+        content = content.child(pair_qr_card(s, &k, hair));
+    }
+    content = content.child(tablets_section(s, &k, hair)).child(advanced_section(s, &segments, hair));
     if let Some(error) = &s.last_error {
         content = content.child(text(error).key("last-error").font(CAPTION).color(k.c.danger.fg).wrap().px(2.0));
     }
@@ -101,9 +103,16 @@ fn header(k: &Kit, insets: ChromeInsets) -> El {
         .child(text("Sidetab").key("app-title").font(WINDOW_TITLE).color(k.c.text_muted))
 }
 
-/// The one thing that needs an answer: the tablet's code, and the two answers.
+/// The one thing that needs an answer: the tablet's code, or one click for a USB tablet.
 fn pairing_card(request: &PairRequest, k: &Kit, hair: f32) -> El {
-    card(k, hair, "pairing-card")
+    let usb = request.kind == PairKind::Usb;
+    let detail = match (&request.adb_model, usb) {
+        (Some(model), true) => format!("Connected over USB · {model}"),
+        (None, true) => "Connected over USB. No tablet is attached through adb — only pair if you just plugged one in."
+            .to_owned(),
+        _ => "Make sure the tablet shows the same code.".to_owned(),
+    };
+    let mut card = card(k, hair, "pairing-card")
         .gap(10.0)
         .border(1.0, k.c.border_base)
         .child(
@@ -118,36 +127,89 @@ fn pairing_card(request: &PairRequest, k: &Kit, hair: f32) -> El {
                         .color(k.c.text_base)
                         .wrap(),
                 )
+                .child(text(detail).key("pairing-detail").font(SUBTITLE).color(k.c.text_muted).wrap()),
+        );
+    if !usb {
+        card = card.child(text(&request.code).key("pairing-code").font(CODE).color(k.c.text_base));
+    }
+    card.child(
+        row()
+            .key("pairing-actions")
+            .w_full()
+            .gap(8.0)
+            .justify_end()
+            .child(
+                Button::new(if usb { "Not now" } else { "Don't pair" })
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| s.answer_pair(false))
+                    .build(k),
+            )
+            .child(
+                Button::new("Pair")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| s.answer_pair(true))
+                    .build(k),
+            ),
+    )
+}
+
+/// The QR sheet: a code to scan, its countdown, and how to close or replace it.
+fn pair_qr_card(s: &State, k: &Kit, hair: f32) -> El {
+    let mut card = card(k, hair, "pair-qr-card")
+        .gap(10.0)
+        .border(1.0, k.c.border_base)
+        .child(
+            col()
+                .key("pair-qr-text")
+                .w_full()
+                .gap(3.0)
+                .child(text("Pair with QR code").key("pair-qr-title").font(TITLE).color(k.c.text_base))
                 .child(
-                    text("Make sure the tablet shows the same code.")
-                        .key("pairing-detail")
+                    text("Open Sidetab on the tablet, tap Scan QR code and point it at this code.")
+                        .key("pair-qr-detail")
                         .font(SUBTITLE)
                         .color(k.c.text_muted)
                         .wrap(),
                 ),
-        )
-        .child(text(&request.code).key("pairing-code").font(CODE).color(k.c.text_base))
-        .child(
-            row()
-                .key("pairing-actions")
-                .w_full()
-                .gap(8.0)
-                .justify_end()
-                .child(
-                    Button::new("Don't pair")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut State| s.answer_pair(false))
-                        .build(k),
-                )
-                .child(
-                    Button::new("Pair")
-                        .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut State| s.answer_pair(true))
-                        .build(k),
-                ),
-        )
+        );
+    let mut expired = false;
+    match &s.pair_qr {
+        PairQrState::Ready(qr) => {
+            card = card.child(
+                row()
+                    .key("pair-qr-image")
+                    .w_full()
+                    .justify_center()
+                    .child(crate::qr::qr_code(&qr.image, 200.0)),
+            );
+            let secs = s.pair_qr_remaining_secs().unwrap_or(0);
+            card = card.child(
+                text(format!("Expires in {secs}s")).key("pair-qr-countdown").font(SUBTITLE).color(k.c.text_muted),
+            );
+        }
+        PairQrState::Expired { .. } => {
+            expired = true;
+            card = card.child(
+                text("This code expired.").key("pair-qr-status").font(SUBTITLE).color(k.c.text_base).wrap(),
+            );
+        }
+        PairQrState::Error(message) => {
+            card = card
+                .child(text(message).key("pair-qr-status").font(SUBTITLE).color(k.c.danger.fg).wrap());
+        }
+        PairQrState::Loading | PairQrState::Idle => {}
+    }
+    let action = if expired {
+        Button::new("New code").control_size(ControlSize::Small).on_press(|s: &mut State| s.request_pair_qr())
+    } else {
+        Button::new("Close")
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut State| s.close_pair_qr())
+    };
+    card.child(row().key("pair-qr-actions").w_full().justify_end().child(action.build(k)))
 }
 
 fn status_card(s: &State, k: &Kit, hair: f32) -> El {
@@ -377,6 +439,16 @@ fn tablets_section(s: &State, k: &Kit, hair: f32) -> El {
             body = body.child(tablet_row(s, tablet, k));
         }
     }
+    body = body.child(
+        row().key("pair-qr-row").w_full().justify_end().child(
+            Button::new("Pair with QR code")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.request_pair_qr())
+                .build(k)
+                .key("pair-qr-button"),
+        ),
+    );
     section(k, "tablets", "Tablets", body)
 }
 
@@ -834,7 +906,8 @@ mod tests {
                 name: "TCL TAB A1 Plus".into(),
                 code: "042 917".into(),
                 transport: Transport::Wifi,
-                auto: false,
+                kind: PairKind::Code,
+                adb_model: None,
                 expires_at: std::time::Instant::now() + std::time::Duration::from_secs(50),
             });
         });

@@ -1,0 +1,3905 @@
+{
+  "cases": [
+    {
+      "config": {
+        "fps": 60,
+        "has_native": true,
+        "native_tile_mp": 0.96,
+        "native_tiles": 4,
+        "native_untiled_mp": 0.0,
+        "rung_mps": [
+          1.775616,
+          1.3824,
+          0.96
+        ],
+        "transport": "usb"
+      },
+      "events": [
+        {
+          "a": 0.04,
+          "now": 0,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 16667,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.3,
+          "now": 33334,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 50001,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.05,
+          "now": 66668,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 83335,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        }
+      ],
+      "expect": [
+        {
+          "index": 0,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 1,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 2,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 3,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 4,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 5,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        }
+      ],
+      "name": "small edits stay native"
+    },
+    {
+      "config": {
+        "fps": 60,
+        "has_native": true,
+        "native_tile_mp": 0.96,
+        "native_tiles": 4,
+        "native_untiled_mp": 0.0,
+        "rung_mps": [
+          1.775616,
+          1.3824,
+          0.96
+        ],
+        "transport": "usb"
+      },
+      "events": [
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "a": 0.9,
+          "now": 100000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.04,
+          "now": 116667,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        }
+      ],
+      "expect": [
+        {
+          "index": 3,
+          "reason": "onset",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 4,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        }
+      ],
+      "name": "onset to scaled rung 0 on a full frame"
+    },
+    {
+      "config": {
+        "fps": 60,
+        "has_native": true,
+        "native_tile_mp": 0.96,
+        "native_tiles": 4,
+        "native_untiled_mp": 0.0,
+        "rung_mps": [
+          1.775616,
+          1.3824,
+          0.96
+        ],
+        "transport": "usb"
+      },
+      "events": [
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "a": 0.04,
+          "now": 0,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 100000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.04,
+          "now": 350000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.04,
+          "now": 366667,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        }
+      ],
+      "expect": [
+        {
+          "index": 3,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 4,
+          "reason": "onset",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 5,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 6,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        }
+      ],
+      "name": "rest gap returns to native"
+    },
+    {
+      "config": {
+        "fps": 60,
+        "has_native": true,
+        "native_tile_mp": 0.96,
+        "native_tiles": 4,
+        "native_untiled_mp": 0.0,
+        "rung_mps": [
+          1.775616,
+          1.3824,
+          0.96
+        ],
+        "transport": "usb"
+      },
+      "events": [
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "a": 0.9,
+          "now": 0,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.04,
+          "now": 16667,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 33334,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.04,
+          "now": 50001,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.04,
+          "now": 200000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.04,
+          "now": 350001,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        }
+      ],
+      "expect": [
+        {
+          "index": 3,
+          "reason": "onset",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 4,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 5,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 6,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 7,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 8,
+          "reason": "motionEnded",
+          "rep": "n",
+          "rung": null
+        }
+      ],
+      "name": "hold up native after mixed frames"
+    },
+    {
+      "config": {
+        "fps": 60,
+        "has_native": true,
+        "native_tile_mp": 0.96,
+        "native_tiles": 4,
+        "native_untiled_mp": 0.0,
+        "rung_mps": [
+          1.775616,
+          1.3824,
+          0.96
+        ],
+        "transport": "usb"
+      },
+      "events": [
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "a": 0.9,
+          "now": 0,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "bytes": 40000,
+          "cls": 3,
+          "now": 10000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "cls": 3,
+          "now": 20000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "cls": 3,
+          "now": 30000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "a": 0.9,
+          "now": 100000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "bytes": 40000,
+          "cls": 3,
+          "now": 120000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 40000,
+          "cls": 3,
+          "now": 130000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 40000,
+          "cls": 3,
+          "now": 140000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "a": 0.9,
+          "now": 270000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 300000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 530000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 600000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        }
+      ],
+      "expect": [
+        {
+          "index": 3,
+          "reason": "onset",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 7,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 11,
+          "reason": "down",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 12,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 13,
+          "reason": "down",
+          "rep": "s",
+          "rung": 2
+        },
+        {
+          "index": 14,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 2
+        }
+      ],
+      "name": "warm drift steps down rung by rung within the down gap"
+    },
+    {
+      "config": {
+        "fps": 60,
+        "has_native": true,
+        "native_tile_mp": 0.96,
+        "native_tiles": 4,
+        "native_untiled_mp": 0.0,
+        "rung_mps": [
+          1.775616,
+          1.3824,
+          0.96
+        ],
+        "transport": "usb"
+      },
+      "events": [
+        {
+          "a": 0.9,
+          "now": 0,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 20000,
+          "cls": 3,
+          "now": 100000,
+          "rep": "s",
+          "tabletUs": 8000,
+          "turnaroundUs": 9000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "bytes": 20000,
+          "cls": 3,
+          "now": 110000,
+          "rep": "s",
+          "tabletUs": 8000,
+          "turnaroundUs": 9000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "bytes": 20000,
+          "cls": 3,
+          "now": 120000,
+          "rep": "s",
+          "tabletUs": 8000,
+          "turnaroundUs": 9000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "a": 0.9,
+          "now": 200000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 400000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 600000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 800000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 1000000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 1200000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 1400000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 1600000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 1800000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 2000000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 2200000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 2400000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 2600000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 2800000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 3000000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 3200000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 3400000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 3600000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 3800000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 4000000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 4200000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 4400000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 4600000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 4800000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 5000000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 5200000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        }
+      ],
+      "expect": [
+        {
+          "index": 0,
+          "reason": "onset",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 7,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 8,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 9,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 10,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 11,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 12,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 13,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 14,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 15,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 16,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 17,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 18,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 19,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 20,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 21,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 22,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 23,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 24,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 25,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 26,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 27,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 28,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 29,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 30,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 31,
+          "reason": "up",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 32,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        }
+      ],
+      "name": "rung up after dwell and hold"
+    },
+    {
+      "config": {
+        "fps": 60,
+        "has_native": true,
+        "native_tile_mp": 0.96,
+        "native_tiles": 4,
+        "native_untiled_mp": 0.0,
+        "rung_mps": [
+          1.775616,
+          1.3824,
+          0.96
+        ],
+        "transport": "usb"
+      },
+      "events": [
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "a": 0.9,
+          "now": 0,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 249000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 498000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 747000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 996000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 1245000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 1494000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 1743000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 1992000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 2241000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 2490000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 2739000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 2988000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 3237000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 3486000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 3735000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 3984000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 4233000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 4482000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 4731000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 4980000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 5229000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 5478000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 5727000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 5976000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 6225000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 6474000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 6723000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 6972000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 7221000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 7470000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 7719000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 7968000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 8217000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 8466000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 8715000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 8964000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 9213000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 9462000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 9711000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 9960000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10000000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "encodeUs": 5000,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10001000,
+          "rep": "n",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10002000,
+          "rep": "n",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10003000,
+          "rep": "n",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10004000,
+          "rep": "n",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10005000,
+          "rep": "n",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10006000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10007000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10008000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10009000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10010000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10011000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10012000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10013000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10014000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10015000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10016000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10017000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10018000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10019000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10020000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10021000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10022000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10023000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10024000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10025000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10026000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10027000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10028000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10029000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10030000,
+          "rep": "n",
+          "tabletUs": 5000,
+          "turnaroundUs": 8000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "a": 0.12,
+          "now": 10016667,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10033334,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10050001,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10066668,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10083335,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10100002,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10116669,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10133336,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10150003,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10166670,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10183337,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10200004,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10216671,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10233338,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10250005,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10266672,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10283339,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10300006,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10316673,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10333340,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10350007,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10366674,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10383341,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10400008,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10416675,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10433342,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10450009,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10466676,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10483343,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10500010,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10516677,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        }
+      ],
+      "expect": [
+        {
+          "index": 3,
+          "reason": "onset",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 4,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 5,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 6,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 7,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 8,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 9,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 10,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 11,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 12,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 13,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 14,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 15,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 16,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 17,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 18,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 19,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 20,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 21,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 22,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 23,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 24,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 25,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 26,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 27,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 28,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 29,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 30,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 31,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 32,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 33,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 34,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 35,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 36,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 37,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 38,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 39,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 40,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 41,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 42,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 43,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 44,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 105,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 106,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 107,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 108,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 109,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 110,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 111,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 112,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 113,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 114,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 115,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 116,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 117,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 118,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 119,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 120,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 121,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 122,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 123,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 124,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 125,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 126,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 127,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 128,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 129,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 130,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 131,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 132,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 133,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 134,
+          "reason": "probeOk",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 135,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        }
+      ],
+      "name": "probe succeeds after the native budget"
+    },
+    {
+      "config": {
+        "fps": 60,
+        "has_native": true,
+        "native_tile_mp": 0.96,
+        "native_tiles": 4,
+        "native_untiled_mp": 0.0,
+        "rung_mps": [
+          1.775616,
+          1.3824,
+          0.96
+        ],
+        "transport": "usb"
+      },
+      "events": [
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "a": 0.9,
+          "now": 0,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 249000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 498000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 747000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 996000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 1245000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 1494000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 1743000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 1992000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 2241000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 2490000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 2739000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 2988000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 3237000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 3486000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 3735000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 3984000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 4233000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 4482000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 4731000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 4980000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 5229000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 5478000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 5727000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 5976000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 6225000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 6474000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 6723000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 6972000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 7221000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 7470000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 7719000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 7968000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 8217000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 8466000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 8715000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 8964000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 9213000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 9462000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 9711000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 9960000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10000000,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10001000,
+          "rep": "n",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10002000,
+          "rep": "n",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10003000,
+          "rep": "n",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10004000,
+          "rep": "n",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10005000,
+          "rep": "n",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 6000,
+          "cls": 1,
+          "now": 10006000,
+          "rep": "n",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "a": 0.12,
+          "now": 10016667,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.12,
+          "now": 10033334,
+          "p": 2,
+          "type": "decide",
+          "unknown": false
+        }
+      ],
+      "expect": [
+        {
+          "index": 3,
+          "reason": "onset",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 4,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 5,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 6,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 7,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 8,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 9,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 10,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 11,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 12,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 13,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 14,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 15,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 16,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 17,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 18,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 19,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 20,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 21,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 22,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 23,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 24,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 25,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 26,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 27,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 28,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 29,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 30,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 31,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 32,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 33,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 34,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 35,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 36,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 37,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 38,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 39,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 40,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 41,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 42,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 43,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 44,
+          "reason": "probe",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 51,
+          "reason": "probeFailed",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 52,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        }
+      ],
+      "name": "probe fails after probe skip"
+    },
+    {
+      "config": {
+        "fps": 60,
+        "has_native": true,
+        "native_tile_mp": 0.96,
+        "native_tiles": 4,
+        "native_untiled_mp": 0.0,
+        "rung_mps": [
+          1.775616,
+          1.3824,
+          0.96
+        ],
+        "transport": "usb"
+      },
+      "events": [
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "a": 0.04,
+          "now": 0,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "now": 100000,
+          "type": "skip"
+        },
+        {
+          "now": 150000,
+          "type": "skip"
+        },
+        {
+          "a": 0.04,
+          "now": 200000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "now": 250000,
+          "type": "skip"
+        },
+        {
+          "a": 0.04,
+          "now": 300000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.04,
+          "now": 316667,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.04,
+          "now": 557000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        }
+      ],
+      "expect": [
+        {
+          "index": 3,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 6,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 8,
+          "reason": "onset",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 9,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 10,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        }
+      ],
+      "name": "pressure from skips"
+    },
+    {
+      "config": {
+        "fps": 60,
+        "has_native": true,
+        "native_tile_mp": 0.96,
+        "native_tiles": 4,
+        "native_untiled_mp": 0.0,
+        "rung_mps": [
+          1.775616,
+          1.3824,
+          0.96
+        ],
+        "transport": "usb"
+      },
+      "events": [
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "a": 0.04,
+          "now": 0,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "bytes": 300000,
+          "now": 100000,
+          "type": "backlog"
+        },
+        {
+          "a": 0.04,
+          "now": 200000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.04,
+          "now": 300000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "bytes": 262144,
+          "now": 350000,
+          "type": "backlog"
+        },
+        {
+          "a": 0.04,
+          "now": 450000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.04,
+          "now": 600000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.04,
+          "now": 750000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        }
+      ],
+      "expect": [
+        {
+          "index": 3,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 5,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 6,
+          "reason": "onset",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 8,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 9,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 10,
+          "reason": "motionEnded",
+          "rep": "n",
+          "rung": null
+        }
+      ],
+      "name": "pressure from backlog"
+    },
+    {
+      "config": {
+        "fps": 60,
+        "has_native": false,
+        "native_tile_mp": 0.0,
+        "native_tiles": 1,
+        "native_untiled_mp": 0.0,
+        "rung_mps": [
+          1.775616,
+          1.3824,
+          0.96
+        ],
+        "transport": "usb"
+      },
+      "events": [
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "a": 0.04,
+          "now": 0,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.04,
+          "now": 100000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.04,
+          "now": 2000000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 20000000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        }
+      ],
+      "expect": [
+        {
+          "index": 3,
+          "reason": "onset",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 4,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 5,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 6,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        }
+      ],
+      "name": "no native never returns native"
+    },
+    {
+      "config": {
+        "fps": 60,
+        "has_native": true,
+        "native_tile_mp": 0.96,
+        "native_tiles": 4,
+        "native_untiled_mp": 0.0,
+        "rung_mps": [
+          1.775616
+        ],
+        "transport": "usb"
+      },
+      "events": [
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "encodeUs": 12000,
+          "rep": "s",
+          "type": "encoded",
+          "unit": 0
+        },
+        {
+          "a": 0.9,
+          "now": 0,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "bytes": 40000,
+          "cls": 3,
+          "now": 10000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "cls": 3,
+          "now": 20000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "bytes": 40000,
+          "cls": 3,
+          "now": 30000,
+          "rep": "s",
+          "tabletUs": 20000,
+          "turnaroundUs": 22000,
+          "type": "ack",
+          "unit": 0
+        },
+        {
+          "a": 0.9,
+          "now": 100000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 300000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        }
+      ],
+      "expect": [
+        {
+          "index": 3,
+          "reason": "onset",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 7,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        },
+        {
+          "index": 8,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 0
+        }
+      ],
+      "name": "single rung never moves"
+    },
+    {
+      "config": {
+        "fps": 60,
+        "has_native": true,
+        "native_tile_mp": 0.0,
+        "native_tiles": 1,
+        "native_untiled_mp": 1.775616,
+        "rung_mps": [
+          1.775616,
+          1.3824,
+          0.96
+        ],
+        "transport": "wifi"
+      },
+      "events": [
+        {
+          "bytes": 80000,
+          "encodeUs": 12600,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 1
+        },
+        {
+          "bytes": 80000,
+          "encodeUs": 12600,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 1
+        },
+        {
+          "bytes": 80000,
+          "encodeUs": 12600,
+          "rep": "n",
+          "type": "encoded",
+          "unit": 1
+        },
+        {
+          "bytes": 80000,
+          "cls": 3,
+          "now": 1000,
+          "rep": "n",
+          "tabletUs": 13300,
+          "turnaroundUs": 28300,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 80000,
+          "cls": 3,
+          "now": 2000,
+          "rep": "n",
+          "tabletUs": 13300,
+          "turnaroundUs": 28300,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 80000,
+          "cls": 3,
+          "now": 3000,
+          "rep": "n",
+          "tabletUs": 13300,
+          "turnaroundUs": 28300,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "a": 1.0,
+          "now": 0,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 1.0,
+          "now": 100000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "now": 200000,
+          "type": "skip"
+        },
+        {
+          "now": 250000,
+          "type": "skip"
+        },
+        {
+          "a": 1.0,
+          "now": 260000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "now": 300000,
+          "type": "skip"
+        },
+        {
+          "a": 1.0,
+          "now": 400000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 1.0,
+          "now": 416667,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        }
+      ],
+      "expect": [
+        {
+          "index": 6,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 7,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 10,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 12,
+          "reason": "onset",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 13,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        }
+      ],
+      "name": "wifi constants"
+    },
+    {
+      "config": {
+        "fps": 60,
+        "has_native": true,
+        "native_tile_mp": 0.96,
+        "native_tiles": 4,
+        "native_untiled_mp": 0.0,
+        "rung_mps": [
+          1.775616,
+          1.3824,
+          0.96
+        ],
+        "transport": "usb"
+      },
+      "events": [
+        {
+          "a": 0.0,
+          "now": 0,
+          "p": 0,
+          "type": "decide",
+          "unknown": true
+        },
+        {
+          "a": 0.0,
+          "now": 100000,
+          "p": 0,
+          "type": "decide",
+          "unknown": true
+        },
+        {
+          "a": 0.0,
+          "now": 200000,
+          "p": 0,
+          "type": "decide",
+          "unknown": true
+        }
+      ],
+      "expect": [
+        {
+          "index": 0,
+          "reason": "onset",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 1,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 2,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        }
+      ],
+      "name": "unknown dirty info"
+    },
+    {
+      "config": {
+        "fps": 60,
+        "has_native": true,
+        "native_tile_mp": 0.0,
+        "native_tiles": 1,
+        "native_untiled_mp": 1.775616,
+        "rung_mps": [
+          1.775616,
+          1.3824,
+          0.96
+        ],
+        "transport": "usb"
+      },
+      "events": [
+        {
+          "a": 0.9,
+          "now": 0,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "bytes": 40000,
+          "cls": 3,
+          "now": 10000,
+          "rep": "n",
+          "tabletUs": 8000,
+          "turnaroundUs": 12000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "a": 0.95,
+          "now": 100000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "now": 150000,
+          "type": "skip"
+        },
+        {
+          "now": 200000,
+          "type": "skip"
+        },
+        {
+          "now": 250000,
+          "type": "skip"
+        },
+        {
+          "a": 0.9,
+          "now": 300000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        },
+        {
+          "a": 0.9,
+          "now": 316667,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        }
+      ],
+      "expect": [
+        {
+          "index": 0,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 2,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        },
+        {
+          "index": 6,
+          "reason": "onset",
+          "rep": "s",
+          "rung": 1
+        },
+        {
+          "index": 7,
+          "reason": "hold",
+          "rep": "s",
+          "rung": 1
+        }
+      ],
+      "name": "untiled native"
+    }
+  ],
+  "version": 1
+}

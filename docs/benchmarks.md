@@ -158,6 +158,65 @@ Probe: age of each pointer sample when `TouchInput` handles it (`uptimeNanos()` 
 
 The remaining ~2.2 ms is the system's input path (reader, dispatcher, app looper) for injected events. Two-finger scrolls still accumulate deltas per event; they gain the unbuffered dispatch but send no historical samples, since the delta sum is the same.
 
+### Hybrid motion stream (B2, 2026-12-06)
+
+Mac host and tablet as above; the tablet panel at 120 Hz (`peak_refresh_rate`), 60 fps stream,
+lossless on. "Before" is `b349e04` (classic 2×2 tiles); "after" is the `hybrid` branch with
+dynamic resolution on. Glass is display time → tablet present fence; E2E is capture → tablet
+present. All values in ms, p50 / p95.
+
+**Back to back, same load (the fairest comparison):**
+
+| Workload | Before fps | Before E2E | Before glass | After fps | After E2E | After glass | After rep |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| USB drag 20 s (run a) | 53.0 | 41.7 / 52.2 | 56.8 / 65.3 | 53.9 | 23.3 / 30.0 | 34.1 / 42.4 | s2 100% |
+| USB drag 20 s (run b) | 54.4 | 40.9 / 47.5 | 53.2 / 61.7 | 54.1 | 22.4 / 28.2 | 34.4 / 42.7 | s2 100% |
+| Wi-Fi drag 60 s | 47.6 | 46.7 / 72.4 | 60.1 / 84.7 | 47.8 | 25.6 / 39.4 | 38.6 / 52.4 | s2 100% |
+| USB video 60 s | 59.3 | 52.5 / 60.8 | 56.7 / 70.9 | 59.5 | 24.9 / 29.3 | 31.3 / 39.6 | s2 100% |
+| USB cursor 20 s, move → scan-out | | | 34.7 / 43.0 | | | 31.6 / 39.7 | |
+| USB typing 30 s | 8.4 | 48.0 / 55.0 | 61.6 / 70.1 | 16.6 | 41.7 / 143.8 | 50.0 / 162.5 | n 49% / s2 51% |
+
+Static-region MAE in `video` (mid-run): 0.42% before, 2.97% after.
+
+**Full suite.** Before was run at 01:30–01:55, after at ~03:00 under higher Mac load (load
+average 7–10: other apps busy). That load costs drag fps on both builds, as the table above
+shows.
+
+| Workload | Before fps | Before glass | After fps | After E2E | After glass |
+| --- | --- | --- | --- | --- | --- |
+| USB drag 30 s, cool | 59.4 | 61.2 / 69.6 | 48.2 | 22.0 / 27.2 | 36.4 / 41.0 |
+| USB drag 60 s, warm | 59.8 | 56.8 / 67.1 | 48.0 | 22.0 / 26.7 | 37.2 / 41.2 |
+| USB scroll 20 s | 59.9 | 51.7 / 67.4 | 59.2 | 34.8 / 43.7 | 39.2 / 47.9 |
+| USB full 90 s | 59.8 | 49.5 / 63.7 | 59.3 | 31.3 / 35.6 | 36.1 / 37.7 |
+| USB fullvideo 120 s | 59.5 | 58.9 / 70.0 | 59.3 | 24.3 / 29.5 | 31.5 / 39.8 |
+| USB onset 40 s, first frame after each onset | | 66.7 / 75.2 | | 36.8 / 41.1 | 49.7 / 63.4 |
+| Crispness MAE at rest | 0.4605% | | 0.0370% | | |
+
+Notes:
+
+1. **The policy stays on the smallest rung.** On this tablet `tabletUs` (receive → present) is
+   ~12.8 ms at s2: 8.3 ms decode, ~4 ms compositor hold, 0.5 ms input wait. Predictions for
+   other rungs scale that whole figure by megapixels (s1 ≈ 18 ms, s0 ≈ 24 ms), so neither
+   passes `TAB_MAX` (13.3 ms), even at `TAB_MAX` = 1.0 × FRAME. With the policy forced to s0
+   (an experiment, not kept), drag glass was 42.4 / 46.3 and 40.4 / 48.5 against 34–37 / 41–43
+   at s2, at the same fps. The decode alone at s0 is 10.8 ms.
+2. **ScreenCaptureKit reports the whole canvas dirty for almost every frame in this setup**,
+   even when only a small view changes. A 200×60 px window changing on its own gives small dirty
+   rects; the same change in front of, or inside, a large window gives 0,0,2400,1600. A
+   full-display BetterDisplay overlay window sits above everything on the Sidetab display and
+   is the likely cause; this was not confirmed. With the whole canvas dirty:
+   - no block is ever quiet during motion, so no stills go out while video plays, and the
+     static UI around a video stays at the scaled resolution (the static-region MAE above);
+   - every keystroke in `typing` looks like a full-screen change, so it goes out scaled
+     (E2E 25.8 / 34.9, glass 40.5 / 48.9 for those frames) and turns exact through the settle
+     set ~100 ms later. The bench counts the settle frames with their original capture time,
+     which gives the 140 ms p95.
+3. **Pointer:** no regression (back to back, 31.6 / 39.7 against 34.7 / 43.0).
+4. **Decoder (H0, `tools/decoder_bench.sh`):** scaled P-frame decode 11.4 / 12.1 (1632),
+   10.4 / 11.4 (1440), 9.1 / 12.9 (1200); a rung switch is one IDR (~35 ms) with no reconfigure
+   hitch; 4 tiles plus a primed idle scaled decoder coexist (scaled 11.6 / 12.2). A 2×1 portrait
+   rung was slower than S0, so it was not added.
+
 ### Key Baseline Findings
 
 1. **VideoToolbox internal frame buffering (20–45 ms encode latency!):** `Encoder.swift` leaves `MaxFrameDelayCount` unset and never flushes, causing VideoToolbox to buffer 1–2 frames internally (~43 ms on even frames, ~20 ms on odd frames, popping pairs simultaneously). This alone causes 683 `pendingSets >= 2` skips in 60 s and caps delivered FPS at ~39 fps.

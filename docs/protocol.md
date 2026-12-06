@@ -242,8 +242,9 @@ u32 decodeUs   max queue→output across the pts's units, µs, saturating
 
 **KEYFRAME_REQUEST `0x05`:** the payload is an optional 1-byte target. Bit 0 = N (the native stream), bit 1 = scaled; an empty payload means both, the old meaning.
 
-- N targeted: as today. Scaled targeted: the next scaled frame is an IDR.
-- The 0.4 s cooldown applies per target.
+- N targeted: as today; only an N keyframe set (or untiled N keyframe) answers it.
+- Scaled targeted: the next scaled frame is an IDR. When the scaled picture is what the tablet shows and nothing new is being captured, the host answers at once with an IDR of the last captured frame.
+- The 0.4 s cooldown applies per target. The tablet's 500 ms retry names only the streams whose decoders are waiting.
 
 **PRESENTED `0x09`:** `flags` bit 5 = scaled frame, and `tilesExpected` is 1 for a scaled frame.
 

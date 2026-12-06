@@ -16,6 +16,7 @@ design lives in [pairing.md](pairing.md); the Windows host design lives in [wind
 | macOS host, USB and Wi-Fi | Implemented and working |
 | Tiled native-resolution streams | Implemented |
 | Lossless stills | Implemented |
+| Hybrid motion stream (dynamic resolution) | Implemented on Mac, Windows and Android; on by default ("Lower resolution during motion") |
 | Control panel | Implemented |
 | Wire protocol v3: commit-reveal pairing, one-click USB, QR, encryption, multi-computer switching | Designed ([pairing.md](pairing.md)); replaces the v2 code in the engines, desktop app and tablet |
 | Windows host (`windows/`) | In progress (crate scaffold; design in [windows.md](windows.md)) |
@@ -235,6 +236,39 @@ presented. The result is pixel-exact static content and normal video latency for
 The engine only sends stills when the tablet opted in with `"stills":["png"]`, when `lossless`
 is true, and when the network backlog is small. CONFIG resets the block state on both sides.
 
+### Hybrid motion stream
+
+Full-resolution tiles are exact but cost ~17 ms of tablet decode per 4-tile set, which caps
+motion latency. The hybrid stream puts a smaller **scaled** H.264 picture under the native
+tiles: while the screen moves the tablet shows the scaled picture, and when it settles the native
+path and the stills bring it back to exact pixels. The contract is in
+[protocol.md](protocol.md) ("Hybrid motion stream"); the measurements are in
+[benchmarks.md](benchmarks.md).
+
+- **Two representations.** N is the existing native path (2×2 tiles of 1200×800 on a 2400×1600
+  canvas, or one untiled stream). S is one scaled stream on a ladder of rungs (1632×1088,
+  1440×960, 1200×800 on the TCL tablet), each with its own encoder on the Mac and one live
+  encoder at a time on Windows.
+- **Per-frame policy (`MotionPolicy`).** For every capture the host picks N or a rung from the
+  dirty area, EWMA tables of measured tablet cost (`tabletUs` from the 16-byte PRESENTED_ACK),
+  encode time and wire time, with hysteresis, dwell times and native probes. The Python
+  reference (`tools/hybrid_policy.py`), the Swift port and the Rust port all pass the shared
+  vectors in `docs/test-vectors/hybrid-policy.json`.
+- **Ordered sending.** Scaled frames and tile sets share one ordered queue (`pendingSets`), and
+  ack pacing keeps at most 4 tile sets or 3 scaled/untiled frames unacknowledged. Keyframe debts
+  are tracked per target (N or scaled); KEYFRAME_REQUEST carries a target byte.
+- **Prime and settle.** At pipeline start the host sends a prime scaled IDR so the scaled
+  decoder is warm, then a full N keyframe set. After scaled motion stops for 100 ms on USB, a
+  settle set re-sends the stale tiles at normal quality; stills then make the picture exact.
+- **Stills during motion.** In hybrid the still tracker runs while video streams (quiet time
+  150 ms, at most 5 block rows per rect on USB and 3 on Wi-Fi, ordered by distance from the
+  pointer), and encoded rects go through a send queue drained every 4 ms within a byte budget
+  (384 KB USB, 128 KB Wi-Fi) so they slip between video frames.
+- **Mac scaling.** `Scaler` wraps `VTPixelTransferSession` (average downsampling) on the encode
+  queue; Windows scales with the same `GpuNv12Converter` that converts to NV12.
+- **Fallback.** Without `hybrid` in HELLO, or with the setting off, the classic pipeline runs
+  unchanged.
+
 ### Engine hardening
 
 A dedicated review of the engine (18 findings, recorded in the history as the "Gemini 4 Neon
@@ -334,6 +368,15 @@ Classes:
   tile's rectangle. `TilePresenter` holds decoded buffers until every tile in the PTS set has
   arrived, then releases them together. An incomplete set is shown after 50 ms so decoders do not
   starve.
+- **`HybridStream`** — the hybrid pipeline: the tile decoders, one adaptive scaled decoder
+  (configured once at the largest rung, so rung switches are IDRs, not reconfigures), prime
+  handling, per-target keyframe requests and the 16-byte PRESENTED_ACK (`tabletUs`, `decodeUs`).
+- **`CanvasCompositor`** — one GL surface at canvas size. For each N region it draws the tile
+  1:1 when its pts is newer than the scaled pts, otherwise the scaled texture upscaled. A still
+  layer (canvas-size texture plus a per-block mask) is drawn on top; DIRTY clears the mask at the
+  swap that shows the new video, and stills over scaled regions fade in over 100 ms.
+- **`StillBook`** — the pure block bookkeeping shared by `StillOverlay` and `CanvasCompositor`
+  (which still owns each block, which DIRTY touched it last, which DIRTYs wait for their frame).
 - **`StillOverlay`** — a full-picture `View` with a 2400×1600-class ARGB bitmap. Decodes PNGs on
   one background thread in order, applies them on the main thread, and clears rectangles when
   the video frame/set with the matching PTS is presented. Only blocks older than the DIRTY PTS

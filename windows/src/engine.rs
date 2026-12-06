@@ -1108,6 +1108,7 @@ impl Engine {
                 prefer,
                 idle_refresh,
                 lossless,
+                dynamic_resolution,
             } => {
                 let old = self.settings.clone();
                 if let Some(s) = scale {
@@ -1142,6 +1143,9 @@ impl Engine {
                 }
                 if let Some(ll) = lossless {
                     self.settings.lossless = ll;
+                }
+                if let Some(dr) = dynamic_resolution {
+                    self.settings.dynamic_resolution = dr;
                 }
                 if self.settings != old {
                     if let Some(sess) = self.active_session.as_ref() {

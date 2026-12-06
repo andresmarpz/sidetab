@@ -11,6 +11,7 @@ pub struct Settings {
     pub prefer: String,
     pub idle_refresh: bool,
     pub lossless: bool,
+    pub dynamic_resolution: bool,
 }
 
 impl Default for Settings {
@@ -23,6 +24,7 @@ impl Default for Settings {
             prefer: "sharpness".to_string(),
             idle_refresh: true,
             lossless: true,
+            dynamic_resolution: true,
         }
     }
 }
@@ -191,6 +193,7 @@ pub fn parse_options(args: &[String]) -> Options {
             }
             "--no-idle-refresh" => opts.settings.idle_refresh = false,
             "--no-lossless" => opts.settings.lossless = false,
+            "--no-dynamic-resolution" => opts.settings.dynamic_resolution = false,
             "--watchdog-detach" => {
                 let parent_pid = next(&mut i).and_then(|v| v.parse::<u32>().ok());
                 let lo = next(&mut i).and_then(|v| v.parse::<u32>().ok());
@@ -243,6 +246,7 @@ mod tests {
             "smoothness",
             "--no-idle-refresh",
             "--no-lossless",
+            "--no-dynamic-resolution",
             "--qr-ttl-seconds",
             "2",
         ]
@@ -262,6 +266,7 @@ mod tests {
         assert_eq!(opts.settings.prefer, "smoothness");
         assert!(!opts.settings.idle_refresh);
         assert!(!opts.settings.lossless);
+        assert!(!opts.settings.dynamic_resolution);
         assert_eq!(opts.qr_ttl_seconds, 2);
         assert!(!opts.relaxed_handshake_limit);
     }

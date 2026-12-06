@@ -291,3 +291,23 @@ Findings:
 4. **Stills bursts during motion / transitions:** `transitions` sent 4.54 MB of PNG stills during active/transitioning periods, and `stillTick` only checks `client.backlog()` (kernel send queue), not whether motion is active or whether the USB/Wi-Fi pipe is busy.
 5. **Android reader thread + MediaCodec decode skew:** `MediaCodec` decode averages 15.6 ms p50 / 24.6 ms p95 (with tiles 2 & 3 spiking to 47 ms under load), and `VideoDecoder.onFrame` runs synchronously on the socket reader thread (blocking reading of sibling tiles and pings).
 6. **Periodic 10 s full keyframes on Wi-Fi:** 548 KB full keyframe sets every 10 s cause 198–320 ms Wi-Fi stalls.
+
+### Round 2 (2026-12-06): near-native policy, rung costs, real YouTube
+
+- **Policy (3fd450c).** Stay native when its predicted cost is within 3 ms of the rung's. Keyframes and frames after a 250 ms gap no longer feed the cost tables.
+  - Glass p95 vs probe2: typing 50.0→38.1 ms, drag 55.9→46.0, video 39.0→37.8, fullvideo 40.4→37.1.
+  - "near" never fired. While scaled, SCK claims the whole window (p=4), so native is predicted at 30–40 ms and typing stays 99% s2.
+- **Clean per-update tablet costs** (tabletUs median):
+  - s2: 15.6 ms (decode 8.8, hold 5.7);
+  - s1: 18.6 ms (decode 10.6, hold 5.2);
+  - 4-tile native: 30.5 ms (decode 20.2, hold 15.6).
+- **Rungs.** Nothing above s2 fits TAB_MAX 13.3 ms. A "rung near the smallest" rule was tried and reverted before measuring: s1's predicted latency is about 6 ms over s2's (+2.5 tablet, +3 encode).
+- **Real YouTube** (`sidetab-bench -w youtube -d 40`, 4K60 embed):
+  - 53.4 fps presented, 12.7 Mbps;
+  - e2e p50/p95 31.2/54.8 ms, glass 21.1/45.5 ms;
+  - decode 8.9/10.7 ms, hold 5.0/8.3 ms;
+  - 301 tabletBehind skips.
+- **Tablet path, from code** (not measured yet; needs adb):
+  - One c2.qti.avc.decoder.low_latency per tile, each fed by its own input thread. Output threads run at URGENT_DISPLAY. KEY_LOW_LATENCY, PRIORITY 0, OPERATING_RATE and the qti low-latency and picture-order keys are set, with surface output to a SurfaceTexture.
+  - The compositor swaps with interval 0 and presentation time "now", so it never waits for a vsync.
+  - "hold" spans: release → BufferQueue → onFrameAvailable on the compose thread → updateTexImage → a full 2400x1600 draw → eglSwapBuffers. The display present after that (the next 120 Hz latch) is not in tabletUs.

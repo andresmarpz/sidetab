@@ -1,8 +1,11 @@
 package com.andresmarpz.sidetab
 
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import java.security.KeyStore
+import java.security.UnrecoverableKeyException
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -24,14 +27,28 @@ class AndroidKeystoreWrapper(private val alias: String = ALIAS) : KeyWrapper {
         return out
     }
 
+    /**
+     * Only a missing/unusable key or a failed GCM tag is reported as [WrappedKeyLost]; anything
+     * else (a keystore2 binder hiccup after an OTA, say) propagates so the caller retries rather
+     * than replacing the tablet's identity.
+     */
     override fun unwrap(blob: ByteArray, aad: ByteArray): ByteArray {
-        val key = key(create = false)
-            ?: throw IllegalStateException("identity wrap key missing")
-        if (blob.size <= IV_SIZE + TAG_SIZE) throw IllegalArgumentException("identity blob is too short")
+        if (blob.size <= IV_SIZE + TAG_SIZE) throw WrappedKeyLost("identity blob is too short")
+        val key = try {
+            key(create = false)
+        } catch (e: UnrecoverableKeyException) {
+            throw WrappedKeyLost("identity wrap key is unrecoverable", e)
+        } ?: throw WrappedKeyLost("identity wrap key missing")
         val cipher = Cipher.getInstance(TRANSFORM)
-        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, blob.copyOfRange(0, IV_SIZE)))
-        cipher.updateAAD(aad)
-        return cipher.doFinal(blob, IV_SIZE, blob.size - IV_SIZE)
+        try {
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, blob.copyOfRange(0, IV_SIZE)))
+            cipher.updateAAD(aad)
+            return cipher.doFinal(blob, IV_SIZE, blob.size - IV_SIZE)
+        } catch (e: KeyPermanentlyInvalidatedException) {
+            throw WrappedKeyLost("identity wrap key was invalidated", e)
+        } catch (e: AEADBadTagException) {
+            throw WrappedKeyLost("identity blob failed authentication", e)
+        }
     }
 
     private fun key(create: Boolean): SecretKey? {

@@ -1,6 +1,7 @@
 package com.andresmarpz.sidetab
 
 import java.util.Base64
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -149,6 +150,73 @@ class IdentityVaultTest {
     }
 
     @Test
+    fun `a transient unwrap failure never replaces the identity`() {
+        val prefs = MapPrefs()
+        val software = SoftwareWrapper()
+        IdentityVault(prefs, software).load()
+        val before = HashMap(prefs.values)
+        val flaky = FlakyWrapper(software, failures = Int.MAX_VALUE)
+
+        val thrown = try {
+            IdentityVault(prefs, flaky, pause = {}).load()
+            null
+        } catch (e: IllegalStateException) {
+            e
+        }
+
+        assertNotNull(thrown)
+        assertEquals(IdentityVault.UNWRAP_ATTEMPTS, flaky.unwrapCalls)
+        assertEquals(before, prefs.values)
+    }
+
+    @Test
+    fun `a transient unwrap failure is retried`() {
+        val prefs = MapPrefs()
+        val software = SoftwareWrapper()
+        val first = IdentityVault(prefs, software).load()
+        val pauses = ArrayList<Long>()
+
+        val again = IdentityVault(prefs, FlakyWrapper(software, failures = 2), pause = { pauses.add(it) }).load()
+
+        assertArrayEquals(first.publicPoint, again.publicPoint)
+        assertArrayEquals(first.privatePkcs8, again.privatePkcs8)
+        assertEquals(2, pauses.size)
+    }
+
+    @Test
+    fun `a transient unwrap failure falls back to a leftover plaintext key`() {
+        val seeded = IdentityVault.generate()
+        val software = SoftwareWrapper()
+        val values = seed(seeded)
+        values[IdentityVault.KEY_WRAPPED] = wrappedEntry(seeded, software)
+        val prefs = MapPrefs(values)
+
+        val loaded = IdentityVault(prefs, FlakyWrapper(software, failures = Int.MAX_VALUE), pause = {}).load()
+
+        assertArrayEquals(seeded.privatePkcs8, loaded.privatePkcs8)
+        assertNotNull(prefs.values[IdentityVault.KEY_PRIVATE])
+        assertNotNull(prefs.values[IdentityVault.KEY_WRAPPED])
+    }
+
+    @Test
+    fun `a lost wrap key creates a new identity and keeps the old blob`() {
+        val prefs = MapPrefs()
+        val software = SoftwareWrapper()
+        val first = IdentityVault(prefs, software).load()
+        val oldBlob = prefs.values[IdentityVault.KEY_WRAPPED]
+        val oldPublic = prefs.values[IdentityVault.KEY_PUBLIC]
+        val gone = FlakyWrapper(software, failures = Int.MAX_VALUE) { WrappedKeyLost("alias missing") }
+
+        val second = IdentityVault(prefs, gone, pause = {}).load()
+
+        assertEquals(1, gone.unwrapCalls)
+        assertNotEquals(Crypto.idFor(first.publicPoint), Crypto.idFor(second.publicPoint))
+        assertEquals(oldBlob, prefs.values[IdentityVault.KEY_WRAPPED_OLD])
+        assertEquals(oldPublic, prefs.values[IdentityVault.KEY_PUBLIC_OLD])
+        assertNotEquals(oldBlob, prefs.values[IdentityVault.KEY_WRAPPED])
+    }
+
+    @Test
     fun `matches rejects a mismatched pair and garbage`() {
         val first = IdentityVault.generate()
         val second = IdentityVault.generate()
@@ -188,7 +256,31 @@ class IdentityVaultTest {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, blob.copyOfRange(0, 12)))
             cipher.updateAAD(aad)
-            return cipher.doFinal(blob, 12, blob.size - 12)
+            try {
+                return cipher.doFinal(blob, 12, blob.size - 12)
+            } catch (e: AEADBadTagException) {
+                throw WrappedKeyLost("bad tag", e) // as AndroidKeystoreWrapper does
+            }
+        }
+    }
+
+    /** Wraps with [inner]; unwrap fails [failures] times with [error] before delegating. */
+    private class FlakyWrapper(
+        private val inner: KeyWrapper,
+        var failures: Int,
+        private val error: () -> Throwable = { IllegalStateException("keystore2 binder died") },
+    ) : KeyWrapper {
+        var unwrapCalls = 0
+
+        override fun wrap(plain: ByteArray, aad: ByteArray): ByteArray = inner.wrap(plain, aad)
+
+        override fun unwrap(blob: ByteArray, aad: ByteArray): ByteArray {
+            unwrapCalls++
+            if (failures > 0) {
+                failures--
+                throw error()
+            }
+            return inner.unwrap(blob, aad)
         }
     }
 

@@ -754,6 +754,7 @@ struct StillReader {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
+    opened_cache: Vec<(isize, ID3D11Texture2D)>,
 }
 
 unsafe impl Send for StillReader {}
@@ -764,17 +765,18 @@ fn still_reader() -> &'static std::sync::Mutex<Option<StillReader>> {
     READER.get_or_init(|| std::sync::Mutex::new(None))
 }
 
-/// Reads a captured frame back to CPU memory at `stream_width x stream_height` for stills.
+/// Reads the bounding region of `rects` (or the full frame when resizing is needed) back to CPU
+/// memory for stills. Returns `(image, origin_x, origin_y)`.
 ///
-/// Runs on the still-encode thread with its own D3D11 device that opens the frame's shared
-/// texture, so the readback (copy + Map wait + 15 MB memcpy, ~5 ms) neither stalls the capture
-/// thread nor takes the encode device's lock. The caller's `Arc<GpuBgraFrame>` keeps the ring slot
-/// from being reused meanwhile.
-pub fn read_frame_bgra(
+/// Runs on the still-encode thread with its own D3D11 device, caches opened shared textures per
+/// ring slot, and copies only the dirty bounding box via `CopySubresourceRegion` when capture and
+/// stream sizes match (avoiding a full 15 MB readback on small quiet regions).
+pub fn read_frame_bgra_region(
     frame: &GpuBgraFrame,
     stream_width: u32,
     stream_height: u32,
-) -> Result<BgraImage, String> {
+    rects: &[crate::stills::BlockRect],
+) -> Result<(BgraImage, u32, u32), String> {
     if frame.shared_handle == 0 {
         return Err("frame texture is not shareable".to_string());
     }
@@ -793,25 +795,65 @@ pub fn read_frame_bgra(
             device,
             context,
             staging: None,
+            opened_cache: Vec::new(),
         });
     }
     let reader = guard.as_mut().unwrap();
     let (w, h) = (frame.width, frame.height);
 
-    let mut opened: Option<ID3D11Texture2D> = None;
-    unsafe {
-        reader
-            .device
-            .OpenSharedResource(windows::Win32::Foundation::HANDLE(frame.shared_handle as _), &mut opened)
-            .map_err(|e| format!("OpenSharedResource(still) failed: {}", e))?;
-    }
-    let src = opened.ok_or_else(|| "opened still texture null".to_string())?;
+    let src = if let Some((_, cached)) = reader
+        .opened_cache
+        .iter()
+        .find(|(hnd, _)| *hnd == frame.shared_handle)
+    {
+        cached.clone()
+    } else {
+        let mut opened: Option<ID3D11Texture2D> = None;
+        unsafe {
+            reader
+                .device
+                .OpenSharedResource(
+                    windows::Win32::Foundation::HANDLE(frame.shared_handle as _),
+                    &mut opened,
+                )
+                .map_err(|e| format!("OpenSharedResource(still) failed: {}", e))?;
+        }
+        let tex = opened.ok_or_else(|| "opened still texture null".to_string())?;
+        if reader.opened_cache.len() >= 16 {
+            reader.opened_cache.clear();
+        }
+        reader.opened_cache.push((frame.shared_handle, tex.clone()));
+        tex
+    };
 
-    let need_staging = !matches!(&reader.staging, Some((_, sw, sh)) if *sw == w && *sh == h);
+    // Determine sub-region when capture matches stream dimensions (no resize needed).
+    let (bx, by, bw, bh) = if w == stream_width && h == stream_height && !rects.is_empty() {
+        let mut min_x = w;
+        let mut min_y = h;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        for r in rects {
+            min_x = min_x.min(r.x);
+            min_y = min_y.min(r.y);
+            max_x = max_x.max((r.x + r.width).min(w));
+            max_y = max_y.max((r.y + r.height).min(h));
+        }
+        if max_x > min_x && max_y > min_y {
+            (min_x, min_y, max_x - min_x, max_y - min_y)
+        } else {
+            (0, 0, w, h)
+        }
+    } else {
+        (0, 0, w, h)
+    };
+
+    let need_staging = !matches!(&reader.staging, Some((_, sw, sh)) if *sw >= bw && *sh >= bh);
     if need_staging {
+        let sw = w.max(bw);
+        let sh = h.max(bh);
         let desc = D3D11_TEXTURE2D_DESC {
-            Width: w,
-            Height: h,
+            Width: sw,
+            Height: sh,
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -831,7 +873,7 @@ pub fn read_frame_bgra(
                 .CreateTexture2D(&desc, None, Some(&mut tex))
                 .map_err(|e| format!("CreateTexture2D(still staging) failed: {}", e))?;
         }
-        reader.staging = tex.map(|t| (t, w, h));
+        reader.staging = tex.map(|t| (t, sw, sh));
     }
     let staging = reader
         .staging
@@ -839,10 +881,24 @@ pub fn read_frame_bgra(
         .map(|(t, _, _)| t.clone())
         .ok_or_else(|| "still staging texture null".to_string())?;
 
-    let stride = (w * 4) as usize;
-    let mut raw = vec![0u8; stride * h as usize];
+    let stride = (bw * 4) as usize;
+    let mut raw = vec![0u8; stride * bh as usize];
     unsafe {
-        reader.context.CopyResource(&staging, &src);
+        if bx == 0 && by == 0 && bw == w && bh == h {
+            reader.context.CopyResource(&staging, &src);
+        } else {
+            let src_box = D3D11_BOX {
+                left: bx,
+                top: by,
+                front: 0,
+                right: bx + bw,
+                bottom: by + bh,
+                back: 1,
+            };
+            reader
+                .context
+                .CopySubresourceRegion(&staging, 0, 0, 0, 0, &src, 0, Some(&src_box));
+        }
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         reader
             .context
@@ -850,7 +906,7 @@ pub fn read_frame_bgra(
             .map_err(|e| format!("Map(still staging) failed: {}", e))?;
         let src_ptr = mapped.pData as *const u8;
         let src_pitch = mapped.RowPitch as usize;
-        for row in 0..h as usize {
+        for row in 0..bh as usize {
             std::ptr::copy_nonoverlapping(
                 src_ptr.add(row * src_pitch),
                 raw.as_mut_ptr().add(row * stride),
@@ -862,19 +918,27 @@ pub fn read_frame_bgra(
     drop(guard);
 
     if w == stream_width && h == stream_height {
-        Ok(BgraImage {
-            width: w,
-            height: h,
-            stride,
-            data: raw,
-        })
+        Ok((
+            BgraImage {
+                width: bw,
+                height: bh,
+                stride,
+                data: raw,
+            },
+            bx,
+            by,
+        ))
     } else {
-        Ok(BgraImage {
-            width: stream_width,
-            height: stream_height,
-            stride: (stream_width * 4) as usize,
-            data: resize_bgra(&raw, stride, w, h, stream_width, stream_height),
-        })
+        Ok((
+            BgraImage {
+                width: stream_width,
+                height: stream_height,
+                stride: (stream_width * 4) as usize,
+                data: resize_bgra(&raw, stride, w, h, stream_width, stream_height),
+            },
+            0,
+            0,
+        ))
     }
 }
 

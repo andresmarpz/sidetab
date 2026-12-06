@@ -459,13 +459,33 @@ pub fn encode_pngs_from_bgra(
     height: u32,
     rects: &[BlockRect],
 ) -> Vec<(BlockRect, Vec<u8>)> {
+    encode_pngs_from_bgra_offset(bgra, stride, width, height, 0, 0, rects)
+}
+
+/// Encodes each block rectangle from a BGRA sub-image whose top-left pixel is `(origin_x, origin_y)`.
+/// Returned rects keep their original canvas coordinates.
+pub fn encode_pngs_from_bgra_offset(
+    bgra: &[u8],
+    stride: usize,
+    width: u32,
+    height: u32,
+    origin_x: u32,
+    origin_y: u32,
+    rects: &[BlockRect],
+) -> Vec<(BlockRect, Vec<u8>)> {
     if rects.is_empty() {
         return Vec::new();
     }
+    let encode_one = |rect: BlockRect| -> Option<(BlockRect, Vec<u8>)> {
+        let local_rect = BlockRect {
+            x: rect.x.checked_sub(origin_x)?,
+            y: rect.y.checked_sub(origin_y)?,
+            ..rect
+        };
+        crop_and_encode_png_bgra(bgra, stride, width, height, local_rect).map(|p| (rect, p))
+    };
     if rects.len() == 1 {
-        return crop_and_encode_png_bgra(bgra, stride, width, height, rects[0])
-            .map(|p| vec![(rects[0], p)])
-            .unwrap_or_default();
+        return encode_one(rects[0]).into_iter().collect();
     }
 
     let workers = rects.len().min(4);
@@ -478,10 +498,8 @@ pub fn encode_pngs_from_bgra(
             handles.push(s.spawn(move || {
                 let mut local = Vec::with_capacity(chunk.len());
                 for &rect in chunk {
-                    if let Some(png_bytes) =
-                        crop_and_encode_png_bgra(bgra, stride, width, height, rect)
-                    {
-                        local.push((rect, png_bytes));
+                    if let Some(pair) = encode_one(rect) {
+                        local.push(pair);
                     }
                 }
                 local

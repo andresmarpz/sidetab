@@ -16,9 +16,9 @@ use crate::policy::{area_class, MotionPolicy, Rep as PolicyRep, Transport};
 use crate::server::ClientConn;
 use crate::slog;
 use crate::stills::{
-    dirty_payload, encode_pngs_from_bgra, sort_rects_by_focus, still_payload, BlockMask, BlockRect,
-    StillTracker, STILL_INFLIGHT_USB_BYTES, STILL_INFLIGHT_WIFI_BYTES,
-    STILL_MAX_BLOCK_ROWS_USB, STILL_MAX_BLOCK_ROWS_WIFI,
+    dirty_payload, encode_pngs_from_bgra, encode_pngs_from_bgra_offset, sort_rects_by_focus,
+    still_payload, BlockMask, BlockRect, StillTracker, STILL_INFLIGHT_USB_BYTES,
+    STILL_INFLIGHT_WIFI_BYTES, STILL_MAX_BLOCK_ROWS_USB, STILL_MAX_BLOCK_ROWS_WIFI,
 };
 use crate::tiles::{DirtyRect, TileGrid};
 use crate::wire::{self, msg, Hello, HybridPlan, PresentedAck, ScaledRung, StreamMode};
@@ -3169,14 +3169,16 @@ impl SessionWorker {
                 #[cfg(windows)]
                 if let Some(frame) = gpu_frame {
                     let start = Instant::now();
-                    let res = crate::win::capture::read_frame_bgra(&frame, stream_w, stream_h);
+                    let res = crate::win::capture::read_frame_bgra_region(
+                        &frame, stream_w, stream_h, &rects,
+                    );
                     drop(frame);
                     crate::perf::since("still.read", start);
                     let cmd = match res {
-                        Ok(img) => {
+                        Ok((img, ox, oy)) => {
                             let png_start = Instant::now();
-                            let encoded = encode_pngs_from_bgra(
-                                &img.data, img.stride, img.width, img.height, &rects,
+                            let encoded = encode_pngs_from_bgra_offset(
+                                &img.data, img.stride, img.width, img.height, ox, oy, &rects,
                             );
                             crate::perf::since("still.png", png_start);
                             SessionCmd::StillEncoded {

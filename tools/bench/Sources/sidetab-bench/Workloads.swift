@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import WebKit
 
 struct SidetabDisplay {
     let screen: NSScreen
@@ -592,6 +593,51 @@ final class WorkloadRunner {
                 view.phase = t
                 view.frameNumber = self.frameCount
                 view.needsDisplay = true
+            }
+
+        case "youtube":
+            // A real YouTube video in a full-display web view: the engine sees what a user
+            // watching YouTube on the tablet produces. SIDETAB_BENCH_YT picks the video id.
+            let startedAt = CACurrentMediaTime()
+            onMotionStart?()
+            let win = BenchPanel(
+                contentRect: frame,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            win.isReleasedWhenClosed = false
+            win.level = .statusBar
+            win.hidesOnDeactivate = false
+            let config = WKWebViewConfiguration()
+            config.mediaTypesRequiringUserActionForPlayback = []
+            let web = WKWebView(frame: NSRect(origin: .zero, size: frame.size), configuration: config)
+            let id = ProcessInfo.processInfo.environment["SIDETAB_BENCH_YT"] ?? "LXb3EKWsInQ"
+            let html = """
+            <html><body style="margin:0;background:#000;overflow:hidden">
+            <iframe style="border:0;width:100vw;height:100vh"
+             src="https://www.youtube.com/embed/\(id)?autoplay=1&mute=1&controls=0&playsinline=1&start=30"
+             allow="autoplay; encrypted-media" referrerpolicy="strict-origin-when-cross-origin"></iframe>
+            </body></html>
+            """
+            web.loadHTMLString(html, baseURL: URL(string: "https://sidetab.invalid/"))
+            win.contentView = web
+            win.orderFrontRegardless()
+            self.activeWindow = win
+
+            start60HzTimer { [weak self] in
+                guard let self else { return }
+                let t = CACurrentMediaTime() - startedAt
+                if !midCapDone && t >= durationSec * 0.5 {
+                    midCapDone = true
+                    onScreencapMid?()
+                }
+                if t >= durationSec {
+                    self.stopTimer()
+                    onFinished(t)
+                    return
+                }
+                self.frameCount += 1
             }
 
         case "video":

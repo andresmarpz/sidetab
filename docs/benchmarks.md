@@ -211,6 +211,15 @@ Notes:
      (E2E 25.8 / 34.9, glass 40.5 / 48.9 for those frames) and turns exact through the settle
      set ~100 ms later. The bench counts the settle frames with their original capture time,
      which gives the 140 ms p95.
+
+   An experiment that narrowed the reported rects by comparing each frame with the previous one
+   per 64 px block (reverted) brought the `video` static-region MAE to 0.42%, but it cost ~3 ms
+   of CPU per frame (reads from capture surfaces are slow), and with stills now flowing during
+   motion the tablet's compositor hold rose from ~4 to ~8-10 ms p50. Drag glass p95 went
+   41 → 50.5 (7.6 MB of backdrop stills during a 20 s drag) and `video` 39.6 → 48.6. Typing
+   did not improve: a one-tile N set still measures ~18 ms decode + ~17 ms hold, over
+   `TAB_MAX`, so small changes still go scaled. Exact static UI beside moving content and the
+   lowest motion latency pull against each other on this tablet.
 3. **Pointer:** no regression (back to back, 31.6 / 39.7 against 34.7 / 43.0).
 4. **Decoder (H0, `tools/decoder_bench.sh`):** scaled P-frame decode 11.4 / 12.1 (1632),
    10.4 / 11.4 (1440), 9.1 / 12.9 (1200); a rung switch is one IDR (~35 ms) with no reconfigure

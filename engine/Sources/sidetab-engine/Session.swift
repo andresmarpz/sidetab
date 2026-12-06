@@ -258,6 +258,10 @@ final class Session {
     private var deferredRegionTimer: DispatchSourceTimer?
     private var lastRegionProcessedCapUs: UInt64 = 0
     private var decimatedFrames = 0
+    private var captureRateWindowStartUs: Int64 = 0
+    private var captureRateLastUs: Int64 = 0
+    private var captureRateFrames = 0
+    private var loggedCaptureRateWarning = false
     /// Host time of the last scaled frame handed to an encoder, for the region video pacer.
     private var lastScaledSubmitUs: Int64 = 0
 
@@ -1339,6 +1343,11 @@ final class Session {
         }
         self.capture = capture
         nativeNeedsKey = hasNativePath
+        frameLock.lock()
+        captureRateWindowStartUs = 0
+        captureRateLastUs = 0
+        captureRateFrames = 0
+        frameLock.unlock()
         if regionsActive {
             regionGPU?.invalidateReference()
             regionPlanner?.reset()
@@ -1360,6 +1369,14 @@ final class Session {
         let scPtsUs = Encoder.ptsMicros(from: pts)
         let shouldSchedule: Bool
         frameLock.lock()
+        let captureUs = Int64(capUs)
+        if captureRateLastUs != 0, captureUs - captureRateLastUs > 250_000 {
+            captureRateWindowStartUs = 0
+            captureRateFrames = 0
+        }
+        captureRateLastUs = captureUs
+        if captureRateWindowStartUs == 0 { captureRateWindowStartUs = captureUs }
+        captureRateFrames += 1
         if let existing = latestFrame, existing.capture === capture {
             coalescedSkipped += 1
             let unknown = existing.unknownDirty || dirty.isEmpty
@@ -1380,6 +1397,29 @@ final class Session {
         }
     }
 
+    /// SCK can deliver about 60 fps on a 120 Hz display; say so once, after 2 s of captures, so a
+    /// bench can tell a 120 Hz display from a slow capture path (spec 03 §6.2). The window
+    /// restarts after 250 ms without a capture, so idle time never reads as a low rate.
+    private func noteCaptureRate() {
+        guard displayHz > 60, !loggedCaptureRateWarning else { return }
+        let nowUs = Int64(hostUptimeMicros())
+        frameLock.lock()
+        let startUs = captureRateWindowStartUs
+        let frames = captureRateFrames
+        if startUs != 0, Double(nowUs - startUs) >= 2_000_000 {
+            captureRateWindowStartUs = nowUs
+            captureRateFrames = 0
+        }
+        frameLock.unlock()
+        guard startUs != 0 else { return }
+        let elapsed = Double(nowUs - startUs) / 1_000_000
+        guard elapsed >= 2 else { return }
+        let observed = Double(frames) / elapsed
+        guard observed < 100 else { return }
+        loggedCaptureRateWarning = true
+        logMessage("capture at \(Int(observed.rounded())) fps on a \(displayHz) Hz display")
+    }
+
     private func clearLatestFrame() {
         frameLock.lock()
         latestFrame = nil
@@ -1398,6 +1438,7 @@ final class Session {
         frameLock.unlock()
 
         skippedFrames += dropped
+        noteCaptureRate()
         if dropped > 0 {
             let nowUs = hostUptimeMicros()
             for _ in 0..<dropped {
@@ -2042,6 +2083,7 @@ final class Session {
             let compStart = hostUptimeMicros()
             guard let compressed = compressRegionGroups(rectGroups, raw: raw) else {
                 requestRegionRefresh()
+                finishRegionFrame(frameUs: frameUs, capUs: frame.capUs, motion: false, why: "quiet")
                 return
             }
             compUs = hostUptimeMicros() - compStart

@@ -77,6 +77,9 @@ pub struct Settings {
     /// Whether UI changes are sent as exact pixels instead of H.264.
     #[serde(default = "default_true")]
     pub regions: bool,
+    /// Whether the virtual display runs at 120 Hz while updates are small (experimental).
+    #[serde(default)]
+    pub high_refresh: bool,
     pub position: Position,
     /// Whether the Advanced disclosure stays open.
     pub advanced: bool,
@@ -96,6 +99,7 @@ impl Default for Settings {
             idle_refresh: true,
             dynamic_resolution: true,
             regions: true,
+            high_refresh: false,
             position: Position::Auto,
             advanced: false,
         }
@@ -227,14 +231,16 @@ mod tests {
         assert_eq!((empty.prefer, empty.idle_refresh), (Prefer::Sharpness, true));
         assert!(empty.dynamic_resolution, "settings from before the key let the engine scale");
         assert!(empty.regions, "a settings file from before the key wants exact UI updates");
+        assert!(!empty.high_refresh, "a settings file from before the key stays at the stream rate");
         assert_eq!(empty.position, Position::Auto);
         assert!(!empty.advanced, "the Advanced disclosure starts closed");
 
-        let edited: Settings = serde_json::from_str(r#"{"scale":1.3,"fps":50,"bitrate_mbps":33,"prefer":"smoothness","dynamic_resolution":false,"regions":false,"position":"left","advanced":true}"#)
+        let edited: Settings = serde_json::from_str(r#"{"scale":1.3,"fps":50,"bitrate_mbps":33,"prefer":"smoothness","dynamic_resolution":false,"regions":false,"high_refresh":true,"position":"left","advanced":true}"#)
             .expect("partial settings");
         assert_eq!((edited.prefer, edited.idle_refresh), (Prefer::Smoothness, true));
         assert!(!edited.dynamic_resolution, "a saved off switch stays off");
         assert!(!edited.regions, "a saved off exact-updates switch stays off");
+        assert!(edited.high_refresh, "a saved 120 Hz switch stays on");
         assert!(edited.advanced, "an open disclosure is remembered");
         let snapped = edited.sanitized();
         assert_eq!((snapped.scale, snapped.fps, snapped.bitrate_mbps), (1.25, 60, 30));
@@ -248,6 +254,7 @@ mod tests {
         let migrated = old.sanitized();
         assert_eq!((migrated.scale, migrated.fps), (1.0, 30));
         assert!(migrated.regions, "a missing regions key means exact UI updates are on");
+        assert!(!migrated.high_refresh, "a missing high_refresh key means 120 Hz stays off");
         assert_eq!(migrated.bitrate_mbps, 50, "the old Max preset stays Max");
         assert_eq!((migrated.prefer, migrated.idle_refresh), (Prefer::Sharpness, true));
         assert_eq!(migrated.position, Position::Right);

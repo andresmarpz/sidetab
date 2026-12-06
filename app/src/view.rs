@@ -155,6 +155,7 @@ mod tests {
             assert!(rt.find("streaming-card").is_some(), "streaming settings are a first-class section");
             assert!(rt.find("dynamic-resolution-row-switch").is_some(), "the motion toggle sits in Streaming");
             assert!(rt.find("regions-row-switch").is_some(), "the exact UI updates toggle sits in Streaming");
+            assert!(rt.find("high-refresh-row-switch").is_some(), "the 120 Hz toggle sits in Streaming");
             rt.update(|state, _| state.settings.advanced = true);
             rt.frame(0.0);
             assert!(rt.find("streaming-card").is_some(), "a remembered disclosure changes nothing");

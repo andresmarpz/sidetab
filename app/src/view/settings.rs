@@ -116,6 +116,15 @@ pub fn streaming_section(s: &State, k: &Kit) -> El {
             Some("Typing, hovers and menus arrive as exact pixels instead of video."),
             settings.regions,
             State::toggle_regions,
+        ))
+        .child(hairline(k))
+        .child(toggle_row(
+            k,
+            "high-refresh-row",
+            "120 Hz for small updates (experimental)",
+            Some("Typing and menus arrive sooner. Moving content stays at the normal rate."),
+            settings.high_refresh,
+            State::toggle_high_refresh,
         ));
     section(k, "streaming", "Streaming", body)
 }

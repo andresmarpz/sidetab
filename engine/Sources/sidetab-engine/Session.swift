@@ -290,6 +290,9 @@ final class Session {
     private var hybridPlan: HybridPlan?
     private var hasNative = false
     private var policy: MotionPolicy?
+    private let cursorLog = ActivityBucket(kind: "cur")
+    private let touchLog = ActivityBucket(kind: "touch")
+    private let scrollLog = ActivityBucket(kind: "touch")
     private var needsPrime = false
     private var tabletScaledRung = -1
     private var scaledLastKeyAt: Double = 0
@@ -299,6 +302,7 @@ final class Session {
     private var lastFrameRep: PendingSet.Kind = .native
     private var lastPolicyRep: Rep?
     private var lastPolicyRung: Int?
+    private var lastDecisionUs: UInt64 = 0
     /// Each path owes its own keyframe, and only its own path answers it.
     private var nativeNeedsKey = true
     private var nativeKeyReason = "initial"
@@ -541,8 +545,12 @@ final class Session {
         guard let telemetry, telemetry.isActive else { return }
         let transport = client.isLoopback ? "usb" : "wifi"
         let peerEscaped = client.peer.replacingOccurrences(of: "\"", with: "\\\"")
+        let rungsText = hybridPlan.map { plan in
+            scaledEncoders.indices.map { "\"\(plan.rungs[$0].widthPx)x\(plan.rungs[$0].heightPx)\"" }.joined(separator: ",")
+        } ?? ""
+        let budgets = policy.map { "," + $0.budgetsJSON } ?? ""
         telemetry.emitLine(
-            "{\"t\":\"hello\",\"transport\":\"\(transport)\",\"peer\":\"\(peerEscaped)\",\"widthPx\":\(streamMode.widthPx),\"heightPx\":\(streamMode.heightPx),\"tilesX\":\(streamMode.tilesX),\"tilesY\":\(streamMode.tilesY),\"fps\":\(streamFps),\"bitrateMbps\":\(settings.bitrateMbps),\"lossless\":\(settings.lossless),\"idleRefresh\":\(settings.idleRefresh),\"tsUs\":\(hostUptimeMicros())}"
+            "{\"t\":\"hello\",\"transport\":\"\(transport)\",\"peer\":\"\(peerEscaped)\",\"widthPx\":\(streamMode.widthPx),\"heightPx\":\(streamMode.heightPx),\"tilesX\":\(streamMode.tilesX),\"tilesY\":\(streamMode.tilesY),\"fps\":\(streamFps),\"bitrateMbps\":\(settings.bitrateMbps),\"lossless\":\(settings.lossless),\"idleRefresh\":\(settings.idleRefresh),\"tsUs\":\(hostUptimeMicros()),\"scale\":\(settings.scale),\"prefer\":\"\(settings.prefer)\",\"dynamic\":\(settings.dynamicResolution),\"hybrid\":\(hybridPlan != nil),\"rungs\":[\(rungsText)]\(budgets)}"
         )
     }
 
@@ -572,6 +580,7 @@ final class Session {
             guard !self.stopped, !self.isCancelling else { return }
             let oldSettings = self.settings
             self.settings = newSettings
+            self.emitTelemetryHello()
             if !newSettings.idleRefresh {
                 self.cancelIdleRefresh()
             }
@@ -616,6 +625,7 @@ final class Session {
             let phase = bytes[0]
             let x = readFloat(bytes, 1)
             let y = readFloat(bytes, 5)
+            logInput(phase: phase, x: x, y: y)
             inputQueue.async {
                 guard self.inputDisplayID != 0 else { return }
                 let updated = Input.pointer(
@@ -635,6 +645,7 @@ final class Session {
             let bytes = [UInt8](payload)
             let dx = readFloat(bytes, 0)
             let dy = readFloat(bytes, 4)
+            scrollLog.hit(telemetry, x: dx, y: dy, phase: "scroll")
             inputQueue.async {
                 guard self.inputDisplayID != 0 else { return }
                 Input.scroll(
@@ -649,6 +660,9 @@ final class Session {
             let bytes = [UInt8](payload)
             let x = readFloat(bytes, 0)
             let y = readFloat(bytes, 4)
+            if let telemetry, telemetry.isActive {
+                telemetry.emitLine("{\"t\":\"touch\",\"tsUs\":\(hostUptimeMicros()),\"ph\":\"right\",\"n\":1,\"x\":\(x),\"y\":\(y)}")
+            }
             inputQueue.async {
                 guard self.inputDisplayID != 0 else { return }
                 Input.rightClick(displayID: self.inputDisplayID, x: x, y: y)
@@ -683,6 +697,18 @@ final class Session {
             client.recordPong(payload, receivedMicros: DispatchTime.now().uptimeNanoseconds / 1000)
         default:
             break
+        }
+    }
+
+    /// Touch pointer for the flight recorder: down/up always, moves bucketed.
+    private func logInput(phase: UInt8, x: Float, y: Float) {
+        guard let telemetry, telemetry.isActive else { return }
+        // Phases on the wire: 0 down, 1 move, 2 up (protocol.md POINTER).
+        if phase == 1 {
+            touchLog.hit(telemetry, x: x, y: y, phase: "move")
+        } else {
+            let name = phase == 0 ? "down" : (phase == 2 ? "up" : "p\(phase)")
+            telemetry.emitLine("{\"t\":\"touch\",\"tsUs\":\(hostUptimeMicros()),\"ph\":\"\(name)\",\"n\":1,\"x\":\(x),\"y\":\(y)}")
         }
     }
 
@@ -1064,8 +1090,15 @@ final class Session {
         if hello.supportsCursor {
             cursorTracker?.stop()
             let client = self.client
+            let telemetry = self.telemetry
+            let cursorLog = self.cursorLog
             let tracker = CursorTracker(displayID: display.displayID, streamWidth: streamMode.widthPx) { type, payload in
                 client.send(type: type, payload: payload)
+                if type == Wire.cursorPosition, payload.count >= 9, telemetry?.isActive == true {
+                    let bytes = [UInt8](payload)
+                    cursorLog.hit(telemetry, x: readFloat(bytes, 1), y: readFloat(bytes, 5),
+                                  phase: bytes[0] != 0 ? "move" : "away")
+                }
             }
             cursorTracker = tracker
             tracker.start()
@@ -1153,7 +1186,7 @@ final class Session {
             }
             return
         }
-        let decision = decide(frame.dirty, unknown: frame.unknownDirty)
+        let decision = decide(frame.dirty, unknown: frame.unknownDirty, capUs: frame.capUs, scPtsUs: frame.scPtsUs)
         switch decision.rep {
         case .native:
             if tiled {
@@ -1168,7 +1201,8 @@ final class Session {
         }
     }
 
-    private func decide(_ dirty: [CGRect], unknown: Bool) -> (rep: Rep, rung: Int?, cls: Int) {
+    /// Policy inputs from dirty rects: tiles touched and the fraction of 64 px blocks.
+    private func policyArea(_ dirty: [CGRect], unknown: Bool) -> (p: Int, a: Double) {
         let p: Int
         if unknown {
             p = max(1, streamMode.tileCount)
@@ -1184,20 +1218,81 @@ final class Session {
             mask.forEachSetIndex { _ in count += 1 }
             a = Double(count) / Double(tracker.blockCount)
         }
+        return (p, a)
+    }
+
+    private func decide(_ dirty: [CGRect], unknown: Bool, capUs: UInt64, scPtsUs: UInt64) -> (rep: Rep, rung: Int?, cls: Int) {
+        let (p, a) = policyArea(dirty, unknown: unknown)
         guard let policy else { return (.scaled, 0, 3) }
         let nowUs = Int64(hostUptimeMicros())
         let backlog = client.backlog()
         policy.onBacklog(now: nowUs, bytes: Int64(backlog.bytes))
         let decision = policy.decide(now: nowUs, p: p, a: a, unknown: unknown)
         emitSwitch(decision)
-        return (decision.rep, decision.rung, unknown ? 3 : MotionPolicy.areaClass(a))
+        let cls = unknown ? 3 : MotionPolicy.areaClass(a)
+        if let telemetry, telemetry.isActive {
+            emitDecision(telemetry, policy: policy, decision: decision, dirty: dirty, unknown: unknown,
+                         p: p, a: a, cls: cls, capUs: capUs, scPtsUs: scPtsUs, drainUs: UInt64(nowUs), backlog: backlog)
+        }
+        return (decision.rep, decision.rung, cls)
+    }
+
+    /// One `dec` line per policy decision: the inputs (dirty rects as SCK reported them), the
+    /// decision and the predictions behind it. Before the decision is applied; the policy's
+    /// predictions are read after `decide`, so they include this frame's state changes.
+    private func emitDecision(
+        _ telemetry: TelemetryHub,
+        policy: MotionPolicy,
+        decision: PolicyDecision,
+        dirty: [CGRect],
+        unknown: Bool,
+        p: Int,
+        a: Double,
+        cls: Int,
+        capUs: UInt64,
+        scPtsUs: UInt64,
+        drainUs: UInt64,
+        backlog: (frames: Int, bytes: Int)
+    ) {
+        let w = Double(streamMode.widthPx)
+        let h = Double(streamMode.heightPx)
+        let canvas = CGRect(x: 0, y: 0, width: w, height: h)
+        var sum = 0.0
+        var full = false
+        var box = CGRect.null
+        for rect in dirty {
+            let r = rect.intersection(canvas)
+            guard !r.isNull else { continue }
+            sum += Double(r.width * r.height)
+            box = box.union(r)
+            if Double(r.width * r.height) >= 0.95 * w * h { full = true }
+        }
+        let area = w * h > 0 ? sum / (w * h) : 0
+        let bb = (w * h > 0 && !box.isNull) ? Double(box.width * box.height) / (w * h) : 0
+        let boxText = box.isNull ? "null" : "[\(Int(box.minX)),\(Int(box.minY)),\(Int(box.width)),\(Int(box.height))]"
+        telemetry.emitLine(
+            "{\"t\":\"dec\",\"tsUs\":\(drainUs),\"capUs\":\(capUs),\"scPtsUs\":\(scPtsUs),\"nRects\":\(dirty.count),\"area\":\(round4(area)),\"bb\":\(round4(bb)),\"box\":\(boxText),\"full\":\(full),\"unk\":\(unknown),\"p\":\(p),\"a\":\(round4(a)),\"cls\":\(cls),\"rep\":\"\(repLabel(decision.rep, decision.rung))\",\"why\":\"\(decision.reason)\",\"blBytes\":\(backlog.bytes),\(policy.explainJSON(p: p, cls: cls, unknown: unknown))}"
+        )
     }
 
     private func emitSwitch(_ decision: PolicyDecision) {
+        // The policy goes back to native by itself after a rest gap (no frames), without a
+        // decision; an onset always starts from native, so log that return first.
+        let nowUs = hostUptimeMicros()
+        if decision.reason == "onset", lastPolicyRep == .scaled {
+            if let telemetry, telemetry.isActive {
+                telemetry.emitLine(
+                    "{\"t\":\"switch\",\"tsUs\":\(lastDecisionUs &+ UInt64(PolicyConstants.restGap)),\"from\":\"\(repLabel(lastPolicyRep, lastPolicyRung))\",\"to\":\"n\",\"reason\":\"rest\"}"
+                )
+            }
+            lastPolicyRep = .native
+            lastPolicyRung = nil
+        }
+        lastDecisionUs = nowUs
         guard decision.rep != lastPolicyRep || decision.rung != lastPolicyRung else { return }
         if let telemetry, telemetry.isActive {
             telemetry.emitLine(
-                "{\"t\":\"switch\",\"tsUs\":\(hostUptimeMicros()),\"from\":\"\(repLabel(lastPolicyRep, lastPolicyRung))\",\"to\":\"\(repLabel(decision.rep, decision.rung))\",\"reason\":\"\(decision.reason)\"}"
+                "{\"t\":\"switch\",\"tsUs\":\(nowUs),\"from\":\"\(repLabel(lastPolicyRep, lastPolicyRung))\",\"to\":\"\(repLabel(decision.rep, decision.rung))\",\"reason\":\"\(decision.reason)\"}"
             )
         }
         lastPolicyRep = decision.rep
@@ -3068,6 +3163,10 @@ private func readFloat(_ bytes: [UInt8], _ offset: Int) -> Float {
 
 private func round1(_ value: Double) -> Double {
     (value * 10).rounded() / 10
+}
+
+private func round4(_ value: Double) -> Double {
+    (value * 10_000).rounded() / 10_000
 }
 
 private func round2(_ value: Double) -> Double {

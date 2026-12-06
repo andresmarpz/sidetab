@@ -164,10 +164,23 @@ final class Engine {
             self?.session?.setTelemetryEnabled(active)
         }
         telemetry.onCommand = { [weak self] cmd in
+            if cmd == "hello" || cmd == "info" {
+                Engine.emitFrontmostApp(telemetry, NSWorkspace.shared.frontmostApplication)
+            }
             self?.session?.handleTelemetryCommand(cmd)
         }
         self.telemetry = telemetry
         telemetry.start()
+        // Frontmost app for the flight recorder (no permission needed).
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak telemetry] note in
+            guard let telemetry, telemetry.isActive else { return }
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            Engine.emitFrontmostApp(telemetry, app)
+        }
 
         let server = Server(
             hostId: identity.id,
@@ -1285,6 +1298,15 @@ private let logFormatter: DateFormatter = {
 }()
 
 private let logLock = NSLock()
+
+extension Engine {
+    static func emitFrontmostApp(_ telemetry: TelemetryHub, _ app: NSRunningApplication?) {
+        guard telemetry.isActive else { return }
+        let name = TelemetryHub.quote(app?.localizedName ?? "")
+        let bundle = TelemetryHub.quote(app?.bundleIdentifier ?? "")
+        telemetry.emitLine("{\"t\":\"app\",\"tsUs\":\(hostUptimeMicros()),\"name\":\(name),\"bundle\":\(bundle)}")
+    }
+}
 
 func log(_ message: String) {
     logLock.lock()

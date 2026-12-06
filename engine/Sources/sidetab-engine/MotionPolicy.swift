@@ -392,6 +392,24 @@ final class MotionPolicy {
         return PolicyDecision(rep: .scaled, rung: k, reason: "hold")
     }
 
+    /// Flight-recorder view of the predictions behind a decision; reads state, changes nothing.
+    /// `[tab, enc, lat]` in µs for native at `p` tiles and for every rung, at area class `cls`.
+    func explainJSON(p: Int, cls: Int, unknown: Bool) -> String {
+        let pu = unknown ? nativeTiles : p
+        func triple(_ rep: Rep, _ unit: Int) -> String {
+            "[\(rnd(predTab(rep, unit: unit, cls: cls))),\(rnd(predEnc(rep, unit: unit))),\(rnd(predLat(rep, unit: unit, cls: cls)))]"
+        }
+        let native = hasNative ? triple(.native, pu) : "null"
+        let rungs = (0..<n).map { triple(.scaled, $0) }.joined(separator: ",")
+        let skipsNow = skips.count
+        return "\"pN\":\(native),\"pS\":[\(rungs)],\"wire\":\(rnd(wireBase)),\"skips\":\(skipsNow),\"blBad\":\(backlogBadSince != nil)"
+    }
+
+    /// The fixed budgets, for the recorder's pipeline line.
+    var budgetsJSON: String {
+        "\"tabMax\":\(c.tabMax),\"tabUp\":\(c.tabUp),\"encMax\":\(c.encMax),\"latMax\":\(c.latMax)"
+    }
+
     func onEncoded(rep: Rep, unit: Int, encodeUs: Int64, bytes _: Int64) {
         let key = CellKey(unit: unit, cls: nil)
         if rep == .native {

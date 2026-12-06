@@ -230,6 +230,12 @@ final class Session {
 
     private var pendingSets: [PendingSet] = []
     private var lastFullSetAt = 0.0
+    /// When each tile last went out as a keyframe, for the staggered safety refresh.
+    private var tileKeyframeAt: [Double] = []
+    private var lastTileRefreshAt = 0.0
+    /// Each tile is re-sent as a keyframe at least this often, one tile at a time, so a lost or
+    /// corrupted reference heals without a whole-picture keyframe burst on the wire.
+    private static let tileRefreshInterval: Double = 10
 
     private struct LatestFrame {
         let capture: Capture
@@ -1014,13 +1020,14 @@ final class Session {
             return
         }
         cancelCongestionRetry()
-        var force = forceKeyframe
+        let force = forceKeyframe
         var reason: String? = force ? keyframeReason : nil
-        if !force, now - lastFullSetAt > 10 {
-            force = true
+        var refreshMask: UInt8 = 0
+        if !force, let tile = staleTile(now: now, count: cutter.tileCount) {
+            refreshMask = 1 << tile
             reason = "periodic"
         }
-        let mask = force ? cutter.fullMask : (dirtyMask | pendingDirtyMask)
+        let mask = force ? cutter.fullMask : (dirtyMask | pendingDirtyMask | refreshMask)
         let submitted = nextPts(pts)
         lastPTS = submitted.cmTime
         stillSent = false
@@ -1028,7 +1035,7 @@ final class Session {
         frameSequence &+= 1
         scheduleIdleRefresh()
         let dirtyForSet = (pendingDirtyBlocks?.isEmpty == false) ? pendingDirtyBlocks : nil
-        guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: force, highQuality: false, mask: mask, dirtyBlocks: dirtyForSet, scPtsUs: scPtsUs, capUs: capUs, encStartUs: encStartUs, keyReason: reason) else {
+        guard encodeTiles(buffer, pts: submitted.cmTime, ptsMicros: submitted.micros, keyframe: force, keyMask: refreshMask, highQuality: false, mask: mask, dirtyBlocks: dirtyForSet, scPtsUs: scPtsUs, capUs: capUs, encStartUs: encStartUs, keyReason: reason) else {
             forceKeyframe = true
             keyframeReason = "cutFailed"
             pendingDirtyMask |= mask
@@ -1043,8 +1050,28 @@ final class Session {
         deferredFramePending = false
         pendingDirtyMask = 0
         if force {
-            lastFullSetAt = now
+            markFullKeyframe(at: now)
+        } else if refreshMask != 0 {
+            tileKeyframeAt[refreshMask.trailingZeroBitCount] = now
+            lastTileRefreshAt = now
         }
+    }
+
+    private func markFullKeyframe(at time: Double) {
+        lastFullSetAt = time
+        for index in tileKeyframeAt.indices { tileKeyframeAt[index] = time }
+    }
+
+    /// The tile due for its safety keyframe, if any: the one refreshed longest ago, once it is
+    /// [tileRefreshInterval] old, and no sooner than an interval / tile count after the last one.
+    private func staleTile(now: Double, count: Int) -> Int? {
+        if tileKeyframeAt.count != count {
+            tileKeyframeAt = Array(repeating: lastFullSetAt, count: count)
+        }
+        guard count > 0, now - lastTileRefreshAt >= Self.tileRefreshInterval / Double(count),
+              let oldest = tileKeyframeAt.indices.min(by: { tileKeyframeAt[$0] < tileKeyframeAt[$1] }),
+              now - tileKeyframeAt[oldest] > Self.tileRefreshInterval else { return nil }
+        return oldest
     }
 
     @discardableResult
@@ -1053,6 +1080,7 @@ final class Session {
         pts: CMTime,
         ptsMicros: UInt64,
         keyframe: Bool,
+        keyMask: UInt8 = 0,
         highQuality: Bool,
         mask: UInt8,
         dirtyBlocks: BlockMask?,
@@ -1074,7 +1102,7 @@ final class Session {
             let encoder = tileEncoders[index]
             tileEncodeQueues[index].async {
                 guard !cancelFlag.cancelled else { return }
-                encoder.encode(tileBuffer, pts: pts, forceKeyframe: keyframe, highQuality: highQuality)
+                encoder.encode(tileBuffer, pts: pts, forceKeyframe: keyframe || keyMask & (1 << index) != 0, highQuality: highQuality)
             }
         }
         return true
@@ -1190,7 +1218,7 @@ final class Session {
             let key = set.keyframe
             let keyReason = set.keyReason
             let frameBytes = bytes
-            if key {
+            if key || keyReason != nil {
                 let r = keyReason ?? "unknown"
                 telemetry.emitLine("{\"t\":\"keyframe\",\"tsUs\":\(encDoneUs),\"pts\":\(ptsMicros),\"reason\":\"\(r)\",\"bytes\":\(frameBytes)}")
             }
@@ -1294,7 +1322,7 @@ final class Session {
             forceKeyframe = false
             deferredFramePending = false
             pendingDirtyMask = 0
-            lastFullSetAt = CACurrentMediaTime()
+            markFullKeyframe(at: CACurrentMediaTime())
             cancelCongestionRetry()
         } else {
             guard untiledInFlight < 2, let encoder else {
@@ -1546,7 +1574,7 @@ final class Session {
             forceKeyframe = false
             deferredFramePending = false
             pendingDirtyMask = 0
-            lastFullSetAt = CACurrentMediaTime()
+            markFullKeyframe(at: CACurrentMediaTime())
         } else {
             guard let encoder else { return }
             if untiledInFlight >= 2 {

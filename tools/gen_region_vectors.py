@@ -240,7 +240,8 @@ def invalid_vectors():
 def planner_case(name, config, script, expect_checks=None):
     """script: list of ops. observe/decide/settleDue get 'expect' filled from the reference."""
     p = RegionPlanner(config["blocksX"], config["blocksY"], config["hotMin"], config["settleUs"],
-                      config["budgetBytes"], config["videoBytesPerBlock"], config["hotBlocksMax"])
+                      config["budgetBytes"], config["videoBytesPerBlock"], config["hotBlocksMax"],
+                      config["exclusive"])
     steps = []
     last = None
     for op in script:
@@ -281,9 +282,9 @@ def frame(changed, now, hot_bytes, cold_bytes):
             {"op": "commitDecided"}]
 
 
-def cfg(vbb=2048, budget=262_144, settle=100_000, hot_max=None):
+def cfg(vbb=2048, budget=262_144, settle=100_000, hot_max=None, exclusive=False):
     return {"blocksX": 6, "blocksY": 4, "hotMin": 5, "settleUs": settle, "budgetBytes": budget,
-            "videoBytesPerBlock": vbb, "hotBlocksMax": hot_max}
+            "videoBytesPerBlock": vbb, "hotBlocksMax": hot_max, "exclusive": exclusive}
 
 
 def planner_vectors():
@@ -424,6 +425,29 @@ def planner_vectors():
         assert decides[10]["expect"] == {"lossless": ten, "video": []}, decides[10]
     cases.append(planner_case("hot-area cap sends a large hot set to video",
                               cfg(vbb=None, hot_max=10), script, check_hot_max))
+
+    # One capture, one path (exclusive): full-screen video goes video through the hot cap while
+    # block 23 changes for the first time (cold). Without exclusive it would be a REGION beside
+    # the video frame of the same capture; with exclusive it rides the video frame. A capture
+    # with no video keeps its cold blocks lossless.
+    vid10 = list(range(10))
+    script = []
+    for f in range(5):
+        script += frame(vid10, f * P, 10 * 30 if f == 4 else 0, 0 if f == 4 else 10 * 30)
+    script += frame(vid10 + [23], 5 * P, 0, 400)          # sticky + cold
+    script += [{"op": "settleDue", "nowUs": 5 * P + 100_000},
+               {"op": "commit", "lossless": vid10 + [23], "video": []}]
+    script += frame([23], 5 * P + 120_000, 0, 400)         # no video in this capture
+
+    def check_exclusive(steps):
+        decides = [s for s in steps if s["op"] == "decide"]
+        for d in decides[:4]:
+            assert d["expect"] == {"lossless": vid10, "video": []}, d
+        assert decides[4]["expect"] == {"lossless": [], "video": vid10}, decides[4]
+        assert decides[5]["expect"] == {"lossless": [], "video": vid10 + [23]}, decides[5]
+        assert decides[6]["expect"] == {"lossless": [23], "video": []}, decides[6]
+    cases.append(planner_case("one capture, one path: video takes the capture's cold blocks",
+                              cfg(vbb=None, hot_max=5, exclusive=True), script, check_exclusive))
     return cases
 
 

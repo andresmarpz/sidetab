@@ -344,6 +344,7 @@ hotIsVideo = hotNew nonEmpty && (hotNewBytes > videoBytesPerBlock * count(hotNew
 video    = sticky ∪ (hotIsVideo ? hotNew : ∅)
 lossless = cold ∪ (hotIsVideo ? ∅ : hotNew)
 if bytes(lossless) > budgetBytes { video = video ∪ lossless; lossless = ∅ }
+if exclusive && video nonEmpty { video = video ∪ lossless; lossless = ∅ }   // one capture, one path
 ```
 
 where `bytes(lossless) = coldBytes + (hotIsVideo ? 0 : hotNewBytes)`.
@@ -352,6 +353,15 @@ where `bytes(lossless) = coldBytes + (hotIsVideo ? 0 : hotNewBytes)`.
 30 B/block, so neither byte test fires. Lossless, though, it costs the Adreno 613 a full-canvas
 decode (about 8 ms) plus an upload (about 9 ms) per frame, and capped it at 33 fps. A window
 drag is hot on about 25% of the blocks; full-screen video on about 95%.
+
+`exclusive` (true in the session): a capture never goes out on both paths. The tablet applies a
+REGION at its next draw but shows a video frame only after decode (8–13 ms, more when it is
+behind), so a REGION (pts P) and the video frame (P + 1) cut from the same capture put blocks of
+capture N next to video of capture N − 2. Neon saw exactly that in `fullvideo` (a 64 px
+checkerboard of frames #608 and #610); the flight log had 5,936 captures with both
+`blocksL > 0` and `blocksV > 0`. Settle REGIONs are unaffected (their blocks are quiet for
+`settleUs`, so their content is the same in every recent frame), and the tablet's StillBook
+already keeps a still whose pts is newer than a later-presented DIRTY.
 
 **`commit`:** owner = region for lossless, video for video.
 
@@ -765,6 +775,12 @@ Acceptance:
 
 Scope: enable `videoBytesPerBlock = 2048` and sticky video owners. Settle via
 `regionSettleTick`.
+
+Typing beside a playing video (below) needs `exclusive = false`, which first needs a tablet
+commit barrier: a REGION whose capture also produced video carries a new negotiated flag
+("paired"), and the tablet holds its apply until the video frame `P + 1` latches, applying both
+in the same draw (or after a 100 ms timeout, or at once when the host reports the video frame
+was not sent). Specify it with this stage.
 
 Acceptance:
 

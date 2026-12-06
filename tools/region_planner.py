@@ -18,6 +18,7 @@ Semantics, exactly:
       lossless = cold ∪ (∅ if hotIsVideo else hotNew)
       losslessBytes = coldBytes + (0 if hotIsVideo else hotNewBytes)
       if lossless nonempty and losslessBytes > budgetBytes: video ∪= lossless; lossless = ∅
+      if exclusive and video nonempty: video ∪= lossless; lossless = ∅   (one capture, one path)
   commit(lossless, video): owner = region for lossless, video for video
   settleDue(now): owner == video and now − lastChangeUs >= settleUs
   reset(): owner = region, history = 0, lastChangeUs = 0 for every block
@@ -26,6 +27,10 @@ videoBytesPerBlock = None means "never video by classification" (stage 1A); in S
 hotBlocksMax caps the tablet's cost: a hot set larger than this many blocks goes video however well
 it compresses (a full-canvas animation compresses to ~30 B/block but costs the tablet a full-frame
 decode and texture upload per frame). None means no cap.
+exclusive: a capture never goes out on both paths. The tablet applies a REGION at its next draw
+but shows video only after decode (8-13 ms, more when behind), so a REGION and a video frame cut
+from the same capture would put blocks of capture N next to video of capture N-2 (a checkerboard
+of two frames). With exclusive, any video in a capture takes all of its changed blocks.
 """
 
 REGION = "region"
@@ -34,13 +39,14 @@ VIDEO = "video"
 
 class RegionPlanner:
     def __init__(self, blocks_x, blocks_y, hot_min=5, settle_us=100_000, budget_bytes=262_144,
-                 video_bytes_per_block=2048, hot_blocks_max=None):
+                 video_bytes_per_block=2048, hot_blocks_max=None, exclusive=False):
         self.n = blocks_x * blocks_y
         self.hot_min = hot_min
         self.settle_us = settle_us
         self.budget_bytes = budget_bytes
         self.video_bytes_per_block = video_bytes_per_block
         self.hot_blocks_max = hot_blocks_max
+        self.exclusive = exclusive
         self.reset()
 
     def reset(self):
@@ -69,6 +75,9 @@ class RegionPlanner:
         lossless = set(cold) | (set() if hot_is_video else set(hot))
         lossless_bytes = cold_bytes + (0 if hot_is_video else hot_bytes)
         if lossless and lossless_bytes > self.budget_bytes:
+            video |= lossless
+            lossless = set()
+        if self.exclusive and video and lossless:
             video |= lossless
             lossless = set()
         return lossless, video

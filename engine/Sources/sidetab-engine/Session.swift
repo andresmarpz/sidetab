@@ -1213,7 +1213,10 @@ final class Session {
                 settleUs: client.isLoopback ? 100_000 : 200_000,
                 budgetBytes: client.isLoopback ? 262_144 : 65_536,
                 videoBytesPerBlock: Self.regionVideoBytesPerBlock,
-                hotBlocksMax: blocksX * blocksY * 2 / 5
+                hotBlocksMax: blocksX * blocksY * 2 / 5,
+                // Until the tablet can present a REGION and its video frame atomically, a capture
+                // goes out on one path only (Neon round 5: fullvideo checkerboard of two frames).
+                exclusive: true
             )
             regionPlanner = RegionPlanner(blocksX: blocksX, blocksY: blocksY, config: config)
             policy = nil

@@ -13,6 +13,10 @@ struct RegionPlannerConfig {
     /// animation packs to ~30 B/block but costs the tablet a full decode and texture upload
     /// per frame. nil means no cap.
     var hotBlocksMax: Int? = nil
+    /// One capture, one path: when any block of a capture goes video, all of its changed blocks
+    /// do. The tablet applies a REGION at its next draw but shows video only after decode, so a
+    /// split capture shows blocks of capture N beside video of capture N-2 (a checkerboard).
+    var exclusive = false
 }
 
 final class RegionPlanner {
@@ -101,6 +105,10 @@ final class RegionPlanner {
         if !hotIsVideo { lossless = union(lossless, hotNew) }
         let losslessBytes = coldBytes + (hotIsVideo ? 0 : hotNewBytes)
         if !lossless.isEmpty, losslessBytes > config.budgetBytes {
+            video = union(video, lossless)
+            lossless = emptyLike(lossless)
+        }
+        if config.exclusive, !video.isEmpty, !lossless.isEmpty {
             video = union(video, lossless)
             lossless = emptyLike(lossless)
         }

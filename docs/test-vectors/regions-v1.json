@@ -3075,6 +3075,7 @@
     "blocksX": 6,
     "blocksY": 4,
     "budgetBytes": 262144,
+    "exclusive": false,
     "hotBlocksMax": null,
     "hotMin": 5,
     "settleUs": 100000,
@@ -3471,6 +3472,7 @@
     "blocksX": 6,
     "blocksY": 4,
     "budgetBytes": 262144,
+    "exclusive": false,
     "hotBlocksMax": null,
     "hotMin": 5,
     "settleUs": 100000,
@@ -3935,6 +3937,7 @@
     "blocksX": 6,
     "blocksY": 4,
     "budgetBytes": 262144,
+    "exclusive": false,
     "hotBlocksMax": null,
     "hotMin": 5,
     "settleUs": 100000,
@@ -4257,6 +4260,7 @@
     "blocksX": 6,
     "blocksY": 4,
     "budgetBytes": 262144,
+    "exclusive": false,
     "hotBlocksMax": null,
     "hotMin": 5,
     "settleUs": 100000,
@@ -4591,6 +4595,7 @@
     "blocksX": 6,
     "blocksY": 4,
     "budgetBytes": 262144,
+    "exclusive": false,
     "hotBlocksMax": null,
     "hotMin": 5,
     "settleUs": 100000,
@@ -4775,6 +4780,7 @@
     "blocksX": 6,
     "blocksY": 4,
     "budgetBytes": 65536,
+    "exclusive": false,
     "hotBlocksMax": null,
     "hotMin": 5,
     "settleUs": 200000,
@@ -4853,6 +4859,7 @@
     "blocksX": 6,
     "blocksY": 4,
     "budgetBytes": 262144,
+    "exclusive": false,
     "hotBlocksMax": null,
     "hotMin": 5,
     "settleUs": 100000,
@@ -5252,6 +5259,7 @@
     "blocksX": 6,
     "blocksY": 4,
     "budgetBytes": 262144,
+    "exclusive": false,
     "hotBlocksMax": null,
     "hotMin": 5,
     "settleUs": 100000,
@@ -5421,6 +5429,7 @@
     "blocksX": 6,
     "blocksY": 4,
     "budgetBytes": 262144,
+    "exclusive": false,
     "hotBlocksMax": null,
     "hotMin": 5,
     "settleUs": 100000,
@@ -5662,6 +5671,7 @@
     "blocksX": 6,
     "blocksY": 4,
     "budgetBytes": 262144,
+    "exclusive": false,
     "hotBlocksMax": 10,
     "hotMin": 5,
     "settleUs": 100000,
@@ -6752,6 +6762,500 @@
       7,
       8,
       9
+     ],
+     "op": "commit",
+     "video": []
+    }
+   ]
+  },
+  {
+   "config": {
+    "blocksX": 6,
+    "blocksY": 4,
+    "budgetBytes": 262144,
+    "exclusive": true,
+    "hotBlocksMax": 5,
+    "hotMin": 5,
+    "settleUs": 100000,
+    "videoBytesPerBlock": null
+   },
+   "name": "one capture, one path: video takes the capture's cold blocks",
+   "steps": [
+    {
+     "changed": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ],
+     "expect": {
+      "cold": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9
+      ],
+      "hotNew": [],
+      "sticky": []
+     },
+     "nowUs": 0,
+     "op": "observe"
+    },
+    {
+     "coldBytes": 300,
+     "expect": {
+      "lossless": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9
+      ],
+      "video": []
+     },
+     "hotNewBytes": 0,
+     "op": "decide"
+    },
+    {
+     "lossless": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ],
+     "op": "commit",
+     "video": []
+    },
+    {
+     "changed": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ],
+     "expect": {
+      "cold": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9
+      ],
+      "hotNew": [],
+      "sticky": []
+     },
+     "nowUs": 8333,
+     "op": "observe"
+    },
+    {
+     "coldBytes": 300,
+     "expect": {
+      "lossless": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9
+      ],
+      "video": []
+     },
+     "hotNewBytes": 0,
+     "op": "decide"
+    },
+    {
+     "lossless": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ],
+     "op": "commit",
+     "video": []
+    },
+    {
+     "changed": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ],
+     "expect": {
+      "cold": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9
+      ],
+      "hotNew": [],
+      "sticky": []
+     },
+     "nowUs": 16666,
+     "op": "observe"
+    },
+    {
+     "coldBytes": 300,
+     "expect": {
+      "lossless": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9
+      ],
+      "video": []
+     },
+     "hotNewBytes": 0,
+     "op": "decide"
+    },
+    {
+     "lossless": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ],
+     "op": "commit",
+     "video": []
+    },
+    {
+     "changed": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ],
+     "expect": {
+      "cold": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9
+      ],
+      "hotNew": [],
+      "sticky": []
+     },
+     "nowUs": 24999,
+     "op": "observe"
+    },
+    {
+     "coldBytes": 300,
+     "expect": {
+      "lossless": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9
+      ],
+      "video": []
+     },
+     "hotNewBytes": 0,
+     "op": "decide"
+    },
+    {
+     "lossless": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ],
+     "op": "commit",
+     "video": []
+    },
+    {
+     "changed": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ],
+     "expect": {
+      "cold": [],
+      "hotNew": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9
+      ],
+      "sticky": []
+     },
+     "nowUs": 33332,
+     "op": "observe"
+    },
+    {
+     "coldBytes": 0,
+     "expect": {
+      "lossless": [],
+      "video": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9
+      ]
+     },
+     "hotNewBytes": 300,
+     "op": "decide"
+    },
+    {
+     "lossless": [],
+     "op": "commit",
+     "video": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ]
+    },
+    {
+     "changed": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      23
+     ],
+     "expect": {
+      "cold": [
+       23
+      ],
+      "hotNew": [],
+      "sticky": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9
+      ]
+     },
+     "nowUs": 41665,
+     "op": "observe"
+    },
+    {
+     "coldBytes": 400,
+     "expect": {
+      "lossless": [],
+      "video": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9,
+       23
+      ]
+     },
+     "hotNewBytes": 0,
+     "op": "decide"
+    },
+    {
+     "lossless": [],
+     "op": "commit",
+     "video": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      23
+     ]
+    },
+    {
+     "expect": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      23
+     ],
+     "nowUs": 141665,
+     "op": "settleDue"
+    },
+    {
+     "lossless": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      23
+     ],
+     "op": "commit",
+     "video": []
+    },
+    {
+     "changed": [
+      23
+     ],
+     "expect": {
+      "cold": [
+       23
+      ],
+      "hotNew": [],
+      "sticky": []
+     },
+     "nowUs": 161665,
+     "op": "observe"
+    },
+    {
+     "coldBytes": 400,
+     "expect": {
+      "lossless": [
+       23
+      ],
+      "video": []
+     },
+     "hotNewBytes": 0,
+     "op": "decide"
+    },
+    {
+     "lossless": [
+      23
      ],
      "op": "commit",
      "video": []

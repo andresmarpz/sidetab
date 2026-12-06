@@ -254,6 +254,11 @@ Only when CONFIG `copy` is true; otherwise the current code path runs unchanged.
 6. Copied segments are not "changed" for the planner: a scrolling page does not become hot,
    so `hotBlocksMax` does not send it to video. Only the exposed strip is hot.
 
+**With `exclusive` (`regions-fix`, spec 01 §4.4):** when V is non-empty after decide, no
+REGION is queued, copies included. The copied segments' blocks join V: the reference already
+holds the current content for them, and V shows the current content. If V's submission fails,
+`invalidate(blocks: V ∪ copiedBlocks)`. The same applies when spec 05's bucket overflows.
+
 Settle REGIONs and the refresh REGION never carry copies or fine rects.
 
 ### 5.5 Telemetry

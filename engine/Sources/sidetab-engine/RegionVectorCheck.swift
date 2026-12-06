@@ -167,6 +167,7 @@ enum RegionVectorCheck {
             if let raw = configObject["hotBlocksMax"] {
                 config.hotBlocksMax = raw is NSNull ? nil : int(raw)
             }
+            config.exclusive = (configObject["exclusive"] as? Bool) ?? false
             let planner = RegionPlanner(blocksX: blocksX, blocksY: blocksY, config: config)
             let dims = (blocksX, blocksY)
             var lastObserve: (sticky: BlockMask, hotNew: BlockMask, cold: BlockMask)?

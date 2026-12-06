@@ -128,8 +128,8 @@ if opts.workload == "crispness" {
                 outDir: outDir,
                 tag: "crispness"
             )
-            print(String(format: "Crispness (%dx%d): MAE=%.4f%% diffPx=%.2f%% maxChannelDiff=%d",
-                         res.macWidth, res.macHeight, res.maePercent, res.diffPixelPercent, res.maxChannelDiff))
+            print(String(format: "Crispness (%dx%d): MAE=%.4f%% diffPx=%.2f%% diffPx>4=%.2f%% maxChannelDiff=%d badBlocks>16=%d/%d",
+                         res.macWidth, res.macHeight, res.maePercent, res.diffPixelPercent, res.diffPixelOver4Percent, res.maxChannelDiff, res.badBlocks, res.countedBlocks))
             print("Saved: \(res.macPath) and \(res.tabPath)")
             runner.teardown()
             exit(0)
@@ -237,8 +237,8 @@ DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                     }
                     if opts.workload == "video" {
                         if let res = videoCheck.wait(3.0) {
-                            print(String(format: "Static-region MAE (mid-run, %dx%d): %.4f%% over static area | diffPx=%.2f%% maxChannelDiff=%d | mask=animated panel + chat column",
-                                         res.macWidth, res.macHeight, res.maePercent, res.diffPixelPercent, res.maxChannelDiff))
+                            print(String(format: "Static-region MAE (mid-run, %dx%d): %.4f%% over static area | diffPx=%.2f%% diffPx>4=%.2f%% maxChannelDiff=%d badBlocks>16=%d/%d | mask=animated panel + chat column",
+                                         res.macWidth, res.macHeight, res.maePercent, res.diffPixelPercent, res.diffPixelOver4Percent, res.maxChannelDiff, res.badBlocks, res.countedBlocks))
                             print("Screencaps: \(res.macPath) and \(res.tabPath)")
                         } else {
                             print("Static-region MAE (mid-run): screencap failed")
@@ -267,8 +267,8 @@ DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                                     outDir: dir,
                                     tag: "\(opts.workload)_idle"
                                 )
-                                print(String(format: "Post-motion idle crispness (%dx%d): MAE=%.4f%% diffPx=%.2f%% maxChannelDiff=%d",
-                                             res.macWidth, res.macHeight, res.maePercent, res.diffPixelPercent, res.maxChannelDiff))
+                                print(String(format: "Post-motion idle crispness (%dx%d): MAE=%.4f%% diffPx=%.2f%% diffPx>4=%.2f%% maxChannelDiff=%d badBlocks>16=%d/%d",
+                                             res.macWidth, res.macHeight, res.maePercent, res.diffPixelPercent, res.diffPixelOver4Percent, res.maxChannelDiff, res.badBlocks, res.countedBlocks))
                             } catch {
                                 fputs("WARN crispness failed: \(error.localizedDescription)\n", stderr)
                             }

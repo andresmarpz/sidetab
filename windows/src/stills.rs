@@ -3,7 +3,14 @@ use std::thread;
 use crate::tiles::DirtyRect;
 
 pub const BLOCK_SIZE: u32 = 64;
+/// Classic still rect row cap; hybrid USB stills keep the same cap.
 pub const MAX_STILL_BLOCK_ROWS: usize = 5;
+pub const STILL_MAX_BLOCK_ROWS_USB: usize = MAX_STILL_BLOCK_ROWS;
+/// Hybrid Wi-Fi stills use shorter rects so one fits between video frames (spec §7.2).
+pub const STILL_MAX_BLOCK_ROWS_WIFI: usize = 3;
+/// Most still bytes the hybrid queue may have in flight (spec §7.3).
+pub const STILL_INFLIGHT_USB_BYTES: usize = 393_216;
+pub const STILL_INFLIGHT_WIFI_BYTES: usize = 131_072;
 pub const USB_BYTES_PER_SECOND: f64 = 24_000_000.0;
 pub const WIFI_BYTES_PER_SECOND: f64 = 8_000_000.0;
 
@@ -326,7 +333,12 @@ impl StillTracker {
         }
     }
 
-    pub fn ready_rects(&self, now: f64, quiet_seconds: f64) -> Option<(Vec<BlockRect>, u64)> {
+    pub fn ready_rects(
+        &self,
+        now: f64,
+        quiet_seconds: f64,
+        max_block_rows: usize,
+    ) -> Option<(Vec<BlockRect>, u64)> {
         if !self.has_received_frame {
             return None;
         }
@@ -339,7 +351,7 @@ impl StillTracker {
         if ready.is_empty() {
             return None;
         }
-        let rects = ready.merged_rects(Some(MAX_STILL_BLOCK_ROWS));
+        let rects = ready.merged_rects(Some(max_block_rows));
         if rects.is_empty() {
             None
         } else {
@@ -394,6 +406,24 @@ impl StillTracker {
             false
         }
     }
+}
+
+/// Stable sort of ready still rects by squared distance from `focus` to the rect centre.
+/// With no pointer the caller passes the top centre, so rects come out top to bottom.
+pub fn sort_rects_by_focus(rects: &mut [BlockRect], focus: (f64, f64)) {
+    rects.sort_by(|lhs, rhs| {
+        let dl = rect_focus_distance_sq(lhs, focus);
+        let dr = rect_focus_distance_sq(rhs, focus);
+        dl.partial_cmp(&dr).unwrap_or(std::cmp::Ordering::Equal)
+    });
+}
+
+fn rect_focus_distance_sq(rect: &BlockRect, focus: (f64, f64)) -> f64 {
+    let cx = f64::from(rect.x) + f64::from(rect.width) / 2.0;
+    let cy = f64::from(rect.y) + f64::from(rect.height) / 2.0;
+    let dx = cx - focus.0;
+    let dy = cy - focus.1;
+    dx * dx + dy * dy
 }
 
 pub fn dirty_payload(pts_micros: u64, rects: &[BlockRect]) -> Vec<u8> {
@@ -525,10 +555,12 @@ mod tests {
         let dirty = tracker.mask_for_dirty_rects(&[DirtyRect::new(0, 0, 128, 64)], false);
         tracker.mark_dirty(&dirty, 1.0);
         // Before 200ms, nothing ready.
-        assert!(tracker.ready_rects(1.15, 0.2).is_none());
+        assert!(tracker.ready_rects(1.15, 0.2, MAX_STILL_BLOCK_ROWS).is_none());
 
         // After 200ms, all blocks are quiet (initialized at t=1.0).
-        let (rects, epoch) = tracker.ready_rects(1.25, 0.2).expect("ready");
+        let (rects, epoch) = tracker
+            .ready_rects(1.25, 0.2, MAX_STILL_BLOCK_ROWS)
+            .expect("ready");
         assert!(!rects.is_empty());
         assert!(rects.iter().all(|r| r.row_end - r.row_start <= MAX_STILL_BLOCK_ROWS));
         let first = rects[0];
@@ -545,6 +577,46 @@ mod tests {
         assert_eq!(cleared[0].y, 0);
         assert_eq!(cleared[0].width, 64);
         assert_eq!(cleared[0].height, 64);
+    }
+
+    #[test]
+    fn ready_rects_honors_the_row_cap() {
+        let mut tracker = StillTracker::new(960, 600, false, 1.0);
+        let all = tracker.mask_for_dirty_rects(&[DirtyRect::new(0, 0, 960, 600)], false);
+        tracker.mark_dirty(&all, 1.0);
+        let (rects, _) = tracker
+            .ready_rects(1.5, 0.15, STILL_MAX_BLOCK_ROWS_WIFI)
+            .expect("ready");
+        assert!(rects.iter().all(|r| r.row_end - r.row_start <= STILL_MAX_BLOCK_ROWS_WIFI));
+    }
+
+    #[test]
+    fn focus_sort_orders_rects_by_distance_then_top_to_bottom() {
+        fn rect(x: u32, y: u32) -> BlockRect {
+            BlockRect {
+                col_start: (x / BLOCK_SIZE) as usize,
+                col_end: (x / BLOCK_SIZE) as usize + 1,
+                row_start: (y / BLOCK_SIZE) as usize,
+                row_end: (y / BLOCK_SIZE) as usize + 1,
+                x,
+                y,
+                width: BLOCK_SIZE,
+                height: BLOCK_SIZE,
+            }
+        }
+        let mut rects = vec![rect(640, 512), rect(128, 0), rect(0, 0), rect(320, 256)];
+        sort_rects_by_focus(&mut rects, (96.0, 96.0));
+        assert_eq!(
+            rects.iter().map(|r| (r.x, r.y)).collect::<Vec<_>>(),
+            vec![(128, 0), (0, 0), (320, 256), (640, 512)]
+        );
+
+        let mut top_down = vec![rect(0, 256), rect(0, 0), rect(0, 512)];
+        sort_rects_by_focus(&mut top_down, (480.0, 0.0));
+        assert_eq!(
+            top_down.iter().map(|r| r.y).collect::<Vec<_>>(),
+            vec![0, 256, 512]
+        );
     }
 
     #[test]

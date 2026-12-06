@@ -1,6 +1,7 @@
 pub mod capture;
 pub mod encoder;
 pub mod input;
+pub mod nvenc;
 pub mod vdd;
 
 use std::path::PathBuf;
@@ -222,6 +223,16 @@ impl PlatformFactory for WindowsPlatformFactory {
         config: EncoderConfig,
         d3d_device: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>,
     ) -> Result<Box<dyn VideoEncoder>, String> {
+        if !config.force_software {
+            match nvenc::NvEncH264Encoder::try_new(config, d3d_device.clone()) {
+                Ok(enc) => return Ok(Box::new(enc)),
+                Err(e) => {
+                    if d3d_device.is_some() {
+                        slog!("[encoder] direct NVENC unavailable ({}); trying Media Foundation MFT", e);
+                    }
+                }
+            }
+        }
         Ok(Box::new(encoder::MfH264Encoder::new(config, d3d_device)?))
     }
 

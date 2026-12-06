@@ -257,6 +257,7 @@ impl Engine {
             "idleRefresh": settings.idle_refresh,
             "lossless": settings.idle_refresh,
             "dynamicResolution": settings.dynamic_resolution,
+            "regions": settings.regions,
         }));
     }
 
@@ -735,6 +736,7 @@ mod tests {
         assert!(sent.contains("\"idleRefresh\":true"), "configure carries the idle refresh: {sent}");
         assert!(sent.contains("\"lossless\":true"), "the same switch turns on lossless stills: {sent}");
         assert!(sent.contains("\"dynamicResolution\":true"), "configure carries the motion resolution: {sent}");
+        assert!(sent.contains("\"regions\":true"), "configure carries the exact UI updates switch: {sent}");
 
         engine.shutdown();
         assert!(read_log(&log).contains("\"cmd\":\"quit\""), "quit is sent on shutdown");

@@ -107,6 +107,15 @@ pub fn streaming_section(s: &State, k: &Kit) -> El {
             Some("Faster and smoother while things move. Still screens stay pixel-exact."),
             settings.dynamic_resolution,
             State::toggle_dynamic_resolution,
+        ))
+        .child(hairline(k))
+        .child(toggle_row(
+            k,
+            "regions-row",
+            "Exact UI updates",
+            Some("Typing, hovers and menus arrive as exact pixels instead of video."),
+            settings.regions,
+            State::toggle_regions,
         ));
     section(k, "streaming", "Streaming", body)
 }

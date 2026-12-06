@@ -905,6 +905,11 @@ impl State {
         self.configure();
     }
 
+    pub fn toggle_regions(&mut self) {
+        self.settings.regions = !self.settings.regions;
+        self.configure();
+    }
+
     /// Shows the requested state at once, then lets the operating system confirm or correct it.
     pub fn set_login_item(&mut self, enabled: bool) {
         self.login_item = Some(if enabled { LoginItemStatus::Enabled } else { LoginItemStatus::Disabled });

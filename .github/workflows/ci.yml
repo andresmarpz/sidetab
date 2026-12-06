@@ -1,10 +1,9 @@
 name: CI
 
+# Manual only for now: pushes and PRs don't run it (the owner tests on real hardware).
+# Restore push/pull_request triggers when the repo goes public.
 on:
-  push:
-    branches: [main]
-  pull_request:
-
+  workflow_dispatch:
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true

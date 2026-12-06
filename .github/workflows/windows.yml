@@ -1,21 +1,9 @@
 name: Windows Engine
 
+# Manual only for now: pushes and PRs don't run it (the owner tests on real hardware).
+# Restore push/pull_request triggers when the repo goes public.
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'windows/**'
-      - 'scripts/build-windows.ps1'
-      - '.github/workflows/windows.yml'
-      - 'tools/probe.py'
-  pull_request:
-    paths:
-      - 'windows/**'
-      - 'scripts/build-windows.ps1'
-      - '.github/workflows/windows.yml'
-      - 'tools/probe.py'
   workflow_dispatch:
-
 jobs:
   build-and-test:
     runs-on: windows-latest

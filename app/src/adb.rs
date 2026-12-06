@@ -25,6 +25,11 @@ const PROBE_ATTEMPTS: u32 = 3;
 /// Consecutive failed `reverse` calls before the app explains the forwarding failure.
 const REVERSE_ATTEMPTS: u32 = 3;
 
+/// adb's refusal to update an app signed with another key (debug build → release build).
+const SIGNATURE_MISMATCH: &str = "INSTALL_FAILED_UPDATE_INCOMPATIBLE";
+const SIGNATURE_MISMATCH_NOTE: &str =
+    "The tablet has a Sidetab build signed with a different key. Uninstall Sidetab on the tablet, then plug it in again.";
+
 #[derive(Clone)]
 struct Target {
     adb: PathBuf,
@@ -444,6 +449,21 @@ impl Watcher {
     }
 }
 
+/// True when adb refused the install because the installed app is signed with another key.
+/// The user must uninstall it by hand: uninstalling here would wipe the tablet's pairings.
+fn is_signature_mismatch(error: &RunError) -> bool {
+    matches!(error, RunError::Failed(line) if line.contains(SIGNATURE_MISMATCH))
+}
+
+/// The note shown when an install fails.
+fn install_failure_note(error: &RunError) -> String {
+    if is_signature_mismatch(error) {
+        SIGNATURE_MISMATCH_NOTE.to_owned()
+    } else {
+        format!("Could not install the tablet app: {error}")
+    }
+}
+
 /// Starts one install on its own thread. False when another install already runs.
 fn spawn_install(
     target: Target,
@@ -467,7 +487,7 @@ fn spawn_install(
             let at = apk.to_string_lossy().into_owned();
             let result = run_for(&target.adb, &["-s", &target.serial, "install", "-r", &at], INSTALL_TIMEOUT);
             if let Err(error) = &result {
-                post.post(Msg::Note(format!("Could not install the tablet app: {error}")));
+                post.post(Msg::Note(install_failure_note(error)));
             }
             let installed = result.is_ok().then_some(true);
             *outcome.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Outcome { serial, installed });
@@ -1145,5 +1165,35 @@ fi
         assert_eq!(watcher.tick(), Tablet::NoAdb);
         assert!(watcher.adb.is_none(), "a vanished binary is looked up again");
         fake.cleanup();
+    }
+
+    #[test]
+    fn a_signature_mismatch_is_recognised_from_adb_output() {
+        assert!(is_signature_mismatch(&RunError::Failed(
+            "adb: failed to install /x/sidetab.apk: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: Existing package com.andresmarpz.sidetab signatures do not match newer version; ignoring!]".into(),
+        )));
+        assert!(is_signature_mismatch(&RunError::Failed(
+            "Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]".into(),
+        )));
+    }
+
+    #[test]
+    fn other_install_errors_are_not_signature_mismatches() {
+        assert!(!is_signature_mismatch(&RunError::Failed(
+            "Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]".into(),
+        )));
+        assert!(!is_signature_mismatch(&RunError::Timeout));
+        assert!(!is_signature_mismatch(&RunError::Missing(
+            "INSTALL_FAILED_UPDATE_INCOMPATIBLE".into(),
+        )));
+    }
+
+    #[test]
+    fn an_install_failure_note_explains_a_signature_mismatch() {
+        let mismatch = RunError::Failed("Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]".into());
+        assert_eq!(install_failure_note(&mismatch), SIGNATURE_MISMATCH_NOTE);
+
+        let other = RunError::Failed("Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]".into());
+        assert!(install_failure_note(&other).starts_with("Could not install the tablet app:"));
     }
 }

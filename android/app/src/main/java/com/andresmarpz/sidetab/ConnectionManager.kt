@@ -114,6 +114,10 @@ class ConnectionManager(context: Context, private val listener: Listener) {
     @Volatile
     var debugHybridAllowed = true
 
+    /** False when the debug extra `--ez regions false` turned the region layer off. */
+    @Volatile
+    var debugRegionsAllowed = true
+
     @Volatile
     private var activeHostId: String? = null
 
@@ -1065,6 +1069,16 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         @Volatile
         var hybridConfig: HybridConfig? = null
 
+        /** CONFIG `regions.codec`, or null when the host runs the classic/hybrid path only. */
+        @Volatile
+        var regionsCodec: Int? = null
+
+        /** What the last HELLO offered; a CONFIG with `regions` is valid only when it is true. */
+        private var regionsOffered = false
+
+        /** Throttles the region refresh requests a malformed REGION or a decode failure causes. */
+        private var lastRegionKeyframeAt = 0L
+
         @Volatile
         var activationAt = 0L
 
@@ -1438,12 +1452,19 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 }
                 if (sendHello) {
                     val info = device ?: return false
+                    val hybrid = !prefs.getBoolean(PREF_HYBRID_DISABLED, false) && debugHybridAllowed
+                    regionsOffered = regionsOffered(
+                        hybridOffered = hybrid,
+                        nativeAvailable = RegionCodec.available,
+                        prefDisabled = prefs.getBoolean(PREF_REGIONS_DISABLED, false),
+                        debugDisabled = !debugRegionsAllowed,
+                    )
                     offer(
                         Protocol.hello(
                             info,
                             active,
-                            hybrid = !prefs.getBoolean(PREF_HYBRID_DISABLED, false) &&
-                                debugHybridAllowed,
+                            hybrid = hybrid,
+                            regions = regionsOffered,
                         ),
                     )
                 }
@@ -1603,6 +1624,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     configHeight = config.heightPx
                     acksEnabled = config.acks
                     hybridConfig = config.hybrid
+                    regionsCodec = config.regionsCodec
                     live = true
                     socket?.soTimeout = LIVE_SO_TIMEOUT_MS
                     if (active) {
@@ -1700,6 +1722,39 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                         null
                     }
                     if (still != null) listener.onStill(still)
+                }
+                Protocol.REGION -> {
+                    if (!active) return
+                    if (regionsCodec == null) {
+                        Log.w(TAG, "ignored REGION: no regions CONFIG")
+                        return
+                    }
+                    if (configWidth <= 0) {
+                        Log.w(TAG, "ignored REGION: before CONFIG")
+                        return
+                    }
+                    val target = sink
+                    if (target == null) {
+                        Log.w(TAG, "ignored REGION: no pipeline yet")
+                        requestRegionRefresh()
+                        return
+                    }
+                    val recvUs = System.nanoTime() / 1000L
+                    val update = try {
+                        Protocol.parseRegion(
+                            payload,
+                            size,
+                            configWidth,
+                            configHeight,
+                            regionMaxRawBytes(configWidth, configHeight),
+                        )
+                    } catch (t: Protocol.Malformed) {
+                        Log.w(TAG, "ignored REGION: ${t.message}")
+                        requestRegionRefresh()
+                        return
+                    }
+                    // The reader reuses `payload` for the next frame, so the decoder gets a copy.
+                    target.onRegion(update, payload.copyOf(size), recvUs)
                 }
                 Protocol.DIRTY -> {
                     if (!active || configWidth <= 0) return
@@ -2086,6 +2141,13 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 } else {
                     parseHybrid(hybridValue) ?: return null
                 }
+                val regionsValue = json.opt("regions")
+                val regionsCodec = if (regionsValue == null || regionsValue == org.json.JSONObject.NULL) {
+                    null
+                } else {
+                    if (!regionsOffered || hybrid == null) return null
+                    parseRegionCodec(regionsValue) ?: return null
+                }
                 // A hybrid canvas is always the whole screen: STILL, DIRTY and input assume it.
                 val canvasOnScreen = hybrid == null || (width == screenW && height == screenH)
                 val valid = json.optInt("protocol", Protocol.VERSION) == Protocol.VERSION &&
@@ -2114,6 +2176,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                         tilesY = tilesY,
                         acks = json.optBoolean("acks", false),
                         hybrid = hybrid,
+                        regionsCodec = regionsCodec,
                     )
                 }
             } catch (t: Throwable) {
@@ -2138,6 +2201,25 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 )
             }
             return HybridConfig(native, scaled)
+        }
+
+        /** CONFIG `regions.codec` as the RegionUpdate codec id; null when it is not one we offered. */
+        private fun parseRegionCodec(value: Any): Int? {
+            val json = value as? org.json.JSONObject ?: return null
+            return when (json.opt("codec") as? String) {
+                "raw" -> Protocol.REGION_CODEC_RAW
+                "zstd" -> Protocol.REGION_CODEC_ZSTD
+                "lz4" -> Protocol.REGION_CODEC_LZ4
+                else -> null
+            }
+        }
+
+        /** Asks the host for a full refresh REGION (§3.3), at most once per 0.4 s. */
+        private fun requestRegionRefresh() {
+            val now = SystemClock.uptimeMillis()
+            if (now - lastRegionKeyframeAt < REGION_KEYFRAME_MIN_MS) return
+            lastRegionKeyframeAt = now
+            offer(Protocol.keyframeRequest(Protocol.KEYFRAME_TARGET_REGIONS))
         }
     }
 
@@ -2475,9 +2557,13 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         const val MAX_MESSAGE = 16 * 1024 * 1024
         const val PREFS = "sidetab"
         const val PREF_HYBRID_DISABLED = "hybridDisabled"
+        const val PREF_REGIONS_DISABLED = "regionsDisabled"
         const val MAX_HANDSHAKE = 65_536
         const val MAX_QUEUED = 512
         const val MAX_TILES = 8
+
+        /** Longest wait between two region refresh requests. */
+        const val REGION_KEYFRAME_MIN_MS = 400L
 
         const val TICK_MS = 400L
         /** Linux `TCP_QUICKACK` (not in [OsConstants]). */

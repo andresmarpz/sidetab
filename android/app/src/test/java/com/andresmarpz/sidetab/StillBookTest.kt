@@ -122,4 +122,35 @@ class StillBookTest {
         subject.onStill(0, 0, 128, 64, 100L)
         assertEquals(2, subject.settledCount)
     }
+
+    @Test
+    fun `a region newer than a dirty settles and an older one clears`() {
+        // Edge case 2: a video frame's DIRTY (10) followed by a REGION settling the same blocks
+        // (12) settles them; a later REGION with an older pts (9) shows video again.
+        val subject = book()
+        subject.onDirty(10L, listOf(full()))
+
+        val newer = subject.onStill(0, 0, 128, 64, 12L)
+        assertArrayEquals(intArrayOf(0, 1), newer.settle)
+        assertArrayEquals(IntArray(0), newer.clear)
+        assertEquals(2, subject.settledCount)
+
+        val older = subject.onStill(0, 0, 128, 64, 9L)
+        assertArrayEquals(IntArray(0), older.settle)
+        assertArrayEquals(intArrayOf(0, 1), older.clear)
+        assertEquals(0, subject.settledCount)
+    }
+
+    @Test
+    fun `a refresh region settles every block without a video frame`() {
+        // Edge case 1: the host's refresh REGION is one rect per 64 px block row, last row short.
+        val subject = StillBook().apply { reset(136, 72) }
+        var settled = 0
+        for (y in 0 until 72 step Protocol.BLOCK) {
+            val height = minOf(Protocol.BLOCK, 72 - y)
+            settled += subject.onStill(0, y, 136, height, 500L).settle.size
+        }
+        assertEquals(subject.blocksX * subject.blocksY, settled)
+        assertEquals(subject.blocksX * subject.blocksY, subject.settledCount)
+    }
 }

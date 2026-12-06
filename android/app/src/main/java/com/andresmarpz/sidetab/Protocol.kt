@@ -35,13 +35,15 @@ object Protocol {
     const val CURSOR_SHAPE = 0x8B
     const val CURSOR_POS = 0x8C
     const val SCALED_FRAME = 0x8D
+    const val REGION = 0x8E
     const val HOST_HELLO = 0x90
     const val PAIR_RESULT = 0x91
     const val HOST_CONFIRM = 0x92
 
-    /** KEYFRAME_REQUEST target bits: the native stream and the scaled stream. */
+    /** KEYFRAME_REQUEST target bits: the native stream, the scaled stream and the region layer. */
     const val KEYFRAME_TARGET_NATIVE = 0x01
     const val KEYFRAME_TARGET_SCALED = 0x02
+    const val KEYFRAME_TARGET_REGIONS = 0x04
 
     const val PRESENTED_FLAG_INCOMPLETE = 0x01
     const val PRESENTED_FLAG_KEYFRAME = 0x02
@@ -49,6 +51,7 @@ object Protocol {
     const val PRESENTED_FLAG_LATE = 0x08
     const val PRESENTED_FLAG_CURSOR = 0x10
     const val PRESENTED_FLAG_SCALED = 0x20
+    const val PRESENTED_FLAG_REGION = 0x40
 
     const val PHASE_DOWN = 0
     const val PHASE_MOVE = 1
@@ -69,6 +72,21 @@ object Protocol {
     private const val DIRTY_HEADER = 10
     private const val DIRTY_RECT = 8
     private const val STILL_FORMAT_PNG = 1
+
+    /** REGION header, then rectangles, then the chunk table and the chunk bytes (§3.1). */
+    private const val REGION_HEADER = 12
+    private const val REGION_RECT = 8
+    private const val REGION_CHUNK = 8
+    private const val REGION_MAX_RECTS = 2048
+    private const val REGION_MAX_CHUNKS = 64
+    private const val REGION_MAX_CHUNK_RAW = 1_048_576
+
+    const val REGION_CODEC_RAW = 0
+    const val REGION_CODEC_ZSTD = 1
+    const val REGION_CODEC_LZ4 = 2
+
+    /** REGION `flags` bit 0: the message carries every block of the canvas. */
+    const val REGION_FLAG_REFRESH = 0x01
 
     /** One wire message before encryption: the type byte and its payload. */
     class Message(val type: Int, val payload: ByteArray)
@@ -172,7 +190,12 @@ object Protocol {
         null to null
     }
 
-    fun hello(info: DeviceInfo, active: Boolean, hybrid: Boolean = false): Message {
+    fun hello(
+        info: DeviceInfo,
+        active: Boolean,
+        hybrid: Boolean = false,
+        regions: Boolean = false,
+    ): Message {
         val json = StringBuilder()
         json.append("{\"protocol\":").append(VERSION)
         json.append(",\"device\":").append(quote(info.name))
@@ -214,6 +237,15 @@ object Protocol {
                 json.append('}')
             }
             json.append("],\"adaptive\":").append(profile?.adaptive == true)
+            json.append('}')
+        }
+        if (regions) {
+            json.append(",\"regions\":{\"codecs\":[")
+            RegionCodec.codecs.forEachIndexed { index, codec ->
+                if (index > 0) json.append(',')
+                json.append(quote(codec))
+            }
+            json.append("],\"maxRawBytes\":").append(regionMaxRawBytes(info.widthPx, info.heightPx))
             json.append('}')
         }
         json.append('}')
@@ -392,6 +424,117 @@ object Protocol {
         return DirtyUpdate(ptsUs, rects)
     }
 
+    /**
+     * REGION: u64 pts, u8 flags, u8 codec, u16 rectCount, rects, u16 chunkCount, chunk table,
+     * chunk bytes (docs/specs/01-lossless-regions.md §3.1). Every rule of §3.1 is enforced here.
+     */
+    fun parseRegion(
+        payload: ByteArray,
+        size: Int,
+        canvasW: Int,
+        canvasH: Int,
+        maxRawBytes: Int,
+    ): RegionUpdate {
+        if (size < REGION_HEADER) throw Malformed("short REGION ($size bytes)")
+        if (maxRawBytes <= 0) throw Malformed("REGION before CONFIG")
+        val buffer = ByteBuffer.wrap(payload, 0, size).order(ByteOrder.BIG_ENDIAN)
+        val ptsUs = buffer.long
+        val flags = buffer.get().toInt() and 0xFF
+        val codec = buffer.get().toInt() and 0xFF
+        if (codec != REGION_CODEC_RAW && codec != REGION_CODEC_ZSTD && codec != REGION_CODEC_LZ4) {
+            throw Malformed("unknown REGION codec $codec")
+        }
+        val rectCount = buffer.short.toInt() and 0xFFFF
+        if (rectCount < 1 || rectCount > REGION_MAX_RECTS) {
+            throw Malformed("REGION lists $rectCount rectangles")
+        }
+        val tableEnd = REGION_HEADER + rectCount * REGION_RECT
+        if (size < tableEnd) throw Malformed("short REGION rectangle table")
+        val blocksX = (canvasW + BLOCK - 1) / BLOCK
+        val blocksY = (canvasH + BLOCK - 1) / BLOCK
+        if (blocksX <= 0 || blocksY <= 0) throw Malformed("REGION before CONFIG")
+        val taken = BooleanArray(blocksX * blocksY)
+        val rects = ArrayList<PixelRect>(rectCount)
+        var pixelBytes = 0L
+        for (index in 0 until rectCount) {
+            val x = buffer.short.toInt() and 0xFFFF
+            val y = buffer.short.toInt() and 0xFFFF
+            val width = buffer.short.toInt() and 0xFFFF
+            val height = buffer.short.toInt() and 0xFFFF
+            requireBlockRect(x, y, width, height, canvasW, canvasH, "REGION rectangle")
+            markBlocks(taken, blocksX, blocksY, x, y, width, height)
+            pixelBytes += width.toLong() * height * 3L
+            rects.add(PixelRect(x, y, width, height))
+        }
+        if (size < tableEnd + 2) throw Malformed("short REGION chunk table")
+        val chunkCount = buffer.short.toInt() and 0xFFFF
+        if (chunkCount < 1 || chunkCount > REGION_MAX_CHUNKS) {
+            throw Malformed("REGION lists $chunkCount chunks")
+        }
+        if (size < tableEnd + 2 + chunkCount * REGION_CHUNK) {
+            throw Malformed("short REGION chunk table")
+        }
+        val chunks = IntArray(chunkCount * 2)
+        var rawBytes = 0L
+        var compBytes = 0L
+        for (index in 0 until chunkCount) {
+            val rawLen = buffer.int.toLong() and 0xFFFF_FFFFL
+            val compLen = buffer.int.toLong() and 0xFFFF_FFFFL
+            if (rawLen < 1) throw Malformed("REGION chunk $index is empty")
+            if (rawLen > REGION_MAX_CHUNK_RAW) {
+                throw Malformed("REGION chunk $index is $rawLen raw bytes")
+            }
+            if (codec == REGION_CODEC_RAW && compLen != rawLen) {
+                throw Malformed("raw REGION chunk $index is $compLen of $rawLen bytes")
+            }
+            rawBytes += rawLen
+            compBytes += compLen
+            chunks[index * 2] = rawLen.toInt()
+            chunks[index * 2 + 1] = compLen.toInt()
+        }
+        if (rawBytes != pixelBytes) {
+            throw Malformed("REGION carries $rawBytes raw bytes for ${pixelBytes / 3} pixels")
+        }
+        if (rawBytes > maxRawBytes) {
+            throw Malformed("REGION raw $rawBytes over $maxRawBytes bytes")
+        }
+        val dataOffset = tableEnd + 2 + chunkCount * REGION_CHUNK
+        if (compBytes != (size - dataOffset).toLong()) {
+            throw Malformed("REGION chunks are $compBytes bytes, payload has ${size - dataOffset}")
+        }
+        return RegionUpdate(
+            ptsUs = ptsUs,
+            refresh = (flags and REGION_FLAG_REFRESH) != 0,
+            codec = codec,
+            rects = rects,
+            chunks = chunks,
+            dataOffset = dataOffset,
+            rawBytes = rawBytes.toInt(),
+        )
+    }
+
+    private fun markBlocks(
+        taken: BooleanArray,
+        blocksX: Int,
+        blocksY: Int,
+        x: Int,
+        y: Int,
+        width: Int,
+        height: Int,
+    ) {
+        val firstX = x / BLOCK
+        val firstY = y / BLOCK
+        val lastX = (x + width - 1) / BLOCK
+        val lastY = (y + height - 1) / BLOCK
+        for (blockY in firstY..minOf(lastY, blocksY - 1)) {
+            for (blockX in firstX..minOf(lastX, blocksX - 1)) {
+                val index = blockY * blocksX + blockX
+                if (taken[index]) throw Malformed("REGION rectangles overlap")
+                taken[index] = true
+            }
+        }
+    }
+
     private fun requireBlockRect(
         x: Int,
         y: Int,
@@ -453,4 +596,23 @@ object Protocol {
         out.append('"')
         return out.toString()
     }
+}
+
+/**
+ * HELLO carries `regions` only when hybrid is offered, the native decoder loaded, the
+ * `regionsDisabled` pref is false and the debug extra `--ez regions false` is absent
+ * (docs/specs/01-lossless-regions.md §2).
+ */
+internal fun regionsOffered(
+    hybridOffered: Boolean,
+    nativeAvailable: Boolean,
+    prefDisabled: Boolean,
+    debugDisabled: Boolean,
+): Boolean = hybridOffered && nativeAvailable && !prefDisabled && !debugDisabled
+
+/** HELLO `regions.maxRawBytes` and the cap `parseRegion` enforces: canvas pixels times three. */
+internal fun regionMaxRawBytes(canvasW: Int, canvasH: Int): Int {
+    if (canvasW <= 0 || canvasH <= 0) return 0
+    val bytes = canvasW.toLong() * canvasH * 3L
+    return if (bytes > Int.MAX_VALUE) Int.MAX_VALUE else bytes.toInt()
 }

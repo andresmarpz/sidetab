@@ -18,9 +18,9 @@ class HybridStream(
     config: VideoConfig,
     private val profile: DecoderProfile?,
     onTilingFailed: () -> Unit,
-    requestKeyframe: (Int) -> Unit,
-    onPresented: (Long) -> Unit,
-    onPresentedReport: ((PresentReport) -> Unit)? = null,
+    private val requestKeyframe: (Int) -> Unit,
+    private val onPresented: (Long) -> Unit,
+    private val onPresentedReport: ((PresentReport) -> Unit)? = null,
 ) : VideoPipeline {
 
     private val firstRung = config.hybrid?.scaled?.firstOrNull()
@@ -154,6 +154,11 @@ class HybridStream(
 
     private val feeder: ScaledFeeder? = scaled?.let { ScaledFeeder(it) }
 
+    init {
+        // A decode or pool failure asks the host for a full refresh REGION (§3.3).
+        compositor.onRegionError = { requestKeyframe(Protocol.KEYFRAME_TARGET_REGIONS) }
+    }
+
     override fun onConfig(config: VideoConfig) {
         // The scaled decoder takes its size from each frame, so only the native path needs this.
         native?.onConfig(config)
@@ -207,6 +212,33 @@ class HybridStream(
             height = height,
         )
         if (feeder?.enqueue(item) != true) target.markDroppedAndRequestKeyframe()
+    }
+
+    /**
+     * A REGION applies into the canvas texture on the compose thread. After the swap that shows
+     * it, the hybrid ACK reports the REGION pts and the PRESENTED report carries flags bit 6.
+     */
+    override fun onRegion(update: RegionUpdate, payload: ByteArray, recvUs: Long) {
+        compositor.submitRegion(update, payload, recvUs) { presentUs, decodeUs ->
+            onPresented(update.ptsUs)
+            onPresentedReport?.invoke(
+                PresentReport(
+                    ptsUs = update.ptsUs,
+                    tabletPresentUs = presentUs,
+                    tabletRecvFirstUs = recvUs,
+                    recvSpanUs = 0L,
+                    inputWaitUs = 0L,
+                    decodeUs = decodeUs,
+                    presentHoldUs = 0L,
+                    tabletDropped = dropped,
+                    tabletIncomplete = 0L,
+                    flags = Protocol.PRESENTED_FLAG_REGION,
+                    tilesPresented = 1,
+                    tilesExpected = 1,
+                    inFlight = inFlight,
+                ),
+            )
+        }
     }
 
     override fun takeDecodedCount(): Long =

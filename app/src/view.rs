@@ -120,6 +120,30 @@ mod tests {
     }
 
     #[test]
+    fn an_error_still_shows_under_a_higher_priority_notice() {
+        let mut rt = connected((560.0, 1300.0));
+        rt.update(|state, _| {
+            state.client = None;
+            state.tablet = Tablet::Found { model: "TCL TAB A1 Plus".into(), installed: false, installing: false };
+            state.apk = Some(std::path::PathBuf::from("dist/sidetab.apk"));
+            state.last_error = Some("Could not install the tablet app".into());
+        });
+        rt.frame(0.0);
+        assert!(rt.find("notice-install").is_some(), "the install notice wins the top band");
+        assert!(rt.find("last-error").is_some(), "the install failure is not hidden behind it");
+        rt.update(|state, _| {
+            state.engine = crate::state::EngineState::Failed("Engine stopped (exit 1)".into());
+            state.last_error = Some("Engine stopped (exit 1)".into());
+        });
+        rt.frame(0.0);
+        assert!(rt.find("last-error").is_none(), "the same reason is not shown twice");
+        rt.update(|state, _| state.client = Some(client(2400, 1600)));
+        rt.frame(0.0);
+        assert!(rt.find("disconnect-button").is_some(), "a lingering client can still be dropped");
+        assert!(rt.find("status-stats").is_none(), "but the engine failure outranks its stats");
+    }
+
+    #[test]
     fn the_column_stays_centred_and_streaming_is_always_on_the_page() {
         for width in [380.0, 460.0, 1000.0] {
             let mut rt = connected((width, 700.0));

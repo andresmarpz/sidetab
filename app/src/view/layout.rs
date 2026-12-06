@@ -133,7 +133,7 @@ pub fn notice_band(k: &Kit, key: &str, colors: StateColors, message: &str, actio
                 .min_w(0.0)
                 .gap(8.0)
                 .items_start()
-                .child(dot(colors.icon).mt(4.0))
+                .child(dot(colors.icon).mt(2.0))
                 .child(
                     text(message.to_owned())
                         .key("message")

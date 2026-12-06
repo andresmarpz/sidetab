@@ -768,13 +768,7 @@ impl State {
         self.login_item = Some(if enabled { LoginItemStatus::Enabled } else { LoginItemStatus::Disabled });
         let Some(backend) = &self.backend else { return };
         let poster = backend.poster.clone();
-        std::thread::spawn(move || match crate::login::set(enabled) {
-            Ok(status) => poster.post(Msg::LoginItem(status)),
-            Err(error) => {
-                eprintln!("login item: {error}");
-                poster.post(Msg::LoginItem(crate::login::read_status()));
-            }
-        });
+        std::thread::spawn(move || poster.post(Msg::LoginItem(crate::login::set_and_read(enabled))));
     }
 
     pub fn open_login_settings(&mut self) {

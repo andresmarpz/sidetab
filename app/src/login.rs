@@ -1,6 +1,8 @@
 //! Open at login, through Rune's login-item module. Every call blocks, so callers run it on a
 //! background thread.
 
+use std::sync::Mutex;
+
 use rune::login_item;
 use rune::{LoginItemError, LoginItemOptions, LoginItemStatus};
 
@@ -24,6 +26,19 @@ pub fn read_status() -> LoginItemStatus {
 
 pub fn set(enabled: bool) -> Result<LoginItemStatus, LoginItemError> {
     login_item::set_enabled_with(enabled, &login_item_options())
+}
+
+/// Serialises toggles so each one reports the state the OS ended up in, never a stale result
+/// that lands after a newer toggle.
+static TOGGLE: Mutex<()> = Mutex::new(());
+
+/// Sets the login item, then reads back what the OS reports, logging a failure.
+pub fn set_and_read(enabled: bool) -> LoginItemStatus {
+    let _guard = TOGGLE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Err(error) = set(enabled) {
+        eprintln!("login item: {error}");
+    }
+    read_status()
 }
 
 pub fn open_settings() -> Result<(), LoginItemError> {

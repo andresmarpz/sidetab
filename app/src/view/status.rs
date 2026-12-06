@@ -21,10 +21,20 @@ pub fn status_card(s: &State, k: &Kit) -> El {
         card = card.border(1.0, k.c.danger.border);
     }
     card = card.child(status_head(s, k));
-    if let Some(notice) = notice(s, k) {
-        card = card.child(hairline(k)).child(notice);
+    let bands = notices(s, k);
+    let last = bands.len().saturating_sub(1);
+    for (i, band) in bands.into_iter().enumerate() {
+        // Only the bottom band rounds its corners into the card's.
+        let band = if i < last { band.corners([0.0; 4]) } else { band };
+        card = card.child(hairline(k)).child(band);
     }
     card
+}
+
+/// An engine problem outranks the client in the copy, as it always has: a client can still be
+/// set for a moment after the engine fails.
+fn live_client(s: &State) -> Option<&Client> {
+    s.client.as_ref().filter(|_| matches!(s.engine, EngineState::Ready | EngineState::Starting))
 }
 
 fn status_head(s: &State, k: &Kit) -> El {
@@ -64,7 +74,7 @@ fn status_head(s: &State, k: &Kit) -> El {
 }
 
 fn status_pill_for(s: &State, k: &Kit) -> El {
-    if let Some(client) = &s.client {
+    if let Some(client) = live_client(s) {
         return state_pill(k, format!("Connected · {}", client.transport.label()), k.c.success, true);
     }
     match &s.engine {
@@ -82,7 +92,7 @@ fn status_pill_for(s: &State, k: &Kit) -> El {
 
 fn status_text(s: &State, k: &Kit) -> El {
     let mut body = col().key("status-text").w_full().gap(3.0);
-    if let Some(client) = &s.client {
+    if let Some(client) = live_client(s) {
         body = body.child(
             text(device_name(&client.device))
                 .key("status-title")
@@ -156,6 +166,23 @@ fn stats_line(s: &State, client: &Client) -> String {
         None if client.fps > 0 => format!("{} fps · {rtt}", client.fps),
         None => rtt,
     }
+}
+
+/// The highest-priority notice, plus `last_error` underneath when something else outranks it,
+/// so a failed install or an engine exit reason is never hidden.
+fn notices(s: &State, k: &Kit) -> Vec<El> {
+    let mut bands: Vec<El> = notice(s, k).into_iter().collect();
+    let shown_reason = match &s.engine {
+        EngineState::Failed(reason) => Some(reason.as_str()),
+        _ => None,
+    };
+    if let Some(error) = s.last_error.as_deref()
+        && !bands.is_empty()
+        && shown_reason != Some(error)
+    {
+        bands.push(notice_band(k, "last-error", k.c.danger, error, None));
+    }
+    bands
 }
 
 /// The single highest-priority thing the status card has to say besides the pill.

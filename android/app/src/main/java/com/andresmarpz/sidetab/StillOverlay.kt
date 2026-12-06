@@ -13,9 +13,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import android.view.View
-import java.util.Arrays
 import java.util.Locale
-import java.util.TreeMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -62,14 +60,8 @@ class StillOverlay(context: Context) : View(context) {
 
     @Volatile
     private var pictureHeight = 0
-    private var blocksX = 0
-    private var blocksY = 0
 
-    /** Still pts that owns each block's pixels, or [NONE] when the overlay shows video there. */
-    private var stillPts = LongArray(0)
-
-    /** Newest DIRTY pts that touched each block, so a still decoded late cannot resurrect it. */
-    private var dirtyPts = LongArray(0)
+    private val book = StillBook()
 
     private var bitmap: Bitmap? = null
     private var bitmapCanvas: Canvas? = null
@@ -87,12 +79,9 @@ class StillOverlay(context: Context) : View(context) {
     @Volatile
     private var presentedPts = NONE
 
-    private val pending = TreeMap<Long, ArrayList<PixelRect>>()
-
     @Volatile
     private var pendingDirty = false
     private val presentedQueued = AtomicBoolean(false)
-    private var settledCount = 0
 
     private val stillsTotal = AtomicLong()
     private val bytesTotal = AtomicLong()
@@ -135,15 +124,10 @@ class StillOverlay(context: Context) : View(context) {
         }
         pictureWidth = width
         pictureHeight = height
-        blocksX = (width + Protocol.BLOCK - 1) / Protocol.BLOCK
-        blocksY = (height + Protocol.BLOCK - 1) / Protocol.BLOCK
-        stillPts = LongArray(blocksX * blocksY) { NONE }
-        dirtyPts = LongArray(blocksX * blocksY) { NONE }
-        pending.clear()
+        book.reset(width, height)
+        presentedPts = NONE
         pendingDirty = false
         presentedQueued.set(false)
-        presentedPts = NONE
-        settledCount = 0
         val previous = bitmap
         val created = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         bitmap = created
@@ -164,13 +148,10 @@ class StillOverlay(context: Context) : View(context) {
 
     private fun resetPicture() {
         bitmap?.eraseColor(0)
-        Arrays.fill(stillPts, NONE)
-        Arrays.fill(dirtyPts, NONE)
-        pending.clear()
+        book.reset(pictureWidth, pictureHeight)
+        presentedPts = NONE
         pendingDirty = false
         presentedQueued.set(false)
-        presentedPts = NONE
-        settledCount = 0
         invalidate()
     }
 
@@ -237,7 +218,7 @@ class StillOverlay(context: Context) : View(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
-        if (settledCount <= 0) return
+        if (book.settledCount <= 0) return
         val current = bitmap ?: return
         if (current.width == width && current.height == height) {
             canvas.drawBitmap(current, 0f, 0f, drawPaint)
@@ -336,21 +317,10 @@ class StillOverlay(context: Context) : View(context) {
         targetRect.set(still.x, still.y, right, bottom)
         canvas.drawBitmap(source, sourceRect, targetRect, copyPaint)
 
-        val blockX0 = still.x / Protocol.BLOCK
-        val blockX1 = (right - 1) / Protocol.BLOCK
-        val blockY0 = still.y / Protocol.BLOCK
-        val blockY1 = (bottom - 1) / Protocol.BLOCK
-        for (blockY in blockY0..blockY1) {
-            for (blockX in blockX0..blockX1) {
-                val index = blockY * blocksX + blockX
-                if (dirtyPts[index] > still.ptsUs) {
-                    // The block changed after this capture: the video for that change is newer.
-                    clearBlock(canvas, blockX, blockY, still.x, still.y, right, bottom)
-                } else {
-                    if (stillPts[index] == NONE) settledCount++
-                    stillPts[index] = still.ptsUs
-                }
-            }
+        val blocks = book.onStill(still.x, still.y, still.width, still.height, still.ptsUs)
+        for (index in blocks.clear) {
+            val blockX = index % book.blocksX
+            clearBlock(canvas, blockX, index / book.blocksX, still.x, still.y, right, bottom)
         }
         decodeSamples++
         decodeMsAvg = if (decodeMsAvg < 0) decodeMs else decodeMsAvg * 0.9 + decodeMs * 0.1
@@ -372,85 +342,46 @@ class StillOverlay(context: Context) : View(context) {
         val bottom = minOf((blockY + 1) * Protocol.BLOCK, clipBottom)
         if (left >= right || top >= bottom) return
         canvas.drawRect(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat(), clearPaint)
-        val index = blockY * blocksX + blockX
-        if (stillPts[index] != NONE) {
-            stillPts[index] = NONE
-            if (settledCount > 0) settledCount--
-        }
         clearsTotal++
     }
 
     private fun enqueueDirty(dirty: DirtyUpdate) {
-        if (blocksX == 0) return
-        for (rect in dirty.rects) {
-            val right = minOf(rect.x + rect.width, pictureWidth)
-            val bottom = minOf(rect.y + rect.height, pictureHeight)
-            if (rect.x >= right || rect.y >= bottom) continue
-            val blockX0 = rect.x / Protocol.BLOCK
-            val blockX1 = (right - 1) / Protocol.BLOCK
-            val blockY0 = rect.y / Protocol.BLOCK
-            val blockY1 = (bottom - 1) / Protocol.BLOCK
-            for (blockY in blockY0..blockY1) {
-                for (blockX in blockX0..blockX1) {
-                    val index = blockY * blocksX + blockX
-                    if (dirty.ptsUs > dirtyPts[index]) dirtyPts[index] = dirty.ptsUs
-                }
-            }
-        }
-        if (dirty.ptsUs <= presentedPts) {
-            // The frame that carried this change already reached its Surface.
-            clearDirty(dirty.ptsUs, dirty.rects)
-            return
-        }
-        pending.getOrPut(dirty.ptsUs) { ArrayList() }.addAll(dirty.rects)
-        pendingDirty = true
-        while (pending.size > MAX_PENDING) {
-            val oldest = pending.firstEntry() ?: break
-            clearDirty(oldest.key, oldest.value)
-            pending.remove(oldest.key)
-        }
+        clearBlocks(book.onDirty(dirty.ptsUs, dirty.rects))
+        pendingDirty = book.hasPending
     }
 
     private fun applyPresented(ptsUs: Long) {
-        while (true) {
-            val entry = pending.firstEntry() ?: break
-            if (entry.key > ptsUs) break
-            pending.remove(entry.key)
-            clearDirty(entry.key, entry.value)
-        }
-        pendingDirty = pending.isNotEmpty()
+        clearBlocks(book.onPresented(ptsUs))
+        pendingDirty = book.hasPending
     }
 
-    private fun clearDirty(ptsUs: Long, rects: List<PixelRect>) {
+    private fun clearBlocks(blocks: IntArray) {
+        if (blocks.isEmpty()) return
         val canvas = bitmapCanvas ?: return
         var left = Int.MAX_VALUE
         var top = Int.MAX_VALUE
         var right = 0
         var bottom = 0
-        for (rect in rects) {
-            val rectRight = minOf(rect.x + rect.width, pictureWidth)
-            val rectBottom = minOf(rect.y + rect.height, pictureHeight)
-            if (rect.x >= rectRight || rect.y >= rectBottom) continue
-            val blockX0 = rect.x / Protocol.BLOCK
-            val blockX1 = (rectRight - 1) / Protocol.BLOCK
-            val blockY0 = rect.y / Protocol.BLOCK
-            val blockY1 = (rectBottom - 1) / Protocol.BLOCK
-            for (blockY in blockY0..blockY1) {
-                for (blockX in blockX0..blockX1) {
-                    val index = blockY * blocksX + blockX
-                    val currentStill = stillPts[index]
-                    if (currentStill == NONE || currentStill >= ptsUs) continue
-                    clearBlock(canvas, blockX, blockY, rect.x, rect.y, rectRight, rectBottom)
-                    val blockLeft = blockX * Protocol.BLOCK
-                    val blockTop = blockY * Protocol.BLOCK
-                    val blockRight = minOf((blockX + 1) * Protocol.BLOCK, rectRight)
-                    val blockBottom = minOf((blockY + 1) * Protocol.BLOCK, rectBottom)
-                    left = minOf(left, maxOf(blockLeft, rect.x))
-                    top = minOf(top, maxOf(blockTop, rect.y))
-                    right = maxOf(right, blockRight)
-                    bottom = maxOf(bottom, blockBottom)
-                }
-            }
+        for (index in blocks) {
+            val blockX = index % book.blocksX
+            val blockY = index / book.blocksX
+            val blockLeft = blockX * Protocol.BLOCK
+            val blockTop = blockY * Protocol.BLOCK
+            val blockRight = minOf(blockLeft + Protocol.BLOCK, pictureWidth)
+            val blockBottom = minOf(blockTop + Protocol.BLOCK, pictureHeight)
+            if (blockLeft >= blockRight || blockTop >= blockBottom) continue
+            canvas.drawRect(
+                blockLeft.toFloat(),
+                blockTop.toFloat(),
+                blockRight.toFloat(),
+                blockBottom.toFloat(),
+                clearPaint,
+            )
+            clearsTotal++
+            left = minOf(left, blockLeft)
+            top = minOf(top, blockTop)
+            right = maxOf(right, blockRight)
+            bottom = maxOf(bottom, blockBottom)
         }
         if (right > left && bottom > top) invalidatePicture(left, top, right, bottom)
     }
@@ -500,7 +431,6 @@ class StillOverlay(context: Context) : View(context) {
         const val TAG = "Sidetab"
         const val NONE = Long.MIN_VALUE
         const val OPAQUE = -0x1000000
-        const val MAX_PENDING = 512
         const val LOG_INTERVAL_MS = 5000L
     }
 }

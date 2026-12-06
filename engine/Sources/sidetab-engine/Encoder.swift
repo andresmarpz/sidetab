@@ -81,7 +81,11 @@ final class Encoder {
         let properties: [(CFString, Any)] = [
             (kVTCompressionPropertyKey_RealTime, kCFBooleanTrue as Any),
             (kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse as Any),
-            (kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel as Any),
+            // Constrained High promises the decoder no B-frames, so it never buffers for reordering.
+            // (The low-latency encoder is already one frame in, one out: it rejects
+            // MaxFrameDelayCount, PrioritizeEncodingSpeedOverQuality and MaxH264SliceBytes with
+            // kVTPropertyNotSupportedErr, so they are not set.)
+            (kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_ConstrainedHigh_AutoLevel as Any),
             (kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: normalBitrate)),
             (kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps)),
             (kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: fps * 30)),

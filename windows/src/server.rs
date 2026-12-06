@@ -8,8 +8,12 @@ use std::time::{Duration, Instant};
 
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 
-use crate::crypto::{perform_host_handshake, FrameCipher};
+use crate::crypto::{
+    parse_client_hello, perform_host_handshake, version_mismatch_hello, ClientHelloError,
+    FrameCipher, PairSecrets, MAX_HANDSHAKE_PAYLOAD,
+};
 use crate::identity::{HostIdentity, TrustStore};
+use crate::limiter::HandshakeLimiter;
 use crate::slog;
 use crate::wire::{self, msg, MAX_INCOMING_PAYLOAD};
 
@@ -20,7 +24,12 @@ pub enum ServerEvent {
         client_name: String,
         client_public_sec1: [u8; 65],
         known: bool,
-        pair_code: String,
+        secrets: PairSecrets,
+    },
+    Outdated {
+        peer_ip: IpAddr,
+        name: String,
+        protocol: i64,
     },
     /// Emitted once per connection upon decrypting the first authenticated encrypted frame.
     Authenticated {
@@ -201,6 +210,7 @@ pub struct Server {
 }
 
 impl Server {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         port: u16,
         advertise: bool,
@@ -208,6 +218,7 @@ impl Server {
         host_identity: Arc<HostIdentity>,
         host_name: String,
         trust_store: Arc<Mutex<TrustStore>>,
+        limiter: Arc<Mutex<HandshakeLimiter>>,
         event_tx: mpsc::Sender<ServerEvent>,
     ) -> Result<Self, String> {
         let listener = TcpListener::bind(("0.0.0.0", port))
@@ -241,6 +252,7 @@ impl Server {
             let host_name = Arc::clone(&host_name_arc);
             let host_id_arc = Arc::clone(&host_identity);
             let trust = Arc::clone(&trust_store);
+            let limiter = Arc::clone(&limiter);
             let ev_tx = event_tx.clone();
             let next_id = Arc::clone(&next_conn_id);
             thread::Builder::new()
@@ -256,6 +268,7 @@ impl Server {
                                 let host_id_clone = Arc::clone(&host_id_arc);
                                 let host_name_clone = Arc::clone(&host_name);
                                 let trust_clone = Arc::clone(&trust);
+                                let limiter_clone = Arc::clone(&limiter);
                                 let ev_clone = ev_tx.clone();
                                 let _ = thread::Builder::new()
                                     .name(format!("client-read-{}", conn_id))
@@ -268,6 +281,7 @@ impl Server {
                                             host_id_clone,
                                             host_name_clone,
                                             trust_clone,
+                                            limiter_clone,
                                             ev_clone,
                                         );
                                     });
@@ -362,6 +376,30 @@ fn read_exact_or_eof(stream: &mut TcpStream, buf: &mut [u8]) -> Result<(), Strin
     Ok(())
 }
 
+fn write_cleartext(stream: &mut TcpStream, msg_type: u8, payload: &[u8]) {
+    let frame = wire::encode_cleartext_frame(msg_type, payload);
+    let _ = stream.write_all(&frame);
+    let _ = stream.flush();
+}
+
+fn log_limited(ip: IpAddr) {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static LAST_LOGGED: OnceLock<Mutex<HashMap<IpAddr, Instant>>> = OnceLock::new();
+    let map = LAST_LOGGED.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let log_now = match map.get(&ip) {
+        Some(last) => now.duration_since(*last) >= Duration::from_secs(1),
+        None => true,
+    };
+    if log_now {
+        map.insert(ip, now);
+        slog!("limited unknown handshake from {}", ip);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_client_connection(
     conn_id: u64,
     mut read_stream: TcpStream,
@@ -370,6 +408,7 @@ fn handle_client_connection(
     host_identity: Arc<HostIdentity>,
     host_name: Arc<Mutex<String>>,
     trust_store: Arc<Mutex<TrustStore>>,
+    limiter: Arc<Mutex<HandshakeLimiter>>,
     event_tx: mpsc::Sender<ServerEvent>,
 ) {
     let peer = addr.to_string();
@@ -383,7 +422,7 @@ fn handle_client_connection(
     }
     let first_type = header[0];
     let first_len = u32::from_be_bytes(header[1..5].try_into().unwrap()) as usize;
-    if first_type != msg::CLIENT_HELLO || first_len == 0 || first_len > 65_536 {
+    if first_type != msg::CLIENT_HELLO || first_len == 0 || first_len > MAX_HANDSHAKE_PAYLOAD {
         slog!(
             "[server] {} expected CLIENT_HELLO (0x10), got 0x{:02x} len {}",
             peer,
@@ -399,12 +438,52 @@ fn handle_client_connection(
     }
 
     let current_host_name = host_name.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let hs = match perform_host_handshake(&host_identity, &current_host_name, &ch_payload, |pk| {
-        trust_store
+
+    let parsed = match parse_client_hello(&ch_payload) {
+        Ok(parsed) => parsed,
+        Err(ClientHelloError::Invalid(reason)) => {
+            slog!("[server] {} invalid CLIENT_HELLO: {}", peer, reason);
+            write_cleartext(
+                &mut read_stream,
+                msg::BYE,
+                &wire::cleartext_bye_payload("invalid handshake"),
+            );
+            return;
+        }
+        Err(ClientHelloError::Outdated { protocol, name }) => {
+            let reply = version_mismatch_hello(&host_identity, &current_host_name);
+            write_cleartext(&mut read_stream, msg::HOST_HELLO, &reply);
+            let _ = read_stream.shutdown(Shutdown::Write);
+            thread::sleep(Duration::from_millis(50));
+            let _ = event_tx.send(ServerEvent::Outdated {
+                peer_ip: addr.ip(),
+                name,
+                protocol,
+            });
+            return;
+        }
+    };
+
+    let known = trust_store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_trusted_pubkey(&parsed.public_sec1);
+    if !known
+        && !limiter
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_trusted_pubkey(pk)
-    }) {
+            .allow(addr.ip(), Instant::now())
+    {
+        log_limited(addr.ip());
+        write_cleartext(
+            &mut read_stream,
+            msg::BYE,
+            &wire::cleartext_bye_payload("too many pairing attempts"),
+        );
+        return;
+    }
+
+    let hs = match perform_host_handshake(&host_identity, &current_host_name, &parsed) {
         Ok(hs) => hs,
         Err(e) => {
             slog!("[server] {} handshake rejected: {}", peer, e);
@@ -455,13 +534,16 @@ fn handle_client_connection(
             run_encrypted_writer(write_stream, writer_conn, rx, &mut send_cipher);
         });
 
+    // HOST_CONFIRM is the host's first encrypted frame, always counter 0.
+    conn.send(msg::HOST_CONFIRM, wire::host_confirm_payload(known));
+
     let _ = event_tx.send(ServerEvent::Handshaken {
         conn: Arc::clone(&conn),
         client_id: hs.client_id,
         client_name: hs.client_name,
         client_public_sec1: hs.client_public_sec1,
-        known: hs.known,
-        pair_code: hs.keys.pair_code,
+        known,
+        secrets: hs.secrets,
     });
 
     // Step 3: Read AES-256-GCM encrypted frames until EOF or error.
@@ -637,7 +719,7 @@ impl MdnsAdvertiser {
         props.insert("id".to_string(), host_id.to_string());
         props.insert("name".to_string(), display_name.to_string());
         props.insert("os".to_string(), "windows".to_string());
-        props.insert("proto".to_string(), "2".to_string());
+        props.insert("proto".to_string(), "3".to_string());
 
         let host_label: String = display_name
             .chars()

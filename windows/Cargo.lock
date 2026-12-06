@@ -667,6 +667,8 @@ dependencies = [
  "aes-gcm",
  "base64",
  "hkdf",
+ "hmac",
+ "if-addrs",
  "mdns-sd",
  "p256",
  "png",
@@ -674,7 +676,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "subtle",
  "windows",
+ "zeroize",
 ]
 
 [[package]]

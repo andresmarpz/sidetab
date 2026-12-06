@@ -1,5 +1,5 @@
 use std::io::{self, BufRead, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
 use serde_json::Value;
@@ -23,6 +23,8 @@ pub enum ControlCommand {
         id: String,
         accept: bool,
     },
+    PairQr,
+    CancelPairQr,
     Forget {
         id: String,
     },
@@ -58,6 +60,8 @@ impl ControlCommand {
             }),
             "disconnect" => Some(Self::Disconnect),
             "quit" => Some(Self::Quit),
+            "pairQR" => Some(Self::PairQr),
+            "cancelPairQR" => Some(Self::CancelPairQr),
             "pair" => {
                 let id = obj.get("id")?.as_str()?.to_string();
                 let accept = obj.get("accept")?.as_bool()?;
@@ -83,6 +87,7 @@ impl ControlCommand {
 pub struct Emitter {
     control_stdio: bool,
     lock: Arc<Mutex<()>>,
+    sink: Option<Arc<Mutex<mpsc::Sender<Value>>>>,
 }
 
 impl Emitter {
@@ -90,19 +95,36 @@ impl Emitter {
         Self {
             control_stdio,
             lock: Arc::new(Mutex::new(())),
+            sink: None,
         }
+    }
+
+    /// An emitter that hands every event to a channel instead of stdout. Tests use it.
+    pub fn channel() -> (Self, mpsc::Receiver<Value>) {
+        let (tx, rx) = mpsc::channel();
+        (
+            Self {
+                control_stdio: false,
+                lock: Arc::new(Mutex::new(())),
+                sink: Some(Arc::new(Mutex::new(tx))),
+            },
+            rx,
+        )
     }
 
     pub fn emit(&self, event: Value) {
         let Ok(line) = serde_json::to_string(&event) else {
             return;
         };
+        if let Some(sink) = &self.sink {
+            let _ = sink.lock().unwrap_or_else(|e| e.into_inner()).send(event);
+        }
         if self.control_stdio {
             let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             let mut stdout = io::stdout().lock();
             let _ = writeln!(stdout, "{}", line);
             let _ = stdout.flush();
-        } else {
+        } else if self.sink.is_none() {
             slog!("event {}", line);
         }
     }
@@ -179,6 +201,25 @@ mod tests {
             ControlCommand::parse(r#"{"cmd":"quit"}"#),
             Some(ControlCommand::Quit)
         );
+        assert_eq!(
+            ControlCommand::parse(r#"{"cmd":"pairQR"}"#),
+            Some(ControlCommand::PairQr)
+        );
+        assert_eq!(
+            ControlCommand::parse(r#"{"cmd":"cancelPairQR"}"#),
+            Some(ControlCommand::CancelPairQr)
+        );
         assert_eq!(ControlCommand::parse(r#"{"cmd":"rename","name":"  "}"#), None);
+    }
+
+    #[test]
+    fn channel_emitter_delivers_events() {
+        let (emitter, rx) = Emitter::channel();
+        emitter.emit(serde_json::json!({ "event": "ready", "port": 7999 }));
+        let event = rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("event");
+        assert_eq!(event["event"], "ready");
+        assert_eq!(event["port"], 7999);
     }
 }

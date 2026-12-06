@@ -30,10 +30,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback, View.OnTouchListener {
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.setDecorFitsSystemWindows(false)
-        window.insetsController?.apply {
-            hide(WindowInsets.Type.systemBars())
-            systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        }
         preferFastestDisplayMode()
 
         surfaceView = SurfaceView(this)
@@ -42,6 +38,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback, View.OnTouchListener {
             surfaceView.setOnTouchListener(this)
         }
         setContentView(surfaceView)
+        window.insetsController?.apply {
+            hide(WindowInsets.Type.systemBars())
+            systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
         Log.i(TAG, "starting mode=$mode trigger=$trigger")
     }
 

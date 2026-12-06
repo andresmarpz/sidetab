@@ -25,7 +25,7 @@ class TileStream(
     onPresented: (Long) -> Unit = {},
     private val onPresentedReport: ((PresentReport) -> Unit)? = null,
     /** Draws the tiles into one surface; [surfaces] are then its tile inputs. */
-    compositor: TileCompositor? = null,
+    compositor: SetCompositor? = null,
 ) : VideoPipeline {
 
     private val presenter = TilePresenter(

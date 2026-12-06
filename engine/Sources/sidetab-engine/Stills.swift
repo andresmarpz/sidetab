@@ -150,6 +150,7 @@ struct BlockMask {
 final class StillTracker {
     static let blockSize = 64
     static let maxStillBlockRows = 5
+    static let maxStillBlockRowsWifi = 3
     static let usbBytesPerSecond: Double = 24_000_000
     static let wifiBytesPerSecond: Double = 8_000_000
 
@@ -273,7 +274,11 @@ final class StillTracker {
         return mask.mergedRects(maxBlockRows: nil)
     }
 
-    func readyRects(now: Double, quietSeconds: Double = 0.2) -> (rects: [BlockRect], snapshotEpoch: UInt64)? {
+    func readyRects(
+        now: Double,
+        quietSeconds: Double = 0.2,
+        maxBlockRows: Int
+    ) -> (rects: [BlockRect], snapshotEpoch: UInt64)? {
         guard hasReceivedFrame else { return nil }
         var ready = emptyMask()
         for idx in 0..<settled.count {
@@ -282,7 +287,7 @@ final class StillTracker {
             }
         }
         guard !ready.isEmpty else { return nil }
-        let rects = ready.mergedRects(maxBlockRows: StillTracker.maxStillBlockRows)
+        let rects = ready.mergedRects(maxBlockRows: maxBlockRows)
         return rects.isEmpty ? nil : (rects, dirtyEpoch)
     }
 

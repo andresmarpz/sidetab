@@ -44,6 +44,7 @@ class ScaledPresenter(
         } catch (_: Throwable) {
             return
         }
+        StageStats.add(StageStats.RELEASE, (System.nanoTime() - ns) / 1000L)
         readSize(codec)
         compositor.submitScaled(ns, ptsUs, width, height) { presentUs ->
             onPresented(ptsUs)

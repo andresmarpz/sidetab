@@ -335,7 +335,9 @@ class CanvasCompositor private constructor(
     private fun onTileFrameAvailable(tile: Int) {
         if (released) return
         val st = tileSurfaceTextures[tile] ?: return
+        val cbNs = System.nanoTime()
         if (!updateTexImage(st, tile)) return
+        noteLatch(cbNs, st.timestamp)
         hasFrame[tile] = true
         latchedNs[tile] = st.timestamp
         drain()
@@ -344,10 +346,21 @@ class CanvasCompositor private constructor(
     private fun onScaledFrameAvailable() {
         if (released) return
         val st = scaledSurfaceTexture ?: return
+        val cbNs = System.nanoTime()
         if (!updateTexImage(st, -1)) return
+        noteLatch(cbNs, st.timestamp)
         hasScaled = true
         scaledLatchedNs = st.timestamp
         drain()
+    }
+
+    private var lastLatchNs = 0L
+
+    private fun noteLatch(cbNs: Long, renderNs: Long) {
+        val now = System.nanoTime()
+        lastLatchNs = now
+        if (renderNs in 1..cbNs) StageStats.add(StageStats.AVAIL, (cbNs - renderNs) / 1000L)
+        StageStats.add(StageStats.TEX, (now - cbNs) / 1000L)
     }
 
     private fun updateTexImage(st: SurfaceTexture, tile: Int): Boolean = try {
@@ -384,6 +397,10 @@ class CanvasCompositor private constructor(
     /** Draws the current textures and swaps. [folded] is null for a redraw with nothing new. */
     private fun drawAndSwap(folded: List<Submission>?) {
         val now = SystemClock.uptimeMillis()
+        val drawStartNs = System.nanoTime()
+        if (folded != null && lastLatchNs in 1..drawStartNs) {
+            StageStats.add(StageStats.WAIT, (drawStartNs - lastLatchNs) / 1000L)
+        }
         GLES20.glDisable(GLES20.GL_DITHER)
 
         var drawPts = NONE
@@ -415,11 +432,19 @@ class CanvasCompositor private constructor(
         }
         drawBase()
         drawStill()
-        EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, System.nanoTime())
+        val swapStartNs = System.nanoTime()
+        EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, swapStartNs)
         if (!EGL14.eglSwapBuffers(eglDisplay, eglSurface)) {
             Log.w(TAG, "eglSwapBuffers failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
         }
         val presentUs = System.nanoTime() / 1000L
+        if (folded != null) {
+            StageStats.add(StageStats.DRAW, (swapStartNs - drawStartNs) / 1000L)
+            StageStats.add(StageStats.SWAP, presentUs - swapStartNs / 1000L)
+            for (submission in folded) {
+                StageStats.add(StageStats.OUT_TO_SWAP, presentUs - submission.renderNs / 1000L)
+            }
+        }
         if (folded != null) for (submission in folded) submission.onShown(presentUs)
         if (fading > 0) scheduleFade()
         if (!decoded.isEmpty() && decoded.firstKey() == nextSeq) requestRedraw()

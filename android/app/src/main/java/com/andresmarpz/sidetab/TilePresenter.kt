@@ -340,6 +340,7 @@ class TilePresenter(
             if (frames != null && buffer.tile in 0 until tileCount) frames[buffer.tile]++
             if (buffer.ptsUs != PTS_NONE && buffer.ptsUs !in shownPts) shownPts.add(buffer.ptsUs)
         }
+        StageStats.add(StageStats.RELEASE, (System.nanoTime() - renderNs) / 1000L)
         if (composer != null && frames != null && frames.any { it > 0 }) {
             // The newest pts of the batch names the picture that replaces the stills.
             val ptsUs = shownPts.maxOrNull() ?: PTS_NONE

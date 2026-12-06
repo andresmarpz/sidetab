@@ -395,7 +395,8 @@ final class TelemetryClient {
         motionSeconds: Double,
         sfRows: [SurfaceFlingerSampler.Row] = [],
         onsetOnsetsUs: [UInt64] = [],
-        onsetStopsUs: [UInt64] = []
+        onsetStopsUs: [UInt64] = [],
+        inputEventsUs: [UInt64] = []
     ) -> BenchSummary {
         lock.lock()
         let curHello = hello
@@ -686,6 +687,20 @@ final class TelemetryClient {
             }
         }
 
+        // Input -> glass: each workload event (a keystroke) to the scan-out of the first frame
+        // the Mac composited after it. Unlike glass, this includes the wait for the composite.
+        var inputGlassMs: [Double] = []
+        let byDisp: [(dispUs: UInt64, scan: Double)] = matchedByCap.compactMap { pair in
+            let (s, p) = pair
+            guard let cap = curCaps[s.scPtsUs], cap.dispUs > 0,
+                  let scan = scanoutUs(pts: p.pts, releaseUs: p.tabPresentUs), scan >= Double(p.tabPresentUs) else { return nil }
+            return (cap.dispUs, scan - clockOffsetUs)
+        }.sorted { $0.dispUs < $1.dispUs }
+        for event in inputEventsUs where event >= windowStartUs && event <= windowEndUs {
+            guard let hit = byDisp.first(where: { $0.dispUs >= event && $0.dispUs - event <= 250_000 }) else { continue }
+            inputGlassMs.append((hit.scan - Double(event)) / 1000.0)
+        }
+
         // Time to exact: stop -> the last still before the next onset. The existing still lines
         // carry no block ids, so this is the available approximation of the exact-ceiling settle.
         let stillTimestamps = windowStills.map(\.tsUs).sorted()
@@ -756,6 +771,7 @@ final class TelemetryClient {
             oscillations: oscillations,
             onsetE2E: DistStats(onsetE2EMs),
             onsetGlass: DistStats(onsetGlassMs),
+            inputGlass: DistStats(inputGlassMs),
             timeToExact: DistStats(timeToExactMs),
             timeToExactNoStill: timeToExactNoStill,
             settledWithin250: timeToExactMs.filter { $0 <= 250 }.count
@@ -870,6 +886,7 @@ struct BenchSummary {
     let oscillations: Int
     let onsetE2E: DistStats
     let onsetGlass: DistStats
+    let inputGlass: DistStats
     let timeToExact: DistStats
     let timeToExactNoStill: Int
     let settledWithin250: Int
@@ -966,6 +983,10 @@ struct BenchSummary {
             let total = reps.reduce(0) { $0 + $1.frames }
             let pct = total > 0 ? Double(n.frames) / Double(total) * 100.0 : 0
             lines.append(String(format: "Frames on N: %.1f%% (%d of %d)", pct, n.frames, total))
+        }
+        if inputGlass.count > 0 {
+            lines.append(String(format: "Input glass (event->scan): p50=%5.1f p95=%5.1f p99=%5.1f max=%6.1f ms (n=%d)",
+                                inputGlass.p50, inputGlass.p95, inputGlass.p99, inputGlass.max, inputGlass.count))
         }
         if workload == "onset" {
             if onsetE2E.count > 0 {

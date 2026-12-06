@@ -457,6 +457,8 @@ final class WorkloadRunner {
     /// `onset` workload: when each motion burst started and stopped (host uptime µs).
     private(set) var onsetOnsetsUs: [UInt64] = []
     private(set) var onsetStopsUs: [UInt64] = []
+    /// Times the workload changed the picture on purpose (typing keystrokes), for input -> glass.
+    private(set) var inputEventsUs: [UInt64] = []
 
     init(display: SidetabDisplay) {
         self.display = display
@@ -755,6 +757,7 @@ final class WorkloadRunner {
                 while charactersAppended < due {
                     charactersAppended += 1
                     view.appendNext()
+                    self.inputEventsUs.append(nowUptimeUs())
                 }
             }
 

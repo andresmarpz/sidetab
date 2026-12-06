@@ -222,7 +222,8 @@ DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                         motionSeconds: measuredMotionSec,
                         sfRows: sfSampler?.snapshot().rows ?? [],
                         onsetOnsetsUs: runner.onsetOnsetsUs,
-                        onsetStopsUs: runner.onsetStopsUs
+                        onsetStopsUs: runner.onsetStopsUs,
+                        inputEventsUs: runner.inputEventsUs
                     )
                     if let sfSampler { fputs("SurfaceFlinger rows sampled: \(sfSampler.snapshot().rows.count)\n", stderr) }
                     if let windowSampler { fputs("SurfaceFlinger window rows sampled: \(windowSampler.snapshot().rows.count)\n", stderr) }

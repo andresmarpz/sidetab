@@ -24,6 +24,9 @@ Usage examples:
     # QR pairing with the URI printed by fakehost or the app
     .venv/bin/python tools/probe.py --qr-uri 'sidetab://pair?v=1&...'
 
+    # Hybrid: the scaled ladder plus PNG stills (canvas 2400x1600 unless --size is given)
+    .venv/bin/python tools/probe.py --port 7879 --data-dir /tmp/probe-data --hybrid --seconds 10
+
     # Standby then activate, or two-client handoff test
     .venv/bin/python tools/probe.py --port 7879 --data-dir /tmp/probe-data --standby --seconds 3
     .venv/bin/python tools/probe.py --port 7879 --data-dir /tmp/probe-data --activate-after 2 --seconds 4
@@ -106,12 +109,24 @@ DEACTIVATED = 0x89
 TELEMETRY = 0x8A
 CURSOR_SHAPE = 0x8B
 CURSOR_POS = 0x8C
+SCALED_FRAME = 0x8D
 HOST_HELLO = 0x90
 PAIR_RESULT = 0x91
 HOST_CONFIRM = 0x92
 
 BLOCK_SIZE = 64
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
+
+HYBRID_SCALED = [
+    {"widthPx": 1632, "heightPx": 1088, "maxFps": 60},
+    {"widthPx": 1440, "heightPx": 960, "maxFps": 60},
+    {"widthPx": 1200, "heightPx": 800, "maxFps": 60},
+]
+MAX_UNACKED_TILE = 4
+MAX_UNACKED_SINGLE = 3
+UNACKED_EXPIRY = 0.5
+ACK_TABLET_US = 8000
+ACK_DECODE_US = 5000
 
 PROTOCOL = 3
 COMMIT_LABEL = b"sidetab v3 commit"
@@ -1234,7 +1249,7 @@ def composite_overlay(base_png, out_png, stream_w, stream_h, block_owner, still_
     return None
 
 
-def make_hello(name, w, h, modes_json, stills, active):
+def make_hello(name, w, h, modes_json, stills, active, hybrid=False):
     hello = {
         "protocol": PROTOCOL,
         "device": name,
@@ -1246,8 +1261,10 @@ def make_hello(name, w, h, modes_json, stills, active):
     }
     if modes_json:
         hello["modes"] = json.loads(modes_json)
-    if stills:
+    if stills or hybrid:
         hello["stills"] = ["png"]
+    if hybrid:
+        hello["hybrid"] = {"scaled": HYBRID_SCALED, "adaptive": True}
     # Like the current tablet: ask for the client-side cursor. A host that doesn't draw it
     # (the Windows engine) must ignore the key and keep the pointer in the video.
     hello["cursor"] = ["png"]
@@ -1523,7 +1540,10 @@ def main():
     ap.add_argument("--two-clients", action="store_true",
                     help="open two distinct clients (A active, B standby) and test handoff/re-activation")
     ap.add_argument("--seconds", type=float, default=5)
-    ap.add_argument("--size", default="1920x1200")
+    ap.add_argument("--size", default=None,
+                    help="screen size in the HELLO (default 1920x1200, or 2400x1600 with --hybrid)")
+    ap.add_argument("--hybrid", action="store_true",
+                    help='offer the §9.1 scaled ladder plus "stills":["png"] and check hybrid frames')
     ap.add_argument("--out", default=os.path.join(default_tmp, "sidetab-probe.h264"))
     ap.add_argument("--png", default=os.path.join(default_tmp, "sidetab-probe.png"))
     ap.add_argument("--video-png", default=None, help="optional path to save un-composited video PNG")
@@ -1537,6 +1557,8 @@ def main():
     ap.add_argument("--expect-configs", type=int, default=1,
                     help="minimum number of CONFIG messages expected")
     a = ap.parse_args()
+    if a.size is None:
+        a.size = "2400x1600" if a.hybrid else "1920x1200"
 
     if a.self_test_vectors:
         sys.exit(run_self_test_vectors(a.self_test_vectors))
@@ -1560,8 +1582,14 @@ def main():
     )
 
     initial_active = not (a.standby or a.activate_after is not None)
-    conn.send(HELLO, make_hello(a.name, w, h, a.modes, a.stills, active=initial_active))
-    print("sent HELLO protocol=3 active=%s" % initial_active, flush=True)
+    conn.send(HELLO, make_hello(a.name, w, h, a.modes, a.stills, active=initial_active,
+                                hybrid=a.hybrid))
+    print("sent HELLO protocol=3 active=%s hybrid=%s" % (initial_active, a.hybrid), flush=True)
+    if a.hybrid and abs(3 / 2 - w / h) / (w / h) > 0.01:
+        print("note: the hybrid ladder is 3:2; a host may reject it for a %dx%d canvas" % (w, h), flush=True)
+    if a.hybrid and a.keyframe_request_at is not None:
+        print("note: hybrid times KEYFRAME_REQUEST [0x02] from the first non-prime "
+              "SCALED_FRAME; --keyframe-request-at is ignored", flush=True)
 
     frames, keyframes, total, ok = 0, 0, 0, True
 
@@ -1577,15 +1605,56 @@ def main():
     acks_sent = 0
     presented_sent = False   # one unsolicited PRESENTED: hosts must ignore it
     cursor_msgs = 0
+    stills_offered = a.stills or a.hybrid
 
-    def ack(pts):
+    hybrid_config = None     # CONFIG hybrid.scaled as [(widthPx, heightPx)]
+    hybrid_native = None
+    first_scaled_checked = False
+    prime_pts = None
+    scaled_frames = 0
+    nonprime_scaled = 0
+    tiles_seen = 0
+    frames_seen = 0
+    last_hybrid_pts = None
+    unacked = []             # [(pts, received_at)] for hybrid pacing checks
+    max_unacked = 0
+    kr_scaled_at = None
+    kr_scaled_next = False
+    kr_scaled_ok = None
+
+    def ack(pts, scaled=False):
         nonlocal acks_sent, presented_sent
+        unacked[:] = [entry for entry in unacked if entry[0] != pts]
         if acks_on and not a.no_acks:
-            conn.send(PRESENTED_ACK, struct.pack(">Q", pts))
+            if a.hybrid:
+                conn.send(PRESENTED_ACK, struct.pack(">QII", pts, ACK_TABLET_US, ACK_DECODE_US))
+            else:
+                conn.send(PRESENTED_ACK, struct.pack(">Q", pts))
             acks_sent += 1
         if not presented_sent:
-            conn.send(PRESENTED, struct.pack(">QQQ6IBBBB", pts, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0))
+            flags = 0x20 if scaled else 0
+            conn.send(PRESENTED, struct.pack(">QQQ6IBBBB", pts, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, flags))
             presented_sent = True
+
+    def note_hybrid_pts(pts, label):
+        nonlocal last_hybrid_pts
+        if not a.hybrid:
+            return
+        if last_hybrid_pts is not None and pts <= last_hybrid_pts:
+            fail("hybrid video PTS did not ascend (%d <= %d, %s)" % (pts, last_hybrid_pts, label))
+        last_hybrid_pts = pts
+
+    def note_unacked(pts, limit, label):
+        nonlocal max_unacked
+        if not (a.hybrid and acks_on and not a.no_acks):
+            return
+        now = time.time()
+        unacked[:] = [entry for entry in unacked if now - entry[1] <= UNACKED_EXPIRY]
+        unacked.append((pts, now))
+        if len(unacked) > max_unacked:
+            max_unacked = len(unacked)
+        if len(unacked) > limit:
+            fail("more than %d unacked %s (pts=%d)" % (limit, label, pts))
     stream_w, stream_h = 0, 0
     tiles_x, tiles_y = 1, 1
     start = time.time()
@@ -1753,7 +1822,8 @@ def main():
             conn.send(POINTER, struct.pack(">Bff", 0, x, y))
             conn.send(POINTER, struct.pack(">Bff", 2, x, y))
             tapped = True
-        if a.keyframe_request_at is not None and is_currently_active and kr_sent_at is None and elapsed >= a.keyframe_request_at:
+        if (a.keyframe_request_at is not None and not a.hybrid and is_currently_active
+                and kr_sent_at is None and elapsed >= a.keyframe_request_at):
             conn.send(KEYFRAME_REQUEST, b"")
             kr_sent_at = time.time()
             print("sent KEYFRAME_REQUEST at %.2fs" % (kr_sent_at - start), flush=True)
@@ -1769,8 +1839,8 @@ def main():
             break
 
         recv_time = time.time()
-        if pending_dirty is not None and t not in (FRAME, TILE):
-            fail("DIRTY (pts=%d) was not immediately followed by FRAME or first TILE (got 0x%02x)"
+        if pending_dirty is not None and t not in (FRAME, TILE, SCALED_FRAME):
+            fail("DIRTY (pts=%d) was not immediately followed by FRAME, TILE or SCALED_FRAME (got 0x%02x)"
                  % (pending_dirty[0], t))
             pending_dirty = None
 
@@ -1789,6 +1859,40 @@ def main():
             tiles_x = int(config.get("tilesX", 1))
             tiles_y = int(config.get("tilesY", 1))
             acks_on = bool(config.get("acks", False))
+            hybrid_config = None
+            hybrid_native = None
+            first_scaled_checked = False
+            prime_pts = None
+            last_hybrid_pts = None
+            tiles_seen = 0
+            frames_seen = 0
+            unacked = []
+            if a.hybrid:
+                hybrid = config.get("hybrid")
+                if not isinstance(hybrid, dict):
+                    fail("CONFIG has no hybrid object")
+                else:
+                    if stream_w != w or stream_h != h:
+                        fail("hybrid canvas %dx%d != HELLO %dx%d" % (stream_w, stream_h, w, h))
+                    hybrid_native = hybrid.get("native")
+                    if not isinstance(hybrid_native, bool):
+                        fail("CONFIG hybrid.native is not a boolean")
+                    scaled = hybrid.get("scaled")
+                    if not isinstance(scaled, list) or not scaled:
+                        fail("CONFIG hybrid.scaled is missing or empty")
+                    else:
+                        hybrid_config = []
+                        for index, entry in enumerate(scaled):
+                            if not isinstance(entry, dict):
+                                fail("CONFIG hybrid.scaled[%d] is not an object" % index)
+                                continue
+                            rw, rh = entry.get("widthPx"), entry.get("heightPx")
+                            if not (is_json_int(rw) and is_json_int(rh) and rw > 0 and rh > 0):
+                                fail("CONFIG hybrid.scaled[%d] has no valid size" % index)
+                                continue
+                            hybrid_config.append((rw, rh))
+            elif isinstance(config.get("hybrid"), dict):
+                fail("CONFIG has hybrid but HELLO did not offer hybrid")
             reset_overlay(stream_w, stream_h)
             first_checked = False
             config_first_set_checked = False
@@ -1807,8 +1911,8 @@ def main():
                 if not deactivated_sent:
                     fail("received DIRTY while in standby")
                 continue
-            if not a.stills:
-                fail("received DIRTY 0x85 without --stills in HELLO")
+            if not stills_offered:
+                fail("received DIRTY 0x85 without stills in HELLO")
                 continue
             if config is None:
                 fail("received DIRTY before CONFIG")
@@ -1842,8 +1946,8 @@ def main():
                 if not deactivated_sent:
                     fail("received STILL while in standby")
                 continue
-            if not a.stills:
-                fail("received STILL 0x84 without --stills in HELLO")
+            if not stills_offered:
+                fail("received STILL 0x84 without stills in HELLO")
                 continue
             if config is None:
                 fail("received STILL before CONFIG")
@@ -1887,8 +1991,14 @@ def main():
             if tiles_x * tiles_y > 1:
                 fail("FRAME 0x82 in a tiled stream")
                 continue
+            if a.hybrid and hybrid_native is False:
+                fail("FRAME 0x82 after CONFIG hybrid.native=false")
+                continue
             pts, flags = struct.unpack(">QB", p[:9])
             data = p[9:]
+            frames_seen += 1
+            note_hybrid_pts(pts, "FRAME")
+            note_unacked(pts, MAX_UNACKED_SINGLE, "frames")
             ack(pts)
             if pending_dirty is not None:
                 d_pts, d_rects = pending_dirty
@@ -1929,11 +2039,15 @@ def main():
             if tiles_x * tiles_y == 1:
                 fail("TILE 0x83 in an untiled stream")
                 continue
+            if a.hybrid and hybrid_native is False:
+                fail("TILE 0x83 after CONFIG hybrid.native=false")
+                continue
             if len(p) < 11:
                 fail("TILE payload too short")
                 continue
             pts, flags, index, mask = struct.unpack(">QBBB", p[:11])
             data = p[11:]
+            tiles_seen += 1
             count = tiles_x * tiles_y
             if index >= count:
                 fail("tile index %d out of range for %dx%d" % (index, tiles_x, tiles_y))
@@ -1954,6 +2068,8 @@ def main():
                     fail("tile %d: first message after CONFIG #%d must be a keyframe starting with 00000001 SPS PPS (got keyframe=%s types=%s)"
                          % (index, configs_seen, is_key, types[:4]))
             if pts != set_pts:
+                note_hybrid_pts(pts, "tile set")
+                note_unacked(pts, MAX_UNACKED_TILE, "tile sets")
                 close_set()
                 set_pts, set_mask, set_indices = pts, mask, []
                 set_all_keyframes = True
@@ -1991,6 +2107,83 @@ def main():
                 handle = open(tile_path(a.out, index), "wb")
                 handles[index] = handle
             handle.write(data)
+        elif t == SCALED_FRAME:
+            if not is_currently_active:
+                if not deactivated_sent:
+                    fail("received SCALED_FRAME while in standby")
+                continue
+            if not a.hybrid:
+                fail("received SCALED_FRAME 0x8D without --hybrid")
+                continue
+            if config is None:
+                fail("received SCALED_FRAME before CONFIG")
+                continue
+            if set_pts is not None:
+                fail("SCALED_FRAME interleaved inside TILE set pts=%d" % set_pts)
+                continue
+            if len(p) < 14:
+                fail("SCALED_FRAME payload too short (%d bytes)" % len(p))
+                continue
+            pts, flags, rung, rw, rh = struct.unpack(">QBBHH", p[:14])
+            data = p[14:]
+            is_key = bool(flags & 1)
+            is_prime = bool(flags & 2)
+            if flags & ~0x03:
+                fail("SCALED_FRAME flags 0x%02x have reserved bits set" % flags)
+            note_hybrid_pts(pts, "SCALED_FRAME")
+            if hybrid_config is None or rung >= len(hybrid_config):
+                fail("SCALED_FRAME rung %d has no CONFIG hybrid.scaled entry" % rung)
+                continue
+            if (rw, rh) != hybrid_config[rung]:
+                fail("SCALED_FRAME %dx%d != CONFIG rung %d %dx%d" % (
+                    rw, rh, rung, hybrid_config[rung][0], hybrid_config[rung][1]))
+            if not first_scaled_checked:
+                first_scaled_checked = True
+                prime_pts = pts
+                scaled_frames += 1
+                if tiles_seen or frames_seen:
+                    fail("first SCALED_FRAME arrived after native video")
+                if not (is_prime and is_key):
+                    fail("first SCALED_FRAME must be keyframe|prime (flags=0x%02x)" % flags)
+                if rung != 0:
+                    fail("first SCALED_FRAME must use rung 0 (S0), got %d" % rung)
+                if pending_dirty is not None:
+                    fail("first SCALED_FRAME was preceded by DIRTY (pts=%d)" % pending_dirty[0])
+                    pending_dirty = None
+                types = nal_types(data)
+                if not (is_key and types[:2] == [7, 8] and data.startswith(b"\x00\x00\x00\x01")):
+                    fail("first SCALED_FRAME must be a keyframe starting with 00000001 SPS PPS")
+                else:
+                    print("prime SCALED_FRAME pts=%d rung=%d %dx%d nal_types=%s bytes=%d" % (
+                        pts, rung, rw, rh, types[:4], len(data)), flush=True)
+                continue
+            if is_prime:
+                fail("SCALED_FRAME pts=%d is prime after the first one" % pts)
+                continue
+            if pending_dirty is not None:
+                d_pts, d_rects = pending_dirty
+                pending_dirty = None
+                if d_pts != pts:
+                    fail("DIRTY pts %d != following SCALED_FRAME pts %d" % (d_pts, pts))
+                else:
+                    apply_dirty(d_pts, d_rects)
+            note_unacked(pts, MAX_UNACKED_SINGLE, "scaled frames")
+            ack(pts, scaled=True)
+            scaled_frames += 1
+            nonprime_scaled += 1
+            if kr_scaled_at is not None and not kr_scaled_next:
+                kr_scaled_next = True
+                kr_scaled_ok = is_key
+                if not is_key:
+                    fail("SCALED_FRAME after KEYFRAME_REQUEST was not a keyframe (pts=%d, flags=0x%02x)"
+                         % (pts, flags))
+                else:
+                    print("scaled KEYFRAME_REQUEST satisfied in %.1f ms" % (
+                        (time.time() - kr_scaled_at) * 1000.0), flush=True)
+            if kr_scaled_at is None and nonprime_scaled == 1:
+                conn.send(KEYFRAME_REQUEST, b"\x02")
+                kr_scaled_at = time.time()
+                print("sent KEYFRAME_REQUEST [0x02] at %.2fs" % (kr_scaled_at - start), flush=True)
         elif t == HOST_PONG:
             (sent,) = struct.unpack(">Q", p)
             rtts.append((time.time() * 1e6 - sent) / 1000)
@@ -2030,9 +2223,24 @@ def main():
         sys.exit(0 if ok else 1)
 
     if pending_dirty is not None:
-        fail("dangling DIRTY (pts=%d) with no following FRAME or TILE" % pending_dirty[0])
+        fail("dangling DIRTY (pts=%d) with no following FRAME, TILE or SCALED_FRAME" % pending_dirty[0])
 
-    if a.keyframe_request_at is not None:
+    if a.hybrid:
+        if kr_scaled_at is not None:
+            if not kr_scaled_next:
+                print("KEYFRAME_REQUEST (scaled) not exercised: no SCALED_FRAME arrived after it")
+            elif not kr_scaled_ok:
+                fail("no keyframe SCALED_FRAME after KEYFRAME_REQUEST")
+        if not first_scaled_checked:
+            fail("no SCALED_FRAME 0x8D after hybrid CONFIG")
+        elif not nonprime_scaled:
+            print("hybrid: no non-prime SCALED_FRAME in this run")
+        if hybrid_native is True and not tiles_seen and not frames_seen:
+            fail("no native video after hybrid CONFIG")
+        print("hybrid: canvas=%dx%d native=%s rungs=%s prime_pts=%s scaled=%d max_unacked=%d acks=%d" % (
+            stream_w, stream_h, hybrid_native, hybrid_config, prime_pts,
+            scaled_frames, max_unacked, acks_sent))
+    elif a.keyframe_request_at is not None:
         if kr_sent_at is None:
             fail("never reached --keyframe-request-at %.2fs" % a.keyframe_request_at)
         elif kr_satisfied_ms is None:
@@ -2068,9 +2276,10 @@ def main():
         print("frames=%d keyframes=%d avg_fps=%.1f mbps=%.2f rtt_ms=%s" % (
             frames, keyframes, frames / el, total * 8 / el / 1e6,
             ("%.1f" % (sum(rtts) / len(rtts))) if rtts else "n/a"))
-        if config is None or frames == 0:
+        native = not (a.hybrid and hybrid_native is False)
+        if config is None or (frames == 0 and native):
             fail("no CONFIG or no frames")
-        if not first_checked:
+        if native and not first_checked:
             fail("no frame arrived after CONFIG #%d" % configs_seen)
 
     if a.stills or still_msgs > 0 or dirty_msgs > 0:
@@ -2096,7 +2305,7 @@ def main():
 
     if config is None:
         fail("no CONFIG")
-    if ok and shutil.which("ffmpeg"):
+    if ok and shutil.which("ffmpeg") and not (a.hybrid and hybrid_native is False):
         video_png_path = a.video_png or a.png
         video_ok = False
         if tiled:

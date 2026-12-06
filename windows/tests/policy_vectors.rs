@@ -100,6 +100,7 @@ fn policy_vectors() {
                     event["turnaroundUs"].as_i64().expect("turnaroundUs"),
                     event["bytes"].as_u64().expect("bytes") as u32,
                     event["clean"].as_bool().unwrap_or(true),
+                    event["decodeUs"].as_i64(),
                 ),
                 "skip" => policy.on_skip(event["now"].as_i64().expect("now")),
                 "backlog" => policy.on_backlog(

@@ -2759,6 +2759,7 @@ impl SessionWorker {
                     turnaround_us,
                     bytes.min(u32::MAX as usize) as u32,
                     clean,
+                    Some(i64::from(stats.decode_us)),
                 );
             }
         }

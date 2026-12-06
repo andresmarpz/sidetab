@@ -137,6 +137,10 @@ pub struct MotionPolicy {
 
     tab_n: Table,
     tab_s: Table,
+    /// The tablet's slowest single stage, max(decode, tablet - decode): decode and composite
+    /// are pipelined, so this (not the whole tablet time) must fit the frame budget.
+    stg_n: Table,
+    stg_s: Table,
     enc_n: Table,
     enc_s: Table,
     bytes_n: Table,
@@ -178,6 +182,8 @@ impl MotionPolicy {
             backlog_bad_since: None,
             tab_n: Table::new(),
             tab_s: Table::new(),
+            stg_n: Table::new(),
+            stg_s: Table::new(),
             enc_n: Table::new(),
             enc_s: Table::new(),
             bytes_n: Table::new(),
@@ -276,6 +282,19 @@ impl MotionPolicy {
         self.scaled(&self.tab_s, unit, Some(cls), self.tab_prior(rep, unit, cls))
     }
 
+    /// The slowest tablet stage; the whole tablet time is its prior.
+    fn pred_stg(&self, rep: Rep, unit: usize, cls: usize) -> f64 {
+        if rep == Rep::Native {
+            if let Some(cell) = self.stg_n.get(&(unit, Some(cls))) {
+                if cell.samples >= 3 {
+                    return cell.value;
+                }
+            }
+            return self.tab_prior(rep, unit, cls);
+        }
+        self.scaled(&self.stg_s, unit, Some(cls), self.tab_prior(rep, unit, cls))
+    }
+
     fn pred_enc(&self, rep: Rep, unit: usize) -> f64 {
         if rep == Rep::Native {
             if let Some(cell) = self.enc_n.get(&(unit, None)) {
@@ -313,13 +332,13 @@ impl MotionPolicy {
     }
 
     fn allowed(&self, rep: Rep, unit: usize, cls: usize) -> bool {
-        rnd(self.pred_tab(rep, unit, cls)) <= self.c.tab_max
+        rnd(self.pred_stg(rep, unit, cls)) <= self.c.tab_max
             && rnd(self.pred_enc(rep, unit)) <= self.c.enc_max
             && rnd(self.pred_lat(rep, unit, cls)) <= self.c.lat_max
     }
 
     fn allowed_up(&self, rep: Rep, unit: usize, cls: usize) -> bool {
-        rnd(self.pred_tab(rep, unit, cls)) <= self.c.tab_up
+        rnd(self.pred_stg(rep, unit, cls)) <= self.c.tab_up
             && rnd(self.pred_enc(rep, unit)) <= self.c.enc_max
             && rnd(self.pred_lat(rep, unit, cls)) <= self.c.lat_max - 3_000
     }
@@ -328,8 +347,8 @@ impl MotionPolicy {
     fn native_near(&self, p: usize, cls: usize, k: usize) -> bool {
         !self.allowed(Rep::Scaled, k, cls)
             && rnd(self.pred_enc(Rep::Native, p)) <= self.c.enc_max
-            && rnd(self.pred_tab(Rep::Native, p, cls))
-                <= rnd(self.pred_tab(Rep::Scaled, k, cls)) + NATIVE_NEAR
+            && rnd(self.pred_stg(Rep::Native, p, cls))
+                <= rnd(self.pred_stg(Rep::Scaled, k, cls)) + NATIVE_NEAR
             && rnd(self.pred_lat(Rep::Native, p, cls))
                 <= rnd(self.pred_lat(Rep::Scaled, k, cls)) + NATIVE_NEAR
     }
@@ -458,9 +477,9 @@ impl MotionPolicy {
         }
 
         let pressure = self.pressure(now_us);
-        let measured = match self.tab_s.get(&(self.k, Some(cls))) {
+        let measured = match self.stg_s.get(&(self.k, Some(cls))) {
             Some(cell) if cell.samples >= 3 => cell.value,
-            _ => self.pred_tab(Rep::Scaled, self.k, cls),
+            _ => self.pred_stg(Rep::Scaled, self.k, cls),
         };
         let rung_changed_at = self.rung_changed_at.unwrap_or(now_us);
         if (pressure
@@ -525,7 +544,7 @@ impl MotionPolicy {
         if self.has_native
             && a < PROBE_MAX_AREA
             && now_us - self.last_probe_at.unwrap_or(now_us) >= self.c.probe_interval
-            && rnd(self.pred_tab(Rep::Native, p, cls)) as f64 <= 1.3 * self.c.tab_max as f64
+            && rnd(self.pred_stg(Rep::Native, p, cls)) as f64 <= 1.3 * self.c.tab_max as f64
         {
             self.last_probe_at = Some(now_us);
             self.probe_left = PROBE_FRAMES;
@@ -563,17 +582,21 @@ impl MotionPolicy {
         turnaround_us: i64,
         bytes: u32,
         clean: bool,
+        decode_us: Option<i64>,
     ) {
+        let stage = decode_us.map_or(tablet_us, |d| d.max(tablet_us - d));
         // An unclean ack (keyframe, or first frame after a pause) says nothing about steady
         // motion cost and doesn't feed the tables.
         if clean {
             match rep {
                 Rep::Native => {
                     record(&mut self.tab_n, (unit, Some(cls)), tablet_us as f64);
+                    record(&mut self.stg_n, (unit, Some(cls)), stage as f64);
                     record(&mut self.bytes_n, (unit, Some(cls)), bytes as f64);
                 }
                 Rep::Scaled => {
                     record(&mut self.tab_s, (unit, Some(cls)), tablet_us as f64);
+                    record(&mut self.stg_s, (unit, Some(cls)), stage as f64);
                     record(&mut self.bytes_s, (unit, Some(cls)), bytes as f64);
                 }
             }
@@ -584,7 +607,7 @@ impl MotionPolicy {
         if self.probe_left > 0 && rep == Rep::Native {
             self.probe_acks += 1;
             if self.probe_acks > PROBE_SKIP
-                && (tablet_us > self.c.tab_max || turnaround_us > self.c.lat_max)
+                && (stage > self.c.tab_max || turnaround_us > self.c.lat_max)
             {
                 self.probe_samples_bad = true;
             }

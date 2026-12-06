@@ -49,10 +49,13 @@ def enc(rep, unit, encode_us, nbytes):
             "bytes": nbytes}
 
 
-def ack(now, rep, unit, cls, tablet_us, turnaround_us, nbytes, clean=True):
-    return {"type": "ack", "now": now, "rep": rep, "unit": unit, "cls": cls,
-            "tabletUs": tablet_us, "turnaroundUs": turnaround_us, "bytes": nbytes,
-            "clean": clean}
+def ack(now, rep, unit, cls, tablet_us, turnaround_us, nbytes, clean=True, decode_us=None):
+    event = {"type": "ack", "now": now, "rep": rep, "unit": unit, "cls": cls,
+             "tabletUs": tablet_us, "turnaroundUs": turnaround_us, "bytes": nbytes,
+             "clean": clean}
+    if decode_us is not None:
+        event["decodeUs"] = decode_us
+    return event
 
 
 def skip(now):
@@ -94,7 +97,7 @@ def replay(name, config, events, expect):
         elif kind == "ack":
             policy.on_ack(event["now"], event["rep"], event["unit"], event["cls"],
                           event["tabletUs"], event["turnaroundUs"], event["bytes"],
-                          event["clean"])
+                          event["clean"], event.get("decodeUs"))
         elif kind == "skip":
             policy.on_skip(event["now"])
         elif kind == "backlog":
@@ -362,6 +365,47 @@ def build():
         [("n", None, "near"), ("n", None, "near"), ("s", 2, "onset"),
          ("s", 2, "hold"), ("s", 2, "hold"), ("n", None, "motionEnded"),
          ("n", None, "near")],
+    ))
+
+    def measured(decode):
+        d = (lambda x: x) if decode else (lambda x: None)
+        events = []
+        events += [ack(1_000 + i, "s", 2, 3, 15_600, 30_000, 24_000, decode_us=d(8_800))
+                   for i in range(3)]
+        events += [ack(2_000 + i, "s", 1, 3, 18_600, 33_000, 34_000, decode_us=d(10_600))
+                   for i in range(3)]
+        events += [ack(3_000 + i, "n", 4, 3, 30_500, 45_000, 60_000, decode_us=d(20_200))
+                   for i in range(3)]
+        events += [ack(4_000 + i, "n", 1, 0, 18_000, 26_000, 2_000, decode_us=d(11_000))
+                   for i in range(3)]
+        return events
+
+    cases.append(replay(
+        "pipelined: a rung whose slowest stage fits is used",
+        cfg(transport="wifi", native_tile_mp=0.24),
+        measured(True) + [dec(100_000, 4, 0.9)],
+        [("s", 1, "onset")],
+    ))
+
+    cases.append(replay(
+        "pipelined: without decode times the whole tablet time gates",
+        cfg(transport="wifi", native_tile_mp=0.24),
+        measured(False) + [dec(100_000, 4, 0.9)],
+        [("s", 2, "onset")],
+    ))
+
+    cases.append(replay(
+        "pipelined: latency still gates the rung",
+        cfg(transport="usb", native_tile_mp=0.24),
+        measured(True) + [dec(100_000, 4, 0.9)],
+        [("s", 2, "onset")],
+    ))
+
+    cases.append(replay(
+        "pipelined: a small native update fits on its slowest stage",
+        cfg(transport="wifi", native_tile_mp=0.24),
+        measured(True) + [dec(100_000, 1, 0.01)],
+        [N_FITS],
     ))
 
     cases.append(replay(

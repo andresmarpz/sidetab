@@ -2014,7 +2014,8 @@ final class Session {
                 tabletUs: Int64(stats.tabletUs),
                 turnaroundUs: max(0, nowUs - entry.sentAtUs),
                 bytes: Int64(entry.bytes),
-                clean: entry.clean
+                clean: entry.clean,
+                decodeUs: Int64(stats.decodeUs)
             )
         }
         unackedSets.removeAll { $0.pts <= pts }

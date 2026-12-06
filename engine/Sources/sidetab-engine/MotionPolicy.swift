@@ -106,6 +106,10 @@ final class MotionPolicy {
 
     private var tabN: [CellKey: Cell] = [:]
     private var tabS: [CellKey: Cell] = [:]
+    /// The tablet's slowest single stage, max(decode, tablet - decode): it pipelines decode and
+    /// composite, so this (not the whole tablet time) is what must fit the frame budget.
+    private var stgN: [CellKey: Cell] = [:]
+    private var stgS: [CellKey: Cell] = [:]
     private var encN: [CellKey: Cell] = [:]
     private var encS: [CellKey: Cell] = [:]
     private var bytesN: [CellKey: Cell] = [:]
@@ -210,6 +214,17 @@ final class MotionPolicy {
         return scaled(tabS, unit: unit, cls: c, prior: tabPrior(.scaled, unit: unit, cls: c))
     }
 
+    /// The slowest tablet stage; the whole tablet time is its prior.
+    private func predStg(_ rep: Rep, unit: Int, cls c: Int) -> Double {
+        if rep == .native {
+            if let cell = stgN[CellKey(unit: unit, cls: c)], cell.samples >= 3 {
+                return cell.value
+            }
+            return tabPrior(.native, unit: unit, cls: c)
+        }
+        return scaled(stgS, unit: unit, cls: c, prior: tabPrior(.scaled, unit: unit, cls: c))
+    }
+
     private func predEnc(_ rep: Rep, unit: Int) -> Double {
         if rep == .native {
             if let cell = encN[CellKey(unit: unit, cls: nil)], cell.samples >= 3 {
@@ -237,13 +252,13 @@ final class MotionPolicy {
     }
 
     private func allowed(_ rep: Rep, unit: Int, cls c: Int) -> Bool {
-        rnd(predTab(rep, unit: unit, cls: c)) <= self.c.tabMax
+        rnd(predStg(rep, unit: unit, cls: c)) <= self.c.tabMax
             && rnd(predEnc(rep, unit: unit)) <= self.c.encMax
             && rnd(predLat(rep, unit: unit, cls: c)) <= self.c.latMax
     }
 
     private func allowedUp(_ rep: Rep, unit: Int, cls c: Int) -> Bool {
-        rnd(predTab(rep, unit: unit, cls: c)) <= self.c.tabUp
+        rnd(predStg(rep, unit: unit, cls: c)) <= self.c.tabUp
             && rnd(predEnc(rep, unit: unit)) <= self.c.encMax
             && rnd(predLat(rep, unit: unit, cls: c)) <= self.c.latMax - 3_000
     }
@@ -252,8 +267,8 @@ final class MotionPolicy {
     private func nativeNear(p: Int, cls c: Int, rung k: Int) -> Bool {
         !allowed(.scaled, unit: k, cls: c)
             && rnd(predEnc(.native, unit: p)) <= self.c.encMax
-            && rnd(predTab(.native, unit: p, cls: c))
-                <= rnd(predTab(.scaled, unit: k, cls: c)) + PolicyConstants.nativeNear
+            && rnd(predStg(.native, unit: p, cls: c))
+                <= rnd(predStg(.scaled, unit: k, cls: c)) + PolicyConstants.nativeNear
             && rnd(predLat(.native, unit: p, cls: c))
                 <= rnd(predLat(.scaled, unit: k, cls: c)) + PolicyConstants.nativeNear
     }
@@ -349,10 +364,10 @@ final class MotionPolicy {
 
         let pressure = pressure(now)
         let measured: Double
-        if let cell = tabS[CellKey(unit: k, cls: c)], cell.samples >= 3 {
+        if let cell = stgS[CellKey(unit: k, cls: c)], cell.samples >= 3 {
             measured = cell.value
         } else {
-            measured = predTab(.scaled, unit: k, cls: c)
+            measured = predStg(.scaled, unit: k, cls: c)
         }
         if (pressure || rnd(measured) > self.c.tabMax
             || rnd(predEnc(.scaled, unit: k)) > self.c.encMax)
@@ -397,7 +412,7 @@ final class MotionPolicy {
 
         if hasNative && a < PolicyConstants.probeMaxArea
             && now - (lastProbeAt ?? 0) >= self.c.probeInterval
-            && Double(rnd(predTab(.native, unit: p, cls: c))) <= 1.3 * Double(self.c.tabMax) {
+            && Double(rnd(predStg(.native, unit: p, cls: c))) <= 1.3 * Double(self.c.tabMax) {
             lastProbeAt = now
             probeLeft = PolicyConstants.probeFrames
             probeAcks = 0
@@ -417,11 +432,11 @@ final class MotionPolicy {
     }
 
     /// Flight-recorder view of the predictions behind a decision; reads state, changes nothing.
-    /// `[tab, enc, lat]` in µs for native at `p` tiles and for every rung, at area class `cls`.
+    /// `[tab, enc, lat, stage]` in µs for native at `p` tiles and for every rung, at class `cls`.
     func explainJSON(p: Int, cls: Int, unknown: Bool) -> String {
         let pu = unknown ? nativeTiles : p
         func triple(_ rep: Rep, _ unit: Int) -> String {
-            "[\(rnd(predTab(rep, unit: unit, cls: cls))),\(rnd(predEnc(rep, unit: unit))),\(rnd(predLat(rep, unit: unit, cls: cls)))]"
+            "[\(rnd(predTab(rep, unit: unit, cls: cls))),\(rnd(predEnc(rep, unit: unit))),\(rnd(predLat(rep, unit: unit, cls: cls))),\(rnd(predStg(rep, unit: unit, cls: cls)))]"
         }
         let native = hasNative ? triple(.native, pu) : "null"
         let rungs = (0..<n).map { triple(.scaled, $0) }.joined(separator: ",")
@@ -444,15 +459,19 @@ final class MotionPolicy {
     }
 
     /// `clean` is false for a keyframe or a frame sent after a pause of at least `restGap`:
-    /// it says nothing about steady motion cost, so it doesn't feed the tables.
-    func onAck(now: Int64, rep: Rep, unit: Int, cls: Int, tabletUs: Int64, turnaroundUs: Int64, bytes: Int64, clean: Bool = true) {
+    /// it says nothing about steady motion cost, so it doesn't feed the tables. `decodeUs`
+    /// (nil when unknown) splits the tablet time into its two pipelined stages.
+    func onAck(now: Int64, rep: Rep, unit: Int, cls: Int, tabletUs: Int64, turnaroundUs: Int64, bytes: Int64, clean: Bool = true, decodeUs: Int64? = nil) {
+        let stage = decodeUs.map { max($0, tabletUs - $0) } ?? tabletUs
         if clean {
             let key = CellKey(unit: unit, cls: cls)
             if rep == .native {
                 record(&tabN, key: key, Double(tabletUs))
+                record(&stgN, key: key, Double(stage))
                 record(&bytesN, key: key, Double(bytes))
             } else {
                 record(&tabS, key: key, Double(tabletUs))
+                record(&stgS, key: key, Double(stage))
                 record(&bytesS, key: key, Double(bytes))
             }
             let wireUs = max(0, turnaroundUs - tabletUs)
@@ -462,7 +481,7 @@ final class MotionPolicy {
         if probeLeft > 0 && rep == .native {
             probeAcks += 1
             if probeAcks > PolicyConstants.probeSkip
-                && (tabletUs > self.c.tabMax || turnaroundUs > self.c.latMax) {
+                && (stage > self.c.tabMax || turnaroundUs > self.c.latMax) {
                 probeSamplesBad = true
             }
         }

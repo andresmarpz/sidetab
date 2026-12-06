@@ -9,11 +9,17 @@ microseconds first with `rnd` (`floor(x + 0.5)`).
     policy = MotionPolicy(60, "usb", True, 4, 0.96, 0.0, [1.775616, 1.3824, 0.96])
     rep, rung, reason = policy.decide(now_us, popcount, dirty_fraction, unknown)
     policy.on_encoded(rep, unit, encode_us, nbytes)
-    policy.on_ack(now_us, rep, unit, cls, tablet_us, turnaround_us, nbytes, clean)
+    policy.on_ack(now_us, rep, unit, cls, tablet_us, turnaround_us, nbytes, clean, decode_us)
 
 `clean` is False for an ack whose frame says nothing about steady motion cost: a keyframe,
 or a frame sent after a pause of at least REST_GAP (the tablet's radio, decoder and
 compositor wake up for it). Such acks don't feed the cost tables or the wire estimate.
+
+`decode_us` (optional) is the ack's decode time. The tablet pipelines decode and composite, so
+its throughput limit is its slowest single stage, max(decode, tablet - decode): that "stage"
+cost gates the frame budget (TAB_MAX, TAB_UP). Latency is gated only by LAT_MAX on the full
+predicted path, which uses the whole tablet time. Without `decode_us` the stage is the whole
+tablet time, the pre-pipelined behaviour.
 """
 import math
 
@@ -104,6 +110,8 @@ class MotionPolicy:
 
         self.tab_n = {}      # (p, cls) -> cell
         self.tab_s = {}      # (k, cls) -> cell
+        self.stg_n = {}      # (p, cls) -> cell: slowest tablet stage
+        self.stg_s = {}      # (k, cls) -> cell
         self.enc_n = {}      # (p,) -> cell
         self.enc_s = {}      # (k,) -> cell
         self.bytes_n = {}    # (p, cls) -> cell
@@ -174,6 +182,15 @@ class MotionPolicy:
             return self._tab_prior("n", unit, c)
         return self._scaled(self.tab_s, unit, c, self._tab_prior("s", unit, c))
 
+    def _pred_stg(self, rep, unit, c):
+        """The tablet's slowest single stage; the whole tablet time is its prior."""
+        if rep == "n":
+            cell = self.stg_n.get((unit, c))
+            if cell is not None and cell["samples"] >= 3:
+                return cell["value"]
+            return self._tab_prior("n", unit, c)
+        return self._scaled(self.stg_s, unit, c, self._tab_prior("s", unit, c))
+
     def _pred_enc(self, rep, unit):
         if rep == "n":
             cell = self.enc_n.get((unit,))
@@ -196,12 +213,12 @@ class MotionPolicy:
                 + self._pred_tab(rep, unit, c))
 
     def _allowed(self, rep, unit, c):
-        return (rnd(self._pred_tab(rep, unit, c)) <= self.C.TAB_MAX
+        return (rnd(self._pred_stg(rep, unit, c)) <= self.C.TAB_MAX
                 and rnd(self._pred_enc(rep, unit)) <= self.C.ENC_MAX
                 and rnd(self._pred_lat(rep, unit, c)) <= self.C.LAT_MAX)
 
     def _allowed_up(self, rep, unit, c):
-        return (rnd(self._pred_tab(rep, unit, c)) <= self.C.TAB_UP
+        return (rnd(self._pred_stg(rep, unit, c)) <= self.C.TAB_UP
                 and rnd(self._pred_enc(rep, unit)) <= self.C.ENC_MAX
                 and rnd(self._pred_lat(rep, unit, c)) <= self.C.LAT_MAX - 3_000)
 
@@ -209,8 +226,8 @@ class MotionPolicy:
         """Native costs about what rung k costs, and rung k doesn't fit the budget either."""
         return (not self._allowed("s", k, c)
                 and rnd(self._pred_enc("n", p)) <= self.C.ENC_MAX
-                and rnd(self._pred_tab("n", p, c))
-                <= rnd(self._pred_tab("s", k, c)) + self.C.NATIVE_NEAR
+                and rnd(self._pred_stg("n", p, c))
+                <= rnd(self._pred_stg("s", k, c)) + self.C.NATIVE_NEAR
                 and rnd(self._pred_lat("n", p, c))
                 <= rnd(self._pred_lat("s", k, c)) + self.C.NATIVE_NEAR)
 
@@ -287,9 +304,9 @@ class MotionPolicy:
             return ("s", k, "onset")
 
         pressure = self._pressure(now)
-        cell = self.tab_s.get((self.k, c))
+        cell = self.stg_s.get((self.k, c))
         measured = cell["value"] if cell is not None and cell["samples"] >= 3 \
-            else self._pred_tab("s", self.k, c)
+            else self._pred_stg("s", self.k, c)
         if ((pressure or rnd(measured) > self.C.TAB_MAX
              or rnd(self._pred_enc("s", self.k)) > self.C.ENC_MAX)
                 and self.k < self.n - 1
@@ -327,7 +344,7 @@ class MotionPolicy:
 
         if (self.has_native and a < self.C.PROBE_MAX_AREA
                 and now - self.last_probe_at >= self.C.PROBE_INTERVAL
-                and rnd(self._pred_tab("n", p, c)) <= 1.3 * self.C.TAB_MAX):
+                and rnd(self._pred_stg("n", p, c)) <= 1.3 * self.C.TAB_MAX):
             self.last_probe_at = now
             self.probe_left = self.C.PROBE_FRAMES
             self.probe_acks = 0
@@ -338,9 +355,12 @@ class MotionPolicy:
     def on_encoded(self, rep, unit, encodeUs, bytes):
         self._record(self.enc_n if rep == "n" else self.enc_s, (unit,), encodeUs)
 
-    def on_ack(self, now, rep, unit, cls, tabletUs, turnaroundUs, bytes, clean=True):
+    def on_ack(self, now, rep, unit, cls, tabletUs, turnaroundUs, bytes, clean=True,
+               decodeUs=None):
+        stage = tabletUs if decodeUs is None else max(decodeUs, tabletUs - decodeUs)
         if clean:
             self._record(self.tab_n if rep == "n" else self.tab_s, (unit, cls), tabletUs)
+            self._record(self.stg_n if rep == "n" else self.stg_s, (unit, cls), stage)
             self._record(self.bytes_n if rep == "n" else self.bytes_s, (unit, cls), bytes)
             wire_us = max(0, turnaroundUs - tabletUs)
             target = wire_us - bytes * self.C.US_PER_BYTE
@@ -348,7 +368,7 @@ class MotionPolicy:
         if self.probe_left > 0 and rep == "n":
             self.probe_acks += 1
             if (self.probe_acks > self.C.PROBE_SKIP
-                    and (tabletUs > self.C.TAB_MAX or turnaroundUs > self.C.LAT_MAX)):
+                    and (stage > self.C.TAB_MAX or turnaroundUs > self.C.LAT_MAX)):
                 self.probe_samples_bad = True
 
     def on_skip(self, now):

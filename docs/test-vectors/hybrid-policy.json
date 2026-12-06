@@ -4199,6 +4199,702 @@
       "config": {
         "fps": 60,
         "has_native": true,
+        "native_tile_mp": 0.24,
+        "native_tiles": 4,
+        "native_untiled_mp": 0.0,
+        "rung_mps": [
+          1.775616,
+          1.3824,
+          0.96
+        ],
+        "transport": "wifi"
+      },
+      "events": [
+        {
+          "bytes": 24000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 8800,
+          "now": 1000,
+          "rep": "s",
+          "tabletUs": 15600,
+          "turnaroundUs": 30000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 24000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 8800,
+          "now": 1001,
+          "rep": "s",
+          "tabletUs": 15600,
+          "turnaroundUs": 30000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 24000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 8800,
+          "now": 1002,
+          "rep": "s",
+          "tabletUs": 15600,
+          "turnaroundUs": 30000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 34000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 10600,
+          "now": 2000,
+          "rep": "s",
+          "tabletUs": 18600,
+          "turnaroundUs": 33000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 34000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 10600,
+          "now": 2001,
+          "rep": "s",
+          "tabletUs": 18600,
+          "turnaroundUs": 33000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 34000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 10600,
+          "now": 2002,
+          "rep": "s",
+          "tabletUs": 18600,
+          "turnaroundUs": 33000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 60000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 20200,
+          "now": 3000,
+          "rep": "n",
+          "tabletUs": 30500,
+          "turnaroundUs": 45000,
+          "type": "ack",
+          "unit": 4
+        },
+        {
+          "bytes": 60000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 20200,
+          "now": 3001,
+          "rep": "n",
+          "tabletUs": 30500,
+          "turnaroundUs": 45000,
+          "type": "ack",
+          "unit": 4
+        },
+        {
+          "bytes": 60000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 20200,
+          "now": 3002,
+          "rep": "n",
+          "tabletUs": 30500,
+          "turnaroundUs": 45000,
+          "type": "ack",
+          "unit": 4
+        },
+        {
+          "bytes": 2000,
+          "clean": true,
+          "cls": 0,
+          "decodeUs": 11000,
+          "now": 4000,
+          "rep": "n",
+          "tabletUs": 18000,
+          "turnaroundUs": 26000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 2000,
+          "clean": true,
+          "cls": 0,
+          "decodeUs": 11000,
+          "now": 4001,
+          "rep": "n",
+          "tabletUs": 18000,
+          "turnaroundUs": 26000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 2000,
+          "clean": true,
+          "cls": 0,
+          "decodeUs": 11000,
+          "now": 4002,
+          "rep": "n",
+          "tabletUs": 18000,
+          "turnaroundUs": 26000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "a": 0.9,
+          "now": 100000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        }
+      ],
+      "expect": [
+        {
+          "index": 12,
+          "reason": "onset",
+          "rep": "s",
+          "rung": 1
+        }
+      ],
+      "name": "pipelined: a rung whose slowest stage fits is used"
+    },
+    {
+      "config": {
+        "fps": 60,
+        "has_native": true,
+        "native_tile_mp": 0.24,
+        "native_tiles": 4,
+        "native_untiled_mp": 0.0,
+        "rung_mps": [
+          1.775616,
+          1.3824,
+          0.96
+        ],
+        "transport": "wifi"
+      },
+      "events": [
+        {
+          "bytes": 24000,
+          "clean": true,
+          "cls": 3,
+          "now": 1000,
+          "rep": "s",
+          "tabletUs": 15600,
+          "turnaroundUs": 30000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 24000,
+          "clean": true,
+          "cls": 3,
+          "now": 1001,
+          "rep": "s",
+          "tabletUs": 15600,
+          "turnaroundUs": 30000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 24000,
+          "clean": true,
+          "cls": 3,
+          "now": 1002,
+          "rep": "s",
+          "tabletUs": 15600,
+          "turnaroundUs": 30000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 34000,
+          "clean": true,
+          "cls": 3,
+          "now": 2000,
+          "rep": "s",
+          "tabletUs": 18600,
+          "turnaroundUs": 33000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 34000,
+          "clean": true,
+          "cls": 3,
+          "now": 2001,
+          "rep": "s",
+          "tabletUs": 18600,
+          "turnaroundUs": 33000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 34000,
+          "clean": true,
+          "cls": 3,
+          "now": 2002,
+          "rep": "s",
+          "tabletUs": 18600,
+          "turnaroundUs": 33000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 60000,
+          "clean": true,
+          "cls": 3,
+          "now": 3000,
+          "rep": "n",
+          "tabletUs": 30500,
+          "turnaroundUs": 45000,
+          "type": "ack",
+          "unit": 4
+        },
+        {
+          "bytes": 60000,
+          "clean": true,
+          "cls": 3,
+          "now": 3001,
+          "rep": "n",
+          "tabletUs": 30500,
+          "turnaroundUs": 45000,
+          "type": "ack",
+          "unit": 4
+        },
+        {
+          "bytes": 60000,
+          "clean": true,
+          "cls": 3,
+          "now": 3002,
+          "rep": "n",
+          "tabletUs": 30500,
+          "turnaroundUs": 45000,
+          "type": "ack",
+          "unit": 4
+        },
+        {
+          "bytes": 2000,
+          "clean": true,
+          "cls": 0,
+          "now": 4000,
+          "rep": "n",
+          "tabletUs": 18000,
+          "turnaroundUs": 26000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 2000,
+          "clean": true,
+          "cls": 0,
+          "now": 4001,
+          "rep": "n",
+          "tabletUs": 18000,
+          "turnaroundUs": 26000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 2000,
+          "clean": true,
+          "cls": 0,
+          "now": 4002,
+          "rep": "n",
+          "tabletUs": 18000,
+          "turnaroundUs": 26000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "a": 0.9,
+          "now": 100000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        }
+      ],
+      "expect": [
+        {
+          "index": 12,
+          "reason": "onset",
+          "rep": "s",
+          "rung": 2
+        }
+      ],
+      "name": "pipelined: without decode times the whole tablet time gates"
+    },
+    {
+      "config": {
+        "fps": 60,
+        "has_native": true,
+        "native_tile_mp": 0.24,
+        "native_tiles": 4,
+        "native_untiled_mp": 0.0,
+        "rung_mps": [
+          1.775616,
+          1.3824,
+          0.96
+        ],
+        "transport": "usb"
+      },
+      "events": [
+        {
+          "bytes": 24000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 8800,
+          "now": 1000,
+          "rep": "s",
+          "tabletUs": 15600,
+          "turnaroundUs": 30000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 24000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 8800,
+          "now": 1001,
+          "rep": "s",
+          "tabletUs": 15600,
+          "turnaroundUs": 30000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 24000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 8800,
+          "now": 1002,
+          "rep": "s",
+          "tabletUs": 15600,
+          "turnaroundUs": 30000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 34000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 10600,
+          "now": 2000,
+          "rep": "s",
+          "tabletUs": 18600,
+          "turnaroundUs": 33000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 34000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 10600,
+          "now": 2001,
+          "rep": "s",
+          "tabletUs": 18600,
+          "turnaroundUs": 33000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 34000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 10600,
+          "now": 2002,
+          "rep": "s",
+          "tabletUs": 18600,
+          "turnaroundUs": 33000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 60000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 20200,
+          "now": 3000,
+          "rep": "n",
+          "tabletUs": 30500,
+          "turnaroundUs": 45000,
+          "type": "ack",
+          "unit": 4
+        },
+        {
+          "bytes": 60000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 20200,
+          "now": 3001,
+          "rep": "n",
+          "tabletUs": 30500,
+          "turnaroundUs": 45000,
+          "type": "ack",
+          "unit": 4
+        },
+        {
+          "bytes": 60000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 20200,
+          "now": 3002,
+          "rep": "n",
+          "tabletUs": 30500,
+          "turnaroundUs": 45000,
+          "type": "ack",
+          "unit": 4
+        },
+        {
+          "bytes": 2000,
+          "clean": true,
+          "cls": 0,
+          "decodeUs": 11000,
+          "now": 4000,
+          "rep": "n",
+          "tabletUs": 18000,
+          "turnaroundUs": 26000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 2000,
+          "clean": true,
+          "cls": 0,
+          "decodeUs": 11000,
+          "now": 4001,
+          "rep": "n",
+          "tabletUs": 18000,
+          "turnaroundUs": 26000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 2000,
+          "clean": true,
+          "cls": 0,
+          "decodeUs": 11000,
+          "now": 4002,
+          "rep": "n",
+          "tabletUs": 18000,
+          "turnaroundUs": 26000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "a": 0.9,
+          "now": 100000,
+          "p": 4,
+          "type": "decide",
+          "unknown": false
+        }
+      ],
+      "expect": [
+        {
+          "index": 12,
+          "reason": "onset",
+          "rep": "s",
+          "rung": 2
+        }
+      ],
+      "name": "pipelined: latency still gates the rung"
+    },
+    {
+      "config": {
+        "fps": 60,
+        "has_native": true,
+        "native_tile_mp": 0.24,
+        "native_tiles": 4,
+        "native_untiled_mp": 0.0,
+        "rung_mps": [
+          1.775616,
+          1.3824,
+          0.96
+        ],
+        "transport": "wifi"
+      },
+      "events": [
+        {
+          "bytes": 24000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 8800,
+          "now": 1000,
+          "rep": "s",
+          "tabletUs": 15600,
+          "turnaroundUs": 30000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 24000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 8800,
+          "now": 1001,
+          "rep": "s",
+          "tabletUs": 15600,
+          "turnaroundUs": 30000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 24000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 8800,
+          "now": 1002,
+          "rep": "s",
+          "tabletUs": 15600,
+          "turnaroundUs": 30000,
+          "type": "ack",
+          "unit": 2
+        },
+        {
+          "bytes": 34000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 10600,
+          "now": 2000,
+          "rep": "s",
+          "tabletUs": 18600,
+          "turnaroundUs": 33000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 34000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 10600,
+          "now": 2001,
+          "rep": "s",
+          "tabletUs": 18600,
+          "turnaroundUs": 33000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 34000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 10600,
+          "now": 2002,
+          "rep": "s",
+          "tabletUs": 18600,
+          "turnaroundUs": 33000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 60000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 20200,
+          "now": 3000,
+          "rep": "n",
+          "tabletUs": 30500,
+          "turnaroundUs": 45000,
+          "type": "ack",
+          "unit": 4
+        },
+        {
+          "bytes": 60000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 20200,
+          "now": 3001,
+          "rep": "n",
+          "tabletUs": 30500,
+          "turnaroundUs": 45000,
+          "type": "ack",
+          "unit": 4
+        },
+        {
+          "bytes": 60000,
+          "clean": true,
+          "cls": 3,
+          "decodeUs": 20200,
+          "now": 3002,
+          "rep": "n",
+          "tabletUs": 30500,
+          "turnaroundUs": 45000,
+          "type": "ack",
+          "unit": 4
+        },
+        {
+          "bytes": 2000,
+          "clean": true,
+          "cls": 0,
+          "decodeUs": 11000,
+          "now": 4000,
+          "rep": "n",
+          "tabletUs": 18000,
+          "turnaroundUs": 26000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 2000,
+          "clean": true,
+          "cls": 0,
+          "decodeUs": 11000,
+          "now": 4001,
+          "rep": "n",
+          "tabletUs": 18000,
+          "turnaroundUs": 26000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "bytes": 2000,
+          "clean": true,
+          "cls": 0,
+          "decodeUs": 11000,
+          "now": 4002,
+          "rep": "n",
+          "tabletUs": 18000,
+          "turnaroundUs": 26000,
+          "type": "ack",
+          "unit": 1
+        },
+        {
+          "a": 0.01,
+          "now": 100000,
+          "p": 1,
+          "type": "decide",
+          "unknown": false
+        }
+      ],
+      "expect": [
+        {
+          "index": 12,
+          "reason": "fits",
+          "rep": "n",
+          "rung": null
+        }
+      ],
+      "name": "pipelined: a small native update fits on its slowest stage"
+    },
+    {
+      "config": {
+        "fps": 60,
+        "has_native": true,
         "native_tile_mp": 0.96,
         "native_tiles": 4,
         "native_untiled_mp": 0.0,

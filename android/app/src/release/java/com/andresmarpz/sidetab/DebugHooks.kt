@@ -1,0 +1,17 @@
+package com.andresmarpz.sidetab
+
+import android.content.Context
+import android.content.Intent
+
+/**
+ * Release builds ignore all debug extras on purpose: the launcher activity is exported, so any
+ * app on the tablet could send them.
+ */
+object DebugHooks {
+
+    fun handleIntent(context: Context, intent: Intent?, initial: Boolean, actions: DebugActions) = Unit
+
+    fun tilingOverride(context: Context, intent: Intent?): Boolean? = null
+
+    fun forcedTiles(context: Context, intent: Intent?): Pair<Int, Int>? = null
+}

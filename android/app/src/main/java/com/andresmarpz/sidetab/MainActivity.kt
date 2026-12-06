@@ -123,21 +123,20 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         ui.postDelayed(keyframeTick, KEYFRAME_RETRY_MS)
         showHostList(manual = false)
         maybeRequestBatteryExemption()
-        handleDebugIntent(intent, initial = true)
+        DebugHooks.handleIntent(this, intent, initial = true, debugActions)
     }
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         if (intent == null) return
         setIntent(intent)
-        if (intent.hasExtra(EXTRA_TILING) && intent.getBooleanExtra(EXTRA_TILING, true) != tilingPref()) {
-            prefs().edit()
-                .putBoolean(PREF_TILING, intent.getBooleanExtra(EXTRA_TILING, true))
-                .apply()
+        val tiling = DebugHooks.tilingOverride(this, intent)
+        if (tiling != null && tiling != tilingPref()) {
+            prefs().edit().putBoolean(PREF_TILING, tiling).apply()
             recreate()
             return
         }
-        handleDebugIntent(intent, initial = false)
+        DebugHooks.handleIntent(this, intent, initial = false, debugActions)
     }
 
     override fun onStart() {
@@ -1007,29 +1006,21 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             .show()
     }
 
-    // --- debug intents (emulator tests) ---
+    // --- debug intents (emulator tests, debug builds only) ---
 
-    private fun handleDebugIntent(intent: Intent?, initial: Boolean) {
-        if (intent == null) return
-        if (intent.getBooleanExtra("cryptoBench", false)) {
+    private val debugActions = object : DebugActions {
+        override fun runCryptoBench() {
             Thread {
                 Log.i(TAG, Crypto.benchmark())
             }.start()
         }
-        val added = intent.getStringExtra("addHost")?.let { value ->
-            val address = if (value.contains(':')) value.substringBeforeLast(':') else value
-            val port = if (value.contains(':')) {
-                value.substringAfterLast(':').toIntOrNull() ?: 7878
-            } else {
-                7878
-            }
-            if (address.isBlank()) return@let null
+
+        override fun addManualHost(address: String, port: Int): String? =
             manager?.addManualHost(address, port)
-        }
-        if (added != null && intent.getBooleanExtra("pairHost", false)) {
-            pairWhenReady(added)
-        }
-        intent.getStringExtra("activateHost")?.let { wanted ->
+
+        override fun pairWhenReady(key: String) = this@MainActivity.pairWhenReady(key)
+
+        override fun activateHostNamed(wanted: String) {
             hostsState?.paired?.firstOrNull {
                 it.name.equals(wanted, ignoreCase = true) ||
                     it.name.contains(wanted, ignoreCase = true)
@@ -1037,17 +1028,24 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 manager?.activateHost(it.id)
             }
         }
-        if (intent.getBooleanExtra("showStats", false)) toggleStats()
-        if (intent.getBooleanExtra("showHosts", false)) showHostList(manual = true)
-        if (intent.getBooleanExtra("hideHosts", false)) hideHostList()
-        if (intent.getBooleanExtra("switchNext", false)) switchComputer(1)
-        if (intent.getBooleanExtra("switchPrev", false)) switchComputer(-1)
-        if (intent.getBooleanExtra("pairAccept", false)) manager?.answerPair(true)
-        if (intent.getBooleanExtra("pairReject", false)) manager?.answerPair(false)
-        if (!initial && intent.getBooleanExtra("forgetFirst", false)) {
+
+        override fun toggleStats() = this@MainActivity.toggleStats()
+
+        override fun showHosts() = showHostList(manual = true)
+
+        override fun hideHosts() = hideHostList()
+
+        override fun switchComputer(step: Int) = this@MainActivity.switchComputer(step)
+
+        override fun answerPair(accept: Boolean) {
+            manager?.answerPair(accept)
+        }
+
+        override fun forgetFirstHost() {
             hostsState?.paired?.firstOrNull()?.let { manager?.forgetHost(it.id) }
         }
-        if (intent.getBooleanExtra("identityRepair", false)) {
+
+        override fun repairIdentity() {
             identityDialog?.dismiss()
             identityDialog = null
             hostsState?.paired?.firstOrNull { it.conflict }?.let {
@@ -1107,27 +1105,20 @@ class MainActivity : Activity(), ConnectionManager.Listener {
 
     private fun tilingPref(): Boolean = prefs().getBoolean(PREF_TILING, true)
 
-    /** `adb shell am start ... --ez tiling false` disables tiled modes, for A/B tests. */
+    /**
+     * `adb shell am start ... --ez tiling false` disables tiled modes, for A/B tests
+     * (debug builds only).
+     */
     private fun tilingEnabled(): Boolean {
-        val extra = intent
-        if (extra != null && extra.hasExtra(EXTRA_TILING)) {
-            val value = extra.getBooleanExtra(EXTRA_TILING, true)
-            prefs().edit().putBoolean(PREF_TILING, value).apply()
-            return value
+        DebugHooks.tilingOverride(this, intent)?.let {
+            prefs().edit().putBoolean(PREF_TILING, it).apply()
+            return it
         }
         return tilingPref()
     }
 
     /** `--es forceTiles 2x2` offers that tiled mode on a device that needs no tiles. */
-    private fun forcedTilesExtra(): Pair<Int, Int>? {
-        val value = intent?.getStringExtra(EXTRA_FORCE_TILES) ?: return null
-        val parts = value.lowercase().split("x")
-        if (parts.size != 2) return null
-        val tilesX = parts[0].toIntOrNull() ?: return null
-        val tilesY = parts[1].toIntOrNull() ?: return null
-        if (tilesX < 1 || tilesY < 1) return null
-        return tilesX to tilesY
-    }
+    private fun forcedTilesExtra(): Pair<Int, Int>? = DebugHooks.forcedTiles(this, intent)
 
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density).toInt()
@@ -1136,8 +1127,6 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         const val TAG = "Sidetab"
         const val PREF_BATTERY_ASKED = "batteryAsked"
         const val PREF_TILING = "tiling"
-        const val EXTRA_TILING = "tiling"
-        const val EXTRA_FORCE_TILES = "forceTiles"
         const val PREFS = "sidetab"
         const val KEYFRAME_MIN_MS = 250L
         const val KEYFRAME_RETRY_MS = 500L

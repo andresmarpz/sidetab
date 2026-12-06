@@ -4,6 +4,7 @@ import Foundation
 struct CLIOptions {
     var workload = "drag"
     var duration: Double = 15.0
+    var durationExplicit = false
     var serial = "DEVICE_SERIAL"
     var socketPath = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/Sidetab/telemetry.sock")
     var screencapDir: String? = nil
@@ -28,7 +29,10 @@ func parseCLI() -> CLIOptions {
         case "--workload", "-w":
             if let v = next() { opts.workload = v }
         case "--duration", "-d":
-            if let v = next(), let d = Double(v) { opts.duration = d }
+            if let v = next(), let d = Double(v) {
+                opts.duration = d
+                opts.durationExplicit = true
+            }
         case "--serial", "-s":
             if let v = next() { opts.serial = v }
         case "--socket":
@@ -46,8 +50,8 @@ func parseCLI() -> CLIOptions {
         case "--help", "-h":
             print("""
             Usage: sidetab-bench [options]
-              --workload drag|scroll|full|cgdrag|cursor|transitions|crispness  (default: drag)
-              --duration <sec>        Workload duration in seconds (default: 15)
+              --workload drag|scroll|full|cgdrag|cursor|transitions|crispness|video|fullvideo|typing|onset  (default: drag)
+              --duration <sec>        Workload duration in seconds (default: 15; fullvideo: 300)
               --serial <adb-serial>   Android adb serial (default: DEVICE_SERIAL)
               --socket <path>         Engine telemetry.sock path
               --screencap-dir <dir>   Save mid-motion & post-motion tablet screencaps
@@ -61,12 +65,36 @@ func parseCLI() -> CLIOptions {
         }
         i += 1
     }
+    if !opts.durationExplicit && opts.workload == "fullvideo" {
+        opts.duration = 300
+    }
     return opts
 }
 
 @inline(__always)
 func nowUptimeUs() -> UInt64 {
     DispatchTime.now().uptimeNanoseconds / 1000
+}
+
+/// One-shot result written from a background capture queue and read on the main thread.
+final class AsyncResult<T> {
+    private let lock = NSLock()
+    private var value: T?
+    private let ready = DispatchSemaphore(value: 0)
+
+    func set(_ v: T) {
+        lock.lock()
+        value = v
+        lock.unlock()
+        ready.signal()
+    }
+
+    func wait(_ seconds: Double) -> T? {
+        _ = ready.wait(timeout: .now() + seconds)
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
 }
 
 let opts = parseCLI()
@@ -135,15 +163,40 @@ DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
         telemetry.resetWindowData()
         var windowStartUs = nowUptimeUs() + UInt64(opts.warmupSec * 1_000_000)
 
-        let midCap: (() -> Void)? = opts.screencapDir.map { dir in
-            {
-                DispatchQueue.global(qos: .utility).async {
-                    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-                    let path = (dir as NSString).appendingPathComponent("\(opts.workload)_mid.png")
-                    try? ScreenCheck.captureTablet(serial: opts.serial, to: path)
+        let videoCheck = AsyncResult<CrispnessResult>()
+        let midCap: (() -> Void)? = {
+            if opts.workload == "video" {
+                let dir = opts.screencapDir ?? "/tmp/sidetab-bench-video"
+                return {
+                    DispatchQueue.global(qos: .utility).async {
+                        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+                        let layout = VideoLayout.make(for: display.appKitFrame)
+                        do {
+                            let res = try ScreenCheck.measureMaskedCrispness(
+                                displayIndex1Based: display.captureIndex,
+                                serial: opts.serial,
+                                outDir: dir,
+                                tag: "video_mid",
+                                displaySize: display.appKitFrame.size,
+                                excludeRects: [layout.panelRect, layout.chatRect]
+                            )
+                            videoCheck.set(res)
+                        } catch {
+                            fputs("WARN video mid-run MAE failed: \(error.localizedDescription)\n", stderr)
+                        }
+                    }
                 }
             }
-        }
+            return opts.screencapDir.map { dir in
+                {
+                    DispatchQueue.global(qos: .utility).async {
+                        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+                        let path = (dir as NSString).appendingPathComponent("\(opts.workload)_mid.png")
+                        try? ScreenCheck.captureTablet(serial: opts.serial, to: path)
+                    }
+                }
+            }
+        }()
 
         sfSampler?.start()
         windowSampler?.start()
@@ -167,7 +220,9 @@ DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                         windowStartUs: windowStartUs,
                         windowEndUs: windowEndUs,
                         motionSeconds: measuredMotionSec,
-                        sfRows: sfSampler?.snapshot().rows ?? []
+                        sfRows: sfSampler?.snapshot().rows ?? [],
+                        onsetOnsetsUs: runner.onsetOnsetsUs,
+                        onsetStopsUs: runner.onsetStopsUs
                     )
                     if let sfSampler { fputs("SurfaceFlinger rows sampled: \(sfSampler.snapshot().rows.count)\n", stderr) }
                     if let windowSampler { fputs("SurfaceFlinger window rows sampled: \(windowSampler.snapshot().rows.count)\n", stderr) }
@@ -178,6 +233,15 @@ DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                             videoSF: sfSampler?.snapshot().rows ?? [],
                             windowSF: windowSampler?.snapshot().rows ?? []
                         ))
+                    }
+                    if opts.workload == "video" {
+                        if let res = videoCheck.wait(3.0) {
+                            print(String(format: "Static-region MAE (mid-run, %dx%d): %.4f%% over static area | diffPx=%.2f%% maxChannelDiff=%d | mask=animated panel + chat column",
+                                         res.macWidth, res.macHeight, res.maePercent, res.diffPixelPercent, res.maxChannelDiff))
+                            print("Screencaps: \(res.macPath) and \(res.tabPath)")
+                        } else {
+                            print("Static-region MAE (mid-run): screencap failed")
+                        }
                     }
 
                     if let tracePath = opts.saveTracePath {

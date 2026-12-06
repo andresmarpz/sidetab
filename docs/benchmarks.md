@@ -226,6 +226,63 @@ Notes:
    hitch; 4 tiles plus a primed idle scaled decoder coexist (scaled 11.6 / 12.2). A 2×1 portrait
    rung was slower than S0, so it was not added.
 
+### Flight recorder: pipeline breakdown on Wi-Fi (2026-12-06)
+
+Recorded with the always-on flight recorder (`tools/flight`, engine `ab1000b`) on the user's
+setup: Wi-Fi, a full-display BetterDisplay overlay above the Sidetab display, hybrid on. The
+workloads are the bench's (`--no-sf`), run back to back with markers; "still" is 20 s with no
+input. The table is the build with the content probe (`976534c`). All values are ms,
+p50 / p95. fps is frames presented per second while the workload runs. Glass is display time to
+the tablet's present (no SurfaceFlinger fence on Wi-Fi). On sparse frames it is not
+meaningful, because SCK's `displayTime` can predate the callback by hundreds of ms there, so read
+E2E instead.
+
+| Workload | fps | rep | queue | scale | encode | send | wire | decode | composite | E2E | glass | onsets/min before → after |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| still 20 s | 0.2 | n 100% | 0.0 | — | 8.8 / 9.8 | 0.7 / 28.7 | 12.0 / 56.6 | 11.5 / 28.3 | 35.7 / 58.9 | 68.7 / 134 | — | **24 → 0** |
+| cursor only 20 s | 0 during motion | — | — | — | — | — | — | — | — | — | — | 0 → 0 (the remaining onsets are the bench window appearing/disappearing) |
+| typing 20 s (8 keys/s) | 8.1 | s2 98% | 0.0 | 3.1 / 8.2 | 7.1 / 11.8 | 0.3 / 0.4 | 6.0 / 21.7 | 9.1 / 10.0 | 7.2 / 8.6 | 31.8 / 54.3 | 28.4 / 50.0 | 6 → 6 |
+| scroll 15 s | 44.9 | s2 | 0.0 | 2.5 / 7.5 | 6.0 / 11.0 | 0.2 / 0.6 | 8.3 / 54.8 | 8.6 / 11.8 | 4.4 / 11.4 | 30.8 / 83.3 | 22.2 / 76.1 | (one onset per run) |
+| window drag 20 s | 40.2–44.7 | s2 | 0.0 | 2.0 / 4.8 | 5.6 / 8.8 | 0.3 / 0.5 | 8.2 / 33.2 | 8.7 / 10.6 | 5.8 / 8.4 | 30.0 / 58.7 | 27.7 / 55.9 | (one per run) |
+| windowed video + static UI 30 s | 49.7 | s2 | 0.0 | 2.4 / 7.5 | 5.8 / 10.9 | 0.2 / 0.4 | 5.8 / 18.5 | 9.0 / 10.9 | 5.6 / 8.0 | 28.5 / 45.6 | 21.9 / 39.1 | (one per run) |
+| full-screen animation 30 s | 54.3 | s2 | 0.0 | 2.5 / 7.8 | 6.1 / 11.3 | 0.3 / 0.4 | 6.8 / 18.6 | 8.9 / 10.5 | 5.7 / 8.3 | 29.9 / 48.3 | 22.6 / 40.7 | (one per run) |
+
+Capture → callback reads about −1 ms here (SCK's `displayTime` lands slightly after the
+callback on this Mac), so it is left out. A real 1080p YouTube session was not in the
+recording window. Run `flight summary --mark <text>` on one.
+
+Findings:
+
+1. **Why the policy left native on a still screen.** On this Mac ScreenCaptureKit reports a whole
+   window as dirty for a tiny change, or for none. Chrome's window on the Sidetab display came back
+   as one `[0,60,2400,1540]` rect every 1–13 s with nothing visible changing, and the bench
+   panels as the whole display. These are not `unknown` (empty) reports: they are real rects
+   with area class 3 and p = 4. With p = 4 the native prediction (40–120 ms tablet) fails, so
+   each one started a scaled onset: 24 onsets/min on a still screen. The probe compared a luma
+   grid on those frames, and **5 of 5 claimed full-screen updates had 0 changed blocks**.
+   `976534c` checks such claims only at an onset and takes them to 0/min. Cursor-only motion
+   produces no frames at all (the cursor is client-side). The onsets the user saw with "only the
+   mouse moving" are most likely the same Chrome whole-window repaints (hover effects); not yet confirmed.
+2. **Why it always ends on 1200x800.** Measured tablet time (receive → present) on Wi-Fi is
+   ~16–17 ms even for s2 (decode 9 + composite hold 6–8), above `TAB_MAX` = 13.3 ms. No rung is
+   ever "allowed", so the onset falls back to the last rung. s0/s1 cells read 50–110 ms
+   because they are fed by isolated frames and keyframes.
+3. **Typing stays soft.** With the probe narrowing a keystroke to 1–2 blocks, a native set of
+   the changed tiles still costs ~18 ms on the tablet (2 tiles: decode 10–13 + hold 8, at <1 KB).
+   That is no better than s2 and fails `TAB_MAX` the same way. Encoding only the probed tiles
+   plus probing sparse frames in scaled mode was tried and reverted: typing stayed 94% s2. The
+   fix has to be in the policy (all three ports and the vectors). Prefer native when its
+   predicted tablet time is within a margin of the chosen rung's, and keep idle-refresh and
+   isolated-frame samples out of the EWMA cells.
+4. **Recorder cost.** The new per-frame `dec` line costs 17 µs p50 / 31 µs p95 (max 0.2 ms) on
+   the engine queue, measured in-engine over 3000 frames. Socket and file writes run on a utility
+   queue. Recording turns on the tablet's 52-byte PRESENTED report per frame. Its cost was not
+   isolated: it is one small upstream message, and E2E/fps matched the earlier socket-client runs.
+5. The "ms climbing to ~34 then dropping to 0" seen on the tablet overlay has no counterpart in
+   any recorded stage: decode is flat at 9–10 ms, hold 5–9 ms, inFlight 0–1, and there is no
+   backlog growth. Engine RSS was flat (123–124 MB). Wi-Fi bursts (wire 25–40 ms on 2 frames,
+   every 1–3 s) are the only periodic effect.
+
 ### Key Baseline Findings
 
 1. **VideoToolbox internal frame buffering (20–45 ms encode latency!):** `Encoder.swift` leaves `MaxFrameDelayCount` unset and never flushes, causing VideoToolbox to buffer 1–2 frames internally (~43 ms on even frames, ~20 ms on odd frames, popping pairs simultaneously). This alone causes 683 `pendingSets >= 2` skips in 60 s and caps delivered FPS at ~39 fps.

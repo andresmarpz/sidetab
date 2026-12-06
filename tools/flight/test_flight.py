@@ -118,7 +118,8 @@ class FlightTests(unittest.TestCase):
         stamp = 1_700_000_000
         os.utime(path, (stamp, stamp))
         meta = flight.scan_inputs([path])
-        self.assertAlmostEqual(meta["clock"].wall_ms(5_000_000), stamp * 1000)
+        self.assertAlmostEqual(meta["clock"].wall_ms(5_002_000), stamp * 1000)
+        self.assertAlmostEqual(meta["clock"].wall_ms(5_000_000), stamp * 1000 - 2)
 
     def test_range_parsing(self):
         self.assertEqual(flight.parse_duration("5m"), 300000)
@@ -128,8 +129,8 @@ class FlightTests(unittest.TestCase):
         last = argparse.Namespace(last=300000, from_=None, to=None, around=None,
                                   window=None, mark=None)
         start, end = flight.resolve_range(last, meta)
-        self.assertEqual(end, meta["end"])
-        self.assertEqual(start, meta["end"] - 300000)
+        self.assertEqual(end, int(meta["end"]))
+        self.assertEqual(start, int(meta["end"]) - 300000)
         mark = argparse.Namespace(last=None, from_=None, to=None, around=None,
                                   window=None, mark="scroll")
         start, end = flight.resolve_range(mark, meta)

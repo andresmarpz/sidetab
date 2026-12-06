@@ -284,7 +284,7 @@ def overlapping_files(paths, start_ms, end_ms):
 
 def max_us_in_tail(path):
     best = None
-    for match in re.finditer(r'"(\w*Us|pts)":(\d+)', read_tail(path, 16384)):
+    for match in re.finditer(r'"(\w*Us|pts)"\s*:\s*(\d+)', read_tail(path, 16384)):
         if match.group(1).startswith("tab") or match.group(1) == "rttUs":
             continue
         value = int(match.group(2))

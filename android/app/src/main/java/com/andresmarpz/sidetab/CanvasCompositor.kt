@@ -4,10 +4,12 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.SurfaceTexture
 import android.opengl.EGL14
+import android.opengl.EGL15
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
 import android.opengl.EGLDisplay
 import android.opengl.EGLExt
+import android.opengl.EGLSync
 import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
@@ -79,6 +81,9 @@ class CanvasCompositor private constructor(
     private val tilesY: Int,
     private val nativePresent: Boolean,
     private val upscale: String,
+    front: Boolean,
+    frontCopy: String,
+    private val surfaceFormat: Int,
 ) : SetCompositor {
     private val tileCount = tilesX * tilesY
     private val regionCount = if (nativePresent) tileCount else 1
@@ -100,6 +105,7 @@ class CanvasCompositor private constructor(
     private var fboProg: TexProgram? = null
     private var catmullProg: TexProgram? = null
     private var stillProg: StillProgram? = null
+    private var copyProg: TexProgram? = null
 
     private val tileTextures = IntArray(tileCount)
     private val tileSurfaceTextures = arrayOfNulls<SurfaceTexture>(tileCount)
@@ -116,6 +122,49 @@ class CanvasCompositor private constructor(
     private var fboHeight = 0
     private var fboReady = false
     private var upscaleFallback = false
+
+    /** The full canvas, drawn off screen while front mode is wanted (§5.2). */
+    private var canvasFbo = 0
+    private var canvasFboTexture = 0
+
+    /**
+     * A CONFIG or the debug extra asks for front present. It drives the offscreen canvas; a failed
+     * allocation or switch clears it and the compositor draws straight to the surface again.
+     */
+    @Volatile
+    private var frontWanted = front
+    private val frontCopyMode = if (frontCopy == "full") "full" else "damage"
+
+    /** The surface is single-buffered right now; read by the overlay and the telemetry threads. */
+    @Volatile
+    var frontActive = false
+        private set
+
+    /** EGL_RENDER_BUFFER in use, for the overlay and the self-test log. */
+    @Volatile
+    var frontRenderBuffer = EGL14.EGL_BACK_BUFFER
+        private set
+
+    /** What the overlay shows: the mode actually in use and the render buffer. */
+    val frontStatus: String
+        get() = (if (frontActive) "front $frontCopyMode" else "queue") +
+            " 0x" + Integer.toHexString(frontRenderBuffer)
+
+    private var eglConfigId = 0
+
+    /** Set while a setFront(true) waits for the swap that applies it. Render thread only. */
+    private var frontPending = false
+
+    /** Changed canvas blocks waiting for the next copy. Render thread only. */
+    private val damage = FrontDamage(canvasW, canvasH)
+
+    private var lastCopyEndNs = 0L
+    private val burstRedrawQueued = AtomicBoolean(false)
+
+    private var fenceWaiter: FenceWaiter? = null
+    private var loggedFenceTimeout = false
+    private var fenceTimeouts = 0
+    private var fenceWindowStartMs = 0L
 
     /** Per tile, the newest pts drawn from it. */
     private val tilePts = LongArray(tileCount) { NONE }
@@ -224,6 +273,9 @@ class CanvasCompositor private constructor(
         val canvas: Int,
         val blocks: Int,
     )
+
+    /** One front-buffer copy waiting for its GPU fence. */
+    private class FenceJob(val sync: EGLSync, val swapStartNs: Long, val after: (Long) -> Unit)
 
     /** Draws waiting for their sources, oldest first. Touched only on the compose thread. */
     private val waiting = ArrayDeque<Submission>()
@@ -395,6 +447,8 @@ class CanvasCompositor private constructor(
         val done = CountDownLatch(1)
         handler.post {
             released = true
+            fenceWaiter?.stop()
+            fenceWaiter = null
             waiting.clear()
             decodeThread.shutdownNow()
             for (entry in decoded.values) {
@@ -486,7 +540,7 @@ class CanvasCompositor private constructor(
             val folded = ArrayList<Submission>(2)
             folded.add(waiting.removeFirst())
             while (waiting.isNotEmpty() && isReady(waiting.first())) folded.add(waiting.removeFirst())
-            drawAndSwap(folded)
+            if (!drawAndSwap(folded)) return
         }
     }
 
@@ -499,7 +553,8 @@ class CanvasCompositor private constructor(
     }
 
     /** Draws the current textures and swaps. [folded] is null for a redraw with nothing new. */
-    private fun drawAndSwap(folded: List<Submission>?) {
+    private fun drawAndSwap(folded: List<Submission>?): Boolean {
+        if (deferDraw(folded)) return false
         val now = SystemClock.uptimeMillis()
         val drawStartNs = System.nanoTime()
         if (folded != null && lastLatchNs in 1..drawStartNs) {
@@ -524,41 +579,257 @@ class CanvasCompositor private constructor(
             }
         }
 
+        // Front mode composes off screen so the scan-out buffer only ever gets a finished picture,
+        // and only the rectangles that changed (§5.2).
+        var offscreen = frontWanted && ensureCanvasFbo()
+        if (frontWanted && !offscreen) fallBackToQueue("canvas FBO unavailable")
+
         applyQueuedStills(now, folded != null)
         // DIRTY at the swap: the blocks this picture replaces are cleared in the same buffer.
         if (drawPts != NONE) {
             for (index in book.onPresented(drawPts)) clearBlock(index)
         }
         advanceFades(now)
+        if (folded != null && frontWanted) damage.addUnsettled(mask)
         if (maskDirty) {
             uploadMask()
             maskDirty = false
         }
-        drawBase()
+        drawBase(if (offscreen) canvasFbo else 0)
         drawStill()
+        if (offscreen && frontWanted) copyCanvas(full = !frontActive || frontCopyMode == "full")
         val swapStartNs = System.nanoTime()
-        EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, swapStartNs)
+        // Presentation time orders queued buffers; a front-buffer copy is already in the buffer
+        // being scanned out (spec 02 §5.4).
+        if (!frontWanted) EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, swapStartNs)
         if (!EGL14.eglSwapBuffers(eglDisplay, eglSurface)) {
             Log.w(TAG, "eglSwapBuffers failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
         }
-        val presentUs = System.nanoTime() / 1000L
+        val swapReturnUs = System.nanoTime() / 1000L
         if (folded != null) {
             StageStats.add(StageStats.DRAW, (swapStartNs - drawStartNs) / 1000L)
-            StageStats.add(StageStats.SWAP, presentUs - swapStartNs / 1000L)
-            for (submission in folded) {
-                StageStats.add(StageStats.OUT_TO_SWAP, presentUs - submission.renderNs / 1000L)
-            }
+            StageStats.add(StageStats.SWAP, swapReturnUs - swapStartNs / 1000L)
         }
-        if (folded != null) for (submission in folded) submission.onShown(presentUs)
-        // Region ACKs fire after the swap that first shows them, including for a redraw with no
-        // video submission.
-        if (regionShown.isNotEmpty()) {
-            val shown = ArrayList(regionShown)
-            regionShown.clear()
+
+        // Region ACKs fire after the picture shown, including for a redraw with no submission.
+        val submissions = folded ?: emptyList()
+        val shown = if (regionShown.isEmpty()) emptyList() else ArrayList(regionShown).also { regionShown.clear() }
+        val afterPresent: (Long) -> Unit = { presentUs ->
+            if (folded != null) {
+                for (submission in submissions) {
+                    StageStats.add(StageStats.OUT_TO_SWAP, presentUs - submission.renderNs / 1000L)
+                }
+            }
+            for (submission in submissions) submission.onShown(presentUs)
             for (entry in shown) entry.onShown(presentUs, entry.decodeUs)
         }
+
+        if (offscreen && frontActive) {
+            lastCopyEndNs = System.nanoTime()
+            submitFence(swapStartNs, afterPresent)
+        } else {
+            afterPresent(swapReturnUs)
+        }
+        if (frontPending) confirmFront()
         if (fading > 0) scheduleFade()
         if (!decoded.isEmpty() && decoded.firstKey() == nextSeq) requestRedraw()
+        return true
+    }
+
+    /**
+     * Front mode has no SurfaceFlinger deadline, so back-to-back copies of a picture the panel
+     * cannot show yet only burn the GPU: at most one copy per 2 ms, with one delayed redraw.
+     */
+    private fun deferDraw(folded: List<Submission>?): Boolean {
+        if (!frontWanted || lastCopyEndNs == 0L) return false
+        val waitNs = MIN_COPY_INTERVAL_NS - (System.nanoTime() - lastCopyEndNs)
+        if (waitNs <= 0L) return false
+        if (folded != null) {
+            for (index in folded.indices.reversed()) waiting.addFirst(folded[index])
+        }
+        if (burstRedrawQueued.compareAndSet(false, true)) {
+            handler.postDelayed({
+                burstRedrawQueued.set(false)
+                if (released) return@postDelayed
+                // A deferred redraw may have had nothing in [waiting]: it still has stills or
+                // fades to show.
+                if (waiting.isEmpty()) requestRedraw() else drain()
+            }, waitNs / 1_000_000L + 1L)
+        }
+        return true
+    }
+
+    /** The canvas copy's GPU completion: the moment a front frame reaches the composite buffer. */
+    private fun submitFence(swapStartNs: Long, after: (Long) -> Unit) {
+        val waiter = fenceWaiter
+        val sync = if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+            EGL15.eglCreateSync(eglDisplay, EGL15.EGL_SYNC_FENCE, longArrayOf(EGL14.EGL_NONE.toLong()), 0)
+        } else {
+            EGL15.EGL_NO_SYNC
+        }
+        if (waiter == null || sync == EGL15.EGL_NO_SYNC) {
+            after(System.nanoTime() / 1000L)
+            return
+        }
+        waiter.submit(sync, swapStartNs, after)
+    }
+
+    /** Switches the surface at the next swap; safe from any thread. Spec 02 §5.1. */
+    fun setFront(on: Boolean) {
+        if (released) return
+        handler.post { if (!released) applyFront(on) }
+    }
+
+    private fun applyFront(on: Boolean) {
+        if (on && frontWanted && frontActive) return
+        if (!on && !frontWanted && !frontActive) return
+        if (eglDisplay == EGL14.EGL_NO_DISPLAY || eglSurface == EGL14.EGL_NO_SURFACE) {
+            frontWanted = on
+            return
+        }
+        if (on) {
+            if (FrontBuffer.cached() != true) {
+                Log.w(TAG, "front requested but the device probe did not pass")
+                frontWanted = false
+                frontActive = false
+                return
+            }
+            frontWanted = true
+            if (!FrontBuffer.apply(eglDisplay, eglSurface, true)) {
+                Log.w(TAG, "front requested but the surface attributes failed")
+                frontWanted = false
+                frontActive = false
+                FrontBuffer.apply(eglDisplay, eglSurface, false)
+                requestRedraw()
+                return
+            }
+            frontPending = true
+            // The first copy after the switch must fill the whole buffer, whatever the damage says.
+            damage.addRect(0, 0, canvasW, canvasH)
+            if (!ensureCanvasFbo()) {
+                fallBackToQueue("canvas FBO unavailable")
+                return
+            }
+        } else {
+            frontWanted = false
+            frontActive = false
+            frontPending = false
+            FrontBuffer.apply(eglDisplay, eglSurface, false)
+            damage.addRect(0, 0, canvasW, canvasH)
+        }
+        requestRedraw()
+    }
+
+    /** After the first swap following setFront(true): did the surface really go single-buffered? */
+    private fun confirmFront() {
+        frontPending = false
+        val renderBuffer = FrontBuffer.renderBuffer(eglDisplay, eglSurface)
+        frontRenderBuffer = renderBuffer
+        if (renderBuffer == EGL14.EGL_SINGLE_BUFFER) {
+            if (!frontActive) {
+                frontActive = true
+                Log.i(
+                    TAG,
+                    "front active: copy=$frontCopyMode surface=0x${Integer.toHexString(surfaceFormat)} " +
+                        "eglConfig=$eglConfigId renderBuffer=0x${Integer.toHexString(renderBuffer)}",
+                )
+            }
+        } else {
+            fallBackToQueue("render buffer = 0x${Integer.toHexString(renderBuffer)}")
+        }
+    }
+
+    /** Stays in queue mode and draws straight to the surface again, from a clean full picture. */
+    private fun fallBackToQueue(reason: String) {
+        if (frontWanted || frontActive) Log.w(TAG, "front disabled: $reason")
+        frontWanted = false
+        frontActive = false
+        frontPending = false
+        damage.addRect(0, 0, canvasW, canvasH)
+        if (eglDisplay != EGL14.EGL_NO_DISPLAY && eglSurface != EGL14.EGL_NO_SURFACE) {
+            FrontBuffer.apply(eglDisplay, eglSurface, false)
+        }
+        requestRedraw()
+    }
+
+    private fun noteFenceTimeout() {
+        val now = SystemClock.uptimeMillis()
+        if (now - fenceWindowStartMs > FENCE_WINDOW_MS) {
+            fenceWindowStartMs = now
+            fenceTimeouts = 0
+        }
+        fenceTimeouts++
+        if (!loggedFenceTimeout) {
+            loggedFenceTimeout = true
+            Log.w(TAG, "front GPU fence timed out after ${FENCE_WAIT_NS / 1_000_000} ms")
+        }
+        if (fenceTimeouts > FENCE_MAX_TIMEOUTS) {
+            fenceTimeouts = 0
+            handler.post { if (!released) fallBackToQueue("GPU fence timeouts") }
+        }
+    }
+
+    private inner class FenceWaiter {
+        private val lock = Object()
+        private val jobs = ArrayDeque<FenceJob>()
+        private var running = true
+
+        private val thread = Thread({ loop() }, "sidetab-fence").apply {
+            isDaemon = true
+            start()
+        }
+
+        fun submit(sync: EGLSync, swapStartNs: Long, after: (Long) -> Unit) {
+            synchronized(lock) {
+                if (!running) return
+                jobs.addLast(FenceJob(sync, swapStartNs, after))
+                lock.notifyAll()
+            }
+        }
+
+        fun stop() {
+            synchronized(lock) {
+                running = false
+                for (job in jobs) EGL15.eglDestroySync(eglDisplay, job.sync)
+                jobs.clear()
+                lock.notifyAll()
+            }
+            try {
+                thread.join(200)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+
+        private fun loop() {
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
+            } catch (_: Throwable) {
+            }
+            while (true) {
+                val job: FenceJob
+                synchronized(lock) {
+                    while (running && jobs.isEmpty()) lock.wait()
+                    if (!running) return
+                    job = jobs.removeFirst()
+                }
+                if (eglDisplay == EGL14.EGL_NO_DISPLAY) {
+                    EGL15.eglDestroySync(eglDisplay, job.sync)
+                    continue
+                }
+                val status = EGL15.eglClientWaitSync(
+                    eglDisplay,
+                    job.sync,
+                    EGL15.EGL_SYNC_FLUSH_COMMANDS_BIT,
+                    FENCE_WAIT_NS,
+                )
+                val doneUs = System.nanoTime() / 1000L
+                EGL15.eglDestroySync(eglDisplay, job.sync)
+                if (status == EGL15.EGL_TIMEOUT_EXPIRED) noteFenceTimeout()
+                StageStats.add(StageStats.FRONT_GPU, doneUs - job.swapStartNs / 1000L)
+                job.after(doneUs)
+            }
+        }
     }
 
     /** Coalesced: draws the current textures with no updateTexImage and no ack. */
@@ -650,6 +921,7 @@ class CanvasCompositor private constructor(
             val result = book.onStill(rect.x, rect.y, rect.width, rect.height, update.ptsUs)
             for (block in result.settle) settleBlockNow(block)
             for (block in result.clear) clearBlock(block)
+            if (frontWanted) damage.addRect(rect.x, rect.y, rect.width, rect.height)
             maskDirty = true
         }
         regionBuffers.release(buffer)
@@ -669,6 +941,7 @@ class CanvasCompositor private constructor(
         val result = book.onStill(still.x, still.y, bitmap.width, bitmap.height, still.ptsUs)
         for (index in result.settle) settleBlock(index, now)
         for (index in result.clear) clearBlock(index)
+        if (frontWanted) damage.addRect(still.x, still.y, bitmap.width, bitmap.height)
         maskDirty = true
     }
 
@@ -686,6 +959,7 @@ class CanvasCompositor private constructor(
             mask[index] = 255.toByte()
         }
         maskDirty = true
+        if (frontWanted) damage.addBlock(index)
     }
 
     /** A REGION settles a block at once: the pixels are exact, so there is nothing to fade in. */
@@ -693,6 +967,7 @@ class CanvasCompositor private constructor(
         stopFade(index)
         mask[index] = 255.toByte()
         maskDirty = true
+        if (frontWanted) damage.addBlock(index)
     }
 
     /** The block shows video again. A clear wins over a fade in progress. */
@@ -700,6 +975,7 @@ class CanvasCompositor private constructor(
         stopFade(index)
         mask[index] = 0
         maskDirty = true
+        if (frontWanted) damage.addBlock(index)
     }
 
     private fun stopFade(index: Int) {
@@ -716,6 +992,7 @@ class CanvasCompositor private constructor(
             val value = fadeValue(start, now, STILL_FADE_MS)
             mask[index] = value.toByte()
             maskDirty = true
+            if (frontWanted) damage.addBlock(index)
             if (value >= 255) stopFade(index)
         }
     }
@@ -737,13 +1014,16 @@ class CanvasCompositor private constructor(
 
     private fun regionHeight(region: Int): Int = if (nativePresent) tileHeight else canvasH
 
-    private fun drawBase() {
+    /** Draws the base picture into framebuffer [target]: 0 for the surface, else the canvas FBO. */
+    private fun drawBase(target: Int) {
         GLES20.glDisable(GLES20.GL_BLEND)
+        if (target != 0) GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, target)
         GLES20.glViewport(0, 0, canvasW, canvasH)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         fboReady = false
-        if (catmull && hasScaled && scaledWidth > 0 && scaledHeight > 0) prepareUpscale()
+        if (catmull && hasScaled && scaledWidth > 0 && scaledHeight > 0) prepareUpscale(target)
+        GLES20.glViewport(0, 0, canvasW, canvasH)
         for (region in 0 until regionCount) {
             val left = regionLeft(region)
             val height = regionHeight(region)
@@ -798,8 +1078,8 @@ class CanvasCompositor private constructor(
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
     }
 
-    /** Pass A: the scaled frame, 1:1, into an RGBA FBO of its own size. */
-    private fun prepareUpscale() {
+    /** Pass A: the scaled frame, 1:1, into an RGBA FBO of its own size. Restores [target]. */
+    private fun prepareUpscale(target: Int) {
         val prog = fboProg ?: return
         val st = scaledSurfaceTexture ?: return
         if (!ensureFbo(scaledWidth, scaledHeight)) return
@@ -813,7 +1093,7 @@ class CanvasCompositor private constructor(
         bindQuad(prog.position, prog.texCoord)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, scaledTexture)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, target)
         fboReady = true
     }
 
@@ -938,6 +1218,86 @@ class CanvasCompositor private constructor(
         fboReady = false
     }
 
+    /**
+     * Copies the canvas offscreen texture to the surface, one scissored full-canvas quad per merged
+     * damage rect. Whole rects only: a torn copy can mix the previous and the next exact picture
+     * inside a damaged rect for one refresh, never a half-drawn one (§1, §5.2).
+     */
+    private fun copyCanvas(full: Boolean) {
+        val prog = copyProg ?: return
+        val rects = if (full) listOf(PixelRect(0, 0, canvasW, canvasH)) else damage.mergedRects()
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glViewport(0, 0, canvasW, canvasH)
+        GLES20.glEnable(GLES20.GL_SCISSOR_TEST)
+        GLES20.glUseProgram(prog.id)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glUniform1i(prog.texture, 0)
+        GLES20.glUniformMatrix4fv(prog.texMatrix, 1, false, IDENTITY, 0)
+        bindQuad(prog.position, prog.texCoord)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, canvasFboTexture)
+        for (rect in rects) {
+            // GL's origin is bottom-left; damage rects count their rows from the top.
+            GLES20.glScissor(rect.x, canvasH - (rect.y + rect.height), rect.width, rect.height)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        }
+        GLES20.glDisable(GLES20.GL_SCISSOR_TEST)
+        damage.clear()
+        GLES20.glFlush()
+    }
+
+    private fun ensureCanvasFbo(): Boolean {
+        if (canvasFbo != 0) return true
+        if (copyProg == null) return false
+        val texture = IntArray(1)
+        GLES20.glGenTextures(1, texture, 0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture[0])
+        // Copied 1:1, so nearest sampling is exact.
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D,
+            0,
+            GLES20.GL_RGBA,
+            canvasW,
+            canvasH,
+            0,
+            GLES20.GL_RGBA,
+            GLES20.GL_UNSIGNED_BYTE,
+            null as Buffer?,
+        )
+        val target = IntArray(1)
+        GLES20.glGenFramebuffers(1, target, 0)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, target[0])
+        GLES20.glFramebufferTexture2D(
+            GLES20.GL_FRAMEBUFFER,
+            GLES20.GL_COLOR_ATTACHMENT0,
+            GLES20.GL_TEXTURE_2D,
+            texture[0],
+            0,
+        )
+        val status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        if (status != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+            Log.w(TAG, "canvas FBO incomplete: 0x${Integer.toHexString(status)}")
+            GLES20.glDeleteFramebuffers(1, target, 0)
+            GLES20.glDeleteTextures(1, texture, 0)
+            return false
+        }
+        canvasFbo = target[0]
+        canvasFboTexture = texture[0]
+        damage.addRect(0, 0, canvasW, canvasH)
+        return true
+    }
+
+    private fun deleteCanvasFbo() {
+        if (canvasFbo != 0) GLES20.glDeleteFramebuffers(1, intArrayOf(canvasFbo), 0)
+        if (canvasFboTexture != 0) GLES20.glDeleteTextures(1, intArrayOf(canvasFboTexture), 0)
+        canvasFbo = 0
+        canvasFboTexture = 0
+    }
+
     /** [left], [bottom], [width], [height] as a canvas fraction, for the scaled sampling. */
     private fun setTexRect(left: Int, bottom: Int, width: Int, height: Int) {
         java.util.Arrays.fill(rectMatrix, 0f)
@@ -991,7 +1351,11 @@ class CanvasCompositor private constructor(
             EGL14.EGL_BLUE_SIZE, 8,
             EGL14.EGL_ALPHA_SIZE, 0,
             EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+            // A mutable render buffer config is harmless while queueing, so one config serves both
+            // modes and switching never recreates the context (spec 02 §5.1).
+            EGL14.EGL_SURFACE_TYPE,
+            EGL14.EGL_WINDOW_BIT or
+                (if (FrontBuffer.cached() == true) FrontBuffer.MUTABLE_RENDER_BUFFER_BIT else 0),
             EGL14.EGL_NONE,
         )
         val configs = arrayOfNulls<EGLConfig>(1)
@@ -1011,6 +1375,7 @@ class CanvasCompositor private constructor(
         if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) return false
         // Never wait for vsync in eglSwapBuffers: SurfaceFlinger latches the newest buffer.
         EGL14.eglSwapInterval(eglDisplay, 0)
+        eglConfigId = FrontBuffer.configId(eglDisplay, eglContext)
 
         val maxTexture = IntArray(1)
         GLES20.glGetIntegerv(GLES20.GL_MAX_TEXTURE_SIZE, maxTexture, 0)
@@ -1024,6 +1389,12 @@ class CanvasCompositor private constructor(
         if (catmull) {
             fboProg = texProgram(EXT_FRAGMENT_SHADER) ?: return false
             catmullProg = texProgram(CATMULL_FRAGMENT_SHADER) ?: return false
+        }
+        // A later CONFIG may turn front on for this same compositor, so build the copy pass
+        // whenever the device can present one.
+        if (frontWanted || FrontBuffer.cached() == true) {
+            copyProg = texProgram(COPY_FRAGMENT_SHADER) ?: return false
+            fenceWaiter = FenceWaiter()
         }
 
         if (nativePresent) {
@@ -1108,6 +1479,7 @@ class CanvasCompositor private constructor(
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
         EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+        if (frontWanted) applyFront(true)
         return true
     }
 
@@ -1143,10 +1515,12 @@ class CanvasCompositor private constructor(
         if (stillTexture != 0) GLES20.glDeleteTextures(1, intArrayOf(stillTexture), 0)
         if (maskTexture != 0) GLES20.glDeleteTextures(1, intArrayOf(maskTexture), 0)
         deleteFbo()
+        deleteCanvasFbo()
         extProg?.let { GLES20.glDeleteProgram(it.id) }
         fboProg?.let { GLES20.glDeleteProgram(it.id) }
         catmullProg?.let { GLES20.glDeleteProgram(it.id) }
         stillProg?.let { GLES20.glDeleteProgram(it.id) }
+        copyProg?.let { GLES20.glDeleteProgram(it.id) }
         scaledTexture = 0
         stillTexture = 0
         maskTexture = 0
@@ -1154,6 +1528,7 @@ class CanvasCompositor private constructor(
         fboProg = null
         catmullProg = null
         stillProg = null
+        copyProg = null
     }
 
     private fun buildProgram(vertex: String, fragment: String): Int {
@@ -1274,6 +1649,14 @@ class CanvasCompositor private constructor(
         /** RGBA decode targets: one decoding, one uploading, one spare. */
         private const val REGION_POOL = 3
 
+        /** Minimum gap between two front-buffer copies; the panel cannot show more (§5.4). */
+        private const val MIN_COPY_INTERVAL_NS = 2_000_000L
+
+        /** Longest a fence may take before its frame is reported late (§5.3). */
+        private const val FENCE_WAIT_NS = 50_000_000L
+        private const val FENCE_WINDOW_MS = 60_000L
+        private const val FENCE_MAX_TIMEOUTS = 10
+
         private const val NONE = Long.MIN_VALUE
         private const val OPAQUE = -0x1000000
 
@@ -1283,6 +1666,14 @@ class CanvasCompositor private constructor(
             1f, -1f, 1f, 0f,
             -1f, 1f, 0f, 1f,
             1f, 1f, 1f, 1f,
+        )
+
+        /** The identity texture matrix: the copy samples the canvas 1:1. */
+        private val IDENTITY = floatArrayOf(
+            1f, 0f, 0f, 0f,
+            0f, 1f, 0f, 0f,
+            0f, 0f, 1f, 0f,
+            0f, 0f, 0f, 1f,
         )
 
         private const val VERTEX_SHADER = """
@@ -1336,6 +1727,15 @@ class CanvasCompositor private constructor(
             }
         """
 
+        private const val COPY_FRAGMENT_SHADER = """
+            precision highp float;
+            varying vec2 vTexCoord;
+            uniform sampler2D uTexture;
+            void main() {
+                gl_FragColor = texture2D(uTexture, vTexCoord);
+            }
+        """
+
         private const val STILL_VERTEX_SHADER = """
             attribute vec4 aPosition;
             void main() {
@@ -1374,9 +1774,22 @@ class CanvasCompositor private constructor(
             scaledMaxW: Int,
             scaledMaxH: Int,
             upscale: String,
+            front: Boolean = false,
+            frontCopy: String = "damage",
+            surfaceFormat: Int = 0,
         ): CanvasCompositor? {
             if (canvasW <= 0 || canvasH <= 0 || tilesX <= 0 || tilesY <= 0) return null
-            val compositor = CanvasCompositor(canvasW, canvasH, tilesX, tilesY, nativePresent, upscale)
+            val compositor = CanvasCompositor(
+                canvasW,
+                canvasH,
+                tilesX,
+                tilesY,
+                nativePresent,
+                upscale,
+                front,
+                frontCopy,
+                surfaceFormat,
+            )
             val latch = CountDownLatch(1)
             var ok = false
             compositor.handler.post {

@@ -118,6 +118,14 @@ class ConnectionManager(context: Context, private val listener: Listener) {
     @Volatile
     var debugRegionsAllowed = true
 
+    /** False when the debug extra `--ez front false` turned front-buffer present off. */
+    @Volatile
+    var debugFrontAllowed = true
+
+    /** The copy mode the debug extra or the pref chose, for the overlay and the HELLO log line. */
+    @Volatile
+    var frontCopy: String = "damage"
+
     @Volatile
     private var activeHostId: String? = null
 
@@ -1076,6 +1084,9 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         /** What the last HELLO offered; a CONFIG with `regions` is valid only when it is true. */
         private var regionsOffered = false
 
+        /** What the last HELLO offered; a CONFIG with `"present":"front"` is valid only then. */
+        private var frontOffered = false
+
         /** Throttles the region refresh requests a malformed REGION or a decode failure causes. */
         private var lastRegionKeyframeAt = 0L
 
@@ -1459,12 +1470,24 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                         prefDisabled = prefs.getBoolean(PREF_REGIONS_DISABLED, false),
                         debugDisabled = !debugRegionsAllowed,
                     )
+                    frontOffered = presentOffered(
+                        probePassed = FrontBuffer.cached(),
+                        sdkInt = Build.VERSION.SDK_INT,
+                        prefDisabled = prefs.getBoolean(FrontBuffer.PREF_DISABLED, false),
+                        debugDisabled = !debugFrontAllowed,
+                    )
+                    Log.i(
+                        TAG,
+                        "HELLO present=${if (frontOffered) "front" else "queue"} copy=$frontCopy " +
+                            "probe=${FrontBuffer.cached()} sdk=${Build.VERSION.SDK_INT}",
+                    )
                     offer(
                         Protocol.hello(
                             info,
                             active,
                             hybrid = hybrid,
                             regions = regionsOffered,
+                            front = frontOffered,
                         ),
                     )
                 }
@@ -2148,6 +2171,8 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     if (!regionsOffered || hybrid == null) return null
                     parseRegionCodec(regionsValue) ?: return null
                 }
+                // Missing means queue; `front` is valid only when this connection offered it.
+                val frontBuffer = parsePresentConfig(json.opt("present"), frontOffered) ?: return null
                 // A hybrid canvas is always the whole screen: STILL, DIRTY and input assume it.
                 val canvasOnScreen = hybrid == null || (width == screenW && height == screenH)
                 val valid = json.optInt("protocol", Protocol.VERSION) == Protocol.VERSION &&
@@ -2177,6 +2202,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                         acks = json.optBoolean("acks", false),
                         hybrid = hybrid,
                         regionsCodec = regionsCodec,
+                        frontBuffer = frontBuffer,
                     )
                 }
             } catch (t: Throwable) {

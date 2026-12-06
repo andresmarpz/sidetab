@@ -19,5 +19,9 @@ object DebugHooks {
 
     fun upscale(context: Context, intent: Intent?): String? = null
 
+    fun frontAllowed(context: Context, intent: Intent?): Boolean = true
+
+    fun frontCopy(context: Context, intent: Intent?): String? = null
+
     fun forcedTiles(context: Context, intent: Intent?): Pair<Int, Int>? = null
 }

@@ -78,6 +78,15 @@ class MainActivity : Activity(), ConnectionManager.Listener {
 
     /** `--es upscale linear|catmull5`; release builds always draw linear. */
     private var upscaleMode = "linear"
+
+    /** `--es frontcopy damage|full` or the pref; the front-buffer copy mode of this run. */
+    private var frontCopyMode = "damage"
+
+    /** `--ez front false` stops this run from offering front-buffer present. */
+    private var frontAllowed = true
+
+    /** The §8.1 duplication self-test runs with no host connection and no overlays. */
+    private var frontDupRunning = false
     private var wifiLock: WifiManager.WifiLock? = null
     private var composeFailed = false
     private var session = false
@@ -147,6 +156,14 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         manager?.debugHybridAllowed = DebugHooks.hybridAllowed(this, intent)
         manager?.debugRegionsAllowed = DebugHooks.regionsAllowed(this, intent)
         upscaleMode = DebugHooks.upscale(this, intent) ?: "linear"
+        frontAllowed = DebugHooks.frontAllowed(this, intent)
+        frontCopyMode = DebugHooks.frontCopy(this, intent)
+            ?: prefs().getString(FrontBuffer.PREF_COPY, "damage")
+            ?: "damage"
+        manager?.debugFrontAllowed = frontAllowed
+        manager?.frontCopy = frontCopyMode
+        // The probe has to finish before HELLO, or the connection omits `present` (§4.1).
+        FrontBuffer.prefetch(this)
         touch = TouchInput(
             send = { manager?.send(it) },
             onThreeFinger = { onThreeFinger(it) },
@@ -167,6 +184,12 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         manager?.debugHybridAllowed = DebugHooks.hybridAllowed(this, intent)
         manager?.debugRegionsAllowed = DebugHooks.regionsAllowed(this, intent)
         upscaleMode = DebugHooks.upscale(this, intent) ?: "linear"
+        frontAllowed = DebugHooks.frontAllowed(this, intent)
+        frontCopyMode = DebugHooks.frontCopy(this, intent)
+            ?: prefs().getString(FrontBuffer.PREF_COPY, "damage")
+            ?: "damage"
+        manager?.debugFrontAllowed = frontAllowed
+        manager?.frontCopy = frontCopyMode
         val tiling = DebugHooks.tilingOverride(this, intent)
         if (tiling != null && tiling != tilingPref()) {
             prefs().edit().putBoolean(PREF_TILING, tiling).apply()
@@ -380,6 +403,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     // --- session ---
 
     private fun startSession() {
+        if (frontDupRunning) return
         session = true
         val info = device
         if (info != null) {
@@ -736,6 +760,9 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             scaledMaxW = rung?.widthPx ?: 0,
             scaledMaxH = rung?.heightPx ?: 0,
             upscale = upscaleMode,
+            front = config.frontBuffer,
+            frontCopy = frontCopyMode,
+            surfaceFormat = PixelFormat.OPAQUE,
         )
         if (canvas == null) {
             prefs().edit().putBoolean(PREF_HYBRID_DISABLED, true).apply()
@@ -759,7 +786,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                     report.decodeUs,
                 )
             }
-            manager?.sendPresented(report)
+            manager?.sendPresented(report.asFront(canvas.frontActive))
         }
         val created = HybridStream(
             compositor = canvas,
@@ -1011,6 +1038,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             buildVideoViews()
         }
         canvasCompositor?.clearStills()
+        canvasCompositor?.setFront(config.frontBuffer)
         applyVideoLayout(config)
         applyRefreshRate(config.fps)
         if (rebuild) {
@@ -1228,6 +1256,35 @@ class MainActivity : Activity(), ConnectionManager.Listener {
 
     // --- stats overlay ---
 
+    /** The §8.1 self-test: its own surface and compositor, no host, nothing else on screen. */
+    private fun startFrontDup(front: Boolean) {
+        hostListVisible = false
+        hostList.visibility = View.GONE
+        statusPanel.visibility = View.GONE
+        stillOverlay.visibility = View.GONE
+        inputView.visibility = View.GONE
+        statsText.visibility = View.GONE
+        var width = root.width
+        var height = root.height
+        val mode = currentDisplay()?.mode
+        if (mode != null) {
+            width = mode.physicalWidth
+            height = mode.physicalHeight
+        } else {
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.getRealMetrics(metrics)
+            width = metrics.widthPixels
+            height = metrics.heightPixels
+        }
+        if (width < height) {
+            val swap = width
+            width = height
+            height = swap
+        }
+        FrontDupSelfTest(this, root, width, height, front, frontCopyMode).start()
+    }
+
     private fun toggleStats() {
         statsVisible = !statsVisible
         statsText.visibility = if (statsVisible) View.VISIBLE else View.GONE
@@ -1281,6 +1338,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             ),
         )
         active?.extraStats()?.let { builder.append('\n').append(it) }
+        canvasCompositor?.let { builder.append("\npresent ").append(it.frontStatus) }
         statsText.text = builder
     }
 
@@ -1527,6 +1585,13 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             hostsState?.paired?.firstOrNull { it.conflict }?.let {
                 manager?.forgetAndPair(it.id)
             }
+        }
+
+        override fun runFrontDup(front: Boolean, copy: String) {
+            if (frontDupRunning) return
+            frontDupRunning = true
+            frontCopyMode = copy
+            ui.post { startFrontDup(front) }
         }
     }
 

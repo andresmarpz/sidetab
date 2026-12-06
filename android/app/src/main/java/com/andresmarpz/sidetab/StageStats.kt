@@ -16,7 +16,8 @@ object StageStats {
     const val DRAW = 4         // draw calls before the swap
     const val SWAP = 5         // eglSwapBuffers
     const val OUT_TO_SWAP = 6  // release -> swap returned, per submission
-    private val NAMES = arrayOf("release", "avail", "tex", "wait", "draw", "swap", "rel->swap")
+    const val FRONT_GPU = 7    // swap start -> the front copy's GPU fence signalled
+    private val NAMES = arrayOf("release", "avail", "tex", "wait", "draw", "swap", "rel->swap", "front gpu")
     private const val CAP = 2048
     private const val WINDOW_MS = 5_000L
 

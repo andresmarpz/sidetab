@@ -27,7 +27,7 @@ class HostStore(context: Context) {
         val hostId: String?,
     ) {
         val key: String
-            get() = "$address:$port"
+            get() = ManualAddress.formatHostPort(address, port)
     }
 
     private class Record(
@@ -166,12 +166,33 @@ class HostStore(context: Context) {
     }
 
     fun setManualHost(address: String, port: Int, hostId: String?) = synchronized(lock) {
+        if (hostId != null) {
+            val stale = manual.filter {
+                it.hostId == hostId && (it.address != address || it.port != port)
+            }
+            if (stale.isNotEmpty()) {
+                manual.removeAll(stale)
+                saveManual()
+            }
+        }
         val index = manual.indexOfFirst { it.address == address && it.port == port }
         if (index < 0) return@synchronized
         val endpoint = manual[index]
         if (endpoint.hostId == hostId) return@synchronized
         manual[index] = ManualEndpoint(address, port, hostId)
         saveManual()
+    }
+
+    fun removeManualEndpoint(address: String, port: Int): Boolean = synchronized(lock) {
+        val removed = manual.removeAll { it.address == address && it.port == port }
+        if (removed) saveManual()
+        removed
+    }
+
+    fun removeManualByKey(key: String): Boolean = synchronized(lock) {
+        val removed = manual.removeAll { it.key == key }
+        if (removed) saveManual()
+        removed
     }
 
     private fun Record.info() = HostInfo(

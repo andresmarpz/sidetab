@@ -80,6 +80,8 @@ data class AvailableEntry(
     val os: String,
     val detail: String,
     val pairing: Boolean,
+    val pairable: Boolean = true,
+    val manual: Boolean = false,
 )
 
 data class HostsState(

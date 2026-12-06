@@ -1,7 +1,7 @@
 package com.andresmarpz.sidetab
 
 import android.content.Context
-import android.util.Base64
+import java.io.IOException
 import java.math.BigInteger
 import java.security.AlgorithmParameters
 import java.security.KeyFactory
@@ -13,8 +13,10 @@ import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
 import java.security.spec.ECParameterSpec
 import java.security.spec.ECPoint
+import java.security.spec.ECPrivateKeySpec
 import java.security.spec.ECPublicKeySpec
 import java.security.spec.PKCS8EncodedKeySpec
+import java.util.Base64
 import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
@@ -33,6 +35,19 @@ object Crypto {
     const val TAG_SIZE = 16
     const val HEADER_SIZE = 5
     const val NONCE_SIZE = 12
+
+    const val PROTOCOL_VERSION = 3
+    const val NONCE_LEN = 32
+    const val COMMIT_LEN = 32
+    const val QR_TOKEN_LEN = 16
+    const val QR_PROOF_LEN = 32
+    const val HOST_CONFIRM_TIMEOUT_MS = 5_000
+
+    private val COMMIT_LABEL = "sidetab v3 commit".toByteArray(Charsets.UTF_8)
+    private val INFO_C2H = "sidetab v3 client to host".toByteArray(Charsets.UTF_8)
+    private val INFO_H2C = "sidetab v3 host to client".toByteArray(Charsets.UTF_8)
+    private val PAIR_CODE_LABEL = "sidetab v3 pair code".toByteArray(Charsets.UTF_8)
+    private val QR_PROOF_LABEL = "sidetab v3 qr pair".toByteArray(Charsets.UTF_8)
 
     private const val CURVE = "secp256r1"
     private const val P_HEX = "FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF"
@@ -62,10 +77,10 @@ object Crypto {
     }
 
     fun b64(data: ByteArray): String =
-        Base64.encodeToString(data, Base64.NO_WRAP)
+        Base64.getEncoder().encodeToString(data)
 
     fun unb64(text: String): ByteArray? = try {
-        Base64.decode(text, Base64.DEFAULT)
+        Base64.getDecoder().decode(text)
     } catch (t: Throwable) {
         null
     }
@@ -141,8 +156,10 @@ object Crypto {
         return mac.doFinal(ikm)
     }
 
-    fun hkdfExpand(prk: ByteArray, info: String, length: Int): ByteArray {
-        val infoBytes = info.toByteArray(Charsets.UTF_8)
+    fun hkdfExpand(prk: ByteArray, info: String, length: Int): ByteArray =
+        hkdfExpand(prk, info.toByteArray(Charsets.UTF_8), length)
+
+    fun hkdfExpand(prk: ByteArray, info: ByteArray, length: Int): ByteArray {
         val out = ByteArray(length)
         var previous = ByteArray(0)
         var offset = 0
@@ -151,7 +168,7 @@ object Crypto {
             val mac = Mac.getInstance("HmacSHA256")
             mac.init(SecretKeySpec(prk, "HmacSHA256"))
             mac.update(previous)
-            mac.update(infoBytes)
+            mac.update(info)
             mac.update(counter.toByte())
             previous = mac.doFinal()
             val take = minOf(previous.size, length - offset)
@@ -162,16 +179,43 @@ object Crypto {
         return out
     }
 
-    fun idFor(publicKeyBytes: ByteArray): String =
-        hex(sha256(publicKeyBytes).copyOf(16))
+    fun commit(staticPub: ByteArray, ephemeralPub: ByteArray, nonce: ByteArray): ByteArray {
+        val digest = MessageDigest.getInstance("SHA-256")
+        digest.update(COMMIT_LABEL)
+        digest.update(staticPub)
+        digest.update(ephemeralPub)
+        digest.update(nonce)
+        return digest.digest()
+    }
 
-    fun pairCode(okm: ByteArray): String {
-        require(okm.size >= 4)
+    fun qrTokenProof(token: ByteArray, transcript: ByteArray): ByteArray {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(token, "HmacSHA256"))
+        mac.update(QR_PROOF_LABEL)
+        mac.update(transcript)
+        return mac.doFinal()
+    }
+
+    fun pairCode(prk: ByteArray, clientNonce: ByteArray, hostNonce: ByteArray): String {
+        val info = ByteArray(PAIR_CODE_LABEL.size + clientNonce.size + hostNonce.size)
+        System.arraycopy(PAIR_CODE_LABEL, 0, info, 0, PAIR_CODE_LABEL.size)
+        System.arraycopy(clientNonce, 0, info, PAIR_CODE_LABEL.size, clientNonce.size)
+        System.arraycopy(
+            hostNonce,
+            0,
+            info,
+            PAIR_CODE_LABEL.size + clientNonce.size,
+            hostNonce.size,
+        )
+        val okm = hkdfExpand(prk, info, 8)
         var value = 0L
-        for (index in 0 until 4) value = (value shl 8) or (okm[index].toLong() and 0xFF)
-        val code = (value % 1_000_000L).toInt()
+        for (index in 0 until 8) value = (value shl 8) or (okm[index].toLong() and 0xFF)
+        val code = java.lang.Long.remainderUnsigned(value, 1_000_000L).toInt()
         return String.format(Locale.US, "%03d %03d", code / 1000, code % 1000)
     }
+
+    fun idFor(publicKeyBytes: ByteArray): String =
+        hex(sha256(publicKeyBytes).copyOf(16))
 
     // --- frame header ---
 
@@ -203,10 +247,11 @@ object Crypto {
         }
 
         private fun init(mode: Int) {
-            check(counter < MAX_FRAMES) { "frame counter exhausted" }
+            if (counter >= MAX_FRAMES) throw IOException("frame counter exhausted")
+            val n = counter++
             nonce.fill(0)
             val at = nonce.size - 8
-            var value = counter
+            var value = n
             for (index in 0 until 8) {
                 nonce[at + 7 - index] = (value and 0xFF).toByte()
                 value = value ushr 8
@@ -223,7 +268,6 @@ object Crypto {
             System.arraycopy(header, 0, out, 0, HEADER_SIZE)
             val written = cipher.doFinal(payload, 0, payload.size, out, HEADER_SIZE)
             check(written == length) { "GCM wrote $written of $length" }
-            counter++
             return out
         }
 
@@ -237,9 +281,7 @@ object Crypto {
         ): Int {
             init(Cipher.DECRYPT_MODE)
             cipher.updateAAD(header)
-            val written = cipher.doFinal(ciphertext, 0, cipherLength, plain, 0)
-            counter++
-            return written
+            return cipher.doFinal(ciphertext, 0, cipherLength, plain, 0)
         }
     }
 
@@ -264,6 +306,7 @@ object Crypto {
         val clientToHost: ByteArray,
         val hostToClient: ByteArray,
         val pairCode: String,
+        val transcript: ByteArray,
     )
 
     fun deriveSession(
@@ -273,24 +316,69 @@ object Crypto {
         hostHelloPayload: ByteArray,
         hostPublicKey: ByteArray,
         hostEphemeralKey: ByteArray,
+        clientNonce: ByteArray,
+        hostNonce: ByteArray,
+    ): SessionKeys? = deriveSessionWith(
+        staticPrivate = identity.privateKey,
+        ephemeralPrivate = ephemeralPrivate,
+        clientHelloPayload = clientHelloPayload,
+        hostHelloPayload = hostHelloPayload,
+        hostPublicKey = hostPublicKey,
+        hostEphemeralKey = hostEphemeralKey,
+        clientNonce = clientNonce,
+        hostNonce = hostNonce,
+    )
+
+    fun deriveSessionWith(
+        staticPrivate: ECPrivateKey,
+        ephemeralPrivate: ECPrivateKey,
+        clientHelloPayload: ByteArray,
+        hostHelloPayload: ByteArray,
+        hostPublicKey: ByteArray,
+        hostEphemeralKey: ByteArray,
+        clientNonce: ByteArray,
+        hostNonce: ByteArray,
     ): SessionKeys? {
         val hostStatic = decodePoint(hostPublicKey) ?: return null
         val hostEphemeral = decodePoint(hostEphemeralKey) ?: return null
         val dh1 = ecdh(ephemeralPrivate, hostEphemeral)
-        val dh2 = ecdh(identity.privateKey, hostEphemeral)
+        val dh2 = ecdh(staticPrivate, hostEphemeral)
         val dh3 = ecdh(ephemeralPrivate, hostStatic)
-        val transcript = sha256(clientHelloPayload + hostHelloPayload)
         val ikm = ByteArray(dh1.size + dh2.size + dh3.size)
         System.arraycopy(dh1, 0, ikm, 0, dh1.size)
         System.arraycopy(dh2, 0, ikm, dh1.size, dh2.size)
         System.arraycopy(dh3, 0, ikm, dh1.size + dh2.size, dh3.size)
-        val prk = hkdfExtract(transcript, ikm)
-        return SessionKeys(
-            clientToHost = hkdfExpand(prk, "sidetab v2 client to host", KEY_SIZE),
-            hostToClient = hkdfExpand(prk, "sidetab v2 host to client", KEY_SIZE),
-            pairCode = pairCode(hkdfExpand(prk, "sidetab v2 pair code", 4)),
+        val transcript = sha256(
+            u32be(clientHelloPayload.size) + clientHelloPayload +
+                u32be(hostHelloPayload.size) + hostHelloPayload,
         )
+        val prk = hkdfExtract(transcript, ikm)
+        try {
+            return SessionKeys(
+                clientToHost = hkdfExpand(prk, INFO_C2H, KEY_SIZE),
+                hostToClient = hkdfExpand(prk, INFO_H2C, KEY_SIZE),
+                pairCode = pairCode(prk, clientNonce, hostNonce),
+                transcript = transcript,
+            )
+        } finally {
+            ikm.fill(0)
+            prk.fill(0)
+            dh1.fill(0)
+            dh2.fill(0)
+            dh3.fill(0)
+        }
     }
+
+    private fun u32be(value: Int): ByteArray = byteArrayOf(
+        (value ushr 24).toByte(),
+        (value ushr 16).toByte(),
+        (value ushr 8).toByte(),
+        value.toByte(),
+    )
+
+    fun privateKeyFromScalar(scalar: ByteArray): ECPrivateKey =
+        KeyFactory.getInstance("EC")
+            .generatePrivate(ECPrivateKeySpec(BigInteger(1, scalar), params)) as ECPrivateKey
 
     /** Decrypt cost for 64 KB frames, for the emulator measurement in logcat. */
     fun benchmark(): String {
@@ -337,7 +425,7 @@ object Crypto {
         )
     }
 
-    private const val MAX_FRAMES = 1L shl 60
+    private const val MAX_FRAMES = 1L shl 31
 }
 
 /** The tablet's long-term P-256 identity. The private key never leaves app-private storage. */

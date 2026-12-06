@@ -8,10 +8,11 @@ struct Settings: Equatable {
     var prefer: String = "sharpness"
     var idleRefresh: Bool = true
     var lossless: Bool = true
+    var dynamicResolution: Bool = true
 }
 
 enum Command {
-    case configure(scale: Double?, fps: Int?, bitrateMbps: Double?, position: String?, prefer: String?, idleRefresh: Bool?, lossless: Bool?)
+    case configure(scale: Double?, fps: Int?, bitrateMbps: Double?, position: String?, prefer: String?, idleRefresh: Bool?, lossless: Bool?, dynamicResolution: Bool?)
     case disconnect(id: String?)
     case pair(id: String, accept: Bool)
     case pairQR
@@ -68,7 +69,8 @@ extension Command {
                 position: object["position"] as? String,
                 prefer: object["prefer"] as? String,
                 idleRefresh: parseStrictBool(object["idleRefresh"]),
-                lossless: parseStrictBool(object["lossless"])
+                lossless: parseStrictBool(object["lossless"]),
+                dynamicResolution: parseStrictBool(object["dynamicResolution"])
             )
         case "disconnect":
             return .disconnect(id: object["id"] as? String)

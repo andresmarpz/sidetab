@@ -184,6 +184,18 @@ class StillOverlay(context: Context) : View(context) {
     }
 
     /**
+     * Hidden while the canvas compositor draws the stills: it owns the picture then, so this view
+     * gives its full-size bitmap back instead of holding a second copy.
+     */
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (this.visibility == View.VISIBLE) return
+        bitmap?.recycle()
+        bitmap = null
+        bitmapCanvas = null
+    }
+
+    /**
      * The video frame or tile set with this pts has been released to its Surface. Called on a
      * decoder thread; the clear runs on the main thread with everything that queued before it.
      */

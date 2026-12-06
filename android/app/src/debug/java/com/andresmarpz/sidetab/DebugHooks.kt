@@ -61,6 +61,12 @@ object DebugHooks {
         return intent?.getBooleanExtra("hybrid", true) ?: true
     }
 
+    /** The `--es upscale linear|catmull5` choice, or null when absent or unknown. */
+    fun upscale(context: Context, intent: Intent?): String? {
+        if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) return null
+        return intent?.getStringExtra("upscale")?.takeIf { it == "linear" || it == "catmull5" }
+    }
+
     /** The `--es forceTiles 2x2` grid, or null. */
     fun forcedTiles(context: Context, intent: Intent?): Pair<Int, Int>? {
         if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) return null

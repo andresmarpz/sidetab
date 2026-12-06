@@ -263,6 +263,17 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         if (session.acksEnabled) session.offer(Protocol.presentedAck(ptsUs))
     }
 
+    /**
+     * A hybrid set or scaled frame with [ptsUs] was shown: the 16-byte ack carries the wait from
+     * first receive to the swap and the queue-to-output decode time.
+     */
+    fun sendPresentedAck(ptsUs: Long, tabletUs: Long, decodeUs: Long) {
+        val session = activeSession ?: return
+        if (session.acksEnabled) {
+            session.offer(presentedAckFor(session.hybridConfig != null, ptsUs, tabletUs, decodeUs))
+        }
+    }
+
     fun sendCursorShown(sampleUs: Long, tabletUs: Long) {
         val session = activeSession ?: return
         if (session.telemetryEnabled) session.offer(Protocol.cursorShown(sampleUs, tabletUs))
@@ -535,6 +546,16 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         }
         publishHosts()
         return key
+    }
+
+    /**
+     * Closes the active connection with [reason], so the retry loop redials the same host. The
+     * next HELLO is built from the pref state, which is how a failed hybrid falls back to classic.
+     */
+    fun restartConnection(reason: String) {
+        val session = activeSession ?: return
+        session.dropReason = reason
+        session.closeSocket()
     }
 
     /** Drops every connection so they redial with the newest HELLO (tiling fallback). */
@@ -2489,3 +2510,15 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         val POISON = Protocol.Message(-1, ByteArray(0))
     }
 }
+
+/**
+ * The ack for a shown set or frame: the 16-byte form with the present and decode times in hybrid,
+ * the pts-only 8-byte form otherwise (docs/protocol.md §"Hybrid motion stream").
+ */
+internal fun presentedAckFor(
+    hybrid: Boolean,
+    ptsUs: Long,
+    tabletUs: Long,
+    decodeUs: Long,
+): Protocol.Message =
+    if (hybrid) Protocol.presentedAck(ptsUs, tabletUs, decodeUs) else Protocol.presentedAck(ptsUs)

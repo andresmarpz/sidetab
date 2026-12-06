@@ -25,6 +25,7 @@ import android.util.Log
 import android.util.TypedValue
 import android.view.Display
 import android.view.Gravity
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -67,8 +68,16 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     private var tileViews: List<SurfaceView> = emptyList()
     /** Draws the tile decoders into the single surface in [tileViews] when the stream is tiled. */
     private var compositor: TileCompositor? = null
+
+    /** Draws the hybrid native and scaled streams into the single canvas surface. */
+    @Volatile
+    private var canvasCompositor: CanvasCompositor? = null
+
     /** `--ez compose false` keeps one SurfaceView per tile, for A/B tests. */
     private var composeTiles = true
+
+    /** `--es upscale linear|catmull5`; release builds always draw linear. */
+    private var upscaleMode = "linear"
     private var wifiLock: WifiManager.WifiLock? = null
     private var composeFailed = false
     private var session = false
@@ -79,7 +88,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     private var pendingTitle = ""
     private var pendingDetail = ""
     private var pendingFade = false
-    private var lastKeyframeRequest = 0L
+    private val keyframeRequestedAt = HashMap<Int, Long>()
 
     private var hostsState: HostsState? = null
     private var hostListVisible = false
@@ -132,6 +141,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             null
         }
         manager?.debugHybridAllowed = DebugHooks.hybridAllowed(this, intent)
+        upscaleMode = DebugHooks.upscale(this, intent) ?: "linear"
         touch = TouchInput(
             send = { manager?.send(it) },
             onThreeFinger = { onThreeFinger(it) },
@@ -150,6 +160,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         if (intent == null) return
         setIntent(intent)
         manager?.debugHybridAllowed = DebugHooks.hybridAllowed(this, intent)
+        upscaleMode = DebugHooks.upscale(this, intent) ?: "linear"
         val tiling = DebugHooks.tilingOverride(this, intent)
         if (tiling != null && tiling != tilingPref()) {
             prefs().edit().putBoolean(PREF_TILING, tiling).apply()
@@ -611,13 +622,15 @@ class MainActivity : Activity(), ConnectionManager.Listener {
 
     // --- decoding and views ---
 
-    private fun requestKeyframe() {
+    private fun requestKeyframe(target: Int = 0) {
         val now = SystemClock.uptimeMillis()
         synchronized(this) {
-            if (now - lastKeyframeRequest < KEYFRAME_MIN_MS) return
-            lastKeyframeRequest = now
+            val last = keyframeRequestedAt[target] ?: 0L
+            if (now - last < KEYFRAME_MIN_MS) return
+            keyframeRequestedAt[target] = now
         }
-        manager?.send(Protocol.keyframeRequest())
+        // Classic sessions keep the empty request; hybrid targets name one stream.
+        manager?.send(if (target == 0) Protocol.keyframeRequest() else Protocol.keyframeRequest(target))
     }
 
     /** True when the picture is shown by a grid of one-decoder-per-tile surfaces. */
@@ -635,6 +648,10 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         if (tileViews.isEmpty() || surfacesReady < tileViews.size) return
         var surfaces = tileViews.map { it.holder.surface }
         if (surfaces.any { !it.isValid }) return
+        if (config.hybrid != null) {
+            startHybridPipeline(config, surfaces.first())
+            return
+        }
         var composer: TileCompositor? = null
         if (composited()) {
             val tilesX = config.tilesX
@@ -696,12 +713,70 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         manager?.setSink(created)
     }
 
+    /**
+     * The hybrid pipeline: the native picture and the scaled stream drawn into one canvas surface.
+     * A compositor that cannot start turns hybrid off for this tablet and redials without it.
+     */
+    private fun startHybridPipeline(config: VideoConfig, surface: Surface) {
+        val hybrid = config.hybrid ?: return
+        val rung = hybrid.scaled.firstOrNull()
+        val canvas = CanvasCompositor.create(
+            output = surface,
+            canvasW = config.widthPx,
+            canvasH = config.heightPx,
+            tilesX = config.tilesX,
+            tilesY = config.tilesY,
+            nativePresent = hybrid.native,
+            scaledMaxW = rung?.widthPx ?: 0,
+            scaledMaxH = rung?.heightPx ?: 0,
+            upscale = upscaleMode,
+        )
+        if (canvas == null) {
+            prefs().edit().putBoolean(PREF_HYBRID_DISABLED, true).apply()
+            manager?.restartConnection("graphics unavailable")
+            return
+        }
+        canvasCompositor = canvas
+        val presented: (Long) -> Unit = { pts ->
+            stillOverlay.onPresented(pts)
+            if (firstPresentationPending) {
+                firstPresentationPending = false
+                ui.post { onPictureShown() }
+            }
+        }
+        val presentedReport: (PresentReport) -> Unit = { report ->
+            // A late buffer reports a pts that never reached the glass; it is not acked.
+            if (report.tilesPresented > 0) {
+                manager?.sendPresentedAck(
+                    report.ptsUs,
+                    report.tabletPresentUs - report.tabletRecvFirstUs,
+                    report.decodeUs,
+                )
+            }
+            manager?.sendPresented(report)
+        }
+        val created = HybridStream(
+            compositor = canvas,
+            config = config,
+            profile = device?.decoder,
+            onTilingFailed = { onTilingFailed() },
+            requestKeyframe = { target -> requestKeyframe(target) },
+            onPresented = presented,
+            onPresentedReport = presentedReport,
+        )
+        created.onConfig(config)
+        pipeline = created
+        manager?.setSink(created)
+    }
+
     private fun releasePipeline() {
         manager?.setSink(null)
         pipeline?.release()
         pipeline = null
         compositor?.release()
         compositor = null
+        canvasCompositor?.release()
+        canvasCompositor = null
     }
 
     private fun onPictureShown() {
@@ -723,7 +798,8 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         val tileHeight = (config.heightPx / tilesY).coerceAtLeast(2)
         videoLayer.removeAllViews()
         surfacesReady = 0
-        val composed = composited()
+        val hybrid = config.hybrid != null
+        val composed = hybrid || composited()
         val viewCount = if (composed) 1 else tilesX * tilesY
         tileViews = (0 until viewCount).map { index ->
             val view = SurfaceView(this).apply {
@@ -758,6 +834,9 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             )
             view
         }
+        // The canvas compositor draws the stills itself in hybrid, so the overlay stays out.
+        stillOverlay.visibility = if (hybrid) View.GONE else View.VISIBLE
+        if (hybrid) stillOverlay.clear()
         videoLayer.addView(
             stillOverlay,
             FrameLayout.LayoutParams(
@@ -910,11 +989,14 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     }
 
     override fun onConfig(config: VideoConfig) {
-        val key = "${config.widthPx}x${config.heightPx}:${config.tilesX}x${config.tilesY}"
+        val key = layoutKeyOf(config)
         val rebuild = key != layoutKey
         val previous = lastConfig
         lastConfig = config
-        stillOverlay.setPicture(config.widthPx, config.heightPx)
+        val hybrid = config.hybrid != null
+        // In hybrid the canvas draws the stills itself, so the overlay stays hidden and empty.
+        stillOverlay.visibility = if (hybrid) View.GONE else View.VISIBLE
+        if (hybrid) stillOverlay.clear() else stillOverlay.setPicture(config.widthPx, config.heightPx)
         cursorOverlay.setPicture(config.widthPx)
         touch?.setVideoSize(config.widthPx, config.heightPx)
         if (rebuild) {
@@ -922,6 +1004,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             layoutKey = key
             buildVideoViews()
         }
+        canvasCompositor?.clearStills()
         applyVideoLayout(config)
         applyRefreshRate(config.fps)
         if (rebuild) {
@@ -933,12 +1016,37 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         if (previous != null && previous.fps != config.fps) requestKeyframe()
     }
 
+    /**
+     * The view layout for [config]: picture, tile grid and the hybrid ladder. A different key
+     * rebuilds the SurfaceViews, including a switch between hybrid and classic.
+     */
+    private fun layoutKeyOf(config: VideoConfig): String {
+        val hybrid = config.hybrid
+        val hybridKey = if (hybrid == null) {
+            "classic"
+        } else {
+            val rungs = hybrid.scaled.joinToString(",") { "${it.widthPx}x${it.heightPx}" }
+            "${if (hybrid.native) "native" else "scaled"}:$rungs"
+        }
+        return "${config.widthPx}x${config.heightPx}:${config.tilesX}x${config.tilesY}:$hybridKey"
+    }
+
     override fun onStill(still: StillRegion) {
-        stillOverlay.submitStill(still)
+        val canvas = canvasCompositor
+        if (canvas != null) {
+            canvas.submitStill(still)
+        } else {
+            stillOverlay.submitStill(still)
+        }
     }
 
     override fun onDirty(dirty: DirtyUpdate) {
-        stillOverlay.submitDirty(dirty)
+        val canvas = canvasCompositor
+        if (canvas != null) {
+            canvas.submitDirty(dirty)
+        } else {
+            stillOverlay.submitDirty(dirty)
+        }
     }
 
     override fun onCursorShape(hotspotX: Int, hotspotY: Int, png: ByteArray) {
@@ -1489,6 +1597,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         const val TAG = "Sidetab"
         const val PREF_BATTERY_ASKED = "batteryAsked"
         const val PREF_TILING = "tiling"
+        const val PREF_HYBRID_DISABLED = "hybridDisabled"
         const val PREFS = "sidetab"
         const val KEYFRAME_MIN_MS = 250L
         const val KEYFRAME_RETRY_MS = 500L

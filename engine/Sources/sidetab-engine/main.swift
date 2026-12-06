@@ -1155,10 +1155,9 @@ final class Engine {
         sigtermSource = nil
         sigintSource?.cancel()
         sigintSource = nil
-        pendingPairing?.timer?.cancel()
         if let pending = pendingPairing {
-            pendingPairing = nil
-            emitPairDone(id: pending.id, name: pending.name, accept: false, reason: "pairing cancelled", method: pending.method)
+            // §5.1.4 "Cancelling": tell the tablet too (PAIR_RESULT + BYE), best effort before the server stops.
+            cancelPendingPairing(pending, reason: "pairing cancelled")
         }
         pendingPairing = nil
         invalidateQRToken(emitExpiredReason: nil)

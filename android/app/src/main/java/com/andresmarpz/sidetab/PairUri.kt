@@ -89,7 +89,7 @@ object PairUriParser {
         val tokenText = params["t"] ?: return PairUriResult.Invalid("Missing token")
         val tokenBytes = decodeBase64UrlNoPad(tokenText)
             ?: return PairUriResult.Invalid("Bad token")
-        if (tokenBytes.size !in 16..32) return PairUriResult.Invalid("Bad token")
+        if (tokenBytes.size != 16) return PairUriResult.Invalid("Bad token")
 
         val name = params["n"].orEmpty()
             .filter { it.code >= 0x20 && it.code !in 0x7f..0x9f }

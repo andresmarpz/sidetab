@@ -123,6 +123,8 @@ class ConnectionManager(context: Context, private val listener: Listener) {
     private val outdatedNotified = HashSet<String>()
 
     private var usbRetryAt = 0L
+    /** Host id that answered known:false over USB; USB is not redialed while it is in [conflicts]. */
+    private var usbForgotHostId: String? = null
     private var usbBackoff = 1000L
     private var pairingSession: Session? = null
     private var publishQueued = false
@@ -442,9 +444,25 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         if (endpoint == null) return
         if (endpoint.transport == "usb") {
             synchronized(lock) { usbRetryAt = 0L }
-        } else {
-            refreshManualCandidates()
+            return
+        }
+        refreshManualCandidates()
+        // `last:<id>` and `qr:<id>` endpoints are never in `candidates`, so pair(key) would do nothing;
+        // dial the endpoint that answered directly instead.
+        if (synchronized(lock) { candidates.containsKey(endpoint.key) }) {
             pair(endpoint.key)
+            return
+        }
+        if (device == null) {
+            showStatus("Still checking this tablet's display…", "", false)
+            return
+        }
+        val gen = synchronized(lock) { generation }
+        val name = endpoint.name ?: endpoint.address
+        if (startSession(endpoint, Purpose.PAIR, gen, hostId) == null) {
+            showStatus("Could not reach $name", "", false)
+        } else {
+            showStatus("Connecting to $name…", "Pairing", false)
         }
     }
 
@@ -533,7 +551,8 @@ class ConnectionManager(context: Context, private val listener: Listener) {
             usbBusy = attempts.containsKey(USB_KEY) ||
                 sessions.values.any { it.endpoint.transport == "usb" }
         }
-        if (!usbBusy && now >= usbRetryAt) {
+        val usbParked = synchronized(lock) { usbForgotHostId?.let { conflicts.contains(it) } == true }
+        if (!usbBusy && !usbParked && now >= usbRetryAt) {
             startSession(
                 Candidate(USB_KEY, "usb", LOOPBACK, PORT, null, null, null, null),
                 Purpose.USB,
@@ -565,9 +584,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 it.transport == "manual" && it.hostId == host.id
             }
         }
-        if (chosen != null) {
-            return if (synchronized(lock) { candidateOutdatedLocked(chosen) }) null else chosen
-        }
+        if (chosen != null) return chosen
         if (host.lastAddress.isNotEmpty() &&
             host.lastAddress != LOOPBACK &&
             host.lastPort in 1..65535
@@ -877,6 +894,15 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         val clientHello: Protocol.Message,
         val input: InputStream,
         val output: OutputStream,
+    ) {
+        lateinit var hello: HelloMaterial
+    }
+
+    /** One CLIENT_HELLO with its ephemeral key and secret nonce; fresh for every dial attempt. */
+    private class HelloMaterial(
+        val ephemeral: java.security.KeyPair,
+        val nonce: ByteArray,
+        val message: Protocol.Message,
     )
 
     private class HostConfirmException : IOException("could not verify the computer")
@@ -1014,21 +1040,10 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         private fun run() {
             var reason = "connection closed"
             try {
-                val ephemeral = Crypto.generateKeyPair()
-                val nonce = Crypto.randomBytes(Crypto.NONCE_LEN)
+                val handshake = selectHandshake()
+                val ephemeral = handshake.hello.ephemeral
+                val nonce = handshake.hello.nonce
                 clientNonce = nonce
-                val ephemeralPublic = Crypto.encodePoint(ephemeral.public as java.security.interfaces.ECPublicKey)
-                val commit = Crypto.commit(identity.publicKeyBytes, ephemeralPublic, nonce)
-                val clientHello = Protocol.clientHello(
-                    id = identity.id,
-                    name = device?.name ?: "tablet",
-                    publicKey = identity.publicKeyBase64,
-                    ephemeral = Crypto.b64(ephemeralPublic),
-                    commit = Crypto.b64(commit),
-                )
-                Log.i(TAG, "session ${endpoint.key}: hello sent (purpose=$purpose)")
-
-                val handshake = selectHandshake(clientHello)
                 val hostHello = handshake.hostHello
                 val expectedHostId = targetHostId
                 if (expectedHostId != null && hostHello.id != expectedHostId) {
@@ -1053,6 +1068,11 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 connection.soTimeout = LIVE_SO_TIMEOUT_MS
 
                 hostId = hostHello.id
+                synchronized(lock) {
+                    // A v3 host answered and proved its key: drop any stale "needs an update" mark.
+                    outdatedHosts.remove(endpoint.key)
+                    outdatedHosts.remove(hostHello.id)
+                }
                 hostName = hostHello.name
                 hostOs = hostHello.os
                 hostPublicKey = hostHello.publicKeyBase64
@@ -1169,10 +1189,31 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         }
 
         /** For a QR code, dials every address in order and keeps the first matching host. */
-        private fun selectHandshake(clientHello: Protocol.Message): Handshake {
+        private fun newHello(): HelloMaterial {
+            val ephemeral = Crypto.generateKeyPair()
+            val nonce = Crypto.randomBytes(Crypto.NONCE_LEN)
+            val ephemeralPublic = Crypto.encodePoint(ephemeral.public as java.security.interfaces.ECPublicKey)
+            val commit = Crypto.commit(identity.publicKeyBytes, ephemeralPublic, nonce)
+            val message = Protocol.clientHello(
+                id = identity.id,
+                name = device?.name ?: "tablet",
+                publicKey = identity.publicKeyBase64,
+                ephemeral = Crypto.b64(ephemeralPublic),
+                commit = Crypto.b64(commit),
+            )
+            return HelloMaterial(ephemeral, nonce, message)
+        }
+
+        private fun handshakeWithFreshHello(address: String, port: Int): Handshake {
+            val hello = newHello()
+            Log.i(TAG, "session ${endpoint.key}: hello sent (purpose=$purpose)")
+            return handshakeOnce(address, port, hello.message).also { it.hello = hello }
+        }
+
+        private fun selectHandshake(): Handshake {
             val qr = qrUri
             if (purpose != Purpose.QR || qr == null) {
-                val handshake = handshakeOnce(endpoint.address, endpoint.port, clientHello)
+                val handshake = handshakeWithFreshHello(endpoint.address, endpoint.port)
                 connectedAddress = endpoint.address
                 connectedPort = endpoint.port
                 return handshake
@@ -1183,7 +1224,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
             var outdated: OutdatedHostException? = null
             for (address in qr.addresses) {
                 try {
-                    val handshake = handshakeOnce(address, qr.port, clientHello)
+                    val handshake = handshakeWithFreshHello(address, qr.port)
                     if (handshake.hostHello.id != qr.hostId) {
                         wrongHost = true
                         discardSocket()
@@ -1699,6 +1740,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
             synchronized(lock) {
                 conflicts.add(id)
                 identityEndpoints[id] = endpoint
+                if (endpoint.transport == "usb") usbForgotHostId = id
                 if (pairingSession === this) pairingSession = null
             }
             showStatus("$hostName forgot this tablet — pair again", "", false)
@@ -1719,7 +1761,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 notifyKey = id ?: endpoint.key
             }
             when (purpose) {
-                Purpose.AUTO -> {
+                Purpose.AUTO, Purpose.USB -> {
                     val first = synchronized(lock) { outdatedNotified.add(notifyKey) }
                     if (first) showStatus("$shown needs a Sidetab update", "", false)
                 }
@@ -1753,7 +1795,10 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     if (takenOver) needsInitialActivation = false
                 }
                 if (purpose == Purpose.USB || endpoint.transport == "usb") {
-                    usbRetryAt = SystemClock.uptimeMillis() + usbBackoff
+                    val usbOutdated = outdatedHosts.contains(endpoint.key) ||
+                        (hostId != null && outdatedHosts.contains(hostId))
+                    usbRetryAt = SystemClock.uptimeMillis() +
+                        if (usbOutdated) maxOf(usbBackoff, RETRY_MAX_MS) else usbBackoff
                     usbBackoff = minOf(usbBackoff * 2, USB_BACKOFF_MAX_MS)
                 }
                 val retryId = targetHostId ?: hostId

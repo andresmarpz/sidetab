@@ -435,6 +435,14 @@ impl Engine {
         // Allow PAIR_REQUEST / PAIR_CONFIRM even if host already knows this client
         // (e.g. client lost its local trust store and needs to re-pair).
         if msg_type == msg::PAIR_REQUEST {
+            // §4: a PAIR_REQUEST on a session that is already running (standby/active) closes without BYE.
+            if let Some(entry) = self.clients.get(&conn_id) {
+                if matches!(entry.state, ClientState::Standby | ClientState::Active) {
+                    slog!("[pairing] PAIR_REQUEST on a running session from {}", entry.conn.peer);
+                    entry.conn.close(None);
+                    return;
+                }
+            }
             self.handle_pair_request(conn_id, &payload);
             return;
         }
@@ -831,6 +839,8 @@ impl Engine {
         if let Some(entry) = self.clients.get_mut(&conn_id) {
             entry.known = true;
             entry.state = ClientState::PairedAwaitingHello;
+            // §5.1.4: pairing secrets (prk, nonces, transcript) are cleared once pairing is over.
+            entry.secrets = None;
         }
         self.emitter.emit(trusted_ev);
         self.emitter.emit(json!({

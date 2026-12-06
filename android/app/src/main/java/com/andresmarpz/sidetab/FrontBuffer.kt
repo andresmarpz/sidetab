@@ -116,6 +116,8 @@ object FrontBuffer {
      */
     fun apply(display: EGLDisplay, surface: EGLSurface, on: Boolean): Boolean {
         if (display == EGL14.EGL_NO_DISPLAY || surface == EGL14.EGL_NO_SURFACE) return false
+        // Drop any error an earlier call left, so the check below names this switch.
+        EGL14.eglGetError()
         val buffer = EGL14.eglSurfaceAttrib(
             display,
             surface,

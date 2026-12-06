@@ -439,6 +439,7 @@ class CanvasCompositor private constructor(
             decoded.clear()
             regionShown.clear()
             resetBook()
+            if (frontWanted) damage.addRect(0, 0, canvasW, canvasH)
             requestRedraw()
         }
     }
@@ -1226,6 +1227,7 @@ class CanvasCompositor private constructor(
     private fun copyCanvas(full: Boolean) {
         val prog = copyProg ?: return
         val rects = if (full) listOf(PixelRect(0, 0, canvasW, canvasH)) else damage.mergedRects()
+        if (rects.isEmpty()) return
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         GLES20.glViewport(0, 0, canvasW, canvasH)
         GLES20.glEnable(GLES20.GL_SCISSOR_TEST)

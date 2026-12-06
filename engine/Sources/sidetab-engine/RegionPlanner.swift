@@ -9,6 +9,10 @@ struct RegionPlannerConfig {
     /// nil means classification never sends a block to video (stage 1A); Int.max for a port
     /// that prefers a plain number.
     var videoBytesPerBlock: Int? = nil
+    /// A hot set larger than this goes video however well it compresses: a full-canvas
+    /// animation packs to ~30 B/block but costs the tablet a full decode and texture upload
+    /// per frame. nil means no cap.
+    var hotBlocksMax: Int? = nil
 }
 
 final class RegionPlanner {
@@ -86,6 +90,9 @@ final class RegionPlanner {
         var hotIsVideo = false
         if hotCount > 0, let perBlock = config.videoBytesPerBlock,
            hotNewBytes > perBlock * hotCount {
+            hotIsVideo = true
+        }
+        if hotCount > 0, let cap = config.hotBlocksMax, hotCount > cap {
             hotIsVideo = true
         }
         var video = sticky

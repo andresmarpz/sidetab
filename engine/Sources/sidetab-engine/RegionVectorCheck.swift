@@ -161,6 +161,9 @@ enum RegionVectorCheck {
             if let raw = configObject["videoBytesPerBlock"] {
                 config.videoBytesPerBlock = raw is NSNull ? nil : int(raw)
             }
+            if let raw = configObject["hotBlocksMax"] {
+                config.hotBlocksMax = raw is NSNull ? nil : int(raw)
+            }
             let planner = RegionPlanner(blocksX: blocksX, blocksY: blocksY, config: config)
             let dims = (blocksX, blocksY)
             var lastObserve: (sticky: BlockMask, hotNew: BlockMask, cold: BlockMask)?

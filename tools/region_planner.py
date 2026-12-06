@@ -12,7 +12,8 @@ Semantics, exactly:
       hotNew = changed ∩ owner == region ∩ popcount(history) >= hotMin   (history after the shift)
       cold   = changed − sticky − hotNew
   decide(sticky, hotNew, hotNewBytes, cold, coldBytes):
-      hotIsVideo = hotNew nonempty and hotNewBytes > videoBytesPerBlock * |hotNew|
+      hotIsVideo = hotNew nonempty and (hotNewBytes > videoBytesPerBlock * |hotNew|
+                                         or |hotNew| > hotBlocksMax)
       video    = sticky ∪ (hotNew if hotIsVideo else ∅)
       lossless = cold ∪ (∅ if hotIsVideo else hotNew)
       losslessBytes = coldBytes + (0 if hotIsVideo else hotNewBytes)
@@ -22,6 +23,9 @@ Semantics, exactly:
   reset(): owner = region, history = 0, lastChangeUs = 0 for every block
 
 videoBytesPerBlock = None means "never video by classification" (stage 1A); in Swift Int.max.
+hotBlocksMax caps the tablet's cost: a hot set larger than this many blocks goes video however well
+it compresses (a full-canvas animation compresses to ~30 B/block but costs the tablet a full-frame
+decode and texture upload per frame). None means no cap.
 """
 
 REGION = "region"
@@ -30,12 +34,13 @@ VIDEO = "video"
 
 class RegionPlanner:
     def __init__(self, blocks_x, blocks_y, hot_min=5, settle_us=100_000, budget_bytes=262_144,
-                 video_bytes_per_block=2048):
+                 video_bytes_per_block=2048, hot_blocks_max=None):
         self.n = blocks_x * blocks_y
         self.hot_min = hot_min
         self.settle_us = settle_us
         self.budget_bytes = budget_bytes
         self.video_bytes_per_block = video_bytes_per_block
+        self.hot_blocks_max = hot_blocks_max
         self.reset()
 
     def reset(self):
@@ -57,7 +62,9 @@ class RegionPlanner:
 
     def decide(self, sticky, hot, hot_bytes, cold, cold_bytes):
         vbb = self.video_bytes_per_block
-        hot_is_video = bool(hot) and vbb is not None and hot_bytes > vbb * len(hot)
+        hmax = self.hot_blocks_max
+        hot_is_video = bool(hot) and ((vbb is not None and hot_bytes > vbb * len(hot))
+                                      or (hmax is not None and len(hot) > hmax))
         video = set(sticky) | (set(hot) if hot_is_video else set())
         lossless = set(cold) | (set() if hot_is_video else set(hot))
         lossless_bytes = cold_bytes + (0 if hot_is_video else hot_bytes)

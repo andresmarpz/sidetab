@@ -1177,17 +1177,18 @@ final class Session {
         lastPolicyRep = nil
         lastPolicyRung = nil
         if regionsActive {
+            let blocksX = (hello.widthPx + RegionWire.blockSize - 1) / RegionWire.blockSize
+            let blocksY = (hello.heightPx + RegionWire.blockSize - 1) / RegionWire.blockSize
+            // 40% of the canvas: a window drag is ~25% hot (232 of 950 blocks at 2400x1600);
+            // full-screen video is ~95% and drops the tablet to 33 fps when sent lossless.
             let config = RegionPlannerConfig(
                 hotMin: 5,
                 settleUs: client.isLoopback ? 100_000 : 200_000,
                 budgetBytes: client.isLoopback ? 262_144 : 65_536,
-                videoBytesPerBlock: Self.regionVideoBytesPerBlock
+                videoBytesPerBlock: Self.regionVideoBytesPerBlock,
+                hotBlocksMax: blocksX * blocksY * 2 / 5
             )
-            regionPlanner = RegionPlanner(
-                blocksX: (hello.widthPx + RegionWire.blockSize - 1) / RegionWire.blockSize,
-                blocksY: (hello.heightPx + RegionWire.blockSize - 1) / RegionWire.blockSize,
-                config: config
-            )
+            regionPlanner = RegionPlanner(blocksX: blocksX, blocksY: blocksY, config: config)
             policy = nil
             contentProbe = nil
         } else if let plan = hybridPlan {

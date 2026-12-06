@@ -1,6 +1,8 @@
 # Spec 01: lossless region path for UI ("regions")
 
-Status: ready for implementation. Owner of the design: architecture review
+Status: stage 1A landed on branch `regions` and measured on the tablet (2026-12-06,
+`research/results/stage1a-device.md`): it beats regions-off on every workload once the hot-area
+cap (`hotBlocksMax`, below) was added. Was: ready for implementation. Owner of the design: architecture review
 ([architecture-review.md](../architecture-review.md), §2.1–2.2, recommendation 1).
 Implementer: DeepSeek, one stage per branch, in the order of §10.
 
@@ -305,6 +307,7 @@ struct RegionPlannerConfig {
     var settleUs: Int64             // 100_000 USB, 200_000 Wi-Fi
     var budgetBytes: Int            // 262_144 USB, 65_536 Wi-Fi (compressed bytes per update)
     var videoBytesPerBlock = 2048   // a hot group compressing worse than this is video-like
+    var hotBlocksMax: Int?          // 40% of the canvas's blocks; a larger hot set is video (tablet cost)
 }
 enum Owner { case region, video }
 final class RegionPlanner {
@@ -336,13 +339,19 @@ For changed blocks it sets `lastChangeUs = nowUs`.
 **`decide`:**
 
 ```
-hotIsVideo = hotNew nonEmpty && hotNewBytes > videoBytesPerBlock * count(hotNew)
+hotIsVideo = hotNew nonEmpty && (hotNewBytes > videoBytesPerBlock * count(hotNew)
+                                 || count(hotNew) > hotBlocksMax)
 video    = sticky ∪ (hotIsVideo ? hotNew : ∅)
 lossless = cold ∪ (hotIsVideo ? ∅ : hotNew)
 if bytes(lossless) > budgetBytes { video = video ∪ lossless; lossless = ∅ }
 ```
 
 where `bytes(lossless) = coldBytes + (hotIsVideo ? 0 : hotNewBytes)`.
+
+`hotBlocksMax` bounds the tablet's work, not the wire's. Full-screen video packs to about
+30 B/block, so neither byte test fires. Lossless, though, it costs the Adreno 613 a full-canvas
+decode (about 8 ms) plus an upload (about 9 ms) per frame, and capped it at 33 fps. A window
+drag is hot on about 25% of the blocks; full-screen video on about 95%.
 
 **`commit`:** owner = region for lossless, video for video.
 
@@ -728,8 +737,8 @@ Each stage is one branch, merged only after its acceptance is met on USB with th
 Scope:
 
 - all of §2–§8, but with the planner's video classification disabled:
-  `videoBytesPerBlock = Int.max`, and `sticky` stays empty, so video only happens on budget
-  overflow;
+  `videoBytesPerBlock = Int.max`, so video only happens on budget overflow or a hot set
+  above `hotBlocksMax` (added after the device run; sticky owners follow from either);
 - the prime and the video rung path still work.
 
 Acceptance:

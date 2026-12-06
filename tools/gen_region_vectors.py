@@ -210,7 +210,7 @@ def invalid_vectors():
 def planner_case(name, config, script, expect_checks=None):
     """script: list of ops. observe/decide/settleDue get 'expect' filled from the reference."""
     p = RegionPlanner(config["blocksX"], config["blocksY"], config["hotMin"], config["settleUs"],
-                      config["budgetBytes"], config["videoBytesPerBlock"])
+                      config["budgetBytes"], config["videoBytesPerBlock"], config["hotBlocksMax"])
     steps = []
     last = None
     for op in script:
@@ -251,9 +251,9 @@ def frame(changed, now, hot_bytes, cold_bytes):
             {"op": "commitDecided"}]
 
 
-def cfg(vbb=2048, budget=262_144, settle=100_000):
+def cfg(vbb=2048, budget=262_144, settle=100_000, hot_max=None):
     return {"blocksX": 6, "blocksY": 4, "hotMin": 5, "settleUs": settle, "budgetBytes": budget,
-            "videoBytesPerBlock": vbb}
+            "videoBytesPerBlock": vbb, "hotBlocksMax": hot_max}
 
 
 def planner_vectors():
@@ -372,6 +372,28 @@ def planner_vectors():
         script += frame([0, 1], f * P, 2 * 8000 if f == 4 else 0, 0 if f == 4 else 2 * 8000)
     script += frame([0, 1, 2, 23], 5 * P, 0, 900)
     cases.append(planner_case("sticky and cold on the same frame", cfg(), script))
+
+    # Hot-area cap: the whole canvas animates but compresses to almost nothing (full-screen
+    # video under stage 1A). Cold frames go lossless; once hot, 24 > hotBlocksMax=10 sends the
+    # set to video despite the tiny byte count. A hot set of exactly 10 stays lossless.
+    every = list(range(24))
+    script = []
+    for f in range(6):
+        script += frame(every, f * P, 24 * 30 if f >= 4 else 0, 0 if f >= 4 else 24 * 30)
+    ten = list(range(10))
+    script += [{"op": "reset"}]
+    for f in range(5):
+        script += frame(ten, (6 + f) * P, 10 * 30 if f == 4 else 0, 0 if f == 4 else 10 * 30)
+
+    def check_hot_max(steps):
+        decides = [s for s in steps if s["op"] == "decide"]
+        for d in decides[:4]:
+            assert d["expect"]["video"] == [], d
+        assert decides[4]["expect"] == {"lossless": [], "video": every}, decides[4]
+        assert decides[5]["expect"]["video"] == every, decides[5]
+        assert decides[10]["expect"] == {"lossless": ten, "video": []}, decides[10]
+    cases.append(planner_case("hot-area cap sends a large hot set to video",
+                              cfg(vbb=None, hot_max=10), script, check_hot_max))
     return cases
 
 

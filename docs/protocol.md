@@ -94,6 +94,7 @@ Gesture semantics, recognized on the tablet:
 | `0x8B` | CURSOR_SHAPE | The pointer image, for clients that draw the cursor; see "Client-side cursor" |
 | `0x8C` | CURSOR_POS | Where the pointer is, for clients that draw the cursor; see "Client-side cursor" |
 | `0x8D` | SCALED_FRAME | One frame of a scaled rung in a hybrid stream; see "Hybrid motion stream" |
+| `0x8E` | REGION | Exact pixels for block-aligned rectangles; see "Lossless regions" |
 
 CONFIG JSON:
 
@@ -240,13 +241,67 @@ u32 decodeUs   max queue→output across the pts's units, µs, saturating
 
 - Hosts read the first 8 bytes as before, and the stats when `count >= 16`.
 
-**KEYFRAME_REQUEST `0x05`:** the payload is an optional 1-byte target. Bit 0 = N (the native stream), bit 1 = scaled; an empty payload means both, the old meaning.
+**KEYFRAME_REQUEST `0x05`:** the payload is an optional 1-byte target. Bit 0 = N (the native stream), bit 1 = scaled, bit 2 = regions; an empty payload means bits 0|1, the old meaning.
 
 - N targeted: as today; only an N keyframe set (or untiled N keyframe) answers it.
 - Scaled targeted: the next scaled frame is an IDR. When the scaled picture is what the tablet shows and nothing new is being captured, the host answers at once with an IDR of the last captured frame.
 - The 0.4 s cooldown applies per target. The tablet's 500 ms retry names only the streams whose decoders are waiting.
 
 **PRESENTED `0x09`:** `flags` bit 5 = scaled frame, and `tilesExpected` is 1 for a scaled frame.
+
+### Lossless regions (exact UI pixels over the video)
+
+Lossless stills settle a region only after it has been quiet for 200 ms. Regions take the same idea and make it the primary path for UI: the host finds the changed 64 px blocks, packs their exact RGB pixels, compresses them, and sends one REGION per change. The tablet draws them with `glTexSubImage2D` into the still layer it already has, so text and edges are exact while the video stream keeps showing through everywhere else.
+
+**HELLO `regions`** (tablet → host), an optional key:
+
+```json
+"regions":{"codecs":["zstd","lz4","raw"],"maxRawBytes":11520000}
+```
+
+- The tablet sends it only when all of these hold: it offers `hybrid`; its native decoder library loaded; the `regionsDisabled` pref is false; the debug extra `--ez regions false` is absent.
+- `codecs` is the decoders it supports, in preference order. `maxRawBytes` is `widthPx * heightPx * 3`.
+- The host runs regions for a session only when it got this key with a codec it implements, a hybrid plan exists, `lossless` and the control setting `regions` are true, Metal is available, and the engine option `--no-regions` is absent.
+
+**CONFIG `regions`** (host → tablet), an optional key, present only while the host runs regions:
+
+```json
+{"protocol":3,"codec":"h264","widthPx":2400,"heightPx":1600,"fps":60,"host":"...","tilesX":1,"tilesY":1,"acks":true,
+ "hybrid":{"native":false,"scaled":[...]},"regions":{"codec":"zstd"}}
+```
+
+- `codec` is one of `raw`, `zstd`, `lz4`: the first entry of the tablet's list that the host implements.
+- While regions run there is no native stream: `hybrid.native` is false, `tilesX` and `tilesY` are 1, and no TILE or FRAME is sent. The `hybrid.scaled` list is unchanged, and `acks` is true.
+- A tablet that gets `regions` when it did not offer it, or a codec it did not list, closes the connection like any other CONFIG validation failure.
+
+**REGION `0x8E`** (host → tablet):
+
+```
+u64 ptsMicros          same clock and monotonic sequence as video pts
+u8  flags              bit 0 = refresh (every block of the canvas is in this message), bits 1-7 = 0
+u8  codec              0 = raw, 1 = zstd, 2 = lz4 (LZ4 block format, no frame header)
+u16 rectCount          1..2048
+rectCount x { u16 x, u16 y, u16 w, u16 h }
+u16 chunkCount         1..64
+chunkCount x { u32 rawLen, u32 compLen }
+u8[] data              the chunks' compressed bytes, concatenated in order
+```
+
+- The header is `12 + 8*rectCount + 2 + 8*chunkCount` bytes; all integers are big-endian.
+- Rects use the same 64 px grid as STILL and DIRTY: `x` and `y` are multiples of 64; `w` and `h` are too unless the rect ends at the canvas edge. They are inside the canvas and pairwise non-overlapping. Order is free and only defines the pixel order.
+- The chunks' decompressed bytes are the pixels of every rect in order, three bytes per pixel, R, G, B, row-major. `Σ rawLen == Σ w*h*3` and `Σ compLen == data.length`. Each chunk is independent (one complete zstd frame, one LZ4 block, or raw); chunk boundaries are arbitrary byte offsets. A chunk may decompress to at most 1 MiB.
+- The tablet rejects a REGION whose header, rects, chunk table or lengths break these rules, or whose `Σ rawLen` exceeds its `maxRawBytes`. It logs `ignored REGION: <reason>`, sends KEYFRAME_REQUEST with bit 2 and keeps the connection. A chunk that fails to decompress, or decompresses to a length other than `rawLen`, is rejected the same way.
+- REGION, SCALED_FRAME and DIRTY share one ordered queue, and pts are strictly increasing across REGION and SCALED_FRAME. When one capture produces both, the REGION carries pts P and the video frame P+1. No DIRTY precedes a REGION: a REGION settles its blocks at once, in arrival order.
+
+**Tablet side.** REGIONs share the still sequence queue with STILLs. The native library (`android/regions-rs`) decompresses into a pooled direct RGBA buffer off the draw thread, then each rect is uploaded with `glTexSubImage2D` into the still texture and its blocks settle immediately (no fade). A refresh REGION settles every block, so the first one after CONFIG shows a correct picture even before any video frame arrives.
+
+**PRESENTED_ACK `0x0A`:** after the swap that first shows a REGION, the tablet sends the 16-byte hybrid ACK with the REGION pts, `tabletUs = swap − first byte received` and `decodeUs = decompress + RGBA expand`. The host counts unacknowledged REGIONs with scaled frames toward its 3-frame limit.
+
+**KEYFRAME_REQUEST `0x05`:** target bit 2 = regions. The host answers with a full refresh REGION (flags bit 0) built from the latest capture, with the usual 0.4 s cooldown per target. The tablet sends it after rejecting a REGION or when its buffer pool or decode fails. An empty payload still means bits 0|1 only and does not request a region refresh.
+
+**PRESENTED `0x09`:** `flags` bit 6 = region update; `tilesExpected` is 1 and `presentHoldUs` is upload plus draw until the swap.
+
+**Control protocol.** `configure` gets `"regions": bool` (default true). A change rebuilds the pipeline, like `dynamicResolution`. The engine option `--no-regions` forces it off for the run. With regions on, the effective settings are: `lossless` true, `idleRefresh` ignored, stills disabled, and `dynamicResolution` forced on (regions do not run without a video rung).
 
 ### Client-side cursor (optional)
 
@@ -298,7 +353,8 @@ u32 presentHoldUs      microseconds from first tile decoded to releaseOutputBuff
 u32 tabletDropped      cumulative decoder drops
 u32 tabletIncomplete   cumulative incomplete sets in TilePresenter
 u8  flags              bit 0 = incomplete set, bit 1 = keyframe, bit 2 = clock-sync reply, bit 3 = late drop,
-                       bit 4 = client-side cursor draw (see "Client-side cursor"), bit 5 = scaled frame
+                       bit 4 = client-side cursor draw (see "Client-side cursor"), bit 5 = scaled frame,
+                       bit 6 = region update
 u8  tilesPresented     number of tiles released to Surface for this set
 u8  tilesExpected      popcount(tileMask) for this set (1 when untiled or scaled)
 u8  inFlight           total in-flight frames across decoders (clamped to 255)
@@ -326,7 +382,7 @@ If stdin reaches EOF, the engine shuts down cleanly: it removes the display, clo
 ### Commands (app -> engine)
 
 ```json
-{"cmd":"configure","scale":2.0,"fps":60,"bitrateMbps":50,"position":"auto","prefer":"sharpness","idleRefresh":true,"lossless":true,"dynamicResolution":true}
+{"cmd":"configure","scale":2.0,"fps":60,"bitrateMbps":50,"position":"auto","prefer":"sharpness","idleRefresh":true,"lossless":true,"dynamicResolution":true,"regions":true}
 {"cmd":"disconnect"}
 {"cmd":"quit"}
 ```
@@ -344,6 +400,7 @@ If stdin reaches EOF, the engine shuts down cleanly: it removes the display, clo
 - `idleRefresh`: bool, default true. Turns the idle high-quality keyframe on or off.
 - `lossless`: bool, default true. Turns lossless stills on or off (see "Lossless stills").
 - `dynamicResolution`: bool, default true. Turns the hybrid scaled stream on or off. A change rebuilds the pipeline, like `prefer`. The engine option `--no-dynamic-resolution` turns it off for a whole run.
+- `regions`: bool, default true. Turns the lossless region layer on or off (see "Lossless regions"). A change rebuilds the pipeline. The engine option `--no-regions` turns it off for a whole run.
 - `position` is one of:
   - `"auto"`: leave the placement to macOS, which remembers it per display serial number. This is the default.
   - `"left"`: put the display to the left of the leftmost display, top-aligned with the main display.
@@ -351,7 +408,7 @@ If stdin reaches EOF, the engine shuts down cleanly: it removes the display, clo
 - `disconnect` sends BYE `{"reason":"disconnected by host"}` to the current client.
 - `quit` shuts down cleanly and exits 0.
 
-Defaults are used until the first `configure` arrives: scale 2.0, fps 60, bitrate 50 Mbps, position auto, prefer sharpness, idleRefresh true, lossless true, dynamicResolution true.
+Defaults are used until the first `configure` arrives: scale 2.0, fps 60, bitrate 50 Mbps, position auto, prefer sharpness, idleRefresh true, lossless true, dynamicResolution true, regions true.
 
 ### Events (engine -> app)
 

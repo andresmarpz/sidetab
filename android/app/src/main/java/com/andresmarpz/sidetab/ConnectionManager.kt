@@ -56,6 +56,12 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         /** Called on the reader thread. */
         fun onDirty(dirty: DirtyUpdate)
 
+        /** Called on the reader thread: the pointer image (PNG), hotspot in image pixels. */
+        fun onCursorShape(hotspotX: Int, hotspotY: Int, png: ByteArray)
+
+        /** Called on the reader thread: pointer position, normalized in the picture. */
+        fun onCursorPosition(visible: Boolean, x: Float, y: Float, sampleUs: Long)
+
         /** Called on the main thread: show the numeric-comparison dialog. */
         fun onPairPrompt(prompt: PairPrompt)
 
@@ -231,6 +237,11 @@ class ConnectionManager(context: Context, private val listener: Listener) {
 
     fun send(message: Protocol.Message) {
         activeSession?.offer(message)
+    }
+
+    fun sendCursorShown(sampleUs: Long, tabletUs: Long) {
+        val session = activeSession ?: return
+        if (session.telemetryEnabled) session.offer(Protocol.cursorShown(sampleUs, tabletUs))
     }
 
     fun sendPresented(report: PresentReport) {
@@ -1259,6 +1270,21 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                         null
                     }
                     if (dirty != null) listener.onDirty(dirty)
+                }
+                Protocol.CURSOR_SHAPE -> {
+                    if (!active || size < 5) return
+                    val hotX = ((payload[0].toInt() and 0xFF) shl 8) or (payload[1].toInt() and 0xFF)
+                    val hotY = ((payload[2].toInt() and 0xFF) shl 8) or (payload[3].toInt() and 0xFF)
+                    listener.onCursorShape(hotX, hotY, payload.copyOfRange(4, size))
+                }
+                Protocol.CURSOR_POS -> {
+                    if (!active || size < 17) return
+                    val buffer = java.nio.ByteBuffer.wrap(payload, 0, size)
+                    val visible = (buffer.get().toInt() and 0x01) != 0
+                    val x = buffer.float
+                    val y = buffer.float
+                    val sampleUs = buffer.long
+                    if (x.isFinite() && y.isFinite()) listener.onCursorPosition(visible, x, y, sampleUs)
                 }
                 Protocol.HOST_PONG -> {
                     if (size >= 8) {

@@ -31,6 +31,8 @@ object Protocol {
     const val HOST_PING = 0x88
     const val DEACTIVATED = 0x89
     const val TELEMETRY = 0x8A
+    const val CURSOR_SHAPE = 0x8B
+    const val CURSOR_POS = 0x8C
     const val HOST_HELLO = 0x90
     const val PAIR_RESULT = 0x91
 
@@ -38,6 +40,7 @@ object Protocol {
     const val PRESENTED_FLAG_KEYFRAME = 0x02
     const val PRESENTED_FLAG_CLOCK_SYNC = 0x04
     const val PRESENTED_FLAG_LATE = 0x08
+    const val PRESENTED_FLAG_CURSOR = 0x10
 
     const val PHASE_DOWN = 0
     const val PHASE_MOVE = 1
@@ -151,6 +154,7 @@ object Protocol {
             json.append(']')
         }
         json.append(",\"stills\":[\"png\"]")
+        json.append(",\"cursor\":[\"png\"]")
         json.append('}')
         return Message(HELLO, json.toString().toByteArray(Charsets.UTF_8))
     }
@@ -237,6 +241,18 @@ object Protocol {
         it.putInt(0)
         it.putInt(0)
         it.put(PRESENTED_FLAG_CLOCK_SYNC.toByte())
+        it.put(0)
+        it.put(0)
+        it.put(0)
+    }
+
+    /** A client-side cursor draw, for latency telemetry (PRESENTED with the cursor flag). */
+    fun cursorShown(sampleUs: Long, tabletUs: Long): Message = frame(PRESENTED, 52) {
+        it.putLong(sampleUs)
+        it.putLong(tabletUs)
+        it.putLong(0L)
+        repeat(6) { _ -> it.putInt(0) }
+        it.put(PRESENTED_FLAG_CURSOR.toByte())
         it.put(0)
         it.put(0)
         it.put(0)

@@ -247,6 +247,8 @@ struct PresentedReport {
     var isKeyframe: Bool { (flags & 0x02) != 0 }
     var isClockSync: Bool { (flags & 0x04) != 0 }
     var isLateDrop: Bool { (flags & 0x08) != 0 }
+    /// A client-side cursor draw: ptsMicros is the CURSOR_POS sample time, tabletPresentUs the draw.
+    var isCursorDraw: Bool { (flags & 0x10) != 0 }
 
     static func parse(_ data: Data) -> PresentedReport? {
         guard data.count >= 52 else { return nil }

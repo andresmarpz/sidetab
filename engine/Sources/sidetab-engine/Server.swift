@@ -25,6 +25,8 @@ enum Wire {
     static let hostPing: UInt8 = 0x88
     static let deactivated: UInt8 = 0x89
     static let telemetry: UInt8 = 0x8A
+    static let cursorShape: UInt8 = 0x8B
+    static let cursorPosition: UInt8 = 0x8C
     static let hostHello: UInt8 = 0x90
     static let pairResult: UInt8 = 0x91
 }

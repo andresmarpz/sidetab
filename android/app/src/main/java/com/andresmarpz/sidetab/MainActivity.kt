@@ -43,6 +43,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     private lateinit var videoLayer: FrameLayout
     private lateinit var inputView: View
     private lateinit var stillOverlay: StillOverlay
+    private lateinit var cursorOverlay: CursorOverlay
     private lateinit var statusPanel: LinearLayout
     private lateinit var statusTitle: TextView
     private lateinit var statusDetail: TextView
@@ -554,6 +555,14 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 FrameLayout.LayoutParams.MATCH_PARENT,
             ),
         )
+        videoLayer.addView(
+            cursorOverlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START,
+            ),
+        )
     }
 
     // --- video layout ---
@@ -696,6 +705,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         val previous = lastConfig
         lastConfig = config
         stillOverlay.setPicture(config.widthPx, config.heightPx)
+        cursorOverlay.setPicture(config.widthPx)
         touch?.setVideoSize(config.widthPx, config.heightPx)
         if (rebuild) {
             releasePipeline()
@@ -719,6 +729,14 @@ class MainActivity : Activity(), ConnectionManager.Listener {
 
     override fun onDirty(dirty: DirtyUpdate) {
         stillOverlay.submitDirty(dirty)
+    }
+
+    override fun onCursorShape(hotspotX: Int, hotspotY: Int, png: ByteArray) {
+        cursorOverlay.submitShape(hotspotX, hotspotY, png)
+    }
+
+    override fun onCursorPosition(visible: Boolean, x: Float, y: Float, sampleUs: Long) {
+        cursorOverlay.submitPosition(visible, x, y, sampleUs)
     }
 
     override fun onPairPrompt(prompt: PairPrompt) {
@@ -921,6 +939,16 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        cursorOverlay = CursorOverlay(this)
+        cursorOverlay.onShown = { sampleUs, tabletUs -> manager?.sendCursorShown(sampleUs, tabletUs) }
+        videoLayer.addView(
+            cursorOverlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START,
             ),
         )
 

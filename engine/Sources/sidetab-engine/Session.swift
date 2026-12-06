@@ -33,6 +33,8 @@ struct Hello {
     let decoder: String?
     let modes: [StreamMode]
     let supportsPngStills: Bool
+    /// The tablet draws the pointer itself from CURSOR_SHAPE / CURSOR_POS.
+    let supportsCursor: Bool
     let active: Bool
 
     private static let maxDimension = 16_384
@@ -100,6 +102,7 @@ struct Hello {
         }
 
         let stills = (object["stills"] as? [String]) ?? []
+        let cursor = (object["cursor"] as? [String]) ?? []
 
         return Hello(
             device: device,
@@ -110,6 +113,7 @@ struct Hello {
             decoder: decoder,
             modes: modes,
             supportsPngStills: stills.contains("png"),
+            supportsCursor: cursor.contains("png"),
             active: active
         )
     }
@@ -174,6 +178,7 @@ final class Session {
     private var settings: Settings
     private var display: VirtualDisplay?
     private var capture: Capture?
+    private var cursorTracker: CursorTracker?
     private var encoder: Encoder?
     private var tileEncoders: [Encoder] = []
     private var cutter: TileCutter?
@@ -313,7 +318,9 @@ final class Session {
         if let telemetry {
             client.onPresented = { data, hostRecvUs in
                 guard telemetry.isActive, let report = PresentedReport.parse(data) else { return }
-                if report.isClockSync {
+                if report.isCursorDraw {
+                    telemetry.emitLine("{\"t\":\"curp\",\"sampleUs\":\(report.ptsMicros),\"tabDrawUs\":\(report.tabletPresentUs),\"ackRecvUs\":\(hostRecvUs)}")
+                } else if report.isClockSync {
                     let rttUs = hostRecvUs >= report.ptsMicros ? (hostRecvUs - report.ptsMicros) : 0
                     telemetry.emitLine(
                         "{\"t\":\"sync\",\"hostSendUs\":\(report.ptsMicros),\"tabletUs\":\(report.tabletPresentUs),\"hostRecvUs\":\(hostRecvUs),\"rttUs\":\(rttUs)}"
@@ -442,6 +449,7 @@ final class Session {
                 )
                 self.pointerDown = updated.isDown
                 self.lastPointerPoint = updated.lastPoint
+                self.cursorTracker?.nudge()
             }
         case Wire.scroll:
             guard payload.count >= 8 else { return }
@@ -542,6 +550,8 @@ final class Session {
         releasePointerAndDisableInput()
         capture?.stopAndWait()
         capture = nil
+        cursorTracker?.stop()
+        cursorTracker = nil
         encodeCancelFlag.cancel()
         untiledEncodeQueue.sync {}
         tileEncodeQueues.forEach { $0.sync {} }
@@ -782,8 +792,18 @@ final class Session {
             displayID: display.displayID,
             width: streamMode.widthPx,
             height: streamMode.heightPx,
-            fps: streamFps
+            fps: streamFps,
+            showsCursor: !hello.supportsCursor
         )
+        if hello.supportsCursor {
+            cursorTracker?.stop()
+            let client = self.client
+            let tracker = CursorTracker(displayID: display.displayID, streamWidth: streamMode.widthPx) { type, payload in
+                client.send(type: type, payload: payload)
+            }
+            cursorTracker = tracker
+            tracker.start()
+        }
         let generation = pipelineGeneration
         capture.onFrame = { [weak self, weak capture] buffer, pts, dirty, displayUs in
             guard let self, let capture else { return }
@@ -873,6 +893,8 @@ final class Session {
         releasePointerAndDisableInput()
         capture?.stopAndWait()
         capture = nil
+        cursorTracker?.stop()
+        cursorTracker = nil
         encodeCancelFlag.cancel()
         untiledEncodeQueue.sync {}
         tileEncodeQueues.forEach { $0.sync {} }
@@ -1484,6 +1506,8 @@ final class Session {
         clearLatestFrame()
         capture?.stopAndWait()
         capture = nil
+        cursorTracker?.stop()
+        cursorTracker = nil
         pendingSets.removeAll()
         pendingDirtyMask = 0
         deferredFramePending = false

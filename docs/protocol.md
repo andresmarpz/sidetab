@@ -90,6 +90,8 @@ Gesture semantics, recognized on the tablet:
 | `0x87` | BYE | JSON `{"reason":"..."}`. The host closes the connection right after it. |
 | `0x88` | PING | `u64 hostTimeMicros`. The tablet answers with PONG `0x07`. |
 | `0x8A` | TELEMETRY | Optional telemetry control (`u8 mode`, optional `u64 hostTimeMicros`; see "Latency telemetry"). Clients that do not know it ignore it. |
+| `0x8B` | CURSOR_SHAPE | The pointer image, for clients that draw the cursor; see "Client-side cursor" |
+| `0x8C` | CURSOR_POS | Where the pointer is, for clients that draw the cursor; see "Client-side cursor" |
 
 CONFIG JSON:
 
@@ -178,6 +180,30 @@ u8[] image bytes, exactly w x h pixels
 - CONFIG clears the whole overlay.
 - Draw at exactly 1:1: no scaling, no bitmap filtering, origin at the screen's top-left. The overlay must not take touches.
 
+### Client-side cursor (optional)
+
+With the pointer baked into the video, every pointer move costs a capture, an encode, the wire and a decode before it shows (~85 ms to the tablet's glass on the TCL TAB A1 Plus). A client that draws the pointer itself gets it after one network hop instead (~35 ms to glass, ~5 ms to the tablet's draw).
+
+- The tablet opts in with HELLO `"cursor":["png"]`. Without it the host keeps the pointer in the video and never sends CURSOR_SHAPE or CURSOR_POS. Hosts that don't implement it (the Windows engine today) ignore the field, so the client must still show the pointer from the video.
+- When the client opted in, the host captures video **and stills** without the pointer.
+
+**CURSOR_SHAPE `0x8B`** (host → client), sent when streaming starts and whenever the pointer image changes:
+
+```
+u16 hotspotX, u16 hotspotY   the click point inside the image, in image pixels
+PNG bytes                    the pointer image, RGBA, in stream pixels (so it is drawn 1:1 at the picture's scale)
+```
+
+**CURSOR_POS `0x8C`** (host → client, 17 bytes), sent as soon as the pointer moves (the host polls every few ms and also right after injecting tablet input):
+
+```
+u8  flags              bit 0 = visible (the pointer is on this display)
+f32 x, f32 y           position normalized to 0.0..1.0 in the picture, like POINTER
+u64 hostTimeMicros     when the host sampled it (for latency telemetry)
+```
+
+**Tablet side.** Draw the image with its hotspot at (x, y), above the video and the stills overlay, without taking touches; hide it while `visible` is 0. Only the newest position matters. When telemetry is enabled, the client reports each position it shows with a PRESENTED whose `flags` bit 4 is set: `ptsMicros` = the CURSOR_POS `hostTimeMicros`, `tabletPresentUs` = when the position was applied, other fields 0.
+
 ### Latency telemetry (optional, benchmarking/diagnostics)
 
 Both messages are optional and safely ignored by peers that do not implement them. When inactive, no telemetry messages are sent.
@@ -203,7 +229,8 @@ u32 decodeUs           max microseconds from queueInputBuffer to dequeueOutputBu
 u32 presentHoldUs      microseconds from first tile decoded to releaseOutputBuffer in TilePresenter
 u32 tabletDropped      cumulative decoder drops
 u32 tabletIncomplete   cumulative incomplete sets in TilePresenter
-u8  flags              bit 0 = incomplete set, bit 1 = keyframe, bit 2 = clock-sync reply, bit 3 = late drop
+u8  flags              bit 0 = incomplete set, bit 1 = keyframe, bit 2 = clock-sync reply, bit 3 = late drop,
+                       bit 4 = client-side cursor draw (see "Client-side cursor")
 u8  tilesPresented     number of tiles released to Surface for this set
 u8  tilesExpected      popcount(tileMask) for this set (1 when untiled)
 u8  inFlight           total in-flight frames across decoders (clamped to 255)

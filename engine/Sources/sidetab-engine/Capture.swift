@@ -48,12 +48,15 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stopWaiters: [OnceSignal] = []
     private var deadline = Date()
     private var lastCursorPoint: CGPoint?
+    /// False when the tablet draws the cursor itself: it is left out of video and stills.
+    private let showsCursor: Bool
 
-    init(displayID: CGDirectDisplayID, width: Int, height: Int, fps: Int) {
+    init(displayID: CGDirectDisplayID, width: Int, height: Int, fps: Int, showsCursor: Bool = true) {
         self.displayID = displayID
         self.width = width
         self.height = height
         self.fps = fps
+        self.showsCursor = showsCursor
     }
 
     func start() {
@@ -133,7 +136,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             configuration.width = self.width
             configuration.height = self.height
             configuration.pixelFormat = kCVPixelFormatType_32BGRA
-            configuration.showsCursor = true
+            configuration.showsCursor = self.showsCursor
             configuration.scalesToFit = true
             configuration.colorSpaceName = CGColorSpace.sRGB
             configuration.captureResolution = .best
@@ -151,7 +154,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         configuration.height = height
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        configuration.showsCursor = true
+        configuration.showsCursor = self.showsCursor
         configuration.queueDepth = 5
         configuration.scalesToFit = true
         configuration.colorSpaceName = CGColorSpace.sRGB
@@ -215,8 +218,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
                 CGRect(x: $0.origin.x * sx, y: $0.origin.y * sy, width: $0.width * sx, height: $0.height * sy)
             }
         }
-        let cursor = cursorStreamPoint(attachments: first)
-        if !dirty.isEmpty, cursor != lastCursorPoint {
+        let cursor = showsCursor ? cursorStreamPoint(attachments: first) : nil
+        if showsCursor, !dirty.isEmpty, cursor != lastCursorPoint {
             if let previous = lastCursorPoint, !dirty.contains(where: { $0.contains(previous) }) {
                 dirty.append(Capture.cursorRect(around: previous))
             }

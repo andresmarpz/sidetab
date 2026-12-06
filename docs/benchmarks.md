@@ -75,6 +75,17 @@ Step 6a notes: the USB wire tail was not adb's speed or the tablet's load. Durin
 
 Step 6b notes: the 10 s safety refresh used to re-send all four tiles as keyframes in one set (up to 420-550 KB, the Wi-Fi stall in key finding 6). Now each tile is refreshed on its own once it is 10 s old, at most one tile every 2.5 s, so a refresh set is one keyframe tile plus whatever else is dirty. The biggest set in a minute of drag fell from 421 to 172 KB; on USB the latency is unchanged, as expected, since 420 KB is ~12 ms of USB bandwidth. Recovery keyframes (drops, decoder resets, the tablet's requests) and the idle refresh still send the whole picture.
 
+#### Pointer latency (step 7, `-w cursor`, USB, panel 120 Hz)
+
+Probe: the bench posts a mouse move every 16.7 ms over a static backdrop and joins each one to the first picture that shows it. With the cursor in the video, that's the first captured frame whose display time is after the move, to its present fence. With the client-side cursor, it's the first CURSOR_POS sampled after the move, to the tablet applying it and to the activity window's present fence.
+
+| Step / Commit | Move -> tablet present/draw p50 / p95 / p99 (ms) | Move -> scan-out p50 / p95 / p99 / max (ms) |
+| --- | --- | --- |
+| Before: cursor baked into the video | 65.5 / 81.1 / 85.8 | 83.7 / 100.0 / 101.7 / 110.5 |
+| Step 7: client-side cursor (CURSOR_SHAPE / CURSOR_POS) | 5.4 / 8.8 / 11.2 | 35.8 / 44.4 / 45.4 / 60.1 |
+
+Step 7 notes: the host leaves the pointer out of the video and stills, polls its position every 4 ms (and right after injected touches), and sends CURSOR_POS when it moves; CURSOR_SHAPE carries the image (re-rendered at stream scale, compared by pixels every 50 ms). The tablet moves a small view's translation, so a move redraws nothing but the window's composition. What's left after the draw (~30 ms) is the ordinary window path: UI thread -> RenderThread -> SurfaceFlinger at 120 Hz (app 11.7 + SF 12.3 ms durations). Drawing the cursor in the GL compositor instead (swap -> scan-out ~16 ms) would take ~10-15 ms more off; not done yet. Capturing without the cursor doesn't make pointer-only motion free: ScreenCaptureKit reports the whole virtual display dirty on every pointer move, with or without the cursor, so ~58 identical 2 KB sets per second are still encoded and decoded. The parked exact frame diff would skip them; it no longer affects pointer latency.
+
 #### Wi-Fi (5 GHz LAN, `--ez usb false`)
 
 | Step / Commit | Transport & Workload | FPS | E2E p50 / p95 / p99 / max (ms) | Glass p50 / p95 / p99 / max (ms) | Wire p50 / p95 / p99 | Decode p50 / p95 | Hold p50 / p95 | RTT p50 / p95 | Inc |

@@ -65,6 +65,17 @@ Step 3a notes: latency-neutral, as expected; it removes the hazard of SurfaceFli
 
 Step 3b notes: the decoders now render into four SurfaceTextures, and a compose thread draws them 1:1 into one RGBX SurfaceView sized to the picture, then swaps (`eglSwapInterval 0`, presentation time = now). SurfaceFlinger gets one layer, which the system pre-rotates: SDM shows it as a device layer on a pipe with no rotator, and the GPU target holds only the static window and system bars. Release -> scan-out here is compositor swap -> present fence, 32.5 -> 16.4 ms p50 (at 120 Hz with SF's 12.3 ms duration, about one SF cycle). A set is also presented atomically now: all tiles in one buffer. E2E and hold now end at the swap rather than at `releaseOutputBuffer`, so they include the draw (~2 ms p50, 4.5 ms p95); glass is the number to compare, down ~14 ms p50 and ~9 ms p95. The first version waited for each tile's arrival count to reach the frames released, and every draw ran into its 8 ms deadline: a decoder's output queue drops a frame that a newer one replaces before it is acquired and signals `onFrameAvailable` only once, so counts undercount. Latching on arrival and comparing the buffer timestamp with the batch's release timestamp fixed it (submit -> draw 0.07 ms p50). Idle crispness is unchanged by the compositor: 0.430% composited vs 0.438% with four SurfaceViews back to back (`--ez compose false`); both are above the earlier 0.24% because of live content on the Sidetab display this session.
 
+#### Touch input (step 4)
+
+Probe: age of each pointer sample when `TouchInput` handles it (`uptimeNanos()` minus the sample's event time), for 10 injected 1.5 s swipes (`adb shell input touchscreen swipe`) while a bench window covers the Sidetab display. A batched sample's age is the delay it adds before the pointer message is sent; the wire and the Mac's CGEvent post come on top.
+
+| Step / Commit | Samples per MOVE event | Newest sample age p50 / p95 (µs) | Oldest sample age p50 / p95 (µs) |
+| --- | --- | --- | --- |
+| Before: vsync-batched MOVEs, only the newest sample sent | 2 (1 dropped) | 3,190 / 5,890 | 7,420 / 9,500 |
+| Step 4: `requestUnbufferedDispatch` on down, and batched (historical) samples sent oldest first | 1 | 2,230 / 3,320 | 2,230 / 3,320 |
+
+The remaining ~2.2 ms is the system's input path (reader, dispatcher, app looper) for injected events. Two-finger scrolls still accumulate deltas per event; they gain the unbuffered dispatch but send no historical samples, since the delta sum is the same.
+
 ### Key Baseline Findings
 
 1. **VideoToolbox internal frame buffering (20–45 ms encode latency!):** `Encoder.swift` leaves `MaxFrameDelayCount` unset and never flushes, causing VideoToolbox to buffer 1–2 frames internally (~43 ms on even frames, ~20 ms on odd frames, popping pairs simultaneously). This alone causes 683 `pendingSets >= 2` skips in 60 s and caps delivered FPS at ~39 fps.

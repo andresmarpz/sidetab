@@ -346,6 +346,9 @@ class StillOverlay(context: Context) : View(context) {
     }
 
     private fun enqueueDirty(dirty: DirtyUpdate) {
+        // The book only learns presentations through applyPresented, which runs while a DIRTY is
+        // pending; catch it up first so a DIRTY for an already-shown frame clears right away.
+        if (presentedPts != NONE) clearBlocks(book.onPresented(presentedPts))
         clearBlocks(book.onDirty(dirty.ptsUs, dirty.rects))
         pendingDirty = book.hasPending
     }

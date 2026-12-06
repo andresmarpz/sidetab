@@ -1293,7 +1293,7 @@ class HybridSender:
         self.dirty += 1
 
     def ack(self, pts):
-        self.pending = [entry for entry in self.pending if entry[0] != pts]
+        self.pending = [entry for entry in self.pending if entry[0] > pts]
 
     def has_room(self, limit, now):
         self.pending = [entry for entry in self.pending if now - entry[1] <= UNACKED_EXPIRY]

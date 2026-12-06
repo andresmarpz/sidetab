@@ -185,7 +185,14 @@ class CanvasCompositor private constructor(
         val texel: Int,
     )
 
-    private class StillProgram(val id: Int, val position: Int, val still: Int, val mask: Int, val canvas: Int)
+    private class StillProgram(
+        val id: Int,
+        val position: Int,
+        val still: Int,
+        val mask: Int,
+        val canvas: Int,
+        val blocks: Int,
+    )
 
     /** Draws waiting for their sources, oldest first. Touched only on the compose thread. */
     private val waiting = ArrayDeque<Submission>()
@@ -396,7 +403,7 @@ class CanvasCompositor private constructor(
             }
         }
 
-        applyQueuedStills(now)
+        applyQueuedStills(now, folded != null)
         // DIRTY at the swap: the blocks this picture replaces are cleared in the same buffer.
         if (drawPts != NONE) {
             for (index in book.onPresented(drawPts)) clearBlock(index)
@@ -425,7 +432,9 @@ class CanvasCompositor private constructor(
         handler.post {
             redrawQueued.set(false)
             if (released) return@post
-            drawAndSwap(null)
+            // A submission is waiting for its tiles to latch: its draw carries the stills too,
+            // and drawing now could show a half-latched set.
+            if (waiting.isEmpty()) drawAndSwap(null)
         }
     }
 
@@ -435,7 +444,7 @@ class CanvasCompositor private constructor(
         fadeQueued = true
         handler.postDelayed({
             fadeQueued = false
-            if (!released) drawAndSwap(null)
+            if (!released && waiting.isEmpty()) drawAndSwap(null) else if (!released) scheduleFade()
         }, STILL_FADE_STEP_MS)
     }
 
@@ -443,8 +452,8 @@ class CanvasCompositor private constructor(
      * Uploads decoded stills in sequence order, up to the upload cap. The rest stays queued for
      * the next redraw.
      */
-    private fun applyQueuedStills(now: Long) {
-        val cap = if (waiting.isNotEmpty()) UPLOAD_BUSY_BYTES else UPLOAD_IDLE_BYTES
+    private fun applyQueuedStills(now: Long, videoDraw: Boolean) {
+        val cap = if (videoDraw || waiting.isNotEmpty()) UPLOAD_BUSY_BYTES else UPLOAD_IDLE_BYTES
         var used = 0L
         while (true) {
             val entry = decoded.firstEntry() ?: break
@@ -483,10 +492,11 @@ class CanvasCompositor private constructor(
     private fun settleBlock(index: Int, now: Long) {
         val region = regionAt(index)
         val scaledHere = regionSource(hasFrame[region], tilePts[region], hasScaled, scaledPts) != REGION_TILE
-        if (scaledHere) {
+        if (scaledHere && mask[index].toInt() == 0) {
             if (fadeStart[index] == NO_FADE) fading++
             fadeStart[index] = now
-            mask[index] = 0
+        } else if (scaledHere && fadeStart[index] != NO_FADE) {
+            // Already fading in: keep going from the current value.
         } else {
             stopFade(index)
             mask[index] = 255.toByte()
@@ -645,6 +655,7 @@ class CanvasCompositor private constructor(
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTexture)
         GLES20.glUniform1i(prog.mask, 1)
         GLES20.glUniform2f(prog.canvas, canvasW.toFloat(), canvasH.toFloat())
+        GLES20.glUniform2f(prog.blocks, book.blocksX.toFloat(), book.blocksY.toFloat())
         bindQuad(prog.position, -1)
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         GLES20.glDisable(GLES20.GL_BLEND)
@@ -931,6 +942,7 @@ class CanvasCompositor private constructor(
             still = GLES20.glGetUniformLocation(id, "uStill"),
             mask = GLES20.glGetUniformLocation(id, "uMask"),
             canvas = GLES20.glGetUniformLocation(id, "uCanvas"),
+            blocks = GLES20.glGetUniformLocation(id, "uBlocks"),
         )
     }
 
@@ -1142,9 +1154,13 @@ class CanvasCompositor private constructor(
             uniform sampler2D uStill;
             uniform sampler2D uMask;
             uniform vec2 uCanvas;
+            uniform vec2 uBlocks;
             void main() {
-                vec2 uv = vec2(gl_FragCoord.x, uCanvas.y - gl_FragCoord.y) / uCanvas;
-                float mask = texture2D(uMask, uv).r;
+                vec2 px = vec2(gl_FragCoord.x, uCanvas.y - gl_FragCoord.y);
+                vec2 uv = px / uCanvas;
+                // The last block column/row may be partial, so address the mask by 64 px block,
+                // not by canvas fraction.
+                float mask = texture2D(uMask, (floor(px / 64.0) + 0.5) / uBlocks).r;
                 if (mask <= 0.0) discard;
                 gl_FragColor = vec4(texture2D(uStill, uv).rgb, mask);
             }

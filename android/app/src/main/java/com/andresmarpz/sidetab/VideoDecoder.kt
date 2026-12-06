@@ -391,24 +391,28 @@ class VideoDecoder(
         val size = inputSizeLocked()
         val maxRate = Short.MAX_VALUE.toInt()
         val fastRate = maxOf(fps * 4, 240)
-        val attempts = ArrayList<Attempt>(7)
+        val attempts = ArrayList<Attempt>(8)
         if (adaptiveOk) {
-            attempts.add(
-                Attempt(
-                    codecFormat(
-                        sps,
-                        pps,
-                        hints = true,
-                        vendor = useVendorKeys,
-                        maxInputSize = size,
-                        operatingRate = maxRate,
+            // Some codecs reject the maximum operating rate but take the adaptive keys.
+            for (rate in intArrayOf(maxRate, fps)) {
+                attempts.add(
+                    Attempt(
+                        codecFormat(
+                            sps,
+                            pps,
+                            hints = true,
+                            vendor = useVendorKeys,
+                            maxInputSize = size,
+                            operatingRate = rate,
+                            adaptive = true,
+                        ),
+                        rate,
                         adaptive = true,
                     ),
-                    maxRate,
-                    adaptive = true,
-                ),
-            )
+                )
+            }
         }
+        val lastAdaptive = attempts.lastOrNull { it.adaptive }
         attempts.add(Attempt(codecFormat(sps, pps, hints = true, vendor = useVendorKeys, maxInputSize = size, operatingRate = maxRate), maxRate, false))
         if (presenter != null) {
             attempts.add(Attempt(codecFormat(sps, pps, hints = true, vendor = useVendorKeys, maxInputSize = size, operatingRate = fastRate), fastRate, false))
@@ -449,7 +453,7 @@ class VideoDecoder(
                 return created
             } catch (t: Throwable) {
                 failure = t
-                if (attempt.adaptive && adaptiveOk) {
+                if (attempt === lastAdaptive && adaptiveOk) {
                     adaptiveOk = false
                     Log.w(
                         TAG,

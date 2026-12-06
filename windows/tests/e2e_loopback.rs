@@ -2,19 +2,20 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use base64::engine::general_purpose::STANDARD as B64;
+use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use p256::SecretKey;
 use rand::rngs::OsRng;
+use rand::RngCore;
 use serde_json::{json, Value};
 
 use sidetab_engine::cli::Options;
 use sidetab_engine::control::{ControlCommand, Emitter};
-use sidetab_engine::crypto::{derive_client_keys, ClientHello, FrameCipher, HostHello};
+use sidetab_engine::crypto::{self, derive_client_keys, ClientHello, FrameCipher, HostHello};
 use sidetab_engine::engine::{Engine, EngineConfig};
 use sidetab_engine::fake_source::{STATIC_PROBE_A, STATIC_PROBE_B};
 use sidetab_engine::h264::nal_types;
@@ -22,12 +23,18 @@ use sidetab_engine::identity::{parse_sec1_public_key, public_key_to_sec1, HostId
 use sidetab_engine::platform::PlatformFactory;
 use sidetab_engine::wire::{encode_cleartext_frame, msg};
 
+type ControlTx = mpsc::Sender<ControlCommand>;
+type EventRx = mpsc::Receiver<Value>;
+
 struct TestClient {
     stream: TcpStream,
     send_cipher: FrameCipher,
     recv_cipher: FrameCipher,
     host_hello: HostHello,
+    client_nonce: [u8; 32],
+    transcript: [u8; 32],
     pair_code: String,
+    known: bool,
     identity: HostIdentity,
 }
 
@@ -41,13 +48,16 @@ impl TestClient {
 
         let eph_sk = SecretKey::random(&mut OsRng);
         let eph_sec1 = public_key_to_sec1(&eph_sk.public_key());
+        let mut client_nonce = [0u8; 32];
+        OsRng.fill_bytes(&mut client_nonce);
+        let commit = crypto::commit(&identity.public_sec1, &eph_sec1, &client_nonce);
         let ch = ClientHello {
-            protocol: 2,
+            protocol: 3,
             id: identity.id.clone(),
             name: name.to_string(),
             public_key: identity.public_b64.clone(),
             ephemeral: B64.encode(eph_sec1),
-            nonce: B64.encode([0x42u8; 16]),
+            commit: B64.encode(commit),
         };
         let ch_bytes = serde_json::to_vec(&ch).unwrap();
         stream
@@ -56,13 +66,17 @@ impl TestClient {
 
         let mut hdr = [0u8; 5];
         stream.read_exact(&mut hdr).expect("read HOST_HELLO header");
-        assert_eq!(hdr[0], msg::HOST_HELLO);
+        assert_eq!(hdr[0], msg::HOST_HELLO, "expected cleartext HOST_HELLO");
         let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
         let mut hh_bytes = vec![0u8; len];
         stream.read_exact(&mut hh_bytes).expect("read HOST_HELLO");
         let host_hello: HostHello = serde_json::from_slice(&hh_bytes).unwrap();
-        assert_eq!(host_hello.protocol, 2);
+        assert_eq!(host_hello.protocol, 3);
         assert_eq!(host_hello.os, "windows");
+        assert!(host_hello.error.is_none());
+
+        let host_nonce_bytes = B64.decode(&host_hello.nonce).expect("host nonce b64");
+        let host_nonce: [u8; 32] = host_nonce_bytes.try_into().expect("32-byte host nonce");
 
         let (host_static_pk, _) = parse_sec1_public_key(&host_hello.public_key).unwrap();
         let (host_eph_pk, _) = parse_sec1_public_key(&host_hello.ephemeral).unwrap();
@@ -73,15 +87,26 @@ impl TestClient {
             &host_eph_pk,
             &ch_bytes,
             &hh_bytes,
+            &client_nonce,
+            &host_nonce,
         )
         .unwrap();
 
+        let mut recv_cipher = FrameCipher::new(&keys.keys.k_h2c);
+        let (t, p) = read_frame(&mut stream, &mut recv_cipher).expect("HOST_CONFIRM");
+        assert_eq!(t, msg::HOST_CONFIRM);
+        let confirm: Value = serde_json::from_slice(&p).unwrap();
+        let known = confirm["known"].as_bool().expect("known is a boolean");
+
         Self {
             stream,
-            send_cipher: FrameCipher::new(&keys.k_c2h),
-            recv_cipher: FrameCipher::new(&keys.k_h2c),
+            send_cipher: FrameCipher::new(&keys.keys.k_c2h),
+            recv_cipher,
             host_hello,
+            client_nonce,
+            transcript: keys.keys.transcript,
             pair_code: keys.pair_code,
+            known,
             identity,
         }
     }
@@ -97,25 +122,177 @@ impl TestClient {
     }
 
     fn recv_enc(&mut self) -> Result<(u8, Vec<u8>), std::io::Error> {
-        let mut hdr = [0u8; 5];
-        self.stream.read_exact(&mut hdr)?;
-        let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
-        let mut buf = vec![0u8; len];
-        self.stream.read_exact(&mut buf)?;
-        let pt = self
-            .recv_cipher
-            .open_frame(hdr, &buf)
-            .expect("valid host AES-GCM frame");
-        Ok((hdr[0], pt))
+        read_frame(&mut self.stream, &mut self.recv_cipher)
     }
 
-    fn pair_usb(&mut self) {
-        self.send_enc(msg::PAIR_REQUEST, b"");
-        let (t, p) = self.recv_enc().expect("PAIR_RESULT");
-        assert_eq!(t, msg::PAIR_RESULT);
-        let v: Value = serde_json::from_slice(&p).unwrap();
-        assert_eq!(v["accept"], json!(true));
+    fn pair_request(&mut self, method: &str, token_proof: Option<[u8; 32]>) {
+        let mut payload = json!({
+            "method": method,
+            "nonce": B64.encode(self.client_nonce),
+        });
+        if let Some(proof) = token_proof {
+            payload["tokenProof"] = json!(URL_SAFE_NO_PAD.encode(proof));
+        }
+        self.pair_request_raw(payload.to_string().as_bytes());
     }
+
+    fn pair_request_raw(&mut self, payload: &[u8]) {
+        self.send_enc(msg::PAIR_REQUEST, payload);
+    }
+
+    fn pair_usb(&mut self, rx: &EventRx, tx: &ControlTx) {
+        self.pair_request("usb", None);
+        let event = wait_event(rx, "usbPairRequest", Duration::from_secs(5));
+        assert_eq!(event["id"], json!(self.identity.id));
+        tx.send(ControlCommand::Pair {
+            id: self.identity.id.clone(),
+            accept: true,
+        })
+        .unwrap();
+        self.expect_pair_result(true, "accepted");
+    }
+
+    fn expect_pair_result(&mut self, accept: bool, reason: &str) {
+        for _ in 0..30 {
+            let (t, p) = self.recv_enc().expect("PAIR_RESULT");
+            if t == msg::HOST_PING {
+                self.send_enc(msg::PONG, &p);
+                continue;
+            }
+            assert_eq!(t, msg::PAIR_RESULT, "expected PAIR_RESULT");
+            let v: Value = serde_json::from_slice(&p).unwrap();
+            assert_eq!(v["accept"], json!(accept));
+            assert_eq!(v["reason"], json!(reason));
+            return;
+        }
+        panic!("no PAIR_RESULT accept={} reason={}", accept, reason);
+    }
+
+    fn expect_bye(&mut self, reason: &str) {
+        for _ in 0..30 {
+            let (t, p) = self.recv_enc().expect("frame before BYE");
+            if t == msg::HOST_PING {
+                self.send_enc(msg::PONG, &p);
+                continue;
+            }
+            assert_eq!(t, msg::BYE, "expected BYE");
+            let v: Value = serde_json::from_slice(&p).unwrap();
+            assert_eq!(v["reason"], json!(reason));
+            return;
+        }
+        panic!("no BYE {}", reason);
+    }
+
+    fn expect_closed_without_bye(&mut self) {
+        self.stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut buf = [0u8; 5];
+        match self.stream.read(&mut buf) {
+            Ok(0) => {}
+            Ok(n) => panic!("expected EOF without BYE, read {} bytes", n),
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                panic!("connection stayed open; expected close without BYE")
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn send_hello(&mut self, device: &str, active: bool) {
+        let hello = json!({
+            "protocol": 3,
+            "device": device,
+            "widthPx": 1280,
+            "heightPx": 800,
+            "active": active,
+        });
+        self.send_enc(msg::HELLO, hello.to_string().as_bytes());
+    }
+}
+
+fn read_frame(
+    stream: &mut TcpStream,
+    cipher: &mut FrameCipher,
+) -> Result<(u8, Vec<u8>), std::io::Error> {
+    let mut hdr = [0u8; 5];
+    stream.read_exact(&mut hdr)?;
+    let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+    let mut buf = vec![0u8; len];
+    stream.read_exact(&mut buf)?;
+    let plaintext = cipher
+        .open_frame(hdr, &buf)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok((hdr[0], plaintext))
+}
+
+fn wait_event(rx: &EventRx, name: &str, timeout: Duration) -> Value {
+    wait_event_where(rx, name, |_| true, timeout)
+}
+
+fn wait_event_where(
+    rx: &EventRx,
+    name: &str,
+    predicate: impl Fn(&Value) -> bool,
+    timeout: Duration,
+) -> Value {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(event) if event["event"] == name && predicate(&event) => return event,
+            Ok(_) => {}
+            Err(_) => panic!("timed out waiting for event {}", name),
+        }
+    }
+}
+
+fn assert_no_event(rx: &EventRx, name: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        match rx.recv_timeout(left) {
+            Ok(event) => assert_ne!(event["event"], name, "unexpected {} event", name),
+            Err(_) => return,
+        }
+    }
+}
+
+fn uri_token(uri: &str) -> [u8; 16] {
+    let token = uri
+        .split("&t=")
+        .nth(1)
+        .expect("QR URI token parameter");
+    URL_SAFE_NO_PAD
+        .decode(token.trim())
+        .expect("base64url token")
+        .try_into()
+        .expect("16-byte QR token")
+}
+
+fn request_pair_qr(rx: &EventRx, tx: &ControlTx) -> (String, Vec<String>, u16, u64) {
+    tx.send(ControlCommand::PairQr).unwrap();
+    let event = wait_event_where(
+        rx,
+        "pairQR",
+        |ev| ev.get("uri").is_some(),
+        Duration::from_secs(5),
+    );
+    let uri = event["uri"].as_str().expect("uri").to_string();
+    let addresses: Vec<String> = event["addresses"]
+        .as_array()
+        .expect("addresses")
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    let port = event["port"].as_u64().expect("port") as u16;
+    let ttl = event["ttlSec"].as_u64().expect("ttlSec");
+    (uri, addresses, port, ttl)
 }
 
 fn test_factory() -> Arc<dyn PlatformFactory> {
@@ -129,15 +306,32 @@ fn test_factory() -> Arc<dyn PlatformFactory> {
     }
 }
 
-fn spawn_test_engine(data_dir: std::path::PathBuf) -> (u16, std::sync::mpsc::Sender<ControlCommand>, thread::JoinHandle<()>) {
-    let mut opts = Options::default();
-    opts.port = 0;
-    opts.no_bonjour = true;
-    opts.fake_source = true;
-    opts.software_encoder = true;
-    opts.data_dir = Some(data_dir.clone());
+fn spawn_test_engine(
+    data_dir: std::path::PathBuf,
+    treat_loopback_as_wifi: bool,
+) -> (u16, ControlTx, EventRx, thread::JoinHandle<()>) {
+    spawn_test_engine_with(data_dir, |opts| {
+        opts.treat_loopback_as_wifi = treat_loopback_as_wifi;
+    })
+}
+
+fn spawn_test_engine_with(
+    data_dir: std::path::PathBuf,
+    configure: impl FnOnce(&mut Options),
+) -> (u16, ControlTx, EventRx, thread::JoinHandle<()>) {
+    let mut opts = Options {
+        port: 0,
+        no_bonjour: true,
+        fake_source: true,
+        software_encoder: true,
+        data_dir: Some(data_dir.clone()),
+        relaxed_handshake_limit: true,
+        ..Options::default()
+    };
+    configure(&mut opts);
 
     let shutdown = Arc::new(AtomicBool::new(false));
+    let (emitter, rx) = Emitter::channel();
     let (engine, ctrl_tx) = Engine::new(
         EngineConfig {
             options: opts,
@@ -145,38 +339,59 @@ fn spawn_test_engine(data_dir: std::path::PathBuf) -> (u16, std::sync::mpsc::Sen
             host_name: "TestWinHost".to_string(),
         },
         test_factory(),
-        Emitter::new(false),
+        emitter,
         shutdown,
     )
     .expect("start engine");
     let port = engine.bound_port();
     let handle = thread::spawn(move || engine.run());
-    (port, ctrl_tx, handle)
+    (port, ctrl_tx, rx, handle)
+}
+
+fn shutdown(tx: &ControlTx, handle: thread::JoinHandle<()>) {
+    let _ = tx.send(ControlCommand::Quit);
+    handle.join().unwrap();
+}
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "sidetab-e2e-{}-{}-{}",
+        tag,
+        std::process::id(),
+        rand::random::<u32>()
+    ))
+}
+
+fn raw_client_hello(identity: &HostIdentity, name: &str) -> Vec<u8> {
+    let eph_sk = SecretKey::random(&mut OsRng);
+    let eph_sec1 = public_key_to_sec1(&eph_sk.public_key());
+    let mut nonce = [0u8; 32];
+    OsRng.fill_bytes(&mut nonce);
+    serde_json::to_vec(&ClientHello {
+        protocol: 3,
+        id: identity.id.clone(),
+        name: name.to_string(),
+        public_key: identity.public_b64.clone(),
+        ephemeral: B64.encode(eph_sec1),
+        commit: B64.encode(crypto::commit(&identity.public_sec1, &eph_sec1, &nonce)),
+    })
+    .unwrap()
 }
 
 #[test]
-fn v2_loopback_pairing_tiles_stills_dirty_and_reconnect() {
-    let dir = std::env::temp_dir().join(format!(
-        "sidetab-e2e-1-{}-{}",
-        std::process::id(),
-        rand::random::<u32>()
-    ));
-    let (port, ctrl_tx, handle) = spawn_test_engine(dir.clone());
+fn v3_usb_one_click_pairing_tiles_stills_dirty_and_reconnect() {
+    let dir = temp_dir("usb");
+    let (port, ctrl_tx, rx, handle) = spawn_test_engine(dir.clone(), false);
 
-    // 1. Unpaired client sending HELLO directly must be rejected with BYE "not paired".
+    // 1. An unpaired client sending HELLO directly is rejected with BYE "not paired".
     {
         let mut c = TestClient::connect(port, "UnpairedTab");
-        assert!(!c.host_hello.known);
-        assert_eq!(c.pair_code.len(), 7);
-        let hello = json!({"protocol":2,"device":"UnpairedTab","widthPx":1280,"heightPx":800});
-        c.send_enc(msg::HELLO, hello.to_string().as_bytes());
-        let (t, p) = c.recv_enc().expect("BYE");
-        assert_eq!(t, msg::BYE);
-        let v: Value = serde_json::from_slice(&p).unwrap();
-        assert_eq!(v["reason"], json!("not paired"));
+        assert!(!c.known);
+        c.send_hello("UnpairedTab", true);
+        c.expect_bye("not paired");
     }
 
-    // 2. USB loopback auto-pair + 2x2 tiled stream + stills + DIRTY + KEYFRAME_REQUEST.
+    // 2. One-click USB pairing, then the 2x2 tiled stream, stills, DIRTY and KEYFRAME_REQUEST.
     let saved_secret = SecretKey::random(&mut OsRng);
     {
         let mut c = TestClient::connect_with_identity(
@@ -184,11 +399,31 @@ fn v2_loopback_pairing_tiles_stills_dirty_and_reconnect() {
             "TabA1",
             HostIdentity::from_secret(saved_secret.clone()),
         );
-        assert!(!c.host_hello.known);
-        c.pair_usb();
+        assert!(!c.known);
+        c.pair_request("usb", None);
+
+        let event = wait_event(&rx, "usbPairRequest", Duration::from_secs(5));
+        assert_eq!(event["id"], json!(c.identity.id));
+        assert_eq!(event["name"], json!("TabA1"));
+        assert!(
+            event.get("code").is_none(),
+            "usbPairRequest must not carry a code"
+        );
+        ctrl_tx
+            .send(ControlCommand::Pair {
+                id: c.identity.id.clone(),
+                accept: true,
+            })
+            .unwrap();
+        c.expect_pair_result(true, "accepted");
+
+        let done = wait_event(&rx, "pairDone", Duration::from_secs(5));
+        assert_eq!(done["accept"], json!(true));
+        assert_eq!(done["method"], json!("usb"));
+        assert_eq!(done["reason"], json!("accepted"));
 
         let hello = json!({
-            "protocol": 2,
+            "protocol": 3,
             "device": "TabA1",
             "widthPx": 1280,
             "heightPx": 800,
@@ -205,7 +440,7 @@ fn v2_loopback_pairing_tiles_stills_dirty_and_reconnect() {
         let (t, p) = c.recv_enc().expect("CONFIG");
         assert_eq!(t, msg::CONFIG);
         let cfg: Value = serde_json::from_slice(&p).unwrap();
-        assert_eq!(cfg["protocol"], json!(2));
+        assert_eq!(cfg["protocol"], json!(3));
         assert_eq!(cfg["widthPx"], json!(1280));
         assert_eq!(cfg["heightPx"], json!(800));
         assert_eq!(cfg["tilesX"], json!(2));
@@ -303,13 +538,11 @@ fn v2_loopback_pairing_tiles_stills_dirty_and_reconnect() {
                     let info = reader.next_frame(&mut rgb).expect("decode PNG");
                     assert_eq!((info.width, info.height), (sw, sh));
 
-                    // Verify exact static probe pixels when covered by this STILL.
                     for (probe, flag) in [
                         (STATIC_PROBE_A, &mut probe_a_verified),
                         (STATIC_PROBE_B, &mut probe_b_verified),
                     ] {
                         let (px, py, expected_rgb) = probe;
-                        // Pick interior pixel (+10,+10) away from the 64px grid line at x%64==0.
                         let tx = px + 10;
                         let ty = py + 10;
                         if tx >= sx && tx < sx + sw && ty >= sy && ty < sy + sh {
@@ -410,39 +643,518 @@ fn v2_loopback_pairing_tiles_stills_dirty_and_reconnect() {
         assert!(dirty_count >= 1, "expected DIRTY 0x85 invalidating settled blocks");
     }
 
-    // 3. Reconnect with the same identity: must be known=true and skip pairing!
+    // 3. Reconnect with the same identity: known=true and no pairing prompt.
     {
         let mut c = TestClient::connect_with_identity(
             port,
             "TabA1",
             HostIdentity::from_secret(saved_secret),
         );
-        assert!(c.host_hello.known, "reconnected paired client must have known=true");
-        let hello = json!({"protocol":2,"device":"TabA1","widthPx":1280,"heightPx":800,"active":true});
-        c.send_enc(msg::HELLO, hello.to_string().as_bytes());
+        assert!(c.known, "reconnected paired client must have known=true");
+        c.send_hello("TabA1", true);
         let (t, _) = c.recv_enc().expect("CONFIG on reconnect");
         assert_eq!(t, msg::CONFIG);
     }
+    assert_no_event(&rx, "usbPairRequest", Duration::from_millis(500));
 
-    let _ = ctrl_tx.send(ControlCommand::Quit);
-    handle.join().unwrap();
+    shutdown(&ctrl_tx, handle);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn v2_standby_activate_takeover_forget_rename_and_tamper_fatal() {
-    let dir = std::env::temp_dir().join(format!(
-        "sidetab-e2e-2-{}-{}",
-        std::process::id(),
-        rand::random::<u32>()
-    ));
-    let (port, ctrl_tx, handle) = spawn_test_engine(dir.clone());
+fn v3_usb_host_reject_and_tablet_cancel() {
+    let dir = temp_dir("usb-reject");
+    let (port, ctrl_tx, rx, handle) = spawn_test_engine(dir.clone(), false);
+
+    // Host declines: PAIR_RESULT declined by host, then BYE.
+    {
+        let mut c = TestClient::connect(port, "UsbHostReject");
+        c.pair_request("usb", None);
+        wait_event(&rx, "usbPairRequest", Duration::from_secs(5));
+        ctrl_tx
+            .send(ControlCommand::Pair {
+                id: c.identity.id.clone(),
+                accept: false,
+            })
+            .unwrap();
+        c.expect_pair_result(false, "declined by host");
+        c.expect_bye("declined by host");
+        let done = wait_event(&rx, "pairDone", Duration::from_secs(5));
+        assert_eq!(done["accept"], json!(false));
+        assert_eq!(done["reason"], json!("declined by host"));
+        assert_eq!(done["method"], json!("usb"));
+    }
+
+    // Tablet cancels with PAIR_CONFIRM accept:false.
+    {
+        let mut c = TestClient::connect(port, "UsbTabletCancel");
+        c.pair_request("usb", None);
+        wait_event(&rx, "usbPairRequest", Duration::from_secs(5));
+        c.send_enc(msg::PAIR_CONFIRM, br#"{"accept":false}"#);
+        c.expect_pair_result(false, "declined by tablet");
+        c.expect_bye("declined by tablet");
+    }
+
+    shutdown(&ctrl_tx, handle);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3_wifi_code_pairing_busy_reject_accept_and_replacement() {
+    let dir = temp_dir("wifi");
+    let (port, ctrl_tx, rx, handle) = spawn_test_engine(dir.clone(), true);
+
+    // 1. A starts code pairing. The code matches what the tablet derives.
+    let client_a_sk = SecretKey::random(&mut OsRng);
+    {
+        let mut a = TestClient::connect_with_identity(
+            port,
+            "WifiTabA",
+            HostIdentity::from_secret(client_a_sk.clone()),
+        );
+        assert!(!a.known);
+        a.pair_request("code", None);
+        let event = wait_event(&rx, "pairRequest", Duration::from_secs(5));
+        assert_eq!(event["id"], json!(a.identity.id));
+        assert_eq!(event["transport"], json!("wifi"));
+        assert_eq!(event["code"], json!(a.pair_code));
+        assert!(event.get("auto").is_none(), "pairRequest has no auto field");
+
+        // B must be told the host is busy, right away.
+        let started = Instant::now();
+        let mut b = TestClient::connect(port, "WifiTabB");
+        b.pair_request("code", None);
+        b.expect_bye("busy pairing");
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // A declines on the tablet.
+        a.send_enc(msg::PAIR_CONFIRM, br#"{"accept":false}"#);
+        a.expect_pair_result(false, "declined by tablet");
+        a.expect_bye("declined by tablet");
+    }
+
+    // 2. A reconnects and both sides accept.
+    {
+        let mut a = TestClient::connect_with_identity(
+            port,
+            "WifiTabA",
+            HostIdentity::from_secret(client_a_sk.clone()),
+        );
+        a.pair_request("code", None);
+        wait_event(&rx, "pairRequest", Duration::from_secs(5));
+        a.send_enc(msg::PAIR_CONFIRM, br#"{"accept":true}"#);
+        ctrl_tx
+            .send(ControlCommand::Pair {
+                id: a.identity.id.clone(),
+                accept: true,
+            })
+            .unwrap();
+        a.expect_pair_result(true, "accepted");
+        let done = wait_event(&rx, "pairDone", Duration::from_secs(5));
+        assert_eq!(done["method"], json!("code"));
+        assert_eq!(done["reason"], json!("accepted"));
+
+        a.send_hello("WifiTabA", false);
+        let ping = 424242u64.to_be_bytes();
+        a.send_enc(msg::PING, &ping);
+        let mut pong = false;
+        for _ in 0..10 {
+            let (t, p) = a.recv_enc().expect("standby frame");
+            if t == msg::HOST_PONG && p == ping {
+                pong = true;
+                break;
+            }
+        }
+        assert!(pong, "paired standby client must answer PING");
+    }
+
+    // 3. A second connection from the same client id replaces the first under the pairing slot.
+    let same_id_sk = SecretKey::random(&mut OsRng);
+    {
+        let mut first = TestClient::connect_with_identity(
+            port,
+            "SameId",
+            HostIdentity::from_secret(same_id_sk.clone()),
+        );
+        first.pair_request("code", None);
+        wait_event(&rx, "pairRequest", Duration::from_secs(5));
+
+        let mut second = TestClient::connect_with_identity(
+            port,
+            "SameId",
+            HostIdentity::from_secret(same_id_sk),
+        );
+        second.pair_request("code", None);
+
+        first.expect_pair_result(false, "replaced");
+        first.expect_bye("replaced");
+        wait_event_where(
+            &rx,
+            "pairRequest",
+            |ev| ev["id"] == json!(second.identity.id),
+            Duration::from_secs(5),
+        );
+        second.send_enc(msg::PAIR_CONFIRM, br#"{"accept":true}"#);
+        ctrl_tx
+            .send(ControlCommand::Pair {
+                id: second.identity.id.clone(),
+                accept: true,
+            })
+            .unwrap();
+        second.expect_pair_result(true, "accepted");
+    }
+
+    shutdown(&ctrl_tx, handle);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3_qr_ok_reuse_lockout_transcript_cancel_regenerate_and_slot_bypass() {
+    let dir = temp_dir("qr");
+    let (port, ctrl_tx, rx, handle) = spawn_test_engine(dir.clone(), true);
+
+    // Case 1: QR pairs with one scan and no pair command.
+    let (uri, addresses, qr_port, ttl) = request_pair_qr(&rx, &ctrl_tx);
+    assert!(!addresses.is_empty());
+    assert!(addresses.len() <= 4);
+    assert_eq!(qr_port, port);
+    assert_eq!(ttl, 120);
+    assert!(uri.starts_with("sidetab://pair?v=1&id="));
+    let token = uri_token(&uri);
+    {
+        let mut c = TestClient::connect(port, "QrTab");
+        let proof = crypto::qr_token_proof(&token, &c.transcript);
+        c.pair_request("qr", Some(proof));
+        c.expect_pair_result(true, "qr");
+        let done = wait_event(&rx, "pairDone", Duration::from_secs(5));
+        assert_eq!(done["accept"], json!(true));
+        assert_eq!(done["method"], json!("qr"));
+        assert_eq!(done["reason"], json!("qr"));
+        c.send_hello("QrTab", false);
+        let ping = 5150u64.to_be_bytes();
+        c.send_enc(msg::PING, &ping);
+        let mut pong = false;
+        for _ in 0..10 {
+            let (t, p) = c.recv_enc().expect("standby frame");
+            if t == msg::HOST_PONG && p == ping {
+                pong = true;
+                break;
+            }
+        }
+        assert!(pong, "QR paired client must stream");
+    }
+
+    // Case 3: the same token is single use.
+    {
+        let mut c = TestClient::connect(port, "QrReuse");
+        let proof = crypto::qr_token_proof(&token, &c.transcript);
+        c.pair_request("qr", Some(proof));
+        c.expect_pair_result(false, "qr code expired or invalid");
+        c.expect_bye("qr code expired or invalid");
+    }
+
+    // Case 5: a proof bound to a different transcript fails.
+    let (uri, _, _, _) = request_pair_qr(&rx, &ctrl_tx);
+    let token = uri_token(&uri);
+    {
+        let mut c = TestClient::connect(port, "QrWrongTranscript");
+        let mut bad_transcript = c.transcript;
+        bad_transcript[0] ^= 0x01;
+        let proof = crypto::qr_token_proof(&token, &bad_transcript);
+        c.pair_request("qr", Some(proof));
+        c.expect_pair_result(false, "qr code expired or invalid");
+        c.expect_bye("qr code expired or invalid");
+    }
+
+    // Case 4: five wrong proofs lock the token out, and a sixth correct proof still fails.
+    let (uri, _, _, _) = request_pair_qr(&rx, &ctrl_tx);
+    let token = uri_token(&uri);
+    let mut wrong_token = token;
+    wrong_token[0] ^= 0x01;
+    for _ in 0..5 {
+        let mut c = TestClient::connect(port, "QrBadToken");
+        let proof = crypto::qr_token_proof(&wrong_token, &c.transcript);
+        c.pair_request("qr", Some(proof));
+        c.expect_pair_result(false, "qr code expired or invalid");
+        c.expect_bye("qr code expired or invalid");
+    }
+    let expired = wait_event_where(
+        &rx,
+        "pairQR",
+        |ev| ev.get("expired") == Some(&json!(true)),
+        Duration::from_secs(5),
+    );
+    assert_eq!(expired["reason"], json!("too many failed attempts"));
+    {
+        let mut c = TestClient::connect(port, "QrAfterLockout");
+        let proof = crypto::qr_token_proof(&token, &c.transcript);
+        c.pair_request("qr", Some(proof));
+        c.expect_pair_result(false, "qr code expired or invalid");
+    }
+
+    // Case 7: cancelPairQR kills the token.
+    let (uri, _, _, _) = request_pair_qr(&rx, &ctrl_tx);
+    let cancelled = uri_token(&uri);
+    ctrl_tx.send(ControlCommand::CancelPairQr).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    {
+        let mut c = TestClient::connect(port, "QrCancelled");
+        let proof = crypto::qr_token_proof(&cancelled, &c.transcript);
+        c.pair_request("qr", Some(proof));
+        c.expect_pair_result(false, "qr code expired or invalid");
+    }
+
+    // A new pairQR replaces the previous token.
+    let (uri, _, _, _) = request_pair_qr(&rx, &ctrl_tx);
+    let old_token = uri_token(&uri);
+    let (uri, _, _, _) = request_pair_qr(&rx, &ctrl_tx);
+    let new_token = uri_token(&uri);
+    {
+        let mut c = TestClient::connect(port, "QrOldToken");
+        let proof = crypto::qr_token_proof(&old_token, &c.transcript);
+        c.pair_request("qr", Some(proof));
+        c.expect_pair_result(false, "qr code expired or invalid");
+    }
+    {
+        let mut c = TestClient::connect(port, "QrNewToken");
+        let proof = crypto::qr_token_proof(&new_token, &c.transcript);
+        c.pair_request("qr", Some(proof));
+        c.expect_pair_result(true, "qr");
+        wait_event(&rx, "pairDone", Duration::from_secs(5));
+    }
+
+    // QR does not wait for the interactive slot.
+    {
+        let mut slot = TestClient::connect(port, "SlotHolder");
+        slot.pair_request("code", None);
+        wait_event(&rx, "pairRequest", Duration::from_secs(5));
+
+        let (uri, _, _, _) = request_pair_qr(&rx, &ctrl_tx);
+        let token = uri_token(&uri);
+        let mut c = TestClient::connect(port, "QrBypass");
+        let proof = crypto::qr_token_proof(&token, &c.transcript);
+        c.pair_request("qr", Some(proof));
+        c.expect_pair_result(true, "qr");
+        wait_event(&rx, "pairDone", Duration::from_secs(5));
+
+        // The slot holder is unaffected and still pending.
+        ctrl_tx
+            .send(ControlCommand::Pair {
+                id: slot.identity.id.clone(),
+                accept: false,
+            })
+            .unwrap();
+        slot.expect_pair_result(false, "declined by host");
+    }
+
+    shutdown(&ctrl_tx, handle);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3_qr_expired() {
+    let dir = temp_dir("qr-expired");
+    let (port, ctrl_tx, rx, handle) = spawn_test_engine_with(dir.clone(), |opts| {
+        opts.treat_loopback_as_wifi = true;
+        opts.qr_ttl_seconds = 2;
+    });
+
+    let (uri, _, _, ttl) = request_pair_qr(&rx, &ctrl_tx);
+    assert_eq!(ttl, 2);
+    let token = uri_token(&uri);
+
+    let expired = wait_event_where(
+        &rx,
+        "pairQR",
+        |ev| ev.get("expired") == Some(&json!(true)),
+        Duration::from_secs(5),
+    );
+    assert_eq!(expired["reason"], json!("timed out"));
+
+    let mut c = TestClient::connect(port, "QrExpired");
+    let proof = crypto::qr_token_proof(&token, &c.transcript);
+    c.pair_request("qr", Some(proof));
+    c.expect_pair_result(false, "qr code expired or invalid");
+
+    shutdown(&ctrl_tx, handle);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3_bad_commit_malformed_request_and_usb_over_wifi() {
+    let dir = temp_dir("bad-commit");
+    let (port, ctrl_tx, rx, handle) = spawn_test_engine(dir.clone(), true);
+
+    // A commit that does not match the revealed nonce closes without BYE and without an event.
+    {
+        let mut c = TestClient::connect(port, "BadCommit");
+        let mut nonce = c.client_nonce;
+        nonce[0] ^= 0x01;
+        let payload = json!({ "method": "code", "nonce": B64.encode(nonce) });
+        c.pair_request_raw(payload.to_string().as_bytes());
+        c.expect_closed_without_bye();
+        assert_no_event(&rx, "pairRequest", Duration::from_secs(1));
+    }
+
+    // A malformed PAIR_REQUEST closes without BYE.
+    {
+        let mut c = TestClient::connect(port, "MalformedRequest");
+        c.pair_request_raw(br#"{"method":"code"}"#);
+        c.expect_closed_without_bye();
+    }
+
+    // USB pairing over Wi-Fi is refused with a PAIR_RESULT and a BYE, and no event.
+    {
+        let mut c = TestClient::connect(port, "UsbOverWifi");
+        c.pair_request("usb", None);
+        c.expect_pair_result(false, "usb pairing is only allowed over usb");
+        c.expect_bye("usb pairing is only allowed over usb");
+        assert_no_event(&rx, "usbPairRequest", Duration::from_millis(300));
+    }
+
+    shutdown(&ctrl_tx, handle);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3_v2_client_gets_version_mismatch_and_outdated_event() {
+    let dir = temp_dir("v2-client");
+    let (port, ctrl_tx, rx, handle) = spawn_test_engine(dir.clone(), true);
+
+    let identity = HostIdentity::from_secret(SecretKey::random(&mut OsRng));
+    let eph_sec1 = public_key_to_sec1(&SecretKey::random(&mut OsRng).public_key());
+    let v2_hello = json!({
+        "protocol": 2,
+        "id": identity.id,
+        "name": "OldTab",
+        "publicKey": identity.public_b64,
+        "ephemeral": B64.encode(eph_sec1),
+        "nonce": B64.encode([0u8; 16]),
+    });
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .write_all(&encode_cleartext_frame(
+            msg::CLIENT_HELLO,
+            v2_hello.to_string().as_bytes(),
+        ))
+        .unwrap();
+
+    let mut hdr = [0u8; 5];
+    stream.read_exact(&mut hdr).expect("version mismatch HOST_HELLO");
+    assert_eq!(hdr[0], msg::HOST_HELLO);
+    let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).unwrap();
+    let reply: Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(reply["protocol"], json!(3));
+    assert_eq!(reply["error"], json!("update Sidetab on this tablet"));
+    assert_eq!(reply["nonce"], json!("AAAAAAAAAAAAAAAAAAAAAA=="));
+    assert_eq!(reply["publicKey"], reply["ephemeral"]);
+    assert_eq!(reply["id"].as_str().unwrap().len(), 32);
+
+    let event = wait_event(&rx, "outdatedClient", Duration::from_secs(5));
+    assert_eq!(event["name"], json!("OldTab"));
+    assert_eq!(event["protocol"], json!(2));
+
+    shutdown(&ctrl_tx, handle);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3_unknown_handshakes_are_rate_limited() {
+    let dir = temp_dir("rate-limit");
+    let (port, ctrl_tx, _rx, handle) = spawn_test_engine_with(dir.clone(), |opts| {
+        opts.relaxed_handshake_limit = false;
+    });
+
+    let mut ok = 0u32;
+    let mut limited = 0u32;
+    for _ in 0..20 {
+        let identity = HostIdentity::from_secret(SecretKey::random(&mut OsRng));
+        let hello = raw_client_hello(&identity, "BurstTab");
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .write_all(&encode_cleartext_frame(msg::CLIENT_HELLO, &hello))
+            .unwrap();
+        let mut hdr = [0u8; 5];
+        stream.read_exact(&mut hdr).expect("handshake reply header");
+        let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).expect("handshake reply");
+        match hdr[0] {
+            msg::HOST_HELLO => ok += 1,
+            msg::BYE => {
+                let bye: Value = serde_json::from_slice(&payload).unwrap();
+                assert_eq!(bye["protocol"], json!(3));
+                assert_eq!(bye["reason"], json!("too many pairing attempts"));
+                limited += 1;
+            }
+            other => panic!("unexpected handshake reply type 0x{:02x}", other),
+        }
+    }
+    assert!(
+        (4..=8).contains(&ok),
+        "expected 4-8 accepted handshakes, got {}",
+        ok
+    );
+    assert!(
+        limited >= 12,
+        "expected at least 12 limited handshakes, got {}",
+        limited
+    );
+
+    shutdown(&ctrl_tx, handle);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3_forgotten_client_gets_known_false() {
+    let dir = temp_dir("forgotten");
+    let (port, ctrl_tx, rx, handle) = spawn_test_engine(dir.clone(), false);
+
+    let saved_secret = SecretKey::random(&mut OsRng);
+    let saved_identity = HostIdentity::from_secret(saved_secret.clone());
+    let client_id = saved_identity.id.clone();
+    {
+        let mut c = TestClient::connect_with_identity(
+            port,
+            "ForgottenTab",
+            HostIdentity::from_secret(saved_secret.clone()),
+        );
+        c.pair_usb(&rx, &ctrl_tx);
+    }
+    thread::sleep(Duration::from_millis(100));
+
+    ctrl_tx
+        .send(ControlCommand::Forget {
+            id: client_id.clone(),
+        })
+        .unwrap();
+    thread::sleep(Duration::from_millis(100));
+
+    let c = TestClient::connect_with_identity(port, "ForgottenTab", saved_identity);
+    assert!(!c.known, "forgotten client must get known=false");
+    assert_no_event(&rx, "usbPairRequest", Duration::from_millis(500));
+
+    shutdown(&ctrl_tx, handle);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v3_standby_activate_takeover_forget_rename_and_tamper_fatal() {
+    let dir = temp_dir("standby");
+    let (port, ctrl_tx, rx, handle) = spawn_test_engine(dir.clone(), false);
 
     // Client A connects active in untiled mode.
     let mut a = TestClient::connect(port, "TabletA");
-    a.pair_usb();
-    let hello_a = json!({"protocol":2,"device":"TabletA","widthPx":1280,"heightPx":800,"active":true});
-    a.send_enc(msg::HELLO, hello_a.to_string().as_bytes());
+    a.pair_usb(&rx, &ctrl_tx);
+    a.send_hello("TabletA", true);
     let (t, _) = a.recv_enc().unwrap();
     assert_eq!(t, msg::CONFIG);
     // Receive at least one FRAME (0x82) starting with SPS+PPS.
@@ -454,7 +1166,6 @@ fn v2_standby_activate_takeover_forget_rename_and_tamper_fatal() {
 
     // Move Client A to standby via ACTIVATE false.
     a.send_enc(msg::ACTIVATE, br#"{"active":false}"#);
-    // Send PING while in standby and confirm HOST_PONG arrives (ignoring any in-flight frames).
     let ping = 99999u64.to_be_bytes();
     a.send_enc(msg::PING, &ping);
     let mut pong_ok = false;
@@ -479,12 +1190,11 @@ fn v2_standby_activate_takeover_forget_rename_and_tamper_fatal() {
     }
     assert!(got_new_cfg, "re-activating must send fresh CONFIG");
 
-    // Client B pairs and activates -> Client A must receive DEACTIVATED (0x89)!
+    // Client B pairs and activates -> Client A receives DEACTIVATED (0x89).
     let mut b = TestClient::connect(port, "TabletB");
-    b.pair_usb();
+    b.pair_usb(&rx, &ctrl_tx);
     let b_id = b.identity.id.clone();
-    let hello_b = json!({"protocol":2,"device":"TabletB","widthPx":1280,"heightPx":800,"active":true});
-    b.send_enc(msg::HELLO, hello_b.to_string().as_bytes());
+    b.send_hello("TabletB", true);
     let (t, _) = b.recv_enc().unwrap();
     assert_eq!(t, msg::CONFIG);
 
@@ -499,13 +1209,17 @@ fn v2_standby_activate_takeover_forget_rename_and_tamper_fatal() {
     assert!(a_deactivated, "previous active client must receive DEACTIVATED 0x89");
 
     // Rename host via control command.
-    let _ = ctrl_tx.send(ControlCommand::Rename {
-        name: "RenamedPC".to_string(),
-    });
+    ctrl_tx
+        .send(ControlCommand::Rename {
+            name: "RenamedPC".to_string(),
+        })
+        .unwrap();
     thread::sleep(Duration::from_millis(50));
 
     // Forget Client B -> Client B must receive BYE "unpaired".
-    let _ = ctrl_tx.send(ControlCommand::Forget { id: b_id });
+    ctrl_tx
+        .send(ControlCommand::Forget { id: b_id })
+        .unwrap();
     let mut b_unpaired = false;
     for _ in 0..40 {
         match b.recv_enc() {
@@ -521,29 +1235,47 @@ fn v2_standby_activate_takeover_forget_rename_and_tamper_fatal() {
     }
     assert!(b_unpaired, "forgotten client must receive BYE unpaired");
 
-    // Tampered encrypted frame must close connection immediately WITHOUT BYE.
+    // A tampered encrypted frame closes the connection immediately without BYE.
     let mut bad = TestClient::connect(port, "TamperTest");
     assert_eq!(bad.host_hello.name, "RenamedPC");
-    let mut frame = bad.send_cipher.seal_frame(msg::PAIR_REQUEST, b"").unwrap();
+    let mut frame = bad
+        .send_cipher
+        .seal_frame(msg::PAIR_REQUEST, b"")
+        .unwrap();
     let last = frame.len() - 1;
-    frame[last] ^= 0xff; // corrupt GCM tag
+    frame[last] ^= 0xff;
     bad.stream.write_all(&frame).unwrap();
-    let mut probe_buf = [0u8; 16];
-    let n = bad.stream.read(&mut probe_buf).unwrap_or(0);
-    assert_eq!(n, 0, "tampered GCM frame must close TCP immediately without BYE");
+    bad.expect_closed_without_bye();
 
-    let _ = ctrl_tx.send(ControlCommand::Quit);
-    handle.join().unwrap();
+    shutdown(&ctrl_tx, handle);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn control_stdio_binary_emits_v2_startup_events_and_exits_cleanly() {
-    let dir = std::env::temp_dir().join(format!(
-        "sidetab-e2e-cli-{}-{}",
-        std::process::id(),
-        rand::random::<u32>()
-    ));
+fn qr_ttl_out_of_range_exits_with_code_2() {
+    for value in ["0", "601", "abc"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_sidetab-engine"))
+            .args(["--qr-ttl-seconds", value])
+            .output()
+            .expect("run sidetab-engine");
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "--qr-ttl-seconds {} must exit 2",
+            value
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--qr-ttl-seconds must be between 1 and 600"),
+            "unexpected stderr: {}",
+            stderr
+        );
+    }
+}
+
+#[test]
+fn control_stdio_binary_emits_v3_startup_events_and_exits_cleanly() {
+    let dir = temp_dir("cli");
     let bin = env!("CARGO_BIN_EXE_sidetab-engine");
     let mut child = Command::new(bin)
         .args([
@@ -587,116 +1319,5 @@ fn control_stdio_binary_emits_v2_startup_events_and_exits_cleanly() {
 
     let status = child.wait().expect("wait for engine exit");
     assert!(status.success(), "engine must exit 0 on quit");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn v2_wifi_manual_pairing_busy_reject_accept_and_same_client_replacement() {
-    let dir = std::env::temp_dir().join(format!(
-        "sidetab-e2e-wifi-{}-{}",
-        std::process::id(),
-        rand::random::<u32>()
-    ));
-    let mut opts = Options::default();
-    opts.port = 0;
-    opts.no_bonjour = true;
-    opts.fake_source = true;
-    opts.software_encoder = true;
-    opts.treat_loopback_as_wifi = true;
-    opts.data_dir = Some(dir.clone());
-
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let (engine, ctrl_tx) = Engine::new(
-        EngineConfig {
-            options: opts,
-            data_dir: dir.clone(),
-            host_name: "WifiWinHost".to_string(),
-        },
-        test_factory(),
-        Emitter::new(false),
-        shutdown,
-    )
-    .expect("start wifi engine");
-    let port = engine.bound_port();
-    let handle = thread::spawn(move || engine.run());
-
-    // 1. Client A starts Wi-Fi pairing; while open, Client B must get BYE "busy pairing".
-    let client_a_sk = SecretKey::random(&mut OsRng);
-    {
-        let mut a = TestClient::connect_with_identity(
-            port,
-            "WifiTabA",
-            HostIdentity::from_secret(client_a_sk.clone()),
-        );
-        assert!(!a.host_hello.known);
-        a.send_enc(msg::PAIR_REQUEST, b"");
-        thread::sleep(Duration::from_millis(50));
-
-        let mut b = TestClient::connect(port, "WifiTabB");
-        b.send_enc(msg::PAIR_REQUEST, b"");
-        let (t, p) = b.recv_enc().expect("BYE busy pairing");
-        assert_eq!(t, msg::BYE);
-        let v: Value = serde_json::from_slice(&p).unwrap();
-        assert_eq!(v["reason"], json!("busy pairing"));
-
-        // Client A declines -> receives PAIR_RESULT accept=false.
-        a.send_enc(msg::PAIR_CONFIRM, br#"{"accept":false}"#);
-        let (t, p) = a.recv_enc().expect("PAIR_RESULT reject");
-        assert_eq!(t, msg::PAIR_RESULT);
-        let v: Value = serde_json::from_slice(&p).unwrap();
-        assert_eq!(v["accept"], json!(false));
-    }
-
-    // 2. Client A reconnects and both client + host accept -> paired!
-    let mut a1 = TestClient::connect_with_identity(
-        port,
-        "WifiTabA",
-        HostIdentity::from_secret(client_a_sk.clone()),
-    );
-    let a_id = a1.identity.id.clone();
-    assert!(!a1.host_hello.known);
-    a1.send_enc(msg::PAIR_REQUEST, b"");
-    a1.send_enc(msg::PAIR_CONFIRM, br#"{"accept":true}"#);
-    thread::sleep(Duration::from_millis(40));
-    let _ = ctrl_tx.send(ControlCommand::Pair {
-        id: a_id,
-        accept: true,
-    });
-    let (t, p) = a1.recv_enc().expect("PAIR_RESULT accept");
-    assert_eq!(t, msg::PAIR_RESULT);
-    let v: Value = serde_json::from_slice(&p).unwrap();
-    assert_eq!(v["accept"], json!(true));
-
-    // Put a1 into standby via HELLO active=false.
-    let hello = json!({"protocol":2,"device":"WifiTabA","widthPx":1280,"heightPx":800,"active":false});
-    a1.send_enc(msg::HELLO, hello.to_string().as_bytes());
-    thread::sleep(Duration::from_millis(40));
-
-    // 3. Second connection with SAME client_id authenticates -> replaces a1 with BYE "replaced".
-    let mut a2 = TestClient::connect_with_identity(
-        port,
-        "WifiTabA",
-        HostIdentity::from_secret(client_a_sk),
-    );
-    assert!(a2.host_hello.known);
-    a2.send_enc(msg::HELLO, hello.to_string().as_bytes());
-
-    let mut replaced = false;
-    for _ in 0..20 {
-        match a1.recv_enc() {
-            Ok((msg::BYE, p)) => {
-                let v: Value = serde_json::from_slice(&p).unwrap();
-                assert_eq!(v["reason"], json!("replaced"));
-                replaced = true;
-                break;
-            }
-            Ok(_) => {}
-            Err(_) => break,
-        }
-    }
-    assert!(replaced, "older connection from same client id must receive BYE replaced");
-
-    let _ = ctrl_tx.send(ControlCommand::Quit);
-    handle.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

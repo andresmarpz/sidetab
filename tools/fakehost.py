@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""A tiny fake Sidetab host for testing the tablet without the Mac or Windows engine.
+"""A tiny fake Sidetab v3 host for testing the tablet or probe without a computer engine.
 
-It implements wire protocol v2 from docs/pairing.md: a P-256 handshake, AES-256-GCM framing,
-numeric-comparison pairing (automatic over loopback/USB, a stdin prompt otherwise), trusted
-clients and ACTIVATE/DEACTIVATED for several computers on one tablet. On top of that it speaks
-everything from docs/protocol.md: it picks a stream mode from HELLO, generates (or loads) an
-Annex-B H.264 file at that size, sends CONFIG, then loops the file as FRAME or TILE messages at
-the stream rate. `--stills` sends the optional pixel-exact PNG stills and DIRTY rectangles.
+It implements `docs/pairing.md` (wire protocol v3): commit-reveal CLIENT_HELLO, HOST_HELLO,
+HOST_CONFIRM as the first encrypted frame, AES-256-GCM framing, and the three pairing methods
+(`code`, `usb`, `qr`) with the real rules. On top of that it speaks everything from
+`docs/protocol.md`: it picks a stream mode from HELLO, generates (or loads) an Annex-B H.264
+file at that size, sends CONFIG, then loops the file as FRAME or TILE messages at the stream
+rate. `--stills` sends the optional pixel-exact PNG stills and DIRTY rectangles.
 
 Several fake hosts can run at once on different ports and identity directories, which is how
 the tablet's three-finger switching is tested:
@@ -16,19 +16,18 @@ the tablet's three-finger switching is tested:
 
     # host A over USB: adb reverse tcp:7878 tcp:7878
     .venv/bin/python tools/fakehost.py --port 7878 --name "Host A" --id-dir /tmp/host-a --stills
-    # host B over Wi-Fi: add 10.0.2.2:7880 in the tablet (debug intent), then Pair
+    # host B over Wi-Fi: add 10.0.2.2:7880 in the tablet, then Pair
     .venv/bin/python tools/fakehost.py --port 7880 --name "Host B" --id-dir /tmp/host-b --stills
-
-    adb -s emulator-5554 reverse tcp:7878 tcp:7878
-    adb -s emulator-5554 shell am start -n com.andresmarpz.sidetab/.MainActivity \
-        --es addHost 10.0.2.2:7880 --ez pairHost true
 
 The identity directory holds `identity.key` (PKCS#8 PEM, mode 0600) and `trusted.json`, so a
 test can pair once and reconnect as a known device. Delete the directory to become a new
-computer. `--id` overrides the advertised id without changing the key, to test the tablet's
-"identity changed" handling. `--pair auto|prompt|reject` decides the host side; auto means
-loopback (USB) is accepted without a prompt and anything else asks on stdin, as the real
-engine's cable/desktop prompt does.
+computer. `--pair accept|prompt|reject` decides the host side: `accept` answers yes for code
+and usb, `prompt` prints the request and reads y/n lines on stdin, `reject` answers no. A usb
+request is only accepted from a loopback peer unless `--treat-loopback-as-wifi` is set.
+
+`--qr-token auto` (or an explicit 22-character token) creates a QR token and prints
+`QR_URI <uri>` on stdout. QR pairing needs no stdin answer. The code, the token and the URI
+never go to stderr.
 
 The test pattern is made with ffmpeg (testsrc2) on first use and cached in the temp directory.
 Pass `--size WxH` to force a stream size, for example one smaller than the tablet screen.
@@ -43,6 +42,8 @@ import ipaddress
 import json
 import math
 import os
+import queue
+import re
 import select
 import shutil
 import socket
@@ -55,6 +56,7 @@ import time
 import zlib
 
 try:
+    from cryptography.exceptions import InvalidTag
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -70,12 +72,28 @@ HELLO, POINTER, SCROLL, RIGHT_CLICK, KEYFRAME_REQUEST, PING, PONG = 1, 2, 3, 4, 
 ACTIVATE = 0x08
 CLIENT_HELLO, PAIR_REQUEST, PAIR_CONFIRM = 0x10, 0x11, 0x12
 CONFIG, FRAME, TILE, STILL, DIRTY, HOST_PONG, BYE, HOST_PING = 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88
-DEACTIVATED, HOST_HELLO, PAIR_RESULT = 0x89, 0x90, 0x91
+DEACTIVATED, HOST_HELLO, PAIR_RESULT, HOST_CONFIRM = 0x89, 0x90, 0x91, 0x92
 
 STILL_BLOCK = 64
 STILL_FORMAT_PNG = 1
 STILL_VERSION = 3
 GCM_TAG = 16
+
+PROTOCOL = 3
+COMMIT_LABEL = b"sidetab v3 commit"
+INFO_C2H = b"sidetab v3 client to host"
+INFO_H2C = b"sidetab v3 host to client"
+PAIR_CODE_LABEL = b"sidetab v3 pair code"
+QR_PROOF_LABEL = b"sidetab v3 qr pair"
+NONCE_LEN = 32
+MAX_COUNTER = 1 << 31
+MAX_HANDSHAKE = 65536
+MAX_ENC_FRAME = 4 * 1024 * 1024 + 16
+PAIR_TIMEOUT = 60.0
+
+
+class AuthFailed(Exception):
+    """A frame did not decrypt: fatal, close without BYE."""
 
 
 def recv_exact(sock, size):
@@ -92,9 +110,11 @@ def send_plain(sock, kind, payload=b""):
     sock.sendall(struct.pack(">BI", kind, len(payload)) + payload)
 
 
-def recv_plain(sock):
+def recv_plain(sock, max_len=MAX_HANDSHAKE):
     header = recv_exact(sock, 5)
     kind, length = struct.unpack(">BI", header)
+    if length > max_len:
+        raise ValueError("frame too long")
     return kind, recv_exact(sock, length), header
 
 
@@ -106,20 +126,115 @@ def b64(data):
     return base64.b64encode(data).decode()
 
 
-def unb64(text):
-    return base64.b64decode(text)
+def unb64(data):
+    return base64.b64decode(data)
 
 
-def code_from(prk):
-    value = struct.unpack(">I", hkdf_expand(prk, b"sidetab v2 pair code", 4))[0]
-    code = value % 1_000_000
-    return "%03d %03d" % (code // 1000, code % 1000)
+def b64url(data):
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+def point(key):
+    return key.public_key().public_bytes(
+        serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+
+
+def public_key(encoded):
+    if len(encoded) != 65 or encoded[0] != 0x04:
+        raise ValueError("not a 65-byte uncompressed P-256 point")
+    return ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), encoded)
+
+
+
+def transcript_for(client_hello, host_hello):
+    return hashlib.sha256(
+        struct.pack(">I", len(client_hello)) + client_hello
+        + struct.pack(">I", len(host_hello)) + host_hello
+    ).digest()
+
+
+def commit_for(client_static, client_ephemeral, client_nonce):
+    return hashlib.sha256(
+        COMMIT_LABEL + client_static + client_ephemeral + client_nonce
+    ).digest()
+
+
+def code_from(prk, client_nonce, host_nonce):
+    okm = hkdf_expand(prk, PAIR_CODE_LABEL + client_nonce + host_nonce, 8)
+    value = int.from_bytes(okm, "big") % 1_000_000
+    return "%03d %03d" % (value // 1000, value % 1000)
+
+
+def gcm_nonce(counter):
+    if not 0 <= counter < MAX_COUNTER:
+        raise ValueError("frame counter out of range")
+    return b"\x00\x00\x00\x00" + struct.pack(">Q", counter)
+
+
+def is_json_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def decode_b64_exact(value, length):
+    if not isinstance(value, str):
+        return None
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (ValueError, TypeError):
+        return None
+    return raw if len(raw) == length else None
+
+
+def decode_b64url_32(text):
+    if not isinstance(text, str) or len(text) != 43:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", text):
+        return None
+    try:
+        return base64.urlsafe_b64decode(text + "=")
+    except (ValueError, TypeError):
+        return None
+
+
+def percent_encode(text):
+    unreserved = set(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+    return "".join(chr(byte) if byte in unreserved else "%%%02X" % byte for byte in text.encode("utf-8"))
+
+
+def truncate_utf8(text, limit=48):
+    raw = text.encode("utf-8")
+    if len(raw) <= limit:
+        return text
+    return raw[:limit].decode("utf-8", "ignore")
+
+
+def parse_pair_request(payload):
+    """{"method","nonce"[,"tokenProof"]} or None when malformed."""
+    try:
+        request = json.loads(payload.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(request, dict):
+        return None
+    method = request.get("method")
+    if method not in ("code", "usb", "qr"):
+        return None
+    nonce = decode_b64_exact(request.get("nonce"), NONCE_LEN)
+    if nonce is None:
+        return None
+    proof = None
+    if method == "qr":
+        proof = decode_b64url_32(request.get("tokenProof"))
+        if proof is None:
+            return None
+    return method, nonce, proof
+
 
 
 class Identity:
     """The host's long-term P-256 key, kept in the identity directory as PKCS#8 PEM."""
 
-    def __init__(self, directory, advertised_id=None):
+    def __init__(self, directory):
         os.makedirs(directory, exist_ok=True)
         path = os.path.join(directory, "identity.key")
         if os.path.exists(path):
@@ -143,7 +258,7 @@ class Identity:
             serialization.PublicFormat.UncompressedPoint,
         )
         self.public_b64 = b64(self.public_bytes)
-        self.id = advertised_id or hashlib.sha256(self.public_bytes).digest()[:16].hex()
+        self.id = hashlib.sha256(self.public_bytes).digest()[:16].hex()
 
     def ephemeral(self):
         key = ec.generate_private_key(ec.SECP256R1())
@@ -208,12 +323,17 @@ class TrustedStore:
             out.write(payload)
         os.replace(temporary, self.path)
 
+    def snapshot(self):
+        with self.lock:
+            return list(self.clients)
+
 
 class FrameLink:
     """The encrypted record layer for one client: per-direction u64 counters."""
 
     def __init__(self, sock, client_to_host, host_to_client):
         self.sock = sock
+        self.encrypt_key = bytes(host_to_client)
         self.encrypt = AESGCM(host_to_client)
         self.decrypt = AESGCM(client_to_host)
         self.send_counter = 0
@@ -222,21 +342,43 @@ class FrameLink:
 
     def send(self, kind, payload=b""):
         with self.lock:
-            header = struct.pack(">BI", kind, len(payload) + GCM_TAG)
-            nonce = b"\x00\x00\x00\x00" + struct.pack(">Q", self.send_counter)
+            if self.send_counter >= MAX_COUNTER:
+                raise RuntimeError("frame counter exhausted")
+            counter = self.send_counter
             self.send_counter += 1
-            ciphertext = self.encrypt.encrypt(nonce, payload, header)
+            header = struct.pack(">BI", kind, len(payload) + GCM_TAG)
+            ciphertext = self.encrypt.encrypt(gcm_nonce(counter), payload, header)
+            self.sock.sendall(header + ciphertext)
+
+    def send_with_bad_key(self, kind, payload=b""):
+        """HOST_CONFIRM with key byte 0 flipped (--bad-host-confirm)."""
+        with self.lock:
+            if self.send_counter >= MAX_COUNTER:
+                raise RuntimeError("frame counter exhausted")
+            counter = self.send_counter
+            self.send_counter += 1
+            raw = self.encrypt_key
+            bad = bytes([raw[0] ^ 0x01]) + bytes(raw[1:])
+            header = struct.pack(">BI", kind, len(payload) + GCM_TAG)
+            ciphertext = AESGCM(bad).encrypt(gcm_nonce(counter), payload, header)
             self.sock.sendall(header + ciphertext)
 
     def recv(self):
         header = recv_exact(self.sock, 5)
         kind, length = struct.unpack(">BI", header)
-        if length < GCM_TAG or length > 64 * 1024 * 1024:
+        if length < GCM_TAG or length > MAX_ENC_FRAME:
             raise ValueError("bad frame length %d" % length)
         ciphertext = recv_exact(self.sock, length)
-        nonce = b"\x00\x00\x00\x00" + struct.pack(">Q", self.receive_counter)
+        if self.receive_counter >= MAX_COUNTER:
+            raise RuntimeError("frame counter exhausted")
+        counter = self.receive_counter
         self.receive_counter += 1
-        return kind, self.decrypt.decrypt(nonce, ciphertext, header)
+        try:
+            plaintext = self.decrypt.decrypt(gcm_nonce(counter), ciphertext, header)
+        except InvalidTag:
+            raise AuthFailed("AES-GCM authentication failed")
+        return kind, plaintext
+
 
 
 def nal_units(data):
@@ -980,7 +1122,7 @@ class StreamSession:
 
     def config(self):
         config = {
-            "protocol": 2,
+            "protocol": PROTOCOL,
             "codec": "h264",
             "widthPx": self.width,
             "heightPx": self.height,
@@ -1081,10 +1223,22 @@ class ClientConnection(threading.Thread):
         self.server = server
         self.sock = sock
         self.peer = peer
-        self.peer_loopback = ipaddress.ip_address(peer[0].split("%")[0]).is_loopback
+        address = ipaddress.ip_address(peer[0].split("%")[0])
+        if address.version == 6 and address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        self.peer_loopback = address.is_loopback
         self.client_id = None
         self.client_name = "tablet"
         self.client_public = None
+        self.client_static = None
+        self.client_ephemeral = None
+        self.commit = None
+        self.host_nonce = None
+        self.transcript = None
+        self.prk = None
+        self.known = False
+        self.revealed = False
+        self.pairing_finished = False
         self.link = None
         self.stream = None
         self.active = False
@@ -1100,173 +1254,334 @@ class ClientConnection(threading.Thread):
             self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.sock.settimeout(15)
             self.handshake()
-        except (EOFError, OSError, ValueError) as error:
+        except (EOFError, OSError, ValueError, RuntimeError, AuthFailed) as error:
             if not self.closed:
                 self.log("client error: %s" % error)
         finally:
             self.closed = True
+            self.server.cancel_pairing(self, "disconnected")
             self.server.client_gone(self)
             try:
                 self.sock.close()
             except OSError:
                 pass
 
-    def handshake(self):
-        kind, payload, _ = recv_plain(self.sock)
-        if kind != CLIENT_HELLO:
-            raise ValueError("first message was not CLIENT_HELLO (0x%02x)" % kind)
-        hello = json.loads(payload.decode())
-        if int(hello.get("protocol", 0)) != 2:
-            raise ValueError("client speaks protocol %s" % hello.get("protocol"))
-        self.client_id = str(hello.get("id", "")).lower()
-        self.client_name = str(hello.get("name", "tablet"))
-        self.client_public = unb64(hello["publicKey"])
-        digest = hashlib.sha256(self.client_public).digest()[:16].hex()
-        if len(self.client_public) != 65 or self.client_public[0] != 4 or self.client_id != digest:
-            raise ValueError("bad client id or public key")
-        client_ephemeral = ec.EllipticCurvePublicKey.from_encoded_point(
-            ec.SECP256R1(), unb64(hello["ephemeral"])
-        )
-        edge = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), self.client_public)
-        ephemeral, ephemeral_b64 = self.server.identity.ephemeral()
-        known = self.server.trusted.has(self.client_id, b64(self.client_public))
+    def transport_usb(self):
+        return self.peer_loopback and not self.server.args.treat_loopback_as_wifi
+
+    def send_cleartext_bye(self, reason, include_protocol=True):
+        payload = {"protocol": PROTOCOL, "reason": reason} if include_protocol else {"reason": reason}
+        try:
+            send_plain(self.sock, BYE, json.dumps(payload, separators=(",", ":")).encode())
+        except OSError:
+            pass
+        self.closed = True
+
+    def send_version_mismatch(self, protocol, name):
         host_hello = {
-            "protocol": 2,
+            "protocol": PROTOCOL,
             "id": self.server.identity.id,
             "name": self.server.args.name,
             "os": self.server.args.os,
             "publicKey": self.server.identity.public_b64,
-            "ephemeral": ephemeral_b64,
-            "nonce": b64(os.urandom(16)),
-            "known": known,
+            "ephemeral": self.server.identity.public_b64,
+            "nonce": b64(b"\x00" * 16),
+            "known": False,
+            "error": "update Sidetab on this tablet",
         }
-        host_payload = json.dumps(host_hello).encode()
+        try:
+            send_plain(self.sock, HOST_HELLO,
+                       json.dumps(host_hello, separators=(",", ":")).encode())
+        except OSError:
+            pass
+        self.server.emit({"event": "outdatedClient", "name": name, "protocol": protocol})
+        self.log("outdated client %s (protocol %s)" % (name, protocol))
+        self.closed = True
+
+    def handshake(self):
+        kind, payload, _ = recv_plain(self.sock, MAX_HANDSHAKE)
+        if self.server.args.proto == 2:
+            self.send_cleartext_bye("invalid handshake", include_protocol=False)
+            return
+        if kind != CLIENT_HELLO:
+            raise ValueError("first message was not CLIENT_HELLO (0x%02x)" % kind)
+        if not 1 <= len(payload) <= MAX_HANDSHAKE:
+            self.closed = True
+            return
+        try:
+            hello = json.loads(payload.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            self.send_cleartext_bye("invalid handshake")
+            return
+        if not isinstance(hello, dict):
+            self.send_cleartext_bye("invalid handshake")
+            return
+        protocol = hello.get("protocol")
+        if not is_json_int(protocol):
+            self.send_cleartext_bye("invalid handshake")
+            return
+        if protocol != PROTOCOL:
+            name = hello.get("name")
+            name = name.strip()[:64] if isinstance(name, str) else "a tablet"
+            self.send_version_mismatch(protocol, name or "a tablet")
+            return
+
+        client_id = hello.get("id")
+        client_public = decode_b64_exact(hello.get("publicKey"), 65)
+        ephemeral_bytes = decode_b64_exact(hello.get("ephemeral"), 65)
+        commit = decode_b64_exact(hello.get("commit"), 32)
+        if (not isinstance(client_id, str) or client_public is None or client_public[0] != 0x04
+                or ephemeral_bytes is None or ephemeral_bytes[0] != 0x04 or commit is None):
+            self.send_cleartext_bye("invalid handshake")
+            return
+        try:
+            client_ephemeral_pub = ec.EllipticCurvePublicKey.from_encoded_point(
+                ec.SECP256R1(), ephemeral_bytes)
+            client_static_pub = ec.EllipticCurvePublicKey.from_encoded_point(
+                ec.SECP256R1(), client_public)
+        except ValueError:
+            self.send_cleartext_bye("invalid handshake")
+            return
+        if client_id != hashlib.sha256(client_public).digest()[:16].hex():
+            self.send_cleartext_bye("invalid handshake")
+            return
+        name = hello.get("name", "tablet")
+        if not isinstance(name, str):
+            self.send_cleartext_bye("invalid handshake")
+            return
+        self.client_id = client_id
+        self.client_name = name.strip()[:64] or "tablet"
+        self.client_public = client_public
+        self.client_static = client_public
+        self.client_ephemeral = ephemeral_bytes
+        self.commit = commit
+
+        self.host_nonce = os.urandom(16 if self.server.args.short_nonce else NONCE_LEN)
+        ephemeral, ephemeral_b64 = self.server.identity.ephemeral()
+        host_hello = {
+            "protocol": PROTOCOL,
+            "id": "0" * 32 if self.server.args.spoof_id else self.server.identity.id,
+            "name": self.server.args.name,
+            "os": self.server.args.os,
+            "publicKey": self.server.identity.public_b64,
+            "ephemeral": ephemeral_b64,
+            "nonce": b64(self.host_nonce),
+        }
+        host_payload = json.dumps(host_hello, separators=(",", ":")).encode()
         send_plain(self.sock, HOST_HELLO, host_payload)
-        dh1 = ephemeral.exchange(ec.ECDH(), client_ephemeral)
-        dh2 = ephemeral.exchange(ec.ECDH(), edge)
-        dh3 = self.server.identity.private.exchange(ec.ECDH(), client_ephemeral)
-        transcript = hashlib.sha256(payload + host_payload).digest()
-        prk = hmac.new(transcript, dh1 + dh2 + dh3, hashlib.sha256).digest()
-        client_to_host = hkdf_expand(prk, b"sidetab v2 client to host", 32)
-        host_to_client = hkdf_expand(prk, b"sidetab v2 host to client", 32)
-        code = code_from(prk)
+
+        dh1 = ephemeral.exchange(ec.ECDH(), client_ephemeral_pub)
+        dh2 = ephemeral.exchange(ec.ECDH(), client_static_pub)
+        dh3 = self.server.identity.private.exchange(ec.ECDH(), client_ephemeral_pub)
+        self.transcript = transcript_for(payload, host_payload)
+        self.prk = hmac.new(self.transcript, dh1 + dh2 + dh3, hashlib.sha256).digest()
+        client_to_host = hkdf_expand(self.prk, INFO_C2H, 32)
+        host_to_client = hkdf_expand(self.prk, INFO_H2C, 32)
         self.link = FrameLink(self.sock, client_to_host, host_to_client)
-        self.log("CLIENT_HELLO id=%s name=%s known=%s transport=%s code=%s"
-                 % (self.client_id, self.client_name, known,
-                    "usb" if self.peer_loopback else "wifi", code))
-        self.sock.settimeout(70)
-        if not known:
-            self.pair(code)
-            if self.closed:
-                return
-        self.sock.settimeout(None)
-        kind, payload = self.link.recv()
-        if kind == PAIR_REQUEST:
-            # The tablet lost its record while this host still trusts the client.
-            self.pair(code, host_accept=True, already_requested=True)
-        elif kind == HELLO:
-            self.start_session(json.loads(payload.decode()))
-        elif kind in (PING, PONG):
-            kind, payload = self.link.recv()
-            if kind != HELLO:
-                self.bye("expected HELLO")
-                return
-            self.start_session(json.loads(payload.decode()))
+
+        self.known = self.server.trusted.has(self.client_id, b64(self.client_public))
+        confirm = b'{"known":true}' if self.known else b'{"known":false}'
+        if self.server.args.bad_host_confirm:
+            self.link.send_with_bad_key(HOST_CONFIRM, confirm)
         else:
-            self.bye("not paired")
+            self.link.send(HOST_CONFIRM, confirm)
+        self.server.emit({
+            "event": "clientHello",
+            "id": self.client_id,
+            "name": self.client_name,
+            "known": self.known,
+            "transport": "usb" if self.transport_usb() else "wifi",
+        })
+        self.sock.settimeout(None)
+        self.await_hello_or_pair()
 
-    def ask_pair(self, code):
-        args = self.server.args
-        if args.pair == "reject":
-            return False
-        if args.pair == "prompt" or not self.peer_loopback:
-            if not self.server.pairing_lock.acquire(timeout=65):
-                return False
+    def await_hello_or_pair(self):
+        while not self.closed:
             try:
-                answer = input(
-                    "Pair with %s (%s)? Code %s [y/N] "
-                    % (self.client_name, self.client_id[:8], code)
-                )
-                return answer.strip().lower() in ("y", "yes")
-            except EOFError:
-                return False
-            finally:
-                self.server.pairing_lock.release()
-        return True
-
-    def pair(self, code, host_accept=None, already_requested=False):
-        """Returns with both sides having answered, or closes the connection."""
-        if not already_requested:
-            kind, payload = self.expect_pair_request()
-            if kind is None:
+                kind, payload = self.link.recv()
+            except (EOFError, OSError):
                 return
-        if host_accept is None:
-            host_accept = self.ask_pair(code)
-        transport = "usb" if self.peer_loopback else "wifi"
-        auto = self.server.args.pair == "auto" and self.peer_loopback
-        self.log(
-            '{"event":"pairRequest","id":"%s","name":"%s","code":"%s","transport":"%s","auto":%s}'
-            % (self.client_id, self.client_name, code, transport,
-               "true" if auto else "false")
-        )
-        if not host_accept:
-            self.link.send(
-                PAIR_RESULT,
-                json.dumps({"accept": False, "reason": "declined on the computer"}).encode(),
-            )
-            self.log(
-                '{"event":"pairDone","id":"%s","name":"%s","accept":false,"reason":"declined on the computer"}'
-                % (self.client_id, self.client_name)
-            )
-            self.bye("declined on the computer")
-            return
-        # Answer the tablet's request (the host side of the numeric comparison).
-        client_accept = None
-        while client_accept is None:
-            kind, payload = self.link.recv()
-            if kind == PAIR_CONFIRM:
-                try:
-                    client_accept = bool(json.loads(payload.decode()).get("accept", False))
-                except ValueError:
-                    client_accept = False
-            elif kind == PING:
-                self.link.send(HOST_PONG, payload)
-            elif kind == PONG:
-                pass
-            elif kind == PAIR_REQUEST:
-                continue
-            else:
-                self.bye("not paired")
+            except (ValueError, RuntimeError, AuthFailed) as error:
+                self.log("closed: %s" % error)
                 return
-        accept = bool(host_accept and client_accept)
-        reason = "" if accept else ("declined on the computer" if not host_accept else "declined on the tablet")
-        self.link.send(PAIR_RESULT, json.dumps({"accept": accept, "reason": reason}).encode())
-        self.log(
-            '{"event":"pairDone","id":"%s","name":"%s","accept":%s,"reason":"%s"}'
-            % (self.client_id, self.client_name, "true" if accept else "false", reason)
-        )
-        if not accept:
-            self.bye(reason)
-            return
-        self.server.trusted.add(self.client_id, self.client_name, b64(self.client_public))
-        self.server.trusted.touch(self.client_id)
-        self.log('{"event":"paired","id":"%s","name":"%s"}' % (self.client_id, self.client_name))
-
-    def expect_pair_request(self):
-        while True:
-            kind, payload = self.link.recv()
             if kind == PAIR_REQUEST:
-                return kind, payload
+                if self.revealed:
+                    self.closed = True
+                    return
+                self.revealed = True
+                if not self.pair(payload):
+                    return
+                continue
+            if kind == HELLO:
+                if not self.server.trusted.has(self.client_id, b64(self.client_public)):
+                    self.bye("not paired")
+                    return
+                try:
+                    hello = json.loads(payload.decode())
+                except (ValueError, UnicodeDecodeError):
+                    self.bye("invalid HELLO")
+                    return
+                self.start_session(hello)
+                return
             if kind == PING:
                 self.link.send(HOST_PONG, payload)
                 continue
             if kind == PONG:
                 continue
+            if kind == PAIR_CONFIRM:
+                if not self.server.trusted.has(self.client_id, b64(self.client_public)):
+                    self.bye("not paired")
+                    return
+                continue
             self.bye("not paired")
-            return None, None
+            return
+
+    def pair(self, payload):
+        request = parse_pair_request(payload)
+        if request is None:
+            self.log("invalid PAIR_REQUEST from %s" % self.client_id)
+            self.closed = True
+            return False
+        method, nonce, proof = request
+        expected = commit_for(self.client_static, self.client_ephemeral, nonce)
+        if not hmac.compare_digest(expected, self.commit):
+            self.log("invalid PAIR_REQUEST from %s" % self.client_id)
+            self.closed = True
+            return False
+        if method == "code":
+            return self.pair_code(nonce)
+        if method == "usb":
+            return self.pair_usb()
+        return self.pair_qr(proof)
+
+    def pair_code(self, nonce):
+        if self.server.claim_pairing(self, "code") == "busy":
+            self.bye("busy pairing")
+            return False
+        code = code_from(self.prk, nonce, self.host_nonce)
+        self.server.emit({
+            "event": "pairRequest",
+            "id": self.client_id,
+            "name": self.client_name,
+            "code": code,
+            "transport": "usb" if self.transport_usb() else "wifi",
+        })
+        if self.server.args.pair == "prompt":
+            print("PAIR_REQUEST id=%s name=%s method=code code=%s" % (
+                self.client_id, self.client_name, code), flush=True)
+        return self.interactive_pairing("code", time.time() + PAIR_TIMEOUT)
+
+    def pair_usb(self):
+        if not self.transport_usb():
+            reason = "usb pairing is only allowed over usb"
+            try:
+                self.link.send(PAIR_RESULT, json.dumps({"accept": False, "reason": reason}).encode())
+            except (OSError, ValueError, RuntimeError):
+                pass
+            self.bye(reason)
+            return False
+        if self.server.claim_pairing(self, "usb") == "busy":
+            self.bye("busy pairing")
+            return False
+        self.server.emit({
+            "event": "usbPairRequest",
+            "id": self.client_id,
+            "name": self.client_name,
+        })
+        if self.server.args.pair == "prompt":
+            print("PAIR_REQUEST id=%s name=%s method=usb code=" % (
+                self.client_id, self.client_name), flush=True)
+        return self.interactive_pairing("usb", time.time() + PAIR_TIMEOUT)
+
+    def pair_qr(self, proof):
+        token = self.server.qr_token()
+        if token is not None:
+            expected = hmac.new(token, QR_PROOF_LABEL + self.transcript, hashlib.sha256).digest()
+            if not hmac.compare_digest(expected, proof):
+                self.server.qr_failed()
+                token = None
+        if token is None:
+            return self.finish_pair(False, "qr code expired or invalid", "qr")
+        self.server.qr_consumed()
+        self.server.cancel_pairing_for_id(self.client_id, self)
+        self.server.replace_other_connections(self)
+        return self.finish_pair(True, "qr", "qr")
+
+    def interactive_pairing(self, method, deadline):
+        host_accepted = None
+        client_accepted = None
+        while time.time() < deadline and not self.closed:
+            if host_accepted is None:
+                if self.server.args.pair == "prompt":
+                    answer = self.server.read_answer(0.02)
+                    if answer is not None:
+                        host_accepted = answer
+                else:
+                    host_accepted = self.server.args.pair == "accept"
+            try:
+                readable, _, _ = select.select([self.sock], [], [], 0.02)
+            except (OSError, ValueError):
+                return False
+            if readable:
+                try:
+                    kind, payload = self.link.recv()
+                except (EOFError, OSError):
+                    return False
+                except (ValueError, RuntimeError, AuthFailed):
+                    return False
+                if kind == PING:
+                    self.link.send(HOST_PONG, payload)
+                elif kind == PONG:
+                    pass
+                elif kind == BYE:
+                    return False
+                elif kind == PAIR_CONFIRM:
+                    try:
+                        client_accepted = bool(json.loads(payload.decode()).get("accept", False))
+                    except (ValueError, UnicodeDecodeError):
+                        client_accepted = False
+                elif kind == PAIR_REQUEST:
+                    self.closed = True
+                    return False
+            if host_accepted is False:
+                return self.finish_pair(False, "declined by host", method)
+            if client_accepted is False:
+                return self.finish_pair(False, "declined by tablet", method)
+            if method == "usb" and host_accepted is True:
+                return self.finish_pair(True, "accepted", method)
+            if method == "code" and host_accepted is True and client_accepted is True:
+                return self.finish_pair(True, "accepted", method)
+        return self.finish_pair(False, "timed out", method)
+
+    def finish_pair(self, accept, reason, method):
+        self.pairing_finished = True
+        self.server.release_pairing(self)
+        if accept:
+            self.server.trusted.add(self.client_id, self.client_name, b64(self.client_public))
+            self.server.emit({"event": "trusted", "clients": self.server.trusted.snapshot()})
+        self.server.emit({
+            "event": "pairDone",
+            "id": self.client_id,
+            "name": self.client_name,
+            "accept": accept,
+            "reason": reason,
+            "method": method,
+        })
+        try:
+            self.link.send(PAIR_RESULT, json.dumps({"accept": accept, "reason": reason}).encode())
+        except (OSError, ValueError, RuntimeError):
+            pass
+        if not accept:
+            self.bye(reason)
+        return accept
+
+    def cancel_pairing(self, reason):
+        if self.pairing_finished:
+            return
+        self.finish_pair(False, reason, self.server.pending_method(self) or "code")
 
     def start_session(self, hello):
-        if int(hello.get("protocol", 0)) != 2:
+        if int(hello.get("protocol", 0)) != PROTOCOL:
             self.bye("bad protocol")
             return
         self.server.trusted.touch(self.client_id)
@@ -1324,7 +1639,7 @@ class ClientConnection(threading.Thread):
                 if now - self.stream.last_ping >= 1.0:
                     self.stream.last_ping = now
                     self.link.send(HOST_PING, struct.pack(">Q", int(now * 1e6)))
-        except (EOFError, OSError, ValueError) as error:
+        except (EOFError, OSError, ValueError, RuntimeError, AuthFailed) as error:
             if not self.closed:
                 self.log("closed: %s" % error)
 
@@ -1365,7 +1680,7 @@ class ClientConnection(threading.Thread):
     def bye(self, reason):
         try:
             self.link.send(BYE, json.dumps({"reason": reason}).encode())
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
             pass
         self.closed = True
 
@@ -1373,14 +1688,137 @@ class ClientConnection(threading.Thread):
 class FakeHost:
     def __init__(self, args):
         self.args = args
-        self.identity = Identity(args.id_dir, args.id)
+        self.identity = Identity(args.id_dir)
         self.trusted = TrustedStore(args.id_dir)
         self.lock = threading.Lock()
-        self.pairing_lock = threading.Lock()
+        self.slot_lock = threading.Lock()
+        self.pending = None
         self.clients = []
         self.active = None
         self.stream_cache = {}
         self.cache_lock = threading.Lock()
+        self.answers = queue.Queue()
+        self.qr_lock = threading.Lock()
+        self.qr = None
+        if args.qr_token is not None:
+            token = os.urandom(16) if args.qr_token == "auto" else decode_qr_token(args.qr_token)
+            self.qr = {
+                "bytes": token,
+                "expires_at": time.monotonic() + args.qr_ttl,
+                "failed": 0,
+            }
+        threading.Thread(target=self._read_stdin, daemon=True).start()
+
+    def _read_stdin(self):
+        while True:
+            line = sys.stdin.readline()
+            if not line:
+                self.answers.put(None)
+                return
+            self.answers.put(line.strip().lower())
+
+    def read_answer(self, timeout):
+        """True/False for a y/n line, None when the queue is empty."""
+        try:
+            line = self.answers.get(timeout=timeout)
+        except queue.Empty:
+            return None
+        if line is None:
+            return False
+        return line in ("y", "yes")
+
+    def emit(self, obj):
+        print(json.dumps(obj, separators=(",", ":")), flush=True)
+
+    def qr_uri(self):
+        token = self.qr["bytes"] if self.qr is not None else None
+        if token is None:
+            return None
+        addresses = self.args.qr_addr
+        if addresses is None:
+            addresses = self.args.host if self.args.host != "0.0.0.0" else "127.0.0.1"
+        name = percent_encode(truncate_utf8(self.args.name, 48))
+        return "sidetab://pair?v=1&id=%s&n=%s&a=%s&p=%d&t=%s" % (
+            self.identity.id, name, addresses, self.args.port, b64url(token))
+
+    def qr_token(self):
+        expired = False
+        with self.qr_lock:
+            if self.qr is None:
+                return None
+            if time.monotonic() >= self.qr["expires_at"]:
+                self.qr = None
+                expired = True
+            else:
+                return self.qr["bytes"]
+        if expired:
+            self.emit({"event": "pairQR", "expired": True, "reason": "timed out"})
+        return None
+
+    def qr_failed(self):
+        reason = None
+        with self.qr_lock:
+            if self.qr is None:
+                return
+            self.qr["failed"] += 1
+            if self.qr["failed"] >= self.args.qr_max_attempts:
+                self.qr = None
+                reason = "too many failed attempts"
+        if reason is not None:
+            self.emit({"event": "pairQR", "expired": True, "reason": reason})
+
+    def qr_consumed(self):
+        with self.qr_lock:
+            self.qr = None
+
+    def claim_pairing(self, client, method):
+        old = None
+        with self.slot_lock:
+            pending = self.pending
+            if pending is not None and pending["conn"] is not client:
+                if pending["id"] == client.client_id:
+                    old = pending["conn"]
+                    self.pending = None
+                else:
+                    return "busy"
+            self.pending = {"id": client.client_id, "conn": client, "method": method}
+        if old is not None:
+            old.cancel_pairing("replaced")
+        return "ok"
+
+    def release_pairing(self, client):
+        with self.slot_lock:
+            if self.pending is not None and self.pending["conn"] is client:
+                self.pending = None
+
+    def pending_method(self, client):
+        with self.slot_lock:
+            if self.pending is not None and self.pending["conn"] is client:
+                return self.pending["method"]
+            return None
+
+    def cancel_pairing(self, client, reason):
+        if client.pairing_finished:
+            return
+        method = self.pending_method(client)
+        if method is None:
+            return
+        client.finish_pair(False, reason, method)
+
+    def cancel_pairing_for_id(self, client_id, keep):
+        old = None
+        with self.slot_lock:
+            if self.pending is not None and self.pending["id"] == client_id and self.pending["conn"] is not keep:
+                old = self.pending["conn"]
+                self.pending = None
+        if old is not None:
+            old.cancel_pairing("replaced")
+
+    def replace_other_connections(self, keep):
+        with self.lock:
+            others = [c for c in self.clients if c is not keep and c.client_id == keep.client_id]
+        for other in others:
+            other.bye("replaced")
 
     def register(self, client):
         with self.lock:
@@ -1405,7 +1843,7 @@ class FakeHost:
                         json.dumps({"reason": "another tablet took over"}).encode(),
                     )
                     print("[%s] DEACTIVATED %s" % (self.args.name, previous.client_name), flush=True)
-                except (OSError, ValueError):
+                except (OSError, ValueError, RuntimeError):
                     pass
             self.active = client
             return True
@@ -1430,6 +1868,9 @@ class FakeHost:
         )
         if self.args.delay_config > 0:
             print("delaying CONFIG by %.1fs" % self.args.delay_config, flush=True)
+        uri = self.qr_uri()
+        if uri is not None:
+            print("QR_URI %s" % uri, flush=True)
         try:
             while True:
                 conn, peer = listener.accept()
@@ -1453,12 +1894,141 @@ class FakeHost:
                     pass
 
 
+def decode_qr_token(text):
+    if len(text) != 22 or not re.fullmatch(r"[A-Za-z0-9_-]{22}", text):
+        raise SystemExit("--qr-token must be 'auto' or 22 characters of unpadded base64url")
+    return base64.urlsafe_b64decode(text + "==")
+
+
+def vector_fail(step):
+    print("VECTORS FAIL: %s" % step, flush=True)
+    return 1
+
+
+def run_self_test_vectors(path):
+    step = "load"
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            vectors = json.load(handle)
+
+        inputs = vectors["inputs"]
+        keys = vectors["keys"]
+        derived = vectors["derived"]
+        messages = vectors["messages"]
+
+        step = "keys"
+        client_static = ec.derive_private_key(int(inputs["clientStaticScalarHex"], 16), ec.SECP256R1())
+        client_ephemeral = ec.derive_private_key(int(inputs["clientEphemeralScalarHex"], 16), ec.SECP256R1())
+        host_static = ec.derive_private_key(int(inputs["hostStaticScalarHex"], 16), ec.SECP256R1())
+        host_ephemeral = ec.derive_private_key(int(inputs["hostEphemeralScalarHex"], 16), ec.SECP256R1())
+        cS, cE = point(client_static), point(client_ephemeral)
+        hS, hE = point(host_static), point(host_ephemeral)
+        if cS.hex() != keys["clientStaticPublicHex"] or cE.hex() != keys["clientEphemeralPublicHex"]:
+            return vector_fail(step)
+        if hS.hex() != keys["hostStaticPublicHex"] or hE.hex() != keys["hostEphemeralPublicHex"]:
+            return vector_fail(step)
+
+        step = "ids"
+        if hashlib.sha256(cS).digest()[:16].hex() != keys["clientId"]:
+            return vector_fail(step)
+        if hashlib.sha256(hS).digest()[:16].hex() != keys["hostId"]:
+            return vector_fail(step)
+
+        step = "client hello"
+        client_hello = bytes.fromhex(messages["clientHelloHex"])
+        parsed = json.loads(client_hello.decode("utf-8"))
+        if parsed.get("protocol") != PROTOCOL or parsed.get("id") != keys["clientId"]:
+            return vector_fail(step)
+        if decode_b64_exact(parsed.get("publicKey"), 65) != cS:
+            return vector_fail(step)
+        if decode_b64_exact(parsed.get("ephemeral"), 65) != cE:
+            return vector_fail(step)
+        if decode_b64_exact(parsed.get("commit"), 32) is None:
+            return vector_fail(step)
+
+        step = "commit"
+        client_nonce = bytes.fromhex(inputs["clientNonceHex"])
+        host_nonce = bytes.fromhex(inputs["hostNonceHex"])
+        commit = commit_for(cS, cE, client_nonce)
+        if commit.hex() != derived["commitHex"]:
+            return vector_fail(step)
+
+        step = "transcript"
+        host_hello = bytes.fromhex(messages["hostHelloHex"])
+        transcript = transcript_for(client_hello, host_hello)
+        if transcript.hex() != derived["transcriptHex"]:
+            return vector_fail(step)
+
+        step = "keys"
+        dh1 = host_ephemeral.exchange(ec.ECDH(), public_key(cE))
+        dh2 = host_ephemeral.exchange(ec.ECDH(), public_key(cS))
+        dh3 = host_static.exchange(ec.ECDH(), public_key(cE))
+        prk = hmac.new(transcript, dh1 + dh2 + dh3, hashlib.sha256).digest()
+        if prk.hex() != derived["prkHex"]:
+            return vector_fail(step)
+        k_c2h = hkdf_expand(prk, INFO_C2H, 32)
+        k_h2c = hkdf_expand(prk, INFO_H2C, 32)
+        if k_c2h.hex() != derived["kC2HHex"] or k_h2c.hex() != derived["kH2CHex"]:
+            return vector_fail(step)
+
+        step = "pair code"
+        if code_from(prk, client_nonce, host_nonce) != vectors["pairCode"]["display"]:
+            return vector_fail(step)
+
+        step = "qr proof"
+        token = bytes.fromhex(inputs["qrTokenHex"])
+        proof = hmac.new(token, QR_PROOF_LABEL + transcript, hashlib.sha256).digest()
+        if proof.hex() != vectors["qr"]["tokenProofHex"]:
+            return vector_fail(step)
+        for case in vectors["negative"]:
+            if "tokenProofHex" not in case:
+                continue
+            if "transcriptHex" in case:
+                flipped = bytes.fromhex(case["transcriptHex"])
+                if hmac.new(token, QR_PROOF_LABEL + flipped, hashlib.sha256).digest().hex() != case["tokenProofHex"]:
+                    return vector_fail(step)
+            if "tokenHex" in case:
+                wrong = bytes.fromhex(case["tokenHex"])
+                if hmac.new(wrong, QR_PROOF_LABEL + transcript, hashlib.sha256).digest().hex() != case["tokenProofHex"]:
+                    return vector_fail(step)
+            if hmac.compare_digest(bytes.fromhex(case["tokenProofHex"]), proof):
+                return vector_fail(step)
+
+        step = "frames"
+        for direction, key in (("c2h", k_c2h), ("h2c", k_h2c)):
+            for entry in vectors["frames"][direction]:
+                msg_type = int(entry["type"], 16)
+                plaintext = bytes.fromhex(entry["plaintextHex"])
+                header = struct.pack(">BI", msg_type, len(plaintext) + GCM_TAG)
+                body = AESGCM(key).encrypt(gcm_nonce(entry["counter"]), plaintext, header)
+                if (header + body).hex() != entry["wireHex"]:
+                    return vector_fail(step + " " + entry["name"])
+                if AESGCM(key).decrypt(
+                        gcm_nonce(entry["counter"]), body, header).hex() != entry["plaintextHex"]:
+                    return vector_fail(step + " " + entry["name"])
+
+        step = "tampered host confirm"
+        for case in vectors["negative"]:
+            if "ciphertextAndTagHex" in case and "headerHex" in case:
+                try:
+                    AESGCM(k_h2c).decrypt(
+                        gcm_nonce(0), bytes.fromhex(case["ciphertextAndTagHex"]),
+                        bytes.fromhex(case["headerHex"]))
+                    return vector_fail(step)
+                except InvalidTag:
+                    pass
+    except Exception as exc:  # any exception is a vector failure
+        print("VECTORS FAIL: %s (%s)" % (step, exc), flush=True)
+        return 1
+    print("VECTORS OK", flush=True)
+    return 0
+
 
 def main():
     default_dir = os.path.expanduser("~/.cache/sidetab/fakehost")
     parser = argparse.ArgumentParser(
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="Fake Sidetab v2 host for tablet testing.",
+        description="Fake Sidetab v3 host for tablet and probe testing.",
         epilog=(
             "Requires the cryptography package:\n"
             "  python3 -m venv .venv && .venv/bin/pip install cryptography\n"
@@ -1474,10 +2044,28 @@ def main():
     parser.add_argument("--os", choices=("macos", "windows"), default="macos")
     parser.add_argument("--id-dir", "--data-dir", dest="id_dir", default=None,
                         help="identity directory; default %s/port-<port>" % default_dir)
-    parser.add_argument("--id", default=None,
-                        help="advertise this id regardless of the key (identity-changed test)")
-    parser.add_argument("--pair", choices=("auto", "prompt", "reject"), default="auto",
-                        help="host answer: auto (loopback yes, others prompt), prompt, or reject")
+    parser.add_argument("--pair", choices=("auto", "accept", "prompt", "reject"), default="prompt",
+                        help="host answer for code and usb pairing (auto is an alias of accept)")
+    parser.add_argument("--proto", type=int, choices=[2, 3], default=3,
+                        help="2 behaves like a v2 host and refuses every v3 CLIENT_HELLO")
+    parser.add_argument("--treat-loopback-as-wifi", action="store_true",
+                        help="treat 127.0.0.1 as a Wi-Fi peer (refuses usb pairing)")
+    parser.add_argument("--qr-token", default=None, metavar="auto|TOKEN",
+                        help="create a QR token; 'auto' generates one, or pass 22 base64url chars")
+    parser.add_argument("--qr-addr", default=None,
+                        help="comma-separated addresses to put in the QR URI")
+    parser.add_argument("--qr-ttl", type=float, default=120.0,
+                        help="QR token lifetime in seconds")
+    parser.add_argument("--qr-max-attempts", type=int, default=5,
+                        help="failed QR proofs before the token is cleared")
+    parser.add_argument("--bad-host-confirm", action="store_true",
+                        help="encrypt HOST_CONFIRM with a key whose first byte is flipped")
+    parser.add_argument("--spoof-id", action="store_true",
+                        help="HOST_HELLO id of 32 zeros")
+    parser.add_argument("--short-nonce", action="store_true",
+                        help="send a 16-byte host nonce")
+    parser.add_argument("--self-test-vectors", default=None, metavar="PATH",
+                        help="check fakehost's crypto against docs/test-vectors/pairing-v3.json")
     parser.add_argument("--size", default=None, help="force the stream size, for example 1280x800")
     parser.add_argument("--tiles", default=None, help="split the stream into a grid, for example 2x2")
     parser.add_argument("--prefer", choices=("sharpness", "smoothness"), default="sharpness")
@@ -1498,15 +2086,22 @@ def main():
     parser.add_argument("--once", action="store_true", help="exit after the first client")
     args = parser.parse_args()
 
+    if args.self_test_vectors:
+        return run_self_test_vectors(args.self_test_vectors)
+    if args.pair == "auto":
+        args.pair = "accept"
     if args.name is None:
         args.name = "Fakehost %d" % args.port
     if args.id_dir is None:
         args.id_dir = os.path.join(default_dir, "port-%d" % args.port)
     os.makedirs(args.id_dir, exist_ok=True)
-    if args.id is not None:
-        args.id = args.id.lower()
-        if len(args.id) != 32 or any(c not in "0123456789abcdef" for c in args.id):
-            parser.error("--id must be 32 lowercase hex characters")
+    if args.qr_token is not None:
+        if args.qr_token != "auto":
+            decode_qr_token(args.qr_token)
+    if args.qr_ttl <= 0:
+        parser.error("--qr-ttl must be positive")
+    if args.qr_max_attempts < 1:
+        parser.error("--qr-max-attempts must be at least 1")
     if args.stills and (args.file or args.then_size):
         parser.error("--stills does not combine with --file or --then-size")
 

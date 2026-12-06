@@ -41,7 +41,7 @@ struct Hello {
 
     static func parse(_ data: Data) -> Hello? {
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              parseStrictInt(object["protocol"]) == 2 else { return nil }
+              parseStrictInt(object["protocol"]) == 3 else { return nil }
         let active: Bool
         if let rawActive = object["active"] {
             guard let parsedActive = parseStrictBool(rawActive) else { return nil }
@@ -943,7 +943,7 @@ final class Session {
 
     private func sendConfig() {
         let config: [String: Any] = [
-            "protocol": 2,
+            "protocol": 3,
             "codec": "h264",
             "widthPx": streamMode.widthPx,
             "heightPx": streamMode.heightPx,

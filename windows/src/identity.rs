@@ -53,6 +53,14 @@ impl HostIdentity {
             id,
         }
     }
+
+    /// Builds an identity from a raw 32-byte big-endian scalar. Test vectors use it.
+    #[doc(hidden)]
+    pub fn from_scalar_bytes(bytes: &[u8; 32]) -> Result<Self, String> {
+        let secret = SecretKey::from_slice(bytes)
+            .map_err(|e| format!("invalid P-256 scalar: {}", e))?;
+        Ok(Self::from_secret(secret))
+    }
 }
 
 pub fn public_key_to_sec1(key: &PublicKey) -> [u8; 65] {

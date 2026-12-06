@@ -40,15 +40,18 @@ The 0.1.0 code speaks **wire protocol v1** over TCP port 7878:
   connect while a session is active, receive the screen and inject pointer input. Treat the
   network as trusted, or use USB.
 
-The v2 design in [docs/pairing.md](docs/pairing.md) adds:
+Wire protocol v3, designed in [docs/pairing.md](docs/pairing.md), adds:
 
-- long-term P-256 identities and a numeric-comparison pairing flow, like Bluetooth;
+- long-term P-256 identities and three ways to pair: a 6-digit numeric comparison protected by
+  commit-reveal, one click in the desktop app over USB, or a short-lived single-use QR code;
+- key confirmation before the tablet records anything, and a rate limit on handshakes from
+  unknown devices;
 - AES-256-GCM frames with per-direction keys derived from an ephemeral ECDH handshake;
 - trust lists (`trusted.json` on the host, app-private storage on the tablet);
 - standby connections to several paired computers.
 
 It is being implemented on `main`. Until a release ships it and the README says so, assume a
-download or a build behaves like 0.1.0: unencrypted and unauthenticated. When v2 ships, this
+download or a build behaves like 0.1.0: unencrypted and unauthenticated. When v3 ships, this
 file and the README will be updated.
 
 ## Operational guidance
@@ -61,7 +64,7 @@ file and the README will be updated.
 - The app is ad-hoc signed, not notarized. Verify the source and build it yourself if that
   matters to you.
 - On Android, the app keeps its data in app-private storage. The 0.1.0 app does not store
-  long-term keys because pairing is not implemented; the v2 work adds an identity and the
+  long-term keys because pairing is not implemented; the v3 work adds an identity and the
   paired-host list there.
 
 ## Scope

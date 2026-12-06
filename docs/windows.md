@@ -8,7 +8,7 @@ The Windows host gives a Windows 10 or 11 PC the same features as the Mac:
 - lossless stills;
 - pairing.
 
-It speaks the same wire protocol (`protocol.md` + `pairing.md`, v2) and the same control protocol, so the tablet app and the Rune desktop app work with it unchanged.
+It speaks the same wire protocol (`protocol.md` + `pairing.md`, v3) and the same control protocol, so the tablet app and the Rune desktop app work with it unchanged.
 
 ```
 ┌──────────────────────── Windows PC ────────────────────────┐

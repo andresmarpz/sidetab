@@ -200,6 +200,9 @@ class HostListView(context: Context, private val callbacks: Callbacks) : FrameLa
         fun onHostTapped(entry: HostEntry)
         fun onHostLongPressed(entry: HostEntry)
         fun onPairTapped(entry: AvailableEntry)
+        fun onAvailableLongPressed(entry: AvailableEntry)
+        fun onScanQrTapped()
+        fun onAddByIpTapped()
         fun onCloseTapped()
     }
 
@@ -240,6 +243,12 @@ class HostListView(context: Context, private val callbacks: Callbacks) : FrameLa
         isClickable = true
         setOnClickListener { callbacks.onCloseTapped() }
     }
+    private val scanQrButton = pillButton("Scan QR", Palette.ACCENT, 0x335B9DFF) {
+        callbacks.onScanQrTapped()
+    }
+    private val addByIpButton = pillButton("Add by IP", Palette.TEXT, Palette.PANEL_HIGH) {
+        callbacks.onAddByIpTapped()
+    }
     private val list = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(0, context.dp(12f), 0, 0)
@@ -267,6 +276,18 @@ class HostListView(context: Context, private val callbacks: Callbacks) : FrameLa
             addView(summary)
         }
         header.addView(heading, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(
+            addByIpButton,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, context.dp(44f)).apply {
+                marginEnd = context.dp(8f)
+            },
+        )
+        header.addView(
+            scanQrButton,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, context.dp(44f)).apply {
+                marginEnd = context.dp(8f)
+            },
+        )
         header.addView(close, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, context.dp(48f)))
         content.addView(header, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         content.addView(status, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
@@ -285,6 +306,9 @@ class HostListView(context: Context, private val callbacks: Callbacks) : FrameLa
             else -> "${state.paired.size} paired · $online online"
         }
         close.visibility = if (state.activeId != null) View.VISIBLE else View.GONE
+        val showActions = state.paired.isNotEmpty()
+        scanQrButton.visibility = if (showActions) View.VISIBLE else View.GONE
+        addByIpButton.visibility = if (showActions) View.VISIBLE else View.GONE
 
         if (state.paired.isEmpty()) {
             list.addView(emptyState(), fullWidth())
@@ -340,8 +364,29 @@ class HostListView(context: Context, private val callbacks: Callbacks) : FrameLa
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             setPadding(0, context.dp(8f), 0, 0)
             text = "Open Sidetab on your Mac or PC. Plug in the USB cable, " +
-                "or pair over Wi-Fi."
+                "scan a QR code, or add it by IP."
         })
+        val buttons = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, context.dp(18f), 0, 0)
+        }
+        buttons.addView(
+            pillButton("Scan QR code", Color.WHITE, Palette.ACCENT) { callbacks.onScanQrTapped() },
+            LinearLayout.LayoutParams(0, context.dp(48f), 1f),
+        )
+        buttons.addView(
+            pillButton("Add by IP", Palette.TEXT, Palette.PANEL_HIGH) { callbacks.onAddByIpTapped() },
+            LinearLayout.LayoutParams(0, context.dp(48f), 1f).apply {
+                marginStart = context.dp(12f)
+            },
+        )
+        addView(
+            buttons,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
     }
 
     private fun sectionLabel(text: String): TextView = TextView(context).apply {
@@ -403,7 +448,7 @@ class HostListView(context: Context, private val callbacks: Callbacks) : FrameLa
         row.addView(text, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         val pill = when {
             entry.active -> pill("ACTIVE", Palette.ACCENT, 0x335B9DFF)
-            entry.conflict -> pill("REVIEW", Palette.RED, 0x33FF7575)
+            entry.conflict -> pill("PAIR AGAIN", Palette.RED, 0x33FF7575)
             entry.connecting -> pill("CONNECTING", Palette.MUTED, 0x1AFFFFFF)
             entry.online -> pill(transportLabel(entry.transport), Palette.MUTED, 0x1AFFFFFF)
             else -> null
@@ -439,22 +484,33 @@ class HostListView(context: Context, private val callbacks: Callbacks) : FrameLa
         })
         text.addView(TextView(context).apply {
             this.text = entry.detail
-            setTextColor(Palette.MUTED)
+            setTextColor(if (entry.pairable) Palette.MUTED else Palette.DIM)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         })
         row.addView(text, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        row.addView(pill(if (entry.pairing) "PAIRING…" else "PAIR", Palette.ACCENT, 0x335B9DFF).apply {
-            setOnClickListener { if (!entry.pairing) callbacks.onPairTapped(entry) }
-        })
+        if (entry.pairable) {
+            row.addView(pill(if (entry.pairing) "PAIRING…" else "PAIR", Palette.ACCENT, 0x335B9DFF).apply {
+                setOnClickListener { if (!entry.pairing) callbacks.onPairTapped(entry) }
+            })
+        }
+        if (!entry.pairable) {
+            row.alpha = 0.55f
+        }
+        if (entry.manual) {
+            row.setOnLongClickListener {
+                callbacks.onAvailableLongPressed(entry)
+                true
+            }
+        }
         return row
     }
 
     private fun detailLine(entry: HostEntry): String {
         val os = osLabel(entry.os)
         return when {
-            entry.conflict -> "$os · Identity changed"
+            entry.conflict -> "$os · Forgot this tablet"
             entry.online -> {
                 val transport = transportLabel(entry.transport)
                 "$os · Online" + if (transport.isEmpty()) "" else " · $transport"
@@ -462,6 +518,23 @@ class HostListView(context: Context, private val callbacks: Callbacks) : FrameLa
             entry.connecting -> "$os · Connecting…"
             else -> "$os · Offline"
         }
+    }
+
+    private fun pillButton(
+        text: String,
+        color: Int,
+        backgroundTint: Int,
+        onClick: () -> Unit,
+    ): TextView = TextView(context).apply {
+        this.text = text
+        setTextColor(color)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        gravity = Gravity.CENTER
+        setPadding(context.dp(16f), 0, context.dp(16f), 0)
+        background = ripple(backgroundTint, context.dp(22f).toFloat())
+        isClickable = true
+        setOnClickListener { onClick() }
     }
 
     private fun pill(text: String, color: Int, backgroundTint: Int): TextView = TextView(context).apply {
@@ -504,6 +577,12 @@ class PanelDialog(context: Context) : Dialog(context, android.R.style.Theme_Mate
         orientation = LinearLayout.VERTICAL
         setPadding(0, context.dp(12f), 0, 0)
     }
+    private val errorView = TextView(context).apply {
+        setTextColor(Palette.RED)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+        setPadding(0, context.dp(10f), 0, 0)
+        visibility = View.GONE
+    }
     private var input: EditText? = null
 
     init {
@@ -515,10 +594,22 @@ class PanelDialog(context: Context) : Dialog(context, android.R.style.Theme_Mate
         }
         panel.addView(titleView)
         panel.addView(bodyView)
+        panel.addView(errorView)
         panel.addView(rows)
+        val scroll = ScrollView(context).apply {
+            isFillViewport = true
+            setOnClickListener { }
+        }
+        scroll.addView(
+            panel,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
         val width = min(context.dp(560f), context.resources.displayMetrics.widthPixels - context.dp(80f))
         root.addView(
-            panel,
+            scroll,
             FrameLayout.LayoutParams(width, FrameLayout.LayoutParams.WRAP_CONTENT).apply {
                 gravity = Gravity.CENTER
             },
@@ -529,6 +620,7 @@ class PanelDialog(context: Context) : Dialog(context, android.R.style.Theme_Mate
             setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
             setDimAmount(0.66f)
+            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         }
     }
 
@@ -557,7 +649,7 @@ class PanelDialog(context: Context) : Dialog(context, android.R.style.Theme_Mate
         input = field
         panel.addView(
             field,
-            panel.indexOfChild(rows),
+            panel.indexOfChild(errorView),
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -566,12 +658,69 @@ class PanelDialog(context: Context) : Dialog(context, android.R.style.Theme_Mate
         return field
     }
 
+    fun addField(
+        label: String,
+        hint: String,
+        initial: String = "",
+        inputType: Int,
+        imeOptions: Int = android.view.inputmethod.EditorInfo.IME_ACTION_NEXT,
+    ): EditText {
+        val labelView = TextView(context).apply {
+            text = label
+            setTextColor(Palette.MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(context.dp(4f), context.dp(16f), 0, context.dp(6f))
+        }
+        panel.addView(
+            labelView,
+            panel.indexOfChild(errorView),
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        val field = EditText(context).apply {
+            this.hint = hint
+            setText(initial)
+            setSelection(text.length)
+            setTextColor(Palette.TEXT)
+            setHintTextColor(Palette.DIM)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            setSingleLine(true)
+            setPadding(context.dp(16f), context.dp(12f), context.dp(16f), context.dp(12f))
+            background = rounded(Palette.CODE, context.dp(14f).toFloat())
+            this.inputType = inputType
+            this.imeOptions = imeOptions
+        }
+        input = field
+        panel.addView(
+            field,
+            panel.indexOfChild(errorView),
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        return field
+    }
+
+    fun showError(message: String) {
+        errorView.text = message
+        errorView.visibility = View.VISIBLE
+    }
+
+    fun clearError() {
+        errorView.text = ""
+        errorView.visibility = View.GONE
+    }
+
     fun inputText(): String = input?.text?.toString()?.trim().orEmpty()
 
     fun action(
         text: String,
         color: Int = Palette.TEXT,
         backgroundTint: Int = Palette.PANEL_HIGH,
+        dismissOnClick: Boolean = true,
         onClick: () -> Unit,
     ): PanelDialog {
         val row = TextView(context).apply {
@@ -583,7 +732,7 @@ class PanelDialog(context: Context) : Dialog(context, android.R.style.Theme_Mate
             background = ripple(backgroundTint, context.dp(16f).toFloat())
             isClickable = true
             setOnClickListener {
-                dismiss()
+                if (dismissOnClick) dismiss()
                 onClick()
             }
         }

@@ -5,7 +5,7 @@ import java.nio.ByteOrder
 
 /** Wire protocol per docs/protocol.md and docs/pairing.md: u8 type, u32 big-endian length, payload. */
 object Protocol {
-    const val VERSION = 2
+    const val VERSION = 3
 
     const val HELLO = 0x01
     const val POINTER = 0x02
@@ -36,6 +36,7 @@ object Protocol {
     const val CURSOR_POS = 0x8C
     const val HOST_HELLO = 0x90
     const val PAIR_RESULT = 0x91
+    const val HOST_CONFIRM = 0x92
 
     const val PRESENTED_FLAG_INCOMPLETE = 0x01
     const val PRESENTED_FLAG_KEYFRAME = 0x02
@@ -71,7 +72,7 @@ object Protocol {
         name: String,
         publicKey: String,
         ephemeral: String,
-        nonce: String,
+        commit: String,
     ): Message {
         val json = StringBuilder()
         json.append("{\"protocol\":").append(VERSION)
@@ -79,7 +80,7 @@ object Protocol {
         json.append(",\"name\":").append(quote(name))
         json.append(",\"publicKey\":").append(quote(publicKey))
         json.append(",\"ephemeral\":").append(quote(ephemeral))
-        json.append(",\"nonce\":").append(quote(nonce))
+        json.append(",\"commit\":").append(quote(commit))
         json.append('}')
         return Message(CLIENT_HELLO, json.toString().toByteArray(Charsets.UTF_8))
     }
@@ -92,37 +93,72 @@ object Protocol {
         val publicKey: ByteArray,
         val ephemeral: ByteArray,
         val nonce: ByteArray,
-        val known: Boolean,
     ) {
         val publicKeyBase64: String
             get() = Crypto.b64(publicKey)
     }
 
+    /**
+     * Parses HOST_HELLO. A host hello for another protocol version returns with only the fields
+     * the caller needs to report an outdated computer; everything else must pass every check or
+     * the result is null.
+     */
     fun parseHostHello(payload: ByteArray): HostHello? = try {
         val json = org.json.JSONObject(String(payload, Charsets.UTF_8))
-        val publicKey = Crypto.unb64(json.getString("publicKey"))
-        val ephemeral = Crypto.unb64(json.getString("ephemeral"))
-        val nonce = Crypto.unb64(json.getString("nonce")) ?: ByteArray(0)
-        val id = json.getString("id").lowercase()
-        if (publicKey == null || publicKey.size != Crypto.POINT_SIZE ||
-            ephemeral == null || ephemeral.size != Crypto.POINT_SIZE ||
-            id.length != 32 || id.any { it !in '0'..'9' && it !in 'a'..'f' }
-        ) {
+        val protocolValue = json.opt("protocol")
+        if (protocolValue !is Int) {
             null
+        } else if (protocolValue != VERSION) {
+            val name = (json.opt("name") as? String)?.ifEmpty { "computer" } ?: "computer"
+            val os = json.opt("os") as? String ?: ""
+            HostHello(protocolValue, "", name, os, ByteArray(0), ByteArray(0), ByteArray(0))
         } else {
-            HostHello(
-                protocol = json.optInt("protocol", 0),
-                id = id,
-                name = json.optString("name", "your computer"),
-                os = json.optString("os", ""),
-                publicKey = publicKey,
-                ephemeral = ephemeral,
-                nonce = nonce,
-                known = json.optBoolean("known", false),
-            )
+            val id = json.getString("id")
+            val nameValue = json.opt("name")
+            val osValue = json.opt("os")
+            val publicKey = Crypto.unb64(json.getString("publicKey"))
+            val ephemeral = Crypto.unb64(json.getString("ephemeral"))
+            val nonce = Crypto.unb64(json.getString("nonce"))
+            when {
+                nameValue !is String || osValue !is String -> null
+                publicKey == null || ephemeral == null || nonce == null -> null
+                publicKey.size != Crypto.POINT_SIZE -> null
+                ephemeral.size != Crypto.POINT_SIZE -> null
+                nonce.size != Crypto.NONCE_LEN -> null
+                Crypto.decodePoint(publicKey) == null -> null
+                Crypto.decodePoint(ephemeral) == null -> null
+                id != Crypto.idFor(publicKey) -> null
+                else -> HostHello(
+                    protocol = protocolValue,
+                    id = id,
+                    name = nameValue.ifEmpty { "computer" },
+                    os = osValue,
+                    publicKey = publicKey,
+                    ephemeral = ephemeral,
+                    nonce = nonce,
+                )
+            }
         }
     } catch (t: Throwable) {
         null
+    }
+
+    /** HOST_CONFIRM: a JSON object whose `known` is a JSON boolean, otherwise null. */
+    fun parseHostConfirm(payload: ByteArray): Boolean? = try {
+        when (val value = org.json.JSONObject(String(payload, Charsets.UTF_8)).opt("known")) {
+            is Boolean -> value
+            else -> null
+        }
+    } catch (t: Throwable) {
+        null
+    }
+
+    /** A cleartext BYE before HOST_HELLO: the protocol key it carried (if any) and its reason. */
+    fun parseCleartextBye(payload: ByteArray): Pair<Int?, String?> = try {
+        val json = org.json.JSONObject(String(payload, Charsets.UTF_8))
+        (json.opt("protocol") as? Int) to (json.opt("reason") as? String)
+    } catch (t: Throwable) {
+        null to null
     }
 
     fun hello(info: DeviceInfo, active: Boolean): Message {
@@ -160,7 +196,17 @@ object Protocol {
         return Message(HELLO, json.toString().toByteArray(Charsets.UTF_8))
     }
 
-    fun pairRequest(): Message = Message(PAIR_REQUEST, EMPTY)
+    fun pairRequest(method: String, nonce: ByteArray, tokenProof: ByteArray? = null): Message {
+        val json = StringBuilder()
+        json.append("{\"method\":").append(quote(method))
+        json.append(",\"nonce\":").append(quote(Crypto.b64(nonce)))
+        if (tokenProof != null) {
+            json.append(",\"tokenProof\":")
+                .append(quote(PairUriParser.encodeBase64UrlNoPad(tokenProof)))
+        }
+        json.append('}')
+        return Message(PAIR_REQUEST, json.toString().toByteArray(Charsets.UTF_8))
+    }
 
     fun pairConfirm(accept: Boolean): Message =
         Message(PAIR_CONFIRM, "{\"accept\":$accept}".toByteArray(Charsets.UTF_8))
@@ -169,7 +215,7 @@ object Protocol {
 
     fun parsePairResult(payload: ByteArray): PairResult = try {
         val json = org.json.JSONObject(String(payload, Charsets.UTF_8))
-        PairResult(json.optBoolean("accept", false), json.optString("reason", null))
+        PairResult(json.optBoolean("accept", false), json.optString("reason").takeIf { it.isNotEmpty() })
     } catch (t: Throwable) {
         PairResult(false, "unreadable answer")
     }

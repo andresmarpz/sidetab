@@ -14,6 +14,8 @@ enum Command {
     case configure(scale: Double?, fps: Int?, bitrateMbps: Double?, position: String?, prefer: String?, idleRefresh: Bool?, lossless: Bool?)
     case disconnect(id: String?)
     case pair(id: String, accept: Bool)
+    case pairQR
+    case cancelPairQR
     case forget(id: String)
     case rename(name: String)
     case quit
@@ -74,6 +76,10 @@ extension Command {
             guard let id = object["id"] as? String, !id.isEmpty,
                   let accept = parseStrictBool(object["accept"]) else { return nil }
             return .pair(id: id, accept: accept)
+        case "pairQR":
+            return .pairQR
+        case "cancelPairQR":
+            return .cancelPairQR
         case "forget":
             guard let id = object["id"] as? String, !id.isEmpty else { return nil }
             return .forget(id: id)

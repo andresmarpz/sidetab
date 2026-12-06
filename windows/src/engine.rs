@@ -1,19 +1,25 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rand::rngs::OsRng;
+use rand::RngCore;
 use serde_json::{json, Value};
 
 use crate::cli::{Options, Settings};
 use crate::control::{ControlCommand, Emitter};
+use crate::crypto::{self, PairSecrets};
 use crate::identity::{HostIdentity, TrustStore};
+use crate::limiter::HandshakeLimiter;
+use crate::pair_qr::{self, ActiveQrToken, QR_MAX_FAILED_ATTEMPTS};
 use crate::platform::PlatformFactory;
 use crate::server::{ClientConn, Server, ServerEvent};
 use crate::session::{Session, SessionNotification};
 use crate::slog;
-use crate::wire::{self, msg, Hello, StreamMode};
+use crate::wire::{self, msg, Hello, PairMethod, StreamMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClientState {
@@ -31,7 +37,9 @@ struct ClientEntry {
     client_public_sec1: [u8; 65],
     known: bool,
     authenticated: bool,
-    pair_code: String,
+    secrets: Option<PairSecrets>,
+    revealed: bool,
+    revealed_nonce: Option<[u8; 32]>,
     state: ClientState,
     hello: Option<Hello>,
 }
@@ -41,6 +49,10 @@ struct PendingPair {
     client_id: String,
     client_name: String,
     client_public_sec1: [u8; 65],
+    method: PairMethod,
+    /// Kept for state-machine parity with the spec; never logged.
+    #[allow(dead_code)]
+    code: Option<String>,
     client_accept: Option<bool>,
     host_accept: Option<bool>,
     deadline: Instant,
@@ -69,6 +81,8 @@ pub struct Engine {
     server: Server,
     clients: HashMap<u64, ClientEntry>,
     pending_pair: Option<PendingPair>,
+    active_qr_token: Option<ActiveQrToken>,
+    outdated_last: HashMap<IpAddr, Instant>,
     active_session: Option<Session>,
     last_driver_installed: Option<bool>,
     last_driver_check: Instant,
@@ -136,6 +150,12 @@ impl Engine {
                 });
         }
 
+        let limiter = Arc::new(Mutex::new(if config.options.relaxed_handshake_limit {
+            HandshakeLimiter::relaxed()
+        } else {
+            HandshakeLimiter::new()
+        }));
+
         let server = Server::start(
             config.options.port,
             !config.options.no_bonjour,
@@ -143,6 +163,7 @@ impl Engine {
             Arc::clone(&identity),
             config.host_name.clone(),
             Arc::clone(&trust),
+            limiter,
             srv_tx,
         )?;
 
@@ -161,6 +182,8 @@ impl Engine {
             server,
             clients: HashMap::new(),
             pending_pair: None,
+            active_qr_token: None,
+            outdated_last: HashMap::new(),
             active_session: None,
             last_driver_installed: None,
             last_driver_check: now,
@@ -247,11 +270,20 @@ impl Engine {
     fn run_periodic_checks(&mut self) {
         let now = Instant::now();
 
-        // Expire pending Wi-Fi pairing request after 60 s.
+        // Expire pending pairing request after 60 s.
         if let Some(ref p) = self.pending_pair {
             if now >= p.deadline {
                 let expired = self.pending_pair.take().unwrap();
                 self.finish_pair_reject(expired, "timed out");
+            }
+        }
+
+        // Expire the single-use QR token on its TTL.
+        if let Some(token) = self.active_qr_token.as_ref() {
+            if now >= token.expires_at {
+                self.active_qr_token = None;
+                self.emitter
+                    .emit(json!({ "event": "pairQR", "expired": true, "reason": "timed out" }));
             }
         }
 
@@ -282,7 +314,7 @@ impl Engine {
                 client_name,
                 client_public_sec1,
                 known,
-                pair_code,
+                secrets,
             } => {
                 slog!(
                     "[engine] handshaken client {} ({}, id={}, known={}, loopback={})",
@@ -306,11 +338,33 @@ impl Engine {
                         client_public_sec1,
                         known,
                         authenticated: false,
-                        pair_code,
+                        secrets: Some(secrets),
+                        revealed: false,
+                        revealed_nonce: None,
                         state,
                         hello: None,
                     },
                 );
+            }
+            ServerEvent::Outdated {
+                peer_ip,
+                name,
+                protocol,
+            } => {
+                let now = Instant::now();
+                let may_emit = match self.outdated_last.get(&peer_ip) {
+                    Some(last) => now.duration_since(*last) >= Duration::from_secs(10),
+                    None => true,
+                };
+                if may_emit {
+                    self.outdated_last.insert(peer_ip, now);
+                    slog!("outdated client {} (protocol {})", name, protocol);
+                    self.emitter.emit(json!({
+                        "event": "outdatedClient",
+                        "name": name,
+                        "protocol": protocol,
+                    }));
+                }
             }
             ServerEvent::Authenticated { conn_id } => {
                 let replace_info = if let Some(entry) = self.clients.get_mut(&conn_id) {
@@ -381,7 +435,15 @@ impl Engine {
         // Allow PAIR_REQUEST / PAIR_CONFIRM even if host already knows this client
         // (e.g. client lost its local trust store and needs to re-pair).
         if msg_type == msg::PAIR_REQUEST {
-            self.handle_pair_request(conn_id);
+            // §4: a PAIR_REQUEST on a session that is already running (standby/active) closes without BYE.
+            if let Some(entry) = self.clients.get(&conn_id) {
+                if matches!(entry.state, ClientState::Standby | ClientState::Active) {
+                    slog!("[pairing] PAIR_REQUEST on a running session from {}", entry.conn.peer);
+                    entry.conn.close(None);
+                    return;
+                }
+            }
+            self.handle_pair_request(conn_id, &payload);
             return;
         }
         if msg_type == msg::PAIR_CONFIRM {
@@ -415,159 +477,402 @@ impl Engine {
         }
     }
 
-    fn handle_pair_request(&mut self, conn_id: u64) {
-        let Some((conn, client_id, client_name, pk, pair_code)) =
-            self.clients.get(&conn_id).map(|e| {
-                (
-                    Arc::clone(&e.conn),
-                    e.client_id.clone(),
-                    e.client_name.clone(),
-                    e.client_public_sec1,
-                    e.pair_code.clone(),
-                )
-            })
-        else {
+    fn handle_pair_request(&mut self, conn_id: u64, payload: &[u8]) {
+        let Some(request) = self.revealed_pair_request(conn_id, payload) else {
             return;
         };
-
-        // USB loopback auto-pairing (pairing.md §4 step 6).
-        if conn.is_loopback {
-            self.emitter.emit(json!({
-                "event": "pairRequest",
-                "id": client_id,
-                "name": client_name,
-                "code": pair_code,
-                "transport": "usb",
-                "auto": true,
-            }));
-            self.accept_pairing(conn_id, &client_id, &client_name, &pk, "usb auto-paired");
-            return;
-        }
-
-        // Wi-Fi numeric comparison pairing: at most one open pairing request at a time.
-        if let Some(ref open) = self.pending_pair {
-            if open.conn_id != conn_id {
-                conn.close(Some("busy pairing"));
-                return;
+        match request.method {
+            PairMethod::Code => self.handle_code_pair_request(conn_id),
+            PairMethod::Usb => self.handle_usb_pair_request(conn_id),
+            PairMethod::Qr => {
+                if let Some(proof) = request.token_proof {
+                    self.handle_qr_pair_request(conn_id, proof);
+                }
             }
-            return;
+        }
+    }
+
+    /// Parses the request, checks the commit in constant time, and marks the connection revealed.
+    fn revealed_pair_request(&mut self, conn_id: u64, payload: &[u8]) -> Option<wire::PairRequest> {
+        let request = match wire::parse_pair_request(payload) {
+            Some(request) => request,
+            None => {
+                if let Some(entry) = self.clients.get(&conn_id) {
+                    slog!("[pairing] invalid PAIR_REQUEST from {}", entry.conn.peer);
+                    entry.conn.close(None);
+                }
+                return None;
+            }
+        };
+
+        let entry = self.clients.get_mut(&conn_id)?;
+        if entry.revealed {
+            entry.conn.close(None);
+            return None;
+        }
+        let Some(secrets) = entry.secrets.as_ref() else {
+            entry.conn.close(None);
+            return None;
+        };
+        let expected = crypto::commit(
+            &secrets.client_static,
+            &secrets.client_ephemeral,
+            &request.nonce,
+        );
+        if !crypto::ct_eq(&expected, &secrets.commit) {
+            slog!("[pairing] PAIR_REQUEST commit mismatch from {}", entry.conn.peer);
+            entry.conn.close(None);
+            return None;
         }
 
-        if let Some(entry) = self.clients.get_mut(&conn_id) {
-            entry.state = ClientState::Pairing;
+        entry.revealed = true;
+        entry.revealed_nonce = Some(request.nonce);
+        Some(request)
+    }
+
+    fn claim_pairing_slot(&mut self, conn_id: u64) -> bool {
+        let Some(client_id) = self.clients.get(&conn_id).map(|e| e.client_id.clone()) else {
+            return false;
+        };
+        if let Some(pending) = self.pending_pair.as_ref() {
+            if pending.conn_id == conn_id {
+                return true;
+            }
+            if pending.client_id != client_id {
+                if let Some(entry) = self.clients.get(&conn_id) {
+                    entry.conn.close(Some("busy pairing"));
+                }
+                return false;
+            }
         }
+        if let Some(old) = self.pending_pair.take() {
+            self.finish_pair_reject(old, "replaced");
+        }
+        true
+    }
+
+    fn handle_code_pair_request(&mut self, conn_id: u64) {
+        if !self.claim_pairing_slot(conn_id) {
+            return;
+        }
+        let Some(entry) = self.clients.get(&conn_id) else {
+            return;
+        };
+        let Some(secrets) = entry.secrets.as_ref() else {
+            return;
+        };
+        let Some(client_nonce) = entry.revealed_nonce else {
+            return;
+        };
+        let code = crypto::pair_code(&secrets.prk, &client_nonce, &secrets.host_nonce);
+        let client_id = entry.client_id.clone();
+        let client_name = entry.client_name.clone();
+        let public_sec1 = entry.client_public_sec1;
+        let transport = if entry.conn.is_loopback { "usb" } else { "wifi" };
+
         self.pending_pair = Some(PendingPair {
             conn_id,
             client_id: client_id.clone(),
             client_name: client_name.clone(),
-            client_public_sec1: pk,
+            client_public_sec1: public_sec1,
+            method: PairMethod::Code,
+            code: Some(code.clone()),
             client_accept: None,
             host_accept: None,
             deadline: Instant::now() + Duration::from_secs(60),
         });
+        if let Some(entry) = self.clients.get_mut(&conn_id) {
+            entry.state = ClientState::Pairing;
+        }
         slog!(
-            "[pairing] Wi-Fi pair request from {} (id={}): code {}",
+            "[pairing] code pair request from {} (id={}, transport={})",
             client_name,
             client_id,
-            pair_code
+            transport
         );
         self.emitter.emit(json!({
             "event": "pairRequest",
             "id": client_id,
             "name": client_name,
-            "code": pair_code,
-            "transport": "wifi",
-            "auto": false,
+            "code": code,
+            "transport": transport,
         }));
     }
 
-    fn handle_pair_confirm(&mut self, conn_id: u64, payload: &[u8]) {
-        let Some(accept) = wire::parse_pair_confirm(payload) else {
+    fn handle_usb_pair_request(&mut self, conn_id: u64) {
+        let Some(is_loopback) = self.clients.get(&conn_id).map(|e| e.conn.is_loopback) else {
             return;
         };
-        if let Some(ref mut pending) = self.pending_pair {
-            if pending.conn_id == conn_id {
-                pending.client_accept = Some(accept);
+        if !is_loopback {
+            if let Some(entry) = self.clients.get(&conn_id) {
+                slog!(
+                    "[pairing] refused usb pairing from non-loopback {}",
+                    entry.conn.peer
+                );
+                entry.conn.send(
+                    msg::PAIR_RESULT,
+                    wire::pair_result_payload(false, "usb pairing is only allowed over usb"),
+                );
+                entry
+                    .conn
+                    .close(Some("usb pairing is only allowed over usb"));
+            }
+            return;
+        }
+        if !self.claim_pairing_slot(conn_id) {
+            return;
+        }
+        let Some(entry) = self.clients.get(&conn_id) else {
+            return;
+        };
+        let client_id = entry.client_id.clone();
+        let client_name = entry.client_name.clone();
+        let public_sec1 = entry.client_public_sec1;
+
+        self.pending_pair = Some(PendingPair {
+            conn_id,
+            client_id: client_id.clone(),
+            client_name: client_name.clone(),
+            client_public_sec1: public_sec1,
+            method: PairMethod::Usb,
+            code: None,
+            client_accept: Some(true),
+            host_accept: None,
+            deadline: Instant::now() + Duration::from_secs(60),
+        });
+        if let Some(entry) = self.clients.get_mut(&conn_id) {
+            entry.state = ClientState::Pairing;
+        }
+        slog!(
+            "[pairing] usb pair request from {} (id={})",
+            client_name,
+            client_id
+        );
+        self.emitter.emit(json!({
+            "event": "usbPairRequest",
+            "id": client_id,
+            "name": client_name,
+        }));
+    }
+
+    fn handle_qr_pair_request(&mut self, conn_id: u64, proof: [u8; 32]) {
+        let Some(transcript) = self
+            .clients
+            .get(&conn_id)
+            .and_then(|e| e.secrets.as_ref().map(|s| s.transcript))
+        else {
+            return;
+        };
+
+        let now = Instant::now();
+        let Some(token) = self.active_qr_token.as_ref() else {
+            self.reject_qr(conn_id, "qr code expired or invalid");
+            return;
+        };
+        if now >= token.expires_at {
+            self.active_qr_token = None;
+            self.emitter
+                .emit(json!({ "event": "pairQR", "expired": true, "reason": "timed out" }));
+            self.reject_qr(conn_id, "qr code expired or invalid");
+            return;
+        }
+
+        let expected = crypto::qr_token_proof(&token.token, &transcript);
+        if !crypto::ct_eq(&expected, &proof) {
+            let failed = {
+                let token = self.active_qr_token.as_mut().expect("active token");
+                token.failed_attempts += 1;
+                token.failed_attempts
+            };
+            if failed >= QR_MAX_FAILED_ATTEMPTS {
+                self.active_qr_token = None;
+                self.emitter.emit(json!({
+                    "event": "pairQR",
+                    "expired": true,
+                    "reason": "too many failed attempts",
+                }));
+            }
+            self.reject_qr(conn_id, "qr code expired or invalid");
+            return;
+        }
+
+        // Single use: the token dies before the trust record is written.
+        self.active_qr_token = None;
+
+        let Some(entry) = self.clients.get(&conn_id) else {
+            return;
+        };
+        let client_id = entry.client_id.clone();
+        let client_name = entry.client_name.clone();
+        let public_sec1 = entry.client_public_sec1;
+
+        if self
+            .pending_pair
+            .as_ref()
+            .map(|p| p.client_id == client_id)
+            .unwrap_or(false)
+        {
+            let old = self.pending_pair.take().unwrap();
+            self.finish_pair_reject(old, "replaced");
+        }
+
+        self.replace_existing_same_client(&client_id, conn_id);
+        self.complete_pair_accept(
+            conn_id,
+            &client_id,
+            &client_name,
+            &public_sec1,
+            "qr",
+            PairMethod::Qr,
+        );
+    }
+
+    fn reject_qr(&mut self, conn_id: u64, reason: &str) {
+        if let Some(entry) = self.clients.get(&conn_id) {
+            entry
+                .conn
+                .send(msg::PAIR_RESULT, wire::pair_result_payload(false, reason));
+            entry.conn.close(Some(reason));
+        }
+    }
+
+    fn handle_pair_confirm(&mut self, conn_id: u64, payload: &[u8]) {
+        let matches_pending = self
+            .pending_pair
+            .as_ref()
+            .map(|p| p.conn_id == conn_id)
+            .unwrap_or(false);
+        if !matches_pending {
+            if let Some(entry) = self.clients.get(&conn_id) {
+                if entry.state == ClientState::Unpaired {
+                    entry.conn.close(Some("not paired"));
+                }
+            }
+            return;
+        }
+
+        let Some(accept) = wire::parse_pair_confirm(payload) else {
+            let pending = self.pending_pair.take().unwrap();
+            self.finish_pair_reject(pending, "invalid confirmation");
+            return;
+        };
+        let Some(method) = self.pending_pair.as_ref().map(|p| p.method) else {
+            return;
+        };
+        match method {
+            PairMethod::Usb => {
+                if !accept {
+                    let pending = self.pending_pair.take().unwrap();
+                    self.finish_pair_reject(pending, "declined by tablet");
+                }
+            }
+            PairMethod::Code => {
+                if let Some(pending) = self.pending_pair.as_mut() {
+                    pending.client_accept = Some(accept);
+                }
                 self.evaluate_pending_pair();
             }
+            PairMethod::Qr => {}
         }
     }
 
     fn evaluate_pending_pair(&mut self) {
-        let decision = match self.pending_pair.as_ref() {
-            Some(p) if p.client_accept == Some(false) || p.host_accept == Some(false) => Some(false),
-            Some(p) if p.client_accept == Some(true) && p.host_accept == Some(true) => Some(true),
-            _ => None,
-        };
-        let Some(accepted) = decision else {
-            return;
+        let reason = match self.pending_pair.as_ref() {
+            Some(p) if p.client_accept == Some(false) => "declined by tablet",
+            Some(p) if p.host_accept == Some(false) => "declined by host",
+            Some(p) if p.client_accept == Some(true) && p.host_accept == Some(true) => "accepted",
+            _ => return,
         };
         let pending = self.pending_pair.take().unwrap();
-        if accepted {
-            self.accept_pairing(
+        if reason == "accepted" {
+            self.complete_pair_accept(
                 pending.conn_id,
                 &pending.client_id,
                 &pending.client_name,
                 &pending.client_public_sec1,
                 "accepted",
+                pending.method,
             );
         } else {
-            self.finish_pair_reject(pending, "declined");
+            self.finish_pair_reject(pending, reason);
         }
     }
 
-    fn accept_pairing(
+    fn complete_pair_accept(
         &mut self,
         conn_id: u64,
         client_id: &str,
         client_name: &str,
         pk: &[u8; 65],
         reason: &str,
+        method: PairMethod,
     ) {
         let trusted_ev = {
             let mut store = self.trust.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(e) = store.upsert_client(client_name, pk) {
-                slog!("[pairing] failed to save trusted.json: {}", e);
-                self.emitter
-                    .emit(json!({ "event": "error", "message": e }));
+            match store.upsert_client(client_name, pk) {
+                Ok(_) => store.event_payload(),
+                Err(e) => {
+                    drop(store);
+                    slog!("[pairing] failed to save trusted.json: {}", e);
+                    self.emitter.emit(json!({ "event": "error", "message": e }));
+                    if let Some(entry) = self.clients.get(&conn_id) {
+                        entry.conn.send(
+                            msg::PAIR_RESULT,
+                            wire::pair_result_payload(false, "storage error"),
+                        );
+                        entry.conn.close(Some("storage error"));
+                    }
+                    self.emitter.emit(json!({
+                        "event": "pairDone",
+                        "id": client_id,
+                        "name": client_name,
+                        "accept": false,
+                        "reason": "storage error",
+                        "method": method.as_str(),
+                    }));
+                    return;
+                }
             }
-            store.event_payload()
         };
 
+        self.replace_existing_same_client(client_id, conn_id);
         if let Some(entry) = self.clients.get_mut(&conn_id) {
             entry.known = true;
             entry.state = ClientState::PairedAwaitingHello;
-            entry
-                .conn
-                .send(msg::PAIR_RESULT, wire::pair_result_payload(true, reason));
+            // §5.1.4: pairing secrets (prk, nonces, transcript) are cleared once pairing is over.
+            entry.secrets = None;
         }
-
+        self.emitter.emit(trusted_ev);
         self.emitter.emit(json!({
             "event": "pairDone",
             "id": client_id,
             "name": client_name,
             "accept": true,
             "reason": reason,
+            "method": method.as_str(),
         }));
-        self.emitter.emit(trusted_ev);
-
-        self.replace_existing_same_client(client_id, conn_id);
+        if let Some(entry) = self.clients.get(&conn_id) {
+            entry
+                .conn
+                .send(msg::PAIR_RESULT, wire::pair_result_payload(true, reason));
+        }
     }
 
     fn finish_pair_reject(&mut self, pending: PendingPair, reason: &str) {
-        if let Some(entry) = self.clients.get(&pending.conn_id) {
-            entry
-                .conn
-                .send(msg::PAIR_RESULT, wire::pair_result_payload(false, reason));
-            entry.conn.close(Some(reason));
-        }
         self.emitter.emit(json!({
             "event": "pairDone",
             "id": pending.client_id,
             "name": pending.client_name,
             "accept": false,
             "reason": reason,
+            "method": pending.method.as_str(),
         }));
+        if let Some(entry) = self.clients.get(&pending.conn_id) {
+            entry
+                .conn
+                .send(msg::PAIR_RESULT, wire::pair_result_payload(false, reason));
+            entry.conn.close(Some(reason));
+        }
     }
 
     fn handle_hello(&mut self, conn_id: u64, payload: &[u8]) {
@@ -737,7 +1042,8 @@ impl Engine {
                 "id": pending.client_id,
                 "name": pending.client_name,
                 "accept": false,
-                "reason": "connection closed",
+                "reason": "disconnected",
+                "method": pending.method.as_str(),
             }));
         }
 
@@ -847,12 +1153,43 @@ impl Engine {
                 false
             }
             ControlCommand::Pair { id, accept } => {
-                if let Some(ref mut pending) = self.pending_pair {
-                    if pending.client_id == id {
-                        pending.host_accept = Some(accept);
-                        self.evaluate_pending_pair();
+                match self.pending_pair.as_ref().map(|p| (p.client_id.clone(), p.method)) {
+                    Some((pending_id, method)) if pending_id == id => match method {
+                        PairMethod::Usb => {
+                            let pending = self.pending_pair.take().unwrap();
+                            if accept {
+                                self.complete_pair_accept(
+                                    pending.conn_id,
+                                    &pending.client_id,
+                                    &pending.client_name,
+                                    &pending.client_public_sec1,
+                                    "accepted",
+                                    PairMethod::Usb,
+                                );
+                            } else {
+                                self.finish_pair_reject(pending, "declined by host");
+                            }
+                        }
+                        PairMethod::Code => {
+                            if let Some(pending) = self.pending_pair.as_mut() {
+                                pending.host_accept = Some(accept);
+                            }
+                            self.evaluate_pending_pair();
+                        }
+                        PairMethod::Qr => {}
+                    },
+                    _ => {
+                        slog!("[pairing] pair command for {} ignored: no open request", id);
                     }
                 }
+                false
+            }
+            ControlCommand::PairQr => {
+                self.handle_pair_qr_command();
+                false
+            }
+            ControlCommand::CancelPairQr => {
+                self.active_qr_token = None;
                 false
             }
             ControlCommand::Forget { id } => {
@@ -900,8 +1237,75 @@ impl Engine {
         }
     }
 
+    fn handle_pair_qr_command(&mut self) {
+        self.active_qr_token = None;
+
+        let port = self.server.port();
+        if port == 0 {
+            self.emitter.emit(json!({
+                "event": "pairQR",
+                "error": "Server is still starting. Try again in a moment.",
+            }));
+            return;
+        }
+        let addresses = pair_qr::lan_addresses(self.config.options.treat_loopback_as_wifi);
+        if addresses.is_empty() {
+            self.emitter.emit(json!({
+                "event": "pairQR",
+                "error": "No local network address found. Connect to Wi-Fi or Ethernet and try again.",
+            }));
+            return;
+        }
+
+        let mut token = [0u8; 16];
+        OsRng.fill_bytes(&mut token);
+        let ttl_seconds = self.config.options.qr_ttl_seconds;
+        let uri = pair_qr::build_pair_uri(
+            &self.identity.id,
+            &self.host_name,
+            &addresses,
+            port,
+            &token,
+        );
+        self.active_qr_token = Some(ActiveQrToken {
+            token,
+            expires_at: Instant::now() + Duration::from_secs(ttl_seconds),
+            failed_attempts: 0,
+        });
+        slog!(
+            "[pairing] generated QR pairing token (ttl {}s, {} address(es))",
+            ttl_seconds,
+            addresses.len()
+        );
+        self.emitter.emit(json!({
+            "event": "pairQR",
+            "uri": uri,
+            "addresses": addresses,
+            "port": port,
+            "ttlSec": ttl_seconds,
+        }));
+    }
+
     fn shutdown_cleanly(&mut self) {
         slog!("[engine] shutting down");
+        if let Some(pending) = self.pending_pair.take() {
+            self.emitter.emit(json!({
+                "event": "pairDone",
+                "id": pending.client_id,
+                "name": pending.client_name,
+                "accept": false,
+                "reason": "pairing cancelled",
+                "method": pending.method.as_str(),
+            }));
+            if let Some(entry) = self.clients.get(&pending.conn_id) {
+                entry.conn.send(
+                    msg::PAIR_RESULT,
+                    wire::pair_result_payload(false, "pairing cancelled"),
+                );
+                entry.conn.close(Some("pairing cancelled"));
+            }
+        }
+        self.active_qr_token = None;
         if let Some(mut sess) = self.active_session.take() {
             sess.stop();
         }

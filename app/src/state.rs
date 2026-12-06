@@ -1,6 +1,6 @@
 //! App state and the messages background threads hand to the UI.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +11,7 @@ use rune::{TextEdit, Waker};
 use crate::adb::Adb;
 use crate::engine::{Engine, Event};
 use crate::mail::Mailbox;
+use crate::qr::QrImage;
 use crate::settings::{BITRATES, FRAME_RATES, Position, Prefer, SCALES, Saver, Settings};
 
 /// How long a connected client may stay silent before the app says the engine is not answering.
@@ -19,6 +20,8 @@ const STATS_SILENCE: Duration = Duration::from_secs(5);
 pub const PAIR_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the "Paired with…" confirmation stays on screen.
 const PAIR_NOTE: Duration = Duration::from_secs(6);
+/// The "Update Sidetab on…" note shows at most once per tablet in this window.
+const OUTDATED_NOTE: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
@@ -102,16 +105,53 @@ pub struct PairedTablet {
     pub last_seen: Option<String>,
 }
 
-/// A tablet asking to pair, with the code both screens show.
+/// A tablet asking to pair: a code to compare, or one click over USB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairKind {
+    Code,
+    Usb,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PairRequest {
     pub id: String,
     pub name: String,
+    /// The code both screens show; empty for a USB request.
     pub code: String,
     pub transport: Transport,
-    /// USB pairing is decided by the cable, so nothing is asked.
-    pub auto: bool,
+    pub kind: PairKind,
+    /// The adb model, when a device is attached, to make a USB click an informed one.
+    pub adb_model: Option<String>,
     pub expires_at: Instant,
+}
+
+/// A live QR code on screen, with its encoded image.
+#[derive(Clone, Debug)]
+pub struct PairQr {
+    pub uri: String,
+    pub addresses: Vec<String>,
+    pub port: u16,
+    pub expires_at: Instant,
+    pub image: QrImage,
+}
+
+impl PartialEq for PairQr {
+    fn eq(&self, other: &Self) -> bool {
+        self.uri == other.uri
+            && self.addresses == other.addresses
+            && self.port == other.port
+            && self.expires_at == other.expires_at
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum PairQrState {
+    #[default]
+    Idle,
+    Loading,
+    Ready(PairQr),
+    Expired { reason: String },
+    Error(String),
 }
 
 /// The Windows display driver, as the engine reports it.
@@ -209,12 +249,16 @@ pub struct State {
     /// A client is connected but its stats stopped arriving.
     pub no_engine_response: bool,
     pub identity: Option<Identity>,
-    /// The open pairing request, auto USB ones included so the confirmation can name it.
+    /// The open pairing request, shown until it is answered or expires.
     pub pair_request: Option<PairRequest>,
+    /// The QR sheet: idle, making a code, showing one, or saying why not.
+    pub pair_qr: PairQrState,
     /// "Paired with TCL TAB A1 Plus over USB", until it has been read.
     pub pair_note: Option<(String, Instant)>,
     pub tablets: Vec<PairedTablet>,
     presence: BTreeMap<String, Presence>,
+    /// The last "Update Sidetab on…" note per tablet name, so it does not repeat.
+    outdated_seen: HashMap<String, Instant>,
     pub driver: Option<Driver>,
     /// The tablet whose Forget button awaits a second press.
     pub confirm_forget: Option<String>,
@@ -245,9 +289,11 @@ impl State {
             no_engine_response: false,
             identity: None,
             pair_request: None,
+            pair_qr: PairQrState::Idle,
             pair_note: None,
             tablets: Vec::new(),
             presence: BTreeMap::new(),
+            outdated_seen: HashMap::new(),
             driver: None,
             confirm_forget: None,
             renaming: false,
@@ -335,10 +381,11 @@ impl State {
             soonest = Some(soonest.map_or(wait, |current: Duration| current.min(wait)));
         };
         let now = Instant::now();
-        if let Some(request) = &self.pair_request
-            && !request.auto
-        {
+        if let Some(request) = &self.pair_request {
             consider(request.expires_at.saturating_duration_since(now));
+        }
+        if let PairQrState::Ready(qr) = &self.pair_qr {
+            consider(qr.expires_at.saturating_duration_since(now).min(Duration::from_secs(1)));
         }
         if let Some((_, until)) = &self.pair_note {
             consider(until.saturating_duration_since(now));
@@ -352,12 +399,16 @@ impl State {
         soonest
     }
 
-    /// Drops a pairing card or confirmation whose time is up.
+    /// Drops a pairing card, a QR code or a confirmation whose time is up.
     fn expire_pairing(&mut self) -> bool {
         let now = Instant::now();
         let mut changed = false;
         if self.pair_request.as_ref().is_some_and(|request| request.expires_at <= now) {
             self.pair_request = None;
+            changed = true;
+        }
+        if matches!(&self.pair_qr, PairQrState::Ready(qr) if qr.expires_at <= now) {
+            self.pair_qr = PairQrState::Expired { reason: "timed out".into() };
             changed = true;
         }
         if self.pair_note.as_ref().is_some_and(|(_, until)| *until <= now) {
@@ -452,9 +503,11 @@ impl State {
         self.no_engine_response = false;
     }
 
-    /// Each engine run starts without a pairing card, a confirmation, or live connections.
+    /// Each engine run starts without a pairing card, a confirmation, a QR code, or live
+    /// connections.
     fn clear_pairing(&mut self) {
         self.pair_request = None;
+        self.pair_qr = PairQrState::Idle;
         self.pair_note = None;
         self.presence.clear();
         self.driver = None;
@@ -477,26 +530,78 @@ impl State {
             Event::Identity { id, name } => {
                 self.identity = Some(Identity { id, name });
             }
-            Event::PairRequest { id, name, code, transport, auto } => {
+            Event::PairRequest { id, name, code, transport } => {
                 self.pair_request = Some(PairRequest {
                     id,
                     name,
                     code,
                     transport: Transport::parse(transport.as_deref().unwrap_or("usb")),
-                    auto,
+                    kind: PairKind::Code,
+                    adb_model: None,
                     expires_at: Instant::now() + PAIR_TIMEOUT,
                 });
-                if !auto {
-                    crate::request_attention();
-                }
+                crate::request_attention();
             }
-            Event::PairDone { id, name, accept, .. } => {
-                let transport = self.pair_request.as_ref().filter(|request| request.id == id).map(|request| request.transport);
+            Event::UsbPairRequest { id, name } => {
+                let adb_model = match &self.tablet {
+                    Tablet::Found { model, .. } => Some(model.clone()),
+                    _ => None,
+                };
+                self.pair_request = Some(PairRequest {
+                    id,
+                    name,
+                    code: String::new(),
+                    transport: Transport::Usb,
+                    kind: PairKind::Usb,
+                    adb_model,
+                    expires_at: Instant::now() + PAIR_TIMEOUT,
+                });
+                crate::request_attention();
+            }
+            Event::PairDone { id, name, accept, reason, method } => {
+                let transport =
+                    self.pair_request.as_ref().filter(|request| request.id == id).map(|request| request.transport);
                 if self.pair_request.as_ref().is_some_and(|request| request.id == id) {
                     self.pair_request = None;
                 }
                 if accept {
-                    self.pair_note = Some((paired_note(&name, transport), Instant::now() + PAIR_NOTE));
+                    let method = method
+                        .or_else(|| reason.as_deref().filter(|reason| *reason == "qr").map(str::to_owned));
+                    self.pair_note =
+                        Some((paired_note(&name, method.as_deref(), transport), Instant::now() + PAIR_NOTE));
+                    if method.as_deref() == Some("qr") {
+                        self.pair_qr = PairQrState::Idle;
+                    }
+                }
+            }
+            Event::PairQr { uri, addresses, port, ttl_sec, expired, reason, error } => {
+                if let Some(error) = error {
+                    self.pair_qr = PairQrState::Error(error);
+                } else if expired {
+                    if matches!(self.pair_qr, PairQrState::Ready(_) | PairQrState::Loading) {
+                        self.pair_qr = PairQrState::Expired {
+                            reason: reason.unwrap_or_else(|| "timed out".into()),
+                        };
+                    }
+                } else if let Some(uri) = uri {
+                    self.pair_qr = match QrImage::encode(&uri) {
+                        Ok(image) => PairQrState::Ready(PairQr {
+                            uri,
+                            addresses,
+                            port: port.unwrap_or(7878),
+                            expires_at: Instant::now() + Duration::from_secs(ttl_sec.unwrap_or(120)),
+                            image,
+                        }),
+                        Err(error) => PairQrState::Error(error),
+                    };
+                }
+            }
+            Event::OutdatedClient { name, .. } => {
+                let now = Instant::now();
+                self.outdated_seen.retain(|_, at| now.duration_since(*at) < OUTDATED_NOTE);
+                if !self.outdated_seen.contains_key(&name) {
+                    self.outdated_seen.insert(name.clone(), now);
+                    self.pair_note = Some((format!("Update Sidetab on {name}"), now + PAIR_NOTE));
                 }
             }
             Event::Trusted { clients } => {
@@ -614,6 +719,35 @@ impl State {
         let Some(request) = self.pair_request.take() else { return };
         if let Some(backend) = &self.backend {
             backend.engine.pair(&request.id, accept);
+        }
+    }
+
+    /// Asks the engine for a fresh single-use QR code.
+    pub fn request_pair_qr(&mut self) {
+        self.pair_qr = PairQrState::Loading;
+        if self.engine.running()
+            && let Some(backend) = &self.backend
+        {
+            backend.engine.pair_qr();
+        }
+    }
+
+    /// Closes the QR sheet and tells the engine to drop the token.
+    pub fn close_pair_qr(&mut self) {
+        if self.pair_qr == PairQrState::Idle {
+            return;
+        }
+        self.pair_qr = PairQrState::Idle;
+        if let Some(backend) = &self.backend {
+            backend.engine.cancel_pair_qr();
+        }
+    }
+
+    /// Seconds left on the QR code, for the sheet's countdown.
+    pub fn pair_qr_remaining_secs(&self) -> Option<u64> {
+        match &self.pair_qr {
+            PairQrState::Ready(qr) => Some(qr.expires_at.saturating_duration_since(Instant::now()).as_secs()),
+            _ => None,
         }
     }
 
@@ -774,11 +908,16 @@ impl State {
     }
 }
 
-/// "Paired with TCL TAB A1 Plus over USB."
-fn paired_note(name: &str, transport: Option<Transport>) -> String {
-    match transport {
-        Some(transport) => format!("Paired with {name} over {}", transport.label()),
-        None => format!("Paired with {name}"),
+/// "Paired with TCL TAB A1 Plus over USB", by the method the engine reports.
+fn paired_note(name: &str, method: Option<&str>, transport: Option<Transport>) -> String {
+    match method {
+        Some("usb") => format!("Paired with {name} over USB"),
+        Some("code") => format!("Paired with {name} over Wi-Fi"),
+        Some("qr") => format!("Paired with {name}"),
+        _ => match transport {
+            Some(transport) => format!("Paired with {name} over {}", transport.label()),
+            None => format!("Paired with {name}"),
+        },
     }
 }
 
@@ -802,13 +941,34 @@ mod tests {
         state.apply_event(event);
     }
 
-    fn pair_request(auto: bool) -> Event {
+    fn pair_request() -> Event {
         Event::PairRequest {
             id: "ab12".into(),
             name: "TCL TAB A1 Plus".into(),
             code: "042 917".into(),
-            transport: Some(if auto { "usb".into() } else { "wifi".into() }),
-            auto,
+            transport: Some("wifi".into()),
+        }
+    }
+
+    fn note(state: &State) -> Option<String> {
+        state.pair_note.as_ref().map(|(text, _)| text.clone())
+    }
+
+    fn usb_pair_request() -> Event {
+        Event::UsbPairRequest { id: "ab12".into(), name: "TCL TAB A1 Plus".into() }
+    }
+
+    const QR_URI: &str = "sidetab://pair?v=1&id=ab12&n=TCL%20TAB%20A1%20Plus&a=192.168.1.42&p=7878&t=AAECAwQFBgcICQoLDA0ODw";
+
+    fn qr_ready() -> Event {
+        Event::PairQr {
+            uri: Some(QR_URI.into()),
+            addresses: vec!["192.168.1.42".into()],
+            port: Some(7878),
+            ttl_sec: Some(120),
+            expired: false,
+            reason: None,
+            error: None,
         }
     }
 
@@ -851,32 +1011,188 @@ mod tests {
     }
 
     #[test]
-    fn a_pair_request_shows_until_it_is_answered_and_auto_usb_ones_never_ask() {
+    fn a_pair_request_shows_until_it_is_answered() {
         let mut state = State::new();
         state.pair_request = None;
-        event(&mut state, pair_request(false));
+        event(&mut state, pair_request());
         let request = state.pair_request.as_ref().expect("the card shows");
         assert_eq!((request.code.as_str(), request.transport), ("042 917", Transport::Wifi));
-        assert!(!request.auto);
+        assert_eq!(request.kind, PairKind::Code);
+        assert_eq!(request.adb_model, None, "a Wi-Fi code has no adb device");
         let wait = state.liveness_wake().expect("the card expires on a timer");
         assert!(wait <= PAIR_TIMEOUT && wait > PAIR_TIMEOUT - Duration::from_secs(2), "{wait:?}");
 
         state.answer_pair(false);
         assert!(state.pair_request.is_none(), "an answer closes the card");
+        assert!(state.liveness_wake().is_none(), "nothing is left to wait for");
+    }
 
-        event(&mut state, pair_request(true));
-        assert!(state.pair_request.as_ref().is_some_and(|request| request.auto));
-        assert!(state.liveness_wake().is_none(), "auto pairing needs no countdown");
+    #[test]
+    fn usb_pair_request_shows_one_click_card_with_adb_model() {
+        let mut state = State::new();
+        state.pair_request = None;
+        state.tablet = Tablet::NoDevice;
+        event(&mut state, usb_pair_request());
+        let request = state.pair_request.as_ref().expect("the card shows");
+        assert_eq!(request.kind, PairKind::Usb);
+        assert_eq!(request.transport, Transport::Usb);
+        assert!(request.code.is_empty(), "a USB card has no code to compare");
+        assert_eq!(request.adb_model, None, "no adb device, so the card warns instead");
+        assert!(state.liveness_wake().is_some_and(|wait| wait <= PAIR_TIMEOUT), "the card times out too");
 
-        event(&mut state, Event::PairDone { id: "ab12".into(), name: "TCL TAB A1 Plus".into(), accept: true, reason: None });
+        state.tablet =
+            Tablet::Found { model: "TCL TAB A1 Plus".into(), installed: true, installing: false };
+        event(&mut state, usb_pair_request());
+        let request = state.pair_request.as_ref().expect("the card shows");
+        assert_eq!(request.adb_model.as_deref(), Some("TCL TAB A1 Plus"), "the model names the device");
+
+        state.answer_pair(true);
         assert!(state.pair_request.is_none());
-        assert_eq!(state.pair_note.as_ref().map(|(text, _)| text.as_str()), Some("Paired with TCL TAB A1 Plus over USB"));
+    }
+
+    #[test]
+    fn pair_done_method_sets_note() {
+        let mut state = State::new();
+        event(&mut state, pair_request());
+        event(&mut state, Event::PairDone {
+            id: "ab12".into(),
+            name: "TCL TAB A1 Plus".into(),
+            accept: true,
+            reason: Some("accepted".into()),
+            method: Some("code".into()),
+        });
+        assert_eq!(note(&state), Some("Paired with TCL TAB A1 Plus over Wi-Fi".to_owned()));
+
+        event(&mut state, usb_pair_request());
+        event(&mut state, Event::PairDone {
+            id: "ab12".into(),
+            name: "TCL TAB A1 Plus".into(),
+            accept: true,
+            reason: Some("accepted".into()),
+            method: Some("usb".into()),
+        });
+        assert_eq!(note(&state), Some("Paired with TCL TAB A1 Plus over USB".to_owned()));
+
+        event(&mut state, qr_ready());
+        event(&mut state, Event::PairDone {
+            id: "cd34".into(),
+            name: "Pixel Tablet".into(),
+            accept: true,
+            reason: Some("qr".into()),
+            method: Some("qr".into()),
+        });
+        assert_eq!(note(&state), Some("Paired with Pixel Tablet".to_owned()));
+        assert_eq!(state.pair_qr, PairQrState::Idle, "a QR pairing closes the sheet");
+
+        event(&mut state, Event::PairDone {
+            id: "ef56".into(),
+            name: "Old Tablet".into(),
+            accept: true,
+            reason: Some("qr".into()),
+            method: None,
+        });
+        assert_eq!(
+            note(&state),
+            Some("Paired with Old Tablet".to_owned()),
+            "an older engine names the method in reason"
+        );
+    }
+
+    #[test]
+    fn outdated_client_note_is_deduplicated() {
+        let mut state = State::new();
+        event(&mut state, Event::OutdatedClient { name: "Old Tablet".into(), protocol: 2 });
+        assert_eq!(note(&state), Some("Update Sidetab on Old Tablet".to_owned()));
+
+        state.pair_note = None;
+        event(&mut state, Event::OutdatedClient { name: "Old Tablet".into(), protocol: 2 });
+        assert_eq!(note(&state), None, "the same tablet is named once per ten minutes");
+
+        event(&mut state, Event::OutdatedClient { name: "Another Tablet".into(), protocol: 2 });
+        assert_eq!(note(&state), Some("Update Sidetab on Another Tablet".to_owned()), "another tablet still speaks");
+
+        state.pair_note = None;
+        state.outdated_seen.insert("Old Tablet".into(), Instant::now() - OUTDATED_NOTE - Duration::from_secs(1));
+        event(&mut state, Event::OutdatedClient { name: "Old Tablet".into(), protocol: 2 });
+        assert_eq!(note(&state), Some("Update Sidetab on Old Tablet".to_owned()), "the note comes back later");
+    }
+
+    #[test]
+    fn a_qr_code_goes_from_making_to_ready_and_expires() {
+        let mut state = State::new();
+        state.pair_qr = PairQrState::Idle;
+        state.request_pair_qr();
+        assert_eq!(state.pair_qr, PairQrState::Loading);
+
+        event(&mut state, qr_ready());
+        let PairQrState::Ready(qr) = &state.pair_qr else { panic!("the code shows: {:?}", state.pair_qr) };
+        assert_eq!((qr.uri.as_str(), qr.port), (QR_URI, 7878));
+        assert_eq!(qr.addresses, vec!["192.168.1.42".to_owned()]);
+        assert!(state.pair_qr_remaining_secs().is_some_and(|secs| secs <= 120), "the countdown runs");
+        let wait = state.liveness_wake().expect("the countdown ticks");
+        assert!(wait <= Duration::from_secs(1), "{wait:?}");
+
+        if let PairQrState::Ready(qr) = &mut state.pair_qr {
+            qr.expires_at = Instant::now() - Duration::from_millis(1);
+        }
+        assert!(state.poll());
+        assert_eq!(state.pair_qr, PairQrState::Expired { reason: "timed out".into() });
+        assert_eq!(state.pair_qr_remaining_secs(), None);
+
+        state.request_pair_qr();
+        event(&mut state, Event::PairQr {
+            uri: None,
+            addresses: Vec::new(),
+            port: None,
+            ttl_sec: None,
+            expired: true,
+            reason: Some("too many failed attempts".into()),
+            error: None,
+        });
+        assert_eq!(state.pair_qr, PairQrState::Expired { reason: "too many failed attempts".into() });
+    }
+
+    #[test]
+    fn closing_the_qr_sheet_ignores_a_late_expiry() {
+        let mut state = State::new();
+        event(&mut state, qr_ready());
+        state.close_pair_qr();
+        assert_eq!(state.pair_qr, PairQrState::Idle);
+        event(&mut state, Event::PairQr {
+            uri: None,
+            addresses: Vec::new(),
+            port: None,
+            ttl_sec: None,
+            expired: true,
+            reason: Some("timed out".into()),
+            error: None,
+        });
+        assert_eq!(state.pair_qr, PairQrState::Idle, "a closed sheet stays closed");
+    }
+
+    #[test]
+    fn a_failed_qr_request_shows_the_engine_message() {
+        let mut state = State::new();
+        state.request_pair_qr();
+        event(&mut state, Event::PairQr {
+            uri: None,
+            addresses: Vec::new(),
+            port: None,
+            ttl_sec: None,
+            expired: false,
+            reason: None,
+            error: Some("No local network address found. Connect to Wi-Fi or Ethernet and try again.".into()),
+        });
+        assert_eq!(
+            state.pair_qr,
+            PairQrState::Error("No local network address found. Connect to Wi-Fi or Ethernet and try again.".into())
+        );
     }
 
     #[test]
     fn a_pair_request_that_nobody_answers_falls_off_after_a_minute() {
         let mut state = State::new();
-        event(&mut state, pair_request(false));
+        event(&mut state, pair_request());
         state.pair_request.as_mut().expect("the card shows").expires_at = Instant::now() - Duration::from_millis(1);
         assert!(state.poll());
         assert!(state.pair_request.is_none(), "the card is gone");

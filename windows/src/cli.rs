@@ -67,6 +67,8 @@ pub struct Options {
     pub software_encoder: bool,
     pub treat_loopback_as_wifi: bool,
     pub host_name: Option<String>,
+    pub qr_ttl_seconds: u64,
+    pub relaxed_handshake_limit: bool,
     pub settings: Settings,
     pub watchdog: Option<WatchdogArgs>,
 }
@@ -83,6 +85,8 @@ impl Default for Options {
             software_encoder: false,
             treat_loopback_as_wifi: false,
             host_name: None,
+            qr_ttl_seconds: 120,
+            relaxed_handshake_limit: false,
             settings: Settings::default(),
             watchdog: None,
         }
@@ -127,6 +131,18 @@ pub fn parse_options(args: &[String]) -> Options {
                 if let Some(v) = next(&mut i) {
                     if let Ok(serial) = v.parse::<u32>() {
                         opts.serial = serial;
+                    }
+                }
+            }
+            "--qr-ttl-seconds" => {
+                let value = next(&mut i);
+                match value.and_then(|v| v.parse::<u64>().ok()) {
+                    Some(seconds) if (1..=600).contains(&seconds) => {
+                        opts.qr_ttl_seconds = seconds;
+                    }
+                    _ => {
+                        eprintln!("--qr-ttl-seconds must be between 1 and 600");
+                        std::process::exit(2);
                     }
                 }
             }
@@ -227,6 +243,8 @@ mod tests {
             "smoothness",
             "--no-idle-refresh",
             "--no-lossless",
+            "--qr-ttl-seconds",
+            "2",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -244,6 +262,14 @@ mod tests {
         assert_eq!(opts.settings.prefer, "smoothness");
         assert!(!opts.settings.idle_refresh);
         assert!(!opts.settings.lossless);
+        assert_eq!(opts.qr_ttl_seconds, 2);
+        assert!(!opts.relaxed_handshake_limit);
+    }
+
+    #[test]
+    fn qr_ttl_defaults_to_120_seconds() {
+        let args: Vec<String> = ["sidetab-engine"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(parse_options(&args).qr_ttl_seconds, 120);
     }
 
     #[test]

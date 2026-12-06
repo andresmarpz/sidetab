@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import CoreGraphics
 import ApplicationServices
+import CryptoKit
 
 struct Options {
     var controlStdio = false
@@ -10,6 +11,8 @@ struct Options {
     var serial: UInt32 = 1
     var dataDir: String?
     var treatLoopbackAsWifi = false
+    var qrTTLSeconds: TimeInterval = 120
+    var checkVectorsPath: String?
     var settings = Settings()
 }
 
@@ -34,7 +37,8 @@ private final class ClientRecord {
     var id: String?
     var name: String = "tablet"
     var publicKeyBase64: String?
-    var pairCode: String?
+    var secrets: HandshakeSecrets?
+    var revealed = false
     var hello: Hello?
 
     init(connection: ClientConnection) {
@@ -42,18 +46,29 @@ private final class ClientRecord {
     }
 }
 
+struct HandshakeSecrets {
+    let clientStatic: Data
+    let clientEphemeral: Data
+    let commit: Data
+    let hostNonce: Data
+    let transcript: Data
+    let prk: SymmetricKey
+}
+
 private final class PendingPairing {
     let record: ClientRecord
+    let method: PairMethod
     let id: String
     let name: String
     let publicKeyBase64: String
-    let code: String
+    let code: String?
     var clientAccepted: Bool?
     var hostAccepted: Bool?
     var timer: DispatchSourceTimer?
 
-    init(record: ClientRecord, id: String, name: String, publicKeyBase64: String, code: String) {
+    init(record: ClientRecord, method: PairMethod, id: String, name: String, publicKeyBase64: String, code: String?) {
         self.record = record
+        self.method = method
         self.id = id
         self.name = name
         self.publicKeyBase64 = publicKeyBase64
@@ -75,6 +90,10 @@ final class Engine {
     private var telemetry: TelemetryHub?
     private var clients: [ObjectIdentifier: ClientRecord] = [:]
     private var pendingPairing: PendingPairing?
+    private let limiter = HandshakeLimiter()
+    private var activeQRToken: ActiveQRToken?
+    private var lastOutdatedEvent: [String: TimeInterval] = [:]
+    private var lastLimitedLog: [String: TimeInterval] = [:]
     private var session: Session?
     private var permissionsTimer: DispatchSourceTimer?
     private var sigtermSource: DispatchSourceSignal?
@@ -125,7 +144,7 @@ final class Engine {
             exit(1)
         }
 
-        log("starting sidetab-engine v2 (id \(identity.id)) on port \(options.port), serial \(options.serial), data-dir \(dataDirURL.path), scale \(settings.scale), \(settings.fps) fps, \(settings.bitrateMbps) Mbps, position \(settings.position), lossless \(settings.lossless)")
+        log("starting sidetab-engine v3 (id \(identity.id)) on port \(options.port), serial \(options.serial), data-dir \(dataDirURL.path), scale \(settings.scale), \(settings.fps) fps, \(settings.bitrateMbps) Mbps, position \(settings.position), lossless \(settings.lossless)")
 
         emitIdentity()
         emitTrusted()
@@ -236,6 +255,10 @@ final class Engine {
             handleDisconnect(id: id)
         case .pair(let id, let accept):
             handlePairCommand(id: id, accept: accept)
+        case .pairQR:
+            handlePairQRCommand()
+        case .cancelPairQR:
+            invalidateQRToken(emitExpiredReason: nil)
         case .forget(let id):
             handleForget(id: id)
         case .rename(let name):
@@ -345,7 +368,7 @@ final class Engine {
     private func disconnectClient(_ record: ClientRecord, reason: String) {
         clients.removeValue(forKey: ObjectIdentifier(record.connection))
         if let pending = pendingPairing, pending.record === record {
-            cancelPendingPairing(pending, reason: reason)
+            cancelPendingPairing(pending, reason: reason, notifyPeer: false)
         }
         if let currentSession = session, currentSession.client === record.connection {
             self.session = nil
@@ -366,39 +389,85 @@ final class Engine {
     private func handleClientHello(from client: ClientConnection, payload: Data) {
         guard let record = clients[ObjectIdentifier(client)],
               record.state == .awaitingHandshake else { return }
-        guard let clientHello = ClientHello.parse(payload) else {
+        switch ClientHello.parse(payload) {
+        case .invalid:
             log("invalid CLIENT_HELLO from \(client.peer)")
             client.close(reason: "invalid handshake")
-            return
-        }
-        let known = trustStore.isTrusted(id: clientHello.id, publicKeyBase64: clientHello.publicKeyBase64)
-        let handshake: HandshakeResult
-        do {
-            handshake = try HandshakeResult.respond(
-                to: clientHello,
-                identity: identity,
-                hostName: hostName,
-                known: known
+        case .outdated(let proto, let name):
+            do {
+                let reply = try HandshakeResult.versionMismatchHello(identity: identity, hostName: hostName)
+                client.rejectHandshake(payload: reply)
+            } catch {
+                log("could not build version mismatch reply: \(error.localizedDescription)")
+                client.close(reason: nil)
+                return
+            }
+            emitOutdated(name: name, protocol: proto, peer: client.peer)
+        case .ok(let clientHello):
+            let known = trustStore.isTrusted(id: clientHello.id, publicKeyBase64: clientHello.publicKeyBase64)
+            if !known, !limiter.allow(peer: client.peer) {
+                logLimited(peer: client.peer)
+                client.close(reason: "too many pairing attempts")
+                return
+            }
+            let handshake: HandshakeResult
+            do {
+                handshake = try HandshakeResult.respond(
+                    to: clientHello,
+                    identity: identity,
+                    hostName: hostName
+                )
+            } catch {
+                log("handshake failed for \(client.peer): \(error.localizedDescription)")
+                client.close(reason: "handshake failed")
+                return
+            }
+            record.id = clientHello.id
+            record.name = clientHello.name
+            record.publicKeyBase64 = clientHello.publicKeyBase64
+            record.secrets = HandshakeSecrets(
+                clientStatic: clientHello.publicKeyData,
+                clientEphemeral: clientHello.ephemeralRaw,
+                commit: clientHello.commit,
+                hostNonce: handshake.hostNonce,
+                transcript: handshake.transcript,
+                prk: handshake.prk
             )
-        } catch {
-            log("handshake failed for \(client.peer): \(error.localizedDescription)")
-            client.close(reason: "handshake failed")
-            return
+            record.state = known ? .awaitingHello : .untrusted
+            log("handshake complete with \(clientHello.name) (\(clientHello.id)) from \(client.peer), known=\(known), transport=\(client.isLoopback ? "usb" : "wifi")")
+            let hostConfirm = Data((known ? #"{"known":true}"# : #"{"known":false}"#).utf8)
+            client.completeHandshake(
+                hostHelloPayload: handshake.hostHelloPayload,
+                cipher: handshake.cipher,
+                hostConfirmPayload: hostConfirm
+            )
         }
-        record.id = clientHello.id
-        record.name = clientHello.name
-        record.publicKeyBase64 = clientHello.publicKeyBase64
-        record.pairCode = handshake.pairCode
-        record.state = known ? .awaitingHello : .untrusted
-        log("handshake complete with \(clientHello.name) (\(clientHello.id)) from \(client.peer), known=\(known), transport=\(client.isLoopback ? "usb" : "wifi")")
-        client.completeHandshake(hostHelloPayload: handshake.hostHelloPayload, cipher: handshake.cipher)
+    }
+
+    private func emitOutdated(name: String, protocol proto: Int, peer: String) {
+        let key = HandshakeLimiter.sourceKey(peer: peer)
+        let now = ProcessInfo.processInfo.systemUptime
+        if let last = lastOutdatedEvent[key], now - last < 10 { return }
+        lastOutdatedEvent = lastOutdatedEvent.filter { now - $0.value < 10 }
+        lastOutdatedEvent[key] = now
+        emit(["event": "outdatedClient", "name": name, "protocol": proto])
+        log("outdated client \(name) (protocol \(proto))")
+    }
+
+    private func logLimited(peer: String) {
+        let key = HandshakeLimiter.sourceKey(peer: peer)
+        let now = ProcessInfo.processInfo.systemUptime
+        if let last = lastLimitedLog[key], now - last < 1 { return }
+        lastLimitedLog = lastLimitedLog.filter { now - $0.value < 1 }
+        lastLimitedLog[key] = now
+        log("limited unknown handshake from \(key)")
     }
 
     private func handleClientClosed(_ client: ClientConnection, reason: String) {
         log("client \(client.peer) closed: \(reason)")
         guard let record = clients.removeValue(forKey: ObjectIdentifier(client)) else { return }
         if let pending = pendingPairing, pending.record === record {
-            cancelPendingPairing(pending, reason: "disconnected")
+            cancelPendingPairing(pending, reason: "disconnected", notifyPeer: false)
         }
         if let currentSession = session, currentSession.client === client {
             self.session = nil
@@ -414,7 +483,7 @@ final class Engine {
             return
         case .untrusted:
             if type == Wire.pairRequest {
-                handlePairRequest(for: record)
+                handlePairRequest(for: record, payload: payload)
             } else if type == Wire.pairConfirm {
                 if pendingPairing?.record === record {
                     handlePairConfirm(for: record, payload: payload)
@@ -423,21 +492,21 @@ final class Engine {
                 }
             } else {
                 if let pending = pendingPairing, pending.record === record {
-                    cancelPendingPairing(pending, reason: "not paired")
+                    cancelPendingPairing(pending, reason: "not paired", notifyPeer: false)
                 }
                 log("unpaired client \(record.id ?? client.peer) sent 0x\(String(type, radix: 16)), rejecting")
                 client.close(reason: "not paired")
             }
         case .awaitingHello:
             if type == Wire.pairRequest {
-                handlePairRequest(for: record)
+                handlePairRequest(for: record, payload: payload)
             } else if type == Wire.pairConfirm {
                 if pendingPairing?.record === record {
                     handlePairConfirm(for: record, payload: payload)
                 }
             } else if type == Wire.hello {
                 if let pending = pendingPairing, pending.record === record {
-                    cancelPendingPairing(pending, reason: "pairing cancelled")
+                    cancelPendingPairing(pending, reason: "pairing cancelled", notifyPeer: false)
                     client.close(reason: "pairing in progress")
                     return
                 }
@@ -465,58 +534,160 @@ final class Engine {
 
     // MARK: - Pairing
 
-    private func handlePairRequest(for record: ClientRecord) {
-        guard let id = record.id,
-              let pubKey = record.publicKeyBase64,
-              let code = record.pairCode else { return }
-        if pendingPairing?.record === record { return }
+    private func handlePairRequest(for record: ClientRecord, payload: Data) {
+        guard let request = revealedPairRequest(record, payload: payload) else { return }
+        switch request.method {
+        case .code:
+            handleCodePairRequest(record, request: request)
+        case .usb:
+            handleUSBPairRequest(record, request: request)
+        case .qr:
+            handleQRPairRequest(record, request: request)
+        }
+    }
 
-        if record.connection.isLoopback {
-            replaceDuplicateConnections(keeping: record)
-            emit([
-                "event": "pairRequest",
-                "id": id,
-                "name": record.name,
-                "code": code,
-                "transport": "usb",
-                "auto": true,
-            ])
-            do {
-                _ = try trustStore.addOrUpdate(id: id, name: record.name, publicKeyBase64: pubKey)
-                emitTrusted()
-            } catch {
-                log("failed to persist USB paired client \(id): \(error.localizedDescription)")
-                emitPairDone(id: id, name: record.name, accept: false, reason: "storage error")
-                sendPairResult(to: record.connection, accept: false, reason: "storage error")
-                record.connection.close(reason: "storage error")
-                return
+    private func revealedPairRequest(_ record: ClientRecord, payload: Data) -> PairRequestPayload? {
+        guard !record.revealed,
+              let secrets = record.secrets,
+              let request = PairRequestPayload.parse(payload) else {
+            log("invalid PAIR_REQUEST from \(record.connection.peer)")
+            record.connection.close(reason: nil)
+            return nil
+        }
+        let commit = HandshakeResult.commit(
+            clientStatic: secrets.clientStatic,
+            clientEphemeral: secrets.clientEphemeral,
+            nonce: request.nonce
+        )
+        guard constantTimeEquals(commit, secrets.commit) else {
+            log("invalid PAIR_REQUEST from \(record.connection.peer)")
+            record.connection.close(reason: nil)
+            return nil
+        }
+        record.revealed = true
+        return request
+    }
+
+    private func handleCodePairRequest(_ record: ClientRecord, request: PairRequestPayload) {
+        guard let id = record.id,
+              let publicKeyBase64 = record.publicKeyBase64,
+              let secrets = record.secrets else { return }
+        guard claimPairingSlot(for: record) else { return }
+        let code = HandshakeResult.pairCode(
+            prk: secrets.prk,
+            clientNonce: request.nonce,
+            hostNonce: secrets.hostNonce
+        )
+        let pending = PendingPairing(
+            record: record,
+            method: .code,
+            id: id,
+            name: record.name,
+            publicKeyBase64: publicKeyBase64,
+            code: code
+        )
+        armPairingTimer(pending)
+        pendingPairing = pending
+        let transport = record.connection.isLoopback ? "usb" : "wifi"
+        log("pairing requested by \(record.name) (\(id)) over \(transport)")
+        emit([
+            "event": "pairRequest",
+            "id": id,
+            "name": record.name,
+            "code": code,
+            "transport": transport,
+        ])
+    }
+
+    private func handleUSBPairRequest(_ record: ClientRecord, request: PairRequestPayload) {
+        guard let id = record.id, let publicKeyBase64 = record.publicKeyBase64 else { return }
+        guard record.connection.isLoopback else {
+            let reason = "usb pairing is only allowed over usb"
+            log("refusing usb pairing from \(id): not loopback")
+            sendPairResult(to: record.connection, accept: false, reason: reason)
+            record.connection.close(reason: reason)
+            return
+        }
+        guard claimPairingSlot(for: record) else { return }
+        let pending = PendingPairing(
+            record: record,
+            method: .usb,
+            id: id,
+            name: record.name,
+            publicKeyBase64: publicKeyBase64,
+            code: nil
+        )
+        pending.clientAccepted = true
+        armPairingTimer(pending)
+        pendingPairing = pending
+        log("usb pairing requested by \(record.name) (\(id))")
+        emitUSBPairRequest(id: id, name: record.name)
+    }
+
+    private func handleQRPairRequest(_ record: ClientRecord, request: PairRequestPayload) {
+        guard let id = record.id,
+              let publicKeyBase64 = record.publicKeyBase64,
+              let secrets = record.secrets,
+              let proof = request.tokenProof else {
+            record.connection.close(reason: nil)
+            return
+        }
+        let reason = "qr code expired or invalid"
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let token = activeQRToken, !token.isExpired(now: now) else {
+            if let token = activeQRToken, token.isExpired(now: now) {
+                invalidateQRToken(emitExpiredReason: "timed out")
             }
-            record.state = .awaitingHello
-            log("auto-paired \(record.name) (\(id)) over USB")
-            emitPairDone(id: id, name: record.name, accept: true, reason: "usb auto-pair")
-            sendPairResult(to: record.connection, accept: true, reason: "usb auto-pair")
+            log("QR pairing from \(id) refused: no active token")
+            sendPairResult(to: record.connection, accept: false, reason: reason)
+            record.connection.close(reason: reason)
+            return
+        }
+        guard HandshakeResult.verifyQRProof(token: token.tokenBytes, transcript: secrets.transcript, proof: proof) else {
+            token.failedAttempts += 1
+            if token.failedAttempts >= ActiveQRToken.maxFailedAttempts {
+                invalidateQRToken(emitExpiredReason: "too many failed attempts")
+            }
+            log("QR pairing from \(id) refused: bad proof")
+            sendPairResult(to: record.connection, accept: false, reason: reason)
+            record.connection.close(reason: reason)
             return
         }
 
-        if let existing = pendingPairing {
-            if existing.id == id {
-                cancelPendingPairing(existing, reason: "replaced")
-                clients.removeValue(forKey: ObjectIdentifier(existing.record.connection))
-                existing.record.connection.close(reason: "replaced")
-            } else {
-                log("rejecting pairing from \(id): busy pairing with \(existing.id)")
-                record.connection.close(reason: "busy pairing")
-                return
-            }
+        invalidateQRToken(emitExpiredReason: nil)
+        if let pending = pendingPairing, pending.id == id, pending.record !== record {
+            cancelPendingPairing(pending, reason: "replaced")
         }
+        replaceDuplicateConnections(keeping: record)
+        do {
+            _ = try trustStore.addOrUpdate(id: id, name: record.name, publicKeyBase64: publicKeyBase64)
+            emitTrusted()
+        } catch {
+            log("failed to persist QR paired client \(id): \(error.localizedDescription)")
+            sendPairResult(to: record.connection, accept: false, reason: "storage error")
+            record.connection.close(reason: "storage error")
+            return
+        }
+        record.state = .awaitingHello
+        record.secrets = nil
+        log("paired \(record.name) (\(id)): qr")
+        emitPairDone(id: id, name: record.name, accept: true, reason: "qr", method: .qr)
+        sendPairResult(to: record.connection, accept: true, reason: "qr")
+    }
 
-        let pending = PendingPairing(
-            record: record,
-            id: id,
-            name: record.name,
-            publicKeyBase64: pubKey,
-            code: code
-        )
+    private func claimPairingSlot(for record: ClientRecord) -> Bool {
+        guard let id = record.id else { return false }
+        guard let existing = pendingPairing else { return true }
+        guard existing.id == id else {
+            log("rejecting pairing from \(id): busy pairing with \(existing.id)")
+            record.connection.close(reason: "busy pairing")
+            return false
+        }
+        cancelPendingPairing(existing, reason: "replaced", notifyPeer: existing.record !== record)
+        return true
+    }
+
+    private func armPairingTimer(_ pending: PendingPairing) {
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + Engine.pairingTimeoutSeconds)
         timer.setEventHandler { [weak self, weak pending] in
@@ -525,17 +696,6 @@ final class Engine {
         }
         timer.resume()
         pending.timer = timer
-        pendingPairing = pending
-
-        log("pairing requested by \(record.name) (\(id)) over wifi, code \(code)")
-        emit([
-            "event": "pairRequest",
-            "id": id,
-            "name": record.name,
-            "code": code,
-            "transport": "wifi",
-            "auto": false,
-        ])
     }
 
     private func handlePairConfirm(for record: ClientRecord, payload: Data) {
@@ -543,6 +703,12 @@ final class Engine {
         guard let object = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any],
               let accept = parseStrictBool(object["accept"]) else {
             finishPairing(pending, accept: false, reason: "invalid confirmation")
+            return
+        }
+        if pending.method == .usb {
+            if !accept {
+                finishPairing(pending, accept: false, reason: "declined by tablet")
+            }
             return
         }
         if !accept {
@@ -560,8 +726,8 @@ final class Engine {
             log("ignoring pair command for \(id): no matching pending request")
             return
         }
-        if !accept {
-            finishPairing(pending, accept: false, reason: "declined by host")
+        if pending.method == .usb || !accept {
+            finishPairing(pending, accept: accept, reason: accept ? "accepted" : "declined by host")
             return
         }
         pending.hostAccepted = true
@@ -575,6 +741,7 @@ final class Engine {
         pending.timer?.cancel()
         pending.timer = nil
         pendingPairing = nil
+        let method = pending.method
 
         if accept {
             replaceDuplicateConnections(keeping: pending.record)
@@ -587,31 +754,35 @@ final class Engine {
                 emitTrusted()
             } catch {
                 log("failed to persist paired client \(pending.id): \(error.localizedDescription)")
-                emitPairDone(id: pending.id, name: pending.name, accept: false, reason: "storage error")
+                emitPairDone(id: pending.id, name: pending.name, accept: false, reason: "storage error", method: method)
                 sendPairResult(to: pending.record.connection, accept: false, reason: "storage error")
                 pending.record.connection.close(reason: "storage error")
                 return
             }
             pending.record.state = .awaitingHello
+            pending.record.secrets = nil
             log("paired \(pending.name) (\(pending.id)): \(reason)")
-            emitPairDone(id: pending.id, name: pending.name, accept: true, reason: reason)
+            emitPairDone(id: pending.id, name: pending.name, accept: true, reason: reason, method: method)
             sendPairResult(to: pending.record.connection, accept: true, reason: reason)
             return
         }
 
         log("pairing failed for \(pending.name) (\(pending.id)): \(reason)")
-        emitPairDone(id: pending.id, name: pending.name, accept: false, reason: reason)
+        emitPairDone(id: pending.id, name: pending.name, accept: false, reason: reason, method: method)
         sendPairResult(to: pending.record.connection, accept: false, reason: reason)
-        let byeReason = reason == "timed out" ? "timed out" : "pairing declined"
-        pending.record.connection.close(reason: byeReason)
+        pending.record.connection.close(reason: reason)
     }
 
-    private func cancelPendingPairing(_ pending: PendingPairing, reason: String) {
+    private func cancelPendingPairing(_ pending: PendingPairing, reason: String, notifyPeer: Bool = true) {
         guard pendingPairing === pending else { return }
         pending.timer?.cancel()
         pending.timer = nil
         pendingPairing = nil
-        emitPairDone(id: pending.id, name: pending.name, accept: false, reason: reason)
+        emitPairDone(id: pending.id, name: pending.name, accept: false, reason: reason, method: pending.method)
+        if notifyPeer {
+            sendPairResult(to: pending.record.connection, accept: false, reason: reason)
+            pending.record.connection.close(reason: reason)
+        }
     }
 
     private func sendPairResult(to client: ClientConnection, accept: Bool, reason: String) {
@@ -621,6 +792,64 @@ final class Engine {
             options: [.sortedKeys, .withoutEscapingSlashes]
         ) else { return }
         client.send(type: Wire.pairResult, payload: data)
+    }
+
+    // MARK: - QR token
+
+    private func handlePairQRCommand() {
+        invalidateQRToken(emitExpiredReason: nil)
+        guard let port = server?.port, port > 0 else {
+            emit(["event": "pairQR", "error": "Server is still starting. Try again in a moment."])
+            return
+        }
+        let addresses = NetworkAddresses.lanAddresses(includeLoopback: options.treatLoopbackAsWifi)
+        guard !addresses.isEmpty else {
+            emit(["event": "pairQR", "error": "No local network address found. Connect to Wi-Fi or Ethernet and try again."])
+            return
+        }
+        let tokenBytes: Data
+        do {
+            tokenBytes = try HandshakeResult.randomBytes(count: 16)
+        } catch {
+            log("could not generate QR token: \(error.localizedDescription)")
+            emit(["event": "pairQR", "error": "Could not create a pairing code."])
+            return
+        }
+        let ttl = options.qrTTLSeconds
+        let token = ActiveQRToken(tokenBytes: tokenBytes, ttl: ttl)
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + ttl)
+        timer.setEventHandler { [weak self] in
+            self?.invalidateQRToken(emitExpiredReason: "timed out")
+        }
+        timer.resume()
+        token.timer = timer
+        activeQRToken = token
+
+        let uri = PairURI.build(
+            hostId: identity.id,
+            name: hostName,
+            addresses: addresses,
+            port: port,
+            tokenBytes: tokenBytes
+        )
+        log("generated QR pairing token (ttl \(Int(ttl))s, \(addresses.count) address(es))")
+        emit([
+            "event": "pairQR",
+            "uri": uri,
+            "addresses": addresses,
+            "port": Int(port),
+            "ttlSec": Int(ttl),
+        ])
+    }
+
+    private func invalidateQRToken(emitExpiredReason: String?) {
+        activeQRToken?.timer?.cancel()
+        activeQRToken?.timer = nil
+        activeQRToken = nil
+        if let reason = emitExpiredReason {
+            emit(["event": "pairQR", "expired": true, "reason": reason])
+        }
     }
 
     // MARK: - Sessions, Standby, Activation
@@ -799,13 +1028,22 @@ final class Engine {
         ])
     }
 
-    private func emitPairDone(id: String, name: String, accept: Bool, reason: String) {
+    private func emitPairDone(id: String, name: String, accept: Bool, reason: String, method: PairMethod) {
         emit([
             "event": "pairDone",
             "id": id,
             "name": name,
             "accept": accept,
             "reason": reason,
+            "method": method.rawValue,
+        ])
+    }
+
+    private func emitUSBPairRequest(id: String, name: String) {
+        emit([
+            "event": "usbPairRequest",
+            "id": id,
+            "name": name,
         ])
     }
 
@@ -935,8 +1173,12 @@ final class Engine {
         sigtermSource = nil
         sigintSource?.cancel()
         sigintSource = nil
-        pendingPairing?.timer?.cancel()
+        if let pending = pendingPairing {
+            // §5.1.4 "Cancelling": tell the tablet too (PAIR_RESULT + BYE), best effort before the server stops.
+            cancelPendingPairing(pending, reason: "pairing cancelled")
+        }
         pendingPairing = nil
+        invalidateQRToken(emitExpiredReason: nil)
         clients.removeAll()
         telemetry?.stop()
         telemetry = nil
@@ -987,6 +1229,14 @@ private func parseOptions(_ arguments: [String]) -> Options {
             if let value = nextValue() { options.dataDir = value }
         case "--treat-loopback-as-wifi":
             options.treatLoopbackAsWifi = true
+        case "--qr-ttl-seconds":
+            guard let value = nextValue(), let seconds = Int(value), (1...600).contains(seconds) else {
+                fputs("--qr-ttl-seconds must be between 1 and 600\n", stderr)
+                exit(2)
+            }
+            options.qrTTLSeconds = TimeInterval(seconds)
+        case "--check-vectors":
+            if let value = nextValue() { options.checkVectorsPath = value }
         case "--scale":
             if let value = nextValue(), let scale = Double(value), scale >= 1, scale <= 4 {
                 options.settings.scale = scale
@@ -1039,6 +1289,9 @@ let latencyActivity = ProcessInfo.processInfo.beginActivity(
 )
 _ = latencyActivity
 let options = parseOptions(CommandLine.arguments)
+if let path = options.checkVectorsPath {
+    exit(VectorCheck.run(path: path))
+}
 let application = NSApplication.shared
 application.setActivationPolicy(.prohibited)
 let engine = Engine(options: options)

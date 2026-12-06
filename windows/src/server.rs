@@ -628,11 +628,16 @@ fn run_encrypted_writer(
     rx: mpsc::Receiver<OutboundItem>,
     cipher: &mut FrameCipher,
 ) {
-    let mut write_one = |msg_type: u8, payload: &[u8]| -> Result<(), String> {
+    let mut batch: Vec<u8> = Vec::with_capacity(256 * 1024);
+
+    let seal_into = |cipher: &mut FrameCipher,
+                     buf: &mut Vec<u8>,
+                     msg_type: u8,
+                     payload: &[u8]|
+     -> Result<(), String> {
         let frame = cipher.seal_frame(msg_type, payload)?;
-        stream
-            .write_all(&frame)
-            .map_err(|e| format!("write failed: {}", e))
+        buf.extend_from_slice(&frame);
+        Ok(())
     };
 
     while let Ok(item) = rx.recv() {
@@ -643,7 +648,9 @@ fn run_encrypted_writer(
                 count_as_frame,
                 est_bytes,
             } => {
-                let res = write_one(msg_type, &payload);
+                batch.clear();
+                let res = seal_into(cipher, &mut batch, msg_type, &payload)
+                    .and_then(|_| stream.write_all(&batch).map_err(|e| format!("write failed: {}", e)));
                 conn.pending_bytes.fetch_sub(est_bytes, Ordering::Relaxed);
                 if count_as_frame {
                     conn.pending_frames.fetch_sub(1, Ordering::Relaxed);
@@ -659,11 +666,15 @@ fn run_encrypted_writer(
                 est_bytes,
             } => {
                 let write_start = std::time::Instant::now();
+                batch.clear();
                 let res = (|| -> Result<(), String> {
                     if let Some(d) = dirty.as_deref() {
-                        write_one(msg::DIRTY, d)?;
+                        seal_into(cipher, &mut batch, msg::DIRTY, d)?;
                     }
-                    write_one(msg_type, &frame)
+                    seal_into(cipher, &mut batch, msg_type, &frame)?;
+                    stream
+                        .write_all(&batch)
+                        .map_err(|e| format!("write failed: {}", e))
                 })();
                 crate::perf::since("send.write", write_start);
                 conn.pending_bytes.fetch_sub(est_bytes, Ordering::Relaxed);
@@ -678,14 +689,17 @@ fn run_encrypted_writer(
                 est_bytes,
             } => {
                 let write_start = std::time::Instant::now();
+                batch.clear();
                 let res = (|| -> Result<(), String> {
                     if let Some(d) = dirty.as_deref() {
-                        write_one(msg::DIRTY, d)?;
+                        seal_into(cipher, &mut batch, msg::DIRTY, d)?;
                     }
                     for tile in &tiles {
-                        write_one(msg::TILE, tile)?;
+                        seal_into(cipher, &mut batch, msg::TILE, tile)?;
                     }
-                    Ok(())
+                    stream
+                        .write_all(&batch)
+                        .map_err(|e| format!("write failed: {}", e))
                 })();
                 crate::perf::since("send.write", write_start);
                 conn.pending_bytes.fetch_sub(est_bytes, Ordering::Relaxed);
@@ -697,8 +711,11 @@ fn run_encrypted_writer(
             OutboundItem::Close { bye_reason } => {
                 if let Some(reason) = bye_reason {
                     let payload = wire::bye_payload(&reason);
-                    let _ = write_one(msg::BYE, &payload);
-                    let _ = stream.flush();
+                    batch.clear();
+                    if seal_into(cipher, &mut batch, msg::BYE, &payload).is_ok() {
+                        let _ = stream.write_all(&batch);
+                        let _ = stream.flush();
+                    }
                 }
                 break;
             }

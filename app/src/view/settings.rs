@@ -8,7 +8,7 @@ use rune_kit::{
 use crate::settings::{BITRATES, FRAME_RATES, Prefer, QUALITY_LABELS};
 use crate::state::{State, Tablet};
 
-use super::layout::{card, hairline, section, setting_row, stacked_row, toggle_row};
+use super::layout::{card, hairline, section, setting_row, stacked_row, switch_kit, toggle_row};
 
 pub fn display_section(s: &State, k: &Kit) -> El {
     let settings = &s.settings;
@@ -152,7 +152,7 @@ pub fn general_section(s: &State, k: &Kit) -> Option<El> {
                 .label("Open at login")
                 .hide_label()
                 .on_toggle(move |s: &mut State| s.set_login_item(!enabled))
-                .build(k)
+                .build(&switch_kit(k))
                 .key("login-item-switch"),
         );
     Some(section(k, "general", "General", card(k).key("general-card").child(row)))

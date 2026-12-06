@@ -94,7 +94,7 @@ pub fn toggle_row(
         .label(label.to_owned())
         .hide_label()
         .on_toggle(flip)
-        .build(k)
+        .build(&switch_kit(k))
         .key(format!("{key}-switch"));
     setting_row(k, key, label, description, switch)
 }
@@ -147,4 +147,15 @@ pub fn notice_band(k: &Kit, key: &str, colors: StateColors, message: &str, actio
         band = band.child(action);
     }
     band
+}
+
+/// The kit switches build with. In the light neutral theme the off track (`layer_04`) is pure
+/// white, the same as the card, so an off switch shows only its knob; borrow the translucent
+/// control-off grey instead.
+pub fn switch_kit(k: &Kit) -> Kit {
+    let mut kit = k.clone();
+    if !kit.dark {
+        kit.c.layer_04 = kit.c.layer_03;
+    }
+    kit
 }

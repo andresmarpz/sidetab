@@ -1,0 +1,781 @@
+# Spec 01: lossless region path for UI ("regions")
+
+Status: ready for implementation. Owner of the design: architecture review
+([architecture-review.md](../architecture-review.md), §2.1–2.2, recommendation 1).
+Implementer: DeepSeek, one stage per branch, in the order of §10.
+
+## 1. Goal and non-goals
+
+**Goal.** UI changes (typing, hovers, menus, drags of small things, text scrolls) reach the
+tablet as exact pixels, with no hardware decoder in the path:
+
+- **Mac:** Metal finds the exact changed 64 px blocks against what the tablet holds; they are
+  packed as RGB24, compressed with zstd-1 and sent as one new message, REGION.
+- **Tablet:** a Rust JNI library decompresses into RGBA; the compositor uploads with
+  `glTexSubImage2D` into the canvas texture it already has (the still texture) and marks those
+  blocks as owned by the region layer.
+- **Video-like regions:** they keep going through the existing scaled H.264 stream, which
+  shows through wherever the region layer does not own a block.
+- **Crisp-first defaults:** when regions are active there are no STILLs, no still tracker, no
+  settle sets, no idle-refresh keyframes and no native tiles. The region layer *is* the exact
+  picture.
+
+**Measured basis** (`research/results/region-encode-m5.md`, flight data):
+
+- A keystroke is ~0.4 KB zstd-1; a hover ~4 KB; a full text-page scroll ~225 KB.
+- Encode takes 0.01–1.8 ms on the M5; Metal diff 0.45–0.96 ms.
+- Hardware decode costs a flat 8.5 ms per frame on the tablet, whatever the frame size.
+
+**Non-goals in this spec:**
+
+- scroll COPY operations (stage 1C below, a separate message);
+- the front buffer (spec 02);
+- 120 Hz (spec 03);
+- removing the classic or hybrid code (it stays for old peers and when regions are off).
+
+## 2. Negotiation (old peers keep the current path)
+
+### HELLO (tablet → host), new optional key
+
+```json
+"regions":{"codecs":["zstd","lz4","raw"],"maxRawBytes":11520000}
+```
+
+The tablet sends it only when all of these hold:
+
+1. it sends `hybrid` (the CanvasCompositor path);
+2. `RegionCodec.available` (the native library loaded);
+3. the pref `regionsDisabled` is false;
+4. the debug extra `--ez regions false` is absent.
+
+Fields:
+
+- `codecs`: the codecs it decodes, in preference order. Values: `"zstd"`, `"lz4"`, `"raw"`.
+- `maxRawBytes`: `canvasW * canvasH * 3`.
+
+### CONFIG (host → tablet), new optional key
+
+Sent only when the host runs regions:
+
+```json
+"regions":{"codec":"zstd"}
+```
+
+The host runs regions for a session iff **all** of these hold:
+
+- HELLO has `regions` with at least one known codec;
+- a hybrid plan exists (`hello.hybridPlan(...)` non-nil, at least one rung);
+- `settings.lossless == true`;
+- `settings.regions == true` (new setting, default true);
+- `MTLCreateSystemDefaultDevice()` is non-nil;
+- the engine option `--no-regions` is absent.
+
+Codec choice: the first entry of the tablet's list among those the host implements. Both sides
+implement all three. `raw` exists for tests and the probe.
+
+When regions run:
+
+- CONFIG `hybrid.native` is **false**. `tilesX`/`tilesY` are 1. No TILE or FRAME is ever sent.
+- The `hybrid.scaled` list is unchanged.
+- `acks` is true.
+
+A tablet that gets CONFIG with `regions` it did not offer, or with a codec it did not list,
+closes the connection, like any other CONFIG validation failure.
+
+### Old peers
+
+- The Windows engine ignores HELLO `regions` (unknown keys are ignored). It keeps the hybrid
+  path, unchanged. Its port is stage 1W (§9).
+- An old tablet never sends `regions`, so the Mac runs today's hybrid/classic path.
+
+## 3. Wire format
+
+### 3.1 REGION `0x8E` (host → tablet)
+
+```
+u64 ptsMicros          same clock and monotonic sequence as video pts
+u8  flags              bit 0 = refresh (every block of the canvas is in this message)
+                       bits 1-7 = 0 (receivers ignore unknown bits)
+u8  codec              0 = raw, 1 = zstd, 2 = lz4 (LZ4 block format, no frame header)
+u16 rectCount          1..2048
+rectCount x { u16 x, u16 y, u16 w, u16 h }
+u16 chunkCount         1..64
+chunkCount x { u32 rawLen, u32 compLen }
+u8[] data              the chunks' compressed bytes, concatenated in order
+```
+
+Header size: `14 + 8*rectCount + 2 + 8*chunkCount`.
+
+**Rects:**
+
+- Block-aligned exactly as STILL/DIRTY are (`Protocol.BLOCK` = 64): `x % 64 == 0`,
+  `y % 64 == 0`.
+- `w % 64 == 0` unless `x + w == canvasW`; `h % 64 == 0` unless `y + h == canvasH`.
+- Inside the canvas, `w,h >= 1`, pairwise non-overlapping. Receivers check overlap with a
+  per-block bitmap: mark each rect's blocks, and reject if a block is already marked.
+- Order is free: it only defines the pixel order below. Hosts emit each group's rects in
+  `mergedRects` order (§4.5 step 6).
+
+**Pixels:**
+
+- The concatenation of all chunks' decompressed bytes is the pixels of every rect in order.
+- Each rect is row-major, top row first, 3 bytes per pixel, **R, G, B** (sRGB, the same pixels a
+  BGRA SCK capture holds, alpha dropped).
+- `Σ rawLen == Σ w*h*3`.
+
+**Chunks:**
+
+- Each chunk is independent:
+  - zstd: one complete zstd frame, decompressing to exactly `rawLen` bytes;
+  - lz4: one LZ4 block;
+  - raw: `compLen == rawLen`.
+- Chunk boundaries are arbitrary byte offsets in the raw stream; they need not fall on pixel or
+  row boundaries.
+- Hosts cut chunks at 262,144 raw bytes (the last one shorter). Receivers accept any
+  `rawLen <= 1,048,576`.
+- `Σ compLen == data.length`.
+
+**Limits:**
+
+- Receivers reject (log `ignored REGION: <reason>`, request a refresh per §3.3, keep the
+  connection) any message whose header is short or inconsistent, whose rects fail the rules
+  above, or whose `Σ rawLen > maxRawBytes`.
+- A chunk that fails to decompress, or decompresses to a length other than `rawLen`, is
+  rejected the same way.
+
+**Ordering:**
+
+- REGION, SCALED_FRAME and DIRTY share one ordered queue on the host. Pts are strictly
+  increasing across REGION and SCALED_FRAME.
+- When one capture produces both a REGION and a video frame, the REGION carries pts P and the
+  video frame `P + 1`. Its DIRTY carries `P + 1` too.
+
+**No DIRTY precedes a REGION.** A REGION *settles* its blocks: it is a still applied
+immediately and in order. DIRTY keeps its meaning for video frames.
+
+### 3.2 PRESENTED_ACK `0x0A` for REGION
+
+After the swap that first shows a REGION, the tablet sends the 16-byte hybrid ACK:
+
+- `ptsMicros` = the REGION pts;
+- `tabletUs` = swap − first byte received;
+- `decodeUs` = decompress + RGBA expand time.
+
+The host counts unacknowledged REGIONs with scaled frames toward `maxUnackedSingle` (3).
+
+PRESENTED `0x09` telemetry: new `flags` bit 6 = region update. `tilesExpected` = 1,
+`decodeUs` as above, `presentHoldUs` = upload + draw until swap.
+
+### 3.3 Refresh request
+
+KEYFRAME_REQUEST `0x05` gets a new target bit: **bit 2 = regions**. The host answers with a full
+refresh REGION (flags bit 0) built from the latest capture. The 0.4 s cooldown applies per
+target.
+
+The tablet sends it:
+
+- after rejecting a REGION;
+- after the RGBA buffer pool fails to allocate.
+
+An empty payload still means bits 0|1 only (old meaning); it does not request a region refresh.
+
+### 3.4 Control protocol and settings
+
+- `configure` gets `"regions": bool` (default true). A change rebuilds the pipeline, like
+  `dynamicResolution`.
+- Engine option `--no-regions` forces it off for the run.
+- Desktop app (`app/src/settings.rs`): persisted `regions: bool`, default true, sent in every
+  `configure`. In the Advanced disclosure (`app/src/view.rs`) add a toggle "Exact UI updates"
+  next to the existing quality controls; off sends `regions:false`. Add a settings migration
+  test: a missing key means true.
+
+Defaults stay crisp-first. With `regions` on, the effective behaviour is:
+
+- `lossless` true;
+- `idleRefresh` ignored (no idle keyframes);
+- stills disabled;
+- `dynamicResolution` forced on for the session (the video path needs a rung). If the user
+  turned `dynamicResolution` off, regions do not run, and the log says why.
+
+Document all of this in `docs/protocol.md` (new section "Lossless regions", the message
+tables, KEYFRAME_REQUEST bit 2, PRESENTED bit 6, configure field) in the same change as
+stage 1A.
+
+## 4. Host (Mac engine, Swift)
+
+### 4.1 Files
+
+| File | Change |
+|---|---|
+| `engine/Package.swift` | New C target `CZstd`. Link `Metal` to `sidetab-engine`. |
+| `engine/Sources/CZstd/` | Vendored zstd **1.5.6** single-file library: `zstd.c` and `include/zstd.h`, generated by the release's `build/single_file_libs/create_single_file_library.sh` from the tag `v1.5.6` tarball. Add `include/module.modulemap` if SwiftPM needs it. Keep the BSD license file next to it. Build flags: `ZSTD_MULTITHREAD` undefined, `-O3`. |
+| `engine/Sources/sidetab-engine/RegionCodec.swift` | **New.** Pure functions: RGB packing helpers for tests, chunked compression, message encoding and parsing (the parser exists for vectors and the probe). |
+| `engine/Sources/sidetab-engine/RegionPlanner.swift` | **New.** Pure classifier state machine (§4.4), no Metal or Dispatch. |
+| `engine/Sources/sidetab-engine/RegionGPU.swift` | **New.** Metal diff against the reference, pack into staging, reference update (§4.3). |
+| `engine/Sources/sidetab-engine/Session.swift` | Integration (§4.5). |
+| `engine/Sources/sidetab-engine/Capture.swift` | `pixelFormat` init parameter: `.yuv420v` (default, today) or `.bgra` for regions. |
+| `engine/Sources/sidetab-engine/Scaler.swift` | Accept a BGRA source: `VTPixelTransferSession` converts BGRA to 420v while scaling. Destination pool unchanged. Verify colours against the 420v path in a one-off run. |
+| `engine/Sources/sidetab-engine/Server.swift` | `Wire.region = 0x8E`. No other change: REGION goes through `client.send(type:payload:)` from the ordered flush, and counts toward `backlog()`. |
+| `engine/Sources/sidetab-engine/main.swift` | `--no-regions`; `--check-region-vectors <path>` (exits 0/1 like `--check-policy-vectors`). |
+| `engine/Sources/sidetab-engine/Control.swift` | Parse `regions` in `configure`. |
+| `engine/Sources/sidetab-engine/Telemetry.swift` | The `region` line (§4.6). |
+| `engine/Sources/sidetab-engine/VectorCheck.swift` | Runs `docs/test-vectors/regions-v1.json` (§8). |
+
+### 4.2 Capture
+
+When regions run:
+
+- `Capture(pixelFormat: .bgra)`, at the canvas size (`hello.widthPx x hello.heightPx`).
+- `showsCursor` as today: off when the client draws the cursor.
+- `minimumFrameInterval` unchanged.
+
+The BGRA `CVPixelBuffer` is IOSurface-backed (`CVPixelBufferGetIOSurface` non-nil). If it
+isn't, log once and fall back to the hybrid path at the next pipeline rebuild (set a session
+flag `regionsUnavailable`).
+
+### 4.3 RegionGPU (Metal)
+
+```swift
+final class RegionGPU {
+    init?(width: Int, height: Int)           // nil if no Metal device or pipeline creation fails
+    /// 64 px blocks that differ between `surface` and the reference. Synchronous (commit + wait).
+    func changedBlocks(_ surface: IOSurface) -> BlockMask
+    /// Packs `rects` of `surface` as RGB24 into the staging buffer, in order, and copies the
+    /// same rects plus `alsoCommit` from `surface` into the reference. Synchronous.
+    /// Returns a view of the staging buffer valid until the next call.
+    func packAndCommit(_ surface: IOSurface, rects: [BlockRect], alsoCommit: [BlockRect]) -> UnsafeRawBufferPointer
+    /// Copies `rects` of `surface` into the reference without packing (video-path blocks).
+    func commit(_ surface: IOSurface, rects: [BlockRect])
+    /// Marks every block changed until the next packAndCommit of the whole canvas.
+    func invalidateReference()
+    /// ORs `blocks` into a "force dirty" mask returned (and cleared) by the next changedBlocks.
+    /// Used when a block was committed to the reference but its video frame was not submitted.
+    func invalidate(blocks: BlockMask)
+}
+```
+
+**Textures:**
+
+- The SCK surface is wrapped as `MTLTexture(.r32Uint, shaderRead)`, made with
+  `makeTexture(descriptor:iosurface:plane:0)`. Cache them by `IOSurfaceGetID` in a dictionary
+  of at most 16 entries, evicting the oldest; SCK reuses a small pool.
+- The reference is a private `.r32Uint` texture of the canvas size.
+- The staging buffer is `MTLBuffer(length: w*h*3, .storageModeShared)`.
+
+**Diff kernel:**
+
+- One thread per pixel, threadgroup 32×8. If the pixel differs from the reference, it does an
+  atomic store of 1 into `flags[(y/64)*blocksX + x/64]`.
+- `blocksX = ceil(w/64)`, `blocksY = ceil(h/64)`. The flags buffer is shared and zeroed with a
+  blit fill in the same command buffer.
+- The result converts to the existing `BlockMask` type from `Stills.swift` (the same 64 px grid
+  that STILL/DIRTY use).
+- After `invalidateReference()`, `changedBlocks` returns all blocks without dispatching.
+
+**Pack kernel:**
+
+- One dispatch per rect, with grid = `rect.w x rect.h`. Pixel `v` (little-endian BGRA in a
+  uint):
+
+  ```
+  staging[off + 3*i + 0] = (v >> 16) & 0xff   // R
+  staging[off + 3*i + 1] = (v >>  8) & 0xff   // G
+  staging[off + 3*i + 2] =  v        & 0xff   // B
+  ```
+
+  with `i = row*rect.w + col` and `off` = Σ previous rects' `w*h*3`.
+- The reference copy is a blit `copy(from: srcTexture, sourceOrigin, sourceSize, to: reference,
+  destinationOrigin)` per rect, in the same command buffer, after the pack.
+
+**Timing:** each call measures commit→completed time for telemetry. Target: `changedBlocks`
+≤ 1.5 ms p95, `packAndCommit` ≤ 1 ms p95 for under 0.5 Mpx.
+
+**Correctness rule.** The reference must equal what the tablet will show once everything queued
+is presented:
+
+- a block is committed only when its REGION or video frame was *queued for sending*;
+- when a capture is skipped (pacer or backlog), nothing is committed, so the next diff still
+  sees those changes.
+
+### 4.4 RegionPlanner (pure; shared semantics with the Windows port)
+
+```swift
+struct RegionPlannerConfig {
+    var hotMin = 5                  // changes within the last 8 processed frames that make a block hot
+    var settleUs: Int64             // 100_000 USB, 200_000 Wi-Fi
+    var budgetBytes: Int            // 262_144 USB, 65_536 Wi-Fi (compressed bytes per update)
+    var videoBytesPerBlock = 2048   // a hot group compressing worse than this is video-like
+}
+enum Owner { case region, video }
+final class RegionPlanner {
+    init(blocksX: Int, blocksY: Int, config: RegionPlannerConfig)
+    /// Call once per processed capture with its changed blocks D.
+    /// Returns D split into sticky (owner == video), hotNew (popcount(history) >= hotMin and
+    /// owner == region) and cold (the rest).
+    func observe(_ changed: BlockMask, nowUs: Int64) -> (sticky: BlockMask, hotNew: BlockMask, cold: BlockMask)
+    /// Final split, given the compressed sizes of hotNew and cold measured by the caller.
+    func decide(sticky: BlockMask, hotNew: BlockMask, hotNewBytes: Int, cold: BlockMask, coldBytes: Int)
+        -> (lossless: BlockMask, video: BlockMask)
+    /// After the caller queued them.
+    func commit(lossless: BlockMask, video: BlockMask)
+    /// Video-owned blocks unchanged for settleUs. The caller sends them lossless, then commit(lossless:).
+    func settleDue(nowUs: Int64) -> BlockMask
+    func reset()                    // every block owner = region, history 0
+}
+```
+
+**Per-block state:**
+
+- `history: UInt8`, a bit per processed frame; bit 0 is the newest;
+- `owner`, initially region;
+- `lastChangeUs`.
+
+**`observe`** shifts every block's history: `history = (history << 1) | (changed ? 1 : 0)`.
+For changed blocks it sets `lastChangeUs = nowUs`.
+
+**`decide`:**
+
+```
+hotIsVideo = hotNew nonEmpty && hotNewBytes > videoBytesPerBlock * count(hotNew)
+video    = sticky ∪ (hotIsVideo ? hotNew : ∅)
+lossless = cold ∪ (hotIsVideo ? ∅ : hotNew)
+if bytes(lossless) > budgetBytes { video = video ∪ lossless; lossless = ∅ }
+```
+
+where `bytes(lossless) = coldBytes + (hotIsVideo ? 0 : hotNewBytes)`.
+
+**`commit`:** owner = region for lossless, video for video.
+
+**`settleDue`:** blocks with owner == video and `nowUs - lastChangeUs >= settleUs`.
+
+Rect merging uses the existing `BlockMask → [BlockRect]` merge from `Stills.swift` (horizontal
+runs merged across rows). No sorting is needed (§3.1).
+
+### 4.5 Session integration
+
+Add `private var regionsActive = false`, `regionGPU`, `regionPlanner`, and a serial
+`regionEncodeQueue` (QoS userInteractive).
+
+**`startPipeline`:**
+
+1. Decide `regionsActive` per §2. When active, force the hybrid plan's `native = nil`, so no
+   cutter, tile encoders, ContentProbe or MotionPolicy are created.
+2. Create `RegionGPU` (failure → regions off for this session, with a log line).
+   `regionPlanner = RegionPlanner(blocksX, blocksY, config(for: transport))`.
+3. Do **not** call `startStillTimer()`. Do not create the settle timer or idle refresh; keep the
+   `StillTracker` instance only for its mask helpers. Start a **region settle timer**: 25 ms,
+   on the session queue, calling `regionSettleTick()`.
+4. `sendConfig()` includes `"regions":{"codec":…}` (extend `hybridConfigObject`).
+5. `startCapture` passes `.bgra`. `regionGPU.invalidateReference()`,
+   `regionPlanner.reset()`, `needsRegionRefresh = true`.
+6. The video prime: after CONFIG, prime `regionVideoRung` once (the existing `primeScaled`),
+   with `needsPrime = true` even though `hasNative` is false.
+
+**Video rung:** `regionVideoRung = 0` (the largest rung, 1632×1088 on the TCL): video-like
+regions get the best quality that fits one decoder. A constant in `Session`, with a comment
+citing decode 10.8 ms (s0) vs 8.5 ms (s2).
+
+**`drainLatestFrame`:** when `regionsActive`, call `handleRegionFrame(frame)` and return. The
+policy path is unused.
+
+**`handleRegionFrame(frame)`**, on the session queue:
+
+1. Keep `lastBuffer`, `lastPTS`, `lastCapUs` and `lastScPtsUs` as today.
+2. If `tabletBehind(.region)`, `pendingSets.count >= 3` or `backlog().bytes > 1_500_000`: skip
+   (count it; telemetry `skip reason`), commit nothing, return.
+3. `D = needsRegionRefresh ? all : regionGPU.changedBlocks(surface)`. If D is empty, return.
+4. If `needsRegionRefresh`: build a refresh REGION of the whole canvas (§4.5.1). Then
+   `regionPlanner.commit(lossless: all, video: ∅)`, `needsRegionRefresh = false`, return.
+5. `(sticky, hotNew, cold) = regionPlanner.observe(D, now)`.
+6. Pack `hotNew` and `cold` as two groups in one `packAndCommit`. The reference is updated for
+   **all of D** via `alsoCommit`, because whichever path carries a block, its change is on its
+   way.
+   - Compress each group separately (chunks per group; group A's chunks first) on
+     `regionEncodeQueue`. Wait for the result synchronously: zstd-1 measured ≤ 2 ms on the
+     worst page scroll, and the session queue must not reorder.
+   - Get `hotNewBytes` and `coldBytes`.
+
+   *Exception:* when `hotNew` is empty, pack only `cold`.
+7. `(L, V) = regionPlanner.decide(…)`.
+8. If L is non-empty: append a `PendingSet(kind: .region, pts: P, payload: REGION bytes for the
+   L rects)`.
+   - By construction, L is `hotNew ∪ cold`, `cold` or ∅. The payload is therefore the
+     concatenation of the already-compressed groups it contains (rects: hotNew's then cold's;
+     chunks in the same order).
+   - Never recompress. Chunks never span groups: each group is cut into its own chunks.
+9. If V is non-empty: submit a scaled frame of rung `regionVideoRung` from this buffer, with
+   pts `P + 1` and `dirtyBlocks = V` (pass the mask directly; do not use
+   `recordDirtyBlocks`/`pendingDirtyBlocks` when regions are active).
+   - Refactor `handleScaledFrame` to return `Bool` (submitted or not). If it returns false,
+     undo the reference for V with `regionGPU.invalidate(blocks: V)`. That needs a small
+     addition: a per-block "force dirty" bitmask OR-ed into the next `changedBlocks` result.
+     Then V's change is re-sent next frame.
+10. `regionPlanner.commit(lossless: L, video: submittedVideo ? V : ∅)`.
+11. Call `flushReadySets()`.
+
+**`regionSettleTick()`:**
+
+- Do nothing if `lastBuffer == nil`, `tabletBehind(.region)` or
+  `pendingSets.count >= 3`.
+- `S = regionPlanner.settleDue(now)`. If S is non-empty: pack S from `lastBuffer`'s surface and
+  commit S to the reference, compress, append a REGION (pts = `nextPts(now)`), then
+  `regionPlanner.commit(lossless: S, video: ∅)` and flush.
+
+This replaces settle sets, stills and idle refresh.
+
+**Refresh (`needsRegionRefresh`).** Set on:
+
+- pipeline start;
+- KEYFRAME_REQUEST with bit 2;
+- display mode change (`restartCapture`);
+- `invalidateReference()`.
+
+It is answered by the next drained frame. If no frame comes within 50 ms (a static screen),
+`regionSettleTick` builds it from `lastBuffer`.
+
+**4.5.1 Refresh REGION:**
+
+- rects = one rect per 64-px block row (`x=0, w=canvasW`, `h = 64` or less at the bottom), so
+  the rect count stays at `blocksY` (25 on the TCL);
+- flags bit 0;
+- chunks of 262,144 raw bytes; codec as negotiated;
+- compressed on `regionEncodeQueue`, ~10 ms for 11.5 MB raw; acceptable once per session or
+  request.
+
+It is exempt from `budgetBytes`.
+
+**`PendingSet.Kind.region`:**
+
+- complete when its payload is set;
+- `flushSet` for `.region` calls `client.send(type: Wire.region, payload:)` and appends an
+  `UnackedSet(kind: .region, unit: 1, …)`;
+- `tabletBehind(.region)` uses `maxUnackedSingle`;
+- `adjustInFlight` treats it like scaled.
+
+`recordAck` already matches by pts; make sure a `.region` ack does not feed `MotionPolicy` (the
+policy is nil when regions run, so guard on nil).
+
+**KEYFRAME_REQUEST:**
+
+- bit 1 (scaled) behaves as today, for the video rung;
+- bit 2 sets `needsRegionRefresh` (cooldown 0.4 s);
+- bit 0 (native) is ignored when regions run (log once).
+
+**`handleLosslessToggled(false)` while regions run:** rebuild the pipeline (regions turn off).
+`configure regions` changes rebuild too.
+
+### 4.6 Telemetry (flight recorder)
+
+New line, one per REGION queued:
+
+```json
+{"t":"region","pts":…,"capUs":…,"refresh":false,"rects":3,"blocksL":2,"blocksV":0,"blocksS":0,
+ "rawBytes":12288,"compBytes":431,"diffUs":512,"packUs":300,"compUs":40,"codec":"zstd"}
+```
+
+- `blocksS` is non-zero for settle REGIONs.
+- `sent` lines for REGION use `rep:"r"`.
+- `tools/flight/flight` (summary, frames, view): accept `rep` `"r"` as its own column and
+  stage table. In the stage table, "encode" for `r` is `packUs + compUs` and "decode" is the
+  ACK's `decodeUs`.
+- Update `tools/flight/SPEC.md` with the new line and rep.
+
+## 5. Tablet (Android)
+
+### 5.1 Toolchain (one-time, document in `CONTRIBUTING.md`)
+
+The SDK has no NDK or cmdline-tools today. Install them:
+
+```sh
+curl -LO https://dl.google.com/android/repository/commandlinetools-mac-11076708_latest.zip
+mkdir -p ~/Library/Android/sdk/cmdline-tools && unzip -q commandlinetools-mac-*_latest.zip -d /tmp/clt \
+  && mv /tmp/clt/cmdline-tools ~/Library/Android/sdk/cmdline-tools/latest
+~/Library/Android/sdk/cmdline-tools/latest/bin/sdkmanager "ndk;27.2.12479018"
+cargo install cargo-ndk --version ^3
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+```
+
+### 5.2 Rust crate `android/regions-rs/` (cdylib `sidetab_regions`)
+
+- `Cargo.toml`:
+  - `crate-type = ["cdylib", "rlib"]`;
+  - dependencies: `zstd = { version = "0.13", default-features = false }`,
+    `lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode"] }`,
+    `jni = "0.21"`;
+  - release profile: `lto = true`, `codegen-units = 1`, `panic = "abort"`.
+- `src/lib.rs`, pure API with unit tests:
+
+  ```rust
+  pub enum Codec { Raw = 0, Zstd = 1, Lz4 = 2 }
+  pub struct Chunk { pub raw_len: u32, pub comp_len: u32 }
+  #[derive(Debug, PartialEq)] pub enum RegionError { BadCodec, BadChunk(usize), Length(usize), TooLarge, Truncated }
+  /// Decompresses `chunks` from `data` into `rgb` (len == Σ raw_len), in parallel when
+  /// Σ raw_len > 524_288 (std::thread::scope, at most 4 threads, contiguous chunk ranges).
+  pub fn decompress(codec: Codec, data: &[u8], chunks: &[Chunk], rgb: &mut [u8]) -> Result<(), RegionError>;
+  /// RGB24 -> RGBA (alpha 255); `rgba.len() == rgb.len() / 3 * 4`. Parallel above 524_288 pixels.
+  pub fn expand_rgba(rgb: &[u8], rgba: &mut [u8]);
+  ```
+
+  - Never panic on any input: every length is checked before slicing. Use
+    `zstd::bulk::decompress_to_buffer` (it fails on overflow) and check the returned size
+    equals `raw_len`.
+  - LZ4: `lz4_flex::block::decompress_into`, same check.
+- `src/jni.rs`:
+
+  ```rust
+  #[no_mangle] pub extern "system" fn Java_com_andresmarpz_sidetab_RegionCodec_nativeDecode(
+      env: JNIEnv, _: JClass, codec: jint, src: JByteArray, srcOff: jint, srcLen: jint,
+      chunks: JIntArray /* [raw0, comp0, raw1, comp1, ...] */, dst: JByteBuffer /* direct */) -> jint
+  ```
+
+  - Returns the RGBA bytes written (≥ 0), or a negative error:
+    - −1 bad codec
+    - −2 bad chunk table
+    - −3 decompress failed or wrong length
+    - −4 dst too small or not direct
+    - −5 too large (Σ raw > 11,520,000 or chunk raw > 1 MiB)
+  - Copies the source region out with `get_byte_array_region` into a thread-local `Vec<u8>`,
+    so no critical section spans the decompress.
+  - Decompresses into a thread-local RGB `Vec<u8>` (grown, never shrunk), then expands into
+    `dst`.
+- `tests/` cover:
+  - each codec round trip with the shared vectors (§8);
+  - truncated data;
+  - `comp_len` past the end;
+  - `raw_len` mismatch;
+  - zero chunks;
+  - huge `raw_len`;
+  - 10,000 random byte strings as input, which must return `Err` and never panic.
+
+  Run them with `cargo test` on the Mac (host target).
+
+### 5.3 Build integration
+
+- `scripts/build-android.sh`: before Gradle, run
+
+  ```sh
+  (cd android/regions-rs && cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
+      -o ../app/src/main/jniLibs build --release)
+  ```
+
+  Fail the script if it fails.
+- `.gitignore`: `android/app/src/main/jniLibs/` and `android/regions-rs/target/`.
+- `android/app/proguard-rules.pro`:
+  `-keepclasseswithmembernames class com.andresmarpz.sidetab.RegionCodec { native <methods>; }`.
+- `.github/workflows/ci.yml` and `release.yml`: add steps that install `cargo-ndk` and the three
+  Rust targets, and run the cargo-ndk command (GitHub's Ubuntu runners ship an NDK at
+  `$ANDROID_NDK_LATEST_HOME`; export `ANDROID_NDK_HOME` from it). Do not trigger CI; edit the
+  files only.
+
+### 5.4 Kotlin
+
+| File | Change |
+|---|---|
+| `RegionCodec.kt` (new) | `object RegionCodec { val available: Boolean` (try `System.loadLibrary("sidetab_regions")`, catch `Throwable` → false, log once) `; fun decode(codec: Int, src: ByteArray, off: Int, len: Int, chunks: IntArray, dst: ByteBuffer): Int; private external fun nativeDecode(...) }` |
+| `Protocol.kt` | `const val REGION = 0x8E`. `REGION_FLAG_REFRESH = 1`. `KEYFRAME_TARGET_REGIONS = 4`. `class RegionUpdate(val ptsUs: Long, val refresh: Boolean, val codec: Int, val rects: List<PixelRect>, val chunks: IntArray, val dataOffset: Int, val rawBytes: Int)`. `fun parseRegion(payload: ByteArray, size: Int, canvasW: Int, canvasH: Int, maxRawBytes: Int): RegionUpdate` implements every rule of §3.1 and throws `Malformed`; reuse `requireBlockRect` and add the overlap check (block bitmap). `hello(...)` gets a `regions: Boolean` parameter and writes the §2 JSON. CONFIG parsing reads `regions.codec` into `VideoConfig.regionsCodec: Int?` (null = off). |
+| `ConnectionManager.kt` | HELLO: pass `regions = hybridOffered && RegionCodec.available && !prefs.regionsDisabled && debugExtraAllows`. CONFIG validation: `regions` present ⇒ it was offered and the codec was listed, else close. Dispatch `Protocol.REGION`: if `config.regionsCodec == null`, log `ignored REGION: no regions CONFIG`. Otherwise `parseRegion` (on `Malformed`: log, `requestKeyframe(KEYFRAME_TARGET_REGIONS)`) and `hybridStream.onRegion(update, payload, recvUs)`. The payload array must not be reused by the reader after hand-off: copy it if the reader recycles buffers (check `readFrame`). |
+| `HybridStream.kt` | `fun onRegion(update, payload, recvUs)` forwards to `compositor.submitRegion(...)`, with `onShown = { presentUs, decodeUs -> sendAck(update.ptsUs, presentUs - recvUs, decodeUs); presented(...) }`, the same ACK/PRESENTED helpers scaled frames use, with PRESENTED flags bit 6. |
+| `CanvasCompositor.kt` | §5.5. |
+| `MainActivity.kt` | Debug extra `--ez regions false` → `regionsDisabled` for the session. The stats overlay shows `regions` when active. |
+
+### 5.5 CanvasCompositor changes
+
+- **`submitRegion(update, payload, recvUs, onShown: (presentUs: Long, decodeUs: Long) -> Unit)`**
+  - Takes a sequence number under `stillLock`, exactly like `submitStill`, so REGIONs and STILLs
+    apply in arrival order.
+  - On `decodeThread`: take an RGBA direct `ByteBuffer` from a pool of 3 (each
+    `canvasW*canvasH*4`, allocated lazily; allocation failure → `onDecodeError`).
+  - Call `RegionCodec.decode(...)`. A negative result → recycle the buffer, post a no-op entry
+    for this seq (so the queue advances), and request a region refresh.
+  - Time the decode as `decodeUs`.
+  - Post `decoded[seq] = DecodedRegion(update, buffer, decodeUs, onShown)` and `requestRedraw()`.
+- **`decoded` value type** becomes a sealed type: `DecodedStill | DecodedRegion | Skip`.
+- **`applyQueuedStills`:**
+  - REGION entries are **not** subject to the `UPLOAD_*_BYTES` cap. A REGION never waits behind
+    the cap, but a STILL before it in sequence still does (order is preserved).
+  - For each rect, in order:
+
+    ```kotlin
+    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, stillTexture)
+    GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4)
+    buffer.position(offset)   // offset += w*h*4 per rect
+    GLES20.glTexSubImage2D(GLES20.GL_TEXTURE_2D, 0, x, y, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buffer)
+    ```
+
+    Then `book.onStill(x, y, w, h, update.ptsUs)`. Settled blocks get mask 255
+    **immediately** (no fade; add a `settleBlockNow(index)` that skips the fade logic). Cleared
+    blocks go through `clearBlock`.
+  - Return the buffer to the pool. Add `onShown` to a `regionShown` list for this draw, with
+    its `decodeUs`.
+- **`drawAndSwap`:** after the swap, call every `regionShown` callback with `presentUs`, then
+  clear the list. This also happens for redraws with `folded == null`.
+- **Draw scheduling:** `requestRedraw()` must not skip forever while `waiting` is non-empty. If
+  a REGION is decoded while a video submission waits, it is applied in that submission's draw
+  (already the case, because `applyQueuedStills` runs in every draw). Keep that.
+- **Refresh REGION:** nothing special. Every block gets settled.
+
+The still texture is created RGBA at canvas size today; keep it. The existing still shader
+blends it over the base with the mask, which is unchanged.
+
+The mask upload stays as is (one 38×25 luminance texture).
+
+## 6. Edge cases (each needs handling and, where marked, a test)
+
+1. **A REGION arrives before the prime/first video frame.** The base is black; the refresh
+   REGION covers everything, so the screen is correct from the first swap. Test: compositor
+   logic test with a refresh REGION and no video (book state: all settled).
+2. **A video frame's DIRTY covers blocks a later REGION settles** (pts order P+1 < P2). The book
+   handles it: `onStill` with pts P2 > dirtyPts settles. Test in `StillBookTest`: DIRTY(10),
+   REGION/still(12) → settled; still(9) after DIRTY(10) → cleared.
+3. **A REGION and its video for the same capture** (P, P+1). The REGION's blocks are not in
+   DIRTY(P+1), because the planner splits D. Test in `RegionPlannerTests` (vectors).
+4. **Pacer skip.** Nothing committed; the next diff includes the skipped change. Vector: observe
+   without commit, then observe again; the changed set includes the old blocks because the GPU
+   reference was not updated. The planner itself is pure, so the test is on the Session level;
+   document it in a comment and verify with the probe (§8).
+5. **Settle while the user types next to a playing video.** Typing blocks stay cold (history
+   low) → lossless every keystroke. Video blocks stay sticky. Vector.
+6. **A whole-window drag of text.** Hot after 5 frames; it compresses well (< 2 KB/block), so it
+   stays lossless while under budget. Over budget → video for that frame. Vector with byte
+   counts.
+7. **A full-screen YouTube video.** Hot and poorly compressible → video (rung 0). It settles to
+   lossless 100 ms after pause. Vector.
+8. **Display mode change or reconfigure.** CONFIG → the tablet book resets → the host refresh
+   REGION.
+9. **The native library is missing on the tablet** (e.g. an x86 emulator build without it):
+   `available=false` → no `regions` in HELLO → hybrid. Test: unit test of the HELLO builder
+   with `available=false`.
+10. **A malformed REGION** → logged, refresh requested, connection kept. Test:
+    `ProtocolRegionTest` covers every validation rule.
+11. **Telemetry off.** No `region` lines and no PRESENTED; ACKs are still sent (pacing).
+12. **Wi-Fi.** A smaller budget (64 KB): page scrolls go video unless COPY (stage 1C) lands.
+    Expected and documented.
+13. **Memory.** The tablet pool is 3 × 15.4 MB plus the RGB scratch (11.5 MB); the host staging
+    is 11.5 MB.
+
+## 7. What to remove or disable (only when regions are active)
+
+These are disabled, not deleted:
+
+- STILL sending, still timers and the drain queue;
+- settle sets (`scheduleSettle`, `sendSettleSet`);
+- idle refresh (`scheduleIdleRefresh`, `sendIdleRefresh`, `sendScaledIdleRefresh`);
+- native tiles and the untiled N path;
+- MotionPolicy and ContentProbe.
+
+Each guard reads `if regionsActive { return }` at the top of the scheduling function, with a
+one-line comment pointing to this spec. The code stays for the classic and hybrid paths.
+
+## 8. Tests and vectors
+
+- **`docs/test-vectors/regions-v1.json`**, generated by a new
+  `tools/gen_region_vectors.py` (standard library only; uses `zlib` for nothing, raw codec only
+  for exact bytes):
+  - `messages[]`: canvas size, rects, codec 0 (raw) chunks and the expected payload hex for
+    small canvases (e.g. 192×128, 2–3 rects, 2 chunks splitting mid-pixel). Swift encodes and
+    must match byte for byte. Kotlin `parseRegion` and Rust `decompress`+`expand_rgba` must
+    decode them to the expected RGBA SHA-256.
+  - `zstdMessages[]`: zstd payloads produced once by the Swift encoder and checked in. Rust and
+    Swift must decode them to the expected RGBA SHA-256. Encode determinism across zstd builds
+    is **not** required.
+  - `invalid[]`: payloads that must be rejected, each with the rule it breaks (one per rule in
+    §3.1).
+  - `planner[]`: a sequence of steps (`observe` with a block list and `nowUs`, `decide` with
+    byte counts, `commit`, `settleDue`) and the expected outputs. Cover edge cases 3, 5, 6 and
+    7 and the over-budget fallback.
+- **Swift:** `sidetab-engine --check-region-vectors docs/test-vectors/regions-v1.json` checks
+  encode, parse, planner and zstd decode.
+- **Rust:** `cargo test` in `android/regions-rs` reads the same JSON (path relative to the
+  manifest).
+- **Kotlin:** `ProtocolRegionTest` (parse and invalid vectors), `StillBookTest` additions (edge
+  case 2), `RegionHelloTest` (edge case 9). Run with `./gradlew testDebugUnitTest`.
+- **`tools/probe.py`:**
+  - offer `"regions":{"codecs":["raw"],…}` with `--regions`;
+  - validate CONFIG `regions`, REGION headers and rects, `Σ rawLen`, and pts ordering against
+    SCALED_FRAME;
+  - send PRESENTED_ACK for each REGION;
+  - check that the first REGION after CONFIG has the refresh flag and covers every block;
+  - check that no STILL or TILE arrives;
+  - send KEYFRAME_REQUEST with bit 2 and expect a refresh REGION within 200 ms.
+- **`tools/fakehost.py`:** serve a REGION stream (raw codec) from a PNG with a moving 64 px
+  block, for testing the tablet without the Mac. Flag `--regions`.
+
+## 9. Stage 1W: Windows engine port (later; not part of 1A–1C)
+
+The Windows engine keeps ignoring `regions` until this stage lands. Port plan, for its own spec
+pass once 1A–1B are measured:
+
+- `windows/src/regions.rs`: `RegionPlanner` as in §4.4, passing the same `planner[]` vectors;
+  message encode as §3.1, passing `messages[]`.
+- Change detection: DXGI Desktop Duplication already reports dirty rects and **move rects**
+  (free COPY for stage 1C).
+  - Use a D3D11 compute diff of the duplicated texture against a reference texture (the same
+    kernel as §4.3, in HLSL) to make the dirty set exact.
+  - Pack to a staging buffer with the D3D11 equivalent of the pack kernel. Map it, compress
+    with the `zstd` crate, level 1.
+- Video regions: the existing `GpuNv12Converter` + Media Foundation encoder at the region video
+  rung.
+- Session wiring mirrors §4.5. Stills and settle are off when regions run.
+
+## 10. Stages, acceptance and bench commands
+
+Each stage is one branch, merged only after its acceptance is met on USB with the panel at
+120 Hz, back to back against the previous build. Record results in `docs/benchmarks.md`
+(new "Regions" section) with flight summaries.
+
+### Stage 1A: regions for UI, video fallback via budget only
+
+Scope:
+
+- all of §2–§8, but with the planner's video classification disabled:
+  `videoBytesPerBlock = Int.max`, and `sticky` stays empty, so video only happens on budget
+  overflow;
+- the prime and the video rung path still work.
+
+Acceptance:
+
+- `sidetab-engine --check-region-vectors docs/test-vectors/regions-v1.json` → exit 0;
+  `cargo test` (regions-rs) → pass; `./gradlew testDebugUnitTest` → pass;
+  `cd app && cargo test` → pass.
+- `python3 tools/probe.py --regions` against a live engine → exit 0.
+- On the tablet, with the user's setup (USB, 120 Hz):
+  - `sidetab-bench -w typing -d 30 --crispness`, regions on vs `"regions": false` (settings.json,
+    restart the app), back to back:
+    - glass p50 ≤ 25 ms and p95 ≤ 35 ms (today ~38 / 52);
+    - ≥ 95% of typing frames are `rep r` (`flight summary --mark typing`);
+    - crispness MAE at rest ≤ 0.05%;
+    - zero STILL, settle or idle-refresh keyframes in the flight summary.
+  - `-w drag -d 30`: glass p95 ≤ the regions-off p95 + 3 ms.
+  - `-w scroll -d 20`: glass p95 ≤ regions-off; USB throughput ≤ 25 MB/s (the flight summary's
+    bytes/s).
+  - `-w youtube -d 40`: fps ≥ regions-off − 2. Video goes out through budget overflow at this
+    stage; record the static-UI MAE.
+  - Tablet `decodeUs` for `r`: p95 ≤ 3 ms for typing (flight summary decode column, rep r).
+
+### Stage 1B: video classification
+
+Scope: enable `videoBytesPerBlock = 2048` and sticky video owners. Settle via
+`regionSettleTick`.
+
+Acceptance:
+
+- `-w youtube -d 40` and `-w video -d 30`:
+  - fps ≥ the hybrid build's (round 3) − 1;
+  - glass p95 ≤ round 3's + 3 ms;
+  - static-region MAE in `video` ≤ 0.10% (hybrid measured 2.97%).
+- `-w typing` while a video plays (`-w video` with a typing overlay, new bench workload
+  `typingvideo`: the `video` workload plus the typing line in a separate window):
+  - typing frames ≥ 90% `rep r`;
+  - typing glass p50 ≤ 25 ms.
+- All stage 1A acceptance numbers still hold.
+
+### Stage 1C: scroll COPY (separate message; spec to be detailed after 1B is measured)
+
+Sketch, for planning:
+
+- **REGION_COPY `0x8F`** `{u64 pts, u16 count, count × {u16 sx, sy, w, h, dx, dy}}`, applied
+  on the tablet as GPU copies inside the canvas texture before the REGION with the same pts.
+- The host detects a vertical shift per dirty bounding box with Metal row hashes (the kernel in
+  `research/metal-diff/diff.swift`) and a CPU match over ±400 rows.
+- Expected bytes: 5–15 KB per scroll frame instead of 145–225 KB (measured).
+- This lets Wi-Fi keep scrolls lossless.

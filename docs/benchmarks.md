@@ -85,6 +85,39 @@ Step 6c notes: at a full 60 fps the tablet has almost no decode slack (a 4-tile 
 
 Tablet state matters at this margin: after ~11 h of uptime and many app restarts (1.4 GB in swap) the same build decoded at 26 ms p50 instead of 19-20 (hold 35 instead of 17), with no thermal throttling and the panel at 120 Hz. A reboot restored it, after ~5 min of post-boot background work during which decode was ~90 ms. Compare tablet-side stages only between runs taken back to back.
 
+#### Follow-ups from the OpenDisplay review (USB `drag` 30s, back to back, tablet warm)
+
+Each was benched against the run just before it; the tablet was in its warm state (decode ~25 ms, hold ~33 ms), so read the Mac-side stages and the deltas.
+
+| Variant | FPS | E2E p50 / p95 / max (ms) | Glass p50 / p95 | Cut p50 | Encode p50 / p95 | Decode p50 / p95 | Hold p50 | Set size p50 / p95 | Result |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Reference: low-latency rate control (final build) | 59.4 | 71.7 / 81.1 / 92.2 | 76.2 / 85.0 | 7.4 | 15.7 / 17.4 | 25.9 / 39.6 | 33.5 | 23 / 38 KB | — |
+| Standard rate control + `MaxFrameDelayCount` 0 + `PrioritizeEncodingSpeedOverQuality` | 59.2 | 72.9 / 82.3 / 103.3 | 76.7 / 87.8 | 7.8 | 16.0 / 17.5 | 26.2 / 40.4 | 32.1 | 50 / 75 KB | Not kept: no faster, sets twice as big |
+| Untiled 1632x1088 (largest single-decoder mode), 2x2 native run just before it | 60.1 vs 59.3 | **34.4 / 41.1 / 52.2** vs 73.3 / 81.4 / 90.8 | **37.2 / 44.6** vs 78.5 / 87.0 | 0 vs 7.9 | 12.9 / 14.0 vs 16.0 / 17.4 | 10.9 / 12.9 vs 26.1 / 40.1 | 0 vs 34.4 | 42 / 51 KB vs 23 / 38 KB | Numbers only (decision pending) |
+| GPU tile cut (Metal blit between the IOSurfaces; exact, verified against the CPU cut) | 59.4 | 71.4 / 80.2 / 91.1 | 76.1 / 85.2 | 6.6 | 12.1 / 17.3 | 25.5 / 38.5 | 33.2 | 26 / 43 KB | Not kept: no E2E change |
+
+Encoder notes: the standard rate controller accepts the two keys, holds no frames (no new `pendingSets` skips), and encodes at the same speed: 4 tiles take ~16 ms serialized either way. OpenDisplay's 0.8 ms gain doesn't reproduce here.
+
+Untiled notes: `prefer=smoothness` does not pick an untiled stream on this tablet; it means "the largest mode that reaches the fps", and the 2x2 2400x1600 mode reaches 60. The run patched the selection to the first untiled mode (1632x1088, from the tablet's list `2400x1600x2y2, 1632x1088, 1600x1066, 1280x854`). One 1632x1088 frame costs 12.9 ms to encode and 10.9 ms to decode, with no cut and no tile sync, against 7.9 + 16.0 + 26.1 + 34.4 ms for the four tiles: about 40 ms less E2E and glass on the warm tablet. The cost is resolution (68% linear) during motion; stills are still captured at stream size today.
+
+Tile-cut notes: the ~7 ms is almost all waiting, not copying. Timed inside the cutter, `CVPixelBufferLockBaseAddress` on the SCK buffer took 3-5.5 ms and the memcpy 0.4-0.9 ms; on a buffer no one else writes, the whole CPU cut takes 0.08 ms. A Metal blit (exact copy) takes ~2 ms when the screen is idle and 5-6 ms during motion, so the wait is on WindowServer's GPU composite of that surface, which any reader (CPU, Metal, VideoToolbox) has to queue behind. With `minimumFrameInterval` at 1/66 SCK hands the frame over before that work finishes, so the wait moved into the cut (1.5 ms at 1/60). A VideoToolbox pixel transfer with a clean-aperture crop is not exact: it filters chroma (37k bytes differ per tile, up to 23 levels).
+
+#### Physical floor per stage (USB, 2x2 tiles, panel 120 Hz)
+
+Floor estimates from the latency-floor research, against the final build. "Cool" is a 30 s run after a 5-minute pause; "warm" is the 60 s run under sustained load right before it.
+
+| Stage | Floor on this hardware | Final, cool (p50 / p95) | Final, warm (p50 / p95) | What separates them |
+| --- | --- | --- | --- | --- |
+| Mac composite wait (change -> composite) | ~4 ms at 120 Hz (8 ms mean at 60 Hz) | not measured (~8 mean) | same | Virtual display at 60 Hz (120 Hz deferred) |
+| Composite -> SCK callback | ~1-3 ms | 2.6 | — | At the floor |
+| Tile cut | ~0 (exact copy 0.1-0.9 ms) | 6.4 / 9.4 | 6.9 / 10.0 | Waits for the GPU composite (see above); not a copy cost |
+| Encode, 4 tiles | ~3-5 ms | 11.1 / 17.5 | 16.8 / 26.0 | VT low-latency H.264 serializes ~4 ms per tile; varies 8-17 ms p50 between sessions on this Mac |
+| Wire (USB) | ~1.5-3 / ~5 ms | 2.6 / 4.0 | 2.8 / 4.4 | At the floor (step 6a) |
+| Decode, 4 tiles | ~17-18 ms (4.3-4.6 ms per tile, serialized) | 22.5 / 39.5 | 25.3 / 39.9 | Near the floor at p50 cool; the VPU slows under sustained load |
+| Hold (set sync) | ≈ 0 beyond decode | 18.1 / 22.4 | 28.0 / 41.1 | Same serial VPU time seen from the first tile; shrinks only with decode |
+| Release -> scan-out | ~19 ms at 120 Hz (+ LCD) | 16.8 / 20.7 | 15.9 / 19.6 | At the floor (steps 2, 3b) |
+| Glass (display -> scan-out) | ~40 ms (H.264 tiles) | 62.3 / 72.3 | 76.8 / 85.7 | Encode and the serial tile decode + hold; an untiled stream measured 37.2 / 44.6 |
+
 #### Pointer latency (step 7, `-w cursor`, USB, panel 120 Hz)
 
 Probe: the bench posts a mouse move every 16.7 ms over a static backdrop and joins each one to the first picture that shows it. With the cursor in the video, that's the first captured frame whose display time is after the move, to its present fence. With the client-side cursor, it's the first CURSOR_POS sampled after the move, to the tablet applying it and to the activity window's present fence.

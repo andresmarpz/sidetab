@@ -189,32 +189,31 @@ final class ClientConnection {
         let totalTracked = dirtyTracked + frameTracked
         addBacklog(bytes: totalTracked, frames: 1)
         queue.async {
-            guard self.open, !self.closing, self.cipher != nil else {
+            guard self.open, !self.closing, let cipher = self.cipher else {
                 self.removeBacklog(bytes: totalTracked, frames: 1)
                 return
             }
             let startUs = onSendComplete != nil ? hostUptimeMicros() : 0
-            if let dirtyPayload {
-                let sentDirty = self.sendEncryptedOnQueue(
-                    type: Wire.dirty,
-                    payload: dirtyPayload,
-                    trackedBytes: dirtyTracked,
-                    trackedFrames: 0
-                )
-                guard sentDirty else {
-                    self.removeBacklog(bytes: frameTracked, frames: 1)
-                    return
+            var combined = Data(capacity: totalTracked)
+            do {
+                if let dirtyPayload {
+                    combined.append(try cipher.encrypt(type: Wire.dirty, payload: dirtyPayload))
                 }
+                combined.append(try cipher.encrypt(type: Wire.frame, payload: payload))
+            } catch {
+                self.removeBacklog(bytes: totalTracked, frames: 1)
+                self.notifyClosed("encryption failed: \(error.localizedDescription)")
+                return
             }
-            _ = self.sendEncryptedOnQueue(
-                type: Wire.frame,
-                payload: payload,
-                trackedBytes: frameTracked,
-                trackedFrames: 1,
-                onProcessed: onSendComplete.map { cb in
-                    { cb(startUs, hostUptimeMicros(), totalTracked) }
+            self.connection.send(content: combined, completion: .contentProcessed { [weak self] error in
+                guard let self else { return }
+                self.removeBacklog(bytes: totalTracked, frames: 1)
+                if let error {
+                    self.notifyClosed("send failed: \(error.localizedDescription)")
+                } else {
+                    onSendComplete?(startUs, hostUptimeMicros(), totalTracked)
                 }
-            )
+            })
         }
     }
 
@@ -229,45 +228,33 @@ final class ClientConnection {
         let totalTracked = dirtyTracked + tileTracked.reduce(0, +)
         addBacklog(bytes: totalTracked, frames: 1)
         queue.async {
-            guard self.open, !self.closing, self.cipher != nil else {
+            guard self.open, !self.closing, let cipher = self.cipher else {
                 self.removeBacklog(bytes: totalTracked, frames: 1)
                 return
             }
             let startUs = onSendComplete != nil ? hostUptimeMicros() : 0
-            var remainingBytes = totalTracked
-            if let dirtyPayload {
-                remainingBytes -= dirtyTracked
-                let sentDirty = self.sendEncryptedOnQueue(
-                    type: Wire.dirty,
-                    payload: dirtyPayload,
-                    trackedBytes: dirtyTracked,
-                    trackedFrames: 0
-                )
-                guard sentDirty else {
-                    self.removeBacklog(bytes: remainingBytes, frames: 1)
-                    return
+            var combined = Data(capacity: totalTracked)
+            do {
+                if let dirtyPayload {
+                    combined.append(try cipher.encrypt(type: Wire.dirty, payload: dirtyPayload))
                 }
-            }
-            for (index, payload) in payloads.enumerated() {
-                let last = index == payloads.count - 1
-                let bytes = tileTracked[index]
-                remainingBytes -= bytes
-                let ok = self.sendEncryptedOnQueue(
-                    type: Wire.tile,
-                    payload: payload,
-                    trackedBytes: bytes,
-                    trackedFrames: last ? 1 : 0,
-                    onProcessed: (last ? onSendComplete : nil).map { cb in
-                        { cb(startUs, hostUptimeMicros(), totalTracked) }
-                    }
-                )
-                guard ok else {
-                    if !last {
-                        self.removeBacklog(bytes: remainingBytes, frames: 1)
-                    }
-                    return
+                for payload in payloads {
+                    combined.append(try cipher.encrypt(type: Wire.tile, payload: payload))
                 }
+            } catch {
+                self.removeBacklog(bytes: totalTracked, frames: 1)
+                self.notifyClosed("encryption failed: \(error.localizedDescription)")
+                return
             }
+            self.connection.send(content: combined, completion: .contentProcessed { [weak self] error in
+                guard let self else { return }
+                self.removeBacklog(bytes: totalTracked, frames: 1)
+                if let error {
+                    self.notifyClosed("send failed: \(error.localizedDescription)")
+                } else {
+                    onSendComplete?(startUs, hostUptimeMicros(), totalTracked)
+                }
+            })
         }
     }
 

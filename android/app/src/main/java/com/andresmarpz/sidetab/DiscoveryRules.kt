@@ -26,8 +26,8 @@ object DiscoveryRules {
     fun endpointKey(hostId: String, address: String, port: Int): String = "$hostId@$address:$port"
 
     /**
-     * Drops ASCII controls (< 0x20, 0x7F) and bidi controls (U+200E, U+200F, U+202A..U+202E,
-     * U+2066..U+2069), collapses whitespace runs to one space, trims, and truncates to
+     * Drops control and format characters (C0/C1 controls, bidi controls, zero-width characters,
+     * BOM), collapses whitespace runs to one space, trims, and truncates to
      * MAX_NAME_CHARS code points.
      */
     fun sanitizeName(raw: String): String {
@@ -57,11 +57,12 @@ object DiscoveryRules {
         return out.substring(0, end)
     }
 
-    private fun isDropped(codePoint: Int): Boolean = when {
-        codePoint < 0x20 || codePoint == 0x7F -> true
-        codePoint == 0x200E || codePoint == 0x200F -> true
-        codePoint in 0x202A..0x202E -> true
-        codePoint in 0x2066..0x2069 -> true
+    /**
+     * Controls (Cc: C0, DEL, C1) and format characters (Cf: bidi overrides and isolates, LRM/RLM,
+     * ALM, zero-width spaces/joiners, BOM), so a name cannot hide or reorder text in the UI.
+     */
+    private fun isDropped(codePoint: Int): Boolean = when (Character.getType(codePoint)) {
+        Character.CONTROL.toInt(), Character.FORMAT.toInt() -> true
         else -> false
     }
 

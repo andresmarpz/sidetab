@@ -64,6 +64,8 @@ class DiscoveryRulesTest {
         assertEquals("", DiscoveryRules.sanitizeName("\n"))
         assertEquals("", DiscoveryRules.sanitizeName("\u202e"))
         assertEquals("", DiscoveryRules.sanitizeName("\u2066"))
+        // C1 control, ALM, zero-width space/joiner, BOM.
+        assertEquals("ab", DiscoveryRules.sanitizeName("a\u0085\u061c\u200b\u200d\ufeffb"))
     }
 
     @Test

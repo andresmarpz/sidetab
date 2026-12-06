@@ -79,6 +79,8 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         val os: String?,
         val hostId: String?,
         val serviceName: String?,
+        /** When mDNS last resolved this endpoint (uptime ms); 0 for non-NSD candidates. */
+        val resolvedAt: Long = 0L,
     )
 
     private val appContext = context.applicationContext
@@ -471,9 +473,13 @@ class ConnectionManager(context: Context, private val listener: Listener) {
     private fun endpointFor(host: HostStore.HostInfo): Candidate? {
         val options = ArrayList<Candidate>()
         synchronized(lock) {
-            options.addAll(candidates.values.filter {
-                it.transport == "wifi" && it.hostId == host.id
-            })
+            // Newest resolve first: entries are keyed by endpoint, so a host that moved to a new
+            // address leaves its old entry behind until onServiceLost, which may never come.
+            options.addAll(
+                candidates.values
+                    .filter { it.transport == "wifi" && it.hostId == host.id }
+                    .sortedByDescending { it.resolvedAt },
+            )
             options.addAll(candidates.values.filter {
                 it.transport == "manual" && it.hostId == host.id
             })
@@ -1039,7 +1045,8 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 if (targetHostId != null) retryAt.remove(targetHostId)
                 retryAt.remove(id)
                 retryCounts.remove(id)
-                endpointCooldown.keys.removeAll { it.startsWith("$id@") }
+                // Only the route that worked: a dead old address must stay cooled down.
+                endpointCooldown.remove(DiscoveryRules.endpointKey(id, endpoint.address, endpoint.port))
                 if (endpoint.transport == "usb") {
                     usbBackoff = 1000
                 }
@@ -1768,6 +1775,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                             os = os,
                             hostId = hostId,
                             serviceName = info.serviceName,
+                            resolvedAt = SystemClock.uptimeMillis(),
                         )
                         if (hostId != null) {
                             retryAt.remove(hostId)

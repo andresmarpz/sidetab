@@ -1,4 +1,228 @@
 {
+ "bucket": [
+  {
+   "depth": 131072,
+   "name": "starts full, spends negative, refills to the cap",
+   "startUs": 0,
+   "steps": [
+    {
+     "expectTokens": 131072.0,
+     "nowUs": 250000,
+     "op": "refill",
+     "rateBps": 500000
+    },
+    {
+     "bytes": 100000,
+     "expectTokens": 31072.0,
+     "op": "spend"
+    },
+    {
+     "bytes": 50000,
+     "expectTokens": -18928.0,
+     "op": "spend"
+    },
+    {
+     "expectTokens": 106072.0,
+     "nowUs": 500000,
+     "op": "refill",
+     "rateBps": 500000
+    },
+    {
+     "bytes": 106072,
+     "expectAfford": true,
+     "op": "canAfford"
+    },
+    {
+     "bytes": 106073,
+     "expectAfford": false,
+     "op": "canAfford"
+    },
+    {
+     "expectTokens": 131072.0,
+     "nowUs": 1500000,
+     "op": "refill",
+     "rateBps": 500000
+    }
+   ]
+  },
+  {
+   "depth": 131072,
+   "name": "refill adds rate times elapsed and caps at depth",
+   "startUs": 0,
+   "steps": [
+    {
+     "bytes": 131072,
+     "expectTokens": 0.0,
+     "op": "spend"
+    },
+    {
+     "expectTokens": 100000.0,
+     "nowUs": 100000,
+     "op": "refill",
+     "rateBps": 1000000
+    },
+    {
+     "bytes": 100000,
+     "expectAfford": true,
+     "op": "canAfford"
+    },
+    {
+     "expectTokens": 131072.0,
+     "nowUs": 200000,
+     "op": "refill",
+     "rateBps": 1000000
+    }
+   ]
+  },
+  {
+   "depth": 1000,
+   "name": "a spend past zero goes negative, refill caps",
+   "startUs": 0,
+   "steps": [
+    {
+     "bytes": 5000,
+     "expectTokens": -4000.0,
+     "op": "spend"
+    },
+    {
+     "expectTokens": 1000.0,
+     "nowUs": 1000000,
+     "op": "refill",
+     "rateBps": 10000
+    }
+   ]
+  },
+  {
+   "depth": 100,
+   "name": "canAfford is inclusive",
+   "startUs": 0,
+   "steps": [
+    {
+     "bytes": 100,
+     "expectAfford": true,
+     "op": "canAfford"
+    },
+    {
+     "bytes": 100,
+     "expectTokens": 0.0,
+     "op": "spend"
+    },
+    {
+     "bytes": 0,
+     "expectAfford": true,
+     "op": "canAfford"
+    },
+    {
+     "bytes": 1,
+     "expectAfford": false,
+     "op": "canAfford"
+    }
+   ]
+  }
+ ],
+ "budget": [
+  {
+   "expect": 34000000.0,
+   "fn": "regionRate",
+   "linkBps": 40000000,
+   "name": "normal split",
+   "video1sBps": 0
+  },
+  {
+   "expect": 4250000.0,
+   "fn": "regionRate",
+   "linkBps": 5000000,
+   "name": "initial link",
+   "video1sBps": 0
+  },
+  {
+   "expect": 850000.0,
+   "fn": "regionRate",
+   "linkBps": 1000000,
+   "name": "floor",
+   "video1sBps": 0
+  },
+  {
+   "expect": 500000.0,
+   "fn": "regionRate",
+   "linkBps": 500000,
+   "name": "video over the link",
+   "video1sBps": 1000000
+  },
+  {
+   "expect": 4500000.0,
+   "fn": "regionRate",
+   "linkBps": 10000000,
+   "name": "video leaves room for regions",
+   "video1sBps": 4000000
+  },
+  {
+   "expect": 20000000.0,
+   "fn": "videoTargetBps",
+   "linkBps": 5000000,
+   "name": "half the link",
+   "settingsBps": 50000000
+  },
+  {
+   "expect": 6000000.0,
+   "fn": "videoTargetBps",
+   "linkBps": 1000000,
+   "name": "minimum",
+   "settingsBps": 50000000
+  },
+  {
+   "expect": 50000000,
+   "fn": "videoTargetBps",
+   "linkBps": 20000000,
+   "name": "settings cap",
+   "settingsBps": 50000000
+  },
+  {
+   "expect": 6000000.0,
+   "fn": "videoTargetBps",
+   "linkBps": 20000000,
+   "name": "settings below the minimum",
+   "settingsBps": 6000000
+  },
+  {
+   "expect": 6000000.0,
+   "fn": "videoTargetBps",
+   "linkBps": 20000000,
+   "name": "settings under 6 Mb/s hit the floor",
+   "settingsBps": 5000000
+  },
+  {
+   "expect": 12000000.0,
+   "fn": "videoTargetBps",
+   "linkBps": 3000000,
+   "name": "mid link",
+   "settingsBps": 50000000
+  },
+  {
+   "expect": 200000,
+   "fn": "backlogLimit",
+   "linkBps": 5000000,
+   "name": "link above the minimum"
+  },
+  {
+   "expect": 65536,
+   "fn": "backlogLimit",
+   "linkBps": 1000000,
+   "name": "minimum"
+  },
+  {
+   "expect": 1500000,
+   "fn": "backlogLimit",
+   "linkBps": 37500000,
+   "name": "ceiling link"
+  },
+  {
+   "expect": 1600000,
+   "fn": "backlogLimit",
+   "linkBps": 40000000,
+   "name": "fast link"
+  }
+ ],
  "copyInvalid": [
   {
    "canvasH": 128,
@@ -2857,6 +3081,281 @@
   "maxChunks": 64,
   "maxRects": 2048
  },
+ "linkMeter": [
+  {
+   "config": {
+    "alpha": 0.3,
+    "bloatFactor": 0.85,
+    "bloatRttMs": 40.0,
+    "ceilingBps": 37500000.0,
+    "floorBps": 1000000.0,
+    "idleGrowthPerSec": 0.1,
+    "initialBps": 5000000.0,
+    "minBusyUs": 20000,
+    "windowUs": 250000
+   },
+   "name": "instant completions give no sample",
+   "steps": [
+    {
+     "bytes": 200000,
+     "doneUs": 0,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 0,
+     "waited": false
+    },
+    {
+     "bytes": 200000,
+     "doneUs": 1000,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 1000,
+     "waited": false
+    },
+    {
+     "expectBps": 5000000.0,
+     "nowUs": 250000,
+     "op": "tick"
+    }
+   ]
+  },
+  {
+   "config": {
+    "alpha": 0.3,
+    "bloatFactor": 0.85,
+    "bloatRttMs": 40.0,
+    "ceilingBps": 37500000.0,
+    "floorBps": 1000000.0,
+    "idleGrowthPerSec": 0.1,
+    "initialBps": 5000000.0,
+    "minBusyUs": 20000,
+    "windowUs": 250000
+   },
+   "name": "busy window gives the sample, unwaited bytes ignored",
+   "steps": [
+    {
+     "bytes": 2000000,
+     "doneUs": 60000,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 0,
+     "waited": true
+    },
+    {
+     "bytes": 5000000,
+     "doneUs": 61000,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 60000,
+     "waited": false
+    },
+    {
+     "expectBps": 13500000.0,
+     "nowUs": 250000,
+     "op": "tick"
+    }
+   ]
+  },
+  {
+   "config": {
+    "alpha": 0.3,
+    "bloatFactor": 0.85,
+    "bloatRttMs": 40.0,
+    "ceilingBps": 37500000.0,
+    "floorBps": 1000000.0,
+    "idleGrowthPerSec": 0.1,
+    "initialBps": 5000000.0,
+    "minBusyUs": 20000,
+    "windowUs": 250000
+   },
+   "name": "busy under 20 ms gives no sample",
+   "steps": [
+    {
+     "bytes": 1000000,
+     "doneUs": 19000,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 0,
+     "waited": true
+    },
+    {
+     "expectBps": 5000000.0,
+     "nowUs": 250000,
+     "op": "tick"
+    }
+   ]
+  },
+  {
+   "config": {
+    "alpha": 0.3,
+    "bloatFactor": 0.85,
+    "bloatRttMs": 40.0,
+    "ceilingBps": 37500000.0,
+    "floorBps": 1000000.0,
+    "idleGrowthPerSec": 0.1,
+    "initialBps": 5000000.0,
+    "minBusyUs": 20000,
+    "windowUs": 250000
+   },
+   "name": "idle growth after 2 s",
+   "steps": [
+    {
+     "expectBps": 5000000.0,
+     "nowUs": 1000000,
+     "op": "tick"
+    },
+    {
+     "expectBps": 5500000.0,
+     "nowUs": 2000000,
+     "op": "tick"
+    },
+    {
+     "expectBps": 6050000.000000001,
+     "nowUs": 3000000,
+     "op": "tick"
+    },
+    {
+     "expectBps": 6655000.000000002,
+     "nowUs": 4000000,
+     "op": "tick"
+    }
+   ]
+  },
+  {
+   "config": {
+    "alpha": 0.3,
+    "bloatFactor": 0.85,
+    "bloatRttMs": 40.0,
+    "ceilingBps": 37500000.0,
+    "floorBps": 1000000.0,
+    "idleGrowthPerSec": 0.1,
+    "initialBps": 5000000.0,
+    "minBusyUs": 20000,
+    "windowUs": 250000
+   },
+   "name": "bloat cut at most once per 500 ms",
+   "steps": [
+    {
+     "expectBps": 5000000.0,
+     "ms": 20,
+     "nowUs": 0,
+     "op": "rtt"
+    },
+    {
+     "expectBps": 4250000.0,
+     "ms": 101,
+     "nowUs": 600000,
+     "op": "rtt"
+    },
+    {
+     "expectBps": 4250000.0,
+     "ms": 120,
+     "nowUs": 700000,
+     "op": "rtt"
+    },
+    {
+     "expectBps": 3612500.0,
+     "ms": 130,
+     "nowUs": 1200000,
+     "op": "rtt"
+    }
+   ]
+  },
+  {
+   "config": {
+    "alpha": 0.3,
+    "bloatFactor": 0.85,
+    "bloatRttMs": 40.0,
+    "ceilingBps": 37500000.0,
+    "floorBps": 1000000.0,
+    "idleGrowthPerSec": 0.1,
+    "initialBps": 2000000.0,
+    "minBusyUs": 20000,
+    "windowUs": 250000
+   },
+   "name": "low samples clamp at the floor",
+   "steps": [
+    {
+     "bytes": 10000,
+     "doneUs": 250000,
+     "expectBps": 2000000.0,
+     "op": "send",
+     "startUs": 0,
+     "waited": true
+    },
+    {
+     "expectBps": 1412000.0,
+     "nowUs": 250000,
+     "op": "tick"
+    },
+    {
+     "bytes": 10000,
+     "doneUs": 500000,
+     "expectBps": 1412000.0,
+     "op": "send",
+     "startUs": 250000,
+     "waited": true
+    },
+    {
+     "expectBps": 1000399.9999999999,
+     "nowUs": 500000,
+     "op": "tick"
+    },
+    {
+     "bytes": 10000,
+     "doneUs": 750000,
+     "expectBps": 1000399.9999999999,
+     "op": "send",
+     "startUs": 500000,
+     "waited": true
+    },
+    {
+     "expectBps": 1000000.0,
+     "nowUs": 750000,
+     "op": "tick"
+    }
+   ]
+  },
+  {
+   "config": {
+    "alpha": 0.3,
+    "bloatFactor": 0.85,
+    "bloatRttMs": 40.0,
+    "ceilingBps": 37500000.0,
+    "floorBps": 1000000.0,
+    "idleGrowthPerSec": 0.1,
+    "initialBps": 37000000.0,
+    "minBusyUs": 20000,
+    "windowUs": 250000
+   },
+   "name": "samples and idle growth clamp at the ceiling",
+   "steps": [
+    {
+     "bytes": 10000000,
+     "doneUs": 250000,
+     "expectBps": 37000000.0,
+     "op": "send",
+     "startUs": 0,
+     "waited": true
+    },
+    {
+     "expectBps": 37500000.0,
+     "nowUs": 250000,
+     "op": "tick"
+    },
+    {
+     "expectBps": 37500000.0,
+     "nowUs": 1250000,
+     "op": "tick"
+    },
+    {
+     "expectBps": 37500000.0,
+     "nowUs": 2250000,
+     "op": "tick"
+    }
+   ]
+  }
+ ],
  "lz4Messages": [
   {
    "canvasH": 128,
@@ -7261,6 +7760,152 @@
      "video": []
     }
    ]
+  }
+ ],
+ "settle": [
+  {
+   "estBytesPerBlock": 6144,
+   "expect": 27,
+   "fn": "settleCount",
+   "maxSettleBlocks": 256,
+   "name": "wi-fi divides the tokens above the reserve",
+   "reserve": 32768,
+   "tokens": 200000,
+   "transport": "wifi"
+  },
+  {
+   "estBytesPerBlock": 6144,
+   "expect": 256,
+   "fn": "settleCount",
+   "maxSettleBlocks": 256,
+   "name": "wi-fi clamps at maxSettleBlocks",
+   "reserve": 32768,
+   "tokens": 10000000,
+   "transport": "wifi"
+  },
+  {
+   "estBytesPerBlock": 6144,
+   "expect": 1,
+   "fn": "settleCount",
+   "maxSettleBlocks": 256,
+   "name": "wi-fi below the reserve still picks one block",
+   "reserve": 32768,
+   "tokens": 10000,
+   "transport": "wifi"
+  },
+  {
+   "estBytesPerBlock": 6144,
+   "expect": 1,
+   "fn": "settleCount",
+   "maxSettleBlocks": 256,
+   "name": "wi-fi exactly one block",
+   "reserve": 32768,
+   "tokens": 38912,
+   "transport": "wifi"
+  },
+  {
+   "estBytesPerBlock": 6144,
+   "expect": 170,
+   "fn": "settleCount",
+   "maxSettleBlocks": 256,
+   "name": "usb fits one megabyte",
+   "reserve": 0,
+   "tokens": 0,
+   "transport": "usb"
+  },
+  {
+   "estBytesPerBlock": 2048,
+   "expect": 512,
+   "fn": "settleCount",
+   "maxSettleBlocks": 256,
+   "name": "usb has no maxSettleBlocks clamp",
+   "reserve": 0,
+   "tokens": 0,
+   "transport": "usb"
+  },
+  {
+   "estBytesPerBlock": 0,
+   "expect": 256,
+   "fn": "settleCount",
+   "maxSettleBlocks": 256,
+   "name": "wi-fi estimate floor avoids a division by zero",
+   "reserve": 0,
+   "tokens": 1000000,
+   "transport": "wifi"
+  },
+  {
+   "due": [
+    10,
+    2,
+    7,
+    0,
+    5
+   ],
+   "expect": [
+    0,
+    2,
+    5
+   ],
+   "fn": "settlePick",
+   "n": 3,
+   "name": "row-major order, not input order"
+  },
+  {
+   "due": [
+    4,
+    1
+   ],
+   "expect": [
+    1,
+    4
+   ],
+   "fn": "settlePick",
+   "n": 10,
+   "name": "n larger than the due set picks everything"
+  },
+  {
+   "due": [
+    1,
+    2
+   ],
+   "expect": [],
+   "fn": "settlePick",
+   "n": 0,
+   "name": "n zero picks nothing"
+  },
+  {
+   "due": [
+    3,
+    3,
+    1,
+    2
+   ],
+   "expect": [
+    1,
+    2
+   ],
+   "fn": "settlePick",
+   "n": 2,
+   "name": "duplicates are dropped"
+  },
+  {
+   "due": [
+    0,
+    1,
+    6,
+    7,
+    12,
+    13
+   ],
+   "expect": [
+    0,
+    1,
+    6,
+    7
+   ],
+   "fn": "settlePick",
+   "n": 4,
+   "name": "a settled row group keeps its rows first"
   }
  ],
  "spec": "docs/specs/01-lossless-regions.md",

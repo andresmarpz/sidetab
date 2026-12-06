@@ -84,6 +84,10 @@ final class ClientConnection {
     var onPresented: ((Data, UInt64) -> Void)?
     /// PRESENTED_ACK: the tablet showed the set with this pts. Called on the connection queue.
     var onAck: ((UInt64, AckStats?) -> Void)?
+    /// A send completed: tracked wire bytes, send start, completion, and whether the message
+    /// queued behind app backlog before it was submitted (`docs/specs/05-link-budget.md` §3).
+    /// Called on the connection queue.
+    var onSendDone: ((Int, Int64, Int64, Bool) -> Void)?
     var onClosed: ((String) -> Void)?
 
     private static let maximumHandshakePayload = 64 * 1024
@@ -182,17 +186,23 @@ final class ClientConnection {
     ) {
         let trackedBytes = payload.count + WireCipher.headerLength + WireCipher.tagLength
         let trackedFrames = countAsFrame ? 1 : 0
+        backlogLock.lock()
+        let waited = _pendingBytes > 0
+        backlogLock.unlock()
+        let sendDone = onSendDone
+        let wantsReport = onSendComplete != nil || sendDone != nil
         addBacklog(bytes: trackedBytes, frames: trackedFrames)
         queue.async {
-            let startUs = onSendComplete != nil ? hostUptimeMicros() : 0
+            let startUs = wantsReport ? hostUptimeMicros() : 0
             self.sendEncryptedOnQueue(
                 type: type,
                 payload: payload,
                 trackedBytes: trackedBytes,
                 trackedFrames: trackedFrames,
-                onProcessed: onSendComplete.map { cb in
-                    { cb(startUs, hostUptimeMicros(), trackedBytes) }
-                }
+                onProcessed: wantsReport ? { doneUs in
+                    sendDone?(trackedBytes, Int64(startUs), Int64(doneUs), waited)
+                    onSendComplete?(startUs, doneUs, trackedBytes)
+                } : nil
             )
         }
     }
@@ -216,13 +226,18 @@ final class ClientConnection {
         let dirtyTracked = dirtyPayload.map { $0.count + WireCipher.headerLength + WireCipher.tagLength } ?? 0
         let frameTracked = payload.count + WireCipher.headerLength + WireCipher.tagLength
         let totalTracked = dirtyTracked + frameTracked
+        backlogLock.lock()
+        let waited = _pendingBytes > 0
+        backlogLock.unlock()
+        let sendDone = onSendDone
+        let wantsReport = onSendComplete != nil || sendDone != nil
         addBacklog(bytes: totalTracked, frames: 1)
         queue.async {
             guard self.open, !self.closing, let cipher = self.cipher else {
                 self.removeBacklog(bytes: totalTracked, frames: 1)
                 return
             }
-            let startUs = onSendComplete != nil ? hostUptimeMicros() : 0
+            let startUs = wantsReport ? hostUptimeMicros() : 0
             var combined = Data(capacity: totalTracked)
             do {
                 if let dirtyPayload {
@@ -240,7 +255,9 @@ final class ClientConnection {
                 if let error {
                     self.notifyClosed("send failed: \(error.localizedDescription)")
                 } else {
-                    onSendComplete?(startUs, hostUptimeMicros(), totalTracked)
+                    let doneUs = hostUptimeMicros()
+                    sendDone?(totalTracked, Int64(startUs), Int64(doneUs), waited)
+                    onSendComplete?(startUs, doneUs, totalTracked)
                 }
             })
         }
@@ -255,13 +272,18 @@ final class ClientConnection {
         let dirtyTracked = dirtyPayload.map { $0.count + WireCipher.headerLength + WireCipher.tagLength } ?? 0
         let tileTracked = payloads.map { $0.count + WireCipher.headerLength + WireCipher.tagLength }
         let totalTracked = dirtyTracked + tileTracked.reduce(0, +)
+        backlogLock.lock()
+        let waited = _pendingBytes > 0
+        backlogLock.unlock()
+        let sendDone = onSendDone
+        let wantsReport = onSendComplete != nil || sendDone != nil
         addBacklog(bytes: totalTracked, frames: 1)
         queue.async {
             guard self.open, !self.closing, let cipher = self.cipher else {
                 self.removeBacklog(bytes: totalTracked, frames: 1)
                 return
             }
-            let startUs = onSendComplete != nil ? hostUptimeMicros() : 0
+            let startUs = wantsReport ? hostUptimeMicros() : 0
             var combined = Data(capacity: totalTracked)
             do {
                 if let dirtyPayload {
@@ -281,7 +303,9 @@ final class ClientConnection {
                 if let error {
                     self.notifyClosed("send failed: \(error.localizedDescription)")
                 } else {
-                    onSendComplete?(startUs, hostUptimeMicros(), totalTracked)
+                    let doneUs = hostUptimeMicros()
+                    sendDone?(totalTracked, Int64(startUs), Int64(doneUs), waited)
+                    onSendComplete?(startUs, doneUs, totalTracked)
                 }
             })
         }
@@ -347,7 +371,7 @@ final class ClientConnection {
         payload: Data,
         trackedBytes: Int,
         trackedFrames: Int,
-        onProcessed: (() -> Void)? = nil
+        onProcessed: ((UInt64) -> Void)? = nil
     ) -> Bool {
         guard open, !closing, let cipher else {
             removeBacklog(bytes: trackedBytes, frames: trackedFrames)
@@ -367,7 +391,7 @@ final class ClientConnection {
             if let error {
                 self.notifyClosed("send failed: \(error.localizedDescription)")
             } else {
-                onProcessed?()
+                onProcessed?(hostUptimeMicros())
             }
         })
         return true

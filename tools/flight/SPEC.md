@@ -25,7 +25,8 @@ Line types (fields you need):
 | `dec` | tsUs (drain time), capUs, scPtsUs, nRects, area (sum of dirty rect areas / canvas, may exceed 1), bb (bounding box fraction), box ([x,y,w,h] or null), full (bool: a single rect ≥95% of canvas), unk (bool: SCK gave no dirty rects → unknown), p (tiles touched), a (64px-block coverage 0..1), cls (0-3), rep ("n","s0","s1","s2"), why (policy reason), blBytes, pN ([tab,enc,lat] µs predictions for native, or null), pS ([[tab,enc,lat] per rung]), wire, skips, blBad | one per policy decision (hybrid only) |
 | `switch` | tsUs, from, to, reason | representation changed (rep labels as above) |
 | `sent` | pts, scPtsUs, capUs, encStartUs, cutDoneUs, encDoneUs, sendStartUs, sendDoneUs, bytes, wireBytes, dirtyBytes, mask, key, blFrames, blBytes, rep (optional; "s0".. for scaled; "r" for a lossless region; native lines may have no rep, or rep "n"), scaleUs (optional) | a frame/tile set handed to the socket |
-| `region` | pts, capUs, refresh, rects, blocksL, blocksV, blocksS, rawBytes, compBytes, diffUs, packUs, compUs, codec | one line per REGION queued (lossless region path) |
+| `region` | pts, capUs, refresh, rects, blocksL, blocksV, blocksS, rawBytes, compBytes, diffUs, packUs, compUs, codec, why ("capture"/"settle"/"refresh"/"refreshP") | one line per REGION queued (lossless region path) |
+| `link` | tsUs, linkMbps, sampleMbps (or null), rttMs, minRttMs, videoMbps, regionMbps, rateMbps, tokens, encMbps, backlogLimit, overflow, overflowBytes, settleBlocks | once per second while streaming on Wi-Fi; counts are since the previous line |
 | `pres` | pts, ackRecvUs, tabPresentUs, tabRecvFirstUs, recvSpanUs, inputWaitUs, decodeUs, presentHoldUs, inc, key, late, tilesPres, tilesExp, inFlight | tablet presented frame `pts` (tablet clock for tab* fields) |
 | `sync` | hostSendUs, tabletUs, hostRecvUs, rttUs | clock sync sample (about 1/s) |
 | `ping` | tsUs, rttMs | |
@@ -92,8 +93,9 @@ then assume the last line's wall time is the file mtime and map host µs relativ
 2. Presented fps: overall (presented frames / duration of active periods) and p50/p5 of per-second presented counts over seconds with ≥1 frame.
 3. Stage table: rows = stages above in order capLag, queue, cut, scale, encode, send, wire, recvSpan, inputWait, decode, composite, e2e, glass; columns = n, p50, p95, max — computed overall and per rep (n, s0, s1, s2, r) as separate column groups (or separate small tables).
 4. Rep share: % of sent frames per rep. Bytes per frame p50/p95 per rep. Skips by reason, drops, keyframes by reason, stills bytes.
-5. Switches: total, per minute, count by `from→to (reason)`.
-6. **Suspicious switches**: for each `switch` whose `to` is scaled (s*), classify the context in the
+5. Link (when `link` lines exist): L p10/p50, rtt p50, overflow per minute, max `blBytes`, and settle convergence (from the last video frame before a settle to that settle's pts).
+6. Switches: total, per minute, count by `from→to (reason)`.
+7. **Suspicious switches**: for each `switch` whose `to` is scaled (s*), classify the context in the
    500 ms before it (dec lines): 
    - `still`: no dec lines other than ones with nRects==0? — define precisely: a window is *still* if no `touch` line and no `cur` line within ±500 ms AND the dec lines in the previous 500 ms number ≤ 3;
    - `cursor-only`: ≥1 `cur` line within ±300 ms, no `touch` within ±500 ms;
@@ -103,7 +105,7 @@ then assume the last line's wall time is the file mtime and map host µs relativ
    class, and the triggering dec's fields (nRects, area, bb, full, unk, p, a, cls, pN, pS[chosen]).
    Also print a histogram of dec input kinds over the whole range: count of dec lines with unk=true, full=true,
    area≥0.5, else small; and the same split restricted to dec lines that chose a scaled rep.
-7. Context: app activations (time + name), marks (time + text), touch/cursor active seconds.
+8. Context: app activations (time + name), marks (time + text), touch/cursor active seconds.
 
 ## `view` output: one self-contained HTML file
 No external resources (no CDN). Inline CSS + JS, data embedded as JSON. Use `<canvas>` or inline

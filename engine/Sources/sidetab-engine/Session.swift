@@ -308,6 +308,26 @@ final class Session {
     private var regionsUnavailable = false
     private var regionCodec: RegionCodec = .raw
     private var needsRegionRefresh = false
+    // Link-aware budget (`docs/specs/05-link-budget.md`). Wi-Fi only; off restores the old path.
+    private let linkBudgetEnabled: Bool
+    private var linkBudgetActive = false
+    private var linkMeter: LinkMeter?
+    private var regionBucket: RegionBucket?
+    private var regionRateBps: Double = LinkBudget.regionMinRateBps
+    private var videoTargetBps = 0
+    private var lastBudgetComputeUs: Int64 = 0
+    private var lastLinkTickUs: Int64 = 0
+    private var lastLinkLineUs: Int64 = 0
+    private var lastLinkPingUs: Int64 = 0
+    private var lastRttFeedUs: Int64 = 0
+    private var linkTimer: DispatchSourceTimer?
+    private var videoBytesWindow: [(us: Int64, bytes: Int)] = []
+    private var regionBytesSinceLine = 0
+    private var overflowCount = 0
+    private var overflowBytes = 0
+    private var settleBlocksSinceLine = 0
+    private var regionEstBytesPerBlock = LinkBudget.initialEstBytesPerBlock
+    private var lastBitrateChangeUs: Int64 = 0
     private var regionRefreshRequestedAt: CFTimeInterval = 0
     private var lastRegionRefreshAt: CFTimeInterval = 0
     private var loggedRegionNativeIgnored = false
@@ -454,6 +474,7 @@ final class Session {
             var diffUs: UInt64 = 0
             var packUs: UInt64 = 0
             var compUs: UInt64 = 0
+            var why = "capture"
         }
 
         let kind: Kind
@@ -545,6 +566,7 @@ final class Session {
         hostName: String,
         serial: UInt32 = 1,
         telemetry: TelemetryHub? = nil,
+        linkBudgetEnabled: Bool = true,
         emit: @escaping ([String: Any]) -> Void,
         onScaleChanged: @escaping (Double) -> Void,
         onStreamChanged: @escaping (StreamMode, Int) -> Void,
@@ -556,6 +578,7 @@ final class Session {
         self.hostName = hostName
         self.serial = serial
         self.telemetry = telemetry
+        self.linkBudgetEnabled = linkBudgetEnabled
         self.emitEvent = emit
         self.onScaleChanged = onScaleChanged
         self.onStreamChanged = onStreamChanged
@@ -852,6 +875,7 @@ final class Session {
         cancelCongestionRetry()
         stopStillTimer()
         stopRegionSettleTimer()
+        stopLinkBudget()
         stillGeneration &+= 1
         stillInFlight = false
         stillTracker = nil
@@ -928,6 +952,7 @@ final class Session {
         started = true
         pipelineGeneration &+= 1
         let generation = pipelineGeneration
+        startLinkBudget()
 
         var plan = hello.hybridPlan(desiredFps: settings.fps, dynamic: settings.dynamicResolution)
         regionsActive = false
@@ -1141,6 +1166,10 @@ final class Session {
             }
             self.encoder = encoder
             self.encodeCancelFlag = CancelFlag()
+        }
+
+        if linkBudgetActive {
+            applyEncoderBitrate(videoTargetBps)
         }
 
         guard !isCancelling, !stopped else {
@@ -1507,6 +1536,7 @@ final class Session {
         cancelCongestionRetry()
         stopStillTimer()
         stopRegionSettleTimer()
+        stopLinkBudget()
         stillGeneration &+= 1
         stillInFlight = false
         stillTracker = nil
@@ -1625,7 +1655,8 @@ final class Session {
         rung: Int,
         cls: Int,
         explicitDirty: BlockMask? = nil,
-        explicitPts: UInt64? = nil
+        explicitPts: UInt64? = nil,
+        forceKeyframe: Bool = false
     ) -> Bool {
         guard !stopped, hybridPlan != nil else { return false }
         let now = CACurrentMediaTime()
@@ -1643,7 +1674,7 @@ final class Session {
             policy?.onSkip(now: Int64(encStartUs))
         }
         let backlog = client.backlog()
-        if backlog.frames > 2 || backlog.bytes > 1_500_000 {
+        if !forceKeyframe, backlog.frames > 2 || backlog.bytes > backlogLimitBytes {
             skipScaled(reason: "backlog", backlog: backlog, encStartUs: encStartUs, rung: rung)
             return false
         }
@@ -1655,7 +1686,7 @@ final class Session {
             skipScaled(reason: "pendingSets", backlog: backlog, encStartUs: encStartUs, rung: rung)
             return false
         }
-        let key = scaledKeyframe(now: now, rung: rung)
+        let key = forceKeyframe ? (needed: true, reason: "refresh") : scaledKeyframe(now: now, rung: rung)
         let dirtyForSet = explicitDirty ?? ((pendingDirtyBlocks?.isEmpty == false) ? pendingDirtyBlocks : nil)
         guard submitScaled(
             buffer,
@@ -1680,6 +1711,147 @@ final class Session {
             pendingDirtyBlocks = stillTracker?.emptyMask()
         }
         return true
+    }
+
+    // MARK: - Link budget
+
+    private func startLinkBudget() {
+        stopLinkBudget()
+        linkBudgetActive = linkBudgetEnabled && !client.isLoopback
+        guard linkBudgetActive else { return }
+        let meter = LinkMeter()
+        linkMeter = meter
+        regionBucket = RegionBucket(depth: LinkBudget.bucketDepthWifi)
+        regionRateBps = LinkBudget.regionRate(linkBps: meter.bps, video1sBps: 0)
+        let settingsBps = Int((settings.bitrateMbps * 1_000_000).rounded())
+        videoTargetBps = videoTargetBps > 0 ? min(settingsBps, videoTargetBps) : settingsBps
+        let now = Int64(hostUptimeMicros())
+        lastBudgetComputeUs = now
+        lastLinkTickUs = now
+        lastLinkLineUs = now
+        lastLinkPingUs = now
+        lastRttFeedUs = now
+        regionEstBytesPerBlock = LinkBudget.initialEstBytesPerBlock
+        lastBitrateChangeUs = 0
+        videoBytesWindow.removeAll()
+        regionBytesSinceLine = 0
+        overflowCount = 0
+        overflowBytes = 0
+        settleBlocksSinceLine = 0
+        client.onSendDone = { [weak self] bytes, startUs, doneUs, waited in
+            guard let self else { return }
+            self.queue.async {
+                self.handleSendDone(bytes: bytes, startUs: startUs, doneUs: doneUs, waited: waited)
+            }
+        }
+        let generation = pipelineGeneration
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(25), repeating: .milliseconds(25), leeway: .milliseconds(5))
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.stopped, self.pipelineGeneration == generation else { return }
+            self.linkTick()
+        }
+        timer.resume()
+        linkTimer = timer
+    }
+
+    private func stopLinkBudget() {
+        linkTimer?.cancel()
+        linkTimer = nil
+        client.onSendDone = nil
+        linkMeter = nil
+        regionBucket = nil
+        linkBudgetActive = false
+        videoBytesWindow.removeAll()
+    }
+
+    private func handleSendDone(bytes: Int, startUs: Int64, doneUs: Int64, waited: Bool) {
+        linkMeter?.onSendDone(bytes: bytes, startUs: startUs, doneUs: doneUs, waited: waited)
+    }
+
+    private func linkTick() {
+        guard !stopped, linkBudgetActive, let meter = linkMeter else { return }
+        let nowUs = Int64(hostUptimeMicros())
+        if nowUs - lastLinkPingUs >= 250_000 {
+            lastLinkPingUs = nowUs
+            var ping = Data()
+            var bigEndian = UInt64(nowUs).bigEndian
+            withUnsafeBytes(of: &bigEndian) { ping.append(contentsOf: $0) }
+            client.send(type: Wire.hostPing, payload: ping)
+        }
+        if nowUs - lastRttFeedUs >= 250_000 {
+            lastRttFeedUs = nowUs
+            let rtt = client.latestRttMs
+            if rtt > 0 { meter.onRtt(ms: rtt, nowUs: nowUs) }
+        }
+        meter.tick(nowUs: nowUs)
+        regionBucket?.refill(nowUs: nowUs, rateBps: regionRateBps)
+        if nowUs - lastBudgetComputeUs >= 250_000 {
+            lastBudgetComputeUs = nowUs
+            recomputeBudgets(nowUs: nowUs)
+        }
+        if nowUs - lastLinkLineUs >= 1_000_000 {
+            lastLinkLineUs = nowUs
+            emitLinkLine(nowUs: nowUs)
+            regionBytesSinceLine = 0
+            overflowCount = 0
+            overflowBytes = 0
+            settleBlocksSinceLine = 0
+        }
+        lastLinkTickUs = nowUs
+    }
+
+    private func recomputeBudgets(nowUs: Int64) {
+        guard let meter = linkMeter else { return }
+        regionRateBps = LinkBudget.regionRate(linkBps: meter.bps, video1sBps: videoBytesInLastSecond(nowUs: nowUs))
+        let settingsBps = Int((settings.bitrateMbps * 1_000_000).rounded())
+        let target = Int(LinkBudget.videoTargetBps(linkBps: meter.bps, settingsBps: settingsBps))
+        guard videoTargetBps > 0 else {
+            videoTargetBps = target
+            return
+        }
+        guard nowUs - lastBitrateChangeUs >= 1_000_000 else { return }
+        if abs(target - videoTargetBps) * 100 >= videoTargetBps * 15 {
+            videoTargetBps = target
+            lastBitrateChangeUs = nowUs
+            applyEncoderBitrate(target)
+        }
+    }
+
+    private func applyEncoderBitrate(_ bps: Int) {
+        encoder?.setTargetBitrate(bps)
+        if !tileEncoders.isEmpty {
+            let perTile = max(1, bps / tileEncoders.count)
+            tileEncoders.forEach { $0.setTargetBitrate(perTile) }
+        }
+        scaledEncoders.forEach { $0.setTargetBitrate(bps) }
+    }
+
+    private func recordVideoSent(_ bytes: Int) {
+        guard linkBudgetActive else { return }
+        videoBytesWindow.append((us: Int64(hostUptimeMicros()), bytes: bytes))
+    }
+
+    private func videoBytesInLastSecond(nowUs: Int64) -> Double {
+        videoBytesWindow.removeAll { nowUs - $0.us > 1_000_000 }
+        return Double(videoBytesWindow.reduce(0) { $0 + $1.bytes })
+    }
+
+    private var backlogLimitBytes: Int {
+        guard linkBudgetActive, let meter = linkMeter else { return 1_500_000 }
+        return LinkBudget.backlogLimit(linkBps: meter.bps)
+    }
+
+    private func emitLinkLine(nowUs: Int64) {
+        guard let telemetry, telemetry.isActive, let meter = linkMeter else { return }
+        let sampleMbps = meter.sampleBps.map { String(format: "%.2f", $0 * 8 / 1_000_000) } ?? "null"
+        let minRtt = meter.minRttMs.map { String(format: "%.1f", $0) } ?? "null"
+        let videoMbps = videoBytesInLastSecond(nowUs: nowUs) * 8 / 1_000_000
+        let regionMbps = Double(regionBytesSinceLine) * 8 / 1_000_000
+        let tokens = Int((regionBucket?.tokens ?? 0).rounded())
+        telemetry.emitLine(
+            "{\"t\":\"link\",\"tsUs\":\(nowUs),\"linkMbps\":\(round2(meter.bps * 8 / 1_000_000)),\"sampleMbps\":\(sampleMbps),\"rttMs\":\(round2(client.latestRttMs)),\"minRttMs\":\(minRtt),\"videoMbps\":\(round2(videoMbps)),\"regionMbps\":\(round2(regionMbps)),\"rateMbps\":\(round2(regionRateBps * 8 / 1_000_000)),\"tokens\":\(tokens),\"encMbps\":\(round1(Double(videoTargetBps) / 1_000_000)),\"backlogLimit\":\(backlogLimitBytes),\"overflow\":\(overflowCount),\"overflowBytes\":\(overflowBytes),\"settleBlocks\":\(settleBlocksSinceLine)}"
+        )
     }
 
     // MARK: - Regions
@@ -1708,6 +1880,12 @@ final class Session {
             widthPx: canvas.width,
             heightPx: canvas.height
         )
+    }
+
+    private func regionMask(indices: [Int]) -> BlockMask {
+        var mask = regionEmptyMask()
+        for index in indices { mask.set(index: index) }
+        return mask
     }
 
     private func regionCount(_ mask: BlockMask) -> Int {
@@ -1778,7 +1956,8 @@ final class Session {
         capUs: UInt64,
         scPtsUs: UInt64,
         encStartUs: UInt64,
-        started: Double
+        started: Double,
+        why: String = "capture"
     ) {
         let payload = RegionWire.payload(
             ptsMicros: ptsMicros,
@@ -1813,8 +1992,53 @@ final class Session {
             packUs: packUs,
             compUs: compUs
         )
+        set.region?.why = why
         set.tiles[0] = (data: payload, keyframe: false)
         pendingSets.append(set)
+    }
+
+    private func updateRegionEstimate(compBytes: Int, blocks: Int) {
+        guard blocks > 0 else { return }
+        let sample = Double(compBytes) / Double(blocks)
+        regionEstBytesPerBlock = LinkBudget.estAlpha * sample
+            + (1 - LinkBudget.estAlpha) * regionEstBytesPerBlock
+    }
+
+    /// Wi-Fi refresh (`docs/specs/05-link-budget.md` §5.3): a video keyframe whose DIRTY covers
+    /// every block, then settles converge the canvas to lossless within the link budget.
+    @discardableResult
+    private func progressiveRefresh(
+        buffer: CVPixelBuffer,
+        surface: IOSurface?,
+        pts: CMTime,
+        scPtsUs: UInt64,
+        capUs: UInt64,
+        encStartUs: UInt64
+    ) -> Bool {
+        guard let gpu = regionGPU, let planner = regionPlanner else { return false }
+        let all = gpu.fullMask()
+        let refreshPts = nextPts(pts).micros
+        let submitted = handleScaledFrame(
+            buffer,
+            pts: pts,
+            scPtsUs: scPtsUs,
+            capUs: capUs,
+            dirty: [],
+            unknownDirty: true,
+            rung: Self.regionVideoRung,
+            cls: 0,
+            explicitDirty: all,
+            explicitPts: refreshPts,
+            forceKeyframe: true
+        )
+        guard submitted else { return false }
+        planner.commit(lossless: regionEmptyMask(), video: all)
+        planner.touch(all, nowUs: Int64(encStartUs))
+        if let surface {
+            gpu.commit(surface, rects: all.mergedRects())
+        }
+        needsRegionRefresh = false
+        return true
     }
 
     /// A whole-canvas refresh REGION: one rect per block row, flags bit 0, exempt from the budget.
@@ -1840,6 +2064,7 @@ final class Session {
         }
         let compUs = hostUptimeMicros() - compStart
         let all = gpu.fullMask()
+        updateRegionEstimate(compBytes: group.compBytes, blocks: regionCount(all))
         appendRegionSet(
             ptsMicros: ptsMicros,
             flags: 0x01,
@@ -1856,7 +2081,8 @@ final class Session {
             capUs: capUs,
             scPtsUs: scPtsUs,
             encStartUs: encStartUs,
-            started: started
+            started: started,
+            why: "refresh"
         )
         planner.commit(lossless: all, video: regionEmptyMask())
         needsRegionRefresh = false
@@ -1872,7 +2098,7 @@ final class Session {
         let started = CACurrentMediaTime()
         let encStartUs = hostUptimeMicros()
         let backlog = client.backlog()
-        if tabletBehind(.region) || pendingSets.count >= 3 || backlog.bytes > 1_500_000 {
+        if tabletBehind(.region) || pendingSets.count >= 3 || backlog.bytes > backlogLimitBytes {
             skippedFrames += 1
             if let telemetry, telemetry.isActive {
                 let reason = tabletBehind(.region) ? "tabletBehind" : (pendingSets.count >= 3 ? "pendingSets" : "backlog")
@@ -1903,16 +2129,27 @@ final class Session {
         if changed.isEmpty { return }
 
         if needsRegionRefresh {
-            let pts = nextPts(frame.pts).micros
-            sendRegionRefresh(
-                surface: surface,
-                ptsMicros: pts,
-                capUs: frame.capUs,
-                scPtsUs: frame.scPtsUs,
-                encStartUs: encStartUs,
-                diffUs: diffUs,
-                started: started
-            )
+            if linkBudgetActive {
+                _ = progressiveRefresh(
+                    buffer: frame.buffer,
+                    surface: surface,
+                    pts: frame.pts,
+                    scPtsUs: frame.scPtsUs,
+                    capUs: frame.capUs,
+                    encStartUs: encStartUs
+                )
+            } else {
+                let pts = nextPts(frame.pts).micros
+                sendRegionRefresh(
+                    surface: surface,
+                    ptsMicros: pts,
+                    capUs: frame.capUs,
+                    scPtsUs: frame.scPtsUs,
+                    encStartUs: encStartUs,
+                    diffUs: diffUs,
+                    started: started
+                )
+            }
             return
         }
 
@@ -1949,7 +2186,7 @@ final class Session {
         }
         if !coldRects.isEmpty { coldGroup = groups[groupIndex] }
 
-        let decision = planner.decide(
+        var decision = planner.decide(
             sticky: split.sticky,
             hotNew: split.hotNew,
             hotNewBytes: hotGroup?.compBytes ?? 0,
@@ -1978,6 +2215,15 @@ final class Session {
                 rawBytes += coldGroup.rawBytes
                 compBytes += coldGroup.compBytes
             }
+            if linkBudgetActive, let bucket = regionBucket, !rects.isEmpty,
+               !bucket.canAfford(compBytes) || compBytes > LinkBudget.maxMessageWifi {
+                // Lossless must never cause a backlog: overflow the whole capture to video.
+                decision.video.formUnion(decision.lossless)
+                decision.lossless = regionEmptyMask()
+                overflowCount += 1
+                overflowBytes += compBytes
+                rects = []
+            }
             if !rects.isEmpty {
                 appendRegionSet(
                     ptsMicros: regionPts,
@@ -1997,6 +2243,7 @@ final class Session {
                     encStartUs: encStartUs,
                     started: started
                 )
+                if linkBudgetActive { regionBucket?.spend(compBytes) }
             }
         }
 
@@ -2043,9 +2290,21 @@ final class Session {
         guard !stopped, regionsActive, let gpu = regionGPU, let planner = regionPlanner,
               let buffer = lastBuffer, let surface = regionSurface(buffer) else { return }
         let started = CACurrentMediaTime()
+        let nowUs = Int64(hostUptimeMicros())
         if needsRegionRefresh {
             guard CACurrentMediaTime() - regionRefreshRequestedAt >= 0.05 else { return }
-            let pts = nextPts(CMTime(value: Int64(hostUptimeMicros()), timescale: 1_000_000)).micros
+            if linkBudgetActive {
+                _ = progressiveRefresh(
+                    buffer: buffer,
+                    surface: surface,
+                    pts: CMTime(value: nowUs, timescale: 1_000_000),
+                    scPtsUs: lastScPtsUs,
+                    capUs: lastCapUs,
+                    encStartUs: hostUptimeMicros()
+                )
+                return
+            }
+            let pts = nextPts(CMTime(value: nowUs, timescale: 1_000_000)).micros
             sendRegionRefresh(
                 surface: surface,
                 ptsMicros: pts,
@@ -2058,18 +2317,60 @@ final class Session {
             return
         }
         if tabletBehind(.region) || pendingSets.count >= 3 { return }
-        let due = planner.settleDue(nowUs: Int64(hostUptimeMicros()))
+        let due = planner.settleDue(nowUs: nowUs)
         guard !due.isEmpty else { return }
-        let rects = due.mergedRects()
+        if linkBudgetActive, let bucket = regionBucket,
+           bucket.tokens < Double(LinkBudget.settleReserve + LinkBudget.minSettleBytes) {
+            return
+        }
+        var dueIndices: [Int] = []
+        due.forEachSetIndex { dueIndices.append($0) }
+        let n: Int
+        if !linkBudgetEnabled {
+            n = dueIndices.count
+        } else if linkBudgetActive, let bucket = regionBucket {
+            n = LinkBudget.settleCount(
+                tokens: bucket.tokens,
+                reserve: LinkBudget.settleReserve,
+                estBytesPerBlock: regionEstBytesPerBlock,
+                transport: .wifi
+            )
+        } else {
+            n = LinkBudget.settleCount(
+                tokens: 0,
+                reserve: 0,
+                estBytesPerBlock: regionEstBytesPerBlock,
+                transport: .usb
+            )
+        }
+        var picked = LinkBudget.settlePick(dueIndices, n)
+        guard !picked.isEmpty else { return }
+        var pickedMask = regionMask(indices: picked)
+        var rects = pickedMask.mergedRects()
         let packStart = hostUptimeMicros()
         let raw = gpu.packAndCommit(surface, rects: rects, alsoCommit: [])
-        let packUs = hostUptimeMicros() - packStart
+        var packUs = hostUptimeMicros() - packStart
         let compStart = hostUptimeMicros()
-        guard let group = compressRegionGroups([rects], raw: raw)?.first else {
+        guard var group = compressRegionGroups([rects], raw: raw)?.first else {
             requestRegionRefresh()
             return
         }
-        let compUs = hostUptimeMicros() - compStart
+        var compUs = hostUptimeMicros() - compStart
+        if linkBudgetActive, group.compBytes > LinkBudget.maxMessageWifi, picked.count > 1 {
+            picked = Array(picked.prefix(max(1, picked.count / 2)))
+            pickedMask = regionMask(indices: picked)
+            rects = pickedMask.mergedRects()
+            let repackStart = hostUptimeMicros()
+            let repackedRaw = gpu.packAndCommit(surface, rects: rects, alsoCommit: [])
+            packUs += hostUptimeMicros() - repackStart
+            let recompStart = hostUptimeMicros()
+            guard let smaller = compressRegionGroups([rects], raw: repackedRaw)?.first else {
+                requestRegionRefresh()
+                return
+            }
+            compUs += hostUptimeMicros() - recompStart
+            group = smaller
+        }
         let pts = nextPts(CMTime(value: Int64(hostUptimeMicros()), timescale: 1_000_000)).micros
         appendRegionSet(
             ptsMicros: pts,
@@ -2078,18 +2379,22 @@ final class Session {
             chunks: group.chunks,
             rawBytes: group.rawBytes,
             compBytes: group.compBytes,
-            blocksL: regionCount(due),
+            blocksL: picked.count,
             blocksV: 0,
-            blocksS: regionCount(due),
+            blocksS: picked.count,
             diffUs: 0,
             packUs: packUs,
             compUs: compUs,
             capUs: lastCapUs,
             scPtsUs: lastScPtsUs,
             encStartUs: hostUptimeMicros(),
-            started: started
+            started: started,
+            why: "settle"
         )
-        planner.commit(lossless: due, video: regionEmptyMask())
+        if linkBudgetActive { regionBucket?.spend(group.compBytes) }
+        settleBlocksSinceLine += picked.count
+        updateRegionEstimate(compBytes: group.compBytes, blocks: picked.count)
+        planner.commit(lossless: pickedMask, video: regionEmptyMask())
         flushReadySets()
     }
 
@@ -2104,7 +2409,7 @@ final class Session {
         if let telemetry, telemetry.isActive {
             let bl = client.backlog()
             telemetry.emitLine(
-                "{\"t\":\"region\",\"pts\":\(ptsMicros),\"capUs\":\(capUs),\"refresh\":\(info.refresh),\"rects\":\(info.rectCount),\"blocksL\":\(info.blocksL),\"blocksV\":\(info.blocksV),\"blocksS\":\(info.blocksS),\"rawBytes\":\(info.rawBytes),\"compBytes\":\(info.compBytes),\"diffUs\":\(info.diffUs),\"packUs\":\(info.packUs),\"compUs\":\(info.compUs),\"codec\":\"\(regionCodec.name)\"}"
+                "{\"t\":\"region\",\"pts\":\(ptsMicros),\"capUs\":\(capUs),\"refresh\":\(info.refresh),\"rects\":\(info.rectCount),\"blocksL\":\(info.blocksL),\"blocksV\":\(info.blocksV),\"blocksS\":\(info.blocksS),\"rawBytes\":\(info.rawBytes),\"compBytes\":\(info.compBytes),\"diffUs\":\(info.diffUs),\"packUs\":\(info.packUs),\"compUs\":\(info.compUs),\"codec\":\"\(regionCodec.name)\",\"why\":\"\(info.why)\"}"
             )
             sendCallback = { sendStartUs, sendDoneUs, wireBytes in
                 telemetry.emitLine(
@@ -2115,6 +2420,7 @@ final class Session {
             sendCallback = nil
         }
         client.send(type: Wire.region, payload: payload, countAsFrame: true, onSendComplete: sendCallback)
+        regionBytesSinceLine += info.compBytes
         let sentAtUs = Int64(hostUptimeMicros())
         unackedSets.append(UnackedSet(
             pts: set.ptsMicros,
@@ -2366,6 +2672,7 @@ final class Session {
             sendCallback = nil
         }
         client.sendFrame(payload, type: Wire.scaledFrame, dirty: dirtyPayload, onSendComplete: sendCallback)
+        recordVideoSent(tile.data.count + dirtyBytes)
         tabletScaledRung = rung
         if tile.keyframe { markScaledKeyframe(at: CACurrentMediaTime()) }
         policy?.onEncoded(rep: .scaled, unit: rung, encodeUs: encodeUs, bytes: Int64(tile.data.count))
@@ -2458,7 +2765,7 @@ final class Session {
             policy?.onSkip(now: Int64(encStartUs))
         }
         let backlog = client.backlog()
-        if backlog.frames > 2 || backlog.bytes > 1_500_000 || untiledInFlight >= 2 {
+        if backlog.frames > 2 || backlog.bytes > backlogLimitBytes || untiledInFlight >= 2 {
             skippedFrames += 1
             if let telemetry, telemetry.isActive {
                 let reason = untiledInFlight >= 2 ? "inFlight" : "backlog"
@@ -2539,7 +2846,7 @@ final class Session {
             policy?.onSkip(now: Int64(encStartUs))
         }
         let backlog = client.backlog()
-        if backlog.frames > 2 || backlog.bytes > 1_500_000 {
+        if backlog.frames > 2 || backlog.bytes > backlogLimitBytes {
             recordDirtyBlocks(dirty, unknown: unknownDirty, now: now)
             skippedFrames += 1
             if let telemetry, telemetry.isActive {
@@ -2923,6 +3230,7 @@ final class Session {
             sendCallback = nil
         }
         client.sendTiles(payloads, dirty: dirtyPayload, onSendComplete: sendCallback)
+        recordVideoSent(bytes + dirtyBytes)
         let encodeUs = Int64(max(0, (CACurrentMediaTime() - set.started) * 1_000_000))
         let sentAtUs = Int64(hostUptimeMicros())
         unackedSets.append(UnackedSet(
@@ -2996,6 +3304,7 @@ final class Session {
             sendCallback = nil
         }
         client.sendFrame(payload, dirty: dirtyPayload, onSendComplete: sendCallback)
+        recordVideoSent(tile.data.count + dirtyBytes)
         let sentAtUs = Int64(hostUptimeMicros())
         unackedSets.append(UnackedSet(
             pts: set.ptsMicros,
@@ -3019,7 +3328,7 @@ final class Session {
     private func sendImmediateKeyframeIfPossible() {
         guard !stopped, hasNativePath, let buffer = lastBuffer, lastPTS.isValid else { return }
         let backlog = client.backlog()
-        if backlog.frames > 2 || backlog.bytes > 1_500_000 {
+        if backlog.frames > 2 || backlog.bytes > backlogLimitBytes {
             scheduleCongestionRetry()
             return
         }
@@ -3117,7 +3426,7 @@ final class Session {
             return
         }
         let backlog = client.backlog()
-        if backlog.frames > 2 || backlog.bytes > 1_500_000 {
+        if backlog.frames > 2 || backlog.bytes > backlogLimitBytes {
             scheduleCongestionRetry()
             return
         }
@@ -3189,7 +3498,7 @@ final class Session {
               rung >= 0, rung < scalers.count, rung < scaledEncoders.count else { return }
         let now = CACurrentMediaTime()
         let backlog = client.backlog()
-        if backlog.frames > 2 || backlog.bytes > 1_500_000
+        if backlog.frames > 2 || backlog.bytes > backlogLimitBytes
             || scaledInFlight >= 2 || pendingSets.count >= 2
             || tabletBehind(.scaled(rung: rung)) {
             scheduleCongestionRetry()
@@ -3364,7 +3673,7 @@ final class Session {
             return
         }
         let backlog = client.backlog()
-        if backlog.frames > 2 || backlog.bytes > 1_500_000 {
+        if backlog.frames > 2 || backlog.bytes > backlogLimitBytes {
             retryIdleRefresh()
             return
         }
@@ -3881,10 +4190,12 @@ final class Session {
         }
 
         let now = DispatchTime.now().uptimeNanoseconds / 1000
-        var ping = Data()
-        var bigEndian = now.bigEndian
-        withUnsafeBytes(of: &bigEndian) { ping.append(contentsOf: $0) }
-        client.send(type: Wire.hostPing, payload: ping)
+        if !linkBudgetActive {
+            var ping = Data()
+            var bigEndian = now.bigEndian
+            withUnsafeBytes(of: &bigEndian) { ping.append(contentsOf: $0) }
+            client.send(type: Wire.hostPing, payload: ping)
+        }
         if let telemetry, telemetry.isActive {
             telemetry.emitLine("{\"t\":\"ping\",\"tsUs\":\(now),\"rttMs\":\(round2(client.latestRttMs))}")
             client.sendTelemetryControl(mode: 2, hostTimeMicros: hostUptimeMicros())

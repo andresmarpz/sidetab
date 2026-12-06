@@ -17,6 +17,8 @@ struct Options {
     var checkRegionVectorsPath: String?
     var checkRegionGPU = false
     var noRegions = false
+    /// Wi-Fi link budget (`docs/specs/05-link-budget.md` §5.5). Off restores the old behaviour.
+    var linkBudget = ProcessInfo.processInfo.environment["SIDETAB_LINK_BUDGET"] != "0"
     var settings = Settings()
 }
 
@@ -979,6 +981,7 @@ final class Engine {
             hostName: hostName,
             serial: options.serial,
             telemetry: telemetry,
+            linkBudgetEnabled: options.linkBudget,
             emit: { [weak self] event in self?.emit(event) },
             onScaleChanged: { [weak self] scale in
                 DispatchQueue.main.async { self?.settings.scale = scale }
@@ -1301,6 +1304,8 @@ private func parseOptions(_ arguments: [String]) -> Options {
         case "--no-regions":
             options.noRegions = true
             options.settings.regions = false
+        case "--no-link-budget":
+            options.linkBudget = false
         default:
             break
         }

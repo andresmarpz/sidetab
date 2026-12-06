@@ -26,6 +26,7 @@ enum RegionVectorCheck {
             try checkBucket(root["bucket"])
             try checkSettle(root["settle"])
             try checkBudget(root["budget"])
+            try checkRung(root["rung"])
             try checkEncoderTargets()
             try checkRate(root["rate"])
             try checkDisplayHz(root["displayHz"])
@@ -599,6 +600,63 @@ enum RegionVectorCheck {
                 if actual != expect { throw Failure(step: "\(label): \(actual) != \(expect)") }
             default:
                 throw Failure(step: "\(label): unknown fn \(fn)")
+            }
+        }
+    }
+
+    private static func checkRung(_ value: Any?) throws {
+        guard let cases = value as? [[String: Any]] else { throw Failure(step: "rung: read") }
+        for (caseIndex, entry) in cases.enumerated() {
+            let label = "rung[\(caseIndex)] \(entry["name"] as? String ?? "")"
+            guard let configObject = entry["config"] as? [String: Any],
+                  let rungCount = int(entry["rungCount"]),
+                  let steps = entry["steps"] as? [[String: Any]],
+                  let rung0Bps = double(configObject["rung0Bps"]),
+                  let rung1Bps = double(configObject["rung1Bps"]),
+                  let skipMax = int(configObject["skipMax"]),
+                  let skipWindowUs = int64(configObject["skipWindowUs"]),
+                  let backlogWindowUs = int64(configObject["backlogWindowUs"]),
+                  let upDwellUs = int64(configObject["upDwellUs"]) else {
+                throw Failure(step: "\(label): config")
+            }
+            var config = RungGovernorConfig()
+            config.rung0Bps = rung0Bps
+            config.rung1Bps = rung1Bps
+            config.skipMax = skipMax
+            config.skipWindowUs = skipWindowUs
+            config.backlogWindowUs = backlogWindowUs
+            config.upDwellUs = upDwellUs
+            let governor = RungGovernor(rungCount: rungCount, config: config)
+            for step in steps {
+                guard let op = step["op"] as? String else { throw Failure(step: "\(label): step op") }
+                switch op {
+                case "skip":
+                    guard let nowUs = int64(step["nowUs"]) else {
+                        throw Failure(step: "\(label): skip fields")
+                    }
+                    governor.onSkip(nowUs: nowUs)
+                case "tick":
+                    guard let nowUs = int64(step["nowUs"]), let targetBps = double(step["targetBps"]),
+                          let blBytes = int(step["blBytes"]), let backlogLimit = int(step["backlogLimit"]),
+                          let expectRung = int(step["expectRung"]) else {
+                        throw Failure(step: "\(label): tick fields")
+                    }
+                    let expectWhy = step["expectWhy"] as? String
+                    let result = governor.tick(
+                        nowUs: nowUs,
+                        targetBps: targetBps,
+                        blBytes: blBytes,
+                        backlogLimit: backlogLimit
+                    )
+                    if result.rung != expectRung {
+                        throw Failure(step: "\(label): rung \(result.rung) != \(expectRung)")
+                    }
+                    if result.why != expectWhy {
+                        throw Failure(step: "\(label): why \(result.why ?? "nil") != \(expectWhy ?? "nil")")
+                    }
+                default:
+                    throw Failure(step: "\(label): unknown op \(op)")
+                }
             }
         }
     }

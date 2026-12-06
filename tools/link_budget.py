@@ -29,6 +29,18 @@ LinkMeter semantics, exactly:
 RegionBucket:
   tokens start at depth; refill(now, rate) adds rate * dt / 1e6, capped at depth;
   spend(bytes) may take tokens negative; can_afford(bytes) is tokens >= bytes.
+
+RungGovernor (spec 05 §5.5, Wi-Fi video rung):
+  Starts at rung 0 (the largest). tick(now, target_bps, bl_bytes, backlog_limit):
+      prune skips older than 500 ms; the link target gives a target rung (0 at >= 20 Mb/s,
+      1 at >= 12 Mb/s, else the last rung);
+      target rung worse than the current one: go to it at once, why "link";
+      more than 10 skips in the window: down one rung, why "skips";
+      bl_bytes above the limit for 500 ms: down one rung, why "backlog";
+      target rung better than the current one with no skips and no backlog: up one rung
+      after a 3 s dwell, why "up".
+  Every rung change clears the skip and backlog state and restarts the dwell.
+  Rung 0 is the largest picture; up means a lower index.
 """
 
 DEFAULT_LINK_METER_CONFIG = {
@@ -54,6 +66,22 @@ BACKLOG_MIN_BYTES = 64 * 1024
 BACKLOG_SECONDS = 0.040
 SETTLE_MAX_BLOCKS_WIFI = 256
 SETTLE_USB_MESSAGE_BYTES = 1_048_576
+
+RUNG0_BPS = 20_000_000.0
+RUNG1_BPS = 12_000_000.0
+SKIP_WINDOW_US = 500_000
+SKIP_MAX = 10
+BACKLOG_WINDOW_US = 500_000
+UP_DWELL_US = 3_000_000
+
+DEFAULT_RUNG_GOVERNOR_CONFIG = {
+    "rung0Bps": RUNG0_BPS,
+    "rung1Bps": RUNG1_BPS,
+    "skipMax": SKIP_MAX,
+    "skipWindowUs": SKIP_WINDOW_US,
+    "backlogWindowUs": BACKLOG_WINDOW_US,
+    "upDwellUs": UP_DWELL_US,
+}
 
 
 def clamp(value, low, high):
@@ -182,3 +210,78 @@ def settle_pick(due, n):
     if n <= 0:
         return []
     return picked[:n]
+
+
+class RungGovernor:
+    def __init__(self, rung_count, now_us=0, config=None):
+        self.config = dict(DEFAULT_RUNG_GOVERNOR_CONFIG)
+        if config:
+            self.config.update(config)
+        self.rung_count = max(1, int(rung_count))
+        self.rung = 0
+        self.skip_us = []
+        self.above_since_us = None
+        self.up_since_us = None
+
+    def set_rung_count(self, rung_count):
+        self.rung_count = max(1, int(rung_count))
+        if self.rung >= self.rung_count:
+            self.rung = self.rung_count - 1
+
+    def target_rung(self, target_bps):
+        if target_bps >= self.config["rung0Bps"]:
+            return 0
+        if target_bps >= self.config["rung1Bps"]:
+            return min(1, self.rung_count - 1)
+        return self.rung_count - 1
+
+    def on_skip(self, now_us):
+        window = self.config["skipWindowUs"]
+        self.skip_us = [t for t in self.skip_us if now_us - t <= window]
+        self.skip_us.append(now_us)
+
+    def _reset(self):
+        self.skip_us = []
+        self.above_since_us = None
+        self.up_since_us = None
+
+    def tick(self, now_us, target_bps, bl_bytes, backlog_limit):
+        """Returns (rung, why); why is None when the rung did not change."""
+        window = self.config["skipWindowUs"]
+        self.skip_us = [t for t in self.skip_us if now_us - t <= window]
+        if bl_bytes > backlog_limit:
+            if self.above_since_us is None:
+                self.above_since_us = now_us
+        else:
+            self.above_since_us = None
+        backlog_down = (self.above_since_us is not None
+                        and now_us - self.above_since_us >= self.config["backlogWindowUs"])
+        target = self.target_rung(target_bps)
+        if target > self.rung:
+            self.rung = target
+            self._reset()
+            return self.rung, "link"
+        if len(self.skip_us) > self.config["skipMax"]:
+            if self.rung < self.rung_count - 1:
+                self.rung += 1
+                self._reset()
+                return self.rung, "skips"
+            self._reset()
+            return self.rung, None
+        if backlog_down:
+            if self.rung < self.rung_count - 1:
+                self.rung += 1
+                self._reset()
+                return self.rung, "backlog"
+            self._reset()
+            return self.rung, None
+        if target < self.rung and not self.skip_us and self.above_since_us is None:
+            if self.up_since_us is None:
+                self.up_since_us = now_us
+            if now_us - self.up_since_us >= self.config["upDwellUs"]:
+                self.rung = max(0, self.rung - 1)
+                self.up_since_us = None
+                return self.rung, "up"
+        else:
+            self.up_since_us = None
+        return self.rung, None

@@ -365,8 +365,13 @@ final class Session {
     private var loggedRegionNativeIgnored = false
     private var regionSettleTimer: DispatchSourceTimer?
     private let regionEncodeQueue = DispatchQueue(label: "com.andresmarpz.sidetab.regions", qos: .userInteractive)
-    /// Video regions go to the largest rung: 10.8 ms decode at s0 vs 8.5 ms at s2.
-    private static let regionVideoRung = 0
+    /// The region video rung: 0 on USB and off Wi-Fi, else the link governor's (`§5.5`).
+    private var regionVideoRung: Int {
+        guard linkBudgetActive, let governor = rungGovernor else { return 0 }
+        return min(governor.rung, max(0, scaledEncoders.count - 1))
+    }
+    /// Picks the region video rung on Wi-Fi. Nil on USB and with the kill switch off.
+    private var rungGovernor: RungGovernor?
     /// Stage 1A never classifies a hot group as video; 1B flips this to 2048.
     private static let regionVideoBytesPerBlock: Int? = nil
     private var timer: DispatchSourceTimer?
@@ -1073,6 +1078,8 @@ final class Session {
             streamMode = selection.mode
             streamFps = selection.fps
         }
+        // The governor may only pick rungs the tablet offered.
+        rungGovernor?.setRungCount(max(1, scaledEncoders.count))
         let streamWidth = streamMode.widthPx
         let streamHeight = streamMode.heightPx
         regionCopyNegotiated = regionsActive && regionCopyAllowed && (hello.regions?.copy ?? 0) >= 1
@@ -1887,6 +1894,7 @@ final class Session {
         let startUs = Int64(hostUptimeMicros())
         let meter = LinkMeter(nowUs: startUs)
         linkMeter = meter
+        rungGovernor = RungGovernor(rungCount: max(1, scaledEncoders.count))
         regionBucket = RegionBucket(depth: LinkBudget.bucketDepthWifi, nowUs: startUs)
         regionRateBps = LinkBudget.regionRate(linkBps: meter.bps, video1sBps: 0)
         let settingsBps = Int((settings.bitrateMbps * 1_000_000).rounded())
@@ -1926,6 +1934,7 @@ final class Session {
         linkTimer = nil
         client.onSendDone = nil
         linkMeter = nil
+        rungGovernor = nil
         regionBucket = nil
         linkBudgetActive = false
         videoBytesWindow.removeAll()
@@ -1955,6 +1964,20 @@ final class Session {
         if nowUs - lastBudgetComputeUs >= 250_000 {
             lastBudgetComputeUs = nowUs
             recomputeBudgets(nowUs: nowUs)
+        }
+        if regionsActive, let governor = rungGovernor {
+            let backlog = client.backlog()
+            let change = governor.tick(
+                nowUs: nowUs,
+                targetBps: Double(videoTargetBps),
+                blBytes: backlog.bytes,
+                backlogLimit: backlogLimitBytes
+            )
+            if let why = change.why {
+                telemetry?.emitLine(
+                    "{\"t\":\"rung\",\"tsUs\":\(nowUs),\"rung\":\(change.rung),\"why\":\"\(why)\"}"
+                )
+            }
         }
         if nowUs - lastLinkLineUs >= 1_000_000 {
             lastLinkLineUs = nowUs
@@ -2211,7 +2234,7 @@ final class Session {
             capUs: capUs,
             dirty: [],
             unknownDirty: true,
-            rung: Self.regionVideoRung,
+            rung: regionVideoRung,
             cls: 0,
             explicitDirty: all,
             explicitPts: refreshPts,
@@ -2592,7 +2615,7 @@ final class Session {
                 capUs: frame.capUs,
                 dirty: frame.dirty,
                 unknownDirty: frame.unknownDirty,
-                rung: Self.regionVideoRung,
+                rung: regionVideoRung,
                 cls: 0,
                 explicitDirty: decision.video,
                 explicitPts: regionPts + 1
@@ -3018,6 +3041,9 @@ final class Session {
 
     private func skipScaled(reason: String, backlog: (frames: Int, bytes: Int), encStartUs: UInt64, rung: Int) {
         skippedFrames += 1
+        if regionsActive, (reason == "tabletBehind" || reason == "backlog") {
+            rungGovernor?.onSkip(nowUs: Int64(encStartUs))
+        }
         deferScaled(rung: rung)
         guard let telemetry, telemetry.isActive else { return }
         telemetry.emitLine(

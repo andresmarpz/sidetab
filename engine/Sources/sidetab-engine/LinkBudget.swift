@@ -142,6 +142,102 @@ enum LinkTransport {
     case wifi
 }
 
+/// Picks the Wi-Fi video rung (`docs/specs/05-link-budget.md` §5.5). Pure: time and samples come
+/// in, nothing touches a socket. Rung 0 is the largest picture; a down step raises the index.
+struct RungGovernorConfig {
+    var rung0Bps: Double = 20_000_000
+    var rung1Bps: Double = 12_000_000
+    var skipMax: Int = 10
+    var skipWindowUs: Int64 = 500_000
+    var backlogWindowUs: Int64 = 500_000
+    var upDwellUs: Int64 = 3_000_000
+}
+
+final class RungGovernor {
+    let config: RungGovernorConfig
+    private(set) var rungCount: Int
+    private(set) var rung = 0
+    private var skipUs: [Int64] = []
+    private var aboveSinceUs: Int64?
+    private var upSinceUs: Int64?
+
+    init(rungCount: Int, config: RungGovernorConfig = RungGovernorConfig()) {
+        self.config = config
+        self.rungCount = max(1, rungCount)
+    }
+
+    func setRungCount(_ count: Int) {
+        rungCount = max(1, count)
+        if rung >= rungCount { rung = rungCount - 1 }
+    }
+
+    func targetRung(targetBps: Double) -> Int {
+        if targetBps >= config.rung0Bps { return 0 }
+        // A one-rung ladder has no rung 1: the last rung is the floor of every band.
+        if targetBps >= config.rung1Bps { return min(1, rungCount - 1) }
+        return rungCount - 1
+    }
+
+    func onSkip(nowUs: Int64) {
+        skipUs.removeAll { nowUs - $0 > config.skipWindowUs }
+        skipUs.append(nowUs)
+    }
+
+    /// Returns the rung and why it changed; `why` is nil when the rung held.
+    @discardableResult
+    func tick(nowUs: Int64, targetBps: Double, blBytes: Int, backlogLimit: Int) -> (rung: Int, why: String?) {
+        skipUs.removeAll { nowUs - $0 > config.skipWindowUs }
+        if blBytes > backlogLimit {
+            if aboveSinceUs == nil { aboveSinceUs = nowUs }
+        } else {
+            aboveSinceUs = nil
+        }
+        let backlogDown = aboveSinceUs.map { nowUs - $0 >= config.backlogWindowUs } ?? false
+        let target = targetRung(targetBps: targetBps)
+        if target > rung {
+            rung = target
+            reset()
+            return (rung, "link")
+        }
+        if skipUs.count > config.skipMax {
+            if rung < rungCount - 1 {
+                rung += 1
+                reset()
+                return (rung, "skips")
+            }
+            reset()
+            return (rung, nil)
+        }
+        if backlogDown {
+            if rung < rungCount - 1 {
+                rung += 1
+                reset()
+                return (rung, "backlog")
+            }
+            reset()
+            return (rung, nil)
+        }
+        if target < rung, skipUs.isEmpty, aboveSinceUs == nil {
+            let since = upSinceUs ?? nowUs
+            upSinceUs = since
+            if nowUs - since >= config.upDwellUs {
+                rung = max(0, rung - 1)
+                upSinceUs = nil
+                return (rung, "up")
+            }
+        } else {
+            upSinceUs = nil
+        }
+        return (rung, nil)
+    }
+
+    private func reset() {
+        skipUs.removeAll()
+        aboveSinceUs = nil
+        upSinceUs = nil
+    }
+}
+
 enum LinkBudget {
     static let regionMinRateBps: Double = 500_000
     static let videoMinTargetBps: Double = 6_000_000

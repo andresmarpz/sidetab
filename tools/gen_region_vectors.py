@@ -28,6 +28,8 @@ Sections:
                 (tools/region_copy.py is the reference).
   rate          step sequences for RateGovernor (tools/region_planner.py is the reference).
   displayHz     rows of the §3 enable condition, with the display rate it produces.
+  linkMeter / bucket / settle / budget / rung
+                the Wi-Fi link budget (`tools/link_budget.py` is the reference).
 
 Requires the `zstd` CLI (brew install zstd) to generate; --check needs it too.
 """
@@ -1061,6 +1063,121 @@ def display_hz_vectors():
     ]
 
 
+def rung_config(**over):
+    config = dict(lb.DEFAULT_RUNG_GOVERNOR_CONFIG)
+    config.update(over)
+    return config
+
+
+def rung_case(name, rung_count, script, check=None, config=None):
+    governor = lb.RungGovernor(rung_count, config=config)
+    steps = []
+    for op in script:
+        step = dict(op)
+        kind = op["op"]
+        if kind == "skip":
+            governor.on_skip(op["nowUs"])
+        elif kind == "tick":
+            rung, why = governor.tick(op["nowUs"], op["targetBps"], op["blBytes"],
+                                      op["backlogLimit"])
+            step["expectRung"] = rung
+            step["expectWhy"] = why
+        else:
+            raise ValueError(kind)
+        steps.append(step)
+    if check:
+        check(steps)
+    return {"name": name, "rungCount": rung_count, "config": config or rung_config(),
+            "steps": steps}
+
+
+def rung_skip(now):
+    return {"op": "skip", "nowUs": now}
+
+
+def rung_tick(now, target_bps, bl_bytes=0, backlog_limit=100_000):
+    return {"op": "tick", "nowUs": now, "targetBps": float(target_bps),
+            "blBytes": bl_bytes, "backlogLimit": backlog_limit}
+
+
+def rung_vectors():
+    cases = []
+    Mbps = 1_000_000
+
+    def expect(rungs, whys):
+        def check(steps):
+            ticks = [s for s in steps if s["op"] == "tick"]
+            assert [s["expectRung"] for s in ticks] == rungs, ticks
+            assert [s["expectWhy"] for s in ticks] == whys, ticks
+        return check
+
+    # Target edges: 20 Mb/s is rung 0, 12 Mb/s is rung 1, one bit under each maps a rung worse.
+    script = [rung_tick(0, 12 * Mbps - 1), rung_tick(25_000, 12 * Mbps),
+              rung_tick(3_025_000, 12 * Mbps), rung_tick(3_050_000, 20 * Mbps - 1),
+              rung_tick(3_075_000, 20 * Mbps), rung_tick(6_050_000, 20 * Mbps),
+              rung_tick(6_075_000, 20 * Mbps)]
+    cases.append(rung_case("target rung at the 12 and 20 Mb/s edges", 3, script,
+                           expect([2, 2, 1, 1, 1, 1, 0],
+                                  ["link", None, "up", None, None, None, "up"])))
+
+    # 10 skips in the window keep the rung; the 11th moves it down at once.
+    script = [rung_tick(0, 30 * Mbps)]
+    script += [rung_skip(i * 20_000) for i in range(1, 11)]
+    script += [rung_tick(250_000, 30 * Mbps), rung_skip(275_000), rung_tick(300_000, 30 * Mbps)]
+    cases.append(rung_case("immediate downshift on the 11th skip", 3, script,
+                           expect([0, 0, 1], [None, None, "skips"])))
+
+    # Backlog above the limit for 500 ms moves a rung down; below the limit clears it.
+    script = [rung_tick(0, 30 * Mbps, 200_000), rung_tick(499_999, 30 * Mbps, 200_000),
+              rung_tick(500_000, 30 * Mbps, 200_000), rung_tick(525_000, 30 * Mbps, 50_000)]
+    cases.append(rung_case("downshift on a sustained backlog", 3, script,
+                           expect([0, 0, 1, 1], [None, None, "backlog", None])))
+
+    # Down fast, up slow: one rung at exactly 3 s, and one rung per dwell.
+    script = [rung_tick(0, 10 * Mbps), rung_tick(25_000, 30 * Mbps),
+              rung_tick(3_024_999, 30 * Mbps), rung_tick(3_025_000, 30 * Mbps),
+              rung_tick(3_050_000, 30 * Mbps), rung_tick(6_050_000, 30 * Mbps)]
+    cases.append(rung_case("upshift after exactly 3 s, one rung per dwell", 3, script,
+                           expect([2, 2, 2, 1, 1, 0],
+                                  ["link", None, None, "up", None, "up"])))
+
+    # A skip during the wait restarts it: the original 3 s deadline no longer holds.
+    script = [rung_tick(0, 10 * Mbps), rung_tick(25_000, 30 * Mbps), rung_skip(2_000_000),
+              rung_tick(2_025_000, 30 * Mbps), rung_tick(2_525_000, 30 * Mbps),
+              rung_tick(3_024_999, 30 * Mbps), rung_tick(5_525_000, 30 * Mbps)]
+    cases.append(rung_case("a skip during the wait restarts it", 3, script,
+                           expect([2, 2, 2, 2, 2, 1],
+                                  ["link", None, None, None, None, "up"])))
+
+    # Down one rung at a time when the target has not moved: a middle rung takes one hit.
+    script = [rung_tick(0, 10 * Mbps), rung_tick(25_000, 15 * Mbps),
+              rung_tick(3_025_000, 15 * Mbps)]
+    script += [rung_skip(3_050_000 + i * 20_000) for i in range(11)]
+    script += [rung_tick(3_300_000, 15 * Mbps)]
+    cases.append(rung_case("skips step down one rung when the target does not move", 3, script,
+                           expect([2, 2, 1, 2], ["link", None, "up", "skips"])))
+
+    # One rung: nothing moves, and skips or backlog at the bottom consume themselves.
+    script = [rung_tick(0, 10 * Mbps)]
+    script += [rung_skip(20_000 + i * 20_000) for i in range(11)]
+    script += [rung_tick(250_000, 10 * Mbps), rung_tick(800_000, 10 * Mbps, 200_000),
+               rung_tick(1_300_000, 10 * Mbps, 200_000), rung_tick(4_300_000, 30 * Mbps)]
+    cases.append(rung_case("a one-rung ladder stays at rung 0", 1, script,
+                           expect([0, 0, 0, 0, 0], [None] * 5)))
+
+    # One rung and a 12-20 Mb/s target: rung 1 does not exist, so nothing moves or logs.
+    script = [rung_tick(0, 15 * Mbps), rung_tick(25_000, 15 * Mbps), rung_tick(3_025_000, 30 * Mbps)]
+    cases.append(rung_case("a one-rung ladder ignores the rung 1 band", 1, script,
+                           expect([0, 0, 0], [None] * 3)))
+
+    # Two rungs: everything below 20 Mb/s maps to the last rung, 1.
+    script = [rung_tick(0, 5 * Mbps), rung_tick(25_000, 15 * Mbps),
+              rung_tick(50_000, 30 * Mbps), rung_tick(3_050_000, 30 * Mbps)]
+    cases.append(rung_case("a two-rung ladder maps both lower bands to rung 1", 2, script,
+                           expect([1, 1, 1, 0], ["link", None, None, "up"])))
+    return cases
+
+
 def generate():
     return {
         "version": 1,
@@ -1086,6 +1203,7 @@ def generate():
         "budget": budget_vectors(),
         "rate": rate_vectors(),
         "displayHz": display_hz_vectors(),
+        "rung": rung_vectors(),
     }
 
 

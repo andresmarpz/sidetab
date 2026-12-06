@@ -181,9 +181,26 @@ Settles respect `tabletBehind(.region)` and `pendingSets.count >= 3` as today, a
 keyframe. Called from §4 on Wi-Fi when the target changes. A configure that changes
 `bitrateMbps` resets the target to `min(settings, current target)`.
 
-### 5.5 Settings and kill switch
+### 5.5 Video rung on Wi-Fi (Neon blocker 2)
 
-- Env `SIDETAB_LINK_BUDGET=0` and `--no-link-budget` turn §3–§5.4 off (today's behaviour,
+Today the region video path always uses rung 0 (`Session.regionVideoRung = 0`, 1632×1088),
+with `MotionPolicy` off. On Wi-Fi that pins video at s0 whatever the link does (Neon: `scroll`
+39.5 Mbps at s0, 46.8 uFPS). New, Wi-Fi only (USB keeps rung 0):
+
+- `regionRung` starts at 0. Target from the link: rung 0 if `videoTargetBps ≥ 20 Mb/s`,
+  rung 1 if `≥ 12 Mb/s`, else the last rung (s2).
+- **Down** at once (to the target, or one rung if the target did not change) when, over the
+  last 500 ms, `tabletBehind` + `backlog` skips of video exceed 10, or `blBytes` stayed above
+  `backlogLimit`.
+- **Up** one rung only after 3 s with the target above the current rung and no skip of
+  those kinds.
+- A rung change is one IDR (~35 ms, no decoder reconfigure; hybrid B2 note 4). Log
+  `{"t":"rung","tsUs":…,"rung":r,"why":"link"|"skips"|"backlog"|"up"}`.
+- Pure `RungGovernor` (Python reference + `rung[]` vectors, Swift), same pattern as §3.
+
+### 5.6 Settings and kill switch
+
+- Env `SIDETAB_LINK_BUDGET=0` and `--no-link-budget` turn §3–§5.5 off (today's behaviour,
   except `exclusive`). Default on for Wi-Fi after the bench; ship it on, since the Wi-Fi
   numbers today are a regression against regions-off.
 - No app setting.

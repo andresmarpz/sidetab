@@ -1259,7 +1259,7 @@ final class Session {
         }
         if let plan = hybridPlan {
             let rungs = scaledEncoders.indices.map { "\(plan.rungs[$0].widthPx)x\(plan.rungs[$0].heightPx)" }
-            log("hybrid: canvas \(plan.canvasWidth)x\(plan.canvasHeight), native \(hasNative ? (tiled ? "tiles" : "frame") : "none"), rungs \(rungs.joined(separator: " "))\(regionsActive ? ", regions \(regionCodec.name)" : "")")
+            log("hybrid: canvas \(plan.canvasWidth)x\(plan.canvasHeight), native \(hasNative ? (tiled ? "tiles" : "frame") : "none"), rungs \(rungs.joined(separator: " "))\(regionsActive ? ", regions \(regionCodec.name)\(regionCopyActive ? " copy" : "")" : "")")
         }
     }
 
@@ -1900,6 +1900,8 @@ final class Session {
         )
         planner.commit(lossless: all, video: regionEmptyMask())
         needsRegionRefresh = false
+        // A refresh re-sends every block, so no shift from before it can be trusted (§9.6).
+        lastShift = nil
         flushReadySets()
     }
 

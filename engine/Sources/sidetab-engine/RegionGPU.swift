@@ -449,7 +449,7 @@ final class RegionGPU {
             height: height,
             mipmapped: false
         )
-        descriptor.usage = [.shaderRead, .renderTarget]
+        descriptor.usage = [.shaderRead]
         descriptor.storageMode = .private
         scratch = device.makeTexture(descriptor: descriptor)
         return scratch

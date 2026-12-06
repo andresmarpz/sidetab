@@ -156,6 +156,17 @@ enum RegionCopyCheck {
         guard copied == frames.count else {
             throw Failure(step: "case 6: only \(copied) of \(frames.count) frames carried a copy")
         }
+        // The video-owned block row must appear in no copy, as source or destination.
+        let videoTop = 2 * RegionWire.blockSize
+        let videoBottom = videoTop + RegionWire.blockSize
+        for frame in frames {
+            for copy in frame.copyRects {
+                guard copy.dy + copy.h <= videoTop || copy.dy >= videoBottom,
+                      copy.sy + copy.h <= videoTop || copy.sy >= videoBottom else {
+                    throw Failure(step: "case 6: copy \(copy) touches the video-owned block row")
+                }
+            }
+        }
     }
 
     // MARK: - Content
@@ -223,12 +234,11 @@ enum RegionCopyCheck {
     /// Background with a faint 8 px tint that varies with x and y: a shift by any amount changes
     /// every row, like the antialiasing and gradients of a real screen, and it still compresses.
     static func pageBackground(_ width: Int, _ height: Int, light: Bool) -> [UInt32] {
-        let base: UInt32 = light ? 0xFF0E : 0xFF0C
+        let base: UInt32 = light ? 0xFF0E_1216 : 0xFF0C_0E12
         var page = [UInt32](repeating: 0, count: width * height)
         for y in 0..<height {
             for x in 0..<width {
-                let tint = UInt32((x / 8 + y) % 5)
-                page[y * width + x] = (base << 24) | 0x00_0C11_16 | tint
+                page[y * width + x] = base | UInt32((x / 8 + y) % 5)
             }
         }
         return page
@@ -261,6 +271,7 @@ enum RegionCopyCheck {
             var compUs: UInt64 = 0
             var verifies = 0
             var shift: (dx: Int, dy: Int)?
+            var copyRects: [RegionCopy] = []
         }
 
         let gpu: RegionGPU
@@ -271,7 +282,6 @@ enum RegionCopyCheck {
         private let bytesPerRow: Int
         private var tablet: [UInt8]
         private var lastShift: RegionCopyDetect.Previous?
-        private var snapshot: [UInt32]?
         var caseTitle = "region copy"
         private let backdrop: [UInt32]
         private let windowContent: [UInt32]
@@ -417,9 +427,6 @@ enum RegionCopyCheck {
             }
             planner.commit(lossless: all, video: emptyMask())
             lastShift = nil
-            snapshot = (0..<(RegionCopyCheck.width * RegionCopyCheck.height)).map {
-                pixels[($0 / RegionCopyCheck.width) * bytesPerRow + $0 % RegionCopyCheck.width]
-            }
         }
 
         func process(nowUs: Int64) throws -> Stats {
@@ -541,6 +548,7 @@ enum RegionCopyCheck {
 
             stats.copies = copies.count
             stats.copyPixels = copies.reduce(0) { $0 + $1.pixelCount }
+            stats.copyRects = copies
             let payload = RegionWire.payload(
                 ptsMicros: 1,
                 flags: copies.isEmpty ? 0 : 0x02,
@@ -551,9 +559,6 @@ enum RegionCopyCheck {
             )
             stats.bytes = payload.count
             try verify()
-            snapshot = (0..<(RegionCopyCheck.width * RegionCopyCheck.height)).map {
-                pixels[($0 / RegionCopyCheck.width) * bytesPerRow + $0 % RegionCopyCheck.width]
-            }
             return stats
         }
 

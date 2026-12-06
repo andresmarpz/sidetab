@@ -1,0 +1,438 @@
+/// Dynamic hybrid motion policy (spec section 5), a literal port of `tools/hybrid_policy.py`.
+/// Times are integer microseconds on the host monotonic clock; predictions use Double and
+/// every comparison rounds to microseconds first.
+enum Transport: String {
+    case usb
+    case wifi
+}
+
+enum Rep: String {
+    case native = "n"
+    case scaled = "s"
+}
+
+struct PolicyDecision {
+    let rep: Rep
+    let rung: Int?
+    let reason: String
+}
+
+private func rnd(_ x: Double) -> Int64 {
+    Int64((x + 0.5).rounded(.down))
+}
+
+enum PolicyConstants {
+    static let alpha = 0.2
+    static let restGap: Int64 = 250_000
+    static let holdUpNative: Int64 = 300_000
+    static let minDwellRung: Int64 = 3_000_000
+    static let holdUpRung: Int64 = 2_000_000
+    static let downGap: Int64 = 250_000
+    static let probeFrames = 30
+    static let probeSkip = 5
+    static let probeMaxArea = 0.5
+    static let skipWindow: Int64 = 1_000_000
+    static let skipMax = 3
+    static let backlogBad: Int64 = 262_144
+    static let backlogBadUs: Int64 = 200_000
+    static let areaF = [0.45, 0.65, 0.85, 1.0]
+
+    /// The frame-derived and transport-dependent values, filled in per instance.
+    struct Frame {
+        let fps: Int
+        let transport: Transport
+        let frame: Int64
+        let tabMax: Int64
+        let tabUp: Int64
+        let encMax: Int64
+        let latMax: Int64
+        let probeInterval: Int64
+        let wirePrior: Double
+        let usPerByte: Double
+
+        init(fps: Int, transport: Transport) {
+            let frame = 1_000_000.0 / Double(fps)
+            self.fps = fps
+            self.transport = transport
+            self.frame = rnd(frame)
+            self.tabMax = rnd(0.80 * frame)
+            self.tabUp = rnd(0.65 * frame)
+            self.encMax = rnd(0.80 * frame)
+            self.latMax = transport == .usb ? 30_000 : 42_000
+            self.probeInterval = transport == .usb ? 10_000_000 : 30_000_000
+            self.wirePrior = transport == .usb ? 1_500.0 : 5_000.0
+            self.usPerByte = transport == .usb ? 0.028 : 0.091
+        }
+    }
+}
+
+final class MotionPolicy {
+    private struct Cell {
+        var value: Double
+        var samples: Int
+    }
+
+    private struct CellKey: Hashable {
+        let unit: Int
+        let cls: Int?
+    }
+
+    private let c: PolicyConstants.Frame
+    private let hasNative: Bool
+    private let nativeTiles: Int
+    private let nativeTileMp: Double
+    private let nativeUntiledMp: Double
+    private let rungMps: [Double]
+    private let n: Int
+    private let tiled: Bool
+
+    private var rep: Rep
+    private var k = 0
+    private var started = false
+    private var lastFrameAt: Int64?
+    private var upNativeSince: Int64?
+    private var upRungSince: Int64?
+    private var rungChangedAt: Int64?
+    private var lastProbeAt: Int64?
+    private var probeLeft = 0
+    private var probeAcks = 0
+    private var probeSamplesBad = false
+
+    private var skips: [Int64] = []
+    private var backlogBadSince: Int64?
+    private var wireBase: Double
+
+    private var tabN: [CellKey: Cell] = [:]
+    private var tabS: [CellKey: Cell] = [:]
+    private var encN: [CellKey: Cell] = [:]
+    private var encS: [CellKey: Cell] = [:]
+    private var bytesN: [CellKey: Cell] = [:]
+    private var bytesS: [CellKey: Cell] = [:]
+
+    init(
+        fps: Int,
+        transport: Transport,
+        hasNative: Bool,
+        nativeTiles: Int,
+        nativeTileMp: Double,
+        nativeUntiledMp: Double,
+        rungMps: [Double]
+    ) {
+        let constants = PolicyConstants.Frame(fps: fps, transport: transport)
+        self.c = constants
+        self.hasNative = hasNative
+        self.nativeTiles = nativeTiles
+        self.nativeTileMp = nativeTileMp
+        self.nativeUntiledMp = nativeUntiledMp
+        self.rungMps = rungMps
+        self.n = rungMps.count
+        self.tiled = hasNative && nativeTiles > 1
+        self.rep = hasNative ? .native : .scaled
+        self.wireBase = constants.wirePrior
+    }
+
+    static func areaClass(_ a: Double) -> Int {
+        if a < 0.10 { return 0 }
+        if a < 0.25 { return 1 }
+        if a < 0.50 { return 2 }
+        return 3
+    }
+
+    // MARK: - EWMA tables
+
+    private func record(_ table: inout [CellKey: Cell], key: CellKey, _ x: Double) {
+        if var cell = table[key] {
+            cell.value = cell.value + PolicyConstants.alpha * (x - cell.value)
+            cell.samples += 1
+            table[key] = cell
+        } else {
+            table[key] = Cell(value: x, samples: 1)
+        }
+    }
+
+    private func tabPrior(_ rep: Rep, unit: Int, cls c: Int) -> Double {
+        let f = PolicyConstants.areaF[c]
+        if rep == .native {
+            if tiled { return 10_000.0 * Double(unit) * f }
+            return 6_500.0 * nativeUntiledMp * f
+        }
+        return 6_500.0 * rungMps[unit] * f
+    }
+
+    private func encPrior(_ rep: Rep, unit: Int) -> Double {
+        if rep == .native {
+            if tiled { return 4_000.0 * Double(unit) }
+            return 7_300.0 * nativeUntiledMp
+        }
+        return 7_300.0 * rungMps[unit] + 1_500.0
+    }
+
+    private func bytesPrior(_ rep: Rep, unit: Int, cls c: Int) -> Double {
+        let f = PolicyConstants.areaF[c]
+        if rep == .native {
+            if tiled { return 10_000.0 * Double(unit) * f }
+            return 25_000.0 * nativeUntiledMp * f
+        }
+        return 25_000.0 * rungMps[unit] * f
+    }
+
+    /// A scaled cell: its own value, else the nearest measured rung, else the prior.
+    private func scaled(_ table: [CellKey: Cell], unit: Int, cls: Int?, prior: Double) -> Double {
+        let key = CellKey(unit: unit, cls: cls)
+        if let cell = table[key], cell.samples >= 3 {
+            return cell.value
+        }
+        var donor: Int?
+        var donorDistance: Double?
+        for j in 0..<n where j != unit {
+            let jcell = table[CellKey(unit: j, cls: cls)]
+            guard let jcell, jcell.samples >= 3 else { continue }
+            let distance = abs(rungMps[j] - rungMps[unit])
+            if let best = donorDistance, distance >= best { continue }
+            donor = j
+            donorDistance = distance
+        }
+        guard let donor, let cell = table[CellKey(unit: donor, cls: cls)] else {
+            return prior
+        }
+        return cell.value * rungMps[unit] / rungMps[donor]
+    }
+
+    private func predTab(_ rep: Rep, unit: Int, cls c: Int) -> Double {
+        if rep == .native {
+            if let cell = tabN[CellKey(unit: unit, cls: c)], cell.samples >= 3 {
+                return cell.value
+            }
+            return tabPrior(.native, unit: unit, cls: c)
+        }
+        return scaled(tabS, unit: unit, cls: c, prior: tabPrior(.scaled, unit: unit, cls: c))
+    }
+
+    private func predEnc(_ rep: Rep, unit: Int) -> Double {
+        if rep == .native {
+            if let cell = encN[CellKey(unit: unit, cls: nil)], cell.samples >= 3 {
+                return cell.value
+            }
+            return encPrior(.native, unit: unit)
+        }
+        return scaled(encS, unit: unit, cls: nil, prior: encPrior(.scaled, unit: unit))
+    }
+
+    private func predBytes(_ rep: Rep, unit: Int, cls c: Int) -> Double {
+        if rep == .native {
+            if let cell = bytesN[CellKey(unit: unit, cls: c)], cell.samples >= 3 {
+                return cell.value
+            }
+            return bytesPrior(.native, unit: unit, cls: c)
+        }
+        return scaled(bytesS, unit: unit, cls: c, prior: bytesPrior(.scaled, unit: unit, cls: c))
+    }
+
+    private func predLat(_ rep: Rep, unit: Int, cls c: Int) -> Double {
+        predEnc(rep, unit: unit) + wireBase
+            + predBytes(rep, unit: unit, cls: c) * self.c.usPerByte
+            + predTab(rep, unit: unit, cls: c)
+    }
+
+    private func allowed(_ rep: Rep, unit: Int, cls c: Int) -> Bool {
+        rnd(predTab(rep, unit: unit, cls: c)) <= self.c.tabMax
+            && rnd(predEnc(rep, unit: unit)) <= self.c.encMax
+            && rnd(predLat(rep, unit: unit, cls: c)) <= self.c.latMax
+    }
+
+    private func allowedUp(_ rep: Rep, unit: Int, cls c: Int) -> Bool {
+        rnd(predTab(rep, unit: unit, cls: c)) <= self.c.tabUp
+            && rnd(predEnc(rep, unit: unit)) <= self.c.encMax
+            && rnd(predLat(rep, unit: unit, cls: c)) <= self.c.latMax - 3_000
+    }
+
+    // MARK: - Pressure
+
+    private func pressure(_ now: Int64) -> Bool {
+        skips = skips.filter { now - $0 < PolicyConstants.skipWindow }
+        if skips.count >= PolicyConstants.skipMax {
+            return true
+        }
+        if let since = backlogBadSince, now - since >= PolicyConstants.backlogBadUs {
+            return true
+        }
+        return false
+    }
+
+    private func clearPressure() {
+        skips = []
+        backlogBadSince = nil
+    }
+
+    // MARK: - Events
+
+    func decide(now: Int64, p: Int, a: Double, unknown: Bool) -> PolicyDecision {
+        let c = unknown ? 3 : MotionPolicy.areaClass(a)
+        var p = p
+        if unknown {
+            p = nativeTiles
+        }
+        if lastProbeAt == nil {
+            lastProbeAt = now
+        }
+
+        if hasNative, let last = lastFrameAt, now - last >= PolicyConstants.restGap {
+            if rep != .native {
+                rep = .native
+                clearPressure()
+            }
+            upNativeSince = nil
+            probeLeft = 0
+        }
+        lastFrameAt = now
+
+        if !hasNative && !started {
+            started = true
+            rep = .scaled
+            k = 0
+            rungChangedAt = now
+            return PolicyDecision(rep: .scaled, rung: 0, reason: "onset")
+        }
+
+        if probeLeft > 0 {
+            probeLeft -= 1
+            if probeSamplesBad {
+                probeLeft = 0
+                rep = .scaled
+                return PolicyDecision(rep: .scaled, rung: k, reason: "probeFailed")
+            }
+            if probeLeft == 0 {
+                if allowed(.native, unit: p, cls: c) {
+                    rep = .native
+                    clearPressure()
+                    return PolicyDecision(rep: .native, rung: nil, reason: "probeOk")
+                }
+                rep = .scaled
+                return PolicyDecision(rep: .scaled, rung: k, reason: "probeEnd")
+            }
+            return PolicyDecision(rep: .native, rung: nil, reason: "probe")
+        }
+
+        if rep == .native {
+            let pressure = pressure(now)
+            if allowed(.native, unit: p, cls: c) && !pressure {
+                return PolicyDecision(rep: .native, rung: nil, reason: "fits")
+            }
+            var rung = n - 1
+            for r in 0..<n where allowed(.scaled, unit: r, cls: c) {
+                rung = r
+                break
+            }
+            rep = .scaled
+            k = rung
+            rungChangedAt = now
+            upNativeSince = nil
+            upRungSince = nil
+            clearPressure()
+            return PolicyDecision(rep: .scaled, rung: k, reason: "onset")
+        }
+
+        let pressure = pressure(now)
+        let measured: Double
+        if let cell = tabS[CellKey(unit: k, cls: c)], cell.samples >= 3 {
+            measured = cell.value
+        } else {
+            measured = predTab(.scaled, unit: k, cls: c)
+        }
+        if (pressure || rnd(measured) > self.c.tabMax
+            || rnd(predEnc(.scaled, unit: k)) > self.c.encMax)
+            && k < n - 1
+            && now - (rungChangedAt ?? 0) >= PolicyConstants.downGap {
+            k += 1
+            rungChangedAt = now
+            upNativeSince = nil
+            upRungSince = nil
+            clearPressure()
+            return PolicyDecision(rep: .scaled, rung: k, reason: "down")
+        }
+
+        if hasNative && allowedUp(.native, unit: p, cls: c) {
+            if upNativeSince == nil {
+                upNativeSince = now
+            }
+            if now - (upNativeSince ?? now) >= PolicyConstants.holdUpNative {
+                rep = .native
+                clearPressure()
+                return PolicyDecision(rep: .native, rung: nil, reason: "motionEnded")
+            }
+        } else {
+            upNativeSince = nil
+        }
+
+        if k > 0 && allowedUp(.scaled, unit: k - 1, cls: c)
+            && now - (rungChangedAt ?? 0) >= PolicyConstants.minDwellRung {
+            if upRungSince == nil {
+                upRungSince = now
+            }
+            if now - (upRungSince ?? now) >= PolicyConstants.holdUpRung {
+                k -= 1
+                rungChangedAt = now
+                upRungSince = nil
+                clearPressure()
+                return PolicyDecision(rep: .scaled, rung: k, reason: "up")
+            }
+        } else {
+            upRungSince = nil
+        }
+
+        if hasNative && a < PolicyConstants.probeMaxArea
+            && now - (lastProbeAt ?? 0) >= self.c.probeInterval
+            && Double(rnd(predTab(.native, unit: p, cls: c))) <= 1.3 * Double(self.c.tabMax) {
+            lastProbeAt = now
+            probeLeft = PolicyConstants.probeFrames
+            probeAcks = 0
+            probeSamplesBad = false
+            return PolicyDecision(rep: .native, rung: nil, reason: "probe")
+        }
+        return PolicyDecision(rep: .scaled, rung: k, reason: "hold")
+    }
+
+    func onEncoded(rep: Rep, unit: Int, encodeUs: Int64, bytes _: Int64) {
+        let key = CellKey(unit: unit, cls: nil)
+        if rep == .native {
+            record(&encN, key: key, Double(encodeUs))
+        } else {
+            record(&encS, key: key, Double(encodeUs))
+        }
+    }
+
+    func onAck(now: Int64, rep: Rep, unit: Int, cls: Int, tabletUs: Int64, turnaroundUs: Int64, bytes: Int64) {
+        let key = CellKey(unit: unit, cls: cls)
+        if rep == .native {
+            record(&tabN, key: key, Double(tabletUs))
+            record(&bytesN, key: key, Double(bytes))
+        } else {
+            record(&tabS, key: key, Double(tabletUs))
+            record(&bytesS, key: key, Double(bytes))
+        }
+        let wireUs = max(0, turnaroundUs - tabletUs)
+        let target = Double(wireUs) - Double(bytes) * self.c.usPerByte
+        wireBase = max(0.0, wireBase + PolicyConstants.alpha * (target - wireBase))
+        if probeLeft > 0 && rep == .native {
+            probeAcks += 1
+            if probeAcks > PolicyConstants.probeSkip
+                && (tabletUs > self.c.tabMax || turnaroundUs > self.c.latMax) {
+                probeSamplesBad = true
+            }
+        }
+    }
+
+    func onSkip(now: Int64) {
+        skips.append(now)
+    }
+
+    func onBacklog(now: Int64, bytes: Int64) {
+        if bytes > PolicyConstants.backlogBad {
+            if backlogBadSince == nil {
+                backlogBadSince = now
+            }
+        } else {
+            backlogBadSince = nil
+        }
+    }
+}

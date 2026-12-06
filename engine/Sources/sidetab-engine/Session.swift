@@ -2307,7 +2307,13 @@ final class Session {
         withUnsafeBytes(of: &height) { payload.append(contentsOf: $0) }
         payload.append(tile.data)
         var dirtyPayload: Data?
-        if !set.prime,
+        if regionsActive, let dirtyBlocks = set.dirtyBlocks, !dirtyBlocks.isEmpty {
+            // The video frame's V blocks leave the region layer: DIRTY clears them on the tablet.
+            let rects = dirtyBlocks.mergedRects()
+            if !rects.isEmpty {
+                dirtyPayload = StillTracker.dirtyPayload(ptsMicros: set.ptsMicros, rects: rects)
+            }
+        } else if !set.prime,
            hello.supportsPngStills,
            let tracker = stillTracker,
            let dirtyBlocks = set.dirtyBlocks,

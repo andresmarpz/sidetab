@@ -54,6 +54,8 @@ data class VideoConfig(
     val acks: Boolean = false,
     /** The host runs a hybrid stream, or null when it sends only the native picture. */
     val hybrid: HybridConfig? = null,
+    /** The negotiated REGION codec (0 raw, 1 zstd, 2 lz4), or null when the host runs no regions. */
+    val regionsCodec: Int? = null,
 ) {
     val tiles: Int
         get() = tilesX * tilesY
@@ -74,6 +76,21 @@ class StillRegion(
 
 /** Regions that the video frame or tile set with [ptsUs] replaces. */
 data class DirtyUpdate(val ptsUs: Long, val rects: List<PixelRect>)
+
+/**
+ * One REGION message: exact RGB24 pixels for [rects], in order, decompressed from [chunks].
+ * [chunks] holds (rawLen, compLen) pairs; the bytes start at [dataOffset] in the payload.
+ */
+class RegionUpdate(
+    val ptsUs: Long,
+    val refresh: Boolean,
+    val codec: Int,
+    val rects: List<PixelRect>,
+    val chunks: IntArray,
+    val dataOffset: Int,
+    /** Σ rawLen: 3 bytes per pixel across every rectangle. */
+    val rawBytes: Int,
+)
 
 /** One paired computer as the host list and the switch overlay show it. */
 data class HostEntry(
@@ -173,6 +190,10 @@ interface FrameSink {
         height: Int,
         recvUs: Long = 0L,
     ) {
+    }
+
+    /** One REGION update. [payload] is a private copy the caller never reuses. */
+    fun onRegion(update: RegionUpdate, payload: ByteArray, recvUs: Long = 0L) {
     }
 }
 

@@ -15,6 +15,8 @@ object DebugHooks {
 
     fun hybridAllowed(context: Context, intent: Intent?): Boolean = true
 
+    fun regionsAllowed(context: Context, intent: Intent?): Boolean = true
+
     fun upscale(context: Context, intent: Intent?): String? = null
 
     fun forcedTiles(context: Context, intent: Intent?): Pair<Int, Int>? = null

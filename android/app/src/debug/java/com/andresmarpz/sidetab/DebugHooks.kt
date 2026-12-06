@@ -61,6 +61,12 @@ object DebugHooks {
         return intent?.getBooleanExtra("hybrid", true) ?: true
     }
 
+    /** The `--ez regions false` switch; the region layer stays on unless the extra turns it off. */
+    fun regionsAllowed(context: Context, intent: Intent?): Boolean {
+        if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) return true
+        return intent?.getBooleanExtra("regions", true) ?: true
+    }
+
     /** The `--es upscale linear|catmull5` choice, or null when absent or unknown. */
     fun upscale(context: Context, intent: Intent?): String? {
         if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) return null

@@ -241,7 +241,7 @@ u32 decodeUs   max queue→output across the pts's units, µs, saturating
 
 - Hosts read the first 8 bytes as before, and the stats when `count >= 16`.
 
-**KEYFRAME_REQUEST `0x05`:** the payload is an optional 1-byte target. Bit 0 = N (the native stream), bit 1 = scaled; an empty payload means both, the old meaning.
+**KEYFRAME_REQUEST `0x05`:** the payload is an optional 1-byte target. Bit 0 = N (the native stream), bit 1 = scaled, bit 2 = regions; an empty payload means bits 0|1, the old meaning.
 
 - N targeted: as today; only an N keyframe set (or untiled N keyframe) answers it.
 - Scaled targeted: the next scaled frame is an IDR. When the scaled picture is what the tablet shows and nothing new is being captured, the host answers at once with an IDR of the last captured frame.
@@ -313,6 +313,14 @@ An empty payload still means bits 0|1 and never requests regions.
 **Telemetry:** each REGION queued produces a `region` flight line (`refresh`, `rects`, `blocksL`,
 `blocksV`, `blocksS`, `rawBytes`, `compBytes`, `diffUs`, `packUs`, `compUs`, `codec`), and its `sent`
 line uses `rep:"r"`.
+
+**Tablet side.** The tablet offers `regions` only when all of these hold: it offers `hybrid`, its native
+decoder library (`android/regions-rs`) loaded, the `regionsDisabled` pref is false, and the debug extra
+`--ez regions false` is absent. REGIONs share the still sequence queue with STILLs: the library
+decompresses into a pooled direct RGBA buffer off the draw thread, then each rect is uploaded with
+`glTexSubImage2D` into the still texture and its blocks settle at once (no fade). The ACK carries
+`tabletUs = swap − first byte received` and `decodeUs = decompress + RGBA expand`; PRESENTED reports
+`presentHoldUs` 0 for a REGION. A pool or decode failure also sends KEYFRAME_REQUEST bit 2.
 
 ### Client-side cursor (optional)
 

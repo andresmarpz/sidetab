@@ -37,6 +37,11 @@ switching can be checked without a real computer.
 `--hybrid` runs the §9.1 hybrid stream when the HELLO offers a valid `hybrid` ladder and
 `"stills":["png"]`: a prime SCALED_FRAME, then a 2 s native tile set, 2 s on each of the first
 two scaled rungs and 2 s of stills, repeating. The canvas is the HELLO screen size.
+
+`--regions` runs the lossless region path when the HELLO offers a valid `hybrid` ladder and a
+`regions` key with the `raw` codec: CONFIG has no native stream, then a full refresh REGION and
+a stream of REGIONs for the blocks a 64 px block moves through. The canvas is the HELLO screen
+size, and every ACK's `decodeUs` is logged.
 """
 import argparse
 import base64
@@ -82,6 +87,11 @@ SCALED_FRAME = 0x8D
 STILL_BLOCK = 64
 STILL_FORMAT_PNG = 1
 STILL_VERSION = 3
+REGION = 0x8E
+REGION_CODEC_RAW = 0
+REGION_FLAG_REFRESH = 0x01
+REGION_CHUNK_RAW = 262144
+REGION_MAX_CHUNKS = 64
 HYBRID_VERSION = 1
 HYBRID_SECONDS = 2.0
 UNACKED_EXPIRY = 0.5
@@ -1236,6 +1246,118 @@ class StillsSender:
         self.stills_sent += 1
 
 
+def region_payload(pts, flags, rects, chunks):
+    """A raw-codec REGION payload: header, rects, chunk table, chunk bytes (§3.1)."""
+    out = bytearray(struct.pack(">QBBH", pts, flags, REGION_CODEC_RAW, len(rects)))
+    for rect in rects:
+        out += struct.pack(">HHHH", *rect)
+    out += struct.pack(">H", len(chunks))
+    for chunk in chunks:
+        out += struct.pack(">II", len(chunk), len(chunk))
+    for chunk in chunks:
+        out += chunk
+    return bytes(out)
+
+
+def split_region_chunks(raw):
+    """Cuts the raw pixel stream into chunks, 262,144 bytes each unless the count would grow."""
+    if not raw:
+        return [b""]
+    size = REGION_CHUNK_RAW
+    if (len(raw) + size - 1) // size > REGION_MAX_CHUNKS:
+        size = (len(raw) + REGION_MAX_CHUNKS - 1) // REGION_MAX_CHUNKS
+    return [raw[index:index + size] for index in range(0, len(raw), size)]
+
+
+def region_rect_pixels(base, width, rect, ball, ball_xy):
+    """One rect's RGB24 pixels from the base picture with the ball pasted on top."""
+    x, y, rect_width, rect_height = rect
+    image = bytearray(rect_width * rect_height * 3)
+    for row in range(rect_height):
+        source = ((y + row) * width + x) * 3
+        image[row * rect_width * 3:(row + 1) * rect_width * 3] = base[source:source + rect_width * 3]
+    paste_ball_into(image, rect, ball, ball_xy[0], ball_xy[1])
+    return image
+
+
+class RegionsSender:
+    """Sends raw-codec REGIONs: a full refresh, then the blocks the moving ball touches."""
+
+    def __init__(self, width, height, base, ball, positions):
+        self.width = width
+        self.height = height
+        self.base = base
+        self.ball = ball
+        self.positions = positions
+        self.blocks_x = (width + STILL_BLOCK - 1) // STILL_BLOCK
+        self.blocks_y = (height + STILL_BLOCK - 1) // STILL_BLOCK
+        self.index = 0
+        self.last_ball = None
+        self.refresh = True
+        self.regions_sent = 0
+        self.refreshes = 0
+        self.rects_sent = 0
+        self.bytes_sent = 0
+
+    def reset(self):
+        self.index = 0
+        self.last_ball = None
+        self.refresh = True
+
+    def request(self, target):
+        if target & 0x04:
+            self.refresh = True
+
+    def tick(self, link, pts):
+        ball = self.positions[self.index]
+        self.index = (self.index + 1) % len(self.positions)
+        if self.refresh:
+            self.refresh = False
+            self.refreshes += 1
+            rects = [
+                (0, y, self.width, min(STILL_BLOCK, self.height - y))
+                for y in range(0, self.height, STILL_BLOCK)
+            ]
+            self.send(link, pts, REGION_FLAG_REFRESH, rects, ball)
+            self.last_ball = ball
+            return
+        if ball == self.last_ball:
+            return
+        blocks = set()
+        for x, y in (self.last_ball, ball):
+            for block_x in range(x // STILL_BLOCK, (x + BALL - 1) // STILL_BLOCK + 1):
+                for block_y in range(y // STILL_BLOCK, (y + BALL - 1) // STILL_BLOCK + 1):
+                    if 0 <= block_x < self.blocks_x and 0 <= block_y < self.blocks_y:
+                        blocks.add((block_x, block_y))
+        if not blocks:
+            return
+        rects = [
+            (
+                block_x * STILL_BLOCK,
+                block_y * STILL_BLOCK,
+                min(STILL_BLOCK, self.width - block_x * STILL_BLOCK),
+                min(STILL_BLOCK, self.height - block_y * STILL_BLOCK),
+            )
+            for block_y, block_x in sorted((y, x) for x, y in blocks)
+        ]
+        self.send(link, pts, 0, rects, ball)
+        self.last_ball = ball
+
+    def send(self, link, pts, flags, rects, ball):
+        raw = bytearray()
+        for rect in rects:
+            raw += region_rect_pixels(self.base, self.width, rect, self.ball, ball)
+        chunks = split_region_chunks(raw)
+        payload = region_payload(pts, flags, rects, chunks)
+        link.send(REGION, payload)
+        self.regions_sent += 1
+        self.rects_sent += len(rects)
+        self.bytes_sent += len(payload)
+        if flags & REGION_FLAG_REFRESH:
+            print("REGION refresh pts=%d rects=%d raw=%d bytes=%d" % (
+                pts, len(rects), len(raw), len(payload)), flush=True)
+
+
 class HybridSender:
     """docs/protocol.md §9.1: prime, native tile sets, two scaled rungs, stills at rest."""
 
@@ -1381,9 +1503,24 @@ class StreamSession:
         self.hello = hello
         args = connection.server.args
         self.hybrid = None
+        self.regions = None
+        self.region_rungs = []
         hybrid_rungs = []
         canvas_width = int(hello.get("widthPx", 1920))
         canvas_height = int(hello.get("heightPx", 1200))
+        region_rungs = []
+        if args.regions:
+            offered = hello.get("regions")
+            codecs = offered.get("codecs") if isinstance(offered, dict) else None
+            region_rungs = choose_hybrid_rungs(hello, canvas_width, canvas_height)
+            if not region_rungs or not isinstance(codecs, list) or "raw" not in codecs:
+                print(
+                    "regions requested but the HELLO does not qualify "
+                    "(needs png stills, a valid hybrid ladder and a raw region codec); "
+                    "streaming normally",
+                    flush=True,
+                )
+                region_rungs = []
         if args.hybrid:
             hybrid_rungs = choose_hybrid_rungs(hello, canvas_width, canvas_height)
             if not hybrid_rungs:
@@ -1392,7 +1529,28 @@ class StreamSession:
                     "(needs png stills and a valid ladder); streaming normally",
                     flush=True,
                 )
-        if hybrid_rungs:
+        if region_rungs:
+            self.width, self.height = canvas_width, canvas_height
+            self.tiles_x, self.tiles_y = 1, 1
+            self.fps = min(args.fps, int(hello.get("maxFps", args.fps)))
+            self.tiled = False
+            self.region_rungs = region_rungs
+            if args.size:
+                print("regions use the HELLO canvas %dx%d; --size ignored" % (
+                    self.width, self.height), flush=True)
+            base = render_pattern(self.width, self.height, args.label or args.name)
+            self.regions = RegionsSender(
+                self.width, self.height, base, ball_image(),
+                ball_positions(self.width, self.height, max(2, round(4.0 * self.fps))),
+            )
+            self.stills = None
+            self.streams = []
+            print(
+                "regions stream %dx%d @ %d fps codec raw rungs %s"
+                % (self.width, self.height, self.fps, region_rungs),
+                flush=True,
+            )
+        elif hybrid_rungs:
             self.width, self.height = canvas_width, canvas_height
             self.tiles_x, self.tiles_y = hybrid_tiles(args.tiles, self.width, self.height)
             self.fps = min(args.fps, int(hello.get("maxFps", args.fps)))
@@ -1458,7 +1616,10 @@ class StreamSession:
                 if len(lengths) != 1:
                     raise ValueError("tiles have different lengths: %s" % sorted(lengths))
                 print("tile %dx%d" % tile_grid(self.width, self.height, self.tiles_x, self.tiles_y), flush=True)
-        self.mask = self.hybrid.tile_mask if self.hybrid is not None else (1 << len(self.streams)) - 1
+        if self.regions is not None:
+            self.mask = 0
+        else:
+            self.mask = self.hybrid.tile_mask if self.hybrid is not None else (1 << len(self.streams)) - 1
         self.index = 0
         self.pace_start = time.time()
         self.pace_sent = 0
@@ -1482,7 +1643,15 @@ class StreamSession:
         if self.tiled:
             config["tilesX"] = self.tiles_x
             config["tilesY"] = self.tiles_y
-        if self.hybrid is not None:
+        if self.regions is not None:
+            config["acks"] = True
+            config["hybrid"] = {
+                "native": False,
+                "scaled": [{"widthPx": width, "heightPx": height}
+                           for width, height in self.region_rungs],
+            }
+            config["regions"] = {"codec": "raw"}
+        elif self.hybrid is not None:
             config["acks"] = True
             config["hybrid"] = {
                 "native": True,
@@ -1494,7 +1663,9 @@ class StreamSession:
     def activate(self, link):
         if self.connection.server.args.delay_config > 0:
             time.sleep(self.connection.server.args.delay_config)
-        if self.stills is not None:
+        if self.regions is not None:
+            self.regions.reset()
+        elif self.stills is not None:
             self.stills.reset()
         self.index = 0
         self.pace_sent = 0
@@ -1517,6 +1688,15 @@ class StreamSession:
             if sent:
                 self.sent += 1
                 self.keyframes = self.hybrid.keyframes
+            return 0.0
+        if self.regions is not None:
+            due = self.pace_start + self.pace_sent / self.fps
+            if now < due:
+                return due - now
+            pts = int(self.pace_sent * 1_000_000 / self.fps)
+            self.regions.tick(link, pts)
+            self.pace_sent += 1
+            self.sent += 1
             return 0.0
         if args.then_size and not self.switched and now - self.started >= args.then_after:
             self.switched = True
@@ -1581,6 +1761,9 @@ class StreamSession:
         if self.hybrid is not None:
             line += " scaled=%d stills=%d dirty=%d" % (
                 self.hybrid.scaled, self.hybrid.stills, self.hybrid.dirty)
+        elif self.regions is not None:
+            line += " regions=%d refresh=%d rects=%d" % (
+                self.regions.regions_sent, self.regions.refreshes, self.regions.rects_sent)
         elif self.stills is not None:
             line += " stills=%d dirty=%d" % (self.stills.stills_sent, self.stills.dirty_sent)
         print(line, flush=True)
@@ -2026,6 +2209,9 @@ class ClientConnection(threading.Thread):
                 if self.stream.hybrid is not None:
                     target = payload[0] if payload else 0x03
                     self.stream.hybrid.request(target)
+                elif self.stream.regions is not None:
+                    target = payload[0] if payload else 0x03
+                    self.stream.regions.request(target)
                 elif self.stream.stills is not None:
                     self.stream.stills.request_keyframe()
         elif kind == PRESENTED_ACK:
@@ -2465,6 +2651,9 @@ def main():
     parser.add_argument("--hybrid", action="store_true",
                         help="test hybrid: a prime, a native tile stream and two scaled rungs, "
                              "when the HELLO offers hybrid and png stills")
+    parser.add_argument("--regions", action="store_true",
+                        help="test lossless regions: an exact moving block as raw-codec REGIONs, "
+                             "when the HELLO offers hybrid and a raw region codec")
     parser.add_argument("--label", default=None,
                         help="draw this label into the stills pattern (default: the host name)")
     parser.add_argument("--delay-config", type=float, default=0.0,
@@ -2492,6 +2681,8 @@ def main():
         parser.error("--stills does not combine with --file or --then-size")
     if args.hybrid and (args.file or args.then_size):
         parser.error("--hybrid does not combine with --file or --then-size")
+    if args.regions and (args.file or args.then_size or args.stills or args.hybrid):
+        parser.error("--regions does not combine with --file, --then-size, --stills or --hybrid")
 
     FakeHost(args).serve()
     return 0

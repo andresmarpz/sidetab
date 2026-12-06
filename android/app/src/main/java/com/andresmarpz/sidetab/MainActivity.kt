@@ -145,6 +145,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             null
         }
         manager?.debugHybridAllowed = DebugHooks.hybridAllowed(this, intent)
+        manager?.debugRegionsAllowed = DebugHooks.regionsAllowed(this, intent)
         upscaleMode = DebugHooks.upscale(this, intent) ?: "linear"
         touch = TouchInput(
             send = { manager?.send(it) },
@@ -164,6 +165,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         if (intent == null) return
         setIntent(intent)
         manager?.debugHybridAllowed = DebugHooks.hybridAllowed(this, intent)
+        manager?.debugRegionsAllowed = DebugHooks.regionsAllowed(this, intent)
         upscaleMode = DebugHooks.upscale(this, intent) ?: "linear"
         val tiling = DebugHooks.tilingOverride(this, intent)
         if (tiling != null && tiling != tilingPref()) {
@@ -1252,7 +1254,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 config.heightPx,
                 config.fps,
                 if (config.tiles > 1) " · ${config.tilesX}x${config.tilesY}" else "",
-            )
+            ) + if (config.regionsCodec != null) " · regions" else ""
         }
         val decoderText = active?.activeName ?: device?.decoder?.name ?: "no decoder"
         val latency = active?.averageDecodeMs ?: -1.0

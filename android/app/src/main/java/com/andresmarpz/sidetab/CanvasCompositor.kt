@@ -141,8 +141,17 @@ class CanvasCompositor private constructor(
     private var fading = 0
     private var maskDirty = false
 
-    /** Decoded stills waiting for their turn, by sequence number. Compose thread only. */
-    private val decoded = TreeMap<Long, DecodedStill>()
+    /** RGBA targets for REGION decoding: three, allocated on first use. */
+    private val regionBuffers = DirectBufferPool(REGION_POOL, canvasW * canvasH * 4)
+
+    /** Called when a REGION could not decode or had no buffer; the pipeline asks for a refresh. */
+    var onRegionError: (() -> Unit)? = null
+
+    /** REGIONs shown and not yet acked, in application order. Compose thread only. */
+    private val regionShown = ArrayList<ShownRegion>()
+
+    /** Decoded entries waiting for their turn, by sequence number. Compose thread only. */
+    private val decoded = TreeMap<Long, DecodedEntry>()
     private var nextSeq = 0L
 
     /** Guards [generation] and [seqIssued], which the reader thread and a CONFIG both touch. */
@@ -163,6 +172,28 @@ class CanvasCompositor private constructor(
         val height: Int,
         val ptsUs: Long,
         val bitmap: Bitmap?,
+    ) : DecodedEntry()
+
+    /** One decoded entry in the still sequence queue. */
+    private sealed class DecodedEntry
+
+    /** A REGION decoded into [buffer]; [offsets] index each rect's RGBA pixels. */
+    private class DecodedRegion(
+        val update: RegionUpdate,
+        val buffer: ByteBuffer,
+        val offsets: IntArray,
+        val decodeUs: Long,
+        val onShown: (Long, Long) -> Unit,
+    ) : DecodedEntry()
+
+    /** A REGION that failed to decode: the queue advances but nothing is applied or acked. */
+    private object Skipped : DecodedEntry()
+
+    /** A REGION applied to the texture, waiting for the swap that shows it. */
+    private class ShownRegion(
+        val ptsUs: Long,
+        val decodeUs: Long,
+        val onShown: (Long, Long) -> Unit,
     )
 
     /** A draw waiting for its sources' frames. [tiles] is null for a scaled submission. */
@@ -273,6 +304,71 @@ class CanvasCompositor private constructor(
         }
     }
 
+    /**
+     * A REGION message. Called on the reader thread; it decompresses on the still decode threads
+     * into a pooled RGBA buffer and applies in the same sequence queue as STILLs.
+     */
+    fun submitRegion(
+        update: RegionUpdate,
+        payload: ByteArray,
+        recvUs: Long,
+        onShown: (presentUs: Long, decodeUs: Long) -> Unit,
+    ) {
+        if (released) return
+        val gen: Long
+        val seq: Long
+        synchronized(stillLock) {
+            gen = generation
+            seq = seqIssued++
+        }
+        val offsets = regionOffsets(update.rects)
+        val length = payload.size - update.dataOffset
+        try {
+            decodeThread.execute {
+                val startedNs = System.nanoTime()
+                var buffer: ByteBuffer? = null
+                var ok = false
+                try {
+                    if (length >= 0) {
+                        buffer = regionBuffers.acquire()
+                        if (buffer != null) {
+                            val written = RegionCodec.decode(
+                                update.codec,
+                                payload,
+                                update.dataOffset,
+                                length,
+                                update.chunks,
+                                buffer,
+                            )
+                            ok = written == update.rawBytes / 3 * 4
+                        }
+                    }
+                } catch (t: Throwable) {
+                    ok = false
+                }
+                val decodeUs = (System.nanoTime() - startedNs) / 1000L
+                val finished = buffer
+                handler.post {
+                    if (released || gen != generation) {
+                        finished?.let { regionBuffers.release(it) }
+                        return@post
+                    }
+                    decoded[seq] = if (ok && finished != null) {
+                        DecodedRegion(update, finished, offsets, decodeUs, onShown)
+                    } else {
+                        finished?.let { regionBuffers.release(it) }
+                        Skipped
+                    }
+                    if (!ok) onRegionError?.invoke()
+                    requestRedraw()
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "region decode rejected: ${t.message}")
+            onRegionError?.invoke()
+        }
+    }
+
     /** Drops every still and starts the book over at the canvas size. A CONFIG calls this. */
     fun clearStills() {
         if (released) return
@@ -284,8 +380,12 @@ class CanvasCompositor private constructor(
                 generation++
                 nextSeq = seqIssued
             }
-            for (entry in decoded.values) entry.bitmap?.recycle()
+            for (entry in decoded.values) {
+                if (entry is DecodedStill) entry.bitmap?.recycle()
+                if (entry is DecodedRegion) regionBuffers.release(entry.buffer)
+            }
             decoded.clear()
+            regionShown.clear()
             resetBook()
             requestRedraw()
         }
@@ -297,8 +397,12 @@ class CanvasCompositor private constructor(
             released = true
             waiting.clear()
             decodeThread.shutdownNow()
-            for (entry in decoded.values) entry.bitmap?.recycle()
+            for (entry in decoded.values) {
+                if (entry is DecodedStill) entry.bitmap?.recycle()
+                if (entry is DecodedRegion) regionBuffers.release(entry.buffer)
+            }
             decoded.clear()
+            regionShown.clear()
             for (st in tileSurfaceTextures) st?.setOnFrameAvailableListener(null)
             for (surface in tileSurfaceList) surface?.release()
             for (st in tileSurfaceTextures) st?.release()
@@ -446,6 +550,13 @@ class CanvasCompositor private constructor(
             }
         }
         if (folded != null) for (submission in folded) submission.onShown(presentUs)
+        // Region ACKs fire after the swap that first shows them, including for a redraw with no
+        // video submission.
+        if (regionShown.isNotEmpty()) {
+            val shown = ArrayList(regionShown)
+            regionShown.clear()
+            for (entry in shown) entry.onShown(presentUs, entry.decodeUs)
+        }
         if (fading > 0) scheduleFade()
         if (!decoded.isEmpty() && decoded.firstKey() == nextSeq) requestRedraw()
     }
@@ -474,8 +585,8 @@ class CanvasCompositor private constructor(
     }
 
     /**
-     * Uploads decoded stills in sequence order, up to the upload cap. The rest stays queued for
-     * the next redraw.
+     * Applies decoded entries in sequence order. A REGION is never subject to the upload cap, but
+     * a STILL before it in sequence still waits for its turn, so order is preserved.
      */
     private fun applyQueuedStills(now: Long, videoDraw: Boolean) {
         val cap = if (videoDraw || waiting.isNotEmpty()) UPLOAD_BUSY_BYTES else UPLOAD_IDLE_BYTES
@@ -483,18 +594,66 @@ class CanvasCompositor private constructor(
         while (true) {
             val entry = decoded.firstEntry() ?: break
             if (entry.key != nextSeq) break
-            val still = entry.value
-            val bitmap = still.bitmap
-            val cost = if (bitmap == null) 0L else bitmap.width.toLong() * bitmap.height * 4L
-            // Always make progress: one region can be larger than the whole cap.
-            if (used > 0L && used + cost > cap) break
-            decoded.remove(entry.key)
-            nextSeq++
-            if (bitmap == null) continue
-            applyStill(still, bitmap, now)
-            bitmap.recycle()
-            used += cost
+            when (val value = entry.value) {
+                is DecodedRegion -> {
+                    decoded.remove(entry.key)
+                    nextSeq++
+                    applyRegion(value)
+                    continue
+                }
+                Skipped -> {
+                    decoded.remove(entry.key)
+                    nextSeq++
+                    continue
+                }
+                is DecodedStill -> {
+                    val bitmap = value.bitmap
+                    val cost = if (bitmap == null) 0L else bitmap.width.toLong() * bitmap.height * 4L
+                    // Always make progress: one region can be larger than the whole cap.
+                    if (used > 0L && used + cost > cap) break
+                    decoded.remove(entry.key)
+                    nextSeq++
+                    if (bitmap == null) continue
+                    applyStill(value, bitmap, now)
+                    bitmap.recycle()
+                    used += cost
+                }
+            }
         }
+    }
+
+    /** Uploads a REGION's rectangles per rect and settles their blocks at once (§5.5). */
+    private fun applyRegion(region: DecodedRegion) {
+        val update = region.update
+        val buffer = region.buffer
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, stillTexture)
+        GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 4)
+        for (index in update.rects.indices) {
+            val rect = update.rects[index]
+            if (rect.x < 0 || rect.y < 0 || rect.x + rect.width > canvasW ||
+                rect.y + rect.height > canvasH
+            ) {
+                continue
+            }
+            buffer.position(region.offsets[index])
+            GLES20.glTexSubImage2D(
+                GLES20.GL_TEXTURE_2D,
+                0,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                GLES20.GL_RGBA,
+                GLES20.GL_UNSIGNED_BYTE,
+                buffer,
+            )
+            val result = book.onStill(rect.x, rect.y, rect.width, rect.height, update.ptsUs)
+            for (block in result.settle) settleBlockNow(block)
+            for (block in result.clear) clearBlock(block)
+            maskDirty = true
+        }
+        regionBuffers.release(buffer)
+        regionShown.add(ShownRegion(update.ptsUs, region.decodeUs, region.onShown))
     }
 
     private fun applyStill(still: DecodedStill, bitmap: Bitmap, now: Long) {
@@ -526,6 +685,13 @@ class CanvasCompositor private constructor(
             stopFade(index)
             mask[index] = 255.toByte()
         }
+        maskDirty = true
+    }
+
+    /** A REGION settles a block at once: the pixels are exact, so there is nothing to fade in. */
+    private fun settleBlockNow(index: Int) {
+        stopFade(index)
+        mask[index] = 255.toByte()
         maskDirty = true
     }
 
@@ -1104,6 +1270,9 @@ class CanvasCompositor private constructor(
         /** Texels uploaded per draw while video submissions wait, and otherwise. */
         private const val UPLOAD_BUSY_BYTES = 512L * 1024L
         private const val UPLOAD_IDLE_BYTES = 1536L * 1024L
+
+        /** RGBA decode targets: one decoding, one uploading, one spare. */
+        private const val REGION_POOL = 3
 
         private const val NONE = Long.MIN_VALUE
         private const val OPAQUE = -0x1000000

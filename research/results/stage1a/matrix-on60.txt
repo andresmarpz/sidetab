@@ -1,0 +1,68 @@
+### on60 -w typing -d 30 --crispness
+Throughput: sent=245 (8.3 fps, 0.1 Mbps) | presented=245 (8.3 fps) | unpresented=0
+E2E (clock-mapped): p50= 11.2  p95= 19.1  p99= 23.9  max=  30.4 ms  | >50ms:0  >80ms:0  >100ms:0  >150ms:0
+Glass (disp->scan): p50= 25.5  p95= 33.6  p99= 41.1  max=  49.6 ms  (n=245, display time -> present fence)
+  display -> capCb           0.72    4.64    4.81    4.81
+  MediaCodec decode          0.27    0.43    0.63    0.66
+  TilePresenter hold         0.00    0.00    0.00    0.00
+  release -> scan-out (SF)  17.06   20.66   20.91   21.07
+Frame size: p50=1 KB p95=3 KB max=3 KB | Backlog: p95=0 fr/0 KB max=0 fr/0 KB | Dec inFlight: p95=0 max=0
+Skips: 0 (none) | Drops: host=0 tabDelta=0 late=0
+reps: r=100.0%
+Input glass (event->scan): p50= 49.0 p95= 57.3 p99= 64.9 max=  73.2 ms (n=245)
+Post-motion idle crispness (2400x1600): MAE=0.0108% diffPx=0.25% maxChannelDiff=52
+### on60 -w scroll -d 20
+Throughput: sent=1135 (58.5 fps, 48.6 Mbps) | presented=1135 (58.5 fps) | unpresented=0
+E2E (clock-mapped): p50= 38.6  p95= 45.5  p99= 49.5  max=  62.0 ms  | >50ms:11  >80ms:0  >100ms:0  >150ms:0
+Glass (disp->scan): p50= 44.6  p95= 48.6  p99= 56.9  max=  65.4 ms  (n=1096, display time -> present fence)
+  MediaCodec decode         11.39   13.48   16.78   21.07
+  TilePresenter hold         6.23   13.72   16.08   32.09
+  release -> scan-out (SF)  16.20   19.75   20.96   24.21
+Frame size: p50=100 KB p95=119 KB max=353 KB | Backlog: p95=0 fr/0 KB max=0 fr/0 KB | Dec inFlight: p95=1 max=2
+Skips: 21 (tabletBehind=21) | Drops: host=0 tabDelta=0 late=0
+reps: s0=100.0%
+### on60 -w drag -d 30
+Throughput: sent=1332 (45.3 fps, 59.8 Mbps) | presented=1332 (45.3 fps) | unpresented=0
+E2E (clock-mapped): p50= 28.9  p95= 38.0  p99= 43.2  max=  52.2 ms  | >50ms:2  >80ms:0  >100ms:0  >150ms:0
+Glass (disp->scan): p50= 42.3  p95= 51.3  p99= 59.1  max=  67.9 ms  (n=1301, display time -> present fence)
+  display -> capCb           0.33    2.00    3.18    3.18
+  MediaCodec decode          5.74    8.59   10.71   15.02
+  TilePresenter hold         0.00    0.00    0.00   14.78
+  release -> scan-out (SF)  17.14   21.05   22.00   33.82
+Frame size: p50=166 KB p95=204 KB max=235 KB | Backlog: p95=0 fr/0 KB max=1 fr/84 KB | Dec inFlight: p95=0 max=1
+Skips: 13 (tabletBehind=13) | Drops: host=0 tabDelta=0 late=0
+reps: s0=0.8% r=99.2%
+### on60 -w video -d 30
+Throughput: sent=1744 (59.3 fps, 4.1 Mbps) | presented=1744 (59.3 fps) | unpresented=0
+E2E (clock-mapped): p50= 37.8  p95= 43.5  p99= 49.3  max= 240.7 ms  | >50ms:15  >80ms:1  >100ms:1  >150ms:1
+Glass (disp->scan): p50= 43.7  p95= 45.2  p99= 52.8  max= 243.6 ms  (n=1527, display time -> present fence)
+  display -> capCb           0.19    0.19    0.19    0.19
+  MediaCodec decode         10.97   13.69   15.70   26.04
+  TilePresenter hold         8.69   17.35   20.13   28.87
+  release -> scan-out (SF)  15.10   19.34   20.76   31.73
+Frame size: p50=7 KB p95=9 KB max=1771 KB | Backlog: p95=0 fr/0 KB max=0 fr/0 KB | Dec inFlight: p95=1 max=1
+Skips: 37 (tabletBehind=37) | Drops: host=0 tabDelta=0 late=0
+reps: s0=98.6% r=1.4%
+Static-region MAE (mid-run, 2400x1600): 0.4414% over static area | diffPx=78.80% maxChannelDiff=185 | mask=animated panel + chat column
+### on60 -w fullvideo -d 30
+Throughput: sent=976 (33.2 fps, 8.1 Mbps) | presented=976 (33.2 fps) | unpresented=0
+E2E (clock-mapped): p50= 74.3  p95= 96.8  p99=103.0  max= 114.1 ms  | >50ms:932  >80ms:319  >100ms:25  >150ms:0
+Glass (disp->scan): p50= 87.7  p95=107.2  p99=114.1  max= 130.8 ms  (n=976, display time -> present fence)
+  display -> capCb           0.18    0.18    0.18    0.18
+  MediaCodec decode          8.04   12.94   17.93   22.86
+  TilePresenter hold         0.00    0.00    0.00    0.00
+  release -> scan-out (SF)  21.16   26.08   29.49   35.99
+Frame size: p50=29 KB p95=34 KB max=36 KB | Backlog: p95=0 fr/0 KB max=0 fr/0 KB | Dec inFlight: p95=0 max=0
+Skips: 775 (tabletBehind=775) | Drops: host=0 tabDelta=0 late=0
+reps: r=100.0%
+### on60 -w youtube -d 40
+Throughput: sent=3712 (94.2 fps, 33.6 Mbps) | presented=3712 (94.2 fps) | unpresented=0
+E2E (clock-mapped): p50= 30.4  p95= 43.0  p99= 53.0  max= 259.7 ms  | >50ms:68  >80ms:5  >100ms:3  >150ms:2
+Glass (disp->scan): p50= 40.0  p95= 52.3  p99= 65.0  max= 274.6 ms  (n=3189, display time -> present fence)
+  display -> capCb           2.12   24.20   24.20   24.20
+  MediaCodec decode          9.73   13.24   14.78   27.91
+  TilePresenter hold         3.08    9.98   14.79   29.66
+  release -> scan-out (SF)  18.20   23.53   25.46   27.85
+Frame size: p50=33 KB p95=116 KB max=3837 KB | Backlog: p95=1 fr/20 KB max=2 fr/85 KB | Dec inFlight: p95=1 max=2
+Skips: 288 (backlog=1, pendingSets=2, tabletBehind=285) | Drops: host=0 tabDelta=0 late=0
+reps: s0=53.4% r=46.6%

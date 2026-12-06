@@ -1,6 +1,11 @@
 # Spec 03: 120 Hz virtual display and capture
 
-Status: **gated on tablet run D**. Implement it behind the setting; flip the default after the
+Status: **run D done (2026-12-06, `research/results/stage1a-device.md`).** macOS
+accepts 1200x800 @ 120 Hz. Display and capture at 120 save 7–9 ms of typing input glass
+(regions on: 51.0/59.6 → 42.3/53.1 ms), but motion at 120 fps overloads the tablet: hybrid
+drag goes 56.7 → 73.9 ms, regions drag 40.6 → 48.2 ms p50. Capture must drop to 60 fps
+during motion. Debug knobs: `SIDETAB_DISPLAY_HZ`, `SIDETAB_CAPTURE_FPS`. Was: gated on
+tablet run D. Implement it behind the setting; flip the default after the
 acceptance in §7. Depends on spec 01 for the main gain: with regions, capture and region
 updates run at 120 Hz while H.264 video stays at its rung rate. Basis: architecture review
 budget, first row.

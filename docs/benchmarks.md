@@ -371,3 +371,17 @@ All runs on USB (serial `DEVICE_SERIAL`, TCL TAB A1 Plus, Android 16, SM4450 / A
     - `EGL_IMG_context_priority` (`HIGH`, granted `0x3101`): 0 ms change in `swap->rdy` (`typing` 9.6 vs 9.7 ms, `drag` 5.1 vs 5.1 ms) or `sf_r2s`.
     - `PerformanceHintManager` (ADPF): 0 ms change in `swap->rdy` (`typing` 9.6 vs 9.7 ms, `drag` 5.1 vs 5.1 ms) or `sf_r2s`.
     - `EGL_KHR_mutable_render_buffer` + `EGL_ANDROID_front_buffer_auto_refresh` (single-buffer front-buffer rendering): activates on hardware (`renderBuf=0x3085`, 1 gralloc buffer, `MAE 0.0269%`), bypassing SF's 12.33 ms queue (`0..8.33 ms` scan-out wait; `typing` GPU `glFinish` drops `12.4→4.65 ms` with 1-tile redraw, estimated ~10–12 ms lower glass). Reverted because partial-tile redraw on `RGBX_8888_UBWC` duplicated `typing` text into tile 2 in `screencap`, full-frame `glFinish` cost 12.4 ms on `typing`, physical-panel tearing on 60 fps `fullvideo` cannot be checked over adb, and `dumpsys SurfaceFlinger --latency` stops logging per-frame fences (`frame=1`).
+
+### Stage 1A lossless regions on the tablet (2026-12-06)
+
+USB, Mac display 60 Hz, panel 120 Hz, back to back. Glass p50/p95 in ms. Details and runs
+A/B/D: `research/results/stage1a-device.md`.
+
+| Workload | Regions off | Regions on (with hot-area cap) |
+|---|---|---|
+| `typing` (glass / input glass) | 40.1/45.1 · 63.8/72.2 | **27.3/35.2 · 51.0/59.6** (100% `r`, MAE 0.0108%) |
+| `scroll` | 63.3/68.1 | **42.4/50.8** |
+| `drag` | 48.5/57.9 | **40.6/56.3** |
+| `video` | 64.4/72.2 | **39.2/47.4** |
+| `fullvideo` | 65.9/73.5 | **36.8/53.4** (87.7/107.2 before the cap) |
+| `youtube` | 67.5/83.7 | **38.1/54.9** |

@@ -1,0 +1,9 @@
+Throughput: sent=245 (8.3 fps, 0.1 Mbps) | presented=245 (8.3 fps) | unpresented=0
+Glass (disp->scan): p50= 30.5  p95= 38.9  p99= 42.4  max=  49.9 ms  (n=245, display time -> present fence)
+Skips: 0 (none) | Drops: host=0 tabDelta=0 late=0
+reps: r=100.0%
+Input glass (event->scan): p50= 42.3 p95= 53.1 p99= 58.6 max=  61.8 ms (n=245)
+Throughput: sent=2169 (73.8 fps, 99.9 Mbps) | presented=2169 (73.8 fps) | unpresented=0
+Glass (disp->scan): p50= 48.2  p95= 57.0  p99= 65.2  max=  74.3 ms  (n=2162, display time -> present fence)
+Skips: 1148 (coalesced=1, tabletBehind=1147) | Drops: host=0 tabDelta=0 late=0
+reps: r=100.0%

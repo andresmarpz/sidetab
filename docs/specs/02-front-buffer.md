@@ -1,6 +1,11 @@
 # Spec 02: front-buffered present (negotiated, reversible)
 
-Status: **gated on tablet run B** (present-lab, `research/present-lab/`). Implement it behind
+Status: **run B done; still gated.** Neon round 4: front buffer works on the device
+(config 0x3085), but a partial redraw duplicated text into tile 2, a full-frame `glFinish` costs
+12.4 ms and per-frame SF fences stop. Upload cost (2026-12-06,
+`research/results/stage1a-device.md`): a 3.5 ms floor per synced `glTexSubImage2D`, 8.7 ms
+for 2400x1600 direct, PBO slower. The duplication under the offscreen-FBO design is not
+retested. Was: gated on tablet run B (present-lab, `research/present-lab/`). Implement it behind
 the switch now; only flip the default after the acceptance in §8. Basis: architecture review
 §2.3.
 

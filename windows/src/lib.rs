@@ -13,6 +13,7 @@ pub mod log;
 pub mod pair_qr;
 pub mod perf;
 pub mod platform;
+pub mod policy;
 pub mod server;
 pub mod session;
 pub mod stills;

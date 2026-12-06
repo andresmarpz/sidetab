@@ -22,6 +22,11 @@ enum RegionVectorCheck {
             try checkCopyMessages(root["copyMessages"])
             try checkCopyInvalid(root["copyInvalid"])
             try checkCopyPlanner(root["copyPlanner"])
+            try checkLinkMeter(root["linkMeter"])
+            try checkBucket(root["bucket"])
+            try checkSettle(root["settle"])
+            try checkBudget(root["budget"])
+            try checkEncoderTargets()
             print("REGION VECTORS OK")
             return 0
         } catch let failure as Failure {
@@ -424,6 +429,192 @@ enum RegionVectorCheck {
         }
     }
 
+    // MARK: - Link budget
+
+    private static func checkLinkMeter(_ value: Any?) throws {
+        guard let cases = value as? [[String: Any]] else { throw Failure(step: "linkMeter: read") }
+        for (caseIndex, entry) in cases.enumerated() {
+            let label = "linkMeter[\(caseIndex)] \(entry["name"] as? String ?? "")"
+            guard let configObject = entry["config"] as? [String: Any],
+                  let steps = entry["steps"] as? [[String: Any]] else {
+                throw Failure(step: "\(label): fields")
+            }
+            var config = LinkMeterConfig()
+            guard let initial = double(configObject["initialBps"]),
+                  let floor = double(configObject["floorBps"]),
+                  let ceiling = double(configObject["ceilingBps"]),
+                  let windowUs = int64(configObject["windowUs"]),
+                  let minBusyUs = int64(configObject["minBusyUs"]),
+                  let alpha = double(configObject["alpha"]),
+                  let idle = double(configObject["idleGrowthPerSec"]),
+                  let bloatRtt = double(configObject["bloatRttMs"]),
+                  let bloatFactor = double(configObject["bloatFactor"]) else {
+                throw Failure(step: "\(label): config")
+            }
+            config.initialBps = initial
+            config.floorBps = floor
+            config.ceilingBps = ceiling
+            config.windowUs = windowUs
+            config.minBusyUs = minBusyUs
+            config.alpha = alpha
+            config.idleGrowthPerSec = idle
+            config.bloatRttMs = bloatRtt
+            config.bloatFactor = bloatFactor
+            let meter = LinkMeter(config: config, nowUs: int64(entry["startUs"]) ?? 0)
+            for step in steps {
+                guard let op = step["op"] as? String, let expect = double(step["expectBps"]) else {
+                    throw Failure(step: "\(label): step fields")
+                }
+                switch op {
+                case "send":
+                    guard let bytes = int(step["bytes"]), let startUs = int64(step["startUs"]),
+                          let doneUs = int64(step["doneUs"]), let waited = step["waited"] as? Bool else {
+                        throw Failure(step: "\(label): send fields")
+                    }
+                    meter.onSendDone(bytes: bytes, startUs: startUs, doneUs: doneUs, waited: waited)
+                case "rtt":
+                    guard let ms = double(step["ms"]), let nowUs = int64(step["nowUs"]) else {
+                        throw Failure(step: "\(label): rtt fields")
+                    }
+                    meter.onRtt(ms: ms, nowUs: nowUs)
+                case "tick":
+                    guard let nowUs = int64(step["nowUs"]) else {
+                        throw Failure(step: "\(label): tick fields")
+                    }
+                    meter.tick(nowUs: nowUs)
+                default:
+                    throw Failure(step: "\(label): unknown op \(op)")
+                }
+                if !close(meter.bps, expect) {
+                    throw Failure(step: "\(label): bps \(meter.bps) != \(expect)")
+                }
+            }
+        }
+    }
+
+    private static func checkBucket(_ value: Any?) throws {
+        guard let cases = value as? [[String: Any]] else { throw Failure(step: "bucket: read") }
+        for (caseIndex, entry) in cases.enumerated() {
+            let label = "bucket[\(caseIndex)] \(entry["name"] as? String ?? "")"
+            guard let depth = int(entry["depth"]), let startUs = int64(entry["startUs"]),
+                  let steps = entry["steps"] as? [[String: Any]] else {
+                throw Failure(step: "\(label): fields")
+            }
+            var bucket = RegionBucket(depth: depth, nowUs: startUs)
+            for step in steps {
+                guard let op = step["op"] as? String else { throw Failure(step: "\(label): step op") }
+                switch op {
+                case "refill":
+                    guard let nowUs = int64(step["nowUs"]), let rate = double(step["rateBps"]),
+                          let expect = double(step["expectTokens"]) else {
+                        throw Failure(step: "\(label): refill fields")
+                    }
+                    bucket.refill(nowUs: nowUs, rateBps: rate)
+                    if !close(bucket.tokens, expect) {
+                        throw Failure(step: "\(label): tokens \(bucket.tokens) != \(expect)")
+                    }
+                case "spend":
+                    guard let bytes = int(step["bytes"]), let expect = double(step["expectTokens"]) else {
+                        throw Failure(step: "\(label): spend fields")
+                    }
+                    bucket.spend(bytes)
+                    if !close(bucket.tokens, expect) {
+                        throw Failure(step: "\(label): tokens \(bucket.tokens) != \(expect)")
+                    }
+                case "canAfford":
+                    guard let bytes = int(step["bytes"]), let expect = step["expectAfford"] as? Bool else {
+                        throw Failure(step: "\(label): canAfford fields")
+                    }
+                    if bucket.canAfford(bytes) != expect {
+                        throw Failure(step: "\(label): canAfford \(bytes) != \(expect)")
+                    }
+                default:
+                    throw Failure(step: "\(label): unknown op \(op)")
+                }
+            }
+        }
+    }
+
+    private static func checkSettle(_ value: Any?) throws {
+        guard let cases = value as? [[String: Any]] else { throw Failure(step: "settle: read") }
+        for (caseIndex, entry) in cases.enumerated() {
+            let label = "settle[\(caseIndex)] \(entry["name"] as? String ?? "")"
+            guard let fn = entry["fn"] as? String else { throw Failure(step: "\(label): fn") }
+            switch fn {
+            case "settleCount":
+                guard let tokens = double(entry["tokens"]), let reserve = int(entry["reserve"]),
+                      let est = double(entry["estBytesPerBlock"]),
+                      let transportName = entry["transport"] as? String,
+                      let maxBlocks = int(entry["maxSettleBlocks"]), let expect = int(entry["expect"]) else {
+                    throw Failure(step: "\(label): fields")
+                }
+                let transport: LinkTransport = transportName == "usb" ? .usb : .wifi
+                let actual = LinkBudget.settleCount(
+                    tokens: tokens,
+                    reserve: reserve,
+                    estBytesPerBlock: est,
+                    transport: transport,
+                    maxSettleBlocks: maxBlocks
+                )
+                if actual != expect { throw Failure(step: "\(label): \(actual) != \(expect)") }
+            case "settlePick":
+                guard let due = list(entry["due"]), let n = int(entry["n"]),
+                      let expect = list(entry["expect"]) else {
+                    throw Failure(step: "\(label): fields")
+                }
+                let actual = LinkBudget.settlePick(due, n)
+                if actual != expect { throw Failure(step: "\(label): \(actual) != \(expect)") }
+            default:
+                throw Failure(step: "\(label): unknown fn \(fn)")
+            }
+        }
+    }
+
+    private static func checkBudget(_ value: Any?) throws {
+        guard let cases = value as? [[String: Any]] else { throw Failure(step: "budget: read") }
+        for (caseIndex, entry) in cases.enumerated() {
+            let label = "budget[\(caseIndex)] \(entry["name"] as? String ?? "")"
+            guard let fn = entry["fn"] as? String, let link = double(entry["linkBps"]) else {
+                throw Failure(step: "\(label): fn")
+            }
+            switch fn {
+            case "regionRate":
+                guard let video = double(entry["video1sBps"]), let expect = double(entry["expect"]) else {
+                    throw Failure(step: "\(label): fields")
+                }
+                let actual = LinkBudget.regionRate(linkBps: link, video1sBps: video)
+                if !close(actual, expect) { throw Failure(step: "\(label): \(actual) != \(expect)") }
+            case "videoTargetBps":
+                guard let settings = int(entry["settingsBps"]), let expect = double(entry["expect"]) else {
+                    throw Failure(step: "\(label): fields")
+                }
+                let actual = LinkBudget.videoTargetBps(linkBps: link, settingsBps: settings)
+                if !close(actual, expect) { throw Failure(step: "\(label): \(actual) != \(expect)") }
+            case "backlogLimit":
+                guard let expect = int(entry["expect"]) else { throw Failure(step: "\(label): fields") }
+                let actual = LinkBudget.backlogLimit(linkBps: link)
+                if actual != expect { throw Failure(step: "\(label): \(actual) != \(expect)") }
+            default:
+                throw Failure(step: "\(label): unknown fn \(fn)")
+            }
+        }
+    }
+
+    private static func checkEncoderTargets() throws {
+        let cases: [(Int, Double, Int, Int)] = [
+            (20_000_000, 4, 20_000_000, 80_000_000),
+            (0, 4, 1, 4),
+            (500_000_000, 4, 200_000_000, 200_000_000),
+            (20_000_000, 0.5, 20_000_000, 10_000_000),
+        ]
+        for (bps, ratio, expectNormal, expectHigh) in cases {
+            let plan = Encoder.targetBitrates(normalBps: bps, highRatio: ratio)
+            if plan.normal != expectNormal || plan.high != expectHigh {
+                throw Failure(step: "encoder target \(bps): \(plan) != (\(expectNormal), \(expectHigh))")
+            }
+        }
+    }
+
     // MARK: - Helpers
 
     private static func mask(_ indices: [Int], _ dims: (Int, Int)) -> BlockMask {
@@ -510,6 +701,15 @@ enum RegionVectorCheck {
     private static func int(_ value: Any?) -> Int? {
         guard !(value is NSNull), let number = value as? NSNumber else { return nil }
         return number.intValue
+    }
+
+    private static func double(_ value: Any?) -> Double? {
+        guard !(value is NSNull), let number = value as? NSNumber else { return nil }
+        return number.doubleValue
+    }
+
+    private static func close(_ lhs: Double, _ rhs: Double) -> Bool {
+        abs(lhs - rhs) <= max(1e-6, abs(rhs) * 1e-9)
     }
 
     private static func int64(_ value: Any?) -> Int64? {

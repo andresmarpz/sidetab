@@ -1,0 +1,193 @@
+import Foundation
+
+/// Link-aware budget for the lossless region path (`docs/specs/05-link-budget.md` §3–§5).
+/// Pure and deterministic: time comes in as integer microseconds, nothing touches a socket.
+struct LinkMeterConfig {
+    var initialBps: Double = 5_000_000
+    var floorBps: Double = 1_000_000
+    var ceilingBps: Double = 37_500_000
+    var windowUs: Int64 = 250_000
+    var minBusyUs: Int64 = 20_000
+    var alpha: Double = 0.3
+    var idleGrowthPerSec: Double = 0.10
+    var bloatRttMs: Double = 40
+    var bloatFactor: Double = 0.85
+}
+
+/// Estimates the link rate from send completions that waited behind the app backlog, and from
+/// ping RTT (a kernel buffer full of our bytes shows up as RTT above the minimum).
+final class LinkMeter {
+    let config: LinkMeterConfig
+    private(set) var bps: Double
+    /// The last window's raw sample, before the EWMA; nil until a window has busy time.
+    private(set) var sampleBps: Double?
+    private(set) var minRttMs: Double?
+
+    private var windowStartUs: Int64 = 0
+    private var windowBytes = 0
+    private var windowBusyUs: Int64 = 0
+    private var prevDoneUs: Int64?
+    private var lastSampleUs: Int64 = 0
+    private var lastTickUs: Int64 = 0
+    private var lastBloatUs: Int64?
+    private var rtts: [(us: Int64, ms: Double)] = []
+
+    private static let rttHistoryUs: Int64 = 10_000_000
+    private static let rttMedianUs: Int64 = 1_000_000
+    private static let idleStartUs: Int64 = 2_000_000
+    private static let bloatIntervalUs: Int64 = 500_000
+
+    /// `nowUs` is the clock at creation: windows, the idle timer and the first tick's dt start
+    /// there, so a meter created at a large uptime does not jump to the ceiling.
+    init(config: LinkMeterConfig = LinkMeterConfig(), nowUs: Int64 = 0) {
+        self.config = config
+        self.bps = config.initialBps
+        windowStartUs = nowUs
+        lastSampleUs = nowUs
+        lastTickUs = nowUs
+    }
+
+    /// A send completed. `waited` is true when the message queued behind app backlog.
+    func onSendDone(bytes: Int, startUs: Int64, doneUs: Int64, waited: Bool) {
+        let start = prevDoneUs.map { max(startUs, $0) } ?? startUs
+        let busy = doneUs - start
+        prevDoneUs = doneUs
+        if waited {
+            windowBytes += bytes
+            if busy > 0 { windowBusyUs += busy }
+        }
+    }
+
+    func onRtt(ms: Double, nowUs: Int64) {
+        rtts.append((us: nowUs, ms: ms))
+        rtts.removeAll { nowUs - $0.us > Self.rttHistoryUs }
+        guard !rtts.isEmpty else {
+            minRttMs = nil
+            return
+        }
+        var recent = rtts.filter { nowUs - $0.us <= Self.rttMedianUs }.map(\.ms)
+        recent.sort()
+        guard !recent.isEmpty else { return }
+        let count = recent.count
+        let median = count % 2 == 1
+            ? recent[count / 2]
+            : (recent[count / 2 - 1] + recent[count / 2]) / 2
+        let minimum = rtts.map(\.ms).min() ?? median
+        minRttMs = minimum
+        guard median - minimum > config.bloatRttMs else { return }
+        if let last = lastBloatUs, nowUs - last < Self.bloatIntervalUs { return }
+        lastBloatUs = nowUs
+        bps *= config.bloatFactor
+        clamp()
+    }
+
+    func tick(nowUs: Int64) {
+        if nowUs - windowStartUs >= config.windowUs {
+            if windowBusyUs >= config.minBusyUs {
+                let sample = Double(windowBytes) * 1_000_000 / Double(windowBusyUs)
+                bps = config.alpha * sample + (1 - config.alpha) * bps
+                sampleBps = sample
+                lastSampleUs = nowUs
+                clamp()
+            }
+            windowBytes = 0
+            windowBusyUs = 0
+            windowStartUs = nowUs
+        }
+        if nowUs - lastSampleUs >= Self.idleStartUs {
+            let dt = nowUs - lastTickUs
+            if dt > 0 {
+                bps *= 1 + config.idleGrowthPerSec * Double(dt) / 1_000_000
+                clamp()
+            }
+        }
+        lastTickUs = nowUs
+    }
+
+    private func clamp() {
+        bps = min(config.ceilingBps, max(config.floorBps, bps))
+    }
+}
+
+struct RegionBucket {
+    let depth: Int
+    private(set) var tokens: Double
+    private var lastRefillUs: Int64
+
+    init(depth: Int, nowUs: Int64 = 0) {
+        self.depth = depth
+        self.tokens = Double(depth)
+        self.lastRefillUs = nowUs
+    }
+
+    mutating func refill(nowUs: Int64, rateBps: Double) {
+        let dt = nowUs - lastRefillUs
+        guard dt > 0 else { return }
+        tokens = min(Double(depth), tokens + rateBps * Double(dt) / 1_000_000)
+        lastRefillUs = nowUs
+    }
+
+    func canAfford(_ bytes: Int) -> Bool {
+        tokens >= Double(bytes)
+    }
+
+    /// May take the tokens negative; the next refill pays the debt back first.
+    mutating func spend(_ bytes: Int) {
+        tokens -= Double(bytes)
+    }
+}
+
+enum LinkTransport {
+    case usb
+    case wifi
+}
+
+enum LinkBudget {
+    static let regionMinRateBps: Double = 500_000
+    static let videoMinTargetBps: Double = 6_000_000
+    static let backlogMinBytes = 64 * 1024
+    static let backlogSeconds = 0.040
+    static let settleMaxBlocksWifi = 256
+    static let settleUSBBytes = 1_048_576
+
+    static let bucketDepthWifi = 128 * 1024
+    static let maxMessageWifi = 128 * 1024
+    static let settleReserve = 32 * 1024
+    static let minSettleBytes = 8 * 1024
+    static let initialEstBytesPerBlock: Double = 6 * 1024
+    static let estAlpha = 0.25
+
+    static func regionRate(linkBps: Double, video1sBps: Double) -> Double {
+        max(regionMinRateBps, 0.85 * linkBps - video1sBps)
+    }
+
+    static func videoTargetBps(linkBps: Double, settingsBps: Int) -> Double {
+        // The user's setting always caps the target, even below the 6 Mb/s floor.
+        min(Double(settingsBps), max(videoMinTargetBps, 0.5 * linkBps * 8))
+    }
+
+    static func backlogLimit(linkBps: Double) -> Int {
+        Int(max(Double(backlogMinBytes), linkBps * backlogSeconds))
+    }
+
+    static func settleCount(
+        tokens: Double,
+        reserve: Int,
+        estBytesPerBlock: Double,
+        transport: LinkTransport,
+        maxSettleBlocks: Int = settleMaxBlocksWifi
+    ) -> Int {
+        let est = max(1, estBytesPerBlock)
+        if transport == .usb {
+            return max(1, Int(Double(settleUSBBytes) / est))
+        }
+        let n = Int(((tokens - Double(reserve)) / est).rounded(.down))
+        return max(1, min(maxSettleBlocks, n))
+    }
+
+    /// The first `n` due blocks in row-major order (`due` is any order, duplicates are dropped).
+    static func settlePick(_ due: [Int], _ n: Int) -> [Int] {
+        guard n > 0 else { return [] }
+        return Array(Set(due).sorted().prefix(n))
+    }
+}

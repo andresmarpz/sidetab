@@ -125,6 +125,15 @@ final class RegionPlanner {
         }
     }
 
+    /// Progressive refresh: blocks committed to the reference whose video frame is on its way
+    /// still need a settle after `settleUs` (`docs/specs/05-link-budget.md` §5.3).
+    func touch(_ blocks: BlockMask, nowUs: Int64) {
+        if template == nil { template = blocks }
+        blocks.forEachSetIndex { index in
+            if index < blockCount { lastChangeUs[index] = nowUs }
+        }
+    }
+
     func settleDue(nowUs: Int64) -> BlockMask {
         var due: [Int] = []
         for index in 0..<blockCount where videoOwned[index] {

@@ -21,6 +21,8 @@ struct Options {
     var noRegionCopy = false
     var checkFrontBuffer = false
     var forceFront = false
+    /// Wi-Fi link budget (`docs/specs/05-link-budget.md` §5.5). Off restores the old behaviour.
+    var linkBudget = ProcessInfo.processInfo.environment["SIDETAB_LINK_BUDGET"] != "0"
     var settings = Settings()
 }
 
@@ -990,6 +992,7 @@ final class Engine {
             serial: options.serial,
             regionCopyAllowed: !options.noRegionCopy,
             telemetry: telemetry,
+            linkBudgetEnabled: options.linkBudget,
             emit: { [weak self] event in self?.emit(event) },
             onScaleChanged: { [weak self] scale in
                 DispatchQueue.main.async { self?.settings.scale = scale }
@@ -1321,6 +1324,8 @@ func parseOptions(_ arguments: [String]) -> Options {
         case "--front-buffer":
             options.forceFront = true
             options.settings.frontBuffer = true
+        case "--no-link-budget":
+            options.linkBudget = false
         default:
             break
         }

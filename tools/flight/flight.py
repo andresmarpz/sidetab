@@ -35,7 +35,7 @@ SYNC_PAD_US = 120_000_000
 DIRTY_LIMIT = 30000
 
 KEEP_TYPES = ("hello", "app", "dec", "sync", "ping", "skip", "drop",
-              "keyframe", "still", "region", "switch", "cur", "touch")
+              "keyframe", "still", "switch", "cur", "touch", "region", "link")
 
 STAGE_INDEX = {name: index for index, name in enumerate(STAGES)}
 
@@ -854,6 +854,39 @@ def summary_lines(rec):
                    % (ops / seconds, len(copied), 100.0 * len(copied) / max(1, len(regions)),
                       pixels["p50"] if pixels else 0,
                       comp["p50"] if comp else 0, comp["p95"] if comp else 0))
+
+    links = [l for l in events["link"] if in_range(l)]
+    if links:
+        estimates = sorted(l.get("linkMbps") for l in links if is_number(l.get("linkMbps")))
+        if estimates:
+            text = "link: L p10 %.1f / p50 %.1f Mb/s" % (
+                percentile_sorted(estimates, 0.10), percentile_sorted(estimates, 0.50))
+            rtts = sorted(l.get("rttMs") for l in links if is_number(l.get("rttMs")))
+            if rtts:
+                text += ", rtt p50 %.1f ms" % percentile_sorted(rtts, 0.50)
+            overflow = sum(l.get("overflow") or 0 for l in links)
+            text += ", overflow %.1f/min" % (overflow / (span / 60000.0))
+            backlog = [f.blBytes for f in frames if is_number(f.blBytes)]
+            if backlog:
+                text += ", max blBytes %s" % human_size(max(backlog))
+            out.append(text)
+        settles = [r for r in events["region"] if r.get("why") == "settle" and in_range(r)]
+        convergence = []
+        for settle in settles:
+            pts = settle.get("pts")
+            if not is_number(pts):
+                continue
+            earlier = [f for f in frames if f.rep != "r" and is_number(f.pts) and f.pts < pts and f.wall]
+            if not earlier:
+                continue
+            last = max(earlier, key=lambda f: f.pts)
+            wall = rec["clock"].wall_ms(pts)
+            if wall is not None and wall >= last.wall:
+                convergence.append(wall - last.wall)
+        if convergence:
+            convergence.sort()
+            out.append("settle: %d regions, convergence p50 %d ms / max %d ms" % (
+                len(settles), percentile_sorted(convergence, 0.50), convergence[-1]))
     out.append("")
 
     switches = [s for s in events["switch"] if in_range(s)]

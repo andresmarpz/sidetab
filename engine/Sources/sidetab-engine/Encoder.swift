@@ -11,12 +11,14 @@ final class Encoder {
 
     private let queue: DispatchQueue
     private let frameDuration: CMTime
-    private let normalBitrate: Int
-    private let highQualityBitrate: Int
+    private var normalBitrate: Int
+    private var highQualityBitrate: Int
+    private let highQualityRatio: Double
     private var session: VTCompressionSession?
     private var refcon: UnsafeMutableRawPointer?
     private var invalidated = false
     private var bitrateRaised = false
+    private let bitrateLock = NSLock()
 
     private static let qpLogLock = NSLock()
     private static var loggedMaxQPUnsupported = false
@@ -36,6 +38,7 @@ final class Encoder {
         let highBits = highQualityBitrateMbps.map { $0 * 1_000_000 }
             ?? min(max(bitrateMbps * 1_000_000 * 4, 60_000_000), 200_000_000)
         self.highQualityBitrate = max(1, Int(highBits.rounded()))
+        self.highQualityRatio = Double(self.highQualityBitrate) / Double(self.normalBitrate)
 
         let specification: [CFString: Any] = [
             kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true,
@@ -120,6 +123,35 @@ final class Encoder {
         }
     }
 
+    /// Clamp a requested target and keep the session's high-quality ratio (`docs/specs/05-link-budget.md` §5.4).
+    static func targetBitrates(normalBps: Int, highRatio: Double) -> (normal: Int, high: Int) {
+        let normal = max(1, min(normalBps, 200_000_000))
+        let high = max(1, min(Int((Double(normal) * highRatio).rounded()), 200_000_000))
+        return (normal, high)
+    }
+
+    /// Changes the live session's target without a keyframe. Called on the session queue.
+    func setTargetBitrate(_ bps: Int) {
+        let plan = Encoder.targetBitrates(normalBps: bps, highRatio: highQualityRatio)
+        bitrateLock.lock()
+        normalBitrate = plan.normal
+        highQualityBitrate = plan.high
+        bitrateRaised = false
+        bitrateLock.unlock()
+        guard let session, !invalidated else { return }
+        VTSessionSetProperty(
+            session,
+            key: kVTCompressionPropertyKey_AverageBitRate,
+            value: NSNumber(value: plan.normal)
+        )
+        let bytesPerSecond = max(1, Int(Double(plan.normal) / 8 * 1.5))
+        VTSessionSetProperty(
+            session,
+            key: kVTCompressionPropertyKey_DataRateLimits,
+            value: [NSNumber(value: bytesPerSecond), NSNumber(value: 1)] as CFArray
+        )
+    }
+
     static func ptsMicros(from pts: CMTime) -> UInt64 {
         var micros = CMTimeConvertScale(
             pts,
@@ -137,13 +169,23 @@ final class Encoder {
             queue.async { drop?(ptsMicros) }
             return
         }
+        var lowerBitrate: Int?
+        var raisedBitrate: Int?
+        bitrateLock.lock()
         if bitrateRaised, !highQuality {
-            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: normalBitrate))
             bitrateRaised = false
+            lowerBitrate = normalBitrate
         }
         if highQuality {
-            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: highQualityBitrate))
             bitrateRaised = true
+            raisedBitrate = highQualityBitrate
+        }
+        bitrateLock.unlock()
+        if let lowerBitrate {
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: lowerBitrate))
+        }
+        if let raisedBitrate {
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: raisedBitrate))
         }
         let properties: CFDictionary? = forceKeyframe
             ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary)

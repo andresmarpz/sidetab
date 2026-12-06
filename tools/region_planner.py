@@ -20,6 +20,7 @@ Semantics, exactly:
       if lossless nonempty and losslessBytes > budgetBytes: video ∪= lossless; lossless = ∅
       if exclusive and video nonempty: video ∪= lossless; lossless = ∅   (one capture, one path)
   commit(lossless, video): owner = region for lossless, video for video
+  touch(blocks, now): lastChangeUs = now for every block (progressive refresh)
   settleDue(now): owner == video and now − lastChangeUs >= settleUs
   reset(): owner = region, history = 0, lastChangeUs = 0 for every block
 
@@ -91,3 +92,7 @@ class RegionPlanner:
     def settle_due(self, now_us):
         return {i for i in range(self.n)
                 if self.owner[i] == VIDEO and now_us - self.last_change[i] >= self.settle_us}
+
+    def touch(self, blocks, now_us):
+        for i in blocks:
+            self.last_change[i] = now_us

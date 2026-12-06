@@ -41,6 +41,7 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from region_planner import RegionPlanner  # noqa: E402
 import region_copy as rc  # noqa: E402
+import link_budget as lb  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_OUT = os.path.join(REPO, "docs", "test-vectors", "regions-v1.json")
@@ -598,6 +599,263 @@ def copy_planner_vectors():
     return cases
 
 
+def meter_config(**over):
+    config = dict(lb.DEFAULT_LINK_METER_CONFIG)
+    config.update(over)
+    return config
+
+
+def meter_case(name, config, script, check=None, start_us=0):
+    meter = lb.LinkMeter(config, start_us)
+    steps = []
+    for op in script:
+        step = dict(op)
+        kind = op["op"]
+        if kind == "send":
+            meter.on_send_done(op["bytes"], op["startUs"], op["doneUs"], op["waited"])
+        elif kind == "rtt":
+            meter.on_rtt(op["ms"], op["nowUs"])
+        elif kind == "tick":
+            meter.tick(op["nowUs"])
+        else:
+            raise ValueError(kind)
+        step["expectBps"] = meter.bps
+        steps.append(step)
+    if check:
+        check(steps)
+    case = {"name": name, "config": config, "steps": steps}
+    if start_us:
+        case["startUs"] = start_us
+    return case
+
+
+def send(bytes, start, done, waited):
+    return {"op": "send", "bytes": bytes, "startUs": start, "doneUs": done, "waited": waited}
+
+
+def rtt(ms, now):
+    return {"op": "rtt", "ms": ms, "nowUs": now}
+
+
+def tick(now):
+    return {"op": "tick", "nowUs": now}
+
+
+def link_meter_vectors():
+    cases = []
+
+    case = [send(200_000, 0, 0, False), send(200_000, 1_000, 1_000, False), tick(250_000)]
+
+    def check_instant(steps):
+        assert all(s["expectBps"] == 5_000_000 for s in steps), steps
+
+    cases.append(meter_case("instant completions give no sample", meter_config(), case, check_instant))
+
+    case = [send(2_000_000, 0, 60_000, True), send(5_000_000, 60_000, 61_000, False), tick(250_000)]
+
+    def check_busy(steps):
+        assert abs(steps[-1]["expectBps"] - 13_500_000) < 1, steps[-1]
+
+    cases.append(meter_case("busy window gives the sample, unwaited bytes ignored",
+                            meter_config(), case, check_busy))
+
+    case = [send(1_000_000, 0, 19_000, True), tick(250_000)]
+
+    def check_short(steps):
+        assert steps[-1]["expectBps"] == 5_000_000, steps[-1]
+
+    cases.append(meter_case("busy under 20 ms gives no sample", meter_config(), case, check_short))
+
+    case = [tick(1_000_000), tick(2_000_000), tick(3_000_000), tick(4_000_000)]
+
+    def check_idle(steps):
+        expected = [5_000_000, 5_500_000, 6_050_000, 6_655_000]
+        assert all(abs(s["expectBps"] - e) < 1 for s, e in zip(steps, expected)), steps
+
+    cases.append(meter_case("idle growth after 2 s", meter_config(), case, check_idle))
+
+    case = [rtt(20, 0), rtt(101, 600_000), rtt(120, 700_000), rtt(130, 1_200_000)]
+
+    def check_bloat(steps):
+        assert steps[0]["expectBps"] == 5_000_000, steps[0]
+        assert steps[1]["expectBps"] == 4_250_000, steps[1]
+        assert steps[2]["expectBps"] == 4_250_000, steps[2]
+        assert abs(steps[3]["expectBps"] - 3_612_500) < 1, steps[3]
+
+    cases.append(meter_case("bloat cut at most once per 500 ms", meter_config(), case, check_bloat))
+
+    case = [
+        send(10_000, 0, 250_000, True), tick(250_000),
+        send(10_000, 250_000, 500_000, True), tick(500_000),
+        send(10_000, 500_000, 750_000, True), tick(750_000),
+    ]
+
+    def check_floor(steps):
+        assert steps[-1]["expectBps"] == 1_000_000, steps[-1]
+
+    cases.append(meter_case("low samples clamp at the floor",
+                            meter_config(initialBps=2_000_000.0), case, check_floor))
+
+    case = [send(10_000_000, 0, 250_000, True), tick(250_000), tick(1_250_000), tick(2_250_000)]
+
+    def check_ceiling(steps):
+        assert steps[0]["expectBps"] == 37_000_000, steps[0]
+        assert all(s["expectBps"] == 37_500_000 for s in steps[1:]), steps
+
+    cases.append(meter_case("samples and idle growth clamp at the ceiling",
+                            meter_config(initialBps=37_000_000.0), case, check_ceiling))
+    big = 5_000_000_000_000  # ~58 days of host uptime
+    case = [tick(big + 25_000), tick(big + 1_000_000), tick(big + 2_000_000)]
+
+    def check_late_start(steps):
+        expected = [5_000_000, 5_000_000, 5_500_000]
+        assert all(abs(s["expectBps"] - e) < 1 for s, e in zip(steps, expected)), steps
+
+    cases.append(meter_case("created at a large uptime: no idle jump", meter_config(), case,
+                            check_late_start, start_us=big))
+    return cases
+
+
+def bucket_case(name, depth, start_us, script, check=None):
+    bucket = lb.RegionBucket(depth, start_us)
+    steps = []
+    for op in script:
+        step = dict(op)
+        kind = op["op"]
+        if kind == "refill":
+            bucket.refill(op["nowUs"], op["rateBps"])
+            step["expectTokens"] = bucket.tokens
+        elif kind == "spend":
+            bucket.spend(op["bytes"])
+            step["expectTokens"] = bucket.tokens
+        elif kind == "canAfford":
+            step["expectAfford"] = bucket.can_afford(op["bytes"])
+        else:
+            raise ValueError(kind)
+        steps.append(step)
+    if check:
+        check(steps)
+    return {"name": name, "depth": depth, "startUs": start_us, "steps": steps}
+
+
+def bucket_vectors():
+    cases = []
+    script = [
+        {"op": "refill", "nowUs": 250_000, "rateBps": 500_000},
+        {"op": "spend", "bytes": 100_000},
+        {"op": "spend", "bytes": 50_000},
+        {"op": "refill", "nowUs": 500_000, "rateBps": 500_000},
+        {"op": "canAfford", "bytes": 106_072},
+        {"op": "canAfford", "bytes": 106_073},
+        {"op": "refill", "nowUs": 1_500_000, "rateBps": 500_000},
+    ]
+    cases.append(bucket_case("starts full, spends negative, refills to the cap", 131_072, 0, script))
+
+    script = [
+        {"op": "spend", "bytes": 131_072},
+        {"op": "refill", "nowUs": 100_000, "rateBps": 1_000_000},
+        {"op": "canAfford", "bytes": 100_000},
+        {"op": "refill", "nowUs": 200_000, "rateBps": 1_000_000},
+    ]
+
+    def check_partial(steps):
+        assert steps[1]["expectTokens"] == 100_000, steps[1]
+        assert steps[2]["expectAfford"] is True, steps[2]
+        assert steps[3]["expectTokens"] == 131_072, steps[3]
+
+    cases.append(bucket_case("refill adds rate times elapsed and caps at depth", 131_072, 0, script,
+                             check_partial))
+
+    script = [
+        {"op": "spend", "bytes": 5_000},
+        {"op": "refill", "nowUs": 1_000_000, "rateBps": 10_000},
+    ]
+    cases.append(bucket_case("a spend past zero goes negative, refill caps", 1_000, 0, script))
+
+    script = [
+        {"op": "canAfford", "bytes": 100},
+        {"op": "spend", "bytes": 100},
+        {"op": "canAfford", "bytes": 0},
+        {"op": "canAfford", "bytes": 1},
+    ]
+
+    def check_afford(steps):
+        assert [s.get("expectAfford") for s in steps] == [True, None, True, False], steps
+
+    cases.append(bucket_case("canAfford is inclusive", 100, 0, script, check_afford))
+    return cases
+
+
+def settle_vectors():
+    cases = []
+
+    def count(name, tokens, reserve, est, transport, expect, max_blocks=256):
+        cases.append({
+            "fn": "settleCount", "name": name, "tokens": tokens, "reserve": reserve,
+            "estBytesPerBlock": est, "transport": transport, "maxSettleBlocks": max_blocks,
+            "expect": lb.settle_count(tokens, reserve, est, transport, max_blocks),
+        })
+        assert cases[-1]["expect"] == expect, cases[-1]
+
+    count("wi-fi divides the tokens above the reserve", 200_000, 32_768, 6_144, "wifi", 27)
+    count("wi-fi clamps at maxSettleBlocks", 10_000_000, 32_768, 6_144, "wifi", 256)
+    count("wi-fi below the reserve still picks one block", 10_000, 32_768, 6_144, "wifi", 1)
+    count("wi-fi exactly one block", 32_768 + 6_144, 32_768, 6_144, "wifi", 1)
+    count("usb fits one megabyte", 0, 0, 6_144, "usb", 170)
+    count("usb has no maxSettleBlocks clamp", 0, 0, 2_048, "usb", 512)
+    count("wi-fi estimate floor avoids a division by zero", 1_000_000, 0, 0, "wifi", 256)
+
+    def pick(name, due, n, expect):
+        cases.append({"fn": "settlePick", "name": name, "due": list(due), "n": n,
+                      "expect": lb.settle_pick(due, n)})
+        assert cases[-1]["expect"] == expect, cases[-1]
+
+    pick("row-major order, not input order", [10, 2, 7, 0, 5], 3, [0, 2, 5])
+    pick("n larger than the due set picks everything", [4, 1], 10, [1, 4])
+    pick("n zero picks nothing", [1, 2], 0, [])
+    pick("duplicates are dropped", [3, 3, 1, 2], 2, [1, 2])
+    pick("a settled row group keeps its rows first", [0, 1, 6, 7, 12, 13], 4, [0, 1, 6, 7])
+    return cases
+
+
+def budget_vectors():
+    cases = []
+
+    def region(name, link, video, expect):
+        cases.append({"fn": "regionRate", "name": name, "linkBps": link, "video1sBps": video,
+                      "expect": lb.region_rate(link, video)})
+        assert abs(cases[-1]["expect"] - expect) < 0.5, cases[-1]
+
+    region("normal split", 40_000_000, 0, 34_000_000)
+    region("initial link", 5_000_000, 0, 4_250_000)
+    region("floor", 1_000_000, 0, 850_000)
+    region("video over the link", 500_000, 1_000_000, 500_000)
+    region("video leaves room for regions", 10_000_000, 4_000_000, 4_500_000)
+
+    def target(name, link, settings, expect):
+        cases.append({"fn": "videoTargetBps", "name": name, "linkBps": link,
+                      "settingsBps": settings, "expect": lb.video_target_bps(link, settings)})
+        assert abs(cases[-1]["expect"] - expect) < 0.5, cases[-1]
+
+    target("half the link", 5_000_000, 50_000_000, 20_000_000)
+    target("minimum", 1_000_000, 50_000_000, 6_000_000)
+    target("settings cap", 20_000_000, 50_000_000, 50_000_000)
+    target("settings below the minimum", 20_000_000, 6_000_000, 6_000_000)
+    target("settings under 6 Mb/s cap the target below the floor", 20_000_000, 5_000_000, 5_000_000)
+    target("mid link", 3_000_000, 50_000_000, 12_000_000)
+
+    def backlog(name, link, expect):
+        cases.append({"fn": "backlogLimit", "name": name, "linkBps": link,
+                      "expect": lb.backlog_limit(link)})
+        assert cases[-1]["expect"] == expect, cases[-1]
+
+    backlog("link above the minimum", 5_000_000, 200_000)
+    backlog("minimum", 1_000_000, 65_536)
+    backlog("ceiling link", 37_500_000, 1_500_000)
+    backlog("fast link", 40_000_000, 1_600_000)
+    return cases
+
+
 def generate():
     return {
         "version": 1,
@@ -617,6 +875,10 @@ def generate():
         "copyMessages": copy_messages(),
         "copyInvalid": copy_invalid_vectors(),
         "copyPlanner": copy_planner_vectors(),
+        "linkMeter": link_meter_vectors(),
+        "bucket": bucket_vectors(),
+        "settle": settle_vectors(),
+        "budget": budget_vectors(),
     }
 
 

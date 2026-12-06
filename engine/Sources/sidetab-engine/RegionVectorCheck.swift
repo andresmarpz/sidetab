@@ -261,7 +261,7 @@ enum RegionVectorCheck {
             config.idleGrowthPerSec = idle
             config.bloatRttMs = bloatRtt
             config.bloatFactor = bloatFactor
-            let meter = LinkMeter(config: config)
+            let meter = LinkMeter(config: config, nowUs: int64(entry["startUs"]) ?? 0)
             for step in steps {
                 guard let op = step["op"] as? String, let expect = double(step["expectBps"]) else {
                     throw Failure(step: "\(label): step fields")

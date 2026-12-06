@@ -37,9 +37,14 @@ final class LinkMeter {
     private static let idleStartUs: Int64 = 2_000_000
     private static let bloatIntervalUs: Int64 = 500_000
 
-    init(config: LinkMeterConfig = LinkMeterConfig()) {
+    /// `nowUs` is the clock at creation: windows, the idle timer and the first tick's dt start
+    /// there, so a meter created at a large uptime does not jump to the ceiling.
+    init(config: LinkMeterConfig = LinkMeterConfig(), nowUs: Int64 = 0) {
         self.config = config
         self.bps = config.initialBps
+        windowStartUs = nowUs
+        lastSampleUs = nowUs
+        lastTickUs = nowUs
     }
 
     /// A send completed. `waited` is true when the message queued behind app backlog.
@@ -157,7 +162,8 @@ enum LinkBudget {
     }
 
     static func videoTargetBps(linkBps: Double, settingsBps: Int) -> Double {
-        max(videoMinTargetBps, min(0.5 * linkBps * 8, Double(settingsBps)))
+        // The user's setting always caps the target, even below the 6 Mb/s floor.
+        min(Double(settingsBps), max(videoMinTargetBps, 0.5 * linkBps * 8))
     }
 
     static func backlogLimit(linkBps: Double) -> Int {

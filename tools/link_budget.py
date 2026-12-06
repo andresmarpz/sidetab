@@ -61,18 +61,20 @@ def clamp(value, low, high):
 
 
 class LinkMeter:
-    def __init__(self, config=None):
+    def __init__(self, config=None, now_us=0):
+        # now_us: the clock at creation. Windows, the idle timer and the first tick's dt all
+        # start there; a meter created at a large uptime must not see "idle since 0".
         self.config = dict(DEFAULT_LINK_METER_CONFIG)
         if config:
             self.config.update(config)
         self.bps = float(self.config["initialBps"])
         self.sample_bps = None
-        self.window_start = 0
+        self.window_start = now_us
         self.window_bytes = 0
         self.window_busy = 0
         self.prev_done = None
-        self.last_sample_us = 0
-        self.last_tick_us = 0
+        self.last_sample_us = now_us
+        self.last_tick_us = now_us
         self.last_bloat_us = None
         self.rtts = []  # (us, ms)
 
@@ -159,7 +161,8 @@ def region_rate(link_bps, video_1s_bps, rmin=REGION_MIN_RATE_BPS):
 
 
 def video_target_bps(link_bps, settings_bps, minimum=VIDEO_MIN_TARGET_BPS):
-    return clamp(0.5 * link_bps * 8.0, minimum, settings_bps)
+    # The user's setting always caps the target, even below the 6 Mb/s floor.
+    return min(float(settings_bps), max(minimum, 0.5 * link_bps * 8.0))
 
 
 def backlog_limit(link_bps):

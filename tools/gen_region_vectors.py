@@ -605,8 +605,8 @@ def meter_config(**over):
     return config
 
 
-def meter_case(name, config, script, check=None):
-    meter = lb.LinkMeter(config)
+def meter_case(name, config, script, check=None, start_us=0):
+    meter = lb.LinkMeter(config, start_us)
     steps = []
     for op in script:
         step = dict(op)
@@ -623,7 +623,10 @@ def meter_case(name, config, script, check=None):
         steps.append(step)
     if check:
         check(steps)
-    return {"name": name, "config": config, "steps": steps}
+    case = {"name": name, "config": config, "steps": steps}
+    if start_us:
+        case["startUs"] = start_us
+    return case
 
 
 def send(bytes, start, done, waited):
@@ -701,6 +704,15 @@ def link_meter_vectors():
 
     cases.append(meter_case("samples and idle growth clamp at the ceiling",
                             meter_config(initialBps=37_000_000.0), case, check_ceiling))
+    big = 5_000_000_000_000  # ~58 days of host uptime
+    case = [tick(big + 25_000), tick(big + 1_000_000), tick(big + 2_000_000)]
+
+    def check_late_start(steps):
+        expected = [5_000_000, 5_000_000, 5_500_000]
+        assert all(abs(s["expectBps"] - e) < 1 for s, e in zip(steps, expected)), steps
+
+    cases.append(meter_case("created at a large uptime: no idle jump", meter_config(), case,
+                            check_late_start, start_us=big))
     return cases
 
 
@@ -829,7 +841,7 @@ def budget_vectors():
     target("minimum", 1_000_000, 50_000_000, 6_000_000)
     target("settings cap", 20_000_000, 50_000_000, 50_000_000)
     target("settings below the minimum", 20_000_000, 6_000_000, 6_000_000)
-    target("settings under 6 Mb/s hit the floor", 20_000_000, 5_000_000, 6_000_000)
+    target("settings under 6 Mb/s cap the target below the floor", 20_000_000, 5_000_000, 5_000_000)
     target("mid link", 3_000_000, 50_000_000, 12_000_000)
 
     def backlog(name, link, expect):

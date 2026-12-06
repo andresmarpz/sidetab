@@ -171,7 +171,7 @@
    "settingsBps": 50000000
   },
   {
-   "expect": 50000000,
+   "expect": 50000000.0,
    "fn": "videoTargetBps",
    "linkBps": 20000000,
    "name": "settings cap",
@@ -185,10 +185,10 @@
    "settingsBps": 6000000
   },
   {
-   "expect": 6000000.0,
+   "expect": 5000000.0,
    "fn": "videoTargetBps",
    "linkBps": 20000000,
-   "name": "settings under 6 Mb/s hit the floor",
+   "name": "settings under 6 Mb/s cap the target below the floor",
    "settingsBps": 5000000
   },
   {
@@ -3351,6 +3351,38 @@
     {
      "expectBps": 37500000.0,
      "nowUs": 2250000,
+     "op": "tick"
+    }
+   ]
+  },
+  {
+   "config": {
+    "alpha": 0.3,
+    "bloatFactor": 0.85,
+    "bloatRttMs": 40.0,
+    "ceilingBps": 37500000.0,
+    "floorBps": 1000000.0,
+    "idleGrowthPerSec": 0.1,
+    "initialBps": 5000000.0,
+    "minBusyUs": 20000,
+    "windowUs": 250000
+   },
+   "name": "created at a large uptime: no idle jump",
+   "startUs": 5000000000000,
+   "steps": [
+    {
+     "expectBps": 5000000.0,
+     "nowUs": 5000000025000,
+     "op": "tick"
+    },
+    {
+     "expectBps": 5000000.0,
+     "nowUs": 5000001000000,
+     "op": "tick"
+    },
+    {
+     "expectBps": 5500000.0,
+     "nowUs": 5000002000000,
      "op": "tick"
     }
    ]

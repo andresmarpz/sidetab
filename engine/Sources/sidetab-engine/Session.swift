@@ -1719,9 +1719,10 @@ final class Session {
         stopLinkBudget()
         linkBudgetActive = linkBudgetEnabled && !client.isLoopback
         guard linkBudgetActive else { return }
-        let meter = LinkMeter()
+        let startUs = Int64(hostUptimeMicros())
+        let meter = LinkMeter(nowUs: startUs)
         linkMeter = meter
-        regionBucket = RegionBucket(depth: LinkBudget.bucketDepthWifi)
+        regionBucket = RegionBucket(depth: LinkBudget.bucketDepthWifi, nowUs: startUs)
         regionRateBps = LinkBudget.regionRate(linkBps: meter.bps, video1sBps: 0)
         let settingsBps = Int((settings.bitrateMbps * 1_000_000).rounded())
         videoTargetBps = videoTargetBps > 0 ? min(settingsBps, videoTargetBps) : settingsBps

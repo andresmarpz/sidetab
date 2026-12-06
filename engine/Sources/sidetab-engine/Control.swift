@@ -10,10 +10,12 @@ struct Settings: Equatable {
     var lossless: Bool = true
     var dynamicResolution: Bool = true
     var regions: Bool = true
+    /// Ask a tablet that offers front-buffer present to draw into its scan-out buffer (spec 02).
+    var frontBuffer: Bool = false
 }
 
 enum Command {
-    case configure(scale: Double?, fps: Int?, bitrateMbps: Double?, position: String?, prefer: String?, idleRefresh: Bool?, lossless: Bool?, dynamicResolution: Bool?, regions: Bool?)
+    case configure(scale: Double?, fps: Int?, bitrateMbps: Double?, position: String?, prefer: String?, idleRefresh: Bool?, lossless: Bool?, dynamicResolution: Bool?, regions: Bool?, frontBuffer: Bool?)
     case disconnect(id: String?)
     case pair(id: String, accept: Bool)
     case pairQR
@@ -73,7 +75,8 @@ extension Command {
                 idleRefresh: parseStrictBool(object["idleRefresh"]),
                 lossless: parseStrictBool(object["lossless"]),
                 dynamicResolution: parseStrictBool(object["dynamicResolution"]),
-                regions: parseStrictBool(object["regions"])
+                regions: parseStrictBool(object["regions"]),
+                frontBuffer: parseStrictBool(object["frontBuffer"])
             )
         case "disconnect":
             return .disconnect(id: object["id"] as? String)

@@ -43,6 +43,12 @@ object DebugHooks {
         if (intent.getBooleanExtra("identityRepair", false)) {
             actions.repairIdentity()
         }
+        if (intent.getStringExtra("selftest") == "frontdup") {
+            actions.runFrontDup(
+                front = intent.getBooleanExtra("front", true),
+                copy = intent.getStringExtra("frontcopy")?.takeIf { it == "full" || it == "damage" } ?: "damage",
+            )
+        }
     }
 
     /** The `--ez tiling` override, or null when absent. */
@@ -77,6 +83,18 @@ object DebugHooks {
     fun upscale(context: Context, intent: Intent?): String? {
         if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) return null
         return intent?.getStringExtra("upscale")?.takeIf { it == "linear" || it == "catmull5" }
+    }
+
+    /** The `--ez front false` switch; front-buffer present stays offered unless it turns it off. */
+    fun frontAllowed(context: Context, intent: Intent?): Boolean {
+        if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) return true
+        return intent?.getBooleanExtra("front", true) ?: true
+    }
+
+    /** The `--es frontcopy damage|full` choice, or null when absent or unknown. */
+    fun frontCopy(context: Context, intent: Intent?): String? {
+        if ((context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) return null
+        return intent?.getStringExtra("frontcopy")?.takeIf { it == "damage" || it == "full" }
     }
 
     /** The `--es forceTiles 2x2` grid, or null. */

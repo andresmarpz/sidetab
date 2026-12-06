@@ -18,7 +18,7 @@ Line types (fields you need):
 | --- | --- | --- |
 | `rec` | tsUs, event ("open"/"off") | recorder file opened/closed |
 | `clock` | tsUs, wallMs | wall clock (ms since epoch) at host time tsUs. Every 10 s and at file open. Map host µs → wall time with the nearest clock line: `wallMs + (us - tsUs)/1000`. |
-| `hello` | tsUs, transport, widthPx, heightPx, tilesX, tilesY, fps, hybrid, dynamic, rungs (["1632x1088",...]), tabMax, tabUp, encMax, latMax (µs) | stream/pipeline config; re-emitted on settings change |
+| `hello` | tsUs, transport, widthPx, heightPx, tilesX, tilesY, fps, hybrid, dynamic, rungs (["1632x1088",...]), present ("front"/"queue"), tabMax, tabUp, encMax, latMax (µs) | stream/pipeline config; re-emitted on settings change |
 | `app` | tsUs, name, bundle | frontmost Mac app changed |
 | `mark` | tsUs, wallMs, text | user marker |
 | `cap` | ptsUs, dispUs, cbUs | SCK capture: frame pts, composite (display) time, callback time |
@@ -26,7 +26,7 @@ Line types (fields you need):
 | `switch` | tsUs, from, to, reason | representation changed (rep labels as above) |
 | `sent` | pts, scPtsUs, capUs, encStartUs, cutDoneUs, encDoneUs, sendStartUs, sendDoneUs, bytes, wireBytes, dirtyBytes, mask, key, blFrames, blBytes, rep (optional; "s0".. for scaled; "r" for a lossless region; native lines may have no rep, or rep "n"), scaleUs (optional) | a frame/tile set handed to the socket |
 | `region` | pts, capUs, refresh, rects, blocksL, blocksV, blocksS, rawBytes, compBytes, diffUs, packUs, compUs, codec; with COPY negotiated also copies, copyPx, shift (null or [dx,dy]), detectUs, verifies, segs | one line per REGION queued (lossless region path). The copy fields are absent when that frame's change was too small to run detection |
-| `pres` | pts, ackRecvUs, tabPresentUs, tabRecvFirstUs, recvSpanUs, inputWaitUs, decodeUs, presentHoldUs, inc, key, late, tilesPres, tilesExp, inFlight | tablet presented frame `pts` (tablet clock for tab* fields) |
+| `pres` | pts, ackRecvUs, tabPresentUs, tabRecvFirstUs, recvSpanUs, inputWaitUs, decodeUs, presentHoldUs, inc, key, late, flags, tilesPres, tilesExp, inFlight | tablet presented frame `pts` (tablet clock for tab* fields); `flags` bit 7 = shown by a front-buffer copy |
 | `sync` | hostSendUs, tabletUs, hostRecvUs, rttUs | clock sync sample (about 1/s) |
 | `ping` | tsUs, rttMs | |
 | `skip` | tsUs, reason, count | frames skipped before encode |
@@ -58,7 +58,9 @@ Per-frame stages (ms, null when an input is missing):
 - `wire` = map(pres.tabRecvFirstUs) − sent.sendStartUs
 - `recvSpan` = pres.recvSpanUs, `inputWait` = pres.inputWaitUs, `decode` = pres.decodeUs, `composite` = pres.presentHoldUs (all /1000)
 - `e2e` = map(pres.tabPresentUs) − sent.capUs
-- `glass` = map(pres.tabPresentUs) − cap.dispUs (if no cap line, null)
+- `glass` = map(pres.tabPresentUs) − cap.dispUs (if no cap line, null). For a front frame (`flags` bit 7)
+  `tabPresentUs` is the GPU-fence completion, so `glass` is `glass*`: the same formula plus half a refresh
+  period (the average wait to the middle of the panel).
 - `rep` = sent.rep or "n" when missing; `bytes`, `key`, `blBytes` from sent. For `rep:"r"`, `encode` is `packUs + compUs` (taken from the `region` line) and `decode` is the ACK's `decodeUs`.
 Discard stage values that are negative by more than 2 ms or > 5000 ms (clock glitch) by setting them null.
 
@@ -90,7 +92,7 @@ then assume the last line's wall time is the file mtime and map host µs relativ
 ## `summary` output (plain text, stable format, ≤ ~60 lines)
 1. Range (wall clock), duration, files, transport/stream from latest hello.
 2. Presented fps: overall (presented frames / duration of active periods) and p50/p5 of per-second presented counts over seconds with ≥1 frame.
-3. Stage table: rows = stages above in order capLag, queue, cut, scale, encode, send, wire, recvSpan, inputWait, decode, composite, e2e, glass; columns = n, p50, p95, max — computed overall and per rep (n, s0, s1, s2, r) as separate column groups (or separate small tables).
+3. Stage table: rows = stages above in order capLag, queue, cut, scale, encode, send, wire, recvSpan, inputWait, decode, composite, e2e, glass; columns = n, p50, p95, max — computed overall and per rep (n, s0, s1, s2, r) as separate column groups (or separate small tables). When both present modes appear, add `front` and `queue` column groups so their glass can be compared.
 4. Rep share: % of sent frames per rep. Bytes per frame p50/p95 per rep. Skips by reason, drops, keyframes by reason, stills bytes.
 5. Switches: total, per minute, count by `from→to (reason)`.
 6. **Suspicious switches**: for each `switch` whose `to` is scaled (s*), classify the context in the

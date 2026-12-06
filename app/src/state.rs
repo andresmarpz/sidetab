@@ -910,6 +910,11 @@ impl State {
         self.configure();
     }
 
+    pub fn toggle_front_buffer(&mut self) {
+        self.settings.front_buffer = !self.settings.front_buffer;
+        self.configure();
+    }
+
     /// Shows the requested state at once, then lets the operating system confirm or correct it.
     pub fn set_login_item(&mut self, enabled: bool) {
         self.login_item = Some(if enabled { LoginItemStatus::Enabled } else { LoginItemStatus::Disabled });

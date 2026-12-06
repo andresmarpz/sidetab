@@ -52,6 +52,7 @@ object Protocol {
     const val PRESENTED_FLAG_CURSOR = 0x10
     const val PRESENTED_FLAG_SCALED = 0x20
     const val PRESENTED_FLAG_REGION = 0x40
+    const val PRESENTED_FLAG_FRONT = 0x80
 
     const val PHASE_DOWN = 0
     const val PHASE_MOVE = 1
@@ -207,6 +208,7 @@ object Protocol {
         hybrid: Boolean = false,
         regions: Boolean = false,
         regionCopy: Boolean = false,
+        front: Boolean = false,
     ): Message {
         val json = StringBuilder()
         json.append("{\"protocol\":").append(VERSION)
@@ -261,6 +263,9 @@ object Protocol {
             // COPY ops and fine rects (spec 04 §3): a host that wants them checks this version.
             if (regionCopy) json.append(",\"copy\":").append(REGION_COPY_VERSION)
             json.append('}')
+        }
+        if (front) {
+            json.append(",\"present\":[\"front\"]")
         }
         json.append('}')
         return Message(HELLO, json.toString().toByteArray(Charsets.UTF_8))
@@ -752,4 +757,26 @@ internal fun regionMaxRawBytes(canvasW: Int, canvasH: Int): Int {
     if (canvasW <= 0 || canvasH <= 0) return 0
     val bytes = canvasW.toLong() * canvasH * 3L
     return if (bytes > Int.MAX_VALUE) Int.MAX_VALUE else bytes.toInt()
+}
+
+/**
+ * HELLO offers `"present":["front"]` only when the device probe passed, the platform has the fences
+ * this build uses, and neither the pref nor the debug extra turned it off (spec 02 §2, §4).
+ */
+internal fun presentOffered(
+    probePassed: Boolean?,
+    sdkInt: Int,
+    prefDisabled: Boolean,
+    debugDisabled: Boolean,
+): Boolean = probePassed == true && sdkInt >= 29 && !prefDisabled && !debugDisabled
+
+/**
+ * CONFIG `present` (spec 02 §2): true for "front", false for a missing key or "queue". Null closes
+ * the connection, which covers an unknown value and `front` that this tablet never offered.
+ */
+internal fun parsePresentConfig(value: Any?, offered: Boolean): Boolean? = when {
+    value == null || value == org.json.JSONObject.NULL -> false
+    value == "queue" -> false
+    value == "front" -> if (offered) true else null
+    else -> null
 }

@@ -300,7 +300,6 @@ the orchestrator hands it back; the implementation lands now.
 a `CanvasCompositor` on its SurfaceView in the regions configuration (canvas = the display
 size the app would use, 2×2 tile geometry for reference only) and feeds it synthetic
 REGIONs through the normal `submitRegion` path with the `raw` codec:
-
 1. step 0: a refresh REGION of a uniform background `#202428`;
 2. steps 1–12 ("typing"): each a 64×64 block in the **top-left quadrant** (tile 0), moving
    right one block per step along row 2 then row 3, containing a glyph pattern: background
@@ -313,6 +312,19 @@ After each step's GPU fence (front) or swap (queue) plus 100 ms, it logs
 `SidetabSelfTest`, then holds the picture for 1.5 s before the next step (the script takes
 its screencap inside that window). At the end it logs `FRONTDUP done` and finishes the
 activity.
+
+**Picture definition (Kotlin `FrontDupFrames` and `tools/frontdup_test.py` mirror this):**
+
+- The canvas is the display size in landscape. Blocks are 64×64 on that grid.
+- Step 0: one refresh REGION covering the whole canvas, every pixel `#202428`.
+- `bars(step)` inside a block, for steps 1..12: `k = (step - 1) mod 4`, `x0 = 4 + 3*k`; three
+  bars at `(x0 + 18*i, 12, 6, 40)` for `i = 0, 1, 2`, colour `#E8E8E8`; every other pixel in
+  the block keeps `#202428`.
+- Step of a typed block: `k = step - 1`; block column `k mod 6`, block row `2 + k / 6` (rows 2
+  and 3, columns 0..5, all inside tile 0 of the 2×2 reference grid).
+- Step 13: the last full 64×64 block of the canvas, at
+  `x = ((canvasW - 64) / 64) * 64`, `y = ((canvasH - 64) / 64) * 64` (tile 3), with
+  `bars(13)`.
 
 **Host script** `tools/frontdup_test.py --serial <s> [--modes queue,damage,full]`:
 

@@ -116,6 +116,15 @@ pub fn streaming_section(s: &State, k: &Kit) -> El {
             Some("Typing, hovers and menus arrive as exact pixels instead of video."),
             settings.regions,
             State::toggle_regions,
+        ))
+        .child(hairline(k))
+        .child(toggle_row(
+            k,
+            "front-buffer-row",
+            "Low-latency present",
+            Some("Draws straight into the tablet's screen buffer where the device supports it."),
+            settings.front_buffer,
+            State::toggle_front_buffer,
         ));
     section(k, "streaming", "Streaming", body)
 }

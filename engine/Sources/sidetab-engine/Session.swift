@@ -65,6 +65,8 @@ struct Hello {
     let hybrid: HybridCaps?
     /// The tablet's lossless region capabilities, when it offers them.
     let regions: RegionCaps?
+    /// The present modes the tablet offers (`["front"]`), empty when it only queues buffers.
+    let present: [String]
     /// The tablet draws the pointer itself from CURSOR_SHAPE / CURSOR_POS.
     let supportsCursor: Bool
     let active: Bool
@@ -142,6 +144,7 @@ struct Hello {
         let regions = supportsPngStills
             ? parseRegions(object["regions"], canvasWidth: landscapeWidth & ~1, canvasHeight: landscapeHeight & ~1)
             : nil
+        let present = (object["present"] as? [String]) ?? []
 
         return Hello(
             device: device,
@@ -154,6 +157,7 @@ struct Hello {
             supportsPngStills: supportsPngStills,
             hybrid: hybrid,
             regions: regions,
+            present: present,
             supportsCursor: cursor.contains("png"),
             active: active
         )
@@ -615,7 +619,7 @@ final class Session {
                     )
                 } else {
                     telemetry.emitLine(
-                        "{\"t\":\"pres\",\"pts\":\(report.ptsMicros),\"ackRecvUs\":\(hostRecvUs),\"tabPresentUs\":\(report.tabletPresentUs),\"tabRecvFirstUs\":\(report.tabletRecvFirstUs),\"recvSpanUs\":\(report.recvSpanUs),\"inputWaitUs\":\(report.inputWaitUs),\"decodeUs\":\(report.decodeUs),\"presentHoldUs\":\(report.presentHoldUs),\"tabDrop\":\(report.tabletDropped),\"tabInc\":\(report.tabletIncomplete),\"inc\":\(report.isIncomplete),\"key\":\(report.isKeyframe),\"late\":\(report.isLateDrop),\"tilesPres\":\(report.tilesPresented),\"tilesExp\":\(report.tilesExpected),\"inFlight\":\(report.inFlight)}"
+                        "{\"t\":\"pres\",\"pts\":\(report.ptsMicros),\"ackRecvUs\":\(hostRecvUs),\"tabPresentUs\":\(report.tabletPresentUs),\"tabRecvFirstUs\":\(report.tabletRecvFirstUs),\"recvSpanUs\":\(report.recvSpanUs),\"inputWaitUs\":\(report.inputWaitUs),\"decodeUs\":\(report.decodeUs),\"presentHoldUs\":\(report.presentHoldUs),\"tabDrop\":\(report.tabletDropped),\"tabInc\":\(report.tabletIncomplete),\"inc\":\(report.isIncomplete),\"key\":\(report.isKeyframe),\"late\":\(report.isLateDrop),\"flags\":\(report.flags),\"tilesPres\":\(report.tilesPresented),\"tilesExp\":\(report.tilesExpected),\"inFlight\":\(report.inFlight)}"
                     )
                 }
             }
@@ -647,6 +651,12 @@ final class Session {
         }
     }
 
+    /// CONFIG asks for a front-buffer copy only when the tablet offered it, the setting is on and
+    /// the session composes a canvas (regions or hybrid), which is where the copy pass lives.
+    private var frontPresented: Bool {
+        settings.frontBuffer && hello.present.contains("front") && (regionsActive || hybridPlan != nil)
+    }
+
     private func emitTelemetryHello() {
         guard let telemetry, telemetry.isActive else { return }
         let transport = client.isLoopback ? "usb" : "wifi"
@@ -656,7 +666,7 @@ final class Session {
         } ?? ""
         let budgets = policy.map { "," + $0.budgetsJSON } ?? ""
         telemetry.emitLine(
-            "{\"t\":\"hello\",\"transport\":\"\(transport)\",\"peer\":\"\(peerEscaped)\",\"widthPx\":\(streamMode.widthPx),\"heightPx\":\(streamMode.heightPx),\"tilesX\":\(streamMode.tilesX),\"tilesY\":\(streamMode.tilesY),\"fps\":\(streamFps),\"displayHz\":\(displayHz),\"bitrateMbps\":\(settings.bitrateMbps),\"lossless\":\(settings.lossless),\"idleRefresh\":\(settings.idleRefresh),\"tsUs\":\(hostUptimeMicros()),\"scale\":\(settings.scale),\"prefer\":\"\(settings.prefer)\",\"dynamic\":\(settings.dynamicResolution),\"hybrid\":\(hybridPlan != nil),\"rungs\":[\(rungsText)]\(budgets)}"
+            "{\"t\":\"hello\",\"transport\":\"\(transport)\",\"peer\":\"\(peerEscaped)\",\"widthPx\":\(streamMode.widthPx),\"heightPx\":\(streamMode.heightPx),\"tilesX\":\(streamMode.tilesX),\"tilesY\":\(streamMode.tilesY),\"fps\":\(streamFps),\"displayHz\":\(displayHz),\"bitrateMbps\":\(settings.bitrateMbps),\"lossless\":\(settings.lossless),\"idleRefresh\":\(settings.idleRefresh),\"tsUs\":\(hostUptimeMicros()),\"scale\":\(settings.scale),\"prefer\":\"\(settings.prefer)\",\"dynamic\":\(settings.dynamicResolution),\"hybrid\":\(hybridPlan != nil),\"rungs\":[\(rungsText)],\"present\":\"\(frontPresented ? "front" : "queue")\"\(budgets)}"
         )
     }
 
@@ -695,6 +705,7 @@ final class Session {
                 || newSettings.bitrateMbps != oldSettings.bitrateMbps
                 || newSettings.dynamicResolution != oldSettings.dynamicResolution
                 || newSettings.regions != oldSettings.regions
+                || newSettings.frontBuffer != oldSettings.frontBuffer
                 || (self.regionsActive && !newSettings.lossless)
             let scaleChanged = abs(newSettings.scale - self.activeScale) > 0.005
             let positionChanged = oldSettings.position != newSettings.position
@@ -2605,6 +2616,9 @@ final class Session {
             var regions: [String: Any] = ["codec": regionCodec.name]
             if regionCopyActive { regions["copy"] = true }
             config["regions"] = regions
+        }
+        if frontPresented {
+            config["present"] = "front"
         }
         guard let payload = try? JSONSerialization.data(withJSONObject: config, options: [.sortedKeys, .withoutEscapingSlashes]) else { return }
         client.send(type: Wire.config, payload: payload)

@@ -19,6 +19,8 @@ struct Options {
     var checkRegionCopy = false
     var noRegions = false
     var noRegionCopy = false
+    var checkFrontBuffer = false
+    var forceFront = false
     var settings = Settings()
 }
 
@@ -260,7 +262,7 @@ final class Engine {
 
     private func handle(command: Command) {
         switch command {
-        case .configure(let scale, let fps, let bitrateMbps, let position, let prefer, let idleRefresh, let lossless, let dynamicResolution, let regions):
+        case .configure(let scale, let fps, let bitrateMbps, let position, let prefer, let idleRefresh, let lossless, let dynamicResolution, let regions, let frontBuffer):
             applyConfiguration(
                 scale: scale,
                 fps: fps,
@@ -270,7 +272,8 @@ final class Engine {
                 idleRefresh: idleRefresh,
                 lossless: lossless,
                 dynamicResolution: dynamicResolution,
-                regions: regions
+                regions: regions,
+                frontBuffer: frontBuffer
             )
         case .disconnect(let id):
             handleDisconnect(id: id)
@@ -301,7 +304,8 @@ final class Engine {
         idleRefresh: Bool?,
         lossless: Bool?,
         dynamicResolution: Bool?,
-        regions: Bool?
+        regions: Bool?,
+        frontBuffer: Bool?
     ) {
         let old = settings
         if let scale, scale >= 1, scale <= 4 {
@@ -337,8 +341,11 @@ final class Engine {
         if let regions {
             settings.regions = options.noRegions ? false : regions
         }
+        if let frontBuffer {
+            settings.frontBuffer = options.forceFront || frontBuffer
+        }
         guard settings != old else { return }
-        log("configure: scale \(settings.scale), \(settings.fps) fps, \(settings.bitrateMbps) Mbps, position \(settings.position), prefer \(settings.prefer), idleRefresh \(settings.idleRefresh), lossless \(settings.lossless), dynamicResolution \(settings.dynamicResolution), regions \(settings.regions)")
+        log("configure: scale \(settings.scale), \(settings.fps) fps, \(settings.bitrateMbps) Mbps, position \(settings.position), prefer \(settings.prefer), idleRefresh \(settings.idleRefresh), lossless \(settings.lossless), dynamicResolution \(settings.dynamicResolution), regions \(settings.regions), frontBuffer \(settings.frontBuffer)")
 
         let rebuild = settings.scale != old.scale
             || settings.fps != old.fps
@@ -346,6 +353,7 @@ final class Engine {
             || settings.prefer != old.prefer
             || settings.dynamicResolution != old.dynamicResolution
             || settings.regions != old.regions
+            || settings.frontBuffer != old.frontBuffer
         if let session {
             session.reconfigure(settings, rebuild: rebuild)
         }
@@ -1240,7 +1248,7 @@ final class Engine {
     }
 }
 
-private func parseOptions(_ arguments: [String]) -> Options {
+func parseOptions(_ arguments: [String]) -> Options {
     var options = Options()
     var index = 1
     while index < arguments.count {
@@ -1279,6 +1287,8 @@ private func parseOptions(_ arguments: [String]) -> Options {
             options.checkRegionGPU = true
         case "--check-region-copy":
             options.checkRegionCopy = true
+        case "--check-front-buffer":
+            options.checkFrontBuffer = true
         case "--scale":
             if let value = nextValue(), let scale = Double(value), scale >= 1, scale <= 4 {
                 options.settings.scale = scale
@@ -1308,6 +1318,9 @@ private func parseOptions(_ arguments: [String]) -> Options {
             options.settings.regions = false
         case "--no-region-copy":
             options.noRegionCopy = true
+        case "--front-buffer":
+            options.forceFront = true
+            options.settings.frontBuffer = true
         default:
             break
         }
@@ -1361,6 +1374,9 @@ if options.checkRegionGPU {
 }
 if options.checkRegionCopy {
     exit(RegionCopyCheck.run())
+}
+if options.checkFrontBuffer {
+    exit(FrontBufferCheck.run())
 }
 let application = NSApplication.shared
 application.setActivationPolicy(.prohibited)

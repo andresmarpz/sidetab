@@ -403,7 +403,7 @@ def frame_stage(frame, name):
 class Frame:
     __slots__ = (
         "pts", "host", "capUs", "wall", "rep", "bytes", "blBytes",
-        "key", "presented", "capDispUs", "capCbUs", "decTsUs", "decCapUs",
+        "key", "presented", "front", "capDispUs", "capCbUs", "decTsUs", "decCapUs",
         "scaleUs", "cutDoneUs", "encStartUs", "encDoneUs", "sendStartUs",
         "sendDoneUs", "tabRecvFirstUs", "tabPresentUs", "recvSpanUs",
         "inputWaitUs", "decodeUs", "presentHoldUs", "st")
@@ -418,6 +418,7 @@ class Frame:
         self.blBytes = sent.get("blBytes") or 0
         self.key = bool(sent.get("key"))
         self.presented = False
+        self.front = False
         self.capDispUs = cap.get("dispUs") if cap else None
         self.capCbUs = cap.get("cbUs") if cap else None
         self.decTsUs = dec.tsUs if dec else None
@@ -440,6 +441,9 @@ class Frame:
         if self.presented:
             return
         self.presented = True
+        # PRESENTED flags bit 7: a front-buffer copy showed this frame (spec 02 §2).
+        flags = report.get("flags")
+        self.front = bool(is_number(flags) and int(flags) & 0x80)
         self.tabRecvFirstUs = report.get("tabRecvFirstUs")
         self.tabPresentUs = report.get("tabPresentUs")
         self.recvSpanUs = report.get("recvSpanUs")
@@ -670,6 +674,8 @@ def format_stream(hello):
         parts.append("hybrid")
     if hello.get("dynamic"):
         parts.append("dynamic")
+    if hello.get("present"):
+        parts.append("present " + str(hello["present"]))
     rungs = hello.get("rungs") or []
     if rungs:
         parts.append("rungs " + ",".join(str(r) for r in rungs))
@@ -678,11 +684,20 @@ def format_stream(hello):
 
 def stage_table(frames):
     groups = [("all", None)] + [(rep, rep) for rep in REPS]
+    modes = present_modes(frames)
+    if modes:
+        groups += [(mode, None) for mode in modes]
     lines = ["%-8s" % "stage" + "".join(" %20s" % label for label, _ in groups)]
     for stage in STAGES:
         cells = []
-        for _, rep in groups:
-            subset = frames if rep is None else [f for f in frames if f.rep == rep]
+        for index, (_, rep) in enumerate(groups):
+            if rep is not None:
+                subset = [f for f in frames if f.rep == rep]
+            elif index >= len(groups) - len(modes):
+                mode = modes[index - (len(groups) - len(modes))]
+                subset = [f for f in frames if f.presented and present_mode(f) == mode]
+            else:
+                subset = frames
             summary = stats([frame_stage(f, stage) for f in subset])
             if summary is None:
                 cells.append("%20s" % "-")
@@ -693,6 +708,16 @@ def stage_table(frames):
                 cells.append("%20s" % text)
         lines.append("%-8s" % stage + "".join(cells))
     return lines
+
+
+def present_mode(frame):
+    return "front" if frame.front else "queue"
+
+
+def present_modes(frames):
+    """The present modes that appear in the range, only when both do."""
+    seen = set(present_mode(f) for f in frames if f.presented)
+    return ["front", "queue"] if len(seen) == 2 else []
 
 
 def dec_fields(dec, to_label):
@@ -774,6 +799,9 @@ def summary_lines(rec):
             int(percentile_sorted(counts, 0.5)), int(percentile_sorted(counts, 0.05)), len(counts))
     line += ", %d presented / %d sent" % (len(presented), len(frames))
     out.append(line)
+    if present_modes(frames):
+        front = sum(1 for f in presented if f.front)
+        out.append("present: front %d / queue %d" % (front, len(presented) - front))
     out.append("")
     out.extend(stage_table(frames))
     out.append("")
@@ -1249,9 +1277,10 @@ def cmd_frames(args):
         else:
             sys.stdout.write("\t".join(str(cell) for cell in cells) + "\n")
 
-    emit(["time", "pts", "rep", "presented"] + list(STAGES) + ["bytes", "key"])
+    emit(["time", "pts", "rep", "presented", "front"] + list(STAGES) + ["bytes", "key"])
     for frame in rec["frames"]:
-        cells = [fmt_clock(frame.wall), frame.pts, frame.rep, int(frame.presented)]
+        cells = [fmt_clock(frame.wall), frame.pts, frame.rep, int(frame.presented),
+                 "" if not frame.presented else present_mode(frame)]
         cells.extend("" if frame_stage(frame, stage) is None else "%.2f" % frame_stage(frame, stage)
                      for stage in STAGES)
         cells.extend([frame.bytes, int(frame.key)])

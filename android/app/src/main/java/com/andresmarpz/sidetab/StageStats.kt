@@ -17,7 +17,8 @@ object StageStats {
     const val SWAP = 5         // eglSwapBuffers
     const val OUT_TO_SWAP = 6  // release -> swap returned, per submission
     const val COPY = 7         // REGION copy ops through the scratch texture
-    private val NAMES = arrayOf("release", "avail", "tex", "wait", "draw", "swap", "rel->swap", "copy")
+    const val FRONT_GPU = 8    // swap start -> the front copy's GPU fence signalled
+    private val NAMES = arrayOf("release", "avail", "tex", "wait", "draw", "swap", "rel->swap", "copy", "front gpu")
     private const val CAP = 2048
     private const val WINDOW_MS = 5_000L
 

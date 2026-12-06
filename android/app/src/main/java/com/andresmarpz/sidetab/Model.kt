@@ -58,6 +58,8 @@ data class VideoConfig(
     val regionsCodec: Int? = null,
     /** CONFIG `regions.copy`: REGIONs may carry COPY ops and fine rects (spec 04 §3). */
     val regionsCopy: Boolean = false,
+    /** The host asked for front-buffer present (CONFIG `"present":"front"`). */
+    val frontBuffer: Boolean = false,
 ) {
     val tiles: Int
         get() = tilesX * tilesY
@@ -165,6 +167,23 @@ class PresentReport(
     val tilesPresented: Int,
     val tilesExpected: Int,
     val inFlight: Int,
+)
+
+/** The same report with PRESENTED bit 7 set when a front-buffer copy showed the frame. */
+internal fun PresentReport.asFront(front: Boolean): PresentReport = if (!front) this else PresentReport(
+    ptsUs = ptsUs,
+    tabletPresentUs = tabletPresentUs,
+    tabletRecvFirstUs = tabletRecvFirstUs,
+    recvSpanUs = recvSpanUs,
+    inputWaitUs = inputWaitUs,
+    decodeUs = decodeUs,
+    presentHoldUs = presentHoldUs,
+    tabletDropped = tabletDropped,
+    tabletIncomplete = tabletIncomplete,
+    flags = flags or Protocol.PRESENTED_FLAG_FRONT,
+    tilesPresented = tilesPresented,
+    tilesExpected = tilesExpected,
+    inFlight = inFlight,
 )
 
 /** Receives the decoded video pipeline's instructions. */

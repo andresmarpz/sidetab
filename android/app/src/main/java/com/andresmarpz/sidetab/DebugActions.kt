@@ -17,4 +17,6 @@ interface DebugActions {
     fun answerPair(accept: Boolean)
     fun forgetFirstHost()
     fun repairIdentity()
+    /** `--es selftest frontdup` runs the duplication self-test with no host connection (§8.1). */
+    fun runFrontDup(front: Boolean, copy: String)
 }

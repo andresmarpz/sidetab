@@ -187,6 +187,27 @@ Implementation details were derived directly from the upstream source at commit 
 - [x] Run `powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1`:
   - [x] Confirm `dist\Sidetab-windows-x64.zip` is created containing `sidetab.exe`, `sidetab-engine.exe`, `README.txt` (and `sidetab.apk` if present in `dist\`).
 
+### 16. Install on Windows
+
+A per-user install with no administrator rights. Run it again to update:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install-windows.ps1 -Build -Launch
+```
+
+- Stops a running Sidetab (closes the window; the engine exits with it), then copies `sidetab.exe`, `sidetab-engine.exe` and `sidetab.apk` (if built into `dist\`) to `%LOCALAPPDATA%\Programs\Sidetab\`.
+- Creates `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Sidetab.lnk`. Type "Sidetab" in Start or Search to open it. The icon is embedded in `sidetab.exe` (`app/windows/sidetab.ico`; regenerate it with `scripts/make-windows-icon.py` after changing `brand/app-icon.svg`).
+- Registers Settings → Apps → Installed apps → Sidetab (`HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Sidetab`), which runs `uninstall.ps1` from the install folder. Uninstall keeps `%APPDATA%\Sidetab` (identity, paired tablets) unless given `-RemoveData`.
+- Without `-Build` it installs the current release builds. `-From <folder>` installs an unzipped `Sidetab-windows-x64.zip`, which now carries `install-windows.ps1`.
+- Never touches the Virtual Display Driver or firewall rules.
+
+Firewall note: the existing "Sidetab" rules (TCP 7878, UDP 5353, Private) are bound to `windows\target\release\sidetab-engine.exe`, not to ports only, so they don't cover the installed engine. On first launch Windows added its own Private allow rules ("sidetab-engine.exe", TCP and UDP, any port) for `%LOCALAPPDATA%\Programs\Sidetab\sidetab-engine.exe`. Wi-Fi goes through those. USB uses `adb reverse` over loopback either way.
+
+Verified 2026-12-06 on DESKTOP-RP3EE5L:
+- [x] Install, uninstall and install again: after the uninstall, no shortcut, registry key or folder is left.
+- [x] Launched from the Start menu shortcut: `sidetab.exe` and `sidetab-engine.exe --control-stdio --data-dir %APPDATA%\Sidetab` both run from the install folder, with no console window.
+- [x] The engine reports `{"event":"driver","installed":true}` (the window shows no driver notice) and listens on TCP 7878. `_sidetab._tcp` answers an mDNS query with `DESKTOP-RP3EE5L`, port 7878, `os=windows`, `proto=2`.
+
 ---
 
 ## Real-PC Bringup Findings (2026-12-05)

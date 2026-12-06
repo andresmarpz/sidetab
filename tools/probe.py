@@ -103,7 +103,8 @@ def atomic_write(path, data, mode=0o600):
     os.makedirs(directory, mode=0o700, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix=".tmp-", dir=directory)
     try:
-        os.fchmod(fd, mode)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, mode)
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
@@ -873,7 +874,8 @@ def main():
     )
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=7878)
-    ap.add_argument("--data-dir", default="/tmp/sidetab-probe-data",
+    default_tmp = tempfile.gettempdir()
+    ap.add_argument("--data-dir", default=os.path.join(default_tmp, "sidetab-probe-data"),
                     help="directory storing probe identity.key and hosts.json")
     ap.add_argument("--data-dir-b", default=None,
                     help="second client data-dir for --two-clients")
@@ -900,8 +902,8 @@ def main():
                     help="open two distinct clients (A active, B standby) and test handoff/re-activation")
     ap.add_argument("--seconds", type=float, default=5)
     ap.add_argument("--size", default="1920x1200")
-    ap.add_argument("--out", default="/tmp/sidetab-probe.h264")
-    ap.add_argument("--png", default="/tmp/sidetab-probe.png")
+    ap.add_argument("--out", default=os.path.join(default_tmp, "sidetab-probe.h264"))
+    ap.add_argument("--png", default=os.path.join(default_tmp, "sidetab-probe.png"))
     ap.add_argument("--video-png", default=None, help="optional path to save un-composited video PNG")
     ap.add_argument("--stills", action="store_true", help='send "stills":["png"] in HELLO and validate/composite stills')
     ap.add_argument("--tap", default=None, help="x,y normalized: send a tap after 1s")

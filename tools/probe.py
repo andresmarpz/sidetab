@@ -1322,7 +1322,7 @@ def composite_overlay(base_png, out_png, stream_w, stream_h, block_owner, still_
     return None
 
 
-def make_hello(name, w, h, modes_json, stills, active, hybrid=False, regions=False):
+def make_hello(name, w, h, modes_json, stills, active, hybrid=False, regions=False, front=False):
     hello = {
         "protocol": PROTOCOL,
         "device": name,
@@ -1340,6 +1340,8 @@ def make_hello(name, w, h, modes_json, stills, active, hybrid=False, regions=Fal
         hello["hybrid"] = {"scaled": HYBRID_SCALED, "adaptive": True}
     if regions:
         hello["regions"] = {"codecs": ["raw"], "maxRawBytes": w * h * 3}
+    if front:
+        hello["present"] = ["front"]
     # Like the current tablet: ask for the client-side cursor. A host that doesn't draw it
     # (the Windows engine) must ignore the key and keep the pointer in the video.
     hello["cursor"] = ["png"]
@@ -1625,6 +1627,8 @@ def main():
     ap.add_argument("--stills", action="store_true", help='send "stills":["png"] in HELLO and validate/composite stills')
     ap.add_argument("--regions", action="store_true",
                     help='offer lossless regions (raw codec) with hybrid and validate REGION stream')
+    ap.add_argument("--front", action="store_true",
+                    help='offer front-buffer present and require CONFIG "present":"front"')
     ap.add_argument("--tap", default=None, help="x,y normalized: send a tap after 1s")
     ap.add_argument("--no-acks", action="store_true",
                     help="never send PRESENTED_ACK even when CONFIG has \"acks\": true (an older tablet)")
@@ -1662,9 +1666,9 @@ def main():
 
     initial_active = not (a.standby or a.activate_after is not None)
     conn.send(HELLO, make_hello(a.name, w, h, a.modes, a.stills, active=initial_active,
-                                hybrid=a.hybrid, regions=a.regions))
-    print("sent HELLO protocol=3 active=%s hybrid=%s regions=%s" % (
-        initial_active, a.hybrid, a.regions), flush=True)
+                                hybrid=a.hybrid, regions=a.regions, front=a.front))
+    print("sent HELLO protocol=3 active=%s hybrid=%s regions=%s front=%s" % (
+        initial_active, a.hybrid, a.regions, a.front), flush=True)
     if a.hybrid and abs(3 / 2 - w / h) / (w / h) > 0.01:
         print("note: the hybrid ladder is 3:2; a host may reject it for a %dx%d canvas" % (w, h), flush=True)
     if a.hybrid and a.keyframe_request_at is not None:
@@ -2003,6 +2007,12 @@ def main():
                         fail("CONFIG tiles must be 1x1 when regions run")
             elif regions_active:
                 fail("CONFIG has regions but HELLO did not offer them")
+            present_config = config.get("present")
+            if a.front:
+                if present_config != "front":
+                    fail("CONFIG present is %r but HELLO offered front" % (present_config,))
+            elif present_config not in (None, "queue"):
+                fail("CONFIG has present %r but HELLO did not offer front" % (present_config,))
             first_region_checked = False
             reset_overlay(stream_w, stream_h)
             first_checked = False
@@ -2411,7 +2421,12 @@ def main():
         print("regions: codec=%s count=%d refresh=%d bytes=%d kr_ms=%s" % (
             regions_codec, region_msgs, region_refresh_count, region_bytes,
             ("%.1f" % kr_region_satisfied_ms) if kr_region_satisfied_ms is not None else "n/a"))
-    elif not a.hybrid and a.keyframe_request_at is not None:
+    if a.front:
+        if config is None or config.get("present") != "front":
+            fail("no front present in CONFIG")
+        else:
+            print("present: front")
+    if not a.hybrid and a.keyframe_request_at is not None:
         if kr_sent_at is None:
             fail("never reached --keyframe-request-at %.2fs" % a.keyframe_request_at)
         elif kr_satisfied_ms is None:

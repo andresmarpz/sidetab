@@ -104,6 +104,7 @@ CONFIG JSON:
 
 - `widthPx`, `heightPx` and `fps` are the chosen stream mode (see "Stream mode selection"). The tablet scales that size to its full screen.
 - `hybrid` (optional) turns on the hybrid motion stream (see "Hybrid motion stream"). When it is present, `widthPx` and `heightPx` are the **canvas**, not the stream size.
+- `present` (optional, `"front"`) asks for front-buffer present (see "Front-buffer present"). A missing key means `"queue"`. A tablet that did not offer `"front"` in HELLO closes the connection.
 - **Idle refresh:** when the screen hasn't produced a new frame for about 150 ms after a change, the host may send one extra **keyframe** of the same picture at much higher quality, so static text ends up crisp. To the tablet it's just another keyframe.
 - Every FRAME carries one complete access unit in Annex-B format, with 4-byte start codes `00 00 00 01`.
 - **Keyframes** start with the SPS and PPS NAL units, then the IDR slice(s).
@@ -322,6 +323,29 @@ decompresses into a pooled direct RGBA buffer off the draw thread, then each rec
 `tabletUs = swap − first byte received` and `decodeUs = decompress + RGBA expand`; PRESENTED reports
 `presentHoldUs` 0 for a REGION. A pool or decode failure also sends KEYFRAME_REQUEST bit 2.
 
+### Front-buffer present (optional)
+
+A tablet can draw into the buffer being scanned out instead of queueing a back buffer. That removes
+SurfaceFlinger's latch deadline from the path (spec 02). The host never has to know how the tablet
+presents; it only turns the mode on or off.
+
+**HELLO `present`** (tablet → host), an optional key:
+
+```json
+"present":["front"]
+```
+
+- The tablet sends it only when the device probe passed (`EGL_KHR_mutable_render_buffer` and
+  `EGL_ANDROID_front_buffer_auto_refresh`, plus a mutable window config), `Build.VERSION.SDK_INT >= 29`
+  for `EGL15` fences, the `frontDisabled` pref is false and the debug extra `--ez front false` is absent.
+- **CONFIG `present`** (host → tablet): `"front"` when HELLO lists it and the session setting is on.
+  A missing key means `"queue"`. A tablet that receives `"front"` without offering it closes the
+  connection, like any other CONFIG violation.
+- **PRESENTED flags bit 7** marks a frame shown by a front-buffer copy. `tabletPresentUs` (and so ACK
+  pacing and `presentHoldUs`) is the copy's GPU-fence completion, not the swap return.
+- The session `hello` telemetry line carries `"present":"front"|"queue"`; flight uses it for the stream
+  line and the bench labels front-mode glass as `glass*` (estimated until run C films it).
+
 ### Client-side cursor (optional)
 
 With the pointer baked into the video, every pointer move costs a capture, an encode, the wire and a decode before it shows (~85 ms to the tablet's glass on the TCL TAB A1 Plus). A client that draws the pointer itself gets it after one network hop instead (~35 ms to glass, ~5 ms to the tablet's draw).
@@ -373,7 +397,8 @@ u32 tabletDropped      cumulative decoder drops
 u32 tabletIncomplete   cumulative incomplete sets in TilePresenter
 u8  flags              bit 0 = incomplete set, bit 1 = keyframe, bit 2 = clock-sync reply, bit 3 = late drop,
                        bit 4 = client-side cursor draw (see "Client-side cursor"), bit 5 = scaled frame,
-                       bit 6 = region update (see "Lossless regions")
+                       bit 6 = region update (see "Lossless regions"),
+                       bit 7 = shown by a front-buffer copy (see "Front-buffer present")
 u8  tilesPresented     number of tiles released to Surface for this set
 u8  tilesExpected      popcount(tileMask) for this set (1 when untiled or scaled)
 u8  inFlight           total in-flight frames across decoders (clamped to 255)
@@ -401,7 +426,7 @@ If stdin reaches EOF, the engine shuts down cleanly: it removes the display, clo
 ### Commands (app -> engine)
 
 ```json
-{"cmd":"configure","scale":2.0,"fps":60,"bitrateMbps":50,"position":"auto","prefer":"sharpness","idleRefresh":true,"lossless":true,"dynamicResolution":true,"regions":true}
+{"cmd":"configure","scale":2.0,"fps":60,"bitrateMbps":50,"position":"auto","prefer":"sharpness","idleRefresh":true,"lossless":true,"dynamicResolution":true,"regions":true,"frontBuffer":false}
 {"cmd":"disconnect"}
 {"cmd":"quit"}
 ```
@@ -420,6 +445,7 @@ If stdin reaches EOF, the engine shuts down cleanly: it removes the display, clo
 - `lossless`: bool, default true. Turns lossless stills on or off (see "Lossless stills").
 - `dynamicResolution`: bool, default true. Turns the hybrid scaled stream on or off. A change rebuilds the pipeline, like `prefer`. The engine option `--no-dynamic-resolution` turns it off for a whole run.
 - `regions`: bool, default true. Turns the exact lossless region path on or off (see "Lossless regions"). A change rebuilds the pipeline. It needs `lossless` and `dynamicResolution` on; otherwise the engine logs why and uses the old path. The engine option `--no-regions` forces it off for a whole run.
+- `frontBuffer`: bool, default false. Asks a tablet that offered `present` in HELLO to draw into its scan-out buffer (see "Front-buffer present"). A change rebuilds the pipeline and sends a new CONFIG. The engine option `--front-buffer` forces it on for a whole run.
 - `position` is one of:
   - `"auto"`: leave the placement to macOS, which remembers it per display serial number. This is the default.
   - `"left"`: put the display to the left of the leftmost display, top-aligned with the main display.
@@ -427,7 +453,7 @@ If stdin reaches EOF, the engine shuts down cleanly: it removes the display, clo
 - `disconnect` sends BYE `{"reason":"disconnected by host"}` to the current client.
 - `quit` shuts down cleanly and exits 0.
 
-Defaults are used until the first `configure` arrives: scale 2.0, fps 60, bitrate 50 Mbps, position auto, prefer sharpness, idleRefresh true, lossless true, dynamicResolution true, regions true.
+Defaults are used until the first `configure` arrives: scale 2.0, fps 60, bitrate 50 Mbps, position auto, prefer sharpness, idleRefresh true, lossless true, dynamicResolution true, regions true, frontBuffer false.
 
 ### Events (engine -> app)
 

@@ -12,6 +12,7 @@ struct TelemetryHello {
     let bitrateMbps: Double
     let lossless: Bool
     let idleRefresh: Bool
+    let displayHz: Int
 }
 
 struct SyncSample {
@@ -71,9 +72,13 @@ struct PresEvent {
     let inc: Bool
     let key: Bool
     let late: Bool
+    let flags: Int
     let tilesPres: Int
     let tilesExp: Int
     let inFlight: Int
+
+    /// PRESENTED flags bit 7: a front-buffer copy showed this frame.
+    var front: Bool { flags & 0x80 != 0 }
 }
 
 struct StillEvent {
@@ -296,7 +301,8 @@ final class TelemetryClient {
                 fps: int("fps"),
                 bitrateMbps: dbl("bitrateMbps"),
                 lossless: bool("lossless"),
-                idleRefresh: bool("idleRefresh")
+                idleRefresh: bool("idleRefresh"),
+                displayHz: int("displayHz")
             )
         case "sync":
             syncs.append(SyncSample(
@@ -340,6 +346,7 @@ final class TelemetryClient {
                 inc: bool("inc"),
                 key: bool("key"),
                 late: bool("late"),
+                flags: int("flags"),
                 tilesPres: int("tilesPres"),
                 tilesExp: int("tilesExp"),
                 inFlight: int("inFlight")
@@ -519,6 +526,10 @@ final class TelemetryClient {
         var over150 = 0
         var over50 = 0
         var over80 = 0
+        var frontFrames = 0
+        // Shared-buffer frames are visible when the GPU finishes the copy; the average wait to
+        // the middle of the panel is half a refresh (spec 02 §7). Real footage comes with run C.
+        let halfRefreshMs = 500.0 / Double(max(1, curHello?.displayHz ?? 60))
 
         for (s, p) in sortedMatched {
             let mappedPresentUs = Double(p.tabPresentUs) - clockOffsetUs
@@ -536,9 +547,14 @@ final class TelemetryClient {
             if let cap, cap.dispUs > 0, cap.cbUs >= cap.dispUs, cap.cbUs - cap.dispUs < 500_000 {
                 dispToCbMs.append(Double(cap.cbUs - cap.dispUs) / 1000.0)
             }
-            if let scan = scanoutUs(pts: p.pts, releaseUs: p.tabPresentUs), scan >= Double(p.tabPresentUs) {
+            let startUs = (cap?.dispUs ?? 0) > 0 ? Double(cap!.dispUs) : Double(s.capUs)
+            if p.front {
+                frontFrames += 1
+                let glass = (mappedPresentUs - startUs) / 1000.0 + halfRefreshMs
+                glassMs.append(glass)
+                repGlass[s.rep, default: []].append(glass)
+            } else if let scan = scanoutUs(pts: p.pts, releaseUs: p.tabPresentUs), scan >= Double(p.tabPresentUs) {
                 releaseToScanoutMs.append((scan - Double(p.tabPresentUs)) / 1000.0)
-                let startUs = (cap?.dispUs ?? 0) > 0 ? Double(cap!.dispUs) : Double(s.capUs)
                 let glass = (scan - clockOffsetUs - startUs) / 1000.0
                 glassMs.append(glass)
                 repGlass[s.rep, default: []].append(glass)
@@ -764,6 +780,7 @@ final class TelemetryClient {
             dispToCb: DistStats(dispToCbMs),
             releaseToScanout: DistStats(releaseToScanoutMs),
             glass: DistStats(glassMs),
+            frontFrames: frontFrames,
             reps: repStats,
             anyScale: anyScale,
             allClassic: allClassic,
@@ -879,6 +896,8 @@ struct BenchSummary {
     let dispToCb: DistStats
     let releaseToScanout: DistStats
     let glass: DistStats
+    /// Presented frames shown by a front-buffer copy; their glass time is estimated (§7).
+    let frontFrames: Int
     let reps: [RepStats]
     let anyScale: Bool
     let allClassic: Bool
@@ -905,8 +924,12 @@ struct BenchSummary {
         lines.append(String(format: "E2E (ack - rtt/2) : p50=%5.1f  p95=%5.1f  p99=%5.1f  max=%6.1f ms",
                             e2eAck.p50, e2eAck.p95, e2eAck.p99, e2eAck.max))
         if glass.count > 0 {
-            lines.append(String(format: "Glass (disp->scan): p50=%5.1f  p95=%5.1f  p99=%5.1f  max=%6.1f ms  (n=%d, display time -> present fence)",
-                                glass.p50, glass.p95, glass.p99, glass.max, glass.count))
+            let front = frontFrames > 0
+            lines.append(String(format: "Glass%@ (disp->scan): p50=%5.1f  p95=%5.1f  p99=%5.1f  max=%6.1f ms  (n=%d, display time -> present fence)",
+                                front ? "*" : "", glass.p50, glass.p95, glass.p99, glass.max, glass.count))
+            if front {
+                lines.append("note: front-mode glass is estimated (GPU fence + half a refresh) until run C films it; \(frontFrames) of \(glass.count) samples")
+            }
         }
         lines.append(String(format: "Present interval  : p50=%5.1f  p95=%5.1f  p99=%5.1f  max=%6.1f ms  stddev=%.1f ms",
                             presentInterval.p50, presentInterval.p95, presentInterval.p99, presentInterval.max, presentInterval.stddev))

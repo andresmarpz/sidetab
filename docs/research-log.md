@@ -590,3 +590,22 @@ portrait), serial `DEVICE_SERIAL`. Mac: MacBook Pro M5.
   **KEPT.**
 - Untiled 1632×1088 single stream: glass 37.2/44.6 vs 78.5/87.0 for 2×2 (decision led to the
   hybrid stream).
+
+## 2026-12-07 night-0607-final: what shipped from the night's fix round
+
+- **Hypothesis:** of the five regressions found on `night-0607`, the ones with a safe fix improve the default build; the others are better off default-off.
+- **Method:** Neon A/B'd each fix branch against `night-0607-specs` (078f8f3) on USB at 120 Hz, and R4b on Wi-Fi 5 GHz. Report: `~/dev/sidetab-notes/bench/night-0607-round2.md`.
+- **Numbers / verdicts:**
+
+  | Fix | Verdict | Numbers |
+  |---|---|---|
+  | COPY default-off (0a602fd) | KEPT | Turning it off gave the round-2 baseline: typing 21.9/30.1, scroll 39.4/47.7 @58.8, drag 34.3/50.4 @58.5, fullvideo 31.4/40.0 @57.9 uFPS (was 37.7/54.1 @52.1) |
+  | R4b LinkMeter (25f4ca5) | KEPT, merged | Wi-Fi link steady at 40 Mbps (was stuck at 300). youtube 46.6 uFPS, 0 backlog skips |
+  | R2 slow-mode drop (7da4f2f) | Code KEPT and merged; `high_refresh` stays default-off | Removes the deferral: cap->enc p95 8.30 → 0.11 ms; video at 120 Hz 52.4 → 59.1 uFPS. Drag at 120 Hz is still +9 ms glass, because lossless drag frames at 120 fps queue on the tablet |
+  | R1 copy-fix (ccbce41) | Not merged | COPY stays off. Scroll 0% copies; drag 11.9% copies with p95 +7.5 ms; tooManyRects on 54% of frames. Branch kept for later |
+  | R5 settle pacing (97dd67a) | REVERTED | Settles cut 8–16x but uFPS unchanged (56.5–57.6 vs 57.9) and s0 glass +2–4 ms. The remaining cap is s0 decode plus TilePresenter hold |
+  | Front buffer (spec 02) | Default-off | The full-canvas FBO costs 12–21 ms of FRONT_GPU. Brief in spec 06 R3 |
+
+- **Also merged:** app-v2 UI (8b5fdde). Engine size and hybrid symbols verified, so the app-v2 engine trap is closed.
+- **Verdict:** KEPT as the build for the user.
+- **Commit:** night-0607-final.

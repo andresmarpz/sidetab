@@ -276,7 +276,8 @@ CONFIG then carries:
 ```
 
 `"copy":true` is added when the tablet offered `copy >= 1`, the engine was not started with
-`--no-region-copy`, `SIDETAB_REGION_COPY` is not `0` and regions run:
+`--no-region-copy`, `SIDETAB_REGION_COPY` is `1` (COPY is opt-in until spec 06 R1 passes) and
+regions run:
 
 ```json
 "regions":{"codec":"zstd","copy":true}
@@ -516,7 +517,7 @@ If stdin reaches EOF, the engine shuts down cleanly: it removes the display, clo
 - `idleRefresh`: bool, default true. Turns the idle high-quality keyframe on or off.
 - `lossless`: bool, default true. Turns lossless stills on or off (see "Lossless stills").
 - `dynamicResolution`: bool, default true. Turns the hybrid scaled stream on or off. A change rebuilds the pipeline, like `prefer`. The engine option `--no-dynamic-resolution` turns it off for a whole run.
-- `regions`: bool, default true. Turns the exact lossless region path on or off (see "Lossless regions"). A change rebuilds the pipeline. It needs `lossless` and `dynamicResolution` on; otherwise the engine logs why and uses the old path. The engine option `--no-regions` forces it off for a whole run, and `--no-region-copy` (or `SIDETAB_REGION_COPY=0`) keeps the region path but without COPY ops, for A/B benchmarks. There is no setting for copy in this version.
+- `regions`: bool, default true. Turns the exact lossless region path on or off (see "Lossless regions"). A change rebuilds the pipeline. It needs `lossless` and `dynamicResolution` on; otherwise the engine logs why and uses the old path. The engine option `--no-regions` forces it off for a whole run, and COPY ops are opt-in: set `SIDETAB_REGION_COPY=1` to negotiate them (`--no-region-copy` forces them off), for A/B benchmarks. There is no setting for copy in this version.
 - `frontBuffer`: bool, default false. Asks a tablet that offered `present` in HELLO to draw into its scan-out buffer (see "Front-buffer present"). A change rebuilds the pipeline and sends a new CONFIG. The engine option `--front-buffer` forces it on for a whole run.
 - `highRefresh`: bool, default false. Runs the virtual display and SCK capture at 120 Hz while UI updates are small, and paces captures to 60/s while the screen moves (see "High refresh"). A change rebuilds the pipeline. The engine options `--high-refresh` and `--no-high-refresh` override it for a whole run.
 - `position` is one of:

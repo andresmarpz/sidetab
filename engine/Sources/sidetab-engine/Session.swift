@@ -331,7 +331,8 @@ final class Session {
     private var regionPlanner: RegionPlanner?
     private var regionsActive = false
     private var regionsUnavailable = false
-    /// The engine was started without `--no-region-copy` and SIDETAB_REGION_COPY is not 0.
+    /// The engine was started without `--no-region-copy` and SIDETAB_REGION_COPY is 1. COPY is
+    /// opt-in until spec 06 R1 passes on the tablet (it fired 0 times and cost scroll latency).
     private let regionCopyAllowed: Bool
     /// CONFIG advertised `regions.copy`: the tablet offered the feature and we allow it.
     private var regionCopyNegotiated = false
@@ -626,7 +627,7 @@ final class Session {
         self.settings = settings
         self.hostName = hostName
         self.serial = serial
-        self.regionCopyAllowed = regionCopyAllowed && ProcessInfo.processInfo.environment["SIDETAB_REGION_COPY"] != "0"
+        self.regionCopyAllowed = regionCopyAllowed && ProcessInfo.processInfo.environment["SIDETAB_REGION_COPY"] == "1"
         self.telemetry = telemetry
         self.linkBudgetEnabled = linkBudgetEnabled
         self.emitEvent = emit

@@ -2661,14 +2661,14 @@ final class Session {
         changed: BlockMask,
         copied: Bool
     ) -> (motion: Bool, why: String) {
-        if !split.hotNew.isEmpty { return (true, "hot") }
-        if !split.sticky.isEmpty { return (true, "video") }
-        if !decision.video.isEmpty { return (true, "video") }
-        // Spec 04: a frame that carries COPY rects is motion too.
-        if copied { return (true, "copy") }
-        let limit = rateGovernor?.config.motionBlocks ?? Int.max
-        if regionCount(changed) >= limit { return (true, "area") }
-        return (false, "quiet")
+        RateGovernor.isMotion(
+            hotNew: regionCount(split.hotNew),
+            sticky: regionCount(split.sticky),
+            video: regionCount(decision.video),
+            changed: regionCount(changed),
+            copied: copied,
+            motionBlocks: rateGovernor?.config.motionBlocks ?? Int.max
+        )
     }
 
     private func finishRegionFrame(frameUs: Int64, capUs: UInt64, motion: Bool, why: String) {

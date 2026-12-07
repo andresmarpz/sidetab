@@ -31,6 +31,7 @@ enum RegionVectorCheck {
             try checkRate(root["rate"])
             try checkDisplayHz(root["displayHz"])
             try checkVideoPacer()
+            try checkMotion()
             print("REGION VECTORS OK")
             return 0
         } catch let failure as Failure {
@@ -784,6 +785,35 @@ enum RegionVectorCheck {
             let got = RateGovernor.shouldSubmitVideo(nowUs: item.now, lastUs: item.last, streamFps: item.fps)
             if got != item.expected {
                 throw Failure(step: "video pacer: now \(item.now) last \(item.last) fps \(item.fps) got \(got)")
+            }
+        }
+    }
+
+    /// Spec 06 R2: typing-sized hot sets must not switch the governor to slow.
+    private static func checkMotion() throws {
+        typealias Case = (hot: Int, sticky: Int, video: Int, changed: Int, copied: Bool, motion: Bool, why: String)
+        let cases: [Case] = [
+            (4, 0, 0, 6, false, false, "quiet"),
+            (15, 0, 0, 15, false, false, "quiet"),
+            (16, 0, 0, 16, false, true, "hot"),
+            (232, 0, 0, 240, false, true, "hot"),
+            (0, 16, 0, 16, false, true, "video"),
+            (3, 0, 1, 4, false, true, "video"),
+            (0, 0, 0, 2, true, true, "copy"),
+            (0, 0, 0, 66, false, true, "area"),
+            (0, 0, 0, 65, false, false, "quiet"),
+        ]
+        for item in cases {
+            let got = RateGovernor.isMotion(
+                hotNew: item.hot,
+                sticky: item.sticky,
+                video: item.video,
+                changed: item.changed,
+                copied: item.copied,
+                motionBlocks: 66
+            )
+            if got.motion != item.motion || got.why != item.why {
+                throw Failure(step: "motion: \(item) got \(got)")
             }
         }
     }

@@ -62,6 +62,27 @@ final class RateGovernor {
         return (nowUs - lastUs) * Int64(streamFps) * 4 >= 3_000_000
     }
 
+    /// A hot set smaller than this is not motion: typing in one 64 px block, a caret, a spinner
+    /// (spec 06 R2). Same boundary as the planner's `stickyMin`. A window drag is ~200+ blocks.
+    static let hotMotionMin = 16
+
+    /// Spec 03 §4 motion for one processed capture, from block counts.
+    static func isMotion(
+        hotNew: Int,
+        sticky: Int,
+        video: Int,
+        changed: Int,
+        copied: Bool,
+        motionBlocks: Int
+    ) -> (motion: Bool, why: String) {
+        if hotNew >= hotMotionMin { return (true, "hot") }
+        if sticky > 0 || video > 0 { return (true, "video") }
+        // Spec 04: a frame that carries COPY rects is motion too.
+        if copied { return (true, "copy") }
+        if changed >= motionBlocks { return (true, "area") }
+        return (false, "quiet")
+    }
+
     private var spacingUs: Int64 {
         Int64(1_000_000 / max(1, config.slowHz)) - config.marginUs
     }

@@ -480,6 +480,9 @@ class CanvasCompositor private constructor(
             scaledSurfaceTexture = null
             scaledSurfaceRef = null
             if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                // Auto-refresh lives on the window, not the EGL surface: turn it off before the
+                // surface goes, or the next compositor on this SurfaceView inherits it (spec 06 R4c).
+                if (frontWanted || frontActive || frontPending) FrontBuffer.apply(eglDisplay, eglSurface, false)
                 deleteGl()
                 EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
                 if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface)
@@ -1530,6 +1533,9 @@ class CanvasCompositor private constructor(
         if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) return false
         // Never wait for vsync in eglSwapBuffers: SurfaceFlinger latches the newest buffer.
         EGL14.eglSwapInterval(eglDisplay, 0)
+        // A compositor that died in front mode can leave shared-buffer and auto-refresh on this
+        // window; reset both (the render-buffer half applies at the first swap) (spec 06 R4c).
+        if (FrontBuffer.cached() == true) FrontBuffer.apply(eglDisplay, eglSurface, false)
         eglConfigId = FrontBuffer.configId(eglDisplay, eglContext)
 
         val maxTexture = IntArray(1)

@@ -618,3 +618,18 @@ portrait), serial `DEVICE_SERIAL`. Mac: MacBook Pro M5.
   - App-v2 UI bypassed onboarding cleanly on existing install (`settings.json` migrated with `"onboarded": true`, `regions: true`, `front_buffer: false`, `high_refresh: false`); 0 USB `link` lines, 0 `copy_fields`, 0 non-settle dual-emit captures, 0 `rung` changes. All within normal variance.
 - **Verdict:** KEPT as the build for the user (sanity pass **PASS**).
 - **Commit:** night-0607-final.
+
+## 2026-12-07 Round 3 (R2b, R6): both REVERTED
+
+- **R6 step 0:** branch S2, ack-limited. fullvideo captured 60.0 fps but sent and presented 56.5; youtube 58.5 → 52.8. Skips are about 100% `tabletBehind`; tablet swap p95 is 4.5–9.8 ms. M, S1 and T are ruled out. The frames are lost on the Mac because the tablet acks late.
+- **R6-S2** (`r6-s2-redraw-cap` 1de83e9: at most one full-canvas redraw per 16 ms while s0 is live): **REVERTED.**
+  - Delaying redraws delays settle-REGION acks, so `tabletBehind` went from 135 to 253 and fullvideo dropped from 56.5 to 50.7 uFPS.
+  - Swap p95 roughly doubled (4.5–5.2 → 9.8–11.0 ms) because REGION uploads got bundled into the s0 draw.
+  - Lesson: do not delay draws to save GPU. The next idea is to decouple PRESENTED_ACK for REGIONs from the swap, or to skip redundant full-canvas passes rather than postpone them. Log: ec6e7e0 on the branch.
+- **R2b** (`r2b-heavy-inflight` b61c244: hold a slow-mode capture while ≥128 KB of REGIONs are unacked): **REVERTED.**
+  - Firing the deferred capture on ack adds 8.5–11.5 ms to cap->enc p95.
+  - Drag at 120 Hz is worse at every threshold: 64 KB, 128 KB, 192 KB.
+  - Typing input glass improved only 3.1 ms; the target was 5.
+  - Control (gate 0 = R2 code alone, at 120 Hz): drag 36.3/52.4 vs 37.6/49.7 at 60 Hz, video 59.6 uFPS, so 120 Hz is closer to breaking even than round 2 suggested.
+  - `high_refresh` stays default off. Log: 283dff9 on the branch.
+- **Bench data:** `~/dev/sidetab-notes/bench/night-0607-round3.md`.

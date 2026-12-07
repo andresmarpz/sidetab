@@ -363,6 +363,16 @@ checkerboard of frames #608 and #610); the flight log had 5,936 captures with bo
 `settleUs`, so their content is the same in every recent frame), and the tablet's StillBook
 already keeps a still whose pts is newer than a later-presented DIRTY.
 
+`stickyMin` (16 in the session): in `observe`, a capture with fewer than `stickyMin` changed
+blocks owned by video sets `sticky = ∅` and classifies those blocks as hot or cold like any
+region-owned block. `exclusive` plus sticky is otherwise a latch: a block that never stays quiet
+for `settleUs` (a spinner, a caret, a clock) stays video after the change that put it there, and
+`exclusive` then takes every other change of every capture to video with it. The user's flight
+logs (2026-12-06, about an hour of real use) show ~50 video frames/s throughout and every REGION a
+settle. A large sticky set (window video, a drag in progress) keeps its video ownership.
+`tools/region_latch_sim.py --check`: typing lossless 0/67 → 66/67, video captures 600/600 → 1/600;
+window and full-screen video unchanged.
+
 **`commit`:** owner = region for lossless, video for video.
 
 **`settleDue`:** blocks with owner == video and `nowUs - lastChangeUs >= settleUs`.

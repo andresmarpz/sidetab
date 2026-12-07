@@ -254,7 +254,7 @@ def planner_case(name, config, script, expect_checks=None):
     """script: list of ops. observe/decide/settleDue get 'expect' filled from the reference."""
     p = RegionPlanner(config["blocksX"], config["blocksY"], config["hotMin"], config["settleUs"],
                       config["budgetBytes"], config["videoBytesPerBlock"], config["hotBlocksMax"],
-                      config["exclusive"])
+                      config["exclusive"], config.get("stickyMin"))
     steps = []
     last = None
     for op in script:
@@ -295,9 +295,12 @@ def frame(changed, now, hot_bytes, cold_bytes):
             {"op": "commitDecided"}]
 
 
-def cfg(vbb=2048, budget=262_144, settle=100_000, hot_max=None, exclusive=False):
-    return {"blocksX": 6, "blocksY": 4, "hotMin": 5, "settleUs": settle, "budgetBytes": budget,
-            "videoBytesPerBlock": vbb, "hotBlocksMax": hot_max, "exclusive": exclusive}
+def cfg(vbb=2048, budget=262_144, settle=100_000, hot_max=None, exclusive=False, sticky_min=None):
+    config = {"blocksX": 6, "blocksY": 4, "hotMin": 5, "settleUs": settle, "budgetBytes": budget,
+              "videoBytesPerBlock": vbb, "hotBlocksMax": hot_max, "exclusive": exclusive}
+    if sticky_min is not None:
+        config["stickyMin"] = sticky_min  # only when set: earlier cases stay byte-identical
+    return config
 
 
 def planner_vectors():
@@ -461,6 +464,30 @@ def planner_vectors():
         assert decides[6]["expect"] == {"lossless": [23], "video": []}, decides[6]
     cases.append(planner_case("one capture, one path: video takes the capture's cold blocks",
                               cfg(vbb=None, hot_max=5, exclusive=True), script, check_exclusive))
+
+    # Sticky latch (bug 2, 2026-12-06): after a big change goes video, block 0 keeps changing
+    # every capture (a spinner) and block 23 is typing. Without stickyMin, block 0 never settles
+    # and exclusive takes the typing to video on every capture. With stickyMin 3, a large sticky
+    # set (10 blocks) stays video, but a lone sticky block is released to hot/cold, so the
+    # spinner and the typing go lossless together.
+    script = []
+    for f in range(5):
+        script += frame(vid10, f * P, 10 * 30 if f == 4 else 0, 0 if f == 4 else 10 * 30)
+    script += frame(vid10, 5 * P, 0, 0)                   # 10 sticky: still video
+    script += frame([0, 23], 6 * P, 30, 400)              # 1 sticky: released
+    script += frame([0], 7 * P, 30, 0)
+    script += frame([0, 23], 8 * P, 30, 400)
+
+    def check_latch(steps):
+        decides = [s for s in steps if s["op"] == "decide"]
+        assert decides[4]["expect"] == {"lossless": [], "video": vid10}, decides[4]
+        assert decides[5]["expect"] == {"lossless": [], "video": vid10}, decides[5]
+        assert decides[6]["expect"] == {"lossless": [0, 23], "video": []}, decides[6]
+        assert decides[7]["expect"] == {"lossless": [0], "video": []}, decides[7]
+        assert decides[8]["expect"] == {"lossless": [0, 23], "video": []}, decides[8]
+    cases.append(planner_case("sticky latch: a small sticky set is released, typing stays lossless",
+                              cfg(vbb=None, hot_max=5, exclusive=True, sticky_min=3), script,
+                              check_latch))
     return cases
 
 

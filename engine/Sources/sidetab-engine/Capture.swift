@@ -155,10 +155,53 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             configuration.scalesToFit = true
             configuration.colorSpaceName = CGColorSpace.sRGB
             configuration.captureResolution = .best
-            SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration) { image, error in
-                completion(image, error)
+            // Not `captureImage(contentFilter:)`: on macOS 26 that renders the display without
+            // window shadows or the 1 px window rim (ignoreShadowsDisplay is already false), so
+            // every still settled the blocks around a window to bare wallpaper (shadow-ring,
+            // 2026-12-06). The sample-buffer path renders like the stream (ring diff 0).
+            SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: configuration) { sample, error in
+                guard let sample, let buffer = CMSampleBufferGetImageBuffer(sample) else {
+                    completion(nil, error)
+                    return
+                }
+                completion(Capture.stillImage(from: buffer), error)
             }
         }
+    }
+
+    /// An opaque sRGB CGImage holding a copy of a 32BGRA capture buffer, byte for byte.
+    static func stillImage(from buffer: CVPixelBuffer) -> CGImage? {
+        guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA else { return nil }
+        let width = CVPixelBufferGetWidth(buffer)
+        let height = CVPixelBufferGetHeight(buffer)
+        guard width > 0, height > 0 else { return nil }
+        guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+        let sourceRow = CVPixelBufferGetBytesPerRow(buffer)
+        let row = width * 4
+        var bytes = Data(count: row * height)
+        bytes.withUnsafeMutableBytes { target in
+            guard let out = target.baseAddress else { return }
+            for y in 0..<height {
+                memcpy(out + y * row, base + y * sourceRow, row)
+            }
+        }
+        guard let provider = CGDataProvider(data: bytes as CFData),
+              let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: row,
+            space: space,
+            bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        )
     }
 
     private func startStream(for display: SCDisplay) {

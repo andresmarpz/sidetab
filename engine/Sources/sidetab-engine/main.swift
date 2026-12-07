@@ -17,6 +17,7 @@ struct Options {
     var checkRegionVectorsPath: String?
     var checkRegionGPU = false
     var checkRegionCopy = false
+    var checkStillImage = false
     var noRegions = false
     var noRegionCopy = false
     var checkFrontBuffer = false
@@ -1299,6 +1300,8 @@ func parseOptions(_ arguments: [String]) -> Options {
             options.checkRegionCopy = true
         case "--check-front-buffer":
             options.checkFrontBuffer = true
+        case "--check-still-image":
+            options.checkStillImage = true
         case "--scale":
             if let value = nextValue(), let scale = Double(value), scale >= 1, scale <= 4 {
                 options.settings.scale = scale
@@ -1394,6 +1397,9 @@ if options.checkRegionCopy {
 }
 if options.checkFrontBuffer {
     exit(FrontBufferCheck.run())
+}
+if options.checkStillImage {
+    exit(StillImageCheck.run())
 }
 let application = NSApplication.shared
 application.setActivationPolicy(.prohibited)

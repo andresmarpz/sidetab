@@ -7884,6 +7884,536 @@
      "video": []
     }
    ]
+  },
+  {
+   "config": {
+    "blocksX": 6,
+    "blocksY": 4,
+    "budgetBytes": 262144,
+    "exclusive": true,
+    "hotBlocksMax": 5,
+    "hotMin": 5,
+    "settleUs": 100000,
+    "stickyMin": 3,
+    "videoBytesPerBlock": null
+   },
+   "name": "sticky latch: a small sticky set is released, typing stays lossless",
+   "steps": [
+    {
+     "changed": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ],
+     "expect": {
+      "cold": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9
+      ],
+      "hotNew": [],
+      "sticky": []
+     },
+     "nowUs": 0,
+     "op": "observe"
+    },
+    {
+     "coldBytes": 300,
+     "expect": {
+      "lossless": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9
+      ],
+      "video": []
+     },
+     "hotNewBytes": 0,
+     "op": "decide"
+    },
+    {
+     "lossless": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ],
+     "op": "commit",
+     "video": []
+    },
+    {
+     "changed": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ],
+     "expect": {
+      "cold": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9
+      ],
+      "hotNew": [],
+      "sticky": []
+     },
+     "nowUs": 8333,
+     "op": "observe"
+    },
+    {
+     "coldBytes": 300,
+     "expect": {
+      "lossless": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9
+      ],
+      "video": []
+     },
+     "hotNewBytes": 0,
+     "op": "decide"
+    },
+    {
+     "lossless": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ],
+     "op": "commit",
+     "video": []
+    },
+    {
+     "changed": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ],
+     "expect": {
+      "cold": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9
+      ],
+      "hotNew": [],
+      "sticky": []
+     },
+     "nowUs": 16666,
+     "op": "observe"
+    },
+    {
+     "coldBytes": 300,
+     "expect": {
+      "lossless": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9
+      ],
+      "video": []
+     },
+     "hotNewBytes": 0,
+     "op": "decide"
+    },
+    {
+     "lossless": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ],
+     "op": "commit",
+     "video": []
+    },
+    {
+     "changed": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ],
+     "expect": {
+      "cold": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9
+      ],
+      "hotNew": [],
+      "sticky": []
+     },
+     "nowUs": 24999,
+     "op": "observe"
+    },
+    {
+     "coldBytes": 300,
+     "expect": {
+      "lossless": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9
+      ],
+      "video": []
+     },
+     "hotNewBytes": 0,
+     "op": "decide"
+    },
+    {
+     "lossless": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ],
+     "op": "commit",
+     "video": []
+    },
+    {
+     "changed": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ],
+     "expect": {
+      "cold": [],
+      "hotNew": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9
+      ],
+      "sticky": []
+     },
+     "nowUs": 33332,
+     "op": "observe"
+    },
+    {
+     "coldBytes": 0,
+     "expect": {
+      "lossless": [],
+      "video": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9
+      ]
+     },
+     "hotNewBytes": 300,
+     "op": "decide"
+    },
+    {
+     "lossless": [],
+     "op": "commit",
+     "video": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ]
+    },
+    {
+     "changed": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ],
+     "expect": {
+      "cold": [],
+      "hotNew": [],
+      "sticky": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9
+      ]
+     },
+     "nowUs": 41665,
+     "op": "observe"
+    },
+    {
+     "coldBytes": 0,
+     "expect": {
+      "lossless": [],
+      "video": [
+       0,
+       1,
+       2,
+       3,
+       4,
+       5,
+       6,
+       7,
+       8,
+       9
+      ]
+     },
+     "hotNewBytes": 0,
+     "op": "decide"
+    },
+    {
+     "lossless": [],
+     "op": "commit",
+     "video": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+     ]
+    },
+    {
+     "changed": [
+      0,
+      23
+     ],
+     "expect": {
+      "cold": [
+       23
+      ],
+      "hotNew": [
+       0
+      ],
+      "sticky": []
+     },
+     "nowUs": 49998,
+     "op": "observe"
+    },
+    {
+     "coldBytes": 400,
+     "expect": {
+      "lossless": [
+       0,
+       23
+      ],
+      "video": []
+     },
+     "hotNewBytes": 30,
+     "op": "decide"
+    },
+    {
+     "lossless": [
+      0,
+      23
+     ],
+     "op": "commit",
+     "video": []
+    },
+    {
+     "changed": [
+      0
+     ],
+     "expect": {
+      "cold": [],
+      "hotNew": [
+       0
+      ],
+      "sticky": []
+     },
+     "nowUs": 58331,
+     "op": "observe"
+    },
+    {
+     "coldBytes": 0,
+     "expect": {
+      "lossless": [
+       0
+      ],
+      "video": []
+     },
+     "hotNewBytes": 30,
+     "op": "decide"
+    },
+    {
+     "lossless": [
+      0
+     ],
+     "op": "commit",
+     "video": []
+    },
+    {
+     "changed": [
+      0,
+      23
+     ],
+     "expect": {
+      "cold": [
+       23
+      ],
+      "hotNew": [
+       0
+      ],
+      "sticky": []
+     },
+     "nowUs": 66664,
+     "op": "observe"
+    },
+    {
+     "coldBytes": 400,
+     "expect": {
+      "lossless": [
+       0,
+       23
+      ],
+      "video": []
+     },
+     "hotNewBytes": 30,
+     "op": "decide"
+    },
+    {
+     "lossless": [
+      0,
+      23
+     ],
+     "op": "commit",
+     "video": []
+    }
+   ]
   }
  ],
  "rate": [

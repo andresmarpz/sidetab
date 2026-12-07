@@ -1251,7 +1251,10 @@ final class Session {
                 hotBlocksMax: blocksX * blocksY * 2 / 5,
                 // Until the tablet can present a REGION and its video frame atomically, a capture
                 // goes out on one path only (Neon round 5: fullvideo checkerboard of two frames).
-                exclusive: true
+                exclusive: true,
+                // Fewer video-owned blocks than this in a capture go back to lossless: a spinner or
+                // caret must not keep the whole screen on video (shadow-ring 2026-12-06, bug 2).
+                stickyMin: 16
             )
             regionPlanner = RegionPlanner(blocksX: blocksX, blocksY: blocksY, config: config)
             policy = nil

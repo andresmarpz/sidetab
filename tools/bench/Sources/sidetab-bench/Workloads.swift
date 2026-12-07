@@ -455,6 +455,8 @@ final class ChatColumnView: NSView {
 /// Text view that appends one character every 120 ms strictly inside the top-left tile.
 final class TypingTextView: NSView {
     private(set) var text = ""
+    var spinnerPhase: Double? = nil
+    var latchFlashPhase: Int = 0
     private static let mono = NSFont.monospacedSystemFont(ofSize: 22, weight: .regular)
     private static let sample = "The quick brown fox jumps over the lazy dog. 0123456789 - typing stays inside tile zero. "
     override var isOpaque: Bool { true }
@@ -465,6 +467,25 @@ final class TypingTextView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        if latchFlashPhase > 0 {
+            let step: CGFloat = 12
+            var seed: UInt64 = UInt64(latchFlashPhase) &* 0x9E3779B97F4A7C15
+            var y: CGFloat = 0
+            while y < bounds.height {
+                var x: CGFloat = 0
+                while x < bounds.width {
+                    seed = seed &* 6364136223846793005 &+ 1442695040888963407
+                    let r = CGFloat((seed >> 16) & 0xFF) / 255.0
+                    let g = CGFloat((seed >> 24) & 0xFF) / 255.0
+                    let b = CGFloat((seed >> 32) & 0xFF) / 255.0
+                    NSColor(calibratedRed: r, green: g, blue: b, alpha: 1.0).setFill()
+                    NSRect(x: x, y: y, width: step, height: step).fill()
+                    x += step
+                }
+                y += step
+            }
+            return
+        }
         NSColor(calibratedWhite: 0.97, alpha: 1.0).setFill()
         bounds.fill()
         let attrs: [NSAttributedString.Key: Any] = [.font: TypingTextView.mono, .foregroundColor: NSColor.black]
@@ -496,6 +517,19 @@ final class TypingTextView: NSView {
         }
         NSColor.systemBlue.setFill()
         NSRect(x: caretX, y: caretY - 2, width: 2, height: 26).fill()
+
+        if let phase = spinnerPhase {
+            let cx = bounds.width - 96.0
+            let cy: CGFloat = 96.0
+            let r: CGFloat = 11.0
+            let path = NSBezierPath()
+            let startDeg = CGFloat(phase * 360.0)
+            path.appendArc(withCenter: NSPoint(x: cx, y: cy), radius: r, startAngle: startDeg, endAngle: startDeg + 250.0)
+            path.lineWidth = 3.0
+            path.lineCapStyle = .round
+            NSColor.systemBlue.setStroke()
+            path.stroke()
+        }
     }
 }
 
@@ -816,7 +850,8 @@ final class WorkloadRunner {
                 }
             }
 
-        case "typing":
+        case "typing", "typing-spinner":
+            let withSpinner = (name == "typing-spinner")
             let startedAt = CACurrentMediaTime()
             onMotionStart?()
             let win = BenchPanel(
@@ -829,11 +864,16 @@ final class WorkloadRunner {
             win.level = .statusBar
             win.hidesOnDeactivate = false
             let view = TypingTextView(frame: NSRect(origin: .zero, size: frame.size))
+            if withSpinner {
+                view.spinnerPhase = 0.0
+                view.latchFlashPhase = 1
+            }
             win.contentView = view
             win.orderFrontRegardless()
             self.activeWindow = win
 
             var charactersAppended = 0
+            var flashFrames = 0
             start60HzTimer { [weak self] in
                 guard let self else { return }
                 let t = CACurrentMediaTime() - startedAt
@@ -845,6 +885,19 @@ final class WorkloadRunner {
                     self.stopTimer()
                     onFinished(t)
                     return
+                }
+                if withSpinner && t < 0.25 {
+                    flashFrames += 1
+                    view.latchFlashPhase = flashFrames
+                    view.needsDisplay = true
+                    return
+                } else if withSpinner && view.latchFlashPhase != 0 {
+                    view.latchFlashPhase = 0
+                    view.needsDisplay = true
+                }
+                if withSpinner {
+                    view.spinnerPhase = t * 1.4
+                    view.needsDisplay = true
                 }
                 let due = Int(t / 0.12)
                 while charactersAppended < due {

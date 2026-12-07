@@ -50,7 +50,7 @@ func parseCLI() -> CLIOptions {
         case "--help", "-h":
             print("""
             Usage: sidetab-bench [options]
-              --workload drag|scroll|hscroll|full|cgdrag|cursor|transitions|crispness|video|fullvideo|youtube|typing|onset  (default: drag)
+              --workload drag|scroll|hscroll|full|cgdrag|cursor|transitions|crispness|video|fullvideo|youtube|typing|typing-spinner|onset  (default: drag)
               --duration <sec>        Workload duration in seconds (default: 15; fullvideo: 300)
               --serial <adb-serial>   Android adb serial (default: DEVICE_SERIAL)
               --socket <path>         Engine telemetry.sock path

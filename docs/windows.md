@@ -108,6 +108,8 @@ The Rune app (`app/`) builds for Windows:
 
 `scripts/build-windows.ps1` produces `dist/Sidetab-windows-x64.zip` containing `sidetab.exe`, `sidetab-engine.exe`, `sidetab.apk` and a README that links to the driver installer. An MSI is a later step.
 
+`scripts/install-windows.ps1` installs per user. When no `adb.exe` is where the app looks, it downloads Google's platform-tools into `%LOCALAPPDATA%\Android\Sdk\platform-tools` and adds that folder to the user PATH (no admin). Pass `-NoAdb` to skip; Wi-Fi tablets don't need adb.
+
 ## Testing without the user's PC
 
 - `cargo xwin build` from macOS for compile checks.

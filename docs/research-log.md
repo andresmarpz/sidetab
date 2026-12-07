@@ -205,6 +205,30 @@ portrait), serial `DEVICE_SERIAL`. Mac: MacBook Pro M5.
 - Why: do not feed every `tabletBehind` skip to the rung governor before settles are paced (R5).
   It would ratchet video to the smallest rung for skips a smaller picture cannot fix.
   Bench `scroll`/`hscroll` can never show a COPY until they scroll by whole device pixels.
+### 2026-12-07: merge app-v2 (desktop UI v2) into the regions/hybrid engine
+- Hypothesis: the trap behind the "regions off" entry below is a branch split, not a bug.
+  `app-v2` forked at `b349e04`, before regions/hybrid landed, so any `.app` built from it
+  bundles an engine with no hybrid code. The tablet then silently runs the legacy tiles
+  path, and nothing in the UI says so. One branch with both fixes it.
+- Method: `night-0607-app-v2` = `night-0607` (`c2b4559`) + `app-v2` (`7beac65`). Conflicts
+  in only two files. `app/src/view.rs`: kept v2 (no streaming card on Home), and the test
+  now asserts the engine switches are not on Home. `app/src/view/settings.rs`: kept v2's
+  Connection group. night-0607's four engine switches (dynamic resolution, exact UI
+  updates/regions, low-latency present/front buffer, 120 Hz) moved to a new **Advanced**
+  group on Settings, between General and About. Priority and idle refresh stay removed, as
+  the v2 spec says. The app exposes no link-budget or governor switch. `engine/` is
+  byte-identical to night-0607.
+- Numbers: app tests 93 pass (66 night-0607 + v2's + 1 new Advanced toggle test). Engine
+  `swift build -c release` 2,394,208 B (night-0607 ~2.39 MB), with `HybridPlan`/`hybridPlan`
+  symbols present. REGION VECTORS / POLICY VECTORS (16 cases) / REGION GPU / REGION COPY /
+  FRONT BUFFER / STILL IMAGE OK; `gen_region_vectors --check` ok; `frontdup_test
+  --self-check` OK. Not installed and not run on the device (another bench was running).
+- Verdict: **OPEN** until an `.app` built from this branch shows HELLO `hybrid=true` on the
+  tablet.
+- Commit/branch: `night-0607-app-v2` (merge commit).
+- Why: before you install a `.app`, check that its engine has hybrid (`strings
+  sidetab-engine | grep -i hybrid`, size ~2.39 MB). Build only from branches that contain
+  night-0607.
 
 ### 2026-12-07: regions were off because the installed Mac engine had no regions; device check
 - Hypothesis: the tablet ran tiles 2x2 + PNG stills (no hybrid/regions) because of (a) the

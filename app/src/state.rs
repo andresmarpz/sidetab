@@ -258,6 +258,8 @@ pub struct State {
     pub pair_request: Option<PairRequest>,
     /// The QR sheet: idle, making a code, showing one, or saying why not.
     pub pair_qr: PairQrState,
+    /// The QR that the Connect step shows inline; the pairing sheet stays out of onboarding.
+    pub onboarding_qr: PairQrState,
     /// "Paired with TCL TAB A1 Plus over USB", until it has been read.
     pub pair_note: Option<(String, Instant)>,
     pub tablets: Vec<PairedTablet>,
@@ -273,17 +275,33 @@ pub struct State {
     pub rename_edit: TextEdit,
     /// The open-at-login registration; unknown until the operating system answers.
     pub login_item: Option<LoginItemStatus>,
+    /// Home or Settings (v2 navigation).
+    pub page: crate::nav::Page,
+    /// The onboarding step on screen; `None` once onboarding is done.
+    pub onboarding: Option<crate::nav::Step>,
+    /// The Welcome entrance has started. It waits for the first frame so Rune plays it.
+    pub onboarding_entered: bool,
+    /// The transport tab picked on the Connect step.
+    pub connect_via: crate::nav::ConnectVia,
+    /// The paired tablet whose "…" menu is open on Home.
+    pub tablet_menu: Option<String>,
     backend: Option<Backend>,
     configure_pending: bool,
     last_stats_at: Option<Instant>,
     last_apk_check: Option<Instant>,
+    /// Launch frames the Welcome entrance has waited, so Rune plays it after the first one.
+    onboarding_frames: u8,
 }
 
 impl State {
     /// Startup state: saved settings, no engine yet, and in a headless render the connected
     /// look so the layout can be checked without a tablet.
     pub fn new() -> State {
-        let settings = if rune::is_headless() { Settings::default() } else { Settings::load() };
+        let headless = rune::is_headless();
+        let settings = if headless { Settings::default() } else { Settings::load() };
+        // A first run opens onboarding. Test runs and headless snapshots start on Home, as their
+        // assertions and scenes expect.
+        let first_run = !settings.onboarded && !headless && !cfg!(test);
         let mut state = State {
             settings,
             engine: EngineState::Starting,
@@ -299,6 +317,7 @@ impl State {
             identity: None,
             pair_request: None,
             pair_qr: PairQrState::Idle,
+            onboarding_qr: PairQrState::Idle,
             pair_note: None,
             tablets: Vec::new(),
             presence: BTreeMap::new(),
@@ -309,11 +328,20 @@ impl State {
             renaming: false,
             rename_edit: TextEdit::default(),
             login_item: None,
+            page: crate::nav::Page::Home,
+            onboarding: None,
+            onboarding_entered: true,
+            connect_via: crate::nav::ConnectVia::Wifi,
+            tablet_menu: None,
             backend: None,
             configure_pending: false,
             last_stats_at: None,
             last_apk_check: None,
+            onboarding_frames: 0,
         };
+        if first_run {
+            state.start_onboarding(crate::nav::Step::Welcome);
+        }
         if rune::is_headless() {
             state.pretend_connected();
         }
@@ -369,6 +397,15 @@ impl State {
     /// Drains background messages; true when anything visible changed.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+        // The Welcome entrance waits out the launch frame, then mounts so it can animate.
+        if self.onboarding == Some(crate::nav::Step::Welcome) && !self.onboarding_entered {
+            self.onboarding_frames = self.onboarding_frames.saturating_add(1);
+            if self.onboarding_frames >= 2 {
+                self.onboarding_entered = true;
+                self.onboarding_frames = 0;
+                changed = true;
+            }
+        }
         if self.backend.is_some() {
             let messages = self.backend.as_ref().map(|backend| backend.mailbox.drain()).unwrap_or_default();
             for message in messages {
@@ -401,10 +438,16 @@ impl State {
             soonest = Some(soonest.map_or(wait, |current: Duration| current.min(wait)));
         };
         let now = Instant::now();
+        if self.onboarding == Some(crate::nav::Step::Welcome) && !self.onboarding_entered {
+            consider(Duration::from_millis(1));
+        }
         if let Some(request) = &self.pair_request {
             consider(request.expires_at.saturating_duration_since(now));
         }
         if let PairQrState::Ready(qr) = &self.pair_qr {
+            consider(qr.expires_at.saturating_duration_since(now).min(Duration::from_secs(1)));
+        }
+        if let PairQrState::Ready(qr) = &self.onboarding_qr {
             consider(qr.expires_at.saturating_duration_since(now).min(Duration::from_secs(1)));
         }
         if let Some((_, until)) = &self.pair_note {
@@ -429,6 +472,10 @@ impl State {
         }
         if matches!(&self.pair_qr, PairQrState::Ready(qr) if qr.expires_at <= now) {
             self.pair_qr = PairQrState::Expired { reason: "timed out".into() };
+            changed = true;
+        }
+        if matches!(&self.onboarding_qr, PairQrState::Ready(qr) if qr.expires_at <= now) {
+            self.onboarding_qr = PairQrState::Expired { reason: "timed out".into() };
             changed = true;
         }
         if self.pair_note.as_ref().is_some_and(|(_, until)| *until <= now) {
@@ -538,6 +585,7 @@ impl State {
     fn clear_pairing(&mut self) {
         self.pair_request = None;
         self.pair_qr = PairQrState::Idle;
+        self.onboarding_qr = PairQrState::Idle;
         self.pair_note = None;
         self.presence.clear();
         self.driver = None;
@@ -550,6 +598,13 @@ impl State {
                 self.engine = EngineState::Ready;
                 self.last_error = None;
                 self.configure_pending = true;
+                // An engine restart drops the inline code; the Connect step asks for another.
+                if self.onboarding == Some(crate::nav::Step::Connect)
+                    && self.connect_via == crate::nav::ConnectVia::Wifi
+                    && matches!(self.onboarding_qr, PairQrState::Idle | PairQrState::Loading)
+                {
+                    self.request_onboarding_qr();
+                }
             }
             Event::Permissions { screen_recording, accessibility } => {
                 self.permissions = Some(Permissions { screen_recording, accessibility });
@@ -605,26 +660,9 @@ impl State {
                 }
             }
             Event::PairQr { uri, addresses, port, ttl_sec, expired, reason, error } => {
-                if let Some(error) = error {
-                    self.pair_qr = PairQrState::Error(error);
-                } else if expired {
-                    if matches!(self.pair_qr, PairQrState::Ready(_) | PairQrState::Loading) {
-                        self.pair_qr = PairQrState::Expired {
-                            reason: reason.unwrap_or_else(|| "timed out".into()),
-                        };
-                    }
-                } else if let Some(uri) = uri {
-                    self.pair_qr = match QrImage::encode(&uri) {
-                        Ok(image) => PairQrState::Ready(PairQr {
-                            uri,
-                            addresses,
-                            port: port.unwrap_or(7878),
-                            expires_at: Instant::now() + Duration::from_secs(ttl_sec.unwrap_or(120)),
-                            image,
-                        }),
-                        Err(error) => PairQrState::Error(error),
-                    };
-                }
+                // In onboarding the Connect step draws the code itself; the modal sheet stays shut.
+                let target = if self.onboarding.is_some() { &mut self.onboarding_qr } else { &mut self.pair_qr };
+                apply_pair_qr(target, uri, addresses, port, ttl_sec, expired, reason, error);
             }
             Event::OutdatedClient { name, .. } => {
                 let now = Instant::now();
@@ -644,6 +682,10 @@ impl State {
                     && !self.tablets.iter().any(|tablet| &tablet.id == id)
                 {
                     self.confirm_forget = None;
+                }
+                // A tablet is already paired (an existing install), so skip onboarding entirely.
+                if !self.tablets.is_empty() && self.onboarding == Some(crate::nav::Step::Welcome) {
+                    self.finish_onboarding();
                 }
             }
             Event::AirDrop { everyone } => {
@@ -701,6 +743,8 @@ impl State {
             self.last_error = None;
             self.last_stats_at = Some(Instant::now());
             self.no_engine_response = false;
+            // Pairing is done the moment a tablet connects; show the confirmation.
+            self.step_onboarding(crate::nav::Step::Success);
             return;
         }
         if state == "standby" {
@@ -752,6 +796,100 @@ impl State {
         let Some(request) = self.pair_request.take() else { return };
         if let Some(backend) = &self.backend {
             backend.engine.pair(&request.id, accept);
+        }
+    }
+
+    /// Opens onboarding at `step`; the first run starts on Welcome.
+    pub fn start_onboarding(&mut self, step: crate::nav::Step) {
+        self.onboarding = Some(step);
+        self.begin_entrance(step);
+        self.open_step(step);
+    }
+
+    /// Moves onboarding to `step`. A finished flow is never restarted from a stale press.
+    pub fn step_onboarding(&mut self, step: crate::nav::Step) {
+        if self.onboarding.is_none() {
+            return;
+        }
+        self.onboarding = Some(step);
+        self.begin_entrance(step);
+        self.open_step(step);
+    }
+
+    /// The Welcome entrance waits for the first frame; every other step shows at once.
+    fn begin_entrance(&mut self, step: crate::nav::Step) {
+        if step == crate::nav::Step::Welcome {
+            self.onboarding_entered = false;
+            self.onboarding_frames = 0;
+        } else {
+            self.onboarding_entered = true;
+            self.onboarding_frames = 0;
+        }
+    }
+
+    /// Ends onboarding for good: Home from now on, remembered across launches.
+    pub fn finish_onboarding(&mut self) {
+        if self.onboarding.take().is_none() {
+            return;
+        }
+        self.onboarding_frames = 0;
+        self.close_onboarding_qr();
+        self.settings.onboarded = true;
+        self.page = crate::nav::Page::Home;
+        self.configure();
+    }
+
+    /// A step that needs a code asks for a fresh one, unless one is already showing.
+    fn open_step(&mut self, step: crate::nav::Step) {
+        let wifi = self.connect_via == crate::nav::ConnectVia::Wifi;
+        if step == crate::nav::Step::Connect && wifi && matches!(self.onboarding_qr, PairQrState::Idle) {
+            self.request_onboarding_qr();
+        }
+    }
+
+    /// The Connect step's transport tab: Wi-Fi asks for a code, USB drops the unused one.
+    pub fn set_connect_via(&mut self, via: crate::nav::ConnectVia) {
+        if self.connect_via == via {
+            return;
+        }
+        self.connect_via = via;
+        match via {
+            crate::nav::ConnectVia::Wifi
+                if matches!(self.onboarding_qr, PairQrState::Idle | PairQrState::Expired { .. } | PairQrState::Error(_)) =>
+            {
+                self.request_onboarding_qr();
+            }
+            crate::nav::ConnectVia::Usb => self.close_onboarding_qr(),
+            crate::nav::ConnectVia::Wifi => {}
+        }
+    }
+
+    /// Asks the engine for the code the Connect step draws inline.
+    pub fn request_onboarding_qr(&mut self) {
+        self.onboarding_qr = PairQrState::Loading;
+        if self.engine.running()
+            && let Some(backend) = &self.backend
+        {
+            backend.engine.pair_qr();
+        }
+    }
+
+    /// Drops the inline code and its single-use token.
+    pub fn close_onboarding_qr(&mut self) {
+        if self.onboarding_qr == PairQrState::Idle {
+            return;
+        }
+        self.onboarding_qr = PairQrState::Idle;
+        if let Some(backend) = &self.backend {
+            backend.engine.cancel_pair_qr();
+        }
+    }
+
+    /// Seconds left on the inline code, for the Connect step's countdown.
+    pub fn onboarding_qr_remaining_secs(&self) -> Option<u64> {
+        match &self.onboarding_qr {
+            PairQrState::Ready(qr) => Some(qr.expires_at.saturating_duration_since(Instant::now()).as_secs()),
+            _ => None,
         }
     }
 
@@ -980,6 +1118,38 @@ impl State {
             backend.engine.shutdown();
         }
         self.settings.save();
+    }
+}
+
+/// Applies a `pairQR` event to whichever QR the window shows: the sheet's or onboarding's.
+#[allow(clippy::too_many_arguments)]
+fn apply_pair_qr(
+    state: &mut PairQrState,
+    uri: Option<String>,
+    addresses: Vec<String>,
+    port: Option<u16>,
+    ttl_sec: Option<u64>,
+    expired: bool,
+    reason: Option<String>,
+    error: Option<String>,
+) {
+    if let Some(error) = error {
+        *state = PairQrState::Error(error);
+    } else if expired {
+        if matches!(state, PairQrState::Ready(_) | PairQrState::Loading) {
+            *state = PairQrState::Expired { reason: reason.unwrap_or_else(|| "timed out".into()) };
+        }
+    } else if let Some(uri) = uri {
+        *state = match QrImage::encode(&uri) {
+            Ok(image) => PairQrState::Ready(PairQr {
+                uri,
+                addresses,
+                port: port.unwrap_or(7878),
+                expires_at: Instant::now() + Duration::from_secs(ttl_sec.unwrap_or(120)),
+                image,
+            }),
+            Err(error) => PairQrState::Error(error),
+        };
     }
 }
 

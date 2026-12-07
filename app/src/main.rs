@@ -10,10 +10,12 @@ mod adb;
 mod engine;
 mod login;
 mod mail;
+mod nav;
 mod paths;
 mod qr;
 mod settings;
 mod state;
+mod tray;
 mod view;
 
 use std::time::{Duration, Instant};
@@ -50,6 +52,7 @@ fn build_setup(s: &mut State, waker: Waker) {
 
 fn poll(s: &mut State, _seconds: f64, tx: &mut Tx) -> bool {
     let changed = s.poll();
+    tray::sync(s);
     if let Some(wait) = s.liveness_wake() {
         tx.wake_after(wait);
     }
@@ -268,28 +271,32 @@ fn main() {
     #[cfg(target_os = "windows")]
     rune::set_app_icon_resource(1);
     let spec = AppSpec::<State> {
-        min_size: Some((480.0, 440.0)),
+        min_size: Some((480.0, 600.0)),
         scenes: SCENES,
         setup: Some(build_setup),
         poll: Some(poll),
-        ..AppSpec::new("Sidetab", (560.0, 680.0), State::new, build_view)
+        ..AppSpec::new("Sidetab", (520.0, 720.0), State::new, build_view)
     };
-    let mut app = App::new(spec).titlebar(rune::Titlebar::new(HEADER)).on_quit(on_quit);
+    let mut app = App::new(spec)
+        .window_options(rune::WindowOptions { max_size: Some((600.0, 960.0)), ..Default::default() })
+        .titlebar(rune::Titlebar::new(HEADER))
+        .on_quit(on_quit);
     #[cfg(target_os = "macos")]
     {
         app = app.font_smoothing(rune::FontSmoothing::Off);
     }
-    if !rune::is_headless() && launched_at_login(std::env::args().skip(1)) {
-        let mut pending = true;
-        app = app.on_ready(move |_window| {
-            if std::mem::take(&mut pending)
-                && let Some(handle) = HANDLE.get()
-            {
-                handle.minimize();
-            }
-        });
-    }
-    let _ = HANDLE.set(app.handle());
+    let handle = app.handle();
+    let tray_handle = handle.clone();
+    let mut minimize = !rune::is_headless() && launched_at_login(std::env::args().skip(1));
+    app = app.on_ready(move |_window| {
+        tray::install(tray_handle.clone());
+        if std::mem::take(&mut minimize)
+            && let Some(handle) = HANDLE.get()
+        {
+            handle.minimize();
+        }
+    });
+    let _ = HANDLE.set(handle);
     app.run();
 }
 
@@ -338,7 +345,10 @@ mod render_tests {
         });
         rt.frame(0.0);
         assert_eq!(text_of(&rt, "pairing-title"), "Pair with TCL TAB A1 Plus?");
-        assert_eq!(text_of(&rt, "pairing-detail"), "Make sure the tablet shows the same code.");
+        assert_eq!(
+            text_of(&rt, "pairing-detail"),
+            "TCL TAB A1 Plus on your Wi-Fi. Check the code matches the tablet."
+        );
         assert_eq!(text_of(&rt, "pairing-code"), "042 917");
         let buttons = labels(&rt);
         assert!(buttons.contains(&"Don't pair".to_owned()), "{buttons:?}");

@@ -109,8 +109,27 @@ portrait), serial `DEVICE_SERIAL`. Mac: MacBook Pro M5.
   With 3.8 Mb/s of demand that is `backlogLimit` 200 KB, `R` 34 Mb/s, `videoTarget` 20 Mb/s.
   `swift build -c release`, `--check-region-vectors`, `--check-policy-vectors`, `--check-region-gpu`,
   `--check-region-copy`, `gen_region_vectors.py --check`, Android `testDebugUnitTest` 147/147.
-- Verdict: **OPEN** (pending device bench).
-- Commit/branch: `linkmeter-fix` (R4b commit, see `git log`).
+  Device bench (`linkmeter-fix` @ `25f4ca5`, 5 GHz Wi-Fi, 120 Hz panel, 158 s continuous flight;
+  full tables in `~/dev/sidetab-notes/bench/night-0607-round2.md`):
+  - Across all 158 `link` lines (idle + `youtube` 30 s + `scroll` 20 s + `drag` 20 s + `typing` 20 s):
+    `linkMbps = 40.0` (never climbed, never approached 150 vs pinned at 300 before), `capMbps = 40.0`,
+    `backlogLimit = 200 KB` (was 1.46 MB), `encMbps = 20.0`, `rateMbps = 18.2–34.0`, `overflow = 0`,
+    `sampleMbps = null` (0 waited completions), 0 violations of `linkMbps ≤ max(40, 1.5 × peak goodput)`.
+  - `youtube` (30 s): 46.6 uFPS (target ≥ 46), glass 42.7/67.5 ms, E2E 38.0/62.3 ms, `goodputMbps`
+    1.9–7.4, maxBL 15 KB (≤ 64 KB), 0 backlog skips (`tabletBehind=372`), **0 `rung` changes** (R4a
+    clean-link check ≤ 2 PASS).
+  - `scroll` (20 s): 51.5 uFPS, 15.3 Mbps (`goodputMbps` 14.1–16.8), glass 44.5/61.3 ms, maxBL 0 KB, 0 rungs.
+  - `drag` (20 s): 40.1 uFPS, 5.2 Mbps (`goodputMbps` 4.2–7.6, 59.1% `s0` / 40.9% `r`), glass 47.2/64.0 ms,
+    maxBL 32 KB, 0 rungs.
+  - `typing` (20 s): glass 30.0/39.1 ms, input glass 53.7/66.5 ms, 100% `r`, 0 skips, `goodputMbps` 0.0–0.1.
+  - USB check: 0 `link` lines emitted on USB.
+  - Note: on Wi-Fi `scroll` (~16 Mbps) and `drag` (~5.5 Mbps, switches to `s0`) stay below 26.7 Mbps
+    (`40 / 1.5`), so `cap = max(40, 1.5 × peakGoodput)` holds `linkMbps = 40.0` by design (the spec's
+    `0.67×..1.5× goodput` check assumed >26.7 Mbps). AirDrop Everyone throttle test was not run
+    (requires Mac GUI focus toggle, skipped under stealth rules).
+- Verdict: **KEPT** (fixes the 300 Mb/s runaway climb cleanly, keeps sane 200 KB `backlogLimit` and
+  20 Mb/s `encMbps`, meets `youtube` uFPS/backlog/0-rung gates and USB 0-`link` gate).
+- Commit/branch: `linkmeter-fix` (`25f4ca5`).
 - Why: growth with no demand behind it is not evidence; the fix is the BBR app-limited rule at
   the meter. Deviation from the brief's numbers: growth of 10 %/s reaches 1.5× 8 MB/s at about
   11.2 s, so that vector runs 12 s of sends, not 6 s. The "created at a large uptime" case is

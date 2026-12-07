@@ -607,5 +607,14 @@ portrait), serial `DEVICE_SERIAL`. Mac: MacBook Pro M5.
   | Front buffer (spec 02) | Default-off | The full-canvas FBO costs 12–21 ms of FRONT_GPU. Brief in spec 06 R3 |
 
 - **Also merged:** app-v2 UI (8b5fdde). Engine size and hybrid symbols verified, so the app-v2 engine trap is closed.
-- **Verdict:** KEPT as the build for the user.
+- **USB 120 Hz sanity pass (`82d95e0`, 7 workloads vs Step A `078f8f3`, full table in `~/dev/sidetab-notes/bench/night-0607-round2.md`):**
+  - `typing` 24.3/32.0 ms (input glass 48.6/56.0, 100% `r`, 0 skips, MAE 0.3970% `3/950` pill-only);
+  - `typing-spinner` 18.2/18.7 ms @ 59.7 uFPS (100% `r`, 0 skips, via `night-0607` bench);
+  - `scroll` 41.4/49.2 ms @ 58.6 uFPS (`cap->enc` 4.3/5.5 ms, 18 skips);
+  - `drag` 36.2/52.5 ms (E2E 25.5/38.0) @ 48.1 uFPS (100% `r`, 5 skips, `compBytes` 122 KB; matches normal 60 Hz SCK drag 45–48 fps);
+  - `video` 38.9/47.1 ms @ 58.1 uFPS (31 skips, 26 settles);
+  - `fullvideo` 37.0/45.7 ms (`s0` 37.4/46.0 vs 38.9/47.3 Step A) @ 56.2 uFPS (121 skips, 550 settles);
+  - `youtube` 36.1/47.3 ms @ 55.8 uFPS (96 skips, 411 settles, maxBL 16.7 KB).
+  - App-v2 UI bypassed onboarding cleanly on existing install (`settings.json` migrated with `"onboarded": true`, `regions: true`, `front_buffer: false`, `high_refresh: false`); 0 USB `link` lines, 0 `copy_fields`, 0 non-settle dual-emit captures, 0 `rung` changes. All within normal variance.
+- **Verdict:** KEPT as the build for the user (sanity pass **PASS**).
 - **Commit:** night-0607-final.

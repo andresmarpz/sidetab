@@ -91,6 +91,35 @@ portrait), serial `DEVICE_SERIAL`. Mac: MacBook Pro M5.
 
 ## Entries (newest first)
 
+### 2026-12-07: night-0607 regressions root-caused (spec 06); COPY opt-in; three small fixes
+- Hypothesis: Neon's `night-0607` regressions (COPY slows scroll/drag; 120 Hz adaptive capture
+  slows drag/video; front buffer is slower than queue; Wi-Fi meter/rung bugs; video capped at
+  ~52 uFPS) each have a single code cause.
+- Method: code reading only, against Neon's report
+  (`~/dev/sidetab-notes/bench/night-0607-validation.md`). Briefs are in
+  [`specs/06-night-fixes.md`](specs/06-night-fixes.md).
+- Numbers (Neon, before): COPY on vs off scroll +3.9/+11.8 ms, drag +6.6 ms p50, 0 copies;
+  120 Hz drag 42.7/51.6 → 48.1/64.1 ms with 188 `tabletBehind` skips; front typing FRONT_GPU 11.8 ms;
+  fullvideo/youtube 52.1/51.3 uFPS with 534/386 mid-video settles; Wi-Fi meter pinned at 300 Mb/s.
+- Findings:
+  - COPY detection runs before the ownership check (sync GPU on every video-owned capture);
+    `lastWasStrong` stops probing after one speed change; the matched set has holes at unchanged
+    rows, so `copyRects` exceeds 64; the bench scrolls sub-pixel.
+  - 120 Hz slow mode never decimates: `lastProcessedUs` takes the deferred frame's own time, so
+    on an 8.33 ms grid every capture is processed, each ~6.3 ms late. This corrects Neon's
+    "GPU contention" as the main cause. Typing went slow because any hot block counted as motion.
+  - Front mode redraws the whole canvas into `canvasFbo` each frame (3–4 full passes); only the
+    copy is scissored.
+  - `LinkMeter` treats an app-limited stream as idle and grows to the ceiling.
+  - Every 25 ms settle mid-video takes one of 3 unacked slots.
+- Verdict: **OPEN** (fixes not yet benched). Committed: COPY opt-in `SIDETAB_REGION_COPY=1`
+  (`0a602fd`), front auto-refresh teardown (`aadf699`), motion needs ≥ 16 hot blocks
+  (`727520c`), region skips feed the rung governor with a 100 ms age gate (`a10d9cc`).
+- Commit/branch: `night-0607-specs`.
+- Why: do not feed every `tabletBehind` skip to the rung governor before settles are paced (R5).
+  It would ratchet video to the smallest rung for skips a smaller picture cannot fix.
+  Bench `scroll`/`hscroll` can never show a COPY until they scroll by whole device pixels.
+
 ### 2026-12-07: regions were off because the installed Mac engine had no regions; device check
 - Hypothesis: the tablet ran tiles 2x2 + PNG stills (no hybrid/regions) because of (a) the
   sticky `hybridDisabled` pref or (b) a decoder profile with no 60 fps scaled rung.

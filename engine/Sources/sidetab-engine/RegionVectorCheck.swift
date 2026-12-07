@@ -451,7 +451,6 @@ enum RegionVectorCheck {
             var config = LinkMeterConfig()
             guard let initial = double(configObject["initialBps"]),
                   let floor = double(configObject["floorBps"]),
-                  let ceiling = double(configObject["ceilingBps"]),
                   let windowUs = int64(configObject["windowUs"]),
                   let minBusyUs = int64(configObject["minBusyUs"]),
                   let alpha = double(configObject["alpha"]),
@@ -462,13 +461,16 @@ enum RegionVectorCheck {
             }
             config.initialBps = initial
             config.floorBps = floor
-            config.ceilingBps = ceiling
+            // A case that omits a key checks the shipped default for it.
+            if let ceiling = double(configObject["ceilingBps"]) { config.ceilingBps = ceiling }
             config.windowUs = windowUs
             config.minBusyUs = minBusyUs
             config.alpha = alpha
             config.idleGrowthPerSec = idle
             config.bloatRttMs = bloatRtt
             config.bloatFactor = bloatFactor
+            if let gain = double(configObject["goodputGain"]) { config.goodputGain = gain }
+            if let windows = int(configObject["goodputWindows"]) { config.goodputWindows = windows }
             let meter = LinkMeter(config: config, nowUs: int64(entry["startUs"]) ?? 0)
             for step in steps {
                 guard let op = step["op"] as? String, let expect = double(step["expectBps"]) else {

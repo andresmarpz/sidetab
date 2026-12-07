@@ -2039,11 +2039,13 @@ final class Session {
         guard let telemetry, telemetry.isActive, let meter = linkMeter else { return }
         let sampleMbps = meter.sampleBps.map { String(format: "%.2f", $0 * 8 / 1_000_000) } ?? "null"
         let minRtt = meter.minRttMs.map { String(format: "%.1f", $0) } ?? "null"
+        let goodputMbps = meter.goodputBps * 8 / 1_000_000
+        let capMbps = meter.capBps * 8 / 1_000_000
         let videoMbps = videoBytesInLastSecond(nowUs: nowUs) * 8 / 1_000_000
         let regionMbps = Double(regionBytesSinceLine) * 8 / 1_000_000
         let tokens = Int((regionBucket?.tokens ?? 0).rounded())
         telemetry.emitLine(
-            "{\"t\":\"link\",\"tsUs\":\(nowUs),\"linkMbps\":\(round2(meter.bps * 8 / 1_000_000)),\"sampleMbps\":\(sampleMbps),\"rttMs\":\(round2(client.latestRttMs)),\"minRttMs\":\(minRtt),\"videoMbps\":\(round2(videoMbps)),\"regionMbps\":\(round2(regionMbps)),\"rateMbps\":\(round2(regionRateBps * 8 / 1_000_000)),\"tokens\":\(tokens),\"encMbps\":\(round1(Double(videoTargetBps) / 1_000_000)),\"backlogLimit\":\(backlogLimitBytes),\"overflow\":\(overflowCount),\"overflowBytes\":\(overflowBytes),\"settleBlocks\":\(settleBlocksSinceLine)}"
+            "{\"t\":\"link\",\"tsUs\":\(nowUs),\"linkMbps\":\(round2(meter.bps * 8 / 1_000_000)),\"sampleMbps\":\(sampleMbps),\"goodputMbps\":\(round2(goodputMbps)),\"capMbps\":\(round2(capMbps)),\"rttMs\":\(round2(client.latestRttMs)),\"minRttMs\":\(minRtt),\"videoMbps\":\(round2(videoMbps)),\"regionMbps\":\(round2(regionMbps)),\"rateMbps\":\(round2(regionRateBps * 8 / 1_000_000)),\"tokens\":\(tokens),\"encMbps\":\(round1(Double(videoTargetBps) / 1_000_000)),\"backlogLimit\":\(backlogLimitBytes),\"overflow\":\(overflowCount),\"overflowBytes\":\(overflowBytes),\"settleBlocks\":\(settleBlocksSinceLine)}"
         )
     }
 

@@ -5,27 +5,37 @@ import Foundation
 struct LinkMeterConfig {
     var initialBps: Double = 5_000_000
     var floorBps: Double = 1_000_000
-    var ceilingBps: Double = 37_500_000
+    var ceilingBps: Double = 18_750_000
     var windowUs: Int64 = 250_000
     var minBusyUs: Int64 = 20_000
     var alpha: Double = 0.3
     var idleGrowthPerSec: Double = 0.10
+    var goodputGain: Double = 1.5
+    var goodputWindows: Int = 40
     var bloatRttMs: Double = 40
     var bloatFactor: Double = 0.85
 }
 
-/// Estimates the link rate from send completions that waited behind the app backlog, and from
-/// ping RTT (a kernel buffer full of our bytes shows up as RTT above the minimum).
+/// Estimates the link rate from send completions that waited behind the app backlog, from
+/// ping RTT (a kernel buffer full of our bytes shows up as RTT above the minimum), and from the
+/// goodput the stream actually delivered.
 final class LinkMeter {
     let config: LinkMeterConfig
     private(set) var bps: Double
     /// The last window's raw sample, before the EWMA; nil until a window has busy time.
     private(set) var sampleBps: Double?
     private(set) var minRttMs: Double?
+    /// The rate over the last four windows: what the stream actually delivered.
+    private(set) var goodputBps: Double = 0
+    /// The most this meter may grow without a waited sample: `goodputGain` times the best goodput
+    /// the stream has shown (spec 06 R4b).
+    private(set) var capBps: Double
 
     private var windowStartUs: Int64 = 0
     private var windowBytes = 0
     private var windowBusyUs: Int64 = 0
+    private var windowAllBytes = 0
+    private var goodputRing: [Int] = []
     private var prevDoneUs: Int64?
     private var lastSampleUs: Int64 = 0
     private var lastTickUs: Int64 = 0
@@ -36,12 +46,14 @@ final class LinkMeter {
     private static let rttMedianUs: Int64 = 1_000_000
     private static let idleStartUs: Int64 = 2_000_000
     private static let bloatIntervalUs: Int64 = 500_000
+    private static let goodputSpanWindows = 4
 
     /// `nowUs` is the clock at creation: windows, the idle timer and the first tick's dt start
     /// there, so a meter created at a large uptime does not jump to the ceiling.
     init(config: LinkMeterConfig = LinkMeterConfig(), nowUs: Int64 = 0) {
         self.config = config
         self.bps = config.initialBps
+        self.capBps = config.initialBps
         windowStartUs = nowUs
         lastSampleUs = nowUs
         lastTickUs = nowUs
@@ -52,6 +64,7 @@ final class LinkMeter {
         let start = prevDoneUs.map { max(startUs, $0) } ?? startUs
         let busy = doneUs - start
         prevDoneUs = doneUs
+        windowAllBytes += bytes
         if waited {
             windowBytes += bytes
             if busy > 0 { windowBusyUs += busy }
@@ -83,25 +96,62 @@ final class LinkMeter {
 
     func tick(nowUs: Int64) {
         if nowUs - windowStartUs >= config.windowUs {
-            if windowBusyUs >= config.minBusyUs {
+            let gaveSample = windowBusyUs >= config.minBusyUs
+            if gaveSample {
                 let sample = Double(windowBytes) * 1_000_000 / Double(windowBusyUs)
                 bps = config.alpha * sample + (1 - config.alpha) * bps
                 sampleBps = sample
                 lastSampleUs = nowUs
                 clamp()
             }
+            pushGoodput(windowAllBytes)
+            windowAllBytes = 0
+            if !gaveSample {
+                if bps > capBps {
+                    bps = capBps
+                } else if nowUs - lastSampleUs >= Self.idleStartUs {
+                    let dt = nowUs - lastTickUs
+                    if dt > 0 {
+                        let grown = bps * (1 + config.idleGrowthPerSec * Double(dt) / 1_000_000)
+                        bps = min(capBps, grown)
+                    }
+                }
+                clamp()
+            }
             windowBytes = 0
             windowBusyUs = 0
             windowStartUs = nowUs
         }
-        if nowUs - lastSampleUs >= Self.idleStartUs {
-            let dt = nowUs - lastTickUs
-            if dt > 0 {
-                bps *= 1 + config.idleGrowthPerSec * Double(dt) / 1_000_000
-                clamp()
-            }
-        }
         lastTickUs = nowUs
+    }
+
+    /// Records the window's delivered bytes and moves the growth cap to `goodputGain` times the
+    /// best rate the stream has shown in the ring.
+    private func pushGoodput(_ bytes: Int) {
+        goodputRing.append(bytes)
+        if goodputRing.count > config.goodputWindows {
+            goodputRing.removeFirst(goodputRing.count - config.goodputWindows)
+        }
+        goodputBps = goodput1s(goodputRing)
+        capBps = max(config.initialBps, config.goodputGain * peakGoodput(goodputRing))
+    }
+
+    private func goodput1s(_ ring: [Int]) -> Double {
+        guard !ring.isEmpty else { return 0 }
+        let n = min(Self.goodputSpanWindows, ring.count)
+        let total = ring.suffix(n).reduce(0, +)
+        return Double(total) * 1_000_000 / (Double(n) * Double(config.windowUs))
+    }
+
+    private func peakGoodput(_ ring: [Int]) -> Double {
+        var peak: Double = 0
+        for i in ring.indices {
+            let lo = max(0, i - Self.goodputSpanWindows + 1)
+            let n = i - lo + 1
+            let span = Double(ring[lo...i].reduce(0, +)) * 1_000_000 / (Double(n) * Double(config.windowUs))
+            peak = max(peak, span)
+        }
+        return peak
     }
 
     private func clamp() {

@@ -8,17 +8,27 @@ LinkMeter semantics, exactly:
   on_send_done(bytes, start, done, waited):
       busy = done - max(start, prev_done or start)
       prev_done = done                           (every completion, waited or not)
+      window_all_bytes += bytes                  (every completion, waited or not)
       if waited: window_bytes += bytes; window_busy += busy
   tick(now):
       if now - window_start >= window_us:        (close the window)
-          if window_busy >= min_busy_us:
+          gave_sample = window_busy >= min_busy_us
+          if gave_sample:
               sample = window_bytes * 1e6 / window_busy
               bps = clamp(alpha * sample + (1 - alpha) * bps)
               last_sample = now
+          push window_all_bytes into the last goodput_windows windows; reset it
+          if not gave_sample:                    (app-limited: demand never tested the link)
+              if bps > cap: bps = cap
+              elif now - last_sample >= 2 s:
+                  bps = min(cap, bps * (1 + idle_growth_per_sec * dt / 1e6))
           reset window_bytes, window_busy; window_start = now
-      if now - last_sample >= 2 s:               (idle growth; the link may have improved)
-          bps = min(ceiling, bps * (1 + idle_growth_per_sec * dt / 1e6))
       last_tick = now
+  goodput1s(k) = sum of windows k-3..k * 1e6 / (4 * window_us), or of the ones present over
+  their span; peak_goodput = the max of goodput1s over the ring. cap = max(initial,
+  goodput_gain * peak_goodput). A window that gave a waited sample is real evidence of the
+  link and is never capped; growth is bounded by what the stream has actually delivered, so an
+  app-limited stream (the tablet paces us) no longer inflates the estimate (spec 06 R4b).
   on_rtt(ms, now):
       keep RTTs from the last 10 s; min_rtt = their minimum
       median = median of the last 1 s of RTTs (even count: the mean of the middle two)
@@ -46,11 +56,13 @@ RungGovernor (spec 05 §5.5, Wi-Fi video rung):
 DEFAULT_LINK_METER_CONFIG = {
     "initialBps": 5_000_000.0,
     "floorBps": 1_000_000.0,
-    "ceilingBps": 37_500_000.0,
+    "ceilingBps": 18_750_000.0,
     "windowUs": 250_000,
     "minBusyUs": 20_000,
     "alpha": 0.3,
     "idleGrowthPerSec": 0.10,
+    "goodputGain": 1.5,
+    "goodputWindows": 40,
     "bloatRttMs": 40.0,
     "bloatFactor": 0.85,
 }
@@ -59,6 +71,7 @@ RTT_HISTORY_US = 10_000_000
 RTT_MEDIAN_US = 1_000_000
 IDLE_START_US = 2_000_000
 BLOAT_INTERVAL_US = 500_000
+GOODPUT_SPAN_WINDOWS = 4
 
 REGION_MIN_RATE_BPS = 500_000.0
 VIDEO_MIN_TARGET_BPS = 6_000_000.0
@@ -97,9 +110,13 @@ class LinkMeter:
             self.config.update(config)
         self.bps = float(self.config["initialBps"])
         self.sample_bps = None
+        self.cap_bps = float(self.config["initialBps"])
+        self.goodput_bps = 0.0
         self.window_start = now_us
         self.window_bytes = 0
         self.window_busy = 0
+        self.window_all_bytes = 0
+        self.goodput_ring = []
         self.prev_done = None
         self.last_sample_us = now_us
         self.last_tick_us = now_us
@@ -115,6 +132,7 @@ class LinkMeter:
             start = self.prev_done
         busy = done_us - start
         self.prev_done = done_us
+        self.window_all_bytes += bytes
         if waited:
             self.window_bytes += bytes
             if busy > 0:
@@ -142,21 +160,54 @@ class LinkMeter:
 
     def tick(self, now_us):
         if now_us - self.window_start >= self.config["windowUs"]:
-            if self.window_busy >= self.config["minBusyUs"]:
+            gave_sample = self.window_busy >= self.config["minBusyUs"]
+            if gave_sample:
                 sample = self.window_bytes * 1_000_000.0 / self.window_busy
                 self.bps = self.config["alpha"] * sample + (1.0 - self.config["alpha"]) * self.bps
                 self.sample_bps = sample
                 self.last_sample_us = now_us
                 self._clamp()
+            self._push_goodput(self.window_all_bytes)
+            self.window_all_bytes = 0
+            if not gave_sample:
+                if self.bps > self.cap_bps:
+                    self.bps = self.cap_bps
+                elif now_us - self.last_sample_us >= IDLE_START_US:
+                    dt = now_us - self.last_tick_us
+                    if dt > 0:
+                        grown = self.bps * (1.0 + self.config["idleGrowthPerSec"] * dt / 1_000_000.0)
+                        self.bps = min(self.cap_bps, grown)
+                self._clamp()
             self.window_bytes = 0
             self.window_busy = 0
             self.window_start = now_us
-        if now_us - self.last_sample_us >= IDLE_START_US:
-            dt = now_us - self.last_tick_us
-            if dt > 0:
-                self.bps *= 1.0 + self.config["idleGrowthPerSec"] * dt / 1_000_000.0
-                self._clamp()
         self.last_tick_us = now_us
+
+    def _push_goodput(self, bytes):
+        self.goodput_ring.append(int(bytes))
+        keep = int(self.config["goodputWindows"])
+        if len(self.goodput_ring) > keep:
+            self.goodput_ring = self.goodput_ring[-keep:]
+        self.goodput_bps = self._goodput1s(self.goodput_ring)
+        self.cap_bps = max(float(self.config["initialBps"]),
+                           self.config["goodputGain"] * self._peak_goodput(self.goodput_ring))
+
+    def _goodput1s(self, ring):
+        if not ring:
+            return 0.0
+        n = min(GOODPUT_SPAN_WINDOWS, len(ring))
+        total = sum(ring[-n:])
+        return total * 1_000_000.0 / (n * self.config["windowUs"])
+
+    def _peak_goodput(self, ring):
+        peak = 0.0
+        for i in range(len(ring)):
+            lo = max(0, i - GOODPUT_SPAN_WINDOWS + 1)
+            n = i - lo + 1
+            span = sum(ring[lo:i + 1]) * 1_000_000.0 / (n * self.config["windowUs"])
+            if span > peak:
+                peak = span
+        return peak
 
     @property
     def min_rtt_ms(self):

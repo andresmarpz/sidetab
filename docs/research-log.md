@@ -91,6 +91,31 @@ portrait), serial `DEVICE_SERIAL`. Mac: MacBook Pro M5.
 
 ## Entries (newest first)
 
+### 2026-12-07: Wi-Fi LinkMeter stops treating an app-limited stream as idle (spec 06 R4b)
+- Hypothesis: the meter climbs to its ceiling on Wi-Fi because the only evidence paths are
+  waited sends (the kernel buffer absorbs everything, `sampleMbps` stayed null all run) and idle
+  growth, which cannot tell an app-limited stream from a free link.
+- Method: `LinkMeter` also counts every completion (waited or not) into a 40-window goodput
+  ring; growth without a waited sample is capped at `max(initialBps, 1.5 × peakGoodput)`, and an
+  estimate above that cap falls to it at the first app-limited window close. Ceiling 300 → 150 Mb/s.
+  `ceilingBps` also became optional in the vector reader, so the "ceiling is 150 Mb/s" case checks
+  the shipped default, not just the value in the JSON. Python `tools/link_budget.py`, Swift
+  `LinkBudget.swift`, `Session.emitLinkLine` (`goodputMbps`, `capMbps`), `tools/flight/SPEC.md`,
+  spec 05 §3. Branch `linkmeter-fix`.
+- Numbers: 4 link-meter vectors replaced/added. All four fail on `night-0607` (Python reference:
+  3, 11, 23 and 3 steps off) and pass now; the five kept cases are unchanged. With no demand L
+  holds 5 MB/s (40 Mb/s) instead of growing; with 8 MB/s delivered it grows to 12 MB/s and stops;
+  with 0.4 MB/s delivered an inflated 14 MB/s falls to 5 MB/s at the next app-limited close.
+  With 3.8 Mb/s of demand that is `backlogLimit` 200 KB, `R` 34 Mb/s, `videoTarget` 20 Mb/s.
+  `swift build -c release`, `--check-region-vectors`, `--check-policy-vectors`, `--check-region-gpu`,
+  `--check-region-copy`, `gen_region_vectors.py --check`, Android `testDebugUnitTest` 147/147.
+- Verdict: **OPEN** (pending device bench).
+- Commit/branch: `linkmeter-fix` (R4b commit, see `git log`).
+- Why: growth with no demand behind it is not evidence; the fix is the BBR app-limited rule at
+  the meter. Deviation from the brief's numbers: growth of 10 %/s reaches 1.5× 8 MB/s at about
+  11.2 s, so that vector runs 12 s of sends, not 6 s. The "created at a large uptime" case is
+  dropped: the goodput cap makes a wall-clock jump impossible, so it can no longer fail.
+
 ### 2026-12-07: night-0607 regressions root-caused (spec 06); COPY opt-in; three small fixes
 - Hypothesis: Neon's `night-0607` regressions (COPY slows scroll/drag; 120 Hz adaptive capture
   slows drag/video; front buffer is slower than queue; Wi-Fi meter/rung bugs; video capped at

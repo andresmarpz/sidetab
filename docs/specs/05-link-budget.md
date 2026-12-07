@@ -45,11 +45,13 @@ chunking (§5.2, with a 1 MB cap) and nothing else changes there.
 struct LinkMeterConfig {
     var initialBps: Double = 5_000_000      // 40 Mb/s until measured
     var floorBps: Double = 1_000_000        // 8 Mb/s
-    var ceilingBps: Double = 37_500_000     // 300 Mb/s
+    var ceilingBps: Double = 18_750_000     // 150 Mb/s (spec 06 R4b; the 5 GHz probe measured 89)
     var windowUs: Int64 = 250_000
     var minBusyUs: Int64 = 20_000           // a window with less busy time gives no sample
     var alpha: Double = 0.3                 // EWMA weight of a new sample
-    var idleGrowthPerSec: Double = 0.10     // no sample for 2 s: grow 10 %/s toward the ceiling
+    var idleGrowthPerSec: Double = 0.10     // no sample for 2 s: grow 10 %/s, up to the goodput cap
+    var goodputGain: Double = 1.5           // growth cap = this × the best goodput the stream showed
+    var goodputWindows: Int = 40            // ring of windows behind the goodput figure (10 s)
     var bloatRttMs: Double = 40             // RTT above min RTT by this much means a full kernel buffer
     var bloatFactor: Double = 0.85
 }
@@ -75,8 +77,14 @@ Semantics:
   `busyUs ≥ minBusyUs`, `sample = bytes · 1e6 / busyUs`, `bps = clamp(α·sample + (1−α)·bps)`.
   Then reset `bytes`, `busyUs`.
 - **Idle growth:** if no sample for ≥ 2 s, each `tick` multiplies `bps` by
-  `1 + idleGrowthPerSec · dt` (capped at the ceiling). The link may have improved and an idle
-  link gives no evidence.
+  `1 + idleGrowthPerSec · dt`. The link may have improved and an idle link gives no evidence.
+- **Goodput cap (spec 06 §R4(b)):** every completion adds its bytes to `allBytes`, waited or
+  not. At each window close, push `allBytes` into a ring of the last `goodputWindows` windows and
+  reset it. `goodput1s` is the last four windows over their span; `peakGoodput` is its maximum
+  over the ring; `cap = max(initialBps, goodputGain · peakGoodput)`. A window with no waited
+  sample is app-limited (we are slow because the tablet paces us, not because the link is free):
+  if `bps > cap`, set `bps = cap`, else grow, but never above `cap`. A window that gave a waited
+  sample is real evidence, is not capped, and may sit above `cap`.
 - **Bloat:** keep `minRtt` (minimum over the last 10 s) and the median of the last 1 s of
   RTTs. If `median − minRtt > bloatRttMs`, multiply `bps` by `bloatFactor`, at most once per
   500 ms. This catches a kernel buffer full of our bytes that the app queue does not show.

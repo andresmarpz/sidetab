@@ -3179,8 +3179,10 @@
     "alpha": 0.3,
     "bloatFactor": 0.85,
     "bloatRttMs": 40.0,
-    "ceilingBps": 37500000.0,
+    "ceilingBps": 18750000.0,
     "floorBps": 1000000.0,
+    "goodputGain": 1.5,
+    "goodputWindows": 40,
     "idleGrowthPerSec": 0.1,
     "initialBps": 5000000.0,
     "minBusyUs": 20000,
@@ -3216,8 +3218,10 @@
     "alpha": 0.3,
     "bloatFactor": 0.85,
     "bloatRttMs": 40.0,
-    "ceilingBps": 37500000.0,
+    "ceilingBps": 18750000.0,
     "floorBps": 1000000.0,
+    "goodputGain": 1.5,
+    "goodputWindows": 40,
     "idleGrowthPerSec": 0.1,
     "initialBps": 5000000.0,
     "minBusyUs": 20000,
@@ -3253,8 +3257,10 @@
     "alpha": 0.3,
     "bloatFactor": 0.85,
     "bloatRttMs": 40.0,
-    "ceilingBps": 37500000.0,
+    "ceilingBps": 18750000.0,
     "floorBps": 1000000.0,
+    "goodputGain": 1.5,
+    "goodputWindows": 40,
     "idleGrowthPerSec": 0.1,
     "initialBps": 5000000.0,
     "minBusyUs": 20000,
@@ -3282,14 +3288,16 @@
     "alpha": 0.3,
     "bloatFactor": 0.85,
     "bloatRttMs": 40.0,
-    "ceilingBps": 37500000.0,
+    "ceilingBps": 18750000.0,
     "floorBps": 1000000.0,
+    "goodputGain": 1.5,
+    "goodputWindows": 40,
     "idleGrowthPerSec": 0.1,
     "initialBps": 5000000.0,
     "minBusyUs": 20000,
     "windowUs": 250000
    },
-   "name": "idle growth after 2 s",
+   "name": "app-limited: no growth above the initial with no demand",
    "steps": [
     {
      "expectBps": 5000000.0,
@@ -3297,17 +3305,17 @@
      "op": "tick"
     },
     {
-     "expectBps": 5500000.0,
+     "expectBps": 5000000.0,
      "nowUs": 2000000,
      "op": "tick"
     },
     {
-     "expectBps": 6050000.000000001,
+     "expectBps": 5000000.0,
      "nowUs": 3000000,
      "op": "tick"
     },
     {
-     "expectBps": 6655000.000000002,
+     "expectBps": 5000000.0,
      "nowUs": 4000000,
      "op": "tick"
     }
@@ -3318,8 +3326,839 @@
     "alpha": 0.3,
     "bloatFactor": 0.85,
     "bloatRttMs": 40.0,
-    "ceilingBps": 37500000.0,
+    "ceilingBps": 18750000.0,
     "floorBps": 1000000.0,
+    "goodputGain": 1.5,
+    "goodputWindows": 40,
+    "idleGrowthPerSec": 0.1,
+    "initialBps": 5000000.0,
+    "minBusyUs": 20000,
+    "windowUs": 250000
+   },
+   "name": "app-limited growth is bounded by 1.5x goodput",
+   "steps": [
+    {
+     "bytes": 2000000,
+     "doneUs": 250000,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 0,
+     "waited": false
+    },
+    {
+     "expectBps": 5000000.0,
+     "nowUs": 250000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 500000,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 250000,
+     "waited": false
+    },
+    {
+     "expectBps": 5000000.0,
+     "nowUs": 500000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 750000,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 500000,
+     "waited": false
+    },
+    {
+     "expectBps": 5000000.0,
+     "nowUs": 750000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 1000000,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 750000,
+     "waited": false
+    },
+    {
+     "expectBps": 5000000.0,
+     "nowUs": 1000000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 1250000,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 1000000,
+     "waited": false
+    },
+    {
+     "expectBps": 5000000.0,
+     "nowUs": 1250000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 1500000,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 1250000,
+     "waited": false
+    },
+    {
+     "expectBps": 5000000.0,
+     "nowUs": 1500000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 1750000,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 1500000,
+     "waited": false
+    },
+    {
+     "expectBps": 5000000.0,
+     "nowUs": 1750000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 2000000,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 1750000,
+     "waited": false
+    },
+    {
+     "expectBps": 5125000.0,
+     "nowUs": 2000000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 2250000,
+     "expectBps": 5125000.0,
+     "op": "send",
+     "startUs": 2000000,
+     "waited": false
+    },
+    {
+     "expectBps": 5253125.0,
+     "nowUs": 2250000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 2500000,
+     "expectBps": 5253125.0,
+     "op": "send",
+     "startUs": 2250000,
+     "waited": false
+    },
+    {
+     "expectBps": 5384453.124999999,
+     "nowUs": 2500000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 2750000,
+     "expectBps": 5384453.124999999,
+     "op": "send",
+     "startUs": 2500000,
+     "waited": false
+    },
+    {
+     "expectBps": 5519064.453124998,
+     "nowUs": 2750000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 3000000,
+     "expectBps": 5519064.453124998,
+     "op": "send",
+     "startUs": 2750000,
+     "waited": false
+    },
+    {
+     "expectBps": 5657041.064453122,
+     "nowUs": 3000000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 3250000,
+     "expectBps": 5657041.064453122,
+     "op": "send",
+     "startUs": 3000000,
+     "waited": false
+    },
+    {
+     "expectBps": 5798467.091064449,
+     "nowUs": 3250000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 3500000,
+     "expectBps": 5798467.091064449,
+     "op": "send",
+     "startUs": 3250000,
+     "waited": false
+    },
+    {
+     "expectBps": 5943428.76834106,
+     "nowUs": 3500000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 3750000,
+     "expectBps": 5943428.76834106,
+     "op": "send",
+     "startUs": 3500000,
+     "waited": false
+    },
+    {
+     "expectBps": 6092014.487549586,
+     "nowUs": 3750000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 4000000,
+     "expectBps": 6092014.487549586,
+     "op": "send",
+     "startUs": 3750000,
+     "waited": false
+    },
+    {
+     "expectBps": 6244314.849738325,
+     "nowUs": 4000000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 4250000,
+     "expectBps": 6244314.849738325,
+     "op": "send",
+     "startUs": 4000000,
+     "waited": false
+    },
+    {
+     "expectBps": 6400422.720981782,
+     "nowUs": 4250000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 4500000,
+     "expectBps": 6400422.720981782,
+     "op": "send",
+     "startUs": 4250000,
+     "waited": false
+    },
+    {
+     "expectBps": 6560433.289006326,
+     "nowUs": 4500000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 4750000,
+     "expectBps": 6560433.289006326,
+     "op": "send",
+     "startUs": 4500000,
+     "waited": false
+    },
+    {
+     "expectBps": 6724444.121231484,
+     "nowUs": 4750000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 5000000,
+     "expectBps": 6724444.121231484,
+     "op": "send",
+     "startUs": 4750000,
+     "waited": false
+    },
+    {
+     "expectBps": 6892555.224262271,
+     "nowUs": 5000000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 5250000,
+     "expectBps": 6892555.224262271,
+     "op": "send",
+     "startUs": 5000000,
+     "waited": false
+    },
+    {
+     "expectBps": 7064869.104868827,
+     "nowUs": 5250000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 5500000,
+     "expectBps": 7064869.104868827,
+     "op": "send",
+     "startUs": 5250000,
+     "waited": false
+    },
+    {
+     "expectBps": 7241490.832490548,
+     "nowUs": 5500000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 5750000,
+     "expectBps": 7241490.832490548,
+     "op": "send",
+     "startUs": 5500000,
+     "waited": false
+    },
+    {
+     "expectBps": 7422528.10330281,
+     "nowUs": 5750000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 6000000,
+     "expectBps": 7422528.10330281,
+     "op": "send",
+     "startUs": 5750000,
+     "waited": false
+    },
+    {
+     "expectBps": 7608091.30588538,
+     "nowUs": 6000000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 6250000,
+     "expectBps": 7608091.30588538,
+     "op": "send",
+     "startUs": 6000000,
+     "waited": false
+    },
+    {
+     "expectBps": 7798293.588532514,
+     "nowUs": 6250000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 6500000,
+     "expectBps": 7798293.588532514,
+     "op": "send",
+     "startUs": 6250000,
+     "waited": false
+    },
+    {
+     "expectBps": 7993250.928245826,
+     "nowUs": 6500000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 6750000,
+     "expectBps": 7993250.928245826,
+     "op": "send",
+     "startUs": 6500000,
+     "waited": false
+    },
+    {
+     "expectBps": 8193082.20145197,
+     "nowUs": 6750000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 7000000,
+     "expectBps": 8193082.20145197,
+     "op": "send",
+     "startUs": 6750000,
+     "waited": false
+    },
+    {
+     "expectBps": 8397909.25648827,
+     "nowUs": 7000000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 7250000,
+     "expectBps": 8397909.25648827,
+     "op": "send",
+     "startUs": 7000000,
+     "waited": false
+    },
+    {
+     "expectBps": 8607856.987900475,
+     "nowUs": 7250000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 7500000,
+     "expectBps": 8607856.987900475,
+     "op": "send",
+     "startUs": 7250000,
+     "waited": false
+    },
+    {
+     "expectBps": 8823053.412597986,
+     "nowUs": 7500000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 7750000,
+     "expectBps": 8823053.412597986,
+     "op": "send",
+     "startUs": 7500000,
+     "waited": false
+    },
+    {
+     "expectBps": 9043629.747912934,
+     "nowUs": 7750000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 8000000,
+     "expectBps": 9043629.747912934,
+     "op": "send",
+     "startUs": 7750000,
+     "waited": false
+    },
+    {
+     "expectBps": 9269720.491610756,
+     "nowUs": 8000000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 8250000,
+     "expectBps": 9269720.491610756,
+     "op": "send",
+     "startUs": 8000000,
+     "waited": false
+    },
+    {
+     "expectBps": 9501463.503901023,
+     "nowUs": 8250000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 8500000,
+     "expectBps": 9501463.503901023,
+     "op": "send",
+     "startUs": 8250000,
+     "waited": false
+    },
+    {
+     "expectBps": 9739000.091498548,
+     "nowUs": 8500000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 8750000,
+     "expectBps": 9739000.091498548,
+     "op": "send",
+     "startUs": 8500000,
+     "waited": false
+    },
+    {
+     "expectBps": 9982475.09378601,
+     "nowUs": 8750000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 9000000,
+     "expectBps": 9982475.09378601,
+     "op": "send",
+     "startUs": 8750000,
+     "waited": false
+    },
+    {
+     "expectBps": 10232036.97113066,
+     "nowUs": 9000000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 9250000,
+     "expectBps": 10232036.97113066,
+     "op": "send",
+     "startUs": 9000000,
+     "waited": false
+    },
+    {
+     "expectBps": 10487837.895408925,
+     "nowUs": 9250000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 9500000,
+     "expectBps": 10487837.895408925,
+     "op": "send",
+     "startUs": 9250000,
+     "waited": false
+    },
+    {
+     "expectBps": 10750033.842794146,
+     "nowUs": 9500000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 9750000,
+     "expectBps": 10750033.842794146,
+     "op": "send",
+     "startUs": 9500000,
+     "waited": false
+    },
+    {
+     "expectBps": 11018784.688863998,
+     "nowUs": 9750000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 10000000,
+     "expectBps": 11018784.688863998,
+     "op": "send",
+     "startUs": 9750000,
+     "waited": false
+    },
+    {
+     "expectBps": 11294254.306085598,
+     "nowUs": 10000000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 10250000,
+     "expectBps": 11294254.306085598,
+     "op": "send",
+     "startUs": 10000000,
+     "waited": false
+    },
+    {
+     "expectBps": 11576610.663737737,
+     "nowUs": 10250000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 10500000,
+     "expectBps": 11576610.663737737,
+     "op": "send",
+     "startUs": 10250000,
+     "waited": false
+    },
+    {
+     "expectBps": 11866025.93033118,
+     "nowUs": 10500000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 10750000,
+     "expectBps": 11866025.93033118,
+     "op": "send",
+     "startUs": 10500000,
+     "waited": false
+    },
+    {
+     "expectBps": 12000000.0,
+     "nowUs": 10750000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 11000000,
+     "expectBps": 12000000.0,
+     "op": "send",
+     "startUs": 10750000,
+     "waited": false
+    },
+    {
+     "expectBps": 12000000.0,
+     "nowUs": 11000000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 11250000,
+     "expectBps": 12000000.0,
+     "op": "send",
+     "startUs": 11000000,
+     "waited": false
+    },
+    {
+     "expectBps": 12000000.0,
+     "nowUs": 11250000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 11500000,
+     "expectBps": 12000000.0,
+     "op": "send",
+     "startUs": 11250000,
+     "waited": false
+    },
+    {
+     "expectBps": 12000000.0,
+     "nowUs": 11500000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 11750000,
+     "expectBps": 12000000.0,
+     "op": "send",
+     "startUs": 11500000,
+     "waited": false
+    },
+    {
+     "expectBps": 12000000.0,
+     "nowUs": 11750000,
+     "op": "tick"
+    },
+    {
+     "bytes": 2000000,
+     "doneUs": 12000000,
+     "expectBps": 12000000.0,
+     "op": "send",
+     "startUs": 11750000,
+     "waited": false
+    },
+    {
+     "expectBps": 12000000.0,
+     "nowUs": 12000000,
+     "op": "tick"
+    }
+   ]
+  },
+  {
+   "config": {
+    "alpha": 0.3,
+    "bloatFactor": 0.85,
+    "bloatRttMs": 40.0,
+    "ceilingBps": 18750000.0,
+    "floorBps": 1000000.0,
+    "goodputGain": 1.5,
+    "goodputWindows": 40,
+    "idleGrowthPerSec": 0.1,
+    "initialBps": 5000000.0,
+    "minBusyUs": 20000,
+    "windowUs": 250000
+   },
+   "name": "an inflated estimate falls to the cap",
+   "steps": [
+    {
+     "bytes": 700000,
+     "doneUs": 20000,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 0,
+     "waited": true
+    },
+    {
+     "expectBps": 14000000.0,
+     "nowUs": 250000,
+     "op": "tick"
+    },
+    {
+     "bytes": 100000,
+     "doneUs": 500000,
+     "expectBps": 14000000.0,
+     "op": "send",
+     "startUs": 250000,
+     "waited": false
+    },
+    {
+     "expectBps": 5000000.0,
+     "nowUs": 500000,
+     "op": "tick"
+    },
+    {
+     "bytes": 100000,
+     "doneUs": 750000,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 500000,
+     "waited": false
+    },
+    {
+     "expectBps": 5000000.0,
+     "nowUs": 750000,
+     "op": "tick"
+    },
+    {
+     "bytes": 100000,
+     "doneUs": 1000000,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 750000,
+     "waited": false
+    },
+    {
+     "expectBps": 5000000.0,
+     "nowUs": 1000000,
+     "op": "tick"
+    },
+    {
+     "bytes": 100000,
+     "doneUs": 1250000,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 1000000,
+     "waited": false
+    },
+    {
+     "expectBps": 5000000.0,
+     "nowUs": 1250000,
+     "op": "tick"
+    },
+    {
+     "bytes": 100000,
+     "doneUs": 1500000,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 1250000,
+     "waited": false
+    },
+    {
+     "expectBps": 5000000.0,
+     "nowUs": 1500000,
+     "op": "tick"
+    },
+    {
+     "bytes": 100000,
+     "doneUs": 1750000,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 1500000,
+     "waited": false
+    },
+    {
+     "expectBps": 5000000.0,
+     "nowUs": 1750000,
+     "op": "tick"
+    },
+    {
+     "bytes": 100000,
+     "doneUs": 2000000,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 1750000,
+     "waited": false
+    },
+    {
+     "expectBps": 5000000.0,
+     "nowUs": 2000000,
+     "op": "tick"
+    },
+    {
+     "bytes": 100000,
+     "doneUs": 2250000,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 2000000,
+     "waited": false
+    },
+    {
+     "expectBps": 5000000.0,
+     "nowUs": 2250000,
+     "op": "tick"
+    },
+    {
+     "bytes": 100000,
+     "doneUs": 2500000,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 2250000,
+     "waited": false
+    },
+    {
+     "expectBps": 5000000.0,
+     "nowUs": 2500000,
+     "op": "tick"
+    },
+    {
+     "bytes": 100000,
+     "doneUs": 2750000,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 2500000,
+     "waited": false
+    },
+    {
+     "expectBps": 5000000.0,
+     "nowUs": 2750000,
+     "op": "tick"
+    },
+    {
+     "bytes": 100000,
+     "doneUs": 3000000,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 2750000,
+     "waited": false
+    },
+    {
+     "expectBps": 5000000.0,
+     "nowUs": 3000000,
+     "op": "tick"
+    },
+    {
+     "bytes": 100000,
+     "doneUs": 3250000,
+     "expectBps": 5000000.0,
+     "op": "send",
+     "startUs": 3000000,
+     "waited": false
+    },
+    {
+     "expectBps": 5000000.0,
+     "nowUs": 3250000,
+     "op": "tick"
+    }
+   ]
+  },
+  {
+   "config": {
+    "alpha": 0.3,
+    "bloatFactor": 0.85,
+    "bloatRttMs": 40.0,
+    "ceilingBps": 18750000.0,
+    "floorBps": 1000000.0,
+    "goodputGain": 1.5,
+    "goodputWindows": 40,
     "idleGrowthPerSec": 0.1,
     "initialBps": 5000000.0,
     "minBusyUs": 20000,
@@ -3358,8 +4197,10 @@
     "alpha": 0.3,
     "bloatFactor": 0.85,
     "bloatRttMs": 40.0,
-    "ceilingBps": 37500000.0,
+    "ceilingBps": 18750000.0,
     "floorBps": 1000000.0,
+    "goodputGain": 1.5,
+    "goodputWindows": 40,
     "idleGrowthPerSec": 0.1,
     "initialBps": 2000000.0,
     "minBusyUs": 20000,
@@ -3413,68 +4254,37 @@
     "alpha": 0.3,
     "bloatFactor": 0.85,
     "bloatRttMs": 40.0,
-    "ceilingBps": 37500000.0,
     "floorBps": 1000000.0,
+    "goodputGain": 1.5,
+    "goodputWindows": 40,
     "idleGrowthPerSec": 0.1,
-    "initialBps": 37000000.0,
+    "initialBps": 17000000.0,
     "minBusyUs": 20000,
     "windowUs": 250000
    },
-   "name": "samples and idle growth clamp at the ceiling",
+   "name": "the ceiling is 150 Mb/s",
    "steps": [
     {
      "bytes": 10000000,
      "doneUs": 250000,
-     "expectBps": 37000000.0,
+     "expectBps": 17000000.0,
      "op": "send",
      "startUs": 0,
      "waited": true
     },
     {
-     "expectBps": 37500000.0,
+     "expectBps": 18750000.0,
      "nowUs": 250000,
      "op": "tick"
     },
     {
-     "expectBps": 37500000.0,
+     "expectBps": 18750000.0,
      "nowUs": 1250000,
      "op": "tick"
     },
     {
-     "expectBps": 37500000.0,
+     "expectBps": 18750000.0,
      "nowUs": 2250000,
-     "op": "tick"
-    }
-   ]
-  },
-  {
-   "config": {
-    "alpha": 0.3,
-    "bloatFactor": 0.85,
-    "bloatRttMs": 40.0,
-    "ceilingBps": 37500000.0,
-    "floorBps": 1000000.0,
-    "idleGrowthPerSec": 0.1,
-    "initialBps": 5000000.0,
-    "minBusyUs": 20000,
-    "windowUs": 250000
-   },
-   "name": "created at a large uptime: no idle jump",
-   "startUs": 5000000000000,
-   "steps": [
-    {
-     "expectBps": 5000000.0,
-     "nowUs": 5000000025000,
-     "op": "tick"
-    },
-    {
-     "expectBps": 5000000.0,
-     "nowUs": 5000001000000,
-     "op": "tick"
-    },
-    {
-     "expectBps": 5500000.0,
-     "nowUs": 5000002000000,
      "op": "tick"
     }
    ]

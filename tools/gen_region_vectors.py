@@ -707,11 +707,40 @@ def link_meter_vectors():
 
     case = [tick(1_000_000), tick(2_000_000), tick(3_000_000), tick(4_000_000)]
 
-    def check_idle(steps):
-        expected = [5_000_000, 5_500_000, 6_050_000, 6_655_000]
-        assert all(abs(s["expectBps"] - e) < 1 for s, e in zip(steps, expected)), steps
+    def check_app_limited_idle(steps):
+        # No demand, so no goodput: growth must not lift L above the initial (spec 06 R4b).
+        assert all(s["expectBps"] == 5_000_000 for s in steps), steps
 
-    cases.append(meter_case("idle growth after 2 s", meter_config(), case, check_idle))
+    cases.append(meter_case("app-limited: no growth above the initial with no demand",
+                            meter_config(), case, check_app_limited_idle))
+
+    case = []
+    for w in range(1, 49):  # 12 s of 2 MB per 250 ms window: 8 MB/s delivered
+        case.append(send(2_000_000, (w - 1) * 250_000, w * 250_000, False))
+        case.append(tick(w * 250_000))
+
+    def check_app_limited_growth(steps):
+        peaks = [s["expectBps"] for s in steps if s["op"] == "tick"]
+        assert peaks[0] == 5_000_000, peaks[0]
+        assert all(p <= 12_000_000 for p in peaks), max(peaks)
+        assert peaks[-1] == 12_000_000, peaks[-1]
+        assert peaks[39] < 12_000_000, peaks[39]  # 10 s in: growth, not a step
+
+    cases.append(meter_case("app-limited growth is bounded by 1.5x goodput",
+                            meter_config(), case, check_app_limited_growth))
+
+    case = [send(700_000, 0, 20_000, True), tick(250_000)]
+    for w in range(1, 13):  # 3 s of 100 KB per window: 0.4 MB/s delivered
+        case.append(send(100_000, w * 250_000, (w + 1) * 250_000, False))
+        case.append(tick((w + 1) * 250_000))
+
+    def check_inflated(steps):
+        assert abs(steps[1]["expectBps"] - 14_000_000) < 1, steps[1]
+        assert steps[3]["expectBps"] == 5_000_000, steps[3]  # first app-limited close
+        assert all(s["expectBps"] == 5_000_000 for s in steps[3::2]), steps[3::2]
+
+    cases.append(meter_case("an inflated estimate falls to the cap",
+                            meter_config(), case, check_inflated))
 
     case = [rtt(20, 0), rtt(101, 600_000), rtt(120, 700_000), rtt(130, 1_200_000)]
 
@@ -738,20 +767,14 @@ def link_meter_vectors():
     case = [send(10_000_000, 0, 250_000, True), tick(250_000), tick(1_250_000), tick(2_250_000)]
 
     def check_ceiling(steps):
-        assert steps[0]["expectBps"] == 37_000_000, steps[0]
-        assert all(s["expectBps"] == 37_500_000 for s in steps[1:]), steps
+        # A waited sample is real evidence and may sit above the goodput cap; the ceiling holds it.
+        assert all(s["expectBps"] == 18_750_000 for s in steps[1:]), steps
+        assert abs(steps[1]["expectBps"] * 8 / 1_000_000 - 150) < 1e-9, steps[1]
 
-    cases.append(meter_case("samples and idle growth clamp at the ceiling",
-                            meter_config(initialBps=37_000_000.0), case, check_ceiling))
-    big = 5_000_000_000_000  # ~58 days of host uptime
-    case = [tick(big + 25_000), tick(big + 1_000_000), tick(big + 2_000_000)]
-
-    def check_late_start(steps):
-        expected = [5_000_000, 5_000_000, 5_500_000]
-        assert all(abs(s["expectBps"] - e) < 1 for s, e in zip(steps, expected)), steps
-
-    cases.append(meter_case("created at a large uptime: no idle jump", meter_config(), case,
-                            check_late_start, start_us=big))
+    # No ceilingBps key: both sides must use their shipped default, so a wrong default fails here.
+    ceiling_config = meter_config(initialBps=17_000_000.0)
+    ceiling_config.pop("ceilingBps")
+    cases.append(meter_case("the ceiling is 150 Mb/s", ceiling_config, case, check_ceiling))
     return cases
 
 

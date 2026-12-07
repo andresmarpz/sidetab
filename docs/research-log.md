@@ -91,6 +91,85 @@ portrait), serial `DEVICE_SERIAL`. Mac: MacBook Pro M5.
 
 ## Entries (newest first)
 
+### 2026-12-07: regions were off because the installed Mac engine had no regions; device check
+- Hypothesis: the tablet ran tiles 2x2 + PNG stills (no hybrid/regions) because of (a) the
+  sticky `hybridDisabled` pref or (b) a decoder profile with no 60 fps scaled rung.
+- Method: flight `hello` lines, the installed binaries, logcat. Then built `night-0607`
+  (stage1-integration + shadow-ring-fix + HybridGate) for both devices.
+- Numbers:
+  - **Root cause: neither.** Flight `hello` up to 20:31 on 2026-12-06 had `"hybrid":true`,
+    rungs 1632x1088/1440x960/1200x800, with the same APK (17:10 install). At 20:31
+    `~/Applications/Sidetab.app` was rebuilt from `~/dev/sidetab` on branch `app-v2`
+    (`7beac65`, UI v2). Its engine has no hybrid/regions code at all (0 `hybrid` matches in
+    `engine/`; 1.13 MB vs 2.39 MB). Its CONFIG never carries hybrid, so the tablet takes
+    the legacy path. The decoder profile is probed from MediaCodecInfo on every launch (nothing
+    persisted): `scaled=1632x1088@60,1440x960@60,1200x800@60`. After the reinstall the HELLO log
+    reads `hybrid=true rungs=3 compositorFailures=0 regions=true`, so (b) is ruled out. (a) is
+    unknown for the old install, because the reinstall resets the stamp.
+  - Sticky flag fixed anyway (`a203a2f`, `HybridGate`): 3 compositor failures in a row on one
+    build stamp (lastUpdateTime + Build.FINGERPRINT) before hybrid is withheld; reinstall, OS
+    update or a successful start resets it. HELLO log now prints hybrid/rungs/failures/regions.
+    Android tests 142 → 147.
+  - On device, USB, new build: engine flight `hello` `"hybrid":true`, 3 rungs; tablet
+    `canvas compositor 2400x1600`; first ~1.5 min: 44 REGION, 0 still, all 44 non-settle
+    lossless (`blocksS` 0, e.g. 1–2 `blocksL`, zstd).
+  - Shadow ring (TextEdit over the wallpaper, `screencapture -x -D 2` vs `adb exec-out screencap`,
+    64 px blocks): ring blocks (243 around the window) max diff **7** (was 215; 3 blocks > 4, at
+    the window's top corners); outside the ring only the Android edge pill (x=0, y 384–575, 81–82).
+    Mac vs Mac 2 s later: 0.
+- Verdict: **KEPT** (HybridGate, shadow-ring-fix on device). Regions active on both devices.
+- Commit/branch: `night-0607` (`97d3cc1` merge, `a203a2f`).
+- Why: before trusting a regions bench, check that the flight `hello` has `"hybrid":true` and
+  that the installed engine came from the branch under test. A UI branch built from the main
+  checkout silently drops every stage-1 feature.
+
+### 2026-12-06: shadow ring = shadowless PNG stills; jitter = legacy settle + sticky latch
+- Hypothesis: the ring of 64 px blocks around a window outline (tablet shows bare wallpaper
+  where the Mac shows the 1 px rim and drop shadow, max diff 214) is a region bookkeeping bug.
+- Method: block diff maps of Mac/tablet screencaps against every SCK capture path, taken
+  read-only on display 863 (the Sidetab display); tablet logcat; flight-log replay.
+- Numbers:
+  - **The tablet is not on the regions path.** Logcat since 22:43 (before the 22:45 evidence)
+    shows the legacy pipeline: `tiles 2x2` native decoders plus `StillOverlay` PNG stills
+    (5–9 stills and ~470 DIRTY clears per 5 s). `StillOverlay` gets STILLs only when no
+    `CanvasCompositor` exists, i.e. the CONFIG had no hybrid (so no regions).
+  - PNG stills come from `Capture.captureStill` → `SCScreenshotManager.captureImage(contentFilter:)`.
+    On macOS 26 that image has **no window shadows and no window rim**
+    (`ignoreShadowsDisplay` is already false; setting it changes nothing). Versus
+    `screencapture -D 3` and the SCStream: 146–148 of 950 blocks differ, max 215, exactly the
+    ring. Versus the tablet: all 148 ring blocks identical; the only 3 other differing blocks
+    are the Android edge pill. `captureSampleBuffer(contentFilter:)` with the same
+    configuration matches the SCStream byte for byte in the ring and interior (0 diff), and
+    `captureImage(in:)` (macOS 15.2+) matches `screencapture` (0 diff).
+  - Ruled out: SCK stream lacks shadows (stream vs `screencapture`: 0 ring blocks); SCK
+    recycling a retained buffer (432 frames, 3 surfaces, retained surface reused 0×, content
+    unchanged); Metal diff tolerance (it compares the full 32-bit pixel).
+  - Jitter, current session: the legacy design. A DIRTY clears a block to the H.264 tile (text
+    ringing up to 124 in the early sample) and a PNG still re-settles it after 0.15–0.2 s quiet.
+  - Jitter, regions session (flight logs, 9 files, ~1 h of real use): **every REGION was a
+    settle** (`blocksS > 0`, 0 lossless non-settle REGIONs) and `s0` video ran at ~50 frames/s
+    the whole time (e.g. 14,255 `s0` vs 6,136 `r` in 4.5 min). Cause: `exclusive` (ce14c5c) plus
+    sticky ownership latches. A block that never stays quiet for `settleUs` after a big change
+    stays video, and exclusive takes every other change with it. Planner sim
+    (`tools/region_latch_sim.py --check`, 60 Hz, 10 s, app switch + 2-block spinner + typing every
+    150 ms): video captures 600/600 → 1/600, typing lossless 0/67 → 66/67 with
+    `stickyMin = 16`; window video (300 blocks) and full-screen video unchanged (600/600).
+- Verdict: **KEPT** (pending device): still source → `captureSampleBuffer` (new
+  `--check-still-image`, exact RGB through PNG with padded rows); planner `stickyMin = 16`
+  (Python reference, Swift, vector case that fails on the old Swift: `planner[11] ... observe
+  output`). **OPEN**: why this tablet runs without hybrid/regions. Either the sticky
+  `hybridDisabled` pref (set once by any `CanvasCompositor.create` failure, never cleared;
+  `MainActivity.kt:741`) or a decoder profile with no scaled rung ≥ 60 fps (`Protocol.kt:230`,
+  `Session.swift:209`). Not readable without run-as (release build).
+- Commit/branch: `shadow-ring-fix` (see `git log`).
+- Why: the Mac's region path was never involved; the tablet pasted shadowless screenshots over
+  correct video. Seen in regions mode only through the latch.
+- Also found in the regions path (not fixed, no evidence they fired here): a region capture
+  skipped for backpressure (`handleRegionFrame` top) or whose video submit fails
+  (`gpu.invalidate`) is re-diffed only when SCK delivers another frame; `discardSetsFrom` drops
+  queued REGION sets without a refresh; a second tablet REGION decode failure within the 0.4 s
+  `keyframeRequestCooldown` gets no refresh.
+
 ### 2026-12-06: Wi-Fi video rung governor (spec 05 §5.5)
 - Hypothesis: the region video path can pick its H.264 rung from the measured link instead
   of pinning s0, so video stops saturating a Wi-Fi link and starving the lossless updates.

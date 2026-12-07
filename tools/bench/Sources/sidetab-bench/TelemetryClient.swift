@@ -653,6 +653,10 @@ final class TelemetryClient {
         let uniqueSent = Set(windowSents.map { $0.capUs }).count
         let deliveredFps = motionSeconds > 0 ? Double(uniquePresented) / motionSeconds : 0
         let sentFps = motionSeconds > 0 ? Double(uniqueSent) / motionSeconds : 0
+        // Every complete SCK callback in the window: captures minus sent captures is what the Mac
+        // dropped (skips, coalescing, governor, no change); sent minus presented is the tablet's.
+        let capturedFrames = curCaps.values.filter { $0.cbUs >= windowStartUs && $0.cbUs <= windowEndUs }.count
+        let captureFps = motionSeconds > 0 ? Double(capturedFrames) / motionSeconds : 0
         let videoMbps = motionSeconds > 0 ? Double(windowSents.reduce(0) { $0 + $1.wireBytes }) * 8.0 / motionSeconds / 1_000_000.0 : 0
 
         // Hybrid reps: frame counts and the same stages per representation.
@@ -772,6 +776,9 @@ final class TelemetryClient {
             presentedFrames: matchedPresents.count,
             presentedCaptures: uniquePresented,
             unpresentedFrames: unpresented,
+            capturedFrames: capturedFrames,
+            captureFps: captureFps,
+            sentCaptures: uniqueSent,
             sentFps: sentFps,
             deliveredFps: deliveredFps,
             videoMbps: videoMbps,
@@ -900,6 +907,10 @@ struct BenchSummary {
     /// Distinct captures among the presented frames (the basis of `deliveredFps`).
     let presentedCaptures: Int
     let unpresentedFrames: Int
+    /// SCK callbacks in the window, and the distinct captures sent (spec 06 R6 loss accounting).
+    let capturedFrames: Int
+    let captureFps: Double
+    let sentCaptures: Int
     let sentFps: Double
     let deliveredFps: Double
     let videoMbps: Double
@@ -964,6 +975,7 @@ struct BenchSummary {
             lines.append("Stream: \(h.transport.uppercased()) (\(h.peer)) | \(h.widthPx)x\(h.heightPx) \(h.tilesX)x\(h.tilesY) @ \(h.fps)fps | \(String(format: "%.0f", h.bitrateMbps)) Mbps | lossless=\(h.lossless) idleRefresh=\(h.idleRefresh)")
         }
         lines.append(String(format: "ClockSync: %d samples | minRTT=%.2f ms | offset=%.2f ms", syncSamples, minRttMs, clockOffsetMs))
+        lines.append(String(format: "Captures: %d (%.1f fps) | sent %d captures (%.1f fps) | presented %d captures (%.1f fps)", capturedFrames, captureFps, sentCaptures, sentFps, presentedCaptures, deliveredFps))
         lines.append(String(format: "Throughput: sent=%d (%.1f fps, %.1f Mbps) | presented=%d messages, %d captures (%.1f fps) | unpresented=%d", sentFrames, sentFps, videoMbps, presentedFrames, presentedCaptures, deliveredFps, unpresentedFrames))
         lines.append(String(format: "E2E (clock-mapped): p50=%5.1f  p95=%5.1f  p99=%5.1f  max=%6.1f ms  | >50ms:%d  >80ms:%d  >100ms:%d  >150ms:%d",
                             e2e.p50, e2e.p95, e2e.p99, e2e.max, over50, over80, over100, over150))

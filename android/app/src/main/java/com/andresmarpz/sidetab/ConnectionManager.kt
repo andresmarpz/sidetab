@@ -96,6 +96,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
 
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private val hybridStamp by lazy { HybridGate.stamp(appContext) }
     private val identity = Identity.load(context)
     private val store = HostStore(context)
     private val main = Handler(Looper.getMainLooper())
@@ -1474,7 +1475,8 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 }
                 if (sendHello) {
                     val info = device ?: return false
-                    val hybrid = !prefs.getBoolean(PREF_HYBRID_DISABLED, false) && debugHybridAllowed
+                    val gate = HybridGate.read(prefs)
+                    val hybrid = HybridGate.offered(gate, hybridStamp) && debugHybridAllowed
                     regionsOffered = regionsOffered(
                         hybridOffered = hybrid,
                         nativeAvailable = RegionCodec.available,
@@ -1491,7 +1493,9 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     Log.i(
                         TAG,
                         "HELLO present=${if (frontOffered) "front" else "queue"} copy=$frontCopy " +
-                            "probe=${FrontBuffer.cached()} sdk=${Build.VERSION.SDK_INT}",
+                            "probe=${FrontBuffer.cached()} sdk=${Build.VERSION.SDK_INT} " +
+                            "hybrid=$hybrid rungs=${info.decoder?.scaled?.size ?: 0} " +
+                            "compositorFailures=${gate.failures} regions=$regionsOffered",
                     )
                     offer(
                         Protocol.hello(
@@ -2615,7 +2619,6 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         const val MANUAL_PREFIX = "manual:"
         const val MAX_MESSAGE = 16 * 1024 * 1024
         const val PREFS = "sidetab"
-        const val PREF_HYBRID_DISABLED = "hybridDisabled"
         const val PREF_REGIONS_DISABLED = "regionsDisabled"
         const val MAX_HANDSHAKE = 65_536
         const val MAX_QUEUED = 512

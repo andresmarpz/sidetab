@@ -747,7 +747,8 @@ class MainActivity : Activity(), ConnectionManager.Listener {
 
     /**
      * The hybrid pipeline: the native picture and the scaled stream drawn into one canvas surface.
-     * A compositor that cannot start turns hybrid off for this tablet and redials without it.
+     * A compositor that cannot start counts against [HybridGate.BUDGET] and redials; past the budget
+     * the redial omits hybrid until the app or OS build changes or a compositor starts.
      */
     private fun startHybridPipeline(config: VideoConfig, surface: Surface) {
         val hybrid = config.hybrid ?: return
@@ -766,11 +767,16 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             frontCopy = frontCopyMode,
             surfaceFormat = PixelFormat.OPAQUE,
         )
+        val gate = HybridGate.read(prefs())
+        val stamp = HybridGate.stamp(this)
         if (canvas == null) {
-            prefs().edit().putBoolean(PREF_HYBRID_DISABLED, true).apply()
+            val next = HybridGate.afterFailure(gate, stamp)
+            HybridGate.write(prefs(), next)
+            Log.w(TAG, "canvas compositor failed (${next.failures}/${HybridGate.BUDGET} on this build)")
             manager?.restartConnection("graphics unavailable")
             return
         }
+        if (gate.failures != 0 || gate.stamp != stamp) HybridGate.write(prefs(), HybridGate.afterSuccess(stamp))
         canvasCompositor = canvas
         val presented: (Long) -> Unit = { pts ->
             stillOverlay.onPresented(pts)
@@ -1670,7 +1676,6 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         const val TAG = "Sidetab"
         const val PREF_BATTERY_ASKED = "batteryAsked"
         const val PREF_TILING = "tiling"
-        const val PREF_HYBRID_DISABLED = "hybridDisabled"
         const val PREFS = "sidetab"
         const val KEYFRAME_MIN_MS = 250L
         const val KEYFRAME_RETRY_MS = 500L

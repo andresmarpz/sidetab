@@ -1,7 +1,10 @@
 //! The window: one scrolling column of status, settings and permissions.
 
 mod chrome;
+mod device_art;
+mod home;
 mod layout;
+mod onboarding;
 mod pairing;
 mod settings;
 mod status;
@@ -12,6 +15,7 @@ pub use chrome::HEADER;
 use rune::{Cx, El, ScrollSpec, col};
 use rune_kit::Kit;
 
+use crate::nav::Page;
 use crate::state::State;
 use layout::{PAGE_GUTTER, PAGE_MAX_WIDTH, SCROLL_FADE};
 
@@ -20,54 +24,47 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let mut layer = Vec::new();
     pairing::qr_pair_sheet(s, &k, &mut layer);
 
+    let body = match s.onboarding {
+        Some(step) => onboarding::view(s, step, &k, cx),
+        None => scrolling_page(match s.page {
+            Page::Home => home::sections(s, &k),
+            Page::Settings => settings::page_sections(s, &k),
+        }),
+    };
+
     let window = col()
         .key("window")
         .w_full()
         .h_full()
         .fill(k.c.bg_deep)
-        .child(chrome::titlebar(&k, cx.chrome_insets()))
-        .child(
-            col()
-                .key("viewport")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .min_w(0.0)
-                .items_center()
-                .scroll(ScrollSpec { stick_bottom: false })
-                .scroll_edge_fade(SCROLL_FADE)
-                .child(
-                    col()
-                        .key("content")
-                        .w_full()
-                        .max_w(PAGE_MAX_WIDTH)
-                        .px(PAGE_GUTTER)
-                        .pt(16.0)
-                        .pb(24.0)
-                        .gap(16.0)
-                        .instant_changes()
-                        .children(sections(s, &k)),
-                ),
-        );
+        .child(chrome::titlebar(s, &k, cx.chrome_insets()))
+        .child(body);
 
     rune_kit::root(window, layer)
 }
 
-fn sections(s: &State, k: &Kit) -> Vec<El> {
-    let mut out = Vec::new();
-    if let Some(request) = &s.pair_request {
-        out.push(pairing::pairing_card(request, k));
-    }
-    out.push(status::status_card(s, k));
-    #[cfg(target_os = "macos")]
-    out.extend(status::permissions_section(s, k));
-    out.extend(status::driver_section(s, k));
-    out.push(tablets::tablets_section(s, k));
-    out.push(settings::display_section(s, k));
-    out.push(settings::streaming_section(s, k));
-    out.extend(settings::general_section(s, k));
-    out.push(settings::about_section(s, k));
-    out
+fn scrolling_page(sections: Vec<El>) -> El {
+    col()
+        .key("viewport")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .min_w(0.0)
+        .items_center()
+        .scroll(ScrollSpec { stick_bottom: false })
+        .scroll_edge_fade(SCROLL_FADE)
+        .child(
+            col()
+                .key("content")
+                .w_full()
+                .max_w(PAGE_MAX_WIDTH)
+                .px(PAGE_GUTTER)
+                .pt(16.0)
+                .pb(24.0)
+                .gap(16.0)
+                .instant_changes()
+                .children(sections),
+        )
 }
 
 #[cfg(test)]
@@ -142,7 +139,7 @@ mod tests {
     }
 
     #[test]
-    fn the_column_stays_centred_and_streaming_is_always_on_the_page() {
+    fn the_column_stays_centred_and_home_keeps_its_display_card() {
         for width in [380.0, 460.0, 1000.0] {
             let mut rt = connected((width, 700.0));
             let (column, _) = rt.find("content").expect("the content column");
@@ -152,19 +149,15 @@ mod tests {
             let (tablets, _) = rt.find("tablets-card").expect("the Tablets card");
             assert!((tablets - width / 2.0).abs() < 1.0, "tablets card centred at {width}: {tablets}");
             assert!(rt.find("advanced-body").is_none(), "the old disclosure is gone");
-            assert!(rt.find("streaming-card").is_some(), "streaming settings are a first-class section");
-            assert!(rt.find("dynamic-resolution-row-switch").is_some(), "the motion toggle sits in Streaming");
-            assert!(rt.find("regions-row-switch").is_some(), "the exact UI updates toggle sits in Streaming");
-            assert!(rt.find("front-buffer-row-switch").is_some(), "the low-latency present toggle sits in Streaming");
-            assert!(rt.find("high-refresh-row-switch").is_some(), "the 120 Hz toggle sits in Streaming");
-            rt.update(|state, _| state.settings.advanced = true);
-            rt.frame(0.0);
-            assert!(rt.find("streaming-card").is_some(), "a remembered disclosure changes nothing");
+            assert!(rt.find("streaming-card").is_none(), "streaming settings live on Settings now");
+            for gone in ["dynamic-resolution-row-switch", "regions-row-switch", "front-buffer-row-switch", "high-refresh-row-switch"] {
+                assert!(rt.find(gone).is_none(), "{gone} lives on Settings, not Home");
+            }
         }
     }
 
     #[test]
-    fn a_pairing_request_puts_its_card_above_the_status() {
+    fn a_pairing_request_opens_over_the_page_and_answers() {
         let mut rt = connected((460.0, 700.0));
         rt.update(|state, _| {
             state.pair_request = Some(PairRequest {
@@ -178,11 +171,10 @@ mod tests {
             });
         });
         rt.frame(0.0);
-        let (_, card_y) = rt.find("pairing-card").expect("the pairing card");
-        let (_, status_y) = rt.find("status-card").expect("the status card");
-        assert!(card_y < status_y, "the question sits above the status: {card_y} < {status_y}");
+        assert!(rt.find("pairing-card").is_some(), "the pairing dialog mounts over the page");
         assert!(rt.find("pairing-code").is_some());
         assert!(rt.find("pairing-actions").is_some());
+        assert!(rt.find("pairing-close").is_some(), "the dialog can be dismissed");
 
         rt.update(|state, _| state.answer_pair(false));
         rt.frame(0.0);
@@ -257,12 +249,13 @@ mod tests {
     }
 
     #[test]
-    fn the_general_section_shows_only_where_the_login_item_is_known() {
-        let mut rt = connected((560.0, 680.0));
+    fn the_general_section_shows_the_login_row_only_where_the_login_item_is_known() {
+        let mut rt = connected((560.0, 900.0));
+        rt.update(|state, _| state.page = Page::Settings);
         for hidden in [None, Some(LoginItemStatus::NotFound), Some(LoginItemStatus::Unsupported)] {
             rt.update(|state, _| state.login_item = hidden);
             rt.frame(0.0);
-            assert!(rt.find("general-section").is_none(), "no General section for {hidden:?}");
+            assert!(rt.find("general-section").is_some(), "General keeps its other rows for {hidden:?}");
             assert!(rt.find("login-item-row").is_none(), "no login row for {hidden:?}");
         }
         for shown in [
@@ -280,7 +273,8 @@ mod tests {
 
     #[test]
     fn the_login_item_approval_link_appears_only_while_approval_is_pending() {
-        let mut rt = connected((560.0, 680.0));
+        let mut rt = connected((560.0, 900.0));
+        rt.update(|state, _| state.page = Page::Settings);
         rt.update(|state, _| state.login_item = Some(LoginItemStatus::RequiresApproval));
         rt.frame(0.0);
         assert!(rt.find("login-item-approval-link").is_some(), "pending approval offers the settings link");
@@ -293,7 +287,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tablets_section_names_the_computer_and_each_paired_tablet() {
+    fn the_tablets_section_lists_each_paired_tablet() {
         let mut rt = connected((460.0, 700.0));
         rt.update(|state, _| {
             state.tablets = vec![
@@ -303,11 +297,10 @@ mod tests {
             state.set_presence("8a41d0", Presence::Active);
         });
         rt.frame(0.0);
-        assert!(rt.find("computer-row").is_some(), "the computer's name has a row");
         let (_, first) = rt.find("tablet-8a41d0").expect("the active tablet");
         let (_, second) = rt.find("tablet-b7e210").expect("the quiet tablet");
-        assert!(first < second, "pairing order is the list order");
-        assert!(rt.find("pair-qr-row").is_some(), "the QR pairing row always sits at the bottom");
+        assert!(first <= second, "pairing order is the list order");
+        assert!(rt.find("pair-qr-button").is_some(), "the header always offers pairing");
 
         rt.update(|state, _| {
             state.tablets.clear();

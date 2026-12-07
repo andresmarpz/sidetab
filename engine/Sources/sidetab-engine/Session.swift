@@ -2332,8 +2332,12 @@ final class Session {
         let backlog = client.backlog()
         if tabletBehind(.region) || pendingSets.count >= 3 || backlog.bytes > backlogLimitBytes {
             skippedFrames += 1
+            let reason = tabletBehind(.region) ? "tabletBehind" : (pendingSets.count >= 3 ? "pendingSets" : "backlog")
+            // The rung governor must see region-path skips too, or it never steps down (R4a).
+            if RungGovernor.skipFeeds(reason: reason, oldestUnackedAgeUs: oldestUnackedAgeUs()) {
+                rungGovernor?.onSkip(nowUs: Int64(encStartUs))
+            }
             if let telemetry, telemetry.isActive {
-                let reason = tabletBehind(.region) ? "tabletBehind" : (pendingSets.count >= 3 ? "pendingSets" : "backlog")
                 telemetry.emitLine("{\"t\":\"skip\",\"tsUs\":\(encStartUs),\"reason\":\"\(reason)\",\"count\":1,\"blFrames\":\(backlog.frames),\"blBytes\":\(backlog.bytes),\"pendingSets\":\(pendingSets.count)}")
             }
             return
@@ -3043,9 +3047,15 @@ final class Session {
         scheduleCongestionRetry()
     }
 
+    /// Age of the oldest unacked set; 0 when none.
+    private func oldestUnackedAgeUs() -> Int64 {
+        guard let first = unackedSets.first else { return 0 }
+        return max(0, Int64(hostUptimeMicros()) - first.sentAtUs)
+    }
+
     private func skipScaled(reason: String, backlog: (frames: Int, bytes: Int), encStartUs: UInt64, rung: Int) {
         skippedFrames += 1
-        if regionsActive, (reason == "tabletBehind" || reason == "backlog") {
+        if regionsActive, RungGovernor.skipFeeds(reason: reason, oldestUnackedAgeUs: oldestUnackedAgeUs()) {
             rungGovernor?.onSkip(nowUs: Int64(encStartUs))
         }
         deferScaled(rung: rung)

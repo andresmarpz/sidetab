@@ -32,6 +32,7 @@ enum RegionVectorCheck {
             try checkDisplayHz(root["displayHz"])
             try checkVideoPacer()
             try checkMotion()
+            try checkRungSkipFeeds()
             print("REGION VECTORS OK")
             return 0
         } catch let failure as Failure {
@@ -815,6 +816,31 @@ enum RegionVectorCheck {
             if got.motion != item.motion || got.why != item.why {
                 throw Failure(step: "motion: \(item) got \(got)")
             }
+        }
+    }
+
+    /// Spec 06 R4a: which region-path skips count as link evidence for the rung governor.
+    private static func checkRungSkipFeeds() throws {
+        let cases: [(reason: String, age: Int64, expected: Bool)] = [
+            ("backlog", 0, true),
+            ("backlog", 500_000, true),
+            ("tabletBehind", 40_000, false),
+            ("tabletBehind", 99_999, false),
+            ("tabletBehind", 100_000, true),
+            ("pendingSets", 900_000, false),
+            ("coalesced", 900_000, false),
+        ]
+        for item in cases where RungGovernor.skipFeeds(reason: item.reason, oldestUnackedAgeUs: item.age) != item.expected {
+            throw Failure(step: "rung skipFeeds \(item.reason) age \(item.age) expected \(item.expected)")
+        }
+        // A fed skip burst steps the governor down: skipMax+1 skips inside the window.
+        let governor = RungGovernor(rungCount: 3)
+        for index in 0...governor.config.skipMax {
+            governor.onSkip(nowUs: 1_000_000 + Int64(index) * 1_000)
+        }
+        let result = governor.tick(nowUs: 1_100_000, targetBps: 1e12, blBytes: 0, backlogLimit: 1_000_000)
+        if result.rung != 1 || result.why != "skips" {
+            throw Failure(step: "rung skipFeeds: a skip burst gave \(result)")
         }
     }
 

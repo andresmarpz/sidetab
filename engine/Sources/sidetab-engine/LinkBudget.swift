@@ -183,6 +183,19 @@ final class RungGovernor {
         skipUs.append(nowUs)
     }
 
+    /// Whether a skip is link evidence for the rung (spec 05 §5.5, spec 06 R4a). `backlog` always
+    /// is. `tabletBehind` only when the oldest unacked set has waited `behindAgeUs`: a tablet busy
+    /// decoding (~8.5 ms per frame at any size) acks well before that, and a smaller rung would not
+    /// help it, so counting it would ratchet video down for nothing. `pendingSets` is host-side
+    /// pressure and never is.
+    static func skipFeeds(reason: String, oldestUnackedAgeUs: Int64, behindAgeUs: Int64 = 100_000) -> Bool {
+        switch reason {
+        case "backlog": return true
+        case "tabletBehind": return oldestUnackedAgeUs >= behindAgeUs
+        default: return false
+        }
+    }
+
     /// Returns the rung and why it changed; `why` is nil when the rung held.
     @discardableResult
     func tick(nowUs: Int64, targetBps: Double, blBytes: Int, backlogLimit: Int) -> (rung: Int, why: String?) {

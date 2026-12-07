@@ -17,6 +17,11 @@ struct RegionPlannerConfig {
     /// do. The tablet applies a REGION at its next draw but shows video only after decode, so a
     /// split capture shows blocks of capture N beside video of capture N-2 (a checkerboard).
     var exclusive = false
+    /// A capture whose video-owned changed blocks are fewer than this releases them to the hot/cold
+    /// classification. Without it, exclusive plus sticky latches: one block that never goes
+    /// `settleUs` without changing (a spinner, a caret, a clock) stays video, and exclusive takes
+    /// every other change of every capture to video with it. nil keeps every sticky block video.
+    var stickyMin: Int? = nil
 }
 
 final class RegionPlanner {
@@ -66,8 +71,11 @@ final class RegionPlanner {
         var sticky: [Int] = []
         var hot: [Int] = []
         var cold: [Int] = []
+        var stickyCount = 0
+        for index in changedIndices where index < blockCount && videoOwned[index] { stickyCount += 1 }
+        let keepSticky = config.stickyMin.map { stickyCount >= $0 } ?? true
         for index in changedIndices where index < blockCount {
-            if videoOwned[index] {
+            if videoOwned[index], keepSticky {
                 sticky.append(index)
             } else if history[index].nonzeroBitCount >= config.hotMin {
                 hot.append(index)

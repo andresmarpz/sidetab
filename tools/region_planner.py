@@ -8,8 +8,9 @@ Semantics, exactly:
   observe(changed, now):
       for every block: history = ((history << 1) | (1 if changed else 0)) & 0xFF
       for changed blocks: lastChangeUs = now
-      sticky = changed ∩ owner == video
-      hotNew = changed ∩ owner == region ∩ popcount(history) >= hotMin   (history after the shift)
+      sticky = changed ∩ owner == video; if stickyMin and |sticky| < stickyMin, sticky = ∅
+               (those blocks are classified below as if region-owned: hot or cold)
+      hotNew = (changed − sticky) ∩ popcount(history) >= hotMin          (history after the shift)
       cold   = changed − sticky − hotNew
   decide(sticky, hotNew, hotNewBytes, cold, coldBytes):
       hotIsVideo = hotNew nonempty and (hotNewBytes > videoBytesPerBlock * |hotNew|
@@ -31,6 +32,12 @@ exclusive: a capture never goes out on both paths. The tablet applies a REGION a
 but shows video only after decode (8-13 ms, more when behind), so a REGION and a video frame cut
 from the same capture would put blocks of capture N next to video of capture N-2 (a checkerboard
 of two frames). With exclusive, any video in a capture takes all of its changed blocks.
+stickyMin: a capture whose video-owned changed blocks are fewer than this releases them to the
+normal hot/cold classification. Without it, exclusive plus sticky is a latch: one block that keeps
+changing (a spinner, a caret, a clock) after a big change stays video forever (it never goes
+100 ms without changing), and exclusive then takes every other change of every capture to video
+with it (user flight logs 2026-12-06: ~50 video frames/s for an hour, every REGION a settle).
+None keeps the old behaviour.
 """
 
 REGION = "region"
@@ -39,7 +46,7 @@ VIDEO = "video"
 
 class RegionPlanner:
     def __init__(self, blocks_x, blocks_y, hot_min=5, settle_us=100_000, budget_bytes=262_144,
-                 video_bytes_per_block=2048, hot_blocks_max=None, exclusive=False):
+                 video_bytes_per_block=2048, hot_blocks_max=None, exclusive=False, sticky_min=None):
         self.n = blocks_x * blocks_y
         self.hot_min = hot_min
         self.settle_us = settle_us
@@ -47,6 +54,7 @@ class RegionPlanner:
         self.video_bytes_per_block = video_bytes_per_block
         self.hot_blocks_max = hot_blocks_max
         self.exclusive = exclusive
+        self.sticky_min = sticky_min
         self.reset()
 
     def reset(self):
@@ -61,8 +69,10 @@ class RegionPlanner:
         for i in changed:
             self.last_change[i] = now_us
         sticky = {i for i in changed if self.owner[i] == VIDEO}
-        hot = {i for i in changed if self.owner[i] == REGION
-               and bin(self.history[i]).count("1") >= self.hot_min}
+        if self.sticky_min is not None and len(sticky) < self.sticky_min:
+            sticky = set()
+        hot = {i for i in changed - sticky
+               if bin(self.history[i]).count("1") >= self.hot_min}
         cold = changed - sticky - hot
         return sticky, hot, cold
 

@@ -16,6 +16,7 @@ struct Options {
     var checkPolicyVectorsPath: String?
     var checkRegionVectorsPath: String?
     var checkRegionGPU = false
+    var checkStillImage = false
     var noRegions = false
     var settings = Settings()
 }
@@ -1274,6 +1275,8 @@ private func parseOptions(_ arguments: [String]) -> Options {
             if let value = nextValue() { options.checkRegionVectorsPath = value }
         case "--check-region-gpu":
             options.checkRegionGPU = true
+        case "--check-still-image":
+            options.checkStillImage = true
         case "--scale":
             if let value = nextValue(), let scale = Double(value), scale >= 1, scale <= 4 {
                 options.settings.scale = scale
@@ -1351,6 +1354,9 @@ if let path = options.checkRegionVectorsPath {
 }
 if options.checkRegionGPU {
     exit(RegionGPUCheck.run())
+}
+if options.checkStillImage {
+    exit(StillImageCheck.run())
 }
 let application = NSApplication.shared
 application.setActivationPolicy(.prohibited)

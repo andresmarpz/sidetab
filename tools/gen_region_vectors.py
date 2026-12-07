@@ -896,24 +896,82 @@ def budget_vectors():
 
 
 def rate_case(name, config, script, expect_checks=None):
-    """script: list of admit/didProcess/mode/reset steps. Expectations come from the reference."""
-    governor = RateGovernor(config["slowHz"], config["exitUs"], config["marginUs"], config["motionBlocks"])
+    """script: list of admit/didProcess/mode/reset/fire/stream steps.
+
+    Expectations come from the reference. `fire` is the deferred-frame timer at `nowUs`: it
+    processes the stored capture only when it is due, like a one-shot timer that is rescheduled
+    while a frame is waiting. `stream` expands a capture timeline (each capture arrives `lagUs`
+    after its display time) into admit, didProcess and fire steps in time order.
+    """
+    governor = RateGovernor(config["slowHz"], config["exitUs"], config["marginUs"],
+                            config["motionBlocks"],
+                            config.get("captureIntervalUs", 8_333))
     steps = []
+    store = {"frameUs": None, "deadline": None, "armed": None}
+
+    def do_admit(frame_us, now_us):
+        step = {"op": "admit", "frameUs": frame_us, "nowUs": now_us}
+        result, deadline = governor.admit(frame_us, now_us)
+        if result == PROCESS:
+            step["expect"] = "process"
+            store["frameUs"] = None
+            store["deadline"] = None
+        else:
+            step["expect"] = {"deferUntil": deadline}
+            store["frameUs"] = frame_us
+            store["deadline"] = deadline
+            store["armed"] = deadline
+        steps.append(step)
+        return result
+
+    def do_fire(now_us, motion):
+        due = store["frameUs"] is not None and now_us >= store["deadline"]
+        step = {"op": "fire", "nowUs": now_us, "motion": motion,
+                "expect": store["frameUs"] if due else None}
+        if due:
+            governor.did_process(store["frameUs"], motion)
+        store["frameUs"] = None
+        store["deadline"] = None
+        store["armed"] = None
+        steps.append(step)
+
+    def do_did_process(frame_us, motion):
+        steps.append({"op": "didProcess", "frameUs": frame_us, "motion": motion,
+                      "expect": governor.did_process(frame_us, motion)})
+
     for op in script:
         kind = op["op"]
-        step = dict(op)
-        if kind == "admit":
-            result, deadline = governor.admit(op["frameUs"])
-            step["expect"] = "process" if result == PROCESS else {"deferUntil": deadline}
+        if kind == "stream":
+            lag = op["lagUs"]
+            motion = op.get("motion", True)
+            frames = op["frames"]
+            index = 0
+            while index < len(frames) or store["armed"] is not None:
+                arrival = frames[index] + lag if index < len(frames) else None
+                armed = store["armed"]
+                if armed is not None and (arrival is None or armed <= arrival):
+                    do_fire(armed, motion)
+                else:
+                    frame = frames[index]
+                    index += 1
+                    if do_admit(frame, arrival) == PROCESS:
+                        do_did_process(frame, motion)
+        elif kind == "admit":
+            do_admit(op["frameUs"], op.get("nowUs", op["frameUs"]))
+        elif kind == "fire":
+            do_fire(op["nowUs"], bool(op.get("motion", False)))
         elif kind == "didProcess":
-            step["expect"] = governor.did_process(op["frameUs"], bool(op["motion"]))
+            do_did_process(op["frameUs"], bool(op["motion"]))
         elif kind == "mode":
-            step["expect"] = governor.mode
+            steps.append({"op": "mode", "expect": governor.mode})
         elif kind == "reset":
             governor.reset()
+            store["frameUs"] = None
+            store["deadline"] = None
+            store["armed"] = None
+            steps.append({"op": "reset"})
         else:
             raise ValueError(kind)
-        steps.append(step)
     case = {"name": name, "config": config, "steps": steps}
     if expect_checks:
         expect_checks(steps)
@@ -921,8 +979,10 @@ def rate_case(name, config, script, expect_checks=None):
 
 
 def rate_vectors():
-    base = {"slowHz": 60, "exitUs": 250_000, "marginUs": 2_000, "motionBlocks": 66}
+    base = {"slowHz": 60, "exitUs": 250_000, "marginUs": 2_000, "motionBlocks": 66,
+            "captureIntervalUs": 8_333}
     spacing = 1_000_000 // base["slowHz"] - base["marginUs"]
+    interval = base["captureIntervalUs"] + base["marginUs"]
     cases = []
 
     # Typing: a keystroke every ~16.7 ms and caret blink are not motion, so nothing is deferred
@@ -945,7 +1005,8 @@ def rate_vectors():
     cases.append(rate_case("typing stays fast", base, script, check_typing))
 
     # A drag is motion from its first frame: the mode drops to slow at once, then only frames
-    # spacing apart are processed; the rest defer to the deadline of the last processed frame.
+    # spacing apart are processed; the rest defer past the next capture's arrival, so a steady
+    # stream drops them.
     at = 2_000_000
     script = [
         {"op": "admit", "frameUs": at},
@@ -964,10 +1025,11 @@ def rate_vectors():
     def check_drag(steps):
         admits = [step for step in steps if step["op"] == "admit"]
         assert admits[0]["expect"] == "process", admits[0]
-        assert admits[1]["expect"] == {"deferUntil": at + spacing}, admits[1]
-        assert admits[2]["expect"] == {"deferUntil": at + spacing}, admits[2]
+        assert admits[1]["expect"] == {"deferUntil": max(at + spacing, at + 8_000 + interval)}, admits[1]
+        assert admits[2]["expect"] == {"deferUntil": max(at + spacing, at + 13_000 + interval)}, admits[2]
         assert admits[3]["expect"] == "process", admits[3]
-        assert admits[4]["expect"] == {"deferUntil": at + 2 * spacing}, admits[4]
+        assert admits[4]["expect"] == {"deferUntil": max(at + 2 * spacing,
+                                                          at + spacing + 1_000 + interval)}, admits[4]
         assert admits[5]["expect"] == "process", admits[5]
         assert steps[2]["expect"] == SLOW and steps[-1]["expect"] == SLOW
         processed = [step["frameUs"] for step in steps if step["op"] == "didProcess"]
@@ -976,6 +1038,55 @@ def rate_vectors():
 
     cases.append(rate_case("drag enters slow on its first frame and admits 14 ms apart", base, script,
                            check_drag))
+
+    # A steady 120 Hz drag: every other capture is processed at its arrival, because each
+    # deferral is superseded by the next capture before its deadline. The stored frames are
+    # dropped, never processed late.
+    at = 7_000_000
+    count = 25
+    lag = 1_500
+    frames = [at + index * 8_333 for index in range(count)]
+    script = [{"op": "stream", "frames": frames, "lagUs": lag}]
+
+    def check_grid(steps):
+        admits = [step for step in steps if step["op"] == "admit"]
+        processed = [step for step in admits if step["expect"] == "process"]
+        assert len(processed) == (count + 1) // 2, len(processed)
+        assert [step["frameUs"] for step in processed] == frames[0::2], processed
+        for step in processed:
+            assert step["nowUs"] - step["frameUs"] == lag, step
+        deferred = {step["frameUs"] for step in admits if step["expect"] != "process"}
+        assert deferred == set(frames[1::2]), sorted(deferred)
+        fires = [step for step in steps if step["op"] == "fire"]
+        assert len(fires) == len(frames[1::2]), fires
+        assert all(step["expect"] is None for step in fires), fires
+        assert not any(step["op"] == "didProcess" and step["frameUs"] in deferred for step in steps)
+
+    cases.append(rate_case("120 Hz grid processes every other capture with no delay", base, script,
+                           check_grid))
+
+    # The last capture of a gesture is off-grid: nothing follows, so the armed timer processes it
+    # once, at the deadline, one capture interval plus the margin after its arrival.
+    at = 9_000_000
+    lag = 1_500
+    arrival = at + 8_333 + lag
+    deadline = max(at + spacing, arrival + interval)
+    script = [
+        {"op": "admit", "frameUs": at, "nowUs": at + lag},
+        {"op": "didProcess", "frameUs": at, "motion": True},
+        {"op": "admit", "frameUs": at + 8_333, "nowUs": arrival},
+        {"op": "fire", "nowUs": deadline, "motion": True},
+        {"op": "mode"},
+    ]
+
+    def check_trailing(steps):
+        assert steps[2]["expect"] == {"deferUntil": deadline}, steps[2]
+        assert deadline <= arrival + interval, steps[2]
+        assert steps[3]["expect"] == at + 8_333, steps[3]
+        assert steps[4]["expect"] == SLOW, steps[4]
+
+    cases.append(rate_case("trailing capture after motion is processed", base, script,
+                           check_trailing))
 
     # Leaving slow needs 250 ms of quiet: exactly 249,999 us stays slow, 250,000 us goes fast.
     at = 3_000_000

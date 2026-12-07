@@ -131,20 +131,25 @@ class RateGovernor:
 
     The display stays at 120 Hz; only the captures the session processes are paced. In slow mode a
     capture is admitted at most every 1e6/slow_hz - margin_us microseconds (integer division, like
-    Swift's Int64 math); anything sooner is deferred to that deadline. Entering slow is immediate
-    (protects the tablet on the first motion frame); leaving needs exit_us of quiet, which bounds
-    flapping to at most four round trips per second.
+    Swift's Int64 math). A capture that comes too soon is deferred past the next capture's
+    arrival, so a steady stream drops it and admits the next one: deferral is a trailing-frame
+    guard, not a delay. Entering slow is immediate (protects the tablet on the first motion
+    frame); leaving needs exit_us of quiet, which bounds flapping to at most four round trips per
+    second.
 
-    admit(frame_us) -> (PROCESS, None) | (DEFER, deadline_us)
+    admit(frame_us, now_us=None) -> (PROCESS, None) | (DEFER, deadline_us); now_us is the arrival
+        time and None means frame_us.
     did_process(frame_us, motion) -> FAST | SLOW | None (the new mode when it changed)
     reset() -> fast, no history
     """
 
-    def __init__(self, slow_hz=60, exit_us=250_000, margin_us=2_000, motion_blocks=0):
+    def __init__(self, slow_hz=60, exit_us=250_000, margin_us=2_000, motion_blocks=0,
+                 capture_interval_us=8_333):
         self.slow_hz = slow_hz
         self.exit_us = exit_us
         self.margin_us = margin_us
         self.motion_blocks = motion_blocks
+        self.capture_interval_us = capture_interval_us
         self.reset()
 
     def reset(self):
@@ -155,13 +160,16 @@ class RateGovernor:
     def spacing_us(self):
         return 1_000_000 // self.slow_hz - self.margin_us
 
-    def admit(self, frame_us):
+    def admit(self, frame_us, now_us=None):
+        if now_us is None:
+            now_us = frame_us
         if self.mode == FAST:
             return PROCESS, None
         spacing = self.spacing_us()
         if self.last_processed_us is None or frame_us - self.last_processed_us >= spacing:
             return PROCESS, None
-        return DEFER, self.last_processed_us + spacing
+        return DEFER, max(self.last_processed_us + spacing,
+                          now_us + self.capture_interval_us + self.margin_us)
 
     def did_process(self, frame_us, motion):
         self.last_processed_us = frame_us

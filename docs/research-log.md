@@ -91,6 +91,32 @@ portrait), serial `DEVICE_SERIAL`. Mac: MacBook Pro M5.
 
 ## Entries (newest first)
 
+### 2026-12-07: adaptive 120 Hz slow mode drops a capture instead of delaying it (spec 06 R2-B)
+- Hypothesis: on a steady 120 Hz stream, deferring each capture to `last + 14.67 ms` delays every
+  capture by ~6.3 ms and processes all of them, because the next capture always arrives after
+  the deferral deadline. Deferral should guard the trailing frame only.
+- Method: `RateGovernor.admit(frameUs:nowUs:)` defers a capture that comes too soon in slow mode
+  to `max(last + spacing, now + captureIntervalUs + marginUs)`, past the next capture's arrival,
+  so the next capture replaces and drops it. `handleRegionFrame` clears the stored frame when a
+  capture is processed. `captureIntervalUs` (1e6/displayHz) is set in `startPipeline`. Python
+  `RateGovernor.admit(frame_us, now_us=None)` mirrors the integer math. Vectors gain a `fire` op
+  for the deferred timer and a `stream` generator op (capture timeline with arrivals);
+  `check_drag` and its deadlines are regenerated under the new formula. Branch `adaptive-fix`
+  off `night-0607-specs`.
+- Numbers: Python reference, 25 captures on an 8.33 ms grid, arrival lag 1.5 ms. Before:
+  25/25 processed, every one 4,834 µs after its arrival (6,334 µs after its display time).
+  After: 13/25 processed, every one at its arrival (0 added delay), 12 dropped. Trailing
+  capture: processed once at `arrival + 8,333 + 2,000`. Device: not benched.
+- Verdict: **OPEN** (pending the spec 06 §R2 device bench; `highRefresh` stays off until it
+  passes).
+- Commit/branch: `adaptive-fix`.
+- Why: a delayed frame still costs a decode and an upload and shows late; a dropped frame costs
+  nothing. The timer remains as the guard that the last change before quiet is processed.
+- Tests: engine release build; REGION VECTORS, POLICY VECTORS (16 cases, 332 expectations),
+  REGION COPY, REGION GPU, FRONT BUFFER OK; `gen_region_vectors --check` ok; flight 8/8 (unittest,
+  pytest not installed); Android `testDebugUnitTest` 147/147. Both new rate cases and the drag
+  deadlines fail on the old `last + spacing` rule.
+
 ### 2026-12-07: night-0607 regressions root-caused (spec 06); COPY opt-in; three small fixes
 - Hypothesis: Neon's `night-0607` regressions (COPY slows scroll/drag; 120 Hz adaptive capture
   slows drag/video; front buffer is slower than queue; Wi-Fi meter/rung bugs; video capped at

@@ -698,7 +698,11 @@ enum RegionVectorCheck {
             config.slowHz = slowHz
             config.exitUs = exitUs
             config.marginUs = marginUs
+            config.captureIntervalUs = int64(configObject["captureIntervalUs"]) ?? 8_333
             let governor = RateGovernor(config: config)
+            // The session's deferred frame and its armed timer.
+            var deferredFrameUs: Int64?
+            var deferredDeadlineUs: Int64?
 
             for step in steps {
                 guard let op = step["op"] as? String else { throw Failure(step: "\(label): step op") }
@@ -707,7 +711,15 @@ enum RegionVectorCheck {
                     guard let frameUs = int64(step["frameUs"]) else {
                         throw Failure(step: "\(label): admit fields")
                     }
-                    let admit = governor.admit(frameUs: frameUs)
+                    let admit = governor.admit(frameUs: frameUs, nowUs: int64(step["nowUs"]) ?? frameUs)
+                    switch admit {
+                    case .process:
+                        deferredFrameUs = nil
+                        deferredDeadlineUs = nil
+                    case .deferUntil(let deadlineUs):
+                        deferredFrameUs = frameUs
+                        deferredDeadlineUs = deadlineUs
+                    }
                     if let expect = step["expect"] as? String {
                         if expect != "process" || admit != .process {
                             throw Failure(step: "\(label): admit output \(admit), expected \(expect)")
@@ -719,6 +731,19 @@ enum RegionVectorCheck {
                         }
                     } else {
                         throw Failure(step: "\(label): admit expect")
+                    }
+                case "fire":
+                    let nowUs = int64(step["nowUs"]) ?? 0
+                    let motion = step["motion"] as? Bool ?? false
+                    var processed: Int64?
+                    if let pending = deferredFrameUs, let deadline = deferredDeadlineUs, nowUs >= deadline {
+                        processed = pending
+                        _ = governor.didProcess(frameUs: pending, motion: motion)
+                    }
+                    deferredFrameUs = nil
+                    deferredDeadlineUs = nil
+                    if processed != int64(step["expect"]) {
+                        throw Failure(step: "\(label): fire output \(String(describing: processed)), expected \(String(describing: int64(step["expect"])))")
                     }
                 case "didProcess":
                     guard let frameUs = int64(step["frameUs"]), let motion = step["motion"] as? Bool else {
@@ -736,6 +761,8 @@ enum RegionVectorCheck {
                     }
                 case "reset":
                     governor.reset()
+                    deferredFrameUs = nil
+                    deferredDeadlineUs = nil
                 default:
                     throw Failure(step: "\(label): unknown op \(op)")
                 }

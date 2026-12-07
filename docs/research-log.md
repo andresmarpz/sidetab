@@ -106,12 +106,29 @@ portrait), serial `DEVICE_SERIAL`. Mac: MacBook Pro M5.
 - Numbers: Python reference, 25 captures on an 8.33 ms grid, arrival lag 1.5 ms. Before:
   25/25 processed, every one 4,834 µs after its arrival (6,334 µs after its display time).
   After: 13/25 processed, every one at its arrival (0 added delay), 12 dropped. Trailing
-  capture: processed once at `arrival + 8,333 + 2,000`. Device: not benched.
-- Verdict: **OPEN** (pending the spec 06 §R2 device bench; `highRefresh` stays off until it
-  passes).
-- Commit/branch: `adaptive-fix`.
-- Why: a delayed frame still costs a decode and an upload and shows late; a dropped frame costs
-  nothing. The timer remains as the guard that the last change before quiet is processed.
+  capture: processed once at `arrival + 8,333 + 2,000`.
+  Device bench (`adaptive-fix` @ `7da4f2f`, USB 120 Hz panel, back-to-back `high_refresh` OFF vs ON,
+  20 s each; full tables in `~/dev/sidetab-notes/bench/night-0607-round2.md`):
+  - `typing`: input glass 50.1/54.4 (OFF) → 42.5/55.5 ms (ON, −7.6/+1.1 ms), `disp->scan` 26.5/30.8 →
+    30.8/39.4 ms, 0 `why="hot"` switches (only warmup `area`), 100% `r`, `cb-disp` −0.86/2.20 (OFF) vs
+    +0.04/4.69 ms (ON), `diffUs` 1.37 → 3.19 ms.
+  - `drag`: OFF = glass 41.2/50.4 ms, E2E 25.9/37.7, 47.5 uFPS, 4 `tabletBehind` skips; ON = glass
+    50.3/59.0 ms (+9.1/+8.6 ms), E2E 35.9/45.5 ms (+10.0/+7.8 ms), 59.7 uFPS, 29 `tabletBehind` (+4
+    coalesced) skips, `cap->enc` p95 = 0.11 ms (fixed from 8.30), `packUs` = 0.35 ms (fixed from 5.41),
+    `decimated` = 1,039 captures dropped cleanly.
+  - `video`: OFF = glass 36.5/44.8 ms, E2E 34.8/42.3, 58.2 uFPS, 29 skips (`cb-disp` −10.98/−4.55 ms);
+    ON = glass 45.1/45.7 ms (+8.6/+0.9 ms, largely from `cb-disp` shifting to −3.63/−1.37 ms), E2E
+    34.1/42.1 ms, 59.1 uFPS, 34 skips (`cap->enc` p95 4.15 ms).
+- Verdict: **REVERTED** for default-on (`high_refresh` stays OFF; fails spec 06 §R2 acceptance: `drag`
+  regressed +9.1/+8.6 ms glass and +10.0/+7.8 ms E2E with 29 `tabletBehind` skips > 20 limit; `video`
+  glass p50 +8.6 ms; `typing` input glass p95 +1.1 ms). Note: the governor fix itself strictly fixes
+  the deferral bug over `night-0607-specs` (`cap->enc` p95 8.30 → 0.11 ms, `packUs` 5.41 → 0.35 ms,
+  1,039 decimated).
+- Commit/branch: `adaptive-fix` (`7da4f2f`).
+- Why: even with clean 120 → 60 Hz decimation and zero deferral delay, a 120 Hz virtual display hands
+  off 59.7 fps of ~124 KB lossless drag frames vs 47.5 fps at 60 Hz; that extra ~12 fps saturates the
+  tablet's decode/present pipe (`tabletBehind` 4 → 29) and adds +10 ms of E2E/glass queuing. Per spec
+  06 §R2(c), `highRefresh` remains OFF by default.
 - Tests: engine release build; REGION VECTORS, POLICY VECTORS (16 cases, 332 expectations),
   REGION COPY, REGION GPU, FRONT BUFFER OK; `gen_region_vectors --check` ok; flight 8/8 (unittest,
   pytest not installed); Android `testDebugUnitTest` 147/147. Both new rate cases and the drag

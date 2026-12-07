@@ -10,11 +10,14 @@ struct RateGovernorConfig {
     /// Slow-mode spacing = 1e6/slowHz - marginUs: the slack absorbs capture jitter so a 60 Hz
     /// stream is not turned into a 50 Hz one by deferring every other frame.
     var marginUs: Int64 = 2_000
+    /// One display interval at the display rate (1e6 / displayHz).
+    var captureIntervalUs: Int64 = 8_333
     /// A change this large is motion: 7% of the canvas's blocks (66 of 950 on the TCL).
     var motionBlocks: Int
 
-    init(motionBlocks: Int) {
+    init(motionBlocks: Int, captureIntervalUs: Int64 = 8_333) {
         self.motionBlocks = motionBlocks
+        self.captureIntervalUs = captureIntervalUs
     }
 }
 
@@ -87,11 +90,14 @@ final class RateGovernor {
         Int64(1_000_000 / max(1, config.slowHz)) - config.marginUs
     }
 
-    /// Called for every capture with its display time.
-    func admit(frameUs: Int64) -> Admit {
+    /// Called for every capture with its display time and arrival time. In slow mode a capture
+    /// that comes too soon is deferred past the next capture's arrival, so a steady stream drops
+    /// it and admits the next one: deferral is a trailing-frame guard, not a delay. Only the last
+    /// capture before the screen goes quiet is processed late.
+    func admit(frameUs: Int64, nowUs: Int64) -> Admit {
         guard mode == .slow else { return .process }
         guard let last = lastProcessedUs, frameUs - last < spacingUs else { return .process }
-        return .deferUntil(last + spacingUs)
+        return .deferUntil(max(last + spacingUs, nowUs + config.captureIntervalUs + config.marginUs))
     }
 
     /// Called after a capture was processed (including ones with no change).

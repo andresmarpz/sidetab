@@ -9229,6 +9229,7 @@
  "rate": [
   {
    "config": {
+    "captureIntervalUs": 8333,
     "exitUs": 250000,
     "marginUs": 2000,
     "motionBlocks": 66,
@@ -9243,6 +9244,7 @@
     {
      "expect": "process",
      "frameUs": 1000000,
+     "nowUs": 1000000,
      "op": "admit"
     },
     {
@@ -9254,6 +9256,7 @@
     {
      "expect": "process",
      "frameUs": 1016667,
+     "nowUs": 1016667,
      "op": "admit"
     },
     {
@@ -9265,6 +9268,7 @@
     {
      "expect": "process",
      "frameUs": 1033334,
+     "nowUs": 1033334,
      "op": "admit"
     },
     {
@@ -9276,6 +9280,7 @@
     {
      "expect": "process",
      "frameUs": 1050001,
+     "nowUs": 1050001,
      "op": "admit"
     },
     {
@@ -9287,6 +9292,7 @@
     {
      "expect": "process",
      "frameUs": 1066668,
+     "nowUs": 1066668,
      "op": "admit"
     },
     {
@@ -9298,6 +9304,7 @@
     {
      "expect": "process",
      "frameUs": 1083335,
+     "nowUs": 1083335,
      "op": "admit"
     },
     {
@@ -9309,6 +9316,7 @@
     {
      "expect": "process",
      "frameUs": 1100002,
+     "nowUs": 1100002,
      "op": "admit"
     },
     {
@@ -9320,6 +9328,7 @@
     {
      "expect": "process",
      "frameUs": 1116669,
+     "nowUs": 1116669,
      "op": "admit"
     },
     {
@@ -9331,6 +9340,7 @@
     {
      "expect": "process",
      "frameUs": 1133336,
+     "nowUs": 1133336,
      "op": "admit"
     },
     {
@@ -9342,6 +9352,7 @@
     {
      "expect": "process",
      "frameUs": 1150003,
+     "nowUs": 1150003,
      "op": "admit"
     },
     {
@@ -9358,6 +9369,7 @@
   },
   {
    "config": {
+    "captureIntervalUs": 8333,
     "exitUs": 250000,
     "marginUs": 2000,
     "motionBlocks": 66,
@@ -9368,6 +9380,7 @@
     {
      "expect": "process",
      "frameUs": 2000000,
+     "nowUs": 2000000,
      "op": "admit"
     },
     {
@@ -9382,21 +9395,24 @@
     },
     {
      "expect": {
-      "deferUntil": 2014666
+      "deferUntil": 2018333
      },
      "frameUs": 2008000,
+     "nowUs": 2008000,
      "op": "admit"
     },
     {
      "expect": {
-      "deferUntil": 2014666
+      "deferUntil": 2023333
      },
      "frameUs": 2013000,
+     "nowUs": 2013000,
      "op": "admit"
     },
     {
      "expect": "process",
      "frameUs": 2014666,
+     "nowUs": 2014666,
      "op": "admit"
     },
     {
@@ -9410,11 +9426,13 @@
       "deferUntil": 2029332
      },
      "frameUs": 2015666,
+     "nowUs": 2015666,
      "op": "admit"
     },
     {
      "expect": "process",
      "frameUs": 2029332,
+     "nowUs": 2029332,
      "op": "admit"
     },
     {
@@ -9431,6 +9449,385 @@
   },
   {
    "config": {
+    "captureIntervalUs": 8333,
+    "exitUs": 250000,
+    "marginUs": 2000,
+    "motionBlocks": 66,
+    "slowHz": 60
+   },
+   "name": "120 Hz grid processes every other capture with no delay",
+   "steps": [
+    {
+     "expect": "process",
+     "frameUs": 7000000,
+     "nowUs": 7001500,
+     "op": "admit"
+    },
+    {
+     "expect": "slow",
+     "frameUs": 7000000,
+     "motion": true,
+     "op": "didProcess"
+    },
+    {
+     "expect": {
+      "deferUntil": 7020166
+     },
+     "frameUs": 7008333,
+     "nowUs": 7009833,
+     "op": "admit"
+    },
+    {
+     "expect": "process",
+     "frameUs": 7016666,
+     "nowUs": 7018166,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 7016666,
+     "motion": true,
+     "op": "didProcess"
+    },
+    {
+     "expect": null,
+     "motion": true,
+     "nowUs": 7020166,
+     "op": "fire"
+    },
+    {
+     "expect": {
+      "deferUntil": 7036832
+     },
+     "frameUs": 7024999,
+     "nowUs": 7026499,
+     "op": "admit"
+    },
+    {
+     "expect": "process",
+     "frameUs": 7033332,
+     "nowUs": 7034832,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 7033332,
+     "motion": true,
+     "op": "didProcess"
+    },
+    {
+     "expect": null,
+     "motion": true,
+     "nowUs": 7036832,
+     "op": "fire"
+    },
+    {
+     "expect": {
+      "deferUntil": 7053498
+     },
+     "frameUs": 7041665,
+     "nowUs": 7043165,
+     "op": "admit"
+    },
+    {
+     "expect": "process",
+     "frameUs": 7049998,
+     "nowUs": 7051498,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 7049998,
+     "motion": true,
+     "op": "didProcess"
+    },
+    {
+     "expect": null,
+     "motion": true,
+     "nowUs": 7053498,
+     "op": "fire"
+    },
+    {
+     "expect": {
+      "deferUntil": 7070164
+     },
+     "frameUs": 7058331,
+     "nowUs": 7059831,
+     "op": "admit"
+    },
+    {
+     "expect": "process",
+     "frameUs": 7066664,
+     "nowUs": 7068164,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 7066664,
+     "motion": true,
+     "op": "didProcess"
+    },
+    {
+     "expect": null,
+     "motion": true,
+     "nowUs": 7070164,
+     "op": "fire"
+    },
+    {
+     "expect": {
+      "deferUntil": 7086830
+     },
+     "frameUs": 7074997,
+     "nowUs": 7076497,
+     "op": "admit"
+    },
+    {
+     "expect": "process",
+     "frameUs": 7083330,
+     "nowUs": 7084830,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 7083330,
+     "motion": true,
+     "op": "didProcess"
+    },
+    {
+     "expect": null,
+     "motion": true,
+     "nowUs": 7086830,
+     "op": "fire"
+    },
+    {
+     "expect": {
+      "deferUntil": 7103496
+     },
+     "frameUs": 7091663,
+     "nowUs": 7093163,
+     "op": "admit"
+    },
+    {
+     "expect": "process",
+     "frameUs": 7099996,
+     "nowUs": 7101496,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 7099996,
+     "motion": true,
+     "op": "didProcess"
+    },
+    {
+     "expect": null,
+     "motion": true,
+     "nowUs": 7103496,
+     "op": "fire"
+    },
+    {
+     "expect": {
+      "deferUntil": 7120162
+     },
+     "frameUs": 7108329,
+     "nowUs": 7109829,
+     "op": "admit"
+    },
+    {
+     "expect": "process",
+     "frameUs": 7116662,
+     "nowUs": 7118162,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 7116662,
+     "motion": true,
+     "op": "didProcess"
+    },
+    {
+     "expect": null,
+     "motion": true,
+     "nowUs": 7120162,
+     "op": "fire"
+    },
+    {
+     "expect": {
+      "deferUntil": 7136828
+     },
+     "frameUs": 7124995,
+     "nowUs": 7126495,
+     "op": "admit"
+    },
+    {
+     "expect": "process",
+     "frameUs": 7133328,
+     "nowUs": 7134828,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 7133328,
+     "motion": true,
+     "op": "didProcess"
+    },
+    {
+     "expect": null,
+     "motion": true,
+     "nowUs": 7136828,
+     "op": "fire"
+    },
+    {
+     "expect": {
+      "deferUntil": 7153494
+     },
+     "frameUs": 7141661,
+     "nowUs": 7143161,
+     "op": "admit"
+    },
+    {
+     "expect": "process",
+     "frameUs": 7149994,
+     "nowUs": 7151494,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 7149994,
+     "motion": true,
+     "op": "didProcess"
+    },
+    {
+     "expect": null,
+     "motion": true,
+     "nowUs": 7153494,
+     "op": "fire"
+    },
+    {
+     "expect": {
+      "deferUntil": 7170160
+     },
+     "frameUs": 7158327,
+     "nowUs": 7159827,
+     "op": "admit"
+    },
+    {
+     "expect": "process",
+     "frameUs": 7166660,
+     "nowUs": 7168160,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 7166660,
+     "motion": true,
+     "op": "didProcess"
+    },
+    {
+     "expect": null,
+     "motion": true,
+     "nowUs": 7170160,
+     "op": "fire"
+    },
+    {
+     "expect": {
+      "deferUntil": 7186826
+     },
+     "frameUs": 7174993,
+     "nowUs": 7176493,
+     "op": "admit"
+    },
+    {
+     "expect": "process",
+     "frameUs": 7183326,
+     "nowUs": 7184826,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 7183326,
+     "motion": true,
+     "op": "didProcess"
+    },
+    {
+     "expect": null,
+     "motion": true,
+     "nowUs": 7186826,
+     "op": "fire"
+    },
+    {
+     "expect": {
+      "deferUntil": 7203492
+     },
+     "frameUs": 7191659,
+     "nowUs": 7193159,
+     "op": "admit"
+    },
+    {
+     "expect": "process",
+     "frameUs": 7199992,
+     "nowUs": 7201492,
+     "op": "admit"
+    },
+    {
+     "expect": null,
+     "frameUs": 7199992,
+     "motion": true,
+     "op": "didProcess"
+    },
+    {
+     "expect": null,
+     "motion": true,
+     "nowUs": 7203492,
+     "op": "fire"
+    }
+   ]
+  },
+  {
+   "config": {
+    "captureIntervalUs": 8333,
+    "exitUs": 250000,
+    "marginUs": 2000,
+    "motionBlocks": 66,
+    "slowHz": 60
+   },
+   "name": "trailing capture after motion is processed",
+   "steps": [
+    {
+     "expect": "process",
+     "frameUs": 9000000,
+     "nowUs": 9001500,
+     "op": "admit"
+    },
+    {
+     "expect": "slow",
+     "frameUs": 9000000,
+     "motion": true,
+     "op": "didProcess"
+    },
+    {
+     "expect": {
+      "deferUntil": 9020166
+     },
+     "frameUs": 9008333,
+     "nowUs": 9009833,
+     "op": "admit"
+    },
+    {
+     "expect": 9008333,
+     "motion": true,
+     "nowUs": 9020166,
+     "op": "fire"
+    },
+    {
+     "expect": "slow",
+     "op": "mode"
+    }
+   ]
+  },
+  {
+   "config": {
+    "captureIntervalUs": 8333,
     "exitUs": 250000,
     "marginUs": 2000,
     "motionBlocks": 66,
@@ -9441,6 +9838,7 @@
     {
      "expect": "process",
      "frameUs": 3000000,
+     "nowUs": 3000000,
      "op": "admit"
     },
     {
@@ -9452,6 +9850,7 @@
     {
      "expect": "process",
      "frameUs": 3200000,
+     "nowUs": 3200000,
      "op": "admit"
     },
     {
@@ -9463,6 +9862,7 @@
     {
      "expect": "process",
      "frameUs": 3235333,
+     "nowUs": 3235333,
      "op": "admit"
     },
     {
@@ -9474,6 +9874,7 @@
     {
      "expect": "process",
      "frameUs": 3249999,
+     "nowUs": 3249999,
      "op": "admit"
     },
     {
@@ -9489,6 +9890,7 @@
     {
      "expect": "process",
      "frameUs": 3264665,
+     "nowUs": 3264665,
      "op": "admit"
     },
     {
@@ -9505,6 +9907,7 @@
   },
   {
    "config": {
+    "captureIntervalUs": 8333,
     "exitUs": 250000,
     "marginUs": 2000,
     "motionBlocks": 66,
@@ -9515,6 +9918,7 @@
     {
      "expect": "process",
      "frameUs": 4000000,
+     "nowUs": 4000000,
      "op": "admit"
     },
     {
@@ -9526,6 +9930,7 @@
     {
      "expect": "process",
      "frameUs": 4235333,
+     "nowUs": 4235333,
      "op": "admit"
     },
     {
@@ -9537,6 +9942,7 @@
     {
      "expect": "process",
      "frameUs": 4250000,
+     "nowUs": 4250000,
      "op": "admit"
     },
     {
@@ -9553,6 +9959,7 @@
   },
   {
    "config": {
+    "captureIntervalUs": 8333,
     "exitUs": 250000,
     "marginUs": 2000,
     "motionBlocks": 66,
@@ -9563,6 +9970,7 @@
     {
      "expect": "process",
      "frameUs": 5000000,
+     "nowUs": 5000000,
      "op": "admit"
     },
     {
@@ -9574,6 +9982,7 @@
     {
      "expect": "process",
      "frameUs": 5200000,
+     "nowUs": 5200000,
      "op": "admit"
     },
     {
@@ -9585,6 +9994,7 @@
     {
      "expect": "process",
      "frameUs": 5240000,
+     "nowUs": 5240000,
      "op": "admit"
     },
     {
@@ -9596,6 +10006,7 @@
     {
      "expect": "process",
      "frameUs": 5400000,
+     "nowUs": 5400000,
      "op": "admit"
     },
     {
@@ -9607,6 +10018,7 @@
     {
      "expect": "process",
      "frameUs": 5475333,
+     "nowUs": 5475333,
      "op": "admit"
     },
     {
@@ -9622,6 +10034,7 @@
     {
      "expect": "process",
      "frameUs": 5490000,
+     "nowUs": 5490000,
      "op": "admit"
     },
     {
@@ -9638,6 +10051,7 @@
   },
   {
    "config": {
+    "captureIntervalUs": 8333,
     "exitUs": 250000,
     "marginUs": 2000,
     "motionBlocks": 66,
@@ -9648,6 +10062,7 @@
     {
      "expect": "process",
      "frameUs": 6000000,
+     "nowUs": 6000000,
      "op": "admit"
     },
     {
@@ -9666,6 +10081,7 @@
     {
      "expect": "process",
      "frameUs": 6000001,
+     "nowUs": 6000001,
      "op": "admit"
     },
     {
@@ -9677,6 +10093,7 @@
     {
      "expect": "process",
      "frameUs": 6000002,
+     "nowUs": 6000002,
      "op": "admit"
     },
     {

@@ -1102,7 +1102,8 @@ final class Session {
             let blocksX = (hello.widthPx + RegionWire.blockSize - 1) / RegionWire.blockSize
             let blocksY = (hello.heightPx + RegionWire.blockSize - 1) / RegionWire.blockSize
             rateGovernor = RateGovernor(config: RateGovernorConfig(
-                motionBlocks: max(1, blocksX * blocksY * 7 / 100)
+                motionBlocks: max(1, blocksX * blocksY * 7 / 100),
+                captureIntervalUs: Int64(1_000_000 / displayHz)
             ))
         } else {
             rateGovernor = nil
@@ -2314,9 +2315,11 @@ final class Session {
         lastScPtsUs = frame.scPtsUs
         let frameUs = Int64(frame.displayUs != 0 ? frame.displayUs : frame.capUs)
         if let governor = rateGovernor {
-            switch governor.admit(frameUs: frameUs) {
+            switch governor.admit(frameUs: frameUs, nowUs: Int64(hostUptimeMicros())) {
             case .process:
-                break
+                // A stored frame is older than this one: processing it would repeat work. The
+                // armed timer still fires and finds nothing.
+                deferredRegionFrame = nil
             case .deferUntil(let deadlineUs):
                 deferRegionFrame(frame, frameUs: frameUs, deadlineUs: deadlineUs)
                 return
@@ -2686,8 +2689,8 @@ final class Session {
         telemetry.emitLine("{\"t\":\"rate\",\"tsUs\":\(hostUptimeMicros()),\"mode\":\"\(changed.rawValue)\",\"why\":\"\(reason)\",\"decimated\":\(decimatedFrames)}")
     }
 
-    /// Defers this capture to `deadlineUs`; a newer frame replaces it and is admitted itself, so
-    /// the last change before the screen goes quiet is always processed.
+    /// Defers this capture to `deadlineUs`, which falls past the next capture's arrival: a steady
+    /// stream drops it, and only the last change before the screen goes quiet is processed late.
     private func deferRegionFrame(_ frame: LatestFrame, frameUs: Int64, deadlineUs: Int64) {
         decimatedFrames += 1
         deferredRegionFrame = (frame, frameUs)

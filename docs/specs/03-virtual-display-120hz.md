@@ -58,6 +58,7 @@ struct RateGovernorConfig {
     var slowHz = 60
     var exitUs: Int64 = 250_000     // quiet time before going back to fast
     var marginUs: Int64 = 2_000     // slow-mode spacing = 1e6/slowHz − marginUs
+    var captureIntervalUs: Int64 = 8_333  // 1e6/displayHz, the deferral guard
     var motionBlocks: Int           // 7% of the canvas's blocks (66 of 950 on the TCL)
 }
 enum RateMode { case fast, slow }
@@ -65,8 +66,8 @@ enum Admit: Equatable { case process; case deferUntil(Int64) }
 final class RateGovernor {
     init(config: RateGovernorConfig)
     private(set) var mode: RateMode          // starts fast
-    /// Called for every capture with its display time.
-    func admit(frameUs: Int64) -> Admit
+    /// Called for every capture with its display time and arrival time.
+    func admit(frameUs: Int64, nowUs: Int64) -> Admit
     /// Called after a capture was processed (including ones with no change).
     /// Returns the new mode when it changed.
     func didProcess(frameUs: Int64, motion: Bool) -> RateMode?
@@ -77,7 +78,13 @@ final class RateGovernor {
 Semantics:
 
 - `admit`: fast → `.process`. Slow → `.process` if `frameUs − lastProcessedUs >=
-  1e6/slowHz − marginUs`, else `.deferUntil(lastProcessedUs + 1e6/slowHz − marginUs)`.
+  1e6/slowHz − marginUs`, else `.deferUntil(max(lastProcessedUs + 1e6/slowHz − marginUs,
+  nowUs + captureIntervalUs + marginUs))`.
+- Deferral is a trailing-frame guard, not a delay. The deadline falls after the next capture is
+  expected to arrive, so on a steady stream the stored capture is replaced and dropped, and the
+  next one is admitted itself. Only the last capture before the screen goes quiet is processed
+  late. Pacing the stream comes from `admit` returning `.process` every spacing interval, not
+  from holding frames.
 - `didProcess`: `lastProcessedUs = frameUs`. If `motion`: `lastMotionUs = frameUs`; fast →
   slow (return `.slow`). Else if slow and `frameUs − lastMotionUs >= exitUs` → fast (return
   `.fast`).
@@ -94,10 +101,12 @@ Semantics:
 Typing (2–26 cold blocks), caret blink and small UI changes are not motion.
 
 `tools/region_planner.py` gets a `RateGovernor` class with these exact semantics, and
-`tools/gen_region_vectors.py` emits `rate[]` cases (script of `admit`/`didProcess` calls with
-expected results) and `displayHz[]` cases (every row of §3). Cover: typing stays fast; a drag
-enters slow on its first frame and admits ≥ 14 ms apart; exit after exactly 250 ms of quiet
-(249,999 stays slow); defer deadline; a motion frame during the exit wait restarts it.
+`tools/gen_region_vectors.py` emits `rate[]` cases (script of `admit`/`didProcess`/`fire` calls
+with expected results) and `displayHz[]` cases (every row of §3). Cover: typing stays fast; a
+drag enters slow on its first frame and admits ≥ 14 ms apart; exit after exactly 250 ms of quiet
+(249,999 stays slow); defer deadline; a motion frame during the exit wait restarts it; a steady
+120 Hz stream processes every other capture with no delay, and the trailing capture is processed
+once.
 
 ## 5. Host changes
 
@@ -109,14 +118,14 @@ enters slow on its first frame and admits ≥ 14 ms apart; exit after exactly 25
 - `rateGovernor: RateGovernor?`, non-nil iff `displayHz > 60` and no env override. Reset on
   pipeline start, refresh and reconfigure.
 - `handleRegionFrame`: after updating `lastBuffer`/`lastPTS`/… and **before** the skip
-  checks, `admit(frameUs)` with the frame's display time:
-  - `.process`: continue.
+  checks, `admit(frameUs:nowUs:)` with the frame's display time and `hostUptimeMicros()`:
+  - `.process`: clear `deferredRegionFrame` (an older frame would only repeat work), continue.
   - `.deferUntil(t)`: store the frame as `deferredRegionFrame`, arm a one-shot
     `DispatchSourceTimer` on the session queue for `t` (re-arm if already armed), count
     `decimated += 1`, return. When it fires: if `deferredRegionFrame` is still the newest
     frame and nothing was processed since, process it (bypassing `admit`). A newer frame
     replaces the stored one and is admitted itself. This guarantees the last change before
-    the screen goes quiet is always processed.
+    the screen goes quiet is always processed, without delaying the frames on a steady stream.
   - Call `didProcess(frameUs, motion)` on every path after admission except the skip path
     (`tabletBehind`/`pendingSets`/backlog skips are not processed; the next capture is
     admitted again). The "no change" early return counts as processed with `motion = false`.

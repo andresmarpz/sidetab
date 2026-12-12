@@ -342,7 +342,7 @@ All runs are on USB (the tablet was plugged in) with the panel verified at 120 H
 
 ### Round 4 (2026-12-06): crisp-first policy, in-cutter tile skip, USB 120 Hz hold, display-pipeline study
 
-All runs on USB (serial `DEVICE_SERIAL`, TCL TAB A1 Plus, Android 16, SM4450 / Adreno 613) with panel verified at 120 Hz. Still MAE remained `0.0269%` across all kept commits.
+All runs on USB (TCL TAB A1 Plus, Android 16, SM4450 / Adreno 613) with panel verified at 120 Hz. Still MAE remained `0.0269%` across all kept commits.
 
 - **Bench typing fix (`e6f8b51`) + crisp-first motion policy (`1b4b973`) + in-cutter tile skip (`bd0caf0`).**
   - `e6f8b51`: `TypingTextView` now draws and wraps inside top-left tile 0 instead of straddling `y=midY`.

@@ -8,7 +8,7 @@ Rule: **lossless must never cause a backlog.** Every REGION byte is paid from a 
 from the measured link. When the budget is short, the change goes video (the H.264 path) and
 converges to lossless later, at the rate the link allows.
 
-## 1. Evidence (Neon, Wi-Fi 192.0.2.1, panel 120 Hz, regions on, `0d52673`)
+## 1. Evidence (Neon, Wi-Fi, panel 120 Hz, regions on, `0d52673`)
 
 | Workload | Result | Cause in the flight log (`flight-20261206-172917.jsonl`) |
 |---|---|---|

@@ -10,7 +10,7 @@
 set -euo pipefail
 
 src="$1"
-serial="${2:-DEVICE_SERIAL}"
+serial="${2:-$(adb get-serialno)}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 sdk="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 java_home="${JAVA_HOME:-/opt/homebrew/opt/openjdk@17}"

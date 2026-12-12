@@ -1,6 +1,6 @@
 # Stage 1A on the tablet: runs A, B (leftover), D and regions on vs off (2026-12-06)
 
-Tablet: TCL TAB A1 Plus (serial `DEVICE_SERIAL`), SM4450, Adreno 613, panel at 120 Hz,
+Tablet: TCL TAB A1 Plus, SM4450, Adreno 613, panel at 120 Hz,
 connected over USB. Mac: M5. Raw outputs are in `research/results/stage1a/`.
 
 ## Run A: decoders and region decode on the tablet

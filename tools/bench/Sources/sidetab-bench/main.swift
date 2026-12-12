@@ -5,7 +5,7 @@ struct CLIOptions {
     var workload = "drag"
     var duration: Double = 15.0
     var durationExplicit = false
-    var serial = "DEVICE_SERIAL"
+    var serial = ProcessInfo.processInfo.environment["ANDROID_SERIAL"] ?? ""
     var socketPath = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Application Support/Sidetab/telemetry.sock")
     var screencapDir: String? = nil
     var saveTracePath: String? = nil
@@ -52,7 +52,7 @@ func parseCLI() -> CLIOptions {
             Usage: sidetab-bench [options]
               --workload drag|scroll|hscroll|full|cgdrag|cursor|transitions|crispness|video|fullvideo|youtube|typing|typing-spinner|onset  (default: drag)
               --duration <sec>        Workload duration in seconds (default: 15; fullvideo: 300)
-              --serial <adb-serial>   Android adb serial (default: DEVICE_SERIAL)
+              --serial <adb-serial>   Android adb serial (default: adb device)
               --socket <path>         Engine telemetry.sock path
               --screencap-dir <dir>   Save mid-motion & post-motion tablet screencaps
               --save-trace <path>     Save raw NDJSON telemetry trace

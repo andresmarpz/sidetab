@@ -7,10 +7,6 @@ off `night-0607-specs`. That branch is `night-0607` plus the four safe commits l
 panel at 120 Hz). Line numbers in the root-cause notes are at `c2b4559`. Since then the four
 commits have shifted `Session.swift` by about 10 lines, so search by function name.
 
-**Every implementer:** Read docs/research-log.md first and append an entry when done.
-Commit with `git -c user.name=andresmarpz -c user.email=andresmarpz@users.noreply.github.com commit`.
-No push, no PR.
-
 Product rule: crisp first, then lowest latency, then a steady 60 fps.
 
 ## Ranking (user-visible value per effort) and tomorrow's defaults
@@ -177,8 +173,7 @@ lifts every video workload on both transports. Default: on (250 ms, see the deci
 > in `regionSettleTick`; reset where `regionPlanner` is rebuilt), the gate in `regionSettleTick` after the
 > `tabletBehind` / `pendingSets` check, and the `SIDETAB_SETTLE_MIDVIDEO_MS` knob (0 = always allowed;
 > default 250). Add `checkSettlePacing` to `RegionVectorCheck.swift`. Do not change `RegionPlanner`,
-> `exclusive`, `stickyMin`, `settleUs` or the refresh path. Run the commands above. Commit with
-> `git -c user.name=andresmarpz -c user.email=andresmarpz@users.noreply.github.com commit`. No push.
+> `exclusive`, `stickyMin`, `settleUs` or the refresh path. Run the commands above.
 
 
 **Orchestrator decision on the interval (overrides 500 ms above):** default **250 ms**, because
@@ -690,8 +685,7 @@ meaningless, so do not trust `rung:"link"` or `backlogLimit` on Wi-Fi.
 > `link_meter_vectors()` (cases above), regenerate, then mirror the change in Swift `LinkBudget.swift`
 > `LinkMeter`/`LinkMeterConfig` and `RegionVectorCheck.checkLinkMeter`. Add `goodputMbps` and `capMbps` to
 > `Session.emitLinkLine` and `tools/flight/SPEC.md`. Do not touch `Server.swift`'s `waited`, the bloat
-> rule, `RungGovernor` or the bucket. Run every command above. Commit with
-> `git -c user.name=andresmarpz -c user.email=andresmarpz@users.noreply.github.com commit`. No push.
+> rule, `RungGovernor` or the bucket. Run every command above.
 
 ---
 
@@ -816,7 +810,7 @@ python3 tools/frontdup_test.py --self-check
 cd engine && swift build -c release && .build/release/sidetab-engine --check-front-buffer
 ```
 Device (Neon), queue then front back to back, USB, 120 Hz, with `frontBuffer` toggled:
-- `python3 tools/frontdup_test.py --serial DEVICE_SERIAL --modes queue,damage,full`. This needs a **debug** APK: the selftest hook lives in `android/app/src/debug/.../DebugHooks.kt` and R8 strips it from release.
+- `python3 tools/frontdup_test.py --serial <adb-serial> --modes queue,damage,full`. This needs a **debug** APK: the selftest hook lives in `android/app/src/debug/.../DebugHooks.kt` and R8 strips it from release.
 - `sidetab-bench -w typing -d 30 --crispness`, `-w drag -d 30`, `-w scroll -d 20`, `-w youtube -d 40`. Also read `SidetabStages` `FRONT_GPU`.
 
 **Acceptance (Neon):**

@@ -30,3 +30,12 @@ android/regions-rs/target/
 # Local environment
 .env
 .env.*
+
+# Signing and local pairing data
+*.keystore
+*.jks
+keystore.properties
+identity.key
+trusted.json
+.venv/
+__pycache__/

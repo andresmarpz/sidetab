@@ -95,7 +95,7 @@ enum ScreenCheck {
 
     static func captureTablet(serial: String, to path: String) throws {
         let adb = findAdb()
-        try runProcess(adb, args: ["-s", serial, "exec-out", "screencap", "-p"], stdoutPath: path)
+        try runProcess(adb, args: (serial.isEmpty ? [] : ["-s", serial]) + ["exec-out", "screencap", "-p"], stdoutPath: path)
     }
 
     static func captureMac(displayIndex1Based: Int, to path: String) throws {

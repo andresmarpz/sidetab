@@ -117,7 +117,7 @@ final class SurfaceFlingerSampler {
     private func adb(_ args: [String]) -> String? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        p.arguments = ["adb", "-s", serial] + args
+        p.arguments = (serial.isEmpty ? ["adb"] : ["adb", "-s", serial]) + args
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = FileHandle.nullDevice

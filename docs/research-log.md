@@ -29,7 +29,7 @@ Entry template:
 ## Hard facts about the hardware (measured; do not re-measure)
 
 Tablet: TCL TAB A1 Plus, Android 16, SM4450 / Adreno 613, 2400×1600 panel (natively
-portrait), serial `DEVICE_SERIAL`. Mac: MacBook Pro M5.
+portrait). Mac: MacBook Pro M5.
 
 **Decode** (run A, `research/results/stage1a-device.md`; architecture review §2.2)
 - HW AVC `c2.qti.avc.decoder.low_latency`: **~8.5–8.8 ms per P-frame regardless of size**
@@ -371,7 +371,7 @@ portrait), serial `DEVICE_SERIAL`. Mac: MacBook Pro M5.
 
 ### 2026-12-06: Wi-Fi with regions collapses (Neon, `0d52673`)
 - Hypothesis: regions on Wi-Fi behave like USB.
-- Method: Neon's Wi-Fi runs (192.0.2.1, 120 Hz panel), flight log
+- Method: Neon's Wi-Fi runs (120 Hz panel), flight log
   `flight-20261206-172917.jsonl`.
 - Numbers: `youtube` max glass 2.25 s, 7.6 MB backlog, ~23 unique fps; `scroll` 46.8 fps;
   `drag` 38.4 fps with 78% of frames split `r+s0`. Settle REGIONs up to 7,385 KB; refresh

@@ -7,7 +7,7 @@
 #   hardware AVC low-latency (Surface and ByteBuffer output), software AVC (c2.android),
 #   hardware HEVC low-latency; and the lossless region decoder (LZ4/zstd/QOI + canvas copy).
 set -euo pipefail
-corpus="$1"; payloads="$2"; serial="${3:-DEVICE_SERIAL}"
+corpus="$1"; payloads="$2"; serial="${3:-$(adb get-serialno)}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 sdk="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 export JAVA_HOME="${JAVA_HOME:-/opt/homebrew/opt/openjdk@17}"

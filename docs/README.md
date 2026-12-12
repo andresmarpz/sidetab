@@ -20,4 +20,5 @@ technical contracts here.
   computers per tablet.
 - [windows.md](windows.md) — the Windows host design. **In progress.**
 - [Windows testing](../windows/TESTING.md) — build and test the experimental Windows host.
+- [Publishing a release](releases.md) — signing, packaging and download checks.
 - [Benchmarks](benchmarks.md) — workloads, measurements and tradeoffs.

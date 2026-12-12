@@ -1,38 +1,49 @@
 <p align="center">
-  <img src="docs/images/sidetab.png" width="100%" alt="Sidetab — a Mac desktop extending onto an Android tablet">
+  <img src="docs/images/sidetab.png" width="100%" alt="Sidetab — one desktop across a Mac and an Android tablet">
 </p>
 
-<h1 align="center">Turn your Android tablet into a second screen</h1>
+<p align="center">
+  <strong>Use your Android tablet as a second display for your Mac.</strong><br>
+  Drag windows across screens over Wi-Fi or USB. No account or subscription.
+</p>
 
 <p align="center">
-  <a href="https://github.com/andresmarpz/sidetab/releases/latest/download/Sidetab-macos-arm64.zip"><strong>Download for Mac</strong></a> ·
-  <a href="https://github.com/andresmarpz/sidetab/releases/latest/download/Sidetab-android.apk"><strong>Download Android APK</strong></a> ·
+  <a href="https://github.com/andresmarpz/sidetab/releases/latest/download/Sidetab-macos-arm64.zip"><strong>Download for Mac</strong></a>
+  &nbsp; · &nbsp;
+  <a href="https://github.com/andresmarpz/sidetab/releases/latest/download/Sidetab-android.apk"><strong>Download Android APK</strong></a>
+  &nbsp; · &nbsp;
   <a href="windows/">Windows source</a>
 </p>
 
-Drag a window onto your tablet and keep working on your Mac. Sidetab extends your desktop over Wi-Fi or USB, so each screen can show something different. No account or subscription.
-
 ## Get connected
 
-1. **On your Mac** (Apple silicon, macOS 14+), unzip Sidetab and move it to Applications. Grant **Screen Recording** for video and **Accessibility** for touch, then quit and reopen the app.
-2. **On your tablet** (Android 8+ with hardware H.264 decoding), open the APK and allow installation from that source.
-3. **On the same Wi-Fi network**, open Sidetab on both devices. Tap **Scan QR code** on the tablet and scan the pairing code on your Mac.
+You’ll need an Apple silicon Mac running macOS 14 or later and an Android 8+ tablet with hardware H.264 decoding.
 
-In **System Settings → Displays → Arrange**, put the tablet on the side where it sits on your desk. Move the pointer across that edge, or touch the screen directly. Tap to click, hold to right-click and scroll with two fingers.
+1. **Mac** — Unzip Sidetab, move it to Applications and open it. Allow **Screen Recording** for video and **Accessibility** for touch, then quit and reopen Sidetab.
+2. **Tablet** — Open the APK, allow installs from that source and launch Sidetab.
+3. **Pair** — Connect both devices to the same Wi-Fi network. Tap **Scan QR code** on the tablet and scan the pairing code on your Mac.
 
 <details>
-<summary>Connect with a USB cable</summary>
+<summary>Prefer a USB cable?</summary>
 
-Install [Android Platform Tools](https://developer.android.com/tools/releases/platform-tools) on your Mac for `adb`. On the tablet, tap **Build number** seven times under **Settings → About tablet**, then turn on **USB debugging** in **Developer options**. Connect a USB data cable and approve your Mac on the tablet. When Sidetab asks, approve the tablet on your Mac.
+1. Install [Android Platform Tools](https://developer.android.com/tools/releases/platform-tools) on your Mac for `adb`.
+2. On the tablet, tap **Build number** seven times under **Settings → About tablet**, then enable **USB debugging** in **Developer options**.
+3. Connect a USB data cable and authorize your Mac on the tablet. When Sidetab asks, approve the tablet on your Mac.
 
 </details>
 
 <details>
-<summary>macOS blocked the first launch</summary>
+<summary>macOS blocked the first launch?</summary>
 
 The Mac build is ad-hoc signed and not notarized. After trying to open it, go to **System Settings → Privacy & Security** and choose **Open Anyway** for Sidetab.
 
 </details>
+
+## Use both screens
+
+In **System Settings → Displays → Arrange**, drag the tablet to the side where it sits on your desk. Move your pointer across that edge or drag a window onto the tablet.
+
+You can also use touch. Tap to click, press and hold to right-click, or scroll with two fingers.
 
 ## Build from source
 

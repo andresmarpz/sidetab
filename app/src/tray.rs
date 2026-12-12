@@ -596,25 +596,33 @@ fn ink(state: IconState, x: f32, y: f32) -> bool {
     if state == IconState::Attention && circle(x, y, 17.0, 5.6, 3.3) <= 0.0 {
         return circle(x, y, 17.0, 5.6, 2.3) <= 0.0;
     }
-    let body = rounded(x, y, 11.0, 11.0, 6.6, 4.4, 2.2);
-    match state {
-        IconState::Idle | IconState::Attention => body.abs() <= 0.8,
-        IconState::Streaming => {
-            let screen = rounded(x, y, 11.0, 11.0, 4.4, 2.6, 1.0);
-            body <= 0.0 && screen >= 0.0
-        }
+    // Mirror the upper display through the centre to form the lower half of the S.
+    let scale = if state == IconState::Streaming { 0.32 } else { 0.27 };
+    let x = (x - 11.0) / scale + 32.0;
+    let y = (y - 11.0) / scale + 32.0;
+    display(x, y) || display(64.0 - x, 64.0 - y)
+}
+
+fn display(x: f32, y: f32) -> bool {
+    if !(10.0..41.0).contains(&y) || x < 4.0 {
+        return false;
     }
+    if x < 12.0 && circle(x, y, 12.0, y.clamp(18.0, 33.0), 8.0) > 0.0 {
+        return false;
+    }
+    // Follow the two quadratic curves on the inside edge of brand/app-icon.svg.
+    let edge = if y < 18.0 {
+        42.0
+    } else if y < 26.0 {
+        16.0 + 11.0 * (1.0 - ((y - 18.0) / 8.0).sqrt()).powi(2)
+    } else {
+        16.0 + 16.0 * ((y - 26.0) / 15.0).powi(2)
+    };
+    x <= edge
 }
 
 fn circle(x: f32, y: f32, cx: f32, cy: f32, radius: f32) -> f32 {
     ((x - cx).powi(2) + (y - cy).powi(2)).sqrt() - radius
-}
-
-fn rounded(x: f32, y: f32, cx: f32, cy: f32, half_w: f32, half_h: f32, radius: f32) -> f32 {
-    let dx = (x - cx).abs() - (half_w - radius);
-    let dy = (y - cy).abs() - (half_h - radius);
-    let outside = dx.max(0.0).hypot(dy.max(0.0));
-    outside + dx.max(dy).min(0.0) - radius
 }
 
 #[cfg(test)]

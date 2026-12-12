@@ -91,6 +91,177 @@ portrait). Mac: MacBook Pro M5.
 
 ## Entries (newest first)
 
+### 2026-12-07: Stage 7 validation — Wi-Fi 5 GHz link budget and rung governor (spec 05 §9)
+- Hypothesis: spec 05's link meter, token bucket, chunked settles, progressive refresh and rung governor stop Wi-Fi collapse on `youtube`, `scroll`, `drag` and `fullvideo`.
+- Method: `night-0607` (`c2b4559`), real 5 GHz Wi-Fi (5220 MHz, 120 Hz panel, `ADB=/usr/bin/false` + `adb reverse --remove-all`), all 6 workloads back to back, plus post-restart SF glass check on `typing` and `youtube`.
+- Numbers (vs `0d52673` Wi-Fi regions ON):
+  - `youtube`: uFPS `23.0 → 46.5` (beats regions-off 45.5), max backlog `7.6 MB → 15.1 KB`, backlog skips `366 → 0`, max glass `2.25 s → 265.6 ms` (p50/p95 `48.7/90.2 ms`, target ≤ 300 ms max), settle max `7,385 KB → 268.9 KB`; post-youtube recovery settled 950 blocks (`894.8 KB`) in 9 chunks over `424.9 ms` with 0 backlog skips.
+  - `scroll`: `46.8 → 50.4 uFPS` (`39.5 → 14.4 Mbps`, maxBL `37.3 KB`, settles `60.7/121.7/150.9 KB`); `drag`: `38.4 → 40.9 uFPS` (`25.9 → 5.4 Mbps`, 0 split captures vs 78%, maxBL `133.2 KB`, settles `5.6/22.7/268.8 KB`); `video`: `54.0 → 55.8 uFPS` (`2.8 KB`); `fullvideo`: `39.2 → 50.7 uFPS` (`6.0 KB`); `typing`: glass `32.5/58.3 ms` (`100% r`, 0 skips, MAE `0.3970%` pill-only).
+  - Bugs found: `LinkMeter` (`LinkBudget.swift`) got no `waited` samples from `NWConnection` and idle-grew to the `300.0 Mbps` ceiling within ~20 s (`backlogLimit = 1,465 KB`, `encMbps = 50 Mbps`, `overflow = 0`); `RungGovernor` stayed at rung 0 (`rungs = []`) because `Session.swift:3048` only feeds `onSkip` in `skipScaled`, missing all 394 `tabletBehind` skips in `processRegionFrame` (`Session.swift:2332-2339`).
+- Verdict: **OPEN** (chunked settles + `exclusive` **KEPT**: Wi-Fi collapse is gone; meter ceiling & `processRegionFrame` skip wiring need fixes).
+- Commit/branch: `night-0607` (validation on `c2b4559`).
+- Why: chunked settles and `exclusive` eliminated the 7.4 MB settle spikes and 7.6 MB backlog, but the link meter and rung governor never actually governed the encoder or video rung.
+
+### 2026-12-07: Stage 6 validation — front buffer (spec 02)
+- Hypothesis: offscreen `canvasFbo` + scissored damage-rect copy in `EGL_SINGLE_BUFFER` eliminates Neon's UBWC tile-2 typing duplication and cuts typing glass p50 by ≥ 8 ms with `FRONT_GPU` p95 ≤ 2 ms.
+- Method: `night-0607` (`c2b4559`), USB 120 Hz, temporarily enabled `front_buffer: true` (`present:"front"`, `copy=damage`, `renderBuffer=0x3085`), ran `typing --crispness`, `drag`, `scroll`, `youtube`, inspected mid/idle screencaps and `SidetabStages`, then restored `front_buffer: false` (`present:"queue"`). Also fixed 4-channel RGBA PNG slice bug in `tools/frontdup_test.py:224`.
+- Numbers (queue → front):
+  - Duplication: **0** Tile-2 duplication in live `typing_mid.png` / `typing_idle_tab.png` (`MAE=0.3970%`, `badBlocks>16=3/950` pill-only, identical to queue). `frontdup_test.py` (`--es selftest frontdup`) cannot run on the release APK (`DebugHooks.kt:46` is debug-only; R8 strips `FrontDupSelfTest`).
+  - Latency & GPU: `FRONT_GPU` = `11.84/12.03 ms` on `typing`, `12–21 ms` on motion (target ≤ 2 ms); `typing` glass `24.2/31.8 → Glass* 28.2/33.6 ms` (+4.0/+1.8 ms, E2E `10.5 → 21.9 ms`); `drag` `42.7/51.6 → 47.9/59.0 ms` (`42.4 uFPS`, skips `2 → 71`); `scroll` `47.6/59.2 → 52.9/61.0 ms` (`49.8 uFPS`, skips `54 → 187`); `youtube` `46.1/55.5 → 48.2/60.5 ms` (`45.4 uFPS`, skips `207 → 424`).
+  - Teardown bug: `CanvasCompositor.kt:482-486` calls `eglDestroySurface` without `FrontBuffer.apply(..., false)`, leaving SurfaceView stuck in 120 Hz auto-refresh across reconnects in `queue` mode until `MainActivity` restarts.
+- Verdict: **OPEN** (keep default OFF; duplication fixed, but `CanvasCompositor.kt:612-614` still renders full 2400×1600 `drawBase`/`drawStill` into `canvasFbo` every frame and teardown leaves auto-refresh sticky).
+- Commit/branch: `night-0607` (validation on `c2b4559`).
+- Why: full-canvas offscreen FBO composition (~11.8 ms on Adreno 613) plus fence wait delays `PRESENTED_ACK`, starving host pacing and offsetting the SF queue bypass.
+
+### 2026-12-07: Stage 5 validation — adaptive 120 Hz capture (spec 03)
+- Hypothesis: 120 Hz virtual display with `RateGovernor` cuts typing input glass by ≥ 6 ms without regressing `drag` or `video`.
+- Method: `night-0607` (`c2b4559`), USB 120 Hz, back-to-back `high_refresh: true` (`displayHz:120, adaptive:true`) vs `false` (`displayHz:60`) on `typing`, `drag`, `video`.
+- Numbers (60 Hz → 120 Hz adaptive):
+  - `typing`: input glass `49.3/56.3 → 45.1/55.6 ms` (−4.2/−0.7 ms, misses −6 ms target); `disp->scan` glass `24.2/31.8 → 32.6/40.5 ms` (+8.4/+8.7 ms, `diffUs 1.50 → 5.01 ms`); **2 spurious `slow` switches** (`why="hot"`).
+  - `drag`: glass `42.7/51.6 → 48.1/64.1 ms` (+5.4/+12.5 ms), E2E `28.5/37.2 → 40.3/49.4 ms`, `44.3 → 59.2 uFPS`, `tabletBehind` skips `2 → 188` (+140 `coalesced`), `packUs 1.33 → 5.41 ms`, `cap->enc p95 0.09 → 8.30 ms`.
+  - `video`: glass `40.2/48.7 → 46.5/62.8 ms`, `57.7 → 52.4 uFPS`, `cap->enc p95 16.13 ms`.
+- Verdict: **OPEN** (keep default OFF; regresses `drag` and `video`, typing triggers `hot` switches).
+- Commit/branch: `night-0607` (validation on `c2b4559`).
+- Why: frame-count `hotMin=5` (`RegionPlanner`) trips `Session.swift:2663` (`regionMotion`) on 5 keystrokes in one block; `deferredRegionFrame` queueing + 120 Hz WindowServer GPU contention + pushing lossless `drag` to 59.2 fps overload the tablet.
+
+### 2026-12-07: Stage 4 validation — region COPY for scroll and move (spec 04)
+- Hypothesis: Metal shift detection + GPU COPY keeps `scroll`/`hscroll`/`drag` lossless (`compBytes < 20 KB` scroll, `≤ 50 KB` drag) without regressing glass.
+- Method: `night-0607` (`c2b4559`), USB 120 Hz, `scroll`, `hscroll`, `drag` back-to-back COPY ON vs `SIDETAB_REGION_COPY=0`, plus `--check-region-copy` and live integer-pixel / static-window / zero-gap `CGImage` scroll probes.
+- Numbers (COPY OFF → COPY ON):
+  - `scroll`: glass `43.7/47.4 → 47.6/59.2 ms` (+3.9/+11.8 ms), `58.5 → 56.7 uFPS`, skips `17 → 54`, `cap->enc 3.4/5.3 → 8.9/12.0 ms`, `99.7% s0`, **0 copies**.
+  - `hscroll`: glass `42.0/50.7 → 45.4/62.1 ms` (+3.4/+11.4 ms), `50.2 → 48.1 uFPS`, `cap->enc 2.0/4.9 → 6.5/10.4 ms`, **0 copies**.
+  - `drag`: glass `37.1/53.3 → 43.7/52.7 ms` (+6.6 ms p50), `compBytes 125.1 → 117.8 KB` (`43.3 Mbps` vs `61.5` baseline), **0 copies** (`detectUs 1.73/4.19 ms` wasted on 908 frames, 601 `verifies=1`).
+  - Live zero-gap `CGImage` probe (`clean-3`): **1 copy** (`2.96 Mpx`, `shift=(0,32)`) on frame 1, then **0 copies** and 154 `s0` frames.
+- Verdict: **OPEN** (regression; `--check-region-copy` passes synthetically, live COPY fails and adds +4.5–6.7 ms/frame overhead).
+- Commit/branch: `night-0607` (validation on `c2b4559`).
+- Why: (1) `RegionCopyDetect.swift:96-97` skips `voteProbes` when `previous.ratio >= 0.8` even after `verify(previous.shift)` fails; (2) `RegionCopy.swift:198-205` + `RegionCopyDetect.swift:62` exclude unchanged blank rows between text lines with `gapRows: 0` and return `nil` above 64 rects; (3) `Session.swift:2401` runs COPY detection on already video-owned frames; (4) `Workloads.swift:635, 670` use fractional sub-pixel float scroll offsets.
+
+### 2026-12-07: Stage 3 validation — typing crispness with a spinner (`stickyMin = 16`)
+- Hypothesis: `stickyMin = 16` releases small continuously-animating regions (spinner/caret) from sticky video ownership after an app switch so typing stays 100% lossless.
+- Method: `night-0607` (`c2b4559`), USB 120 Hz, standalone `typing` (20 s) plus new `typing-spinner` workload (`tools/bench/Sources/sidetab-bench/Workloads.swift`: warmup full-canvas flash forcing `s0` video, then 60 Hz 2-block corner spinner + 120 ms typing).
+- Numbers:
+  - `typing-spinner`: warmup flash forced 5 `s0` frames (`118→105 KB`); `stickyMin=16` released on frame 1 after flash; measurement window **100.0% lossless** (`1,154/1,154` captures `rep r`, **160/160 keystrokes lossless**, 0 `s0`, 0 skips), glass **`17.8/25.9 ms`**, `decode 0.21/0.45 ms`.
+  - Standalone `typing`: **100.0% lossless** (`162/162`), glass `27.1/32.2 ms` (baseline `24.5/32.8 ms`), input glass `50.2/57.0 ms` (baseline `49.0/57.5 ms`), `badBlocks>16 = 3/950` (pill-only).
+- Verdict: **KEPT.**
+- Commit/branch: `night-0607` (validation on `c2b4559`).
+- Why: completely breaks the `exclusive` + sticky video latch on real hardware.
+
+### 2026-12-07: Stage 2 validation — shadow ring and stills after window move & settle
+- Hypothesis: `captureSampleBuffer` stills and lossless REGION settle leave zero drop-shadow ring after moving windows settle.
+- Method: `night-0607` (`c2b4559`), USB 120 Hz: `drag` (15 s → 1.5 s settle, regions ON) plus a moving-then-settling titled shadowed `NSPanel` over macOS wallpaper (4 s drag → 1.8 s settle), comparing Mac `screencapture -x` vs tablet `adb screencap` per 64 px block in both regions ON and `regions: false` (stills) modes.
+- Numbers (ring max diff before → after): `215` → **`2`** (`drag` idle, 174 ring blks, `>16=0`), **`7`** (titled window over wallpaper, regions ON, 180 ring blks, `>16=0`, 0 stills), **`9`** (titled window over wallpaper, regions OFF, 15 `captureSampleBuffer` PNG stills, 180 ring blks, `>16=0`). Non-ring diffs only Android edge pill (`81–82`) and blinking text caret (`37`).
+- Verdict: **KEPT.**
+- Commit/branch: `night-0607` (validation on `c2b4559`).
+- Why: both regions settle and fallback PNG stills match the Mac's native window shadows and rims after motion.
+
+### 2026-12-07: Stage 1 validation — V1A-3 checkerboard (`exclusive`) on USB
+- Hypothesis: one-capture-one-path (`exclusive`) eliminates 64×64 two-frame checkerboard tearing in `fullvideo`, `video` and `youtube`.
+- Method: `night-0607` (`c2b4559`), USB 120 Hz, `fullvideo` (20 s), `video` (20 s), `youtube` (30 s) with traces and mid-motion screencaps; verified vertical bar alignment across all 25 64 px row bands and block diff map on `video_mid`.
+- Numbers (vs `0d52673` USB regions ON):
+  - Two-frame 64×64 mismatches: **0/25** vertical bar bands in `fullvideo_mid.png` (all 4 boxes `#607`, bar `x=594..595` top to bottom); **0** dual-emitted captures (`blocksL>0 & blocksV>0`) across all 3 workloads (was 96% `fullvideo`, 78% `youtube`); **0** unexpected static blocks in `video_mid`.
+  - `fullvideo`: `43.9 → 52.1 uFPS`, glass `35.1/51.9 → 37.7/54.1 ms`, skips `346 → 234`, maxBL `8.1 KB`.
+  - `video`: `57.4 → 57.7 uFPS`, glass `44.1/45.1 → 40.2/48.7 ms`, maxBL `60.3 KB`.
+  - `youtube`: `50.8 → 51.3 uFPS`, maxBL `3.7 MB → 20.6 KB`, glass `36.8/53.4 → 46.1/55.5 ms` (+9.3 ms p50 partly from Stage 4 `cap->encStart 8.9 ms` COPY-detect overhead and absence of fast dual-emit `r` samples).
+  - Remaining pacing issue: `regionSettleTick` (`Session.swift:2748`) fires 534 times in `fullvideo` and 386 times in `youtube` during active playback, consuming `maxUnackedSingle` pacing slots (234 / 207 `tabletBehind` skips, capping uFPS at ~51–52 vs 59 regions-off).
+- Verdict: **KEPT** (V1A-3 checkerboard fixed; mid-video settle pacing + COPY-detect overhead tracked OPEN).
+- Commit/branch: `night-0607` (validation on `c2b4559`).
+- Why: frame coherence is restored on USB; remaining uFPS gap vs regions-off is caused by `regionSettleTick` competing for pacing slots during active video.
+
+### 2026-12-06: Windows perf round 2 (Neon, `windows-perf2`)
+- Scope: 2400×1600 as 2×2 tiles plus lossless stills, `tools/probe.py`, RTX 2070 SUPER. Branch
+  `windows-perf2`: 6 commits on `56255e4`, then review fixes `2f0754d`.
+- Base → final, 120 Hz: scroll `set.encode` 5.9/7.5 → 3.9/4.7 ms (CPU 32.9% → 11.8%); drag
+  `kr` 24.1 → 4.7 ms (CPU 37.5% → 13.2%); `still.read` 5.8–7.7 → 0.6–1.4 ms. Every workload is under
+  5 ms `set.encode` p95.
+- Glass-to-glass on the tablet: not measured yet. **OPEN** for the device loop.
+
+### 2026-12-06: per-app NVIDIA DRS "Prefer Maximum Performance" (Windows OS tuning)
+- Hypothesis: the GPU idles at P5 while streaming a low-3D desktop and NVENC slows with it.
+- Method: DRS profile "Sidetab Engine" (`sidetab-engine.exe`, `PREFERRED_PSTATE_ID 0x1057EB71 → 1`)
+  set through `nvapi64.dll`, no elevation.
+- Numbers (60 Hz, `daedc54`, P5 615 MHz → P0 1485 MHz): scroll `set.encode` 5.95/6.50 →
+  3.85/4.55 ms; drag 5.40/9.15 → 2.20/3.50 ms; video 6.50/7.80 → 3.50/3.75 ms. Idle 17.04 W →
+  16.93–17.14 W 8 s after disconnect.
+- Verdict: **KEPT** (OS setting; the installer should set it).
+- Commit/branch: OS tuning, `sidetab-notes/windows-os-tuning.md`.
+- Why: largest steady-state win of the round, with no idle power cost.
+
+### 2026-12-06: Windows CPU power plan A/B and OS sub-settings
+- Method: 60 Hz scroll/drag/video under `Hexframe Quiet`, `High performance`, and Quiet with USB
+  selective suspend 0, PCIe ASPM 0 and Game Mode off.
+- Numbers: `set.encode` 5.2–6.5 ms on all three plans (GPU still at P5); ASPM 0 cut the scroll max
+  spike 24.3 → 9.7 ms.
+- Verdict: **KEPT** for the sub-settings (USB SS 0, ASPM 0, Game Mode off); the plan stays with
+  `pc-tune`. HAGS was already off; `HighResTimer` holds 1 ms while streaming.
+- Pending, not run: `windows-os-tuning-elevated.ps1` (I219-V EEE/ULP/interrupt moderation off, DWM
+  MPO off; needs a reboot; has `-Revert`). The user decides.
+
+### 2026-12-06: direct NVENC SDK encoder (`nvEncodeAPI64.dll`, P1 ULL, ARGB input)
+- Hypothesis: skipping the MFT and the BGRA→NV12 VideoProcessor pass (1.0–1.3 ms VP + 2.6–3.5 ms
+  MFT per tile) cuts encode and keyframe time.
+- Method: `windows/src/win/nvenc.rs` + `docs/windows-nvenc.md`: runtime-loaded DLL, NVENC API
+  v11.1 with hand-written struct offsets (no SDK headers vendored), P1 + ULTRA_LOW_LATENCY, CBR with
+  a 1-frame VBV, BT.709 VUI, `CopySubresourceRegion` into two pre-registered ARGB textures. It falls
+  back to the MFT when the adapter is not NVIDIA (AMD, Intel), the DLL is missing, or the session
+  fails to open. Pixel parity vs the MFT path: mean_abs 0.15, p95 0.
+- Numbers (`ff74269` MFT → `f15d50a`, before DRS): 120 Hz scroll `set.encode` 5.20/6.65 →
+  4.85/6.05 ms, `kr` 5.6 → 4.0 ms; 120 Hz drag `kr` 16.9 → 5.2 ms, CPU 27.9% → 13.2%; 60 Hz drag
+  `set.key` 11.1 → 3.9 ms.
+- Verdict: **KEPT**.
+- Commit/branch: `f15d50a` on `windows-perf2`. Review fixes in `2f0754d`: System32-only DLL load,
+  a bounds check on CPU-frame upload, and a boxed still readback.
+- Why: keyframes are 3–4× faster and engine CPU is halved.
+
+### 2026-12-06: CAVLC entropy coding in direct NVENC
+- Method: `entropyCodingMode = CAVLC` in `nvenc.rs`.
+- Numbers (60 Hz, matched P5 615 MHz, 26 Mb/s): video `set.encode` 7.55/8.00 → 6.60/7.35 ms;
+  scroll 6.55/7.35 → 6.15/6.70 ms.
+- Verdict: **KEPT** (`daedc54`). Bitrate headroom at 12.5 Mb/s per tile absorbs CAVLC's cost.
+
+### 2026-12-06: one TCP `write_all` per set (Windows)
+- Method: seal `DIRTY` + `TILE`/`FRAME` into one reusable buffer, then one `write_all`
+  (`windows/src/server.rs`).
+- Numbers: `send.write` p95 0.95 → 0.35 ms (60 Hz); 0.20/0.40 → 0.10/0.30 ms (120 Hz).
+- Verdict: **KEPT** (`5bcd617`).
+
+### 2026-12-06: sub-region readback and shared-handle cache for Windows stills
+- Method: copy only the dirty bounding box into a cached staging texture; cache opened shared
+  textures per ring slot (`stills.rs`, `win/capture.rs`, `session.rs`).
+- Numbers (`still.read` p50/p95): 60 Hz drag 7.30/7.85 → 1.35/3.10 ms; 120 Hz drag 6.00/8.30 →
+  0.65/2.05 ms; notepad 7.5–7.7 → 0.60 ms.
+- Verdict: **KEPT** (`848d216`).
+
+### 2026-12-06: per-tile D3D11 devices, cached VP input views, 2-slot NV12 ring (MFT path)
+- Method: `windows/src/win/encoder.rs`; this is the fallback for AMD and Intel GPUs or when NVENC
+  sessions run out.
+- Numbers: 120 Hz scroll `set.encode` 5.90/7.45 → 5.20/6.65 ms, CPU 32.9% → 16.3%; 120 Hz drag
+  `kr` 24.1 → 14.3 ms.
+- Verdict: **KEPT** (`ff74269`).
+
+### 2026-12-06: shared D3D11 device across the four direct NVENC sessions
+- Method: one `enc_device` for all four `NvEncH264Encoder`s (not committed).
+- Numbers (60 Hz scroll): `t0.vp` p95 0.00 → 4.35–4.65 ms; `set.encode` 6.15/6.70 → 8.75 ms.
+- Verdict: **REVERTED**. `nvEncEncodePicture` holds the device mutex (see hard facts).
+
+### 2026-12-06: adaptive pacing grace (`arrival_dt < 0.75/fps`, Windows)
+- Method: a tighter pacing grace in `windows/src/session.rs` (not committed).
+- Numbers (120 Hz): scroll `slot` p50 0 → 3.10 ms (`set.e2e` 5.05 → 8.25 ms); drag `slot` p50 0 →
+  2.65 ms.
+- Verdict: **REVERTED**. The 144 Hz primary (6.94 ms) is slower than 0.75/120 (6.25 ms), so frames
+  were held back falsely.
+
+### 2026-12-06: MFT `LowDelayVBR` + CABAC off
+- Numbers: 60 Hz video `set.encode` 6.90 → 5.75 ms on the MFT.
+- Verdict: **REVERTED**: a real win, but direct NVENC superseded it (3.50/3.60 ms).
+
+### 2026-12-06: cross-device `ID3D11Fence` GPU sync and 1-copy capture (Windows)
+- Method: `ctx4.Wait` on the encoder device, and separately `SetEventOnCompletion` on capture (not
+  committed).
+- Numbers: `ctx4.Wait` took `cap.sync` 1.2 → 0 ms but `set.encode` regressed (scroll 5.9 → 8.6,
+  drag 5.4 → 8.0, video 7.4 → 8.8 ms). `SetEventOnCompletion` woke slower (`cap.sync` 1.5–1.9 vs
+  1.2–1.8 ms).
+- Verdict: **DEAD END**: the WDDM cross-device fence stalls NVENC far more than the CPU sync costs.
+
 ### 2026-12-07: Wi-Fi LinkMeter stops treating an app-limited stream as idle (spec 06 R4b)
 - Hypothesis: the meter climbs to its ceiling on Wi-Fi because the only evidence paths are
   waited sends (the kernel buffer absorbs everything, `sampleMbps` stayed null all run) and idle

@@ -221,7 +221,7 @@ def decode_png(data):
         return bytes(out), width, height
     rgb = bytearray(width * height * 3)
     for channel in range(3):
-        rgb[channel::3] = out[channel::3]
+        rgb[channel::3] = out[channel::channels]
     return bytes(rgb), width, height
 
 

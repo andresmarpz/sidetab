@@ -719,7 +719,8 @@ def case_busy(ctx):
 
     time.sleep(1.2)
     started = time.monotonic()
-    run_b = ctx.probe(["--pair-method", "code", "--pair", "accept"],
+    # Wait for the refusal. An unsolicited confirmation can race the Windows socket close.
+    run_b = ctx.probe(["--pair-method", "code", "--pair", "wait"],
                       ctx.probe_dir("busy_b"), background=True, space=False)
     run_b.wait(timeout=15)
     ctx.check_probe(run_b)

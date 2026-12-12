@@ -93,18 +93,25 @@ jobs:
           if grep -E "debuggable" <<<"$manifest" | grep -qE "true|0xffffffff"; then
             echo "::error::dist/sidetab.apk manifest sets android:debuggable"; exit 1
           fi
-          echo "dist/sidetab.apk is not debuggable"
+          grep -Fq "versionName='${GITHUB_REF_NAME#v}'" <<<"$badging"
+          "$bt/zipalign" -c -P 16 4 dist/sidetab.apk
+          "$bt/apksigner" verify --print-certs dist/sidetab.apk > dist/signer.txt
+          grep -Fxq "Signer #1 certificate SHA-256 digest: d7f7a82d52d425d9e6be536097eb39cc15d7bbedc0055724f02c0937a0fed2c5" dist/signer.txt
 
       - name: Build the Mac app
         run: |
           brew install librsvg
           ./scripts/build-mac.sh --no-install
+          test "$(plutil -extract CFBundleShortVersionString raw dist/Sidetab.app/Contents/Info.plist)" = "${GITHUB_REF_NAME#v}"
+          cmp dist/sidetab.apk dist/Sidetab.app/Contents/Resources/sidetab.apk
+          codesign --verify --deep --strict dist/Sidetab.app
 
       - name: Package the artifacts
         run: |
           ditto -c -k --keepParent dist/Sidetab.app dist/Sidetab-macos-arm64.zip
           cp dist/sidetab.apk dist/Sidetab-android.apk
-          ls -lh dist/Sidetab-macos-arm64.zip dist/Sidetab-android.apk
+          cd dist
+          shasum -a 256 Sidetab-macos-arm64.zip Sidetab-android.apk > SHA256SUMS
 
       - name: Write the installation notes
         run: |
@@ -125,6 +132,6 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             dist/Sidetab-macos-arm64.zip \
             dist/Sidetab-android.apk \
+            dist/SHA256SUMS \
             --title "Sidetab $GITHUB_REF_NAME" \
-            --generate-notes \
             --notes-file dist/release-notes.md

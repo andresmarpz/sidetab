@@ -34,6 +34,8 @@ android/regions-rs/target/
 # Signing and local pairing data
 *.keystore
 *.jks
+*.p12
+*.pem
 keystore.properties
 identity.key
 trusted.json

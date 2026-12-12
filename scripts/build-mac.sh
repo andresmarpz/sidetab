@@ -39,6 +39,8 @@ for size in 16 32 128 256 512; do
   rsvg-convert -w $((size * 2)) -h $((size * 2)) "$root/brand/app-icon.svg" -o "$iconset/icon_${size}x${size}@2x.png"
 done
 iconutil -c icns "$iconset" -o "$resources/Sidetab.icns"
+cp "$root/LICENSE" "$resources/LICENSE.txt"
+cp "$root/engine/Sources/CZstd/LICENSE" "$resources/Zstandard.txt"
 cp "$binary" "$macos/sidetab"
 cp "$engine" "$macos/sidetab-engine"
 if [ -f "$dist/sidetab.apk" ]; then

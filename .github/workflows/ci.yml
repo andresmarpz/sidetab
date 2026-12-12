@@ -1,8 +1,9 @@
 name: CI
 
-# Manual only for now: pushes and PRs don't run it (the owner tests on real hardware).
-# Restore push/pull_request triggers when the repo goes public.
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -72,11 +73,13 @@ jobs:
 
       - name: Set up the Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
       - name: Install the SDK packages
         run: |
           yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" > /dev/null
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" > /dev/null
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -93,7 +96,7 @@ jobs:
       - name: Build the region decoder
         working-directory: android/regions-rs
         run: |
-          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
           cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o ../app/src/main/jniLibs build --release
 
       - name: Run the JVM unit tests

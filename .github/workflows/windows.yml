@@ -1,9 +1,14 @@
 name: Windows Engine
 
-# Manual only for now: pushes and PRs don't run it (the owner tests on real hardware).
-# Restore push/pull_request triggers when the repo goes public.
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
+
 jobs:
   build-and-test:
     runs-on: windows-latest
@@ -46,90 +51,6 @@ jobs:
           .venv\Scripts\python.exe -m pip install --upgrade pip
           .venv\Scripts\python.exe -m pip install cryptography pillow
 
-      - name: Loopback e2e via tools/probe.py (v2 handshake, pairing, tiles, stills, standby, tamper)
+      - name: Check protocol v3 pairing against the Windows engine
         run: |
-          $tmp = Join-Path $env:RUNNER_TEMP "sidetab-e2e"
-          $engineData = Join-Path $tmp "engine-data"
-          $probeData = Join-Path $tmp "probe-data"
-          $probeTwoData = Join-Path $tmp "probe-two"
-          $outDir = Join-Path $tmp "out"
-          New-Item -ItemType Directory -Force -Path $engineData, $probeData, $probeTwoData, $outDir | Out-Null
-
-          $engineExe = Join-Path $PWD "windows\target\release\sidetab-engine.exe"
-          $probePy = Join-Path $PWD "tools\probe.py"
-          $python = Join-Path $PWD ".venv\Scripts\python.exe"
-
-          $engineLog = Join-Path $tmp "engine.stderr.log"
-          $proc = Start-Process -FilePath $engineExe `
-            -ArgumentList @("--fake-source", "--no-bonjour", "--port", "7879", "--data-dir", $engineData) `
-            -RedirectStandardError $engineLog `
-            -PassThru -NoNewWindow
-
-          try {
-            # Wait for TCP port 7879 to listen
-            $ready = $false
-            for ($i = 0; $i -lt 50; $i++) {
-              try {
-                $client = New-Object System.Net.Sockets.TcpClient
-                $client.Connect("127.0.0.1", 7879)
-                $client.Close()
-                $ready = $true
-                break
-              } catch {
-                Start-Sleep -Milliseconds 100
-              }
-            }
-            if (-not $ready) {
-              throw "sidetab-engine.exe did not bind port 7879 within 5s"
-            }
-
-            Write-Host "=== 1. USB auto-pair + 2x2 tiled 2400x1600 + lossless stills + KEYFRAME_REQUEST ==="
-            & $python $probePy `
-              --host 127.0.0.1 --port 7879 `
-              --data-dir $probeData --pair auto `
-              --size 2400x1600 --stills --seconds 4 `
-              --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60,"tilesX":2,"tilesY":2}]' `
-              --keyframe-request-at 1.5 `
-              --out (Join-Path $outDir "tiled.h264") `
-              --png (Join-Path $outDir "tiled.png")
-            if ($LASTEXITCODE -ne 0) { throw "probe.py tiled+stills failed ($LASTEXITCODE)" }
-
-            Write-Host "=== 2. Reconnect as known device (untiled stream) ==="
-            & $python $probePy `
-              --host 127.0.0.1 --port 7879 `
-              --data-dir $probeData --pair none `
-              --size 1280x800 --seconds 3 `
-              --out (Join-Path $outDir "untiled.h264") `
-              --png (Join-Path $outDir "untiled.png")
-            if ($LASTEXITCODE -ne 0) { throw "probe.py known-device reconnect failed ($LASTEXITCODE)" }
-
-            Write-Host "=== 3. Standby then ACTIVATE ==="
-            & $python $probePy `
-              --host 127.0.0.1 --port 7879 `
-              --data-dir $probeData --pair auto `
-              --size 1280x800 --activate-after 1 --seconds 3 `
-              --out (Join-Path $outDir "activate.h264") `
-              --png (Join-Path $outDir "activate.png")
-            if ($LASTEXITCODE -ne 0) { throw "probe.py activate-after failed ($LASTEXITCODE)" }
-
-            Write-Host "=== 4. Two-client handoff (DEACTIVATED) ==="
-            & $python $probePy `
-              --host 127.0.0.1 --port 7879 `
-              --data-dir $probeTwoData --pair auto `
-              --size 1280x800 --two-clients
-            if ($LASTEXITCODE -ne 0) { throw "probe.py two-clients failed ($LASTEXITCODE)" }
-
-            Write-Host "=== 5. Tampered ciphertext (immediate close without BYE) ==="
-            & $python $probePy `
-              --host 127.0.0.1 --port 7879 `
-              --data-dir $probeData --tamper
-            if ($LASTEXITCODE -ne 0) { throw "probe.py tamper check failed ($LASTEXITCODE)" }
-          } finally {
-            if (-not $proc.HasExited) {
-              Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-            }
-            if (Test-Path $engineLog) {
-              Write-Host "=== Engine stderr ==="
-              Get-Content $engineLog -Tail 80
-            }
-          }
+          .venv\Scripts\python.exe tools/interop_v3.py --windows --engine windows/target/release/sidetab-engine.exe

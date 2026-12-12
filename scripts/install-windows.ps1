@@ -151,7 +151,7 @@ $lnk.Save()
 # --- 4. uninstall entry (Settings > Apps) ----------------------------------------------------
 if (-not $NoUninstallEntry) {
     $version = (Get-Item $InstalledApp).VersionInfo.ProductVersion
-    if (-not $version) { $version = '0.1.0' }
+    if (-not $version) { $version = '0.2.0' }
     $sizeKb = [int]((Get-ChildItem $InstallDir -File | Measure-Object -Sum Length).Sum / 1KB)
     $uninstallCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$InstallDir\uninstall.ps1`""
     New-Item -Path $UninstallKey -Force | Out-Null

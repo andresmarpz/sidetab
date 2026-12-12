@@ -11,14 +11,6 @@ use super::layout::hairline;
 /// The titlebar band the traffic lights sit in; the window draws it itself.
 pub const HEADER: f32 = 44.0;
 
-/// The app mark, for screens that show it outside the titlebar.
-#[allow(dead_code)]
-pub static LOGO: Icon = Icon {
-    name: "sidetab-logo",
-    view: 16.0,
-    body: r#"<rect x="3.5" y="1.5" width="9" height="13" rx="1.75" stroke="currentColor" stroke-width="1.25" fill="none"/><path d="M6.5 12H9.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#,
-};
-
 /// The settings cog. The kit's settings glyph is a hexagonal nut, so the app draws its own.
 pub static COG: Icon = Icon {
     name: "sidetab-cog",

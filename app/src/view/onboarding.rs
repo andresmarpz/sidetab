@@ -19,7 +19,6 @@ use super::layout::{card, hairline, switch_kit};
 
 const CONTENT_WIDTH: f32 = 440.0;
 const QR_SIZE: f32 = 144.0;
-const PLAY_STORE_URL: &str = "https://play.google.com/store/apps/details?id=com.andresmarpz.sidetab";
 const DRIVER_URL: &str = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases";
 
 const SCREEN_RECORDING: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
@@ -411,7 +410,7 @@ fn get_app(k: &Kit) -> El {
                     .padding(20.0)
                     .gap(24.0)
                     .center_y()
-                    .child(play_store_code(k))
+                    .child(download_code(k))
                     .child(
                         col()
                             .gap(6.0)
@@ -426,8 +425,8 @@ fn get_app(k: &Kit) -> El {
                                     .w_full(),
                             )
                             .child(
-                                text("Or search “Sidetab” in Google Play.")
-                                    .key("get-app-search")
+                                text("Open the downloaded APK to install Sidetab.")
+                                    .key("get-app-install")
                                     .font(k.ty.ui)
                                     .color(k.c.text_muted)
                                     .wrap()
@@ -439,13 +438,13 @@ fn get_app(k: &Kit) -> El {
     page(k, "onboarding-get-app", Step::GetApp.dot(), 40.0, body, advance("Continue", k, Step::Connect))
 }
 
-/// The Play Store link as a crisp QR code, encoded once per UI thread.
-fn play_store_code(k: &Kit) -> El {
+/// The tablet installer link as a crisp QR code, encoded once per UI thread.
+fn download_code(k: &Kit) -> El {
     thread_local! {
         static IMAGE: OnceCell<Option<QrImage>> = const { OnceCell::new() };
     }
-    IMAGE.with(|image| match image.get_or_init(|| QrImage::encode(PLAY_STORE_URL).ok()) {
-        Some(image) => qr_image(image, "onboarding-qr-code", "Google Play link QR code"),
+    IMAGE.with(|image| match image.get_or_init(|| QrImage::encode(super::TABLET_APP_URL).ok()) {
+        Some(image) => qr_image(image, "onboarding-qr-code", "Android APK download QR code"),
         None => qr_slot(k, "No QR code.", k.c.text_muted),
     })
 }
@@ -742,11 +741,11 @@ mod tests {
     }
 
     #[test]
-    fn the_get_app_step_shows_the_play_store_code() {
+    fn the_get_app_step_shows_the_download_code() {
         let rt = runtime(Step::GetApp, |_| {});
-        assert!(rt.find("onboarding-qr-code").is_some(), "the Play Store QR code is drawn");
+        assert!(rt.find("onboarding-qr-code").is_some(), "the APK QR code is drawn");
         assert_eq!(text_of(&rt, "get-app-scan"), "Scan with the tablet's camera");
-        assert_eq!(text_of(&rt, "get-app-search"), "Or search “Sidetab” in Google Play.");
+        assert_eq!(text_of(&rt, "get-app-install"), "Open the downloaded APK to install Sidetab.");
     }
 
     #[test]

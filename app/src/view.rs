@@ -19,6 +19,8 @@ use crate::nav::Page;
 use crate::state::State;
 use layout::{PAGE_GUTTER, PAGE_MAX_WIDTH, SCROLL_FADE};
 
+const TABLET_APP_URL: &str = "https://github.com/andresmarpz/sidetab/releases/latest/download/Sidetab-android.apk";
+
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = Kit::neutral(cx.system_dark());
     let mut layer = Vec::new();

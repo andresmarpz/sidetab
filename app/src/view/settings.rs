@@ -10,8 +10,6 @@ use crate::state::{EngineState, State, Tablet};
 
 use super::layout::{card, hairline, section, setting_row, switch_kit, toggle_row};
 
-/// Where the tablet app comes from when this build carries no APK to install.
-const TABLET_APP_URL: &str = "https://play.google.com/store/apps/details?id=com.andresmarpz.sidetab";
 const ROW_HEIGHT: f32 = 60.0;
 
 pub fn display_section(s: &State, k: &Kit) -> El {
@@ -146,7 +144,7 @@ fn tablet_app_row(s: &State, k: &Kit) -> El {
     let read_only = Button::new("Get the app…")
         .variant(ButtonVariant::Neutral)
         .control_size(ControlSize::Large)
-        .on_press(|_: &mut State| crate::state::open_url(TABLET_APP_URL))
+        .on_press(|_: &mut State| crate::state::open_url(super::TABLET_APP_URL))
         .build(k)
         .key("get-tablet-app");
     let install = |label: &str| {

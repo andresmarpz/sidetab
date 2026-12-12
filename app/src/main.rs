@@ -78,6 +78,7 @@ fn tablet(id: &str, name: &str, last_seen: Option<&str>) -> PairedTablet {
 const SAMPLE_QR_URI: &str = "sidetab://pair?v=1&id=0123456789abcdef0123456789abcdef&n=Ada%27s%20MacBook%20Pro&a=192.168.1.42&p=7878&t=AAECAwQFBgcICQoLDA0ODw";
 
 const SCENES: &[(&str, fn(&mut State))] = &[
+    ("get-app", |s| s.onboarding = Some(nav::Step::GetApp)),
     ("connected-usb", |_| {}),
     ("connected-wifi", |s| {
         if let Some(client) = &mut s.client {

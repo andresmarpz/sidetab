@@ -11,7 +11,7 @@ own branch with its own acceptance.
 | [03 120 Hz display, adaptive capture](03-virtual-display-120hz.md) | One stage behind `highRefresh` | Bench §7 before the default turns on; depends on 01 |
 | [04 Region COPY](04-region-copy.md) | 01's stage 1C: scroll and move detection | Bench §10 on USB and Wi-Fi |
 | [05 Link budget](05-link-budget.md) | One stage: link meter, region token bucket, chunked settle, progressive refresh on Wi-Fi, video bitrate from the link | Bench §9 on Wi-Fi; USB unchanged |
-| [06 night-0607 fixes](06-night-fixes.md) | R1–R5 regression fixes from Neon's `night-0607` validation, one branch each; defaults for the next build | Per-section acceptance on USB (and Wi-Fi for R4) |
+| [06 Regression analysis](06-night-fixes.md) | Capture, region copies, Wi-Fi and presentation | [Device results](../research-log.md) |
 
 Rules for every stage:
 

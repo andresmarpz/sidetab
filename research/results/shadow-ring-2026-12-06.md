@@ -1,10 +1,10 @@
 # Shadow ring and crisp/blurry jitter (2026-12-06)
 
-Evidence: `~/dev/sidetab-notes/bench/shadow-ring-2026-12-06/` (screencaps, user video), tablet
+Evidence: screencaps, video, tablet
 logcat (read-only), Mac flight logs `~/Library/Logs/Sidetab/flight/` (19:36–20:31, the last
 regions session with telemetry). No input, installs, restarts or setting changes.
 
-## Research-log entry (append to `regions:docs/research-log.md`, newest first)
+## Findings
 
 ### 2026-12-06: shadow ring = shadowless PNG stills; jitter = legacy settle + sticky latch
 - Hypothesis: the ring of 64 px blocks around a window outline (tablet shows bare wallpaper

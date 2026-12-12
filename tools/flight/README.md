@@ -24,7 +24,7 @@ tools/flight/flight summary --last 5m
 tools/flight/flight summary --from 11:44 --to 11:54
 tools/flight/flight summary --around 11:52:30 --window 30s
 tools/flight/flight summary --mark "scroll test"
-tools/flight/flight summary --file ~/dev/sidetab-notes/flight/live-1144.jsonl
+tools/flight/flight summary --file ~/Library/Logs/Sidetab/flight/flight-1144.jsonl
 ```
 
 The default range is the last 10 minutes of recorded data. `--file` takes a path or glob and can

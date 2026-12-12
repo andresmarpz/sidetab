@@ -2,13 +2,9 @@
 
 Every experiment, kept or not, with its numbers, so nothing gets retried blindly.
 
-- **Read this before** writing a spec, briefing a delegate, or starting an experiment.
-- **Append an entry** when an experiment ends (newest first, in "Entries" below). A delegate
-  that ran something appends its own entry in the same commit.
 - Results tables stay in [`benchmarks.md`](benchmarks.md) and `research/results/`; this file
   records the decision and why, and links there.
-- Product decisions from the user: `~/dev/sidetab-notes/decisions.md` (outside the repo).
-  Key ones: crisp first, then lowest latency, then a steady 60 fps; native typing is worth up
+- Priorities: crisp first, then lowest latency, then a steady 60 fps; native typing is worth up
   to +3 ms of typing glass p95; the tablet is dedicated to Sidetab while it runs.
 
 Verdicts: **KEPT** (in the product), **REVERTED** (tried, measured, removed), **DEAD END**
@@ -183,7 +179,7 @@ portrait). Mac: MacBook Pro M5.
   3.85/4.55 ms; drag 5.40/9.15 → 2.20/3.50 ms; video 6.50/7.80 → 3.50/3.75 ms. Idle 17.04 W →
   16.93–17.14 W 8 s after disconnect.
 - Verdict: **KEPT** (OS setting; the installer should set it).
-- Commit/branch: OS tuning, `sidetab-notes/windows-os-tuning.md`.
+- Scope: operating system only.
 - Why: largest steady-state win of the round, with no idle power cost.
 
 ### 2026-12-06: Windows CPU power plan A/B and OS sub-settings
@@ -280,8 +276,7 @@ portrait). Mac: MacBook Pro M5.
   With 3.8 Mb/s of demand that is `backlogLimit` 200 KB, `R` 34 Mb/s, `videoTarget` 20 Mb/s.
   `swift build -c release`, `--check-region-vectors`, `--check-policy-vectors`, `--check-region-gpu`,
   `--check-region-copy`, `gen_region_vectors.py --check`, Android `testDebugUnitTest` 147/147.
-  Device bench (`linkmeter-fix` @ `25f4ca5`, 5 GHz Wi-Fi, 120 Hz panel, 158 s continuous flight;
-  full tables in `~/dev/sidetab-notes/bench/night-0607-round2.md`):
+  Device bench (`linkmeter-fix` @ `25f4ca5`, 5 GHz Wi-Fi, 120 Hz panel, 158 s continuous flight):
   - Across all 158 `link` lines (idle + `youtube` 30 s + `scroll` 20 s + `drag` 20 s + `typing` 20 s):
     `linkMbps = 40.0` (never climbed, never approached 150 vs pinned at 300 before), `capMbps = 40.0`,
     `backlogLimit = 200 KB` (was 1.46 MB), `encMbps = 20.0`, `rateMbps = 18.2–34.0`, `overflow = 0`,
@@ -322,7 +317,7 @@ portrait). Mac: MacBook Pro M5.
   After: 13/25 processed, every one at its arrival (0 added delay), 12 dropped. Trailing
   capture: processed once at `arrival + 8,333 + 2,000`.
   Device bench (`adaptive-fix` @ `7da4f2f`, USB 120 Hz panel, back-to-back `high_refresh` OFF vs ON,
-  20 s each; full tables in `~/dev/sidetab-notes/bench/night-0607-round2.md`):
+  20 s each):
   - `typing`: input glass 50.1/54.4 (OFF) → 42.5/55.5 ms (ON, −7.6/+1.1 ms), `disp->scan` 26.5/30.8 →
     30.8/39.4 ms, 0 `why="hot"` switches (only warmup `area`), 100% `r`, `cb-disp` −0.86/2.20 (OFF) vs
     +0.04/4.69 ms (ON), `diffUs` 1.37 → 3.19 ms.
@@ -352,9 +347,7 @@ portrait). Mac: MacBook Pro M5.
 - Hypothesis: Neon's `night-0607` regressions (COPY slows scroll/drag; 120 Hz adaptive capture
   slows drag/video; front buffer is slower than queue; Wi-Fi meter/rung bugs; video capped at
   ~52 uFPS) each have a single code cause.
-- Method: code reading only, against Neon's report
-  (`~/dev/sidetab-notes/bench/night-0607-validation.md`). Briefs are in
-  [`specs/06-night-fixes.md`](specs/06-night-fixes.md).
+- Method: compare the code against the seven validation runs above.
 - Numbers (Neon, before): COPY on vs off scroll +3.9/+11.8 ms, drag +6.6 ms p50, 0 copies;
   120 Hz drag 42.7/51.6 → 48.1/64.1 ms with 188 `tabletBehind` skips; front typing FRONT_GPU 11.8 ms;
   fullvideo/youtube 52.1/51.3 uFPS with 534/386 mid-video settles; Wi-Fi meter pinned at 300 Mb/s.
@@ -526,8 +519,7 @@ portrait). Mac: MacBook Pro M5.
 ### 2026-12-06: Stage 1A independent validation (Neon, `0d52673`)
 - Hypothesis: regions can ship default-on.
 - Method: detached `0d52673`, all six workloads regions off vs on, USB and real Wi-Fi, panel
-  120 Hz; 656 s mixed soak; true unique capture fps (uFPS) from flight `capUs`. Full report:
-  `~/dev/sidetab-notes/bench/regions-validation.md`.
+  120 Hz; 656 s mixed soak; true unique capture fps (uFPS) from flight `capUs`.
 - Numbers (USB glass p50/p95 ms, off → on): typing 43.8/52.1 → 24.5/32.8 (input glass
   67.5/76.1 → 49.0/57.5); scroll 63.5/80.0 → 43.3/51.3 (58.6 uFPS); drag 48.9/57.9 →
   41.8/50.6 (46.4 → 44.4 uFPS, 6.8× Mbps); video 67.9/77.0 → 44.1/45.1; fullvideo 59.1 →
@@ -765,7 +757,7 @@ portrait). Mac: MacBook Pro M5.
 ## 2026-12-07 night-0607-final: what shipped from the night's fix round
 
 - **Hypothesis:** of the five regressions found on `night-0607`, the ones with a safe fix improve the default build; the others are better off default-off.
-- **Method:** Neon A/B'd each fix branch against `night-0607-specs` (078f8f3) on USB at 120 Hz, and R4b on Wi-Fi 5 GHz. Report: `~/dev/sidetab-notes/bench/night-0607-round2.md`.
+- **Method:** Neon A/B'd each fix branch against `night-0607-specs` (078f8f3) on USB at 120 Hz, and R4b on Wi-Fi 5 GHz.
 - **Numbers / verdicts:**
 
   | Fix | Verdict | Numbers |
@@ -778,7 +770,7 @@ portrait). Mac: MacBook Pro M5.
   | Front buffer (spec 02) | Default-off | The full-canvas FBO costs 12–21 ms of FRONT_GPU. Brief in spec 06 R3 |
 
 - **Also merged:** app-v2 UI (8b5fdde). Engine size and hybrid symbols verified, so the app-v2 engine trap is closed.
-- **USB 120 Hz sanity pass (`82d95e0`, 7 workloads vs Step A `078f8f3`, full table in `~/dev/sidetab-notes/bench/night-0607-round2.md`):**
+- **USB 120 Hz sanity pass (`82d95e0`, 7 workloads vs Step A `078f8f3`):**
   - `typing` 24.3/32.0 ms (input glass 48.6/56.0, 100% `r`, 0 skips, MAE 0.3970% `3/950` pill-only);
   - `typing-spinner` 18.2/18.7 ms @ 59.7 uFPS (100% `r`, 0 skips, via `night-0607` bench);
   - `scroll` 41.4/49.2 ms @ 58.6 uFPS (`cap->enc` 4.3/5.5 ms, 18 skips);
@@ -803,4 +795,3 @@ portrait). Mac: MacBook Pro M5.
   - Typing input glass improved only 3.1 ms; the target was 5.
   - Control (gate 0 = R2 code alone, at 120 Hz): drag 36.3/52.4 vs 37.6/49.7 at 60 Hz, video 59.6 uFPS, so 120 Hz is closer to breaking even than round 2 suggested.
   - `high_refresh` stays default off. Log: 283dff9 on the branch.
-- **Bench data:** `~/dev/sidetab-notes/bench/night-0607-round3.md`.

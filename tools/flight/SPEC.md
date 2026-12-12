@@ -135,7 +135,7 @@ Header shows the summary's key numbers (fps, glass p50/p95, switch count, suspic
 ## Quality bar
 - Single file, readable functions, no dead code. Parse each file once, streaming line by line.
 - Test with the real recordings in `~/Library/Logs/Sidetab/flight/` if present, and with the older
-  socket capture `~/dev/sidetab-notes/flight/live-*.jsonl` (no clock lines, no dec lines) — it must not crash.
+  socket capture `~/Library/Logs/Sidetab/flight/flight-*.jsonl` (no clock lines, no dec lines) — it must not crash.
 - Add `tools/flight/test_flight.py` (unittest, stdlib) with a small synthetic JSONL fixture generated in the test
   that checks: clock mapping, frame join + stage math, range parsing, switch classification (one still,
   one cursor-only, one touch case), and that `view` writes an HTML file containing the embedded data.

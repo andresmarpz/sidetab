@@ -7,7 +7,7 @@ There are two protocols:
 
 **Wire protocol v3** adds pairing (numeric comparison with commit-reveal, one-click USB, QR code), encryption, several computers per tablet and the Windows host. There is no fallback to older versions: HELLO and CONFIG carry `"protocol":3`, and a peer that speaks another version is told to update (`pairing.md` §2.6). Read `pairing.md` together with this file: where they disagree, `pairing.md` wins. The Windows engine (`windows/`, see `windows.md`) speaks exactly the same protocols as the Mac engine.
 
-Both sides MUST follow this file exactly. If something is unclear, choose the simplest option and write it down in your final report.
+The framing below describes application messages after the [v3 handshake](pairing.md).
 
 ---
 

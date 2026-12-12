@@ -2,13 +2,7 @@
 
 ## Supported versions
 
-Sidetab is pre-1.0. Security fixes land on `main` and in the latest 0.1.x build. Older builds are
-not supported.
-
-| Version | Supported |
-| --- | --- |
-| `main` / 0.1.x | Yes |
-| Older | No |
+Security fixes go to `main` and the latest release. Update both devices together.
 
 ## Reporting a vulnerability
 
@@ -32,27 +26,16 @@ project, there is no formal SLA or bounty.
 
 ## What the current protocol does and does not protect
 
-The 0.1.0 code speaks **wire protocol v1** over TCP port 7878:
+Sidetab 0.2.0 uses [wire protocol v3](docs/pairing.md) over TCP port 7878.
+The computer and tablet pair by comparing six digits, scanning a short-lived QR code,
+or approving a USB connection on the computer. Only approve devices you recognize.
 
-- Over USB, the traffic goes through an `adb reverse` tunnel on loopback.
-- Over Wi-Fi, the Mac listens on all interfaces and advertises `_sidetab._tcp` with Bonjour.
-- **There is no pairing, authentication or encryption yet.** Anyone who can reach port 7878 can
-  connect while a session is active, receive the screen and inject pointer input. Treat the
-  network as trusted, or use USB.
+After the initial key exchange, Sidetab protects screen data and input with AES-256-GCM.
+Discovery and the initial handshake still expose metadata, including device names and
+public identifiers. USB uses an `adb reverse` tunnel. Plugging in a cable does not
+disable the network listener.
 
-Wire protocol v3, designed in [docs/pairing.md](docs/pairing.md), adds:
-
-- long-term P-256 identities and three ways to pair: a 6-digit numeric comparison protected by
-  commit-reveal, one click in the desktop app over USB, or a short-lived single-use QR code;
-- key confirmation before the tablet records anything, and a rate limit on handshakes from
-  unknown devices;
-- AES-256-GCM frames with per-direction keys derived from an ephemeral ECDH handshake;
-- trust lists (`trusted.json` on the host, app-private storage on the tablet);
-- standby connections to several paired computers.
-
-It is being implemented on `main`. Until a release ships it and the README says so, assume a
-download or a build behaves like 0.1.0: unencrypted and unauthenticated. When v3 ships, this
-file and the README will be updated.
+Earlier protocols are incompatible. Update both ends before pairing.
 
 ## Operational guidance
 
@@ -63,13 +46,12 @@ file and the README will be updated.
   permissions: grant them only to a build you trust, and revoke them when you stop using it.
 - The app is ad-hoc signed, not notarized. Verify the source and build it yourself if that
   matters to you.
-- On Android, the app keeps its data in app-private storage. The 0.1.0 app does not store
-  long-term keys because pairing is not implemented; the v3 work adds an identity and the
-  paired-host list there.
+- Keep the computer's `identity.key` and `trusted.json` private. Android wraps its
+  identity key with Android Keystore and stores paired hosts in app-private storage.
 
 ## Scope
 
-In scope: the macOS engine, the desktop app, the Android app, the wire and control protocols, the
+In scope: the macOS and Windows engines, the desktop app, the Android app, the wire and control protocols, the
 build and release scripts, and the test tools in `tools/`.
 
 Out of scope: vulnerabilities in macOS, Android, third-party libraries, or a user's network and

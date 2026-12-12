@@ -27,7 +27,7 @@ Test vectors for every value in this file are in `test-vectors/pairing-v3.json`,
     - macOS: `~/Library/Application Support/Sidetab`
     - Windows: `%APPDATA%\Sidetab`
     - Files are written atomically (write a temp file, then rename) and readable only by the user: mode 0600 on macOS, the default per-user ACL under `%APPDATA%` on Windows.
-  - The Android app keeps its key pair and its list of paired hosts in app-private storage (`Context.getFilesDir()` / SharedPreferences, `MODE_PRIVATE`).
+  - The Android app wraps its private key with Android Keystore and keeps the wrapped key and paired hosts in app-private storage (`Context.getFilesDir()` / SharedPreferences, `MODE_PRIVATE`).
 - **`trusted.json`** (host side): `{"clients":[{"id":"…","name":"TCL TAB A1 Plus","publicKey":"<base64>","pairedAt":"2026-12-05T18:00:00Z","lastSeen":"…"}]}`.
 - **Android paired hosts:** `{id, name, os, publicKey, lastAddress, lastPort, pairedAt, lastSeen}` per host, plus the list of manually added addresses (§5).
 

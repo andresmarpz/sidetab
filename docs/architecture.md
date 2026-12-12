@@ -1,7 +1,7 @@
 # Sidetab architecture
 
-Sidetab turns an Android tablet into a real extended display for a Mac (and, later, a Windows
-PC). macOS sees a real monitor: you arrange it in System Settings → Displays, windows move onto
+Sidetab turns an Android tablet into a real extended display for a Mac or Windows PC.
+macOS sees a real monitor: you arrange it in System Settings → Displays, windows move onto
 it, and the pointer crosses the screen edge naturally. The tablet shows that monitor's picture
 with low latency and sends touches back.
 
@@ -18,19 +18,12 @@ design lives in [pairing.md](pairing.md); the Windows host design lives in [wind
 | Lossless stills | Implemented |
 | Hybrid motion stream (dynamic resolution) | Implemented on Mac, Windows and Android; on by default ("Lower resolution during motion") |
 | Control panel | Implemented |
-| Wire protocol v3: commit-reveal pairing, one-click USB, QR, encryption, multi-computer switching | Designed ([pairing.md](pairing.md)); replaces the v2 code in the engines, desktop app and tablet |
-| Windows host (`windows/`) | In progress (crate scaffold; design in [windows.md](windows.md)) |
+| Wire protocol v3: commit-reveal pairing, one-click USB, QR, encryption, multi-computer switching | Implemented ([pairing.md](pairing.md)) |
+| Windows host (`windows/`) | Experimental. See [Windows testing](../windows/TESTING.md). |
 
-The 0.1.0 version speaks wire protocol **v1**: no handshake, no trust store, no encryption.
-`main` starts the engine in **v2** mode: the engine loads or creates its P-256 identity,
-keeps `trusted.json`, requires CLIENT_HELLO/HOST_HELLO, encrypts every later frame with
-AES-256-GCM, handles pairing and keeps standby clients. **v3** replaces v2 with no fallback:
-CLIENT_HELLO commits to a secret nonce that is revealed only inside the encrypted
-PAIR_REQUEST, the host proves its key with an encrypted HOST_CONFIRM before the tablet records
-anything, USB pairing needs one click in the desktop app instead of pairing silently, and a
-short-lived QR code can pair without comparing digits. Until a release announces v3 and the
-tablet side is verified, treat 0.1.0 behavior as what users get; [pairing.md](pairing.md) is
-the contract being implemented.
+The engine loads or creates its P-256 identity and keeps a list of trusted tablets.
+After CLIENT_HELLO and HOST_HELLO, both peers use AES-256-GCM. The host confirms
+its key before the tablet saves the pairing. There is no fallback to older protocols.
 
 ## Overview
 
@@ -313,28 +306,19 @@ Behavior:
     reported once.
 - **Settings** live in `~/Library/Application Support/Sidetab/settings.json`. Every change is
   saved atomically and sent to a running engine as `configure`.
-- **Headless snapshots.** `cargo run -- --snap out.png --scene connected-usb --size 460x412`
+- **Headless snapshots.** `cargo run -- --snap out.png --scene connected-usb --size 520x720`
   renders fake connected state without starting the engine or adb. `--list-scenes` lists the
-  scenes. The checked-in images in `docs/images/` come from this path.
-- **UI details.** "Exact pixels when still" maps to `idleRefresh`, not to lossless stills; the
-  lossless toggle is a separate `configure` field. Size presets map to scale 1.0, 1.25, 1.5 and
-  2.0; position is Remember/Left/Right. Advanced exposes Priority, Frame rate and Quality.
-  A pairing card shows the numeric code with Pair / Don't pair, or, for a USB request, the
-  tablet name and adb model with a single Pair button. A "Pair with QR code" sheet shows a
-  short-lived QR code. A Tablets section shows the
-  computer's own name (renamable, which changes the Bonjour/HOST_HELLO name) and the paired
-  tablets with their connection state, standby/active state and a Forget action. On Windows the
-  same section reports a missing display driver and links to it. These screens depend on the v3
-  control events in [pairing.md](pairing.md) §6.
+  scenes.
+- **UI.** Home shows connection status, paired tablets and display controls. Settings and
+  onboarding share the same pairing flow. For the control events, see [pairing.md](pairing.md) §6.
 
 ## Tablet app (`android/`, Kotlin)
 
 - Application id and namespace `com.andresmarpz.sidetab`. minSdk 26, target/compile SDK 35.
 - AGP 8.7.3, Kotlin 2.0.21, Gradle wrapper 8.11.1, JDK 17.
-- **No AndroidX and no Compose**: framework `Activity`, views and `MediaCodec` only. The Kotlin
-  stdlib is the only dependency.
-- Permissions: `INTERNET`, network/Wi-Fi state, multicast, `NEARBY_WIFI_DEVICES` (never for
-  location), and `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`.
+- AndroidX Activity and CameraX support QR scanning with ZXing. The display uses MediaCodec.
+- Permissions cover networking, multicast discovery, nearby Wi-Fi devices, a wake lock,
+  battery optimization and the optional QR scanner camera.
 - The activity is locked to landscape, immersive, keeps the screen on, handles cutouts and asks
   once for battery-optimization exemption.
 

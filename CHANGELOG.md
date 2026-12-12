@@ -1,28 +1,19 @@
 # Changelog
 
-All notable changes to Sidetab are recorded here. The format follows
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
-[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+## [0.2.0] - 2026-12-12
 
-## [Unreleased]
+The first downloadable release includes the Mac app for Apple silicon and a signed
+Android APK. **Update both devices together.** Older builds cannot connect.
 
-### Added
+- Pair over USB, scan a QR code or compare six digits. Protocol v3 encrypts the
+  display stream and input. See [pairing](docs/pairing.md).
+- Set up your tablet in the new desktop app, adjust the display from Home and
+  check the connection from the menu bar.
+- Send changed regions losslessly and adapt video quality during motion.
+  Wi-Fi now accounts for quiet periods when estimating available bandwidth.
+- Build the experimental [Windows host](docs/windows.md) from source.
 
-- Wire protocol v2: P-256 pairing with a numeric comparison code, AES-256-GCM encrypted
-  frames, trust lists, and standby connections to several computers per tablet
-  ([docs/pairing.md](docs/pairing.md)). The engine and desktop app implement it; the tablet
-  integration is in progress.
-- Windows host work: an initial `windows/` crate and the design for an Indirect Display Driver,
-  DXGI Desktop Duplication and Media Foundation host ([docs/windows.md](docs/windows.md)).
-- Repository hygiene for the public release: README, license, contribution and security guides,
-  issue and pull-request templates, CI and release workflows, and an architecture refresh.
-
-### Changed
-
-- Project metadata, build instructions and public documentation now describe the current
-  tiled-stream and lossless-still implementation.
-
-## [0.1.0] - 2026-12-05
+## 0.1.0 - 2026-12-05
 
 The first working build, developed and tested on macOS 27.2.1 (Apple silicon) with a TCL TAB A1
 Plus (2400×1600, Android).
@@ -63,5 +54,4 @@ Plus (2400×1600, Android).
   and encryption are specified for v2 but are not part of this release. See
   [SECURITY.md](SECURITY.md).
 
-[Unreleased]: https://github.com/andresmarpz/sidetab/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/andresmarpz/sidetab/releases/tag/v0.1.0
+[0.2.0]: https://github.com/andresmarpz/sidetab/releases/tag/v0.2.0

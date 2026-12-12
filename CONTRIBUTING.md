@@ -19,7 +19,8 @@ change.
 | Path | What it is |
 | --- | --- |
 | `engine/` | Swift package. The macOS display, capture, encode, network and input engine. |
-| `app/` | Rust crate. The macOS control panel, built with [Rune](https://github.com/anomalyco/rune). |
+| `app/` | Rust crate. The desktop control panel, built with [Rune](https://github.com/anomalyco/rune). |
+| `windows/` | Experimental Windows engine. See [Windows testing](windows/TESTING.md). |
 | `android/` | Kotlin Android app. Decoder, tiling, stills, lossless regions, touch input. `android/regions-rs/` is its Rust REGION decoder. |
 | `docs/` | Architecture and protocol contracts. |
 | `scripts/` | Build and packaging scripts. |
@@ -27,6 +28,17 @@ change.
 | `dist/` | Build output. Not committed. |
 
 ## Development setup
+
+### Build the Mac app
+
+Install Xcode Command Line Tools, Rust via rustup and `librsvg` (`brew install librsvg`).
+To include the tablet installer, build the Android app first. From the repository root:
+
+```sh
+./scripts/build-mac.sh --no-install
+```
+
+Open `dist/Sidetab.app`. Omit `--no-install` to install it in `~/Applications`.
 
 ### macOS engine (Swift)
 
@@ -65,12 +77,11 @@ cargo fmt --check
 Render the window headlessly, without launching the GUI or needing a tablet:
 
 ```sh
-cargo run -- --snap /tmp/sidetab.png --scene connected-usb --size 460x412
+cargo run -- --snap /tmp/sidetab.png --scene connected-usb --size 520x720
 cargo run -- --list-scenes
 ```
 
-Snapshots are checked in under `docs/images/`. If you change the UI, regenerate the ones the
-README uses.
+Use sample data for snapshots. Check for device names, addresses and pairing codes before sharing.
 
 ### Android app (Kotlin)
 
@@ -93,15 +104,13 @@ simply does not offer lossless regions to the computer.
 
 ```sh
 ./scripts/build-android.sh
-# or
-cd android/regions-rs && cargo test && cargo clippy --all-targets -- -D warnings
-cd android/regions-rs && cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
-    -o ../app/src/main/jniLibs build --release
-cd android && ./gradlew assembleDebug
 ```
 
-The debug APK is `android/app/build/outputs/apk/debug/app-debug.apk`, and the script copies it to
-`dist/sidetab.apk`. JVM unit tests cover logic that does not need Android classes; the REGION
+The script builds and signs a release APK at `dist/sidetab.apk`. It creates a local
+signing key under `~/.config/sidetab/` on first use. Keep it private and back it up.
+A local build cannot update an APK signed with a different key.
+
+JVM unit tests cover logic that does not need Android classes; the REGION
 vectors in `docs/test-vectors/regions-v1.json` are read from the repository root:
 
 ```sh
@@ -113,7 +122,7 @@ Test the rest on a device with the fake host below.
 
 ### Test tools
 
-Both tools are plain Python 3. The probe needs the `cryptography` package for the v2 handshake:
+Both tools are plain Python 3. The probe needs the `cryptography` package for the v3 handshake:
 
 ```sh
 python3 -m venv .venv
@@ -125,14 +134,14 @@ test pattern. Pillow is optional for the probe's still compositing.
 
 #### Probe the engine without a tablet
 
-With the engine running (from the app, or the standalone command above):
+Start the desktop app and approve the probe's pairing request when it appears:
 
 ```sh
 .venv/bin/python tools/probe.py \
   --host 127.0.0.1 --port 7878 --data-dir /tmp/sidetab-probe \
   --size 2400x1600 \
   --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60,"tilesX":2,"tilesY":2}]' \
-  --stills --tap 0.5,0.5
+  --stills
 ```
 
 The probe performs the v2 handshake (auto-pairing over loopback), checks
@@ -143,7 +152,7 @@ tamper-test options. Use `--out` and `--png` to keep the captured H.264 and a de
 #### Test the tablet app without a Mac
 
 ```sh
-python3 tools/fakehost.py --port 7880 --tiles 2x2 --stills
+.venv/bin/python tools/fakehost.py --port 7880 --tiles 2x2 --stills
 adb reverse tcp:7878 tcp:7880
 ```
 

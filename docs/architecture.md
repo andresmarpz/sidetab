@@ -48,23 +48,7 @@ Two protocols connect these processes:
 
 The desktop app is a supervisor and settings UI. It does not carry video.
 
-## Repository layout
-
-```text
-docs/                protocol.md, pairing.md, windows.md and this file
-engine/              Swift package, executable `sidetab-engine`
-app/                 Rust crate `sidetab`, the Rune desktop app (its own Cargo workspace)
-android/             Gradle project, app id `com.andresmarpz.sidetab`
-windows/             Rust crate, the Windows engine (in progress; see windows.md)
-scripts/build-mac.sh builds the engine and app, assembles dist/Sidetab.app (ad-hoc signed)
-scripts/build-android.sh builds the debug apk into dist/sidetab.apk
-tools/probe.py       headless wire-protocol client for testing the engine without a tablet
-tools/fakehost.py    fake host for testing the tablet app without a Mac
-```
-
-`dist/` and all build directories are ignored. The app id embeds the author's personal handle; a
-project-wide rename is possible before a stable release but would change the Android identity
-and the macOS bundle id, so it is treated as a coordinated change.
+See [Repository layout](../CONTRIBUTING.md#repository-layout) for the source directories and build scripts.
 
 ## Engine (`engine/`, Swift, macOS 14+)
 
@@ -378,16 +362,18 @@ Classes:
 
 ## Build and packaging
 
-- `scripts/build-android.sh` sets `JAVA_HOME` (`/opt/homebrew/opt/openjdk@17`) and
-  `ANDROID_HOME` (`~/Library/Android/sdk`), writes `android/local.properties`, runs
-  `./gradlew assembleDebug`, and copies the APK to `dist/sidetab.apk`.
+- `scripts/build-android.sh` builds the Rust region decoder for Android, runs
+  `./gradlew assembleRelease testDebugUnitTest`, then copies the signed APK to
+  `dist/sidetab.apk` and verifies its signature.
 - `scripts/build-mac.sh`:
   1. `swift build -c release` in `engine/`.
   2. `cargo build --release` in `app/`.
   3. Assemble `dist/Sidetab.app/Contents/MacOS/{sidetab,sidetab-engine}`,
      `Contents/Resources/sidetab.apk` if present, and an `Info.plist` with the bundle id,
      `LSMinimumSystemVersion 14.0` and `NSHighResolutionCapable`.
-  4. `codesign --force --deep -s - dist/Sidetab.app` (ad-hoc).
+  4. Sign the engine and then the app with the local signing identity, falling back to
+     ad-hoc signing if the identity is missing.
+  5. Install in `~/Applications` unless `--no-install` was passed.
 - The release workflow builds the same app and APK on a tag, zips the app, and attaches both to a
   GitHub Release with install and Gatekeeper instructions.
 

@@ -3,32 +3,29 @@
 </p>
 
 <p align="center">
-  <strong>Use your Android tablet as a second display for your Mac.</strong><br>
-  Drag windows across screens over Wi-Fi or USB. No account or subscription.
+  <strong>Use your Android tablet as a second Mac display over Wi-Fi or USB.</strong>
 </p>
 
 <p align="center">
   <a href="https://github.com/andresmarpz/sidetab/releases/latest/download/Sidetab-macos-arm64.zip"><strong>Download for Mac</strong></a>
   &nbsp; · &nbsp;
   <a href="https://github.com/andresmarpz/sidetab/releases/latest/download/Sidetab-android.apk"><strong>Download Android APK</strong></a>
-  &nbsp; · &nbsp;
-  <a href="windows/">Windows source</a>
 </p>
 
-## Get connected
+## Set up Sidetab
 
-You’ll need an Apple silicon Mac running macOS 14 or later and an Android 8+ tablet with hardware H.264 decoding.
+You need an Apple silicon Mac with macOS 14 or later and a tablet with Android 8 or later and hardware H.264 decoding.
 
-1. **Mac** — Unzip Sidetab, move it to Applications and open it. Allow **Screen Recording** for video and **Accessibility** for touch, then quit and reopen Sidetab.
-2. **Tablet** — Open the APK, allow installs from that source and launch Sidetab.
-3. **Pair** — Connect both devices to the same Wi-Fi network. Tap **Scan QR code** on the tablet and scan the pairing code on your Mac.
+1. **On your Mac**, unzip Sidetab, move it to Applications and open it. Allow **Screen Recording** for video and **Accessibility** for touch. Quit and reopen Sidetab.
+2. **On your tablet**, scan the download code with the tablet’s camera or use the APK link above. Open the APK, allow installation if prompted and start Sidetab.
+3. **For Wi-Fi**, connect both devices to the same network. Choose **Wi-Fi** on your Mac. On the tablet, tap **Scan QR code** in Sidetab and scan the pairing code on your Mac.
 
 <details>
-<summary>Prefer a USB cable?</summary>
+<summary>Connect over USB instead</summary>
 
-1. Install [Android Platform Tools](https://developer.android.com/tools/releases/platform-tools) on your Mac for `adb`.
+1. Install [Android Platform Tools](https://developer.android.com/tools/releases/platform-tools) on your Mac and choose **USB** in Sidetab.
 2. On the tablet, tap **Build number** seven times under **Settings → About tablet**, then enable **USB debugging** in **Developer options**.
-3. Connect a USB data cable and authorize your Mac on the tablet. When Sidetab asks, approve the tablet on your Mac.
+3. Connect a USB data cable. Authorize your Mac on the tablet, then approve the tablet in Sidetab on your Mac.
 
 </details>
 
@@ -39,21 +36,14 @@ The Mac build is ad-hoc signed and not notarized. After trying to open it, go to
 
 </details>
 
-## Use both screens
+## Arrange your displays
 
-In **System Settings → Displays → Arrange**, drag the tablet to the side where it sits on your desk. Move your pointer across that edge or drag a window onto the tablet.
+On your Mac, go to **System Settings → Displays → Arrange**. Drag the tablet to match its position on your desk, then drag a window across that edge.
 
-You can also use touch. Tap to click, press and hold to right-click, or scroll with two fingers.
+On the tablet, tap to click, press and hold to right-click, or scroll with two fingers.
 
 ## Build from source
 
-See [Contributing](CONTRIBUTING.md) for prerequisites. From the repository root:
-
-```sh
-./scripts/build-android.sh          # dist/sidetab.apk
-./scripts/build-mac.sh --no-install # dist/Sidetab.app
-```
-
-The [Windows host](windows/) is experimental and available as source only. Build it with [scripts/build-windows.ps1](scripts/build-windows.ps1) and follow the [Windows setup checklist](windows/TESTING.md).
+See [Contributing](CONTRIBUTING.md#development-setup) for Mac and Android builds. The [experimental Windows host](windows/TESTING.md) is available as source only.
 
 [How it works](docs/architecture.md) · [Release notes](https://github.com/andresmarpz/sidetab/releases/latest) · [Security](SECURITY.md) · [MIT license](LICENSE)

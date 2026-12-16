@@ -1,14 +1,10 @@
 # Contributing to Sidetab
 
-Thanks for helping. Sidetab is a small project with three moving parts and a wire protocol
-between them, so the most useful contributions are focused, tested, and honest about what they
-change.
-
 ## Before you start
 
 - Read [docs/architecture.md](docs/architecture.md) for how the pieces fit together.
 - Read [docs/protocol.md](docs/protocol.md) before touching anything on the wire. It is a
-  contract between the Mac engine and the Android app.
+  contract between the host engines and the Android app.
 - For a bug, open an issue with the host OS, tablet model, Android version, transport (USB or
   Wi-Fi) and the steps that reproduce it.
 - For a large change, open an issue or a draft pull request first. Small pull requests are much
@@ -24,7 +20,9 @@ change.
 | `android/` | Kotlin Android app. Decoder, tiling, stills, lossless regions, touch input. `android/regions-rs/` is its Rust REGION decoder. |
 | `docs/` | Architecture and protocol contracts. |
 | `scripts/` | Build and packaging scripts. |
-| `tools/` | Python test tools: a wire-protocol probe and a fake host. |
+| `brand/` | Source artwork for the Mac and Windows icons. |
+| `tools/` | Protocol probe, fake host, benchmarks and telemetry tools. |
+| `research/` | Display and codec experiments with [measured results](research/results/). |
 | `dist/` | Build output. Not committed. |
 
 ## Development setup
@@ -45,8 +43,7 @@ Open `dist/Sidetab.app`. Omit `--no-install` to install it in `~/Applications`.
 Requirements: macOS 14+, Xcode Command Line Tools. No Xcode project is needed.
 
 ```sh
-cd engine
-swift build -c release
+swift build -c release --package-path engine
 ```
 
 The executable is `engine/.build/release/sidetab-engine`. To run it without the Rust app:
@@ -144,7 +141,7 @@ Start the desktop app and approve the probe's pairing request when it appears:
   --stills
 ```
 
-The probe performs the v2 handshake (auto-pairing over loopback), checks
+The probe performs the v3 handshake, checks
 CONFIG/FRAME/TILE/STILL/DIRTY against the protocol, answers PINGs, logs touch input, and exits
 non-zero if the stream breaks the contract. `--help` lists pairing, standby, ACTIVATE and
 tamper-test options. Use `--out` and `--png` to keep the captured H.264 and a decoded frame.

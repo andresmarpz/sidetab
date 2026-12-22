@@ -1,0 +1,5 @@
+/// The part of Sidetab that is the same on every host, built as a static library with a C header.
+Package {
+    name: "sidetab"
+    ffi: Ffi { symbols: ["sidetab_*"] }
+}

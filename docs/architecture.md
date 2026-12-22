@@ -61,6 +61,7 @@ Targets:
 - `CGVirtualDisplayPrivate`: a C target whose header declares the private `CGVirtualDisplay*`
   classes. In Swift, `applySettings:` imports as `apply(_:)` and `CGVirtualDisplay(descriptor:)`
   returns an optional.
+- `SidetabCore`: the header and static library that `scripts/build-core.sh` builds from `core/`.
 - `sidetab-engine`: the executable. It links ScreenCaptureKit, VideoToolbox, CoreMedia,
   CoreVideo, Network, ApplicationServices, AppKit, ImageIO and UniformTypeIdentifiers.
 
@@ -231,7 +232,8 @@ path and the stills bring it back to exact pixels. The contract is in
 - **Per-frame policy (`MotionPolicy`).** For every capture the host picks N or a rung from the
   dirty area, EWMA tables of measured tablet cost (`tabletUs` from the 16-byte PRESENTED_ACK),
   encode time and wire time, with hysteresis, dwell times and native probes. The Python
-  reference (`tools/hybrid_policy.py`), the Swift port and the Rust port all pass the shared
+  reference (`tools/hybrid_policy.py`), the Mac's Blood port (`core/motion_policy.blood`) and the
+  Windows Rust port all pass the shared
   vectors in `docs/test-vectors/hybrid-policy.json`.
 - **Ordered sending.** Scaled frames and tile sets share one ordered queue (`pendingSets`), and
   ack pacing keeps at most 4 tile sets or 3 scaled/untiled frames unacknowledged. Keyframe debts
@@ -366,14 +368,15 @@ Classes:
   `./gradlew assembleRelease testDebugUnitTest`, then copies the signed APK to
   `dist/sidetab.apk` and verifies its signature.
 - `scripts/build-mac.sh`:
-  1. `swift build -c release` in `engine/`.
-  2. `cargo build --release` in `app/`.
-  3. Assemble `dist/Sidetab.app/Contents/MacOS/{sidetab,sidetab-engine}`,
+  1. `scripts/build-core.sh` for the shared core.
+  2. `swift build -c release` in `engine/`.
+  3. `cargo build --release` in `app/`.
+  4. Assemble `dist/Sidetab.app/Contents/MacOS/{sidetab,sidetab-engine}`,
      `Contents/Resources/sidetab.apk` if present, and an `Info.plist` with the bundle id,
      `LSMinimumSystemVersion 14.0` and `NSHighResolutionCapable`.
-  4. Sign the engine and then the app with the local signing identity, falling back to
+  5. Sign the engine and then the app with the local signing identity, falling back to
      ad-hoc signing if the identity is missing.
-  5. Install in `~/Applications` unless `--no-install` was passed.
+  6. Install in `~/Applications` unless `--no-install` was passed.
 - The release workflow builds the same app and APK on a tag, zips the app, and attaches both to a
   GitHub Release with install and Gatekeeper instructions.
 

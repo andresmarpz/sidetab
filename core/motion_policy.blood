@@ -1,0 +1,548 @@
+/// Dynamic hybrid motion policy (spec section 5), a port of `tools/hybrid_policy.py`.
+/// Times are integer microseconds on the host monotonic clock. Predictions use `f64` and every
+/// comparison rounds to microseconds first.
+///
+/// The caller owns the state as one flat C struct, so nothing here allocates.
+namespace sidetab.motion_policy
+
+/// A tile mask is 8 bits, so a native update touches 1 to 8 tiles.
+pub const MAX_TILES: u64 = 8
+pub const MAX_RUNGS: u64 = 16
+/// Only the last three skips can change a decision; the rest feed the flight recorder's count.
+pub const MAX_SKIPS: u64 = 128
+
+priv const CLASSES: u64 = 4
+priv const NEVER: i64 = std.i64.MIN
+
+priv const ALPHA: f64 = 0.2
+priv const REST_GAP: i64 = 250000
+priv const ONSET_DWELL: i64 = 500000
+priv const ONSET_MIN_FRAMES: u32 = 20
+priv const ONSET_MIN_AREA: f64 = 0.5
+priv const MIN_DWELL_SCALED: i64 = 3000000
+priv const HOLD_UP_NATIVE: i64 = 1000000
+priv const MIN_DWELL_RUNG: i64 = 3000000
+priv const HOLD_UP_RUNG: i64 = 2000000
+priv const DOWN_GAP: i64 = 250000
+priv const PROBE_FRAMES: u32 = 30
+priv const PROBE_SKIP: u32 = 5
+priv const PROBE_MAX_AREA: f64 = 0.5
+priv const SKIP_WINDOW: i64 = 1000000
+priv const SKIP_MAX: u32 = 3
+priv const BACKLOG_BAD: i64 = 262144
+priv const BACKLOG_BAD_US: i64 = 200000
+priv const SWITCH_COST: i64 = 80000
+priv const SWITCH_HORIZON_FRAMES: i64 = 8
+priv const SWITCH_WARMUP: u32 = 3
+priv const MIN_SAMPLES: u32 = 3
+
+/// Why a decision was made. Zero is never returned: a trap in an embedded library returns zero,
+/// and the host must be able to tell the two apart.
+pub const FITS: u32 = 1
+pub const NEAR: u32 = 2
+pub const DWELL: u32 = 3
+pub const ONSET: u32 = 4
+pub const DOWN: u32 = 5
+pub const UP: u32 = 6
+pub const HOLD: u32 = 7
+pub const MOTION_ENDED: u32 = 8
+pub const PROBE: u32 = 9
+pub const PROBE_FAILED: u32 = 10
+pub const PROBE_OK: u32 = 11
+pub const PROBE_END: u32 = 12
+
+/// `rung` is -1 for the native path.
+@repr(C) @derive(Copy, Eq)
+pub struct Decision { pub rung: i32, pub reason: u32 }
+
+@repr(C)
+pub struct Budgets {
+    pub frame: i64
+    pub tab_max: i64
+    pub tab_up: i64
+    pub enc_max: i64
+    pub lat_max: i64
+    pub native_tab_max: i64
+    pub native_enc_max: i64
+    pub native_lat_max: i64
+    pub probe_interval: i64
+}
+
+/// What the policy expects a frame to cost, in microseconds.
+@repr(C) @derive(Copy, Eq)
+pub struct Prediction { pub tablet: i64, pub encode: i64, pub latency: i64, pub stage: i64 }
+
+/// A moving average.
+@repr(C) @derive(Copy)
+pub struct Cell { pub value: f64, pub samples: u32 }
+
+/// `tablet` is the whole tablet time and `stage` its slowest single stage, max(decode, tablet -
+/// decode): the tablet pipelines the two, so the stage is what must fit the frame budget.
+@repr(C)
+pub struct NativeCosts {
+    pub tablet: [Cell; 36]
+    pub stage: [Cell; 36]
+    pub bytes: [Cell; 36]
+    pub encode: [Cell; 9]
+}
+
+@repr(C)
+pub struct ScaledCosts {
+    pub tablet: [Cell; 64]
+    pub stage: [Cell; 64]
+    pub bytes: [Cell; 64]
+    pub encode: [Cell; 16]
+}
+
+@repr(C)
+pub struct Policy {
+    pub budgets: Budgets
+    pub us_per_byte: f64
+    pub native_untiled_mp: f64
+    pub rung_mps: [f64; 16]
+    pub rung_count: u32
+    pub native_tiles: u32
+    pub has_native: bool
+    pub scaled: bool
+    pub started: bool
+    pub probe_bad: bool
+    pub rung: u32
+    pub onset_frames: u32
+    pub probe_left: u32
+    pub probe_acks: u32
+    pub warmup_left: u32
+    pub skip_count: u32
+    pub last_frame_at: i64
+    pub onset_since: i64
+    pub scaled_since: i64
+    pub up_native_since: i64
+    pub up_rung_since: i64
+    pub rung_changed_at: i64
+    pub last_probe_at: i64
+    pub backlog_bad_since: i64
+    pub wire_base: f64
+    pub skips: [i64; 128]
+    pub native: NativeCosts
+    pub scaled_costs: ScaledCosts
+}
+
+priv fn rnd(x: f64) -> i64 { std.f64.floor(x + 0.5).to_i64() }
+
+priv fn area_factor(cls: u64) -> f64 {
+    match cls {
+        0 => 0.45
+        1 => 0.65
+        2 => 0.85
+        _ => 1.0
+    }
+}
+
+@export("sidetab_policy_area_class")
+pub fn area_class(a: f64) -> u32 {
+    if a < 0.10 { 0 } else if a < 0.25 { 1 } else if a < 0.50 { 2 } else { 3 }
+}
+
+// Cost tables
+
+priv fn Cell.record(mut c: Cell, x: f64) {
+    c.value = if c.samples == 0 { x } else { c.value + ALPHA * (x - c.value) }
+    if c.samples < std.u32.MAX { c.samples += 1 }
+}
+
+priv fn Policy.tiled(p: Policy) -> bool { p.has_native && p.native_tiles > 1 }
+
+priv fn measured(cells: [Cell], at: u64, prior: f64) -> f64 {
+    if cells[at].samples >= MIN_SAMPLES { cells[at].value } else { prior }
+}
+
+/// A scaled cell: its own value, else the nearest measured rung, else the prior.
+priv fn Policy.nearest(p: Policy, cells: [Cell], unit: u64, stride: u64, cls: u64, prior: f64) -> f64 {
+    let own = cells[unit * stride + cls]
+    if own.samples >= MIN_SAMPLES { return own.value }
+    let found = false
+    let distance: f64 = 0.0
+    let value = prior
+    for j in 0..p.rung_count.to_u64() {
+        if j == unit { continue }
+        let cell = cells[j * stride + cls]
+        if cell.samples < MIN_SAMPLES { continue }
+        let d = (p.rung_mps[j] - p.rung_mps[unit]).abs()
+        if found && d >= distance { continue }
+        found = true
+        distance = d
+        value = cell.value * p.rung_mps[unit] / p.rung_mps[j]
+    }
+    value
+}
+
+priv fn Policy.native_tablet_prior(p: Policy, tiles: u64, cls: u64) -> f64 {
+    let whole = if p.tiled() { 10000.0 * tiles.to_f64() } else { 6500.0 * p.native_untiled_mp }
+    whole * area_factor(cls)
+}
+
+priv fn Policy.native_tablet(p: Policy, tiles: u64, cls: u64) -> f64 {
+    measured(p.native.tablet, tiles * CLASSES + cls, p.native_tablet_prior(tiles, cls))
+}
+
+priv fn Policy.native_stage(p: Policy, tiles: u64, cls: u64) -> f64 {
+    measured(p.native.stage, tiles * CLASSES + cls, p.native_tablet_prior(tiles, cls))
+}
+
+priv fn Policy.native_encode(p: Policy, tiles: u64) -> f64 {
+    let prior = if p.tiled() { 4000.0 * tiles.to_f64() } else { 7300.0 * p.native_untiled_mp }
+    measured(p.native.encode, tiles, prior)
+}
+
+priv fn Policy.native_latency(p: Policy, tiles: u64, cls: u64) -> f64 {
+    let whole = if p.tiled() { 10000.0 * tiles.to_f64() } else { 25000.0 * p.native_untiled_mp }
+    let bytes = measured(p.native.bytes, tiles * CLASSES + cls, whole * area_factor(cls))
+    p.native_encode(tiles) + p.wire_base + bytes * p.us_per_byte + p.native_tablet(tiles, cls)
+}
+
+priv fn Policy.scaled_tablet_prior(p: Policy, rung: u64, cls: u64) -> f64 {
+    6500.0 * p.rung_mps[rung] * area_factor(cls)
+}
+
+priv fn Policy.scaled_tablet(p: Policy, rung: u64, cls: u64) -> f64 {
+    p.nearest(p.scaled_costs.tablet, rung, CLASSES, cls, p.scaled_tablet_prior(rung, cls))
+}
+
+priv fn Policy.scaled_stage(p: Policy, rung: u64, cls: u64) -> f64 {
+    p.nearest(p.scaled_costs.stage, rung, CLASSES, cls, p.scaled_tablet_prior(rung, cls))
+}
+
+priv fn Policy.scaled_encode(p: Policy, rung: u64) -> f64 {
+    p.nearest(p.scaled_costs.encode, rung, 1, 0, 7300.0 * p.rung_mps[rung] + 1500.0)
+}
+
+priv fn Policy.scaled_latency(p: Policy, rung: u64, cls: u64) -> f64 {
+    let prior = 25000.0 * p.rung_mps[rung] * area_factor(cls)
+    let bytes = p.nearest(p.scaled_costs.bytes, rung, CLASSES, cls, prior)
+    p.scaled_encode(rung) + p.wire_base + bytes * p.us_per_byte + p.scaled_tablet(rung, cls)
+}
+
+priv fn Policy.rung_fits(p: Policy, rung: u64, cls: u64, stage_max: i64, latency_max: i64) -> bool {
+    rnd(p.scaled_stage(rung, cls)) <= stage_max
+        && rnd(p.scaled_encode(rung)) <= p.budgets.enc_max
+        && rnd(p.scaled_latency(rung, cls)) <= latency_max
+}
+
+priv fn Policy.native_sustainable(p: Policy, tiles: u64, cls: u64) -> bool {
+    rnd(p.native_stage(tiles, cls)) <= p.budgets.native_tab_max
+        && rnd(p.native_encode(tiles)) <= p.budgets.native_enc_max
+        && rnd(p.native_latency(tiles, cls)) <= p.budgets.native_lat_max
+}
+
+// Switching
+
+priv fn Policy.changed_path(mut p: Policy) {
+    p.onset_since = NEVER
+    p.onset_frames = 0
+    p.up_native_since = NEVER
+    p.up_rung_since = NEVER
+    p.warmup_left = SWITCH_WARMUP
+    p.clear_pressure()
+}
+
+priv fn Policy.enter_scaled(mut p: Policy, now: i64, rung: u32) {
+    p.scaled = true
+    p.rung = rung
+    p.scaled_since = now
+    p.rung_changed_at = now
+    p.changed_path()
+}
+
+priv fn Policy.enter_native(mut p: Policy) {
+    p.scaled = false
+    p.scaled_since = NEVER
+    p.changed_path()
+}
+
+priv fn Policy.change_rung(mut p: Policy, now: i64, rung: u32) {
+    p.rung = rung
+    p.rung_changed_at = now
+    p.up_rung_since = NEVER
+    p.warmup_left = SWITCH_WARMUP
+    p.clear_pressure()
+}
+
+priv fn Policy.end_probe(mut p: Policy) {
+    p.probe_left = 0
+    p.scaled = true
+    p.warmup_left = SWITCH_WARMUP
+}
+
+priv fn Policy.on_scaled(p: Policy, reason: u32) -> Decision { Decision { rung: p.rung.to_i32(), reason } }
+priv fn on_native(reason: u32) -> Decision { Decision { rung: -1, reason } }
+
+// Pressure
+
+priv fn Policy.clear_pressure(mut p: Policy) {
+    p.skip_count = 0
+    p.backlog_bad_since = NEVER
+}
+
+priv fn Policy.under_pressure(mut p: Policy, now: i64) -> bool {
+    let kept: u64 = 0
+    for i in 0..p.skip_count.to_u64() {
+        let at = p.skips[i]
+        if now - at < SKIP_WINDOW {
+            p.skips[kept] = at
+            kept += 1
+        }
+    }
+    p.skip_count = kept.to_u32()
+    p.skip_count >= SKIP_MAX || (p.backlog_bad_since != NEVER && now - p.backlog_bad_since >= BACKLOG_BAD_US)
+}
+
+// Decisions
+
+priv fn Policy.decide_native(mut p: Policy, now: i64, tiles: u64, a: f64, cls: u64, unknown: bool) -> Decision {
+    let pressure = p.under_pressure(now)
+    let heavy = unknown || a >= ONSET_MIN_AREA
+    if !heavy || !(pressure || !p.native_sustainable(tiles, cls)) {
+        p.onset_since = NEVER
+        p.onset_frames = 0
+        return on_native(FITS)
+    }
+    let rung = p.rung_count - 1
+    for r in 0..p.rung_count {
+        if p.rung_fits(r.to_u64(), cls, p.budgets.tab_max, p.budgets.lat_max) {
+            rung = r
+            break
+        }
+    }
+    if !pressure {
+        let saving = rnd(p.native_latency(tiles, cls)) - rnd(p.scaled_latency(rung.to_u64(), cls))
+        if saving * SWITCH_HORIZON_FRAMES < SWITCH_COST {
+            p.onset_since = NEVER
+            p.onset_frames = 0
+            return on_native(NEAR)
+        }
+    }
+    if p.onset_since == NEVER {
+        p.onset_since = now
+        p.onset_frames = 1
+    } else {
+        p.onset_frames += 1
+    }
+    if now - p.onset_since < ONSET_DWELL || p.onset_frames < ONSET_MIN_FRAMES { return on_native(DWELL) }
+    p.enter_scaled(now, rung)
+    p.on_scaled(ONSET)
+}
+
+priv fn Policy.decide_probe(mut p: Policy, tiles: u64, cls: u64) -> Decision {
+    p.probe_left -= 1
+    if p.probe_bad {
+        p.end_probe()
+        return p.on_scaled(PROBE_FAILED)
+    }
+    if p.probe_left > 0 { return on_native(PROBE) }
+    if p.native_sustainable(tiles, cls) {
+        p.enter_native()
+        return on_native(PROBE_OK)
+    }
+    p.end_probe()
+    p.on_scaled(PROBE_END)
+}
+
+priv fn Policy.decide_scaled(mut p: Policy, now: i64, tiles: u64, a: f64, cls: u64, unknown: bool) -> Decision {
+    let rung = p.rung.to_u64()
+    let pressure = p.under_pressure(now)
+    let slow = pressure
+        || rnd(p.scaled_stage(rung, cls)) > p.budgets.tab_max
+        || rnd(p.scaled_encode(rung)) > p.budgets.enc_max
+    if slow && p.rung < p.rung_count - 1 && now - p.rung_changed_at >= DOWN_GAP {
+        p.up_native_since = NEVER
+        p.change_rung(now, p.rung + 1)
+        return p.on_scaled(DOWN)
+    }
+
+    let may_leave = p.has_native && !unknown && now - p.scaled_since >= MIN_DWELL_SCALED
+    if may_leave && a < ONSET_MIN_AREA {
+        if p.up_native_since == NEVER { p.up_native_since = now }
+        if now - p.up_native_since >= HOLD_UP_NATIVE {
+            p.enter_native()
+            return on_native(MOTION_ENDED)
+        }
+    } else {
+        p.up_native_since = NEVER
+    }
+
+    if p.rung > 0 && p.rung_fits(rung - 1, cls, p.budgets.tab_up, p.budgets.lat_max - 3000)
+        && now - p.rung_changed_at >= MIN_DWELL_RUNG {
+        if p.up_rung_since == NEVER { p.up_rung_since = now }
+        if now - p.up_rung_since >= HOLD_UP_RUNG {
+            p.change_rung(now, p.rung - 1)
+            return p.on_scaled(UP)
+        }
+    } else {
+        p.up_rung_since = NEVER
+    }
+
+    if may_leave && a < PROBE_MAX_AREA && now - p.last_probe_at >= p.budgets.probe_interval
+        && rnd(p.native_stage(tiles, cls)).to_f64() <= 1.3 * p.budgets.native_tab_max.to_f64() {
+        p.last_probe_at = now
+        p.probe_left = PROBE_FRAMES
+        p.probe_acks = 0
+        p.probe_bad = false
+        p.warmup_left = SWITCH_WARMUP
+        return on_native(PROBE)
+    }
+    p.on_scaled(HOLD)
+}
+
+// C interface. Every call that can trap returns a non-zero value when it did not.
+
+/// `rung_mps` lists the scaled sizes in megapixels, largest first: 1 to 16 of them.
+@export("sidetab_policy_init")
+pub fn init(mut p: Policy, fps: u32, wifi: bool, has_native: bool, native_tiles: u32, native_untiled_mp: f64, rung_mps: [f64]) -> bool
+    requires fps > 0 && rung_mps.len > 0 && rung_mps.len <= MAX_RUNGS && native_tiles.to_u64() <= MAX_TILES {
+    let frame = 1000000.0 / fps.to_f64()
+    p.budgets = Budgets {
+        frame: rnd(frame)
+        tab_max: rnd(0.80 * frame)
+        tab_up: rnd(0.65 * frame)
+        enc_max: rnd(0.80 * frame)
+        lat_max: if wifi { 42000 } else { 30000 }
+        native_tab_max: rnd(2.0 * frame)
+        native_enc_max: rnd(1.2 * frame)
+        native_lat_max: if wifi { 95000 } else { 75000 }
+        probe_interval: if wifi { 30000000 } else { 10000000 }
+    }
+    p.us_per_byte = if wifi { 0.091 } else { 0.028 }
+    p.wire_base = if wifi { 5000.0 } else { 1500.0 }
+    p.native_untiled_mp = native_untiled_mp
+    p.rung_mps = [0.0; 16]
+    for i in 0..rung_mps.len { p.rung_mps[i] = rung_mps[i] }
+    p.rung_count = rung_mps.len.to_u32()
+    p.native_tiles = native_tiles
+    p.has_native = has_native
+    p.scaled = !has_native
+    p.started = false
+    p.probe_bad = false
+    p.rung = 0
+    p.probe_left = 0
+    p.probe_acks = 0
+    p.last_frame_at = NEVER
+    p.scaled_since = NEVER
+    p.rung_changed_at = 0
+    p.last_probe_at = NEVER
+    p.skips = [0; 128]
+    p.changed_path()
+    p.warmup_left = 0
+    let empty = Cell { value: 0.0, samples: 0 }
+    p.native = NativeCosts { tablet: [empty; 36], stage: [empty; 36], bytes: [empty; 36], encode: [empty; 9] }
+    p.scaled_costs = ScaledCosts { tablet: [empty; 64], stage: [empty; 64], bytes: [empty; 64], encode: [empty; 16] }
+    true
+}
+
+/// Picks the path for one captured frame. `tiles` is how many tiles it touches, `a` the fraction
+/// of the picture that changed, and `unknown` a frame whose changes are not known.
+@export("sidetab_policy_decide")
+pub fn decide(mut p: Policy, now: i64, tiles: u32, a: f64, unknown: bool) -> Decision {
+    let cls = if unknown { 3u64 } else { area_class(a).to_u64() }
+    let touched = if unknown { p.native_tiles.to_u64() } else { tiles.to_u64() }
+    if p.last_probe_at == NEVER { p.last_probe_at = now }
+
+    if p.has_native && p.last_frame_at != NEVER && now - p.last_frame_at >= REST_GAP {
+        if p.scaled {
+            p.enter_native()
+        } else {
+            p.onset_since = NEVER
+            p.onset_frames = 0
+        }
+        p.up_native_since = NEVER
+        p.probe_left = 0
+    }
+    p.last_frame_at = now
+
+    if !p.has_native && !p.started {
+        p.started = true
+        p.enter_scaled(now, 0)
+        return p.on_scaled(ONSET)
+    }
+    if p.probe_left > 0 { return p.decide_probe(touched, cls) }
+    if p.scaled { p.decide_scaled(now, touched, a, cls, unknown) } else { p.decide_native(now, touched, a, cls, unknown) }
+}
+
+/// Whether the next decision starts from native: native now, or a rest gap will return it there.
+@export("sidetab_policy_starts_native")
+pub fn starts_native(p: Policy, now: i64) -> bool {
+    p.has_native && p.probe_left == 0
+        && (!p.scaled || (p.last_frame_at != NEVER && now - p.last_frame_at >= REST_GAP))
+}
+
+/// `unit` is the rung of a scaled frame, or the tile count of a native one.
+@export("sidetab_policy_on_encoded")
+pub fn on_encoded(mut p: Policy, scaled: bool, unit: u32, encode_us: i64) -> bool {
+    let at = unit.to_u64()
+    if scaled { p.scaled_costs.encode[at].record(encode_us.to_f64()) } else { p.native.encode[at].record(encode_us.to_f64()) }
+    true
+}
+
+/// `clean` is false for a keyframe or a frame sent after a rest: it says nothing about steady
+/// motion cost, so it doesn't feed the tables. A negative `decode_us` means unknown.
+@export("sidetab_policy_on_ack")
+pub fn on_ack(mut p: Policy, scaled: bool, unit: u32, cls: u32, tablet_us: i64, turnaround_us: i64, bytes: i64, clean: bool, decode_us: i64) -> bool
+    requires cls < 4 {
+    let stage = if decode_us < 0 { tablet_us } else { std.num.max(decode_us, tablet_us - decode_us) }
+    let probing = p.probe_left > 0 && !scaled
+    if clean && (scaled == p.scaled || probing) {
+        if p.warmup_left > 0 {
+            p.warmup_left -= 1
+        } else {
+            let at = unit.to_u64() * CLASSES + cls.to_u64()
+            if scaled {
+                p.scaled_costs.tablet[at].record(tablet_us.to_f64())
+                p.scaled_costs.stage[at].record(stage.to_f64())
+                p.scaled_costs.bytes[at].record(bytes.to_f64())
+            } else {
+                p.native.tablet[at].record(tablet_us.to_f64())
+                p.native.stage[at].record(stage.to_f64())
+                p.native.bytes[at].record(bytes.to_f64())
+            }
+            let wire = std.num.max(0i64, turnaround_us - tablet_us).to_f64() - bytes.to_f64() * p.us_per_byte
+            p.wire_base = std.f64.max(0.0, p.wire_base + ALPHA * (wire - p.wire_base))
+        }
+    }
+    if probing {
+        p.probe_acks += 1
+        if p.probe_acks > PROBE_SKIP && (stage > p.budgets.native_tab_max || turnaround_us > p.budgets.native_lat_max) {
+            p.probe_bad = true
+        }
+    }
+    true
+}
+
+@export("sidetab_policy_on_skip")
+pub fn on_skip(mut p: Policy, now: i64) -> bool {
+    let count = p.skip_count.to_u64()
+    if count == MAX_SKIPS {
+        for i in 1..MAX_SKIPS { p.skips[i - 1] = p.skips[i] }
+        p.skips[MAX_SKIPS - 1] = now
+    } else {
+        p.skips[count] = now
+        p.skip_count += 1
+    }
+    true
+}
+
+@export("sidetab_policy_on_backlog")
+pub fn on_backlog(mut p: Policy, now: i64, bytes: i64) -> bool {
+    if bytes <= BACKLOG_BAD { p.backlog_bad_since = NEVER } else if p.backlog_bad_since == NEVER { p.backlog_bad_since = now }
+    true
+}
+
+/// The predictions behind a decision, for the flight recorder.
+@export("sidetab_policy_predict")
+pub fn predict(p: Policy, scaled: bool, unit: u32, cls: u32, mut out: Prediction) -> bool requires cls < 4 {
+    let u = unit.to_u64()
+    let c = cls.to_u64()
+    out = if scaled {
+        Prediction { tablet: rnd(p.scaled_tablet(u, c)), encode: rnd(p.scaled_encode(u)), latency: rnd(p.scaled_latency(u, c)), stage: rnd(p.scaled_stage(u, c)) }
+    } else {
+        Prediction { tablet: rnd(p.native_tablet(u, c)), encode: rnd(p.native_encode(u)), latency: rnd(p.native_latency(u, c)), stage: rnd(p.native_stage(u, c)) }
+    }
+    true
+}

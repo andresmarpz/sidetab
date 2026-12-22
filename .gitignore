@@ -5,6 +5,8 @@
 # Build output
 /dist/
 engine/.build/
+core/build/
+core/.blood/
 engine/.swiftpm/
 tools/bench/.build/
 tools/bench/.swiftpm/

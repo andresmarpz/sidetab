@@ -15,9 +15,14 @@ let package = Package(
             path: "Sources/CZstd",
             cSettings: [.unsafeFlags(["-O3"])]
         ),
+        .target(
+            name: "SidetabCore",
+            path: "Sources/SidetabCore",
+            linkerSettings: [.unsafeFlags(["\(Context.packageDirectory)/../core/build/libsidetab_core.a"])]
+        ),
         .executableTarget(
             name: "sidetab-engine",
-            dependencies: ["CGVirtualDisplayPrivate", "CZstd"],
+            dependencies: ["CGVirtualDisplayPrivate", "CZstd", "SidetabCore"],
             path: "Sources/sidetab-engine",
             linkerSettings: [
                 .linkedFramework("ScreenCaptureKit"),

@@ -13,6 +13,9 @@ contents="$bundle/Contents"
 macos="$contents/MacOS"
 resources="$contents/Resources"
 
+echo "==> Core"
+"$root/scripts/build-core.sh"
+
 echo "==> Engine"
 (cd "$root/engine" && swift build -c release)
 engine="$root/engine/.build/release/sidetab-engine"

@@ -101,6 +101,7 @@ jobs:
       - name: Build the Mac app
         run: |
           brew install librsvg
+          ./scripts/install-blood.sh
           ./scripts/build-mac.sh --no-install
           test "$(plutil -extract CFBundleShortVersionString raw dist/Sidetab.app/Contents/Info.plist)" = "${GITHUB_REF_NAME#v}"
           cmp dist/sidetab.apk dist/Sidetab.app/Contents/Resources/sidetab.apk

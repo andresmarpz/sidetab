@@ -21,9 +21,20 @@ jobs:
       - name: Check out
         uses: actions/checkout@v4
 
+      - name: Install Blood
+        run: ./scripts/install-blood.sh
+
+      - name: Check and build the shared core
+        run: |
+          (cd core && ~/.blood/bin/blood check && ~/.blood/bin/blood lint)
+          ./scripts/build-core.sh
+
       - name: Build the engine
         working-directory: engine
         run: swift build -c release
+
+      - name: Check the motion policy vectors
+        run: engine/.build/release/sidetab-engine --check-policy-vectors docs/test-vectors/hybrid-policy.json
 
   app:
     name: Control panel (Rust)

@@ -53,7 +53,7 @@ enum MotionPolicyBench {
         func makePolicy() -> MotionPolicy {
             MotionPolicy(
                 fps: fps, transport: transport, hasNative: hasNative, nativeTiles: tiles,
-                nativeTileMp: 3.84 / Double(tiles), nativeUntiledMp: tiles == 1 ? 3.84 : 0, rungMps: rungs
+                nativeUntiledMp: tiles == 1 ? 3.84 : 0, rungMps: rungs
             )
         }
     }

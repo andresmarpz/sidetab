@@ -14,6 +14,7 @@
 
 | Path | What it is |
 | --- | --- |
+| `core/` | Blood package. Logic every host shares, linked into the engine as a static library. |
 | `engine/` | Swift package. The macOS display, capture, encode, network and input engine. |
 | `app/` | Rust crate. The desktop control panel, built with [Rune](https://github.com/anomalyco/rune). |
 | `windows/` | Experimental Windows engine. See [Windows testing](windows/TESTING.md). |
@@ -29,7 +30,8 @@
 
 ### Build the Mac app
 
-Install Xcode Command Line Tools, Rust via rustup and `librsvg` (`brew install librsvg`).
+Install Xcode Command Line Tools, Rust via rustup, `librsvg` (`brew install librsvg`) and
+[Blood](#shared-core-blood).
 To include the tablet installer, build the Android app first. From the repository root:
 
 ```sh
@@ -38,9 +40,29 @@ To include the tablet installer, build the Android app first. From the repositor
 
 Open `dist/Sidetab.app`. Omit `--no-install` to install it in `~/Applications`.
 
+### Shared core (Blood)
+
+`core/` holds the dynamic motion policy, written in [Blood](https://github.com/anomalyco/blood).
+Blood is pre-alpha and breaks between releases, so `core/.blood-version` pins one. Building it
+needs macOS 15+ on Apple silicon; the library itself runs on macOS 14.
+
+```sh
+./scripts/install-blood.sh   # once
+./scripts/build-core.sh      # after every change in core/
+```
+
+After changing the policy, check it against the shared vectors. To compare two builds, run the
+benchmark on both: the same digest means they made the same decisions and predictions.
+
+```sh
+engine/.build/release/sidetab-engine --check-policy-vectors docs/test-vectors/hybrid-policy.json
+engine/.build/release/sidetab-engine --bench-policy 300
+```
+
 ### macOS engine (Swift)
 
-Requirements: macOS 14+, Xcode Command Line Tools. No Xcode project is needed.
+Requirements: macOS 14+, Xcode Command Line Tools and the built [shared core](#shared-core-blood).
+No Xcode project is needed.
 
 ```sh
 swift build -c release --package-path engine

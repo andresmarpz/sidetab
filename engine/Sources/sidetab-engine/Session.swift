@@ -1262,10 +1262,6 @@ final class Session {
             policy = nil
             contentProbe = nil
         } else if let plan = hybridPlan {
-            let nativeTileMp = tiled
-                ? Double(streamMode.widthPx / streamMode.tilesX)
-                    * Double(streamMode.heightPx / streamMode.tilesY) / 1_000_000
-                : 0
             let untiledMp = hasNative && !tiled
                 ? Double(plan.canvasWidth) * Double(plan.canvasHeight) / 1_000_000
                 : 0
@@ -1274,7 +1270,6 @@ final class Session {
                 transport: client.isLoopback ? .usb : .wifi,
                 hasNative: hasNative,
                 nativeTiles: hasNative ? streamMode.tileCount : 1,
-                nativeTileMp: nativeTileMp,
                 nativeUntiledMp: untiledMp,
                 rungMps: scaledEncoders.indices.map { plan.rungs[$0].megapixels }
             )

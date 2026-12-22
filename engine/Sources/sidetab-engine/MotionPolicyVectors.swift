@@ -45,7 +45,6 @@ enum MotionPolicyVectors {
               let transport = Transport(rawValue: transportName),
               let hasNative = bool(config["has_native"]),
               let nativeTiles = int(config["native_tiles"]),
-              let nativeTileMp = double(config["native_tile_mp"]),
               let nativeUntiledMp = double(config["native_untiled_mp"]),
               let rungMps = config["rung_mps"] as? [Double] else {
             throw Failure(step: "\(rawCase["name"] as? String ?? "?"): config")
@@ -56,7 +55,6 @@ enum MotionPolicyVectors {
             transport: transport,
             hasNative: hasNative,
             nativeTiles: nativeTiles,
-            nativeTileMp: nativeTileMp,
             nativeUntiledMp: nativeUntiledMp,
             rungMps: rungMps
         )

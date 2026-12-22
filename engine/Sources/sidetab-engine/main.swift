@@ -14,6 +14,7 @@ struct Options {
     var qrTTLSeconds: TimeInterval = 120
     var checkVectorsPath: String?
     var checkPolicyVectorsPath: String?
+    var benchPolicySessions: Int?
     var checkRegionVectorsPath: String?
     var checkRegionGPU = false
     var checkRegionCopy = false
@@ -1292,6 +1293,12 @@ func parseOptions(_ arguments: [String]) -> Options {
             if let value = nextValue() { options.checkVectorsPath = value }
         case "--check-policy-vectors":
             if let value = nextValue() { options.checkPolicyVectorsPath = value }
+        case "--bench-policy":
+            guard let value = nextValue(), let sessions = Int(value), sessions > 0 else {
+                fputs("--bench-policy needs a number of sessions\n", stderr)
+                exit(2)
+            }
+            options.benchPolicySessions = sessions
         case "--check-region-vectors":
             if let value = nextValue() { options.checkRegionVectorsPath = value }
         case "--check-region-gpu":
@@ -1385,6 +1392,9 @@ if let path = options.checkVectorsPath {
 }
 if let path = options.checkPolicyVectorsPath {
     exit(MotionPolicyVectors.run(path: path))
+}
+if let sessions = options.benchPolicySessions {
+    exit(MotionPolicyBench.run(sessions: sessions))
 }
 if let path = options.checkRegionVectorsPath {
     exit(RegionVectorCheck.run(path: path))

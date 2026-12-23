@@ -66,6 +66,8 @@ PLANNED_LOOKS = (20, 40, 80)
 HOST_STALL_THRESHOLD_MS = 15.0
 HOST_STALL_INTERVAL_MS = 5.0
 HOST_STALL_MAX_RETRIES = 2
+HOST_IO_STALL_THRESHOLD_MS = 30.0
+HOST_IO_PROBE_MS = 200.0
 BOOTSTRAP_ITERATIONS = 4000
 SELFTEST_ROWS = 30
 
@@ -617,6 +619,8 @@ def start_host_watch(threshold_ms=HOST_STALL_THRESHOLD_MS, interval_ms=HOST_STAL
         sys.executable, HOST_WATCH_SCRIPT,
         "--out", out_path, "--ready", ready_path, "--stop", stop_path,
         "--threshold-ms", str(threshold_ms), "--interval-ms", str(interval_ms),
+        "--io-probe-ms", str(HOST_IO_PROBE_MS),
+        "--io-threshold-ms", str(HOST_IO_STALL_THRESHOLD_MS),
         "--max-seconds", "300",
     ]
     try:
@@ -692,6 +696,11 @@ def stop_host_watch(handle):
                 "gaps": [], "max_gap_ms": None, "stopped_by_timeout": True,
             }
         result.setdefault("gaps", [])
+        result.setdefault("io_stalls", [])
+        result.setdefault("io_samples", 0)
+        result.setdefault("io_max_ms", None)
+        result.setdefault("io_probe_ms", HOST_IO_PROBE_MS)
+        result.setdefault("io_threshold_ms", HOST_IO_STALL_THRESHOLD_MS)
         result.setdefault("threshold_ms", handle["threshold_ms"])
         result.setdefault("interval_ms", handle["interval_ms"])
         result["log_tail"] = stream_check.read_text(handle["log_path"])[-800:]
@@ -1194,11 +1203,13 @@ def render_markdown(results):
             lines.append(
                 "- Gate design: fixed looks `%s`; family alpha %s; engine row alpha %s "
                 "(%d rows); self-test row alpha %s (%d rows); host-stall threshold %s ms, "
-                "max retries %s; rejected pairs retained in results JSON." % (
+                "max retries %s; storage probes every %s ms with %s ms stall threshold; "
+                "rejected pairs retained in results JSON." % (
                     design.get("planned_looks"), design.get("family_alpha"),
                     design.get("engine_row_alpha"), design.get("engine_rows"),
                     design.get("selftest_row_alpha"), design.get("selftest_rows"),
-                    design.get("host_stall_threshold_ms"), design.get("host_stall_max_retries")))
+                    design.get("host_stall_threshold_ms"), design.get("host_stall_max_retries"),
+                    design.get("host_io_probe_ms"), design.get("host_io_stall_threshold_ms")))
         lines.append("- Gate result: **%s** (exit %s)." % (
             results["gate"]["status"].upper(), results["gate"]["exit_code"]))
     lines.append("")
@@ -1558,6 +1569,8 @@ def main(argv):
                 "selftest_row_alpha": GATE_ALPHA / (len(looks) * SELFTEST_ROWS),
                 "host_stall_threshold_ms": args.stall_threshold_ms,
                 "host_stall_max_retries": args.stall_max_retries,
+                "host_io_stall_threshold_ms": HOST_IO_STALL_THRESHOLD_MS,
+                "host_io_probe_ms": HOST_IO_PROBE_MS,
                 "bootstrap_iterations": BOOTSTRAP_ITERATIONS,
             },
             "engine_args": ["--no-idle-refresh"] if args.gate else [],
@@ -1751,6 +1764,7 @@ def main(argv):
                                 record["host_watch"] = watch_result
                             break
                         gaps = watch_result.get("gaps") or []
+                        io_stalls = watch_result.get("io_stalls") or []
                         watch_error = watch_result.get("error")
                         if watch_error:
                             any_failure = True
@@ -1770,13 +1784,17 @@ def main(argv):
                             "samples": watch_result.get("samples"),
                             "max_gap_ms": watch_result.get("max_gap_ms"),
                             "gaps": gaps,
+                            "io_samples": watch_result.get("io_samples"),
+                            "io_max_ms": watch_result.get("io_max_ms"),
+                            "io_stalls": io_stalls,
                         }
                         for record in pair_records:
                             record["host_watch"] = watch_summary
-                        stalled = bool(gaps)
+                        stalled = bool(gaps or io_stalls)
                         if stalled and attempt < max_attempts:
-                            reason = "host_stall max_gap_ms=%.1f gaps=%d threshold_ms=%.1f" % (
+                            reason = "host_stall max_gap_ms=%.1f gaps=%d max_io_ms=%s io_stalls=%d threshold_ms=%.1f" % (
                                 watch_result.get("max_gap_ms") or 0.0, len(gaps),
+                                watch_result.get("io_max_ms"), len(io_stalls),
                                 watch_result.get("threshold_ms") or args.stall_threshold_ms)
                             rejected_pairs.append({
                                 "round": pair_index,
@@ -1789,8 +1807,9 @@ def main(argv):
                                 scenario, pair_index, attempt, reason), flush=True)
                             continue
                         if stalled:
-                            reason = "host_stall retries exhausted max_gap_ms=%.1f gaps=%d" % (
-                                watch_result.get("max_gap_ms") or 0.0, len(gaps))
+                            reason = "host_stall retries exhausted max_gap_ms=%.1f gaps=%d max_io_ms=%s io_stalls=%d" % (
+                                watch_result.get("max_gap_ms") or 0.0, len(gaps),
+                                watch_result.get("io_max_ms"), len(io_stalls))
                             for record in pair_records:
                                 record["host_stall_exhausted"] = reason
                             print("%s pair %d attempt %d accepted WITH WARNING: %s" % (

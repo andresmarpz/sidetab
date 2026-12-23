@@ -80,6 +80,10 @@ def main(argv):
     parser.add_argument("--threshold-ms", type=float, default=20.0)
     parser.add_argument("--interval-ms", type=float, default=2.0)
     parser.add_argument("--max-seconds", type=float, default=180.0)
+    parser.add_argument("--io-probe-ms", type=float, default=200.0,
+                        help="interval between tiny atomic write+flush probes; 0 disables")
+    parser.add_argument("--io-threshold-ms", type=float, default=30.0,
+                        help="flush latency that counts as a host storage stall")
     args = parser.parse_args(argv)
 
     ticker = HighResTicker()
@@ -91,6 +95,12 @@ def main(argv):
     started_ns = time.monotonic_ns()
     last = started
     gaps = []
+    io_stalls = []
+    io_samples = 0
+    io_max_ms = 0.0
+    last_io = started
+    io_target = args.out + ".io-target"
+    io_temp = args.out + ".io-tmp-%d" % os.getpid()
     samples = 0
     max_gap = 0.0
     # Let the ticker settle before declaring ready.
@@ -115,10 +125,38 @@ def main(argv):
                 })
             last = now
             samples += 1
+            if args.io_probe_ms > 0 and (now - last_io) * 1000.0 >= args.io_probe_ms:
+                io_start = time.perf_counter()
+                try:
+                    with open(io_temp, "wb") as io_file:
+                        io_file.write(b"host-watch\n")
+                        io_file.flush()
+                        os.fsync(io_file.fileno())
+                    os.replace(io_temp, io_target)
+                except OSError:
+                    try:
+                        os.unlink(io_temp)
+                    except OSError:
+                        pass
+                io_elapsed = (time.perf_counter() - io_start) * 1000.0
+                io_samples += 1
+                if io_elapsed > io_max_ms:
+                    io_max_ms = io_elapsed
+                if io_elapsed >= args.io_threshold_ms:
+                    io_stalls.append({
+                        "at_ms": round((io_start - started) * 1000.0, 3),
+                        "elapsed_ms": round(io_elapsed, 3),
+                    })
+                last_io = time.perf_counter()
             if now >= limit:
                 break
     finally:
         ticker.close()
+        for path in (io_target, io_temp):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
     elapsed = time.perf_counter() - started
     result = {
         "method": ticker.method,
@@ -128,6 +166,11 @@ def main(argv):
         "elapsed_ms": round(elapsed * 1000.0, 3),
         "max_gap_ms": round(max_gap, 3),
         "gaps": gaps,
+        "io_probe_ms": args.io_probe_ms,
+        "io_threshold_ms": args.io_threshold_ms,
+        "io_samples": io_samples,
+        "io_max_ms": round(io_max_ms, 3),
+        "io_stalls": io_stalls,
         "stopped_by_timeout": not os.path.exists(args.stop),
     }
     write_json_atomic(args.out, result)

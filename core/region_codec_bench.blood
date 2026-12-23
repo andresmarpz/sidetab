@@ -1,4 +1,4 @@
-/// `blood bench` timings for one full-canvas 2400x1600 refresh: BGRA text-like synthetic screen,
+/// `blood bench` timings for one full-canvas 2400x1600 refresh: RGB24 text-like synthetic screen,
 /// one full rect, host chunks of 256 KiB, zstd and LZ4 encode, and tablet decode into RGBA.
 namespace sidetab.region_codec_bench
 
@@ -8,8 +8,8 @@ priv const CHUNK_RAW: u64 = 262_144
 
 /// A deterministic text-like screen: near-white paper, a dark header bar, and 8x12 glyph cells
 /// drawn from a 16-glyph repeating alphabet with occasional coloured accent marks.
-priv fn make_text_bgra() -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(W * H * 4)
+priv fn make_text_rgb() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(W * H * 3)
     let y: u64 = 0
     while y < H {
         let line: u64 = y / 20
@@ -37,28 +37,23 @@ priv fn make_text_bgra() -> Vec<u8> {
                     out.push_byte(230)
                     out.push_byte(230)
                     out.push_byte(230)
-                    out.push_byte(255)
                 } else if (line % 37 == 11) && (cell % 23 == 5) {
-                    out.push_byte(190)
-                    out.push_byte(70)
                     out.push_byte(40)
-                    out.push_byte(255)
+                    out.push_byte(70)
+                    out.push_byte(190)
                 } else {
                     out.push_byte(32)
                     out.push_byte(32)
                     out.push_byte(32)
-                    out.push_byte(255)
                 }
             } else if y < 56 {
-                out.push_byte(120)
-                out.push_byte(72)
                 out.push_byte(36)
-                out.push_byte(255)
+                out.push_byte(72)
+                out.push_byte(120)
             } else {
                 out.push_byte(246)
                 out.push_byte(246)
                 out.push_byte(246)
-                out.push_byte(255)
             }
             x += 1
             if x % 12 == 0 { cell += 1 }
@@ -69,7 +64,7 @@ priv fn make_text_bgra() -> Vec<u8> {
 }
 
 pub fn bench_encode_zstd(mut b: std.perf.Bencher) -> u64 {
-    let bgra = make_text_bgra()
+    let rgb = make_text_rgb()
     let rects: [sidetab.region_codec.Rect; 1] = [
         sidetab.region_codec.Rect { x: 0, y: 0, w: W.to_u32(), h: H.to_u32() }
     ]
@@ -79,7 +74,7 @@ pub fn bench_encode_zstd(mut b: std.perf.Bencher) -> u64 {
     let _ = b.set_bytes_per_iter(W * H * 3)
     while b.step() {
         let n: u64 = sidetab.region_codec.encode(
-            1, 1, sidetab.region_codec.Codec.Zstd, [], rects, bgra, W * 4, CHUNK_RAW,
+            1, 1, sidetab.region_codec.Codec.Zstd, [], rects, rgb, CHUNK_RAW,
             mut scratch, mut out
         ) ?? 0
         acc = acc.wrapping_add(n)
@@ -89,7 +84,7 @@ pub fn bench_encode_zstd(mut b: std.perf.Bencher) -> u64 {
 }
 
 pub fn bench_encode_lz4(mut b: std.perf.Bencher) -> u64 {
-    let bgra = make_text_bgra()
+    let rgb = make_text_rgb()
     let rects: [sidetab.region_codec.Rect; 1] = [
         sidetab.region_codec.Rect { x: 0, y: 0, w: W.to_u32(), h: H.to_u32() }
     ]
@@ -99,7 +94,7 @@ pub fn bench_encode_lz4(mut b: std.perf.Bencher) -> u64 {
     let _ = b.set_bytes_per_iter(W * H * 3)
     while b.step() {
         let n: u64 = sidetab.region_codec.encode(
-            1, 1, sidetab.region_codec.Codec.Lz4, [], rects, bgra, W * 4, CHUNK_RAW,
+            1, 1, sidetab.region_codec.Codec.Lz4, [], rects, rgb, CHUNK_RAW,
             mut scratch, mut out
         ) ?? 0
         acc = acc.wrapping_add(n)
@@ -109,14 +104,14 @@ pub fn bench_encode_lz4(mut b: std.perf.Bencher) -> u64 {
 }
 
 priv fn make_message(codec: sidetab.region_codec.Codec) -> Vec<u8> {
-    let bgra = make_text_bgra()
+    let rgb = make_text_rgb()
     let rects: [sidetab.region_codec.Rect; 1] = [
         sidetab.region_codec.Rect { x: 0, y: 0, w: W.to_u32(), h: H.to_u32() }
     ]
     let scratch = sidetab.region_codec.EncodeScratch.new()
     let out: Vec<u8> = []
     let n = sidetab.region_codec.encode(
-        1, 1, codec, [], rects, bgra, W * 4, CHUNK_RAW, mut scratch, mut out
+        1, 1, codec, [], rects, rgb, CHUNK_RAW, mut scratch, mut out
     ) ?? 0
     if n == 0 { return [] }
     out

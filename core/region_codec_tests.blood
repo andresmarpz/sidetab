@@ -15,11 +15,6 @@ priv fn n(v: std.json.Value, k: str) -> u64 {
     x.as_u64() ?? 0
 }
 
-priv fn bool_of(v: std.json.Value, k: str) -> bool {
-    let .Some(x) = v.get_view(k) else { return false }
-    x.as_bool() ?? false
-}
-
 priv fn unhex(t: str) -> Vec<u8> { std.enc.hex_decode_vec(t) ?? [] }
 
 priv fn rects_of(v: std.json.Value) -> Vec<sidetab.region_codec.Rect> {
@@ -67,21 +62,61 @@ priv fn codec_of(v: std.json.Value) -> sidetab.region_codec.Codec {
     }
 }
 
-/// Full-canvas BGRA from the vector `pattern` (R=(7x+3y)&255, G=(x^y)&255, B=(x*y+11)&255).
-priv fn pattern_bgra(w: u64, h: u64, next: bool) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
-    for y in 0..h {
-        for x in 0..w {
-            let r: u8 = if next { ((5 * x + 11 * y) & 255).to_u8() } else { ((7 * x + 3 * y) & 255).to_u8() }
-            let g: u8 = if next { ((x + 3 * y) & 255).to_u8() } else { ((x ^ y) & 255).to_u8() }
-            let b: u8 = if next { (((7 * x) ^ y) & 255).to_u8() } else { ((x * y + 11) & 255).to_u8() }
-            out.push_byte(b)
-            out.push_byte(g)
-            out.push_byte(r)
-            out.push_byte(255)
+/// Tight RGB24 of the vector pattern for `rects` in order.
+priv fn rects_pattern_rgb(rects: [sidetab.region_codec.Rect], next: bool) -> Vec<u8> {
+    let bytes: u64 = 0
+    for r in rects { bytes += r.pixel_bytes() }
+    let out: Vec<u8> = Vec.with_capacity(bytes)
+    for r in rects {
+        let y: u64 = r.y.to_u64()
+        while y < r.y.to_u64() + r.h.to_u64() {
+            let x: u64 = r.x.to_u64()
+            while x < r.x.to_u64() + r.w.to_u64() {
+                let red: u8 = if next { ((5 * x + 11 * y) & 255).to_u8() } else { ((7 * x + 3 * y) & 255).to_u8() }
+                let green: u8 = if next { ((x + 3 * y) & 255).to_u8() } else { ((x ^ y) & 255).to_u8() }
+                let blue: u8 = if next { (((7 * x) ^ y) & 255).to_u8() } else { ((x * y + 11) & 255).to_u8() }
+                out.push_byte(red)
+                out.push_byte(green)
+                out.push_byte(blue)
+                x += 1
+            }
+            y += 1
         }
     }
     out
+}
+
+/// Test-only BGRA packer: the host GPU packs tight RGB24 now, so production keeps no BGRA path.
+priv fn pack_rgb_from_bgra(
+    mut rgb: Vec<u8>, bgra: [u8], stride: u64, rects: [sidetab.region_codec.Rect]
+) -> u64 fails { sidetab.region_codec.Error } {
+    let raw_bytes: u64 = 0
+    for r in rects {
+        if r.w == 0 || r.h == 0 { fail sidetab.region_codec.Error.BadInput }
+        raw_bytes += r.pixel_bytes()
+    }
+    rgb.clear()
+    rgb.reserve(raw_bytes)
+    if stride == 0 { fail sidetab.region_codec.Error.BadInput }
+    for r in rects {
+        let row_bytes: u64 = r.w.to_u64() * 4
+        if row_bytes > stride { fail sidetab.region_codec.Error.BadInput }
+        let last_row: u64 = r.y.to_u64() + r.h.to_u64() - 1
+        if last_row > bgra.len / stride { fail sidetab.region_codec.Error.BadInput }
+        if last_row * stride + (r.x.to_u64() + r.w.to_u64()) * 4 > bgra.len {
+            fail sidetab.region_codec.Error.BadInput
+        }
+        for row in 0..r.h.to_u64() {
+            let row_at: u64 = (r.y.to_u64() + row) * stride + r.x.to_u64() * 4
+            for col in 0..r.w.to_u64() {
+                let p: u64 = row_at + col * 4
+                rgb.push_byte(bgra[p + 2])
+                rgb.push_byte(bgra[p + 1])
+                rgb.push_byte(bgra[p])
+            }
+        }
+    }
+    raw_bytes
 }
 
 priv fn sha256_rgba(rgb: [u8]) -> str {
@@ -107,14 +142,12 @@ test "encoder matches raw region vectors byte for byte" {
         let seen: u64 = 0
         for i in 0..list.len() {
             let .Some(m) = list.at_view(i) else { continue }
-            let w = n(m, "canvasW")
-            let h = n(m, "canvasH")
             let rects = rects_of(m)
-            let bgra = pattern_bgra(w, h, false)
+            let rgb = rects_pattern_rgb(rects, false)
             let out: Vec<u8> = []
             let _ = sidetab.region_codec.encode(
                 n(m, "ptsUs"), n(m, "flags").to_u8(), codec_of(m), [], rects,
-                bgra, w * 4, n(m, "chunkRawBytes"), mut scratch, mut out
+                rgb, n(m, "chunkRawBytes"), mut scratch, mut out
             )?
             assert std.enc.hex_str(out) == str_of(m, "payloadHex")
             seen += 1
@@ -136,16 +169,16 @@ test "encoder round-trips zstd and lz4 vectors" {
                 let w = n(m, "canvasW")
                 let h = n(m, "canvasH")
                 let rects = rects_of(m)
-                let bgra = pattern_bgra(w, h, false)
+                let rgb = rects_pattern_rgb(rects, false)
                 let out: Vec<u8> = []
                 let _ = sidetab.region_codec.encode(
                     n(m, "ptsUs"), n(m, "flags").to_u8(), codec_of(m), [], rects,
-                    bgra, w * 4, n(m, "chunkRawBytes"), mut scratch, mut out
+                    rgb, n(m, "chunkRawBytes"), mut scratch, mut out
                 )?
                 let header = sidetab.region_decode.parse(out, w, h, w * h * 3, false)?
-                let rgb: Vec<u8> = []
-                sidetab.region_decode.decompress(header, out, mut rgb, mut dec)?
-                assert sha256_rgba(rgb) == str_of(m, "rgbaSha256")
+                let decoded: Vec<u8> = []
+                sidetab.region_decode.decompress(header, out, mut decoded, mut dec)?
+                assert sha256_rgba(decoded) == str_of(m, "rgbaSha256")
                 seen += 1
             }
         }
@@ -161,15 +194,13 @@ test "copy message encoding matches raw vectors byte for byte" {
         let seen: u64 = 0
         for i in 0..list.len() {
             let .Some(m) = list.at_view(i) else { continue }
-            let w = n(m, "canvasW")
-            let h = n(m, "canvasH")
             let rects = rects_of(m)
             let copies = copies_of(m)
-            let bgra = pattern_bgra(w, h, true)
+            let rgb = rects_pattern_rgb(rects, true)
             let out: Vec<u8> = []
             let _ = sidetab.region_codec.encode(
                 n(m, "ptsUs"), n(m, "flags").to_u8(), codec_of(m), copies, rects,
-                bgra, w * 4, n(m, "chunkRawBytes"), mut scratch, mut out
+                rgb, n(m, "chunkRawBytes"), mut scratch, mut out
             )?
             assert std.enc.hex_str(out) == str_of(m, "payloadHex")
             seen += 1
@@ -178,7 +209,7 @@ test "copy message encoding matches raw vectors byte for byte" {
     }
 }
 
-test "encoder packs BGRA with row stride into rects" {
+test "BGRA packing into tight RGB still works in tests" {
     let w: u64 = 136
     let h: u64 = 72
     let stride: u64 = w * 4 + 8
@@ -200,10 +231,13 @@ test "encoder packs BGRA with row stride into rects" {
         sidetab.region_codec.Rect { x: 128, y: 0, w: 8, h: 64 },
         sidetab.region_codec.Rect { x: 0, y: 64, w: 64, h: 8 },
     ]
+    let rgb: Vec<u8> = []
+    let packed: u64 = pack_rgb_from_bgra(mut rgb, bgra, stride, rects)?
+    assert packed == rgb.len()
     let scratch = sidetab.region_codec.EncodeScratch.new()
     let out: Vec<u8> = []
     let _ = sidetab.region_codec.encode(
-        77, 0, sidetab.region_codec.Codec.Raw, [], rects, bgra, stride, 1000,
+        77, 0, sidetab.region_codec.Codec.Raw, [], rects, rgb, 1000,
         mut scratch, mut out
     )?
     let canvas = sidetab.region_decode.decode_canvas(out, w, h, w * h * 3, false)?
@@ -227,13 +261,14 @@ test "encoder packs BGRA with row stride into rects" {
 test "two encoded groups assemble into one message" {
     let w: u64 = 192
     let h: u64 = 128
-    let bgra = pattern_bgra(w, h, false)
     let group_a: [sidetab.region_codec.Rect; 1] = [sidetab.region_codec.Rect { x: 0, y: 0, w: 64, h: 64 }]
     let group_b: [sidetab.region_codec.Rect; 1] = [sidetab.region_codec.Rect { x: 64, y: 0, w: 128, h: 64 }]
+    let rgb_a = rects_pattern_rgb(group_a, false)
+    let rgb_b = rects_pattern_rgb(group_b, false)
     let scratch = sidetab.region_codec.EncodeScratch.new()
     scratch.clear_groups()
-    let _ = scratch.append_group(bgra, w * 4, group_a, sidetab.region_codec.Codec.Zstd, 262144)?
-    let _ = scratch.append_group(bgra, w * 4, group_b, sidetab.region_codec.Codec.Zstd, 262144)?
+    let _ = scratch.append_group(rgb_a, group_a, sidetab.region_codec.Codec.Zstd, 262144)?
+    let _ = scratch.append_group(rgb_b, group_b, sidetab.region_codec.Codec.Zstd, 262144)?
     let all: [sidetab.region_codec.Rect; 2] = [
         sidetab.region_codec.Rect { x: 0, y: 0, w: 64, h: 64 },
         sidetab.region_codec.Rect { x: 64, y: 0, w: 128, h: 64 },
@@ -249,9 +284,27 @@ test "two encoded groups assemble into one message" {
     let dec = sidetab.region_decode.DecodeScratch.new()
     let rgb: Vec<u8> = []
     sidetab.region_decode.decompress(header, out, mut rgb, mut dec)?
-    let expected_rgb: Vec<u8> = []
-    let _ = sidetab.region_codec.pack_rgb_from_bgra(mut expected_rgb, bgra, w * 4, all)?
+    let expected_rgb = rects_pattern_rgb(all, false)
     assert sha256_rgba(rgb) == sha256_rgba(expected_rgb)
+}
+
+test "append_group rejects an RGB slice that does not match its rects" {
+    let rects: [sidetab.region_codec.Rect; 1] = [
+        sidetab.region_codec.Rect { x: 0, y: 0, w: 64, h: 64 }
+    ]
+    let short: [u8; 3] = [1u8, 2, 3]
+    let scratch = sidetab.region_codec.EncodeScratch.new()
+    let ok = try {
+        let _ = scratch.append_group(short, rects, sidetab.region_codec.Codec.Raw, 262144)?
+        true
+    } catch {
+        sidetab.region_codec.Error.BadInput => false,
+        sidetab.region_codec.Error.BadCodec | sidetab.region_codec.Error.BadChunk(_)
+        | sidetab.region_codec.Error.Length(_) | sidetab.region_codec.Error.TooLarge
+        | sidetab.region_codec.Error.Truncated | sidetab.region_codec.Error.BadCopy
+        | sidetab.region_codec.Error.CompressFailed => true,
+    }
+    assert !ok
 }
 
 test "codec names, ids and negotiation choice" {
@@ -269,13 +322,11 @@ test "codec names, ids and negotiation choice" {
 
 test "parallel encoders keep independent scratch state" {
     provide { std.tasks.PoolTasks } {
-        let w: u64 = 192
-        let h: u64 = 128
-        let bgra = pattern_bgra(w, h, false)
         let rects: [sidetab.region_codec.Rect; 2] = [
             sidetab.region_codec.Rect { x: 0, y: 0, w: 64, h: 64 },
             sidetab.region_codec.Rect { x: 64, y: 0, w: 128, h: 64 },
         ]
+        let rgb = rects_pattern_rgb(rects, false)
         let ids: [u8; 2] = [1u8, 2u8]
         let sums = std.tasks.par_map(ids, |id: u8| -> u64 {
             let codec: sidetab.region_codec.Codec = if id == 1 {
@@ -286,7 +337,7 @@ test "parallel encoders keep independent scratch state" {
             let sc = sidetab.region_codec.EncodeScratch.new()
             let out: Vec<u8> = []
             let n: u64 = sidetab.region_codec.encode(
-                9, 0, codec, [], rects, bgra, w * 4, 262144, mut sc, mut out
+                9, 0, codec, [], rects, rgb, 262144, mut sc, mut out
             ) ?? 0
             if n == 0 { 0 } else { n * 256 + out[n - 1].to_u64() }
         })
@@ -295,7 +346,7 @@ test "parallel encoders keep independent scratch state" {
         let sc = sidetab.region_codec.EncodeScratch.new()
         let out0: Vec<u8> = []
         let n0: u64 = sidetab.region_codec.encode(
-            9, 0, sidetab.region_codec.Codec.Zstd, [], rects, bgra, w * 4, 262144, mut sc, mut out0
+            9, 0, sidetab.region_codec.Codec.Zstd, [], rects, rgb, 262144, mut sc, mut out0
         ) ?? 0
         assert sums[0] == n0 * 256 + out0[n0 - 1].to_u64()
     }

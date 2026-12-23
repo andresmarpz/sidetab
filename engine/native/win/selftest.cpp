@@ -1225,7 +1225,7 @@ static HICON make_mono_cursor_icon(int width, int height, int hot_x, int hot_y, 
     memcpy(bits, rows.data(), total);
     ICONINFO icon;
     memset(&icon, 0, sizeof(icon));
-    icon.fIcon = TRUE;
+    icon.fIcon = FALSE;  // Windows ignores the hotspot of an icon.
     icon.xHotspot = (DWORD)hot_x;
     icon.yHotspot = (DWORD)hot_y;
     icon.hbmMask = mask;
@@ -1236,7 +1236,7 @@ static HICON make_mono_cursor_icon(int width, int height, int hot_x, int hot_y, 
 }
 
 static HICON make_color_cursor_icon(int width, int height, int hot_x, int hot_y,
-                                    const std::vector<uint32_t> &bgra, uint8_t mask_byte, bool use_mask) {
+                                    const std::vector<uint32_t> &bgra, uint8_t mask_byte) {
     BITMAPINFO info;
     memset(&info, 0, sizeof(info));
     info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -1251,46 +1251,43 @@ static HICON make_color_cursor_icon(int width, int height, int hot_x, int hot_y,
     ReleaseDC(NULL, hdc);
     if (!color || !bits) return nullptr;
     memcpy(bits, bgra.data(), bgra.size() * sizeof(uint32_t));
-    HBITMAP mask = nullptr;
-    if (use_mask) {
-        size_t stride = (((size_t)width + 31) / 32) * 4;
-        std::vector<uint8_t> rows(stride * (size_t)height, 0);
-        for (int y = 0; y < height; ++y) memset(rows.data() + (size_t)y * stride, mask_byte, 1);
-        struct {
-            BITMAPINFO info;
-            RGBQUAD extra;
-        } mask_bmi;
-        memset(&mask_bmi, 0, sizeof(mask_bmi));
-        mask_bmi.info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        mask_bmi.info.bmiHeader.biWidth = width;
-        mask_bmi.info.bmiHeader.biHeight = -height;
-        mask_bmi.info.bmiHeader.biPlanes = 1;
-        mask_bmi.info.bmiHeader.biBitCount = 1;
-        mask_bmi.info.bmiHeader.biCompression = BI_RGB;
-        mask_bmi.extra.rgbRed = 255;
-        mask_bmi.extra.rgbGreen = 255;
-        mask_bmi.extra.rgbBlue = 255;
-        void *mask_bits = nullptr;
-        HDC hdc2 = GetDC(NULL);
-        mask = CreateDIBSection(hdc2, &mask_bmi.info, DIB_RGB_COLORS, &mask_bits, nullptr, 0);
-        ReleaseDC(NULL, hdc2);
-        if (!mask || !mask_bits) {
-            DeleteObject(color);
-            if (mask) DeleteObject(mask);
-            return nullptr;
-        }
-        memcpy(mask_bits, rows.data(), rows.size());
+    size_t stride = (((size_t)width + 31) / 32) * 4;
+    std::vector<uint8_t> rows(stride * (size_t)height, 0);
+    for (int y = 0; y < height; ++y) memset(rows.data() + (size_t)y * stride, mask_byte, 1);
+    struct {
+        BITMAPINFO info;
+        RGBQUAD extra;
+    } mask_bmi;
+    memset(&mask_bmi, 0, sizeof(mask_bmi));
+    mask_bmi.info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    mask_bmi.info.bmiHeader.biWidth = width;
+    mask_bmi.info.bmiHeader.biHeight = -height;
+    mask_bmi.info.bmiHeader.biPlanes = 1;
+    mask_bmi.info.bmiHeader.biBitCount = 1;
+    mask_bmi.info.bmiHeader.biCompression = BI_RGB;
+    mask_bmi.extra.rgbRed = 255;
+    mask_bmi.extra.rgbGreen = 255;
+    mask_bmi.extra.rgbBlue = 255;
+    void *mask_bits = nullptr;
+    HDC hdc2 = GetDC(NULL);
+    HBITMAP mask = CreateDIBSection(hdc2, &mask_bmi.info, DIB_RGB_COLORS, &mask_bits, nullptr, 0);
+    ReleaseDC(NULL, hdc2);
+    if (!mask || !mask_bits) {
+        DeleteObject(color);
+        if (mask) DeleteObject(mask);
+        return nullptr;
     }
+    memcpy(mask_bits, rows.data(), rows.size());
     ICONINFO icon;
     memset(&icon, 0, sizeof(icon));
-    icon.fIcon = TRUE;
+    icon.fIcon = FALSE;
     icon.xHotspot = (DWORD)hot_x;
     icon.yHotspot = (DWORD)hot_y;
     icon.hbmColor = color;
     icon.hbmMask = mask;
     HICON handle = CreateIconIndirect(&icon);
     DeleteObject(color);
-    if (mask) DeleteObject(mask);
+    DeleteObject(mask);
     return handle;
 }
 
@@ -1356,7 +1353,7 @@ static bool exercise_cursor_shapes() {
     // 32-bit color cursor with real alpha: premultiplied output that the engine unpremultiplies.
     {
         std::vector<uint32_t> pixels = {0xFFFF0000u, 0x8000FF00u, 0x000000FFu};
-        HICON color = make_color_cursor_icon(3, 1, 2, 0, pixels, 0, false);
+        HICON color = make_color_cursor_icon(3, 1, 2, 0, pixels, 0);
         ok = check("cursor_color_created", color != nullptr) && ok;
         if (color) {
             size_t len = st_test_cursor_shape_icon(color, 1.0, &info, rgba.data(), rgba.size());
@@ -1373,7 +1370,7 @@ static bool exercise_cursor_shapes() {
     // Legacy 32-bit color cursor with no alpha channel: the AND mask decides transparency.
     {
         std::vector<uint32_t> pixels = {0x000000FFu, 0x000000FFu};
-        HICON masked = make_color_cursor_icon(2, 1, 0, 0, pixels, 0x40, true);  // bit 1 of MSB first: x=1 transparent
+        HICON masked = make_color_cursor_icon(2, 1, 0, 0, pixels, 0x40);  // bit 1 of MSB first: x=1 transparent
         ok = check("cursor_masked_created", masked != nullptr) && ok;
         if (masked) {
             size_t len = st_test_cursor_shape_icon(masked, 1.0, &info, rgba.data(), rgba.size());

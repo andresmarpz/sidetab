@@ -152,7 +152,6 @@ pub fn run_stills_worker(
     mail: Sender<SessionMail>,
     epoch: std.sync.Shared<std.sync.Atomic<u64>>,
 ) needs { Os } {
-    let read_buf: Vec<u8> = Vec.new<u8>()
     loop {
         let received: Result<StillRequest, std.sync.ChannelClosed> = try {
             .Ok(std.sync.Channel.recv(requests)?)
@@ -167,6 +166,7 @@ pub fn run_stills_worker(
             release_still_request(move request)
             continue
         }
+        let read_buf: Vec<u8> = Vec.new<u8>()
         let result = encode_still_request(move request, mut read_buf, epoch)
         match result {
             .Some(batch) => {

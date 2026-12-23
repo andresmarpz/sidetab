@@ -4,51 +4,85 @@ namespace engine;
 priv const SCALED_KEYFRAME_INTERVAL_SECS: f64 = 10.0;
 priv const POLICY_REST_GAP_US: u64 = 250_000u64;
 
+fn scaled_encoder_config(s: Session, rung: sidetab.hello.ScaledRung, fps: i64, id: u32) -> EncoderConfig {
+    EncoderConfig {
+        id
+        width: rung.width_px.to_u32()
+        height: rung.height_px.to_u32()
+        fps: fps.to_u32()
+        crop: PixelRect { x: 0u32, y: 0u32, width: 0u32, height: 0u32 }
+        bitrate: encoder_bitrate(s.settings.bitrate_mbps)
+        high_bitrate: encoder_high_bitrate(s.settings.bitrate_mbps)
+        max_qp: max_allowed_frame_qp(s)
+        software: if s.software_encoder { 1u32 } else { 0u32 }
+    }
+}
+
 pub fn create_scaled_path(
     mut s: Session,
     plan: sidetab.hello.HybridPlan,
     generation: u64,
 ) -> bool needs { Os } {
     let _ = generation
-    let encoders: Vec<u64> = Vec.new<u64>()
-    let slots: Vec<EncoderSlot> = Vec.new<EncoderSlot>()
-    let i: u64 = 0u64
-    while i < plan.rungs.len() {
-        let rung = plan.rungs[i]
-        let id = s.video.next_encoder_id
-        let config = EncoderConfig {
-            id
-            width: rung.width_px.to_u32()
-            height: rung.height_px.to_u32()
-            fps: plan.fps.to_u32()
-            crop: PixelRect { x: 0u32, y: 0u32, width: 0u32, height: 0u32 }
-            bitrate: encoder_bitrate(s.settings.bitrate_mbps)
-            high_bitrate: encoder_high_bitrate(s.settings.bitrate_mbps)
-            max_qp: max_allowed_frame_qp(s)
-            software: if s.software_encoder { 1u32 } else { 0u32 }
-        }
-        let encoder = Os.encoder_new(s.queue, config)
-        if encoder == 0u64 {
-            log_message("scaled path: rung ${rung.width_px}x${rung.height_px} could not be created")
-            break
-        }
-        s.video.next_encoder_id += 1u32
-        encoders.push(encoder)
-        slots.push(EncoderSlot {
-            id
-            kind: EncoderKind.Scaled
-            rung: i.to_i64()
-            index: i.to_i64()
-        })
-        i += 1u64
-    }
-    if encoders.len() == 0u64 {
+    if plan.rungs.len() == 0u64 {
         return false
     }
-    s.video.scaled_encoders = encoders
-    for slot in slots {
-        s.video.encoder_slots.push(slot)
+    let encoders: Vec<u64> = Vec.with_capacity(plan.rungs.len())
+    let rung0 = plan.rungs[0]
+    let id = s.video.next_encoder_id
+    let config = scaled_encoder_config(s, rung0, plan.fps, id)
+    let encoder = Os.encoder_new(s.queue, config)
+    if encoder == 0u64 {
+        log_message("scaled path: rung ${rung0.width_px}x${rung0.height_px} could not be created")
+        return false
     }
+    s.video.next_encoder_id += 1u32
+    encoders.push(encoder)
+    for _ in 1..plan.rungs.len() {
+        encoders.push(0u64)
+    }
+    s.video.scaled_encoders = encoders
+    s.video.encoder_slots.push(EncoderSlot {
+        id
+        kind: EncoderKind.Scaled
+        rung: 0i64
+        index: 0i64
+    })
+    true
+}
+
+/// Creates a scaled rung encoder on first use; later rungs stay unallocated while unused.
+fn ensure_scaled_encoder(mut s: Session, rung: i64) -> bool needs { Os } {
+    if rung < 0i64 || rung.to_u64() >= s.video.scaled_encoders.len() {
+        return false
+    }
+    let index = rung.to_u64()
+    if s.video.scaled_encoders[index] != 0u64 {
+        return true
+    }
+    let plan = match s.video.hybrid_plan {
+        .Some(value) => value,
+        .None => return false,
+    }
+    if index >= plan.rungs.len() {
+        return false
+    }
+    let rung_info = plan.rungs[index]
+    let id = s.video.next_encoder_id
+    let config = scaled_encoder_config(s, rung_info, plan.fps, id)
+    let encoder = Os.encoder_new(s.queue, config)
+    if encoder == 0u64 {
+        log_message("scaled path: rung ${rung_info.width_px}x${rung_info.height_px} could not be created")
+        return false
+    }
+    s.video.next_encoder_id += 1u32
+    s.video.scaled_encoders[index] = encoder
+    s.video.encoder_slots.push(EncoderSlot {
+        id
+        kind: EncoderKind.Scaled
+        rung
+        index: rung
+    })
     true
 }
 
@@ -433,6 +467,9 @@ pub fn submit_scaled(
 ) -> bool needs { Os } {
     if s.video.hybrid_plan is .None || rung < 0i64
         || rung.to_u64() >= s.video.scaled_encoders.len() {
+        return false
+    }
+    if !ensure_scaled_encoder(mut s, rung) {
         return false
     }
     let submitted: u64 = 0u64

@@ -193,6 +193,7 @@ jobs:
           - {baseline: blood, scenario: hybrid, selftest: false}
           - {baseline: blood, scenario: stills, selftest: false}
           - {baseline: blood, scenario: tiled, selftest: false}
+          - {baseline: blood, scenario: regions, selftest: false}
     defaults:
       run:
         shell: bash
@@ -246,6 +247,9 @@ jobs:
           )
           if [ "${{ matrix.baseline }}" = "legacy" ]; then
             args+=(--no-cursor)
+          fi
+          if [ "${{ matrix.scenario }}" = "regions" ]; then
+            export SIDETAB_REGIONS_WARP=1
           fi
           if [ "${{ matrix.selftest }}" = "true" ]; then
             args+=(--selftest build/selftest.exe --selftest-rounds 10)

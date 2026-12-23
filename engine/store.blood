@@ -34,8 +34,8 @@ pub fn file_format() -> sidetab.trust_store.FileFormat {
 pub fn default_data_dir() -> str needs { std.sys.Env } {
     if std.os.target() is .Windows {
         match std.sys.Env.var("APPDATA") {
-            .Some(value) => if !value.trim().is_empty() {
-                return std.path.join(value.trim(), "Sidetab")
+            .Some(value) => if !sidetab.text.trim_unicode(value).is_empty() {
+                return std.path.join(value, "Sidetab")
             },
             .None => {}
         }

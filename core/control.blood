@@ -2,7 +2,7 @@
 ///
 /// Engine side: `Command.parse` and `Event.*` builders plus `Event.to_json`.
 /// Panel side: `Event.parse` and `Command.*` builders plus `Command.to_json`.
-/// JSON keys and field names match `app/src/engine.rs` and both engines.
+/// JSON keys and field names are the panel and engine control protocol.
 namespace sidetab.control
 
 /// One entry of a `trusted` event, with the optional fields the panel's parser accepts.
@@ -85,7 +85,7 @@ pub enum Event {
 // Command parsing (engine side)
 
 /// Parses one control line. Unknown commands, malformed JSON and invalid required fields
-/// return none, like the Swift engine's `Command.parse`.
+/// return none.
 pub fn Command.parse(line: str) -> Option<Command> {
     let root = try { std.json.Value.parse(line)? } catch {
         std.json.Bad { .. } => return .None
@@ -152,7 +152,7 @@ priv fn lenient_f64(root: std.json.Value, key: str) -> Option<f64> {
     std.json.Value.as_f64(field)
 }
 
-/// The Swift `parseStrictInt`: any finite JSON number with no fractional part.
+/// Accepts any finite JSON number with no fractional part.
 priv fn lenient_strict_int(root: std.json.Value, key: str) -> Option<i64> {
     let .Some(field) = std.json.Value.get_view(root, key) else { return .None }
     let .Some(value) = std.json.Value.as_f64(field) else { return .None }
@@ -720,24 +720,24 @@ pub fn Event.to_json(event: Event) -> str {
             out.push_str("{\"displayId\":")
             out.push_u64(display_id.to_u64())
             out.push_str(",\"event\":\"display\",\"heightPt\":")
-            push_f32(mut out, height_pt)
+            push_rounded_f32(mut out, height_pt)
             out.push_str(",\"widthPt\":")
-            push_f32(mut out, width_pt)
+            push_rounded_f32(mut out, width_pt)
             out.push_str(",\"x\":")
-            push_f32(mut out, x)
+            push_rounded_f32(mut out, x)
             out.push_str(",\"y\":")
-            push_f32(mut out, y)
+            push_rounded_f32(mut out, y)
             out.push_byte('}')
         }
         .Stats { fps, mbps, encode_ms, rtt_ms, skipped } => {
             out.push_str("{\"encodeMs\":")
-            push_f32(mut out, encode_ms)
+            push_stat_f32(mut out, encode_ms)
             out.push_str(",\"event\":\"stats\",\"fps\":")
-            push_f32(mut out, fps)
+            push_stat_f32(mut out, fps)
             out.push_str(",\"mbps\":")
-            push_f32(mut out, mbps)
+            push_stat_f32(mut out, mbps)
             out.push_str(",\"rttMs\":")
-            push_f32(mut out, rtt_ms)
+            push_stat_f32(mut out, rtt_ms)
             out.push_str(",\"skipped\":")
             out.push_u64(skipped.to_u64())
             out.push_byte('}')
@@ -784,13 +784,30 @@ priv fn push_f32(mut out: std.bytes.Bytes, value: f32) {
     out.push_str(text)
 }
 
+priv fn push_rounded_f32(mut out: std.bytes.Bytes, value: f32) {
+    out.push_i64(std.f64.round(value.to_f64()).to_i64())
+}
+
+/// One decimal place, without a trailing .0, like the panel's rounded stats.
+priv fn push_stat_f32(mut out: std.bytes.Bytes, value: f32) {
+    let tenths: i64 = std.f64.round(value.to_f64() * 10.0).to_i64()
+    if tenths < 0i64 { out.push_str("-") }
+    let magnitude: i64 = if tenths < 0i64 { -tenths } else { tenths }
+    out.push_i64(magnitude / 10i64)
+    let fraction: i64 = magnitude % 10i64
+    if fraction != 0i64 {
+        out.push_str(".")
+        out.push_i64(fraction)
+    }
+}
+
 // Event parsing (panel side)
 
 @derive(Copy)
 priv enum BadInput { Bad }
 
-/// Parses one engine event line the way `app/src/engine.rs` deserializes it. Unknown event
-/// names become `Unknown`; malformed lines and wrong field types return none.
+/// Parses one engine event line. Unknown event names become `Unknown`; malformed lines and
+/// wrong field types return none.
 pub fn Event.parse(line: str) -> Option<Event> {
     try { .Some(parse_event(line)?) } catch {
         BadInput.Bad => .None

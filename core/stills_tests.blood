@@ -89,7 +89,7 @@ priv fn decode_png_rgb(png: [u8]) -> (u32, u32, Vec<u8>) fails { std.compress.de
     let rgb: Vec<u8> = Vec.filled(w * h * 3, 0u8)
     for y in 0..h {
         let base = y * (row_bytes + 1)
-        assert raw[base] == 2
+        assert raw[base] == 1
         let out = y * row_bytes
         for i in 0..row_bytes {
             let left: u8 = if i >= 3 { rgb[out + i - 3] } else { 0 }

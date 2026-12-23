@@ -253,7 +253,7 @@ test "telemetry socket records, fans out to several clients and stops" {
     }
 }
 
-test "slow telemetry client is dropped without delaying other clients" {
+test "slow telemetry client drops lines without delaying other clients" {
     if std.os.target() is .Windows { return }
     provide { std.sys.Host, std.os.Libc, Os, TelemetryChmod, std.tasks.PoolTasks, std.mem.Arena } {
         let root = std.r#test.TempDir.new_in("/tmp", "st")?
@@ -307,6 +307,15 @@ test "slow telemetry client is dropped without delaying other clients" {
                 }
 
                 std.os.close_quiet(std.os.from_raw(good.fd))
+                std.sys.Clock.sleep(std.time.millis(100i64))
+                while mail.take() is .Some(notice) {
+                    match notice {
+                        .Active { active } => assert active,
+                        .Command { text: _ } => {}
+                    }
+                }
+                assert handle.is_active()
+                std.os.close_quiet(std.os.from_raw(slow.fd))
                 let deadline: u64 = std.sys.Clock.now() + 2_000_000_000u64
                 let went_inactive: bool = false
                 while std.sys.Clock.now() < deadline && !went_inactive {
@@ -319,7 +328,6 @@ test "slow telemetry client is dropped without delaying other clients" {
                     }
                 }
                 assert went_inactive
-                std.os.close_quiet(std.os.from_raw(slow.fd))
                 handle.stop()
                 true
             } catch {

@@ -75,7 +75,7 @@ test "trusted.json rejects malformed and incomplete files without trapping" {
     assert trust_parse_error("{\"clients\":[]}") is .None
 }
 
-test "store add, update, touch and remove follow the Swift engine" {
+test "store add, update, touch and remove rules" {
     let store = TrustStore.new()
     let key1 = "key-one"
     let key2 = "key-two"

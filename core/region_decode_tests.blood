@@ -450,3 +450,19 @@ test "direct chunk decompression checks lengths and expands" {
         assert big_rgba[index * 4 + 3] == 255
     }
 }
+
+test "zstd decompression error on a zero raw chunk is rejected" {
+    let chunks: Vec<sidetab.region_codec.Chunk> = Vec.new<sidetab.region_codec.Chunk>()
+    chunks.push(sidetab.region_codec.Chunk { raw_len: 0u32, comp_len: 1u32 })
+    let data: [u8] = [0xffu8]
+    let out: Vec<u8> = []
+    let scratch = sidetab.region_decode.DecodeScratch.new()
+    let failed = try {
+        sidetab.region_decode.decompress_chunks(sidetab.region_codec.Codec.Zstd, data, chunks.view_of(), mut out, mut scratch)?
+        false
+    } catch {
+        sidetab.region_codec.Error.BadChunk(_) => true
+        err => fail err
+    }
+    assert failed
+}

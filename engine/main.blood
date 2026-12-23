@@ -135,7 +135,7 @@ priv fn platform_host_name() -> str needs { Os } {
 }
 
 priv fn expand_tilde(raw: str) -> str needs { std.sys.Env } {
-    let target: view str = std.text.trim(raw)
+    let target: view str = raw
     if target == "~" {
         match std.sys.home_dir_for(std.path.PathFlavor.Posix) {
             .Some(home) => return home,
@@ -239,15 +239,80 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn resolve_data_dir(options: sidetab.settings.Options) -> str needs { std.sys.Env } {
+priv fn platform_data_dir() -> str needs { Os, std.sys.Env } {
+    let cap: u64 = 1024u64
+    let buffer: Vec<u8> = Vec.with_capacity<u8>(cap)
+    for _ in 0..cap { buffer.push_byte(0u8) }
+    let slice: [u8] = buffer.slice_mut(0u64, cap)
+    let written: u64 = Os.data_dir(mut slice)
+    if written > 0u64 && written <= cap {
+        let text: str = std.text.from_utf8_lossy(buffer.view_of()[0..written])
+        if !text.is_empty() { return text }
+    }
+    default_data_dir()
+}
+
+priv fn resolve_data_dir(options: sidetab.settings.Options) -> str needs { std.sys.Env, Os } {
     match options.data_dir {
         .Some(raw) => {
-            if !std.text.trim(raw).is_empty() { return expand_tilde(raw) }
+            if raw.len > 0u64 { return expand_tilde(raw) }
         },
         .None => {},
     }
     if options.control_stdio { return "" }
-    default_data_dir()
+    platform_data_dir()
+}
+
+priv fn display_driver_dir_text() -> str needs { Os } {
+    let cap: u64 = 512u64
+    let buffer: Vec<u8> = Vec.with_capacity<u8>(cap)
+    for _ in 0..cap { buffer.push_byte(0u8) }
+    let slice: [u8] = buffer.slice_mut(0u64, cap)
+    let written: u64 = Os.display_driver_dir(mut slice)
+    if written == 0u64 || written > cap { return "" }
+    std.text.from_utf8_lossy(buffer.view_of()[0..written])
+}
+
+/// Adds the tablet's modes to Virtual Display Driver's settings before a Windows session starts.
+priv fn ensure_vdd_modes(hello: sidetab.hello.Hello, settings: sidetab.settings.Settings) needs { Os, std.sys.Fs } {
+    if !std.os.windows() { return }
+    if hello.width_px <= 0i64 || hello.height_px <= 0i64 { return }
+    let dir: str = display_driver_dir_text()
+    if dir.is_empty() { return }
+    let path: str = std.path.join_in(std.path.PathFlavor.Windows, dir, "vdd_settings.xml")
+    let (_, stream_fps, _, _) = initial_stream(hello, settings)
+    let w: u32 = if hello.width_px > std.u32.MAX.to_i64() { std.u32.MAX } else { hello.width_px.to_u32() }
+    let h: u32 = if hello.height_px > std.u32.MAX.to_i64() { std.u32.MAX } else { hello.height_px.to_u32() }
+    let refresh: u32 = if stream_fps > 0i64 && stream_fps <= std.u32.MAX.to_i64() { stream_fps.to_u32() } else { 60u32 }
+    let max_refresh: u32 = if hello.max_fps > std.u32.MAX.to_i64() { std.u32.MAX } else if hello.max_fps > 0i64 { hello.max_fps.to_u32() } else { refresh }
+    let wanted: Vec<(u32, u32, u32)> = Vec.with_capacity<(u32, u32, u32)>(4u64)
+    wanted.push((w, h, 60u32))
+    if max_refresh >= 120u32 {
+        wanted.push((w, h, 120u32))
+    }
+    if refresh != 60u32 && refresh != 120u32 {
+        wanted.push((w, h, refresh))
+    }
+    let existing: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let (updated, changed) = sidetab.vdd_xml.ensure_vdd_resolutions(existing, wanted.view_of())
+    if !changed { return }
+    let wrote = try {
+        std.sys.write_text(path, updated)?
+        true
+    } catch {
+        err => {
+            log("[vdd] could not write ${path} (may require admin permissions on ${dir}): ${err}")
+            false
+        },
+    }
+    if wrote {
+        log("[vdd] updated ${path} with ${w.to_u64()}x${h.to_u64()} mode(s)")
+    }
 }
 
 priv fn resolve_host_name(options: sidetab.settings.Options, host_store: HostStore) -> str needs { std.sys.Fs, Os } {
@@ -778,6 +843,7 @@ priv fn engine_entry(
                             software_encoder
                             fake_source
                         } => {
+                            ensure_vdd_modes(hello, settings)
                             match rt_link_index(links, client) {
                                 .Some(i) => {
                                     let session_mail: Mailbox<SessionMail> = Mailbox.new()

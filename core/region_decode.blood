@@ -309,9 +309,20 @@ priv fn decompress_chunks_impl(
             }
             sidetab.region_codec.Codec.Zstd => {
                 let base: u64 = rgb.len()
-                let n: u64 = std.compress.zstd.decompress_with_scratch_into(
-                    src, raw_len, mut zstd, mut rgb
-                ) ?? 0
+                let decoded: Result<u64, ()> = try {
+                    std.Result.Ok(std.compress.zstd.decompress_with_scratch_into(
+                        src, raw_len, mut zstd, mut rgb
+                    )?)
+                } catch {
+                    err => std.Result.Err(())
+                }
+                let n: u64 = match decoded {
+                    std.Result.Ok(value) => value,
+                    std.Result.Err(_) => {
+                        rgb.truncate(base)
+                        fail sidetab.region_codec.Error.BadChunk(index)
+                    },
+                }
                 if n != raw_len {
                     rgb.truncate(base)
                     fail sidetab.region_codec.Error.Length(n)
@@ -396,7 +407,10 @@ pub fn decode_canvas(
 ) -> Vec<u8> fails { sidetab.region_codec.Error } {
     if canvas_w == 0 || canvas_h == 0 { fail sidetab.region_codec.Error.Length(0) }
     if canvas_w > 1_000_000 || canvas_h > 1_000_000 { fail sidetab.region_codec.Error.TooLarge }
-    let bytes: u64 = canvas_w * canvas_h * 4
+    let _ = parse(payload, canvas_w, canvas_h, max_raw, copy_enabled)?
+    let pixels = canvas_w.saturating_mul(canvas_h)
+    if pixels > max_raw / 3u64 { fail sidetab.region_codec.Error.TooLarge }
+    let bytes: u64 = pixels.saturating_mul(4u64)
     let canvas: Vec<u8> = Vec.new<u8>()
     canvas.resize_u8(bytes, 0)
     let scratch: DecodeScratch = DecodeScratch.new()

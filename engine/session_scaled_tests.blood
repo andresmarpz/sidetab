@@ -594,3 +594,16 @@ test "frameless and stopped paths do not take the frame handle" {
     cleanup_test_session(move s, move ch)
     }
 }
+
+test "scaled keyframe request sets the scaled debt without touching native" {
+    provide { Os } {
+        let (s, ch) = new_test_session(false)
+        s.video.native_needs_key = false
+        s.video.native_key_reason = ""
+        handle(mut s, sidetab.wire.KEYFRAME_REQUEST, std.bytes.of_str("\u{02}"))
+        assert s.video.scaled_needs_key
+        assert s.video.scaled_key_reason == "request"
+        assert !s.video.native_needs_key
+        cleanup_test_session(move s, move ch)
+    }
+}

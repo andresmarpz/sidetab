@@ -34,7 +34,7 @@ pub fn host_hello_payload_matches(hello: sidetab.wire.HostHello, payload: [u8]) 
 }
 
 /// The cleartext HOST_HELLO a v3 host sends to an older client: the host's static key is repeated
-/// as `ephemeral` and `nonce` is 16 zero bytes. Matches Swift `versionMismatchHello` bytes.
+/// as `ephemeral` and `nonce` is 16 zero bytes.
 pub fn version_mismatch_hello(host_id: str, host_name: str, os: str, host_static_public: [u8]) -> Vec<u8> {
     let public_key = sidetab.pairing.base64_encode(host_static_public)
     let zero_nonce: [u8; 16] = [0u8; 16]

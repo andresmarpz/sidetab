@@ -682,23 +682,11 @@ priv fn strict_protocol(node: std.json.DocNode) -> Option<i64> {
 }
 
 priv fn trim_name(s: str) -> str {
-    s.trim()
+    sidetab.text.trim_unicode(s)
 }
 
 priv fn prefix_scalars(s: str, max: u64) -> str {
-    let at: u64 = 0u64
-    let count: u64 = 0u64
-    while at < s.len() && count < max {
-        let d = std.text.decode_char(s, at)
-        at += d.len
-        count += 1u64
-    }
-    if at >= s.len() {
-        s.clone()
-    } else {
-        let part: view str = s[0u64..at]
-        part.to_owned()
-    }
+    sidetab.text.prefix_graphemes(s, max)
 }
 
 priv fn outdated_name(node: Option<std.json.DocNode>) -> str {

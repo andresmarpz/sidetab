@@ -1,5 +1,5 @@
 /// Telemetry fan-out: the unix socket at `<dataDir>/telemetry.sock` and the rotating flight
-/// recorder under `~/Library/Logs/Sidetab/flight/`. macOS only; Windows is inert like the Rust engine.
+/// recorder under `~/Library/Logs/Sidetab/flight/`. macOS only; Windows is inert.
 namespace engine;
 
 pub const CLOCK_INTERVAL_NS: u64 = 10_000_000_000u64
@@ -563,6 +563,7 @@ priv fn open_file(
             write_locked(mut hub, open_line, mut poller, notices, active)
             let clock: str = sidetab.telemetry.clock_line(uptime_us(), wall_ms())
             write_locked(mut hub, clock, mut poller, notices, active)
+            update_active(mut hub, notices, active)
             let _ = notices.send(.Command { text: "hello" })
         }
     }
@@ -642,7 +643,7 @@ priv fn write_locked(
     let dead: Vec<std.sys.Token> = Vec.new<std.sys.Token>()
     for i in 0..hub.clients.len() {
         let outcome: ClientWrite = write_client(hub.clients[i].fd, bytes.view_of())
-        if !(outcome is ClientWrite.Ok) {
+        if outcome is ClientWrite.Failed {
             dead.push(hub.clients[i].token)
         }
     }

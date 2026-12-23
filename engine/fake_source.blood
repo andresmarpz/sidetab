@@ -240,7 +240,7 @@ pub fn FakeCapture.advance(mut c: FakeCapture, now_ns: u64) -> Option<FakeStep> 
     }
 }
 
-/// The still picture, resized like the Rust `capture_still` when stream and display sizes differ.
+/// The still picture, resized when the stream and display sizes differ.
 pub fn FakeCapture.still_bgra(c: FakeCapture, stream_width: u32, stream_height: u32) -> Vec<u8> {
     if stream_width == c.width && stream_height == c.height {
         return c.buffer.clone()

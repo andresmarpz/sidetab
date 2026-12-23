@@ -1,0 +1,17 @@
+namespace sidetab.text_tests
+
+test "unicode whitespace trimming matches Swift" {
+    assert sidetab.text.trim_unicode("  Ada \n") == "Ada"
+    assert sidetab.text.trim_unicode("\u{a0}\u{2003}Ada\u{2028}") == "Ada"
+    assert sidetab.text.trim_unicode("\u{a0} \n") == ""
+    assert sidetab.text.trim_unicode("Ada") == "Ada"
+}
+
+test "name prefix counts extended grapheme clusters" {
+    let combined: str = "e\u{301}e\u{301}"
+    assert sidetab.text.prefix_graphemes(combined, 1u64) == "e\u{301}"
+    let family: str = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}"
+    assert sidetab.text.prefix_graphemes(family, 1u64) == family
+    assert sidetab.text.prefix_graphemes("abc", 2u64) == "ab"
+    assert sidetab.text.prefix_graphemes("ab", 8u64) == "ab"
+}

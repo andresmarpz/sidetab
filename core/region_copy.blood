@@ -1,0 +1,805 @@
+/// Region COPY helpers (spec 04 §4, §5.3), a port of
+/// `engine/Sources/sidetab-engine/RegionCopy.swift` and `tools/region_copy.py`.
+/// Segment `y * blocksX + c` is one pixel row of one 64 px block column. The scratch structs are
+/// caller-owned so the per-frame path reuses buffers.
+namespace sidetab.region_copy
+
+
+pub const BLOCK_SIZE: u64 = 64
+pub const MAX_RECTS: u64 = 2048
+pub const MAX_COPIES: u64 = 64
+pub const MAX_PROBES: u64 = 512
+
+/// A pixel rectangle in canvas coordinates. Region rects keep spec 01's x rules but their y and
+/// height are free once copy is negotiated (spec 04 §4.3).
+@derive(Copy, Eq)
+pub struct PixelRect {
+    pub x: i64
+    pub y: i64
+    pub width: i64
+    pub height: i64
+}
+
+pub fn PixelRect.new(x: i64, y: i64, width: i64, height: i64) -> PixelRect {
+    PixelRect { x, y, width, height }
+}
+
+pub fn PixelRect.pixel_bytes(r: PixelRect) -> i64 { r.width * r.height * 3 }
+
+/// One tablet copy: source and destination are the same size, `(dx, dy)` is the destination's
+/// top-left (spec 04 §4.2).
+@derive(Copy, Eq)
+pub struct RegionCopy {
+    pub sx: i64
+    pub sy: i64
+    pub dx: i64
+    pub dy: i64
+    pub w: i64
+    pub h: i64
+}
+
+pub fn RegionCopy.new(sx: i64, sy: i64, dx: i64, dy: i64, w: i64, h: i64) -> RegionCopy {
+    RegionCopy { sx, sy, dx, dy, w, h }
+}
+
+pub fn RegionCopy.pixel_count(c: RegionCopy) -> i64 { c.w * c.h }
+
+/// A shift `d`: content at reference pixel `s` is now at current pixel `s + d`.
+@derive(Copy, Eq, Hash)
+pub struct RegionShift {
+    pub dx: i64
+    pub dy: i64
+}
+
+pub fn RegionShift.new(dx: i64, dy: i64) -> RegionShift {
+    RegionShift { dx, dy }
+}
+
+/// Changed pixel rows per 64 px block column: one bit per (row, block column), index
+/// `y * blocksX + c` (spec 04 §2). The layout matches the GPU's segment bits.
+pub struct SegmentMask {
+    pub blocks_x: u64
+    pub height: u64
+    pub width_px: u64
+    pub words: Vec<u64>,
+}
+
+/// A probe position in the GPU's `SIMD2<UInt32>` layout.
+@repr(C) @derive(Copy, Eq)
+pub struct ProbePosition {
+    pub x: u32
+    pub y: u32
+}
+
+/// A reference match in the GPU's `SIMD3<Int32>` layout.
+@repr(C) @derive(Copy, Eq)
+pub struct ProbeMatch {
+    pub x: i32
+    pub y: i32
+    pub probe: i32
+}
+
+/// A probe with its hash, as `voteShifts` sees it.
+@derive(Copy, Eq)
+pub struct Probe {
+    pub x: i64
+    pub y: i64
+    pub hash: u64
+    pub uniform: bool
+}
+
+@derive(Copy, Eq)
+priv struct RowRun {
+    y0: i64
+    y1: i64
+}
+
+@derive(Copy)
+priv struct OpenRect {
+    y0: i64
+    y1: i64
+    x: i64
+    w: i64
+}
+
+/// Reusable buffers for `fine_rects_into`, `copy_rects_into` and `merged_rects_into`.
+pub struct RectScratch {
+    runs: Vec<RowRun>,
+    open: Vec<OpenRect>,
+    rects: Vec<PixelRect>,
+    merge: sidetab.block_mask.MergeScratch,
+    merge_out: Vec<sidetab.block_mask.BlockRect>,
+}
+
+pub fn RectScratch.new() -> RectScratch {
+    let runs: Vec<RowRun> = []
+    let open: Vec<OpenRect> = []
+    let rects: Vec<PixelRect> = []
+    let merge_out: Vec<sidetab.block_mask.BlockRect> = []
+    RectScratch {
+        runs
+        open
+        rects
+        merge: sidetab.block_mask.MergeScratch.new()
+        merge_out
+    }
+}
+
+@derive(Copy)
+priv struct ProbeMatches {
+    count: u32,
+    xs: [i32; 4],
+    ys: [i32; 4],
+}
+
+@derive(Copy)
+priv struct ShiftVotes {
+    shift: RegionShift,
+    votes: u64,
+}
+
+/// Reusable maps and vectors for `vote_shifts_into`.
+pub struct VoteScratch {
+    hash_counts: Map<u64, u64>,
+    votes: Map<RegionShift, u64>,
+    probe_matches: Vec<ProbeMatches>,
+    ranked: Vec<ShiftVotes>,
+}
+
+pub fn VoteScratch.new() -> VoteScratch {
+    VoteScratch {
+        hash_counts: Map.new()
+        votes: Map.new()
+        probe_matches: []
+        ranked: []
+    }
+}
+
+priv fn seg_word_count(bits: u64) -> u64 {
+    if bits == 0 { 0 } else { (bits + 63) / 64 }
+}
+
+priv fn set_word_len(mut words: Vec<u64>, want: u64) {
+    if words.len() > want { words.truncate(want) }
+    if words.len() < want {
+        words.reserve(want - words.len())
+        while words.len() < want { words.push(0u64) }
+    }
+}
+
+pub fn SegmentMask.new(blocks_x: i64, height: i64, width_px: Option<i64> = .None) -> SegmentMask {
+    let bx = (if blocks_x < 1 { 1i64 } else { blocks_x }).to_u64()
+    let h = (if height < 0 { 0i64 } else { height }).to_u64()
+    let w = match width_px {
+        .Some(v) => (if v < 0 { 0i64 } else { v }).to_u64()
+        .None => (if bx < 1 { 1u64 } else { bx }) * BLOCK_SIZE
+    }
+    let words: Vec<u64> = Vec.with_capacity(seg_word_count(bx * h))
+    for _ in 0..seg_word_count(bx * h) { words.push(0u64) }
+    SegmentMask { blocks_x: bx, height: h, width_px: w, words }
+}
+
+pub fn SegmentMask.bit_count(s: SegmentMask) -> u64 { s.blocks_x * s.height }
+
+pub fn SegmentMask.reset_shape(mut s: SegmentMask, blocks_x: i64, height: i64, width_px: Option<i64>) {
+    let bx = (if blocks_x < 1 { 1i64 } else { blocks_x }).to_u64()
+    let h = (if height < 0 { 0i64 } else { height }).to_u64()
+    let w = match width_px {
+        .Some(v) => (if v < 0 { 0i64 } else { v }).to_u64()
+        .None => (if bx < 1 { 1u64 } else { bx }) * BLOCK_SIZE
+    }
+    s.blocks_x = bx
+    s.height = h
+    s.width_px = w
+    set_word_len(mut s.words, seg_word_count(bx * h))
+    for word in mut s.words { word = 0u64 }
+}
+
+pub fn SegmentMask.clear(mut s: SegmentMask) {
+    for word in mut s.words { word = 0u64 }
+}
+
+pub fn SegmentMask.reset_like(mut s: SegmentMask, other: SegmentMask) {
+    s.blocks_x = other.blocks_x
+    s.height = other.height
+    s.width_px = other.width_px
+    set_word_len(mut s.words, other.words.len())
+    for word in mut s.words { word = 0u64 }
+}
+
+pub fn SegmentMask.copy_from(mut s: SegmentMask, other: SegmentMask) {
+    s.blocks_x = other.blocks_x
+    s.height = other.height
+    s.width_px = other.width_px
+    set_word_len(mut s.words, other.words.len())
+    for i in 0..s.words.len() { s.words[i] = other.words[i] }
+}
+
+pub fn SegmentMask.count(s: SegmentMask) -> u64 {
+    let total: u64 = 0
+    for word in s.words { total += std.u64.popcount(word) }
+    total
+}
+
+pub fn SegmentMask.is_empty(s: SegmentMask) -> bool {
+    for word in s.words {
+        if word != 0 { return false }
+    }
+    true
+}
+
+pub fn SegmentMask.contains(s: SegmentMask, index: u64) -> bool {
+    if index >= s.blocks_x * s.height { return false }
+    s.words[index >> 6] & (1u64 << (index & 63)) != 0
+}
+
+pub fn SegmentMask.set(mut s: SegmentMask, index: u64) {
+    if index >= s.blocks_x * s.height { return }
+    s.words[index >> 6] = s.words[index >> 6] | (1u64 << (index & 63))
+}
+
+pub fn SegmentMask.set_all(mut s: SegmentMask) {
+    let bits = s.blocks_x * s.height
+    if bits == 0 { return }
+    for word in mut s.words { word = std.u64.MAX }
+    let remainder = bits & 63
+    if remainder != 0 {
+        let last = s.words.len() - 1
+        s.words[last] = (1u64 << remainder) - 1
+    }
+}
+
+/// Every row of one 64 px block: what `invalidate(blocks:)` and a whole-block rect cover.
+pub fn SegmentMask.set_block(mut s: SegmentMask, block: u64) {
+    let column = block % s.blocks_x
+    let first_row = (block / s.blocks_x) * BLOCK_SIZE
+    let last_row = if first_row + BLOCK_SIZE < s.height { first_row + BLOCK_SIZE } else { s.height }
+    if first_row >= last_row { return }
+    let y = first_row
+    while y < last_row {
+        s.set(y * s.blocks_x + column)
+        y += 1
+    }
+}
+
+pub fn SegmentMask.form_subtract(mut s: SegmentMask, other: SegmentMask) {
+    if other.bit_count() != s.bit_count() { return }
+    for i in 0..s.words.len() { s.words[i] = s.words[i] & ~other.words[i] }
+}
+
+pub fn SegmentMask.subtract_into(mut out: SegmentMask, a: SegmentMask, b: SegmentMask) {
+    out.copy_from(a)
+    out.form_subtract(b)
+}
+
+pub fn SegmentMask.subtracting(a: SegmentMask, b: SegmentMask) -> SegmentMask {
+    let out = SegmentMask.new(a.blocks_x.to_i64(), a.height.to_i64(), .Some(a.width_px.to_i64()))
+    out.subtract_into(a, b)
+    out
+}
+
+pub fn SegmentMask.for_each_set_index(s: SegmentMask, f: |u64| -> ()) {
+    let bits = s.blocks_x * s.height
+    let wi: u64 = 0
+    while wi < s.words.len() {
+        let word = s.words[wi]
+        let base = wi << 6
+        let rest = word
+        while rest != 0 {
+            let index = base + std.u64.trailing_zeros(rest)
+            if index < bits { f(index) }
+            rest = rest & (rest - 1)
+        }
+        wi += 1
+    }
+}
+
+/// Block `(c, y / 64)` is set iff any of its segments is set.
+pub fn SegmentMask.blocks_into(s: SegmentMask, blocks_y: u64, mut out: sidetab.block_mask.BlockMask) {
+    out.reset_shape(s.blocks_x, blocks_y, s.width_px.to_u32(), s.height.to_u32())
+    let bits = s.blocks_x * s.height
+    let wi: u64 = 0
+    while wi < s.words.len() {
+        let word = s.words[wi]
+        let base = wi << 6
+        let rest = word
+        while rest != 0 {
+            let segment = base + std.u64.trailing_zeros(rest)
+            if segment < bits {
+                let row = segment / s.blocks_x
+                let column = segment % s.blocks_x
+                out.set((row / BLOCK_SIZE) * s.blocks_x + column)
+            }
+            rest = rest & (rest - 1)
+        }
+        wi += 1
+    }
+}
+
+pub fn SegmentMask.blocks(s: SegmentMask, blocks_y: u64) -> sidetab.block_mask.BlockMask {
+    let out = sidetab.block_mask.BlockMask.new(
+        s.blocks_x, blocks_y, s.width_px.to_u32(), s.height.to_u32()
+    )
+    s.blocks_into(blocks_y, mut out)
+    out
+}
+
+priv fn block_index(y: i64, column: u64, blocks_x: u64) -> u64 {
+    (y.to_u64() / BLOCK_SIZE) * blocks_x + column
+}
+
+/// Per block column, runs of set rows accepted by `include` (and, with `use_within`, whose block
+/// is in `within`). A gap of at most `gap_rows` unset rows is bridged only when every gap row's
+/// block is in `within`.
+priv fn build_runs(
+    segs: SegmentMask,
+    column: u64,
+    canvas_h: i64,
+    gap_rows: i64,
+    within: sidetab.block_mask.BlockMask,
+    use_within: bool,
+    mut runs: Vec<RowRun>
+) {
+    runs.clear()
+    if canvas_h <= 0 { return }
+    let blocks_x = segs.blocks_x
+    let y: i64 = 0
+    while y < canvas_h {
+        let index = y.to_u64() * blocks_x + column
+        if !segs.contains(index) {
+            y += 1
+            continue
+        }
+        if use_within && !within.contains(block_index(y, column, blocks_x)) {
+            y += 1
+            continue
+        }
+        if runs.len() > 0 {
+            let last = runs[runs.len() - 1]
+            let gap = y - last.y1
+            if gap == 0 {
+                runs[runs.len() - 1].y1 = y + 1
+                y += 1
+                continue
+            }
+            if gap > 0 && gap <= gap_rows {
+                let ok: bool = true
+                let g: i64 = last.y1
+                while g < y {
+                    if !(use_within && within.contains(block_index(g, column, blocks_x))) {
+                        ok = false
+                        break
+                    }
+                    g += 1
+                }
+                if ok {
+                    runs[runs.len() - 1].y1 = y + 1
+                    y += 1
+                    continue
+                }
+            }
+        }
+        runs.push(RowRun { y0: y, y1: y + 1 })
+        y += 1
+    }
+}
+
+/// Merges one column's runs into the open rectangles and emits closed ones, matching
+/// `merge_columns` in `tools/region_copy.py`.
+priv fn merge_column(
+    mut open: Vec<OpenRect>,
+    runs: [RowRun],
+    column: u64,
+    canvas_w: i64,
+    mut out: Vec<PixelRect>
+) {
+    let x = column.to_i64() * BLOCK_SIZE.to_i64()
+    let w = std.num.min(BLOCK_SIZE.to_i64(), canvas_w - x)
+    if w <= 0 { return }
+    let kept: u64 = 0
+    let i: u64 = 0
+    while i < open.len() {
+        let entry = open[i]
+        let found: bool = false
+        let ri: u64 = 0
+        while ri < runs.len() {
+            let run = runs[ri]
+            if run.y0 == entry.y0 && run.y1 == entry.y1 {
+                found = true
+                break
+            }
+            ri += 1
+        }
+        if found {
+            if kept != i { open[kept] = entry }
+            kept += 1
+        } else {
+            out.push(PixelRect { x: entry.x, y: entry.y0, width: entry.w, height: entry.y1 - entry.y0 })
+        }
+        i += 1
+    }
+    open.truncate(kept)
+    let ri2: u64 = 0
+    while ri2 < runs.len() {
+        let run = runs[ri2]
+        let found_idx: Option<u64> = .None
+        let j: u64 = 0
+        while j < open.len() {
+            let e = open[j]
+            if e.y0 == run.y0 && e.y1 == run.y1 {
+                found_idx = .Some(j)
+                break
+            }
+            j += 1
+        }
+        match found_idx {
+            .Some(j) => { open[j].w += w }
+            .None => {
+                open.push(OpenRect { y0: run.y0, y1: run.y1, x, w })
+            }
+        }
+        ri2 += 1
+    }
+}
+
+priv fn close_open(mut open: Vec<OpenRect>, mut out: Vec<PixelRect>) {
+    for entry in open {
+        out.push(PixelRect { x: entry.x, y: entry.y0, width: entry.w, height: entry.y1 - entry.y0 })
+    }
+    open.clear()
+}
+
+/// Whole-block rects merged horizontally and vertically, in the order `merged_rects` emits them.
+pub fn merged_rects_into(
+    mask: sidetab.block_mask.BlockMask,
+    max_block_rows: Option<u64>,
+    mut scratch: RectScratch,
+    mut out: Vec<PixelRect>
+) {
+    out.clear()
+    scratch.merge_out.clear()
+    mask.merged_rects_into(max_block_rows, mut scratch.merge, mut scratch.merge_out)
+    for rect in scratch.merge_out {
+        out.push(PixelRect {
+            x: rect.x.to_i64()
+            y: rect.y.to_i64()
+            width: rect.width.to_i64()
+            height: rect.height.to_i64()
+        })
+    }
+}
+
+pub fn merged_rects(
+    mask: sidetab.block_mask.BlockMask,
+    max_block_rows: Option<u64> = .None
+) -> Vec<PixelRect> {
+    let scratch = RectScratch.new()
+    let out: Vec<PixelRect> = []
+    merged_rects_into(mask, max_block_rows, mut scratch, mut out)
+    out
+}
+
+/// Row-precise rects covering the segments of `segs` that lie in `blocks` (spec 04 §5.3).
+/// Same steps and output order as `fine_rects` in `tools/region_copy.py`.
+pub fn fine_rects_into(
+    segs: SegmentMask,
+    within: sidetab.block_mask.BlockMask,
+    canvas_w: i64,
+    canvas_h: i64,
+    gap_rows: i64,
+    max_rects: u64,
+    mut scratch: RectScratch,
+    mut out: Vec<PixelRect>
+) {
+    out.clear()
+    scratch.open.clear()
+    let column: u64 = 0
+    while column < segs.blocks_x {
+        build_runs(segs, column, canvas_h, gap_rows, within, true, mut scratch.runs)
+        merge_column(mut scratch.open, scratch.runs.view_of(), column, canvas_w, mut out)
+        column += 1
+    }
+    close_open(mut scratch.open, mut out)
+    out.sort_by(|a: PixelRect, b: PixelRect| -> Ordering { a.y.cmp(b.y).then(a.x.cmp(b.x)) })
+    if out.len() > max_rects {
+        out.clear()
+        merged_rects_into(within, .None, mut scratch, mut out)
+    }
+}
+
+pub fn fine_rects(
+    segs: SegmentMask,
+    within: sidetab.block_mask.BlockMask,
+    canvas_w: i64,
+    canvas_h: i64,
+    gap_rows: i64 = 3,
+    max_rects: u64 = MAX_RECTS
+) -> Vec<PixelRect> {
+    let scratch = RectScratch.new()
+    let out: Vec<PixelRect> = []
+    fine_rects_into(segs, within, canvas_w, canvas_h, gap_rows, max_rects, mut scratch, mut out)
+    out
+}
+
+/// Copy destinations for `matched` segments under shift `(dx, dy)` (spec 04 §5.3). No gap
+/// bridging; returns false when the result needs more than 64 copies.
+pub fn copy_rects_into(
+    matched: SegmentMask,
+    dx: i64,
+    dy: i64,
+    canvas_w: i64,
+    mut scratch: RectScratch,
+    mut out: Vec<RegionCopy>
+) -> bool {
+    out.clear()
+    scratch.open.clear()
+    scratch.rects.clear()
+    let none = sidetab.block_mask.BlockMask.new(0, 0, 0, 0)
+    let canvas_h = matched.height.to_i64()
+    let column: u64 = 0
+    while column < matched.blocks_x {
+        build_runs(matched, column, canvas_h, 0, none, false, mut scratch.runs)
+        merge_column(mut scratch.open, scratch.runs.view_of(), column, canvas_w, mut scratch.rects)
+        column += 1
+    }
+    close_open(mut scratch.open, mut scratch.rects)
+    scratch.rects.sort_by(|a: PixelRect, b: PixelRect| -> Ordering { a.y.cmp(b.y).then(a.x.cmp(b.x)) })
+    if scratch.rects.len() > MAX_COPIES { return false }
+    for rect in scratch.rects {
+        out.push(RegionCopy {
+            sx: rect.x - dx
+            sy: rect.y - dy
+            dx: rect.x
+            dy: rect.y
+            w: rect.width
+            h: rect.height
+        })
+    }
+    true
+}
+
+pub fn copy_rects(
+    matched: SegmentMask,
+    dx: i64,
+    dy: i64,
+    canvas_w: i64
+) -> Option<Vec<RegionCopy>> {
+    let scratch = RectScratch.new()
+    let out: Vec<RegionCopy> = []
+    if copy_rects_into(matched, dx, dy, canvas_w, mut scratch, mut out) { .Some(out) } else { .None }
+}
+
+/// Probe positions for shift voting: two rows inside each changed block, row-major, subsampled
+/// to `limit` (spec 04 §5.3).
+pub fn probe_positions_into(
+    changed: sidetab.block_mask.BlockMask,
+    canvas_w: i64,
+    canvas_h: i64,
+    limit: u64,
+    mut out: Vec<ProbePosition>
+) {
+    out.clear()
+    let cols = changed.cols
+    if cols == 0 { return }
+    let bits = changed.cols * changed.rows
+    let wi: u64 = 0
+    while wi < changed.words.len() {
+        let word = changed.words[wi]
+        let base = wi << 6
+        let rest = word
+        while rest != 0 {
+            let block = base + std.u64.trailing_zeros(rest)
+            if block < bits {
+                let row = block / cols
+                let column = block % cols
+                let x = column.to_i64() * BLOCK_SIZE.to_i64()
+                if x + BLOCK_SIZE.to_i64() <= canvas_w {
+                    let y16 = row.to_i64() * BLOCK_SIZE.to_i64() + 16
+                    if y16 < canvas_h {
+                        out.push(ProbePosition { x: x.to_u32(), y: y16.to_u32() })
+                    }
+                    let y48 = row.to_i64() * BLOCK_SIZE.to_i64() + 48
+                    if y48 < canvas_h {
+                        out.push(ProbePosition { x: x.to_u32(), y: y48.to_u32() })
+                    }
+                }
+            }
+            rest = rest & (rest - 1)
+        }
+        wi += 1
+    }
+    let total = out.len()
+    if total > limit {
+        if limit == 0 {
+            out.clear()
+            return
+        }
+        let j: u64 = 0
+        while j < limit {
+            let src = (j * total) / limit
+            out[j] = out[src]
+            j += 1
+        }
+        out.truncate(limit)
+    }
+}
+
+pub fn probe_positions(
+    changed: sidetab.block_mask.BlockMask,
+    canvas_w: i64,
+    canvas_h: i64,
+    limit: u64 = MAX_PROBES
+) -> Vec<ProbePosition> {
+    let out: Vec<ProbePosition> = []
+    probe_positions_into(changed, canvas_w, canvas_h, limit, mut out)
+    out
+}
+
+priv fn compare_shift_votes(a: ShiftVotes, b: ShiftVotes) -> Ordering {
+    if a.votes != b.votes {
+        return if a.votes > b.votes { Ordering.Less } else { Ordering.Greater }
+    }
+    let a_dy = std.i64.unsigned_abs(a.shift.dy)
+    let b_dy = std.i64.unsigned_abs(b.shift.dy)
+    if a_dy != b_dy { return if a_dy < b_dy { Ordering.Less } else { Ordering.Greater } }
+    let a_dx = std.i64.unsigned_abs(a.shift.dx)
+    let b_dx = std.i64.unsigned_abs(b.shift.dx)
+    if a_dx != b_dx { return if a_dx < b_dx { Ordering.Less } else { Ordering.Greater } }
+    if a.shift.dy != b.shift.dy { return if a.shift.dy < b.shift.dy { Ordering.Less } else { Ordering.Greater } }
+    if a.shift.dx != b.shift.dx { return if a.shift.dx < b.shift.dx { Ordering.Less } else { Ordering.Greater } }
+    Ordering.Equal
+}
+
+/// The shifts the probe hashes vote for (spec 04 §5.3). Correctness never depends on this: every
+/// candidate is verified per pixel afterwards.
+pub fn vote_shifts_into(
+    probes: [Probe],
+    matches: [ProbeMatch],
+    mut scratch: VoteScratch,
+    mut out: Vec<RegionShift>
+) {
+    out.clear()
+    scratch.hash_counts.clear()
+    for p in probes {
+        let count = scratch.hash_counts.lookup(p.hash) ?? 0u64
+        scratch.hash_counts.insert(p.hash, count + 1)
+    }
+    let n = probes.len()
+    scratch.probe_matches.clear()
+    scratch.probe_matches.reserve(n)
+    for _ in 0..n {
+        scratch.probe_matches.push(ProbeMatches { count: 0u32, xs: [0i32; 4], ys: [0i32; 4] })
+    }
+    for m in matches {
+        let pi = m.probe.to_i64()
+        if pi >= 0 && pi.to_u64() < n {
+            let idx = pi.to_u64()
+            let slot = scratch.probe_matches[idx]
+            if slot.count < 4 {
+                let at = slot.count.to_u64()
+                scratch.probe_matches[idx].xs[at] = m.x
+                scratch.probe_matches[idx].ys[at] = m.y
+                scratch.probe_matches[idx].count = slot.count + 1
+            } else {
+                scratch.probe_matches[idx].count = 5
+            }
+        }
+    }
+    let valid_count: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let p = probes[i]
+        if !p.uniform && (scratch.hash_counts.lookup(p.hash) ?? 0u64) == 1 { valid_count += 1 }
+        i += 1
+    }
+    scratch.votes.clear()
+    let i2: u64 = 0
+    while i2 < n {
+        let p = probes[i2]
+        if !p.uniform && (scratch.hash_counts.lookup(p.hash) ?? 0u64) == 1 {
+            let slot = scratch.probe_matches[i2]
+            if slot.count >= 1 && slot.count <= 4 {
+                let j: u64 = 0
+                while j < slot.count.to_u64() {
+                    let dx = p.x - slot.xs[j].to_i64()
+                    let dy = p.y - slot.ys[j].to_i64()
+                    if dx != 0 || dy != 0 {
+                        let key = RegionShift { dx, dy }
+                        let v = scratch.votes.lookup(key) ?? 0u64
+                        scratch.votes.insert(key, v + 1)
+                    }
+                    j += 1
+                }
+            }
+        }
+        i2 += 1
+    }
+    let threshold = std.num.max(8u64, valid_count / 10)
+    scratch.ranked.clear()
+    for key in scratch.votes.keys_view() {
+        let v = scratch.votes.lookup(key) ?? 0u64
+        if v >= threshold {
+            scratch.ranked.push(ShiftVotes { shift: key, votes: v })
+        }
+    }
+    scratch.ranked.sort_by(|a: ShiftVotes, b: ShiftVotes| -> Ordering { compare_shift_votes(a, b) })
+    let top = if scratch.ranked.len() < 2 { scratch.ranked.len() } else { 2 }
+    for i3 in 0..top {
+        out.push(scratch.ranked[i3].shift)
+    }
+}
+
+pub fn vote_shifts(probes: [Probe], matches: [ProbeMatch]) -> Vec<RegionShift> {
+    let scratch = VoteScratch.new()
+    let out: Vec<RegionShift> = []
+    vote_shifts_into(probes, matches, mut scratch, mut out)
+    out
+}
+
+// MARK: - CPU tablet
+
+/// Reusable snapshot buffer for the tablet's copy step (spec 04 §4.2): every copy reads the
+/// canvas as it was before the first one.
+pub struct CopyCanvas {
+    snapshot: Vec<u8>,
+}
+
+pub fn CopyCanvas.new() -> CopyCanvas {
+    let snapshot: Vec<u8> = []
+    CopyCanvas { snapshot }
+}
+
+pub fn CopyCanvas.apply(
+    mut c: CopyCanvas,
+    copies: [RegionCopy],
+    mut canvas: [u8],
+    width: u64,
+    _height: u64
+) {
+    if copies.len() == 0 { return }
+    let n = canvas.len()
+    c.snapshot.resize_u8(n, 0u8)
+    c.snapshot.copy_from_slice(0u64, canvas, 0u64, n)
+    let snap: [u8] = c.snapshot.view_of()
+    for copy in copies {
+        if copy.w <= 0 || copy.h <= 0 { continue }
+        let row: i64 = 0
+        let w_i64 = width.to_i64()
+        while row < copy.h {
+            let source = ((copy.sy + row) * w_i64 + copy.sx) * 3
+            let dest = ((copy.dy + row) * w_i64 + copy.dx) * 3
+            let length = copy.w * 3
+            if source >= 0 && dest >= 0 {
+                let s = source.to_u64()
+                let d = dest.to_u64()
+                let len = length.to_u64()
+                if s <= snap.len() && len <= snap.len() - s && d <= canvas.len() && len <= canvas.len() - d {
+                    let _ = std.slice.copy_bytes(mut canvas[d..d + len], snap[s..s + len])
+                }
+            }
+            row += 1
+        }
+    }
+}
+
+/// Writes one rect's RGB24 pixels, row-major, the way the tablet uploads them.
+pub fn upload(rgb: [u8], rect: PixelRect, mut canvas: [u8], width: u64, _height: u64) {
+    if rect.width <= 0 || rect.height <= 0 || rect.x < 0 || rect.y < 0 { return }
+    let w_i64 = width.to_i64()
+    let row_bytes = rect.width * 3
+    let source_offset: i64 = 0
+    let row: i64 = 0
+    while row < rect.height {
+        let dest = ((rect.y + row) * w_i64 + rect.x) * 3
+        if dest >= 0 {
+            let d = dest.to_u64()
+            let src = source_offset.to_u64()
+            let len = row_bytes.to_u64()
+            if src <= rgb.len() && len <= rgb.len() - src && d <= canvas.len() && len <= canvas.len() - d {
+                let _ = std.slice.copy_bytes(mut canvas[d..d + len], rgb[src..src + len])
+            }
+        }
+        source_offset += row_bytes
+        row += 1
+    }
+}

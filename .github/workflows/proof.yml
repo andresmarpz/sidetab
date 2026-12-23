@@ -58,6 +58,11 @@ jobs:
         run: |
           export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
           git worktree add --detach slow-connect HEAD
+          source scripts/windows-sdk.sh
+          cd slow-connect/engine
+          blood build engine.main --release --opt s --lto full --symbols --target x86_64-pc-windows-msvc -o ../../dist/engine.exe
+          cp ../../dist/engine.exe ../../dist/current.exe
+          cd ../..
           python3 - <<'PY'
           from pathlib import Path
           path = Path("slow-connect/engine/server.blood")
@@ -78,9 +83,9 @@ jobs:
               raise SystemExit("slow connect root needs point not found")
           path.write_text(text.replace(old_root, new_root, 1))
           PY
-          source scripts/windows-sdk.sh
           cd slow-connect/engine
-          blood build engine.main --release --opt s --lto full --symbols --target x86_64-pc-windows-msvc -o ../../dist/slow-connect.exe
+          blood build engine.main --release --opt s --lto full --symbols --target x86_64-pc-windows-msvc -o ../../dist/engine.exe
+          cp ../../dist/engine.exe ../../dist/slow-connect.exe
       - name: Upload the current engine
         uses: actions/upload-artifact@v4
         with:

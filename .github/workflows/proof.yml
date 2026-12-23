@@ -73,7 +73,12 @@ jobs:
           new_needs = "priv fn spawn_client(\n    desc_ch: std.sync.Channel<ClientDescriptor>,\n    config: ServerConfig,\n    to: Sender<EngineMail>,\n    opened: std.sync.Sink<ClientLink>,\n    wake: u64,\n) needs { Os, std.sys.Clock, std.tasks.Tasks } {"
           if old_needs not in text:
               raise SystemExit("slow connect needs point not found")
-          path.write_text(text.replace(old_needs, new_needs, 1))
+          text = text.replace(old_needs, new_needs, 1)
+          old_root = "pub fn run_server(config: ServerConfig, move to: Sender<EngineMail>)\n    needs { Os, std.tasks.Tasks, std.sys.Poll, WorkerStart } {"
+          new_root = "pub fn run_server(config: ServerConfig, move to: Sender<EngineMail>)\n    needs { Os, std.sys.Clock, std.tasks.Tasks, std.sys.Poll, WorkerStart } {"
+          if old_root not in text:
+              raise SystemExit("slow connect root needs point not found")
+          path.write_text(text.replace(old_root, new_root, 1))
           PY
           source scripts/windows-sdk.sh
           cd slow-connect/engine
@@ -179,6 +184,10 @@ jobs:
           if [ "$code" -eq 1 ]; then
             echo "FAIL: old-vs-old produced a slower verdict"
             exit 1
+          fi
+          if [ "$code" -eq 2 ]; then
+            echo "old-old trial ${{ matrix.trial }} was inconclusive (no slower verdict)"
+            exit 0
           fi
           exit "$code"
       - name: Upload trial results

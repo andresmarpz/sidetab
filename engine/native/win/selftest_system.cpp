@@ -19,6 +19,225 @@ static bool sys_check(const char *name, bool ok) {
     return ok;
 }
 
+static LARGE_INTEGER qpc_now(void) {
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter(&counter);
+    return counter;
+}
+
+static double qpc_ns_between(LARGE_INTEGER start, LARGE_INTEGER end) {
+    static LARGE_INTEGER frequency = []() {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return f;
+    }();
+    if (frequency.QuadPart <= 0) return 0.0;
+    return static_cast<double>(end.QuadPart - start.QuadPart) * 1e9 / static_cast<double>(frequency.QuadPart);
+}
+
+struct TimingStats {
+    double p50;
+    double p95;
+    double max;
+};
+
+static TimingStats timing_stats(std::vector<double> values) {
+    std::sort(values.begin(), values.end());
+    TimingStats out{0.0, 0.0, 0.0};
+    if (values.empty()) return out;
+    out.p50 = values[values.size() / 2];
+    size_t p95_index = (values.size() * 95) / 100;
+    if (p95_index >= values.size()) p95_index = values.size() - 1;
+    out.p95 = values[p95_index];
+    out.max = values.back();
+    return out;
+}
+
+struct LegacyWait {
+    CRITICAL_SECTION cs;
+    CONDITION_VARIABLE cv;
+};
+
+static void legacy_wait_init(LegacyWait *wait) {
+    InitializeCriticalSection(&wait->cs);
+    InitializeConditionVariable(&wait->cv);
+}
+
+static void legacy_wait_destroy(LegacyWait *wait) {
+    DeleteCriticalSection(&wait->cs);
+}
+
+static double measure_legacy_wait_us(LegacyWait *wait, int64_t timeout_us) {
+    EnterCriticalSection(&wait->cs);
+    LARGE_INTEGER start = qpc_now();
+    SleepConditionVariableCS(&wait->cv, &wait->cs, static_cast<DWORD>((timeout_us + 999) / 1000));
+    LARGE_INTEGER end = qpc_now();
+    LeaveCriticalSection(&wait->cs);
+    return qpc_ns_between(start, end) / 1000.0;
+}
+
+static bool exercise_queue_timing(void) {
+    const int64_t targets[] = {250, 1000, 4000, 8300};
+    const int samples = 100;
+    bool ok = true;
+    LegacyWait legacy;
+    legacy_wait_init(&legacy);
+    StHandle queue = st_queue_new();
+    if (!queue) {
+        sys_check("queue_timing_queue", false);
+        legacy_wait_destroy(&legacy);
+        return false;
+    }
+    for (int64_t target_us : targets) {
+        std::vector<double> old_late;
+        std::vector<double> new_late;
+        old_late.reserve(samples);
+        new_late.reserve(samples);
+        for (int i = 0; i < samples; ++i) {
+            old_late.push_back(measure_legacy_wait_us(&legacy, target_us) - static_cast<double>(target_us));
+            StEvent event;
+            memset(&event, 0, sizeof(event));
+            LARGE_INTEGER start = qpc_now();
+            int32_t got = st_queue_wait(queue, &event, target_us);
+            LARGE_INTEGER end = qpc_now();
+            if (got != 0) ok = false;
+            new_late.push_back(qpc_ns_between(start, end) / 1000.0 - static_cast<double>(target_us));
+        }
+        TimingStats old_stats = timing_stats(old_late);
+        TimingStats new_stats = timing_stats(new_late);
+        printf("wait %lldus lateness: old p50 %.1f p95 %.1f max %.1f us; new p50 %.1f p95 %.1f max %.1f us\n",
+               static_cast<long long>(target_us), old_stats.p50, old_stats.p95, old_stats.max,
+               new_stats.p50, new_stats.p95, new_stats.max);
+    }
+    ok = sys_check("queue_wait_timeout", ok) && ok;
+
+    const int wake_samples = 20;
+    std::vector<double> old_wake;
+    std::vector<double> new_wake;
+    old_wake.reserve(wake_samples);
+    new_wake.reserve(wake_samples);
+
+    HANDLE ready_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ready_event) ok = false;
+    for (int i = 0; i < wake_samples && ready_event; ++i) {
+        ResetEvent(ready_event);
+        int woken = 0;
+        std::atomic<long long> wake_ticks{0};
+        std::atomic<int> wake_ok{0};
+        std::thread waiter([&]() {
+            EnterCriticalSection(&legacy.cs);
+            SetEvent(ready_event);
+            while (!woken) SleepConditionVariableCS(&legacy.cv, &legacy.cs, 1000);
+            LARGE_INTEGER wake = qpc_now();
+            wake_ticks.store(wake.QuadPart);
+            wake_ok.store(1);
+            LeaveCriticalSection(&legacy.cs);
+        });
+        WaitForSingleObject(ready_event, INFINITE);
+        EnterCriticalSection(&legacy.cs);
+        LARGE_INTEGER post = qpc_now();
+        woken = 1;
+        WakeConditionVariable(&legacy.cv);
+        LeaveCriticalSection(&legacy.cs);
+        waiter.join();
+        LARGE_INTEGER wake;
+        wake.QuadPart = wake_ticks.load();
+        if (wake_ok.load()) old_wake.push_back(qpc_ns_between(post, wake) / 1000.0);
+    }
+    if (ready_event) CloseHandle(ready_event);
+
+    for (int i = 0; i < wake_samples; ++i) {
+        std::atomic<long long> wake_ticks{0};
+        std::atomic<int> wake_ok{0};
+        HANDLE ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (!ready) {
+            ok = false;
+            break;
+        }
+        std::thread waiter([&]() {
+            SetEvent(ready);
+            StEvent event;
+            memset(&event, 0, sizeof(event));
+            int32_t got = st_queue_wait(queue, &event, 1000000);
+            LARGE_INTEGER wake = qpc_now();
+            wake_ticks.store(wake.QuadPart);
+            wake_ok.store(got == 1 ? 1 : 0);
+        });
+        WaitForSingleObject(ready, INFINITE);
+        CloseHandle(ready);
+        Sleep(2);
+        LARGE_INTEGER post = qpc_now();
+        StEvent posted;
+        memset(&posted, 0, sizeof(posted));
+        posted.kind = 1000;
+        st_queue_post(queue, &posted);
+        waiter.join();
+        LARGE_INTEGER wake;
+        wake.QuadPart = wake_ticks.load();
+        if (wake_ok.load()) new_wake.push_back(qpc_ns_between(post, wake) / 1000.0);
+        else ok = false;
+    }
+    TimingStats old_wake_stats = timing_stats(old_wake);
+    TimingStats new_wake_stats = timing_stats(new_wake);
+    printf("post to wake: old p50 %.1f p95 %.1f max %.1f us; new p50 %.1f p95 %.1f max %.1f us\n",
+           old_wake_stats.p50, old_wake_stats.p95, old_wake_stats.max,
+           new_wake_stats.p50, new_wake_stats.p95, new_wake_stats.max);
+    ok = sys_check("queue_post_wake", ok) && ok;
+    st_queue_free(queue);
+    legacy_wait_destroy(&legacy);
+    return ok;
+}
+
+static bool exercise_queue_events(void) {
+    StHandle queue = st_queue_new();
+    if (!queue) return sys_check("queue_new", false);
+    StEvent event;
+    memset(&event, 0, sizeof(event));
+    bool ok = true;
+    st_queue_wake(queue);
+    st_queue_wake(queue);
+    memset(&event, 0, sizeof(event));
+    int32_t got = st_queue_wait(queue, &event, 0);
+    ok = (got == 1 && event.kind == ST_EVENT_WAKE) && ok;
+    got = st_queue_wait(queue, &event, 0);
+    ok = (got == 0) && ok;
+    for (uint32_t i = 0; i < 4; ++i) {
+        memset(&event, 0, sizeof(event));
+        event.kind = 200 + i;
+        st_queue_post(queue, &event);
+    }
+    for (uint32_t i = 0; i < 4; ++i) {
+        memset(&event, 0, sizeof(event));
+        got = st_queue_wait(queue, &event, 100000);
+        ok = (got == 1 && event.kind == 200 + i) && ok;
+    }
+    const int total = 200;
+    std::thread producer([q = queue]() {
+        for (int i = 0; i < total; ++i) {
+            StEvent item;
+            memset(&item, 0, sizeof(item));
+            item.kind = 400 + static_cast<uint32_t>(i);
+            st_queue_post(q, &item);
+            if ((i % 17) == 0) Sleep(1);
+        }
+    });
+    int received = 0;
+    while (received < total) {
+        memset(&event, 0, sizeof(event));
+        got = st_queue_wait(queue, &event, 100000);
+        if (got != 1) {
+            ok = false;
+            break;
+        }
+        if (event.kind != 400 + static_cast<uint32_t>(received)) ok = false;
+        received++;
+    }
+    producer.join();
+    ok = sys_check("queue_events_and_no_lost_wake", ok) && ok;
+    st_queue_free(queue);
+    return ok;
+}
+
 static bool exercise_thread_roles(void) {
     int original = GetThreadPriority(GetCurrentThread());
     st_thread_role(ST_THREAD_ROLE_STREAM);
@@ -56,5 +275,7 @@ bool exercise_system(void) {
     bool ok = true;
     ok = exercise_thread_roles() && ok;
     ok = exercise_power_throttling() && ok;
+    ok = exercise_queue_events() && ok;
+    ok = exercise_queue_timing() && ok;
     return ok;
 }

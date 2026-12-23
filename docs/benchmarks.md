@@ -546,3 +546,18 @@ View pointer (before this branch) against the layer:
 Late frames differ by less than the spread between rounds (View 250 Hz 3.4-9.4%, layer 250 Hz
 6.8-9.6%). The View drew at most once per refresh and applied about half the 250 Hz positions.
 
+## 2026-12-23: original app (v0.2.0, Swift and Rust) against Blood `c0c820b`, real tablet over USB
+
+Real screen capture, 6 s per workload, 3 interleaved runs per version, median of runs. Latency is from screen
+change to light on the tablet, in ms.
+
+| Workload | Typical | Slowest 5% | Frames per second | Engine CPU, s |
+|---|---|---|---|---|
+| window drag | 33.0 -> 28.0 | 38.6 -> 31.3 | 58.7 -> 58.4 | 1.8 -> **2.4** |
+| typing | 18.7 -> 19.0 | 18.9 -> 19.2 | 8.3 -> 8.3 | 0.5 -> 0.4 |
+| scroll | 40.5 -> 38.9 | 42.5 -> 42.9 | 59.8 -> 59.9 | 1.7 -> 1.3 |
+| full video | 37.2 -> 33.9 | 45.6 -> 35.1 | 59.7 -> 59.8 | 1.8 -> 1.2 |
+
+- Loss: window drag uses about a third more engine CPU, in all 3 runs.
+- Latency of one version moves by up to a refresh or two between runs (full video typical 25 to 40 for the original), so
+  differences under about 8 ms need more runs. The CPU numbers do not overlap.

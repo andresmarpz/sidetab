@@ -304,8 +304,8 @@ pub struct VideoState {
     pub last_native_sent_us: i64,
     pub last_scaled_sent_us: i64,
     pub last_scaled_submit_us: i64,
-    pub scaled_send_reports: Vec<ScaledSendReport>,
-    pub next_scaled_send_token: u64,
+    pub send_reports: Vec<SendReport>,
+    pub next_send_token: u64,
 }
 
 pub struct TilesState {
@@ -552,8 +552,8 @@ pub fn Session.new(
             last_native_sent_us: 0i64
             last_scaled_sent_us: 0i64
             last_scaled_submit_us: 0i64
-            scaled_send_reports: []
-            next_scaled_send_token: 0x4000_0000_0000_0000u64
+            send_reports: []
+            next_send_token: 0x8000_0000_0000_0000u64
         }
         tiles: TilesState {
             grid: .None
@@ -788,8 +788,8 @@ fn dispatch_sample(
 ) needs { Os, std.tasks.Tasks, std.sys.Clock } {
     match find_encoder(s, source) {
         .Some(slot) => match slot.kind {
-            .Native => send_frame(mut s, data, keyframe, pts_us),
-            .Tiles => handle_tile_output(mut s, slot.index, data, keyframe, pts_us),
+            .Native => send_frame(mut s, move data, keyframe, pts_us),
+            .Tiles => handle_tile_output(mut s, slot.index, move data, keyframe, pts_us),
             .Scaled => {
                 update_scaled_set(mut s, pts_us, scale_us)
                 handle_scaled_output(mut s, slot.rung, move data, keyframe, pts_us)
@@ -883,7 +883,7 @@ pub fn handle_mail(mut s: Session, item: SessionMail) needs { Os, std.tasks.Task
         .Presented { payload, received_us } => handle_presented(s, payload, received_us),
         .SendDone { token, bytes, start_us, done_us, waited } => {
             handle_send_done(mut s, bytes, start_us, done_us, waited)
-            complete_scaled_send_report(mut s, token, bytes, start_us, done_us)
+            complete_send_report(mut s, token, bytes, start_us, done_us)
         }
         .Reconfigure { settings, rebuild } => reconfigure(mut s, settings, rebuild),
         .HostName { name } => update_host_name(mut s, name),

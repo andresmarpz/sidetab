@@ -1,0 +1,308 @@
+/// Shared 64 px block masks and merged block rectangles for the still and lossless region paths.
+/// Block indexes are row-major `u64` values; masks own their bitset.
+namespace sidetab.block_mask
+
+pub const BLOCK_SIZE: u64 = 64
+
+/// A block-aligned rectangle: block spans plus the clipped pixel rectangle.
+@repr(C) @derive(Copy, Eq)
+pub struct BlockRect {
+    pub col_start: u64
+    pub col_end: u64
+    pub row_start: u64
+    pub row_end: u64
+    pub x: u32
+    pub y: u32
+    pub width: u32
+    pub height: u32,
+}
+
+pub struct BlockMask {
+    pub cols: u64
+    pub rows: u64
+    pub width_px: u32
+    pub height_px: u32
+    pub words: Vec<u64>,
+}
+
+pub fn BlockMask.new(cols: u64, rows: u64, width_px: u32, height_px: u32) -> BlockMask {
+    let count = cols * rows
+    let words: Vec<u64> = Vec.filled((count + 63) / 64, 0u64)
+    BlockMask { cols, rows, width_px, height_px, words }
+}
+
+pub fn BlockMask.bit_count(m: BlockMask) -> u64 { m.cols * m.rows }
+
+pub fn BlockMask.is_empty(m: BlockMask) -> bool {
+    for word in m.words {
+        if word != 0 { return false }
+    }
+    true
+}
+
+pub fn BlockMask.count(m: BlockMask) -> u64 {
+    let total: u64 = 0
+    for word in m.words { total += std.u64.popcount(word) }
+    total
+}
+
+pub fn BlockMask.set(mut m: BlockMask, index: u64) {
+    let word = index >> 6
+    if word >= m.words.len() { return }
+    m.words[word] = m.words[word] | (1u64 << (index & 63))
+}
+
+pub fn BlockMask.contains(m: BlockMask, index: u64) -> bool {
+    let word = index >> 6
+    if word >= m.words.len() { return false }
+    (m.words[word] & (1u64 << (index & 63))) != 0
+}
+
+pub fn BlockMask.set_all(mut m: BlockMask) {
+    let count = m.cols * m.rows
+    if count == 0 { return }
+    for word in mut m.words { word = std.u64.MAX }
+    let rem = count & 63
+    if rem != 0 {
+        let last = m.words.len() - 1
+        m.words[last] = (1u64 << rem) - 1u64
+    }
+}
+
+pub fn BlockMask.clear(mut m: BlockMask) {
+    for word in mut m.words { word = 0u64 }
+}
+
+pub fn BlockMask.form_union(mut m: BlockMask, other: BlockMask) {
+    if m.words.len() != other.words.len() { return }
+    for i in 0..m.words.len() { m.words[i] = m.words[i] | other.words[i] }
+}
+
+pub fn BlockMask.for_each_set_index(m: BlockMask, f: |u64| -> ()) {
+    let count = m.cols * m.rows
+    for word_index in 0..m.words.len() {
+        let word: u64 = m.words[word_index]
+        let base = word_index << 6
+        let mut_rest = word
+        while mut_rest != 0 {
+            let bit = std.u64.trailing_zeros(mut_rest)
+            let index = base + bit
+            if index < count { f(index) }
+            mut_rest = mut_rest & (mut_rest - 1u64)
+        }
+    }
+}
+
+/// Resizes to `cols * rows` bits and clears every bit, keeping capacity when the size is the same.
+pub fn BlockMask.reset_shape(mut m: BlockMask, cols: u64, rows: u64, width_px: u32, height_px: u32) {
+    m.cols = cols
+    m.rows = rows
+    m.width_px = width_px
+    m.height_px = height_px
+    let want = if cols * rows == 0 { 0u64 } else { (cols * rows + 63) / 64 }
+    if m.words.len() > want { m.words.truncate(want) }
+    if m.words.len() < want {
+        m.words.reserve(want - m.words.len())
+        while m.words.len() < want { m.words.push(0u64) }
+    }
+    for word in mut m.words { word = 0u64 }
+}
+
+pub fn BlockMask.reset_like(mut m: BlockMask, other: BlockMask) {
+    m.reset_shape(other.cols, other.rows, other.width_px, other.height_px)
+}
+
+pub fn BlockMask.copy_from(mut m: BlockMask, other: BlockMask) {
+    m.reset_shape(other.cols, other.rows, other.width_px, other.height_px)
+    let n = if m.words.len() < other.words.len() { m.words.len() } else { other.words.len() }
+    for i in 0..n { m.words[i] = other.words[i] }
+}
+
+@derive(Copy)
+priv struct ActiveRun {
+    col_start: u64,
+    col_end: u64,
+    row_start: u64,
+    row_end: u64,
+}
+
+/// Reusable active/finished runs for `merged_rects_into`.
+pub struct MergeScratch {
+    active: Vec<ActiveRun>,
+    next: Vec<ActiveRun>,
+    finished: Vec<ActiveRun>,
+}
+
+pub fn MergeScratch.new() -> MergeScratch {
+    MergeScratch { active: [], next: [], finished: [] }
+}
+
+/// Whole-block rects merged horizontally and vertically, in the order runs finish.
+pub fn BlockMask.merged_rects_into(
+    m: BlockMask,
+    max_block_rows: Option<u64>,
+    mut scratch: MergeScratch,
+    mut out: Vec<BlockRect>
+) {
+    out.clear()
+    scratch.active.clear()
+    scratch.next.clear()
+    scratch.finished.clear()
+    for row in 0..m.rows {
+        scratch.next.clear()
+        let col: u64 = 0
+        while col < m.cols {
+            while col < m.cols && !m.contains(row * m.cols + col) { col += 1 }
+            if col >= m.cols { break }
+            let start = col
+            while col < m.cols && m.contains(row * m.cols + col) { col += 1 }
+            let end = col
+            let found: i64 = -1
+            let i: u64 = 0
+            while i < scratch.active.len() {
+                let r = scratch.active[i]
+                let limit_ok = match max_block_rows {
+                    .Some(lim) => r.row_end - r.row_start < lim
+                    .None => true
+                }
+                if r.col_start == start && r.col_end == end && r.row_end == row && limit_ok {
+                    found = i.to_i64()
+                    break
+                }
+                i += 1
+            }
+            if found >= 0 {
+                let pos = found.to_u64()
+                let run = scratch.active[pos]
+                let j = pos
+                while j + 1 < scratch.active.len() {
+                    scratch.active[j] = scratch.active[j + 1]
+                    j += 1
+                }
+                scratch.active.truncate(scratch.active.len() - 1)
+                scratch.next.push(ActiveRun {
+                    col_start: run.col_start
+                    col_end: run.col_end
+                    row_start: run.row_start
+                    row_end: row + 1
+                })
+            } else {
+                scratch.next.push(ActiveRun {
+                    col_start: start
+                    col_end: end
+                    row_start: row
+                    row_end: row + 1
+                })
+            }
+        }
+        for run in scratch.active { scratch.finished.push(run) }
+        std.mem.swap(mut scratch.active, mut scratch.next)
+    }
+    for run in scratch.active { scratch.finished.push(run) }
+    for run in scratch.finished {
+        let x64 = run.col_start * BLOCK_SIZE
+        let y64 = run.row_start * BLOCK_SIZE
+        let x2 = std.num.min(run.col_end * BLOCK_SIZE, m.width_px.to_u64())
+        let y2 = std.num.min(run.row_end * BLOCK_SIZE, m.height_px.to_u64())
+        out.push(BlockRect {
+            col_start: run.col_start
+            col_end: run.col_end
+            row_start: run.row_start
+            row_end: run.row_end
+            x: x64.to_u32()
+            y: y64.to_u32()
+            width: x2.saturating_sub(x64).to_u32()
+            height: y2.saturating_sub(y64).to_u32()
+        })
+    }
+}
+
+pub fn BlockMask.merged_rects(m: BlockMask, max_block_rows: Option<u64> = .None) -> Vec<BlockRect> {
+    let scratch = MergeScratch.new()
+    let out: Vec<BlockRect> = []
+    m.merged_rects_into(max_block_rows, mut scratch, mut out)
+    out
+}
+
+/// A dirty pixel rectangle, standardized like `CGRect` and clipped to the canvas.
+@repr(C) @derive(Copy, Eq)
+pub struct DirtyRect {
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32,
+}
+
+priv fn clamp_i32(v: i64) -> i32 {
+    if v < std.i32.MIN.to_i64() {
+        std.i32.MIN
+    } else if v > std.i32.MAX.to_i64() {
+        std.i32.MAX
+    } else {
+        v.to_i32()
+    }
+}
+
+priv fn standardized(r: DirtyRect) -> DirtyRect {
+    let x0 = r.x.to_i64()
+    let x1 = x0 + r.width.to_i64()
+    let y0 = r.y.to_i64()
+    let y1 = y0 + r.height.to_i64()
+    let lo_x = std.num.min(x0, x1)
+    let hi_x = std.num.max(x0, x1)
+    let lo_y = std.num.min(y0, y1)
+    let hi_y = std.num.max(y0, y1)
+    DirtyRect {
+        x: clamp_i32(lo_x)
+        y: clamp_i32(lo_y)
+        width: clamp_i32(hi_x - lo_x)
+        height: clamp_i32(hi_y - lo_y)
+    }
+}
+
+priv fn clip(r: DirtyRect, max_w: i32, max_h: i32) -> Option<DirtyRect> {
+    let x0 = std.num.max(r.x, 0)
+    let y0 = std.num.max(r.y, 0)
+    let x1 = std.num.min(std.i32.saturating_add(r.x, r.width), max_w)
+    let y1 = std.num.min(std.i32.saturating_add(r.y, r.height), max_h)
+    if x1 > x0 && y1 > y0 {
+        .Some(DirtyRect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 })
+    } else {
+        .None
+    }
+}
+
+/// Dirty rects map to the 64 px blocks they cover after standardizing and clipping to the canvas.
+pub fn mask_for_dirty_rects(
+    cols: u64,
+    rows: u64,
+    width_px: u32,
+    height_px: u32,
+    rects: [DirtyRect],
+    unknown: bool
+) -> BlockMask {
+    let mask = BlockMask.new(cols, rows, width_px, height_px)
+    if unknown || rects.len() == 0 {
+        mask.set_all()
+        return mask
+    }
+    for raw in rects {
+        let clipped = match clip(standardized(raw), width_px.to_i32(), height_px.to_i32()) {
+            .Some(c) => c
+            .None => continue
+        }
+        let c0 = clipped.x.to_u64() / BLOCK_SIZE
+        let r0 = clipped.y.to_u64() / BLOCK_SIZE
+        let end_x = clipped.x.to_u64() + clipped.width.to_u64()
+        let end_y = clipped.y.to_u64() + clipped.height.to_u64()
+        let c1 = std.num.min((end_x + BLOCK_SIZE - 1) / BLOCK_SIZE, cols)
+        let r1 = std.num.min((end_y + BLOCK_SIZE - 1) / BLOCK_SIZE, rows)
+        if c0 < c1 && r0 < r1 {
+            for row in r0..r1 {
+                let row_off = row * cols
+                for col in c0..c1 { mask.set(row_off + col) }
+            }
+        }
+    }
+    mask
+}

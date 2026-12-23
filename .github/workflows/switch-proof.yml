@@ -1,0 +1,72 @@
+name: Hybrid switch proof
+
+on:
+  push:
+    paths: [.github/workflows/switch-proof.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  switch:
+    name: Measure first scaled rung switch
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install probe dependencies
+        run: python -m pip install --upgrade pip cryptography pillow
+      - name: Download current and legacy engines
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p out/current out/legacy
+          gh run download 51286927175 --repo "${{ github.repository }}" -n proof-windows-current -D out/current
+          gh run download 51286927175 --repo "${{ github.repository }}" -n proof-windows-legacy -D out/legacy
+      - name: Measure the first rung switch on both engines
+        run: |
+          python tools/stream_check.py --engine out/current/current.exe --port 7960 --label current-switch --out-dir out/run-current -- --hybrid --no-cursor --seconds 3 --size 2400x1600 --modes '[{"widthPx":1920,"heightPx":1200,"maxFps":60,"tilesX":1,"tilesY":1}]' --hybrid-scaled '[{"widthPx":2392,"heightPx":1592,"maxFps":60},{"widthPx":1200,"heightPx":800,"maxFps":60}]' --allow-unprimed-scaled --timings out/current-switch.json
+          python tools/stream_check.py --engine out/legacy/sidetab-engine.exe --port 7961 --label legacy-switch --out-dir out/run-legacy -- --hybrid --no-cursor --seconds 3 --size 2400x1600 --modes '[{"widthPx":1920,"heightPx":1200,"maxFps":60,"tilesX":1,"tilesY":1}]' --hybrid-scaled '[{"widthPx":2392,"heightPx":1592,"maxFps":60},{"widthPx":1200,"heightPx":800,"maxFps":60}]' --allow-unprimed-scaled --timings out/legacy-switch.json
+          python - <<'PY'
+          import json
+          results = {}
+          for side in ("current", "legacy"):
+              data = json.load(open("out/%s-switch.json" % side, encoding="utf-8"))
+              changes = data.get("rung_changes") or []
+              switched = any(change.get("rung") == 1 for change in changes)
+              results[side] = {
+                  "frame_count": data.get("frame_count"),
+                  "switch_frame": next((c.get("frame") for c in changes if c.get("rung") == 1), None),
+                  "switch_max_ms": data.get("switch_max_frame_interval_ms"),
+                  "switch_window_ms": data.get("switch_frame_intervals_ms"),
+                  "overall_max_ms": data.get("max_frame_interval_ms"),
+                  "rung_changes": changes,
+              }
+              print(side, results[side])
+              assert switched, "%s did not switch to rung 1" % side
+          old = results["legacy"]
+          new = results["current"]
+          assert new["switch_max_ms"] is not None and old["switch_max_ms"] is not None
+          assert new["switch_max_ms"] <= old["switch_max_ms"] + 5.0, (
+              "new switch interval %.2f ms is more than legacy %.2f ms + 5 ms" %
+              (new["switch_max_ms"], old["switch_max_ms"]))
+          assert new["frame_count"] >= old["frame_count"] - 1, (
+              "new produced fewer frames: %s vs %s" % (new["frame_count"], old["frame_count"]))
+          print("SWITCH PROOF PASS: current %.2f ms, legacy %.2f ms, frames %s/%s" % (
+              new["switch_max_ms"], old["switch_max_ms"], new["frame_count"], old["frame_count"]))
+          PY
+      - name: Upload switch timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: switch-proof-timings
+          path: out/*-switch.json
+          if-no-files-found: warn

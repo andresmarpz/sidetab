@@ -7,7 +7,7 @@
 
 #include "../platform.h"
 #include "mac.h"
-#import "../../Sources/CGVirtualDisplayPrivate/include/CGVirtualDisplayPrivate.h"
+#import "CGVirtualDisplayPrivate.h"
 
 @interface StMacDisplay : NSObject {
 @public

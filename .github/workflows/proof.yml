@@ -47,8 +47,8 @@ jobs:
           from pathlib import Path
           path = Path("slow-frames/engine/fake_source.blood")
           text = path.read_text()
-          old = "            .Some(step) => {\n                source.publish(capture.frame_index)"
-          new = "            .Some(step) => {\n                std.sys.Clock.sleep(std.time.nanos(1_000_000u64))\n                source.publish(capture.frame_index)"
+          old = "        frame_interval_ns: interval\n"
+          new = "        frame_interval_ns: interval + 1_000_000u64\n"
           if old not in text:
               raise SystemExit("slow frames patch point not found")
           path.write_text(text.replace(old, new, 1))

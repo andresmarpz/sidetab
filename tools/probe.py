@@ -149,6 +149,41 @@ def shared_monotonic_ns():
     return time.perf_counter_ns()
 
 
+_WAIT_PRIORITY = None
+
+
+def lower_wait_priority():
+    global _WAIT_PRIORITY
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel32.GetPriorityClass.argtypes = [ctypes.c_void_p]
+        kernel32.GetPriorityClass.restype = ctypes.c_uint32
+        kernel32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.SetPriorityClass.restype = ctypes.c_int
+        handle = kernel32.GetCurrentProcess()
+        previous = kernel32.GetPriorityClass(handle)
+        if kernel32.SetPriorityClass(handle, 0x00004000):  # BELOW_NORMAL_PRIORITY_CLASS
+            _WAIT_PRIORITY = (kernel32, handle, previous)
+    except Exception:
+        _WAIT_PRIORITY = None
+
+
+def restore_wait_priority():
+    global _WAIT_PRIORITY
+    if _WAIT_PRIORITY is None:
+        return
+    kernel32, handle, previous = _WAIT_PRIORITY
+    _WAIT_PRIORITY = None
+    try:
+        kernel32.SetPriorityClass(handle, previous)
+    except Exception:
+        pass
+
+
 _TIMING = {"tcp_connected": None}
 MAX_ENC_FRAME = 16 * 1024 * 1024 + 16
 HOST_CONFIRM_TIMEOUT = 5.0
@@ -565,6 +600,7 @@ def connect_and_handshake(host, port, store, client_name, allow_new_host=False,
                 if time.perf_counter() >= deadline:
                     raise
                 time.sleep(0.0005)
+    restore_wait_priority()
     _TIMING["tcp_connected"] = time.perf_counter()
     _TIMING["connected_ns"] = shared_monotonic_ns()
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -1779,6 +1815,7 @@ def main():
             time.sleep(0.0005)
         with open(a.start_file, "r", encoding="utf-8") as handle:
             _TIMING["start_ns"] = int(handle.read().strip())
+        lower_wait_priority()
     conn, locally_trusted, host, port = dial(a, store, a.name, target)
 
     ensure_paired(

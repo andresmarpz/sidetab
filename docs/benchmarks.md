@@ -573,3 +573,25 @@ session (no permission to post events).
 | After | 5.78% (98/1695) | 17 | 61 |
 | Pointer left alone | 5.10% (86/1685) | 0 | 0 |
 
+## 2026-12-23: original app (v0.2.0, Swift and Rust) against Blood, real tablet over USB
+
+Real screen capture, 6 s per workload, all interleaved runs of the evening pooled (median of runs). The Blood runs are
+`c0c820b` and `fb80b40`, which adds the lost update fix. Latency is from screen change to light on the tablet, in ms. The
+range is the 95% bootstrap interval of the difference.
+
+| Measure | Runs each | Original -> Blood | Difference | Verdict |
+|---|---|---|---|---|
+| window drag, typical | 11 | 32.5 -> 28.2 | -7.2 to +0.9 | not settled |
+| window drag, slowest 5% | 11 | 37.9 -> 35.1 | -5.8 to +0.3 | not settled |
+| typing, typical | 11 | 20.9 -> 17.1 | -6.0 to +0.5 | not settled |
+| typing, slowest 5% | 11 | 21.1 -> 20.3 | -3.7 to +5.7 | not settled |
+| scroll, typical | 8 | 44.4 -> 40.3 | -6.1 to +1.2 | not settled |
+| scroll, slowest 5% | 8 | 45.0 -> 41.8 | -5.6 to +2.6 | not settled |
+| full video, typical | 8 | 36.8 -> 32.9 | -6.8 to +1.2 | not settled |
+| full video, slowest 5% | 8 | 38.0 -> 39.2 | -7.0 to +3.9 | not settled |
+| CPU s, drag | 8 | 1.75 -> 2.36 | +0.4 to +0.7 | worse |
+| CPU s, typing | 8 | 0.54 -> 0.40 | -0.2 to -0.1 | better |
+| CPU s, scroll | 8 | 1.67 -> 1.25 | -0.6 to -0.2 | better |
+| CPU s, full video | 8 | 1.75 -> 1.25 | -0.6 to -0.3 | better |
+
+Frame rates are the same: 58 to 60 in motion, 8.3 while typing.

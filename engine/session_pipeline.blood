@@ -1729,7 +1729,7 @@ pub fn note_capture_frame_size(mut s: Session, buffer: u64) -> bool needs { Os }
             .None => {}
         }
     }
-    s.video.native_needs_key = true
+    s.video.native_needs_key = has_native_path(s)
     s.video.native_key_reason = "captureSize"
     s.video.scaled_needs_key = true
     s.video.scaled_key_reason = "captureSize"

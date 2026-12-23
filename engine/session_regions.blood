@@ -961,6 +961,53 @@ priv fn copy_group_slot_to_combined(mut scratch: RegionScratch, slot: u64) {
     }
 }
 
+priv fn region_skip_reason(mut s: Session, backlog: Backlog) -> Option<str> needs { Os } {
+    let pending_limit: u64 = if prime_holding(s) { 8u64 } else { 3u64 }
+    if tablet_behind(mut s, PendingKind.Region) {
+        .Some("tabletBehind")
+    } else if s.video.pending_sets.len() >= pending_limit {
+        .Some("pendingSets")
+    } else if backlog.bytes > backlog_limit_bytes(s) {
+        .Some("backlog")
+    } else {
+        .None
+    }
+}
+
+/// A skipped capture is only in `last_buffer`. Send it when there is room again, or a screen
+/// that then stays still leaves an old picture on the tablet.
+pub fn send_skipped_region_frame(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
+    // A capture held back for pacing is newer and has its own timer.
+    if !s.regions.skipped || s.stopped || s.video.last_buffer == 0u64
+        || s.regions.deferred_region_frame is .Some(_) {
+        return
+    }
+    // While captures keep coming, the next one carries these changes, and sending this one would
+    // take its slot. The settle tick sends it once the screen stops.
+    let interval_us: u64 = 1_000_000u64 / std.num.max(s.video.stream_fps, 1i64).to_u64()
+    if Os.now_us().saturating_sub(s.video.last_cap_us) < interval_us * 3u64 / 2u64 {
+        return
+    }
+    let backlog = ClientLink.backlog(s.client)
+    if region_skip_reason(mut s, backlog) is .Some(_) {
+        return
+    }
+    let buffer = s.video.last_buffer
+    let cap_us = s.video.last_cap_us
+    Os.frame_retain(buffer)
+    process_region_frame(mut s, LatestFrame {
+        capture: s.capture.capture
+        buffer
+        pts_us: s.video.last_pts_us
+        sc_pts_us: s.video.last_sc_pts_us
+        cap_us
+        display_us: 0u64
+        dirty: []
+        unknown_dirty: true
+    }, cap_us.to_i64())
+    Os.frame_release(buffer)
+}
+
 priv fn process_region_frame_inner(
     mut s: Session,
     mut gpu: RegionGpu,
@@ -976,17 +1023,10 @@ priv fn process_region_frame_inner(
     let started = now_secs()
     let enc_start_us = Os.now_us()
     let backlog = ClientLink.backlog(s.client)
-    let pending_limit: u64 = if prime_holding(s) { 8u64 } else { 3u64 }
-    if tablet_behind(mut s, PendingKind.Region) || s.video.pending_sets.len() >= pending_limit
-        || backlog.bytes > backlog_limit_bytes(s) {
+    let skip = region_skip_reason(mut s, backlog)
+    s.regions.skipped = skip is .Some(_)
+    if skip is .Some(reason) {
         s.video.skipped_frames += 1
-        let reason: str = if tablet_behind(mut s, PendingKind.Region) {
-            "tabletBehind"
-        } else if s.video.pending_sets.len() >= pending_limit {
-            "pendingSets"
-        } else {
-            "backlog"
-        }
         let oldest_age = oldest_unacked_age_us(s)
         if sidetab.link_budget.skip_feeds(reason, oldest_age) {
             region_rung_on_skip(mut s, enc_start_us.to_i64())
@@ -1865,6 +1905,8 @@ pub fn region_settle_tick(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.C
         || s.regions.planner is .None {
         return
     }
+    // The deadline for a skipped capture that no ack or finished send sent.
+    send_skipped_region_frame(mut s)
     if s.video.last_buffer == 0u64 {
         return
     }

@@ -504,7 +504,7 @@ def encoders_section(result):
             lines.append("- No tests ran.")
             lines.append("")
             continue
-        lines.append("| Test | OK | Create ms | Encode p50/p95 ms | Key ms | Avg bytes | Decode frames / luma MAE | Error |")
+        lines.append("| Test | OK | Create ms | Encode p50/p95 ms | Key ms | Avg bytes | Decode frames / luma MAE (64px) | Error |")
         lines.append("|---|---|---:|---:|---:|---:|---|---|")
         for name, t in tests.items():
             if not isinstance(t, dict):
@@ -518,7 +518,7 @@ def encoders_section(result):
                 fmt(enc.get("p95") if isinstance(enc, dict) else None, 2),
                 fmt((t.get("keyframe_ms") or {}).get("p50") if isinstance(t.get("keyframe_ms"), dict) else None, 2),
                 fmt(t.get("bytes_avg"), 0),
-                fmt(dec.get("frames"), 0), fmt(dec.get("mae_luma", dec.get("mae")), 3),
+                fmt(dec.get("frames"), 0), fmt(dec.get("mae_box_luma", dec.get("mae_luma", dec.get("mae"))), 3),
                 err.replace("|", "/")[:80]))
         lines.append("")
     return lines

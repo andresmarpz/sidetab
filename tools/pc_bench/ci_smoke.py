@@ -272,10 +272,10 @@ def mode_console_close(args):
     def wait_for_end(seconds):
         deadline = time.perf_counter() + seconds
         while time.perf_counter() < deadline:
-            if proc.poll() is not None and not remaining():
+            if not remaining():
                 return True
             time.sleep(0.2)
-        return proc.poll() is not None and not remaining()
+        return not remaining()
 
     started = time.perf_counter()
     saw_child = False
@@ -306,7 +306,10 @@ def mode_console_close(args):
         if not wait_for_end(10.0):
             how = "runner terminated directly (job object)"
             runner_pid = terminate_runner(proc.pid, package_dir)
-            print("console Ctrl-Break did not end the job; terminated runner pid %s directly" % runner_pid)
+            if runner_pid is not None:
+                print("console Ctrl-Break did not end the job; terminated runner pid %s directly" % runner_pid)
+            else:
+                print("console Ctrl-Break did not end the job; no runner process was found to terminate")
             wait_for_end(10.0)
     if proc.poll() is None:
         try:

@@ -617,7 +617,7 @@ pub fn log_message(message: str) needs { Os } {
 }
 
 pub fn emit_note(s: Session, move note: SessionNote) needs { Os } {
-    let _ = Sender.send(s.to_engine, EngineMail.Session { session: s.id, note })
+    let _ = send_engine(s.to_engine, EngineMail.Session { session: s.id, note })
 }
 
 pub fn emit_event(s: Session, move event: sidetab.control.Event) needs { Os } {
@@ -940,7 +940,7 @@ pub fn run_session(
         teardown_pipeline(mut session)
     }
     ClientLink.detach(session.client)
-    let _ = session.to_engine.send(EngineMail.Session {
+    let _ = send_engine(session.to_engine, EngineMail.Session {
         session: session.id,
         note: SessionNote.Stopped,
     })

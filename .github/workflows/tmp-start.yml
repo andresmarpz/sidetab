@@ -55,7 +55,7 @@ jobs:
       - run: |
           mkdir gate
           git archive origin/port/bench-ab tools | tar -x -C gate
-          python .github/tmp/measure.py 300 old=old/sidetab-engine.exe new=new/new.exe
+          python .github/tmp/measure.py 200 old=old/sidetab-engine.exe new=new/new.exe
       - name: DLL load cost
         run: |
           clang -O2 .github/tmp/dllcost.c -o dllcost.exe
@@ -73,4 +73,4 @@ jobs:
           PY
 
 # run 2
-# run 3
+# run 4

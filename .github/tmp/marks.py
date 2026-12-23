@@ -33,3 +33,18 @@ text = Path(system).read_text()
 at = text.index("#include")
 end = text.index("\n\n", text.rindex("\n#include"))
 Path(system).write_text(text[:end] + "\n" + MARK + "namespace {\nstruct StartMark { StartMark() { st_mark(\"ctor\"); } } g_start_mark;\n}" + text[end:])
+
+def scoped(path, head, name, declare=True):
+    text = Path(path).read_text()
+    at = text.index(head)
+    brace = text.index("{", at)
+    text = text[:brace + 1] + '\n    st_mark("%s_in"); struct Out_ { ~Out_() { st_mark("%s_out"); } } out_;' % (name, name) + text[brace + 1:]
+    if declare:
+        start = text.rindex("\n", 0, at) + 1
+        text = text[:start] + 'extern "C" void st_mark(const char *name);\n' + text[start:]
+    Path(path).write_text(text)
+
+scoped("engine/native/win/crypto.cpp", "static bool public_from_pkcs8(", "derive")
+scoped("engine/native/win/system.cpp", "size_t st_host_name(", "hostname", False)
+scoped("engine/native/win/system.cpp", "size_t st_data_dir(", "datadir", False)
+scoped("engine/native/win/system.cpp", "void st_watch_system(", "watch", False)

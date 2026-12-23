@@ -130,6 +130,7 @@ ENGINE_METRICS = [
     ("frame_interval_p95_ms", "pacing p95", "ms", True, 0.5),
     ("frame_interval_p99_ms", "pacing p99", "ms", True, 0.5),
     ("peak_mem_mb", "peak memory", "MB", True, 0.5),
+    ("steady_mem_mb", "steady memory", "MB", True, 0.5),
 ]
 
 
@@ -199,6 +200,43 @@ def engine_table(result):
         lines.append("| %s | %s (%s) | %s | %s | %+.2f | %s |" % (
             r["mode"], r["metric"], r["unit"], fmt(r["old"]), fmt(r["new"]), r["diff"], r["verdict"]))
     lines.append("")
+    # GPU load summary if the Windows GPU Engine performance counters were readable.
+    gpu_rows = []
+    for mode in modes_present:
+        row = {"mode": mode}
+        have = False
+        for side in ("old", "new"):
+            entries = [r.get("gpu") for r in runs
+                       if r.get("scenario") == mode and r.get("engine") == side
+                       and r.get("ok") and isinstance(r.get("gpu"), dict)]
+            avgs = []
+            maxes = []
+            source = None
+            for gpu in entries:
+                if gpu.get("error"):
+                    continue
+                if "process_util_avg_pct" in gpu:
+                    avgs.append(float(gpu["process_util_avg_pct"]))
+                    maxes.append(float(gpu.get("process_util_max_pct") or 0.0))
+                    source = gpu.get("source") or source
+                elif "total_util_avg_pct" in gpu:
+                    avgs.append(float(gpu["total_util_avg_pct"]))
+                    maxes.append(float(gpu.get("total_util_max_pct") or 0.0))
+                    source = (gpu.get("source") or "pdh") + " total"
+            if avgs:
+                row[side] = "%.1f / %.1f" % (statistics.median(avgs), max(maxes))
+                row[side + "_src"] = source
+                have = True
+            else:
+                row[side] = "n/a"
+        if have:
+            gpu_rows.append(row)
+    if gpu_rows:
+        lines.append("GPU load during engine runs (avg / max percent, GPU Engine counters, no admin):")
+        for row in gpu_rows:
+            lines.append("- %s: old %s, new %s (%s)" % (
+                row["mode"], row["old"], row["new"], row.get("new_src") or row.get("old_src") or "pdh"))
+        lines.append("")
     errs = data.get("errors") or []
     if errs:
         lines.append("Engine run errors: %d (see result.json)." % len(errs))

@@ -340,7 +340,7 @@ class GpuSampler:
                     [self._smi, "--query-gpu=utilization.gpu,memory.used,memory.total",
                      "--format=csv,noheader,nounits"],
                     capture_output=True, text=True, timeout=3,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    creationflags=0x08000000 if IS_WINDOWS else 0,
                 )
                 if r.returncode != 0:
                     self.error = "nvidia-smi failed"
@@ -367,7 +367,7 @@ class GpuSampler:
             size = wintypes.DWORD(0)
             count = wintypes.DWORD(0)
             status = self.pdh.PdhGetFormattedCounterArrayW(
-                self.counter, 0x00000002, ctypes.byref(size), ctypes.byref(count), None)  # PDH_FMT_DOUBLE
+                self.counter, 0x00000200, ctypes.byref(size), ctypes.byref(count), None)  # PDH_FMT_DOUBLE
             if status not in (0, 0x800007D2):
                 self.error = "PdhGetFormattedCounterArray failed 0x%08x" % status
                 return None
@@ -375,7 +375,8 @@ class GpuSampler:
                 return {"total": 0.0, "per_pid": {}}
             buf = ctypes.create_string_buffer(size.value)
             status = self.pdh.PdhGetFormattedCounterArrayW(
-                self.counter, 0x00000002, ctypes.byref(size), ctypes.byref(count), buf)
+                self.counter, 0x00000200, ctypes.byref(size), ctypes.byref(count),
+                ctypes.cast(buf, ctypes.c_void_p))
             if status not in (0, 0x800007D2):
                 self.error = "PdhGetFormattedCounterArray failed 0x%08x" % status
                 return None

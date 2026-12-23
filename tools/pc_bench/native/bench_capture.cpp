@@ -342,14 +342,16 @@ bool start_window_thread(WindowState &state, std::thread &thread, std::string &e
     bool ready = false;
     bool ok = false;
     HWND created = nullptr;
-    thread = std::thread([&]() {
+    const int32_t win_left = primary.left;
+    const int32_t win_top = primary.top;
+    thread = std::thread([&, win_left, win_top]() {
         HWND hwnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kWindowClass,
-                                    L"Sidetab capture test", WS_POPUP, primary.left, primary.top,
+                                    L"Sidetab capture test", WS_POPUP, win_left, win_top,
                                     state.width, state.height, nullptr, nullptr,
                                     GetModuleHandleW(nullptr), &state);
         if (hwnd) {
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            SetWindowPos(hwnd, HWND_TOPMOST, primary.left, primary.top, state.width, state.height,
+            SetWindowPos(hwnd, HWND_TOPMOST, win_left, win_top, state.width, state.height,
                          SWP_SHOWWINDOW | SWP_NOACTIVATE);
             UpdateWindow(hwnd);
             ok = true;

@@ -57,19 +57,19 @@ if [ "$found" != "$version" ]; then
   echo "error: Blood $found is installed, but the project needs $version" >&2
   exit 1
 fi
-for tool in clang clang++ python3 curl unzip; do
-  if ! command -v "$tool" >/dev/null 2>&1; then
-    echo "error: $tool is required" >&2
-    exit 1
-  fi
-done
-
 rm -rf "$build"
 mkdir -p "$build" "$stage/runner" "$stage/native" "$stage/engines" "$stage/python"
 
 # shellcheck source-path=SCRIPTDIR
 source "$root/scripts/windows-sdk.sh"
 sdk="$SIDETAB_WINDOWS_SDK"
+
+for tool in clang clang++ python3 curl unzip; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "error: $tool is required" >&2
+    exit 1
+  fi
+done
 sysroot="$build/sysroot"
 mkdir -p "$sysroot/usr/local" "$sysroot/System/Library" "$sysroot/Library"
 ln -s "$sdk/crt/include" "$sysroot/usr/include"

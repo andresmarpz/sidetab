@@ -89,7 +89,10 @@ jobs:
     name: Test package on Windows (WARP)
     needs: build-package
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 55
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - name: Set up Python for the CI driver

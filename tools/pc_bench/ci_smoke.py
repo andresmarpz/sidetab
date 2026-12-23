@@ -198,7 +198,7 @@ def mode_console_close(args):
     env["SIDETAB_NO_GPU_PROFILE"] = "1"
     if args.fast:
         env["SIDETAB_BENCH_FAST"] = "1"
-    creation = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+    creation = 0x00000010  # CREATE_NEW_CONSOLE
     proc = subprocess.Popen(
         ["cmd.exe", "/c", "Run-Sidetab-Bench.cmd", "--no-pause"],
         cwd=str(package_dir), env=env, creationflags=creation)

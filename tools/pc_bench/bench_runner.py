@@ -112,9 +112,9 @@ class EngineProcess:
         try:
             flags = 0
             if os.name == "nt":
-                flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                flags |= 0x08000000  # CREATE_NO_WINDOW
                 if high_priority:
-                    flags |= getattr(subprocess, "HIGH_PRIORITY_CLASS", 0)
+                    flags |= 0x00000080  # HIGH_PRIORITY_CLASS
             self.proc = subprocess.Popen(
                 argv,
                 stdin=subprocess.PIPE,
@@ -248,9 +248,9 @@ def start_probe(port, out_dir, probe_args, high_priority=True, job=None, extra_a
     ] + list(extra_args) + list(probe_args)
     flags = 0
     if os.name == "nt":
-        flags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        flags |= 0x08000000  # CREATE_NO_WINDOW
         if high_priority:
-            flags |= getattr(subprocess, "HIGH_PRIORITY_CLASS", 0)
+            flags |= 0x00000080  # HIGH_PRIORITY_CLASS
     log = open(log_path, "w", encoding="utf-8", errors="replace")
     proc = subprocess.Popen(
         argv,
@@ -604,7 +604,7 @@ class Bench:
         out_json = Path(out_json)
         log_path = WORK / ("native_%s.log" % mode)
         cmd = [str(NATIVE), mode, "--out", str(out_json)] + [str(x) for x in extra_args]
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        flags = 0x08000000 if os.name == "nt" else 0
         with open(log_path, "w", encoding="utf-8", errors="replace") as log:
             proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, creationflags=flags)
             self.job.assign(proc)
@@ -822,6 +822,8 @@ class Bench:
                 verify = decode_check.verify_encoder_file(
                     str(path), str(ref), int(test.get("ref_width", 0)),
                     int(test.get("ref_height", 0)), expected)
+                if verify.get("error"):
+                    verify["error"] = self.sanitize(verify["error"])
                 test["decode"] = verify
                 if not verify.get("ok"):
                     decode_errors.append("%s/%s: %s" % (

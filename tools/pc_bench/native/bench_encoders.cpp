@@ -183,7 +183,7 @@ bool make_frame_set(FrameSet &fs, uint32_t width, uint32_t height, int count,
             frame->shared_handle = shared;
             fs.textures.push_back(texture);
         } else {
-            frame->pixels = std::move(pixels);
+            frame->pixels = pixels;
         }
         fs.bgra.push_back(std::move(pixels));
         fs.frames.push_back(std::move(frame));

@@ -806,17 +806,18 @@ pub fn Engine.handle_input(mut e: Engine, kind: u8, payload: [u8], now_us: i64) 
     }
     let out = Vec.with_capacity<InputAction>(4u64)
     let _ = e.input.handle(kind, payload, trusted, cursor, mut out)
+    let nudge: bool = e.input.should_nudge(kind, payload)
     let session_id: Option<u64> = match e.session {
         .Some(s) => .Some(s.id),
         .None => .None,
     }
     for action in out {
-        match action {
-            .CursorNudge => match session_id {
-                .Some(id) => e.actions.push(Action.SessionNudgeCursor { id }),
-                .None => {},
-            },
-            other => e.actions.push(Action.Input { action: other }),
+        e.actions.push(Action.Input { action })
+    }
+    if nudge {
+        match session_id {
+            .Some(id) => e.actions.push(Action.SessionNudgeCursor { id }),
+            .None => {},
         }
     }
 }

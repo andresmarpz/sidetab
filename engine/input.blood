@@ -31,8 +31,6 @@ pub enum InputAction {
     Mouse { action: u32, x: f64, y: f64 }
     ReleasePointer { at: Option<(f64, f64)> }
     Scroll { dx: i32, dy: i32, at_point: bool, x: f64, y: f64 }
-    /// Sample the cursor now; the session owns the cursor tracker.
-    CursorNudge
 }
 
 /// Input state from Session.swift's inputQueue: the active display target, whether the left
@@ -111,7 +109,6 @@ pub fn InputState.handle(
                 }
             }
         }
-        out.push(InputAction.CursorNudge)
         return true
     }
     if kind == sidetab.wire.SCROLL {
@@ -168,6 +165,14 @@ pub fn InputState.handle(
         return true
     }
     false
+}
+
+/// A valid pointer message aimed at the active display nudges the cursor sampler, even when it
+/// is untrusted or outside the display.
+pub fn InputState.should_nudge(s: InputState, kind: u8, payload: [u8]) -> bool {
+    if kind != sidetab.wire.POINTER { return false }
+    if sidetab.wire.parse_pointer(payload) is .None { return false }
+    s.target.is_active()
 }
 
 /// Release a held button when the session or client stops, and forget the target.

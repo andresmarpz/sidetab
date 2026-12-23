@@ -892,6 +892,7 @@ pub fn handle_mail(mut s: Session, item: SessionMail) needs { Os, std.tasks.Task
         .Telemetry { active } => set_telemetry_enabled(mut s, active),
         .TelemetryCommand { text } => handle_telemetry_command(mut s, text),
         .StillsReady { generation } => handle_stills_ready(mut s, generation),
+        .NudgeCursor => cursor_nudge(s),
         .Stop { reason, bye, close, deactivated } => {
             stop_locked(mut s, reason, bye, close, deactivated)
         }

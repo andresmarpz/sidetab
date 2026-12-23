@@ -3,6 +3,7 @@
 **/.DS_Store
 
 # Build output
+**/target/
 /dist/
 engine/.build/
 core/build/

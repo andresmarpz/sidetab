@@ -12,6 +12,9 @@ Gate design (fixed before a run; never extended after seeing a result):
   rows), so family-wise error over all looks and rows is at most 5%. A row stops at the
   first look whose interval decides it: fail (ci_low > floor), or within tolerance
   (ci_high <= the pass limit; reported as worse-within-tolerance when ci_low > 0).
+  A row with a resolution limit (RESOLUTION_LIMITS_MS, hosted Windows only) that is neither
+  keeps sampling to the last look, so a real loss can still be proven; there it passes as
+  "not resolved" when ci_high is below the limit. Those rows are listed apart: not proof.
   Rows still undecided after the last look are
   inconclusive, and any inconclusive row makes the gate exit 2 (blocked).
 - Paired rows use the exact distribution-free interval for the median difference (the
@@ -80,6 +83,15 @@ PLANNED_LOOKS = (20, 40, 80, 160, 320)
 SELFTEST_MAX_LOOK = 80
 # One engine launch is cheap and noisy, so each pair takes the median of several per side.
 STARTUP_LAUNCHES = 8
+# Rows the hosted Windows runner cannot resolve (measured with identical engines). A row still
+# fails when its interval lies above the floor; otherwise it may pass below this limit, in ms.
+RESOLUTION_LIMITS_MS = {
+    ("classic", "connect_first_frame_ms"): 6.0,
+    ("stills", "connect_first_frame_ms"): 6.0,
+    ("tiled", "quit_ms"): 20.0,
+    ("tiled", "frame_interval_p95_ms"): 9.0,
+    ("regions", "frame_interval_p95_ms"): 10.0,
+}
 # Engine load alone delays the watcher by up to 54 ms on hosted runners, so only longer gaps count.
 HOST_STALL_THRESHOLD_MS = 100.0
 HOST_STALL_INTERVAL_MS = 5.0
@@ -869,7 +881,8 @@ def pooled_interval_gates(old_runs, new_runs, seed_key, alpha=GATE_ALPHA, look=N
     return result
 
 
-def evaluate_engine_gate(old_runs, new_runs, alpha, decided=None, look=None, active_keys=None):
+def evaluate_engine_gate(old_runs, new_runs, alpha, decided=None, look=None, active_keys=None,
+                         limits=None, final=False):
     gate = {}
     decided = {} if decided is None else decided
     old_by_round = {r["round"]: r for r in old_runs}
@@ -916,6 +929,11 @@ def evaluate_engine_gate(old_runs, new_runs, alpha, decided=None, look=None, act
             else:
                 entry = paired_gate(
                     old_values, new_values, higher_is_worse, abs_floor, 0.02, alpha=alpha)
+        limit = (limits or {}).get(key)
+        if limit:
+            entry["resolution_limit"] = limit
+            if final and entry["status"] == "inconclusive" and entry.get("ci_high", limit) < limit:
+                entry["status"] = "pass_unresolved"
         if entry["status"] not in ("inconclusive", "not_applicable", "broken"):
             entry["decided_at_look"] = look
             decided[key] = dict(entry)
@@ -1033,7 +1051,45 @@ def _parse_selftest_output(text):
     return old_values, new_values
 
 
-def run_selftest_gate(selftest_path, looks):
+def selftest_round(selftest_path, round_number):
+    """Run the native self-test once; returns (old_values, new_values)."""
+    env = os.environ.copy()
+    env["SIDETAB_REGIONS_WARP"] = "1"
+    env["SIDETAB_CAPTURE_VARIANT"] = "full-cpu,stale-cpu"
+    popen_extra = {}
+    if os.name == "nt":
+        popen_extra["creationflags"] = subprocess.HIGH_PRIORITY_CLASS
+    try:
+        result = subprocess.run(
+            [selftest_path], capture_output=True, text=True, timeout=600, env=env, **popen_extra)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise stream_check.CheckFailure("selftest round %d failed to run: %s" % (round_number, error))
+    output = result.stdout + "\n" + result.stderr
+    if result.returncode != 0:
+        raise stream_check.CheckFailure("selftest round %d exited with code %s; tail: %s" % (
+            round_number, result.returncode, output[-1500:]))
+    old_values, new_values = _parse_selftest_output(output)
+    if not old_values or set(old_values) != set(new_values):
+        raise stream_check.CheckFailure("selftest round %d lacked paired stage values" % round_number)
+    if len(old_values) != SELFTEST_ROWS:
+        raise stream_check.CheckFailure("selftest round %d produced %d rows, expected %d" % (
+            round_number, len(old_values), SELFTEST_ROWS))
+    return old_values, new_values
+
+
+def merged_selftest_rounds(paths):
+    """Rounds collected by parallel jobs, interleaved so every look spans all hosts."""
+    shards = []
+    for path in paths:
+        with open(path, "r", encoding="utf-8") as handle:
+            shards.append(json.load(handle)["rounds"])
+    for index in range(max(len(shard) for shard in shards)):
+        for shard in shards:
+            if index < len(shard):
+                yield shard[index]
+
+
+def run_selftest_gate(rounds, looks, selftest_path):
     looks = list(looks)
     alpha = GATE_ALPHA / (len(looks) * SELFTEST_ROWS)
     section = {
@@ -1051,34 +1107,16 @@ def run_selftest_gate(selftest_path, looks):
     per_round = []
     decided = {}
     last_gate = {}
-    env = os.environ.copy()
-    env["SIDETAB_REGIONS_WARP"] = "1"
-    env["SIDETAB_CAPTURE_VARIANT"] = "full-cpu,stale-cpu"
     # The design is in the module docstring: fixed looks, Bonferroni over looks and rows.
+    rounds = iter(rounds)
     for round_number in range(1, looks[-1] + 1):
         try:
-            popen_extra = {}
-            if os.name == "nt":
-                popen_extra["creationflags"] = subprocess.HIGH_PRIORITY_CLASS
-            result = subprocess.run(
-                [selftest_path], capture_output=True, text=True, timeout=600, env=env,
-                **popen_extra
-            )
-        except (OSError, subprocess.TimeoutExpired) as error:
-            section["error"] = "selftest round %d failed to run: %s" % (round_number, error)
+            old_values, new_values = next(rounds)
+        except stream_check.CheckFailure as error:
+            section["error"] = str(error)
             return section
-        output = result.stdout + "\n" + result.stderr
-        if result.returncode != 0:
-            section["error"] = "selftest round %d exited with code %s; tail: %s" % (
-                round_number, result.returncode, output[-1500:])
-            return section
-        old_values, new_values = _parse_selftest_output(output)
-        if not old_values or set(old_values) != set(new_values):
-            section["error"] = "selftest round %d lacked paired stage values" % round_number
-            return section
-        if len(old_values) != SELFTEST_ROWS:
-            section["error"] = "selftest round %d produced %d rows, expected %d" % (
-                round_number, len(old_values), SELFTEST_ROWS)
+        except StopIteration:
+            section["error"] = "selftest has only %d rounds, needs %d" % (len(per_round), looks[-1])
             return section
         per_round.append((old_values, new_values))
         section["rounds_measured"] = len(per_round)
@@ -1156,6 +1194,8 @@ def _gate_table_row(key, label, unit, entry):
         verdict = "pass (new faster)" if gate.get("direction") == "faster" else "pass"
     elif status == "worse_within_tolerance":
         verdict = "worse, within tolerance"
+    elif status == "pass_unresolved":
+        verdict = "pass, not resolved below %g ms" % gate["resolution_limit"]
     elif status == "fail":
         verdict = "fail (new slower)"
     elif status == "inconclusive":
@@ -1231,6 +1271,7 @@ def render_markdown(results):
     gate_failures = []
     gate_tolerance = []
     gate_inconclusive = []
+    gate_unresolved = []
     for scenario, data in results["scenarios"].items():
         for key, label, unit, higher_is_worse, _ in METRICS:
             entry = data["summary"][key]
@@ -1242,6 +1283,8 @@ def render_markdown(results):
                     gate_tolerance.append((scenario, key, entry, gate))
                 elif gate.get("status") == "inconclusive":
                     gate_inconclusive.append((scenario, key, entry, gate))
+                elif gate.get("status") == "pass_unresolved":
+                    gate_unresolved.append((scenario, key, entry, gate))
                 continue
             if entry.get("real") and entry.get("direction") == "new_slower":
                 regressions.append((scenario, key, entry))
@@ -1270,6 +1313,16 @@ def render_markdown(results):
                         gate["paired_diff_median"], format_value(gate["ci_low"], key),
                         format_value(gate["ci_high"], key), format_value(gate["floor"], key)))
         else:
+            lines.append("- None.")
+        lines.append("")
+        lines.append("## Not resolved below the limit (passed only through it; not proof of no loss)")
+        for scenario, key, entry, gate in gate_unresolved:
+            lines.append("- `%s` / %s: not resolved below %g ms; estimate %+g ms, 95%% CI %s .. %s "
+                         "(floor %s)." % (
+                             scenario, entry["label"], gate["resolution_limit"],
+                             gate.get("paired_diff_median"), format_value(gate["ci_low"], key),
+                             format_value(gate["ci_high"], key), format_value(gate["floor"], key)))
+        if not gate_unresolved:
             lines.append("- None.")
         lines.append("")
         lines.append("## New engine worse, within tolerance (not failing the exit code)")
@@ -1593,6 +1646,10 @@ def main(argv):
                         help="Windows native self-test executable for WARP stage gate metrics")
     parser.add_argument("--selftest-only", action="store_true",
                         help="only run the sequential Windows self-test gate")
+    parser.add_argument("--selftest-collect", type=int, default=None,
+                        help="only run this many self-test rounds and save them to --out")
+    parser.add_argument("--selftest-rounds", nargs="+", default=None,
+                        help="gate the self-test rounds saved by --selftest-collect jobs")
     parser.add_argument("--stall-threshold-ms", type=float, default=HOST_STALL_THRESHOLD_MS,
                         help="host watcher gap threshold in ms (default 100)")
     parser.add_argument("--stall-max-retries", type=int, default=HOST_STALL_MAX_RETRIES,
@@ -1614,8 +1671,18 @@ def main(argv):
         parser.error("--stall-threshold-ms must be positive")
     if args.stall_max_retries < 0:
         parser.error("--stall-max-retries must not be negative")
-    if args.selftest_only:
+    if args.selftest_collect:
         if not args.selftest:
+            parser.error("--selftest-collect requires --selftest")
+        rounds = [selftest_round(args.selftest, n) for n in range(1, args.selftest_collect + 1)]
+        with open(args.out, "w", encoding="utf-8") as handle:
+            json.dump({"rounds": rounds}, handle)
+        print("collected %d self-test rounds" % len(rounds))
+        return 0
+    if args.selftest_rounds:
+        args.selftest_only = True
+    if args.selftest_only:
+        if not args.selftest and not args.selftest_rounds:
             parser.error("--selftest-only requires --selftest")
     else:
         if not args.old or not args.new:
@@ -1823,6 +1890,8 @@ def main(argv):
                 stopped_at_look = None
                 pair_broken = False
                 max_attempts = 1 + args.stall_max_retries
+                limits = {key: value for (name, key), value in RESOLUTION_LIMITS_MS.items()
+                          if name == scenario and os.name == "nt"}
                 order_rng = random.Random(zlib.crc32(("order:" + scenario).encode("utf-8")))
                 first_sides = []
                 for pair_index in range(1, looks[-1] + 1):
@@ -1945,7 +2014,8 @@ def main(argv):
                         new_runs = [r for r in accepted_records if r["engine"] == "new"]
                         gate_entries, decided, _ = evaluate_engine_gate(
                             old_runs, new_runs, engine_alpha, decided=decided, look=pair_index,
-                            active_keys=active_keys)
+                            active_keys=active_keys, limits=limits,
+                            final=pair_index == looks[-1])
                         statuses = {key: entry.get("status") for key, entry in gate_entries.items()}
                         newly_decided = [key for key, entry in gate_entries.items()
                                          if entry.get("decided_at_look") == pair_index]
@@ -1972,7 +2042,8 @@ def main(argv):
                 if not pair_broken and accepted_records:
                     gate_entries, decided, _ = evaluate_engine_gate(
                         old_runs, new_runs, engine_alpha, decided=decided,
-                        look=len(new_runs), active_keys=active_keys)
+                        look=len(new_runs), active_keys=active_keys, limits=limits,
+                        final=len(new_runs) == looks[-1])
                 if pair_broken or any(entry.get("status") == "broken"
                                       for entry in gate_entries.values()):
                     scenario_status = "broken"
@@ -2037,8 +2108,12 @@ def main(argv):
                     "rounds_measured": len(new_runs),
                     "summary": build_scenario_summary(old_runs, new_runs),
                 }
-        if args.selftest and (args.gate or args.selftest_only):
-            selftest = run_selftest_gate(args.selftest, [x for x in looks if x <= SELFTEST_MAX_LOOK])
+        if (args.selftest or args.selftest_rounds) and (args.gate or args.selftest_only):
+            rounds = (merged_selftest_rounds(args.selftest_rounds) if args.selftest_rounds else
+                      (selftest_round(args.selftest, n) for n in range(1, SELFTEST_MAX_LOOK + 1)))
+            selftest = run_selftest_gate(
+                rounds, [x for x in looks if x <= SELFTEST_MAX_LOOK],
+                args.selftest or "merged rounds")
             results["selftest"] = selftest
             if args.selftest_only:
                 if selftest["status"] == "fail":

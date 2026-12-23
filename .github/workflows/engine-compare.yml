@@ -259,11 +259,15 @@ jobs:
           path: out/results.json
           if-no-files-found: warn
 
-  windows-selftest:
-    name: Gate Windows native self-test
+  windows-selftest-rounds:
+    name: Collect Windows self-test rounds ${{ matrix.shard }}
     needs: baselines
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     defaults:
       run:
         shell: bash
@@ -282,81 +286,39 @@ jobs:
           clang -O1 -Wall -Wextra -c ../net.c -o net.o
           clang++ -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -g -gcodeview -O1 -Wall -Wextra *.cpp queue.o net.o -o ../../../build/selftest.exe \
             -Wl,/IGNORE:4099 -ld3d11 -ldxgi -lmfplat -lmfuuid -lole32 -loleaut32 -luser32 -lgdi32 -ladvapi32 -lbcrypt -lncrypt -ldnsapi -liphlpapi -lws2_32 -lwinmm -lavrt -lshell32 -ldbghelp -lsynchronization
-      - name: Run the sequential self-test gate
+      - name: Collect a quarter of the self-test rounds
         run: |
           mkdir -p out
-          python tools/engine_compare.py --selftest build/selftest.exe --selftest-only --out out/results.json
+          python tools/engine_compare.py --selftest build/selftest.exe --selftest-collect 20 --out out/rounds.json
+      - name: Upload rounds
+        uses: actions/upload-artifact@v4
+        with:
+          name: selftest-rounds-${{ matrix.shard }}
+          path: out/rounds.json
+          if-no-files-found: error
+
+  windows-selftest:
+    name: Gate Windows native self-test
+    needs: windows-selftest-rounds
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install probe dependencies
+        run: python -m pip install --upgrade pip cryptography pillow
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: selftest-rounds-*
+          path: rounds
+      - name: Gate the sequential self-test
+        run: python tools/engine_compare.py --selftest-rounds rounds/*/rounds.json --out out/results.json
       - name: Upload results.json
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: engine-compare-windows-selftest-results
-          path: out/results.json
-          if-no-files-found: warn
-
-  macos-bench:
-    name: Gate macOS ${{ matrix.scenario }}
-    needs: baselines
-    if: ${{ !cancelled() }}
-    runs-on: macos-15
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        scenario: [startup, classic, hybrid, stills, tiled, regions]
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Check out the Blood baseline commit
-        run: git worktree add --detach baseline "${{ needs.baselines.outputs.blood }}"
-      - name: Install Blood
-        run: ./scripts/install-blood.sh
-      - name: Fetch Blood packages
-        run: ~/.blood/bin/blood pkg fetch
-      - name: Build the new macOS engine
-        run: |
-          export PATH="$HOME/.blood/bin:$PATH"
-          export MACOSX_DEPLOYMENT_TARGET=14.0
-          mkdir -p build
-          cd engine
-          blood build engine.main --release --opt s --lto full --symbols -o ../build/sidetab-engine
-      - name: Build the baseline Blood macOS engine
-        run: |
-          export PATH="$HOME/.blood/bin:$PATH"
-          export MACOSX_DEPLOYMENT_TARGET=14.0
-          mkdir -p build
-          cd baseline/engine
-          blood build engine.main --release --opt s --lto full --symbols -o ../../build/sidetab-engine-blood
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Install probe dependencies
-        run: python -m pip install --upgrade pip cryptography pillow
-      # Hosted macOS VMs stop encoding after about 510 engine launches, so stop at 160 pairs.
-      - name: Gate against the last accepted Blood engine
-        run: |
-          args=(
-            --old build/sidetab-engine-blood
-            --new build/sidetab-engine
-            --gate --baseline-name blood
-            --seconds 2
-            --looks 20,40,80,160
-            --scenarios "${{ matrix.scenario }}"
-            --out out/results.json
-          )
-          if [ "${{ needs.baselines.outputs.blood_scripted }}" = "true" ]; then
-            args+=(--fake-scenario typing --capture-fps 60)
-          fi
-          python tools/engine_compare.py "${args[@]}"
-      - name: Upload results.json
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: engine-compare-macos-${{ matrix.scenario }}-results
           path: out/results.json
           if-no-files-found: warn

@@ -788,6 +788,20 @@ class Bench:
         )
         if not data.get("window_closed"):
             data["warning"] = "test window did not confirm closing"
+        first_error = None
+        any_samples = False
+        for scenario_variants in (data.get("scenarios") or {}).values():
+            for passes_list in (scenario_variants or {}).values():
+                for p in passes_list or []:
+                    if isinstance(p, dict):
+                        if p.get("error") and not first_error:
+                            first_error = p.get("error")
+                        if ((p.get("capture_ms") or {}).get("samples") or []):
+                            any_samples = True
+        if first_error:
+            data["error"] = first_error
+        if not any_samples and first_error:
+            data["ok"] = False
         return data
 
     def part_regions(self):

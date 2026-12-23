@@ -280,8 +280,8 @@ def capture_section(result):
                  "acquired (p50/p95 ms); CPU is the capture thread per frame. Cursor move uses a synthetic cursor "
                  "in the capture composer; the real pointer is never moved.")
     lines.append("")
-    lines.append("| Scenario | Variant | Frames | Capture p50/p95 ms | Thread CPU ms/frame | Process CPU ms/s | Timeouts |")
-    lines.append("|---|---|---:|---:|---:|---:|---:|")
+    lines.append("| Scenario | Variant | Frames | Capture p50/p95 ms | Acquire p50 ms | Thread CPU ms/frame | Process CPU ms/s | Timeouts |")
+    lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
     agg = collect_capture_samples(data, scenarios=["small", "full", "cursor"])
     all_variant_samples = {}
     for scenario in ("static", "small", "full", "cursor"):
@@ -293,6 +293,7 @@ def capture_section(result):
             frames = 0
             cpu_frame = []
             cpu_sec = []
+            acquire = []
             timeouts = 0
             for p in passes:
                 if not isinstance(p, dict):
@@ -300,13 +301,17 @@ def capture_section(result):
                 samples.extend(float(x) for x in ((p.get("capture_ms") or {}).get("samples") or []))
                 frames += int(p.get("frames") or 0)
                 timeouts += int(p.get("timeouts") or 0)
+                acq50 = (p.get("acquire_ms") or {}).get("p50")
+                if acq50 is not None:
+                    acquire.append(float(acq50))
                 if p.get("frames"):
                     cpu_frame.append(float(p.get("thread_cpu_ms_per_frame") or 0.0))
                 cpu_sec.append(float(p.get("thread_cpu_ms_per_second") or 0.0))
             median = statistics.median(samples) if samples else None
             p95 = pct(samples, 0.95) if samples else None
-            lines.append("| %s | %s | %d | %s / %s | %s | %s | %d |" % (
+            lines.append("| %s | %s | %d | %s / %s | %s | %s | %s | %d |" % (
                 scenario, variant, frames, fmt(median, 3), fmt(p95, 3),
+                fmt(statistics.median(acquire) if acquire else None, 2),
                 fmt(statistics.median(cpu_frame) if cpu_frame else None, 4),
                 fmt(statistics.median(cpu_sec) if cpu_sec else None, 3), timeouts))
             if scenario in ("small", "full", "cursor") and samples:
@@ -345,8 +350,8 @@ def capture_section(result):
                                      best, medians[best], default_median, delta, ci_low, ci_high, floor)}
         rec["medians_ms"] = medians
     lines.append("**Capture variant recommendation: %s**" % rec["recommendation"])
-    lines.append("- Rule: compare all moving scenarios' capture samples with a bootstrap 95%% CI of the median "
-                 "difference against the current hardware default stale-gpu, with floor max(0.01 ms, 2%% of default). "
+    lines.append("- Rule: compare all moving scenarios' capture samples with a bootstrap 95% CI of the median "
+                 "difference against the current hardware default stale-gpu, with floor max(0.01 ms, 2% of default). "
                  "If the best variant is not clearly faster the answer is Noise too high and stale-gpu stays.")
     lines.append("- %s" % rec["reason"])
     lines.append("")
@@ -555,9 +560,9 @@ def machine_section(result):
     lines.append("- CPU: %s (%s cores / %s logical, %s MB RAM)" % (
         cpu.get("name"), cpu.get("physical_cores"), cpu.get("logical_cores"), cpu.get("total_memory_mb")))
     for gpu in machine.get("gpus") or []:
-        lines.append("- GPU: %s, %s MB VRAM, driver %s, software=%s%s" % (
+        lines.append("- GPU: %s, %s MB VRAM, driver %s, software=%s, outputs=%s" % (
             gpu.get("name"), gpu.get("dedicated_vram_mb"), gpu.get("driver_version") or "unknown",
-            gpu.get("software"), " (primary output)" if gpu.get("outputs") else ""))
+            gpu.get("software"), gpu.get("outputs")))
     for disp in machine.get("displays") or []:
         lines.append("- Display %s%s: %sx%s px, %s Hz, scale %s" % (
             disp.get("device"), " primary" if disp.get("primary") else "",
@@ -570,7 +575,8 @@ def machine_section(result):
         ((data.get("package_engines") or {}).get("old") or {}).get("sha256")))
     engine_part = (result.get("parts") or {}).get("engines") or {}
     guard = (engine_part.get("data") or {}).get("nvapi_guard_observed")
-    lines.append("- GPU profile guard: SIDETAB_NO_GPU_PROFILE=1, new engine skip log observed=%s; old engine has no NVAPI." % guard)
+    lines.append("- GPU profile guard: SIDETAB_NO_GPU_PROFILE=1, new engine skip log observed=%s; old engine NVAPI code present=%s." % (
+        guard, "no" if guard is not None else "unknown"))
     lines.append("")
     return lines
 
@@ -588,8 +594,9 @@ def cleanliness_section(result):
     lines.append("- Leftover package processes: %s" % (
         ", ".join(p.get("name", "") for p in (data.get("leftover_processes") or [])) or "none"))
     lines.append("- Display modes unchanged: %s" % data.get("displays_unchanged"))
-    lines.append("- NVIDIA DRS files unchanged: %s; new engine NVAPI skip observed: %s; old engine has no NVAPI: %s" % (
-        guard.get("drs_files_unchanged"), guard.get("new_engine_skipped_log"), guard.get("old_engine_has_nvapi")))
+    lines.append("- NVIDIA DRS files unchanged: %s; new engine NVAPI skip observed: %s; old engine NVAPI code present: %s" % (
+        guard.get("drs_files_unchanged"), guard.get("new_engine_skipped_log"),
+        "yes" if guard.get("old_engine_has_nvapi") else "no"))
     lines.append("")
     return lines
 

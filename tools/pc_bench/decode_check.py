@@ -43,12 +43,25 @@ def verify_encoder_file(h264_path, ref_path, ref_w, ref_h, expected_frames=None)
             result["error"] = "decoded size %dx%d != %dx%d" % (
                 img.size[0], img.size[1], ref.size[0], ref.size[1])
             return result
-        diff = ImageChops.difference(img, ref)
-        stat = ImageStat.Stat(diff)
-        mae = sum(stat.mean) / 3.0
-        extrema = diff.getextrema()
-        max_abs = max(item[1] for item in extrema) if extrema else 0
+        def score(candidate):
+            diff = ImageChops.difference(candidate, ref)
+            stat = ImageStat.Stat(diff)
+            mae_value = sum(stat.mean) / 3.0
+            extrema = diff.getextrema()
+            max_abs = max(item[1] for item in extrema) if extrema else 0
+            return float(mae_value), int(max_abs)
+
+        mae_raw, max_raw = score(img)
+        # H.264 decoders without VUI may output studio-range values (16..235); compare that too.
+        expanded = img.point(lambda p: max(0, min(255, int((p - 16) * 255.0 / 219.0 + 0.5))))
+        mae_studio, max_studio = score(expanded)
+        if mae_studio < mae_raw:
+            mae, max_abs = mae_studio, max_studio
+        else:
+            mae, max_abs = mae_raw, max_raw
         result["mae"] = round(float(mae), 4)
+        result["mae_raw"] = round(mae_raw, 4)
+        result["mae_studio_expanded"] = round(mae_studio, 4)
         result["max_abs"] = int(max_abs)
         if expected_frames is not None and frames != int(expected_frames):
             result["error"] = "decoded %d frames, expected %d" % (frames, int(expected_frames))
@@ -56,7 +69,7 @@ def verify_encoder_file(h264_path, ref_path, ref_w, ref_h, expected_frames=None)
         # Synthetic text/gradient content at the benchmark bitrates stays far below this.
         result["ok"] = mae <= 8.0
         if not result["ok"]:
-            result["error"] = "decoded frame differs too much (mae %.2f)" % mae
+            result["error"] = "decoded frame differs too much (mae %.2f, studio %.2f)" % (mae_raw, mae_studio)
         return result
     except Exception as error:
         result["error"] = "%s: %s" % (type(error).__name__, error)

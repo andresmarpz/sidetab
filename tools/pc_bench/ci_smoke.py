@@ -184,7 +184,7 @@ def close_console_window(console_pid):
         "k.FreeConsole()\n"
         "if not hwnd:\n"
         "    sys.exit(3)\n"
-        "ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)\n"
+        "ctypes.windll.user32.PostMessageW(hwnd, 0x0112, 0xF060, 0)\n"
     )
     r = subprocess.run([sys.executable, "-c", code, str(console_pid)], timeout=10)
     if r.returncode != 0:

@@ -583,7 +583,8 @@ std::string run_encoders_bench(const Args &args) {
         // Bitrate change.
         {
             const uint32_t w = 1200, h = 800, fps = 60;
-            const uint32_t phase_frames = software_small ? 12 : 30;
+            const uint32_t phase_frames = 60;
+            const uint32_t skip_frames = 30;
             StEncoderConfig cfg = make_cfg(w, h, fps, 1'000'000);
             cfg.id = 112;
             std::string err;
@@ -625,7 +626,13 @@ std::string run_encoders_bench(const Args &args) {
                         EncodeSequence seq;
                         encode_frames(enc, fs, phase_cfg, phase_frames, pts, frame_cb, seq, p == 2);
                         phases[p].seq = std::move(seq);
-                        phases[p].avg_bytes = phases[p].seq.avg_bytes();
+                        double measured_sum = 0.0;
+                        uint32_t measured_count = 0;
+                        for (uint32_t k = skip_frames; k < phases[p].seq.byte_counts.size(); ++k) {
+                            measured_sum += static_cast<double>(phases[p].seq.byte_counts[k]);
+                            measured_count++;
+                        }
+                        phases[p].avg_bytes = measured_count ? measured_sum / measured_count : 0.0;
                         if (!phases[p].seq.ok) {
                             ok = false;
                             phase_error = phases[p].seq.error;

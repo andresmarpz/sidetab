@@ -1,0 +1,196 @@
+/// Where the app looks for the engine, its data directory, the tablet apk and the repository root.
+namespace panel
+
+/// The host OS a path rule applies to, so both rule sets can be checked from either platform.
+@derive(Copy, Eq)
+pub enum Os {
+    Mac,
+    Windows,
+}
+
+pub fn Os.is_windows(os: Os) -> bool {
+    os is Os.Windows
+}
+
+pub fn Os.engine_name(os: Os) -> str {
+    match os {
+        Os.Mac => "sidetab-engine",
+        Os.Windows => "sidetab-engine.exe",
+    }
+}
+
+/// The heading over the computer's own name.
+pub fn Os.computer_label(os: Os) -> str {
+    match os {
+        Os.Mac => "This Mac's name",
+        Os.Windows => "This PC's name",
+    }
+}
+
+/// The OS this build targets.
+pub fn this_os() -> Os {
+    if std.os.target() is .Windows { Os.Windows } else { Os.Mac }
+}
+
+pub fn Os.flavor(os: Os) -> std.path.PathFlavor {
+    match os {
+        Os.Mac => std.path.PathFlavor.Posix,
+        Os.Windows => std.path.PathFlavor.Windows,
+    }
+}
+
+pub fn join_for(os: Os, base: str, child: str) -> str {
+    std.path.join_in(os.flavor(), base, child)
+}
+
+pub fn join_host(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+/// Whether a regular file stands at `path`, following symlinks like `Path::is_file`.
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st: std.Option<std.sys.Stat> = try {
+        std.Option.Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?)
+    } catch {
+        std.sys.IoError { .. } => std.Option.None,
+    }
+    match st {
+        std.Option.Some(value) => value.kind is std.sys.FileKind.File,
+        std.Option.None => false,
+    }
+}
+
+pub fn first_file(candidates: [str]) -> std.Option<str> needs { std.sys.Fs } {
+    for at in candidates {
+        if is_file(at) {
+            return std.Option.Some(at.clone())
+        }
+    }
+    std.Option.None
+}
+
+priv fn parent_path(p: str) -> std.Option<str> {
+    try {
+        std.Option.Some(std.path.parent_in(std.path.host_flavor(), p)?)
+    } catch {
+        std.NotFound { .. } => std.Option.None,
+    }
+}
+
+pub fn exe_dir() -> std.Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let exe: std.Option<str> = try {
+        std.Option.Some(std.sys.Process.self_path()?)
+    } catch {
+        std.sys.IoError { .. } => std.Option.None,
+    }
+    let .Some(path) = exe else { return std.Option.None }
+    let st: std.Option<std.sys.Stat> = try {
+        std.Option.Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => std.Option.None,
+    }
+    if st is std.Option.Some(value) && value.kind is std.sys.FileKind.Symlink {
+        let target: str = try {
+            std.sys.Fs.resolve(path)?
+        } catch {
+            std.sys.IoError { .. } => path.clone(),
+        }
+        return parent_path(target)
+    }
+    parent_path(path)
+}
+
+pub fn executable(at: str) -> std.Option<str> needs { std.sys.Fs } {
+    if is_file(at) { std.Option.Some(at.clone()) } else { std.Option.None }
+}
+
+/// The folder holding `engine/Package.swift`, walking up from the executable.
+pub fn repo_root() -> std.Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let start: std.Option<str> = exe_dir()
+    let .Some(start_dir) = start else { return std.Option.None }
+    let at: str = start_dir
+    loop {
+        if is_file(join_host(join_host(at, "engine"), "Package.swift")) {
+            break std.Option.Some(at)
+        }
+        let .Some(parent) = parent_path(at) else { break std.Option.None }
+        at = parent
+    }
+}
+
+/// The folder the engine keeps `identity.key` and `trusted.json` in, and where the app's own
+/// settings live: `~/Library/Application Support/Sidetab` on macOS, `%APPDATA%\Sidetab` on
+/// Windows.
+pub fn data_dir_for(os: Os, home: std.Option<str>, appdata: std.Option<str>) -> std.Option<str> {
+    match os {
+        Os.Mac => match home {
+            std.Option.Some(home_dir) => std.Option.Some(join_for(Os.Mac, join_for(Os.Mac, join_for(Os.Mac, home_dir, "Library"), "Application Support"), "Sidetab")),
+            std.Option.None => std.Option.None,
+        },
+        Os.Windows => match appdata {
+            std.Option.Some(appdata_dir) => std.Option.Some(join_for(Os.Windows, appdata_dir, "Sidetab")),
+            std.Option.None => std.Option.None,
+        },
+    }
+}
+
+pub fn data_dir() -> std.Option<str> needs { std.sys.Env } {
+    let home: std.Option<str> = std.sys.home_dir()
+    let appdata: std.Option<str> = std.sys.Env.var("APPDATA")
+    data_dir_for(this_os(), home, appdata)
+}
+
+/// `$SIDETAB_ENGINE`, the folder holding the app, then the repository's release build.
+pub fn engine_candidates(os: Os, env: std.Option<str>, beside_exe: std.Option<str>, repo: std.Option<str>) -> Vec<str> {
+    let name: str = os.engine_name()
+    let candidates: Vec<str> = Vec.with_capacity(4u64)
+    match env {
+        std.Option.Some(value) => candidates.push(value.clone()),
+        std.Option.None => (),
+    }
+    match beside_exe {
+        std.Option.Some(dir) => candidates.push(join_for(os, dir, name)),
+        std.Option.None => (),
+    }
+    match repo {
+        std.Option.Some(repo_dir) => {
+            let built: str = match os {
+                Os.Mac => join_for(os, join_for(os, join_for(os, join_for(os, repo_dir, "engine"), ".build"), "release"), name),
+                Os.Windows => join_for(os, join_for(os, join_for(os, join_for(os, repo_dir, "windows"), "target"), "release"), name),
+            }
+            candidates.push(built)
+        },
+        std.Option.None => (),
+    }
+    candidates
+}
+
+pub fn engine() -> std.Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let env: std.Option<str> = std.sys.Env.var("SIDETAB_ENGINE")
+    let beside_exe: std.Option<str> = exe_dir()
+    let repo: std.Option<str> = repo_root()
+    let candidates: Vec<str> = engine_candidates(this_os(), env, beside_exe, repo)
+    first_file(candidates.view_of())
+}
+
+/// The bundled tablet apk: beside the executable (the Windows zip), `Resources` inside the app
+/// bundle, then `dist/` in the repository.
+pub fn apk() -> std.Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let os: Os = this_os()
+    let exe: std.Option<str> = exe_dir()
+    if exe is std.Option.Some(dir) {
+        let direct: std.Option<str> = executable(join_for(os, dir, "sidetab.apk"))
+        if direct is std.Option.Some(found) {
+            return std.Option.Some(found)
+        }
+        let resources: str = join_for(os, join_for(os, dir, ".."), "Resources")
+        let bundled: std.Option<str> = executable(join_for(os, resources, "sidetab.apk"))
+        if bundled is std.Option.Some(found) {
+            return std.Option.Some(found)
+        }
+    }
+    match repo_root() {
+        std.Option.Some(root) => executable(join_for(os, join_for(os, root, "dist"), "sidetab.apk")),
+        std.Option.None => std.Option.None,
+    }
+}

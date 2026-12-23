@@ -1,0 +1,42 @@
+namespace panel.paths_tests
+
+test "the data directory follows each platform" {
+    let home = "/Users/ada"
+    let appdata = "C:\\Users\\ada\\AppData\\Roaming"
+    assert panel.data_dir_for(panel.Os.Mac, std.Option.Some(home.clone()), std.Option.Some(appdata.clone())) == std.Option.Some("/Users/ada/Library/Application Support/Sidetab")
+    let win_expected: str = panel.join_for(panel.Os.Windows, appdata, "Sidetab")
+    assert panel.data_dir_for(panel.Os.Windows, std.Option.Some(home.clone()), std.Option.Some(appdata.clone())) == std.Option.Some(win_expected)
+    assert panel.data_dir_for(panel.Os.Windows, std.Option.Some(home.clone()), std.Option.None) is std.Option.None
+}
+
+test "the engine is looked for in the platform folders" {
+    let repo = "/repo"
+    let dir = "C:\\Apps\\Sidetab"
+    let mac: Vec<str> = panel.engine_candidates(panel.Os.Mac, std.Option.None, std.Option.Some(dir.clone()), std.Option.Some(repo.clone()))
+    let mac_expected_1: str = panel.join_for(panel.Os.Mac, dir, "sidetab-engine")
+    let mac_expected_2: str = panel.join_for(panel.Os.Mac, panel.join_for(panel.Os.Mac, panel.join_for(panel.Os.Mac, panel.join_for(panel.Os.Mac, repo, "engine"), ".build"), "release"), "sidetab-engine")
+    assert mac.len() == 2u64
+    assert mac[0] == mac_expected_1
+    assert mac[1] == mac_expected_2
+    let windows: Vec<str> = panel.engine_candidates(panel.Os.Windows, std.Option.None, std.Option.Some(dir.clone()), std.Option.Some(repo.clone()))
+    let win_expected_1: str = panel.join_for(panel.Os.Windows, dir, "sidetab-engine.exe")
+    let win_expected_2: str = panel.join_for(panel.Os.Windows, panel.join_for(panel.Os.Windows, panel.join_for(panel.Os.Windows, panel.join_for(panel.Os.Windows, repo, "windows"), "target"), "release"), "sidetab-engine.exe")
+    assert windows.len() == 2u64
+    assert windows[0] == win_expected_1
+    assert windows[1] == win_expected_2
+    let env: Vec<str> = panel.engine_candidates(panel.Os.Windows, std.Option.Some("C:\\custom\\engine.exe"), std.Option.Some(dir), std.Option.None)
+    assert env.len() == 2u64 && env[0] == "C:\\custom\\engine.exe"
+}
+
+test "first_file returns the first existing regular file" {
+    provide { std.sys.Host } {
+        assert panel.first_file(["missing/not-there", "LICENSE", "README.md"]) == std.Option.Some("LICENSE")
+        assert panel.first_file(["missing/not-there"]) is std.Option.None
+        assert panel.is_file("LICENSE")
+        assert !panel.is_file("missing/not-there")
+        assert panel.Os.Mac.computer_label() == "This Mac's name"
+        assert panel.Os.Windows.computer_label() == "This PC's name"
+        assert panel.Os.Windows.is_windows()
+        assert !panel.Os.Mac.is_windows()
+    }
+}

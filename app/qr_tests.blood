@@ -1,0 +1,50 @@
+namespace panel.qr_tests
+
+const URI: str = "sidetab://pair?v=1&id=0123456789abcdef0123456789abcdef&n=Ada%27s%20MacBook%20Pro&a=192.168.1.42&p=7878&t=AAECAwQFBgcICQoLDA0ODw"
+
+test "a QR image is one texel per module plus a white border" {
+    let image = panel.QrImage.encode(URI)?
+    assert image.modules >= 21u32
+    assert image.texel_side() == image.modules + 8u32
+    let side: u64 = image.texel_side().to_u64()
+    assert image.pixels.len() == side * side * 4u64
+}
+
+test "the quiet zone is white and the modules use both colors" {
+    let image = panel.QrImage.encode(URI)?
+    let side: u32 = image.texel_side()
+    for y in 0..side {
+        for x in 0..side {
+            let inside: bool = x >= panel.QUIET_ZONE_MODULES && x < side - panel.QUIET_ZONE_MODULES
+                && y >= panel.QUIET_ZONE_MODULES && y < side - panel.QUIET_ZONE_MODULES
+            if inside { continue }
+            let at: u64 = (y.to_u64() * side.to_u64() + x.to_u64()) * 4u64
+            assert image.pixels[at] == 255u8 && image.pixels[at + 1u64] == 255u8
+                && image.pixels[at + 2u64] == 255u8 && image.pixels[at + 3u64] == 255u8
+        }
+    }
+    let has_dark: bool = false
+    let has_light: bool = false
+    let px: u64 = 0u64
+    while px < image.pixels.len() {
+        let r: u8 = image.pixels[px]
+        let g: u8 = image.pixels[px + 1u64]
+        let b: u8 = image.pixels[px + 2u64]
+        let a: u8 = image.pixels[px + 3u64]
+        if r == 0u8 && g == 0u8 && b == 0u8 && a == 255u8 { has_dark = true }
+        if r == 255u8 && g == 255u8 && b == 255u8 && a == 255u8 { has_light = true }
+        px += 4u64
+    }
+    assert has_dark && has_light
+}
+
+test "an overlong payload is an error and not a trap" {
+    let long: str = std.text.repeat("x", 10_000u64)
+    let refused: bool = try {
+        let _ = panel.QrImage.encode(long)?
+        false
+    } catch {
+        sidetab.qr.EncodeError.TooLong => true,
+    }
+    assert refused
+}

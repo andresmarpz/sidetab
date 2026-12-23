@@ -1,0 +1,9 @@
+/// The desktop control panel's non-visual half: adb device watching, saved settings, paths,
+/// QR images, navigation state, mail and login items. Built with Blood's `ui` on top.
+Package {
+    name: "panel"
+    deps: [
+        Dep { name: "sidetab" }
+    ]
+    ffi: Ffi { symbols: ["blood_login_*"] }
+}

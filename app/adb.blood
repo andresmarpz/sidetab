@@ -1,0 +1,1710 @@
+/// Watches every USB device over adb and sets up the tablets: USB forwarding, the app install
+/// and the launch. The pure half parses adb output and decides the next adb command; the thin
+/// half runs adb with a timeout and feeds the reply back.
+namespace panel
+
+pub const PACKAGE: str = "com.andresmarpz.sidetab"
+pub const ACTIVITY: str = "com.andresmarpz.sidetab/.MainActivity"
+pub const SIGNATURE_MISMATCH: str = "INSTALL_FAILED_UPDATE_INCOMPATIBLE"
+pub const SIGNATURE_MISMATCH_NOTE: str = "The tablet has a Sidetab build signed with a different key. Uninstall Sidetab on the tablet, then plug it in again."
+pub const TARGET_REFRESH_RATE: str = "120.0"
+pub const MIN_HOLD_HZ: f64 = 119.5
+
+pub const SCAN_INTERVAL_MS: u64 = 2000u64
+pub const PROBE_TIMEOUT_NS: u64 = 10_000_000_000u64
+pub const INSTALL_TIMEOUT_NS: u64 = 120_000_000_000u64
+pub const RESTORE_TIMEOUT_NS: u64 = 800_000_000u64
+pub const REFRESH_POLL_TICKS: u32 = 2u32
+pub const TRANSIENT_TOLERANCE: u32 = 2u32
+pub const PROBE_ATTEMPTS: u32 = 3u32
+pub const REVERSE_ATTEMPTS: u32 = 3u32
+
+pub enum Request {
+    Devices,
+    AppInstalled { serial: str },
+    Characteristics { serial: str },
+    WmSize { serial: str },
+    WmDensity { serial: str },
+    Reverse { serial: str },
+    AppStart { serial: str },
+    RefreshGet { serial: str },
+    RefreshPut { serial: str, value: str, restore: bool },
+    RefreshDelete { serial: str },
+}
+
+pub fn Request.timeout_ns(req: Request) -> u64 {
+    match req {
+        Request.RefreshPut { restore: true, .. } => RESTORE_TIMEOUT_NS,
+        Request.RefreshDelete { .. } => RESTORE_TIMEOUT_NS,
+        _ => PROBE_TIMEOUT_NS,
+    }
+}
+
+priv fn args_begin(serial: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(8u64)
+    out.push("-s")
+    out.push(serial.clone())
+    out
+}
+
+pub fn Request.args(req: Request) -> Vec<str> {
+    match req {
+        Request.Devices => {
+            let out: Vec<str> = Vec.with_capacity(2u64)
+            out.push("devices")
+            out.push("-l")
+            out
+        },
+        Request.AppInstalled { serial } => {
+            let out: Vec<str> = args_begin(serial)
+            out.push("shell")
+            out.push("pm")
+            out.push("list")
+            out.push("packages")
+            out.push(PACKAGE.clone())
+            out
+        },
+        Request.Characteristics { serial } => {
+            let out: Vec<str> = args_begin(serial)
+            out.push("shell")
+            out.push("getprop")
+            out.push("ro.build.characteristics")
+            out
+        },
+        Request.WmSize { serial } => {
+            let out: Vec<str> = args_begin(serial)
+            out.push("shell")
+            out.push("wm")
+            out.push("size")
+            out
+        },
+        Request.WmDensity { serial } => {
+            let out: Vec<str> = args_begin(serial)
+            out.push("shell")
+            out.push("wm")
+            out.push("density")
+            out
+        },
+        Request.Reverse { serial } => {
+            let out: Vec<str> = args_begin(serial)
+            out.push("reverse")
+            out.push("tcp:7878")
+            out.push("tcp:7878")
+            out
+        },
+        Request.AppStart { serial } => {
+            let out: Vec<str> = args_begin(serial)
+            out.push("shell")
+            out.push("am")
+            out.push("start")
+            out.push("-n")
+            out.push(ACTIVITY.clone())
+            out
+        },
+        Request.RefreshGet { serial } => {
+            let out: Vec<str> = args_begin(serial)
+            out.push("shell")
+            out.push("settings")
+            out.push("get")
+            out.push("system")
+            out.push("peak_refresh_rate")
+            out
+        },
+        Request.RefreshPut { serial, value, .. } => {
+            let out: Vec<str> = args_begin(serial)
+            out.push("shell")
+            out.push("settings")
+            out.push("put")
+            out.push("system")
+            out.push("peak_refresh_rate")
+            out.push(value.clone())
+            out
+        },
+        Request.RefreshDelete { serial } => {
+            let out: Vec<str> = args_begin(serial)
+            out.push("shell")
+            out.push("settings")
+            out.push("delete")
+            out.push("system")
+            out.push("peak_refresh_rate")
+            out
+        },
+    }
+}
+
+pub fn install_args(serial: str, apk: str) -> Vec<str> {
+    let out: Vec<str> = args_begin(serial)
+    out.push("install")
+    out.push("-r")
+    out.push(apk.clone())
+    out
+}
+
+@derive(Eq, Show)
+pub enum RunError {
+    /// adb could not be executed at all.
+    Missing(str),
+    /// The call did not finish in its time budget.
+    Timeout,
+    /// adb ran and reported a problem, or its exit status was nonzero.
+    Failed(str),
+}
+
+pub fn RunError.message(error: RunError) -> str {
+    match error {
+        RunError.Missing(why) => why.clone(),
+        RunError.Timeout => "adb did not answer in time",
+        RunError.Failed(line) => line.clone(),
+    }
+}
+
+@derive(Eq)
+pub enum SavedRefreshRate {
+    Unset,
+    Value(str),
+}
+
+pub fn SavedRefreshRate.label(saved: SavedRefreshRate) -> str {
+    match saved {
+        SavedRefreshRate.Unset => "unset",
+        SavedRefreshRate.Value(value) => value.clone(),
+    }
+}
+
+@derive(Eq)
+pub struct Outcome {
+    pub serial: str,
+    /// `None` when the install failed, so the last known state is kept.
+    pub installed: Option<bool>,
+}
+
+@derive(Eq)
+pub struct Target {
+    pub adb: str,
+    pub serial: str,
+}
+
+@derive(Eq)
+pub struct Attached {
+    pub serial: str,
+    pub model: Option<str>,
+}
+
+@derive(Eq)
+pub struct Devices {
+    pub attached: Vec<Attached>,
+    pub unauthorized: bool,
+    pub offline: bool,
+}
+
+pub fn Devices.empty() -> Devices {
+    Devices { attached: Vec.new<Attached>(), unauthorized: false, offline: false }
+}
+
+/// Every device in state `device`, plus whether adb also listed one waiting for permission or
+/// offline.
+pub fn parse_devices(listing: str) -> Devices {
+    let devices: Devices = Devices.empty()
+    let lines: Vec<str> = listing.lines()
+    let li: u64 = 1u64
+    while li < lines.len() {
+        let line: str = lines[li]
+        li += 1u64
+        let fields: Vec<str> = std.text.split_whitespace(line)
+        if fields.len() < 2u64 { continue }
+        let serial: str = fields[0u64]
+        let state: str = fields[1u64]
+        if state == "device" {
+            let model: Option<str> = Option.None
+            let fi: u64 = 2u64
+            while fi < fields.len() {
+                let field: str = fields[fi]
+                fi += 1u64
+                if field.starts_with("model:") {
+                    let raw: str = field[6u64..field.len()].clone()
+                    model = Option.Some(raw.replace("_", " "))
+                }
+            }
+            devices.attached.push(Attached { serial: serial.clone(), model })
+        } else if state == "unauthorized" {
+            devices.unauthorized = true
+        } else if state == "offline" {
+            devices.offline = true
+        }
+    }
+    devices
+}
+
+/// "Physical size: 2400x1600", and the last line wins when an override follows.
+pub fn parse_size(text: str) -> Option<(u32, u32)> {
+    let lines: Vec<str> = text.lines()
+    let i: u64 = lines.len()
+    while i > 0u64 {
+        i -= 1u64
+        let line: str = lines[i]
+        if !line.contains("x") { continue }
+        let after_colon: str = try {
+            let at: u64 = line.rfind(":")?
+            line[at + 1u64..line.len()].clone()
+        } catch {
+            std.NotFound { .. } => line.clone(),
+        }
+        let size: str = after_colon.trim()
+        let pair: std.Option<std.text.Pair> = try {
+            std.Option.Some(std.text.split_once(size, "x")?)
+        } catch {
+            std.NotFound { .. } => std.Option.None,
+        }
+        let .Some(parts) = pair else { continue }
+        let width: std.Option<u32> = parse_u32_opt(parts.before.trim())
+        let height: std.Option<u32> = parse_u32_opt(parts.after.trim())
+        if width is std.Option.Some(w) && height is std.Option.Some(h) {
+            return std.Option.Some((w, h))
+        }
+        return std.Option.None
+    }
+    std.Option.None
+}
+
+priv fn parse_u32_opt(text: str) -> std.Option<u32> {
+    let parsed: std.Option<u64> = try {
+        std.Option.Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow => std.Option.None,
+    }
+    match parsed {
+        std.Option.Some(value) => if value <= 4294967295u64 { std.Option.Some(value.to_u32()) } else { std.Option.None },
+        std.Option.None => std.Option.None,
+    }
+}
+
+/// "Physical density: 420".
+pub fn parse_density(text: str) -> Option<u32> {
+    let lines: Vec<str> = text.lines()
+    let i: u64 = lines.len()
+    while i > 0u64 {
+        i -= 1u64
+        let line: str = lines[i]
+        if !line.contains(":") { continue }
+        let after_colon: str = try {
+            let at: u64 = line.rfind(":")?
+            line[at + 1u64..line.len()].clone()
+        } catch {
+            std.NotFound { .. } => return std.Option.None,
+        }
+        return parse_u32_opt(after_colon.trim())
+    }
+    std.Option.None
+}
+
+/// Tablets are told apart by their build characteristics, or by a smallest width of 600dp when
+/// that prop says nothing useful. `None` means neither probe answered.
+pub fn classify_tablet_from_probes(characteristics: str, size_text: str, density_text: str) -> Option<bool> {
+    for part in std.text.split(characteristics, ",") {
+        if part.trim() == "tablet" {
+            return std.Option.Some(true)
+        }
+    }
+    classify_tablet_size_density(size_text, density_text)
+}
+
+pub fn classify_tablet_size_density(size_text: str, density_text: str) -> Option<bool> {
+    let size: Option<(u32, u32)> = parse_size(size_text)
+    let density: Option<u32> = parse_density(density_text)
+    let .Some((width, height)) = size else { return std.Option.None }
+    let .Some(dpi) = density else { return std.Option.None }
+    if dpi == 0u32 { return std.Option.None }
+    let smallest: u32 = if width < height { width } else { height }
+    std.Option.Some(smallest.to_u64() * 160u64 / dpi.to_u64() >= 600u64)
+}
+
+pub fn pm_installed_from_text(text: str) -> bool {
+    let want: str = "package:${PACKAGE}"
+    for line in text.lines() {
+        if line.trim() == want {
+            return true
+        }
+    }
+    false
+}
+
+pub fn parse_refresh_rate(raw: str) -> SavedRefreshRate {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        SavedRefreshRate.Unset
+    } else {
+        SavedRefreshRate.Value(trimmed.clone())
+    }
+}
+
+pub fn is_at_least_120(raw: str) -> bool {
+    let hz: std.Option<f64> = try {
+        std.Option.Some(std.num.parse_f64(raw.trim())?)
+    } catch {
+        std.Malformed { .. } => std.Option.None,
+    }
+    match hz {
+        std.Option.Some(value) => value >= MIN_HOLD_HZ,
+        std.Option.None => false,
+    }
+}
+
+/// The adb output line reporting a signature mismatch, wherever it is: some adb builds print a
+/// warning before it, and the error line normally kept is only the first one.
+pub fn signature_mismatch_line(stdout: str, stderr: str) -> Option<str> {
+    let err_lines: Vec<str> = stderr.lines()
+    for line in err_lines {
+        let trimmed: str = line.trim()
+        if trimmed.contains(SIGNATURE_MISMATCH) {
+            return std.Option.Some(trimmed.clone())
+        }
+    }
+    let out_lines: Vec<str> = stdout.lines()
+    for line in out_lines {
+        let trimmed: str = line.trim()
+        if trimmed.contains(SIGNATURE_MISMATCH) {
+            return std.Option.Some(trimmed.clone())
+        }
+    }
+    std.Option.None
+}
+
+pub fn is_signature_mismatch(error: RunError) -> bool {
+    match error {
+        RunError.Failed(line) => line.contains(SIGNATURE_MISMATCH),
+        _ => false,
+    }
+}
+
+/// True for a note `install_failure_note` produced, so a later successful install can clear it.
+pub fn is_install_failure_note(note: str) -> bool {
+    note == SIGNATURE_MISMATCH_NOTE || note.starts_with("Could not install the tablet app")
+}
+
+/// The note shown when an install fails.
+pub fn install_failure_note(error: RunError) -> str {
+    if is_signature_mismatch(error) {
+        SIGNATURE_MISMATCH_NOTE.clone()
+    } else {
+        "Could not install the tablet app: ${error.message()}"
+    }
+}
+
+/// Every place adb is known to live in a launch from Finder or the Start menu, in priority
+/// order. `$ADB` wins so the app and the tests can point at another binary.
+pub fn adb_candidates(
+    os: Os,
+    adb_env: std.Option<str>,
+    android_home: std.Option<str>,
+    android_sdk_root: std.Option<str>,
+    home: std.Option<str>,
+    local_appdata: std.Option<str>,
+    path_dirs: [str],
+) -> Vec<str> {
+    let exe: str = if os.is_windows() { "adb.exe" } else { "adb" }
+    let candidates: Vec<str> = Vec.with_capacity(path_dirs.len() + 8u64)
+    match adb_env {
+        std.Option.Some(value) => candidates.push(value.clone()),
+        std.Option.None => (),
+    }
+    match android_home {
+        std.Option.Some(dir) => candidates.push(join_for(os, join_for(os, dir, "platform-tools"), exe)),
+        std.Option.None => (),
+    }
+    match android_sdk_root {
+        std.Option.Some(dir) => candidates.push(join_for(os, join_for(os, dir, "platform-tools"), exe)),
+        std.Option.None => (),
+    }
+    if os.is_windows() {
+        match local_appdata {
+            std.Option.Some(dir) => candidates.push(join_for(os, join_for(os, join_for(os, join_for(os, dir, "Android"), "Sdk"), "platform-tools"), exe)),
+            std.Option.None => (),
+        }
+    } else {
+        candidates.push("/opt/homebrew/bin/adb")
+        candidates.push("/usr/local/bin/adb")
+    }
+    match home {
+        std.Option.Some(dir) => {
+            if os.is_windows() {
+                let base: str = join_for(os, join_for(os, join_for(os, join_for(os, join_for(os, dir, "AppData"), "Local"), "Android"), "Sdk"), "platform-tools")
+                candidates.push(join_for(os, base, exe))
+            } else {
+                candidates.push(join_for(os, join_for(os, join_for(os, join_for(os, join_for(os, dir, "Library"), "Android"), "sdk"), "platform-tools"), exe))
+                candidates.push(join_for(os, join_for(os, join_for(os, join_for(os, dir, "Android"), "Sdk"), "platform-tools"), exe))
+            }
+        },
+        std.Option.None => (),
+    }
+    for dir in path_dirs {
+        candidates.push(join_for(os, dir, exe))
+    }
+    candidates
+}
+
+pub fn adb_path() -> std.Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let os: Os = this_os()
+    let home: std.Option<str> = std.sys.home_dir()
+    let path_raw: str = std.sys.Env.var("PATH") ?? ""
+    let path_dirs: Vec<str> = std.path.split_paths(path_raw)
+    let candidates: Vec<str> = adb_candidates(
+        os,
+        std.sys.Env.var("ADB"),
+        std.sys.Env.var("ANDROID_HOME"),
+        std.sys.Env.var("ANDROID_SDK_ROOT"),
+        home,
+        std.sys.Env.var("LOCALAPPDATA"),
+        path_dirs.view_of(),
+    )
+    match first_file(candidates.view_of()) {
+        std.Option.Some(found) => std.Option.Some(found),
+        std.Option.None => last_resort_adb(os),
+    }
+}
+
+/// The platform's own search, for an adb installed somewhere unusual: `where adb` on Windows,
+/// a login shell on macOS, since a Finder launch does not source the shell profile.
+fn last_resort_adb(os: Os) -> std.Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if os.is_windows() {
+        let listing: str = match run_for("where", ["adb"], 5_000_000_000u64) {
+            std.Result.Ok(value) => value,
+            std.Result.Err(_) => return std.Option.None,
+        }
+        for line in listing.lines() {
+            let at: str = line.trim()
+            if !at.is_empty() && is_file(at) {
+                return std.Option.Some(at.clone())
+            }
+        }
+        return std.Option.None
+    }
+    login_shell_adb()
+}
+
+fn login_shell_adb() -> std.Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let listing: str = match run_for("/bin/zsh", ["-lic", "command -v adb"], 5_000_000_000u64) {
+        std.Result.Ok(value) => value,
+        std.Result.Err(_) => return std.Option.None,
+    }
+    let lines: Vec<str> = listing.lines()
+    let i: u64 = lines.len()
+    while i > 0u64 {
+        i -= 1u64
+        let at: str = lines[i].trim()
+        if at.is_empty() { continue }
+        if is_file(at) {
+            return std.Option.Some(at.clone())
+        }
+    }
+    std.Option.None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pure watcher state machine
+// ---------------------------------------------------------------------------------------------
+
+pub struct Managed {
+    pub serial: str,
+    pub model: std.Option<str>,
+    /// `Some(true)` for a tablet, `Some(false)` for something else, `None` when the probes could
+    /// not tell. A `None` is retried on the next tick instead of latching.
+    pub tablet: std.Option<bool>,
+    pub probed: bool,
+    pub probe_attempts: u32,
+    pub installed: bool,
+    /// False until `pm list packages` answered for this attach.
+    pub install_known: bool,
+    pub install_attempts: u32,
+    pub auto_install_tried: bool,
+    pub launched: bool,
+    pub reversed_epoch: u64,
+    pub reverse_failures: u32,
+    pub reverse_notified: bool,
+    /// Original `system peak_refresh_rate` read before raising to 120 Hz; `Some` while held.
+    pub saved_peak_refresh: std.Option<SavedRefreshRate>,
+    pub refresh_poll_countdown: u32,
+}
+
+pub fn Managed.new(device: Attached) -> Managed {
+    Managed {
+        serial: device.serial.clone(),
+        model: device.model.clone(),
+        tablet: std.Option.None,
+        probed: false,
+        probe_attempts: 0u32,
+        installed: false,
+        install_known: false,
+        install_attempts: 0u32,
+        auto_install_tried: false,
+        launched: false,
+        reversed_epoch: std.u64.MAX,
+        reverse_failures: 0u32,
+        reverse_notified: false,
+        saved_peak_refresh: std.Option.None,
+        refresh_poll_countdown: 0u32,
+    }
+}
+
+/// An unattended install or launch is for tablets only. When the probes could not tell, the
+/// device still gets USB forwarding and the manual buttons, but nothing starts on its own.
+pub fn Managed.may_be_tablet(managed: Managed) -> bool {
+    !(managed.tablet is std.Option.Some(false))
+}
+
+pub struct TickEnv {
+    pub client_connected: bool,
+    pub engine_epoch: u64,
+    pub installing_serial: std.Option<str>,
+}
+
+@derive(Copy)
+priv enum Phase {
+    Devices,
+    RecheckWait(u64),
+    ProbeCharsWait(u64),
+    ProbeSizeWait(u64),
+    ProbeDensityWait(u64),
+    ProbeInstallWait(u64),
+    ForwardWait(u64),
+    InstallWait(u64),
+    LaunchWait(u64),
+    RefreshRestoreWait(u64),
+    RefreshInitialReadWait(u64),
+    RefreshInitialSetWait(u64),
+    RefreshPollReadWait(u64),
+    RefreshReapplySetWait(u64),
+}
+
+pub enum AdbStep {
+    Run { request: Request },
+    StartInstall { serial: str, apk: str },
+    Done { tablet: Tablet },
+}
+
+pub struct Watcher {
+    pub adb: std.Option<str>,
+    pub apk: std.Option<str>,
+    pub managed: Vec<Managed>,
+    pub last: Tablet,
+    pub transient_failures: u32,
+    pub usb_notice: bool,
+    pub outcome: std.Option<Outcome>,
+    pub recheck: bool,
+    pub outbox: Vec<Msg>,
+    pub target: std.Option<Target>,
+    priv phase: Phase,
+    priv devices_unauthorized: bool,
+    priv devices_offline: bool,
+    priv probe_size: str,
+    priv forward_connected: bool,
+    priv forward_epoch: u64,
+    priv phase_connected: bool,
+    priv pending_saved: SavedRefreshRate,
+    priv pending_raw: str,
+    priv restore_index: u64,
+    priv restore_pending_index: u64,
+    priv restore_serial: str,
+    priv restore_label: str,
+}
+
+pub fn Watcher.new(adb: std.Option<str>, apk: std.Option<str>) -> Watcher {
+    Watcher {
+        adb: adb.clone(),
+        apk: apk.clone(),
+        managed: Vec.new<Managed>(),
+        last: Tablet.Unknown,
+        transient_failures: 0u32,
+        usb_notice: false,
+        outcome: std.Option.None,
+        recheck: false,
+        outbox: Vec.new<Msg>(),
+        target: std.Option.None,
+        phase: Phase.Devices,
+        devices_unauthorized: false,
+        devices_offline: false,
+        probe_size: "",
+        forward_connected: false,
+        forward_epoch: 0u64,
+        phase_connected: false,
+        pending_saved: SavedRefreshRate.Unset,
+        pending_raw: "",
+        restore_index: 0u64,
+        restore_pending_index: 0u64,
+        restore_serial: "",
+        restore_label: "",
+    }
+}
+
+pub fn Watcher.take_messages(mut w: Watcher) -> Vec<Msg> {
+    std.mem.take<Vec<Msg>>(mut w.outbox)
+}
+
+priv fn Watcher.push_msg(mut w: Watcher, move message: Msg) {
+    w.outbox.push(move message)
+}
+
+priv fn finish(mut w: Watcher, tablet: Tablet) -> AdbStep {
+    w.last = tablet.clone()
+    AdbStep.Done { tablet: tablet.clone() }
+}
+
+priv fn Watcher.retract_usb_notice(mut w: Watcher) {
+    if !w.usb_notice { return }
+    let notifying: bool = false
+    for i in 0..w.managed.len() {
+        if w.managed[i].reverse_notified {
+            notifying = true
+        }
+    }
+    if !notifying {
+        w.usb_notice = false
+        w.push_msg(Msg.UsbNotice(std.Option.None))
+    }
+}
+
+priv fn forget(mut w: Watcher) {
+    w.managed.clear()
+    w.target = std.Option.None
+    w.retract_usb_notice()
+}
+
+pub fn Watcher.begin_tick(mut w: Watcher) -> AdbStep {
+    match w.adb {
+        std.Option.None => {
+            forget(mut w)
+            finish(mut w, Tablet.NoAdb)
+        },
+        std.Option.Some(_) => {
+            w.phase = Phase.Devices
+            AdbStep.Run { request: Request.Devices }
+        },
+    }
+}
+
+priv fn Watcher.advance_recheck(mut w: Watcher, env: TickEnv, start: u64) -> AdbStep {
+    let i: u64 = start
+    while i < w.managed.len() {
+        let serial: str = w.managed[i].serial.clone()
+        w.phase = Phase.RecheckWait(i)
+        return AdbStep.Run { request: Request.AppInstalled { serial } }
+    }
+    advance_probe(mut w, env, 0u64)
+}
+
+priv fn Watcher.advance_after_tablet(mut w: Watcher, env: TickEnv, i: u64, result: std.Option<bool>) -> AdbStep {
+    if result is std.Option.None {
+        return advance_probe(mut w, env, i + 1u64)
+    }
+    let .Some(value) = result else { return advance_probe(mut w, env, i + 1u64) }
+    w.managed[i].tablet = std.Option.Some(value)
+    w.managed[i].probed = true
+    if value && !w.managed[i].install_known && w.managed[i].install_attempts < PROBE_ATTEMPTS {
+        w.managed[i].install_attempts += 1u32
+        let serial: str = w.managed[i].serial.clone()
+        w.phase = Phase.ProbeInstallWait(i)
+        return AdbStep.Run { request: Request.AppInstalled { serial } }
+    }
+    advance_probe(mut w, env, i + 1u64)
+}
+
+priv fn advance_probe(mut w: Watcher, env: TickEnv, start: u64) -> AdbStep {
+    let i: u64 = start
+    while i < w.managed.len() {
+        if !w.managed[i].probed {
+            if w.managed[i].probe_attempts >= PROBE_ATTEMPTS {
+                i += 1u64
+                continue
+            }
+            w.managed[i].probe_attempts += 1u32
+            let serial: str = w.managed[i].serial.clone()
+            w.phase = Phase.ProbeCharsWait(i)
+            return AdbStep.Run { request: Request.Characteristics { serial } }
+        }
+        if w.managed[i].tablet is std.Option.Some(true)
+            && !w.managed[i].install_known
+            && w.managed[i].install_attempts < PROBE_ATTEMPTS
+        {
+            w.managed[i].install_attempts += 1u32
+            let serial: str = w.managed[i].serial.clone()
+            w.phase = Phase.ProbeInstallWait(i)
+            return AdbStep.Run { request: Request.AppInstalled { serial } }
+        }
+        i += 1u64
+    }
+    w.forward_connected = env.client_connected
+    w.forward_epoch = env.engine_epoch
+    w.advance_forward(env, 0u64)
+}
+
+priv fn Watcher.advance_forward(mut w: Watcher, env: TickEnv, start: u64) -> AdbStep {
+    let i: u64 = start
+    while i < w.managed.len() {
+        if w.forward_connected && w.managed[i].reversed_epoch == w.forward_epoch {
+            w.managed[i].reverse_failures = 0u32
+            i += 1u64
+            continue
+        }
+        let serial: str = w.managed[i].serial.clone()
+        w.phase = Phase.ForwardWait(i)
+        return AdbStep.Run { request: Request.Reverse { serial } }
+    }
+    w.retract_usb_notice()
+    w.phase_connected = env.client_connected
+    w.advance_install_launch(env, 0u64)
+}
+
+priv fn Watcher.advance_install_launch(mut w: Watcher, env: TickEnv, start: u64) -> AdbStep {
+    let i: u64 = start
+    while i < w.managed.len() {
+        if !(w.managed[i].tablet is std.Option.Some(true)) {
+            i += 1u64
+            continue
+        }
+        if !w.managed[i].installed && w.managed[i].install_known && !w.managed[i].auto_install_tried {
+            match w.apk.clone() {
+                std.Option.Some(apk) => {
+                    let serial: str = w.managed[i].serial.clone()
+                    w.phase = Phase.InstallWait(i)
+                    return AdbStep.StartInstall { serial, apk }
+                },
+                std.Option.None => (),
+            }
+        }
+        if w.managed[i].installed && !w.phase_connected && !w.managed[i].launched {
+            let serial: str = w.managed[i].serial.clone()
+            w.phase = Phase.LaunchWait(i)
+            return AdbStep.Run { request: Request.AppStart { serial } }
+        }
+        i += 1u64
+    }
+    w.phase_connected = env.client_connected
+    w.advance_refresh_enter(env, 0u64)
+}
+
+priv fn Watcher.advance_refresh_enter(mut w: Watcher, env: TickEnv, start: u64) -> AdbStep {
+    let i: u64 = start
+    while i < w.managed.len() {
+        if !(w.managed[i].tablet is std.Option.Some(true)) {
+            i += 1u64
+            continue
+        }
+        let serial: str = w.managed[i].serial.clone()
+        if !w.phase_connected {
+            let saved: std.Option<SavedRefreshRate> = std.mem.take<std.Option<SavedRefreshRate>>(mut w.managed[i].saved_peak_refresh)
+            match saved {
+                std.Option.Some(value) => {
+                    w.managed[i].refresh_poll_countdown = 0u32
+                    match value {
+                        SavedRefreshRate.Unset => {
+                            w.pending_saved = SavedRefreshRate.Unset
+                            w.phase = Phase.RefreshRestoreWait(i)
+                            return AdbStep.Run { request: Request.RefreshDelete { serial } }
+                        },
+                        SavedRefreshRate.Value(peak) => {
+                            if is_at_least_120(peak) {
+                                w.push_msg(Msg.FlightMark("adb 120Hz: restored peak_refresh_rate -> ${peak} (${serial})"))
+                                i += 1u64
+                                continue
+                            }
+                            w.pending_saved = SavedRefreshRate.Value(peak.clone())
+                            w.phase = Phase.RefreshRestoreWait(i)
+                            return AdbStep.Run { request: Request.RefreshPut { serial, value: peak, restore: true } }
+                        },
+                    }
+                },
+                std.Option.None => {
+                    i += 1u64
+                    continue
+                },
+            }
+        }
+        if w.managed[i].saved_peak_refresh is std.Option.None {
+            w.phase = Phase.RefreshInitialReadWait(i)
+            return AdbStep.Run { request: Request.RefreshGet { serial } }
+        }
+        if w.managed[i].refresh_poll_countdown > 1u32 {
+            w.managed[i].refresh_poll_countdown -= 1u32
+            i += 1u64
+            continue
+        }
+        w.managed[i].refresh_poll_countdown = REFRESH_POLL_TICKS
+        w.phase = Phase.RefreshPollReadWait(i)
+        return AdbStep.Run { request: Request.RefreshGet { serial } }
+    }
+    finish_report(mut w, env)
+}
+
+priv fn finish_report(mut w: Watcher, env: TickEnv) -> AdbStep {
+    let chosen: std.Option<u64> = std.Option.None
+    for i in 0..w.managed.len() {
+        if w.managed[i].tablet is std.Option.Some(true) {
+            chosen = std.Option.Some(i)
+            break
+        }
+    }
+    if chosen is std.Option.None {
+        for i in 0..w.managed.len() {
+            if w.managed[i].may_be_tablet() {
+                chosen = std.Option.Some(i)
+                break
+            }
+        }
+    }
+    match chosen {
+        std.Option.None => {
+            w.target = std.Option.None
+            let tablet: Tablet = if w.devices_unauthorized {
+                Tablet.Unauthorized
+            } else if w.devices_offline {
+                Tablet.Offline
+            } else {
+                Tablet.NoDevice
+            }
+            finish(mut w, tablet)
+        },
+        std.Option.Some(index) => {
+            let serial: str = w.managed[index].serial.clone()
+            let installed: bool = w.managed[index].installed
+            let model: str = match w.managed[index].model.clone() {
+                std.Option.Some(value) => value,
+                std.Option.None => serial.clone(),
+            }
+            let adb: str = w.adb.clone() ?? ""
+            w.target = std.Option.Some(Target { adb, serial: serial.clone() })
+            let installing: bool = match env.installing_serial {
+                std.Option.Some(value) => value == serial,
+                std.Option.None => false,
+            }
+            finish(mut w, Tablet.Found { model, installed, installing })
+        },
+    }
+}
+
+pub fn Watcher.resume(mut w: Watcher, env: TickEnv, reply: std.Result<str, RunError>) -> AdbStep {
+    let phase: Phase = w.phase
+    match phase {
+        Phase.Devices => {
+            match reply {
+                std.Result.Ok(listing) => {
+                    w.transient_failures = 0u32
+                    let devices: Devices = parse_devices(listing)
+                    w.devices_unauthorized = devices.unauthorized
+                    w.devices_offline = devices.offline
+                    reconcile(mut w, devices)
+                    apply_install_outcome(mut w)
+                    if w.recheck {
+                        w.recheck = false
+                        w.advance_recheck(env, 0u64)
+                    } else {
+                        advance_probe(mut w, env, 0u64)
+                    }
+                },
+                std.Result.Err(RunError.Missing(_)) => {
+                    w.adb = std.Option.None
+                    forget(mut w)
+                    finish(mut w, Tablet.NoAdb)
+                },
+                std.Result.Err(_) => {
+                    w.transient_failures += 1u32
+                    if w.transient_failures <= TRANSIENT_TOLERANCE {
+                        let last: Tablet = w.last.clone()
+                        finish(mut w, last)
+                    } else {
+                        finish(mut w, Tablet.NoDevice)
+                    }
+                },
+            }
+        },
+        Phase.RecheckWait(index) => {
+            match reply {
+                std.Result.Ok(text) => {
+                    let installed: bool = pm_installed_from_text(text)
+                    w.managed[index].installed = installed
+                    w.managed[index].install_known = true
+                },
+                std.Result.Err(_) => (),
+            }
+            w.advance_recheck(env, index + 1u64)
+        },
+        Phase.ProbeCharsWait(index) => {
+            let chars: str = match reply {
+                std.Result.Ok(text) => text.clone(),
+                std.Result.Err(_) => "",
+            }
+            let is_tablet: bool = false
+            for part in std.text.split(chars, ",") {
+                if part.trim() == "tablet" {
+                    is_tablet = true
+                }
+            }
+            if is_tablet {
+                w.advance_after_tablet(env, index, std.Option.Some(true))
+            } else {
+                let serial: str = w.managed[index].serial.clone()
+                w.phase = Phase.ProbeSizeWait(index)
+                AdbStep.Run { request: Request.WmSize { serial } }
+            }
+        },
+        Phase.ProbeSizeWait(index) => {
+            match reply {
+                std.Result.Ok(text) => {
+                    w.probe_size = text.clone()
+                    let serial: str = w.managed[index].serial.clone()
+                    w.phase = Phase.ProbeDensityWait(index)
+                    AdbStep.Run { request: Request.WmDensity { serial } }
+                },
+                std.Result.Err(_) => advance_probe(mut w, env, index + 1u64),
+            }
+        },
+        Phase.ProbeDensityWait(index) => {
+            let result: std.Option<bool> = match reply {
+                std.Result.Ok(text) => {
+                    let size_copy: str = w.probe_size.clone()
+                    let density_copy: str = text.clone()
+                    classify_tablet_size_density(size_copy, density_copy)
+                },
+                std.Result.Err(_) => std.Option.None,
+            }
+            w.advance_after_tablet(env, index, result)
+        },
+        Phase.ProbeInstallWait(index) => {
+            match reply {
+                std.Result.Ok(text) => {
+                    let installed: bool = pm_installed_from_text(text)
+                    w.managed[index].installed = installed
+                    w.managed[index].install_known = true
+                },
+                std.Result.Err(_) => (),
+            }
+            advance_probe(mut w, env, index + 1u64)
+        },
+        Phase.ForwardWait(index) => {
+            match reply {
+                std.Result.Ok(_) => {
+                    w.managed[index].reversed_epoch = w.forward_epoch
+                    w.managed[index].reverse_failures = 0u32
+                    w.managed[index].reverse_notified = false
+                },
+                std.Result.Err(error) => {
+                    w.managed[index].reverse_failures += 1u32
+                    if w.managed[index].reverse_failures >= REVERSE_ATTEMPTS && !w.managed[index].reverse_notified {
+                        w.managed[index].reverse_notified = true
+                        if !w.usb_notice {
+                            w.usb_notice = true
+                            w.push_msg(Msg.UsbNotice(std.Option.Some("Could not set up USB forwarding: ${error.message()}. Unplug the device and plug it back in.")))
+                        }
+                    }
+                },
+            }
+            w.advance_forward(env, index + 1u64)
+        },
+        Phase.InstallWait(index) => {
+            // Install replies arrive through resume_install, not resume.
+            w.advance_install_launch(env, index + 1u64)
+        },
+        Phase.LaunchWait(index) => {
+            if reply is std.Result.Ok {
+                w.managed[index].launched = true
+            }
+            w.advance_install_launch(env, index + 1u64)
+        },
+        Phase.RefreshRestoreWait(index) => {
+            if reply is std.Result.Ok {
+                let label: str = w.pending_saved.label()
+                let serial: str = w.managed[index].serial.clone()
+                w.push_msg(Msg.FlightMark("adb 120Hz: restored peak_refresh_rate -> ${label} (${serial})"))
+            }
+            w.advance_refresh_enter(env, index + 1u64)
+        },
+        Phase.RefreshInitialReadWait(index) => {
+            match reply {
+                std.Result.Ok(raw) => {
+                    let saved: SavedRefreshRate = parse_refresh_rate(raw)
+                    let label: str = saved.label()
+                    w.managed[index].saved_peak_refresh = std.Option.Some(saved)
+                    w.managed[index].refresh_poll_countdown = REFRESH_POLL_TICKS
+                    if is_at_least_120(raw) {
+                        let serial: str = w.managed[index].serial.clone()
+                        w.push_msg(Msg.FlightMark("adb 120Hz: peak_refresh_rate already ${label} (${serial})"))
+                        w.advance_refresh_enter(env, index + 1u64)
+                    } else {
+                        let serial: str = w.managed[index].serial.clone()
+                        w.phase = Phase.RefreshInitialSetWait(index)
+                        AdbStep.Run { request: Request.RefreshPut { serial, value: TARGET_REFRESH_RATE.clone(), restore: false } }
+                    }
+                },
+                std.Result.Err(_) => w.advance_refresh_enter(env, index + 1u64),
+            }
+        },
+        Phase.RefreshInitialSetWait(index) => {
+            if reply is std.Result.Ok {
+                let serial: str = w.managed[index].serial.clone()
+                let label: str = match w.managed[index].saved_peak_refresh {
+                    std.Option.Some(value) => value.label(),
+                    std.Option.None => "unset",
+                }
+                w.push_msg(Msg.FlightMark("adb 120Hz: set peak_refresh_rate ${label} -> ${TARGET_REFRESH_RATE} (${serial})"))
+            }
+            w.advance_refresh_enter(env, index + 1u64)
+        },
+        Phase.RefreshPollReadWait(index) => {
+            match reply {
+                std.Result.Ok(raw) => {
+                    if !is_at_least_120(raw) {
+                        w.pending_raw = raw.clone()
+                        let serial: str = w.managed[index].serial.clone()
+                        w.phase = Phase.RefreshReapplySetWait(index)
+                        AdbStep.Run { request: Request.RefreshPut { serial, value: TARGET_REFRESH_RATE.clone(), restore: false } }
+                    } else {
+                        w.advance_refresh_enter(env, index + 1u64)
+                    }
+                },
+                std.Result.Err(_) => w.advance_refresh_enter(env, index + 1u64),
+            }
+        },
+        Phase.RefreshReapplySetWait(index) => {
+            if reply is std.Result.Ok {
+                let serial: str = w.managed[index].serial.clone()
+                let label: str = parse_refresh_rate(w.pending_raw).label()
+                w.push_msg(Msg.FlightMark("adb 120Hz: re-applied peak_refresh_rate ${label} -> ${TARGET_REFRESH_RATE} (${serial})"))
+            }
+            w.advance_refresh_enter(env, index + 1u64)
+        },
+    }
+}
+
+pub fn Watcher.resume_install(mut w: Watcher, env: TickEnv, spawned: bool) -> AdbStep {
+    let index: u64 = match w.phase {
+        Phase.InstallWait(i) => i,
+        _ => 0u64,
+    }
+    if spawned {
+        w.managed[index].auto_install_tried = true
+        w.managed[index].launched = false
+    }
+    w.advance_install_launch(env, index + 1u64)
+}
+
+priv fn reconcile(mut w: Watcher, devices: Devices) {
+    let previous: Vec<Managed> = std.mem.take<Vec<Managed>>(mut w.managed)
+    let next: Vec<Managed> = Vec.with_capacity(devices.attached.len())
+    for device in devices.attached {
+        let found: std.Option<u64> = find_managed(previous, device.serial)
+        match found {
+            std.Option.Some(index) => {
+                match std.Vec.try_remove<Managed>(mut previous, index) {
+                    std.Option.Some(managed) => {
+                        managed.model = device.model.clone()
+                        next.push(move managed)
+                    },
+                    std.Option.None => next.push(Managed.new(device)),
+                }
+            },
+            std.Option.None => next.push(Managed.new(device)),
+        }
+    }
+    w.managed = move next
+}
+
+priv fn find_managed(previous: Vec<Managed>, serial: str) -> std.Option<u64> {
+    for i in 0..previous.len() {
+        if previous[i].serial == serial {
+            return std.Option.Some(i)
+        }
+    }
+    std.Option.None
+}
+
+priv fn apply_install_outcome(mut w: Watcher) {
+    let outcome: std.Option<Outcome> = std.mem.take<std.Option<Outcome>>(mut w.outcome)
+    match outcome {
+        std.Option.Some(value) => {
+            for i in 0..w.managed.len() {
+                if w.managed[i].serial == value.serial {
+                    match value.installed {
+                        std.Option.Some(installed) => {
+                            w.managed[i].installed = installed
+                            w.managed[i].install_known = true
+                            w.managed[i].launched = false
+                        },
+                        std.Option.None => (),
+                    }
+                    break
+                }
+            }
+        },
+        std.Option.None => (),
+    }
+}
+
+/// Starts restoring every held `peak_refresh_rate`; returns the first restore command, or `None`
+/// when the values are already restored (or no adb path is cached).
+pub fn Watcher.start_restore(mut w: Watcher) -> std.Option<Request> {
+    w.restore_index = 0u64
+    restore_continue(mut w)
+}
+
+priv fn restore_continue(mut w: Watcher) -> std.Option<Request> {
+    while w.restore_index < w.managed.len() {
+        let i: u64 = w.restore_index
+        let saved_opt: std.Option<SavedRefreshRate> = std.mem.take<std.Option<SavedRefreshRate>>(mut w.managed[i].saved_peak_refresh)
+        match saved_opt {
+            std.Option.None => {
+                w.restore_index += 1u64
+                continue
+            },
+            std.Option.Some(saved) => {
+                w.managed[i].refresh_poll_countdown = 0u32
+                let serial: str = w.managed[i].serial.clone()
+                match saved {
+                    SavedRefreshRate.Unset => {
+                        w.restore_pending_index = i
+                        w.restore_serial = serial.clone()
+                        w.restore_label = "unset"
+                        return std.Option.Some(Request.RefreshDelete { serial })
+                    },
+                    SavedRefreshRate.Value(value) => {
+                        if is_at_least_120(value) {
+                            w.push_msg(Msg.FlightMark("adb 120Hz: restored peak_refresh_rate -> ${value} (${serial})"))
+                            w.restore_index += 1u64
+                            continue
+                        }
+                        w.restore_pending_index = i
+                        w.restore_serial = serial.clone()
+                        w.restore_label = value.clone()
+                        return std.Option.Some(Request.RefreshPut { serial, value, restore: true })
+                    },
+                }
+            },
+        }
+    }
+    std.Option.None
+}
+
+/// Feeds a restore command's reply back in; returns the next command or `None` when done.
+pub fn Watcher.resume_restore(mut w: Watcher, reply: std.Result<str, RunError>) -> std.Option<Request> {
+    if reply is std.Result.Ok {
+        let serial: str = w.restore_serial.clone()
+        let label: str = w.restore_label.clone()
+        w.push_msg(Msg.FlightMark("adb 120Hz: restored peak_refresh_rate -> ${label} (${serial})"))
+    }
+    w.restore_index = w.restore_pending_index + 1u64
+    restore_continue(mut w)
+}
+
+/// Runs the pure restore machine against adb.
+pub fn restore_all_with_process(mut w: Watcher) needs { std.sys.Process } {
+    match w.adb.clone() {
+        std.Option.None => return,
+        std.Option.Some(adb) => {
+            let next: std.Option<Request> = w.start_restore()
+            loop {
+                let .Some(request) = next else { break }
+                let args: Vec<str> = Request.args(request)
+                let reply: std.Result<str, RunError> = run_for(adb, args.view_of(), RESTORE_TIMEOUT_NS)
+                next = w.resume_restore(reply)
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Thin process half and worker task
+// ---------------------------------------------------------------------------------------------
+
+fn io_error_to_run_error(error: std.sys.IoError) -> RunError {
+    match error.kind {
+        std.sys.IoKind.TimedOut => RunError.Timeout,
+        _ => {
+            let why: str = match error.path {
+                _ => {
+                    if error.path.is_empty() {
+                        error.kind.message()
+                    } else {
+                        "${error.kind.message()}: ${error.path}"
+                    }
+                },
+            }
+            RunError.Missing(why)
+        },
+    }
+}
+
+fn failure_line(stdout: str) -> std.Option<str> {
+    for line in stdout.lines() {
+        if line.starts_with("Failure") || line.contains("error:") {
+            return std.Option.Some(line.trim().clone())
+        }
+    }
+    std.Option.None
+}
+
+fn first_stderr_line(stderr: str) -> std.Option<str> {
+    for line in stderr.lines() {
+        let trimmed: str = line.trim()
+        if !trimmed.is_empty() {
+            return std.Option.Some(trimmed.clone())
+        }
+    }
+    std.Option.None
+}
+
+/// One adb call with a bound on how long it may take. A hung adb never stalls the caller past
+/// its budget: the child is killed and the call reports a timeout.
+pub fn run_for(program: str, args: [str], timeout_ns: u64) -> std.Result<str, RunError> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    std.sys.timeout(mut cmd, timeout_ns)
+    let result: std.Result<std.sys.Output, std.sys.IoError> = try {
+        std.Result.Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    let output: std.sys.Output = match result {
+        std.Result.Ok(value) => value,
+        std.Result.Err(error) => return std.Result.Err(io_error_to_run_error(error)),
+    }
+    let stdout: str = output.stdout.trim().clone()
+    let stderr: str = output.stderr.clone()
+    let success: bool = output.status is std.sys.Exit.Code { code: 0u8 }
+    if !success {
+        let from_sig: std.Option<str> = signature_mismatch_line(stdout, stderr)
+        let chosen: str = match from_sig {
+            std.Option.Some(value) => value,
+            std.Option.None => match first_stderr_line(stderr) {
+                std.Option.Some(value) => value,
+                std.Option.None => match failure_line(stdout) {
+                    std.Option.Some(value) => value,
+                    std.Option.None => "adb failed",
+                },
+            },
+        }
+        return std.Result.Err(RunError.Failed(chosen))
+    }
+    let sig_out: std.Option<str> = signature_mismatch_line(stdout, "")
+    match sig_out {
+        std.Option.Some(line) => return std.Result.Err(RunError.Failed(line)),
+        std.Option.None => (),
+    }
+    match failure_line(stdout) {
+        std.Option.Some(line) => return std.Result.Err(RunError.Failed(line)),
+        std.Option.None => (),
+    }
+    std.Result.Ok(stdout)
+}
+
+fn run_adb(adb: str, args: [str]) -> std.Result<str, RunError> needs { std.sys.Process } {
+    run_for(adb, args, PROBE_TIMEOUT_NS)
+}
+
+pub fn app_installed(adb: str, serial: str) -> std.Option<bool> needs { std.sys.Process } {
+    let req: Request = Request.AppInstalled { serial: serial.clone() }
+    let args: Vec<str> = Request.args(req)
+    match run_adb(adb, args.view_of()) {
+        std.Result.Ok(text) => std.Option.Some(pm_installed_from_text(text)),
+        std.Result.Err(_) => std.Option.None,
+    }
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Worker task and UI handle
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy)
+pub enum AdbCommand {
+    Install,
+    Launch,
+    Quit,
+}
+
+pub struct AdbHandle {
+    priv commands: std.sync.Sink<AdbCommand>,
+}
+
+pub fn AdbHandle.share(handle: AdbHandle) -> AdbHandle {
+    AdbHandle { commands: std.sync.Sink.share<AdbCommand>(handle.commands) }
+}
+
+pub fn AdbHandle.install(handle: AdbHandle) {
+    let sent: std.Result<(), std.sync.SendError<AdbCommand>> = handle.commands.try_send(AdbCommand.Install)
+    match sent {
+        std.Result.Ok(_) => (),
+        std.Result.Err(_) => (),
+    }
+}
+
+pub fn AdbHandle.launch(handle: AdbHandle) {
+    let sent: std.Result<(), std.sync.SendError<AdbCommand>> = handle.commands.try_send(AdbCommand.Launch)
+    match sent {
+        std.Result.Ok(_) => (),
+        std.Result.Err(_) => (),
+    }
+}
+
+pub fn AdbHandle.quit(handle: AdbHandle) {
+    let sent: std.Result<(), std.sync.SendError<AdbCommand>> = handle.commands.try_send(AdbCommand.Quit)
+    match sent {
+        std.Result.Ok(_) => (),
+        std.Result.Err(_) => (),
+    }
+}
+
+pub fn AdbHandle.close(move handle: AdbHandle) {
+    std.sync.Sink.release<AdbCommand>(move handle.commands)
+}
+
+struct InstallState {
+    priv installing: std.Option<str>,
+    priv outcome: std.Option<Outcome>,
+    priv recheck: bool,
+}
+
+pub struct Adb {
+    priv watcher: std.sync.Shared<std.sync.Mutex<Watcher>>,
+    priv commands: std.sync.Channel<AdbCommand>,
+    priv post: Poster,
+    priv engine_epoch: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv client_connected: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv installs: std.sync.Shared<std.sync.Mutex<InstallState>>,
+}
+
+pub fn Adb.new(
+    move post: Poster,
+    move engine_epoch: std.sync.Shared<std.sync.Atomic<u64>>,
+    move client_connected: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> (AdbHandle, Adb) {
+    let commands: std.sync.Channel<AdbCommand> = std.sync.Channel.new<AdbCommand>(16u64)
+    let handle: AdbHandle = AdbHandle { commands: commands.sink() }
+    let installs: std.sync.Shared<std.sync.Mutex<InstallState>> = std.sync.Shared.new_mutex<InstallState>(InstallState {
+        installing: std.Option.None,
+        outcome: std.Option.None,
+        recheck: false,
+    })
+    let watcher: std.sync.Shared<std.sync.Mutex<Watcher>> = std.sync.Shared.new_mutex<Watcher>(Watcher.new(std.Option.None, std.Option.None))
+    (handle, Adb { watcher, commands, post, engine_epoch, client_connected, installs })
+}
+
+/// Releases every handle the worker held. Call after the `Adb.run` task has joined.
+pub fn Adb.release(move adb: Adb) {
+    let Adb { watcher, commands, post, engine_epoch, client_connected, installs } = move adb
+    std.sync.Shared.release_mutex<Watcher>(move watcher)
+    std.sync.Channel.release<AdbCommand>(move commands)
+    post.release()
+    std.sync.Shared.release_mutex<InstallState>(move installs)
+    std.sync.Shared.release_atomic<u64>(move engine_epoch)
+    std.sync.Shared.release_atomic<bool>(move client_connected)
+}
+
+priv fn shared_u64(value: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(value, |a: std.sync.Atomic<u64>| -> u64 {
+        a.load(std.sync.Ordering.Relaxed)
+    })
+}
+
+priv fn shared_bool(value: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(value, |a: std.sync.Atomic<bool>| -> bool {
+        a.load(std.sync.Ordering.Relaxed)
+    })
+}
+
+priv fn installing_serial(installs: std.sync.Shared<std.sync.Mutex<InstallState>>) -> std.Option<str> {
+    std.sync.Shared.with_mutex<InstallState, std.Option<str>>(installs, |mut st: InstallState| -> std.Option<str> {
+        st.installing.clone()
+    })
+}
+
+priv fn sync_install_inputs(mut watcher: Watcher, installs: std.sync.Shared<std.sync.Mutex<InstallState>>) {
+    std.sync.Shared.with_mutex<InstallState, ()>(installs, |mut st: InstallState| -> () {
+        watcher.outcome = std.mem.take<std.Option<Outcome>>(mut st.outcome)
+        if st.recheck {
+            watcher.recheck = true
+            st.recheck = false
+        }
+    })
+}
+
+priv fn claim_install(installs: std.sync.Shared<std.sync.Mutex<InstallState>>, serial: str) -> bool {
+    std.sync.Shared.with_mutex<InstallState, bool>(installs, |mut st: InstallState| -> bool {
+        match st.installing {
+            std.Option.None => {
+                st.installing = std.Option.Some(serial.clone())
+                true
+            },
+            std.Option.Some(_) => false,
+        }
+    })
+}
+
+priv fn release_install_claim(installs: std.sync.Shared<std.sync.Mutex<InstallState>>) {
+    std.sync.Shared.with_mutex<InstallState, ()>(installs, |mut st: InstallState| -> () {
+        st.installing = std.Option.None
+    })
+}
+
+struct InstallJob {
+    priv adb_path: str,
+    priv serial: str,
+    priv apk_path: str,
+}
+
+priv fn run_install_job(job: InstallJob, post: Poster, state: std.sync.Shared<std.sync.Mutex<InstallState>>)
+    needs { std.sys.Process } {
+    let args: Vec<str> = install_args(job.serial.clone(), job.apk_path.clone())
+    let result: std.Result<str, RunError> = run_for(job.adb_path.clone(), args.view_of(), INSTALL_TIMEOUT_NS)
+    let ok: bool = match result {
+        std.Result.Ok(_) => true,
+        std.Result.Err(error) => {
+            post.post(Msg.Note(install_failure_note(error)))
+            false
+        },
+    }
+    let installed: std.Option<bool> = if ok { std.Option.Some(true) } else { std.Option.None }
+    std.sync.Shared.with_mutex<InstallState, ()>(state, |mut st: InstallState| -> () {
+        st.outcome = std.Option.Some(Outcome { serial: job.serial.clone(), installed })
+        st.installing = std.Option.None
+        st.recheck = true
+    })
+}
+
+priv fn run_install_worker(jobs: std.sync.Channel<InstallJob>, post: Poster, installs: std.sync.Shared<std.sync.Mutex<InstallState>>)
+    needs { std.sys.Process } {
+    loop {
+        let next: std.Option<InstallJob> = try {
+            std.Option.Some(jobs.recv()?)
+        } catch {
+            std.sync.ChannelClosed { .. } => std.Option.None,
+        }
+        let .Some(job) = next else { break }
+        run_install_job(job, post, installs)
+    }
+}
+
+priv fn run_manual_launch(adb_path: str, serial: str, post: Poster) needs { std.sys.Process } {
+    let args: Vec<str> = Request.args(Request.AppStart { serial: serial.clone() })
+    match run_for(adb_path, args.view_of(), PROBE_TIMEOUT_NS) {
+        std.Result.Ok(_) => (),
+        std.Result.Err(error) => post.post(Msg.Note("Could not open the tablet app: ${error.message()}")),
+    }
+}
+
+priv fn watcher_env(
+    client_connected: std.sync.Shared<std.sync.Atomic<bool>>,
+    engine_epoch: std.sync.Shared<std.sync.Atomic<u64>>,
+    installs: std.sync.Shared<std.sync.Mutex<InstallState>>,
+) -> TickEnv {
+    TickEnv {
+        client_connected: shared_bool(client_connected),
+        engine_epoch: shared_u64(engine_epoch),
+        installing_serial: installing_serial(installs),
+    }
+}
+
+priv fn watcher_adb(watcher: std.sync.Shared<std.sync.Mutex<Watcher>>) -> std.Option<str> {
+    std.sync.Shared.with_mutex<Watcher, std.Option<str>>(watcher, |mut w: Watcher| -> std.Option<str> { w.adb.clone() })
+}
+
+priv fn watcher_target(watcher: std.sync.Shared<std.sync.Mutex<Watcher>>) -> std.Option<Target> {
+    std.sync.Shared.with_mutex<Watcher, std.Option<Target>>(watcher, |mut w: Watcher| -> std.Option<Target> { w.target.clone() })
+}
+
+priv fn watcher_fill_paths(watcher: std.sync.Shared<std.sync.Mutex<Watcher>>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let need_adb: bool = std.sync.Shared.with_mutex<Watcher, bool>(watcher, |mut w: Watcher| -> bool { w.adb is std.Option.None })
+    if need_adb {
+        match adb_path() {
+            std.Option.Some(found) => std.sync.Shared.with_mutex<Watcher, ()>(watcher, |mut w: Watcher| -> () { w.adb = std.Option.Some(found) }),
+            std.Option.None => (),
+        }
+    }
+    let need_apk: bool = std.sync.Shared.with_mutex<Watcher, bool>(watcher, |mut w: Watcher| -> bool { w.apk is std.Option.None })
+    if need_apk {
+        match apk() {
+            std.Option.Some(found) => std.sync.Shared.with_mutex<Watcher, ()>(watcher, |mut w: Watcher| -> () { w.apk = std.Option.Some(found) }),
+            std.Option.None => (),
+        }
+    }
+}
+
+priv fn watcher_begin(
+    watcher: std.sync.Shared<std.sync.Mutex<Watcher>>,
+    installs: std.sync.Shared<std.sync.Mutex<InstallState>>,
+    env: TickEnv,
+) -> AdbStep {
+    std.sync.Shared.with_mutex<Watcher, AdbStep>(watcher, |mut w: Watcher| -> AdbStep {
+        sync_install_inputs(mut w, installs)
+        w.begin_tick()
+    })
+}
+
+priv fn watcher_resume(
+    watcher: std.sync.Shared<std.sync.Mutex<Watcher>>,
+    env: TickEnv,
+    reply: std.Result<str, RunError>,
+) -> AdbStep {
+    std.sync.Shared.with_mutex<Watcher, AdbStep>(watcher, |mut w: Watcher| -> AdbStep {
+        w.resume(env, reply)
+    })
+}
+
+priv fn watcher_resume_install(
+    watcher: std.sync.Shared<std.sync.Mutex<Watcher>>,
+    env: TickEnv,
+    spawned: bool,
+) -> AdbStep {
+    std.sync.Shared.with_mutex<Watcher, AdbStep>(watcher, |mut w: Watcher| -> AdbStep {
+        w.resume_install(env, spawned)
+    })
+}
+
+priv fn drain_messages(watcher: std.sync.Shared<std.sync.Mutex<Watcher>>, post: Poster) {
+    let messages: Vec<Msg> = std.sync.Shared.with_mutex<Watcher, Vec<Msg>>(watcher, |mut w: Watcher| -> Vec<Msg> {
+        w.take_messages()
+    })
+    for message in move messages {
+        post.post(move message)
+    }
+}
+
+priv fn start_restore(watcher: std.sync.Shared<std.sync.Mutex<Watcher>>) -> std.Option<Request> {
+    std.sync.Shared.with_mutex<Watcher, std.Option<Request>>(watcher, |mut w: Watcher| -> std.Option<Request> {
+        w.start_restore()
+    })
+}
+
+priv fn resume_restore(watcher: std.sync.Shared<std.sync.Mutex<Watcher>>, reply: std.Result<str, RunError>) -> std.Option<Request> {
+    std.sync.Shared.with_mutex<Watcher, std.Option<Request>>(watcher, |mut w: Watcher| -> std.Option<Request> {
+        w.resume_restore(reply)
+    })
+}
+
+priv fn restore_worker_refresh(watcher: std.sync.Shared<std.sync.Mutex<Watcher>>) needs { std.sys.Process } {
+    let adb_path: std.Option<str> = watcher_adb(watcher)
+    let .Some(adb_cur) = adb_path else { return }
+    let next: std.Option<Request> = start_restore(watcher)
+    loop {
+        let .Some(request) = next else { break }
+        let args: Vec<str> = Request.args(request)
+        let reply: std.Result<str, RunError> = run_for(adb_cur, args.view_of(), RESTORE_TIMEOUT_NS)
+        next = resume_restore(watcher, reply)
+    }
+}
+
+/// Runs the watcher loop on the calling task until `AdbCommand.Quit` or scope cancellation.
+/// Fork this under a scope whose `std.sys.Env` is the shareable `std.sys.Env.Snapshot` layer;
+/// the raw `SystemEnv` getenv extern is not worker-safe. The caller releases `adb` after join.
+pub fn Adb.run(adb: Adb) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let jobs_ch: std.sync.Channel<InstallJob> = std.sync.Channel.new<InstallJob>(0u64)
+    let jobs_tx: std.sync.Sink<InstallJob> = jobs_ch.sink()
+    let reported: std.Option<Tablet> = std.Option.None
+    let quit: bool = false
+    let waited_ms: u64 = SCAN_INTERVAL_MS
+    scope {
+        let worker_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            run_install_worker(jobs_ch, adb.post, adb.installs)
+        }
+        while !quit {
+            if std.tasks.scope_cancelled() { break }
+            let draining: bool = true
+            while draining {
+                match adb.commands.try_recv() {
+                    std.Result.Ok(command) => {
+                        match command {
+                            AdbCommand.Install => {
+                                match watcher_target(adb.watcher) {
+                                    std.Option.Some(target) => match apk() {
+                                        std.Option.Some(apk_path) => {
+                                            if claim_install(adb.installs, target.serial) {
+                                                let sent: std.Result<(), std.sync.SendError<InstallJob>> = jobs_tx.try_send(InstallJob {
+                                                    adb_path: target.adb.clone(),
+                                                    serial: target.serial.clone(),
+                                                    apk_path,
+                                                })
+                                                match sent {
+                                                    std.Result.Ok(_) => (),
+                                                    std.Result.Err(_) => release_install_claim(adb.installs),
+                                                }
+                                            }
+                                        },
+                                        std.Option.None => (),
+                                    },
+                                    std.Option.None => (),
+                                }
+                            },
+                            AdbCommand.Launch => {
+                                match watcher_target(adb.watcher) {
+                                    std.Option.Some(target) => run_manual_launch(target.adb, target.serial, adb.post),
+                                    std.Option.None => (),
+                                }
+                            },
+                            AdbCommand.Quit => {
+                                quit = true
+                                draining = false
+                            },
+                        }
+                    },
+                    std.Result.Err(_) => draining = false,
+                }
+            }
+            if quit { break }
+            if waited_ms >= SCAN_INTERVAL_MS {
+                waited_ms = 0u64
+                watcher_fill_paths(adb.watcher)
+                let env: TickEnv = watcher_env(adb.client_connected, adb.engine_epoch, adb.installs)
+                let step: AdbStep = watcher_begin(adb.watcher, adb.installs, env)
+                loop {
+                    drain_messages(adb.watcher, adb.post)
+                    match step {
+                        AdbStep.Run { request } => {
+                            let adb_cur: str = watcher_adb(adb.watcher) ?? ""
+                            let args: Vec<str> = Request.args(request)
+                            let reply: std.Result<str, RunError> = run_for(adb_cur, args.view_of(), Request.timeout_ns(request))
+                            let env2: TickEnv = watcher_env(adb.client_connected, adb.engine_epoch, adb.installs)
+                            step = watcher_resume(adb.watcher, env2, reply)
+                        },
+                        AdbStep.StartInstall { serial, apk: apk_path } => {
+                            let spawned: bool = false
+                            if claim_install(adb.installs, serial) {
+                                let adb_cur: str = watcher_adb(adb.watcher) ?? ""
+                                let sent: std.Result<(), std.sync.SendError<InstallJob>> = jobs_tx.try_send(InstallJob {
+                                    adb_path: adb_cur,
+                                    serial: serial.clone(),
+                                    apk_path: apk_path.clone(),
+                                })
+                                match sent {
+                                    std.Result.Ok(_) => spawned = true,
+                                    std.Result.Err(_) => release_install_claim(adb.installs),
+                                }
+                            }
+                            let env2: TickEnv = watcher_env(adb.client_connected, adb.engine_epoch, adb.installs)
+                            step = watcher_resume_install(adb.watcher, env2, spawned)
+                        },
+                        AdbStep.Done { tablet } => {
+                            let changed: bool = match reported {
+                                std.Option.None => true,
+                                std.Option.Some(previous) => !(previous == tablet),
+                            }
+                            if changed {
+                                adb.post.post(Msg.Tablet(tablet.clone()))
+                                reported = std.Option.Some(tablet)
+                            }
+                            break
+                        },
+                    }
+                }
+                drain_messages(adb.watcher, adb.post)
+            }
+            let nap: u64 = if waited_ms + 100u64 <= SCAN_INTERVAL_MS { 100u64 } else { SCAN_INTERVAL_MS - waited_ms }
+            if nap > 0u64 {
+                std.sys.Clock.sleep(std.time.millis(nap.to_i64()))
+                waited_ms += nap
+            }
+        }
+        restore_worker_refresh(adb.watcher)
+        drain_messages(adb.watcher, adb.post)
+        std.sync.Sink.release<InstallJob>(move jobs_tx)
+        std.tasks.Task.join_ok<()>(move worker_task)
+    }
+    std.sync.Channel.release<InstallJob>(move jobs_ch)
+}

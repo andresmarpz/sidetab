@@ -1,0 +1,49 @@
+/// Where the window is: onboarding, Home or Settings. Shared by every view module.
+namespace panel
+
+/// The pushed page shown in the main window once onboarding is done.
+@derive(Copy, Eq, std.Default)
+pub enum Page {
+    @std.Default(default) Home,
+    Settings,
+}
+
+/// One onboarding step. Permissions shows on macOS and Driver on Windows; both are "step 1".
+@derive(Copy, Eq)
+pub enum Step {
+    Welcome,
+    Permissions,
+    Driver,
+    GetApp,
+    Connect,
+    Success,
+}
+
+/// Which of the four footer dots is lit: Welcome is the first, Success keeps the last.
+pub fn Step.dot(step: Step) -> u64 {
+    match step {
+        Step.Welcome => 0u64,
+        Step.Permissions | Step.Driver => 1u64,
+        Step.GetApp => 2u64,
+        Step.Connect | Step.Success => 3u64,
+    }
+}
+
+/// Which transport the Connect step shows. Wi-Fi (QR) is first.
+@derive(Copy, Eq, std.Default)
+pub enum ConnectVia {
+    @std.Default(default) Wifi,
+    Usb,
+}
+
+/// The segment the control draws selected.
+pub fn ConnectVia.index(via: ConnectVia) -> u64 {
+    match via {
+        ConnectVia.Wifi => 0u64,
+        ConnectVia.Usb => 1u64,
+    }
+}
+
+pub fn ConnectVia.from_index(index: u64) -> ConnectVia {
+    if index == 1u64 { ConnectVia.Usb } else { ConnectVia.Wifi }
+}

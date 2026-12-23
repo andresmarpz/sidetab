@@ -453,7 +453,7 @@ priv fn create_display_once(mut s: Session, fps: i64) -> bool needs { Os } {
 }
 
 pub fn open_display(mut s: Session, stream_fps: i64) -> Option<u64>
-    needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
+    needs { Os, std.sys.Clock } {
     let asked_start: i64 = s.display.display_hz
     let asked_hz: i64 = asked_start
     let fallback_tried: bool = false
@@ -496,7 +496,7 @@ pub fn open_display(mut s: Session, stream_fps: i64) -> Option<u64>
 }
 
 pub fn create_virtual_display(mut s: Session, fps: i64) -> Option<u64>
-    needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
+    needs { Os, std.sys.Clock } {
     let active: bool = false
     let attempt: i64 = 1i64
     while attempt <= 3i64 {
@@ -609,7 +609,7 @@ priv fn mode_from_state(s: Session) -> DisplayMode {
     }
 }
 
-pub fn start_capture(mut s: Session, display: u64) needs { Os, std.tasks.Tasks, std.sys.Env, std.sys.Clock } {
+pub fn start_capture(mut s: Session, display: u64) needs { Os, std.sys.Env } {
     let stream_w: u32 = sat_u32(s.video.stream_mode.width_px)
     let stream_h: u32 = sat_u32(s.video.stream_mode.height_px)
     let capture_fps_i: i64 = match debug_rate("SIDETAB_CAPTURE_FPS") {
@@ -802,7 +802,7 @@ pub fn clear_latest_frame(mut s: Session) needs { Os } {
     s.capture.coalesced_skipped = 0i64
 }
 
-pub fn drain_latest_frame(mut s: Session) needs { Os, std.tasks.Tasks } {
+pub fn drain_latest_frame(mut s: Session) needs { Os } {
     let frame_opt = std.mem.take<Option<LatestFrame>>(mut s.capture.latest_frame)
     let dropped: i64 = s.capture.coalesced_skipped
     s.capture.coalesced_skipped = 0i64
@@ -888,7 +888,7 @@ pub fn drain_latest_frame(mut s: Session) needs { Os, std.tasks.Tasks } {
     }
 }
 
-pub fn poll_display_mode(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Env, std.sys.Clock } {
+pub fn poll_display_mode(mut s: Session) needs { Os, std.sys.Env } {
     if s.stopped { return }
     if !s.fake_source && s.display.display == 0u64 { return }
     let info: DisplayMode = match current_display_mode(s) {
@@ -919,7 +919,7 @@ pub fn poll_display_mode(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.En
     restart_capture(mut s)
 }
 
-pub fn select_display_scale(mut s: Session, scale: f64) needs { Os, std.tasks.Tasks, std.sys.Env, std.sys.Clock } {
+pub fn select_display_scale(mut s: Session, scale: f64) needs { Os, std.sys.Env } {
     if s.stopped { return }
     if !s.fake_source && s.display.display == 0u64 { return }
     log_message("selecting display mode for scale ${shortest_f64(scale)}")
@@ -1003,7 +1003,7 @@ priv fn cancel_local_timers(mut s: Session) needs { Os } {
 }
 
 /// Tears down everything the active pipeline owns; safe to call twice.
-priv fn release_pipeline(mut s: Session) -> bool needs { Os, std.tasks.Tasks } {
+priv fn release_pipeline(mut s: Session) -> bool needs { Os } {
     cancel_local_timers(mut s)
     stop_still_timer(mut s)
     stop_region_settle_timer(mut s)
@@ -1052,6 +1052,7 @@ priv fn release_pipeline(mut s: Session) -> bool needs { Os, std.tasks.Tasks } {
     s.video.has_native = false
     s.video.pending_sets.clear()
     s.video.unacked_sets.clear()
+    s.video.scaled_send_reports.clear()
     s.video.untiled_in_flight = 0i64
     s.video.scaled_in_flight = 0i64
     s.tiles.tile_stale_mask = 0u8
@@ -1064,7 +1065,7 @@ priv fn release_pipeline(mut s: Session) -> bool needs { Os, std.tasks.Tasks } {
     had_display
 }
 
-pub fn teardown_pipeline(mut s: Session) needs { Os, std.tasks.Tasks } {
+pub fn teardown_pipeline(mut s: Session) needs { Os } {
     s.pipeline_generation = s.pipeline_generation.wrapping_add(1u64)
     let _ = release_pipeline(mut s)
     s.video.still_sent = false
@@ -1078,7 +1079,7 @@ pub fn teardown_pipeline(mut s: Session) needs { Os, std.tasks.Tasks } {
     s.video.deferred_rep = PendingKind.Native
 }
 
-pub fn restart_capture(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Env, std.sys.Clock } {
+pub fn restart_capture(mut s: Session) needs { Os, std.sys.Env } {
     if s.stopped { return }
     if !s.fake_source && s.display.display == 0u64 { return }
     if s.fake_source && s.display.fake_display is .None { return }
@@ -1181,16 +1182,66 @@ pub fn send_config(mut s: Session) needs { Os } {
     ClientLink.send(s.client, sidetab.wire.CONFIG, move payload)
 }
 
+@derive(Copy)
+pub struct ReconfigureDecision {
+    pub heavy: bool
+    pub scale_changed: bool
+    pub position_changed: bool
+    pub lossless_changed: bool
+    pub cancel_idle: bool
+    pub move_display: bool
+    pub no_op_rebuild: bool
+}
+
+pub fn decide_reconfigure(
+    old_settings: sidetab.settings.Settings,
+    new_settings: sidetab.settings.Settings,
+    active_scale: f64,
+    regions_active: bool,
+) -> ReconfigureDecision {
+    let heavy: bool = new_settings.fps != old_settings.fps
+        || new_settings.prefer != old_settings.prefer
+        || new_settings.bitrate_mbps != old_settings.bitrate_mbps
+        || new_settings.dynamic_resolution != old_settings.dynamic_resolution
+        || new_settings.regions != old_settings.regions
+        || new_settings.front_buffer != old_settings.front_buffer
+        || new_settings.high_refresh != old_settings.high_refresh
+        || (regions_active && !new_settings.lossless)
+    let scale_diff = new_settings.scale - active_scale
+    let abs_scale = if scale_diff < 0.0 { -scale_diff } else { scale_diff }
+    let scale_changed: bool = abs_scale > 0.005
+    let position_changed: bool = old_settings.position != new_settings.position
+    let lossless_changed: bool = new_settings.lossless != old_settings.lossless
+    let cancel_idle: bool = !new_settings.idle_refresh
+    let move_display: bool = position_changed
+        || (scale_changed && new_settings.position != sidetab.settings.Position.Auto)
+    ReconfigureDecision {
+        heavy
+        scale_changed
+        position_changed
+        lossless_changed
+        cancel_idle
+        move_display
+        no_op_rebuild: !scale_changed && !move_display
+    }
+}
+
 pub fn reconfigure(
     mut s: Session,
     new_settings: sidetab.settings.Settings,
     rebuild: bool,
-) needs { Os, std.tasks.Tasks, std.sys.Env, std.sys.Clock } {
+) needs { Os, std.sys.Env, std.sys.Clock } {
     if s.stopped || s.cancelling { return }
     let old_settings = s.settings
+    let decision: ReconfigureDecision = decide_reconfigure(
+        old_settings,
+        new_settings,
+        s.display.active_scale,
+        s.regions.active,
+    )
     s.settings = new_settings
     emit_telemetry_hello(s)
-    if !new_settings.idle_refresh {
+    if decision.cancel_idle {
         s.deadlines.idle_us = 0i64
         s.deadlines.idle_token = 0u64
         s.deadlines.settle_us = 0i64
@@ -1204,21 +1255,7 @@ pub fn reconfigure(
         }
         .None => {}
     }
-    let heavy: bool = new_settings.fps != old_settings.fps
-        || new_settings.prefer != old_settings.prefer
-        || new_settings.bitrate_mbps != old_settings.bitrate_mbps
-        || new_settings.dynamic_resolution != old_settings.dynamic_resolution
-        || new_settings.regions != old_settings.regions
-        || new_settings.front_buffer != old_settings.front_buffer
-        || new_settings.high_refresh != old_settings.high_refresh
-        || (s.regions.active && !new_settings.lossless)
-    let scale_diff = new_settings.scale - s.display.active_scale
-    let scale_changed: bool = {
-        let abs_diff = if scale_diff < 0.0 { -scale_diff } else { scale_diff }
-        abs_diff > 0.005
-    }
-    let position_changed: bool = old_settings.position != new_settings.position
-    if heavy {
+    if decision.heavy {
         log_message("reconfiguring: scale ${shortest_f64(new_settings.scale)}, ${new_settings.fps} fps, ${shortest_f64(new_settings.bitrate_mbps)} Mbps, prefer ${sidetab.settings.Prefer.wire(new_settings.prefer)}")
         teardown_pipeline(mut s)
         start_pipeline(mut s)
@@ -1230,13 +1267,13 @@ pub fn reconfigure(
         }
         return
     }
-    if scale_changed {
+    if decision.scale_changed {
         select_display_scale(mut s, new_settings.scale)
     }
-    if new_settings.lossless != old_settings.lossless {
+    if decision.lossless_changed {
         handle_lossless_toggled(mut s, new_settings.lossless)
     }
-    if position_changed || (scale_changed && new_settings.position != sidetab.settings.Position.Auto) {
+    if decision.move_display {
         log_message("moving display ${sidetab.settings.Position.wire(new_settings.position)}")
         if s.fake_source || s.display.display != 0u64 {
             apply_position(mut s, new_settings.position)
@@ -1249,7 +1286,7 @@ pub fn reconfigure(
                 .None => {}
             }
         }
-    } else if !scale_changed && rebuild {
+    } else if decision.no_op_rebuild && rebuild {
         log_message("configure matches the live stream, nothing to do")
     }
 }
@@ -1260,7 +1297,7 @@ pub fn stop_locked(
     send_bye: bool,
     close_client: bool,
     deactivated_reason: Option<str>,
-) needs { Os, std.tasks.Tasks } {
+) needs { Os } {
     if s.stopped { return }
     s.stopped = true
     s.pipeline_generation = s.pipeline_generation.wrapping_add(1u64)
@@ -1272,10 +1309,11 @@ pub fn stop_locked(
         }
         .None => {}
     }
-    let reason_text: str = match reason { .Some(text) => text.clone(), .None => "no reason".clone() }
+    let reason_text: str = match reason { .Some(text) => text.clone(), .None => "no reason" }
     let deactivated_flag: bool = deactivated_reason is .Some(_)
     log_message("stopping (${reason_text}, bye ${send_bye}, deactivated ${deactivated_flag})")
     let had_display: bool = release_pipeline(mut s)
+    s.started = false
     if had_display {
         log_message("display destroyed")
     }
@@ -1290,7 +1328,7 @@ pub fn stop_locked(
         }
         ClientLink.close(s.client, close_reason)
     }
-    let ended_reason: str = match reason { .Some(text) => text.clone(), .None => "connection closed".clone() }
+    let ended_reason: str = match reason { .Some(text) => text.clone(), .None => "connection closed" }
     emit_note(s, SessionNote.Ended { reason: ended_reason })
 }
 
@@ -1300,7 +1338,7 @@ pub fn stop(
     send_bye: bool,
     close_client: bool,
     deactivated_reason: Option<str>,
-) needs { Os, std.tasks.Tasks } {
+) needs { Os } {
     s.cancelling = true
     stop_locked(mut s, reason, send_bye, close_client, deactivated_reason)
 }
@@ -1340,13 +1378,13 @@ pub fn handle(mut s: Session, kind: u8, payload: Vec<u8>) needs { Os } {
     }
 }
 
-pub fn handle_capture_error(mut s: Session, message: str, generation: u64) needs { Os, std.tasks.Tasks } {
+pub fn handle_capture_error(mut s: Session, message: str, generation: u64) needs { Os } {
     if s.stopped || s.pipeline_generation != generation { return }
     emit_event(s, sidetab.control.Event.error(message))
     stop_locked(mut s, .Some("capture failed"), true, true, .None)
 }
 
-pub fn fail(mut s: Session, message: str) needs { Os, std.tasks.Tasks } {
+pub fn fail(mut s: Session, message: str) needs { Os } {
     if s.stopped { return }
     emit_event(s, sidetab.control.Event.error(message))
     stop_locked(mut s, .Some("stream setup failed"), true, true, .None)
@@ -1436,7 +1474,7 @@ priv fn create_encoder(mut s: Session, id: u32, width: u32, height: u32, fps: u3
     Os.encoder_new(s.queue, config)
 }
 
-priv fn create_native_encoder(mut s: Session) -> bool needs { Os, std.tasks.Tasks } {
+priv fn create_native_encoder(mut s: Session) -> bool needs { Os } {
     let width: u32 = sat_u32(s.video.stream_mode.width_px)
     let height: u32 = sat_u32(s.video.stream_mode.height_px)
     let id: u32 = s.video.next_encoder_id
@@ -1467,7 +1505,7 @@ priv fn create_native_encoder(mut s: Session) -> bool needs { Os, std.tasks.Task
     true
 }
 
-priv fn create_tile_encoders(mut s: Session, grid: sidetab.tiles.TileGrid) -> bool needs { Os, std.tasks.Tasks } {
+priv fn create_tile_encoders(mut s: Session, grid: sidetab.tiles.TileGrid) -> bool needs { Os } {
     let count: u64 = grid.tile_count()
     let count_f: f64 = count.to_f64()
     let tile_mbps: f64 = s.settings.bitrate_mbps / count_f
@@ -1606,7 +1644,7 @@ priv fn create_motion_policy(mut s: Session) needs { Os } {
     }
 }
 
-pub fn start_pipeline(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
+pub fn start_pipeline(mut s: Session) needs { Os, std.sys.Clock, std.sys.Env } {
     if s.started || s.stopped || s.cancelling { return }
     s.started = true
     s.pipeline_generation = s.pipeline_generation.wrapping_add(1u64)

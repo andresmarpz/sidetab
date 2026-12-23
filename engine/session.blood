@@ -984,6 +984,7 @@ pub fn run_session(
         .None => {}
     }
     let queue: u64 = session.queue
+    Os.streaming(1u32)
     scope {
         let cursor_task = fork {
             cursor_worker(cursor_channel, cursor_points, cursor_client, cursor_telemetry)
@@ -1006,6 +1007,7 @@ pub fn run_session(
         let _ = std.tasks.Task.join_ok<()>(move fake_task)
         let _ = std.tasks.Task.join_ok<()>(move cursor_task)
     }
+    Os.streaming(0u32)
     std.sync.Channel.release<CursorCommand>(move cursor_channel)
     std.sync.Shared.release_mutex<CursorPointState>(move cursor_points)
     ClientLink.release(move cursor_client)

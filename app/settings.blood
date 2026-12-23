@@ -83,7 +83,7 @@ pub struct Settings {
     /// Whether the engine may lower the stream resolution while the screen moves.
     pub dynamic_resolution: bool = true,
     /// Whether UI changes are sent as exact pixels instead of H.264.
-    pub regions: bool = sidetab.settings.REGIONS_DEFAULT,
+    pub regions: bool = true,
     /// Whether a tablet that offers it draws into its scan-out buffer (low-latency present).
     pub front_buffer: bool = false,
     /// Whether the virtual display runs at 120 Hz while updates are small (experimental).

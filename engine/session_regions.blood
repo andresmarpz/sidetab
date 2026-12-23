@@ -171,11 +171,7 @@ priv fn rebuild_without_regions(mut s: Session) needs { Os, std.sys.Clock, std.s
     if !s.regions.unavailable || !s.regions.active || s.stopped || s.cancelling {
         return
     }
-    if std.os.target() is .Windows {
-        log_message("regions off: the region GPU device was lost")
-    } else {
-        log_message("regions off: the capture buffer is not IOSurface-backed")
-    }
+    log_message("regions off: the GPU failed ${REGION_FAILURE_LIMIT} updates in a row, using video")
     s.regions.needs_refresh = false
     teardown_pipeline(mut s)
     start_pipeline(mut s)

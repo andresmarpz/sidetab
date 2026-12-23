@@ -1,9 +1,9 @@
 namespace panel.settings_tests
 
-priv fn regions_default() -> bool { sidetab.settings.REGIONS_DEFAULT }
+priv fn regions_default() -> bool { true }
 
 priv fn regions_json() -> str {
-    if sidetab.settings.REGIONS_DEFAULT { "true" } else { "false" }
+    if regions_default() { "true" } else { "false" }
 }
 
 test "saved settings take the engine defaults and snap to values it accepts" {

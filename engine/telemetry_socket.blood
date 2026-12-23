@@ -8,6 +8,7 @@ pub const CLOCK_INTERVAL_NS: u64 = 10_000_000_000u64
 pub enum TelemetryNotice {
     Command { text: str }
     Active { active: bool }
+    Stop
 }
 
 pub enum TelemetryOp {

@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef _WIN32
@@ -20,7 +21,10 @@ typedef SOCKET Sock;
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 typedef int Sock;
 #define SOCK_BAD (-1)
@@ -85,6 +89,324 @@ static int set_nonblocking(Sock sock, int on) {
     if (on) flags |= O_NONBLOCK;
     else flags &= ~O_NONBLOCK;
     return fcntl(sock, F_SETFL, flags) == 0 ? 1 : 0;
+#endif
+}
+
+// ---- Listener wait -----------------------------------------------------------------------
+
+#ifdef _WIN32
+
+typedef struct Wait {
+    volatile LONG refs;
+    CRITICAL_SECTION lock;
+    int pending;
+    HANDLE wake_event;
+    Sock sock[2];
+    HANDLE sock_event[2];
+    int has_sock[2];
+} Wait;
+
+static int bind_wait_listener(Wait *wait, int slot, Sock sock) {
+    if (wait->has_sock[slot] && wait->sock[slot] == sock) return 1;
+    if (wait->has_sock[slot]) {
+        WSAEventSelect(wait->sock[slot], NULL, 0);
+        if (wait->sock_event[slot]) CloseHandle(wait->sock_event[slot]);
+        wait->sock_event[slot] = NULL;
+        wait->sock[slot] = 0;
+        wait->has_sock[slot] = 0;
+    }
+    if (sock == 0 || sock == INVALID_SOCKET) return 1;
+    HANDLE event = WSACreateEvent();
+    if (!event) {
+        log_fail("WSACreateEvent");
+        return 0;
+    }
+    if (WSAEventSelect(sock, event, FD_ACCEPT) != 0) {
+        log_fail("WSAEventSelect");
+        CloseHandle(event);
+        return 0;
+    }
+    wait->sock[slot] = sock;
+    wait->sock_event[slot] = event;
+    wait->has_sock[slot] = 1;
+    return 1;
+}
+
+#else
+
+typedef struct Wait {
+    _Atomic int refs;
+    pthread_mutex_t lock;
+    int pending;
+    int pipe_read;
+    int pipe_write;
+} Wait;
+
+static uint64_t mono_ns(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+}
+
+static void drain_wake_pipe(Wait *wait) {
+    char bytes[64];
+    for (;;) {
+        ssize_t n = read(wait->pipe_read, bytes, sizeof(bytes));
+        if (n > 0) continue;
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+}
+
+#endif
+
+StHandle st_wait_new(void) {
+    ensure_wsa();
+    Wait *wait = calloc(1, sizeof(Wait));
+    if (!wait) return 0;
+#ifdef _WIN32
+    wait->refs = 1;
+    InitializeCriticalSection(&wait->lock);
+    wait->wake_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!wait->wake_event) {
+        log_fail("CreateEventW");
+        DeleteCriticalSection(&wait->lock);
+        free(wait);
+        return 0;
+    }
+#else
+    atomic_init(&wait->refs, 1);
+    if (pthread_mutex_init(&wait->lock, NULL) != 0) {
+        free(wait);
+        return 0;
+    }
+    int fds[2];
+    if (pipe(fds) != 0) {
+        log_fail("pipe");
+        pthread_mutex_destroy(&wait->lock);
+        free(wait);
+        return 0;
+    }
+    if (!set_nonblocking(fds[0], 1) || !set_nonblocking(fds[1], 1)) {
+        log_fail("pipe nonblocking");
+        close(fds[0]);
+        close(fds[1]);
+        pthread_mutex_destroy(&wait->lock);
+        free(wait);
+        return 0;
+    }
+    wait->pipe_read = fds[0];
+    wait->pipe_write = fds[1];
+#endif
+    return (StHandle)(uintptr_t)wait;
+}
+
+StHandle st_wait_share(StHandle handle) {
+    Wait *wait = (Wait *)(uintptr_t)handle;
+    if (!wait) return 0;
+#ifdef _WIN32
+    InterlockedIncrement(&wait->refs);
+#else
+    atomic_fetch_add(&wait->refs, 1);
+#endif
+    return handle;
+}
+
+void st_wait_free(StHandle handle) {
+    Wait *wait = (Wait *)(uintptr_t)handle;
+    if (!wait) return;
+#ifdef _WIN32
+    if (InterlockedDecrement(&wait->refs) != 0) return;
+    for (int i = 0; i < 2; i++) {
+        if (wait->sock_event[i]) CloseHandle(wait->sock_event[i]);
+    }
+    if (wait->wake_event) CloseHandle(wait->wake_event);
+    DeleteCriticalSection(&wait->lock);
+#else
+    if (atomic_fetch_sub(&wait->refs, 1) != 1) return;
+    if (wait->pipe_read >= 0) close(wait->pipe_read);
+    if (wait->pipe_write >= 0) close(wait->pipe_write);
+    pthread_mutex_destroy(&wait->lock);
+#endif
+    free(wait);
+}
+
+void st_wait_wake(StHandle handle) {
+    Wait *wait = (Wait *)(uintptr_t)handle;
+    if (!wait) return;
+#ifdef _WIN32
+    EnterCriticalSection(&wait->lock);
+    int signal = !wait->pending;
+    wait->pending = 1;
+    if (signal) SetEvent(wait->wake_event);
+    LeaveCriticalSection(&wait->lock);
+#else
+    pthread_mutex_lock(&wait->lock);
+    int signal = !wait->pending;
+    wait->pending = 1;
+    pthread_mutex_unlock(&wait->lock);
+    if (signal) {
+        char byte = 1;
+        for (;;) {
+            ssize_t n = write(wait->pipe_write, &byte, 1);
+            if (n == 1) break;
+            if (n < 0 && errno == EINTR) continue;
+            break;
+        }
+    }
+#endif
+}
+
+int32_t st_wait_listeners(StHandle handle, StHandle first_handle, StHandle second_handle, int64_t timeout_us) {
+    Wait *wait = (Wait *)(uintptr_t)handle;
+    if (!wait) return ST_WAIT_ERROR;
+#ifdef _WIN32
+    Sock first = (Sock)(uintptr_t)first_handle;
+    Sock second = (Sock)(uintptr_t)second_handle;
+    if (!bind_wait_listener(wait, 0, first) || !bind_wait_listener(wait, 1, second)) {
+        return ST_WAIT_ERROR;
+    }
+    uint64_t deadline = 0;
+    if (timeout_us >= 0) {
+        uint64_t ms = ((uint64_t)timeout_us + 999ull) / 1000ull;
+        deadline = GetTickCount64() + ms;
+    }
+    for (;;) {
+        EnterCriticalSection(&wait->lock);
+        if (wait->pending) {
+            wait->pending = 0;
+            ResetEvent(wait->wake_event);
+            LeaveCriticalSection(&wait->lock);
+            return ST_WAIT_WAKE;
+        }
+        LeaveCriticalSection(&wait->lock);
+        HANDLE handles[3];
+        int slots[3];
+        DWORD count = 1;
+        handles[0] = wait->wake_event;
+        slots[0] = -1;
+        for (int i = 0; i < 2; i++) {
+            if (wait->has_sock[i] && wait->sock_event[i]) {
+                handles[count] = wait->sock_event[i];
+                slots[count] = i;
+                count += 1;
+            }
+        }
+        DWORD wait_ms = INFINITE;
+        if (timeout_us >= 0) {
+            uint64_t now = GetTickCount64();
+            if (now >= deadline) wait_ms = 0;
+            else {
+                uint64_t left = deadline - now;
+                wait_ms = left > 0xFFFFFFFEull ? 0xFFFFFFFEul : (DWORD)left;
+            }
+        }
+        DWORD result = WaitForMultipleObjects(count, handles, FALSE, wait_ms);
+        if (result == WAIT_TIMEOUT) return ST_WAIT_TIMEOUT;
+        if (result == WAIT_FAILED) {
+            log_fail("WaitForMultipleObjects");
+            return ST_WAIT_ERROR;
+        }
+        if (result >= WAIT_OBJECT_0 && result < WAIT_OBJECT_0 + count) {
+            DWORD index = result - WAIT_OBJECT_0;
+            if (slots[index] < 0) {
+                EnterCriticalSection(&wait->lock);
+                int got = wait->pending;
+                if (got) {
+                    wait->pending = 0;
+                    ResetEvent(wait->wake_event);
+                }
+                LeaveCriticalSection(&wait->lock);
+                if (got) return ST_WAIT_WAKE;
+                continue;
+            }
+            int slot = slots[index];
+            WSANETWORKEVENTS network;
+            memset(&network, 0, sizeof(network));
+            if (WSAEnumNetworkEvents(wait->sock[slot], wait->sock_event[slot], &network) != 0) {
+                log_fail("WSAEnumNetworkEvents");
+                return ST_WAIT_ERROR;
+            }
+            return slot == 0 ? ST_WAIT_FIRST : ST_WAIT_SECOND;
+        }
+        continue;
+    }
+#else
+    int first = (int)(uintptr_t)first_handle;
+    int second = (int)(uintptr_t)second_handle;
+    uint64_t deadline = 0;
+    if (timeout_us >= 0) deadline = mono_ns() + (uint64_t)timeout_us * 1000ull;
+    for (;;) {
+        pthread_mutex_lock(&wait->lock);
+        if (wait->pending) {
+            wait->pending = 0;
+            pthread_mutex_unlock(&wait->lock);
+            return ST_WAIT_WAKE;
+        }
+        pthread_mutex_unlock(&wait->lock);
+        struct pollfd fds[3];
+        int first_index = -1;
+        int second_index = -1;
+        nfds_t count = 0;
+        fds[count].fd = wait->pipe_read;
+        fds[count].events = POLLIN;
+        fds[count].revents = 0;
+        count += 1;
+        if (first != 0) {
+            first_index = (int)count;
+            fds[count].fd = first;
+            fds[count].events = POLLIN;
+            fds[count].revents = 0;
+            count += 1;
+        }
+        if (second != 0) {
+            second_index = (int)count;
+            fds[count].fd = second;
+            fds[count].events = POLLIN;
+            fds[count].revents = 0;
+            count += 1;
+        }
+        int timeout_ms = -1;
+        if (timeout_us >= 0) {
+            uint64_t now = mono_ns();
+            if (now >= deadline) {
+                timeout_ms = 0;
+            } else {
+                uint64_t left = (deadline - now + 999999ull) / 1000000ull;
+                timeout_ms = left > 2147483647ull ? 2147483647 : (int)left;
+            }
+        }
+        int rc = poll(fds, count, timeout_ms);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            log_fail("poll");
+            return ST_WAIT_ERROR;
+        }
+        if (rc == 0) {
+            if (timeout_us >= 0 && mono_ns() >= deadline) return ST_WAIT_TIMEOUT;
+            continue;
+        }
+        int32_t mask = 0;
+        if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+            drain_wake_pipe(wait);
+            pthread_mutex_lock(&wait->lock);
+            int got = wait->pending;
+            if (got) wait->pending = 0;
+            pthread_mutex_unlock(&wait->lock);
+            if (got) mask |= ST_WAIT_WAKE;
+        }
+        if (first_index >= 0) {
+            short revents = fds[first_index].revents;
+            if (revents & POLLNVAL) return ST_WAIT_ERROR;
+            if (revents & (POLLIN | POLLHUP | POLLERR)) mask |= ST_WAIT_FIRST;
+        }
+        if (second_index >= 0) {
+            short revents = fds[second_index].revents;
+            if (revents & POLLNVAL) return ST_WAIT_ERROR;
+            if (revents & (POLLIN | POLLHUP | POLLERR)) mask |= ST_WAIT_SECOND;
+        }
+        if (mask != 0) return mask;
+    }
 #endif
 }
 
@@ -204,6 +526,11 @@ StHandle st_tcp_accept(StHandle listener) {
         break;
 #endif
     }
+#ifdef _WIN32
+    // A listening socket registered with WSAEventSelect passes its event association to
+    // accepted sockets; clear it so the accepted socket can switch back to blocking mode.
+    WSAEventSelect(sock, NULL, 0);
+#endif
     if (!set_nonblocking(sock, 0)) log_fail("blocking");
     tune_stream(sock);
     return (StHandle)(uintptr_t)sock;

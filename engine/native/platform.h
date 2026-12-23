@@ -19,6 +19,9 @@ typedef uint64_t StHandle;
 
 // ---- Loops -------------------------------------------------------------------------------
 
+// Starts a detached OS thread running fn(arg), a C-callable Blood callback. 1 on success.
+int32_t st_thread_start(StHandle fn, StHandle arg);
+
 enum {
     ST_EVENT_WAKE = 1,             // st_queue_wake was called: look at the mailbox
     ST_EVENT_FRAME = 2,            // handle: frame; a: display time us or 0; b: capture pts us; c: arrival us
@@ -46,7 +49,8 @@ StHandle st_queue_new(void);
 void st_queue_free(StHandle queue);  // releases the handles of events nobody read
 void st_queue_post(StHandle queue, const StEvent *event);
 void st_queue_wake(StHandle queue);  // any number of wakes before a wait count as one
-int32_t st_queue_wait(StHandle queue, StEvent *out, int64_t timeout_us);  // 1: got one, 0: timed out
+// 1: got one, 0: timed out. timeout_us < 0 waits until woken or an event arrives.
+int32_t st_queue_wait(StHandle queue, StEvent *out, int64_t timeout_us);
 
 // Runs the OS main loop on the main thread until st_main_quit.
 void st_main_run(void);
@@ -278,6 +282,31 @@ int32_t st_cipher_seal(StHandle cipher, const uint8_t *nonce, size_t nonce_len, 
                        const uint8_t *plain, size_t plain_len, uint8_t *out, size_t out_len);
 int32_t st_cipher_open(StHandle cipher, const uint8_t *nonce, size_t nonce_len, const uint8_t *aad, size_t aad_len,
                        const uint8_t *sealed, size_t sealed_len, uint8_t *out, size_t out_len);
+
+// ---- Listener wait -----------------------------------------------------------------------
+// A sticky wake handle for a loop that waits on one or two listeners. The handle is reference
+// counted: st_wait_new returns one reference, st_wait_share adds one, and st_wait_free drops
+// one, freeing the object when the last reference is gone. Every caller must hold one of those
+// references for as long as it may use the handle; st_wait_listeners borrows it for the call.
+// The server config owns the reference used by its loop and its links; it is freed when the last
+// config handle is released, after every thread that may wake or wait has stopped using it.
+// A wake before a wait counts.
+
+enum {
+    ST_WAIT_TIMEOUT = 0,
+    ST_WAIT_WAKE = 1,
+    ST_WAIT_FIRST = 2,   // listener passed first is readable
+    ST_WAIT_SECOND = 4,  // listener passed second is readable
+    ST_WAIT_ERROR = 8,
+};
+
+StHandle st_wait_new(void);
+StHandle st_wait_share(StHandle wait);
+void st_wait_free(StHandle wait);
+void st_wait_wake(StHandle wait);
+// Blocks until a wake is pending, first/second (0 to ignore) is readable, or timeout_us passes.
+// timeout_us < 0 waits with no deadline. Wake is consumed; listener bits leave the socket for accept.
+int32_t st_wait_listeners(StHandle wait, StHandle first, StHandle second, int64_t timeout_us);
 
 // ---- TCP sockets -------------------------------------------------------------------------
 // Blocking stream sockets. A handle is an OS socket handle, 0 means failure. Every call may be

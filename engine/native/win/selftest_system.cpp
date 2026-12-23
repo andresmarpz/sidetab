@@ -430,6 +430,55 @@ static bool exercise_sockets(void) {
     return ok;
 }
 
+static bool exercise_wait(void) {
+    bool ok = true;
+    StHandle wait = st_wait_new();
+    if (!wait) return sys_check("wait_new", false);
+    StHandle shared = st_wait_share(wait);
+    ok = sys_check("wait_share", shared != 0) && ok;
+
+    st_wait_wake(wait);
+    LARGE_INTEGER start = qpc_now();
+    int32_t bits = st_wait_listeners(wait, 0, 0, 2000000);
+    double early_us = qpc_ns_between(start, qpc_now()) / 1000.0;
+    ok = sys_check("wait_sticky_wake_before_wait", bits == ST_WAIT_WAKE && early_us < 500000.0) && ok;
+
+    start = qpc_now();
+    bits = st_wait_listeners(wait, 0, 0, 20000);
+    double timeout_us = qpc_ns_between(start, qpc_now()) / 1000.0;
+    ok = sys_check("wait_consumes_wake_and_times_out",
+                   bits == ST_WAIT_TIMEOUT && timeout_us >= 10000.0) && ok;
+
+    st_wait_free(wait);
+    st_wait_wake(shared);
+    bits = st_wait_listeners(shared, 0, 0, 500000);
+    ok = sys_check("wait_shared_survives_first_free", bits == ST_WAIT_WAKE) && ok;
+    st_wait_free(shared);
+
+    wait = st_wait_new();
+    uint16_t port = 0;
+    StHandle listener = st_tcp_listen(0, 0, &port);
+    if (!wait || !listener) {
+        ok = sys_check("wait_listener_setup", false) && ok;
+    } else {
+        SOCKET client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        address.sin_port = htons(port);
+        bool connected = client != INVALID_SOCKET &&
+                         connect(client, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0;
+        bits = connected ? st_wait_listeners(wait, listener, 0, 2000000) : ST_WAIT_ERROR;
+        StHandle accepted = connected && (bits & ST_WAIT_FIRST) ? st_tcp_accept(listener) : 0;
+        ok = sys_check("wait_listener_readable", connected && (bits & ST_WAIT_FIRST) != 0 && accepted != 0) && ok;
+        if (accepted) st_tcp_close(accepted);
+        if (client != INVALID_SOCKET) closesocket(client);
+        st_tcp_close(listener);
+    }
+    if (wait) st_wait_free(wait);
+    return ok;
+}
+
 bool exercise_system(void) {
     bool ok = true;
     ok = exercise_thread_roles() && ok;
@@ -438,5 +487,6 @@ bool exercise_system(void) {
     ok = exercise_queue_events() && ok;
     ok = exercise_queue_timing() && ok;
     ok = exercise_sockets() && ok;
+    ok = exercise_wait() && ok;
     return ok;
 }

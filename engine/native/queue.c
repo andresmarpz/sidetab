@@ -180,14 +180,16 @@ int32_t st_queue_wait(StHandle handle, StEvent *out, int64_t timeout_us) {
     Queue *queue = (Queue *)(uintptr_t)handle;
     int32_t got = 0;
     mutex_lock(&queue->mutex);
-    if (!queue->count && !queue->wake_pending && timeout_us > 0) {
+    if (!queue->count && !queue->wake_pending && timeout_us != 0) {
 #ifdef _WIN32
         ResetEvent(queue->posted);
         mutex_unlock(&queue->mutex);
-        queue_wait_timeout(queue, timeout_us);
+        if (timeout_us < 0) WaitForSingleObject(queue->posted, INFINITE);
+        else queue_wait_timeout(queue, timeout_us);
         mutex_lock(&queue->mutex);
 #else
-        condition_wait(&queue->ready, &queue->mutex, timeout_us);
+        if (timeout_us < 0) pthread_cond_wait(&queue->ready, &queue->mutex);
+        else condition_wait(&queue->ready, &queue->mutex, timeout_us);
 #endif
     }
     if (queue->wake_pending) {
@@ -202,4 +204,53 @@ int32_t st_queue_wait(StHandle handle, StEvent *out, int64_t timeout_us) {
     }
     mutex_unlock(&queue->mutex);
     return got;
+}
+
+// Detached OS thread for a long-lived engine loop. fn is a C-callable Blood callback.
+#ifdef _WIN32
+typedef struct ThreadStart {
+    StHandle fn;
+    StHandle arg;
+} ThreadStart;
+static DWORD WINAPI thread_start_trampoline(LPVOID param) {
+    ThreadStart *start = (ThreadStart *)param;
+    StHandle fn = start->fn;
+    StHandle arg = start->arg;
+    free(start);
+    ((void (*)(StHandle))(uintptr_t)fn)(arg);
+    return 0;
+}
+#else
+typedef struct ThreadStart {
+    StHandle fn;
+    StHandle arg;
+} ThreadStart;
+static void *thread_start_trampoline(void *param) {
+    ThreadStart *start = (ThreadStart *)param;
+    StHandle fn = start->fn;
+    StHandle arg = start->arg;
+    free(start);
+    ((void (*)(StHandle))(uintptr_t)fn)(arg);
+    return NULL;
+}
+#endif
+int32_t st_thread_start(StHandle fn, StHandle arg) {
+    ThreadStart *start = (ThreadStart *)malloc(sizeof(ThreadStart));
+    if (!start) return 0;
+    start->fn = fn;
+    start->arg = arg;
+#ifdef _WIN32
+    HANDLE thread = CreateThread(NULL, 0, thread_start_trampoline, start, 0, NULL);
+    if (!thread) { free(start); return 0; }
+    CloseHandle(thread);
+#else
+    pthread_t thread;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) { free(start); return 0; }
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int rc = pthread_create(&thread, &attr, thread_start_trampoline, start);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) { free(start); return 0; }
+#endif
+    return 1;
 }

@@ -207,6 +207,7 @@ test "telemetry socket records, fans out to several clients and stops" {
                     match notice {
                         .Active { active } => if active { got_active = true },
                         .Command { text } => if text == "hello" { got_hello = true },
+                        .Stop => {}
                     }
                 }
             }
@@ -312,6 +313,7 @@ test "slow telemetry client drops lines without delaying other clients" {
                     match notice {
                         .Active { active } => assert active,
                         .Command { text: _ } => {}
+                        .Stop => {}
                     }
                 }
                 assert handle.is_active()
@@ -324,6 +326,7 @@ test "slow telemetry client drops lines without delaying other clients" {
                         match notice {
                             .Active { active } => if !active { went_inactive = true },
                             .Command { text: _ } => {}
+                            .Stop => {}
                         }
                     }
                 }

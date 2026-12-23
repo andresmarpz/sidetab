@@ -42,6 +42,8 @@ jobs:
           PY=.venv/bin/python
           ENGINE=build/sidetab-engine
           $PY tools/stream_check.py --engine "$ENGINE" --port 7940 --label classic -- --seconds 5
+          # AppKit on the hosted Mac wakes about 27 times a second by itself; a real Mac stays under 2.
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7938 --label idle --idle-seconds 20 --max-wakes-per-second 40 -- --standby --seconds 1
           $PY tools/stream_check.py --engine "$ENGINE" --port 7948 --label classic-diff -- --seconds 5 --size 1920x1200 --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60}]'
           $PY tools/stream_check.py --engine "$ENGINE" --port 7941 --label hybrid -- --hybrid --seconds 5
           $PY tools/stream_check.py --engine "$ENGINE" --port 7949 --label hybrid-diff -- --hybrid --seconds 5 --size 1920x1280

@@ -751,8 +751,6 @@ public:
     bool low_delay_vbr = false;
     AnnexBNormalizer normalizer;
     std::vector<uint8_t> normalize_scratch;
-    std::vector<uint8_t> cropped_scratch;
-    std::vector<uint8_t> resized_scratch;
     std::vector<uint8_t> nv12_scratch;
     std::unique_ptr<GpuNv12Converter> gpu_converter;
     size_t pending_need_input = 0;
@@ -803,10 +801,8 @@ public:
             error = "CPU frame buffer is smaller than its dimensions";
             return false;
         }
-        std::vector<uint8_t> &cropped = cropped_scratch;
-        std::vector<uint8_t> &resized = resized_scratch;
-        cropped.clear();
-        resized.clear();
+        std::vector<uint8_t> cropped;
+        std::vector<uint8_t> resized;
         uint64_t convert_start = st_now_us();
         if (req.has_crop) {
             if (req.crop_w == config.width && req.crop_h == config.height) {

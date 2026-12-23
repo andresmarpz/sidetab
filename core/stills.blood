@@ -216,7 +216,7 @@ priv fn png_chunk(mut out: Vec<u8>, name: [u8], data: [u8]) {
     out.push_u32_be(crc)
 }
 
-priv fn encode_rgb_png(width: u32, height: u32, filtered: [u8]) -> Option<Vec<u8>> {
+pub fn encode_filtered_rgb_png(width: u32, height: u32, filtered: [u8]) -> Option<Vec<u8>> {
     let ihdr: [u8; 13] = [0; 13]
     std.bytes.store_u32_be_slice(mut ihdr, 0, width)
     std.bytes.store_u32_be_slice(mut ihdr, 4, height)
@@ -290,7 +290,7 @@ pub fn crop_and_encode_png_bgra(
             prev_b = b
         }
     }
-    encode_rgb_png(rect.width, rect.height, filtered.view_of())
+    encode_filtered_rgb_png(rect.width, rect.height, filtered.view_of())
 }
 
 pub fn encode_pngs_from_bgra(

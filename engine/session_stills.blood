@@ -166,8 +166,7 @@ pub fn run_stills_worker(
             release_still_request(move request)
             continue
         }
-        let read_buf: Vec<u8> = Vec.new<u8>()
-        let result = encode_still_request(move request, mut read_buf, epoch)
+        let result = encode_still_request(move request, epoch)
         match result {
             .Some(batch) => {
                 let generation = batch.generation
@@ -185,7 +184,6 @@ pub fn run_stills_worker(
 
 fn encode_still_request(
     move request: StillRequest,
-    mut read_buf: Vec<u8>,
     epoch: std.sync.Shared<std.sync.Atomic<u64>>,
 ) -> Option<StillResult> needs { Os } {
     let started_us: u64 = Os.now_us()
@@ -208,31 +206,64 @@ fn encode_still_request(
         if h != 0u64 && w > (std.u64.MAX / 4u64) / h {
             continue
         }
-        let bytes = w * h * 4u64
-        read_buf.resize_u8(bytes, 0u8)
-        let read_ok: bool = {
-            let view: [u8] = read_buf.slice_mut(0u64, bytes)
+        let filtered_row = w * 3u64 + 1u64
+        if filtered_row > std.u64.MAX / h {
+            continue
+        }
+        let filtered: Vec<u8> = Vec.filled(filtered_row * h, 0u8)
+        let strip_rows: u64 = 32u64
+        let strip: Vec<u8> = Vec.new<u8>()
+        let row: u64 = 0u64
+        let read_ok: bool = true
+        while row < h && read_ok {
+            let rows: u64 = std.num.min(strip_rows, h - row)
+            if w > (std.u64.MAX / 4u64) / rows {
+                read_ok = false
+                break
+            }
+            let bytes = w * rows * 4u64
+            strip.resize_u8(bytes, 0u8)
             let pixel_rect = PixelRect {
                 x: rect.x
-                y: rect.y
+                y: rect.y + row.to_u32()
                 width: rect.width
-                height: rect.height
+                height: rows.to_u32()
             }
-            Os.frame_read(request.frame, 0u32, pixel_rect, mut view) == 1i32
+            if Os.frame_read(request.frame, 0u32, pixel_rect, mut strip.slice_mut(0u64, bytes)) != 1i32 {
+                read_ok = false
+                break
+            }
+            let strip_row: u64 = 0u64
+            while strip_row < rows {
+                let dst_row = (row + strip_row) * filtered_row
+                filtered[dst_row] = 1u8
+                let src_row = strip_row * w * 4u64
+                let prev_r: u8 = 0u8
+                let prev_g: u8 = 0u8
+                let prev_b: u8 = 0u8
+                let px: u64 = 0u64
+                while px < w {
+                    let at = src_row + px * 4u64
+                    let b = strip[at]
+                    let g = strip[at + 1u64]
+                    let r = strip[at + 2u64]
+                    let out = dst_row + 1u64 + px * 3u64
+                    filtered[out] = std.u8.wrapping_sub(r, prev_r)
+                    filtered[out + 1u64] = std.u8.wrapping_sub(g, prev_g)
+                    filtered[out + 2u64] = std.u8.wrapping_sub(b, prev_b)
+                    prev_r = r
+                    prev_g = g
+                    prev_b = b
+                    px += 1u64
+                }
+                strip_row += 1u64
+            }
+            row += rows
         }
         if !read_ok {
             continue
         }
-        let local = sidetab.block_mask.BlockRect {
-            x: 0u32
-            y: 0u32
-            width: rect.width
-            height: rect.height
-            ..rect
-        }
-        match sidetab.stills.crop_and_encode_png_bgra(
-            read_buf.view_of(), w * 4u64, rect.width, rect.height, local,
-        ) {
+        match sidetab.stills.encode_filtered_rgb_png(rect.width, rect.height, filtered.view_of()) {
             .Some(png) => encoded.push((rect, png)),
             .None => {}
         }

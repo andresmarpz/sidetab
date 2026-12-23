@@ -28,8 +28,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install probe dependencies
-        run: python -m pip install --upgrade pip cryptography pillow
       - name: Download the tested package
         uses: actions/download-artifact@v4
         with:
@@ -37,31 +35,23 @@ jobs:
           run-id: 51310935567
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: package
-      - name: Compare engines
+      - name: Run package engine comparison
         run: |
-          mkdir -p engines out
+          mkdir -p package/extracted out
           python - <<'PY'
           import zipfile
-          z = zipfile.ZipFile("package/Sidetab-PC-Bench.zip")
-          for side in ("old", "new"):
-              src = "Sidetab-PC-Bench/engines/sidetab-engine-%s.exe" % side
-              with open("engines/%s.exe" % side, "wb") as dst:
-                  dst.write(z.read(src))
+          zipfile.ZipFile("package/Sidetab-PC-Bench.zip").extractall("package/extracted")
           PY
-          new=engines/new.exe
-          if [ "${{ matrix.pair }}" = "old-old" ]; then new=engines/old.exe; fi
-          set +e
-          python tools/engine_compare.py \
-            --old engines/old.exe --new "$new" --gate --baseline-name old \
-            --seconds 4 --rounds 20 --scenarios "${{ matrix.scenario }}" --no-cursor \
+          cp tools/pc_bench/engine_ab.py package/extracted/Sidetab-PC-Bench/runner/engine_ab.py
+          PY=package/extracted/Sidetab-PC-Bench/python/python.exe
+          "$PY" package/extracted/Sidetab-PC-Bench/runner/engine_ab.py \
+            --scenario "${{ matrix.scenario }}" \
+            --rounds 20 --seconds 4 --pair "${{ matrix.pair }}" \
             --out out/results.json
-          code=$?
-          set -e
-          echo "$code" > out/exit_code.txt
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: win-losses-${{ matrix.pair }}-${{ matrix.scenario }}
+          name: win-losses-package-${{ matrix.pair }}-${{ matrix.scenario }}
           path: out/
           if-no-files-found: warn

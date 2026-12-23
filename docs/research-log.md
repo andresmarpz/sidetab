@@ -982,3 +982,39 @@ portrait). Mac: MacBook Pro M5.
 - Tablet lock: `tablet.lock` released; no real-capture runs while `deviceLocked=1`. Invalid A/B runs `ab2base`, `ab3base`, `ab3final`, `ab4final`, `ab4base` excluded; valid rounds remain 1 base + 2 final.
 - Verdict: **READY** except the 4-round A/B claim (requires 2 more valid final and 3 more valid base rounds once the tablet is unlocked).
 - Commit/branch: `d658a59`, `d582284`, `port/mac-capture`.
+
+### 2026-12-23: early video frame must stay in the H.264 reference chain
+- Hypothesis: dropping an already encoded early frame (diff found nothing for video) breaks the tablet's reference chain.
+- Method: new lab scene `video_pause` and `tools/lab_chain_test.py` check `frame_num` order, decode and picture error; unit test for a quiet capture. Both failed first (2 `h264_frame_gap` in every `video_pause` run). Fix: the frame is still sent, flagged PRIME (decoded, not shown, no ack), queued after the lossless set. Alternative measured: force a key frame after each discard.
+- Numbers: chain test 24/24 with no errors (`video_pause`, `mix`, `video_window`, `fullvideo` x USB, Wi-Fi x 3 seeds). Forced key frame vs PRIME, 3 seeds: p50 +2.1 to +3.4 ms USB, +41 to +42 ms Wi-Fi, p95 +4 to +20 ms, fps median -4.6.
+- Verdict: PRIME **KEPT**; forced key frame **REJECTED**.
+- Commit/branch: `eb8c27c`, `6d40a6f`, `port/mac-capture`.
+- Why: the encoder already uses the frame as a reference.
+- Note: a later run of the same test gave one `stamp_mismatch` on `mix` USB seed 3. 20 reruns per build: base 4 runs, branch 3. In those runs a settle refresh took a wall-clock pts, so the next video pts was more than 5 ms past its pixel stamp.
+
+### 2026-12-23: diff kernels for any SIMD layout
+- Hypothesis: the warp vote (lane 0 writes one bit) loses changes when a SIMD group spans two segments or blocks.
+- Method: edge tests over threadgroups 32x8, 16x8, 20x8 and 48x4. The old kernel fails them, also on the shipped 32x8 at the right edge (widths not multiple of 32). New kernel: one atomic per SIMD group only when all lanes share the index, else one per changed lane. Metal microbench 2400x1600, GPU time.
+- Numbers (p50, 16 ms between dispatches): sparse 396 vs 397 us, dense 429 vs 398 us (+31 us loss; a repeat gave 428 vs 398). Back to back: 238-239 us for all variants. A `simd_min`/`simd_max` variant was +30 us sparse, +44 us dense.
+- Verdict: **KEPT.** The 889 -> 538 us gain in the warp-vote entry above does **not reproduce**.
+- Commit/branch: `d1d91e5`, `port/mac-capture`.
+- Why: correct on every layout.
+
+### 2026-12-23: a failed video submit must still be settled
+- Method: test with a failed submit on a mixed frame; it failed first. The planner now records the video blocks also when the submit fails, so settle sends them without a new capture. A successful mixed frame already became exact before.
+- Verdict: **KEPT.**
+- Commit/branch: `5390b59`, `port/mac-capture`.
+
+### 2026-12-23: typing p95 loss in the partial A/B
+- Hypothesis: the branch adds typing latency (partial A/B: capture->sent p95 3.3 -> 5.8 ms, 1 base round vs 2 final).
+- Method: lab `typing` USB, 48 interleaved runs per build, 864 frames each, bootstrap over runs. Measured while another benchmark could overlap (two lock files); both builds saw the same load.
+- Numbers: capture->sent p50 1.282 vs 1.277 ms, p95 4.313 vs 4.330 ms (difference 95% CI -0.81 to +0.88).
+- Verdict: **does not reproduce.**
+
+### 2026-12-23: how long encoder output and acks wait for the session loop
+- Hypothesis: diff, GPU waits and compression run in `session_loop`, so a finished video frame waits for them; a region worker would help.
+- Method: `loopWait` telemetry (post time in the native queue, or in the client reader for acks; take time in the loop). Step timing lines only in a lab build. Lab `video_window` and `mix`, USB and Wi-Fi, 8 seeds, base and branch interleaved.
+- Numbers (branch / base, quiet Mac): encoder output p95 0.014-0.015 / 0.014 ms, p99 at most 0.042 ms, over 1 ms 0.0-0.2% / 0.0%. Ack p95 0.047-0.076 / 0.028-0.030 ms, p99 about 1.27 / 1.08-1.27 ms. Waits over 1 ms were mostly behind the diff.
+- Loaded Mac (load average about 9): p99 4-6 ms and 2-3% over 1 ms. Do not use those numbers.
+- Verdict: **idea dead** (p95 far below 1 ms). No region worker.
+- Commit/branch: `f91e735`, `port/mac-capture`.

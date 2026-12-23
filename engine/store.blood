@@ -1,0 +1,356 @@
+/// The engine data directory: host identity, trusted tablets and the saved host name.
+namespace engine;
+
+@derive(Eq, Show)
+pub enum StoreError {
+    Io { error: std.sys.IoError }
+    NotDirectory { path: str }
+    InvalidIdentity
+    InvalidTrust { error: sidetab.trust_store.TrustError }
+}
+
+@derive(Eq)
+pub struct Identity {
+    pub private_key: [u8; 32]
+    pub public_key: [u8; 65]
+    pub public_key_b64: str
+    pub id: str
+}
+
+pub struct HostStore {
+    pub dir: str
+    pub format: sidetab.trust_store.FileFormat
+    pub identity: Identity
+    pub trusted: sidetab.trust_store.TrustStore
+}
+
+/// The on-disk JSON layout this platform's engine reads and writes.
+pub fn file_format() -> sidetab.trust_store.FileFormat {
+    if std.os.target() is .Windows { .Windows } else { .Swift }
+}
+
+/// The default data directory: `~/Library/Application Support/Sidetab` on macOS, `%APPDATA%\Sidetab`
+/// on Windows, falling back to the temp directory when the platform variable is missing.
+pub fn default_data_dir() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        match std.sys.Env.var("APPDATA") {
+            .Some(value) => if !value.trim().is_empty() {
+                return std.path.join(value.trim(), "Sidetab")
+            },
+            .None => {}
+        }
+        return std.path.join(std.sys.temp_dir_for(std.path.PathFlavor.Windows), "Sidetab")
+    }
+    match std.sys.home_dir_for(std.path.PathFlavor.Posix) {
+        .Some(home) => std.path.join_in(std.path.PathFlavor.Posix, home, "Library/Application Support/Sidetab"),
+        .None => std.path.join_in(std.path.PathFlavor.Posix, std.sys.temp_dir_for(std.path.PathFlavor.Posix), "Sidetab"),
+    }
+}
+
+/// Makes `path` a directory, creating missing parents. A new directory gets mode 0700.
+pub fn ensure_directory(path: str) -> () needs { std.sys.Fs, std.os.Libc } fails { StoreError } {
+    let found: Result<std.sys.Stat, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.stat(path)?)
+    } catch {
+        e => .Err(e)
+    }
+    match found {
+        .Ok(st) => {
+            if st.kind is std.sys.FileKind.Dir { return }
+            fail StoreError.NotDirectory { path: path.clone() }
+        }
+        .Err(error) => {
+            if !(error.kind is std.sys.IoKind.NotFound) {
+                fail StoreError.Io { error: error.clone() }
+            }
+        }
+    }
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        std.NotFound {} => .None
+    }
+    if parent_opt is .Some(parent) && parent.len > 0 && parent != "." {
+        ensure_directory(parent)?
+    }
+    let created: Result<(), std.sys.IoError> = try {
+        .Ok(std.sys.Fs.create_dir_mode(path, 0o700)?)
+    } catch {
+        e => .Err(e)
+    }
+    match created {
+        .Ok(_) => chmod_path(path, 0o700)
+        .Err(error) => {
+            if error.kind is std.sys.IoKind.Exists {
+                let again: Result<std.sys.Stat, std.sys.IoError> = try {
+                    .Ok(std.sys.Fs.stat(path)?)
+                } catch {
+                    e => .Err(e)
+                }
+                match again {
+                    .Ok(st) => if st.kind is std.sys.FileKind.Dir { return } else { fail StoreError.NotDirectory { path: path.clone() } },
+                    .Err(e) => fail StoreError.Io { error: e },
+                }
+            }
+            fail StoreError.Io { error }
+        }
+    }
+}
+
+priv fn chmod_path(path: str, mode: u32) needs { std.sys.Fs, std.os.Libc } {
+    if std.os.target() is .Windows { return }
+    let opened: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open(path, std.sys.OpenHow.Read)?)
+    } catch {
+        e => .Err(e)
+    }
+    match opened {
+        .Ok(fd) => {
+            let changed: Result<(), std.os.Errno> = try {
+                .Ok(std.os.fchmod(fd.borrow().raw_fd(), mode)?)
+            } catch {
+                e => .Err(e)
+            }
+            let _ = changed
+            std.sys.close_quiet(move fd)
+        }
+        .Err(_) => {}
+    }
+}
+
+/// Replaces `path` with `bytes`: a sibling temporary file, fsync, close, rename and mode 0600.
+pub fn write_private(path: str, bytes: [u8]) -> () needs { std.sys.Fs, std.os.Libc } fails { StoreError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        std.NotFound {} => .None
+    }
+    if parent_opt is .Some(parent) && parent.len > 0 && parent != "." {
+        ensure_directory(parent)?
+    }
+    let staged: std.sys.AtomicFile = try {
+        std.sys.AtomicFile.create(path, 0o600)?
+    } catch {
+        e => fail StoreError.Io { error: e }
+    }
+    let failed: std.Option<std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(staged, bytes)?;
+        if !(std.os.target() is .Windows) {
+            let changed: Result<(), std.os.Errno> = try {
+                .Ok(std.os.fchmod(staged.borrow_fd().raw_fd(), 0o600)?)
+            } catch {
+                e => .Err(e)
+            }
+            if changed is .Err(e) {
+                fail std.sys.io_of(e.code, path)
+            }
+        }
+        .None
+    } catch {
+        e => .Some { value: e }
+    }
+    if failed is .Some { value: e } {
+        std.sys.AtomicFile.abort(move staged);
+        fail StoreError.Io { error: e }
+    }
+    try {
+        std.sys.AtomicFile.commit_durable(move staged, std.os.SyncMode.Stable)?
+    } catch {
+        e => fail StoreError.Io { error: e }
+    }
+}
+
+/// Builds an identity from its raw 32-byte private scalar, deriving the public key through the OS.
+pub fn identity_from_scalar(private_key: [u8; 32]) -> Identity needs { Os } fails { StoreError } {
+    if sidetab.trust_store.parse_identity_scalar(private_key) is .None {
+        fail StoreError.InvalidIdentity
+    }
+    let public_key: [u8; 65] = [0u8; 65]
+    if Os.p256_public(private_key, mut public_key) == 0 {
+        fail StoreError.InvalidIdentity
+    }
+    identity_from_parts(private_key, public_key)?
+}
+
+priv fn identity_from_parts(private_key: [u8; 32], public_key: [u8; 65]) -> Identity fails { StoreError } {
+    if public_key[0] != 4u8 {
+        fail StoreError.InvalidIdentity
+    }
+    let .Some(id) = sidetab.trust_store.device_id(public_key) else { fail StoreError.InvalidIdentity }
+    Identity {
+        private_key
+        public_key
+        public_key_b64: sidetab.trust_store.encode_public_key(public_key)
+        id
+    }
+}
+
+/// Loads `identity.key`, or creates one when the file is absent. A damaged existing key fails and
+/// is left untouched.
+pub fn load_or_create_identity(data_dir: str) -> Identity needs { std.sys.Fs, std.os.Libc, Os } fails { StoreError } {
+    ensure_directory(data_dir)?
+    let path: str = std.path.join(data_dir, "identity.key")
+    let present: Result<bool, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.exists(path)?)
+    } catch {
+        e => .Err(e)
+    }
+    match present {
+        .Err(error) => fail StoreError.Io { error: error.clone() }
+        .Ok(true) => {
+            let bytes: Vec<u8> = try {
+                std.sys.Fs.read(path)?
+            } catch {
+                e => fail StoreError.Io { error: e }
+            }
+            let .Some(scalar) = sidetab.trust_store.parse_identity_scalar(bytes.view_of()) else {
+                fail StoreError.InvalidIdentity
+            }
+            let identity: Identity = identity_from_scalar(scalar)?
+            chmod_path(path, 0o600)
+            identity
+        }
+        .Ok(false) => {
+            let private_key: [u8; 32] = [0u8; 32]
+            let public_key: [u8; 65] = [0u8; 65]
+            if Os.p256_generate(mut private_key, mut public_key) == 0 {
+                fail StoreError.InvalidIdentity
+            }
+            if sidetab.trust_store.parse_identity_scalar(private_key) is .None {
+                fail StoreError.InvalidIdentity
+            }
+            let identity: Identity = identity_from_parts(private_key, public_key)?
+            write_private(path, private_key)?
+            identity
+        }
+    }
+}
+
+/// Loads `trusted.json`; a missing file is an empty store, a damaged file fails.
+pub fn load_trust(data_dir: str) -> sidetab.trust_store.TrustStore needs { std.sys.Fs, std.os.Libc } fails { StoreError } {
+    ensure_directory(data_dir)?
+    let path: str = std.path.join(data_dir, "trusted.json")
+    let present: Result<bool, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.exists(path)?)
+    } catch {
+        e => .Err(e)
+    }
+    match present {
+        .Err(error) => fail StoreError.Io { error: error.clone() }
+        .Ok(false) => sidetab.trust_store.TrustStore.new()
+        .Ok(true) => {
+            let bytes: Vec<u8> = try {
+                std.sys.Fs.read(path)?
+            } catch {
+                e => fail StoreError.Io { error: e }
+            }
+            let store: sidetab.trust_store.TrustStore = try {
+                sidetab.trust_store.TrustStore.parse(bytes.view_of())?
+            } catch {
+                error => fail StoreError.InvalidTrust { error }
+            }
+            chmod_path(path, 0o600)
+            store
+        }
+    }
+}
+
+/// Writes `trusted.json` atomically in the platform's format.
+pub fn save_trust(data_dir: str, store: sidetab.trust_store.TrustStore) -> () needs { std.sys.Fs, std.os.Libc } fails { StoreError } {
+    ensure_directory(data_dir)?
+    let path: str = std.path.join(data_dir, "trusted.json")
+    let bytes: Vec<u8> = sidetab.trust_store.TrustStore.encode(store, file_format())
+    write_private(path, bytes.view_of())?
+}
+
+/// Loads the saved host name; unreadable, malformed or blank files read as none.
+pub fn load_host_name(data_dir: str) -> Option<str> needs { std.sys.Fs } {
+    read_host_name_file(data_dir)
+}
+
+priv fn read_host_name_file(data_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let path: str = std.path.join(data_dir, "host.json")
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    sidetab.trust_store.parse_host_name(bytes.view_of())
+}
+
+/// Writes `host.json` atomically in the platform's format.
+pub fn save_host_name(data_dir: str, name: str) -> () needs { std.sys.Fs, std.os.Libc } fails { StoreError } {
+    write_host_name_file(data_dir, name)?
+}
+
+priv fn write_host_name_file(data_dir: str, name: str) -> () needs { std.sys.Fs, std.os.Libc } fails { StoreError } {
+    ensure_directory(data_dir)?
+    let path: str = std.path.join(data_dir, "host.json")
+    let bytes: Vec<u8> = sidetab.trust_store.encode_host_name(name, file_format())
+    write_private(path, bytes.view_of())?
+}
+
+/// Opens the data directory: ensures it exists, loads or creates the identity and loads trust.
+pub fn open_host_store(data_dir: str) -> HostStore needs { std.sys.Fs, std.os.Libc, Os } fails { StoreError } {
+    ensure_directory(data_dir)?
+    HostStore {
+        dir: data_dir.clone()
+        format: file_format()
+        identity: load_or_create_identity(data_dir)?
+        trusted: load_trust(data_dir)?
+    }
+}
+
+pub fn HostStore.is_trusted(s: HostStore, id: str, public_key: str) -> bool {
+    sidetab.trust_store.TrustStore.is_trusted(s.trusted, id, public_key)
+}
+
+pub fn HostStore.client(s: HostStore, id: str) -> Option<sidetab.trust_store.TrustedClient> {
+    sidetab.trust_store.TrustStore.find(s.trusted, id)
+}
+
+pub fn HostStore.save_trusted(s: HostStore) -> () needs { std.sys.Fs, std.os.Libc } fails { StoreError } {
+    save_trust(s.dir, s.trusted)?
+}
+
+pub fn HostStore.add_or_update(
+    mut s: HostStore,
+    id: str,
+    name: str,
+    public_key: str,
+    now: str,
+) -> sidetab.trust_store.TrustedClient needs { std.sys.Fs, std.os.Libc } fails { StoreError } {
+    let client: sidetab.trust_store.TrustedClient =
+        sidetab.trust_store.TrustStore.add_or_update(mut s.trusted, id, name, public_key, now)
+    save_trust(s.dir, s.trusted)?
+    client
+}
+
+pub fn HostStore.touch(
+    mut s: HostStore,
+    id: str,
+    name: Option<str>,
+    now: str,
+) -> bool needs { std.sys.Fs, std.os.Libc } fails { StoreError } {
+    let changed: bool = sidetab.trust_store.TrustStore.touch(mut s.trusted, id, name, now)
+    if changed {
+        save_trust(s.dir, s.trusted)?
+    }
+    changed
+}
+
+pub fn HostStore.remove(mut s: HostStore, id: str) -> bool needs { std.sys.Fs, std.os.Libc } fails { StoreError } {
+    let changed: bool = sidetab.trust_store.TrustStore.remove(mut s.trusted, id)
+    if changed {
+        save_trust(s.dir, s.trusted)?
+    }
+    changed
+}
+
+pub fn HostStore.load_host_name(s: HostStore) -> Option<str> needs { std.sys.Fs } {
+    read_host_name_file(s.dir)
+}
+
+pub fn HostStore.save_host_name(s: HostStore, name: str) -> () needs { std.sys.Fs, std.os.Libc } fails { StoreError } {
+    write_host_name_file(s.dir, name)?
+}

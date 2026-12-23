@@ -7,7 +7,7 @@ Package {
         Dep { name: "sidetab", source: .Workspace, allow_ffi: true }
     ]
     ffi: Ffi {
-        symbols: ["st_*"]
+        symbols: ["st_*", "chmod"]
         macos: Link {
             c_sources: ["native/queue.c"]
             c_flags: ["-Wall", "-Wextra", "-fobjc-arc"]

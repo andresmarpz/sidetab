@@ -1,0 +1,6 @@
+/// Engine logging: one timestamped line to stderr through the native layer.
+namespace engine;
+
+pub fn log(text: str) needs { Os } {
+    Os.log(text)
+}

@@ -800,7 +800,7 @@ pub fn clear_latest_frame(mut s: Session) needs { Os } {
     s.capture.coalesced_skipped = 0i64
 }
 
-pub fn drain_latest_frame(mut s: Session) needs { Os } {
+pub fn drain_latest_frame(mut s: Session) needs { Os, std.tasks.Tasks } {
     let frame_opt = std.mem.take<Option<LatestFrame>>(mut s.capture.latest_frame)
     let dropped: i64 = s.capture.coalesced_skipped
     s.capture.coalesced_skipped = 0i64

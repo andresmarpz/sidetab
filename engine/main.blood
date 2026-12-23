@@ -619,7 +619,6 @@ priv fn rt_input_action(action: InputAction) needs { Os } {
         .Scroll { dx, dy, at_point, x, y } => {
             let _ = Os.input_scroll(dx, dy, if at_point { 1u32 } else { 0u32 }, x, y)
         },
-        .CursorNudge => {}
     }
 }
 

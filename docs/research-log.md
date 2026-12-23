@@ -962,3 +962,27 @@ portrait). Mac: MacBook Pro M5.
 - Commit/branch: touch sender commit and device test commit on `port/control-path`.
 - Why: UI thread must never write to the socket; queue + thread make the input path reliable
   under video load and network stalls without measurable latency cost.
+
+### 2026-12-23: control path review fixes and pointer polling rate
+- Hypothesis: review of the control path found test hooks open to any app, a pointer hidden by the
+  stats overlay, merged drag samples, a release injected outside the input lock, a slow
+  Accessibility grant and a 1 ms poll with no measured benefit.
+- Method: `DebugHooks` split plus a `bench` build type (release code, test hooks); layer hidden
+  only behind the computer list and switch overlay; `InputQueue` merges moves only when 32 events
+  wait; releases injected under the input lock; the reader asks the OS again while untrusted.
+  `tools/device_cursor_visual.py`, `tools/device_touch_test.py --release-apk`,
+  `tools/device_control_bench.py --load video`.
+- Numbers: Pointer rate and View/layer tables in `benchmarks.md`. Screenshots: position, size and
+  single pointer correct at four corners, over stats, after overlays, rotation, resume and at half
+  stream size; none behind the computer list, switch overlay, home screen or after disconnect.
+  An Accessibility grant now applies on the first event after it (before: up to 5 s). A revoke
+  reaches the engine flag within 5 s; the macOS input call refuses it at once. Both were tested
+  with a scripted probe, not by changing the real permission. Windows always reports input as
+  permitted. The new test for the release under the lock fails without the fix.
+- Verdict: KEPT; 1 ms polling DEAD (150% tablet CPU at 1000 messages a second, later apply).
+  OPEN: a moving pointer raises late video frames from about 1% to 5-11%, with the View pointer
+  too. No scan-out time for the layer.
+- Commit/branch: `port/control-path`.
+- Why: every pointer move is one more composition on the tablet; above the panel rate it only
+  adds CPU.
+

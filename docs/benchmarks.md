@@ -472,8 +472,9 @@ same trace patch. Engine CPU was 5.5-7.6% of one core in both builds.
 | 240 Hz | pointer | 0.007 / 0.028 / 3.365 / 4.984 | 0.001 / 0.005 / 0.010 / 0.016 |
 | 240 Hz | scroll | 0.007 / 0.467 / 4.024 / 5.720 | 0.001 / 0.004 / 0.007 / 0.014 |
 
-Cursor wire time at 120 Hz went from p95 2.633 / max 10.709 to p95 0.515 / max 10.721 (the
-adaptive 1 ms poll after motion mainly trims the tail; all 239/240 positions were received).
+Cursor wire time at 120 Hz went from p95 2.633 / max 10.709 to p95 0.515 / max 10.721 (all
+239/240 positions were received). The client scripts these positions, so no pointer polling is
+involved; an earlier note that credited a 1 ms poll was wrong.
 All input runs had zero missing, duplicate or out-of-order actions. Run-to-run variance on the
 shared machine is high, so treat small p50 differences as noise and the tail reduction as the
 signal.
@@ -490,7 +491,9 @@ engine is SIGSTOPped for 3 s in idle): all 20 rounds passed with one connection 
 disconnects, no `NetworkOnMainThreadException`/`FATAL`, every host down matched by an up with no
 held button, host positions within 1 px of the tablet's written positions, matching action
 counts, and a complete down/up sequence delivered after `SIGCONT`. A separate `InputQueueTest`
-covers move merge, control order, scroll sums and ring growth.
+covers move merge, control order, scroll sums and ring growth. The release build no longer
+traces touch or runs test gestures, so later runs of this test and of the latency tool use the
+`bench` build (release code with the test hooks).
 
 Tablet touch latency, old app vs new app, interleaved (old/new alternating), two runs per load,
 6 swipes per run, 516 matched pointer samples per run (1,032 per app and load), both locks held.
@@ -509,3 +512,37 @@ Bootstrap median difference (new - old) for event -> recorder: idle -0.068 ms (9
 (not a speed win); it is kept because it fixes the UI-thread network crash and cuts tablet app
 CPU by 13.5 points idle and 11.8 points motion. The largest part of the remaining ~3 ms is
 before the socket write (Android input delivery and app handling).
+
+### Pointer rate and video pacing (tablet, 2026-12-23)
+
+TCL TAB A1 Plus on USB at 120 Hz, bench APK, `SIDETAB_FAKE_SCENARIO=endlessvideo` (about 60 fps),
+pointer scripted at a fixed rate, 3 interleaved rounds of 8 s each
+(`tools/device_control_bench.py --action pointer --load video`). A rate of 1000, 500 or 250 Hz is
+the most messages that 1, 2 or 4 ms polling sends for a 1000 Hz mouse. "Late" is the share of
+video frames more than 25 ms after the previous one.
+
+| Pointer | Tablet app CPU | Engine CPU | sample -> apply p50 / p95 ms | Late | Video fps |
+|---|---|---|---|---|---|
+| 1000 Hz (1 ms) | 150% | 14.1% | 4.84 / 12.85 | 9.9% | 57.8 |
+| 500 Hz (2 ms) | 107% | 13.7% | 2.91 / 6.69 | 14.3% | 59.0 |
+| 250 Hz (4 ms) | 78% | 12.8% | 1.82 / 5.81 | 11.3% | 59.5 |
+| still | 42% | 11.6% | - | 1.0% | 59.8 |
+
+Engine CPU here does not include reading the real pointer. A read-only probe of that call costs
+0.18% / 0.11% / 0.07% of one core at 1 / 2 / 4 ms. The engine polls every 4 ms. With the wait for
+the next sample added (uniform over the interval, computed, not measured), move -> apply p50 / p95
+is 5.35 / 13.32 ms at 1 ms, 3.95 / 7.84 ms at 2 ms and 4.22 / 8.30 ms at 4 ms.
+
+A moving pointer costs video pacing with either way of drawing it. Same setup, `--pacing-only`,
+View pointer (before this branch) against the layer:
+
+| Pointer | Tablet app CPU | sample -> apply p50 / p95 ms | Late | Video fps |
+|---|---|---|---|---|
+| View 250 Hz | 88% | 4.07 / 8.64 | 6.8% | 59.2 |
+| Layer 250 Hz | 76% | 1.78 / 6.07 | 8.0% | 59.3 |
+| View 125 Hz | 81% | 5.43 / 9.45 | 4.9% | 59.4 |
+| Layer 125 Hz | 59% | 1.58 / 6.12 | 5.2% | 59.3 |
+
+Late frames differ by less than the spread between rounds (View 250 Hz 3.4-9.4%, layer 250 Hz
+6.8-9.6%). The View drew at most once per refresh and applied about half the 250 Hz positions.
+

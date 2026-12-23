@@ -268,6 +268,8 @@ void st_tcp_close(StHandle sock);
 StHandle st_advertise(const uint8_t *name, size_t name_len, const uint8_t *type, size_t type_len, uint16_t port,
                       const uint8_t *txt, size_t txt_len);
 void st_advertise_stop(StHandle service);
+// Deregisters like st_advertise_stop but returns at once; the OS-side wait runs on a helper thread.
+void st_advertise_stop_async(StHandle service);
 // One line per address: "interface address loopback(0|1)".
 size_t st_interfaces(uint8_t *out, size_t cap);
 size_t st_host_name(uint8_t *out, size_t cap);

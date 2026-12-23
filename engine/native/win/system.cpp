@@ -408,6 +408,21 @@ void st_advertise_stop(StHandle handle) {
     advertise_free(service);
 }
 
+static DWORD WINAPI advertise_stop_thread(LPVOID arg) {
+    st_advertise_stop((StHandle)(uintptr_t)arg);
+    return 0;
+}
+
+void st_advertise_stop_async(StHandle handle) {
+    if (!handle) return;
+    HANDLE thread = CreateThread(NULL, 0, advertise_stop_thread, (LPVOID)(uintptr_t)handle, 0, NULL);
+    if (thread) {
+        CloseHandle(thread);
+    } else {
+        st_advertise_stop(handle);
+    }
+}
+
 // ---- Network interfaces --------------------------------------------------------------------
 
 static bool is_ipv4_loopback(const struct in_addr *address) {

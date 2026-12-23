@@ -250,6 +250,13 @@ void st_advertise_stop(StHandle handle) {
     }
 }
 
+void st_advertise_stop_async(StHandle handle) {
+    if (!handle) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        st_advertise_stop(handle);
+    });
+}
+
 // ---- Computer ----------------------------------------------------------------------------
 
 size_t st_interfaces(uint8_t *out, size_t cap) {

@@ -1,0 +1,353 @@
+namespace engine;
+
+priv fn ct_check(ok: bool) { assert ok }
+
+priv fn ct_pause(us: u64) needs { std.tasks.Tasks } {
+    if (try std.tasks.sleep(std.time.nanos(us))) is .Err(_) { () }
+}
+
+priv fn ct_close_mailbox(move mail: Mailbox<EngineMail>) needs { Os } {
+    mail.close_with(|move item: EngineMail| -> () {
+        drop_engine_mail(move item)
+    })
+}
+
+priv fn ct_queue_link(sink: std.sync.Sink<ClientLink>, link: ClientLink) -> bool {
+    let shared: ClientLink = ClientLink.share(link)
+    match sink.try_send(move shared) {
+        .Ok(_) => true,
+        .Err(.Closed { item }) => {
+            ClientLink.release(move item)
+            false
+        },
+        .Err(.Full { item }) => {
+            ClientLink.release(move item)
+            false
+        },
+    }
+}
+
+priv fn ct_start_client(handoff: std.sync.Channel<ClientLink>, to: Sender<EngineMail>)
+    needs { Os, std.tasks.Tasks } {
+    let link: ClientLink = try {
+        handoff.recv()?
+    } catch {
+        std.sync.ChannelClosed {} => return,
+    }
+    let shared_to: Sender<EngineMail> = to.share()
+    client_connection_task(move link, move shared_to)
+}
+
+priv fn ct_next_mail(mail: Mailbox<EngineMail>, timeout_us: u64) -> Option<EngineMail> needs { Os } {
+    let deadline: u64 = Os.now_us() + timeout_us
+    loop {
+        let item: Option<EngineMail> = mail.take()
+        match move item {
+            .Some(message) => return .Some(message),
+            .None => (),
+        }
+        let now: u64 = Os.now_us()
+        if now >= deadline { return .None }
+        let _ = mail.wait((deadline - now).to_i64())
+    }
+    .None
+}
+
+priv fn ct_expect_closed(mail: Mailbox<EngineMail>, timeout_us: u64) -> str needs { Os } {
+    let deadline: u64 = Os.now_us() + timeout_us
+    loop {
+        let now: u64 = Os.now_us()
+        if now >= deadline { return "" }
+        let maybe: Option<EngineMail> = ct_next_mail(mail, deadline - now)
+        let msg: EngineMail = match move maybe {
+            .Some(value) => value,
+            .None => return "",
+        }
+        match move msg {
+            .ClientClosed { client: _, reason } => return reason,
+            .ClientOpened { link } => ClientLink.release(move link),
+            other => drop_engine_mail(move other),
+        }
+    }
+    ""
+}
+
+priv fn ct_expect_hello(mail: Mailbox<EngineMail>, timeout_us: u64) -> bool needs { Os } {
+    let deadline: u64 = Os.now_us() + timeout_us
+    loop {
+        let now: u64 = Os.now_us()
+        if now >= deadline { return false }
+        let maybe: Option<EngineMail> = ct_next_mail(mail, deadline - now)
+        let msg: EngineMail = match move maybe {
+            .Some(value) => value,
+            .None => return false,
+        }
+        match move msg {
+            .ClientHello { client: _, payload } => return payload.len() > 0u64,
+            .ClientOpened { link } => ClientLink.release(move link),
+            other => drop_engine_mail(move other),
+        }
+    }
+    false
+}
+
+priv fn ct_send_all(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(fd, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn ct_send_clear_frame(fd: std.os.Fd, kind: u8, payload: [u8]) -> bool needs { std.sys.Net } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload.len + 5u64)
+    let ok: bool = sidetab.wire.append_frame(mut out, kind, payload)
+    if !ok { return false }
+    ct_send_all(fd, out.view_of())
+}
+
+priv fn ct_recv_exact(fd: std.os.Fd, count: u64) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count)
+    while buf.len() < count {
+        let got: u64 = try {
+            std.sys.Net.recv_upto(fd, mut buf, count - buf.len())?
+        } catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        if got == 0u64 { return .None }
+    }
+    .Some(std.slice.to_vec(buf.view_of()))
+}
+
+priv fn ct_read_frame(fd: std.os.Fd) -> Option<(u8, Vec<u8>)> needs { std.sys.Net } {
+    let header: Vec<u8> = ct_recv_exact(fd, 5u64) ?? return .None
+    if header.len() < 5u64 { return .None }
+    let kind: u8 = header[0]
+    let length: u64 = std.bytes.load_u32_be(header.view_of(), 1u64).to_u64()
+    if length > sidetab.wire.MAX_PAYLOAD + 16u64 { return .None }
+    let body: Vec<u8> = ct_recv_exact(fd, length) ?? return .None
+    .Some((kind, body))
+}
+
+priv fn ct_open_pair(timeout_us: u64) -> (ClientLink, std.os.Fd) needs { Os, std.sys.Net, std.tasks.Tasks } {
+    let port: u16 = 0u16
+    let listener: u64 = Os.tcp_listen(0u32, 0u16, mut port)
+    ct_check(listener != 0u64)
+    let client_fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) ?? std.os.from_raw(-1)
+    let server_sock: u64 = 0u64
+    let deadline: u64 = Os.now_us() + 2_000_000u64
+    while server_sock == 0u64 && Os.now_us() < deadline {
+        server_sock = Os.tcp_accept(listener)
+        if server_sock == 0u64 {
+            let _ = try std.tasks.sleep(std.time.nanos(1_000_000u64))
+        }
+    }
+    ct_check(server_sock != 0u64)
+    Os.tcp_close(listener)
+    let link: ClientLink = ClientLink.open(1u64, server_sock, "127.0.0.1:1", true, timeout_us)
+    (link, client_fd)
+}
+
+priv fn ct_zero_set(size: u64) -> Vec<OutMessage> {
+    let messages: Vec<OutMessage> = Vec.new<OutMessage>()
+    for _ in 0..2 {
+        let payload: std.bytes.Bytes = std.bytes.Bytes.zeroed(size)
+        messages.push(OutMessage.new(sidetab.wire.FRAME, move payload))
+    }
+    messages
+}
+
+test "handshake timeout sends clear BYE after the timeout and closes" {
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let to: Sender<EngineMail> = mail.sender()
+        let handoff: std.sync.Channel<ClientLink> = std.sync.Channel.unbounded<ClientLink>()
+        let sink: std.sync.Sink<ClientLink> = handoff.sink()
+        scope {
+            let opened: (ClientLink, std.os.Fd) = ct_open_pair(120_000u64)
+            let link: ClientLink = opened.0
+            let fd: std.os.Fd = opened.1
+            let started: u64 = Os.now_us()
+            ct_check(ct_queue_link(sink, link))
+            let task = fork { ct_start_client(handoff, to) }
+            let frame: Option<(u8, Vec<u8>)> = ct_read_frame(fd)
+            let (kind, body): (u8, Vec<u8>) = match frame {
+                .Some(v) => v,
+                .None => { ct_check(false); (0u8, Vec.new<u8>()) },
+            }
+            let waited: u64 = Os.now_us() - started
+            ct_check(kind == sidetab.wire.BYE)
+            ct_check(std.bytes.eq(body.view_of(), b"{\"protocol\":3,\"reason\":\"handshake timed out\"}"))
+            ct_check(waited >= 100_000u64 && waited <= 1_000_000u64)
+            let eof_started: u64 = Os.now_us()
+            let eof: Option<Vec<u8>> = ct_recv_exact(fd, 1u64)
+            let close_waited: u64 = Os.now_us() - eof_started
+            ct_check(eof is .None)
+            ct_check(close_waited >= 20_000u64 && close_waited <= 1_000_000u64)
+            std.sys.Net.close_quiet(move fd)
+            let reason: str = ct_expect_closed(mail, 2_000_000u64)
+            ct_check(reason == "connection closed")
+            ClientLink.release(move link)
+            std.tasks.Task.join_ok<()>(move task)
+        }
+        std.sync.Sink.release<ClientLink>(move sink)
+        std.sync.Channel.close_drain<ClientLink>(move handoff, |move link: ClientLink| -> () {
+            ClientLink.release(move link)
+        })
+        to.close()
+        ct_close_mailbox(move mail)
+    }
+}
+
+test "close without reason wakes a reader blocked in the handshake" {
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let to: Sender<EngineMail> = mail.sender()
+        let handoff: std.sync.Channel<ClientLink> = std.sync.Channel.unbounded<ClientLink>()
+        let sink: std.sync.Sink<ClientLink> = handoff.sink()
+        scope {
+            let opened: (ClientLink, std.os.Fd) = ct_open_pair(15_000_000u64)
+            let link: ClientLink = opened.0
+            let fd: std.os.Fd = opened.1
+            ct_check(ct_queue_link(sink, link))
+            let task = fork { ct_start_client(handoff, to) }
+            ct_pause(20_000u64)
+            let started: u64 = Os.now_us()
+            ClientLink.close(link, .None)
+            let reason: str = ct_expect_closed(mail, 2_000_000u64)
+            let elapsed: u64 = Os.now_us() - started
+            ct_check(reason == "connection closed")
+            ct_check(elapsed <= 300_000u64)
+            let eof: Option<Vec<u8>> = ct_recv_exact(fd, 1u64)
+            ct_check(eof is .None)
+            std.sys.Net.close_quiet(move fd)
+            ClientLink.release(move link)
+            std.tasks.Task.join_ok<()>(move task)
+        }
+        std.sync.Sink.release<ClientLink>(move sink)
+        std.sync.Channel.close_drain<ClientLink>(move handoff, |move link: ClientLink| -> () {
+            ClientLink.release(move link)
+        })
+        to.close()
+        ct_close_mailbox(move mail)
+    }
+}
+
+test "close with reason enforces the one second hard limit on a blocked writer" {
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let to: Sender<EngineMail> = mail.sender()
+        let handoff: std.sync.Channel<ClientLink> = std.sync.Channel.unbounded<ClientLink>()
+        let sink: std.sync.Sink<ClientLink> = handoff.sink()
+        scope {
+            let opened: (ClientLink, std.os.Fd) = ct_open_pair(15_000_000u64)
+            let link: ClientLink = opened.0
+            let fd: std.os.Fd = opened.1
+            ct_check(ct_queue_link(sink, link))
+            let task = fork { ct_start_client(handoff, to) }
+            ct_check(ct_send_clear_frame(fd, sidetab.wire.CLIENT_HELLO, b"hello"))
+            ct_check(ct_expect_hello(mail, 2_000_000u64))
+            let keys: sidetab.pairing.HandshakeKeys = sidetab.pairing.HandshakeKeys {
+                transcript: [1u8; 32]
+                prk: [2u8; 32]
+                client_to_host: [7u8; 32]
+                host_to_client: [8u8; 32]
+            }
+            let hello: std.bytes.Bytes = std.bytes.Bytes.new()
+            hello.push_str("{\"id\":\"h\"}")
+            let confirm: std.bytes.Bytes = std.bytes.Bytes.new()
+            confirm.push_str("{\"known\":false}")
+            link.complete_handshake(move hello, keys, move confirm)
+            ct_pause(20_000u64)
+            for i in 0..32u64 {
+                link.send_set(ct_zero_set(64u64 * 1024u64), 100u64 + i)
+            }
+            let settle_deadline: u64 = Os.now_us() + 1_000_000u64
+            let last_frames: i64 = -1i64
+            let last_bytes: i64 = -1i64
+            let stable_since: u64 = Os.now_us()
+            while Os.now_us() < settle_deadline {
+                ct_pause(5_000u64)
+                let q = link.backlog()
+                if q.frames != last_frames || q.bytes != last_bytes {
+                    last_frames = q.frames
+                    last_bytes = q.bytes
+                    stable_since = Os.now_us()
+                    continue
+                }
+                if Os.now_us() - stable_since >= 30_000u64 && q.frames > 0i64 && q.bytes > 0i64 {
+                    break
+                }
+            }
+            let queued_bytes = link.backlog()
+            ct_check(queued_bytes.frames > 0i64)
+            let started: u64 = Os.now_us()
+            ClientLink.close(link, .Some("stop"))
+            let reason: str = ct_expect_closed(mail, 3_000_000u64)
+            let elapsed: u64 = Os.now_us() - started
+            ct_check(reason.len() > 0u64)
+            ct_check(elapsed >= 850_000u64 && elapsed <= 2_300_000u64)
+            std.sys.Net.close_quiet(move fd)
+            ClientLink.release(move link)
+            std.tasks.Task.join_ok<()>(move task)
+        }
+        std.sync.Sink.release<ClientLink>(move sink)
+        std.sync.Channel.close_drain<ClientLink>(move handoff, |move link: ClientLink| -> () {
+            ClientLink.release(move link)
+        })
+        to.close()
+        ct_close_mailbox(move mail)
+    }
+}
+
+test "close without reason wakes a writer blocked on a slow reader" {
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let to: Sender<EngineMail> = mail.sender()
+        let handoff: std.sync.Channel<ClientLink> = std.sync.Channel.unbounded<ClientLink>()
+        let sink: std.sync.Sink<ClientLink> = handoff.sink()
+        scope {
+            let opened: (ClientLink, std.os.Fd) = ct_open_pair(15_000_000u64)
+            let link: ClientLink = opened.0
+            let fd: std.os.Fd = opened.1
+            ct_check(ct_queue_link(sink, link))
+            let task = fork { ct_start_client(handoff, to) }
+            ct_check(ct_send_clear_frame(fd, sidetab.wire.CLIENT_HELLO, b"hello"))
+            ct_check(ct_expect_hello(mail, 2_000_000u64))
+            let keys: sidetab.pairing.HandshakeKeys = sidetab.pairing.HandshakeKeys {
+                transcript: [1u8; 32]
+                prk: [2u8; 32]
+                client_to_host: [7u8; 32]
+                host_to_client: [8u8; 32]
+            }
+            let hello: std.bytes.Bytes = std.bytes.Bytes.new()
+            hello.push_str("{\"id\":\"h\"}")
+            let confirm: std.bytes.Bytes = std.bytes.Bytes.new()
+            confirm.push_str("{\"known\":false}")
+            link.complete_handshake(move hello, keys, move confirm)
+            ct_pause(20_000u64)
+            for i in 0..32u64 {
+                link.send_set(ct_zero_set(64u64 * 1024u64), 100u64 + i)
+            }
+            ct_pause(50_000u64)
+            let queued_bytes = link.backlog()
+            ct_check(queued_bytes.frames > 0i64 || queued_bytes.bytes > 0i64)
+            let started: u64 = Os.now_us()
+            ClientLink.close(link, .None)
+            let reason: str = ct_expect_closed(mail, 2_000_000u64)
+            let elapsed: u64 = Os.now_us() - started
+            ct_check(reason == "send failed" || reason == "connection closed")
+            ct_check(elapsed <= 400_000u64)
+            std.sys.Net.close_quiet(move fd)
+            ClientLink.release(move link)
+            std.tasks.Task.join_ok<()>(move task)
+        }
+        std.sync.Sink.release<ClientLink>(move sink)
+        std.sync.Channel.close_drain<ClientLink>(move handoff, |move link: ClientLink| -> () {
+            ClientLink.release(move link)
+        })
+        to.close()
+        ct_close_mailbox(move mail)
+    }
+}

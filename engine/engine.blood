@@ -10,7 +10,7 @@ pub const OUTDATED_INTERVAL_US: i64 = 10_000_000i64
 pub const LIMITED_LOG_INTERVAL_US: i64 = 1_000_000i64
 pub const VDD_RELEASE_URL: str = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest"
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct KeyPair {
     pub private_key: [u8; 32]
     pub public_key: [u8; 65]
@@ -93,6 +93,7 @@ priv struct TimedKey {
     at_us: i64
 }
 
+@derive(Copy)
 priv struct PermState {
     screen: bool
     ax: bool
@@ -601,6 +602,7 @@ priv fn build_handshake(
         .Some(value) => value,
         .None => return .None,
     }
+    let KeyPair { private_key, public_key } = pair
     let nonce_bytes = match EngineHost.random_bytes(32u64) {
         .Some(value) => value.clone(),
         .None => return .None,
@@ -608,7 +610,7 @@ priv fn build_handshake(
     if nonce_bytes.len() < 32u64 { return .None }
     let host_nonce: [u8; 32] = [0u8; 32]
     for i in 0..32u64 { host_nonce[i] = nonce_bytes[i] }
-    let host_ephemeral_pub = pair.public_key
+    let host_ephemeral_pub = public_key
     let host_hello_object = sidetab.wire.HostHello {
         id: e.identity.id.clone()
         name: e.host_name.clone()
@@ -620,11 +622,11 @@ priv fn build_handshake(
     let hello_bytes = std.bytes.Bytes.new()
     sidetab.wire.append_host_hello_payload(mut hello_bytes, host_hello_object)
     let host_hello = hello_bytes.into_vec()
-    let dh1 = match EngineHost.p256_shared(pair.private_key, client_hello.ephemeral) {
+    let dh1 = match EngineHost.p256_shared(private_key, client_hello.ephemeral) {
         .Some(value) => value,
         .None => return .None,
     }
-    let dh2 = match EngineHost.p256_shared(pair.private_key, client_hello.public_key) {
+    let dh2 = match EngineHost.p256_shared(private_key, client_hello.public_key) {
         .Some(value) => value,
         .None => return .None,
     }

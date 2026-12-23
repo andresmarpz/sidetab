@@ -1,1 +1,0 @@
-/Users/andres/dev/sidetab/android/regions-rs/target/x86_64-linux-android/release/libsidetab_regions.rlib: /Users/andres/dev/sidetab/android/regions-rs/build.rs /Users/andres/dev/sidetab/android/regions-rs/src/lib.rs

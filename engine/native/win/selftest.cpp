@@ -1186,12 +1186,15 @@ static bool exercise_encoders(void) {
 bool exercise_capture(void);
 int capture_bench_main(void);
 bool exercise_system(void);
+bool exercise_encoder_perf(void);
+int encoder_bench_main(void);
 
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
     SetUnhandledExceptionFilter(crash_handler);
     if (argc > 1 && std::strcmp(argv[1], "bench-capture") == 0) return capture_bench_main();
+    if (argc > 1 && std::strcmp(argv[1], "bench-encode") == 0) return encoder_bench_main();
     bool ok = true;
     begin_test("regions");
     int regions_exit = selftest_regions(argc, argv, &ok);
@@ -1234,6 +1237,8 @@ int main(int argc, char **argv) {
     ok = exercise_capture() && ok;
     begin_test("encoders");
     ok = exercise_encoders() && ok;
+    begin_test("encoder speed");
+    ok = exercise_encoder_perf() && ok;
     begin_test("system");
     ok = exercise_system() && ok;
     begin_test("streaming");

@@ -392,6 +392,9 @@ public:
     bool bitrate_dirty = false;
     uint32_t frame_idx = 0;
     AnnexBNormalizer normalizer;
+    std::vector<uint8_t> normalize_scratch;
+    std::vector<uint8_t> cropped_scratch;
+    std::vector<uint8_t> resized_scratch;
 
     ~NvEncH264Encoder() override {
         if (!api) return;
@@ -672,8 +675,10 @@ public:
         size_t stride = fw * 4;
         size_t out_w = config.width;
         size_t out_h = config.height;
-        std::vector<uint8_t> cropped;
-        std::vector<uint8_t> resized;
+        std::vector<uint8_t> &cropped = cropped_scratch;
+        std::vector<uint8_t> &resized = resized_scratch;
+        cropped.clear();
+        resized.clear();
         const uint8_t *source = pixels;
         size_t buffer_stride = stride;
         uint32_t cx = 0, cy = 0;
@@ -780,21 +785,30 @@ public:
         size_t bs_len = lock.read_u32(36);
         uint64_t out_pts = lock.read_u64(40);
         uint32_t pic_type = lock.read_u32(64);
-        std::vector<uint8_t> bytes;
-        if (bs_ptr && bs_len > 0) bytes.assign(bs_ptr, bs_ptr + bs_len);
+        bool is_key = pic_type == NV_ENC_PIC_TYPE_IDR || pic_type == NV_ENC_PIC_TYPE_I;
+        const uint8_t *normalized_data = nullptr;
+        size_t normalized_len = 0;
+        bool keyframe = false;
+        bool normalized = false;
+        if (bs_ptr && bs_len > 0) {
+            normalized = normalizer.normalize(bs_ptr, bs_len, is_key, normalized_data, normalized_len, keyframe,
+                                              normalize_scratch);
+        }
+        StHandle event_bytes = 0;
+        if (normalized) event_bytes = st_bytes_new(normalized_data, normalized_len);
 
         api->unlock_bitstream(encoder, bitstream);
         api->unmap_input_resource(encoder, mapped_res);
 
-        bool is_key = pic_type == NV_ENC_PIC_TYPE_IDR || pic_type == NV_ENC_PIC_TYPE_I;
-        std::vector<uint8_t> annex_b;
-        bool keyframe = false;
-        if (normalizer.normalize(bytes.empty() ? nullptr : bytes.data(), bytes.size(), is_key, annex_b, keyframe)) {
-            outcome.has_sample = true;
-            outcome.sample.annex_b = std::move(annex_b);
-            outcome.sample.keyframe = keyframe;
-            outcome.sample.pts_us = out_pts > 0 ? out_pts : request.pts_us;
+        if (!normalized) return true;
+        if (!event_bytes) {
+            error = "st_bytes_new failed";
+            return false;
         }
+        outcome.has_sample = true;
+        outcome.sample.bytes = event_bytes;
+        outcome.sample.keyframe = keyframe;
+        outcome.sample.pts_us = out_pts > 0 ? out_pts : request.pts_us;
         return true;
     }
 

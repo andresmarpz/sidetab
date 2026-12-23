@@ -47,15 +47,37 @@ static NSString *const kRegionShader = @"\
 using namespace metal;\n\
 \n\
 // One bit per (pixel row, 64 px block column), set when any pixel of the segment changed.\n\
+// One threadgroup per 64 px block: warps reduce each row, then one atomic per changed segment.\n\
 kernel void regionSegmentDiff(texture2d<uint, access::read> current [[texture(0)]],\n\
                               texture2d<uint, access::read> reference [[texture(1)]],\n\
                               device atomic_uint *bits [[buffer(0)]],\n\
                               constant uint &blocksX [[buffer(1)]],\n\
-                              uint2 gid [[thread_position_in_grid]]) {\n\
-    if (gid.x >= current.get_width() || gid.y >= current.get_height()) { return; }\n\
-    if (current.read(gid).r != reference.read(gid).r) {\n\
-        uint index = gid.y * blocksX + (gid.x >> 6);\n\
-        atomic_fetch_or_explicit(&bits[index >> 5], 1u << (index & 31), memory_order_relaxed);\n\
+                              uint2 tg [[threadgroup_position_in_grid]],\n\
+                              uint2 tid [[thread_position_in_threadgroup]]) {\n\
+    threadgroup uint rows[64];\n\
+    if (tid.y == 0u) { rows[tid.x] = 0u; }\n\
+    threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+    uint x = tg.x * 64u + tid.x;\n\
+    uint height = current.get_height();\n\
+    for (uint k = 0u; k < 16u; ++k) {\n\
+        uint y = tg.y * 64u + tid.y + k * 4u;\n\
+        bool changed = false;\n\
+        if (x < current.get_width() && y < height) {\n\
+            uint2 p = uint2(x, y);\n\
+            changed = current.read(p).r != reference.read(p).r;\n\
+        }\n\
+        if (simd_any(changed) && (tid.x & 31u) == 0u) {\n\
+            uint row = tid.y + k * 4u;\n\
+            atomic_fetch_or_explicit((threadgroup atomic_uint *)&rows[row], 1u, memory_order_relaxed);\n\
+        }\n\
+    }\n\
+    threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+    if (tid.y == 0u && rows[tid.x] != 0u) {\n\
+        uint y = tg.y * 64u + tid.x;\n\
+        if (y < height) {\n\
+            uint index = y * blocksX + tg.x;\n\
+            atomic_fetch_or_explicit(&bits[index >> 5], 1u << (index & 31), memory_order_relaxed);\n\
+        }\n\
     }\n\
 }\n\
 \n\
@@ -502,7 +524,8 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
         [encoder setBuffer:_segmentBits offset:0 atIndex:0];
         uint32_t blocksX = _blocksX;
         [encoder setBytes:&blocksX length:sizeof blocksX atIndex:1];
-        [encoder dispatchThreads:MTLSizeMake(_width, _height, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+        [encoder dispatchThreadgroups:MTLSizeMake(_blocksX, _blocksY, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 4, 1)];
         [encoder endEncoding];
         [commandBuffer commit];
         [commandBuffer waitUntilCompleted];

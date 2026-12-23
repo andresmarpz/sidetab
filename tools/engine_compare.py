@@ -1071,10 +1071,10 @@ def run_selftest_gate(selftest_path, looks):
     statuses = [entry["status"] for entry in last_gate.values()]
     if "broken" in statuses:
         section["status"] = "broken"
-    elif "fail" in statuses:
-        section["status"] = "fail"
     elif "inconclusive" in statuses:
         section["status"] = "inconclusive"
+    elif "fail" in statuses:
+        section["status"] = "fail"
     else:
         section["status"] = "pass"
     return section
@@ -1177,6 +1177,7 @@ def render_markdown(results):
     improvements = []
     gate_failures = []
     gate_tolerance = []
+    gate_inconclusive = []
     for scenario, data in results["scenarios"].items():
         for key, label, unit, higher_is_worse, _ in METRICS:
             entry = data["summary"][key]
@@ -1186,6 +1187,8 @@ def render_markdown(results):
                     gate_failures.append((scenario, key, entry, gate))
                 elif gate.get("status") == "worse_within_tolerance":
                     gate_tolerance.append((scenario, key, entry, gate))
+                elif gate.get("status") == "inconclusive":
+                    gate_inconclusive.append((scenario, key, entry, gate))
                 continue
             if entry.get("real") and entry.get("direction") == "new_slower":
                 regressions.append((scenario, key, entry))
@@ -1199,6 +1202,8 @@ def render_markdown(results):
                 gate_failures.append(("selftest", key, fake_entry, gate))
             elif gate.get("status") == "worse_within_tolerance":
                 gate_tolerance.append(("selftest", key, fake_entry, gate))
+            elif gate.get("status") == "inconclusive":
+                gate_inconclusive.append(("selftest", key, fake_entry, gate))
     if gate_mode:
         lines.append("## Gate failures where the new engine is slower")
         if gate_failures:
@@ -1253,8 +1258,22 @@ def render_markdown(results):
         else:
             lines.append("- None.")
         lines.append("")
+        lines.append("## Inconclusive at the final planned look (blocked)")
+        if gate_inconclusive:
+            for scenario, key, entry, gate in gate_inconclusive:
+                lines.append(
+                    "- `%s` / %s: old median %s %s vs new median %s %s; paired delta %+g, "
+                    "CI %s .. %s, floor %s." % (
+                        scenario, entry["label"],
+                        format_value(gate.get("old_median"), key), entry["unit"],
+                        format_value(gate.get("new_median"), key), entry["unit"],
+                        gate["paired_diff_median"], format_value(gate["ci_low"], key),
+                        format_value(gate["ci_high"], key), format_value(gate["floor"], key)))
+        else:
+            lines.append("- None.")
+        lines.append("")
 
-    baseline_name = results["old"].get("name", os.path.basename(results["old"]["path"]))
+    baseline_name = results.get("old", {}).get("name", os.path.basename(results.get("old", {}).get("path", "")))
     for scenario, data in results["scenarios"].items():
         lines.append("### Scenario `%s` with baseline `%s`" % (scenario, baseline_name))
         lines.append("")
@@ -1330,7 +1349,9 @@ def render_markdown(results):
         lines.append("")
         lines.append(SELFTEST_NOTE)
         lines.append("")
-        lines.append("Status: **%s**." % selftest.get("status", "broken").upper())
+        lines.append("Status: **%s**; planned looks: `%s`; row alpha: %s." % (
+            selftest.get("status", "broken").upper(), selftest.get("looks"),
+            format_value(selftest.get("alpha"), "cpu_per_stream_s") if selftest.get("alpha") is not None else "n/a"))
         if selftest.get("error"):
             lines.append("")
             lines.append("Error: %s" % selftest["error"])
@@ -1360,6 +1381,8 @@ def render_markdown(results):
                 "inconclusive": "inconclusive",
                 "broken": "broken",
             }.get(status, status)
+            if gate.get("decided_at_look") is not None:
+                verdict += " @%s" % gate["decided_at_look"]
             lines.append("| %s | %s | %s | %s | %s | %s | %s .. %s | %s | %s |" % (
                 key.replace("selftest/", ""),
                 format_value(gate.get("old_median"), key),

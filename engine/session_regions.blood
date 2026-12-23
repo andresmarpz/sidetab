@@ -1,0 +1,269 @@
+/// Session regions: region frames, refresh, settle, COPY detection, rate governor and flush.
+namespace engine;
+
+pub fn request_region_refresh(mut s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn region_canvas_size(s: Session) -> (i64, i64) {
+    match s.video.hybrid_plan {
+        .Some(plan) => (plan.canvas_width, plan.canvas_height),
+        .None => (s.hello.width_px, s.hello.height_px),
+    }
+}
+
+pub fn current_region_rate(s: Session) -> i64 {
+    match s.regions.rate_governor {
+        .Some(governor) => {
+            if sidetab.rate_governor.RateGovernor.mode(governor) is .Slow {
+                governor.config.slow_hz
+            } else {
+                s.display.display_hz
+            }
+        }
+        .None => s.display.display_hz,
+    }
+}
+
+pub fn region_empty_mask(s: Session) -> sidetab.block_mask.BlockMask {
+    let (width, height) = region_canvas_size(s)
+    let block = sidetab.block_mask.BLOCK_SIZE.to_i64()
+    let w = std.num.max(0i64, width)
+    let h = std.num.max(0i64, height)
+    let cols = (w + block - 1i64) / block
+    let rows = (h + block - 1i64) / block
+    sidetab.block_mask.BlockMask.new(cols.to_u64(), rows.to_u64(), w.to_u32(), h.to_u32())
+}
+
+pub fn region_mask(s: Session, indices: [i64]) -> sidetab.block_mask.BlockMask {
+    let mask = region_empty_mask(s)
+    for index in indices {
+        if index >= 0i64 {
+            mask.set(index.to_u64())
+        }
+    }
+    mask
+}
+
+pub fn region_count(mask: sidetab.block_mask.BlockMask) -> i64 {
+    mask.count().to_i64()
+}
+
+pub fn compress_region_groups(
+    mut s: Session,
+    rect_groups: Vec<Vec<sidetab.region_copy.PixelRect>>,
+    raw: [u8],
+) -> Option<Vec<RegionGroup>> needs { std.tasks.Tasks } {
+    let _ = s
+    let _ = rect_groups
+    let _ = raw
+    .None
+}
+
+pub fn refresh_rects(width: i64, height: i64) -> Vec<sidetab.region_copy.PixelRect> {
+    let block = sidetab.block_mask.BLOCK_SIZE.to_i64()
+    let blocks_y = (height + block - 1i64) / block
+    let out: Vec<sidetab.region_copy.PixelRect> =
+        Vec.with_capacity<sidetab.region_copy.PixelRect>(blocks_y.to_u64())
+    let row: i64 = 0
+    while row < blocks_y {
+        let y = row * block
+        let row_height = std.num.min(block, height - y)
+        out.push(sidetab.region_copy.PixelRect.new(0i64, y, width, row_height))
+        row += 1i64
+    }
+    out
+}
+
+pub fn append_region_set(
+    mut s: Session,
+    pts_micros: u64,
+    flags: u8,
+    copies: Vec<sidetab.region_copy.RegionCopy>,
+    rects: Vec<sidetab.region_copy.PixelRect>,
+    chunks: Vec<sidetab.region_codec.Chunk>,
+    raw_bytes: i64,
+    comp_bytes: i64,
+    blocks_l: i64,
+    blocks_v: i64,
+    blocks_s: i64,
+    diff_us: u64,
+    pack_us: u64,
+    comp_us: u64,
+    cap_us: u64,
+    sc_pts_us: u64,
+    enc_start_us: u64,
+    started: f64,
+    detect: Option<RegionDetectInfo>,
+    why: str,
+) needs { Os } {
+    let _ = s
+    let _ = pts_micros
+    let _ = flags
+    let _ = copies
+    let _ = rects
+    let _ = chunks
+    let _ = raw_bytes
+    let _ = comp_bytes
+    let _ = blocks_l
+    let _ = blocks_v
+    let _ = blocks_s
+    let _ = diff_us
+    let _ = pack_us
+    let _ = comp_us
+    let _ = cap_us
+    let _ = sc_pts_us
+    let _ = enc_start_us
+    let _ = started
+    let _ = detect
+    let _ = why
+}
+
+pub fn update_region_estimate(mut s: Session, comp_bytes: i64, blocks: i64) {
+    let _ = s
+    let _ = comp_bytes
+    let _ = blocks
+}
+
+pub fn progressive_refresh(
+    mut s: Session,
+    buffer: u64,
+    pts_us: u64,
+    sc_pts_us: u64,
+    cap_us: u64,
+    enc_start_us: u64,
+) -> bool needs { Os } {
+    let _ = s
+    let _ = buffer
+    let _ = pts_us
+    let _ = sc_pts_us
+    let _ = cap_us
+    let _ = enc_start_us
+    false
+}
+
+pub fn send_region_refresh(
+    mut s: Session,
+    buffer: u64,
+    pts_micros: u64,
+    cap_us: u64,
+    sc_pts_us: u64,
+    enc_start_us: u64,
+    diff_us: u64,
+    started: f64,
+) needs { Os } {
+    let _ = s
+    let _ = buffer
+    let _ = pts_micros
+    let _ = cap_us
+    let _ = sc_pts_us
+    let _ = enc_start_us
+    let _ = diff_us
+    let _ = started
+}
+
+pub fn handle_region_frame(mut s: Session, move frame: LatestFrame) needs { Os } {
+    let _ = s
+    let _ = frame
+}
+
+pub fn process_region_frame(mut s: Session, frame: LatestFrame, frame_us: i64) needs { Os } {
+    let _ = s
+    let _ = frame
+    let _ = frame_us
+}
+
+pub fn region_motion(
+    s: Session,
+    hot_new: i64,
+    sticky: i64,
+    video: i64,
+    changed: i64,
+    copied: bool,
+) -> (bool, str) {
+    let _ = s
+    let _ = hot_new
+    let _ = sticky
+    let _ = video
+    let _ = changed
+    let _ = copied
+    (false, "quiet")
+}
+
+pub fn finish_region_frame(
+    mut s: Session,
+    frame_us: i64,
+    cap_us: u64,
+    motion: bool,
+    why: str,
+) needs { Os } {
+    let _ = s
+    let _ = frame_us
+    let _ = cap_us
+    let _ = motion
+    let _ = why
+}
+
+pub fn defer_region_frame(
+    mut s: Session,
+    move frame: LatestFrame,
+    frame_us: i64,
+    deadline_us: i64,
+) needs { Os } {
+    let _ = s
+    let _ = frame
+    let _ = frame_us
+    let _ = deadline_us
+}
+
+pub fn cancel_deferred_region_frame(mut s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn fire_deferred_region_frame(mut s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn copy_destination_blocks(
+    s: Session,
+    copies: [sidetab.region_copy.RegionCopy],
+) -> sidetab.block_mask.BlockMask {
+    let _ = copies
+    region_empty_mask(s)
+}
+
+pub fn start_region_settle_timer(mut s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn stop_region_settle_timer(mut s: Session) {
+    let _ = s
+}
+
+pub fn region_settle_tick(mut s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn region_copy_active(s: Session) -> bool {
+    s.regions.active && s.regions.copy_negotiated
+}
+
+pub fn region_video_rung(s: Session) -> i64 {
+    if !s.link.active {
+        return 0i64
+    }
+    match s.link.rung_governor {
+        .Some(governor) => {
+            let count = s.video.scaled_encoders.len()
+            if count == 0u64 { return 0i64 }
+            let max_rung = count.to_i64() - 1i64
+            std.num.max(0i64, std.num.min(sidetab.link_budget.RungGovernor.rung(governor), max_rung))
+        }
+        .None => 0i64,
+    }
+}
+
+pub fn flush_region(mut s: Session, move set: PendingSet) needs { Os } {
+    let _ = s
+    let _ = set
+}

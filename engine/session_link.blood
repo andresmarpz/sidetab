@@ -1,0 +1,92 @@
+/// Session link budget, link meter, telemetry lines, the 1 s tick and stats.
+namespace engine;
+
+pub fn start_link_budget(mut s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn stop_link_budget(mut s: Session) {
+    let _ = s
+}
+
+pub fn handle_send_done(
+    mut s: Session,
+    bytes: i64,
+    start_us: i64,
+    done_us: i64,
+    waited: bool,
+) {
+    let _ = s
+    let _ = bytes
+    let _ = start_us
+    let _ = done_us
+    let _ = waited
+}
+
+pub fn link_tick(mut s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn recompute_budgets(mut s: Session, now_us: i64) needs { Os } {
+    let _ = s
+    let _ = now_us
+}
+
+pub fn apply_encoder_bitrate(mut s: Session, bps: i64) needs { Os } {
+    let _ = s
+    let _ = bps
+}
+
+pub fn record_video_sent(mut s: Session, bytes: i64) needs { Os } {
+    let _ = s
+    let _ = bytes
+}
+
+pub fn video_bytes_in_last_second(mut s: Session, now_us: i64) -> f64 {
+    let _ = s
+    let _ = now_us
+    0.0
+}
+
+pub fn backlog_limit_bytes(s: Session) -> i64 {
+    let _ = s
+    1_500_000i64
+}
+
+pub fn emit_link_line(s: Session, now_us: i64) {
+    let _ = s
+    let _ = now_us
+}
+
+pub fn start_timer(mut s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn tick(mut s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn emit_telemetry_hello(s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn send_clock_sync_burst(mut s: Session, count: i64) needs { Os } {
+    let _ = s
+    let _ = count
+}
+
+pub fn set_telemetry_enabled(mut s: Session, enabled: bool) needs { Os } {
+    let _ = s
+    let _ = enabled
+}
+
+pub fn handle_telemetry_command(mut s: Session, text: str) needs { Os } {
+    let _ = s
+    let _ = text
+}
+
+pub fn handle_presented(s: Session, payload: Vec<u8>, received_us: u64) {
+    let _ = s
+    let _ = payload
+    let _ = received_us
+}

@@ -10,8 +10,9 @@ Gate design (fixed before a run; never extended after seeing a result):
 - A row is tested only while undecided. Its two-sided confidence interval uses
   alpha = 0.05 / (number of looks * number of rows) (Bonferroni over planned looks and
   rows), so family-wise error over all looks and rows is at most 5%. A row stops at the
-  first look whose interval decides it: pass, worse-within-tolerance (ci_low > 0 and
-  ci_low <= floor), or fail (ci_low > floor). Rows still undecided after the last look are
+  first look whose interval decides it: fail (ci_low > floor), or within tolerance
+  (ci_high <= the pass limit; reported as worse-within-tolerance when ci_low > 0).
+  Rows still undecided after the last look are
   inconclusive, and any inconclusive row makes the gate exit 2 (blocked).
 - Paired rows use the exact distribution-free interval for the median difference (the
   order statistics of the sign test).
@@ -738,10 +739,8 @@ def classify_gate(old_median, new_median, paired_diff_median, ci_low, ci_high, f
     pass_limit = max(floor, abs(old_median) * pass_pct)
     if ci_low > floor:
         status = "fail"
-    elif ci_low > 0.0:
-        status = "worse_within_tolerance"
     elif ci_high <= pass_limit:
-        status = "pass"
+        status = "worse_within_tolerance" if ci_low > 0.0 else "pass"
     else:
         status = "inconclusive"
     if ci_low > 0.0:

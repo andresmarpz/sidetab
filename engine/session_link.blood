@@ -102,6 +102,14 @@ pub fn link_tick(mut s: Session) needs { Os } {
                 let rtt: f64 = ClientLink.latest_rtt_ms(s.client)
                 if rtt > 0.0f64 { meter.on_rtt(rtt, now_us) }
             }
+            let reading: Option<sidetab.link_budget.QueueSample> = match ClientLink.send_queue(s.client) {
+                .Some(q) => .Some(sidetab.link_budget.QueueSample {
+                    delivered: q.delivered
+                    queued: q.backlog + q.unsent.to_i64()
+                }),
+                .None => .None,
+            }
+            meter.on_queue(reading, now_us)
             meter.tick(now_us)
             s.link.meter = .Some(move meter)
         }

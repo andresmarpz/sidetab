@@ -258,6 +258,39 @@ test "regions-v1 linkMeter, bucket, settle, budget and rung vectors" {
     }
 }
 
+test "queue readings give the link rate while bytes wait" {
+    let meter = LinkMeter.new()
+    let delivered: u64 = 1_000_000u64
+    // 2.5 MB/s leaves the socket while 100 KB waits.
+    for step in 0i64..=40i64 {
+        meter.on_queue(.Some(QueueSample { delivered, queued: 100_000 }), step * 25_000)
+        // Send timing says nothing once the queue is read.
+        meter.on_send_done(60_000, step * 25_000, step * 25_000 + 1, true)
+        meter.tick(step * 25_000)
+        delivered += 62_500u64
+    }
+    assert meter.bps() > 2_500_000.0 && meter.bps() < 3_200_000.0
+}
+
+test "queue readings give no rate without a queue or across a new connection" {
+    let meter = LinkMeter.new()
+    meter.on_queue(.Some(QueueSample { delivered: 5_000_000u64, queued: 100_000 }), 0)
+    // The counter starts again on a new connection.
+    meter.on_queue(.Some(QueueSample { delivered: 10_000u64, queued: 100_000 }), 250_000)
+    meter.tick(250_000)
+    assert meter.sample_bps() is .None
+    // The queue ran empty, so the time between says nothing about the link.
+    meter.on_queue(.Some(QueueSample { delivered: 20_000u64, queued: 0 }), 500_000)
+    meter.on_queue(.Some(QueueSample { delivered: 30_000u64, queued: 100_000 }), 750_000)
+    meter.tick(750_000)
+    assert meter.sample_bps() is .None
+    // An unreadable socket brings send timing back.
+    meter.on_queue(.None, 800_000)
+    meter.on_send_done(250_000, 800_000, 900_000, true)
+    meter.tick(1_000_000)
+    assert meter.sample_bps() == .Some(2_500_000.0)
+}
+
 test "skipFeeds matches the Swift cases and a fed skip burst steps a rung down" {
     assert skip_feeds("backlog", 0)
     assert skip_feeds("backlog", 500_000)

@@ -517,10 +517,10 @@ test "the send queue peak goes on the perf line and nowhere else" {
     provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
         let (s, mailbox) = pipe_test_session(128i64, 64i64, true, false, true)
         let full: SendQueue = SendQueue {
-            unsent: 354_466u64, backlog: 319i64, inflight: 7u64, retrans: 1u64, rtt_us: 23u64, cwnd: 65_535u64
+            delivered: 1u64, unsent: 354_466u64, backlog: 319i64, inflight: 7u64, retrans: 1u64, rtt_us: 23u64, cwnd: 65_535u64
         }
         let later: SendQueue = SendQueue {
-            unsent: 12u64, backlog: 0i64, inflight: 0u64, retrans: 3u64, rtt_us: 20u64, cwnd: 65_535u64
+            delivered: 2u64, unsent: 12u64, backlog: 0i64, inflight: 0u64, retrans: 3u64, rtt_us: 20u64, cwnd: 65_535u64
         }
         ClientLink.note_send_queue(s.client, full)
         ClientLink.note_send_queue(s.client, later)
@@ -535,6 +535,17 @@ test "the send queue peak goes on the perf line and nowhere else" {
         assert perf_take_line(mut s) is .None
         pipe_test_cleanup(move s, move mailbox)
     }
+}
+
+test "unsent bytes allow for retransmits and a new connection" {
+    // 131072 written, 24579 sent, 3 of them a second time.
+    assert unsent_bytes(131_072u64, 24_579u64, 3u64) == 106_496u64
+    assert unsent_bytes(8_388_608u64, 8_388_611u64, 3u64) == 0u64
+    // The socket counts a send that has not returned yet.
+    assert unsent_bytes(1_000u64, 5_000u64, 0u64) == 0u64
+    // A new connection starts both counts again.
+    assert unsent_bytes(0u64, 0u64, 0u64) == 0u64
+    assert unsent_bytes(100u64, 0u64, 40u64) == 100u64
 }
 
 test "encoder bitrate targets match the clamp and ratio rules" {

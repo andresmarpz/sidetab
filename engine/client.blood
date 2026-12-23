@@ -16,15 +16,22 @@ pub fn Backlog.new(frames: i64, bytes: i64) -> Backlog {
     Backlog { frames, bytes }
 }
 
-/// The send queue at its fullest: `unsent` waits in the kernel, `backlog` has not reached `send`.
+/// The send queue: `unsent` waits in the kernel, `backlog` has not reached `send`, and `delivered`
+/// has left the PC.
 @derive(Copy, Eq)
 pub struct SendQueue {
+    pub delivered: u64,
     pub unsent: u64,
     pub backlog: i64,
     pub inflight: u64,
     pub retrans: u64,
     pub rtt_us: u64,
     pub cwnd: u64
+}
+
+/// Bytes given to `send` that have not left the PC. `bytes_out` also counts retransmitted data.
+pub fn unsent_bytes(written: u64, bytes_out: u64, retrans: u64) -> u64 {
+    written.saturating_sub(bytes_out.saturating_sub(retrans))
 }
 
 pub struct OutMessage {
@@ -196,12 +203,30 @@ pub fn ClientLink.latest_rtt_ms(c: ClientLink) -> f64 {
     })
 }
 
-pub fn ClientLink.backlog(c: ClientLink) -> Backlog {
+/// What has not left the PC. Over Wi-Fi, Windows counts what the kernel still holds too: `send`
+/// returns long before a slow link has taken the data. USB keeps the app's own count.
+pub fn ClientLink.backlog(c: ClientLink) -> Backlog needs { Os } {
+    let unsent: i64 = if ClientLink.is_loopback(c) {
+        0i64
+    } else {
+        match ClientLink.send_queue(c) {
+            .Some(queue) => queue.unsent.to_i64(),
+            .None => 0i64,
+        }
+    }
     std.sync.Shared.with<ClientCore, Backlog>(c.core, |core: ClientCore| -> Backlog {
         Backlog {
             frames: core.backlog_frames.load(std.sync.Ordering.Acquire)
-            bytes: core.backlog_bytes.load(std.sync.Ordering.Acquire)
+            bytes: core.backlog_bytes.load(std.sync.Ordering.Acquire) + unsent
         }
+    })
+}
+
+/// The socket's send queue now. `.None` off Windows, or when it cannot be read.
+pub fn ClientLink.send_queue(c: ClientLink) -> Option<SendQueue> needs { Os } {
+    if !std.os.windows() { return .None }
+    std.sync.Shared.with<ClientCore, Option<SendQueue>>(c.core, |core: ClientCore| -> Option<SendQueue> {
+        read_send_queue(core)
     })
 }
 
@@ -612,27 +637,30 @@ priv fn send_raw(core: ClientCore, data: [u8]) -> bool needs { Os } {
     sent
 }
 
-/// Windows only: `send` returns while data still waits in the kernel, which the backlog does not
-/// count. Samples both sides of that, a few times per second.
-priv fn sample_send_queue(core: ClientCore) needs { Os } {
-    let now_us: u64 = Os.now_us()
-    if now_us - core.queue_sample_us.load(std.sync.Ordering.Acquire) < 250_000u64 { return }
-    core.queue_sample_us.store(now_us, std.sync.Ordering.Release)
+priv fn read_send_queue(core: ClientCore) -> Option<SendQueue> needs { Os } {
     let h: u64 = socket_handle(core)
-    if h == 0u64 { return }
+    if h == 0u64 { return .None }
     let stats: Vec<u64> = Vec.filled(5u64, 0u64)
     let view: [u64] = stats.slice_mut(0u64, 5u64)
-    if Os.tcp_stats(h, mut view) != 1i32 { return }
+    if Os.tcp_stats(h, mut view) != 1i32 { return .None }
     let written: u64 = core.written_bytes.load(std.sync.Ordering.Acquire)
-    let left: u64 = stats[0u64].saturating_sub(stats[1u64])
-    keep_peak(core, SendQueue {
-        unsent: written.saturating_sub(left)
+    .Some(SendQueue {
+        delivered: stats[0u64].saturating_sub(stats[1u64])
+        unsent: unsent_bytes(written, stats[0u64], stats[1u64])
         backlog: core.backlog_bytes.load(std.sync.Ordering.Acquire)
         inflight: stats[2u64]
         retrans: stats[1u64]
         rtt_us: stats[3u64]
         cwnd: stats[4u64]
     })
+}
+
+/// Windows only: keeps the fullest send queue for the `[perf]` line, a few times per second.
+priv fn sample_send_queue(core: ClientCore) needs { Os } {
+    let now_us: u64 = Os.now_us()
+    if now_us - core.queue_sample_us.load(std.sync.Ordering.Acquire) < 250_000u64 { return }
+    core.queue_sample_us.store(now_us, std.sync.Ordering.Release)
+    if read_send_queue(core) is .Some(sample) { keep_peak(core, sample) }
 }
 
 priv fn keep_peak(core: ClientCore, sample: SendQueue) {
@@ -644,6 +672,7 @@ priv fn keep_peak(core: ClientCore, sample: SendQueue) {
                 } else {
                     // Retransmits are a running total, so the newest value counts.
                     let kept: SendQueue = SendQueue {
+                        delivered: sample.delivered
                         unsent: old.unsent
                         backlog: old.backlog
                         inflight: old.inflight

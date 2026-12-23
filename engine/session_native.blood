@@ -136,7 +136,7 @@ pub fn begin_send_report(
     hybrid: bool,
     rung: i64,
     scale_us: u64,
-) -> u64 {
+) -> u64 needs { Os } {
     if !telemetry_active(s) { return 0u64 }
     let bl = ClientLink.backlog(s.client)
     let token = s.video.next_send_token

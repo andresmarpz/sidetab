@@ -13,6 +13,8 @@ pub const BUCKET_DEPTH_WIFI: i64 = 128 * 1024
 pub const MAX_MESSAGE_WIFI: i64 = 128 * 1024
 pub const SETTLE_RESERVE: i64 = 32 * 1024
 pub const MIN_SETTLE_BYTES: i64 = 8 * 1024
+/// Queued bytes from which the link, not the encoder, sets the pace.
+pub const DRAIN_MIN_QUEUE_BYTES: i64 = 16 * 1024
 pub const INITIAL_EST_BYTES_PER_BLOCK: f64 = 6.0 * 1024.0
 pub const EST_ALPHA: f64 = 0.25
 
@@ -40,6 +42,16 @@ pub struct LinkMeterConfig {
 @derive(Copy)
 priv struct RttSample { us: i64, ms: f64 }
 
+/// One reading of the socket: `delivered` bytes have left, `queued` bytes still wait.
+@derive(Copy)
+pub struct QueueSample {
+    pub delivered: u64,
+    pub queued: i64
+}
+
+@derive(Copy)
+priv struct DrainPoint { us: i64, delivered: u64, full: bool }
+
 /// Estimates the link rate from send completions that waited behind app backlog, ping RTT
 /// and the goodput the stream actually delivered.
 pub struct LinkMeter {
@@ -55,6 +67,7 @@ pub struct LinkMeter {
     window_all_bytes: i64
     goodput_ring: Vec<i64>
     prev_done_us: Option<i64>
+    drain: Option<DrainPoint>
     last_sample_us: i64
     last_tick_us: i64
     last_bloat_us: Option<i64>
@@ -76,6 +89,7 @@ pub fn LinkMeter.new(config: LinkMeterConfig = LinkMeterConfig {}, now_us: i64 =
         window_all_bytes: 0,
         goodput_ring: Vec.with_capacity<i64>(if config.goodput_windows > 0 { config.goodput_windows.to_u64() } else { 0u64 }),
         prev_done_us: .None,
+        drain: .None,
         last_sample_us: now_us,
         last_tick_us: now_us,
         last_bloat_us: .None,
@@ -90,7 +104,8 @@ pub fn LinkMeter.goodput_bps(m: LinkMeter) -> f64 { m.goodput_bps }
 pub fn LinkMeter.cap_bps(m: LinkMeter) -> f64 { m.cap_bps }
 pub fn LinkMeter.config(m: LinkMeter) -> LinkMeterConfig { m.config.clone() }
 
-/// A send completed. `waited` is true when the message queued behind app backlog.
+/// A send completed. `waited` is true when the message queued behind app backlog. Its timing counts
+/// only without queue readings: `send` returns as soon as the kernel has a copy.
 pub fn LinkMeter.on_send_done(mut m: LinkMeter, bytes: i64, start_us: i64, done_us: i64, waited: bool) {
     let start: i64 = match m.prev_done_us {
         .None => start_us,
@@ -99,10 +114,30 @@ pub fn LinkMeter.on_send_done(mut m: LinkMeter, bytes: i64, start_us: i64, done_
     let busy: i64 = done_us - start
     m.prev_done_us = .Some(done_us)
     m.window_all_bytes += bytes
-    if waited {
+    if waited && m.drain is .None {
         m.window_bytes += bytes
         if busy > 0 { m.window_busy_us += busy }
     }
+}
+
+/// Takes a queue reading, or `.None` when the socket cannot be read. Between two readings that
+/// both show a queue, what left the PC is the rate of the link.
+pub fn LinkMeter.on_queue(mut m: LinkMeter, reading: Option<QueueSample>, now_us: i64) {
+    let sample: QueueSample = match reading {
+        .Some(value) => value,
+        .None => {
+            m.drain = .None
+            return
+        },
+    }
+    let full: bool = sample.queued >= DRAIN_MIN_QUEUE_BYTES
+    if m.drain is .Some(last) {
+        if last.full && full && sample.delivered >= last.delivered && now_us > last.us {
+            m.window_bytes += (sample.delivered - last.delivered).to_i64()
+            m.window_busy_us += now_us - last.us
+        }
+    }
+    m.drain = .Some(DrainPoint { us: now_us, delivered: sample.delivered, full })
 }
 
 pub fn LinkMeter.on_rtt(mut m: LinkMeter, ms: f64, now_us: i64) {

@@ -121,6 +121,14 @@ if [ ! -f "$binary" ]; then
   exit 1
 fi
 
+echo "==> Panel check"
+(cd "$root/tools/panel_check" && "$blood" build panel_check.main --release --target x86_64-pc-windows-msvc -o "$build/panel_check.exe")
+panel_check="$build/panel_check.exe"
+if [ ! -f "$panel_check" ]; then
+  echo "error: Blood build finished without $panel_check" >&2
+  exit 1
+fi
+
 echo "==> Visual C++ runtime"
 python3 "$root/scripts/fetch-vcredist.py" "$build"
 

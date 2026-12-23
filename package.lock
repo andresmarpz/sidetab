@@ -32,6 +32,17 @@ Lock {
       allow_callbacks: ["blood_ui_live_relayout_cb"]
     }
     LockedDep {
+      name: "ui.app"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:2572ee5969100acf29ee4a24bd989a011c6d9e0cdeb859ddb9fdc97a98418ad4"
+      path: "pkg/ui/app"
+      deps: ["ui", "ui.tokens"]
+      allow_ffi: true
+    }
+    LockedDep {
       name: "ui.authority"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -67,6 +78,7 @@ Lock {
       name: "ui.tokens"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
       commit: "2d107f137191b2c89b36998034017627a48fbf34"
       hash: "blake3:db5ea6549ef6ee23afd65321f0324c072e05348af920ddf2c9ce1329601d0f77"
       path: "pkg/ui/tokens"

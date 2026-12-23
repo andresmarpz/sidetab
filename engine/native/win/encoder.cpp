@@ -404,13 +404,28 @@ void process_job(Encoder *encoder, const Job &job) {
             }
             if (proceed) {
                 EncodeOutcome outcome;
-                if (!encoder->backend->encode(request, outcome, error)) {
+                uint64_t encode_start = st_now_us();
+                bool encoded = encoder->backend->encode(request, outcome, error);
+                uint64_t encode_elapsed = st_now_us() - encode_start;
+                uint64_t total_us = outcome.total_us != 0 ? outcome.total_us : encode_elapsed;
+                st_perf_record(ST_PERF_TOTAL, encoder->config.id, total_us);
+                if (!encoded) {
                     win_log("[encoder %u] encode error: %s", encoder->config.id, error.c_str());
                     post_dropped(encoder, job.pts_us);
-                } else if (!outcome.has_sample) {
-                    post_dropped(encoder, job.pts_us);
                 } else {
-                    post_sample(encoder, job.pts_us, outcome.sample, outcome.scale_us);
+                    st_perf_record(ST_PERF_VP, encoder->config.id, outcome.scale_us);
+                    if (outcome.has_wait_in) {
+                        st_perf_record(ST_PERF_WAIT_IN, encoder->config.id, outcome.wait_in_us);
+                    }
+                    uint64_t overhead = outcome.scale_us + outcome.wait_in_us;
+                    uint64_t mft_us = outcome.mft_us != 0 ? outcome.mft_us : (total_us > overhead ? total_us - overhead : 0);
+                    if (!outcome.has_sample) {
+                        st_perf_record(ST_PERF_MFT_NOOUT, encoder->config.id, mft_us);
+                        post_dropped(encoder, job.pts_us);
+                    } else {
+                        st_perf_record(ST_PERF_MFT, encoder->config.id, mft_us);
+                        post_sample(encoder, job.pts_us, outcome.sample, outcome.scale_us);
+                    }
                 }
             }
         }

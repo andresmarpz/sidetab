@@ -206,9 +206,66 @@ pub fn region_owned_into(
 ) {
     out.reset_like(matched)
     let blocks_x = matched.blocks_x
-    let bits = matched.blocks_x * matched.height
+    let height = matched.height
+    if blocks_x == 0u64 || height == 0u64 { return }
     let canvas_w_i = canvas_w.to_i64()
     let canvas_h_i = canvas_h.to_i64()
+    let video: [u8] = planner.video_owned_view()
+    let video_len = video.len()
+    if blocks_x <= 64u64 {
+        let words = matched.words
+        let nwords = words.len()
+        let row_mask = if blocks_x == 64u64 { ~0u64 } else { (1u64 << blocks_x) - 1u64 }
+        let y: u64 = 0u64
+        while y < height {
+            let start = y * blocks_x
+            let wi = start >> 6
+            let off = start & 63u64
+            let lo = words[wi] >> off
+            let hi = if off != 0u64 && wi + 1u64 < nwords {
+                words[wi + 1u64] << (64u64 - off)
+            } else {
+                0u64
+            }
+            let rest = (lo | hi) & row_mask
+            if rest != 0u64 {
+                let dest_block_base = (y / 64) * blocks_x
+                let source_row = y.to_i64() - dy
+                let source_valid = source_row >= 0 && source_row < canvas_h_i
+                let source_row_blocks = if source_valid { (source_row / 64) * blocks_x.to_i64() } else { 0i64 }
+                let row_base = y * blocks_x
+                let bits = rest
+                while bits != 0u64 {
+                    let column = std.u64.trailing_zeros(bits)
+                    let dest_block = dest_block_base + column
+                    if (dest_block >= video_len || video[dest_block] == 0u8) && source_valid {
+                        let first_x = column.to_i64() * 64 - dx
+                        let last_x = std.num.min((column + 1u64).to_i64() * 64, canvas_w_i) - 1 - dx
+                        if first_x >= 0 && last_x < canvas_w_i && first_x <= last_x {
+                            let first_col = first_x / 64
+                            let last_col = last_x / 64
+                            let blocked: bool = false
+                            let sc = first_col
+                            while sc <= last_col {
+                                let source_block = source_row_blocks + sc
+                                if source_block < 0i64 || source_block.to_u64() >= video_len
+                                    || video[source_block.to_u64()] != 0u8 {
+                                    blocked = true
+                                    break
+                                }
+                                sc += 1
+                            }
+                            if !blocked { out.set(row_base + column) }
+                        }
+                    }
+                    bits = bits & (bits - 1u64)
+                }
+            }
+            y += 1u64
+        }
+        return
+    }
+    let bits = blocks_x * height
     let wi: u64 = 0
     while wi < matched.words.len() {
         let word = matched.words[wi]
@@ -220,7 +277,7 @@ pub fn region_owned_into(
                 let y = segment / blocks_x
                 let column = segment % blocks_x
                 let dest_block = (y / 64) * blocks_x + column
-                if !planner.is_video_owned(dest_block.to_i64()) {
+                if dest_block >= video_len || video[dest_block] == 0u8 {
                     let source_row = y.to_i64() - dy
                     if source_row >= 0 && source_row < canvas_h_i {
                         let first_x = column.to_i64() * 64 - dx
@@ -232,7 +289,9 @@ pub fn region_owned_into(
                             let blocked: bool = false
                             let sc = first_col
                             while sc <= last_col {
-                                if planner.is_video_owned(source_row_blocks + sc) {
+                                let source_block = source_row_blocks + sc
+                                if source_block < 0i64 || source_block.to_u64() >= video_len
+                                    || video[source_block.to_u64()] != 0u8 {
                                     blocked = true
                                     break
                                 }

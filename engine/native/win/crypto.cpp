@@ -75,36 +75,6 @@ static bool export_public_xy(BCRYPT_KEY_HANDLE key, uint8_t x[32], uint8_t y[32]
     return true;
 }
 
-struct NcryptApi {
-    HMODULE module = NULL;
-    SECURITY_STATUS (WINAPI *open_provider)(NCRYPT_PROV_HANDLE *, LPCWSTR, DWORD) = NULL;
-    SECURITY_STATUS (WINAPI *import_key)(NCRYPT_PROV_HANDLE, NCRYPT_KEY_HANDLE, LPCWSTR,
-        NCryptBufferDesc *, NCRYPT_KEY_HANDLE *, PBYTE, DWORD, DWORD) = NULL;
-    SECURITY_STATUS (WINAPI *export_key)(NCRYPT_KEY_HANDLE, NCRYPT_KEY_HANDLE, LPCWSTR,
-        NCryptBufferDesc *, PBYTE, DWORD, DWORD *, DWORD) = NULL;
-    SECURITY_STATUS (WINAPI *free_object)(NCRYPT_HANDLE) = NULL;
-};
-
-static NcryptApi &ncrypt_api() {
-    static NcryptApi api;
-    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
-    InitOnceExecuteOnce(&once, [](PINIT_ONCE, PVOID, PVOID *) -> BOOL {
-        api.module = LoadLibraryW(L"ncrypt.dll");
-        if (api.module) {
-            api.open_provider = reinterpret_cast<decltype(api.open_provider)>(
-                GetProcAddress(api.module, "NCryptOpenStorageProvider"));
-            api.import_key = reinterpret_cast<decltype(api.import_key)>(
-                GetProcAddress(api.module, "NCryptImportKey"));
-            api.export_key = reinterpret_cast<decltype(api.export_key)>(
-                GetProcAddress(api.module, "NCryptExportKey"));
-            api.free_object = reinterpret_cast<decltype(api.free_object)>(
-                GetProcAddress(api.module, "NCryptFreeObject"));
-        }
-        return TRUE;
-    }, NULL, NULL);
-    return api;
-}
-
 // Imports a raw 32-byte scalar through PKCS#8; ECPrivateKey omits the optional public key, so
 // CNG derives the point from the private scalar.
 static bool public_from_pkcs8(const uint8_t scalar[32], uint8_t x[32], uint8_t y[32], LONG *why) {
@@ -138,18 +108,13 @@ static bool public_from_pkcs8(const uint8_t scalar[32], uint8_t x[32], uint8_t y
     NCRYPT_PROV_HANDLE provider = 0;
     NCRYPT_KEY_HANDLE key = 0;
     bool ok = false;
-    NcryptApi &ncrypt = ncrypt_api();
-    if (!ncrypt.module || !ncrypt.open_provider || !ncrypt.import_key || !ncrypt.export_key || !ncrypt.free_object) {
-        SecureZeroMemory(blob, sizeof(blob));
-        return false;
-    }
-    SECURITY_STATUS status = ncrypt.open_provider(&provider, L"Microsoft Software Key Storage Provider", 0);
+    SECURITY_STATUS status = NCryptOpenStorageProvider(&provider, L"Microsoft Software Key Storage Provider", 0);
     if (status == 0) {
-        status = ncrypt.import_key(provider, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NULL, &key, blob, (DWORD)sizeof(blob), 0);
+        status = NCryptImportKey(provider, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NULL, &key, blob, (DWORD)sizeof(blob), 0);
         if (status == 0) {
             uint8_t public_blob[128];
             DWORD needed = 0;
-            status = ncrypt.export_key(key, 0, BCRYPT_ECCPUBLIC_BLOB, NULL, public_blob, sizeof(public_blob), &needed, 0);
+            status = NCryptExportKey(key, 0, BCRYPT_ECCPUBLIC_BLOB, NULL, public_blob, sizeof(public_blob), &needed, 0);
             if (status == 0 && needed == 72) {
                 const BCRYPT_ECCKEY_BLOB *header = (const BCRYPT_ECCKEY_BLOB *)public_blob;
                 if (header->cbKey == 32 &&
@@ -166,8 +131,8 @@ static bool public_from_pkcs8(const uint8_t scalar[32], uint8_t x[32], uint8_t y
             }
             SecureZeroMemory(public_blob, sizeof(public_blob));
         }
-        if (key) ncrypt.free_object(key);
-        if (provider) ncrypt.free_object(provider);
+        if (key) NCryptFreeObject(key);
+        if (provider) NCryptFreeObject(provider);
     }
     if (!ok && why) *why = status;
     SecureZeroMemory(blob, sizeof(blob));
@@ -204,11 +169,6 @@ static bool public_from_legacy_blob(const uint8_t scalar[32], uint8_t x[32], uin
     return ok;
 }
 
-static thread_local bool g_public_valid = false;
-static thread_local uint8_t g_public_scalar[32];
-static thread_local uint8_t g_public_x[32];
-static thread_local uint8_t g_public_y[32];
-
 static bool public_from_scalar(const uint8_t scalar[32], uint8_t x[32], uint8_t y[32]) {
     bool all_zero = true;
     for (int i = 0; i < 32; i++) {
@@ -221,25 +181,13 @@ static bool public_from_scalar(const uint8_t scalar[32], uint8_t x[32], uint8_t 
         win_log("[crypto] P-256 private scalar is zero");
         return false;
     }
-    if (g_public_valid && memcmp(g_public_scalar, scalar, 32) == 0) {
-        memcpy(x, g_public_x, 32);
-        memcpy(y, g_public_y, 32);
-        return true;
-    }
     LONG why = 0;
-    bool ok = public_from_legacy_blob(scalar, x, y, BCRYPT_KEY_VALIDATION_REGENERATE, &why);
-    if (!ok) ok = public_from_pkcs8(scalar, x, y, &why);
-    if (!ok) ok = public_from_legacy_blob(scalar, x, y, BCRYPT_NO_KEY_VALIDATION, &why);
-    if (!ok) {
-        win_log("[crypto] could not derive P-256 public key from the private scalar (0x%08lX)",
-            (unsigned long)(uint32_t)why);
-        return false;
-    }
-    memcpy(g_public_scalar, scalar, 32);
-    memcpy(g_public_x, x, 32);
-    memcpy(g_public_y, y, 32);
-    g_public_valid = true;
-    return true;
+    if (public_from_pkcs8(scalar, x, y, &why)) return true;
+    if (public_from_legacy_blob(scalar, x, y, BCRYPT_KEY_VALIDATION_REGENERATE, &why)) return true;
+    if (public_from_legacy_blob(scalar, x, y, BCRYPT_NO_KEY_VALIDATION, &why)) return true;
+    win_log("[crypto] could not derive P-256 public key from the private scalar (0x%08lX)",
+        (unsigned long)(uint32_t)why);
+    return false;
 }
 
 int32_t st_p256_generate(uint8_t *private_key, size_t private_len, uint8_t *public_key, size_t public_len) {

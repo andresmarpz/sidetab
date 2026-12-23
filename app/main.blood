@@ -1,0 +1,816 @@
+namespace panel
+
+const SAMPLE_QR_URI: str = "sidetab://pair?v=1&id=0123456789abcdef0123456789abcdef&n=Ada%27s%20MacBook%20Pro&a=192.168.1.42&p=7878&t=AAECAwQFBgcICQoLDA0ODw";
+
+fn scene_standby(mut s: State) {
+    s.client = Option.None
+    s.stats = Option.None
+    s.display = Option.None
+    s.clear_presence()
+}
+
+fn scene_one_tablet(mut s: State, active: bool) {
+    s.tablets.clear()
+    s.tablets.push(PairedTablet {
+        id: "8a41d0"
+        name: "TCL TAB A1 Plus"
+        last_seen: Option.Some("2026-12-05T18:20:00Z")
+    })
+    if active { s.set_presence("8a41d0", Presence.Active) }
+}
+
+fn scene_pair_request(mut s: State, kind: PairKind, code: str, transport: Transport, adb_model: Option<str>, now_ns: u64) {
+    s.pair_request = Option.Some(PairRequest {
+        id: "8a41d0"
+        name: "TCL TAB A1 Plus"
+        code: code.clone()
+        transport
+        kind
+        adb_model: adb_model.clone()
+        expires_at: now_ns + 47_000_000_000u64
+    })
+}
+
+pub fn scene_state(name: str, now_ns: u64) -> State {
+    let s: State = State.sample()
+    if name == "welcome" {
+        s.onboarding = Option.Some(Step.Welcome)
+        s.onboarding_entered = true
+    } else if name == "get-app" {
+        s.onboarding = Option.Some(Step.GetApp)
+    } else if name == "connected-usb" {
+        let _ = s
+    } else if name == "connected-wifi" {
+        if s.client is Option.Some(c) {
+            let next = Client {
+                id: c.id.clone()
+                device: c.device.clone()
+                transport: Transport.Wifi
+                width_px: c.width_px
+                height_px: c.height_px
+                stream_width_px: c.stream_width_px
+                stream_height_px: c.stream_height_px
+                fps: c.fps
+            }
+            s.client = Option.Some(next)
+        }
+    } else if name == "stream-scaled" {
+        if s.client is Option.Some(c) {
+            let next = Client {
+                id: c.id.clone()
+                device: c.device.clone()
+                transport: c.transport
+                width_px: c.width_px
+                height_px: c.height_px
+                stream_width_px: 1920u32
+                stream_height_px: 1280u32
+                fps: c.fps
+            }
+            s.client = Option.Some(next)
+        }
+    } else if name == "waiting" {
+        scene_standby(mut s)
+        s.stats = Option.None
+        s.tablet = Tablet.NoDevice
+    } else if name == "engine-missing" {
+        scene_standby(mut s)
+        s.engine = EngineState.Missing
+        s.tablet = Tablet.NoDevice
+        s.permissions = Option.None
+    } else if name == "tablet-offline" {
+        scene_standby(mut s)
+        s.tablet = Tablet.Unauthorized
+    } else if name == "tablet-attached" {
+        scene_standby(mut s)
+        s.tablet = Tablet.Found { model: "TCL TAB A1 Plus", installed: true, installing: false }
+        s.apk = Option.Some("dist/sidetab.apk")
+    } else if name == "tablet-app-missing" {
+        scene_standby(mut s)
+        s.tablet = Tablet.Found { model: "TCL TAB A1 Plus", installed: false, installing: false }
+        s.apk = Option.Some("dist/sidetab.apk")
+    } else if name == "tablet-app-installing" {
+        scene_standby(mut s)
+        s.tablet = Tablet.Found { model: "TCL TAB A1 Plus", installed: false, installing: true }
+        s.apk = Option.Some("dist/sidetab.apk")
+    } else if name == "permissions" {
+        s.permissions = Option.Some(Permissions { screen_recording: false, accessibility: false })
+    } else if name == "engine-failed" {
+        scene_standby(mut s)
+        s.engine = EngineState.Failed("Engine stopped (exit 1): address already in use (port 7878)")
+    } else if name == "engine-cooling" {
+        scene_standby(mut s)
+        s.engine = EngineState.Cooling {
+            retry_in: 42u64
+            reason: Option.Some("Engine stopped (exit 1): address already in use (port 7878)")
+        }
+    } else if name == "engine-silent" {
+        s.pretend_engine_silent(now_ns)
+    } else if name == "error" {
+        scene_standby(mut s)
+        s.last_error = Option.Some("Engine stopped (exit 1): address already in use (port 7878)")
+    } else if name == "advanced" {
+        s.settings.advanced = true
+    } else if name == "pairing-request" {
+        scene_standby(mut s)
+        s.tablet = Tablet.NoDevice
+        scene_pair_request(mut s, PairKind.Code, "042 917", Transport.Wifi, Option.None, now_ns)
+    } else if name == "pairing-usb" {
+        scene_standby(mut s)
+        s.tablet = Tablet.Found { model: "TCL TAB A1 Plus", installed: true, installing: false }
+        scene_pair_request(mut s, PairKind.Usb, "", Transport.Usb, Option.Some("TCL TAB A1 Plus"), now_ns)
+    } else if name == "pairing-usb-no-device" {
+        scene_standby(mut s)
+        s.tablet = Tablet.NoDevice
+        scene_pair_request(mut s, PairKind.Usb, "", Transport.Usb, Option.None, now_ns)
+    } else if name == "pair-qr" {
+        scene_standby(mut s)
+        s.tablet = Tablet.NoDevice
+        let qr_try: Option<QrImage> = try {
+            Option.Some(QrImage.encode(SAMPLE_QR_URI.clone())?)
+        } catch {
+            sidetab.qr.EncodeError.TooLong => Option.None,
+        }
+        if qr_try is Option.Some(image) {
+            let addrs: Vec<str> = Vec.new<str>()
+            addrs.push("192.168.1.42")
+            s.pair_qr = PairQrState.Ready(PairQr {
+                uri: SAMPLE_QR_URI.clone()
+                addresses: addrs
+                port: 7878u16
+                expires_at: now_ns + 117_000_000_000u64
+                image
+            })
+        }
+    } else if name == "pair-qr-expired" {
+        scene_standby(mut s)
+        s.tablet = Tablet.NoDevice
+        s.pair_qr = PairQrState.Expired { reason: "timed out" }
+    } else if name == "pair-qr-error" {
+        scene_standby(mut s)
+        s.tablet = Tablet.NoDevice
+        s.pair_qr = PairQrState.Error("No local network address found. Connect to Wi-Fi or Ethernet and try again.")
+    } else if name == "paired-usb-toast" {
+        scene_one_tablet(mut s, true)
+        s.pair_note = Option.Some(("Paired with TCL TAB A1 Plus over USB", now_ns + 5_000_000_000u64))
+    } else if name == "tablets-list" {
+        s.tablets.clear()
+        s.tablets.push(PairedTablet {
+            id: "8a41d0"
+            name: "TCL TAB A1 Plus"
+            last_seen: Option.Some("2026-12-05T18:20:00Z")
+        })
+        s.tablets.push(PairedTablet {
+            id: "b7e210"
+            name: "Pixel Tablet"
+            last_seen: Option.Some("2026-11-28T09:12:00Z")
+        })
+        s.set_presence("8a41d0", Presence.Active)
+        s.set_presence("b7e210", Presence.Standby)
+    } else if name == "tablets-empty" {
+        s.tablets.clear()
+    } else if name == "tablet-forget" {
+        scene_one_tablet(mut s, true)
+        s.confirm_forget = Option.Some("8a41d0")
+    } else if name == "tablet-rename" {
+        scene_one_tablet(mut s, true)
+        s.begin_rename()
+    } else if name == "driver-missing" {
+        scene_standby(mut s)
+        s.tablet = Tablet.NoDevice
+        s.driver = Option.Some(Driver {
+            installed: false
+            url: Option.Some("https://github.com/VirtualDrivers/Virtual-Display-Driver/releases")
+        })
+    } else if name == "streaming" {
+        let _ = s
+    } else if name == "airdrop-wifi" {
+        if s.client is Option.Some(c) {
+            let next = Client {
+                id: c.id.clone()
+                device: c.device.clone()
+                transport: Transport.Wifi
+                width_px: c.width_px
+                height_px: c.height_px
+                stream_width_px: c.stream_width_px
+                stream_height_px: c.stream_height_px
+                fps: c.fps
+            }
+            s.client = Option.Some(next)
+        }
+        s.airdrop_everyone = true
+    } else if name == "install-signature-mismatch" {
+        scene_standby(mut s)
+        s.tablet = Tablet.Found { model: "TCL TAB A1 Plus", installed: false, installing: false }
+        s.last_error = Option.Some(SIGNATURE_MISMATCH_NOTE.clone())
+    } else if name == "login-item-enabled" {
+        s.login_item = Option.Some(LoginItemStatus.Enabled)
+    } else if name == "login-item-approval" {
+        s.login_item = Option.Some(LoginItemStatus.NeedsApproval)
+    } else if name == "login-item-hidden" {
+        s.login_item = Option.Some(LoginItemStatus.Unsupported)
+    }
+    s
+}
+
+
+/// Applies one UI message to the state; true when the message was consumed.
+pub fn apply_msg(mut s: State, move msg: UiMsg, now_ns: u64) -> bool {
+    let _ = now_ns
+    match move msg {
+        UiMsg.OpenSettings => { s.page = Page.Settings; true },
+        UiMsg.CloseSettings => { s.page = Page.Home; true },
+        UiMsg.Disconnect => { s.disconnect(); true },
+        UiMsg.ShowQr => {
+            if s.pair_qr is PairQrState.Idle { s.request_pair_qr() }
+            true
+        },
+        UiMsg.CloseQr => { s.close_pair_qr(); true },
+        UiMsg.PairAccept => { s.answer_pair(true); true },
+        UiMsg.PairReject => { s.answer_pair(false); true },
+        UiMsg.SetScale(index) => { s.set_scale(index); true },
+        UiMsg.SetFps(index) => { s.set_fps(index); true },
+        UiMsg.SetBitrate(index) => { s.set_bitrate(index); true },
+        UiMsg.ToggleMenuBar => false,
+        UiMsg.ToggleDockIcon => false,
+        UiMsg.SetLoginItem(enabled) => { s.set_login_item(enabled); true },
+        UiMsg.OpenLoginSettings => { s.open_login_settings(); true },
+        UiMsg.BeginRename => { s.begin_rename(); true },
+        UiMsg.CancelRename => { s.cancel_rename(); true },
+        UiMsg.SaveRename => { s.commit_rename(); true },
+        UiMsg.RenameChange(change) => {
+            let _ = s.rename_edit.apply_change(change)
+            true
+        },
+        UiMsg.ToggleDynamicResolution => { s.toggle_dynamic_resolution(); true },
+        UiMsg.ToggleRegions => { s.toggle_regions(); true },
+        UiMsg.ToggleFrontBuffer => { s.toggle_front_buffer(); true },
+        UiMsg.ToggleHighRefresh => { s.toggle_high_refresh(); true },
+        UiMsg.InstallTabletApp => { s.install_tablet_app(); true },
+        UiMsg.OpenOnTablet => { s.open_on_tablet(); true },
+        UiMsg.GetDriver => false,
+        UiMsg.CopyError(_text) => false,
+        UiMsg.OpenUrl(_url) => false,
+        UiMsg.OpenPrivacy(_pane) => false,
+        UiMsg.ToggleTabletMenu(id) => { toggle_tablet_menu(mut s, id); true },
+        UiMsg.CloseTabletMenu => {
+            let had = s.tablet_menu is Option.Some(_)
+            s.tablet_menu = Option.None
+            had
+        },
+        UiMsg.AskForget(id) => {
+            s.tablet_menu = Option.None
+            s.ask_to_forget(id)
+            true
+        },
+        UiMsg.CancelForget => {
+            let had = s.confirm_forget is Option.Some(_)
+            s.cancel_forget()
+            had
+        },
+        UiMsg.Forget(id) => { s.forget(id); true },
+        UiMsg.OnboardingNext(step) => { s.step_onboarding(step); true },
+        UiMsg.OnboardingFinish => { s.finish_onboarding(); true },
+        UiMsg.OnboardingSetVia(index) => { s.set_connect_via(ConnectVia.from_index(index)); true },
+        UiMsg.OnboardingNewCode => { s.request_onboarding_qr(); true },
+        UiMsg.OnboardingOpenPrivacy(_pane) => false,
+        UiMsg.OnboardingGetDriver(_url) => false,
+        UiMsg.TrayFps(index) => { s.set_fps(index); true },
+        UiMsg.TrayPair => { s.request_pair_qr(); true },
+        UiMsg.TrayOpen => false,
+        UiMsg.TraySettings => { s.page = Page.Settings; true },
+        UiMsg.TrayQuit => false,
+        UiMsg.TrayDisconnect => { s.disconnect(); true },
+        UiMsg.TrayEscape => false,
+        UiMsg.TrayFocus(_focused) => false,
+        UiMsg.TrayEvents => false,
+        UiMsg.AppPoll => false,
+        UiMsg.QuitApp => false,
+        UiMsg.Noop => false,
+    }
+}
+
+
+fn qr_pixels_nearest(image: QrImage, target: u64) -> Vec<u8> {
+    let src: u64 = image.texel_side().to_u64()
+    let out: Vec<u8> = Vec.filled(target * target * 4u64, 255u8)
+    for y in 0..target {
+        let sy = ((y * 2u64 + 1u64) * src) / (target * 2u64)
+        for x in 0..target {
+            let sx = ((x * 2u64 + 1u64) * src) / (target * 2u64)
+            let at = (sy * src + sx) * 4u64
+            let r = image.pixels[at]
+            let g = image.pixels[at + 1u64]
+            let b = image.pixels[at + 2u64]
+            let a = image.pixels[at + 3u64]
+            let dst = (y * target + x) * 4u64
+            out[dst] = r
+            out[dst + 1u64] = g
+            out[dst + 2u64] = b
+            out[dst + 3u64] = a
+        }
+    }
+    out
+}
+
+pub fn upload_snapshot_qr(s: State, mut sh: ui.Window) -> ui.ImageId needs { ui.WindowHost } {
+    if s.pair_qr is PairQrState.Ready(qr) {
+        let px = qr_pixels_nearest(qr.image, 400u64)
+        return sh.upload_image(px.view_of(), 400u64, 400u64)
+    }
+    if s.onboarding_qr is PairQrState.Ready(qr) {
+        let px = qr_pixels_nearest(qr.image, 288u64)
+        return sh.upload_image(px.view_of(), 288u64, 288u64)
+    }
+    if s.onboarding is Option.Some(Step.GetApp) {
+        let encoded: Option<QrImage> = try {
+            Option.Some(QrImage.encode(TABLET_APP_URL.clone())?)
+        } catch {
+            sidetab.qr.EncodeError.TooLong => Option.None,
+        }
+        if encoded is Option.Some(image) {
+            let px = qr_pixels_nearest(image, 288u64)
+            return sh.upload_image(px.view_of(), 288u64, 288u64)
+        }
+    }
+    ui.ImageId.none()
+}
+
+@derive(Copy, Eq)
+pub enum WinId {
+    Main,
+    Popover,
+}
+
+pub const WIN_MAIN: WinId = WinId.Main
+pub const WIN_POPOVER: WinId = WinId.Popover
+
+/// The desktop app's shared state while the main window and tray popover are open.
+pub struct AppRuntime {
+    pub app: AppState
+    pub tray: TrayRuntime
+    pub ready: bool = false
+    pub tray_events_pending: bool = false
+    pub pending_focus: bool = false
+    pub pending_open_url: Option<str> = Option.None
+    pub pending_open_privacy: Option<str> = Option.None
+    pub pending_copy: Option<str> = Option.None
+    pub pending_minimize: bool = false
+    pub pending_quit: bool = false
+    pub next_poll_ns: u64 = 0u64
+    pub last_qr_kind: u8 = 0u8
+    pub last_qr_sig: u64 = 0u64
+    pub popover_prepared: bool = false
+}
+
+pub fn AppRuntime.new(move state: State, dark: bool, now_ns: u64) -> AppRuntime {
+    AppRuntime { app: AppState.new(move state, dark, now_ns), tray: TrayRuntime.new() }
+}
+
+@derive(Copy)
+struct QrTarget {
+    kind: u8 = 0u8
+    size: u64 = 0u64
+    sig: u64 = 0u64
+}
+
+fn qr_sig(uri: str, expires_at: u64) -> u64 {
+    let h: u64 = expires_at + uri.len * 1315423911u64
+    for i in 0..uri.len() {
+        h = h + uri.byte(i).to_u64() * 31u64
+    }
+    h
+}
+
+fn qr_target(s: State) -> QrTarget {
+    if s.pair_qr is PairQrState.Ready(qr) {
+        return QrTarget { kind: 1u8, size: 400u64, sig: qr_sig(qr.uri, qr.expires_at) }
+    }
+    if s.onboarding_qr is PairQrState.Ready(qr) {
+        return QrTarget { kind: 2u8, size: 288u64, sig: qr_sig(qr.uri, qr.expires_at) }
+    }
+    if s.onboarding is Option.Some(Step.GetApp) {
+        return QrTarget { kind: 3u8, size: 288u64, sig: 0u64 }
+    }
+    QrTarget {}
+}
+
+fn refresh_qr(mut r: ui.app.Runner<WinId, UiMsg>, mut rt: AppRuntime) -> bool needs { ui.WindowHost } {
+    let target: QrTarget = qr_target(rt.app.state)
+    if target.kind == rt.last_qr_kind && target.sig == rt.last_qr_sig {
+        return false
+    }
+    let px: Vec<u8> = Vec.new<u8>()
+    let has_px: bool = false
+    if target.kind == 1u8 && rt.app.state.pair_qr is PairQrState.Ready(qr) {
+        px = qr_pixels_nearest(qr.image, target.size)
+        has_px = true
+    } else if target.kind == 2u8 && rt.app.state.onboarding_qr is PairQrState.Ready(qr) {
+        px = qr_pixels_nearest(qr.image, target.size)
+        has_px = true
+    } else if target.kind == 3u8 {
+        let encoded: Option<QrImage> = try {
+            Option.Some(QrImage.encode(TABLET_APP_URL.clone())?)
+        } catch {
+            sidetab.qr.EncodeError.TooLong => Option.None,
+        }
+        if encoded is Option.Some(image) {
+            px = qr_pixels_nearest(image, target.size)
+            has_px = true
+        }
+    }
+    let old_id: ui.ImageId = rt.app.qr_image
+    let new_id: ui.ImageId = ui.ImageId.none()
+    if target.kind == 0u8 || !has_px {
+        let _ = r.with_window(WIN_MAIN, |mut sh| { sh.release_image(old_id) })
+        new_id = ui.ImageId.none()
+    } else {
+        let _ = r.with_window(WIN_MAIN, |mut sh| {
+            new_id = sh.replace_image(old_id, px.view_of(), target.size, target.size)
+        })
+    }
+    rt.app.qr_image = new_id
+    rt.last_qr_kind = target.kind
+    rt.last_qr_sig = target.sig
+    true
+}
+
+fn next_poll_deadline(s: State, now_ns: u64) -> u64 {
+    match s.liveness_wake(now_ns) {
+        Option.Some(wait) => now_ns + if wait < 1_000_000u64 { 1_000_000u64 } else { wait },
+        Option.None => 0u64,
+    }
+}
+
+/// Applies one UI message and queues host side effects for the turn's end.
+pub fn app_update(mut rt: AppRuntime, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) {
+    let now: u64 = std.perf.now_ns()
+    rt.app.now_ns = now
+    match move msg {
+        UiMsg.AppPoll => (),
+        UiMsg.TrayEvents => { rt.tray_events_pending = true },
+        UiMsg.TrayEscape => {
+            if rt.tray.shown { rt.tray.close_state(now) }
+        },
+        UiMsg.TrayFocus(focused) => {
+            if !focused && rt.tray.shown { rt.tray.close_state(now) }
+        },
+        UiMsg.TrayOpen => {
+            rt.tray.close_state(now)
+            rt.pending_focus = true
+        },
+        UiMsg.TrayPair => {
+            rt.tray.close_state(now)
+            rt.pending_focus = true
+            let _ = apply_msg(mut rt.app.state, UiMsg.TrayPair, now)
+        },
+        UiMsg.TraySettings => {
+            rt.tray.close_state(now)
+            rt.pending_focus = true
+            let _ = apply_msg(mut rt.app.state, UiMsg.TraySettings, now)
+        },
+        UiMsg.TrayQuit => cmds.quit(),
+        UiMsg.QuitApp => cmds.quit(),
+        UiMsg.ToggleMenuBar => {
+            let want: bool = !rt.tray.visible
+            tray_set_visible_state(mut rt.tray, want, now)
+            rt.app.state.menu_bar = want
+        },
+        UiMsg.Noop => (),
+        UiMsg.ToggleDockIcon => (),
+        UiMsg.OpenUrl(url) => { rt.pending_open_url = Option.Some(url) },
+        UiMsg.OpenPrivacy(pane) => { rt.pending_open_privacy = Option.Some(pane) },
+        UiMsg.OnboardingOpenPrivacy(pane) => { rt.pending_open_privacy = Option.Some(pane) },
+        UiMsg.OnboardingGetDriver(url) => { rt.pending_open_url = Option.Some(url) },
+        UiMsg.CopyError(text) => { rt.pending_copy = Option.Some(text) },
+        UiMsg.OpenLoginSettings => { let _ = apply_msg(mut rt.app.state, UiMsg.OpenLoginSettings, now) },
+        UiMsg.SetLoginItem(enabled) => { let _ = apply_msg(mut rt.app.state, UiMsg.SetLoginItem(enabled), now) },
+        UiMsg.GetDriver => { rt.pending_open_url = Option.Some(DRIVER_URL) },
+        other => { let _ = apply_msg(mut rt.app.state, move other, now) },
+    }
+}
+
+/// The main window and its hidden tray popover.
+pub fn app_shell(rt: AppRuntime, mut sh: ui.app.Shell<WinId, UiMsg>) {
+    let theme: ui.tokens.Theme = if rt.app.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    let main_spec = ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(520.0, 720.0)
+            min: Option.Some(ui.app.Size.new(480.0, 600.0))
+            close: .Close
+            visible: true
+        }
+        theme
+        capacity: 2048u64
+    }
+    sh.window_with(WIN_MAIN, "Sidetab", main_spec)
+    sh.on_close(UiMsg.QuitApp)
+    if rt.ready {
+        let origin: Option<ui.app.Point> = if rt.tray.has_origin {
+            Option.Some(ui.app.Point.new(rt.tray.origin_x, rt.tray.origin_y))
+        } else {
+            Option.None
+        }
+        let pop_spec = ui.app.WindowSpec {
+            kind: .FloatingPanel {
+                size: ui.app.Size.new(POPOVER_WIDTH, popover_height(rt.app.state))
+                origin
+                focus: ui.PanelFocus.NonActivating
+                close: .Hide
+                visible: rt.tray.visible && rt.tray.shown
+            }
+            theme
+            capacity: 512u64
+        }
+        sh.window_with(WIN_POPOVER, "Sidetab", pop_spec)
+        sh.on_close(UiMsg.TrayEscape)
+        sh.on_change(|info: ui.WindowInfo| -> UiMsg { UiMsg.TrayFocus(info.focused) })
+    }
+    if rt.tray.wake_fd >= 0i32 {
+        sh.fd(rt.tray.wake_fd, UiMsg.TrayEvents)
+    } else {
+        sh.every("tray-poll", std.time.millis(60), UiMsg.TrayEvents)
+    }
+    if rt.next_poll_ns > 0u64 {
+        sh.at("poll", rt.next_poll_ns, UiMsg.AppPoll)
+    }
+}
+
+pub fn app_draw(id: WinId, rt: AppRuntime, mut v: ui.View<UiMsg>) {
+    match id {
+        WinId.Main => draw_app(rt.app, mut v),
+        WinId.Popover => {
+            let entrance: bool = rt.tray.shown && !rt.tray.settled
+            draw_tray(rt.app, entrance, mut v)
+        },
+    }
+}
+
+fn drain_tray_events(mut rt: AppRuntime, now_ns: u64) -> bool needs { Panel } {
+    let changed: bool = false
+    loop {
+        let ev = Event { kind: 0u32, value: 0u32 }
+        if Panel.next_event(mut ev) == 0i32 {
+            break
+        }
+        if ev.kind == EVENT_WAKE {
+            changed = true
+        } else if ev.kind == EVENT_CLICK {
+            let was_shown: bool = rt.tray.shown
+            let had_origin: bool = rt.tray.has_origin
+            let ox: f32 = rt.tray.origin_x
+            let oy: f32 = rt.tray.origin_y
+            tray_activate(mut rt.tray, rt.app.state, now_ns)
+            if rt.tray.shown != was_shown || rt.tray.has_origin != had_origin || rt.tray.origin_x != ox || rt.tray.origin_y != oy {
+                changed = true
+            }
+        } else if ev.kind == EVENT_MENU {
+            if ev.value == 0u32 {
+                rt.app.state.disconnect()
+                changed = true
+            } else if ev.value == 1u32 {
+                rt.app.state.request_pair_qr()
+                rt.pending_focus = true
+                changed = true
+            } else if ev.value == 3u32 {
+                rt.pending_focus = true
+            } else if ev.value == 4u32 {
+                rt.app.state.page = Page.Settings
+                rt.pending_focus = true
+                changed = true
+            } else if ev.value == 5u32 {
+                rt.pending_quit = true
+            }
+        }
+    }
+    changed
+}
+
+fn after_turn(mut r: ui.app.Runner<WinId, UiMsg>, mut rt: AppRuntime) needs { ui.WindowHost, Panel, std.sys.Fs, std.sys.Process } {
+    let now: u64 = std.perf.now_ns()
+    rt.app.now_ns = now
+    let dirty: bool = false
+    if rt.app.state.poll(now) {
+        dirty = true
+    }
+    if !rt.ready {
+        rt.ready = true
+        tray_install(mut rt.tray, rt.app.state)
+        let _ = Panel.set_max_size(600.0, 960.0)
+        Panel.setup_app_menu()
+        let _ = r.with_window(WIN_MAIN, |mut sh| { let _ = install_font_features(mut sh) })
+        if rt.pending_minimize {
+            Panel.minimize_app()
+            rt.pending_minimize = false
+        }
+        dirty = true
+    }
+    if !rt.popover_prepared {
+        let ok = r.with_window(WIN_POPOVER, |mut sh| { let _ = install_font_features(mut sh) })
+        if ok && Panel.fix_popover() != 0i32 {
+            rt.popover_prepared = true
+            let _ = r.invalidate(WIN_POPOVER)
+        }
+    }
+    let dark_now: bool = Panel.system_dark() != 0i32
+    if dark_now != rt.app.dark {
+        rt.app.dark = dark_now
+        dirty = true
+    }
+    if rt.tray_events_pending {
+        rt.tray_events_pending = false
+        if drain_tray_events(mut rt, now) {
+            dirty = true
+        }
+    }
+    let url_opt: Option<str> = rt.pending_open_url.clone()
+    rt.pending_open_url = Option.None
+    if url_opt is Option.Some(url) {
+        open_url(url)
+    }
+    let privacy_opt: Option<str> = rt.pending_open_privacy.clone()
+    rt.pending_open_privacy = Option.None
+    if privacy_opt is Option.Some(pane) {
+        open_privacy_pane(pane)
+    }
+    let copy_opt: Option<str> = rt.pending_copy.clone()
+    rt.pending_copy = Option.None
+    if copy_opt is Option.Some(text) {
+        let host: u64 = r.window_handle(WIN_MAIN)
+        if host != 0u64 {
+            let _ = ui.engine.host_clipboard_write(host, text)
+        }
+    }
+    if rt.pending_focus {
+        rt.pending_focus = false
+        Panel.focus_app()
+    }
+    if refresh_qr(mut r, mut rt) {
+        dirty = true
+    }
+    if rt.app.state.attention {
+        rt.app.state.attention = false
+        Panel.focus_app()
+    }
+    if rt.tray.settle(now) {
+        dirty = true
+    }
+    tray_sync(mut rt.tray, rt.app.state)
+    rt.next_poll_ns = next_poll_deadline(rt.app.state, now)
+    if dirty {
+        r.invalidate_all()
+    }
+    if rt.tray.shown && !rt.tray.settled {
+        r.wake_now()
+    }
+    if rt.pending_quit {
+        r.request_quit()
+    }
+}
+
+fn run_real_app(move state: State, minimize_start: bool, fake_source: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, Panel, WakerHost, LoginItem } {
+    Panel.set_app_id()
+    let now: u64 = std.perf.now_ns()
+    let dark: bool = Panel.system_dark() != 0i32
+    let rt = AppRuntime.new(move state, dark, now)
+    rt.app.motion = true
+    rt.pending_minimize = minimize_start
+    rt.next_poll_ns = now + 1_000_000u64
+    let r = ui.app.Runner.open<WinId, UiMsg>()
+    defer r.close()
+    r.set_quit_policy(ui.app.QuitPolicy.Explicit)
+    let fonts = ui.app.FontSet.new()
+    fonts.add(FACE_UI, font_file_path("Inter-Regular.ttf"), 0u8)
+    fonts.add(FACE_UI_MEDIUM, font_file_path("Inter-Medium.ttf"), 0u8)
+    fonts.add(FACE_UI_SEMIBOLD, font_file_path("Inter-SemiBold.ttf"), 0u8)
+    fonts.add(FACE_UI_MEDIUM_TNUM, font_file_path("Inter-Medium.ttf"), 0u8)
+    fonts.add(FACE_UI_SEMIBOLD_TNUM, font_file_path("Inter-SemiBold.ttf"), 0u8)
+    fonts.add(FACE_UI_TNUM, font_file_path("Inter-Regular.ttf"), 0u8)
+    r.set_fonts(move fonts)
+    r.sh.clear()
+    app_shell(rt, mut r.sh)
+    r.reconcile_windows()
+    if !r.is_open(WIN_MAIN) {
+        return 2u8
+    }
+    Panel.set_app_id()
+    let main_host: u64 = r.window_handle(WIN_MAIN)
+    if fake_source {
+        let extra: Vec<str> = Vec.with_capacity<str>(2u64)
+        extra.push("--fake-source")
+        extra.push("--no-bonjour")
+        rt.app.state.setup_with_engine(Waker.window(main_host), Option.None, Option.None, extra.view_of())
+    } else {
+        rt.app.state.setup(Waker.window(main_host))
+    }
+    let workers_opt: Option<Workers> = rt.app.state.take_workers()
+    match move workers_opt {
+        Option.None => {
+            std.sys.Stdio.eprintln("panel: could not start background workers")
+            return 2u8
+        },
+        Option.Some(workers) => {
+            scope {
+                let task: std.tasks.Task<(), std.tasks.NoError> = fork { workers.run() }
+                while r.next(mut rt, app_shell, app_draw, app_update) {
+                    after_turn(mut r, mut rt)
+                }
+                let _ = rt.app.state.shutdown()
+                std.tasks.Task.join_ok<()>(move task)
+            }
+            Workers.release(move workers)
+        },
+    }
+    0u8
+}
+
+/// Whether this launch came from the login item, which starts the window minimized.
+pub fn launched_at_login(args: [str]) -> bool {
+    for arg in args {
+        if arg == "--login" {
+            return true
+        }
+    }
+    false
+}
+
+/// Render one headless scene to a PNG: `--snap OUT.png --scene NAME --theme light|dark`,
+/// or run the desktop app with no snapshot flag.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        let out: str = ""
+        let mode_theme: str = "light"
+        let mode_scene: str = ""
+        let bench_mode: str = ""
+        let bench_duration: u64 = 30u64
+        let fake_source: bool = false
+        let snapshot: bool = false
+        let mut_i: u64 = 0u64
+        while mut_i < args.len() {
+            if args[mut_i] == "--bench" {
+                if mut_i + 1u64 < args.len() {
+                    bench_mode = args[mut_i + 1u64].clone()
+                    mut_i += 2u64
+                } else {
+                    mut_i += 1u64
+                }
+            } else if args[mut_i] == "--duration" && mut_i + 1u64 < args.len() {
+                bench_duration = std.num.parse_u64(args[mut_i + 1u64]) ?? bench_duration
+                mut_i += 2u64
+            } else if args[mut_i] == "--snap" {
+                snapshot = true
+                if mut_i + 1u64 < args.len() {
+                    out = args[mut_i + 1u64].clone()
+                    mut_i += 2u64
+                } else {
+                    mut_i += 1u64
+                }
+            } else if args[mut_i] == "--theme" && mut_i + 1u64 < args.len() {
+                mode_theme = args[mut_i + 1u64].clone()
+                mut_i += 2u64
+            } else if args[mut_i] == "--scene" && mut_i + 1u64 < args.len() {
+                mode_scene = args[mut_i + 1u64].clone()
+                mut_i += 2u64
+            } else if args[mut_i] == "--fake-source" {
+                fake_source = true
+                mut_i += 1u64
+            } else {
+                mut_i += 1u64
+            }
+        }
+        if !bench_mode.is_empty() {
+            return provide { Panel, ui.WindowHost, std.tasks.PoolTasks } {
+                bench_main(bench_mode, mode_scene, mode_theme, bench_duration)
+            }
+        }
+        if !snapshot {
+            return provide { Panel, ui.WindowHost, std.sys.Env.Snapshot, std.tasks.PoolTasks, WakerHost.Live, LoginItem.Live } {
+                let state: State = State.new()
+                let minimize: bool = launched_at_login(args.view_of())
+                run_real_app(move state, minimize, fake_source)
+            }
+        }
+        return provide { Panel, ui.WindowHost, std.tasks.PoolTasks } {
+        let dark = mode_theme == "dark"
+        let now_ns: u64 = std.perf.now_ns()
+        if mode_scene == "popover" || mode_scene == "popover-idle" {
+            return snapshot_popover(out, dark, mode_scene == "popover-idle")
+        }
+        let state: State = scene_state(mode_scene, now_ns)
+        let tok_theme: ui.tokens.Theme = if dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+        let sh = ui.Window.open(520.0, 720.0, "Sidetab", tok_theme, ui.SurfaceMode.Headless { scale: .Retina2x })
+        if !sh.is_open() { return 2u8 }
+        defer sh.close()
+        let _ = install_fonts(mut sh)
+        let w = ui.Scene.open<UiMsg>(2048, 520.0, 720.0)
+        w.prefer(.Instant)
+        let qr_id = upload_snapshot_qr(state, mut sh)
+        let app = AppState.new(move state, dark, now_ns)
+        app.qr_image = qr_id
+        let k = w.step_host_with(app, mut sh, |s: AppState, mut v: ui.View<UiMsg>| { draw_app(s, mut v) })
+        let _ = sh.present_offscreen(mut w, k, true)
+        if out.is_empty() { return 0u8 }
+        if sh.screenshot(out) { 0u8 } else { 3u8 }
+        }
+    }
+}

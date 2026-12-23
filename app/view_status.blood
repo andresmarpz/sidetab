@@ -1,0 +1,534 @@
+/// The connection hero, its notices, the driver hero and the permissions warning.
+namespace panel
+
+pub const DRIVER_URL: str = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases";
+pub const HERO_ART: f32 = 148.0;
+pub const SCREEN_RECORDING_PANE: str = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+pub const ACCESSIBILITY_PANE: str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+
+pub fn live_client(s: State) -> bool {
+    s.client is Option.Some(_) && (s.engine is EngineState.Ready || s.engine is EngineState.Starting)
+}
+
+pub fn engine_failed(s: State) -> bool {
+    s.engine is EngineState.Failed(_) || s.engine is EngineState.Cooling { .. }
+}
+
+pub fn failure_reason(s: State) -> Option<str> {
+    match s.engine {
+        EngineState.Failed(reason) => Option.Some(reason.clone()),
+        EngineState.Cooling { retry_in: _, reason } => match reason {
+            Option.Some(r) => Option.Some(r.clone()),
+            Option.None => match s.last_error {
+                Option.Some(e) => Option.Some(e.clone()),
+                Option.None => Option.None,
+            }
+        }
+        _ => Option.None,
+    }
+}
+
+pub fn connecting_name(s: State) -> Option<str> {
+    for tablet in s.tablets {
+        if s.presence(tablet.id) is Option.Some(Presence.Standby) {
+            return Option.Some(tablet.name.clone())
+        }
+    }
+    Option.None
+}
+
+pub fn device_name(reported: str) -> str {
+    if reported.contains("9445X") { return "TCL TAB A1 Plus".clone() }
+    reported.clone()
+}
+
+pub fn capitalize(text: str) -> str {
+    if text.is_empty() { return "".clone() }
+    if !text.is_char_boundary(1u64) { return text.clone() }
+    let first: str = text[0u64..1u64].clone()
+    let rest: str = text[1u64..].clone()
+    let out: str = std.text.ascii_upper_str(first)
+    out.push(rest)
+    out
+}
+
+pub fn side_of_mac(s: State) -> str {
+    match s.settings.position {
+        Position.Left => "left of this Mac".clone(),
+        _ => "right of this Mac".clone(),
+    }
+}
+
+pub fn streaming_name(s: State, client: Client) -> str {
+    let model = device_name(client.device)
+    let paired: Option<str> = match client.id {
+        Option.Some(id) => {
+            let found: Option<str> = Option.None
+            for tablet in s.tablets {
+                if tablet.id == id { found = Option.Some(tablet.name.clone()) }
+            }
+            found
+        }
+        Option.None => Option.None,
+    }
+    match paired {
+        Option.Some(name) => if name != model { name } else { model },
+        Option.None => model,
+    }
+}
+
+pub fn streaming_detail(s: State, client: Client) -> str {
+    let model = device_name(client.device)
+    let side = side_of_mac(s)
+    if streaming_name(s, client) == model {
+        capitalize(side)
+    } else {
+        "${model} · ${side}"
+    }
+}
+
+pub fn hero_title(s: State) -> str {
+    if live_client(s) {
+        if s.client is Option.Some(client) {
+            return streaming_name(s, client)
+        }
+    }
+    if engine_failed(s) { return "Display stopped".clone() }
+    if connecting_name(s) is Option.Some(name) { return name }
+    match s.engine {
+        EngineState.Starting => "Setting up Sidetab".clone(),
+        EngineState.Missing => "Sidetab engine is missing".clone(),
+        _ => "No tablet connected".clone(),
+    }
+}
+
+pub fn hero_detail(s: State) -> Option<str> {
+    if live_client(s) {
+        if s.client is Option.Some(client) {
+            return Option.Some(streaming_detail(s, client))
+        }
+    }
+    if connecting_name(s) is Option.Some(_) {
+        return Option.Some(capitalize(side_of_mac(s)))
+    }
+    if engine_failed(s) { return Option.None }
+    match s.engine {
+        EngineState.Starting => Option.Some("Waiting for the local display service.".clone()),
+        EngineState.Missing => {
+            if std.os.target() is .Windows {
+                Option.Some("Reinstall Sidetab.".clone())
+            } else {
+                Option.Some("Run scripts/build-mac.sh, then reopen Sidetab.".clone())
+            }
+        }
+        _ => Option.Some("Plug one in, or open Sidetab on the tablet.".clone()),
+    }
+}
+
+pub fn hero_screen(s: State) -> Screen {
+    if live_client(s) { Screen.Lit }
+    else if connecting_name(s) is Option.Some(_) { Screen.Connecting }
+    else { Screen.Off }
+}
+
+@derive(Copy)
+struct LabelInfo {
+    color: ui.Color
+    spinner: bool
+    warning: bool
+}
+
+fn status_label_row(mut v: ui.View<UiMsg>, s: State, t: Theme) {
+    let message: str = "".clone()
+    let info: LabelInfo = LabelInfo { color: t.c.text_muted, spinner: false, warning: false }
+    if live_client(s) {
+        let transport: str = match s.client {
+            Option.Some(client) => if client.transport is Transport.Wifi { "Wi-Fi" } else { "USB-C" },
+            Option.None => "USB-C",
+        }
+        message = "Streaming over ${transport}"
+        info = LabelInfo { color: t.c.text_muted, spinner: false, warning: false }
+    } else if engine_failed(s) {
+        message = "Couldn't start".clone()
+        info = LabelInfo { color: t.c.danger.fg, spinner: false, warning: true }
+    } else if connecting_name(s) is Option.Some(_) {
+        message = "Connecting…".clone()
+        info = LabelInfo { color: t.c.text_muted, spinner: true, warning: false }
+    } else if s.engine is EngineState.Starting {
+        message = "Starting…".clone()
+        info = LabelInfo { color: t.c.text_muted, spinner: true, warning: false }
+    } else if s.engine is EngineState.Missing {
+        message = "Engine missing".clone()
+        info = LabelInfo { color: t.c.warning.fg, spinner: false, warning: true }
+    } else {
+        message = "Ready".clone()
+        info = LabelInfo { color: t.c.text_muted, spinner: false, warning: false }
+    }
+    v.row("status-label-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+        if info.spinner {
+            ui.kit.spinner(mut v, "spinner", 14.0, info.color)
+        }
+        if info.warning {
+            app_icon(mut v, "warning-icon", "exclamationmark.triangle", 14.0, 14.0, 1u8, ui.IconTint.Color { color: info.color })
+            v.decorative()
+        }
+        let st = v.style(ui.Style {
+            pad: insets(0.0, 0.0, 0.0, 1.0)
+            ..t.ty.text_xsmall_medium.style(info.color)
+        })
+        v.text_box("status-label", message, .Hug, .Fixed { pt: 18.0 }, st)
+    })
+}
+
+fn hero_head(mut v: ui.View<UiMsg>, s: State, t: Theme, content_w: f32) {
+    v.row("status-head", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(20.0), gap: 24.0, align: .Center }, |mut v| {
+        tablet(mut v, "hero-art", t, HERO_ART, hero_screen(s), Model.Ipad)
+        let copy_w = if content_w > 212.0 { content_w - 212.0 } else { 0.0 }
+        v.col("hero-copy", ui.Box { w: .Fill, h: .Hug, min_w: 0.0, gap: 2.0 }, |mut v| {
+            status_label_row(mut v, s, t)
+            let title_ts = TypeStyle { size: 22.0, face: FACE_UI_MEDIUM, line: 28.0 }
+            text_block(mut v, "status-title", hero_title(s), title_ts, t.c.text_base, copy_w, .Left)
+            if hero_detail(s) is Option.Some(detail) {
+                text_block(mut v, "status-detail", detail, t.ty.body, t.c.text_muted, copy_w, .Left)
+            }
+        })
+    })
+}
+
+fn stat<Msg>(mut v: ui.View<Msg>, key: str, value: str, label: str, t: Theme) {
+    v.col(key, ui.Box { w: .Hug, h: .Hug, gap: 2.0 }, |mut v| {
+        let value_ts = TypeStyle { size: 14.0, face: FACE_UI_MEDIUM_TNUM, line: 18.0 }
+        txt(mut v, "value", value, value_ts, t.c.text_base, .Hug)
+        let label_ts = TypeStyle { size: 12.0, face: FACE_UI_TNUM, line: 18.0 }
+        let label_st = v.style(ui.Style {
+            pad: insets(0.0, 0.0, 0.0, 1.0)
+            ..label_ts.style(t.c.text_muted)
+        })
+        v.text_box("label", label, .Hug, .Fixed { pt: 18.0 }, label_st)
+    })
+}
+
+fn stat_num(x: f32) -> u32 {
+    std.f32.round(x).to_u32()
+}
+
+fn stats_row(mut v: ui.View<UiMsg>, s: State, t: Theme) {
+    if s.client is Option.None { return }
+    let client = match s.client { Option.Some(c) => c, Option.None => return }
+    let (width, height) = if client.stream_width_px > 0u32 && client.stream_height_px > 0u32 {
+        (client.stream_width_px, client.stream_height_px)
+    } else {
+        (client.width_px, client.height_px)
+    }
+    let resolution = if width > 0u32 { "${width} × ${height}" } else { "—".clone() }
+    let refresh = if client.fps > 0u32 { "${client.fps} Hz" } else { "Refresh".clone() }
+    let fps: str = match s.stats {
+        Option.Some(stats) => if stats.fps >= 2.0f32 { "${stat_num(stats.fps)} fps" } else if client.fps > 0u32 { "${client.fps} fps" } else { "— fps".clone() },
+        Option.None => if client.fps > 0u32 { "${client.fps} fps" } else { "— fps".clone() },
+    }
+    let mbps: str = match s.stats {
+        Option.Some(stats) => "${stat_num(stats.mbps)} Mbps",
+        Option.None => "— Mbps".clone(),
+    }
+    let latency: str = match s.stats {
+        Option.Some(stats) => "${std.text.fmt_f32_fixed_ties_even(stats.rtt_ms, 1u64)} ms",
+        Option.None => "— ms".clone(),
+    }
+    v.row("status-stats", ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: insets(20.0, 0.0, 20.0, 20.0)
+        gap: 28.0
+        align: .Center
+    }, |mut v| {
+        stat(mut v, "stat-resolution", resolution, refresh, t)
+        stat(mut v, "stat-fps", fps, mbps, t)
+        stat(mut v, "stat-latency", latency, "Latency".clone(), t)
+        v.spacer("grow", .Fill, .Fixed { pt: 0.0 })
+        button(mut v, "disconnect-button", "Disconnect", ButtonKind.Neutral, ButtonSize.Large, t, UiMsg.Disconnect)
+    })
+}
+
+fn action_row<Msg>(mut v: ui.View<Msg>, action: |mut ui.View<Msg>| -> ()) {
+    v.row("status-actions", ui.Box { w: .Fill, h: .Hug, pad: insets(20.0, 0.0, 20.0, 20.0), justify: .End }, |mut v| {
+        action(mut v)
+    })
+}
+
+fn hero_action(mut v: ui.View<UiMsg>, s: State, t: Theme, has: bool) {
+    if !has { return }
+    if s.client is Option.Some(_) {
+        button(mut v, "disconnect-button", "Disconnect", ButtonKind.Neutral, ButtonSize.Large, t, UiMsg.Disconnect)
+    } else if connecting_name(s) is Option.Some(_) {
+        button(mut v, "cancel-button", "Cancel", ButtonKind.Neutral, ButtonSize.Large, t, UiMsg.Disconnect)
+    } else if s.engine is EngineState.Ready {
+        button(mut v, "show-qr-button", "Show QR code", ButtonKind.Neutral, ButtonSize.Large, t, UiMsg.ShowQr)
+    }
+}
+
+fn needs_hero_action(s: State) -> bool {
+    if s.client is Option.Some(_) { return true }
+    if connecting_name(s) is Option.Some(_) { return true }
+    s.engine is EngineState.Ready
+}
+
+fn error_well_row(mut v: ui.View<UiMsg>, t: Theme, reason: str, well_w: f32) {
+    let text_w = if well_w > 0.0 { well_w - 28.0 - 8.0 - 24.0 } else { 0.0 }
+    v.row("status-error", ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: insets(14.0, 10.0, 14.0, 10.0)
+        gap: 8.0
+        align: .Center
+        style: v.style(ui.Style {
+            bg: .Some(t.c.bg_deep)
+            radius: t.radius.lg
+            border_w: 1.0
+            border: .Some(linear_alpha(t.c.border_muted, t.c.bg_deep))
+        })
+    }, |mut v| {
+        text_hug(mut v, "status-error-text", reason, t.ty.mono, t.c.text_muted, text_w, .Left)
+        icon_button(mut v, "status-copy", "Copy error", "doc.on.doc", 24.0, 6.0, 16.0, IconButtonKind.GhostMuted, t, UiMsg.CopyError(reason.clone()))
+    })
+}
+
+fn meta_row(mut v: ui.View<UiMsg>, s: State, t: Theme) {
+    let meta = match s.engine {
+        EngineState.Cooling { retry_in: retry, reason: _ } => "Retrying in ${retry} s",
+        _ => "Retrying…".clone(),
+    }
+    let shows_action = needs_hero_action(s)
+    v.row("status-meta", ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: insets(20.0, 0.0, 20.0, 20.0)
+        gap: 16.0
+        align: .Center
+        justify: .SpaceBetween
+    }, |mut v| {
+        let st = v.style(t.ty.ui.style(t.c.text_muted))
+        v.text_box("meta-label", meta, .Hug, .Fixed { pt: 20.0 }, st)
+        if shows_action {
+            hero_action(mut v, s, t, true)
+        }
+    })
+}
+
+fn airdrop_hint(mut v: ui.View<UiMsg>, s: State, t: Theme) {
+    v.row("airdrop-hint", ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: insets(20.0, 12.0, 20.0, 12.0)
+        gap: 8.0
+        align: .Center
+    }, |mut v| {
+        app_icon(mut v, "hint-icon", "info.circle", 14.0, 14.0, 1u8, ui.IconTint.Color { color: t.c.text_muted })
+        v.decorative()
+        let st = v.style(t.ty.ui.style(t.c.text_muted))
+        v.text_box("message", "Set AirDrop to Contacts Only to avoid stutter.", .Hug, .Fixed { pt: 20.0 }, st)
+    })
+}
+
+fn notice_kind(s: State) -> u32 {
+    if engine_failed(s) { return 0u32 }
+    if s.no_engine_response { return 1u32 }
+    if s.pair_note is Option.Some(_) { return 2u32 }
+    match s.tablet {
+        Tablet.Unauthorized | Tablet.Offline | Tablet.NoAdb => return 3u32,
+        Tablet.Found { installing: true, .. } => return 4u32,
+        Tablet.Found { installed: false, .. } => return 5u32,
+        _ => (),
+    }
+    if s.usb_notice is Option.Some(_) { return 6u32 }
+    if s.last_error is Option.Some(_) { return 7u32 }
+    0u32
+}
+
+fn draw_notice(mut v: ui.View<UiMsg>, key: str, kind: u32, s: State, t: Theme, width: f32, round_bottom: bool) {
+    let colors = match kind {
+        1u32 | 3u32 | 5u32 => t.c.warning,
+        2u32 => t.c.success,
+        4u32 => t.c.info,
+        7u32 => t.c.danger,
+        _ => t.c.warning,
+    }
+    let message: str = match kind {
+        1u32 => "No response from the engine — it may be restarting.".clone(),
+        2u32 => match s.pair_note { Option.Some(note) => note.0.clone(), Option.None => "".clone() },
+        3u32 => match s.tablet {
+            Tablet.Unauthorized => "USB debugging not authorized — accept the prompt on the tablet.".clone(),
+            Tablet.Offline => "Tablet offline — unplug the cable and plug it back in.".clone(),
+            Tablet.NoAdb => "adb not found — install the Android platform tools, or set ADB.".clone(),
+            Tablet.Found { installed: false, .. } if s.apk is Option.Some(_) => "Tablet app is not installed on this device.".clone(),
+            Tablet.Found { installed: false, .. } => "No tablet app bundled — build it with scripts/build-android.sh.".clone(),
+            _ => "".clone(),
+        },
+        4u32 => "Installing the tablet app…".clone(),
+        5u32 => if s.apk is Option.Some(_) { "Tablet app is not installed on this device.".clone() } else { "No tablet app bundled — build it with scripts/build-android.sh.".clone() },
+        6u32 => match s.usb_notice { Option.Some(u) => u.clone(), Option.None => "".clone() },
+        7u32 => match s.last_error { Option.Some(e) => e.clone(), Option.None => "".clone() },
+        _ => "".clone(),
+    }
+    let has_action = kind == 5u32 && s.apk is Option.Some(_)
+    let action_w = if has_action { 70.0 } else { 0.0 }
+    let text_w = if width - 32.0 - action_w > 0.0 { width - 32.0 - action_w - (if has_action { 12.0 } else { 0.0 }) } else { 0.0 }
+    let lines = wrap_lines(mut v, message, t.ty.small, text_w)
+    let n = lines.len()
+    let text_h = n.to_f32() * t.ty.small.line
+    let band_h = if has_action && text_h < 24.0 { 24.0 + 20.0 } else { text_h + 20.0 }
+    let radii = if round_bottom { ui.CornerRadii.new(0.0, 0.0, CARD_RADIUS, CARD_RADIUS) } else { ui.CornerRadii.zero() }
+    v.row(key, ui.Box {
+        w: .Fill
+        h: .Fixed { pt: band_h }
+        pad: insets(16.0, 10.0, 16.0, 10.0)
+        gap: 12.0
+        align: .Center
+        justify: .SpaceBetween
+        style: v.style(ui.Style { bg: .Some(colors.bg), radii: .Some(radii) })
+    }, |mut v| {
+        if n <= 1u64 {
+            let st = v.style(t.ty.small.style(colors.fg))
+            v.text_box("message", message, .Fill, .Fixed { pt: 12.0 }, st)
+        } else {
+            txt_wrap(mut v, "message", message, t.ty.small, colors.fg, text_w, .Left)
+        }
+        if has_action {
+            button(mut v, "notice-install", "Install", ButtonKind.Neutral, ButtonSize.Regular, t, UiMsg.InstallTabletApp)
+        }
+    })
+}
+
+fn permissions_card(mut v: ui.View<UiMsg>, s: State, t: Theme, content_w: f32) -> bool {
+    let p = match s.permissions {
+        Option.Some(p) => p,
+        Option.None => return false,
+    }
+    if !p.missing() { return false }
+    let missing: str = "".clone()
+    let pane: str = "".clone()
+    let verb: str = "".clone()
+    if !p.screen_recording && !p.accessibility {
+        missing = "Screen Recording and Accessibility"
+        pane = SCREEN_RECORDING_PANE
+        verb = "are"
+    } else if !p.screen_recording {
+        missing = "Screen Recording"
+        pane = SCREEN_RECORDING_PANE
+        verb = "is"
+    } else {
+        missing = "Accessibility"
+        pane = ACCESSIBILITY_PANE
+        verb = "is"
+    }
+    let detail = "${missing} ${verb} off, so the tablet can't show this Mac."
+    let btn_w = v.measure_text("Open Settings…", t.ty.ui_medium.font(.Left)) + 24.0
+    let copy_w = maxf(content_w - 28.0 - 16.0 - 24.0 - btn_w, 0.0)
+    let card_st = v.style(ui.Style {
+        border_w: 1.0
+        border: .Some(t.c.warning.border)
+        ..card_style(t)
+    })
+    v.col("permissions-card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }, |mut v| {
+        v.row("permissions-row", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(14.0), gap: 12.0, align: .Center }, |mut v| {
+            app_icon(mut v, "permissions-icon", "exclamationmark.triangle", 16.0, 16.0, 1u8, ui.IconTint.Color { color: t.c.warning.fg })
+            v.decorative()
+            v.col("permissions-copy", ui.Box { w: .Fill, h: .Hug, min_w: 0.0, gap: 2.0 }, |mut v| {
+                let lbl_st = v.style(t.ty.body_medium.style(t.c.text_base))
+                v.text_box("permissions-label", "Permissions needed", .Fill, .Fixed { pt: 21.0 }, lbl_st)
+                text_block(mut v, "permissions-detail", detail, t.ty.small, t.c.text_muted, copy_w, .Left)
+            })
+            button(mut v, "permissions-open", "Open Settings…", ButtonKind.Neutral, ButtonSize.Regular, t, UiMsg.OpenPrivacy(pane.clone()))
+        })
+    })
+    true
+}
+
+pub fn permissions_warning(mut v: ui.View<UiMsg>, s: State, t: Theme, content_w: f32) -> bool {
+    permissions_card(mut v, s, t, content_w)
+}
+
+pub fn status_card(mut v: ui.View<UiMsg>, s: State, t: Theme, content_w: f32) {
+    // Driver missing replaces the status card.
+    if s.driver is Option.Some(driver) && !driver.installed {
+        let url: str = match driver.url {
+            Option.Some(u) => u.clone(),
+            Option.None => DRIVER_URL.clone(),
+        }
+        let card_st = v.style(card_style(t))
+        v.col("driver-notice", ui.Box { w: .Fill, h: .Hug, gap: 20.0, pad: ui.Insets.all(20.0), style: card_st }, |mut v| {
+            v.row("driver-head", ui.Box { w: .Fill, h: .Hug, gap: 24.0, align: .Center }, |mut v| {
+                tablet(mut v, "driver-art", t, HERO_ART, Screen.Off, Model.Ipad)
+                v.col("driver-copy", ui.Box { w: .Fill, h: .Hug, min_w: 0.0, gap: 2.0 }, |mut v| {
+                    v.row("driver-label-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                        app_icon(mut v, "driver-warning", "exclamationmark.triangle", 14.0, 14.0, 1u8, ui.IconTint.Color { color: t.c.warning.fg })
+                        v.decorative()
+                        let lbl_st = v.style(t.ty.text_xsmall_medium.style(t.c.warning.fg))
+                        v.text_box("driver-label", "Display driver needed", .Hug, .Fixed { pt: 18.0 }, lbl_st)
+                    })
+                    let title_ts = TypeStyle { size: 22.0, face: FACE_UI_MEDIUM, line: 28.0 }
+                    text_block(mut v, "driver-title", "Can't add a display yet", title_ts, t.c.text_base, if content_w > 212.0 { content_w - 212.0 } else { 0.0 }, .Left)
+                })
+            })
+            v.row("driver-actions", ui.Box { w: .Fill, h: .Hug, justify: .End }, |mut v| {
+                button(mut v, "get-driver-button", "Get driver", ButtonKind.Neutral, ButtonSize.Large, t, UiMsg.OpenUrl(url))
+            })
+        })
+    } else {
+        let card_st = v.style(card_style(t))
+        v.col("status-card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }, |mut v| {
+            hero_head(mut v, s, t, content_w)
+            if engine_failed(s) {
+                if failure_reason(s) is Option.Some(reason) {
+                    let well_w = content_w - 40.0
+                    v.row("status-error-row", ui.Box { w: .Fill, h: .Hug, pad: insets(20.0, 0.0, 20.0, 0.0) }, |mut v| {
+                        error_well_row(mut v, t, reason, well_w)
+                    })
+                }
+                meta_row(mut v, s, t)
+            } else if live_client(s) {
+                stats_row(mut v, s, t)
+            } else if needs_hero_action(s) {
+                action_row(mut v, |mut v| { hero_action(mut v, s, t, true) })
+            }
+            let hint = live_client(s) && s.airdrop_everyone && match s.client {
+                Option.Some(client) => client.transport is Transport.Wifi,
+                Option.None => false,
+            }
+            if hint {
+                hairline(mut v, "hint-rule", t)
+                airdrop_hint(mut v, s, t)
+            }
+            let kind = notice_kind(s)
+            let bands: u64 = if kind != 0u64 { 1u64 } else { 0u64 }
+            let well = failure_reason(s)
+            let extra: Option<str> = match s.last_error {
+                Option.Some(error) => if (bands > 0u64 || well is Option.Some(_)) && !(well is Option.Some(w) && w == error) {
+                    Option.Some(error.clone())
+                } else { Option.None },
+                Option.None => Option.None,
+            }
+            let total = bands + (if extra is Option.Some(_) { 1u64 } else { 0u64 })
+            if kind != 0u64 {
+                hairline(mut v, "notice-rule", t)
+                draw_notice(mut v, if kind == 7u32 { "last-error" } else { "notice" }, kind, s, t, content_w, total == 1u64)
+            }
+            if extra is Option.Some(error) {
+                hairline(mut v, "extra-rule", t)
+                let key = if kind == 7u32 { "last-error-2" } else { "last-error" }
+                let danger = t.c.danger
+                let band_st = v.style(ui.Style { bg: .Some(danger.bg), radii: .Some(ui.CornerRadii.new(0.0, 0.0, CARD_RADIUS, CARD_RADIUS)) })
+                let bw = if content_w - 32.0 > 0.0 { content_w - 32.0 } else { 0.0 }
+                let lines = wrap_lines(mut v, error, t.ty.small, bw)
+                let bh = if lines.len() <= 1u64 { 32.0 } else { lines.len().to_f32() * 12.0 + 20.0 }
+                v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: bh }, pad: insets(16.0, 10.0, 16.0, 10.0), gap: 12.0, align: .Center, style: band_st }, |mut v| {
+                    if lines.len() <= 1u64 {
+                        let st = v.style(t.ty.small.style(danger.fg))
+                        v.text_box("message", error, .Fill, .Fixed { pt: 12.0 }, st)
+                    } else {
+                        txt_wrap(mut v, "message", error, t.ty.small, danger.fg, bw, .Left)
+                    }
+                })
+            }
+        })
+    }
+}

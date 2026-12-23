@@ -1,0 +1,306 @@
+namespace panel
+
+fn tray_root_id() -> ui.Id {
+    ui.key("tray-window").child("tray-popover")
+}
+
+fn tray_copy_id() -> ui.Id {
+    tray_root_id().child("tray-hero").child("copy")
+}
+
+fn tray_menu_id() -> ui.Id {
+    tray_root_id().child("tray-menu")
+}
+
+fn tray_fps_id() -> ui.Id {
+    tray_root_id().child("tray-fps-row").child("tray-fps")
+}
+
+fn tray_test_app(move state: State, dark: bool) -> TestApp {
+    TestApp { now: 0u64, dark, state }
+}
+
+fn tray_draw(app: TestApp, mut v: ui.View<UiMsg>) {
+    popover_view_with(mut v, app.state, app.dark, app.now, app.motion, app.entrance)
+}
+
+fn tray_step(mut w: ui.Scene<UiMsg>, app: TestApp) {
+    w.invalidate()
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tray_draw)
+}
+
+fn tray_scene(move state: State, dark: bool) -> ui.Scene<UiMsg> {
+    let w = ui.Scene.open<UiMsg>(2048u64, POPOVER_WIDTH, 420.0)
+    w.prefer(.Instant)
+    let app = tray_test_app(move state, dark)
+    tray_step(mut w, app)
+    w
+}
+
+fn tray_click(mut w: ui.Scene<UiMsg>, mut app: TestApp, id: ui.Id) {
+    let r = match w.rect_of(id) {
+        Option.Some(value) => value,
+        Option.None => { assert false; return }
+    }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    let mv: ui.Input = .Move { x, y }
+    let down: ui.Input = .Down { x, y }
+    let up: ui.Input = .Up { x, y }
+    w.input_with(mut app, mv, tray_draw, test_on)
+    w.input_with(mut app, down, tray_draw, test_on)
+    w.input_with(mut app, up, tray_draw, test_on)
+}
+
+fn tray_has(w: ui.Scene<UiMsg>, id: ui.Id) -> bool {
+    match w.slab.v.decl.find(id) {
+        Option.Some(_) => true,
+        Option.None => false,
+    }
+}
+
+fn tray_node(w: ui.Scene<UiMsg>, id: ui.Id) -> u64 {
+    match w.slab.v.decl.find(id) {
+        Option.Some(ix) => ix.to_u64(),
+        Option.None => { assert false; 0u64 }
+    }
+}
+
+fn tray_text(w: ui.Scene<UiMsg>, id: ui.Id) -> str {
+    let ix = tray_node(w, id)
+    let decl = w.slab.v.decl
+    let at = decl.text_at[ix].to_u64()
+    let len = decl.text_len[ix].to_u64()
+    assert at + len <= decl.bytes.len()
+    std.bytes.to_str(decl.bytes[at..at + len]) ?? ""
+}
+
+fn tray_rect(w: ui.Scene<UiMsg>, id: ui.Id) -> ui.Rect {
+    match w.rect_of(id) {
+        Option.Some(value) => value,
+        Option.None => { assert false; ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+    }
+}
+
+fn tray_connected(fps: f32) -> State {
+    let state = State.sample()
+    state.settings = Settings {}
+    state.client = Option.Some(Client {
+        id: Option.Some("8a41d0")
+        device: "Studio tablet"
+        transport: Transport.Usb
+        width_px: 2400u32
+        height_px: 1600u32
+        stream_width_px: 2400u32
+        stream_height_px: 1600u32
+        fps: 120u32
+    })
+    state.stats = Option.Some(Stats { fps, mbps: 11.2f32, rtt_ms: 3.8f32, skipped: 0u32 })
+    state
+}
+
+fn tray_paints(pixels: Vec<u8>) -> bool {
+    for i in 0..pixels.len() {
+        if i % 4u64 == 3u64 && pixels[i] > 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+test "the_popover_names_the_stream_and_its_numbers" {
+    let w = tray_scene(tray_connected(118.0f32), true)
+    let copy = tray_copy_id()
+    assert tray_text(w, copy.child("tray-state-label")) == "Streaming over USB-C"
+    assert tray_text(w, copy.child("tray-name")) == "Studio tablet"
+    assert tray_text(w, copy.child("tray-meta")) == "2400 × 1600 · 118 fps · 3.8 ms"
+    let menu = tray_menu_id()
+    let keys: [str; 5] = ["tray-disconnect", "tray-pair", "tray-open", "tray-settings", "tray-quit"]
+    for key in keys {
+        assert tray_has(w, menu.child(key))
+    }
+    assert tray_has(w, tray_fps_id())
+}
+
+test "a_disconnected_popover_says_so_and_still_offers_the_menu" {
+    let state = State.sample()
+    state.settings = Settings {}
+    state.client = Option.None
+    state.stats = Option.None
+    state.display = Option.None
+    state.engine = EngineState.Failed("exit 1")
+    state.pair_request = Option.None
+    let w = tray_scene(move state, true)
+    let copy = tray_copy_id()
+    assert tray_text(w, copy.child("tray-state-label")) == "Couldn't start"
+    assert tray_text(w, copy.child("tray-name")) == "No tablet"
+    assert !tray_has(w, copy.child("tray-meta"))
+    assert tray_has(w, tray_menu_id().child("tray-open"))
+}
+
+test "picking_a_frame_rate_changes_the_setting" {
+    let w = ui.Scene.open<UiMsg>(2048u64, POPOVER_WIDTH, 420.0)
+    w.prefer(.Instant)
+    let app = tray_test_app(tray_connected(60.0f32), true)
+    tray_step(mut w, app)
+    assert app.state.settings.fps == 60u32
+    tray_click(mut w, mut app, tray_fps_id().child("segment2"))
+    assert app.state.settings.fps == 120u32
+}
+
+test "the_three_icons_are_drawn_and_differ" {
+    let idle = icon_rgba(IconState.Idle, 22u32)
+    let streaming = icon_rgba(IconState.Streaming, 22u32)
+    let attention = icon_rgba(IconState.Attention, 22u32)
+    assert tray_paints(idle.clone())
+    assert tray_paints(streaming.clone())
+    assert tray_paints(attention.clone())
+    assert idle != streaming
+    let badge: u64 = (5u64 * 22u64 + 17u64) * 4u64 + 3u64
+    assert idle[badge] == 0u8
+    assert attention[badge] > 200u8
+}
+
+test "the_icon_states_follow_the_stream_and_the_pairing_request" {
+    let state = State.sample()
+    state.client = Option.None
+    state.pair_request = Option.None
+    state.engine = EngineState.Ready
+    assert icon_state(state) is IconState.Idle
+    state.client = tray_connected(60.0f32).client
+    assert icon_state(state) is IconState.Streaming
+    state.engine = EngineState.Failed("exit 1")
+    assert icon_state(state) is IconState.Attention
+}
+
+test "the_popover_stays_inside_the_designed_box" {
+    let w = tray_scene(tray_connected(118.0f32), true)
+    let surface = tray_rect(w, tray_root_id())
+    assert surface.w <= POPOVER_WIDTH
+    assert surface.h <= 520.0f32
+    let control = tray_rect(w, tray_fps_id())
+    assert control.x + control.w <= surface.x + surface.w
+}
+
+test "the_popover_sits_under_the_icon_and_above_a_bottom_bar" {
+    let rect: [i32; 4] = [1268i32, 0i32, 48i32, 48i32]
+    let (tx, ty) = popover_origin(rect, 2.0f32, ((0i32, 0i32), (2560u32, 1440u32)))
+    assert tx == 1292i32 - 340i32
+    assert ty == 48i32 + 12i32
+    let bottom_rect: [i32; 4] = [1268i32, 1392i32, 48i32, 48i32]
+    let (_, by) = popover_origin(bottom_rect, 2.0f32, ((0i32, 0i32), (2560u32, 1400u32)))
+    assert by == 1392i32 - 12i32 - 674i32
+    let edge_rect: [i32; 4] = [2540i32, 0i32, 20i32, 22i32]
+    let (ex, _) = popover_origin(edge_rect, 1.0f32, ((0i32, 0i32), (2560u32, 1440u32)))
+    assert ex + 340i32 == 2560i32
+}
+
+
+test "the_popover_height_hugs_its_hero_meta_line" {
+    let connected_w = tray_scene(tray_connected(118.0f32), true)
+    let surface = tray_rect(connected_w, tray_root_id())
+    assert surface.x == 6.0f32 && surface.w == 328.0f32 && surface.h == 325.0f32
+    let fps = tray_rect(connected_w, tray_fps_id())
+    assert fps.w == 156.0f32 && fps.h == 30.0f32
+    let item = tray_rect(connected_w, tray_menu_id().child("tray-open"))
+    assert item.h == 32.0f32
+    let state = State.sample()
+    state.settings = Settings {}
+    state.client = Option.None
+    state.stats = Option.None
+    state.engine = EngineState.Ready
+    let idle_w = tray_scene(move state, true)
+    let idle_surface = tray_rect(idle_w, tray_root_id())
+    assert idle_surface.h == 306.0f32
+}
+
+test "the native tray menu disables Disconnect while no tablet is connected" {
+    let connected: str = tray_menu_text()
+    let idle: str = tray_menu_text_for(false)
+    assert connected.starts_with("Disconnect\n")
+    assert idle.starts_with("!Disconnect\n")
+    assert connected.contains("Pair tablet…") && idle.contains("Pair tablet…")
+    assert idle.contains("\n-\nOpen Sidetab\nSettings…\nQuit Sidetab")
+}
+
+test "windows tray placement converts physical pixels to logical points at the monitor scale" {
+    let top: TrayRect = TrayRect {
+        icon: [2536i32, 0i32, 96i32, 96i32]
+        screen: [0i32, 0i32, 5120i32, 2800i32]
+        scale: 2.0f32
+    }
+    let (tx, ty) = windows_popover_origin(top)
+    assert tx == 1122.0f32
+    assert ty == 54.0f32
+    let bottom: TrayRect = TrayRect {
+        icon: [2536i32, 2704i32, 96i32, 96i32]
+        screen: [0i32, 0i32, 5120i32, 2800i32]
+        scale: 2.0f32
+    }
+    let (bx, by) = windows_popover_origin(bottom)
+    assert bx == 1122.0f32
+    assert by == 1009.0f32
+}
+
+test "the tray popover settles after one presented frame or its deadline" {
+    let t = TrayRuntime.new()
+    t.shown = true
+    t.settled = false
+    t.opened_at_ns = 1_000u64
+    assert !t.settle(1_000u64)
+    assert !t.settled && t.settle_after_frame
+    assert t.settle(1_001u64)
+    assert t.settled && !t.settle_after_frame
+    assert !t.settle(1_002u64)
+
+    let late = TrayRuntime.new()
+    late.shown = true
+    late.settled = false
+    late.opened_at_ns = 5_000u64
+    assert late.settle(5_000u64 + ENTRANCE_DEADLINE_NS)
+    assert late.settled
+    late.shown = false
+    late.settled = false
+    assert !late.settle(0u64)
+    late.close_state(7_000u64)
+    assert !late.shown && late.settled && !late.settle_after_frame
+}
+
+fn tray_motion_step(mut w: ui.Scene<UiMsg>, mut app: TestApp, t: u64) {
+    w.invalidate()
+    let sh = ui.FakeShell {}
+    w.input_with(mut app, ui.Input.Tick { now_ns: t }, tray_draw, test_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, tray_draw)
+}
+
+test "the popover enters from transparent four points high and settles with motion" {
+    let w = ui.Scene.open<UiMsg>(2048u64, POPOVER_WIDTH, 420.0)
+    let app = TestApp {
+        dark: true
+        motion: true
+        entrance: true
+        state: tray_connected(118.0f32)
+    }
+    let t0: u64 = 1_000_000_000u64
+    tray_motion_step(mut w, mut app, t0)
+    let surface = tray_root_id()
+    let ix = w.slab.shown.find(surface) ?? 0
+    let a0: f32 = w.slab.shown.alpha[ix]
+    let y0: f32 = w.slab.shown.presented[ix].y
+    assert a0 == 0.0f32
+    app.entrance = false
+    let t1: u64 = t0 + 10_000_000u64
+    tray_motion_step(mut w, mut app, t1)
+    assert w.slab.shown.alpha[ix] == 0.0f32
+    tray_motion_step(mut w, mut app, t1 + 50_000_000u64)
+    let a1: f32 = w.slab.shown.alpha[ix]
+    let y1: f32 = w.slab.shown.presented[ix].y
+    tray_motion_step(mut w, mut app, t1 + 700_000_000u64)
+    let a2: f32 = w.slab.shown.alpha[ix]
+    let y2: f32 = w.slab.shown.presented[ix].y
+    assert a1 > 0.0f32 && a1 < 1.0f32
+    assert a2 > 0.99f32
+    assert y1 > y0 && y2 > y1
+    assert (y2 - (y0 + 4.0f32)).abs() < 0.05f32
+}

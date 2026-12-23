@@ -201,6 +201,22 @@ test "focus ordering is nearest first and keeps ties in order" {
     }
 }
 
+test "injected pointer wins the still focus point and clamps to the canvas" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let (s, box) = make_session(256u32, 256u32)
+        use_hybrid_canvas(mut s, 256u32, 256u32)
+        assert focus_point(mut s) == (128.0, 0.0)
+        s.focus_injected = .Some((0.25, 0.75))
+        assert focus_point(mut s) == (64.0, 192.0)
+        s.focus_injected = .Some((2.0, -1.0))
+        assert focus_point(mut s) == (256.0, 0.0)
+        s.focus_injected = .Some((std.f64.NAN, 0.5))
+        assert focus_point(mut s) == (128.0, 0.0)
+        close_session(move s)
+        Mailbox.close_with(move box, |move mail: EngineMail| -> () { drop_engine_mail(move mail) })
+    }
+}
+
 test "still event frame encodes in the worker and decodes back to the source pixels" {
     provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks, std.mem.Arena } {
         let (s, box) = make_session(64u32, 64u32)
@@ -281,6 +297,41 @@ test "still event frame encodes in the worker and decodes back to the source pix
     }
 }
 
+test "capture frame size change redirties every still block and resizes frames" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let (s, box) = make_session(64u32, 64u32)
+        s.video.capture_width = 64u32
+        s.video.capture_height = 64u32
+        let tracker = sidetab.stills.StillTracker.new(64u32, 64u32, true, 0.0f64)
+        let empty = sidetab.stills.StillTracker.empty_mask(tracker)
+        s.stills.pending_dirty_blocks = .Some(move empty)
+        s.stills.tracker = .Some(move tracker)
+        let pixels: Vec<u8> = Vec.filled(48u64 * 32u64 * 4u64, 0x20u8)
+        let dirty: [Rect] = []
+        let frame = Os.frame_from_bgra(pixels.view_of(), 48u32, 32u32, dirty)
+        assert frame != 0u64
+        assert note_capture_frame_size(mut s, frame)
+        assert s.video.capture_width == 48u32 && s.video.capture_height == 32u32
+        assert s.video.native_needs_key && s.video.scaled_needs_key
+        match s.stills.pending_dirty_blocks {
+            .Some(mask) => {
+                assert !mask.is_empty()
+                assert mask.contains(0u64)
+            }
+            .None => assert false,
+        }
+        let resized = resize_frame_bgra(frame, 48u32, 32u32, 64u32, 64u32)
+        assert resized != 0u64
+        let info = FrameInfo { width: 0u32, height: 0u32, format: 0u32, dirty_count: 0u32 }
+        assert Os.frame_info(resized, mut info) == 1i32
+        assert info.width == 64u32 && info.height == 64u32
+        Os.frame_release(resized)
+        Os.frame_release(frame)
+        close_session(move s)
+        Mailbox.close_with(move box, |move mail: EngineMail| -> () { drop_engine_mail(move mail) })
+    }
+}
+
 test "generation changes drop old results and handle_stills_ready drains stale batches" {
     provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
         let (s, box) = make_session(64u32, 64u32)
@@ -300,12 +351,12 @@ test "generation changes drop old results and handle_stills_ready drains stale b
         s.pipeline_generation = 2u64
         s.stills.generation = 5u64
         handle_still_encoded(
-            mut s, [(rect, png.clone())].to_vec(), 100u64, 0u64, 1u64, 5u64, 1u64, 2u64
+            mut s, [(rect, png.clone())].to_vec(), 100u64, 0u64, 1u64, 5u64, 1u64, 2u64, 0u64, 0u64
         )
         assert s.stills.in_flight
         assert s.stills.queue.is_empty()
         handle_still_encoded(
-            mut s, [(rect, png.clone())].to_vec(), 100u64, 0u64, 2u64, 4u64, 1u64, 2u64
+            mut s, [(rect, png.clone())].to_vec(), 100u64, 0u64, 2u64, 4u64, 1u64, 2u64, 0u64, 0u64
         )
         assert s.stills.in_flight
         assert s.stills.queue.is_empty()
@@ -318,6 +369,8 @@ test "generation changes drop old results and handle_stills_ready drains stale b
             still_generation: 5u64
             capture_us: 1u64
             encode_us: 2u64
+            read_us: 0u64
+            png_us: 0u64
         }
         assert results_tx.try_send(move stale) is .Ok(_)
         handle_stills_ready(mut s, 1u64)
@@ -332,6 +385,8 @@ test "generation changes drop old results and handle_stills_ready drains stale b
             still_generation: 5u64
             capture_us: 3u64
             encode_us: 4u64
+            read_us: 0u64
+            png_us: 0u64
         }
         assert results_tx.try_send(move current) is .Ok(_)
         handle_stills_ready(mut s, 2u64)
@@ -403,7 +458,7 @@ test "new dirt during an encode prevents the stale rect from being sent" {
         let generation = s.pipeline_generation
         let still_generation = s.stills.generation
         handle_still_encoded(
-            mut s, [(rect, png)].to_vec(), 100u64, 0u64, generation, still_generation, 1u64, 2u64
+            mut s, [(rect, png)].to_vec(), 100u64, 0u64, generation, still_generation, 1u64, 2u64, 0u64, 0u64
         )
         assert !s.stills.in_flight
         assert s.stills.queue.is_empty()
@@ -419,7 +474,7 @@ test "new dirt during an encode prevents the stale rect from being sent" {
         use_hybrid_canvas(mut s, 64u32, 64u32)
         let later_png: Vec<u8> = Vec.filled(10u64, 0u8)
         handle_still_encoded(
-            mut s, [(rect, later_png)].to_vec(), 101u64, 0u64, generation, still_generation, 1u64, 2u64
+            mut s, [(rect, later_png)].to_vec(), 101u64, 0u64, generation, still_generation, 1u64, 2u64, 0u64, 0u64
         )
         assert s.stills.queue.len() == 1u64
         drain_still_queue(mut s, generation)
@@ -459,6 +514,8 @@ test "drain respects backlog formula and stops when the budget runs out" {
             snapshot_epoch: 0u64
             capture_us: 5u64
             encode_us: 6u64
+            read_us: 0u64
+            png_us: 0u64
         })
         s.stills.queue.push(StillItem {
             rect: rect2
@@ -467,6 +524,8 @@ test "drain respects backlog formula and stops when the budget runs out" {
             snapshot_epoch: 0u64
             capture_us: 7u64
             encode_us: 8u64
+            read_us: 0u64
+            png_us: 0u64
         })
         start_still_drain_timer(mut s)
         assert s.deadlines.still_drain_us != 0i64
@@ -498,6 +557,8 @@ test "drain clears the queue on a generation change" {
             snapshot_epoch: 0u64
             capture_us: 0u64
             encode_us: 0u64
+            read_us: 0u64
+            png_us: 0u64
         })
         start_still_drain_timer(mut s)
         assert s.deadlines.still_drain_us != 0i64

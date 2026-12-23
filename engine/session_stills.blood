@@ -48,6 +48,8 @@ pub struct StillResult {
     pub still_generation: u64,
     pub capture_us: u64,
     pub encode_us: u64,
+    pub read_us: u64,
+    pub png_us: u64,
 }
 
 /// Session-side handles of the stills encode fork. The fork itself belongs to the session's
@@ -143,6 +145,117 @@ pub fn shutdown_stills_worker(mut s: Session) {
     }
 }
 
+/// One rectangle of a still batch, with its own tight BGRA buffer for parallel encode.
+pub struct StillEncodeSlot {
+    pub rect: sidetab.block_mask.BlockRect
+    pub data: Vec<u8>
+    pub png: Option<Vec<u8>>
+    pub valid: bool
+}
+
+fn StillEncodeSlot.new() -> StillEncodeSlot {
+    StillEncodeSlot {
+        rect: sidetab.block_mask.BlockRect {
+            col_start: 0u64
+            col_end: 0u64
+            row_start: 0u64
+            row_end: 0u64
+            x: 0u32
+            y: 0u32
+            width: 0u32
+            height: 0u32
+        }
+        data: Vec.new<u8>()
+        png: .None
+        valid: false
+    }
+}
+
+struct StillOutSlot {
+    rect: sidetab.block_mask.BlockRect
+    png: Option<Vec<u8>>
+}
+
+fn still_workers(count: u64) -> u64 {
+    if count <= 1u64 { 1u64 } else if count < 4u64 { count } else { 4u64 }
+}
+
+fn encode_slots_range(mut part: [StillEncodeSlot], epoch: std.sync.Shared<std.sync.Atomic<u64>>, request_epoch: u64) needs { Os } {
+    for slot in mut part {
+        if !slot.valid || slot.png is .Some(_) { continue }
+        if epoch_now(epoch) != request_epoch { return }
+        let local = sidetab.block_mask.BlockRect {
+            x: 0u32
+            y: 0u32
+            width: slot.rect.width
+            height: slot.rect.height
+            ..slot.rect
+        }
+        match sidetab.stills.crop_and_encode_png_bgra(
+            slot.data.view_of(), slot.rect.width.to_u64() * 4u64, slot.rect.width, slot.rect.height, local,
+        ) {
+            .Some(png) => { slot.png = .Some(png) }
+            .None => {}
+        }
+    }
+}
+
+fn encode_out_range(mut part: [StillOutSlot], bgra: [u8], stride: u64, width: u32, height: u32) {
+    for slot in mut part {
+        match sidetab.stills.crop_and_encode_png_bgra(bgra, stride, width, height, slot.rect) {
+            .Some(png) => { slot.png = .Some(png) }
+            .None => {}
+        }
+    }
+}
+
+/// Encodes a batch of still rects from one tight BGRA frame, splitting the rects over up to four
+/// workers when the batch is large enough to pay for it.
+pub fn encode_pngs_batch_bgra(
+    bgra: [u8],
+    stride: u64,
+    width: u32,
+    height: u32,
+    rects: [sidetab.block_mask.BlockRect],
+) -> Vec<(sidetab.block_mask.BlockRect, Vec<u8>)> needs { std.tasks.Tasks } {
+    let result: Vec<(sidetab.block_mask.BlockRect, Vec<u8>)> = Vec.with_capacity(rects.len())
+    if rects.len() == 0u64 { return result }
+    let slots: Vec<StillOutSlot> = Vec.with_capacity<StillOutSlot>(rects.len())
+    let total_bytes: u64 = 0u64
+    for rect in rects {
+        slots.push(StillOutSlot { rect, png: .None })
+        total_bytes = total_bytes.saturating_add(
+            rect.width.to_u64().saturating_mul(rect.height.to_u64()).saturating_mul(4u64)
+        )
+    }
+    if rects.len() == 1u64 || total_bytes < 131_072u64 {
+        for i in 0..slots.len() {
+            let rect = slots[i].rect
+            match sidetab.stills.crop_and_encode_png_bgra(bgra, stride, width, height, rect) {
+                .Some(png) => { slots[i].png = .Some(png) }
+                .None => {}
+            }
+        }
+    } else {
+        let workers = still_workers(rects.len())
+        let chunk_len = (rects.len() + workers - 1u64) / workers
+        std.tasks.par_for_chunks_mut<StillOutSlot>(
+            mut slots, chunk_len,
+            |_idx: u64, mut part: [StillOutSlot]| -> () {
+                encode_out_range(mut part, bgra, stride, width, height)
+            },
+        )
+    }
+    for i in 0..slots.len() {
+        let png = std.mem.take<Option<Vec<u8>>>(mut slots[i].png)
+        match png {
+            .Some(bytes) => result.push((slots[i].rect, bytes)),
+            .None => {}
+        }
+    }
+    result
+}
+
 /// Runs the encode fork: takes retained frames and rectangles, crops each rectangle from the
 /// frame with a reusable buffer, encodes it and posts the batch back. Stops when the request
 /// channel closes or a request's epoch was cancelled.
@@ -151,7 +264,8 @@ pub fn run_stills_worker(
     results: std.sync.Sink<StillResult>,
     mail: Sender<SessionMail>,
     epoch: std.sync.Shared<std.sync.Atomic<u64>>,
-) needs { Os } {
+) needs { Os, std.tasks.Tasks } {
+    let slots: Vec<StillEncodeSlot> = Vec.new<StillEncodeSlot>()
     loop {
         let received: Result<StillRequest, std.sync.ChannelClosed> = try {
             .Ok(std.sync.Channel.recv(requests)?)
@@ -166,7 +280,7 @@ pub fn run_stills_worker(
             release_still_request(move request)
             continue
         }
-        let result = encode_still_request(move request, epoch)
+        let result = encode_still_request(move request, mut slots, epoch)
         match result {
             .Some(batch) => {
                 let generation = batch.generation
@@ -184,20 +298,29 @@ pub fn run_stills_worker(
 
 fn encode_still_request(
     move request: StillRequest,
+    mut slots: Vec<StillEncodeSlot>,
     epoch: std.sync.Shared<std.sync.Atomic<u64>>,
-) -> Option<StillResult> needs { Os } {
+) -> Option<StillResult> needs { Os, std.tasks.Tasks } {
     let started_us: u64 = Os.now_us()
-    let encoded: Vec<(sidetab.block_mask.BlockRect, Vec<u8>)> =
-        Vec.with_capacity(request.rects.len())
+    while slots.len() < request.rects.len() {
+        slots.push(StillEncodeSlot.new())
+    }
+    let measure_perf: bool = std.os.windows()
+    let read_us: u64 = 0u64
+    let png_us: u64 = 0u64
     let cancelled: bool = false
+    let total_bytes: u64 = 0u64
+    let valid_count: u64 = 0u64
     let index: u64 = 0u64
     while index < request.rects.len() {
+        slots[index].png = .None
+        slots[index].valid = false
+        let rect = request.rects[index]
+        index += 1u64
         if epoch_now(epoch) != request.epoch {
             cancelled = true
             break
         }
-        let rect = request.rects[index]
-        index += 1u64
         if rect.width == 0u32 || rect.height == 0u32 {
             continue
         }
@@ -206,66 +329,25 @@ fn encode_still_request(
         if h != 0u64 && w > (std.u64.MAX / 4u64) / h {
             continue
         }
-        let filtered_row = w * 3u64 + 1u64
-        if filtered_row > std.u64.MAX / h {
-            continue
-        }
-        let filtered: Vec<u8> = Vec.filled(filtered_row * h, 0u8)
-        let strip_rows: u64 = 32u64
-        let strip: Vec<u8> = Vec.new<u8>()
-        let row: u64 = 0u64
-        let read_ok: bool = true
-        while row < h && read_ok {
-            let rows: u64 = std.num.min(strip_rows, h - row)
-            if w > (std.u64.MAX / 4u64) / rows {
-                read_ok = false
-                break
-            }
-            let bytes = w * rows * 4u64
-            strip.resize_u8(bytes, 0u8)
+        let bytes = w * h * 4u64
+        slots[index - 1u64].rect = rect
+        slots[index - 1u64].data.resize_u8(bytes, 0u8)
+        let read_start: u64 = if measure_perf { Os.now_us() } else { 0u64 }
+        let read_ok: bool = {
+            let view: [u8] = slots[index - 1u64].data.slice_mut(0u64, bytes)
             let pixel_rect = PixelRect {
                 x: rect.x
-                y: rect.y + row.to_u32()
+                y: rect.y
                 width: rect.width
-                height: rows.to_u32()
+                height: rect.height
             }
-            if Os.frame_read(request.frame, 0u32, pixel_rect, mut strip.slice_mut(0u64, bytes)) != 1i32 {
-                read_ok = false
-                break
-            }
-            let strip_row: u64 = 0u64
-            while strip_row < rows {
-                let dst_row = (row + strip_row) * filtered_row
-                filtered[dst_row] = 1u8
-                let src_row = strip_row * w * 4u64
-                let prev_r: u8 = 0u8
-                let prev_g: u8 = 0u8
-                let prev_b: u8 = 0u8
-                let px: u64 = 0u64
-                while px < w {
-                    let at = src_row + px * 4u64
-                    let b = strip[at]
-                    let g = strip[at + 1u64]
-                    let r = strip[at + 2u64]
-                    let out = dst_row + 1u64 + px * 3u64
-                    filtered[out] = std.u8.wrapping_sub(r, prev_r)
-                    filtered[out + 1u64] = std.u8.wrapping_sub(g, prev_g)
-                    filtered[out + 2u64] = std.u8.wrapping_sub(b, prev_b)
-                    prev_r = r
-                    prev_g = g
-                    prev_b = b
-                    px += 1u64
-                }
-                strip_row += 1u64
-            }
-            row += rows
+            Os.frame_read(request.frame, 0u32, pixel_rect, mut view) == 1i32
         }
-        if !read_ok {
-            continue
-        }
-        match sidetab.stills.encode_filtered_rgb_png(rect.width, rect.height, filtered.view_of()) {
-            .Some(png) => encoded.push((rect, png)),
-            .None => {}
+        if measure_perf { read_us += std.u64.saturating_sub(Os.now_us(), read_start) }
+        if read_ok {
+            slots[index - 1u64].valid = true
+            valid_count += 1u64
+            total_bytes += bytes
         }
     }
     if request.frame != 0u64 {
@@ -273,6 +355,35 @@ fn encode_still_request(
     }
     if cancelled || epoch_now(epoch) != request.epoch {
         return .None
+    }
+    let active_slots = request.rects.len()
+    let png_start: u64 = if measure_perf { Os.now_us() } else { 0u64 }
+    if valid_count > 1u64 && total_bytes >= 131_072u64 {
+        let workers = still_workers(active_slots)
+        let chunk_len = (active_slots + workers - 1u64) / workers
+        let slice: [StillEncodeSlot] = slots.slice_mut(0u64, active_slots)
+        std.tasks.par_for_chunks_mut<StillEncodeSlot>(
+            mut slice, chunk_len,
+            |_idx: u64, mut part: [StillEncodeSlot]| -> () {
+                encode_slots_range(mut part, epoch, request.epoch)
+            },
+        )
+    } else {
+        let slice: [StillEncodeSlot] = slots.slice_mut(0u64, active_slots)
+        encode_slots_range(mut slice, epoch, request.epoch)
+    }
+    if measure_perf { png_us = std.u64.saturating_sub(Os.now_us(), png_start) }
+    if epoch_now(epoch) != request.epoch {
+        return .None
+    }
+    let encoded: Vec<(sidetab.block_mask.BlockRect, Vec<u8>)> =
+        Vec.with_capacity(active_slots)
+    for i in 0..active_slots {
+        let png = std.mem.take<Option<Vec<u8>>>(mut slots[i].png)
+        match png {
+            .Some(bytes) => encoded.push((slots[i].rect, bytes)),
+            .None => {}
+        }
     }
     let done_us: u64 = Os.now_us()
     let encode_us: u64 = if done_us >= started_us { done_us - started_us } else { 0u64 }
@@ -284,6 +395,8 @@ fn encode_still_request(
         still_generation: request.still_generation
         capture_us: request.capture_us
         encode_us
+        read_us
+        png_us
     })
 }
 
@@ -307,28 +420,6 @@ pub fn still_inflight_bytes(s: Session) -> u64 {
 /// backlog inside `limit` unless the wire is idle.
 pub fn still_backlog_fits(backlog: Backlog, wire_bytes: i64, limit: i64) -> bool {
     backlog.frames <= 1i64 && (backlog.bytes == 0i64 || backlog.bytes + wire_bytes <= limit)
-}
-
-/// Poll interval until the next unsettled still block can become ready.
-pub fn still_next_delay_us(s: Session) -> i64 needs { Os } {
-    let fallback: i64 = 50_000i64
-    if s.stopped || s.stills.in_flight || !s.stills.has_sent_video_frame || !s.stills.queue.is_empty() {
-        return fallback
-    }
-    let tracker = match s.stills.tracker {
-        .Some(value) => value,
-        .None => return fallback,
-    }
-    let quiet: f64 = if s.video.hybrid_plan is .Some(_) { 0.15 } else { 0.2 }
-    let now = now_secs()
-    let due = match tracker.next_ready_at(now, quiet) {
-        .Some(value) => value,
-        .None => return fallback,
-    }
-    let delay_s = due - now
-    if delay_s <= 0.0 { return fallback }
-    let delay_us = (delay_s * 1_000_000.0).to_i64() + 2_000i64
-    if delay_us < 2_000i64 { 2_000i64 } else if delay_us > fallback { fallback } else { delay_us }
 }
 
 pub fn start_still_timer(mut s: Session) needs { Os } {
@@ -444,23 +535,14 @@ pub fn still_tick(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Clock, st
     s.stills.pending.rects = move rects
     s.stills.in_flight = true
     match s.capture.fake_source {
-        .Some(fake) => {
-            // Reuse the latest captured frame so stills do not redraw and copy the canvas.
-            let frame = s.video.last_buffer
-            if frame != 0u64 {
-                Os.frame_retain(frame)
-            } else {
-                frame = FakeSource.still_frame(fake)
-            }
-            Os.queue_post(s.queue, Event {
-                kind: EVENT_STILL
-                source: request_id
-                handle: frame
-                a: 0u64
-                b: 0u64
-                c: 0u64
-            })
-        },
+        .Some(fake) => Os.queue_post(s.queue, Event {
+            kind: EVENT_STILL
+            source: request_id
+            handle: FakeSource.still_frame(fake)
+            a: 0u64
+            b: 0u64
+            c: 0u64
+        }),
         .None => Os.capture_still(s.capture.capture, request_id),
     }
 }
@@ -473,6 +555,16 @@ pub fn handle_still_event(mut s: Session, request_id: u32, frame: u64) needs { O
     let still_generation = s.stills.pending.still_generation
     let current = !s.stopped && s.pipeline_generation == generation
         && s.stills.generation == still_generation
+    if current && s.fake_source && s.perf_enabled && s.stills.pending.capture_start_us != 0u64 {
+        let now_us: u64 = Os.now_us()
+        if now_us >= s.stills.pending.capture_start_us {
+            perf_record_ms(
+                mut s,
+                "cap.still",
+                (now_us - s.stills.pending.capture_start_us).to_f64() / 1000.0,
+            )
+        }
+    }
     if frame == 0u64 {
         s.stills.pending.request_id = 0u32
         s.stills.pending.rects.clear()
@@ -595,10 +687,16 @@ pub fn handle_stills_ready(
             still_generation,
             capture_us,
             encode_us,
+            read_us,
+            png_us,
         } = result
+        if s.perf_enabled {
+            perf_record_us(mut s, "still.read", read_us)
+            perf_record_us(mut s, "still.png", png_us)
+        }
         handle_still_encoded(
             mut s, move encoded, pts_micros, snapshot_epoch, batch_generation, still_generation,
-            capture_us, encode_us,
+            capture_us, encode_us, read_us, png_us,
         )
     }
 }
@@ -640,6 +738,8 @@ pub fn handle_still_encoded(
     still_generation: u64,
     capture_us: u64,
     encode_us: u64,
+    read_us: u64,
+    png_us: u64,
 ) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
     if s.stopped || s.pipeline_generation != generation
         || s.stills.generation != still_generation {
@@ -666,6 +766,8 @@ pub fn handle_still_encoded(
                 snapshot_epoch
                 capture_us
                 encode_us
+                read_us
+                png_us
             })
         }
         start_still_drain_timer(mut s)
@@ -831,6 +933,17 @@ pub fn focus_point(mut s: Session) -> (f64, f64) {
     let (width, height) = match s.video.hybrid_plan {
         .Some(plan) => (plan.canvas_width.to_f64(), plan.canvas_height.to_f64()),
         .None => (s.video.stream_mode.width_px.to_f64(), s.video.stream_mode.height_px.to_f64()),
+    }
+    match s.focus_injected {
+        .Some(point) => {
+            if std.f64.is_finite(point.0) && std.f64.is_finite(point.1) {
+                return (
+                    point.0.clamp(0.0, 1.0) * width,
+                    point.1.clamp(0.0, 1.0) * height,
+                )
+            }
+        }
+        .None => {}
     }
     match cursor_last_point(s) {
         .Some(point) => (point.0.to_f64() * width, point.1.to_f64() * height),

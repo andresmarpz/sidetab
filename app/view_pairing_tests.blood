@@ -1,0 +1,197 @@
+namespace panel
+
+const PAIR_TEST_URI: str = "sidetab://pair?v=1&id=0123456789abcdef0123456789abcdef&n=Ada%27s%20MacBook%20Pro&a=192.168.1.42&p=7878&t=AAECAwQFBgcICQoLDA0ODw";
+
+fn pr_window() -> ui.Scene<UiMsg> {
+    let w = ui.Scene.open<UiMsg>(2048u64, 460.0, 900.0)
+    w.prefer(.Instant)
+    w
+}
+
+fn pr_frame(mut w: ui.Scene<UiMsg>, move state: State) {
+    let app = test_app(move state)
+    test_step(mut w, app)
+}
+
+fn pr_request(code: str, transport: Transport, kind: PairKind, adb_model: Option<str>) -> PairRequest {
+    PairRequest {
+        id: "8a41d0".clone()
+        name: "TCL TAB A1 Plus".clone()
+        code: code.clone()
+        transport
+        kind
+        adb_model: adb_model.clone()
+        expires_at: 50_000_000_000u64
+    }
+}
+
+fn pr_scrim() -> ui.Id {
+    ui.key("root").child("pairing-scrim").child("pairing-layer")
+}
+
+fn pr_card() -> ui.Id {
+    pr_scrim().child("pairing-dialog").child("body").child("pairing-card")
+}
+
+fn pr_qr_card() -> ui.Id {
+    ui.key("root").child("qr-pair-scrim").child("qr-pair-layer").child("qr-pair-dialog").child("body").child("pair-qr-card")
+}
+
+fn pr_text(w: ui.Scene<UiMsg>, id: ui.Id) -> str {
+    match node_text(w, id) {
+        Option.Some(text) => text,
+        Option.None => "".clone(),
+    }
+}
+
+fn pr_has_label(w: ui.Scene<UiMsg>, wanted: str) -> bool {
+    for label in button_labels(w) {
+        if label == wanted { return true }
+    }
+    false
+}
+
+test "the code card shows the code and its own buttons" {
+    let s = State.sample()
+    s.pair_request = Option.Some(pr_request("042 917".clone(), Transport.Wifi, PairKind.Code, Option.None))
+    let w = pr_window()
+    pr_frame(mut w, move s)
+    assert pr_text(w, pr_card().child("pairing-head").child("copy").child("pairing-title")) == "Pair with TCL TAB A1 Plus?"
+    assert pr_text(w, pr_card().child("pairing-head").child("copy").child("pairing-detail-wrap").child("pairing-detail")) == "TCL TAB A1 Plus on your Wi-Fi. Check the code matches the tablet."
+    assert pr_text(w, pr_card().child("pairing-code-well").child("pairing-code-box").child("pairing-code")) == "042 917"
+    assert pr_has_label(w, "Don't pair".clone())
+    assert pr_has_label(w, "Pair".clone())
+}
+
+test "the usb card names the adb model and has no code" {
+    let s = State.sample()
+    s.tablet = Tablet.Found { model: "TCL TAB A1 Plus".clone(), installed: true, installing: false }
+    s.pair_request = Option.Some(pr_request("".clone(), Transport.Usb, PairKind.Usb, Option.Some("TCL TAB A1 Plus".clone())))
+    let w = pr_window()
+    pr_frame(mut w, move s)
+    assert pr_text(w, pr_card().child("pairing-head").child("copy").child("pairing-detail")) == "Connected over USB · TCL TAB A1 Plus"
+    assert !has_node(w, pr_card().child("pairing-code-well"))
+    assert pr_has_label(w, "Not now".clone())
+    assert pr_has_label(w, "Pair".clone())
+}
+
+test "the usb card warns when no tablet is attached" {
+    let s = State.sample()
+    s.tablet = Tablet.NoDevice
+    s.pair_request = Option.Some(pr_request("".clone(), Transport.Usb, PairKind.Usb, Option.None))
+    let w = pr_window()
+    pr_frame(mut w, move s)
+    assert pr_text(w, pr_card().child("pairing-head").child("copy").child("pairing-detail-wrap").child("pairing-detail")) == "Connected over USB. No tablet is attached through adb — only pair if you just plugged one in."
+    assert !has_node(w, pr_card().child("pairing-code-well"))
+}
+
+fn pr_ready_qr(mut s: State) -> bool {
+    let code: QrImage = try {
+        QrImage.encode(PAIR_TEST_URI.clone())?
+    } catch {
+        _ => return false,
+    }
+    let addrs: Vec<str> = Vec.new<str>()
+    addrs.push("192.168.1.42".clone())
+    s.pair_qr = PairQrState.Ready(PairQr {
+        uri: PAIR_TEST_URI.clone()
+        addresses: addrs
+        port: 7878u16
+        expires_at: 118_000_000_000u64
+        image: move code
+    })
+    true
+}
+
+test "the qr sheet shows the code and a countdown" {
+    let s = State.sample()
+    assert pr_ready_qr(mut s)
+    let w = pr_window()
+    pr_frame(mut w, move s)
+    assert has_node(w, pr_qr_card())
+    assert has_node(w, pr_qr_card().child("pair-qr-code"))
+    assert w.a11y.speak(pr_qr_card().child("pair-qr-code")).contains("Pairing QR code")
+    let countdown = pr_text(w, pr_qr_card().child("pair-qr-countdown"))
+    assert countdown.starts_with("Expires in ")
+    let content = ui.key("root").child("window").child("scroll-wrap").child("viewport").child("page-center").child("content")
+    assert has_node(w, content.child("tablets-card").child("tablets-header").child("pair-qr-button"))
+    assert pr_has_label(w, "Close".clone())
+}
+
+test "the expired qr sheet offers a new code" {
+    let s = State.sample()
+    s.pair_qr = PairQrState.Expired { reason: "timed out".clone() }
+    let w = pr_window()
+    pr_frame(mut w, move s)
+    assert !has_node(w, pr_qr_card().child("pair-qr-code"))
+    assert pr_text(w, pr_qr_card().child("pair-qr-status-wrap").child("pair-qr-status")) == "This code expired."
+    assert pr_has_label(w, "New code".clone())
+}
+
+test "the qr sheet repeats the engine error and offers close" {
+    let s = State.sample()
+    s.pair_qr = PairQrState.Error("No local network address found. Connect to Wi-Fi or Ethernet and try again.".clone())
+    let w = pr_window()
+    pr_frame(mut w, move s)
+    assert !has_node(w, pr_qr_card().child("pair-qr-code"))
+    assert pr_text(w, pr_qr_card().child("pair-qr-status-wrap").child("pair-qr-status")) == "No local network address found. Connect to Wi-Fi or Ethernet and try again."
+    assert pr_has_label(w, "Close".clone())
+}
+
+test "Escape rejects a pairing request and closes the qr sheet" {
+    let s = State.sample()
+    s.pair_request = Option.Some(pr_request("042 917".clone(), Transport.Wifi, PairKind.Code, Option.None))
+    let w = pr_window()
+    let app = test_app(move s)
+    test_step(mut w, app)
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Escape }, test_draw, test_on)
+    assert app.state.pair_request is Option.None
+
+    let s2 = State.sample()
+    assert pr_ready_qr(mut s2)
+    let w2 = pr_window()
+    let app2 = test_app(move s2)
+    test_step(mut w2, app2)
+    w2.input_with(mut app2, ui.Input.Key { key: ui.KeyIn.Escape }, test_draw, test_on)
+    assert app2.state.pair_qr is PairQrState.Idle
+}
+
+test "a pairing request opens over the page and its reject button answers it" {
+    let s = State.sample()
+    s.pair_request = Option.Some(pr_request("042 917".clone(), Transport.Wifi, PairKind.Code, Option.None))
+    let w = pr_window()
+    let app = test_app(move s)
+    test_step(mut w, app)
+    assert has_node(w, pr_card())
+    assert has_node(w, pr_card().child("pairing-actions"))
+    let close = pr_card().child("pairing-head").child("pairing-close-wrap").child("pairing-close")
+    assert has_node(w, close)
+    test_click(mut w, mut app, pr_card().child("pairing-actions").child("pair-reject"))
+    assert app.state.pair_request is Option.None
+    test_step(mut w, app)
+    assert !has_node(w, pr_card())
+}
+
+test "the qr sheet mounts only while it is open" {
+    let s = State.sample()
+    let w = ui.Scene.open<UiMsg>(2048u64, 560.0, 680.0)
+    w.prefer(.Instant)
+    let app = test_app(move s)
+    test_step(mut w, app)
+    let scrim = ui.key("root").child("qr-pair-scrim")
+    assert !has_node(w, scrim)
+    app.state.request_pair_qr()
+    test_step(mut w, app)
+    assert has_node(w, scrim)
+    assert has_node(w, pr_qr_card().child("qr-pair-slot"))
+    app.state.pair_request = Option.Some(pr_request("".clone(), Transport.Usb, PairKind.Usb, Option.Some("TCL TAB A1 Plus".clone())))
+    test_step(mut w, app)
+    assert !has_node(w, ui.key("root").child("qr-pair-scrim"))
+    assert has_node(w, pr_card())
+    app.state.pair_request = Option.None
+    test_step(mut w, app)
+    assert has_node(w, ui.key("root").child("qr-pair-scrim"))
+    app.state.close_pair_qr()
+    test_step(mut w, app)
+    assert !has_node(w, ui.key("root").child("qr-pair-scrim"))
+}

@@ -1,0 +1,69 @@
+namespace panel.view_art_tests
+
+@derive(Copy)
+struct TabletApp {
+    width: f32
+    screen: panel.Screen
+    model: panel.Model
+}
+
+fn draw_tablet(s: TabletApp, mut v: ui.View<u8>) {
+    let w = s.width + 32.0
+    let h = s.width * panel.TABLET_ASPECT + 32.0
+    let root_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffffu32, 1.0)) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }, |mut v| {
+        v.col("frame", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, align: .Center, justify: .Center }, |mut v| {
+            panel.tablet(mut v, "art", panel.neutral(true), s.width, s.screen, s.model)
+        })
+    })
+}
+
+fn tablet_rect(width: f32, screen: panel.Screen, model: panel.Model) -> ui.Rect {
+    let w = ui.Scene.open<u8>(64u64, width + 32.0, width * panel.TABLET_ASPECT + 32.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let app = TabletApp { width, screen, model }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, draw_tablet)
+    match w.rect_of(ui.key("root").child("frame").child("art")) {
+        Option.Some(r) => r,
+        Option.None => ui.Rect.new(0.0, 0.0, 0.0, 0.0),
+    }
+}
+
+test "every tablet state and model keeps the design size" {
+    for width in [148.0f32, 116.0, 58.0] {
+        for screen in [panel.Screen.Lit, panel.Screen.Off, panel.Screen.Connecting, panel.Screen.Continues] {
+            for model in [panel.Model.Ipad, panel.Model.Galaxy] {
+                let rect = tablet_rect(width, screen, model)
+                assert (rect.w - width).abs() < 0.01
+                assert (rect.h - width * panel.TABLET_ASPECT).abs() < 0.01
+            }
+        }
+    }
+}
+
+@derive(Copy)
+struct LaptopApp {}
+
+fn draw_laptop(_s: LaptopApp, mut v: ui.View<u8>) {
+    let root_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffffu32, 1.0)) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }, |mut v| {
+        v.col("frame", ui.Box { w: .Fixed { pt: 320.0 }, h: .Fixed { pt: 220.0 }, align: .Center, justify: .Center }, |mut v| {
+            panel.laptop(mut v, "art", panel.neutral(true), 240.0)
+        })
+    })
+}
+
+test "the laptop is a lid wide with its base below" {
+    let w = ui.Scene.open<u8>(128u64, 320.0, 220.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(LaptopApp {}, mut sh, ui.OutlineText {}, draw_laptop)
+    match w.rect_of(ui.key("root").child("frame").child("art")) {
+        Option.Some(r) => {
+            assert (r.w - 278.5).abs() < 0.01
+            assert (r.h - 162.5).abs() < 0.01
+        },
+        Option.None => assert false,
+    }
+}

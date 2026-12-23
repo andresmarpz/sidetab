@@ -198,8 +198,26 @@ pub fn encode_rgba_png(width: u32, height: u32, pixels: [u8]) -> Option<Vec<u8>>
         let src_row = y * row
         let dst_row = y * stride
         filtered[dst_row] = 0u8
-        for x in 0..row {
-            filtered[dst_row + 1u64 + x] = pixels[src_row + x]
+        let px: u64 = 0u64
+        while px < w {
+            let si = src_row + px * 4u64
+            let di = dst_row + 1u64 + px * 4u64
+            let a = pixels[si + 3u64]
+            if a == 0u8 {
+                filtered[di] = 0u8
+                filtered[di + 1u64] = 0u8
+                filtered[di + 2u64] = 0u8
+            } else {
+                let au = a.to_u64()
+                let r = (pixels[si].to_u64() * 255u64 + au / 2u64) / au
+                let g = (pixels[si + 1u64].to_u64() * 255u64 + au / 2u64) / au
+                let b = (pixels[si + 2u64].to_u64() * 255u64 + au / 2u64) / au
+                filtered[di] = std.num.min(r, 255u64).to_u8()
+                filtered[di + 1u64] = std.num.min(g, 255u64).to_u8()
+                filtered[di + 2u64] = std.num.min(b, 255u64).to_u8()
+            }
+            filtered[di + 3u64] = a
+            px += 1u64
         }
         y += 1u64
     }

@@ -232,6 +232,59 @@ StHandle st_frame_from_bgra(const uint8_t *pixels, size_t len, uint32_t width, u
     }
 }
 
+StHandle st_frame_from_bgra_unbacked(const uint8_t *pixels, size_t len, uint32_t width, uint32_t height,
+                                     const StRect *dirty, size_t dirty_count) {
+    return st_frame_from_bgra(pixels, len, width, height, dirty, dirty_count);
+}
+
+int32_t st_frame_surface(StHandle handle) {
+    try {
+        WinFrame *frame = win_frame(handle);
+        if (!frame) return 0;
+        if (!frame->texture) return cpu_pixels_valid(frame) ? 1 : 0;
+        return frame->shared_handle != 0 ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+StHandle st_frame_resize_bgra(StHandle handle, uint32_t width, uint32_t height) {
+    try {
+        WinFrame *frame = win_frame(handle);
+        if (!frame || width == 0 || height == 0) return 0;
+        if (frame->width == width && frame->height == height) {
+            st_frame_retain(handle);
+            return handle;
+        }
+        size_t dst_bytes = 0;
+        if (!pixel_bytes(width, height, dst_bytes)) return 0;
+        std::vector<uint8_t> resized;
+        if (frame->texture) {
+            size_t src_bytes = 0;
+            if (!pixel_bytes(frame->width, frame->height, src_bytes)) return 0;
+            std::vector<uint8_t> source(src_bytes);
+            if (!read_region(frame, 0, 0, frame->width, frame->height, source.data(),
+                             static_cast<size_t>(frame->width) * 4)) {
+                return 0;
+            }
+            win_resize_bgra(source.data(), static_cast<size_t>(frame->width) * 4, frame->width,
+                            frame->height, width, height, resized);
+        } else {
+            if (!cpu_pixels_valid(frame)) return 0;
+            win_resize_bgra(frame->pixels.data(), static_cast<size_t>(frame->width) * 4, frame->width,
+                            frame->height, width, height, resized);
+        }
+        if (resized.size() != dst_bytes) return 0;
+        std::unique_ptr<WinFrame> out(new WinFrame());
+        out->width = width;
+        out->height = height;
+        out->pixels = std::move(resized);
+        return win_frame_handle(out.release());
+    } catch (...) {
+        return 0;
+    }
+}
+
 void st_frame_retain(StHandle handle) {
     WinFrame *frame = win_frame(handle);
     if (frame) frame->refs.fetch_add(1, std::memory_order_relaxed);
@@ -476,6 +529,16 @@ int32_t st_frame_rect_equal(StHandle a_handle, StHandle b_handle, const StPixelR
         win_log("[frame] st_frame_rect_equal failed");
         return 0;
     }
+}
+
+
+int64_t st_frame_rects_differ(StHandle a, StHandle b, const StPixelRect *rects, size_t count) {
+    if (!a || !b || (count > 0 && !rects) || count > 63) return -1;
+    int64_t bits = 0;
+    for (size_t index = 0; index < count; index++) {
+        if (st_frame_rect_equal(a, b, &rects[index]) == 0) bits |= (int64_t)1 << index;
+    }
+    return bits;
 }
 
 }  // extern "C"

@@ -5,6 +5,8 @@ namespace engine;
 pub struct ServerConfig {
     priv host_id: str
     priv name: std.sync.Shared<std.sync.Mutex<str>>
+    priv stop_flag: std.sync.Shared<std.sync.Atomic<bool>>
+    priv wake: u64  // owned here: share adds a reference, release drops one
     port: u16
     advertise: bool
     treat_loopback_as_wifi: bool
@@ -16,10 +18,12 @@ pub fn ServerConfig.new(
     port: u16,
     advertise: bool,
     treat_loopback_as_wifi: bool,
-) -> ServerConfig {
+) -> ServerConfig needs { Os } {
     ServerConfig {
         host_id: host_id.clone()
         name: std.sync.Shared.new_mutex<str>(name.clone())
+        stop_flag: std.sync.Shared.new_atomic<bool>(false)
+        wake: Os.wait_new()
         port
         advertise
         treat_loopback_as_wifi
@@ -35,23 +39,44 @@ pub fn ServerConfig.name(c: ServerConfig) -> str {
     std.sync.Shared.with_mutex<str, str>(c.name, |mut text: str| -> str { text.clone() })
 }
 
-pub fn ServerConfig.rename(c: ServerConfig, name: str) {
+pub fn ServerConfig.rename(c: ServerConfig, name: str) needs { Os } {
     std.sync.Shared.with_mutex<str, ()>(c.name, |mut text: str| -> () { text = name.clone() })
+    Os.wait_wake(c.wake)
 }
 
-pub fn ServerConfig.share(c: ServerConfig) -> ServerConfig {
+/// Asks the server loop to stop and wakes it.
+pub fn ServerConfig.stop(c: ServerConfig) needs { Os } {
+    std.sync.Shared.with(c.stop_flag, |a: std.sync.Atomic<bool>| -> () {
+        a.store(true, std.sync.Ordering.Release)
+    })
+    Os.wait_wake(c.wake)
+}
+
+priv fn server_wait_handle(c: ServerConfig) -> u64 { c.wake }
+
+pub fn ServerConfig.should_stop(c: ServerConfig) -> bool {
+    std.sync.Shared.with(c.stop_flag, |a: std.sync.Atomic<bool>| -> bool {
+        a.load(std.sync.Ordering.Acquire)
+    })
+}
+
+pub fn ServerConfig.share(c: ServerConfig) -> ServerConfig needs { Os } {
     ServerConfig {
         host_id: c.host_id.clone()
         name: std.sync.Shared.share<std.sync.Mutex<str>>(c.name)
+        stop_flag: std.sync.Shared.share<std.sync.Atomic<bool>>(c.stop_flag)
+        wake: Os.wait_share(c.wake)
         port: c.port
         advertise: c.advertise
         treat_loopback_as_wifi: c.treat_loopback_as_wifi
     }
 }
 
-pub fn ServerConfig.release(move c: ServerConfig) {
-    let ServerConfig { host_id: _, name, port: _, advertise: _, treat_loopback_as_wifi: _ } = move c
+pub fn ServerConfig.release(move c: ServerConfig) needs { Os } {
+    let ServerConfig { host_id: _, name, stop_flag, wake, port: _, advertise: _, treat_loopback_as_wifi: _ } = move c
     std.sync.Shared.release_mutex_with<str>(move name, |move text: str| -> () { let _ = text })
+    std.sync.Shared.release_atomic<bool>(move stop_flag)
+    Os.wait_free(wake)
 }
 
 @derive(Copy)
@@ -61,12 +86,7 @@ priv struct Listeners {
     port: u16
 }
 
-@derive(Copy)
-pub struct ServerBinding {
-    listener: Listeners
-}
-
-priv enum AdvertiseCmd {
+pub enum AdvertiseCmd {
     Rename { name: str }
     Stop
 }
@@ -80,36 +100,12 @@ struct ClientDescriptor {
     port: u16
 }
 
-const ACCEPT_POLL_NANOS: u64 = 2_000_000u64
-
-/// Opens the listening sockets synchronously so the port is ready before the caller starts forks.
-pub fn bind_port(port: u16) -> Option<ServerBinding> needs { Os } {
-    match open_listeners(port) {
-        .Some(listeners) => .Some(ServerBinding { listener: listeners }),
-        .None => .None,
-    }
-}
-
-pub fn bind_server(config: ServerConfig) -> Option<ServerBinding> needs { Os } {
-    bind_port(config.port)
-}
-
-/// Runs the listener until `stop` is set. Call it in a fork.
-pub fn run_server(config: ServerConfig, move to: Sender<EngineMail>, stop: std.sync.Atomic<bool>)
-    needs { Os, std.tasks.Tasks, std.sys.Clock } {
-    let binding: Option<ServerBinding> = bind_server(config)
-    run_server_bound(config, binding, move to, stop)
-}
-
-/// Runs the listener on sockets opened earlier by `bind_server`.
-pub fn run_server_bound(
-    config: ServerConfig,
-    binding: Option<ServerBinding>,
-    move to: Sender<EngineMail>,
-    stop: std.sync.Atomic<bool>,
-) needs { Os, std.tasks.Tasks, std.sys.Clock } {
-    let listeners: Listeners = match binding {
-        .Some(value) => value.listener,
+/// Runs the listener until `config.stop()` is called.
+pub fn run_server(config: ServerConfig, move to: Sender<EngineMail>)
+    needs { Os, std.tasks.Tasks, std.sys.Poll, WorkerStart } {
+    let opened: Option<Listeners> = open_listeners(config.port)
+    let listeners: Listeners = match opened {
+        .Some(value) => value,
         .None => {
             let message: str = "could not bind TCP port ${config.port.to_u64()}"
             let _ = send_engine(to, EngineMail.ServerFailed { message })
@@ -132,13 +128,15 @@ pub fn run_server_bound(
     let spawned: u64 = 0u64
     let received: u64 = 0u64
     let last_name: str = config.name()
+    let wake: u64 = config.wake
 
+    let adv_config: ServerConfig = ServerConfig.share(config)
+    if !spawn_worker(WorkerJob.Advertiser { config: adv_config, ch: adv_ch, port: listeners.port }) {
+        log("could not start advertiser thread")
+    }
     scope {
-        let adv_task: std.tasks.Task<(), std.tasks.NoError> = fork {
-            advertiser_loop(config, adv_ch, listeners.port)
-        }
         loop {
-            if stop.load(std.sync.Ordering.Acquire) { break }
+            if config.should_stop() { break }
             let now: u64 = Os.now_us()
             let current_name: str = config.name()
             if current_name != last_name {
@@ -147,14 +145,12 @@ pub fn run_server_bound(
             }
             drain_opened(opened_ch, mut links, mut received)
             tick_links(mut links, now)
-            let accepted: bool = false
             for which in 0..2u64 {
                 let listener: u64 = if which == 0u64 { listeners.v4 } else { listeners.v6 }
                 if listener == 0u64 { continue }
                 loop {
                     let sock: u64 = Os.tcp_accept(listener)
                     if sock == 0u64 { break }
-                    accepted = true
                     let id: u64 = next_id
                     next_id += 1u64
                     let descriptor: ClientDescriptor = make_descriptor(id, sock, config)
@@ -162,7 +158,7 @@ pub fn run_server_bound(
                         .Ok(_) => {
                             spawned += 1u64
                             let task: std.tasks.Task<(), std.tasks.NoError> = fork {
-                                spawn_client(client_ch, stop, to, opened_sink)
+                                spawn_client(client_ch, config, to, opened_sink, wake)
                             }
                             tasks.push_linear(move task)
                         },
@@ -171,11 +167,12 @@ pub fn run_server_bound(
                     }
                 }
             }
-            if !accepted {
-                if (try std.tasks.sleep(std.time.nanos(ACCEPT_POLL_NANOS))) is .Err(_) { break }
-            }
+            let wait_now: u64 = Os.now_us()
+            let wait_us: i64 = server_wait_timeout(links, wait_now)
+            let _ = Os.wait_listeners(wake, listeners.v4, listeners.v6, wait_us)
         }
 
+        let _ = Os.wait_listeners(wake, 0u64, 0u64, 0i64)
         Os.tcp_close(listeners.v4)
         if listeners.v6 != 0u64 { Os.tcp_close(listeners.v6) }
 
@@ -188,8 +185,8 @@ pub fn run_server_bound(
                 ClientLink.tick(link, now)
                 ClientLink.release(move link)
             }
-            if received < spawned {
-                if (try std.tasks.sleep(std.time.nanos(1_000_000u64))) is .Err(_) { () }
+            if received < spawned || links.len_linear() > 0u64 {
+                let _ = Os.wait_listeners(wake, 0u64, 0u64, -1i64)
             }
         }
 
@@ -203,11 +200,9 @@ pub fn run_server_bound(
             },
         )
         let _ = adv_sink.try_send(AdvertiseCmd.Stop)
-        std.tasks.Task.join_ok<()>(move adv_task)
     }
 
     std.sync.Sink.release<AdvertiseCmd>(move adv_sink)
-    std.sync.Channel.release<AdvertiseCmd>(move adv_ch)
     std.sync.Sink.release<ClientLink>(move opened_sink)
     std.sync.Channel.close_drain<ClientLink>(move opened_ch, |move link: ClientLink| -> () {
         ClientLink.release(move link)
@@ -229,9 +224,10 @@ priv fn make_descriptor(id: u64, sock: u64, config: ServerConfig) -> ClientDescr
 
 priv fn spawn_client(
     desc_ch: std.sync.Channel<ClientDescriptor>,
-    stop: std.sync.Atomic<bool>,
+    config: ServerConfig,
     to: Sender<EngineMail>,
     opened: std.sync.Sink<ClientLink>,
+    wake: u64,
 ) needs { Os, std.tasks.Tasks } {
     let descriptor: ClientDescriptor = try {
         desc_ch.recv()?
@@ -247,12 +243,14 @@ priv fn spawn_client(
         descriptor.is_loopback,
         HANDSHAKE_TIMEOUT_US,
     )
+    ClientLink.set_server_wake(link, wake)
     let queued: bool = send_opened(opened, ClientLink.share(link))
+    if wake != 0u64 { Os.wait_wake(wake) }
     if !queued {
         ClientLink.dispose(move link)
         return
     }
-    if stop.load(std.sync.Ordering.Acquire) {
+    if config.should_stop() {
         ClientLink.dispose(move link)
         return
     }
@@ -316,6 +314,20 @@ priv fn tick_links(mut links: Vec<ClientLink>, now_us: u64) needs { Os } {
     }
 }
 
+priv fn server_wait_timeout(links: Vec<ClientLink>, now_us: u64) -> i64 {
+    let wait: i64 = -1i64
+    let i: u64 = 0u64
+    while i < links.len_linear() {
+        let link: ClientLink = links.view_linear()[i]
+        let remaining: i64 = ClientLink.wait_deadline_us(link, now_us)
+        if remaining >= 0i64 && (wait < 0i64 || remaining < wait) {
+            wait = remaining
+        }
+        i += 1u64
+    }
+    wait
+}
+
 priv fn open_listeners(requested: u16) -> Option<Listeners> needs { Os } {
     let attempts: u64 = if requested == 0u16 { 4u64 } else { 1u64 }
     for _ in 0..attempts {
@@ -356,6 +368,12 @@ pub fn is_loopback_host(host: str) -> bool {
         || bare == "localhost"
         || bare.starts_with("127.")
         || lower.starts_with("::ffff:127.")
+}
+
+pub fn advertiser_loop_owned(move config: ServerConfig, move ch: std.sync.Channel<AdvertiseCmd>, port: u16) needs { Os } {
+    advertiser_loop(config, ch, port)
+    std.sync.Channel.release<AdvertiseCmd>(move ch)
+    ServerConfig.release(move config)
 }
 
 priv fn advertiser_loop(config: ServerConfig, ch: std.sync.Channel<AdvertiseCmd>, port: u16) needs { Os } {

@@ -172,6 +172,9 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
     id<MTLBuffer> _staging;
     NSUInteger _stagingLength;
     id<MTLTexture> _scratch;
+    id<MTLBuffer> _directStaging;
+    void *_directPtr;
+    NSUInteger _directLength;
     NSMutableDictionary<NSNumber *, id<MTLTexture>> *_surfaceTextures;
     NSMutableArray<NSNumber *> *_surfaceOrder;
 }
@@ -824,6 +827,26 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
             reg_log("regions: Metal command buffer failed");
             return 0;
         }
+        id<MTLBuffer> staging = _staging;
+        BOOL direct = NO;
+        if (count > 0 && packedBytes > 0 && out && cap >= packedBytes && (((uintptr_t)out) & 4095u) == 0) {
+            if (_directStaging && _directPtr == out && _directLength == (NSUInteger)packedBytes) {
+                staging = _directStaging;
+                direct = YES;
+            } else {
+                id<MTLBuffer> wrapping = [_device newBufferWithBytesNoCopy:out
+                                                                    length:(NSUInteger)packedBytes
+                                                                   options:MTLResourceStorageModeShared
+                                                               deallocator:nil];
+                if (wrapping) {
+                    _directStaging = wrapping;
+                    _directPtr = out;
+                    _directLength = (NSUInteger)packedBytes;
+                    staging = wrapping;
+                    direct = YES;
+                }
+            }
+        }
         if (count > 0) {
             id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
             if (!encoder) {
@@ -832,7 +855,7 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
             }
             [encoder setComputePipelineState:_packPipeline];
             [encoder setTexture:source atIndex:0];
-            [encoder setBuffer:_staging offset:0 atIndex:0];
+            [encoder setBuffer:staging offset:0 atIndex:0];
             uint32_t offset = 0;
             for (size_t index = 0; index < count; index++) {
                 const StPixelRect *rect = &rects[index];
@@ -894,7 +917,7 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
             reg_log("regions: pack failed: %s", commandBuffer.error.localizedDescription.UTF8String);
             return 0;
         }
-        if (packedBytes > 0 && out && cap > 0) {
+        if (!direct && packedBytes > 0 && out && cap > 0) {
             size_t copyLength = cap < packedBytes ? cap : (size_t)packedBytes;
             memcpy(out, _staging.contents, copyLength);
         }

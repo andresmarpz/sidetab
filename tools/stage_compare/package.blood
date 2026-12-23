@@ -1,0 +1,24 @@
+/// Side-by-side stage benchmark: Blood engine code against the Swift reference at a commit.
+Package {
+    name: "stage_compare"
+    src: "."
+    entry: "stage_compare.main"
+    deps: [
+        Dep { name: "sidetab", source: .Workspace }
+        Dep { name: "engine", source: .Workspace, allow_ffi: true }
+    ]
+    caps: [.Clock, .Env, .Fs, .Net, .Scheduler, .Stdio]
+    test_caps: [.Env, .Fs, .Stdio]
+    ffi: .Some { value: Ffi {
+        symbols: ["st_*", "sc_*"]
+        macos: Link {
+            c_sources: ["native/bench.m", "native/pattern.c"]
+            include_dirs: ["native"]
+            c_flags: ["-Wall", "-Wextra", "-fobjc-arc"]
+            frameworks: ["Foundation", "CoreGraphics", "CoreVideo", "IOSurface", "AppKit", "ApplicationServices", "VideoToolbox", "CoreMedia", "Metal", "Network"]
+        }
+    } }
+    batches: [
+        Batch { name: "stage_compare", include: ["tools/stage_compare/*.blood"], exclude: ["tools/stage_compare/*_tests.blood"] }
+    ]
+}

@@ -1,0 +1,614 @@
+namespace stage_compare;
+
+pub fn digest_block_mask(h_in: u64, m: sidetab.block_mask.BlockMask) -> u64 {
+    let h = digest_u64(h_in, m.cols)
+    h = digest_u64(h, m.rows)
+    h = digest_u64(h, m.width_px.to_u64())
+    h = digest_u64(h, m.height_px.to_u64())
+    h = digest_u64(h, m.words.len())
+    for w in m.words {
+        h = digest_u64(h, w)
+    }
+    h
+}
+
+pub fn digest_segment_mask(h_in: u64, s: sidetab.region_copy.SegmentMask) -> u64 {
+    let h = digest_u64(h_in, s.blocks_x)
+    h = digest_u64(h, s.height)
+    h = digest_u64(h, s.width_px)
+    h = digest_u64(h, s.words.len())
+    for w in s.words {
+        h = digest_u64(h, w)
+    }
+    h
+}
+
+pub fn digest_copies(h_in: u64, copies: [sidetab.region_copy.RegionCopy]) -> u64 {
+    let h = digest_u64(h_in, copies.len())
+    for c in copies {
+        h = digest_u64(h, c.sx.to_u64())
+        h = digest_u64(h, c.sy.to_u64())
+        h = digest_u64(h, c.dx.to_u64())
+        h = digest_u64(h, c.dy.to_u64())
+        h = digest_u64(h, c.w.to_u64())
+        h = digest_u64(h, c.h.to_u64())
+    }
+    h
+}
+
+pub fn gpu_rect(x: u32, y: u32, width: u32, height: u32) -> engine.PixelRect {
+    engine.PixelRect { x, y, width, height }
+}
+
+pub fn make_bgra_frame(
+    w: u32,
+    h: u32,
+    variant: u32,
+    shift: u32,
+    seed: u32,
+) -> u64 needs { engine.Os, Bench } {
+    let pixels: Vec<u8> = Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4u64)
+    let view: [u8] = pixels.slice_mut(0u64, pixels.len())
+    Bench.fill_bgra(mut view, w.to_u64() * 4u64, w, h, variant, shift, seed)
+    let dirty: [engine.Rect] = []
+    engine.Os.frame_from_bgra(pixels.view_of(), w, h, dirty)
+}
+
+pub fn make_nv12_frame(
+    w: u32,
+    h: u32,
+    variant: u32,
+    shift: u32,
+    seed: u32,
+) -> u64 needs { Bench } {
+    let ylen: u64 = w.to_u64() * h.to_u64()
+    let uvlen: u64 = w.to_u64() * (h.to_u64() / 2u64)
+    let y: Vec<u8> = Vec.zeroed_u8(ylen)
+    let uv: Vec<u8> = Vec.zeroed_u8(uvlen)
+    let yview: [u8] = y.slice_mut(0u64, ylen)
+    let uvview: [u8] = uv.slice_mut(0u64, uvlen)
+    Bench.fill_nv12(mut yview, w.to_u64(), mut uvview, w.to_u64(), w, h, variant, shift, seed)
+    Bench.frame_nv12(y.view_of(), uv.view_of(), w, h)
+}
+
+pub fn pack_rects(w: u32, h: u32, full: bool) -> Vec<engine.PixelRect> {
+    let out: Vec<engine.PixelRect> = Vec.new<engine.PixelRect>()
+    if full {
+        let rows: u32 = (h + 63u32) / 64u32
+        let r: u32 = 0u32
+        while r < rows {
+            let y = r * 64u32
+            let hh = if y + 64u32 > h { h - y } else { 64u32 }
+            out.push(gpu_rect(0u32, y, w, hh))
+            r += 1u32
+        }
+        return out
+    }
+    let cols4: u32 = w / 4u32
+    let rows4: u32 = h / 4u32
+    let i: u32 = 0u32
+    while i < 8u32 {
+        let cx = (i % 4u32) * cols4;
+        let cy = (i / 4u32) * rows4 + 64u32;
+        let ww = if cols4 > 320u32 { 320u32 } else { cols4 }
+        let hh = if rows4 > 96u32 { 96u32 } else { rows4 }
+        let xx = if cx + ww > w { w - ww } else { cx }
+        let yy = if cy + hh > h { h - hh } else { cy }
+        out.push(gpu_rect(xx, yy, ww, hh))
+        i += 1u32
+    }
+    out
+}
+
+pub fn run_region_diff(args: Args) needs { engine.Os, Bench, std.sys.Stdio } {
+    let w = args.width
+    let h = args.height
+    let gpu_opt = engine.RegionGpu.new(w, h)
+    let .Some(gpu) = gpu_opt else { err_line("no gpu"); return }
+    let frame_a = make_bgra_frame(w, h, 0u32, 0u32, 7u32)
+    let frame_b = make_bgra_frame(w, h, 1u32, 32u32, 7u32)
+    let full: Vec<engine.PixelRect> = Vec.with_capacity<engine.PixelRect>(1u64)
+    full.push(gpu_rect(0u32, 0u32, w, h))
+    let _ = engine.RegionGpu.commit(mut gpu, frame_a, full.view_of())
+    let cols = (w.to_u64() + 63u64) / 64u64
+    let rows = (h.to_u64() + 63u64) / 64u64
+    let segs = sidetab.region_copy.SegmentMask.new(cols.to_i64(), h.to_i64(), .Some(w.to_i64()))
+    let changed = sidetab.block_mask.BlockMask.new(cols, rows, w, h)
+    let samples: Vec<u64> = Vec.with_capacity<u64>(args.iters)
+    let total = args.warmup + args.iters
+    let t: u64 = 0u64
+    while t < total {
+        let t0 = now_ns()
+        engine.RegionGpu.changed_blocks_into(mut gpu, frame_b, mut segs, mut changed)
+        let dt = now_ns() - t0
+        if t >= args.warmup { samples.push(dt) }
+        t += 1u64
+    }
+    let mut_h = digest_block_mask(DIGEST_SEED, changed)
+    emit_result(args.stage, samples, mut_h, changed.count(), "changed blocks")
+    engine.Os.frame_release(frame_a)
+    engine.Os.frame_release(frame_b)
+    engine.RegionGpu.release(move gpu)
+}
+
+pub fn run_copy_detect(args: Args, steady: bool) needs { engine.Os, Bench, std.sys.Stdio } {
+    let w = args.width
+    let h = args.height
+    let gpu_opt = engine.RegionGpu.new(w, h)
+    let .Some(gpu) = gpu_opt else { err_line("no gpu"); return }
+    let frame_a = make_bgra_frame(w, h, 0u32, 0u32, 7u32)
+    let frame_b = make_bgra_frame(w, h, 1u32, 32u32, 7u32)
+    let full: Vec<engine.PixelRect> = Vec.with_capacity<engine.PixelRect>(1u64)
+    full.push(gpu_rect(0u32, 0u32, w, h))
+    let cols = (w.to_u64() + 63u64) / 64u64
+    let rows = (h.to_u64() + 63u64) / 64u64
+    let cfg = sidetab.region_planner.RegionPlannerConfig {
+        hot_min: 5i64
+        settle_us: 100_000i64
+        budget_bytes: 262_144i64
+        video_bytes_per_block: .None
+        hot_blocks_max: .Some((cols * rows * 2u64 / 5u64).to_i64())
+        exclusive: true
+        sticky_min: .Some(16i64)
+    }
+    let planner = sidetab.region_planner.Planner.new(cols.to_i64(), rows.to_i64(), cfg)
+    let state = engine.CopyDetect.new(cols, rows, w.to_u64(), h.to_u64())
+    let input = sidetab.region_copy.SegmentMask.new(cols.to_i64(), h.to_i64(), .Some(w.to_i64()))
+    let previous: Option<sidetab.region_copy_detect.Previous> = if steady {
+        .Some(sidetab.region_copy_detect.Previous.new(0i64, 32i64, 0.9f64))
+    } else {
+        .None
+    }
+    let samples: Vec<u64> = Vec.with_capacity<u64>(args.iters)
+    let total = args.warmup + args.iters
+    let t: u64 = 0u64
+    while t < total {
+        let _ = engine.RegionGpu.commit(mut gpu, frame_a, full.view_of())
+        engine.RegionGpu.changed_segments(mut gpu, frame_b, mut input)
+        let t0 = now_ns()
+        engine.RegionGpu.detect_copy(mut gpu, mut state, frame_b, input, planner, w.to_u64(), h.to_u64(), previous)
+        let dt = now_ns() - t0
+        if t >= args.warmup { samples.push(dt) }
+        t += 1u64
+    }
+    let mut_h = digest_copies(DIGEST_SEED, state.copies.view_of())
+    mut_h = digest_u64(mut_h, if state.has_shift { 1u64 } else { 0u64 })
+    mut_h = digest_u64(mut_h, state.shift_dx.to_u64())
+    mut_h = digest_u64(mut_h, state.shift_dy.to_u64())
+    mut_h = digest_u64(mut_h, state.verifies)
+    mut_h = digest_u64(mut_h, if state.apply_failed { 1u64 } else { 0u64 })
+    mut_h = digest_segment_mask(mut_h, state.segments)
+    mut_h = digest_block_mask(mut_h, state.changed)
+    emit_result(args.stage, samples, mut_h, state.copies.len(), "copy detect")
+    engine.Os.frame_release(frame_a)
+    engine.Os.frame_release(frame_b)
+    engine.RegionGpu.release(move gpu)
+}
+
+pub fn run_pack(args: Args, full: bool) needs { engine.Os, Bench, std.sys.Stdio } {
+    let w = args.width
+    let h = args.height
+    let gpu_opt = engine.RegionGpu.new(w, h)
+    let .Some(gpu) = gpu_opt else { err_line("no gpu"); return }
+    let frame = make_bgra_frame(w, h, 1u32, 0u32, 7u32)
+    let rects = pack_rects(w, h, full)
+    let also: [engine.PixelRect] = []
+    let out: Vec<u8> = Vec.new<u8>()
+    let expected: u64 = 0u64
+    for r in rects {
+        expected += r.width.to_u64() * r.height.to_u64() * 3u64
+    }
+    let samples: Vec<u64> = Vec.with_capacity<u64>(args.iters)
+    let total = args.warmup + args.iters
+    let t: u64 = 0u64
+    let last_len: u64 = 0u64
+    while t < total {
+        let t0 = now_ns()
+        let n = engine.RegionGpu.pack_and_commit(mut gpu, frame, rects.view_of(), also, mut out)
+        let dt = now_ns() - t0
+        if n != expected { err_line("pack length mismatch") }
+        last_len = n
+        if t >= args.warmup { samples.push(dt) }
+        t += 1u64
+    }
+    let mut_h = digest_bytes(DIGEST_SEED, out.view_of())
+    mut_h = digest_u64(mut_h, last_len)
+    emit_result(args.stage, samples, mut_h, last_len, "packed RGB24")
+    engine.Os.frame_release(frame)
+    engine.RegionGpu.release(move gpu)
+}
+
+fn planner_mask(cols: u64, rows: u64, w: u32, h: u32, t: u64) -> sidetab.block_mask.BlockMask {
+    let mask = sidetab.block_mask.BlockMask.new(cols, rows, w, h)
+    let win_cols: u64 = if cols > 6u64 { 6u64 } else { cols }
+    let win_rows: u64 = if rows > 3u64 { 3u64 } else { rows }
+    let base_col = (t / 2u64) % (cols - win_cols + 1u64)
+    let base_row = 2u64 % (rows - win_rows + 1u64)
+    let r: u64 = 0u64
+    while r < win_rows {
+        let c: u64 = 0u64
+        while c < win_cols {
+            mask.set((base_row + r) * cols + base_col + c)
+            c += 1u64
+        }
+        r += 1u64
+    }
+    if (t / 7u64) % 2u64 == 0u64 {
+        mask.set(cols + 1u64)
+    }
+    if t % 90u64 == 0u64 {
+        let br: u64 = 0u64
+        while br < 8u64 && br < rows {
+            let bc: u64 = 0u64
+            while bc < 12u64 && bc < cols {
+                mask.set(br * cols + bc)
+                bc += 1u64
+            }
+            br += 1u64
+        }
+    }
+    mask
+}
+
+pub fn run_planner(args: Args) needs { std.sys.Stdio } {
+    let w = args.width
+    let h = args.height
+    let cols = (w.to_u64() + 63u64) / 64u64
+    let rows = (h.to_u64() + 63u64) / 64u64
+    let cfg = sidetab.region_planner.RegionPlannerConfig {
+        hot_min: 5i64
+        settle_us: 100_000i64
+        budget_bytes: 262_144i64
+        video_bytes_per_block: .None
+        hot_blocks_max: .Some((cols * rows * 2u64 / 5u64).to_i64())
+        exclusive: true
+        sticky_min: .Some(16i64)
+    }
+    let planner = sidetab.region_planner.Planner.new(cols.to_i64(), rows.to_i64(), cfg)
+    let split = sidetab.region_planner.Split.new(cols, rows, w, h)
+    let decision = sidetab.region_planner.Decision.new(cols, rows, w, h)
+    let samples: Vec<u64> = Vec.with_capacity<u64>(args.iters)
+    let mut_h: u64 = DIGEST_SEED
+    let total = args.warmup + args.iters
+    let t: u64 = 0u64
+    while t < total {
+        let mask = planner_mask(cols, rows, w, h, t)
+        let now_us = (t * 16_667u64).to_i64()
+        let t0 = now_ns()
+        sidetab.region_planner.Planner.observe(mut planner, mask, now_us, mut split)
+        let hot_n = split.hot_new.count()
+        let cold_n = split.cold.count()
+        sidetab.region_planner.Planner.decide(
+            mut planner, split.sticky, split.hot_new,
+            (hot_n * 24u64).to_i64(), split.cold, (cold_n * 48u64).to_i64(), mut decision
+        )
+        sidetab.region_planner.Planner.commit(mut planner, decision.lossless, decision.video)
+        let dt = now_ns() - t0
+        if t >= args.warmup {
+            samples.push(dt)
+            mut_h = digest_block_mask(mut_h, split.sticky)
+            mut_h = digest_block_mask(mut_h, split.hot_new)
+            mut_h = digest_block_mask(mut_h, split.cold)
+            mut_h = digest_block_mask(mut_h, decision.lossless)
+            mut_h = digest_block_mask(mut_h, decision.video)
+        }
+        t += 1u64
+    }
+    emit_result(args.stage, samples, mut_h, samples.len(), "planner observe+decide+commit")
+}
+
+pub fn run_planner_settle(args: Args) needs { std.sys.Stdio } {
+    let w = args.width
+    let h = args.height
+    let cols = (w.to_u64() + 63u64) / 64u64
+    let rows = (h.to_u64() + 63u64) / 64u64
+    let cfg = sidetab.region_planner.RegionPlannerConfig {
+        hot_min: 5i64
+        settle_us: 100_000i64
+        budget_bytes: 262_144i64
+        video_bytes_per_block: .None
+        hot_blocks_max: .Some((cols * rows * 2u64 / 5u64).to_i64())
+        exclusive: true
+        sticky_min: .Some(16i64)
+    }
+    let planner = sidetab.region_planner.Planner.new(cols.to_i64(), rows.to_i64(), cfg)
+    let split = sidetab.region_planner.Split.new(cols, rows, w, h)
+    let decision = sidetab.region_planner.Decision.new(cols, rows, w, h)
+    let due = sidetab.block_mask.BlockMask.new(cols, rows, w, h)
+    // Warm planner state: mark the first 16 blocks video-owned then let them go quiet.
+    let warm_mask = planner_mask(cols, rows, w, h, 0u64)
+    sidetab.region_planner.Planner.observe(mut planner, warm_mask, 0i64, mut split)
+    sidetab.region_planner.Planner.decide(mut planner, split.sticky, split.hot_new, 0i64, split.cold, 0i64, mut decision)
+    sidetab.region_planner.Planner.commit(mut planner, decision.lossless, split.hot_new)
+    let samples: Vec<u64> = Vec.with_capacity<u64>(args.iters)
+    let mut_h: u64 = DIGEST_SEED
+    let total = args.warmup + args.iters
+    let t: u64 = 0u64
+    while t < total {
+        let now_us = 200_000i64 + (t * 16_667u64).to_i64()
+        let t0 = now_ns()
+        sidetab.region_planner.Planner.settle_due(mut planner, now_us, mut due)
+        let dt = now_ns() - t0
+        if t >= args.warmup {
+            samples.push(dt)
+            mut_h = digest_block_mask(mut_h, due)
+        }
+        t += 1u64
+    }
+    emit_result(args.stage, samples, mut_h, due.count(), "planner settle_due")
+}
+
+fn codec_from_name(name: str) -> Option<sidetab.region_codec.Codec> {
+    match name {
+        "raw" => .Some(sidetab.region_codec.Codec.Raw)
+        "lz4" => .Some(sidetab.region_codec.Codec.Lz4)
+        "zstd" => .Some(sidetab.region_codec.Codec.Zstd)
+        _ => .None
+    }
+}
+
+pub fn make_rgb(w: u32, h: u32, variant: u32, seed: u32) -> Vec<u8> needs { Bench } {
+    let len: u64 = w.to_u64() * h.to_u64() * 3u64
+    let out: Vec<u8> = Vec.zeroed_u8(len)
+    let view: [u8] = out.slice_mut(0u64, len)
+    Bench.fill_rgb24(mut view, w.to_u64() * 3u64, w, h, variant, seed)
+    out
+}
+
+pub fn run_compress(args: Args) needs { engine.Os, Bench, std.tasks.Tasks, std.sys.Stdio } {
+    let w = args.width
+    let h = args.height
+    let .Some(codec) = codec_from_name(args.codec) else { err_line("bad codec"); return }
+    let rgb = make_rgb(w, h, 1u32, 7u32)
+    let scratch = engine.RegionScratch.new()
+    let pack_view: [u8] = scratch.pack.slice_mut(0u64, scratch.pack.len())
+    let _ = pack_view
+    // Fill scratch.pack with the full RGB frame.
+    scratch.pack.clear()
+    scratch.pack.push_bytes(rgb.view_of())
+    scratch.rect_groups.hot.clear()
+    scratch.rect_groups.hot.push(sidetab.region_copy.PixelRect.new(0i64, 0i64, w.to_i64(), h.to_i64()))
+    let samples: Vec<u64> = Vec.with_capacity<u64>(args.iters)
+    let total = args.warmup + args.iters
+    let t: u64 = 0u64
+    while t < total {
+        let t0 = now_ns()
+        let ok = engine.compress_region_groups(mut scratch, codec, true, false)
+        let dt = now_ns() - t0
+        if !ok { err_line("compress failed") }
+        if t >= args.warmup { samples.push(dt) }
+        t += 1u64
+    }
+    let group = scratch.encoder.groups[0u64]
+    let comp_len = group.comp_bytes.to_u64()
+    let comp_slice: [u8] = scratch.encoder.comp[0u64..comp_len]
+    let decoded: Vec<u8> = Vec.new<u8>()
+    let dec = sidetab.region_decode.DecodeScratch.new()
+    let ok = try {
+        sidetab.region_decode.decompress_chunks(
+            codec, comp_slice, group.chunks.view_of(), mut decoded, mut dec
+        )?
+        true
+    } catch {
+        sidetab.region_codec.Error.BadCodec
+        | sidetab.region_codec.Error.BadChunk(_)
+        | sidetab.region_codec.Error.Length(_)
+        | sidetab.region_codec.Error.TooLarge
+        | sidetab.region_codec.Error.Truncated
+        | sidetab.region_codec.Error.BadCopy
+        | sidetab.region_codec.Error.BadInput
+        | sidetab.region_codec.Error.CompressFailed => false,
+    }
+    let mut_h: u64 = if ok { digest_bytes(DIGEST_SEED, decoded.view_of()) } else { 0u64 }
+    mut_h = digest_u64(mut_h, decoded.len())
+    emit_result(args.stage, samples, mut_h, comp_len, "compressed bytes; digest is decoded RGB")
+}
+
+pub fn run_message_build(args: Args) needs { Bench, std.sys.Stdio } {
+    let copies: [sidetab.region_codec.Copy; 2] = [
+        sidetab.region_codec.Copy { sx: 0u32, sy: 0u32, dx: 0u32, dy: 32u32, w: 2400u32, h: 1400u32 },
+        sidetab.region_codec.Copy { sx: 64u32, sy: 100u32, dx: 64u32, dy: 132u32, w: 640u32, h: 320u32 },
+    ]
+    let rects: [sidetab.region_codec.Rect; 6] = [
+        sidetab.region_codec.Rect { x: 0u32, y: 0u32, w: 2400u32, h: 32u32 },
+        sidetab.region_codec.Rect { x: 64u32, y: 64u32, w: 512u32, h: 128u32 },
+        sidetab.region_codec.Rect { x: 640u32, y: 64u32, w: 512u32, h: 128u32 },
+        sidetab.region_codec.Rect { x: 0u32, y: 256u32, w: 2400u32, h: 64u32 },
+        sidetab.region_codec.Rect { x: 128u32, y: 384u32, w: 768u32, h: 192u32 },
+        sidetab.region_codec.Rect { x: 1024u32, y: 384u32, w: 768u32, h: 192u32 },
+    ]
+    let chunks: [sidetab.region_codec.Chunk; 2] = [
+        sidetab.region_codec.Chunk { raw_len: 262_144u32, comp_len: 2048u32 },
+        sidetab.region_codec.Chunk { raw_len: 4096u32, comp_len: 256u32 },
+    ]
+    let comp: Vec<u8> = Vec.zeroed_u8(2304u64)
+    let comp_view: [u8] = comp.slice_mut(0u64, 2304u64)
+    Bench.fill_bytes(mut comp_view, 11u32)
+    let out: Vec<u8> = Vec.with_capacity<u8>(16_384u64)
+    let samples: Vec<u64> = Vec.with_capacity<u64>(args.iters)
+    let total = args.warmup + args.iters
+    let t: u64 = 0u64
+    let mut_h: u64 = DIGEST_SEED
+    while t < total {
+        let t0 = now_ns()
+        let n = sidetab.region_codec.build_message(
+            123_456_789u64,
+            sidetab.region_codec.FLAG_COPIES,
+            sidetab.region_codec.Codec.Zstd,
+            copies,
+            rects,
+            chunks,
+            comp_view,
+            mut out,
+        )
+        let dt = now_ns() - t0
+        if t >= args.warmup {
+            samples.push(dt)
+            mut_h = digest_bytes(mut_h, out.view_of())
+        }
+        t += 1u64
+    }
+    emit_result(args.stage, samples, mut_h, out.len(), "REGION message bytes")
+}
+
+pub fn run_refresh(args: Args) needs { engine.Os, Bench, std.tasks.Tasks, std.sys.Stdio } {
+    let w = args.width
+    let h = args.height
+    let gpu_opt = engine.RegionGpu.new(w, h)
+    let .Some(gpu) = gpu_opt else { err_line("no gpu"); return }
+    let frame = make_bgra_frame(w, h, 1u32, 0u32, 7u32)
+    let scratch = engine.RegionScratch.new()
+    let rects = engine.refresh_rects(w.to_i64(), h.to_i64())
+    let gpu_rects: Vec<engine.PixelRect> = Vec.with_capacity<engine.PixelRect>(rects.len())
+    for r in rects {
+        gpu_rects.push(gpu_rect(r.x.to_u32(), r.y.to_u32(), r.width.to_u32(), r.height.to_u32()))
+    }
+    scratch.rect_groups.hot.clear()
+    for r in rects { scratch.rect_groups.hot.push(r) }
+    let samples: Vec<u64> = Vec.with_capacity<u64>(args.iters)
+    let total = args.warmup + args.iters
+    let t: u64 = 0u64
+    let mut_h: u64 = DIGEST_SEED
+    let mut_n: u64 = 0u64
+    let out: Vec<u8> = Vec.with_capacity<u8>(64u64 * 1024u64)
+    while t < total {
+        let t0 = now_ns()
+        let raw_len = engine.RegionGpu.pack_and_commit(mut gpu, frame, gpu_rects.view_of(), [], mut scratch.pack)
+        let ok = engine.compress_region_groups(mut scratch, sidetab.region_codec.Codec.Zstd, true, false)
+        scratch.combined_rects.clear()
+        scratch.combined_chunks.clear()
+        let group = scratch.encoder.groups[0u64]
+        for r in group.rects { scratch.combined_rects.push(r) }
+        for c in group.chunks { scratch.combined_chunks.push(c) }
+        let comp_len = group.comp_bytes.to_u64()
+        let comp_slice: [u8] = scratch.encoder.comp[0u64..comp_len]
+        let wire_rects: Vec<sidetab.region_codec.Rect> = Vec.with_capacity<sidetab.region_codec.Rect>(scratch.combined_rects.len())
+        for r in scratch.combined_rects {
+            wire_rects.push(sidetab.region_codec.Rect { x: r.x.to_u32(), y: r.y.to_u32(), w: r.width.to_u32(), h: r.height.to_u32() })
+        }
+        let n = sidetab.region_codec.build_message(
+            999u64, sidetab.region_codec.FLAG_REFRESH, sidetab.region_codec.Codec.Zstd,
+            [], wire_rects.view_of(), scratch.combined_chunks.view_of(), comp_slice, mut out
+        )
+        let dt = now_ns() - t0
+        if !ok || raw_len == 0u64 { err_line("refresh failed") }
+        mut_n = n
+        if t >= args.warmup { samples.push(dt) }
+        t += 1u64
+    }
+    // Verify decoded pixels.
+    let group = scratch.encoder.groups[0u64]
+    let comp_len = group.comp_bytes.to_u64()
+    let comp_slice: [u8] = scratch.encoder.comp[0u64..comp_len]
+    let decoded: Vec<u8> = Vec.new<u8>()
+    let dec = sidetab.region_decode.DecodeScratch.new()
+    let ok = try {
+        sidetab.region_decode.decompress_chunks(
+            sidetab.region_codec.Codec.Zstd, comp_slice, group.chunks.view_of(), mut decoded, mut dec
+        )?
+        true
+    } catch {
+        sidetab.region_codec.Error.BadCodec
+        | sidetab.region_codec.Error.BadChunk(_)
+        | sidetab.region_codec.Error.Length(_)
+        | sidetab.region_codec.Error.TooLarge
+        | sidetab.region_codec.Error.Truncated
+        | sidetab.region_codec.Error.BadCopy
+        | sidetab.region_codec.Error.BadInput
+        | sidetab.region_codec.Error.CompressFailed => false,
+    }
+    if ok { mut_h = digest_bytes(mut_h, decoded.view_of()) }
+    mut_h = digest_u64(mut_h, decoded.len())
+    mut_h = digest_u64(mut_h, scratch.combined_rects.len())
+    for r in scratch.combined_rects {
+        mut_h = digest_u64(mut_h, r.x.to_u64())
+        mut_h = digest_u64(mut_h, r.y.to_u64())
+        mut_h = digest_u64(mut_h, r.width.to_u64())
+        mut_h = digest_u64(mut_h, r.height.to_u64())
+    }
+    emit_result(args.stage, samples, mut_h, mut_n, "refresh pack+compress+message; digest decoded RGB+rects")
+    engine.Os.frame_release(frame)
+    engine.RegionGpu.release(move gpu)
+}
+
+pub fn run_settle(args: Args) needs { engine.Os, Bench, std.tasks.Tasks, std.sys.Stdio } {
+    let w = args.width
+    let h = args.height
+    let gpu_opt = engine.RegionGpu.new(w, h)
+    let .Some(gpu) = gpu_opt else { err_line("no gpu"); return }
+    let frame = make_bgra_frame(w, h, 1u32, 0u32, 7u32)
+    let scratch = engine.RegionScratch.new()
+    let cols = (w.to_u64() + 63u64) / 64u64
+    let rows = (h.to_u64() + 63u64) / 64u64
+    let mask = sidetab.block_mask.BlockMask.new(cols, rows, w, h)
+    let r: u64 = 0u64
+    while r < rows {
+        let c: u64 = (r * 7u64) % cols
+        let k: u64 = 0u64
+        while k < 2u64 && c + k < cols {
+            mask.set(r * cols + c + k)
+            k += 1u64
+        }
+        r += 3u64
+    }
+    scratch.rect_groups.hot.clear()
+    sidetab.region_copy.merged_rects_into(
+        mask, .None, mut scratch.rect_scratch, mut scratch.rect_groups.hot
+    )
+    let gpu_rects: Vec<engine.PixelRect> = Vec.with_capacity<engine.PixelRect>(scratch.rect_groups.hot.len())
+    for rr in scratch.rect_groups.hot {
+        gpu_rects.push(gpu_rect(rr.x.to_u32(), rr.y.to_u32(), rr.width.to_u32(), rr.height.to_u32()))
+    }
+    let samples: Vec<u64> = Vec.with_capacity<u64>(args.iters)
+    let total = args.warmup + args.iters
+    let t: u64 = 0u64
+    let mut_n: u64 = 0u64
+    let out: Vec<u8> = Vec.with_capacity<u8>(64u64 * 1024u64)
+    while t < total {
+        let t0 = now_ns()
+        let raw_len = engine.RegionGpu.pack_and_commit(mut gpu, frame, gpu_rects.view_of(), [], mut scratch.pack)
+        let ok = engine.compress_region_groups(mut scratch, sidetab.region_codec.Codec.Zstd, true, false)
+        let group = scratch.encoder.groups[0u64]
+        let comp_len = group.comp_bytes.to_u64()
+        let comp_slice: [u8] = scratch.encoder.comp[0u64..comp_len]
+        let wire_rects: Vec<sidetab.region_codec.Rect> = Vec.with_capacity<sidetab.region_codec.Rect>(scratch.rect_groups.hot.len())
+        for rr in scratch.rect_groups.hot {
+            wire_rects.push(sidetab.region_codec.Rect { x: rr.x.to_u32(), y: rr.y.to_u32(), w: rr.width.to_u32(), h: rr.height.to_u32() })
+        }
+        let n = sidetab.region_codec.build_message(
+            555u64, 0u8, sidetab.region_codec.Codec.Zstd,
+            [], wire_rects.view_of(), group.chunks.view_of(), comp_slice, mut out
+        )
+        let dt = now_ns() - t0
+        if !ok || raw_len == 0u64 { err_line("settle failed") }
+        mut_n = n
+        if t >= args.warmup { samples.push(dt) }
+        t += 1u64
+    }
+    let group = scratch.encoder.groups[0u64]
+    let comp_len = group.comp_bytes.to_u64()
+    let comp_slice: [u8] = scratch.encoder.comp[0u64..comp_len]
+    let decoded: Vec<u8> = Vec.new<u8>()
+    let dec = sidetab.region_decode.DecodeScratch.new()
+    let ok = try {
+        sidetab.region_decode.decompress_chunks(
+            sidetab.region_codec.Codec.Zstd, comp_slice, group.chunks.view_of(), mut decoded, mut dec
+        )?
+        true
+    } catch {
+        sidetab.region_codec.Error.BadCodec
+        | sidetab.region_codec.Error.BadChunk(_)
+        | sidetab.region_codec.Error.Length(_)
+        | sidetab.region_codec.Error.TooLarge
+        | sidetab.region_codec.Error.Truncated
+        | sidetab.region_codec.Error.BadCopy
+        | sidetab.region_codec.Error.BadInput
+        | sidetab.region_codec.Error.CompressFailed => false,
+    }
+    let mut_h: u64 = if ok { digest_bytes(DIGEST_SEED, decoded.view_of()) } else { 0u64 }
+    mut_h = digest_u64(mut_h, decoded.len())
+    mut_h = digest_block_mask(mut_h, mask)
+    emit_result(args.stage, samples, mut_h, mut_n, "settle pack+compress+message; digest decoded RGB+mask")
+    engine.Os.frame_release(frame)
+    engine.RegionGpu.release(move gpu)
+}

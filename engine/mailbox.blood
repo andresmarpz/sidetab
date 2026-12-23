@@ -21,11 +21,34 @@ pub fn Mailbox.sender<T: ?Discard + std.Portable>(m: Mailbox<T>) -> Sender<T> {
     Sender { queue: m.queue, items: m.items.sink() }
 }
 
+/// Time to pass to a blocking wait for a deadline `timeout_us` away. macOS wakes relative
+/// condition waits a few milliseconds after the requested time; waking early and re-waiting
+/// lands the loop closer to the deadline without firing it early. Windows has exact timers.
+pub fn wake_wait_us(timeout_us: i64) -> i64 {
+    if std.os.target() is .Windows { return timeout_us }
+    if timeout_us > 20_000i64 {
+        timeout_us - 10_000i64
+    } else if timeout_us > 4_000i64 {
+        timeout_us - timeout_us / 4i64
+    } else {
+        timeout_us
+    }
+}
+
 /// The next OS event, or none after `timeout_us`. On [[EVENT_WAKE]], call [[Mailbox.take]] until it is empty.
 pub fn Mailbox.wait<T: ?Discard + std.Portable>(m: Mailbox<T>, timeout_us: i64) -> Option<Event> needs { Os } {
     let event = Event { kind: 0, source: 0, handle: 0, a: 0, b: 0, c: 0 }
-    if Os.queue_wait(m.queue, mut event, timeout_us) == 0 { return .None }
+    if Os.queue_wait(m.queue, mut event, wake_wait_us(timeout_us)) == 0 { return .None }
     .Some(event)
+}
+
+/// Blocks until the next item arrives in the mailbox's own channel.
+pub fn Mailbox.recv<T: ?Discard + std.Portable>(m: Mailbox<T>) -> Option<T> {
+    try {
+        .Some(m.items.recv()?)
+    } catch {
+        std.sync.ChannelClosed { .. } => .None,
+    }
 }
 
 pub fn Mailbox.take<T: ?Discard + std.Portable>(m: Mailbox<T>) -> Option<T> {
@@ -40,6 +63,14 @@ pub fn Mailbox.close<T: std.Portable>(move m: Mailbox<T>) needs { Os } {
     let Mailbox { queue, items } = move m
     std.sync.Channel.release(move items)
     Os.queue_free(queue)
+}
+
+/// Closes the item channel but leaves the native queue allocated, for a loop that returns while
+/// senders on other threads may still wake it. The engine exits right after shutdown, so one
+/// small queue outliving the loop is harmless.
+pub fn Mailbox.close_leaving_queue<T: std.Portable>(move m: Mailbox<T>) {
+    let Mailbox { queue: _, items } = move m
+    std.sync.Channel.release(move items)
 }
 
 pub fn Sender.share<T: ?Discard + std.Portable>(s: Sender<T>) -> Sender<T> {

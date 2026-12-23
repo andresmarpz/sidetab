@@ -1,0 +1,236 @@
+namespace panel
+
+/// Headless performance measurements for the desktop panel. The old Rust panel (commit
+/// `dbfbb50`) measures the same work with Rune's tooling flags (`--first-pixels`, `--script`,
+/// `--realtime --duration`); this file renders the scene through the same public `ui` API the
+/// app uses and prints one `panel-bench {...}` line for the comparison script.
+priv fn bench_write_line(line: str) needs { std.sys.Stdio } {
+    let text: str = "${line}\n"
+    let bytes: [u8] = text
+    let _ = try {
+        std.sys.Stdio.write_out(bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn bench_ms(start_ns: u64, end_ns: u64) -> f64 {
+    if end_ns > start_ns { (end_ns - start_ns).to_f64() / 1_000_000.0 } else { 0.0 }
+}
+
+fn bench_field_f64(mut out: str, name: str, value: f64) {
+    std.text.push(mut out, ",\"")
+    std.text.push(mut out, name)
+    std.text.push(mut out, "\":")
+    std.text.push_f64_shortest(mut out, value)
+}
+
+fn bench_field_u64(mut out: str, name: str, value: u64) {
+    std.text.push(mut out, ",\"")
+    std.text.push(mut out, name)
+    std.text.push(mut out, "\":${value}")
+}
+
+fn bench_draw(app: AppState, mut v: ui.View<UiMsg>) needs { Panel } {
+    let t0: u64 = std.perf.now_ns()
+    draw_app(app, mut v)
+    Panel.bench_add_draw(std.perf.now_ns() - t0)
+}
+
+fn bench_on(mut app: AppState, move msg: UiMsg, move cmds: ui.Cmds<UiMsg>) -> ui.Cmds<UiMsg> {
+    let _ = apply_msg(mut app.state, move msg, app.now_ns)
+    cmds
+}
+
+fn bench_read_pixels(mut sh: ui.Window) -> u64 needs { ui.WindowHost } {
+    let px = sh.pixel_size()
+    let total: u64 = px.w.to_u64() * px.h.to_u64() * 4u64
+    if total == 0u64 { return 0u64 }
+    let pixels = std.buf.filled<u8>(total, 0u8)
+    let dst: [u8] = std.buf.slice_u8_mut(mut pixels, 0u64, total)
+    sh.read_pixels(mut dst)
+}
+
+/// `--bench first`: process start through the first frame's GPU readback (no PNG encode).
+fn bench_first(scene: str, theme: str) -> u8 needs { Panel, ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let t_entry: u64 = std.perf.now_ns()
+    let dark: bool = theme == "dark"
+    let tok_theme: ui.tokens.Theme = if dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    let sh = ui.Window.open(520.0, 720.0, "Sidetab", tok_theme, ui.SurfaceMode.Headless { scale: .Retina2x })
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    let t_open: u64 = std.perf.now_ns()
+    let _ = install_fonts(mut sh)
+    let t_fonts: u64 = std.perf.now_ns()
+    let w = ui.Scene.open<UiMsg>(2048, 520.0, 720.0)
+    w.prefer(.Instant)
+    let state: State = scene_state(scene, t_entry)
+    let qr_id = upload_snapshot_qr(state, mut sh)
+    let app = AppState.new(move state, dark, t_entry)
+    app.qr_image = qr_id
+    let t_ready: u64 = std.perf.now_ns()
+    let k = w.step_host_with_deferred(app, mut sh, bench_draw)
+    let t_layout: u64 = std.perf.now_ns()
+    sh.encode(w, k)
+    let t_encode: u64 = std.perf.now_ns()
+    let _ = sh.present_offscreen(mut w, k, true)
+    let t_present: u64 = std.perf.now_ns()
+    let read = bench_read_pixels(mut sh)
+    let t_pixels: u64 = std.perf.now_ns()
+
+    let draw_total_ns: u64 = Panel.bench_draw_ns()
+    let draw_count: u64 = Panel.bench_draw_count()
+    let nodes: u64 = w.node_count()
+    let line: str = "{\"mode\":\"first\""
+    bench_field_f64(mut line, "open_ms", bench_ms(t_entry, t_open))
+    bench_field_f64(mut line, "fonts_ms", bench_ms(t_open, t_fonts))
+    bench_field_f64(mut line, "scene_ms", bench_ms(t_fonts, t_ready))
+    bench_field_f64(mut line, "setup_ms", bench_ms(t_entry, t_ready))
+    bench_field_f64(mut line, "draw_ms", draw_total_ns.to_f64() / 1_000_000.0)
+    bench_field_u64(mut line, "draw_passes", draw_count)
+    bench_field_u64(mut line, "nodes", nodes)
+    bench_field_f64(mut line, "layout_ms", bench_ms(t_ready, t_layout))
+    bench_field_f64(mut line, "encode_ms", bench_ms(t_layout, t_encode))
+    bench_field_f64(mut line, "step_ms", bench_ms(t_ready, t_encode))
+    bench_field_f64(mut line, "present_ms", bench_ms(t_encode, t_present))
+    bench_field_f64(mut line, "frame_ms", bench_ms(t_ready, t_present))
+    bench_field_f64(mut line, "readback_ms", bench_ms(t_present, t_pixels))
+    bench_field_f64(mut line, "headless_ms", bench_ms(t_entry, t_pixels))
+    bench_field_u64(mut line, "pixel_bytes", read)
+    std.text.push(mut line, "}")
+    bench_write_line(line)
+    if read == 0u64 { 3u8 } else { 0u8 }
+}
+
+/// `--bench redraw`: first frame, then one tap on the Settings gear and its redraw. The time is
+/// the CPU frame time (input routing, view build, layout, encode, submit), as the old tooling's
+/// `frame cpu` reports it; GPU completion is not awaited on either side.
+fn bench_redraw(scene: str, theme: str) -> u8 needs { Panel, ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let now_ns: u64 = std.perf.now_ns()
+    let dark: bool = theme == "dark"
+    let tok_theme: ui.tokens.Theme = if dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    let sh = ui.Window.open(520.0, 720.0, "Sidetab", tok_theme, ui.SurfaceMode.Headless { scale: .Retina2x })
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    let _ = install_fonts(mut sh)
+    let w = ui.Scene.open<UiMsg>(2048, 520.0, 720.0)
+    w.prefer(.Instant)
+    let state: State = scene_state(scene, now_ns)
+    let qr_id = upload_snapshot_qr(state, mut sh)
+    let app = AppState.new(move state, dark, now_ns)
+    app.qr_image = qr_id
+    let k0 = w.step_host_with(app, mut sh, bench_draw)
+    let _ = sh.present_offscreen(mut w, k0, true)
+
+    let target = ui.key("root").child("window").child("titlebar").child("header").child("header-trailing").child("trail-inner").child("open-settings-wrap").child("open-settings")
+    let t_start: u64 = std.perf.now_ns()
+    let cpu_start: u64 = Panel.thread_cpu_ns()
+    let x: f32 = 500.0
+    let y: f32 = 22.0
+    let moved = false
+    match w.rect_of(target) {
+        Option.Some(r) => {
+            x = r.x + r.w * 0.5
+            y = r.y + r.h * 0.5
+            moved = true
+        },
+        Option.None => (),
+    }
+    if moved {
+        let mv: ui.Input = .Move { x, y }
+        let down: ui.Input = .Down { x, y }
+        let up: ui.Input = .Up { x, y }
+        w.input_with(mut app, mv, bench_draw, bench_on)
+        w.input_with(mut app, down, bench_draw, bench_on)
+        w.input_with(mut app, up, bench_draw, bench_on)
+    }
+    let t_input: u64 = std.perf.now_ns()
+    w.invalidate()
+    let k1 = w.step_host_with(app, mut sh, bench_draw)
+    let t_step: u64 = std.perf.now_ns()
+    let _ = sh.present_offscreen(mut w, k1, true)
+    let t_present: u64 = std.perf.now_ns()
+    let cpu_end: u64 = Panel.thread_cpu_ns()
+
+    let line: str = "{\"mode\":\"redraw\""
+    bench_field_f64(mut line, "input_ms", bench_ms(t_start, t_input))
+    bench_field_f64(mut line, "step_ms", bench_ms(t_input, t_step))
+    bench_field_f64(mut line, "present_ms", bench_ms(t_step, t_present))
+    bench_field_f64(mut line, "frame_ms", bench_ms(t_start, t_present))
+    bench_field_f64(mut line, "frame_cpu_ms", bench_ms(cpu_start, cpu_end))
+    bench_field_u64(mut line, "changed", if app.state.page is Page.Settings { 1u64 } else { 0u64 })
+    std.text.push(mut line, "}")
+    bench_write_line(line)
+    if app.state.page is Page.Settings { 0u8 } else { 4u8 }
+}
+
+/// `--bench idle`: one frame and its readback, then a 60 Hz real-time idle loop for
+/// `duration_s` seconds (state polling only; frames draw only when state asks for one).
+fn bench_idle(scene: str, theme: str, duration_s: u64) -> u8 needs { Panel, ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let now_ns: u64 = std.perf.now_ns()
+    let dark: bool = theme == "dark"
+    let tok_theme: ui.tokens.Theme = if dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    let sh = ui.Window.open(520.0, 720.0, "Sidetab", tok_theme, ui.SurfaceMode.Headless { scale: .Retina2x })
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    let _ = install_fonts(mut sh)
+    let w = ui.Scene.open<UiMsg>(2048, 520.0, 720.0)
+    w.prefer(.Instant)
+    let state: State = scene_state(scene, now_ns)
+    let qr_id = upload_snapshot_qr(state, mut sh)
+    let app = AppState.new(move state, dark, now_ns)
+    app.qr_image = qr_id
+    let k0 = w.step_host_with(app, mut sh, bench_draw)
+    let _ = sh.present_offscreen(mut w, k0, true)
+    let read = bench_read_pixels(mut sh)
+    if read == 0u64 { return 3u8 }
+
+    let line: str = "{\"mode\":\"idle-ready\""
+    bench_field_u64(mut line, "pixel_bytes", read)
+    std.text.push(mut line, "}")
+    bench_write_line(line)
+
+    let start_ns: u64 = std.perf.now_ns()
+    let dt_ns: u64 = 16_666_667u64
+    let frames: u64 = duration_s * 60u64
+    let redraws: u64 = 0u64
+    let ticks: u64 = 1u64
+    let app = app
+    let w = w
+    while ticks < frames {
+        let deadline: u64 = start_ns + dt_ns * ticks
+        app.now_ns = deadline
+        let dirty: bool = app.state.poll(deadline)
+        // Match the old real-time headless loop's per-tick runtime step: step every tick, but
+        // only submit an offscreen frame when the state or view actually changed.
+        let kind = w.step_host_with(app, mut sh, bench_draw)
+        let changed: bool = dirty || !(kind is ui.engine.FrameKind.Idle)
+        if changed {
+            let _ = sh.present_offscreen(mut w, kind, true)
+            redraws += 1u64
+        }
+        let done: u64 = std.perf.now_ns()
+        if done < deadline {
+            let remaining: u64 = deadline - done
+            std.sys.Clock.sleep(std.time.nanos(remaining))
+        }
+        ticks += 1u64
+    }
+    let end_ns: u64 = std.perf.now_ns()
+    let end_line: str = "{\"mode\":\"idle-end\""
+    bench_field_u64(mut end_line, "frames", frames)
+    bench_field_u64(mut end_line, "redraws", redraws)
+    bench_field_f64(mut end_line, "wall_ms", bench_ms(start_ns, end_ns))
+    std.text.push(mut end_line, "}")
+    bench_write_line(end_line)
+    0u8
+}
+
+pub fn bench_main(mode: str, scene: str, theme: str, duration_s: u64) -> u8 needs { Panel, ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if mode == "first" { return bench_first(scene, theme) }
+    if mode == "redraw" { return bench_redraw(scene, theme) }
+    if mode == "idle" { return bench_idle(scene, theme, duration_s) }
+    bench_write_line("{\"error\":\"unknown --bench mode\"}")
+    2u8
+}

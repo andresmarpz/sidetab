@@ -4,85 +4,51 @@ namespace engine;
 priv const SCALED_KEYFRAME_INTERVAL_SECS: f64 = 10.0;
 priv const POLICY_REST_GAP_US: u64 = 250_000u64;
 
-fn scaled_encoder_config(s: Session, rung: sidetab.hello.ScaledRung, fps: i64, id: u32) -> EncoderConfig {
-    EncoderConfig {
-        id
-        width: rung.width_px.to_u32()
-        height: rung.height_px.to_u32()
-        fps: fps.to_u32()
-        crop: PixelRect { x: 0u32, y: 0u32, width: 0u32, height: 0u32 }
-        bitrate: encoder_bitrate(s.settings.bitrate_mbps)
-        high_bitrate: encoder_high_bitrate(s.settings.bitrate_mbps)
-        max_qp: max_allowed_frame_qp(s)
-        software: if s.software_encoder { 1u32 } else { 0u32 }
-    }
-}
-
 pub fn create_scaled_path(
     mut s: Session,
     plan: sidetab.hello.HybridPlan,
     generation: u64,
 ) -> bool needs { Os } {
     let _ = generation
-    if plan.rungs.len() == 0u64 {
-        return false
+    let encoders: Vec<u64> = Vec.new<u64>()
+    let slots: Vec<EncoderSlot> = Vec.new<EncoderSlot>()
+    let i: u64 = 0u64
+    while i < plan.rungs.len() {
+        let rung = plan.rungs[i]
+        let id = s.video.next_encoder_id
+        let config = EncoderConfig {
+            id
+            width: rung.width_px.to_u32()
+            height: rung.height_px.to_u32()
+            fps: plan.fps.to_u32()
+            crop: PixelRect { x: 0u32, y: 0u32, width: 0u32, height: 0u32 }
+            bitrate: encoder_bitrate(s.settings.bitrate_mbps)
+            high_bitrate: encoder_high_bitrate(s.settings.bitrate_mbps)
+            max_qp: max_allowed_frame_qp(s)
+            software: if s.software_encoder { 1u32 } else { 0u32 }
+        }
+        let encoder = Os.encoder_new(s.queue, config)
+        if encoder == 0u64 {
+            log_message("scaled path: rung ${rung.width_px}x${rung.height_px} could not be created")
+            break
+        }
+        s.video.next_encoder_id += 1u32
+        encoders.push(encoder)
+        slots.push(EncoderSlot {
+            id
+            kind: EncoderKind.Scaled
+            rung: i.to_i64()
+            index: i.to_i64()
+        })
+        i += 1u64
     }
-    let encoders: Vec<u64> = Vec.with_capacity(plan.rungs.len())
-    let rung0 = plan.rungs[0]
-    let id = s.video.next_encoder_id
-    let config = scaled_encoder_config(s, rung0, plan.fps, id)
-    let encoder = Os.encoder_new(s.queue, config)
-    if encoder == 0u64 {
-        log_message("scaled path: rung ${rung0.width_px}x${rung0.height_px} could not be created")
+    if encoders.len() == 0u64 {
         return false
-    }
-    s.video.next_encoder_id += 1u32
-    encoders.push(encoder)
-    for _ in 1..plan.rungs.len() {
-        encoders.push(0u64)
     }
     s.video.scaled_encoders = encoders
-    s.video.encoder_slots.push(EncoderSlot {
-        id
-        kind: EncoderKind.Scaled
-        rung: 0i64
-        index: 0i64
-    })
-    true
-}
-
-/// Creates a scaled rung encoder on first use; later rungs stay unallocated while unused.
-fn ensure_scaled_encoder(mut s: Session, rung: i64) -> bool needs { Os } {
-    if rung < 0i64 || rung.to_u64() >= s.video.scaled_encoders.len() {
-        return false
+    for slot in slots {
+        s.video.encoder_slots.push(slot)
     }
-    let index = rung.to_u64()
-    if s.video.scaled_encoders[index] != 0u64 {
-        return true
-    }
-    let plan = match s.video.hybrid_plan {
-        .Some(value) => value,
-        .None => return false,
-    }
-    if index >= plan.rungs.len() {
-        return false
-    }
-    let rung_info = plan.rungs[index]
-    let id = s.video.next_encoder_id
-    let config = scaled_encoder_config(s, rung_info, plan.fps, id)
-    let encoder = Os.encoder_new(s.queue, config)
-    if encoder == 0u64 {
-        log_message("scaled path: rung ${rung_info.width_px}x${rung_info.height_px} could not be created")
-        return false
-    }
-    s.video.next_encoder_id += 1u32
-    s.video.scaled_encoders[index] = encoder
-    s.video.encoder_slots.push(EncoderSlot {
-        id
-        kind: EncoderKind.Scaled
-        rung
-        index: rung
-    })
     true
 }
 
@@ -469,9 +435,6 @@ pub fn submit_scaled(
         || rung.to_u64() >= s.video.scaled_encoders.len() {
         return false
     }
-    if !ensure_scaled_encoder(mut s, rung) {
-        return false
-    }
     let submitted: u64 = 0u64
     match explicit_pts {
         .Some(explicit) => {
@@ -516,6 +479,10 @@ pub fn submit_scaled(
     s.video.last_scaled_submit_rung = rung
     s.video.last_scaled_submit_us = Os.now_us().to_i64()
     s.video.last_frame_rep = PendingKind.Scaled(rung)
+    if !prime && s.video.last_native_buffer != 0u64 {
+        Os.frame_release(s.video.last_native_buffer)
+        s.video.last_native_buffer = 0u64
+    }
     if keyframe {
         s.video.scaled_needs_key = false
         s.video.scaled_last_key_at = now
@@ -645,6 +612,9 @@ pub fn flush_scaled(mut s: Session, move set: PendingSet, rung: i64) needs { Os 
     messages.push(OutMessage.new(sidetab.wire.SCALED_FRAME, move payload))
     ClientLink.send_set(s.client, move messages, token)
     record_video_sent(mut s, (frame_bytes + dirty_bytes).to_i64())
+    if s.perf_enabled {
+        perf_record_flush(mut s, set.cap_us, encode_us, key)
+    }
     s.video.tablet_scaled_rung = rung
     if key {
         mark_scaled_keyframe(mut s, now_secs())
@@ -903,72 +873,63 @@ fn policy_starts_native(s: Session, now_us: i64) -> bool {
     }
 }
 
-priv fn content_probe_changed(mut s: Session, buffer: u64) -> Option<Vec<sidetab.block_mask.DirtyRect>> needs { Os } {
-    let width: u32 = 0u32
-    let height: u32 = 0u32
-    match s.video.content_probe {
-        .Some(probe) => {
-            width = probe.width
-            height = probe.height
-        }
-        .None => return .None,
-    }
-    if buffer == 0u64 {
+/// Reads the probe grid from a frame as luma, in grid order. The frame may be BGRA, or have another
+/// size than the stream; the grid is then mapped onto it.
+pub fn probe_frame_samples(probe: sidetab.content_probe.ContentProbe, buffer: u64) -> Option<Vec<u8>> needs { Os } {
+    if buffer == 0u64 || probe.width == 0u32 || probe.height == 0u32 {
         return .None
     }
     let info = FrameInfo { width: 0u32, height: 0u32, format: 0u32, dirty_count: 0u32 }
-    if Os.frame_info(buffer, mut info) == 0i32 {
+    if Os.frame_info(buffer, mut info) == 0i32 || info.width == 0u32 || info.height == 0u32 {
         return .None
     }
-    if info.width != width || info.height != height || info.format != FORMAT_NV12 {
+    if info.format != FORMAT_NV12 && info.format != FORMAT_BGRA {
         return .None
     }
-    let block = sidetab.content_probe.BLOCK_SIZE
-    let grid = sidetab.content_probe.GRID
-    let step = block / grid
-    let cols = (width.to_u64() + block - 1u64) / block
-    let rows = (height.to_u64() + block - 1u64) / block
-    let xs: Vec<u32> = Vec.with_capacity<u32>(cols * grid)
-    let ys: Vec<u32> = Vec.with_capacity<u32>(rows * grid)
-    let max_x = width - 1u32
-    let max_y = height - 1u32
-    for bx in 0..cols {
-        for sx in 0..grid {
-            let x = std.num.min(bx * block + sx * step + step / 2u64, max_x.to_u64())
-            xs.push(x.to_u32())
-        }
+    let raw: Vec<u8> = if info.width == probe.width && info.height == probe.height {
+        sample_frame(buffer, probe.xs_view(), probe.ys_view(), info.format)?
+    } else {
+        let xs = map_axis(probe.xs_view(), probe.width, info.width)
+        let ys = map_axis(probe.ys_view(), probe.height, info.height)
+        sample_frame(buffer, xs.view_of(), ys.view_of(), info.format)?
     }
-    for by in 0..rows {
-        for sy in 0..grid {
-            let y = std.num.min(by * block + sy * step + step / 2u64, max_y.to_u64())
-            ys.push(y.to_u32())
-        }
+    if info.format == FORMAT_NV12 { return .Some(raw) }
+    let count = raw.len() / 4u64
+    let luma: Vec<u8> = Vec.zeroed_u8(count)
+    for i in 0..count {
+        let at = i * 4u64
+        luma[i] = sidetab.color.bgra_luma(raw[at], raw[at + 1u64], raw[at + 2u64])
     }
-    let grid_x = cols * grid
-    let count = xs.len() * ys.len()
-    let raw: Vec<u8> = Vec.zeroed_u8(count)
-    if Os.frame_sample(buffer, xs.view_of(), ys.view_of(), mut raw.slice_mut(0u64, count)) != 1i32 {
+    .Some(luma)
+}
+
+priv fn map_axis(points: [u32], from: u32, to: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(points.len)
+    let last = to.to_u64() - 1u64
+    for i in 0..points.len {
+        out.push(std.num.min(points[i].to_u64() * to.to_u64() / from.to_u64(), last).to_u32())
+    }
+    out
+}
+
+priv fn sample_frame(buffer: u64, xs: [u32], ys: [u32], format: u32) -> Option<Vec<u8>> needs { Os } {
+    let bytes = xs.len * ys.len * if format == FORMAT_BGRA { 4u64 } else { 1u64 }
+    let raw: Vec<u8> = Vec.zeroed_u8(bytes)
+    if Os.frame_sample(buffer, xs, ys, mut raw.slice_mut(0u64, bytes)) != 1i32 {
         return .None
     }
-    let ordered: Vec<u8> = Vec.zeroed_u8(count)
-    let dst: u64 = 0u64
-    for by in 0..rows {
-        for bx in 0..cols {
-            for sy in 0..grid {
-                let gy = by * grid + sy
-                for sx in 0..grid {
-                    let gx = bx * grid + sx
-                    ordered[dst] = raw[gy * grid_x + gx]
-                    dst += 1u64
-                }
-            }
-        }
-    }
+    .Some(raw)
+}
+
+priv fn content_probe_changed(mut s: Session, buffer: u64) -> Option<Vec<sidetab.block_mask.DirtyRect>> needs { Os } {
     match move s.video.content_probe {
         .Some(probe) => {
-            let value = probe
-            let changed = value.changed_samples(ordered)
-            s.video.content_probe = .Some(value)
+            let samples = probe_frame_samples(probe, buffer)
+            let changed = match samples {
+                .Some(raw) => probe.changed_grid_samples(raw),
+                .None => .None,
+            }
+            s.video.content_probe = .Some(probe)
             changed
         }
         .None => { s.video.content_probe = .None; .None }

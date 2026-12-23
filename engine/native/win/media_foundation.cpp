@@ -1072,6 +1072,8 @@ public:
                 error = "missing event generator";
                 return false;
             }
+            outcome.has_wait_in = true;
+            uint64_t wait_start = st_now_us();
             while (pending_need_input == 0) {
                 ComPtr<IMFMediaEvent> ev;
                 HRESULT hr = event_gen->GetEvent(0, &ev);
@@ -1095,6 +1097,7 @@ public:
                     }
                 }
             }
+            outcome.wait_in_us += st_now_us() - wait_start;
             pending_need_input--;
             uint64_t input_start = st_now_us();
             HRESULT hr = transform->ProcessInput(input_stream_id, sample.Get(), 0);

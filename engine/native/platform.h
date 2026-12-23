@@ -19,6 +19,9 @@ typedef uint64_t StHandle;
 
 // ---- Loops -------------------------------------------------------------------------------
 
+// Starts a detached OS thread running fn(arg), a C-callable Blood callback. 1 on success.
+int32_t st_thread_start(StHandle fn, StHandle arg);
+
 enum {
     ST_EVENT_WAKE = 1,             // st_queue_wake was called: look at the mailbox
     ST_EVENT_FRAME = 2,            // handle: frame; a: display time us or 0; b: capture pts us; c: arrival us
@@ -30,6 +33,7 @@ enum {
     ST_EVENT_DISPLAY_CHANGED = 8,  // the virtual display has a new mode
     ST_EVENT_QUIT = 9,             // SIGTERM, SIGINT, Ctrl+C, logoff
     ST_EVENT_FRONT_APP = 10,       // handle: bytes, "name\nbundle id"
+    ST_EVENT_SCALE_FAILED = 11,    // source: encoder id; a: pts us
 };
 
 typedef struct StEvent {
@@ -45,7 +49,8 @@ StHandle st_queue_new(void);
 void st_queue_free(StHandle queue);  // releases the handles of events nobody read
 void st_queue_post(StHandle queue, const StEvent *event);
 void st_queue_wake(StHandle queue);  // any number of wakes before a wait count as one
-int32_t st_queue_wait(StHandle queue, StEvent *out, int64_t timeout_us);  // 1: got one, 0: timed out
+// 1: got one, 0: timed out. timeout_us < 0 waits until woken or an event arrives.
+int32_t st_queue_wait(StHandle queue, StEvent *out, int64_t timeout_us);
 
 // Runs the OS main loop on the main thread until st_main_quit.
 void st_main_run(void);
@@ -75,11 +80,41 @@ typedef struct StFrameInfo {
     uint32_t width, height, format, dirty_count;
 } StFrameInfo;
 
+// Per-frame latency stages: native capture and encoder samples, drained once a second.
+enum {
+    ST_PERF_VP = 1,
+    ST_PERF_WAIT_IN = 2,
+    ST_PERF_MFT = 3,
+    ST_PERF_MFT_NOOUT = 4,
+    ST_PERF_TOTAL = 5,
+    ST_PERF_CAP_ACQUIRE = 6,
+    ST_PERF_CAP_COPY = 7,
+    ST_PERF_CAP_CURSOR = 8,
+    ST_PERF_CAP_SYNC = 9,
+    ST_PERF_CAP_STILL = 10,
+};
+
+typedef struct StPerfSample {
+    uint32_t stage;
+    uint32_t encoder_id;
+    uint64_t us;
+} StPerfSample;
+
+void st_perf_record(uint32_t stage, uint32_t encoder_id, uint64_t us);
+size_t st_perf_drain(StPerfSample *out, size_t cap);
+
 StHandle st_frame_from_bgra(const uint8_t *pixels, size_t len, uint32_t width, uint32_t height,
                             const StRect *dirty, size_t dirty_count);
+// Tests only: a frame without an OS GPU surface (macOS) so region fallback can be exercised.
+StHandle st_frame_from_bgra_unbacked(const uint8_t *pixels, size_t len, uint32_t width, uint32_t height,
+                                     const StRect *dirty, size_t dirty_count);
+// A BGRA frame scaled to width x height, or 0. Returns a new owned handle.
+StHandle st_frame_resize_bgra(StHandle frame, uint32_t width, uint32_t height);
 void st_frame_retain(StHandle frame);
 void st_frame_release(StHandle frame);
 int32_t st_frame_info(StHandle frame, StFrameInfo *out);
+// 1 when the region GPU can read this frame directly (IOSurface on macOS, CPU/shared GPU on Windows).
+int32_t st_frame_surface(StHandle frame);
 // Regions that changed, in stream pixels. No rects means "unknown": treat all of it as changed.
 size_t st_frame_dirty(StHandle frame, StRect *out, size_t cap);
 // Copies a rect of one plane, tightly packed. NV12 plane 1 counts two-byte CbCr pairs.
@@ -88,6 +123,8 @@ int32_t st_frame_read(StHandle frame, uint32_t plane, const StPixelRect *rect, u
 int32_t st_frame_sample(StHandle frame, const uint32_t *xs, size_t x_count, const uint32_t *ys, size_t y_count,
                         uint8_t *out, size_t cap);
 int32_t st_frame_rect_equal(StHandle a, StHandle b, const StPixelRect *rect);
+// Bit i is set when rect i differs. Returns -1 on invalid input or a lock failure.
+int64_t st_frame_rects_differ(StHandle a, StHandle b, const StPixelRect *rects, size_t count);
 
 // ---- Virtual display ---------------------------------------------------------------------
 
@@ -246,6 +283,31 @@ int32_t st_cipher_seal(StHandle cipher, const uint8_t *nonce, size_t nonce_len, 
 int32_t st_cipher_open(StHandle cipher, const uint8_t *nonce, size_t nonce_len, const uint8_t *aad, size_t aad_len,
                        const uint8_t *sealed, size_t sealed_len, uint8_t *out, size_t out_len);
 
+// ---- Listener wait -----------------------------------------------------------------------
+// A sticky wake handle for a loop that waits on one or two listeners. The handle is reference
+// counted: st_wait_new returns one reference, st_wait_share adds one, and st_wait_free drops
+// one, freeing the object when the last reference is gone. Every caller must hold one of those
+// references for as long as it may use the handle; st_wait_listeners borrows it for the call.
+// The server config owns the reference used by its loop and its links; it is freed when the last
+// config handle is released, after every thread that may wake or wait has stopped using it.
+// A wake before a wait counts.
+
+enum {
+    ST_WAIT_TIMEOUT = 0,
+    ST_WAIT_WAKE = 1,
+    ST_WAIT_FIRST = 2,   // listener passed first is readable
+    ST_WAIT_SECOND = 4,  // listener passed second is readable
+    ST_WAIT_ERROR = 8,
+};
+
+StHandle st_wait_new(void);
+StHandle st_wait_share(StHandle wait);
+void st_wait_free(StHandle wait);
+void st_wait_wake(StHandle wait);
+// Blocks until a wake is pending, first/second (0 to ignore) is readable, or timeout_us passes.
+// timeout_us < 0 waits with no deadline. Wake is consumed; listener bits leave the socket for accept.
+int32_t st_wait_listeners(StHandle wait, StHandle first, StHandle second, int64_t timeout_us);
+
 // ---- TCP sockets -------------------------------------------------------------------------
 // Blocking stream sockets. A handle is an OS socket handle, 0 means failure. Every call may be
 // made from any thread. A listener is non-blocking for accept, an accepted socket is blocking
@@ -291,6 +353,7 @@ enum {
 void st_thread_role(uint32_t role);
 
 // Low-latency scheduling while a stream runs (App Nap off, 1 ms timers, no EcoQoS).
+// Calls count. macOS: the first call, also with 0, turns App Nap off for the idle process.
 void st_streaming(uint32_t active);
 // Removes Sidetab's per-app NVIDIA profile only while it still holds the value we wrote.
 void st_remove_gpu_profile(void);

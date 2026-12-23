@@ -14,13 +14,13 @@ test "the engine is looked for in the platform folders" {
     let dir = "C:\\Apps\\Sidetab"
     let mac: Vec<str> = panel.engine_candidates(panel.Os.Mac, std.Option.None, std.Option.Some(dir.clone()), std.Option.Some(repo.clone()))
     let mac_expected_1: str = panel.join_for(panel.Os.Mac, dir, "sidetab-engine")
-    let mac_expected_2: str = panel.join_for(panel.Os.Mac, panel.join_for(panel.Os.Mac, panel.join_for(panel.Os.Mac, panel.join_for(panel.Os.Mac, repo, "engine"), ".build"), "release"), "sidetab-engine")
+    let mac_expected_2: str = panel.join_for(panel.Os.Mac, panel.join_for(panel.Os.Mac, panel.join_for(panel.Os.Mac, repo, "dist"), "build-mac"), "sidetab-engine")
     assert mac.len() == 2u64
     assert mac[0] == mac_expected_1
     assert mac[1] == mac_expected_2
     let windows: Vec<str> = panel.engine_candidates(panel.Os.Windows, std.Option.None, std.Option.Some(dir.clone()), std.Option.Some(repo.clone()))
     let win_expected_1: str = panel.join_for(panel.Os.Windows, dir, "sidetab-engine.exe")
-    let win_expected_2: str = panel.join_for(panel.Os.Windows, panel.join_for(panel.Os.Windows, panel.join_for(panel.Os.Windows, panel.join_for(panel.Os.Windows, repo, "windows"), "target"), "release"), "sidetab-engine.exe")
+    let win_expected_2: str = panel.join_for(panel.Os.Windows, panel.join_for(panel.Os.Windows, panel.join_for(panel.Os.Windows, repo, "dist"), "build-windows"), "sidetab-engine.exe")
     assert windows.len() == 2u64
     assert windows[0] == win_expected_1
     assert windows[1] == win_expected_2

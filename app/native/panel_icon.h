@@ -1,4 +1,4 @@
-// The three menu-bar / notification-area glyphs, straight from app/src/tray.rs.
+// The three menu-bar / notification-area glyphs.
 // The alpha mask is the glyph; RGB stays black for the macOS template tint.
 #pragma once
 #include <math.h>

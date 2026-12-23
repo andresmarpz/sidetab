@@ -186,8 +186,8 @@ An empty payload still means bits 0|1 only (old meaning); it does not request a 
 - `configure` gets `"regions": bool` (default true). A change rebuilds the pipeline, like
   `dynamicResolution`.
 - Engine option `--no-regions` forces it off for the run.
-- Desktop app (`app/src/settings.rs`): persisted `regions: bool`, default true, sent in every
-  `configure`. In the Advanced disclosure (`app/src/view.rs`) add a toggle "Exact UI updates"
+- Desktop app (`app/settings.blood`): persisted `regions: bool`, default true, sent in every
+  `configure`. In the Advanced disclosure (`app/view_settings.blood`) add a toggle "Exact UI updates"
   next to the existing quality controls; off sends `regions:false`. Add a settings migration
   test: a missing key means true.
 

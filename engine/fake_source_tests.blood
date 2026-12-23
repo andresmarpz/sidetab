@@ -135,6 +135,43 @@ priv fn run_fake_from_handoff(handoff: std.sync.Channel<FakeSource>, queue: u64,
     run_fake_capture(queue, move source, stop)
 }
 
+test "fake source can deliver another frame size and change it mid-stream" {
+    provide { Os } {
+        let capture = FakeCapture.new_at(64u32, 48u32, 80u32, 60u32, 30u32, 0u64)
+        assert capture.width == 64u32 && capture.height == 48u32
+        let first = capture.advance(0u64)
+        assert first is .Some(_)
+        capture.resize(32u32, 24u32, 80u32, 60u32)
+        assert capture.width == 32u32 && capture.height == 24u32
+        assert capture.frame_index == 0u64
+        let after = capture.advance(33_333_333u64)
+        assert after is .Some(_)
+        match after {
+            .Some(step) => assert step.unknown_dirty && step.dirty.len() == 0u64,
+            .None => assert false,
+        }
+        let pixels = capture.still_bgra(80u32, 60u32)
+        assert pixels.len() == 80u64 * 60u64 * 4u64
+
+        let source = FakeSource.new_with_layout(
+            320u32, 240u32, 320u32, 240u32, 30u32,
+            200u32, 150u32, 1_000_000u64, 160u32, 120u32
+        )
+        let shared = source.share()
+        assert source.current_size() == (200u32, 150u32)
+        source.set_live_size(160u32, 120u32)
+        assert shared.current_size() == (160u32, 120u32)
+        let still = source.still_frame()
+        assert still != 0u64
+        let info = FrameInfo { width: 0u32, height: 0u32, format: 0u32, dirty_count: 0u32 }
+        assert Os.frame_info(still, mut info) == 1i32
+        assert info.width == 320u32 && info.height == 240u32
+        Os.frame_release(still)
+        FakeSource.release(move shared)
+        FakeSource.release(move source)
+    }
+}
+
 test "fake capture posts frame events in a fork until cancelled" {
     provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
         let queue: u64 = Os.queue_new()

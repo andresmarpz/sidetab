@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,72 @@ def process_stats(pid):
         ["ps", "-o", "rss=,time=", "-p", str(pid)],
         capture_output=True, text=True)
     return result.stdout.strip()
+
+
+def process_wakes(pid):
+    """Cumulative wakeups (macOS) or context switches (Linux/Windows) for one process."""
+    if sys.platform == "darwin":
+        import ctypes
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+        libproc.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        libproc.proc_pid_rusage.restype = ctypes.c_int
+        buffer = ctypes.create_string_buffer(4096)
+        if libproc.proc_pid_rusage(pid, 4, buffer) != 0:
+            return None
+        # rusage_info_v4: uuid[16], user time, system time, package idle wakeups, interrupt wakeups.
+        _, _, package_idle, interrupt = struct.unpack_from("<QQQQ", buffer.raw, 16)
+        return int(package_idle + interrupt)
+    if os.name == "nt":
+        import ctypes
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtQuerySystemInformation.argtypes = [
+            ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong)]
+        ntdll.NtQuerySystemInformation.restype = ctypes.c_uint32
+        status_info_length_mismatch = 0xC0000004
+        size = 1 << 20
+        for _ in range(8):
+            buffer = ctypes.create_string_buffer(size)
+            needed = ctypes.c_ulong(0)
+            status = ntdll.NtQuerySystemInformation(
+                5, ctypes.cast(buffer, ctypes.c_void_p), size, ctypes.byref(needed))
+            if status == status_info_length_mismatch:
+                size = max(size * 2, needed.value + 65536)
+                continue
+            if status != 0:
+                return None
+            raw = buffer.raw
+            offset = 0
+            total = 0
+            found = False
+            # 64-bit layouts: SYSTEM_PROCESS_INFORMATION is 256 bytes; the thread array follows,
+            # 80 bytes per SYSTEM_THREAD_INFORMATION, with UniqueProcessId at +80 and
+            # ContextSwitches at +64.
+            entry_size = 256
+            thread_size = 80
+            while True:
+                next_offset = struct.unpack_from("<I", raw, offset)[0]
+                thread_count = struct.unpack_from("<I", raw, offset + 4)[0]
+                process_id = struct.unpack_from("<Q", raw, offset + 80)[0]
+                if process_id == pid & 0xFFFFFFFFFFFFFFFF:
+                    found = True
+                    thread_base = offset + entry_size
+                    for index in range(thread_count):
+                        total += struct.unpack_from("<I", raw, thread_base + index * thread_size + 64)[0]
+                    break
+                if next_offset == 0:
+                    break
+                offset += next_offset
+            return int(total) if found else None
+        return None
+    try:
+        with open("/proc/%d/status" % pid, "r", encoding="utf-8") as handle:
+            total = 0
+            for line in handle:
+                if line.startswith(("voluntary_ctxt_switches:", "nonvoluntary_ctxt_switches:")):
+                    total += int(line.split()[1])
+            return total
+    except OSError:
+        return None
 
 
 def set_windows_affinity(proc, mask):
@@ -277,6 +344,12 @@ def parse_args(argv):
                         help="send configure regions=true over the control channel before the probe")
     parser.add_argument("--engine-arg", action="append", default=[],
                         help="extra argument passed to the engine (repeatable)")
+    parser.add_argument("--require-perf", action="store_true",
+                        help="fail when the engine log has no [perf] line")
+    parser.add_argument("--idle-seconds", type=float, default=0.0,
+                        help="measure engine wakeups for this long before starting the probe")
+    parser.add_argument("--max-wakes-per-second", type=float, default=0.0,
+                        help="fail when the idle engine exceeds this many wakeups per second")
     parser.add_argument("probe_args", nargs=argparse.REMAINDER,
                         help="arguments for tools/probe.py, after --")
     args = parser.parse_args(argv)
@@ -284,6 +357,10 @@ def parse_args(argv):
         args.probe_args = args.probe_args[1:]
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
+    if args.idle_seconds > 0 and args.max_wakes_per_second <= 0:
+        parser.error("--idle-seconds needs --max-wakes-per-second")
+    if args.idle_seconds < 0:
+        parser.error("--idle-seconds must not be negative")
     if args.affinity is not None:
         try:
             args.affinity = int(args.affinity, 0)
@@ -320,6 +397,25 @@ def main(argv):
         engine_proc = EngineProcess(engine_argv, out_dir, affinity=args.affinity)
         engine_proc.wait_ready()
         engine_proc.ensure_running("after ready")
+        idle_rate = None
+        if args.idle_seconds > 0:
+            first = process_wakes(engine_proc.proc.pid)
+            if first is None:
+                raise CheckFailure("could not read the engine's wake count")
+            started = time.monotonic()
+            time.sleep(args.idle_seconds)
+            second = process_wakes(engine_proc.proc.pid)
+            engine_proc.ensure_running("during the idle check")
+            if second is None:
+                raise CheckFailure("could not read the engine's wake count")
+            elapsed = max(time.monotonic() - started, 0.001)
+            idle_rate = (second - first) / elapsed
+            limit_text = "%.2f" % args.max_wakes_per_second
+            print("  idle %.2fs: %.2f wakes/s (limit %s)" % (elapsed, idle_rate, limit_text))
+            if idle_rate > args.max_wakes_per_second:
+                raise CheckFailure(
+                    "idle engine woke %.2f times per second (limit %s)" % (
+                        idle_rate, limit_text))
         if args.enable_regions:
             engine_proc.send_command({"cmd": "configure", "regions": True})
             if not engine_proc.wait_log_contains("regions true", 2.0):
@@ -336,6 +432,8 @@ def main(argv):
         if engine_proc.affinity is not None:
             affinity_text = ", affinity=0x%x" % engine_proc.affinity
         exit_time = engine_proc.quit()
+        if args.require_perf and "[perf] fps=" not in engine_proc.log_text():
+            raise CheckFailure("engine log has no [perf] line")
     except CheckFailure as error:
         failure = str(error)
     except Exception as error:
@@ -361,8 +459,9 @@ def main(argv):
     for line in probe_text.splitlines():
         print("  %s" % line)
     suffix = (", rss/cpu %s" % stats) if stats else ""
-    print("%s: PASS probe exit 0, engine exit 0 in %.2fs%s%s, logs %s" % (
-        args.label, exit_time, affinity_text, suffix, out_dir))
+    idle_text = (" idle %.2f/s" % idle_rate) if idle_rate is not None else ""
+    print("%s: PASS probe exit 0, engine exit 0 in %.2fs%s%s%s, logs %s" % (
+        args.label, exit_time, affinity_text, suffix, idle_text, out_dir))
     return 0
 
 

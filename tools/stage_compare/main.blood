@@ -1,0 +1,100 @@
+namespace stage_compare;
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, engine.Os, Bench, std.tasks.PoolTasks } {
+        let argv = std.os.args()
+        let args = parse_args(argv)
+        let stage = args.stage
+        if stage == "region_diff" {
+            run_region_diff(args)
+        } else if stage == "copy_detect_steady" {
+            run_copy_detect(args, true)
+        } else if stage == "copy_detect_probe" {
+            run_copy_detect(args, false)
+        } else if stage == "pack_small" {
+            run_pack(args, false)
+        } else if stage == "pack_full" {
+            run_pack(args, true)
+        } else if stage == "planner_frame" {
+            run_planner(args)
+        } else if stage == "planner_settle" {
+            run_planner_settle(args)
+        } else if stage == "compress" {
+            run_compress(args)
+        } else if stage == "message_build" {
+            run_message_build(args)
+        } else if stage == "refresh" {
+            run_refresh(args)
+        } else if stage == "settle" {
+            run_settle(args)
+        } else if stage == "block_masks" {
+            run_block_masks(args)
+        } else if stage == "stills_ready" {
+            run_stills_ready(args)
+        } else if stage == "stills_png_single" {
+            run_stills_png(args, 0u32)
+        } else if stage == "stills_png_multi" {
+            run_stills_png(args, 1u32)
+        } else if stage == "stills_png_many" {
+            run_stills_png(args, 2u32)
+        } else if stage == "stills_png_full" {
+            run_stills_png(args, 3u32)
+        } else if stage == "stills_png_bands" {
+            run_stills_png(args, 4u32)
+        } else if stage == "stills_png_many32" {
+            run_stills_png(args, 5u32)
+        } else if stage == "stills_png_many64" {
+            run_stills_png(args, 6u32)
+        } else if stage == "stills_deflate" {
+            run_stills_deflate(args)
+        } else if stage == "tiles_mask" {
+            run_tiles_mask(args)
+        } else if stage == "tiles_cut" {
+            run_tiles_cut(args)
+        } else if stage == "tiles_skip" {
+            run_tiles_skip(args)
+        } else if stage == "tiles_compare" {
+            run_tiles_compare(args)
+        } else if stage == "encode" {
+            run_encode(args)
+        } else if stage == "scaled_encode" {
+            run_scaled_encode(args)
+        } else if stage == "tile_encode" {
+            run_tile_encode(args)
+        } else if stage == "encode_properties" {
+            run_encode_properties(args)
+        } else if stage == "content_probe_changed" {
+            run_content_probe(args, false)
+        } else if stage == "content_probe_refresh" {
+            run_content_probe(args, true)
+        } else if stage == "color_convert" {
+            run_color_convert(args)
+        } else if stage == "cursor_position" {
+            run_cursor_position(args)
+        } else if stage == "cursor_shape" {
+            run_cursor_shape(args, false)
+        } else if stage == "cursor_png" {
+            run_cursor_shape(args, true)
+        } else if stage == "encrypt" {
+            run_encrypt(args)
+        } else if stage == "socket_write" {
+            run_socket_write(args)
+        } else if stage == "ack_parse" {
+            run_ack_parse(args)
+        } else if stage == "policy_on_ack" {
+            run_policy_on_ack(args)
+        } else if stage == "input_handle" {
+            run_input_handle(args)
+        } else if stage == "wakeup_queue" {
+            run_wakeup_queue(args)
+        } else if stage == "wakeup_timer" {
+            run_wakeup_timer(args)
+        } else if stage == "thread_qos" {
+            run_thread_qos(args)
+        } else {
+            err_line("unknown stage: ${stage}")
+            return 1u8
+        }
+        0u8
+    }
+}

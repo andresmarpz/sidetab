@@ -1,0 +1,224 @@
+/// The paired tablets: a section header with Pair tablet…, then a grid of device cards.
+namespace panel
+
+pub const CARD_ART: f32 = 116.0;
+pub const CARD_MIN_WIDTH: f32 = 232.0;
+
+pub fn toggle_tablet_menu(mut s: State, id: str) {
+    match s.tablet_menu {
+        Option.Some(cur) => if cur == id { s.tablet_menu = Option.None } else { s.tablet_menu = Option.Some(id.clone()) },
+        Option.None => s.tablet_menu = Option.Some(id.clone()),
+    }
+}
+
+pub fn tablet_detail(s: State, tablet: PairedTablet) -> Option<str> {
+    let client: Option<Client> = match s.client {
+        Option.Some(c) => if c.id is Option.Some(id) && id == tablet.id { Option.Some(c.clone()) } else { Option.None },
+        Option.None => Option.None,
+    }
+    let resolution: Option<str> = match client {
+        Option.Some(c) => if c.width_px > 0u32 && c.height_px > 0u32 {
+            Option.Some("${c.width_px} × ${c.height_px}")
+        } else { Option.None },
+        Option.None => Option.None,
+    }
+    let model: Option<str> = match client {
+        Option.Some(c) => if c.device != tablet.name { Option.Some(c.device.clone()) } else { Option.None },
+        Option.None => Option.None,
+    }
+    match model {
+        Option.Some(m) => match resolution {
+            Option.Some(r) => Option.Some("${m} · ${r}"),
+            Option.None => Option.Some(m),
+        },
+        Option.None => resolution,
+    }
+}
+
+fn tablet_status_line(s: State, tablet: PairedTablet, active: bool) -> str {
+    if active {
+        let transport: str = match s.client {
+            Option.Some(c) => if c.id is Option.Some(id) && id == tablet.id {
+                if c.transport is Transport.Usb { "USB-C" } else { "Wi-Fi" }
+            } else { "USB-C" },
+            Option.None => "USB-C",
+        }
+        return "In use · ${transport}"
+    }
+    s.tablet_status(tablet)
+}
+
+fn status_text(mut v: ui.View<UiMsg>, s: State, tablet: PairedTablet, active: bool, t: Theme) {
+    let line = tablet_status_line(s, tablet, active)
+    if active {
+        let st = v.style(t.ty.ui_medium.style(t.c.text_base))
+        v.text_box("status", line, .Hug, .Fixed { pt: 20.0 }, st)
+    } else {
+        let st = v.style(t.ty.ui.style(t.c.text_muted))
+        v.text_box("status", line, .Hug, .Fixed { pt: 20.0 }, st)
+    }
+}
+
+fn tablet_card(mut v: ui.View<UiMsg>, s: State, index: u64, tablet: PairedTablet, t: Theme, inner_w: f32, card_w: f32) {
+    if s.confirm_forget is Option.Some(id) && id == tablet.id {
+        forget_card(mut v, tablet, t, card_w)
+        return
+    }
+    let active = s.presence(tablet.id) is Option.Some(Presence.Active)
+    let screen = if active { Screen.Lit } else { Screen.Off }
+    let model = if active || index % 2u64 == 0u64 { Model.Ipad } else { Model.Galaxy }
+    let card_st = v.style(card_style(t))
+    v.col("tablet-${tablet.id}", ui.Box { w: .Fill, h: .Fill, gap: 16.0, pad: ui.Insets.all(16.0), style: card_st }, |mut v| {
+        let art_g = v.open_row("tablet-art", ui.Box { w: .Fill, h: .Hug, justify: .Center });
+        tablet_tile(mut v, "art", t, CARD_ART, screen, model);
+        v.end(move art_g);
+        let copy_w = if card_w > 32.0 { card_w - 32.0 } else { 0.0 }
+        v.col("tablet-copy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            text_block(mut v, "name", tablet.name, t.ty.body_medium, t.c.text_base, copy_w, .Left)
+            if tablet_detail(s, tablet) is Option.Some(detail) {
+                let detail_st = v.style(t.ty.text_xsmall.style(t.c.text_muted))
+                v.text_box("detail", detail, .Fill, .Fixed { pt: 18.0 }, detail_st)
+            }
+        })
+        let line = tablet_status_line(s, tablet, active)
+        let line_ts = if active { t.ty.ui_medium } else { t.ty.ui }
+        let line_w = v.measure_text(line, line_ts.font(.Left))
+        let needed = line_w + 8.0 + 24.0
+        if !active {
+            needed += 8.0 + v.measure_text("Connect", t.ty.ui_medium.font(.Left)) + 24.0
+        }
+        let footer_w = if needed > copy_w { needed + 0.25 } else { copy_w }
+        v.row("tablet-footer", ui.Box { w: .Fixed { pt: footer_w }, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+            status_text(mut v, s, tablet, active, t)
+            if !active {
+                button(mut v, "tablet-${tablet.id}-connect", "Connect", ButtonKind.Neutral, ButtonSize.Regular, t, UiMsg.OpenOnTablet)
+            }
+            v.stack("tablet-menu-${tablet.id}-trigger", ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 } }, |mut v| {
+                v.button_box("tablet-${tablet.id}-more", "More for ${tablet.name}", .Fill, .Fill, v.style(ui.Style {
+                    bg: .Some(t.c.bg_button_neutral)
+                    hover_bg: .Some(hover_bg(t, t.c.bg_button_neutral))
+                    pressed_bg: .Some(pressed_bg(t, t.c.bg_button_neutral))
+                    color: .Some(t.c.icon_base)
+                    font: ui.Font.sized(0.0, ui.FACE_REGULAR)
+                    radius: 6.0
+                    pad: ui.Insets.zero()
+                    shadow_blur: 1.5
+                    shadow_dy: 1.0
+                    shadow_alpha: shadow_alpha(t, t.c.bg_base)
+                }), UiMsg.ToggleTabletMenu(tablet.id.clone()))
+                let overlay_st = v.style(ui.Style { pad: ui.Insets.all(4.0) })
+                v.col("overlay", ui.Box { style: overlay_st, h: .Fill, w: .Fill }, |mut v| {
+                    v.decorative()
+                    app_icon(mut v, "icon", "ellipsis", 16.0, 16.0, 1u8, ui.IconTint.Color { color: t.c.icon_base })
+                })
+            })
+        })
+    })
+}
+
+fn forget_card(mut v: ui.View<UiMsg>, tablet: PairedTablet, t: Theme, card_w: f32) {
+    let card_st = v.style(card_style(t))
+    let inner_w = if card_w > 32.0 { card_w - 32.0 } else { 0.0 }
+    v.col("forget-confirm", ui.Box { w: .Fill, h: .Fill, gap: 12.0, pad: ui.Insets.all(16.0), style: card_st }, |mut v| {
+        text_block(mut v, "question", "Forget ${tablet.name}? The tablet will need to pair again.", t.ty.ui, t.c.text_base, inner_w, .Left)
+        v.row("forget-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+            button(mut v, "forget-cancel", "Cancel", ButtonKind.Neutral, ButtonSize.Large, t, UiMsg.CancelForget)
+            button(mut v, "forget-confirm-button", "Forget", ButtonKind.Danger, ButtonSize.Large, t, UiMsg.Forget(tablet.id.clone()))
+        })
+    })
+}
+
+fn empty_state(mut v: ui.View<UiMsg>, t: Theme, content_w: f32) {
+    let _ = content_w
+    let box_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        radius: CARD_RADIUS
+        border_w: 1.0
+        border: .Some(linear_alpha(t.c.border_base, t.c.bg_deep))
+    })
+    v.col("tablets-empty", ui.Box { w: .Fill, h: .Fixed { pt: 96.0 }, align: .Center, justify: .Center, style: box_st }, |mut v| {
+        let ts = TypeStyle { size: 15.0, face: FACE_UI_MEDIUM, line: 20.0 }
+        let st = v.style(ts.style(t.c.text_base))
+        v.text_box("label", "No tablets yet", .Hug, .Fixed { pt: 20.0 }, st)
+    })
+}
+
+pub fn tablets_section(mut v: ui.View<UiMsg>, s: State, t: Theme, content_w: f32) {
+    v.col("tablets-card", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, |mut v| {
+        v.row("tablets-header", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+            heading(mut v, "tablets-header", "Tablets", t, .Hug)
+            button(mut v, "pair-qr-button", "Pair tablet…", ButtonKind.Neutral, ButtonSize.Regular, t, UiMsg.ShowQr)
+        })
+        if s.tablets.is_empty() {
+            empty_state(mut v, t, content_w)
+        } else {
+            let cols: u64 = if content_w >= CARD_MIN_WIDTH * 2.0 + 16.0 { 2u64 } else { 1u64 }
+            let card_w = if cols == 2u64 { (content_w - 16.0) * 0.5 } else { content_w }
+            if cols == 2u64 {
+                v.grid("tablets-grid", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }, [ui.GridTrack.Fr { n: 1.0 }, ui.GridTrack.Fr { n: 1.0 }], |mut v| {
+                    for i in 0..s.tablets.len() {
+                        tablet_card(mut v, s, i, s.tablets[i].clone(), t, content_w, card_w)
+                    }
+                    if s.tablets.len() % 2u64 == 1u64 {
+                        v.spacer("odd-filler", .Fill, .Fixed { pt: 0.0 })
+                    }
+                })
+            } else {
+                v.grid("tablets-grid", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }, [ui.GridTrack.Fr { n: 1.0 }], |mut v| {
+                    for i in 0..s.tablets.len() {
+                        tablet_card(mut v, s, i, s.tablets[i].clone(), t, content_w, card_w)
+                    }
+                })
+            }
+        }
+    })
+}
+
+pub fn tablet_menu_overlay(mut v: ui.View<UiMsg>, s: State, t: Theme, content_w: f32) {
+    let _ = content_w
+    let target: str = match s.tablet_menu {
+        Option.Some(id) => id.clone(),
+        Option.None => return,
+    }
+    let found: bool = false
+    for tablet in s.tablets {
+        if tablet.id == target { found = true }
+    }
+    if !found { return }
+    let overlay_st = v.style(ui.Style { overlay: true, blocks_input: true })
+    v.stack("tablet-menu-${target}-menu", ui.Box { w: .Fill, h: .Fill, style: overlay_st }, |mut v| {
+        v.key(.Escape, ui.Mods {}, UiMsg.CloseTabletMenu)
+        let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(UiMsg.CloseTabletMenu)
+        v.decorative()
+        let frame_st = v.style(ui.Style { pad: insets(0.0, 0.0, 20.0, 20.0) })
+        v.col("frame", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, style: frame_st }, |mut v| {
+            let panel_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: true
+                bg: .Some(t.c.layer_01)
+                radius: 8.0
+                border_w: 0.5
+                border: .Some(linear_alpha(t.c.border_base, t.c.bg_deep))
+                pad: ui.Insets.all(4.0)
+                shadow_blur: 8.0
+                shadow_dy: 4.0
+                shadow_alpha: shadow_alpha(t, t.c.bg_deep)
+            })
+            v.col("panel", ui.Box { w: .Fixed { pt: 180.0 }, h: .Hug, gap: 2.0, style: panel_st }, |mut v| {
+                let item_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: .Some(t.c.hover)
+                    pressed_bg: .Some(t.c.pressed)
+                    color: .Some(t.c.danger.fg)
+                    font: t.ty.ui_medium.font(.Left)
+                    radius: 4.0
+                    text_trim: ui.TextTrim.Cap
+                    pad: insets(8.0, 4.0, 8.0, 4.0)
+                })
+                v.button_box("forget-item", "Forget", .Fill, .Fixed { pt: 28.0 }, item_st, UiMsg.AskForget(target.clone()))
+            })
+        })
+    })
+}

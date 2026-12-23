@@ -9,6 +9,8 @@ pub struct RegionEncodeJob {
 
 pub struct RegionEncodeWorker {
     pub zstd: std.compress.zstd.CompressScratch,
+    pub lz4_table: Vec<u32>,
+    pub lz4_out: Vec<u8>,
     pub out: Vec<u8>,
     pub raw_lens: Vec<u32>,
     pub comp_lens: Vec<u32>,
@@ -20,6 +22,8 @@ pub struct RegionEncodeWorker {
 priv fn RegionEncodeWorker.new() -> RegionEncodeWorker {
     RegionEncodeWorker {
         zstd: std.compress.zstd.CompressScratch.new()
+        lz4_table: Vec.filled<u32>(4096u64, 0u32)
+        lz4_out: Vec.with_capacity<u8>(sidetab.region_codec.HOST_CHUNK_RAW)
         out: Vec.new<u8>()
         raw_lens: Vec.new<u32>()
         comp_lens: Vec.new<u32>()
@@ -39,7 +43,7 @@ pub struct RegionEncoder {
     group_counts: Vec<u64>,
     group_comp: Vec<i64>,
     chunk_table: Vec<sidetab.region_codec.Chunk>,
-    groups: Vec<RegionGroup>,
+    pub groups: Vec<RegionGroup>,
     lz4_rects: Vec<sidetab.region_codec.Rect>,
 }
 
@@ -171,7 +175,9 @@ priv fn rebuild_without_regions(mut s: Session) needs { Os, std.sys.Clock, std.s
     if !s.regions.unavailable || !s.regions.active || s.stopped || s.cancelling {
         return
     }
-    log_message("regions off: the GPU failed ${REGION_FAILURE_LIMIT} updates in a row, using video")
+    if s.regions.fail_streak >= REGION_FAILURE_LIMIT {
+        log_message("regions off: the GPU failed ${REGION_FAILURE_LIMIT} updates in a row, using video")
+    }
     s.regions.needs_refresh = false
     teardown_pipeline(mut s)
     start_pipeline(mut s)
@@ -182,6 +188,19 @@ pub fn region_canvas_size(s: Session) -> (i64, i64) {
         .Some(plan) => (plan.canvas_width, plan.canvas_height),
         .None => (s.hello.width_px, s.hello.height_px),
     }
+}
+
+/// A capture frame the region GPU can read at the current canvas size.
+pub fn region_frame_usable(s: Session, buffer: u64) -> bool needs { Os } {
+    if buffer == 0u64 { return false }
+    let (canvas_w, canvas_h) = region_canvas_size(s)
+    if canvas_w <= 0i64 || canvas_h <= 0i64 { return false }
+    let info = FrameInfo { width: 0u32, height: 0u32, format: 0u32, dirty_count: 0u32 }
+    if Os.frame_info(buffer, mut info) == 0i32 { return false }
+    info.format == FORMAT_BGRA
+        && info.width == canvas_w.to_u32()
+        && info.height == canvas_h.to_u32()
+        && Os.frame_surface(buffer) == 1i32
 }
 
 pub fn current_region_rate(s: Session) -> i64 {
@@ -254,7 +273,11 @@ priv fn compress_worker_slice(
                     piece, mut part[0].zstd, mut part[0].out
                 )
             }
-            sidetab.region_codec.Codec.Lz4 => 0u64,
+            sidetab.region_codec.Codec.Lz4 => {
+                sidetab.region_codec.compress_lz4_append(
+                    piece, mut part[0].lz4_table, mut part[0].lz4_out, mut part[0].out
+                )
+            }
         }
         if written == 0u64 {
             part[0].ok = false
@@ -326,73 +349,34 @@ priv fn compress_groups_into_slots(
     if group_count == 0u64 {
         return true
     }
-    if codec is sidetab.region_codec.Codec.Lz4 {
-        ensure_encoder_slot(mut enc, 0u64)
-        enc.scratch[0].clear_groups()
-        let raw_offset: u64 = 0u64
-        let g2: u64 = 0u64
-        while g2 < group_count {
-            let rects: [sidetab.region_copy.PixelRect] =
-                compress_group_slice(g2, use_hot, rects_hot, rects_cold)
-            let raw_bytes = enc.group_raw[g2].to_u64()
-            let slice: [u8] = raw[raw_offset..raw_offset + raw_bytes]
-            enc.lz4_rects.clear()
-            for r in rects {
-                enc.lz4_rects.push(sidetab.region_codec.Rect {
-                    x: r.x.to_u32()
-                    y: r.y.to_u32()
-                    w: r.width.to_u32()
-                    h: r.height.to_u32()
-                })
-            }
-            let chunks_before = enc.scratch[0].chunks_view().len()
-            let comp_before = enc.scratch[0].comp_view().len()
-            let append_ok = try {
-                let n = enc.scratch[0].append_group(
-                    slice, enc.lz4_rects.view_of(), codec, sidetab.region_codec.HOST_CHUNK_RAW
-                )?
-                n == raw_bytes
-            } catch {
-                sidetab.region_codec.Error.BadCodec
-                | sidetab.region_codec.Error.BadChunk(_)
-                | sidetab.region_codec.Error.Length(_)
-                | sidetab.region_codec.Error.TooLarge
-                | sidetab.region_codec.Error.Truncated
-                | sidetab.region_codec.Error.BadCopy
-                | sidetab.region_codec.Error.BadInput
-                | sidetab.region_codec.Error.CompressFailed => false,
-            }
-            if !append_ok {
-                return false
-            }
-            let chunks_view: [sidetab.region_codec.Chunk] = enc.scratch[0].chunks_view()
-            let comp_view: [u8] = enc.scratch[0].comp_view()
-            let chunk_end = chunks_view.len()
-            enc.groups[g2].chunks.clear()
-            let ci = chunks_before
-            while ci < chunk_end {
-                enc.groups[g2].chunks.push(chunks_view[ci])
-                ci += 1u64
-            }
-            enc.groups[g2].rects.clear()
-            for r in rects {
-                enc.groups[g2].rects.push(r)
-            }
-            let comp_end = comp_view.len()
-            if comp_end > comp_before {
-                enc.comp.push_bytes(comp_view[comp_before..comp_end])
-            }
-            let comp_bytes = comp_end - comp_before
-            enc.groups[g2].raw_bytes = raw_bytes.to_i64()
-            enc.groups[g2].comp_bytes = comp_bytes.to_i64()
-            enc.group_comp.push(comp_bytes.to_i64())
-            raw_offset += raw_bytes
-            g2 += 1u64
-        }
-        return true
-    }
     let total = enc.jobs.len()
-    if total > 0u64 {
+    if codec is sidetab.region_codec.Codec.Raw {
+        let j: u64 = 0u64
+        while j < total {
+            let job = enc.jobs[j]
+            let piece: [u8] = raw[job.raw_start..job.raw_start + job.raw_len]
+            enc.comp.push_bytes(piece)
+            enc.chunk_table.push(sidetab.region_codec.Chunk {
+                raw_len: job.raw_len.to_u32()
+                comp_len: job.raw_len.to_u32()
+            })
+            j += 1u64
+        }
+        let ci_raw: u64 = 0u64
+        let gi_raw: u64 = 0u64
+        while gi_raw < enc.group_counts.len() {
+            let count = enc.group_counts[gi_raw]
+            let sum: i64 = 0i64
+            let k: u64 = 0u64
+            while k < count {
+                sum += enc.chunk_table[ci_raw].comp_len.to_i64()
+                ci_raw += 1u64
+                k += 1u64
+            }
+            enc.group_comp.push(sum)
+            gi_raw += 1u64
+        }
+    } else if total > 0u64 {
         let active: u64 = if total >= 2u64 { std.num.min(4u64, total) } else { 1u64 }
         ensure_worker_slots(mut enc, active)
         let prep: u64 = 0u64
@@ -840,6 +824,21 @@ pub fn handle_region_frame(mut s: Session, move frame: LatestFrame) needs { Os, 
         }
         return
     }
+    let (canvas_w_i, canvas_h_i) = region_canvas_size(s)
+    if frame.buffer != 0u64 && canvas_w_i > 0i64 && canvas_h_i > 0i64 {
+        let info = FrameInfo { width: 0u32, height: 0u32, format: 0u32, dirty_count: 0u32 }
+        if Os.frame_info(frame.buffer, mut info) == 1i32
+            && info.width > 0u32 && info.height > 0u32
+            && (info.width != canvas_w_i.to_u32() || info.height != canvas_h_i.to_u32()) {
+            let resized = resize_frame_bgra(
+                frame.buffer, info.width, info.height, canvas_w_i.to_u32(), canvas_h_i.to_u32()
+            )
+            if resized != 0u64 {
+                Os.frame_release(frame.buffer)
+                frame.buffer = resized
+            }
+        }
+    }
     let buffer = frame.buffer
     if buffer != 0u64 {
         Os.frame_retain(buffer)
@@ -952,6 +951,14 @@ priv fn process_region_frame_inner(
         if telemetry_active(s) {
             let line = "{\"t\":\"skip\",\"tsUs\":${enc_start_us},\"reason\":\"${reason}\",\"count\":1,\"blFrames\":${backlog.frames},\"blBytes\":${backlog.bytes},\"pendingSets\":${s.video.pending_sets.len()}}"
             emit_telemetry_line(s, line)
+        }
+        return
+    }
+    if frame.buffer != 0u64 && !region_frame_usable(s, frame.buffer) {
+        if !s.regions.unavailable {
+            s.regions.unavailable = true
+            s.regions.needs_refresh = false
+            log_message("regions off: the capture buffer is not IOSurface-backed")
         }
         return
     }

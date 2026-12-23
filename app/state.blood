@@ -203,6 +203,8 @@ pub struct State {
     pub login_item: Option<LoginItemStatus>,
     /// Home or Settings (v2 navigation).
     pub page: Page,
+    /// Whether the menu bar icon is shown this session (not saved yet).
+    pub menu_bar: bool,
     /// The onboarding step on screen; `None` once onboarding is done.
     pub onboarding: Option<Step>,
     /// The Welcome entrance has started. It waits for the first frame so Rune plays it.
@@ -253,6 +255,7 @@ pub fn State.new() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         rename_edit: ui.TextField {}
         login_item: Option.None
         page: Page.Home
+        menu_bar: true
         onboarding: Option.None
         onboarding_entered: true
         connect_via: ConnectVia.Wifi
@@ -315,6 +318,7 @@ pub fn State.sample() -> State {
         rename_edit: ui.TextField {}
         login_item: Option.Some(LoginItemStatus.Disabled)
         page: Page.Home
+        menu_bar: true
         onboarding: Option.None
         onboarding_entered: true
         connect_via: ConnectVia.Wifi
@@ -469,6 +473,11 @@ pub fn Workers.run(workers: Workers) needs {
     }
 }
 
+/// The PID of the engine process the supervisor currently has running, or `0`.
+pub fn Workers.engine_pid(w: Workers) -> u32 {
+    EngineWorker.pid(w.engine)
+}
+
 /// Releases every handle the workers held. Call after `Workers.run` has returned.
 pub fn Workers.release(move workers: Workers) {
     let Workers { engine, adb, saver, login, wake, waker, quitting } = move workers
@@ -485,6 +494,16 @@ pub fn Workers.release(move workers: Workers) {
 /// Creates the backend handles and returns without starting any task; the caller takes the
 /// workers with `State.take_workers` and forks `Workers.run` inside a scope.
 pub fn State.setup(mut s: State, waker: Waker) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    s.setup_with_engine(waker, Option.None, Option.None, [])
+}
+
+pub fn State.setup_with_engine(
+    mut s: State,
+    waker: Waker,
+    engine_path: Option<str>,
+    data_override: Option<str>,
+    engine_args: [str],
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let (mailbox, poster) = Mailbox.open()
     let wake: std.sync.Channel<()> = match mailbox.take_wake() {
         Option.Some(ch) => ch,
@@ -494,14 +513,19 @@ pub fn State.setup(mut s: State, waker: Waker) needs { std.sys.Env, std.sys.Fs, 
     let pid: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new_atomic<u32>(0u32)
     let quitting: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
     let connected: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
-    let (engine, engine_worker) = Engine.start_with_limits(
+    let data: Option<str> = match data_override {
+        Option.Some(dir) => Option.Some(dir.clone()),
+        Option.None => data_dir(),
+    }
+    let (engine, engine_worker) = Engine.start_with_extra(
         poster.share(),
         epoch.share(),
         move pid,
         quitting.share(),
-        Option.None,
-        data_dir(),
+        engine_path.clone(),
+        move data,
         DEFAULT_LIMITS,
+        engine_args,
     )
     let (adb_handle, adb_worker) = Adb.new(poster.share(), epoch, connected.share())
     let save_ch: std.sync.Channel<Settings> = std.sync.Channel.new<Settings>(0u64)
@@ -1399,8 +1423,8 @@ pub fn State.open_on_tablet(mut s: State) {
     }
 }
 
-/// Sends `quit`, gives the engine up to two seconds, then saves the settings.
-pub fn State.shutdown(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+/// Sends `quit`, waits for the adb restore, then stops the engine and saves the settings.
+pub fn State.shutdown(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     if s.backend is Option.None {
         return
     }
@@ -1417,6 +1441,7 @@ pub fn State.shutdown(mut s: State) needs { std.sys.Env, std.sys.Fs } {
         Option.None => (),
     }
     AdbHandle.quit(adb)
+    let _ = AdbHandle.wait_done(adb, 1_500_000_000u64)
     AdbHandle.close(move adb)
     for message in mailbox.drain() {
         match message {
@@ -1528,9 +1553,15 @@ priv fn short_date(iso: str) -> Option<str> {
     let date: str = iso[0u64..10u64].clone()
     let parts: Vec<str> = date.split("-")
     if parts.len() < 3u64 { return Option.None }
-    let month: u64 = parse_u64_opt(parts[1]) ?? 0u64
-    let day: u64 = parse_u64_opt(parts[2]) ?? 0u64
-    if month < 1u64 || month > 12u64 { return Option.None }
+    let month: u64 = match parse_u64_opt(parts[1]) {
+        Option.Some(value) => value,
+        Option.None => return Option.None,
+    }
+    let day: u64 = match parse_u64_opt(parts[2]) {
+        Option.Some(value) => value,
+        Option.None => return Option.None,
+    }
+    if month < 1u64 || month > 12u64 || day > 4294967295u64 { return Option.None }
     let names: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
     Option.Some("${day} ${names[month - 1u64]}")
 }

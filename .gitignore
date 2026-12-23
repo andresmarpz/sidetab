@@ -6,7 +6,6 @@
 **/target/
 /dist/
 .blood/
-app/target/
 
 # Android
 android/.gradle/

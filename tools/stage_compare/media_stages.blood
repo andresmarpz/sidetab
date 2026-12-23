@@ -1,0 +1,712 @@
+namespace stage_compare;
+
+pub fn make_dirty_rects_a() -> Vec<sidetab.block_mask.DirtyRect> {
+    let out: Vec<sidetab.block_mask.DirtyRect> = Vec.with_capacity<sidetab.block_mask.DirtyRect>(3u64)
+    out.push(sidetab.block_mask.DirtyRect { x: 0i32, y: 0i32, width: 640i32, height: 128i32 })
+    out.push(sidetab.block_mask.DirtyRect { x: 1024i32, y: 256i32, width: 512i32, height: 320i32 })
+    out.push(sidetab.block_mask.DirtyRect { x: 200i32, y: 600i32, width: 300i32, height: 200i32 })
+    out
+}
+
+pub fn make_dirty_rects_b() -> Vec<sidetab.block_mask.DirtyRect> {
+    let out: Vec<sidetab.block_mask.DirtyRect> = Vec.with_capacity<sidetab.block_mask.DirtyRect>(2u64)
+    out.push(sidetab.block_mask.DirtyRect { x: 64i32, y: 64i32, width: 128i32, height: 128i32 })
+    out.push(sidetab.block_mask.DirtyRect { x: 1500i32, y: 900i32, width: 600i32, height: 400i32 })
+    out
+}
+
+pub fn digest_block_rects(h_in: u64, rects: [sidetab.block_mask.BlockRect]) -> u64 {
+    let h = digest_u64(h_in, rects.len())
+    for r in rects {
+        h = digest_u64(h, r.col_start)
+        h = digest_u64(h, r.col_end)
+        h = digest_u64(h, r.row_start)
+        h = digest_u64(h, r.row_end)
+        h = digest_u64(h, r.x.to_u64())
+        h = digest_u64(h, r.y.to_u64())
+        h = digest_u64(h, r.width.to_u64())
+        h = digest_u64(h, r.height.to_u64())
+    }
+    h
+}
+
+pub fn run_block_masks(args: Args) needs { std.sys.Stdio } {
+    let w = args.width
+    let h = args.height
+    let rects_a = make_dirty_rects_a()
+    let rects_b = make_dirty_rects_b()
+    let tracker = sidetab.stills.StillTracker.new(w, h, true, 0.0)
+    let samples: Vec<u64> = Vec.with_capacity<u64>(args.iters)
+    let total = args.warmup + args.iters
+    let t: u64 = 0u64
+    let mut_h: u64 = DIGEST_SEED
+    while t < total {
+        let t0 = now_ns()
+        let mask = sidetab.stills.StillTracker.mask_for_dirty_rects(tracker, rects_a.view_of(), false)
+        let count = mask.count()
+        let merged = mask.merged_rects(.Some(5u64))
+        let other = sidetab.stills.StillTracker.mask_for_dirty_rects(tracker, rects_b.view_of(), false)
+        mask.form_union(other)
+        let dt = now_ns() - t0
+        if t >= args.warmup {
+            samples.push(dt)
+            mut_h = digest_block_mask(mut_h, mask)
+            mut_h = digest_u64(mut_h, count)
+            mut_h = digest_block_rects(mut_h, merged.view_of())
+        }
+        t += 1u64
+    }
+    emit_result(args.stage, samples, mut_h, 0u64, "dirty mask + merged rects + union")
+}
+
+pub fn run_stills_ready(args: Args) needs { std.sys.Stdio } {
+    let w = args.width
+    let h = args.height
+    let rects = make_dirty_rects_a()
+    let tracker = sidetab.stills.StillTracker.new(w, h, true, 0.0)
+    let mask = sidetab.stills.StillTracker.mask_for_dirty_rects(tracker, rects.view_of(), false)
+    sidetab.stills.StillTracker.mark_dirty(mut tracker, mask, 0.0)
+    let samples: Vec<u64> = Vec.with_capacity<u64>(args.iters)
+    let total = args.warmup + args.iters
+    let t: u64 = 0u64
+    let mut_h: u64 = DIGEST_SEED
+    let mut_bytes: u64 = 0u64
+    while t < total {
+        let t0 = now_ns()
+        let outcome = sidetab.stills.StillTracker.ready_rects(tracker, 0.3, 0.2, 5u64)
+        let dt = now_ns() - t0
+        if t >= args.warmup {
+            samples.push(dt)
+            match outcome {
+                .Some(pair) => {
+                    let (rects_out, epoch) = pair
+                    mut_h = digest_block_rects(mut_h, rects_out.view_of())
+                    mut_h = digest_u64(mut_h, epoch)
+                    mut_bytes = rects_out.len()
+                }
+                .None => { mut_h = digest_u64(mut_h, 0xFFFF_FFFFu64) }
+            }
+        }
+        t += 1u64
+    }
+    emit_result(args.stage, samples, mut_h, mut_bytes, "ready still rects")
+}
+
+pub fn png_block_rect(x: u32, y: u32, width: u32, height: u32) -> sidetab.block_mask.BlockRect {
+    sidetab.block_mask.BlockRect {
+        col_start: (x.to_u64() / 64u64)
+        col_end: ((x.to_u64() + width.to_u64() + 63u64) / 64u64)
+        row_start: (y.to_u64() / 64u64)
+        row_end: ((y.to_u64() + height.to_u64() + 63u64) / 64u64)
+        x
+        y
+        width
+        height
+    }
+}
+
+pub fn stills_rects(w: u32, h: u32, mode: u32) -> Vec<sidetab.block_mask.BlockRect> {
+    let out: Vec<sidetab.block_mask.BlockRect> = Vec.new<sidetab.block_mask.BlockRect>()
+    if mode == 0u32 {
+        let hh: u32 = if h >= 320u32 { 320u32 } else { h }
+        out.push(png_block_rect(0u32, 0u32, w, hh))
+        return out
+    }
+    if mode == 1u32 {
+        let rw: u32 = 512u32
+        let rh: u32 = 256u32
+        let i: u32 = 0u32
+        while i < 4u32 {
+            let x = i * rw
+            if x + rw <= w {
+                out.push(png_block_rect(x, 128u32, rw, rh))
+            }
+            i += 1u32
+        }
+        return out
+    }
+    if mode == 2u32 {
+        let rw: u32 = 384u32
+        let rh: u32 = 256u32
+        let i: u32 = 0u32
+        while i < 16u32 {
+            let x = (i % 4u32) * rw
+            let y = (i / 4u32) * rh
+            if x + rw <= w && y + rh <= h {
+                out.push(png_block_rect(x, y, rw, rh))
+            }
+            i += 1u32
+        }
+        return out
+    }
+    if mode == 4u32 {
+        let rows: u32 = (h + 63u32) / 64u32
+        let i: u32 = 0u32
+        while i < rows {
+            let y = i * 64u32
+            let hh = if y + 64u32 > h { h - y } else { 64u32 }
+            out.push(png_block_rect(0u32, y, w, hh))
+            i += 1u32
+        }
+        return out
+    }
+    if mode == 5u32 {
+        let rw: u32 = 384u32
+        let rh: u32 = 192u32
+        let i: u32 = 0u32
+        while i < 32u32 {
+            let x = (i % 4u32) * rw
+            let y = (i / 4u32) * rh
+            if x + rw <= w && y + rh <= h {
+                out.push(png_block_rect(x, y, rw, rh))
+            }
+            i += 1u32
+        }
+        return out
+    }
+    if mode == 6u32 {
+        let rw: u32 = 256u32
+        let rh: u32 = 128u32
+        let i: u32 = 0u32
+        while i < 64u32 {
+            let x = (i % 8u32) * rw
+            let y = (i / 8u32) * rh
+            if x + rw <= w && y + rh <= h {
+                out.push(png_block_rect(x, y, rw, rh))
+            }
+            i += 1u32
+        }
+        return out
+    }
+    out.push(png_block_rect(0u32, 0u32, w, h))
+    out
+}
+
+pub fn run_stills_png(args: Args, mode: u32) needs { engine.Os, Bench, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } {
+    let w = args.width
+    let h = args.height
+    let len: u64 = w.to_u64() * h.to_u64() * 4u64
+    let bgra: Vec<u8> = Vec.zeroed_u8(len)
+    let view: [u8] = bgra.slice_mut(0u64, len)
+    Bench.fill_bgra(mut view, w.to_u64() * 4u64, w, h, 1u32, 0u32, 7u32)
+    let rects = stills_rects(w, h, mode)
+    let samples: Vec<u64> = Vec.with_capacity<u64>(args.iters)
+    let total = args.warmup + args.iters
+    let t: u64 = 0u64
+    let mut_bytes: u64 = 0u64
+    let last_pngs: Vec<(sidetab.block_mask.BlockRect, Vec<u8>)> =
+        Vec.new<(sidetab.block_mask.BlockRect, Vec<u8>)>()
+    while t < total {
+        let t0 = now_ns()
+        let pngs = engine.encode_pngs_batch_bgra(
+            bgra.view_of(), w.to_u64() * 4u64, w, h, rects.view_of()
+        )
+        let dt = now_ns() - t0
+        if t >= args.warmup { samples.push(dt) }
+        mut_bytes = 0u64
+        for item in pngs {
+            mut_bytes += item.1.len()
+        }
+        if t + 1u64 == total {
+            last_pngs = pngs
+        }
+        t += 1u64
+    }
+    if args.verify {
+        let i: u64 = 0u64
+        while i < last_pngs.len() {
+            let path: str = if last_pngs.len() == 1u64 { args.out.clone() } else { "${args.out}.${i}" }
+            let _ = write_file(path, last_pngs[i].1.view_of())
+            i += 1u64
+        }
+    }
+    let mut_h = digest_bytes(DIGEST_SEED, bgra.view_of())
+    mut_h = digest_u64(mut_h, rects.len())
+    emit_result(args.stage, samples, mut_h, mut_bytes, "PNG encode; digest is source BGRA")
+}
+
+pub fn run_stills_deflate(args: Args) needs { Bench, std.sys.Stdio } {
+    let w = args.width
+    let h = args.height
+    let rgb = make_rgb(w, h, 1u32, 7u32)
+    let samples: Vec<u64> = Vec.with_capacity<u64>(args.iters)
+    let total = args.warmup + args.iters
+    let t: u64 = 0u64
+    let mut_bytes: u64 = 0u64
+    let mut_comp: Vec<u8> = Vec.new<u8>()
+    while t < total {
+        let t0 = now_ns()
+        let compressed = std.compress.deflate.deflate_zlib_level(rgb.view_of(), 3u8)
+        let dt = now_ns() - t0
+        if t >= args.warmup { samples.push(dt) }
+        mut_comp = compressed
+        mut_bytes = mut_comp.len()
+        t += 1u64
+    }
+    let decoded = try {
+        std.compress.deflate.inflate_zlib(mut_comp.view_of(), std.compress.deflate.Options.default())?
+    } catch {
+        std.compress.deflate.Error.Malformed
+        | std.compress.deflate.Error.Truncated
+        | std.compress.deflate.Error.OutputTooLarge
+        | std.compress.deflate.Error.ChecksumMismatch
+        | std.compress.deflate.Error.BlockLimit
+        | std.compress.deflate.Error.UnsupportedDictionary => Vec.new<u8>(),
+    }
+    let mut_h = digest_bytes(DIGEST_SEED, decoded.view_of())
+    mut_h = digest_u64(mut_h, decoded.len())
+    emit_result(args.stage, samples, mut_h, mut_bytes, "zlib deflate level 3; digest is decoded bytes")
+}
+
+pub fn make_nv12_tight(w: u32, h: u32, variant: u32, shift: u32, seed: u32) -> (Vec<u8>, Vec<u8>) needs { Bench } {
+    let ylen: u64 = w.to_u64() * h.to_u64()
+    let uvlen: u64 = w.to_u64() * (h.to_u64() / 2u64)
+    let y: Vec<u8> = Vec.zeroed_u8(ylen)
+    let uv: Vec<u8> = Vec.zeroed_u8(uvlen)
+    let yview: [u8] = y.slice_mut(0u64, ylen)
+    let uvview: [u8] = uv.slice_mut(0u64, uvlen)
+    Bench.fill_nv12(mut yview, w.to_u64(), mut uvview, w.to_u64(), w, h, variant, shift, seed)
+    (y, uv)
+}
+
+pub fn make_nv12_frame_tight(w: u32, h: u32, variant: u32, shift: u32, seed: u32) -> (u64, Vec<u8>, Vec<u8>) needs { Bench } {
+    let (y, uv) = make_nv12_tight(w, h, variant, shift, seed)
+    let frame = Bench.frame_nv12(y.view_of(), uv.view_of(), w, h)
+    (frame, y, uv)
+}
+
+pub fn tile_dirty_rects() -> Vec<sidetab.block_mask.DirtyRect> {
+    let out: Vec<sidetab.block_mask.DirtyRect> = Vec.with_capacity<sidetab.block_mask.DirtyRect>(3u64)
+    out.push(sidetab.block_mask.DirtyRect { x: 0i32, y: 0i32, width: 300i32, height: 200i32 })
+    out.push(sidetab.block_mask.DirtyRect { x: 900i32, y: 500i32, width: 200i32, height: 150i32 })
+    out.push(sidetab.block_mask.DirtyRect { x: 2300i32, y: 1500i32, width: 50i32, height: 50i32 })
+    out
+}
+
+pub fn run_tiles_mask(args: Args) needs { std.sys.Stdio } {
+    let .Some(grid) = sidetab.tiles.TileGrid.new(args.width, args.height, 2u32, 2u32) else { err_line("grid"); return }
+    let rects = tile_dirty_rects()
+    let samples: Vec<u64> = Vec.with_capacity<u64>(args.iters)
+    let total = args.warmup + args.iters
+    let t: u64 = 0u64
+    let mut_mask: u8 = 0u8
+    while t < total {
+        let t0 = now_ns()
+        mut_mask = sidetab.tiles.TileGrid.mask_for_dirty_rects(grid, rects.view_of())
+        let dt = now_ns() - t0
+        if t >= args.warmup { samples.push(dt) }
+        t += 1u64
+    }
+    emit_result(args.stage, samples, digest_u64(DIGEST_SEED, mut_mask.to_u64()), mut_mask.to_u64(), "tile dirty mask")
+}
+
+pub fn run_tiles_cut(args: Args) needs { Bench, std.sys.Stdio } {
+    let w = args.width
+    let h = args.height
+    let .Some(grid) = sidetab.tiles.TileGrid.new(w, h, 2u32, 2u32) else { err_line("grid"); return }
+    let (y, uv) = make_nv12_tight(w, h, 1u32, 0u32, 7u32)
+    let src: Vec<u8> = Vec.with_capacity<u8>(y.len() + uv.len())
+    src.push_bytes(y.view_of())
+    src.push_bytes(uv.view_of())
+    let count = grid.tile_count()
+    let dsts: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(count)
+    let i: u64 = 0u64
+    while i < count {
+        dsts.push(Vec.new<u8>())
+        i += 1u64
+    }
+    let samples: Vec<u64> = Vec.with_capacity<u64>(args.iters)
+    let total = args.warmup + args.iters
+    let t: u64 = 0u64
+    let mut_bytes: u64 = 0u64
+    while t < total {
+        let t0 = now_ns()
+        let i2: u64 = 0u64
+        while i2 < count {
+            let _ = sidetab.tiles.TileGrid.cut_nv12_tile(grid, src.view_of(), i2, mut dsts[i2])
+            i2 += 1u64
+        }
+        let dt = now_ns() - t0
+        if t >= args.warmup { samples.push(dt) }
+        mut_bytes = 0u64
+        for d in dsts { mut_bytes += d.len() }
+        t += 1u64
+    }
+    let mut_h: u64 = DIGEST_SEED
+    for d in dsts { mut_h = digest_bytes(mut_h, d.view_of()) }
+    emit_result(args.stage, samples, mut_h, mut_bytes, "cut 4 NV12 tiles")
+}
+
+pub fn run_tiles_compare(args: Args) needs { engine.Os, Bench, std.sys.Stdio } {
+    let w = args.width
+    let h = args.height
+    let .Some(grid) = sidetab.tiles.TileGrid.new(w, h, 2u32, 2u32) else { err_line("grid"); return }
+    let fa = make_nv12_frame(w, h, 0u32, 0u32, 7u32)
+    let fb = make_nv12_frame(w, h, 0u32, 0u32, 7u32)
+    let count = grid.tile_count()
+    let rects_all: Vec<engine.PixelRect> = Vec.with_capacity<engine.PixelRect>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let rect = sidetab.tiles.TileGrid.tile_rect(grid, i)
+        rects_all.push(engine.PixelRect {
+            x: rect.x.to_u32()
+            y: rect.y.to_u32()
+            width: rect.width.to_u32()
+            height: rect.height.to_u32()
+        })
+        i += 1u64
+    }
+    let samples: Vec<u64> = Vec.with_capacity<u64>(args.iters)
+    let total = args.warmup + args.iters
+    let t: u64 = 0u64
+    let mut_mask: u64 = 0u64
+    while t < total {
+        let t0 = now_ns()
+        let differ = engine.Os.frame_rects_differ(fa, fb, rects_all.view_of())
+        mut_mask = if differ < 0i64 { 0xFFFF_FFFFu64 } else { differ.to_u64() }
+        let dt = now_ns() - t0
+        if t >= args.warmup { samples.push(dt) }
+        t += 1u64
+    }
+    emit_result(args.stage, samples, digest_u64(DIGEST_SEED, mut_mask), mut_mask, "compare 4 equal tiles")
+    engine.Os.frame_release(fa)
+    engine.Os.frame_release(fb)
+}
+
+pub fn run_tiles_skip(args: Args) needs { engine.Os, Bench, std.sys.Stdio } {
+    let w = args.width
+    let h = args.height
+    let .Some(grid) = sidetab.tiles.TileGrid.new(w, h, 2u32, 2u32) else { err_line("grid"); return }
+    let (fa, _, _) = make_nv12_frame_tight(w, h, 0u32, 0u32, 7u32)
+    let (fb, _, _) = make_nv12_frame_tight(w, h, 1u32, 0u32, 7u32)
+    let count = grid.tile_count()
+    let rects_all: Vec<engine.PixelRect> = Vec.with_capacity<engine.PixelRect>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let rect = sidetab.tiles.TileGrid.tile_rect(grid, i)
+        rects_all.push(engine.PixelRect {
+            x: rect.x.to_u32()
+            y: rect.y.to_u32()
+            width: rect.width.to_u32()
+            height: rect.height.to_u32()
+        })
+        i += 1u64
+    }
+    let samples: Vec<u64> = Vec.with_capacity<u64>(args.iters)
+    let total = args.warmup + args.iters
+    let t: u64 = 0u64
+    let mut_mask: u64 = 0u64
+    while t < total {
+        let t0 = now_ns()
+        mut_mask = 0u64
+        let differ = engine.Os.frame_rects_differ(fa, fb, rects_all.view_of())
+        let i3: u64 = 0u64
+        while i3 < count {
+            if (differ & (1i64 << i3.to_i64())) != 0i64 {
+                mut_mask |= (1u64 << i3.to_u8())
+            }
+            i3 += 1u64
+        }
+        let dt = now_ns() - t0
+        if t >= args.warmup { samples.push(dt) }
+        t += 1u64
+    }
+    let mut_h = digest_u64(DIGEST_SEED, mut_mask)
+    emit_result(args.stage, samples, mut_h, mut_mask, "compare 4 tiles (crop happens in encoder)")
+    engine.Os.frame_release(fa)
+    engine.Os.frame_release(fb)
+}
+
+pub fn encoder_config(id: u32, w: u32, h: u32, crop: engine.PixelRect, bitrate: u32, high: u32) -> engine.EncoderConfig {
+    engine.EncoderConfig {
+        id
+        width: w
+        height: h
+        fps: 60u32
+        crop
+        bitrate
+        high_bitrate: high
+        max_qp: 36u32
+        software: 0u32
+    }
+}
+
+pub fn wait_encoder_event(q: u64, timeout_us: i64) -> Option<engine.Event> needs { engine.Os } {
+    let event = engine.Event { kind: 0u32, source: 0u32, handle: 0u64, a: 0u64, b: 0u64, c: 0u64 }
+    let got = engine.Os.queue_wait(q, mut event, timeout_us)
+    if got == 1i32 { .Some(event) } else { .None }
+}
+
+pub fn run_encode(args: Args) needs { engine.Os, Bench, std.sys.Stdio } {
+    let w = args.width
+    let h = args.height
+    let frame = make_nv12_frame(w, h, 1u32, 0u32, 7u32)
+    let q = engine.Os.queue_new()
+    let cfg = encoder_config(1u32, w, h, engine.PixelRect { x: 0u32, y: 0u32, width: 0u32, height: 0u32 }, 50_000_000u32, 200_000_000u32)
+    let enc = engine.Os.encoder_new(q, cfg)
+    if enc == 0u64 { err_line("encoder failed"); return }
+    let samples: Vec<u64> = Vec.with_capacity<u64>(args.iters)
+    let total = args.warmup + args.iters
+    let t: u64 = 0u64
+    let mut_h: u64 = DIGEST_SEED
+    let mut_bytes: u64 = 0u64
+    while t < total {
+        let pts = t * 16_667u64
+        let flags: u32 = if t == 0u64 { engine.ENCODE_KEYFRAME } else { 0u32 }
+        let t0 = now_ns()
+        engine.Os.encoder_submit(enc, frame, pts, flags)
+        let mut_done: bool = false
+        while !mut_done {
+            match wait_encoder_event(q, 5_000_000i64) {
+                .Some(ev) => {
+                    if ev.kind == engine.EVENT_SAMPLE {
+                        let len = engine.Os.bytes_len(ev.handle)
+                        let data: Vec<u8> = Vec.zeroed_u8(len)
+                        let view: [u8] = data.slice_mut(0u64, len)
+                        let _ = engine.Os.bytes_read(ev.handle, mut view)
+                        engine.Os.bytes_free(ev.handle)
+                        let dt = now_ns() - t0
+                        if t >= args.warmup {
+                            samples.push(dt)
+                            mut_h = digest_bytes(mut_h, data.view_of())
+                            mut_h = digest_u64(mut_h, ev.b)
+                        }
+                        mut_bytes = len
+                        mut_done = true
+                    } else if ev.kind == engine.EVENT_SAMPLE_DROPPED || ev.kind == engine.EVENT_ENCODER_FAILED {
+                        if ev.handle != 0u64 { engine.Os.bytes_free(ev.handle) }
+                        err_line("encoder drop/fail")
+                        mut_done = true
+                    }
+                }
+                .None => { err_line("encoder timeout"); mut_done = true }
+            }
+        }
+        t += 1u64
+    }
+    emit_result(args.stage, samples, mut_h, mut_bytes, "H.264 submit to output")
+    engine.Os.encoder_free(enc)
+    engine.Os.queue_free(q)
+    engine.Os.frame_release(frame)
+}
+
+pub fn run_scaled_encode(args: Args) needs { engine.Os, Bench, std.sys.Stdio } {
+    let w = args.width
+    let h = args.height
+    let src = make_bgra_frame(2400u32, 1600u32, 1u32, 0u32, 7u32)
+    let q = engine.Os.queue_new()
+    let cfg = encoder_config(1u32, w, h, engine.PixelRect { x: 0u32, y: 0u32, width: 0u32, height: 0u32 }, 50_000_000u32, 200_000_000u32)
+    let enc = engine.Os.encoder_new(q, cfg)
+    if enc == 0u64 { err_line("encoder failed"); return }
+    let samples: Vec<u64> = Vec.with_capacity<u64>(args.iters)
+    let total = args.warmup + args.iters
+    let t: u64 = 0u64
+    let mut_h: u64 = DIGEST_SEED
+    let mut_bytes: u64 = 0u64
+    while t < total {
+        let pts = t * 16_667u64
+        let flags: u32 = if t == 0u64 { engine.ENCODE_KEYFRAME } else { 0u32 }
+        let t0 = now_ns()
+        engine.Os.encoder_submit(enc, src, pts, flags)
+        let mut_done: bool = false
+        while !mut_done {
+            match wait_encoder_event(q, 5_000_000i64) {
+                .Some(ev) => {
+                    if ev.kind == engine.EVENT_SAMPLE {
+                        let len = engine.Os.bytes_len(ev.handle)
+                        let data: Vec<u8> = Vec.zeroed_u8(len)
+                        let view: [u8] = data.slice_mut(0u64, len)
+                        let _ = engine.Os.bytes_read(ev.handle, mut view)
+                        engine.Os.bytes_free(ev.handle)
+                        let dt = now_ns() - t0
+                        if t >= args.warmup {
+                            samples.push(dt)
+                            mut_h = digest_bytes(mut_h, data.view_of())
+                            mut_h = digest_u64(mut_h, ev.b)
+                        }
+                        mut_bytes = len
+                        mut_done = true
+                    } else if ev.kind == engine.EVENT_SAMPLE_DROPPED || ev.kind == engine.EVENT_ENCODER_FAILED {
+                        if ev.handle != 0u64 { engine.Os.bytes_free(ev.handle) }
+                        err_line("scaled encoder drop/fail")
+                        mut_done = true
+                    }
+                }
+                .None => { err_line("scaled encoder timeout"); mut_done = true }
+            }
+        }
+        t += 1u64
+    }
+    emit_result(args.stage, samples, mut_h, mut_bytes, "scaled H.264 submit to output")
+    engine.Os.encoder_free(enc)
+    engine.Os.queue_free(q)
+    engine.Os.frame_release(src)
+}
+
+pub fn run_tile_encode(args: Args) needs { engine.Os, Bench, std.sys.Stdio } {
+    let w = 2400u32
+    let h = 1600u32
+    let frame = make_nv12_frame(w, h, 1u32, 0u32, 7u32)
+    let q = engine.Os.queue_new()
+    let encoders: Vec<u64> = Vec.with_capacity<u64>(4u64)
+    let i: u32 = 0u32
+    while i < 4u32 {
+        let col = i % 2u32
+        let row = i / 2u32
+        let crop = engine.PixelRect { x: col * 1200u32, y: row * 800u32, width: 1200u32, height: 800u32 }
+        let enc = engine.Os.encoder_new(q, encoder_config(i + 1u32, 1200u32, 800u32, crop, 12_500_000u32, 50_000_000u32))
+        if enc == 0u64 { err_line("tile encoder failed"); return }
+        encoders.push(enc)
+        i += 1u32
+    }
+    let samples: Vec<u64> = Vec.with_capacity<u64>(args.iters)
+    let total = args.warmup + args.iters
+    let t: u64 = 0u64
+    let mut_h: u64 = DIGEST_SEED
+    let mut_bytes: u64 = 0u64
+    while t < total {
+        let pts = t * 16_667u64
+        let flags: u32 = if t == 0u64 { engine.ENCODE_KEYFRAME } else { 0u32 }
+        let t0 = now_ns()
+        let k: u64 = 0u64
+        while k < 4u64 {
+            engine.Os.encoder_submit(encoders[k], frame, pts, flags)
+            k += 1u64
+        }
+        let got: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(4u64)
+        let keyf: Vec<u64> = Vec.filled(4u64, 0u64)
+        let j: u64 = 0u64
+        while j < 4u64 {
+            got.push(Vec.new<u8>())
+            j += 1u64
+        }
+        let received: u64 = 0u64
+        while received < 4u64 {
+            match wait_encoder_event(q, 5_000_000i64) {
+                .Some(ev) => {
+                    if ev.kind == engine.EVENT_SAMPLE {
+                        let len = engine.Os.bytes_len(ev.handle)
+                        let data: Vec<u8> = Vec.zeroed_u8(len)
+                        let view: [u8] = data.slice_mut(0u64, len)
+                        let _ = engine.Os.bytes_read(ev.handle, mut view)
+                        engine.Os.bytes_free(ev.handle)
+                        let idx: u64 = if ev.source >= 1u32 && ev.source <= 4u32 { (ev.source - 1u32).to_u64() } else { 0u64 }
+                        got[idx] = data
+                        keyf[idx] = ev.b
+                        received += 1u64
+                    } else if ev.kind == engine.EVENT_SAMPLE_DROPPED || ev.kind == engine.EVENT_ENCODER_FAILED {
+                        if ev.handle != 0u64 { engine.Os.bytes_free(ev.handle) }
+                        err_line("tile encoder drop/fail")
+                        received = 4u64
+                    }
+                }
+                .None => { err_line("tile encoder timeout"); received = 4u64 }
+            }
+        }
+        let dt = now_ns() - t0
+        if t >= args.warmup {
+            samples.push(dt)
+            mut_bytes = 0u64
+            let m: u64 = 0u64
+            while m < 4u64 {
+                mut_h = digest_bytes(mut_h, got[m].view_of())
+                mut_h = digest_u64(mut_h, keyf[m])
+                mut_bytes += got[m].len()
+                m += 1u64
+            }
+        }
+        t += 1u64
+    }
+    emit_result(args.stage, samples, mut_h, mut_bytes, "4 tile H.264 submit to output")
+    for enc in encoders { engine.Os.encoder_free(enc) }
+    engine.Os.queue_free(q)
+    engine.Os.frame_release(frame)
+}
+
+pub fn run_content_probe(args: Args, refresh: bool) needs { engine.Os, Bench, std.sys.Stdio } {
+    let w = args.width
+    let h = args.height
+    let fa = make_nv12_frame(w, h, 0u32, 0u32, 7u32)
+    let fb = make_nv12_frame(w, h, 1u32, 0u32, 7u32)
+    let probe = sidetab.content_probe.ContentProbe.new(w, h)
+    let samples: Vec<u64> = Vec.with_capacity<u64>(args.iters)
+    let total = args.warmup + args.iters
+    let t: u64 = 0u64
+    let mut_h: u64 = DIGEST_SEED
+    let mut_bytes: u64 = 0u64
+    if refresh {
+        while t < total {
+            let buf = if t % 2u64 == 0u64 { fa } else { fb }
+            let t0 = now_ns()
+            let samples_opt = engine.probe_frame_samples(probe, buf)
+            let ok = match samples_opt {
+                .Some(raw) => probe.refresh_grid_samples(raw),
+                .None => false,
+            }
+            let dt = now_ns() - t0
+            if t >= args.warmup {
+                samples.push(dt)
+                mut_h = digest_u64(mut_h, if ok { 1u64 } else { 0u64 })
+            }
+            t += 1u64
+        }
+    } else {
+        match engine.probe_frame_samples(probe, fa) {
+            .Some(raw) => { let _ = probe.changed_grid_samples(raw) }
+            .None => {}
+        }
+        while t < total {
+            let buf = if t % 2u64 == 0u64 { fb } else { fa }
+            let t0 = now_ns()
+            let samples_opt = engine.probe_frame_samples(probe, buf)
+            let outcome: Option<Vec<sidetab.block_mask.DirtyRect>> = match samples_opt {
+                .Some(raw) => probe.changed_grid_samples(raw),
+                .None => .None,
+            }
+            let dt = now_ns() - t0
+            if t >= args.warmup {
+                samples.push(dt)
+                match outcome {
+                    .Some(rects) => {
+                        mut_h = digest_u64(mut_h, rects.len())
+                        for r in rects {
+                            mut_h = digest_u64(mut_h, r.x.to_u64())
+                            mut_h = digest_u64(mut_h, r.y.to_u64())
+                            mut_h = digest_u64(mut_h, r.width.to_u64())
+                            mut_h = digest_u64(mut_h, r.height.to_u64())
+                        }
+                        mut_bytes = rects.len()
+                    }
+                    .None => { mut_h = digest_u64(mut_h, 0xFFFF_FFFFu64) }
+                }
+            }
+            t += 1u64
+        }
+    }
+    emit_result(args.stage, samples, mut_h, mut_bytes, "content probe")
+    engine.Os.frame_release(fa)
+    engine.Os.frame_release(fb)
+}
+
+pub fn run_color_convert(args: Args) needs { Bench, std.sys.Stdio } {
+    let w = args.width
+    let h = args.height
+    let len: u64 = w.to_u64() * h.to_u64() * 4u64
+    let bgra: Vec<u8> = Vec.zeroed_u8(len)
+    let view: [u8] = bgra.slice_mut(0u64, len)
+    Bench.fill_bgra(mut view, w.to_u64() * 4u64, w, h, 1u32, 0u32, 7u32)
+    let dst: Vec<u8> = Vec.new<u8>()
+    let samples: Vec<u64> = Vec.with_capacity<u64>(args.iters)
+    let total = args.warmup + args.iters
+    let t: u64 = 0u64
+    let mut_ok: bool = false
+    while t < total {
+        let t0 = now_ns()
+        mut_ok = sidetab.color.bgra_to_nv12(bgra.view_of(), w.to_u64() * 4u64, w, h, mut dst)
+        let dt = now_ns() - t0
+        if t >= args.warmup { samples.push(dt) }
+        t += 1u64
+    }
+    let mut_h = digest_bytes(DIGEST_SEED, dst.view_of())
+    emit_result(args.stage, samples, mut_h, dst.len(), if mut_ok { "BGRA to NV12" } else { "BGRA to NV12 failed" })
+}

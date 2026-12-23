@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <CoreVideo/CoreVideo.h>
+#import <Accelerate/Accelerate.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -99,8 +100,8 @@ void st_frame_release(StHandle handle) {
     }
 }
 
-StHandle st_frame_from_bgra(const uint8_t *pixels, size_t len, uint32_t width, uint32_t height,
-                            const StRect *dirty, size_t dirty_count) {
+static StHandle frame_from_bgra_impl(const uint8_t *pixels, size_t len, uint32_t width, uint32_t height,
+                                     const StRect *dirty, size_t dirty_count, BOOL backed) {
     if (!pixels || width == 0 || height == 0) {
         st_mac_log("frame_from_bgra: invalid arguments (%ux%u, %zu bytes)", width, height, len);
         return 0;
@@ -124,12 +125,16 @@ StHandle st_frame_from_bgra(const uint8_t *pixels, size_t len, uint32_t width, u
         return 0;
     }
 
-    NSDictionary *attributes = @{
+    NSDictionary *attributes = backed ? @{
         (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
         (__bridge NSString *)kCVPixelBufferWidthKey: @(width),
         (__bridge NSString *)kCVPixelBufferHeightKey: @(height),
         (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
         (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
+    } : @{
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (__bridge NSString *)kCVPixelBufferWidthKey: @(width),
+        (__bridge NSString *)kCVPixelBufferHeightKey: @(height),
     };
     CVPixelBufferRef buffer = NULL;
     CVReturn status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
@@ -161,6 +166,83 @@ StHandle st_frame_from_bgra(const uint8_t *pixels, size_t len, uint32_t width, u
     StHandle frame = st_mac_frame_new(buffer, dirty, dirty_count);
     CVPixelBufferRelease(buffer);
     return frame;
+}
+
+StHandle st_frame_from_bgra(const uint8_t *pixels, size_t len, uint32_t width, uint32_t height,
+                            const StRect *dirty, size_t dirty_count) {
+    return frame_from_bgra_impl(pixels, len, width, height, dirty, dirty_count, YES);
+}
+
+StHandle st_frame_from_bgra_unbacked(const uint8_t *pixels, size_t len, uint32_t width, uint32_t height,
+                                     const StRect *dirty, size_t dirty_count) {
+    return frame_from_bgra_impl(pixels, len, width, height, dirty, dirty_count, NO);
+}
+
+StHandle st_frame_resize_bgra(StHandle handle, uint32_t width, uint32_t height) {
+    if (!handle || width == 0 || height == 0) return 0;
+    StFrame *frame = frame_from_handle(handle);
+    CVPixelBufferRef source = frame->buffer;
+    if (!source || frame_format(source) != ST_FORMAT_BGRA) return 0;
+    size_t src_w = CVPixelBufferGetWidth(source);
+    size_t src_h = CVPixelBufferGetHeight(source);
+    if (src_w == width && src_h == height) {
+        st_frame_retain(handle);
+        return handle;
+    }
+    NSDictionary *attributes = @{
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (__bridge NSString *)kCVPixelBufferWidthKey: @(width),
+        (__bridge NSString *)kCVPixelBufferHeightKey: @(height),
+        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
+    };
+    CVPixelBufferRef output = NULL;
+    CVReturn status = CVPixelBufferCreate(kCFAllocatorDefault, width, height,
+                                          kCVPixelFormatType_32BGRA,
+                                          (__bridge CFDictionaryRef)attributes, &output);
+    if (status != kCVReturnSuccess || !output) {
+        st_mac_log("frame_resize_bgra: could not create %ux%u frame (%d)", width, height, (int)status);
+        return 0;
+    }
+    if (CVPixelBufferLockBaseAddress(source, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        CVPixelBufferRelease(output);
+        return 0;
+    }
+    if (CVPixelBufferLockBaseAddress(output, 0) != kCVReturnSuccess) {
+        CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferRelease(output);
+        return 0;
+    }
+    vImage_Buffer src = {
+        CVPixelBufferGetBaseAddress(source),
+        CVPixelBufferGetHeight(source),
+        CVPixelBufferGetWidth(source),
+        CVPixelBufferGetBytesPerRow(source),
+    };
+    vImage_Buffer dst = {
+        CVPixelBufferGetBaseAddress(output),
+        height,
+        width,
+        CVPixelBufferGetBytesPerRow(output),
+    };
+    vImage_Error scale = vImageScale_ARGB8888(&src, &dst, NULL, kvImageNoFlags);
+    CVPixelBufferUnlockBaseAddress(output, 0);
+    CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
+    if (scale != kvImageNoError) {
+        st_mac_log("frame_resize_bgra: vImageScale failed (%ld)", (long)scale);
+        CVPixelBufferRelease(output);
+        return 0;
+    }
+    StHandle resized = st_mac_frame_new(output, NULL, 0);
+    CVPixelBufferRelease(output);
+    return resized;
+}
+
+int32_t st_frame_surface(StHandle handle) {
+    if (!handle) return 0;
+    StFrame *frame = frame_from_handle(handle);
+    if (!frame->buffer) return 0;
+    return CVPixelBufferGetIOSurface(frame->buffer) != NULL ? 1 : 0;
 }
 
 int32_t st_frame_info(StHandle handle, StFrameInfo *out) {
@@ -368,12 +450,32 @@ int32_t st_frame_sample(StHandle handle, const uint32_t *xs, size_t x_count, con
         st_mac_log("frame_sample: plane 0 has no base address");
         return 0;
     }
-    uint8_t *dst = out;
-    for (size_t j = 0; j < y_count; j++) {
-        const uint8_t *row = base + (size_t)ys[j] * stride;
-        for (size_t i = 0; i < x_count; i++) {
-            memcpy(dst, row + (size_t)xs[i] * bytes_per_pixel, bytes_per_pixel);
-            dst += bytes_per_pixel;
+    if (bytes_per_pixel == 1) {
+        for (size_t j = 0; j < y_count; j++) {
+            const uint8_t *row = base + (size_t)ys[j] * stride;
+            uint8_t *dst = out + j * x_count;
+            for (size_t i = 0; i < x_count; i++) {
+                dst[i] = row[xs[i]];
+            }
+        }
+    } else if (bytes_per_pixel == 4) {
+        for (size_t j = 0; j < y_count; j++) {
+            const uint8_t *row = base + (size_t)ys[j] * stride;
+            uint32_t *dst = (uint32_t *)(out + j * x_count * 4u);
+            for (size_t i = 0; i < x_count; i++) {
+                uint32_t value;
+                memcpy(&value, row + (size_t)xs[i] * 4u, 4u);
+                dst[i] = value;
+            }
+        }
+    } else {
+        uint8_t *dst = out;
+        for (size_t j = 0; j < y_count; j++) {
+            const uint8_t *row = base + (size_t)ys[j] * stride;
+            for (size_t i = 0; i < x_count; i++) {
+                memcpy(dst, row + (size_t)xs[i] * bytes_per_pixel, bytes_per_pixel);
+                dst += bytes_per_pixel;
+            }
         }
     }
     CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
@@ -476,4 +578,134 @@ int32_t st_frame_rect_equal(StHandle a, StHandle b, const StPixelRect *rect) {
     CVPixelBufferUnlockBaseAddress(buffer_b, kCVPixelBufferLock_ReadOnly);
     CVPixelBufferUnlockBaseAddress(buffer_a, kCVPixelBufferLock_ReadOnly);
     return equal;
+}
+
+static int frame_rect_equal_locked(CVPixelBufferRef buffer_a, CVPixelBufferRef buffer_b,
+                                   int format_a, const StPixelRect *rect) {
+    int equal = 1;
+    if (format_a == ST_FORMAT_BGRA) {
+        const uint8_t *base_a = CVPixelBufferGetBaseAddress(buffer_a);
+        const uint8_t *base_b = CVPixelBufferGetBaseAddress(buffer_b);
+        size_t stride_a = CVPixelBufferGetBytesPerRow(buffer_a);
+        size_t stride_b = CVPixelBufferGetBytesPerRow(buffer_b);
+        if (!base_a || !base_b) return -1;
+        size_t row_bytes = (size_t)rect->width * 4;
+        for (uint32_t row = 0; row < rect->height && equal; row++) {
+            const uint8_t *row_a = base_a + ((size_t)rect->y + row) * stride_a + (size_t)rect->x * 4;
+            const uint8_t *row_b = base_b + ((size_t)rect->y + row) * stride_b + (size_t)rect->x * 4;
+            if (memcmp(row_a, row_b, row_bytes) != 0) equal = 0;
+        }
+        return equal;
+    }
+    uint64_t cx_end = ((uint64_t)rect->x + rect->width + 1) / 2;
+    uint64_t cy_end = ((uint64_t)rect->y + rect->height + 1) / 2;
+    uint32_t cx = rect->x / 2;
+    uint32_t cy = rect->y / 2;
+    uint32_t cw = (uint32_t)(cx_end - cx);
+    uint32_t ch = (uint32_t)(cy_end - cy);
+    for (uint32_t plane = 0; plane < 2 && equal; plane++) {
+        const uint8_t *base_a = CVPixelBufferGetBaseAddressOfPlane(buffer_a, plane);
+        const uint8_t *base_b = CVPixelBufferGetBaseAddressOfPlane(buffer_b, plane);
+        size_t stride_a = CVPixelBufferGetBytesPerRowOfPlane(buffer_a, plane);
+        size_t stride_b = CVPixelBufferGetBytesPerRowOfPlane(buffer_b, plane);
+        if (!base_a || !base_b) return -1;
+        uint32_t px = plane == 0 ? rect->x : cx;
+        uint32_t py = plane == 0 ? rect->y : cy;
+        uint32_t pw = plane == 0 ? rect->width : cw;
+        uint32_t ph = plane == 0 ? rect->height : ch;
+        size_t bytes_per_pixel = plane == 0 ? 1 : 2;
+        size_t row_bytes = (size_t)pw * bytes_per_pixel;
+        for (uint32_t row = 0; row < ph && equal; row++) {
+            const uint8_t *row_a = base_a + ((size_t)py + row) * stride_a + (size_t)px * bytes_per_pixel;
+            const uint8_t *row_b = base_b + ((size_t)py + row) * stride_b + (size_t)px * bytes_per_pixel;
+            if (memcmp(row_a, row_b, row_bytes) != 0) equal = 0;
+        }
+    }
+    return equal;
+}
+
+int64_t st_frame_rects_differ(StHandle a, StHandle b, const StPixelRect *rects, size_t count) {
+    if (!a || !b || (count > 0 && !rects) || count > 63) {
+        st_mac_log("frame_rects_differ: invalid arguments");
+        return -1;
+    }
+    if (count == 0) return 0;
+    if (a == b) return 0;
+    StFrame *frame_a = frame_from_handle(a);
+    StFrame *frame_b = frame_from_handle(b);
+    CVPixelBufferRef buffer_a = frame_a->buffer;
+    CVPixelBufferRef buffer_b = frame_b->buffer;
+    if (!buffer_a || !buffer_b) {
+        st_mac_log("frame_rects_differ: frame has no pixel buffer");
+        return -1;
+    }
+    int format_a = frame_format(buffer_a);
+    int format_b = frame_format(buffer_b);
+    if (!format_a || !format_b || format_a != format_b) return -1;
+    size_t width = CVPixelBufferGetWidth(buffer_a);
+    size_t height = CVPixelBufferGetHeight(buffer_a);
+    if (CVPixelBufferGetWidth(buffer_b) != width || CVPixelBufferGetHeight(buffer_b) != height) return -1;
+    size_t chroma_width = 0, chroma_height = 0;
+    if (format_a == ST_FORMAT_NV12) {
+        chroma_width = CVPixelBufferGetWidthOfPlane(buffer_a, 1);
+        chroma_height = CVPixelBufferGetHeightOfPlane(buffer_a, 1);
+    }
+    for (size_t index = 0; index < count; index++) {
+        const StPixelRect *rect = &rects[index];
+        uint64_t x_end = (uint64_t)rect->x + rect->width;
+        uint64_t y_end = (uint64_t)rect->y + rect->height;
+        if (rect->width == 0 || rect->height == 0 || x_end > width || y_end > height) {
+            st_mac_log("frame_rects_differ: rect %zu outside %zux%zu", index, width, height);
+            return -1;
+        }
+        if (format_a == ST_FORMAT_NV12) {
+            uint64_t cx_end = ((uint64_t)rect->x + rect->width + 1) / 2;
+            uint64_t cy_end = ((uint64_t)rect->y + rect->height + 1) / 2;
+            uint32_t cx = rect->x / 2;
+            uint32_t cy = rect->y / 2;
+            if ((uint64_t)cx + (cx_end - cx) > chroma_width || (uint64_t)cy + (cy_end - cy) > chroma_height) {
+                st_mac_log("frame_rects_differ: chroma rect %zu exceeds plane", index);
+                return -1;
+            }
+        }
+    }
+    if (!frame_lock_read(buffer_a)) return -1;
+    if (!frame_lock_read(buffer_b)) {
+        CVPixelBufferUnlockBaseAddress(buffer_a, kCVPixelBufferLock_ReadOnly);
+        return -1;
+    }
+    int64_t bits = 0;
+    uint64_t total_pixels = 0;
+    for (size_t index = 0; index < count; index++) {
+        total_pixels += (uint64_t)rects[index].width * rects[index].height;
+    }
+    if (count > 1 && total_pixels >= 262144) {
+        int results[63] = {0};
+        int *result_ptr = results;
+        dispatch_apply(count, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t index) {
+            int equal = frame_rect_equal_locked(buffer_a, buffer_b, format_a, &rects[index]);
+            result_ptr[index] = equal < 0 ? -1 : (equal == 0 ? 1 : 0);
+        });
+        for (size_t index = 0; index < count; index++) {
+            if (results[index] < 0) {
+                CVPixelBufferUnlockBaseAddress(buffer_b, kCVPixelBufferLock_ReadOnly);
+                CVPixelBufferUnlockBaseAddress(buffer_a, kCVPixelBufferLock_ReadOnly);
+                return -1;
+            }
+            if (results[index] > 0) bits |= (int64_t)1 << index;
+        }
+    } else {
+        for (size_t index = 0; index < count; index++) {
+            int equal = frame_rect_equal_locked(buffer_a, buffer_b, format_a, &rects[index]);
+            if (equal < 0) {
+                CVPixelBufferUnlockBaseAddress(buffer_b, kCVPixelBufferLock_ReadOnly);
+                CVPixelBufferUnlockBaseAddress(buffer_a, kCVPixelBufferLock_ReadOnly);
+                return -1;
+            }
+            if (equal == 0) bits |= (int64_t)1 << index;
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(buffer_b, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferUnlockBaseAddress(buffer_a, kCVPixelBufferLock_ReadOnly);
+    return bits;
 }

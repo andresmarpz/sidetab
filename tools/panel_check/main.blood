@@ -1,0 +1,456 @@
+/// Headless end-to-end panel check for CI. It runs the real State backend and Workers against
+/// the real engine with `--fake-source`, and drives `tools/probe.py` through pairing, streaming,
+/// settings, disconnect, restart and quit.
+namespace panel_check
+
+const CHECK_PORT_MIN: u16 = 7980u16
+const CHECK_PORT_MAX: u16 = 7989u16
+const CHECK_READY_TIMEOUT_NS: u64 = 12_000_000_000u64
+const CHECK_STEP_TIMEOUT_NS: u64 = 12_000_000_000u64
+const CHECK_RESTART_TIMEOUT_NS: u64 = 10_000_000_000u64
+
+struct CheckCtx {
+    pub engine: str
+    pub python: str
+    pub probe: str
+    pub work_dir: str
+    pub port: u16
+    pub failures: u64 = 0u64
+}
+
+priv fn check_log(text: str) needs { std.sys.Stdio } {
+    let line: str = "${text}\n"
+    let bytes: Vec<u8> = std.bytes.of_str(line)
+    let res: std.Result<(), std.sys.IoError> = try {
+        std.sys.Stdio.write_out(bytes.view_of())?
+        std.Result.Ok(())
+    } catch {
+        e => std.Result.Err(e)
+    }
+    let _ = res
+}
+
+priv fn CheckCtx.expect(mut c: CheckCtx, cond: bool, message: str) needs { std.sys.Stdio } {
+    if !cond {
+        c.failures += 1u64
+        check_log("panel check: FAIL: ${message}")
+    }
+}
+
+priv fn parse_port(text: str) -> Option<u16> {
+    let n: u64 = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } | std.Overflow => return Option.None,
+    }
+    if n > 65535u64 || n < 1u64 { return Option.None }
+    Option.Some(n.to_u16())
+}
+
+priv fn parse_args() -> Option<CheckCtx> needs { std.sys.Env, std.sys.Stdio } {
+    let args: Vec<str> = std.os.args()
+    let engine: Option<str> = Option.None
+    let python: Option<str> = Option.None
+    let probe: Option<str> = Option.None
+    let work_dir: Option<str> = Option.None
+    let port: Option<u16> = Option.None
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if i + 1u64 >= args.len() { return Option.None }
+        let value: str = args[i + 1u64].clone()
+        if arg == "--engine" {
+            engine = Option.Some(value)
+        } else if arg == "--python" {
+            python = Option.Some(value)
+        } else if arg == "--probe" {
+            probe = Option.Some(value)
+        } else if arg == "--work-dir" {
+            work_dir = Option.Some(value)
+        } else if arg == "--port" {
+            match parse_port(value) {
+                Option.Some(v) => port = Option.Some(v),
+                Option.None => return Option.None,
+            }
+        } else {
+            return Option.None
+        }
+        i += 2u64
+    }
+    if engine is Option.None || python is Option.None || probe is Option.None
+        || work_dir is Option.None || port is Option.None {
+        return Option.None
+    }
+    Option.Some(CheckCtx {
+        engine: engine ?? ""
+        python: python ?? ""
+        probe: probe ?? ""
+        work_dir: work_dir ?? ""
+        port: port ?? 7980u16
+    })
+}
+
+priv fn check_usage() needs { std.sys.Stdio } {
+    check_log("usage: panel.check --engine PATH --python PATH --probe PATH --work-dir DIR --port 7980..7989")
+}
+
+priv fn probe_command(c: CheckCtx, port: u16, label: str) -> std.sys.Command {
+    let port_text: str = "${port.to_u64()}"
+    let probe_dir: str = panel.join_host(c.work_dir, "probe-${label}")
+    let png_path: str = panel.join_host(c.work_dir, "probe-${label}.png")
+    let cmd: std.sys.Command = std.sys.command(c.python.clone())
+    std.sys.arg(mut cmd, c.probe.clone())
+    std.sys.arg(mut cmd, "--host")
+    std.sys.arg(mut cmd, "127.0.0.1")
+    std.sys.arg(mut cmd, "--port")
+    std.sys.arg(mut cmd, port_text)
+    std.sys.arg(mut cmd, "--data-dir")
+    std.sys.arg(mut cmd, probe_dir)
+    std.sys.arg(mut cmd, "--pair")
+    std.sys.arg(mut cmd, "auto")
+    std.sys.arg(mut cmd, "--pair-timeout")
+    std.sys.arg(mut cmd, "10")
+    std.sys.arg(mut cmd, "--seconds")
+    std.sys.arg(mut cmd, "10")
+    std.sys.arg(mut cmd, "--png")
+    std.sys.arg(mut cmd, png_path)
+    std.sys.timeout(mut cmd, 25_000_000_000u64)
+    cmd
+}
+
+priv fn extra_engine_args(port: u16) -> Vec<str> {
+    let args: Vec<str> = Vec.with_capacity<str>(4u64)
+    args.push("--fake-source")
+    args.push("--no-bonjour")
+    args.push("--port")
+    args.push("${port.to_u64()}")
+    args
+}
+
+priv fn process_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0u32 { return false }
+    let alive: bool = try {
+        std.sys.Process.kill(pid.to_u64(), 0i32)?
+        true
+    } catch {
+        std.os.Errno { code } => code != std.os.ESRCH,
+    }
+    alive
+}
+
+priv fn kill_process(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0u32 { return false }
+    try {
+        std.sys.Process.kill(pid.to_u64(), 9i32)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+priv fn poll_once(mut state: panel.State) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let now: u64 = std.sys.Clock.now()
+    let _ = state.poll(now)
+    now
+}
+
+priv fn wait_ready(mut state: panel.State, timeout_ns: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ns
+    loop {
+        let now: u64 = poll_once(mut state)
+        if state.engine is panel.EngineState.Ready { return true }
+        if now >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+}
+
+priv fn wait_pair_request(mut state: panel.State, timeout_ns: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ns
+    loop {
+        let now: u64 = poll_once(mut state)
+        if state.pair_request is Option.Some(_) && state.attention { return true }
+        if now >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+}
+
+priv fn wait_connected_stats(mut state: panel.State, timeout_ns: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ns
+    loop {
+        let now: u64 = poll_once(mut state)
+        let has: bool = state.client is Option.Some(_)
+            && state.stats is Option.Some(stats) && stats.fps > 0.0f32 && stats.mbps > 0.0f32
+        if has { return true }
+        if now >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+}
+
+priv fn wait_display_width_changed(mut state: panel.State, before: f32, timeout_ns: u64) -> Option<f32> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ns
+    loop {
+        let now: u64 = poll_once(mut state)
+        match state.display {
+            Option.Some(display) => {
+                if display.width_pt > before + 1.0f32 {
+                    return Option.Some(display.width_pt)
+                }
+            },
+            Option.None => (),
+        }
+        if now >= deadline { return Option.None }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+}
+
+priv fn wait_client_disconnected(mut state: panel.State, timeout_ns: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ns
+    loop {
+        let now: u64 = poll_once(mut state)
+        if state.client is Option.None { return true }
+        if now >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+}
+
+priv fn exit_code_ok(status: std.sys.Exit) -> bool {
+    match status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+priv fn report_probe_failure(c: CheckCtx, output: std.sys.Output) needs { std.sys.Stdio } {
+    let _ = c
+    check_log("panel check: probe stdout:\n${output.stdout}")
+    if output.stderr.len > 0u64 {
+        check_log("panel check: probe stderr:\n${output.stderr}")
+    }
+}
+
+priv fn phase_stream(mut c: CheckCtx) -> bool needs {
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    panel.WakerHost,
+    panel.LoginItem,
+} {
+    check_log("panel check: phase 1: engine ready, pairing, live stats, configure, disconnect, quit")
+    let data_dir: str = panel.join_host(c.work_dir, "engine-a")
+    let extra: Vec<str> = extra_engine_args(c.port)
+    let state: panel.State = panel.State.new()
+    state.setup_with_engine(
+        panel.Waker.none(),
+        Option.Some(c.engine.clone()),
+        Option.Some(data_dir),
+        extra.view_of(),
+    )
+    let workers_opt: Option<panel.Workers> = state.take_workers()
+    let .Some(workers) = workers_opt else {
+        c.expect(false, "phase 1 did not create workers")
+        return false
+    }
+    let before_failures: u64 = c.failures
+    scope {
+        let task: std.tasks.Task<(), std.tasks.NoError> = fork { workers.run() }
+        let ready: bool = wait_ready(mut state, CHECK_READY_TIMEOUT_NS)
+        c.expect(ready, "phase 1 engine did not become Ready")
+        if ready {
+            let cmd: std.sys.Command = probe_command(c, c.port, "a")
+            let probe_task: std.tasks.Task<std.sys.Output, std.sys.IoError> = fork {
+                std.sys.Process.run_status(cmd)?
+            }
+            let pair_seen: bool = wait_pair_request(mut state, CHECK_STEP_TIMEOUT_NS)
+            c.expect(pair_seen, "phase 1 pair request was not shown")
+            if pair_seen {
+                if state.pair_request is Option.Some(request) {
+                    c.expect(request.kind is panel.PairKind.Code, "phase 1 pair request kind is not code")
+                    c.expect(request.code.len > 0u64, "phase 1 pair request has no code")
+                    c.expect(state.attention, "phase 1 pair request did not request focus")
+                }
+                state.answer_pair(true)
+                let stats_ok: bool = wait_connected_stats(mut state, CHECK_STEP_TIMEOUT_NS)
+                c.expect(stats_ok, "phase 1 connected live numbers did not arrive")
+                if stats_ok {
+                    let before: f32 = match state.display {
+                        Option.Some(display) => display.width_pt,
+                        Option.None => 0.0f32,
+                    }
+                    state.set_scale(0u64)
+                    c.expect((state.settings.scale - 1.0f32).abs() < 0.001f32, "phase 1 setting did not update locally")
+                    match wait_display_width_changed(mut state, before, CHECK_STEP_TIMEOUT_NS) {
+                        Option.Some(_) => (),
+                        Option.None => c.expect(false, "phase 1 setting change did not reach the engine"),
+                    }
+                }
+                state.disconnect()
+                let gone: bool = wait_client_disconnected(mut state, CHECK_STEP_TIMEOUT_NS)
+                c.expect(gone, "phase 1 disconnect did not clear the connected client")
+            }
+            match std.tasks.Task.join<std.sys.Output, std.sys.IoError>(move probe_task) {
+                std.Result.Ok(output) => {
+                    if !exit_code_ok(output.status) {
+                        report_probe_failure(c, output)
+                        c.expect(false, "phase 1 probe did not exit 0 after disconnect")
+                    }
+                },
+                std.Result.Err(error) => {
+                    c.expect(false, "phase 1 probe failed to run: ${error.kind.message()}")
+                },
+            }
+        }
+        let engine_pid: u32 = workers.engine_pid()
+        let _ = state.shutdown()
+        std.tasks.Task.join_ok<()>(move task)
+        c.expect(!process_alive(engine_pid), "phase 1 engine process survived shutdown")
+    }
+    panel.Workers.release(move workers)
+    c.failures == before_failures
+}
+
+priv fn wait_restart(
+    mut state: panel.State,
+    workers: panel.Workers,
+    old_pid: u32,
+    timeout_ns: u64,
+) -> Option<u64> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ns
+    loop {
+        let now: u64 = poll_once(mut state)
+        let pid: u32 = workers.engine_pid()
+        if state.engine is panel.EngineState.Ready && pid != 0u32 && pid != old_pid {
+            return Option.Some(now)
+        }
+        if now >= deadline { return Option.None }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+}
+
+priv fn wait_exit_seen(mut state: panel.State, workers: panel.Workers, old_pid: u32, timeout_ns: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ns
+    loop {
+        let now: u64 = poll_once(mut state)
+        let pid: u32 = workers.engine_pid()
+        let not_ready: bool = !(state.engine is panel.EngineState.Ready)
+        if pid != old_pid && not_ready { return true }
+        if now >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+}
+
+priv fn wait_cooling(mut state: panel.State, workers: panel.Workers, timeout_ns: u64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ns
+    loop {
+        let now: u64 = poll_once(mut state)
+        match state.engine {
+            panel.EngineState.Cooling { retry_in, .. } => {
+                if retry_in > 0u64 && workers.engine_pid() == 0u32 { return true }
+            },
+            _ => (),
+        }
+        if now >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+}
+
+priv fn phase_restart(mut c: CheckCtx) -> bool needs {
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    panel.WakerHost,
+    panel.LoginItem,
+} {
+    check_log("panel check: phase 2: kill, restart back-off, cooling, quit")
+    let port: u16 = if c.port < CHECK_PORT_MAX { c.port + 1u16 } else { c.port }
+    let data_dir: str = panel.join_host(c.work_dir, "engine-b")
+    let extra: Vec<str> = extra_engine_args(port)
+    let state: panel.State = panel.State.new()
+    state.setup_with_engine(
+        panel.Waker.none(),
+        Option.Some(c.engine.clone()),
+        Option.Some(data_dir),
+        extra.view_of(),
+    )
+    let workers_opt: Option<panel.Workers> = state.take_workers()
+    let .Some(workers) = workers_opt else {
+        c.expect(false, "phase 2 did not create workers")
+        return false
+    }
+    let before_failures: u64 = c.failures
+    scope {
+        let task: std.tasks.Task<(), std.tasks.NoError> = fork { workers.run() }
+        let ready: bool = wait_ready(mut state, CHECK_READY_TIMEOUT_NS)
+        c.expect(ready, "phase 2 engine did not become Ready")
+        if ready {
+            let mut_kills: u64 = 0u64
+            while mut_kills < 6u64 {
+                let old_pid: u32 = workers.engine_pid()
+                c.expect(old_pid != 0u32, "phase 2 engine pid is zero before kill ${mut_kills}")
+                let killed_at: u64 = std.sys.Clock.now()
+                let killed: bool = kill_process(old_pid)
+                c.expect(killed, "phase 2 could not kill engine pid ${old_pid}")
+                mut_kills += 1u64
+                let seen: bool = wait_exit_seen(mut state, workers, old_pid, CHECK_RESTART_TIMEOUT_NS)
+                c.expect(seen, "phase 2 engine exit was not observed after kill ${mut_kills}")
+                if mut_kills < 6u64 {
+                    match wait_restart(mut state, workers, old_pid, CHECK_RESTART_TIMEOUT_NS) {
+                        Option.Some(at) => {
+                            let elapsed: u64 = at - killed_at
+                            c.expect(elapsed >= 800_000_000u64, "phase 2 restart ${mut_kills} did not back off (${elapsed} ns)")
+                        },
+                        Option.None => c.expect(false, "phase 2 engine did not restart after kill ${mut_kills}"),
+                    }
+                } else {
+                    let cooling: bool = wait_cooling(mut state, workers, CHECK_RESTART_TIMEOUT_NS)
+                    c.expect(cooling, "phase 2 repeated kills did not enter Cooling back-off")
+                }
+            }
+            let cooling_ok: bool = match state.engine {
+                panel.EngineState.Cooling { retry_in, .. } => retry_in > 0u64,
+                _ => false,
+            }
+            c.expect(cooling_ok, "phase 2 Cooling retry_in was not positive")
+            c.expect(workers.engine_pid() == 0u32, "phase 2 engine pid still set while cooling")
+        }
+        let _ = state.shutdown()
+        std.tasks.Task.join_ok<()>(move task)
+    }
+    let last_pid_after: u32 = workers.engine_pid()
+    c.expect(last_pid_after == 0u32, "phase 2 engine pid remained set after shutdown")
+    panel.Workers.release(move workers)
+    c.failures == before_failures
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.Env.Snapshot, panel.WakerHost.Null, panel.LoginItem.Off } {
+            let options: Option<CheckCtx> = parse_args()
+            let .Some(ctx) = options else {
+                check_usage()
+                return 2u8
+            }
+            if ctx.port < CHECK_PORT_MIN || ctx.port > CHECK_PORT_MAX {
+                check_log("panel check: FAIL: port must be between 7980 and 7989")
+                return 2u8
+            }
+            check_log("panel check: engine=${ctx.engine} port=${ctx.port.to_u64()}")
+            let center_failures: u64 = panel.text_center_failures()
+            ctx.expect(center_failures == 0u64, "button/segment/menu text centering failed (${center_failures} element(s))")
+            let _ = phase_stream(mut ctx)
+            let _ = phase_restart(mut ctx)
+            if ctx.failures == 0u64 {
+                check_log("panel check: PASS")
+                0u8
+            } else {
+                check_log("panel check: FAIL (${ctx.failures} failure(s))")
+                1u8
+            }
+        }
+    }
+}

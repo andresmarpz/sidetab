@@ -1079,6 +1079,14 @@ pub fn Watcher.resume(mut w: Watcher, env: TickEnv, reply: std.Result<str, RunEr
     }
 }
 
+/// Keeps a restore value when quit cancels the disconnect restore command in flight.
+priv fn Watcher.abort_pending_restore(mut w: Watcher) {
+    if w.phase is Phase.RefreshRestoreWait(index) && index < w.managed.len() {
+        let saved: SavedRefreshRate = w.pending_saved.clone()
+        w.managed[index].saved_peak_refresh = std.Option.Some(saved)
+    }
+}
+
 pub fn Watcher.resume_install(mut w: Watcher, env: TickEnv, spawned: bool) -> AdbStep {
     let index: u64 = match w.phase {
         Phase.InstallWait(i) => i,
@@ -1417,12 +1425,14 @@ pub enum AdbCommand {
 pub struct AdbHandle {
     priv commands: std.sync.Sink<AdbCommand>,
     priv quit: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv done: std.sync.Shared<std.sync.Atomic<bool>>,
 }
 
 pub fn AdbHandle.share(handle: AdbHandle) -> AdbHandle {
     AdbHandle {
         commands: std.sync.Sink.share<AdbCommand>(handle.commands),
         quit: std.sync.Shared.share<std.sync.Atomic<bool>>(handle.quit),
+        done: std.sync.Shared.share<std.sync.Atomic<bool>>(handle.done),
     }
 }
 
@@ -1451,10 +1461,22 @@ pub fn AdbHandle.quit(handle: AdbHandle) {
     }
 }
 
+/// Waits until the watcher task finished its quit restore and posted its last messages.
+pub fn AdbHandle.wait_done(handle: AdbHandle, timeout_ns: u64) -> bool needs { std.sys.Clock } {
+    if shared_bool(handle.done) { return true }
+    let deadline: u64 = std.sys.Clock.now() + timeout_ns
+    while !shared_bool(handle.done) {
+        if std.sys.Clock.now() >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    true
+}
+
 pub fn AdbHandle.close(move handle: AdbHandle) {
-    let AdbHandle { commands, quit } = move handle
+    let AdbHandle { commands, quit, done } = move handle
     std.sync.Sink.release<AdbCommand>(move commands)
     std.sync.Shared.release_atomic<bool>(move quit)
+    std.sync.Shared.release_atomic<bool>(move done)
 }
 
 struct InstallState {
@@ -1471,6 +1493,7 @@ pub struct Adb {
     priv client_connected: std.sync.Shared<std.sync.Atomic<bool>>,
     priv installs: std.sync.Shared<std.sync.Mutex<InstallState>>,
     priv quit: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv done: std.sync.Shared<std.sync.Atomic<bool>>,
 }
 
 pub fn Adb.new(
@@ -1480,9 +1503,11 @@ pub fn Adb.new(
 ) -> (AdbHandle, Adb) {
     let commands: std.sync.Channel<AdbCommand> = std.sync.Channel.new<AdbCommand>(16u64)
     let quit: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+    let done: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
     let handle: AdbHandle = AdbHandle {
         commands: commands.sink(),
         quit: std.sync.Shared.share<std.sync.Atomic<bool>>(quit),
+        done: std.sync.Shared.share<std.sync.Atomic<bool>>(done),
     }
     let installs: std.sync.Shared<std.sync.Mutex<InstallState>> = std.sync.Shared.new_mutex<InstallState>(InstallState {
         installing: std.Option.None,
@@ -1490,12 +1515,12 @@ pub fn Adb.new(
         recheck: false,
     })
     let watcher: std.sync.Shared<std.sync.Mutex<Watcher>> = std.sync.Shared.new_mutex<Watcher>(Watcher.new(std.Option.None, std.Option.None))
-    (handle, Adb { watcher, commands, post, engine_epoch, client_connected, installs, quit })
+    (handle, Adb { watcher, commands, post, engine_epoch, client_connected, installs, quit, done })
 }
 
 /// Releases every handle the worker held. Call after the `Adb.run` task has joined.
 pub fn Adb.release(move adb: Adb) {
-    let Adb { watcher, commands, post, engine_epoch, client_connected, installs, quit } = move adb
+    let Adb { watcher, commands, post, engine_epoch, client_connected, installs, quit, done } = move adb
     std.sync.Shared.release_mutex<Watcher>(move watcher)
     std.sync.Channel.release<AdbCommand>(move commands)
     post.release()
@@ -1503,6 +1528,7 @@ pub fn Adb.release(move adb: Adb) {
     std.sync.Shared.release_atomic<u64>(move engine_epoch)
     std.sync.Shared.release_atomic<bool>(move client_connected)
     std.sync.Shared.release_atomic<bool>(move quit)
+    std.sync.Shared.release_atomic<bool>(move done)
 }
 
 priv fn shared_u64(value: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
@@ -1741,6 +1767,18 @@ priv fn resume_restore(watcher: std.sync.Shared<std.sync.Mutex<Watcher>>, reply:
     })
 }
 
+priv fn requeue_restore_pending(watcher: std.sync.Shared<std.sync.Mutex<Watcher>>) {
+    std.sync.Shared.with_mutex<Watcher, ()>(watcher, |mut w: Watcher| -> () {
+        let index: u64 = w.restore_pending_index
+        if index >= w.managed.len() { return }
+        if w.restore_label == "unset" {
+            w.managed[index].saved_peak_refresh = std.Option.Some(SavedRefreshRate.Unset)
+        } else if !w.restore_label.is_empty() {
+            w.managed[index].saved_peak_refresh = std.Option.Some(SavedRefreshRate.Value(w.restore_label.clone()))
+        }
+    })
+}
+
 priv fn restore_worker_refresh(
     watcher: std.sync.Shared<std.sync.Mutex<Watcher>>,
     deadline_ns: u64,
@@ -1751,7 +1789,10 @@ priv fn restore_worker_refresh(
     loop {
         let .Some(request) = next else { break }
         let now: u64 = std.sys.Clock.now()
-        if now >= deadline_ns { break }
+        if now >= deadline_ns {
+            requeue_restore_pending(watcher)
+            break
+        }
         let remaining: u64 = deadline_ns - now
         let timeout_ns: u64 = if remaining < RESTORE_TIMEOUT_NS { remaining } else { RESTORE_TIMEOUT_NS }
         let args: Vec<str> = Request.args(request)
@@ -1846,6 +1887,9 @@ pub fn Adb.run(adb: Adb) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std
                             let args: Vec<str> = Request.args(request)
                             match run_for_until(adb_cur, args.view_of(), Request.timeout_ns(request), adb.quit) {
                                 CommandOutcome.Cancelled => {
+                                    std.sync.Shared.with_mutex<Watcher, ()>(adb.watcher, |mut w: Watcher| -> () {
+                                        w.abort_pending_restore()
+                                    })
                                     aborted = true
                                     break
                                 },
@@ -1905,6 +1949,7 @@ pub fn Adb.run(adb: Adb) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std
         std.tasks.Task.join_ok<()>(move install_task)
         std.tasks.Task.join_ok<()>(move launch_task)
     }
+    request_quit(adb.done)
     std.sync.Channel.release<InstallJob>(move jobs_ch)
     std.sync.Channel.release<LaunchJob>(move launch_ch)
 }

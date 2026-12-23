@@ -125,6 +125,7 @@ pub struct EngineWorker {
     priv path: Option<str>,
     priv data_dir: Option<str>,
     priv limits: Limits,
+    priv extra_args: Vec<str>,
 }
 
 /// Creates an engine channel and handle. `path == None` resolves the engine on every retry.
@@ -137,10 +138,27 @@ pub fn Engine.new(
     move data_dir: Option<str>,
     limits: Limits,
 ) -> (Engine, EngineWorker) {
+    Engine.new_with_args(move post, move epoch, move pid, move quitting, move path, move data_dir, limits, [])
+}
+
+pub fn Engine.new_with_args(
+    move post: Poster,
+    move epoch: std.sync.Shared<std.sync.Atomic<u64>>,
+    move pid: std.sync.Shared<std.sync.Atomic<u32>>,
+    move quitting: std.sync.Shared<std.sync.Atomic<bool>>,
+    move path: Option<str>,
+    move data_dir: Option<str>,
+    limits: Limits,
+    args: [str],
+) -> (Engine, EngineWorker) {
     let commands: std.sync.Channel<sidetab.control.Command> = std.sync.Channel.new<sidetab.control.Command>(0u64)
     let sink: std.sync.Sink<sidetab.control.Command> = commands.sink()
     let quitting_handle: std.sync.Shared<std.sync.Atomic<bool>> = quitting.share()
     let engine: Engine = Engine { commands: sink, quitting: quitting_handle }
+    let extra_args: Vec<str> = Vec.with_capacity(args.len)
+    for arg in args {
+        extra_args.push(arg.clone())
+    }
     let worker: EngineWorker = EngineWorker {
         commands
         epoch
@@ -150,6 +168,7 @@ pub fn Engine.new(
         path
         data_dir
         limits
+        extra_args
     }
     (engine, worker)
 }
@@ -163,6 +182,19 @@ pub fn Engine.start(
 ) -> (Engine, EngineWorker) needs { std.sys.Env } {
     let data: Option<str> = data_dir()
     Engine.new(move post, move epoch, move pid, move quitting, Option.None, move data, DEFAULT_LIMITS)
+}
+
+pub fn Engine.start_with_extra(
+    move post: Poster,
+    move epoch: std.sync.Shared<std.sync.Atomic<u64>>,
+    move pid: std.sync.Shared<std.sync.Atomic<u32>>,
+    move quitting: std.sync.Shared<std.sync.Atomic<bool>>,
+    move path: Option<str>,
+    move data_dir: Option<str>,
+    limits: Limits,
+    args: [str],
+) -> (Engine, EngineWorker) {
+    Engine.new_with_args(move post, move epoch, move pid, move quitting, move path, move data_dir, limits, args)
 }
 
 /// Test entry point with fixed limits, path and data directory.
@@ -261,6 +293,12 @@ pub fn EngineWorker.release(move worker: EngineWorker) {
     std.sync.Shared.release_atomic<u32>(move pid)
     std.sync.Shared.release_atomic<bool>(move quitting)
     post.release()
+}
+
+pub fn EngineWorker.pid(worker: EngineWorker) -> u32 {
+    std.sync.Shared.with<std.sync.Atomic<u32>, u32>(worker.pid, |a: std.sync.Atomic<u32>| -> u32 {
+        std.sync.Atomic.load<u32>(a, std.sync.Ordering.Relaxed)
+    })
 }
 
 priv fn set_bool(flag: std.sync.Shared<std.sync.Atomic<bool>>, value: bool) {
@@ -362,14 +400,7 @@ priv fn run_child(
     let exited: bool = false
 
     loop {
-        if !quit_started && load_bool(quitting) {
-            let cmd: sidetab.control.Command = sidetab.control.Command.quit()
-            let _ = write_command(mut child, cmd)
-            std.sys.IoChild.close_stdin(mut child)
-            quit_started = true
-            quit_deadline = std.sys.Clock.now() + QUIT_GRACE_NS
-        }
-        // Drain queued commands without blocking the UI.
+        // Write queued commands first so marks queued by shutdown precede quit.
         let reading_cmds: bool = true
         while reading_cmds {
             let next: std.Result<sidetab.control.Command, std.sync.TryRecvError> = commands.try_recv()
@@ -398,6 +429,13 @@ priv fn run_child(
                     }
                 },
             }
+        }
+        if !quit_started && load_bool(quitting) {
+            let cmd: sidetab.control.Command = sidetab.control.Command.quit()
+            let _ = write_command(mut child, cmd)
+            std.sys.IoChild.close_stdin(mut child)
+            quit_started = true
+            quit_deadline = std.sys.Clock.now() + QUIT_GRACE_NS
         }
 
         // Read whatever output is ready without waiting.
@@ -673,6 +711,9 @@ pub fn EngineWorker.run(worker: EngineWorker) needs { std.sys.Process, std.sys.C
         if worker.data_dir is Option.Some(dir) {
             std.sys.arg(mut cmd, "--data-dir")
             std.sys.arg(mut cmd, dir)
+        }
+        for extra in worker.extra_args {
+            std.sys.arg(mut cmd, extra)
         }
         let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
             stdin: std.sys.StdinMode.Pipe

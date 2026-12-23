@@ -64,7 +64,7 @@ priv fn ct_expect_closed(mail: Mailbox<EngineMail>, timeout_us: u64) -> str need
             .None => return "",
         }
         match move msg {
-            .ClientClosed { client: _, reason } => return reason,
+            .ClientClosed { client: _, peer: _, reason } => return reason,
             .ClientOpened { link } => ClientLink.release(move link),
             other => drop_engine_mail(move other),
         }

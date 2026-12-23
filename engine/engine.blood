@@ -142,7 +142,7 @@ pub enum Action {
     SessionTelemetry { id: u64, active: bool }
     SessionTelemetryCommand { id: u64, text: str }
     SessionMessage { id: u64, kind: u8, payload: Vec<u8> }
-    SessionNudgeCursor { id: u64 }
+    SessionNudgeCursor { id: u64, point: Option<(f64, f64)> }
     StartServer {
         host_id: str
         service_name: str
@@ -262,7 +262,7 @@ pub fn Engine.take_actions(mut e: Engine) -> Vec<Action> {
 
 /// A fake screen needs nobody's permission and must not move the real pointer.
 priv fn permissions(e: Engine) -> u32 needs { EngineHost } {
-    if e.options.fake_source { CAN_CAPTURE } else { EngineHost.permissions() }
+    if e.options.fake_source { CAN_CAPTURE | CAN_INPUT } else { EngineHost.permissions() }
 }
 
 // ---- Startup -------------------------------------------------------------------------------
@@ -319,7 +319,7 @@ pub fn Engine.handle_mail(mut e: Engine, move mail: EngineMail, now_us: i64) -> 
         .ClientMessage { client, kind, payload } => {
             handle_client_message(mut e, client, kind, payload.view_of(), now_us)
         },
-        .ClientClosed { client, reason } => handle_client_closed(mut e, client, reason),
+        .ClientClosed { client, peer, reason } => handle_client_closed(mut e, client, peer, reason),
         .Session { session, note } => handle_session_note(mut e, session, note, now_us),
         .TelemetryCommand { text } => process_telemetry_command(mut e, text, now_us),
         .TelemetryActive { active } => handle_telemetry_active(mut e, active),
@@ -472,11 +472,7 @@ pub fn Engine.open_client(mut e: Engine, client: u64, peer: str, is_loopback: bo
     })
 }
 
-priv fn handle_client_closed(mut e: Engine, client: u64, reason: str) {
-    let peer = match e.client_index(client) {
-        .Some(i) => e.clients[i].peer.clone(),
-        .None => "unknown",
-    }
+priv fn handle_client_closed(mut e: Engine, client: u64, peer: str, reason: str) {
     record_log(mut e, "client ${peer} closed: ${reason}")
     let record = match drop_client(mut e, client) {
         .Some(value) => value.clone(),
@@ -807,6 +803,7 @@ pub fn Engine.handle_input(mut e: Engine, kind: u8, payload: [u8], now_us: i64) 
     let out = Vec.with_capacity<InputAction>(4u64)
     let _ = e.input.handle(kind, payload, trusted, cursor, mut out)
     let nudge: bool = e.input.should_nudge(kind, payload)
+    let focus_point: Option<(f64, f64)> = e.input.last_injected
     let session_id: Option<u64> = match e.session {
         .Some(s) => .Some(s.id),
         .None => .None,
@@ -816,7 +813,7 @@ pub fn Engine.handle_input(mut e: Engine, kind: u8, payload: [u8], now_us: i64) 
     }
     if nudge {
         match session_id {
-            .Some(id) => e.actions.push(Action.SessionNudgeCursor { id }),
+            .Some(id) => e.actions.push(Action.SessionNudgeCursor { id, point: focus_point }),
             .None => {},
         }
     }

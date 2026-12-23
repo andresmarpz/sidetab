@@ -148,6 +148,32 @@ pub const EVENT_ENCODER_FAILED: u32 = 7u32
 pub const EVENT_DISPLAY_CHANGED: u32 = 8u32
 pub const EVENT_QUIT: u32 = 9u32
 pub const EVENT_FRONT_APP: u32 = 10u32
+pub const EVENT_SCALE_FAILED: u32 = 11u32
+
+@repr(C)
+@derive(Copy)
+pub struct PerfSample {
+    stage: u32
+    encoder_id: u32
+    us: u64
+}
+
+pub const PERF_VP: u32 = 1u32
+pub const PERF_WAIT_IN: u32 = 2u32
+pub const PERF_MFT: u32 = 3u32
+pub const PERF_MFT_NOOUT: u32 = 4u32
+pub const PERF_TOTAL: u32 = 5u32
+pub const PERF_CAP_ACQUIRE: u32 = 6u32
+pub const PERF_CAP_COPY: u32 = 7u32
+pub const PERF_CAP_CURSOR: u32 = 8u32
+pub const PERF_CAP_SYNC: u32 = 9u32
+pub const PERF_CAP_STILL: u32 = 10u32
+
+pub const WAIT_TIMEOUT: i32 = 0i32
+pub const WAIT_WAKE: i32 = 1i32
+pub const WAIT_FIRST: i32 = 2i32
+pub const WAIT_SECOND: i32 = 4i32
+pub const WAIT_ERROR: i32 = 8i32
 
 pub const FORMAT_BGRA: u32 = 1u32
 pub const FORMAT_NV12: u32 = 2u32
@@ -172,6 +198,7 @@ pub shareable extern service Os {
     fn queue_post(queue: u64, event: Event) = "st_queue_post";
     fn queue_wake(queue: u64) = "st_queue_wake";
     fn queue_wait(queue: u64, mut out: Event, timeout_us: i64) -> i32 = "st_queue_wait";
+    fn thread_start(cb: std.ffi.CFn<fn(u64) -> ()>, arg: u64) -> i32 = "st_thread_start";
     fn main_run() = "st_main_run";
     fn main_quit() = "st_main_quit";
     fn now_us() -> u64 = "st_now_us";
@@ -180,13 +207,18 @@ pub shareable extern service Os {
     fn bytes_read(bytes: u64, mut out: [u8]) -> i32 = "st_bytes_read";
     fn bytes_free(bytes: u64) = "st_bytes_free";
     fn frame_from_bgra(pixels: [u8], width: u32, height: u32, dirty: [Rect]) -> u64 = "st_frame_from_bgra";
+    fn frame_from_bgra_unbacked(pixels: [u8], width: u32, height: u32, dirty: [Rect]) -> u64 = "st_frame_from_bgra_unbacked";
+    fn frame_resize_bgra(frame: u64, width: u32, height: u32) -> u64 = "st_frame_resize_bgra";
     fn frame_retain(frame: u64) = "st_frame_retain";
     fn frame_release(frame: u64) = "st_frame_release";
     fn frame_info(frame: u64, mut out: FrameInfo) -> i32 = "st_frame_info";
+    fn frame_surface(frame: u64) -> i32 = "st_frame_surface";
     fn frame_dirty(frame: u64, mut out: [Rect]) -> u64 = "st_frame_dirty";
     fn frame_read(frame: u64, plane: u32, rect: PixelRect, mut out: [u8]) -> i32 = "st_frame_read";
     fn frame_sample(frame: u64, xs: [u32], ys: [u32], mut out: [u8]) -> i32 = "st_frame_sample";
     fn frame_rect_equal(a: u64, b: u64, rect: PixelRect) -> i32 = "st_frame_rect_equal";
+    fn frame_rects_differ(a: u64, b: u64, rects: [PixelRect]) -> i64 = "st_frame_rects_differ";
+    fn perf_drain(mut out: [PerfSample]) -> u64 = "st_perf_drain";
     fn display_create(queue: u64, request: DisplayRequest, modes: [PointSize]) -> u64 = "st_display_create";
     fn display_destroy(display: u64) = "st_display_destroy";
     fn display_reapply(display: u64) -> i32 = "st_display_reapply";
@@ -226,6 +258,11 @@ pub shareable extern service Os {
     fn cipher_free(cipher: u64) = "st_cipher_free";
     fn cipher_seal(cipher: u64, nonce: [u8], aad: [u8], plain: [u8], mut out: [u8]) -> i32 = "st_cipher_seal";
     fn cipher_open(cipher: u64, nonce: [u8], aad: [u8], sealed: [u8], mut out: [u8]) -> i32 = "st_cipher_open";
+    fn wait_new() -> u64 = "st_wait_new";
+    fn wait_share(wait: u64) -> u64 = "st_wait_share";
+    fn wait_free(wait: u64) = "st_wait_free";
+    fn wait_wake(wait: u64) = "st_wait_wake";
+    fn wait_listeners(wait: u64, first: u64, second: u64, timeout_us: i64) -> i32 = "st_wait_listeners";
     fn tcp_listen(ipv6: u32, port: u16, mut out_port: u16) -> u64 = "st_tcp_listen";
     fn tcp_accept(listener: u64) -> u64 = "st_tcp_accept";
     fn tcp_peer_host(sock: u64, mut out: [u8]) -> u64 = "st_tcp_peer_host";

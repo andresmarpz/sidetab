@@ -107,6 +107,10 @@ pub fn Planner.new(blocks_x: i64, blocks_y: i64, config: RegionPlannerConfig) ->
 
 pub fn Planner.block_count(p: Planner) -> u64 { p.blocks_x * p.blocks_y }
 
+pub fn Planner.video_owned_view(p: Planner) -> [u8] from { p } {
+    p.video_owned.view_of()
+}
+
 pub fn Planner.reset(mut p: Planner) {
     let n = p.history.len()
     for i in 0..n {

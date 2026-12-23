@@ -1,2 +1,2 @@
 /// `core` is the logic every platform shares. The rest builds on it.
-Workspace { members: ["core", "engine", "app", "android/regions", "tools/bench", "tools/region_codec"] }
+Workspace { members: ["core", "engine", "app", "android/regions", "tools/bench", "tools/region_codec", "tools/stage_compare", "tools/panel_check"] }

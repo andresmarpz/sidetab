@@ -5,9 +5,6 @@
 #include <string.h>
 
 #ifdef _WIN32
-#ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0602
-#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 typedef CRITICAL_SECTION Mutex;
@@ -62,9 +59,6 @@ typedef struct Queue {
 #ifdef _WIN32
     HANDLE posted;
     HANDLE timer;
-    volatile LONG wait_flag;
-    int condition_waiters;
-    int event_waiters;
 #else
     Condition ready;
 #endif
@@ -101,11 +95,7 @@ StHandle st_queue_new(void) {
 
 static void queue_signal(Queue *queue) {
 #ifdef _WIN32
-    if (queue->event_waiters > 0) SetEvent(queue->posted);
-    if (queue->condition_waiters > 0) {
-        InterlockedIncrement(&queue->wait_flag);
-        WakeByAddressAll((PVOID)&queue->wait_flag);
-    }
+    SetEvent(queue->posted);
 #else
     condition_signal(&queue->ready);
 #endif
@@ -167,27 +157,7 @@ void st_queue_wake(StHandle handle) {
 }
 
 #ifdef _WIN32
-static void queue_spin_wait(Queue *queue, int64_t timeout_us) {
-    LARGE_INTEGER frequency;
-    LARGE_INTEGER start;
-    LARGE_INTEGER now;
-    QueryPerformanceFrequency(&frequency);
-    QueryPerformanceCounter(&start);
-    for (;;) {
-        if (WaitForSingleObject(queue->posted, 0) == WAIT_OBJECT_0) return;
-        QueryPerformanceCounter(&now);
-        if (frequency.QuadPart <= 0) return;
-        double elapsed_us =
-            (double)(now.QuadPart - start.QuadPart) * 1000000.0 / (double)frequency.QuadPart;
-        if (elapsed_us >= (double)timeout_us) return;
-    }
-}
-
 static void queue_wait_timeout(Queue *queue, int64_t timeout_us) {
-    if (timeout_us <= 9000) {
-        queue_spin_wait(queue, timeout_us);
-        return;
-    }
     if (queue->timer) {
         const int64_t max_wait_us = 365LL * 24 * 3600 * 1000000LL;
         if (timeout_us > max_wait_us) timeout_us = max_wait_us;
@@ -210,28 +180,16 @@ int32_t st_queue_wait(StHandle handle, StEvent *out, int64_t timeout_us) {
     Queue *queue = (Queue *)(uintptr_t)handle;
     int32_t got = 0;
     mutex_lock(&queue->mutex);
-    if (!queue->count && !queue->wake_pending && timeout_us > 0) {
+    if (!queue->count && !queue->wake_pending && timeout_us != 0) {
 #ifdef _WIN32
-        if (timeout_us >= 500000) {
-            DWORD ms = (DWORD)((timeout_us + 999) / 1000);
-            if (ms > 0x7FFFFFFF) ms = 0x7FFFFFFF;
-            LONG observed = queue->wait_flag;
-            queue->condition_waiters += 1;
-            mutex_unlock(&queue->mutex);
-            WaitOnAddress((volatile VOID *)&queue->wait_flag, &observed,
-                          sizeof(observed), ms);
-            mutex_lock(&queue->mutex);
-            queue->condition_waiters -= 1;
-        } else {
-            ResetEvent(queue->posted);
-            queue->event_waiters += 1;
-            mutex_unlock(&queue->mutex);
-            queue_wait_timeout(queue, timeout_us);
-            mutex_lock(&queue->mutex);
-            queue->event_waiters -= 1;
-        }
+        ResetEvent(queue->posted);
+        mutex_unlock(&queue->mutex);
+        if (timeout_us < 0) WaitForSingleObject(queue->posted, INFINITE);
+        else queue_wait_timeout(queue, timeout_us);
+        mutex_lock(&queue->mutex);
 #else
-        condition_wait(&queue->ready, &queue->mutex, timeout_us);
+        if (timeout_us < 0) pthread_cond_wait(&queue->ready, &queue->mutex);
+        else condition_wait(&queue->ready, &queue->mutex, timeout_us);
 #endif
     }
     if (queue->wake_pending) {
@@ -246,4 +204,53 @@ int32_t st_queue_wait(StHandle handle, StEvent *out, int64_t timeout_us) {
     }
     mutex_unlock(&queue->mutex);
     return got;
+}
+
+// Detached OS thread for a long-lived engine loop. fn is a C-callable Blood callback.
+#ifdef _WIN32
+typedef struct ThreadStart {
+    StHandle fn;
+    StHandle arg;
+} ThreadStart;
+static DWORD WINAPI thread_start_trampoline(LPVOID param) {
+    ThreadStart *start = (ThreadStart *)param;
+    StHandle fn = start->fn;
+    StHandle arg = start->arg;
+    free(start);
+    ((void (*)(StHandle))(uintptr_t)fn)(arg);
+    return 0;
+}
+#else
+typedef struct ThreadStart {
+    StHandle fn;
+    StHandle arg;
+} ThreadStart;
+static void *thread_start_trampoline(void *param) {
+    ThreadStart *start = (ThreadStart *)param;
+    StHandle fn = start->fn;
+    StHandle arg = start->arg;
+    free(start);
+    ((void (*)(StHandle))(uintptr_t)fn)(arg);
+    return NULL;
+}
+#endif
+int32_t st_thread_start(StHandle fn, StHandle arg) {
+    ThreadStart *start = (ThreadStart *)malloc(sizeof(ThreadStart));
+    if (!start) return 0;
+    start->fn = fn;
+    start->arg = arg;
+#ifdef _WIN32
+    HANDLE thread = CreateThread(NULL, 0, thread_start_trampoline, start, 0, NULL);
+    if (!thread) { free(start); return 0; }
+    CloseHandle(thread);
+#else
+    pthread_t thread;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) { free(start); return 0; }
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int rc = pthread_create(&thread, &attr, thread_start_trampoline, start);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) { free(start); return 0; }
+#endif
+    return 1;
 }

@@ -770,6 +770,105 @@ test "regions failed pack frame requests a refresh" {
     }
 }
 
+test "regions fall back to video when the capture frame has no usable surface" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let sender = mail.sender()
+        let config = sidetab.region_planner.RegionPlannerConfig {
+            hot_min: 5i64
+            settle_us: 0i64
+            budget_bytes: 262_144i64
+            video_bytes_per_block: .None
+            hot_blocks_max: .Some(25i64)
+            exclusive: true
+            sticky_min: .Some(16i64)
+        }
+        let s = new_region_session(move sender, W, H, true, config)
+        s.fake_source = true
+        let queue = Os.queue_new()
+        s.queue = queue
+        let generation_before = s.pipeline_generation
+        let source = pattern_bgra(W, H, 5u32)
+        let dirty: Vec<Rect> = []
+        let handle = Os.frame_from_bgra_unbacked(source.view_of(), W, H, dirty.view_of())
+        assert handle != 0u64
+        assert Os.frame_surface(handle) == 0i32
+        let frame = LatestFrame {
+            capture: 1u64
+            buffer: handle
+            pts_us: 1_000u64
+            sc_pts_us: 1_000u64
+            cap_us: 1_000u64
+            display_us: 0u64
+            dirty: []
+            unknown_dirty: false
+        }
+        handle_region_frame(mut s, move frame)
+        assert s.regions.unavailable
+        assert !s.regions.active
+        assert s.regions.gpu is .None
+        assert s.regions.fail_streak == 0i64
+        assert s.pipeline_generation >= generation_before + 2u64
+        assert s.started && s.display.fake_display is .Some(_)
+        teardown_pipeline(mut s)
+        close_session(move s)
+        Os.queue_free(queue)
+        Mailbox.close_with(move mail, |move item: EngineMail| -> () { drop_engine_mail(move item) })
+    }
+}
+
+test "regions resize a capture frame whose size differs from the canvas" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let sender = mail.sender()
+        let config = sidetab.region_planner.RegionPlannerConfig {
+            hot_min: 5i64
+            settle_us: 0i64
+            budget_bytes: 262_144i64
+            video_bytes_per_block: .None
+            hot_blocks_max: .Some(25i64)
+            exclusive: true
+            sticky_min: .Some(16i64)
+        }
+        let s = new_region_session(move sender, W, H, true, config)
+        s.video.capture_width = W
+        s.video.capture_height = H
+        let small_w: u32 = W / 2u32
+        let small_h: u32 = H / 2u32
+        let source = pattern_bgra(small_w, small_h, 3u32)
+        let dirty: Vec<Rect> = []
+        let handle = Os.frame_from_bgra(source.view_of(), small_w, small_h, dirty.view_of())
+        assert handle != 0u64
+        assert note_capture_frame_size(mut s, handle)
+        assert s.video.capture_width == small_w && s.video.capture_height == small_h
+        assert s.regions.needs_refresh
+        let frame = LatestFrame {
+            capture: 1u64
+            buffer: handle
+            pts_us: 1_000u64
+            sc_pts_us: 1_000u64
+            cap_us: 1_000u64
+            display_us: 0u64
+            dirty: []
+            unknown_dirty: false
+        }
+        handle_region_frame(mut s, move frame)
+        assert s.video.last_buffer != 0u64
+        let info = FrameInfo { width: 0u32, height: 0u32, format: 0u32, dirty_count: 0u32 }
+        assert Os.frame_info(s.video.last_buffer, mut info) == 1i32
+        assert info.width == W && info.height == H
+        let model: Vec<u8> = Vec.new<u8>()
+        model.resize_u8(W.to_u64() * H.to_u64() * 4u64, 0u8)
+        let dec = sidetab.region_decode.DecodeScratch.new()
+        let sent = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+        assert sent.ok && sent.messages == 1u64 && sent.refresh
+        close_session(move s)
+        Mailbox.close_with(move mail, |move item: EngineMail| -> () { drop_engine_mail(move item) })
+    }
+}
+
 test "regions turn off after repeated pack failures and rebuild" {
     if std.os.target() is .Windows { return }
     provide { std.sys.Host, Os, std.tasks.PoolTasks } {

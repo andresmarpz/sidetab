@@ -1342,7 +1342,9 @@ struct Capture {
         }
         for (uint32_t request_id : still_scratch) {
             if (stop.load()) break;
+            uint64_t still_start = st_now_us();
             handle_still(request_id);
+            st_perf_record(ST_PERF_CAP_STILL, 0, st_now_us() - still_start);
         }
         still_scratch.clear();
     }
@@ -1365,7 +1367,11 @@ struct Capture {
         ComPtr<IDXGIOutputDuplication> dupl = duplication;
         DXGI_OUTDUPL_FRAME_INFO frame_info{};
         ComPtr<IDXGIResource> resource;
+        uint64_t acquire_start = st_now_us();
         HRESULT acquire = dupl->AcquireNextFrame(acquire_timeout_ms(), &frame_info, resource.GetAddressOf());
+        if (SUCCEEDED(acquire)) {
+            st_perf_record(ST_PERF_CAP_ACQUIRE, 0, st_now_us() - acquire_start);
+        }
         if (FAILED(acquire)) {
             if (acquire == DXGI_ERROR_WAIT_TIMEOUT) return 0;
             if (acquire == DXGI_ERROR_ACCESS_LOST) {
@@ -1385,6 +1391,7 @@ struct Capture {
             return -1;
         }
 
+        uint64_t copy_start = st_now_us();
         raw_dirty.clear();
         cursor_dirty.clear();
         bool shape_changed = false;
@@ -1424,6 +1431,7 @@ struct Capture {
         }
 
         if (!composer.has_desktop_frame() || (!had_image && cursor_dirty.empty())) return 0;
+        st_perf_record(ST_PERF_CAP_COPY, 0, st_now_us() - copy_start);
         // Decided before the cursor rects join, or a failed read would look like a cursor-only change.
         bool unknown_dirty = first_frame || (had_image && raw_dirty.empty());
         raw_dirty.insert(raw_dirty.end(), cursor_dirty.begin(), cursor_dirty.end());
@@ -1439,12 +1447,16 @@ struct Capture {
             return -1;
         }
 
+        uint64_t cursor_start = st_now_us();
         if (!composer.compose_slot(slot_index, error)) {
             win_log("[capture] %s", error.c_str());
             post_capture_failed(error);
             return -1;
         }
+        st_perf_record(ST_PERF_CAP_CURSOR, 0, st_now_us() - cursor_start);
+        uint64_t sync_start = st_now_us();
         composer.wait_for_capture_gpu();
+        st_perf_record(ST_PERF_CAP_SYNC, 0, st_now_us() - sync_start);
 
         WinFrame *frame = composer.slot_frame(slot_index);
         if (!frame) {

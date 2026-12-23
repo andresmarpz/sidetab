@@ -22,7 +22,7 @@ pub enum EngineMail {
     ClientOpened { link: ClientLink }
     ClientHello { client: u64, payload: Vec<u8> }
     ClientMessage { client: u64, kind: u8, payload: Vec<u8> }
-    ClientClosed { client: u64, reason: str }
+    ClientClosed { client: u64, peer: str, reason: str }
     Session { session: u64, note: SessionNote }
     TelemetryCommand { text: str }
     TelemetryActive { active: bool }
@@ -47,7 +47,7 @@ pub enum SessionMail {
     Telemetry { active: bool }
     TelemetryCommand { text: str }
     StillsReady { generation: u64 }
-    NudgeCursor
+    NudgeCursor { point: Option<(f64, f64)> }
     Stop { reason: Option<str>, bye: bool, close: bool, deactivated: Option<str> }
 }
 
@@ -61,7 +61,7 @@ pub fn drop_engine_mail(move mail: EngineMail) {
         .ServerFailed { message } => { let _ = message },
         .ClientHello { client: _, payload } => { let _ = payload },
         .ClientMessage { client: _, kind: _, payload } => { let _ = payload },
-        .ClientClosed { client: _, reason } => { let _ = reason },
+        .ClientClosed { client: _, peer, reason } => { let _ = peer; let _ = reason },
         .Session { session: _, note } => { let _ = note },
         .TelemetryCommand { text } => { let _ = text },
         .TelemetryActive { active: _ } => (),

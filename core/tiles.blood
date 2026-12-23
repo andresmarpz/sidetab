@@ -137,6 +137,30 @@ pub fn TileGrid.tile_rect(g: TileGrid, index: u64) -> sidetab.block_mask.DirtyRe
     )
 }
 
+/// Maps a tile's stream rectangle into a capture frame of `frame_w` x `frame_h`.
+/// Each edge is rounded to the nearest pixel, so neighbouring tiles share their boundary.
+pub fn TileGrid.frame_rect(g: TileGrid, index: u64, frame_w: u32, frame_h: u32) -> Option<sidetab.block_mask.DirtyRect> {
+    if index >= g.tile_count() || frame_w == 0 || frame_h == 0 {
+        return .None
+    }
+    let r = g.tile_rect(index)
+    if frame_w == g.width && frame_h == g.height {
+        return r.clip(frame_w.to_i32(), frame_h.to_i32())
+    }
+    let sx = frame_w.to_f64() / g.width.to_f64()
+    let sy = frame_h.to_f64() / g.height.to_f64()
+    let x0_src = r.x.to_f64()
+    let y0_src = r.y.to_f64()
+    let x1_src = (r.x.to_i64() + r.width.to_i64()).to_f64()
+    let y1_src = (r.y.to_i64() + r.height.to_i64()).to_f64()
+    let x0 = std.f64.floor(x0_src * sx + 0.5).to_i32_sat()
+    let y0 = std.f64.floor(y0_src * sy + 0.5).to_i32_sat()
+    let x1 = std.f64.floor(x1_src * sx + 0.5).to_i32_sat()
+    let y1 = std.f64.floor(y1_src * sy + 0.5).to_i32_sat()
+    sidetab.block_mask.DirtyRect.new(x0, y0, x1 - x0, y1 - y0)
+        .clip(frame_w.to_i32(), frame_h.to_i32())
+}
+
 /// Mirrors the Mac tile cutter: valid rects standardize, expand 2 px, and hit every overlapped tile.
 pub fn TileGrid.mask_for_dirty_rects(g: TileGrid, rects: [sidetab.block_mask.DirtyRect]) -> u8 {
     let valid: Vec<sidetab.block_mask.DirtyRect> = []

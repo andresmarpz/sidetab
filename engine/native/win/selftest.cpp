@@ -1,11 +1,104 @@
 // Runs the Windows bindings that need no display, driver or pointer. CI builds and runs it.
 #include "../platform.h"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <dbghelp.h>
+
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
+
+static void begin_test(const char *name) {
+    printf("[test] %s\n", name);
+    fflush(stdout);
+}
+
+static void format_address(char *out, size_t cap, uintptr_t address) {
+    HMODULE module = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(address), &module) &&
+        module) {
+        wchar_t path[MAX_PATH];
+        DWORD len = GetModuleFileNameW(module, path, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            const wchar_t *base = path;
+            for (DWORD i = 0; i < len; ++i) {
+                if (path[i] == L'\\' || path[i] == L'/') base = path + i + 1;
+            }
+            char name[MAX_PATH * 3];
+            if (WideCharToMultiByte(CP_UTF8, 0, base, -1, name, sizeof(name), nullptr, nullptr) > 0) {
+                snprintf(out, cap, "%s+0x%llX", name,
+                         static_cast<unsigned long long>(address - reinterpret_cast<uintptr_t>(module)));
+                return;
+            }
+        }
+    }
+    snprintf(out, cap, "0x%llX", static_cast<unsigned long long>(address));
+}
+
+static void print_symbol(uintptr_t address) {
+    static bool tried = false;
+    static bool ready = false;
+    if (!tried) {
+        tried = true;
+        SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_LOAD_LINES);
+        ready = SymInitialize(GetCurrentProcess(), nullptr, TRUE) != FALSE;
+    }
+    if (!ready) return;
+    struct SymBuffer {
+        SYMBOL_INFO info;
+        char name[256];
+    };
+    SymBuffer buffer;
+    memset(&buffer, 0, sizeof(buffer));
+    buffer.info.SizeOfStruct = sizeof(SYMBOL_INFO);
+    buffer.info.MaxNameLen = sizeof(buffer.name) - 1;
+    DWORD64 displacement = 0;
+    if (SymFromAddr(GetCurrentProcess(), static_cast<DWORD64>(address), &displacement, &buffer.info)) {
+        fprintf(stderr, " (%s+0x%llX)", buffer.info.Name,
+                static_cast<unsigned long long>(displacement));
+    }
+}
+
+static LONG WINAPI crash_handler(EXCEPTION_POINTERS *info) {
+    fflush(stdout);
+    DWORD code = 0;
+    uintptr_t fault = 0;
+    if (info && info->ExceptionRecord) {
+        code = info->ExceptionRecord->ExceptionCode;
+        fault = reinterpret_cast<uintptr_t>(info->ExceptionRecord->ExceptionAddress);
+        if (info->ExceptionRecord->NumberParameters >= 2 &&
+            code == EXCEPTION_ACCESS_VIOLATION) {
+            fprintf(stderr, "[crash] access violation %s at 0x%llX\n",
+                    info->ExceptionRecord->ExceptionInformation[0] == 0 ? "read" : "write",
+                    static_cast<unsigned long long>(info->ExceptionRecord->ExceptionInformation[1]));
+        }
+    }
+    char buffer[512];
+    format_address(buffer, sizeof(buffer), fault);
+    fprintf(stderr, "[crash] exception=0x%08lX fault=%s", static_cast<unsigned long>(code), buffer);
+    print_symbol(fault);
+    fprintf(stderr, "\n");
+    void *frames[16];
+    USHORT count = CaptureStackBackTrace(0, 16, frames, nullptr);
+    for (USHORT i = 0; i < count && i < 12; ++i) {
+        uintptr_t address = reinterpret_cast<uintptr_t>(frames[i]);
+        format_address(buffer, sizeof(buffer), address);
+        fprintf(stderr, "[crash] stack[%u]=%s", static_cast<unsigned>(i), buffer);
+        print_symbol(address);
+        fprintf(stderr, "\n");
+    }
+    fflush(stderr);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
 
 static bool check(const char *name, bool ok) {
     printf("%s: %s\n", name, ok ? "ok" : "FAIL");
@@ -1016,7 +1109,9 @@ static bool exercise_encoder_bitrate_diag(void) {
 
 static bool exercise_encoders(void) {
     bool ok = true;
+    begin_test("encoder_bad_configs");
     ok = exercise_encoder_bad_configs() && ok;
+    begin_test("encoder_1280x800_60");
     ok = exercise_encoder_1280x800() && ok;
 
     StEncoderConfig native_640{};
@@ -1028,6 +1123,7 @@ static bool exercise_encoders(void) {
     native_640.high_bitrate = 4000000;
     native_640.max_qp = 51;
     native_640.software = 1;
+    begin_test("encoder_640x400");
     ok = run_simple_encoder("encoder_640x400", native_640, 640, 400, 4, 640, 400) && ok;
 
     StEncoderConfig scaled{};
@@ -1039,6 +1135,7 @@ static bool exercise_encoders(void) {
     scaled.high_bitrate = 4000000;
     scaled.max_qp = 51;
     scaled.software = 1;
+    begin_test("encoder_scaled");
     ok = run_simple_encoder("encoder_scaled", scaled, 1280, 800, 4, 640, 400) && ok;
 
     StEncoderConfig cropped{};
@@ -1054,6 +1151,7 @@ static bool exercise_encoders(void) {
     cropped.high_bitrate = 4000000;
     cropped.max_qp = 51;
     cropped.software = 1;
+    begin_test("encoder_crop");
     ok = run_simple_encoder("encoder_crop", cropped, 1280, 800, 4, 640, 400) && ok;
 
     StEncoderConfig fallback{};
@@ -1065,9 +1163,12 @@ static bool exercise_encoders(void) {
     fallback.high_bitrate = 4000000;
     fallback.max_qp = 51;
     fallback.software = 0;
+    begin_test("encoder_software0_fallback");
     ok = run_simple_encoder("encoder_software0_fallback", fallback, 640, 400, 4, 640, 400) && ok;
 
+    begin_test("encoder_free_queued");
     ok = exercise_encoder_free_queued() && ok;
+    begin_test("encoder_bitrate_diag");
     ok = exercise_encoder_bitrate_diag() && ok;
     return ok;
 }
@@ -1076,35 +1177,50 @@ bool exercise_capture(void);
 int capture_bench_main(void);
 
 int main(int argc, char **argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    setvbuf(stderr, nullptr, _IONBF, 0);
+    SetUnhandledExceptionFilter(crash_handler);
     if (argc > 1 && std::strcmp(argv[1], "bench-capture") == 0) return capture_bench_main();
     bool ok = true;
+    begin_test("host_name");
     uint8_t host[256];
     size_t host_len = st_host_name(host, sizeof(host));
     ok = check("host_name", host_len > 0 && host_len < sizeof(host)) && ok;
+    begin_test("data_dir");
     uint8_t dir[512];
     size_t dir_len = st_data_dir(dir, sizeof(dir));
     ok = check("data_dir", dir_len > 0 && dir_len < sizeof(dir)) && ok;
+    begin_test("interfaces");
     uint8_t interfaces[4096];
     size_t interfaces_len = st_interfaces(interfaces, sizeof(interfaces));
     ok = check("interfaces", interfaces_len < sizeof(interfaces)) && ok;
+    begin_test("permissions");
     uint32_t perms = st_permissions(0);
     ok = check("permissions", perms == (ST_CAN_CAPTURE | ST_CAN_INPUT)) && ok;
+    begin_test("now_us");
     uint64_t t0 = st_now_us();
     uint64_t t1 = st_now_us();
     ok = check("now_us", t1 >= t0) && ok;
+    begin_test("display_driver");
     uint8_t detail[256];
     size_t detail_len = 0;
     int32_t driver = st_display_driver(detail, sizeof(detail), &detail_len);
     ok = check("display_driver", driver == 0 || driver == 1) && ok;
+    begin_test("display_driver_dir");
     uint8_t driver_dir[512];
     size_t driver_dir_len = st_display_driver_dir(driver_dir, sizeof(driver_dir));
     ok = check("display_driver_dir", driver_dir_len > 0) && ok;
+    begin_test("crypto");
     ok = check("crypto", exercise_crypto()) && ok;
+    begin_test("frames");
     int frames = exercise_frames();
     if (frames) printf("frame step %d failed\n", frames);
     ok = check("frames", frames == 0) && ok;
+    begin_test("capture");
     ok = exercise_capture() && ok;
+    begin_test("encoders");
     ok = exercise_encoders() && ok;
+    begin_test("streaming");
     st_streaming(1);
     st_streaming(0);
     st_log((const uint8_t *)"test log line", 13);

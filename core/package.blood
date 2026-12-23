@@ -1,6 +1,10 @@
 /// The part of Sidetab that is the same on every host, built as a static library with a C header.
 Package {
     name: "sidetab"
-    ffi: Ffi { symbols: ["sidetab_*"] }
+    ffi: Ffi {
+        symbols: ["sidetab_*"]
+        macos: Link { c_sources: ["native/pool_width.c"], c_flags: ["-Wall", "-Wextra"] }
+        windows: Link { c_sources: ["native/pool_width.c"], c_flags: ["-Wall", "-Wextra"] }
+    }
     test_deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
 }

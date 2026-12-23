@@ -216,8 +216,7 @@ static VTPixelTransferSessionRef enc_make_transfer_session(void) {
     _fps = config->fps;
     _crop = config->crop;
     if (_crop.width > 0) {
-        if (_crop.width != _width || _crop.height != _height || (_crop.width & 1) != 0 || (_crop.height & 1) != 0 ||
-            (_crop.x & 1) != 0 || (_crop.y & 1) != 0) {
+        if (_crop.width > INT32_MAX || _crop.height > INT32_MAX || _crop.height == 0) {
             enc_log("encoder: invalid crop %u,%u %ux%u for %ux%u output",
                     _crop.x, _crop.y, _crop.width, _crop.height, _width, _height);
             return nil;
@@ -487,6 +486,132 @@ static VTPixelTransferSessionRef enc_make_transfer_session(void) {
     return tile;
 }
 
+// Crops _crop out of source and scales it to the encoder's output size as NV12.
+// The crop edges may be odd when the capture frame and stream sizes differ.
+- (CVPixelBufferRef)scaleCrop:(CVPixelBufferRef)source {
+    if (!_cropPool) return NULL;
+    size_t sourceWidth = CVPixelBufferGetWidth(source);
+    size_t sourceHeight = CVPixelBufferGetHeight(source);
+    if ((uint64_t)_crop.x + _crop.width > sourceWidth ||
+        (uint64_t)_crop.y + _crop.height > sourceHeight ||
+        _crop.width == 0 || _crop.height == 0) {
+        enc_log("tiles: crop %u,%u %ux%u outside %llux%llu frame",
+                _crop.x, _crop.y, _crop.width, _crop.height, sourceWidth, sourceHeight);
+        return NULL;
+    }
+    OSType format = CVPixelBufferGetPixelFormatType(source);
+    BOOL bgra = format == kCVPixelFormatType_32BGRA;
+    BOOL nv12 = format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    if (!bgra && !nv12) {
+        enc_log("tiles: unsupported crop source format %u", (unsigned)format);
+        return NULL;
+    }
+    CVPixelBufferRef output = [self pooledBufferFromPool:_cropPool];
+    if (!output) return NULL;
+    if (CVPixelBufferLockBaseAddress(source, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        enc_log("tiles: source lock failed");
+        CVPixelBufferRelease(output);
+        return NULL;
+    }
+    if (CVPixelBufferLockBaseAddress(output, 0) != kCVReturnSuccess) {
+        enc_log("tiles: output lock failed");
+        CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferRelease(output);
+        return NULL;
+    }
+    BOOL ok = YES;
+    uint8_t *outY = CVPixelBufferGetBaseAddressOfPlane(output, 0);
+    uint8_t *outUV = CVPixelBufferGetBaseAddressOfPlane(output, 1);
+    size_t outYStride = CVPixelBufferGetBytesPerRowOfPlane(output, 0);
+    size_t outUVStride = CVPixelBufferGetBytesPerRowOfPlane(output, 1);
+    if (!outY || !outUV || _width == 0 || _height == 0 || (_width & 1) != 0 || (_height & 1) != 0) {
+        ok = NO;
+    }
+    const uint8_t *bgraBase = NULL;
+    size_t bgraStride = 0;
+    const uint8_t *srcY = NULL;
+    size_t srcYStride = 0;
+    const uint8_t *srcUV = NULL;
+    size_t srcUVStride = 0;
+    size_t chromaWidth = 0;
+    size_t chromaHeight = 0;
+    if (ok) {
+        if (bgra) {
+            bgraBase = CVPixelBufferGetBaseAddress(source);
+            bgraStride = CVPixelBufferGetBytesPerRow(source);
+            if (!bgraBase || bgraStride < ((size_t)_crop.x + _crop.width) * 4) ok = NO;
+        } else {
+            srcY = CVPixelBufferGetBaseAddressOfPlane(source, 0);
+            srcUV = CVPixelBufferGetBaseAddressOfPlane(source, 1);
+            srcYStride = CVPixelBufferGetBytesPerRowOfPlane(source, 0);
+            srcUVStride = CVPixelBufferGetBytesPerRowOfPlane(source, 1);
+            chromaWidth = CVPixelBufferGetWidthOfPlane(source, 1);
+            chromaHeight = CVPixelBufferGetHeightOfPlane(source, 1);
+            if (!srcY || !srcUV || srcYStride < (size_t)_crop.x + _crop.width ||
+                chromaWidth == 0 || chromaHeight == 0) ok = NO;
+        }
+    }
+    if (ok) {
+        const uint64_t cropX = _crop.x;
+        const uint64_t cropY = _crop.y;
+        const uint64_t cropW = _crop.width;
+        const uint64_t cropH = _crop.height;
+        const uint64_t maxSx = cropX + cropW - 1;
+        const uint64_t maxSy = cropY + cropH - 1;
+        for (uint32_t y = 0; y < _height && ok; y++) {
+            uint64_t sy = cropY + ((uint64_t)(2 * y + 1) * cropH) / (2ull * _height);
+            if (sy > maxSy) sy = maxSy;
+            uint64_t cy = sy / 2;
+            if (nv12 && cy >= chromaHeight) cy = chromaHeight - 1;
+            for (uint32_t x = 0; x < _width; x++) {
+                uint64_t sx = cropX + ((uint64_t)(2 * x + 1) * cropW) / (2ull * _width);
+                if (sx > maxSx) sx = maxSx;
+                if (bgra) {
+                    const uint8_t *px = bgraBase + sy * bgraStride + sx * 4;
+                    int b = px[0], g = px[1], r = px[2];
+                    int yv = (16 * 256 + 47 * r + 157 * g + 16 * b + 128) >> 8;
+                    outY[y * outYStride + x] = (uint8_t)(yv < 0 ? 0 : (yv > 255 ? 255 : yv));
+                    if ((x & 1) == 0 && (y & 1) == 0) {
+                        uint64_t sx2 = cropX + ((uint64_t)(2 * (uint64_t)(x + 1) + 1) * cropW) / (2ull * _width);
+                        uint64_t sy2 = cropY + ((uint64_t)(2 * (uint64_t)(y + 1) + 1) * cropH) / (2ull * _height);
+                        if (sx2 > maxSx) sx2 = maxSx;
+                        if (sy2 > maxSy) sy2 = maxSy;
+                        const uint8_t *px2 = bgraBase + sy2 * bgraStride + sx2 * 4;
+                        int b2 = px2[0], g2 = px2[1], r2 = px2[2];
+                        int cb = (128 * 256 - 26 * r2 - 86 * g2 + 112 * b2 + 128) >> 8;
+                        int cr = (128 * 256 + 112 * r2 - 102 * g2 - 10 * b2 + 128) >> 8;
+                        outUV[(y / 2) * outUVStride + x] = (uint8_t)(cb < 0 ? 0 : (cb > 255 ? 255 : cb));
+                        outUV[(y / 2) * outUVStride + x + 1] = (uint8_t)(cr < 0 ? 0 : (cr > 255 ? 255 : cr));
+                    }
+                } else {
+                    outY[y * outYStride + x] = srcY[sy * srcYStride + sx];
+                    if ((x & 1) == 0 && (y & 1) == 0) {
+                        uint64_t sx2 = cropX + ((uint64_t)(2 * (uint64_t)(x + 1) + 1) * cropW) / (2ull * _width);
+                        uint64_t sy2 = cropY + ((uint64_t)(2 * (uint64_t)(y + 1) + 1) * cropH) / (2ull * _height);
+                        if (sx2 > maxSx) sx2 = maxSx;
+                        if (sy2 > maxSy) sy2 = maxSy;
+                        uint64_t cx = sx2 / 2;
+                        uint64_t ccy = sy2 / 2;
+                        if (cx >= chromaWidth) cx = chromaWidth - 1;
+                        if (ccy >= chromaHeight) ccy = chromaHeight - 1;
+                        const uint8_t *uv = srcUV + ccy * srcUVStride + cx * 2;
+                        outUV[(y / 2) * outUVStride + x] = uv[0];
+                        outUV[(y / 2) * outUVStride + x + 1] = uv[1];
+                    }
+                }
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(output, 0);
+    CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
+    if (!ok) {
+        enc_log("tiles: scaled crop failed");
+        CVPixelBufferRelease(output);
+        return NULL;
+    }
+    return output;
+}
+
 - (void)applyBitrateForHighQuality:(BOOL)highQuality {
     BOOL lower = NO;
     uint32_t lowerValue = 0;
@@ -530,18 +655,25 @@ static VTPixelTransferSessionRef enc_make_transfer_session(void) {
             return;
         }
         uint64_t started = enc_now_us();
-        CVPixelBufferRef nv12 = buffer;
-        BOOL releaseNV12 = NO;
-        if (CVPixelBufferGetPixelFormatType(buffer) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
-            nv12 = [self convertToNV12:buffer];
-            if (!nv12) {
-                [self failSubmit:pts reason:@"BGRA to NV12 conversion failed"];
-                return;
+        BOOL exact = _crop.width == _width && _crop.height == _height &&
+            (_crop.x & 1) == 0 && (_crop.y & 1) == 0 && (_crop.width & 1) == 0 && (_crop.height & 1) == 0;
+        CVPixelBufferRef tile = NULL;
+        if (exact) {
+            CVPixelBufferRef nv12 = buffer;
+            BOOL releaseNV12 = NO;
+            if (CVPixelBufferGetPixelFormatType(buffer) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+                nv12 = [self convertToNV12:buffer];
+                if (!nv12) {
+                    [self failSubmit:pts reason:@"BGRA to NV12 conversion failed"];
+                    return;
+                }
+                releaseNV12 = YES;
             }
-            releaseNV12 = YES;
+            tile = [self cropNV12:nv12 x:_crop.x y:_crop.y width:_crop.width height:_crop.height];
+            if (releaseNV12) CVPixelBufferRelease(nv12);
+        } else {
+            tile = [self scaleCrop:buffer];
         }
-        CVPixelBufferRef tile = [self cropNV12:nv12 x:_crop.x y:_crop.y width:_crop.width height:_crop.height];
-        if (releaseNV12) CVPixelBufferRelease(nv12);
         if (!tile) {
             [self failSubmit:pts reason:@"crop failed"];
             return;

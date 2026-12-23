@@ -1506,6 +1506,21 @@ priv fn create_native_encoder(mut s: Session) -> bool needs { Os } {
     true
 }
 
+/// Pixel size of the capture frames this platform delivers in this session.
+/// Windows duplicates the display mode and the fake source draws the HELLO canvas;
+/// ScreenCaptureKit is configured to emit the stream size.
+pub fn capture_frame_size(s: Session) -> (u32, u32) {
+    let stream_w: u32 = sat_u32(s.video.stream_mode.width_px)
+    let stream_h: u32 = sat_u32(s.video.stream_mode.height_px)
+    if !std.os.windows() && !s.fake_source {
+        return (stream_w, stream_h)
+    }
+    if s.display.pixel_width > 0u32 && s.display.pixel_height > 0u32 {
+        return (s.display.pixel_width, s.display.pixel_height)
+    }
+    (sat_u32(s.hello.width_px), sat_u32(s.hello.height_px))
+}
+
 priv fn create_tile_encoders(mut s: Session, grid: sidetab.tiles.TileGrid) -> bool needs { Os } {
     let count: u64 = grid.tile_count()
     let count_f: f64 = count.to_f64()
@@ -1515,9 +1530,19 @@ priv fn create_tile_encoders(mut s: Session, grid: sidetab.tiles.TileGrid) -> bo
     let tile_high_mbps: f64 = if tile_high_floor < 50.0 { tile_high_floor } else { 50.0 }
     let handles: Vec<u64> = Vec.with_capacity<u64>(count)
     let slots: Vec<EncoderSlot> = Vec.with_capacity<EncoderSlot>(count)
+    let (frame_w, frame_h) = capture_frame_size(s)
     let index: u64 = 0u64
     while index < count {
-        let rect = sidetab.tiles.TileGrid.tile_rect(grid, index)
+        let rect = match sidetab.tiles.TileGrid.frame_rect(grid, index, frame_w, frame_h) {
+            .Some(value) => value,
+            .None => {
+                for encoder in handles {
+                    if encoder != 0u64 { Os.encoder_free(encoder) }
+                }
+                engine.fail(mut s, "the tile buffers could not be created")
+                return false
+            },
+        }
         let x_valid = rect.x >= 0i32
         let y_valid = rect.y >= 0i32
         let w_valid = rect.width > 0i32

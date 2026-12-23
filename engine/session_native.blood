@@ -588,20 +588,25 @@ pub fn handle_tiled_frame(
     let mask = candidate_mask
     let previous = s.video.last_native_buffer
     if previous != 0u64 && previous != buffer {
+        let (frame_w, frame_h) = capture_frame_size(s)
         let tile_count = grid.tile_count()
         let ti: u64 = 0u64
         while ti < tile_count {
             let bit = 1u8 << ti.to_u8()
             if (mask & bit) != 0u8 && (required_mask & bit) == 0u8 {
-                let tile_rect = sidetab.tiles.TileGrid.tile_rect(grid, ti)
-                let rect = PixelRect {
-                    x: tile_rect.x.to_u32()
-                    y: tile_rect.y.to_u32()
-                    width: tile_rect.width.to_u32()
-                    height: tile_rect.height.to_u32()
-                }
-                if Os.frame_rect_equal(previous, buffer, rect) != 0i32 {
-                    mask = mask ^ bit
+                match sidetab.tiles.TileGrid.frame_rect(grid, ti, frame_w, frame_h) {
+                    .Some(mapped) => {
+                        let rect = PixelRect {
+                            x: mapped.x.to_u32()
+                            y: mapped.y.to_u32()
+                            width: mapped.width.to_u32()
+                            height: mapped.height.to_u32()
+                        }
+                        if Os.frame_rect_equal(previous, buffer, rect) != 0i32 {
+                            mask = mask ^ bit
+                        }
+                    }
+                    .None => {}
                 }
             }
             ti += 1u64

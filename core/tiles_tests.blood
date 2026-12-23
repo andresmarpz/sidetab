@@ -10,6 +10,48 @@ test "dirty mask hits only touched tiles with 2px border" {
     assert grid.mask_for_dirty_rects([sidetab.block_mask.DirtyRect.new(1300, 900, 50, 50)]) == 0x08
 }
 
+test "tile frame rect matches, scales up, scales down and rounds odd sizes" {
+    // Matching stream and frame sizes keep the tile rectangle unchanged.
+    let .Some(grid_match) = sidetab.tiles.TileGrid.new(2400, 1600, 2, 2) else { assert false; return }
+    let r0 = grid_match.frame_rect(0, 2400, 1600) ?? sidetab.block_mask.DirtyRect.new(-1, -1, 0, 0)
+    let r3 = grid_match.frame_rect(3, 2400, 1600) ?? sidetab.block_mask.DirtyRect.new(-1, -1, 0, 0)
+    assert r0.x == 0 && r0.y == 0 && r0.width == 1200 && r0.height == 800
+    assert r3.x == 1200 && r3.y == 800 && r3.width == 1200 && r3.height == 800
+
+    // Larger capture frame: every tile boundary scales by the same factor.
+    let .Some(grid_up) = sidetab.tiles.TileGrid.new(1600, 1200, 2, 2) else { assert false; return }
+    let up1 = grid_up.frame_rect(1, 2400, 1800) ?? sidetab.block_mask.DirtyRect.new(-1, -1, 0, 0)
+    assert up1.x == 1200 && up1.y == 0 && up1.width == 1200 && up1.height == 900
+    let up3 = grid_up.frame_rect(3, 2400, 1800) ?? sidetab.block_mask.DirtyRect.new(-1, -1, 0, 0)
+    assert up3.x == 1200 && up3.y == 900 && up3.width == 1200 && up3.height == 900
+
+    // Smaller capture frame: the four tiles still cover the whole frame exactly once.
+    let .Some(grid_down) = sidetab.tiles.TileGrid.new(2400, 1600, 2, 2) else { assert false; return }
+    let down3 = grid_down.frame_rect(3, 1920, 1200) ?? sidetab.block_mask.DirtyRect.new(-1, -1, 0, 0)
+    assert down3.x == 960 && down3.y == 600 && down3.width == 960 && down3.height == 600
+
+    // Odd sizes round to nearest with shared edges and no gaps or overlaps.
+    let .Some(grid_odd) = sidetab.tiles.TileGrid.new(640, 480, 2, 2) else { assert false; return }
+    let odd0 = grid_odd.frame_rect(0, 777, 555) ?? sidetab.block_mask.DirtyRect.new(-1, -1, 0, 0)
+    let odd1 = grid_odd.frame_rect(1, 777, 555) ?? sidetab.block_mask.DirtyRect.new(-1, -1, 0, 0)
+    let odd2 = grid_odd.frame_rect(2, 777, 555) ?? sidetab.block_mask.DirtyRect.new(-1, -1, 0, 0)
+    let odd3 = grid_odd.frame_rect(3, 777, 555) ?? sidetab.block_mask.DirtyRect.new(-1, -1, 0, 0)
+    assert odd0.x == 0 && odd0.y == 0 && odd0.width == 389 && odd0.height == 278
+    assert odd1.x == 389 && odd1.y == 0 && odd1.width == 388 && odd1.height == 278
+    assert odd2.x == 0 && odd2.y == 278 && odd2.width == 389 && odd2.height == 277
+    assert odd3.x == 389 && odd3.y == 278 && odd3.width == 388 && odd3.height == 277
+    assert odd0.x + odd0.width == odd1.x
+    assert odd2.x + odd2.width == odd3.x
+    assert odd0.y + odd0.height == odd2.y
+    assert odd1.y + odd1.height == odd3.y
+    assert odd1.x + odd1.width == 777 && odd3.y + odd3.height == 555
+    assert odd0.width * odd0.height + odd1.width * odd1.height
+        + odd2.width * odd2.height + odd3.width * odd3.height == 777 * 555
+
+    assert grid_odd.frame_rect(4, 777, 555) is .None
+    assert grid_odd.frame_rect(0, 0, 555) is .None
+}
+
 test "nv12 tile cut extracts exact subregion" {
     let .Some(grid) = sidetab.tiles.TileGrid.new(4, 4, 2, 2) else { assert false; return }
     // Y: 4x4 (0..16), UV: 4x2 (100..108)

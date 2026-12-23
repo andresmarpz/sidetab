@@ -94,34 +94,14 @@ size_t st_put_bytes(const uint8_t *data, size_t len, uint8_t *out, size_t cap) {
 
 // ---- Main loop ---------------------------------------------------------------------------
 
-static NSApplication *main_application = nil;
-
+/// Drains the main dispatch queue (signals, system watchers and display callbacks) without
+/// AppKit's event loop, which wakes on its own timers while the engine is idle.
 void st_main_run(void) {
-    @autoreleasepool {
-        NSApplication *application = [NSApplication sharedApplication];
-        main_application = application;
-        [application setActivationPolicy:NSApplicationActivationPolicyProhibited];
-        [application run];
-    }
+    CFRunLoopRun();
 }
 
 void st_main_quit(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        @autoreleasepool {
-            NSApplication *application = main_application ?: [NSApplication sharedApplication];
-            [application stop:nil];
-            NSEvent *event = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
-                                                location:NSZeroPoint
-                                           modifierFlags:0
-                                               timestamp:0
-                                            windowNumber:0
-                                                 context:nil
-                                                 subtype:0
-                                                   data1:0
-                                                   data2:0];
-            [application postEvent:event atStart:YES];
-        }
-    });
+    CFRunLoopStop(CFRunLoopGetMain());
 }
 
 uint64_t st_now_us(void) {

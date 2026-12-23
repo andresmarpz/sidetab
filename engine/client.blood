@@ -98,6 +98,7 @@ priv struct ClientCore {
     notified: std.sync.Atomic<u8>
     reason: std.sync.Mutex<Option<str>>
     done: std.sync.Atomic<u8>
+    server_wake: std.sync.Atomic<u64>
 }
 
 /// Opaque handle to one client connection; share with [[ClientLink.share]] and release every
@@ -141,6 +142,7 @@ pub fn ClientLink.open(
         notified: std.sync.Atomic.new<u8>(0u8)
         reason: std.sync.Mutex.new<Option<str>>(.None)
         done: std.sync.Atomic.new<u8>(0u8)
+        server_wake: std.sync.Atomic.new<u64>(0u64)
     }
     ClientLink {
         core: std.sync.Shared.new<ClientCore>(move core)
@@ -160,6 +162,14 @@ pub fn ClientLink.peer(c: ClientLink) -> str {
 
 pub fn ClientLink.is_loopback(c: ClientLink) -> bool {
     std.sync.Shared.with<ClientCore, bool>(c.core, |core: ClientCore| -> bool { core.is_loopback })
+}
+
+/// Borrows the server loop's wake handle so closing this link wakes it. The server's config
+/// keeps the handle alive past every connection task; links never free it.
+pub fn ClientLink.set_server_wake(c: ClientLink, wake: u64) {
+    std.sync.Shared.with<ClientCore, ()>(c.core, |core: ClientCore| -> () {
+        core.server_wake.store(wake, std.sync.Ordering.Release)
+    })
 }
 
 pub fn ClientLink.latest_rtt_ms(c: ClientLink) -> f64 {
@@ -231,7 +241,7 @@ pub fn ClientLink.complete_handshake(
     }
 }
 
-pub fn ClientLink.reject_handshake(c: ClientLink, move host_hello: std.bytes.Bytes) {
+pub fn ClientLink.reject_handshake(c: ClientLink, move host_hello: std.bytes.Bytes) needs { Os } {
     let claimed: bool = std.sync.Shared.with<ClientCore, bool>(c.core, |core: ClientCore| -> bool {
         let (_, won) = core.closing.compare_exchange(0u8, 1u8, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
         won
@@ -239,9 +249,12 @@ pub fn ClientLink.reject_handshake(c: ClientLink, move host_hello: std.bytes.Byt
     if !claimed { return }
     let _ = enqueue_writer(c, WriterItem.RejectHandshake { host_hello: move host_hello })
     let _ = enqueue_reader(c, ReaderCmd.Reject)
+    std.sync.Shared.with<ClientCore, ()>(c.core, |core: ClientCore| -> () {
+        wake_server(core)
+    })
 }
 
-pub fn ClientLink.close(c: ClientLink, reason: Option<str>) {
+pub fn ClientLink.close(c: ClientLink, reason: Option<str>) needs { Os } {
     let bye: bool = match reason {
         .Some(_) => true,
         .None => false,
@@ -261,6 +274,9 @@ pub fn ClientLink.close(c: ClientLink, reason: Option<str>) {
     }
     let _ = enqueue_session(c, if bye { SessionRoute.CloseStarted } else { SessionRoute.CloseNow })
     let _ = enqueue_reader(c, ReaderCmd.Closed)
+    std.sync.Shared.with<ClientCore, ()>(c.core, |core: ClientCore| -> () {
+        wake_server(core)
+    })
 }
 
 pub fn ClientLink.attach(c: ClientLink, move session: Sender<SessionMail>) {
@@ -323,6 +339,16 @@ pub fn ClientLink.is_done(c: ClientLink) -> bool {
     })
 }
 
+/// Microseconds until a closing link with a BYE hits its hard limit; -1 when it has no deadline.
+pub fn ClientLink.wait_deadline_us(c: ClientLink, now_us: u64) -> i64 {
+    std.sync.Shared.with<ClientCore, i64>(c.core, |core: ClientCore| -> i64 {
+        if core.closing.load(std.sync.Ordering.Acquire) != 1u8 { return -1i64 }
+        let deadline: u64 = core.deadline_us.load(std.sync.Ordering.Acquire)
+        if deadline == 0u64 { return -1i64 }
+        if deadline > now_us { (deadline - now_us).to_i64() } else { 0i64 }
+    })
+}
+
 /// Runs one accepted connection: reader on this task, writer in a child task.
 pub fn client_connection_task(move link: ClientLink, move to: Sender<EngineMail>) needs { Os, std.tasks.Tasks } {
     scope {
@@ -338,6 +364,7 @@ pub fn client_connection_task(move link: ClientLink, move to: Sender<EngineMail>
         core.closing.store(3u8, std.sync.Ordering.Release)
         let reason: str = closed_reason(core)
         core.done.store(1u8, std.sync.Ordering.Release)
+        wake_server(core)
         let id: u64 = core.id
         let _ = send_engine(to, EngineMail.ClientClosed { client: id, reason })
     })
@@ -484,6 +511,7 @@ priv fn core_destroy(move core: ClientCore) {
         notified: _
         reason
         done: _
+        server_wake: _
     } = move core
     let _ = std.sync.Mutex.into_inner<u64>(move sock)
     let _ = std.sync.Mutex.into_inner<Option<str>>(move reason)
@@ -545,6 +573,11 @@ priv fn wake_reader_stop(core: ClientCore) {
     let _ = core.reader_ch.try_send(ReaderCmd.Closed)
 }
 
+priv fn wake_server(core: ClientCore) needs { Os } {
+    let wake: u64 = core.server_wake.load(std.sync.Ordering.Acquire)
+    if wake != 0u64 { Os.wait_wake(wake) }
+}
+
 priv fn abort_writer(core: ClientCore) needs { Os } {
     let state: u8 = core.closing.load(std.sync.Ordering.Acquire)
     if state == 0u8 || state == 1u8 {
@@ -553,6 +586,7 @@ priv fn abort_writer(core: ClientCore) needs { Os } {
     let _ = core_enqueue_writer(core, WriterItem.Close { reason: .None })
     shutdown_socket(core)
     wake_reader_stop(core)
+    wake_server(core)
 }
 
 priv fn begin_close_with_reason(core: ClientCore, reason: str) needs { Os } {
@@ -563,6 +597,7 @@ priv fn begin_close_with_reason(core: ClientCore, reason: str) needs { Os } {
     }
     let _ = core_enqueue_writer(core, WriterItem.Close { reason: .Some(reason.clone()) })
     wake_reader_stop(core)
+    wake_server(core)
 }
 
 priv fn send_session(core: ClientCore, move mail: SessionMail) {
@@ -1042,6 +1077,7 @@ priv fn fail_send(core: ClientCore, reason: str) needs { Os } {
     notify_closed(core, reason)
     shutdown_socket(core)
     wake_reader_stop(core)
+    wake_server(core)
 }
 
 priv fn copy_bytes(data: [u8]) -> std.bytes.Bytes {

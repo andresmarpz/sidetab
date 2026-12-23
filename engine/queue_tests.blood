@@ -91,3 +91,69 @@ test "queue post wakes a blocked waiter and loses no events" {
         std.sync.Channel.release<u64>(move result)
     }
 }
+
+test "wait wake before wait is sticky and shared handles stay alive" {
+    provide { std.sys.Host, Os } {
+        let wait: u64 = Os.wait_new()
+        assert wait != 0u64
+        let shared: u64 = Os.wait_share(wait)
+        assert shared != 0u64
+        Os.wait_wake(wait)
+        let started: u64 = Os.now_us()
+        let first: i32 = Os.wait_listeners(wait, 0u64, 0u64, 2_000_000i64)
+        assert first == WAIT_WAKE
+        assert Os.now_us() - started < 500_000u64
+        let second: i32 = Os.wait_listeners(wait, 0u64, 0u64, 20_000i64)
+        assert second == WAIT_TIMEOUT
+        Os.wait_free(wait)
+        Os.wait_wake(shared)
+        let third: i32 = Os.wait_listeners(shared, 0u64, 0u64, 200_000i64)
+        assert third == WAIT_WAKE
+        Os.wait_free(shared)
+    }
+}
+
+test "wait listener becomes readable when a connection arrives" {
+    provide { std.sys.Host, Os } {
+        let port: u16 = 0u16
+        let listener: u64 = Os.tcp_listen(0u32, 0u16, mut port)
+        assert listener != 0u64
+        let wait: u64 = Os.wait_new()
+        assert wait != 0u64
+        let client: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) ?? std.os.from_raw(-1)
+        let bits: i32 = Os.wait_listeners(wait, listener, 0u64, 2_000_000i64)
+        assert (bits & WAIT_FIRST) != 0i32
+        let accepted: u64 = Os.tcp_accept(listener)
+        assert accepted != 0u64
+        Os.tcp_close(accepted)
+        Os.tcp_close(listener)
+        std.sys.Net.close_quiet(move client)
+        Os.wait_free(wait)
+    }
+}
+
+test "queue wait without a timeout wakes on post" {
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let queue: u64 = Os.queue_new()
+        assert queue != 0u64
+        defer Os.queue_free(queue)
+        let result: std.sync.Channel<u64> = std.sync.Channel.new<u64>(1u64)
+        let sink = result.sink()
+        scope {
+            let waiter = fork {
+                let item = queue_event_test(0u32, 0u64)
+                let got: i32 = Os.queue_wait(queue, mut item, -1i64)
+                let value: u64 = if got == 1i32 && item.kind == 301u32 { item.a } else { 999u64 }
+                let _ = sink.try_send(value)
+            }
+            let until: u64 = Os.now_us() + 5_000u64
+            while Os.now_us() < until {}
+            Os.queue_post(queue, queue_event_test(301u32, 77u64))
+            let value: u64 = try { result.recv()? } catch { std.sync.ChannelClosed {} => 0u64 }
+            assert value == 77u64
+            std.tasks.Task.join_ok<()>(move waiter)
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release<u64>(move result)
+    }
+}

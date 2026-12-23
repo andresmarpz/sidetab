@@ -92,6 +92,7 @@ jobs:
           PY=.venv/Scripts/python.exe
           ENGINE=build/sidetab-engine.exe
           $PY tools/stream_check.py --engine "$ENGINE" --port 7940 --label classic -- --seconds 5
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7938 --label idle --idle-seconds 20 --max-wakes-per-second 5 -- --standby --seconds 1
           $PY tools/stream_check.py --engine "$ENGINE" --port 7948 --label classic-diff -- --seconds 5 --size 1920x1200 --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60}]'
           $PY tools/stream_check.py --engine "$ENGINE" --port 7941 --label hybrid -- --hybrid --seconds 5
           $PY tools/stream_check.py --engine "$ENGINE" --port 7949 --label hybrid-diff -- --hybrid --seconds 5 --size 1920x1280

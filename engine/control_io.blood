@@ -5,6 +5,7 @@ namespace engine;
 pub enum ControlInput {
     Command { command: sidetab.control.Command },
     Eof,
+    Stop,
 }
 
 /// Reads control command lines from stdin, sending each parsed command and a final Eof mark.

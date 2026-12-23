@@ -60,6 +60,7 @@ test "stdin reader parses commands, skips blank and unreadable lines, and sends 
         while mail.take() is .Some(input) {
             match input {
                 .Eof => got_eof = true,
+                .Stop => {},
                 .Command { command } => {
                     match command {
                         .Quit => got_quit = true,

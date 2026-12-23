@@ -1,5 +1,6 @@
 // DXGI Desktop Duplication capture with cursor compositing and lossless stills.
 #include "win.h"
+#include "win_internal.h"
 #include "color.h"
 #include "capture_compose.h"
 #include "cursor.h"
@@ -866,7 +867,10 @@ bool CaptureComposer::wait_capture_gpu_query() {
             break;
         }
         if (done) break;
-        if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(100)) break;
+        if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(100)) {
+            win_log("[capture] GPU query still pending after 100 ms; posting the frame anyway");
+            break;
+        }
         std::this_thread::yield();
     }
     return true;
@@ -957,6 +961,7 @@ struct Capture {
     uint32_t still_staging_width = 0;
     uint32_t still_staging_height = 0;
     bool logged_access_lost = false;
+    uint64_t last_present_us = 0;
 
     Capture(StHandle q, const StCaptureConfig &config, std::wstring name)
         : queue(q),
@@ -998,8 +1003,20 @@ struct Capture {
         }
     }
 
+    // LastPresentTime is 0 when only the pointer changed.
+    void record_present(LARGE_INTEGER present, uint64_t acquired_us) {
+        if (present.QuadPart <= 0) return;
+        uint64_t present_us = win_qpc_to_us(static_cast<uint64_t>(present.QuadPart));
+        if (acquired_us >= present_us) st_perf_record(ST_PERF_CAP_PRESENT, 0, acquired_us - present_us);
+        if (last_present_us != 0 && present_us > last_present_us) {
+            st_perf_record(ST_PERF_CAP_INTERVAL, 0, present_us - last_present_us);
+        }
+        last_present_us = present_us;
+    }
+
     bool recreate_duplication(std::string &error) {
         duplication.Reset();
+        last_present_us = 0;
         still_staging.Reset();
         still_staging_width = 0;
         still_staging_height = 0;
@@ -1370,7 +1387,9 @@ struct Capture {
         uint64_t acquire_start = st_now_us();
         HRESULT acquire = dupl->AcquireNextFrame(acquire_timeout_ms(), &frame_info, resource.GetAddressOf());
         if (SUCCEEDED(acquire)) {
-            st_perf_record(ST_PERF_CAP_ACQUIRE, 0, st_now_us() - acquire_start);
+            uint64_t acquired_us = st_now_us();
+            st_perf_record(ST_PERF_CAP_ACQUIRE, 0, acquired_us - acquire_start);
+            record_present(frame_info.LastPresentTime, acquired_us);
         }
         if (FAILED(acquire)) {
             if (acquire == DXGI_ERROR_WAIT_TIMEOUT) return 0;
@@ -1430,7 +1449,7 @@ struct Capture {
             win_log("[capture] ReleaseFrame failed: 0x%08lX", static_cast<unsigned long>(release_hr));
         }
 
-        if (!composer.has_desktop_frame() || (!had_image && cursor_dirty.empty())) return 0;
+        if (!capture_should_emit(composer.has_desktop_frame(), had_image, cursor_dirty.size())) return 0;
         st_perf_record(ST_PERF_CAP_COPY, 0, st_now_us() - copy_start);
         // Decided before the cursor rects join, or a failed read would look like a cursor-only change.
         bool unknown_dirty = first_frame || (had_image && raw_dirty.empty());
@@ -1501,7 +1520,7 @@ struct Capture {
 };
 
 static void capture_thread(Capture *capture) {
-    st_thread_role(ST_THREAD_ROLE_CAPTURE);
+    WinThreadRole role(ST_THREAD_ROLE_CAPTURE);
     bool ok = false;
     try {
         ok = capture->init();

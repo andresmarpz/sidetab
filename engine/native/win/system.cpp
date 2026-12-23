@@ -84,8 +84,49 @@ static _Thread_local int thread_role_saved_priority = THREAD_PRIORITY_NORMAL;
 static _Thread_local int thread_role_priority_saved = 0;
 static _Thread_local HANDLE thread_role_task = NULL;
 
+// The MMCSS task that roles join. NULL, the default, means thread priorities only: with a busy CPU,
+// MMCSS was not better on the CI runners (docs/research-log.md). "Capture" is its task for this work.
+static const wchar_t *g_role_task = NULL;
+static std::once_flag g_role_config_once;
+static std::once_flag g_role_log_once;
+
+static void role_read_config(void) {
+    std::call_once(g_role_config_once, []() {
+        wchar_t value[16];
+        DWORD length = GetEnvironmentVariableW(L"SIDETAB_THREAD_ROLE", value, 16);
+        if (length == 0 || length >= 16) return;
+        if (wcscmp(value, L"priority") == 0) g_role_task = NULL;
+        else if (wcscmp(value, L"mmcss") == 0) g_role_task = L"Capture";
+    });
+}
+
 uint32_t win_thread_role_current(void) {
     return thread_role_current;
+}
+
+HANDLE win_thread_role_task(void) {
+    return thread_role_task;
+}
+
+void win_thread_role_set_task(const wchar_t *task) {
+    role_read_config();
+    g_role_task = task;
+}
+
+static void role_join_mmcss(void) {
+    role_read_config();
+    const wchar_t *name = g_role_task;
+    if (!name) {
+        std::call_once(g_role_log_once, []() { win_log("[role] using thread priorities"); });
+        return;
+    }
+    DWORD task_index = 0;
+    thread_role_task = AvSetMmThreadCharacteristicsW(name, &task_index);
+    DWORD error = thread_role_task ? 0 : GetLastError();
+    std::call_once(g_role_log_once, [name, error]() {
+        if (error) win_log("[role] MMCSS task %ls failed (%lu); using thread priorities", name, (unsigned long)error);
+        else win_log("[role] using MMCSS task %ls", name);
+    });
 }
 
 static void role_leave_mmcss(void) {
@@ -121,12 +162,7 @@ void st_thread_role(uint32_t role) {
             thread_role_priority_saved = 1;
         }
     }
-    // "Capture" is MMCSS's background capture/encode task: Medium category,
-    // Background Only, so it keeps its share without a window or foreground focus.
-    if (!thread_role_task && !thread_role_priority_saved) {
-        DWORD task_index = 0;
-        thread_role_task = AvSetMmThreadCharacteristicsW(L"Capture", &task_index);
-    }
+    if (!thread_role_task) role_join_mmcss();
     AVRT_PRIORITY priority = role == ST_THREAD_ROLE_STREAM ? AVRT_PRIORITY_CRITICAL : AVRT_PRIORITY_HIGH;
     if (thread_role_task) {
         if (!AvSetMmThreadPriority(thread_role_task, priority)) {
@@ -191,7 +227,12 @@ uint64_t st_now_us(void) {
         win_log("[system] QueryPerformanceCounter failed (%lu)", (unsigned long)GetLastError());
         return 0;
     }
-    uint64_t ticks = (uint64_t)counter.QuadPart;
+    return win_qpc_to_us((uint64_t)counter.QuadPart);
+}
+
+uint64_t win_qpc_to_us(uint64_t ticks) {
+    uint64_t frequency = qpc_frequency();
+    if (frequency == 0) return 0;
     uint64_t seconds = ticks / frequency;
     uint64_t remainder = ticks % frequency;
     // Whole seconds apart from the rest, so the multiplication cannot overflow.
@@ -825,6 +866,34 @@ void st_watch_system(StHandle queue) {
 
 static volatile LONG g_streaming_refs = 0;
 
+// The request object counts set and clear calls, so overlapping sessions stay balanced.
+static HANDLE display_request(void) {
+    static HANDLE request = []() -> HANDLE {
+        static wchar_t text[] = L"Sidetab is showing this screen on a tablet";
+        REASON_CONTEXT reason{};
+        reason.Version = POWER_REQUEST_CONTEXT_VERSION;
+        reason.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
+        reason.Reason.SimpleReasonString = text;
+        HANDLE handle = PowerCreateRequest(&reason);
+        if (handle == INVALID_HANDLE_VALUE) {
+            win_log("[system] PowerCreateRequest failed (%lu)", (unsigned long)GetLastError());
+        }
+        return handle;
+    }();
+    return request;
+}
+
+// Windows needs the system request too, or the display request does not stop sleep.
+static void set_display_awake(uint32_t awake) {
+    HANDLE request = display_request();
+    if (request == INVALID_HANDLE_VALUE) return;
+    const POWER_REQUEST_TYPE types[] = {PowerRequestDisplayRequired, PowerRequestSystemRequired};
+    for (POWER_REQUEST_TYPE type : types) {
+        BOOL ok = awake ? PowerSetRequest(request, type) : PowerClearRequest(request, type);
+        if (!ok) win_log("[system] power request %d failed (%lu)", (int)type, (unsigned long)GetLastError());
+    }
+}
+
 static void set_power_throttling(uint32_t streaming) {
     static LONG logged = 0;
     PROCESS_POWER_THROTTLING_STATE state;
@@ -854,6 +923,7 @@ void st_streaming(uint32_t active) {
             // Allow timer resolution and keep the process out of EcoQoS while streaming.
             std::call_once(g_nvapi_once, win_nvapi_drs_apply);
             set_power_throttling(1);
+            set_display_awake(1);
             MMRESULT result = timeBeginPeriod(1);
             if (result != TIMERR_NOERROR) {
                 win_log("[system] timeBeginPeriod(1) failed (%u)", (unsigned)result);
@@ -867,6 +937,7 @@ void st_streaming(uint32_t active) {
                 win_log("[system] timeEndPeriod(1) failed (%u)", (unsigned)result);
             }
             set_power_throttling(0);
+            set_display_awake(0);
         } else if (remaining < 0) {
             InterlockedExchange(&g_streaming_refs, 0);
         }

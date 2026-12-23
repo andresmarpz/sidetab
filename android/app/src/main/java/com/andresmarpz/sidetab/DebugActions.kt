@@ -1,7 +1,15 @@
 package com.andresmarpz.sidetab
 
+import android.view.View
+
 /** What the debug-only test hooks (src/debug DebugHooks) may drive. MainActivity implements it. */
 interface DebugActions {
+    /** The view that receives touch; test gestures are dispatched to it. */
+    fun inputView(): View
+    fun showSwitchOverlay(visible: Boolean)
+    /** Draws the pointer as if the stream were [divisor] times smaller than it is. */
+    fun scaleCursorStream(divisor: Int)
+    fun showCursorShape(hotspotX: Int, hotspotY: Int, png: ByteArray)
     /** `--ez compose false` turns off the GL tile compositor (falls back to one Surface per tile). */
     fun setComposeTiles(enabled: Boolean)
     /** `--ez usb false` skips the USB path so a cabled tablet tests Wi-Fi. */

@@ -94,6 +94,8 @@ enum {
     ST_PERF_CAP_CURSOR = 8,
     ST_PERF_CAP_SYNC = 9,
     ST_PERF_CAP_STILL = 10,
+    ST_PERF_CAP_PRESENT = 11,   // Desktop present to acquired.
+    ST_PERF_CAP_INTERVAL = 12,  // Between desktop presents.
 };
 
 typedef struct StPerfSample {
@@ -335,6 +337,9 @@ size_t st_tcp_peer_host(StHandle sock, uint8_t *out, size_t cap);
 uint16_t st_tcp_peer_port(StHandle sock);
 int64_t st_tcp_recv(StHandle sock, uint8_t *out, size_t cap, int64_t timeout_us);
 int32_t st_tcp_send(StHandle sock, const uint8_t *data, size_t len);
+// Windows: fills bytes sent, bytes retransmitted, bytes in flight, RTT in microseconds and the
+// congestion window from SIO_TCP_INFO, and returns 1. Elsewhere and on failure: 0.
+int32_t st_tcp_stats(StHandle sock, uint64_t *out, size_t cap);
 void st_tcp_shutdown(StHandle sock);
 void st_tcp_close(StHandle sock);
 

@@ -261,6 +261,7 @@ priv fn drain_sent_regions(
             .CompleteHandshake { host_hello: _, keys: _, host_confirm: _ } => {}
             .RejectHandshake { host_hello: _ } => {}
             .Pong { payload: _ } => {}
+            .Wake => {}
             .Close { reason: _ } => {}
         }
     }
@@ -557,6 +558,7 @@ priv fn drain_sent_messages(mut s: Session) -> Vec<(u8, Vec<u8>)> {
             .CompleteHandshake { host_hello: _, keys: _, host_confirm: _ } => {}
             .RejectHandshake { host_hello: _ } => {}
             .Pong { payload: _ } => {}
+            .Wake => {}
             .Close { reason: _ } => {}
         }
     }

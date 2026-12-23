@@ -26,6 +26,7 @@ import java.net.Socket
 import java.security.interfaces.ECPrivateKey
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 import javax.crypto.AEADBadTagException
 
 /**
@@ -130,6 +131,10 @@ class ConnectionManager(context: Context, private val listener: Listener) {
     /** The copy mode the debug extra or the pref chose, for the overlay and the HELLO log line. */
     @Volatile
     var frontCopy: String = "damage"
+
+    /** When true (`--es trace touch`), the input sender logs the socket write time per event. */
+    @Volatile
+    var inputTrace = false
 
     @Volatile
     private var activeHostId: String? = null
@@ -272,6 +277,19 @@ class ConnectionManager(context: Context, private val listener: Listener) {
 
     fun send(message: Protocol.Message) {
         activeSession?.offer(message)
+    }
+
+    /** Queue input for the dedicated sender thread; never touches the socket on the caller. */
+    fun sendPointer(phase: Int, x: Float, y: Float, timeNanos: Long) {
+        activeSession?.sendInputPointer(phase, x, y, timeNanos)
+    }
+
+    fun sendScroll(dx: Float, dy: Float, timeNanos: Long) {
+        activeSession?.sendInputScroll(dx, dy, timeNanos)
+    }
+
+    fun sendRightClick(x: Float, y: Float, timeNanos: Long) {
+        activeSession?.sendInputRightClick(x, y, timeNanos)
     }
 
     /** The set with [ptsUs] was shown; the host paces encoding on these (CONFIG `acks`). */
@@ -1131,9 +1149,19 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         private var pairingNotified = false
         private var completedPairing = false
         private var writer: Thread? = null
+        @Volatile
+        private var inputThread: Thread? = null
         private var cipherBuffer = ByteArray(0)
         private var plainBuffer = ByteArray(0)
         private val outgoing = LinkedBlockingQueue<Protocol.Message>(512)
+
+        @Volatile
+        private var writerOutput: OutputStream? = null
+        private val writeLock = Any()
+        private val inputLock = ReentrantLock()
+        private val inputWake = inputLock.newCondition()
+        private val inputQueue = InputQueue(256)
+        private var inputInFlight = false
 
         init {
             thread.isDaemon = true
@@ -1161,6 +1189,13 @@ class ConnectionManager(context: Context, private val listener: Listener) {
             }
             outgoing.offer(POISON)
             writer?.interrupt()
+            inputThread?.interrupt()
+            inputLock.lock()
+            try {
+                inputWake.signalAll()
+            } finally {
+                inputLock.unlock()
+            }
         }
 
         private fun alive(): Boolean =
@@ -1529,6 +1564,12 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         }
 
         private fun startWriter(output: OutputStream) {
+            writerOutput = output
+            val sender = Thread({ inputLoop(output) }, "sidetab-host-input")
+            sender.isDaemon = true
+            inputThread = sender
+            synchronized(lock) { threads.add(sender) }
+            sender.start()
             val started = Thread({ writerLoop(output) }, "sidetab-host-write")
             started.isDaemon = true
             writer = started
@@ -1577,11 +1618,13 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                         return
                     }
                     if (message != null) {
+                        if (!waitInputDrained()) return
                         writeMessage(output, message)
                     }
                     val interval = if (active) PING_ACTIVE_MS else PING_STANDBY_MS
                     if (now - lastPingSentMs >= interval) {
                         lastPingSentMs = now
+                        if (!waitInputDrained()) return
                         writeMessage(output, Protocol.ping(System.nanoTime() / 1000))
                     }
                 }
@@ -1599,9 +1642,187 @@ class ConnectionManager(context: Context, private val listener: Listener) {
 
         private fun writeMessage(output: OutputStream, message: Protocol.Message) {
             val secure = channel ?: throw IOException("no session keys")
-            output.write(secure.seal(message.type, message.payload))
-            output.flush()
-            lastSentMs = SystemClock.uptimeMillis()
+            synchronized(writeLock) {
+                output.write(secure.seal(message.type, message.payload))
+                output.flush()
+                lastSentMs = SystemClock.uptimeMillis()
+            }
+        }
+
+        fun sendInputPointer(phase: Int, x: Float, y: Float, timeNanos: Long) {
+            if (!active || writerOutput == null || !live || inputThread == null) {
+                offer(Protocol.pointer(phase, x, y))
+                return
+            }
+            inputLock.lock()
+            try {
+                inputQueue.enqueuePointer(phase, x, y, timeNanos)
+                inputWake.signalAll()
+            } finally {
+                inputLock.unlock()
+            }
+        }
+
+        fun sendInputScroll(dx: Float, dy: Float, timeNanos: Long) {
+            if (!active || writerOutput == null || !live || inputThread == null) {
+                offer(Protocol.scroll(dx, dy))
+                return
+            }
+            inputLock.lock()
+            try {
+                inputQueue.enqueueScroll(dx, dy, timeNanos)
+                inputWake.signalAll()
+            } finally {
+                inputLock.unlock()
+            }
+        }
+
+        fun sendInputRightClick(x: Float, y: Float, timeNanos: Long) {
+            if (!active || writerOutput == null || !live || inputThread == null) {
+                offer(Protocol.rightClick(x, y))
+                return
+            }
+            inputLock.lock()
+            try {
+                inputQueue.enqueueRightClick(x, y, timeNanos)
+                inputWake.signalAll()
+            } finally {
+                inputLock.unlock()
+            }
+        }
+
+        private fun putFloatBE(bytes: ByteArray, offset: Int, value: Float) {
+            val bits = java.lang.Float.floatToRawIntBits(value)
+            bytes[offset] = (bits ushr 24).toByte()
+            bytes[offset + 1] = (bits ushr 16).toByte()
+            bytes[offset + 2] = (bits ushr 8).toByte()
+            bytes[offset + 3] = bits.toByte()
+        }
+
+        /** Waits until queued input has gone out, so input runs ahead of acks and stats. */
+        private fun waitInputDrained(): Boolean {
+            inputLock.lock()
+            try {
+                while (alive() && (inputInFlight || !inputQueue.isEmpty())) {
+                    try {
+                        inputWake.await()
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return false
+                    }
+                }
+                return alive()
+            } finally {
+                inputLock.unlock()
+            }
+        }
+
+        private fun inputLoop(output: OutputStream) {
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            } catch (_: Throwable) {
+            }
+            val slot = InputSlot()
+            val payload = ByteArray(9)
+            val frame = ByteArray(Crypto.HEADER_SIZE + 9 + Crypto.TAG_SIZE)
+            try {
+                while (alive()) {
+                    inputLock.lock()
+                    try {
+                        while (alive() && inputQueue.isEmpty()) {
+                            inputWake.await()
+                        }
+                        if (!alive()) return
+                        if (!inputQueue.poll(slot)) continue
+                        inputInFlight = true
+                    } catch (_: InterruptedException) {
+                        return
+                    } finally {
+                        inputLock.unlock()
+                    }
+                    val sent = try {
+                        sendInputSlot(output, slot, payload, frame)
+                    } finally {
+                        inputLock.lock()
+                        try {
+                            inputInFlight = false
+                            inputWake.signalAll()
+                        } finally {
+                            inputLock.unlock()
+                        }
+                    }
+                    if (!sent) return
+                }
+            } catch (t: Throwable) {
+                if (dropReason.isNullOrEmpty()) dropReason = sessionDescribe(t)
+                closeSocket()
+            } finally {
+                synchronized(lock) { threads.remove(Thread.currentThread()) }
+            }
+        }
+
+        private fun sendInputSlot(
+            output: OutputStream,
+            slot: InputSlot,
+            payload: ByteArray,
+            frame: ByteArray,
+        ): Boolean {
+            val secure = channel ?: return false
+            val type: Int
+            val length: Int
+            when (slot.type) {
+                InputQueue.TYPE_POINTER -> {
+                    payload[0] = slot.phase.toByte()
+                    putFloatBE(payload, 1, slot.x)
+                    putFloatBE(payload, 5, slot.y)
+                    type = Protocol.POINTER
+                    length = 9
+                }
+                InputQueue.TYPE_SCROLL -> {
+                    putFloatBE(payload, 0, slot.x)
+                    putFloatBE(payload, 4, slot.y)
+                    type = Protocol.SCROLL
+                    length = 8
+                }
+                InputQueue.TYPE_RIGHT_CLICK -> {
+                    putFloatBE(payload, 0, slot.x)
+                    putFloatBE(payload, 4, slot.y)
+                    type = Protocol.RIGHT_CLICK
+                    length = 8
+                }
+                else -> return true
+            }
+            var writeStart = 0L
+            var writeEnd = 0L
+            try {
+                synchronized(writeLock) {
+                    if (!alive()) return false
+                    writeStart = System.nanoTime()
+                    val total = secure.sealInto(type, payload, 0, length, frame)
+                    output.write(frame, 0, total)
+                    output.flush()
+                    lastSentMs = SystemClock.uptimeMillis()
+                    writeEnd = System.nanoTime()
+                }
+            } catch (t: Throwable) {
+                if (dropReason.isNullOrEmpty()) dropReason = sessionDescribe(t)
+                closeSocket()
+                return false
+            }
+            if (inputTrace) logInputWrite(slot, type, writeStart, writeEnd)
+            return true
+        }
+
+        private fun logInputWrite(slot: InputSlot, type: Int, writeStart: Long, writeEnd: Long) {
+            val line = when (type) {
+                Protocol.POINTER ->
+                    "w t=${slot.timeNanos} w0=$writeStart w1=$writeEnd ph=${slot.phase} x=${slot.x} y=${slot.y}"
+                Protocol.SCROLL ->
+                    "w t=${slot.timeNanos} w0=$writeStart w1=$writeEnd dx=${slot.x} dy=${slot.y}"
+                else ->
+                    "w t=${slot.timeNanos} w0=$writeStart w1=$writeEnd x=${slot.x} y=${slot.y}"
+            }
+            Log.println(Log.DEBUG, TOUCH_TAG, line)
         }
 
         private fun readerLoop(input: InputStream) {
@@ -2092,6 +2313,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 if (pairingSession === this) pairingSession = null
                 threads.remove(thread)
                 threads.remove(writer)
+                threads.remove(inputThread)
                 if (lostActive) {
                     autoReconnectId = if (takenOver) null else hostId
                     if (takenOver) needsInitialActivation = false
@@ -2143,6 +2365,13 @@ class ConnectionManager(context: Context, private val listener: Listener) {
             }
             outgoing.offer(POISON)
             writer?.interrupt()
+            inputThread?.interrupt()
+            inputLock.lock()
+            try {
+                inputWake.signalAll()
+            } finally {
+                inputLock.unlock()
+            }
             Log.i(
                 TAG,
                 "session ${endpoint.key} closed: $reason adopted=$adopted " +
@@ -2612,6 +2841,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
 
     private companion object {
         const val TAG = "Sidetab"
+        const val TOUCH_TAG = "SidetabTouch"
         const val PORT = 7878
         const val LOOPBACK = "127.0.0.1"
         const val SERVICE_TYPE = "_sidetab._tcp"

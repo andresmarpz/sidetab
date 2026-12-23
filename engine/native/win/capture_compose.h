@@ -9,6 +9,12 @@
 #include <string>
 #include <vector>
 
+// A capture with no new desktop image is only emitted for a cursor dirty rect (client-side
+// cursor off). With the tablet-drawn pointer, pointer-only motion must not produce a frame.
+inline bool capture_should_emit(bool has_desktop, bool had_image, size_t cursor_dirty_count) {
+    return has_desktop && (had_image || cursor_dirty_count > 0);
+}
+
 // GPU cursor compositing: one quad and a pixel shader matching composite_cursor_bgra.
 class CursorGpu {
 public:

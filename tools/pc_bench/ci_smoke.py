@@ -104,7 +104,7 @@ def check_result_zip(package_dir, expected_error_part=None, fast=False):
         assert "summary.txt" in names, "summary.txt missing from zip"
         result = json.loads(archive.read("result.json").decode("utf-8"))
         summary = archive.read("summary.txt").decode("utf-8")
-    for part in ("system", "engines", "capture", "regions", "encoders", "timers", "cleanliness"):
+    for part in ("system", "engines", "roles", "capture", "regions", "encoders", "timers", "cleanliness"):
         assert part in result.get("parts", {}), "part %s missing" % part
     assert result.get("status") == "complete", "status not complete"
     clean = result["parts"]["cleanliness"]

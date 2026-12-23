@@ -5,6 +5,9 @@ namespace engine;
 pub const HANDSHAKE_TIMEOUT_US: u64 = 15_000_000u64
 priv const CLOSE_BYE_DELAY_US: u64 = 50_000u64
 priv const CLOSE_HARD_LIMIT_US: u64 = 1_000_000u64
+priv const PROBE_OS: u8 = 0u8
+priv const PROBE_GRANTED: u8 = 1u8
+priv const PROBE_DENIED: u8 = 2u8
 
 @derive(Copy, Eq)
 pub struct Backlog {
@@ -14,6 +17,17 @@ pub struct Backlog {
 
 pub fn Backlog.new(frames: i64, bytes: i64) -> Backlog {
     Backlog { frames, bytes }
+}
+
+/// The send queue at its fullest: `unsent` waits in the kernel, `backlog` has not reached `send`.
+@derive(Copy, Eq)
+pub struct SendQueue {
+    pub unsent: u64,
+    pub backlog: i64,
+    pub inflight: u64,
+    pub retrans: u64,
+    pub rtt_us: u64,
+    pub cwnd: u64
 }
 
 pub struct OutMessage {
@@ -41,12 +55,14 @@ priv enum WriterItem {
     SendSet {
         messages: Vec<OutMessage>
         token: u64
+        cap_us: u64
         tracked_bytes: i64
         waited: bool
     }
     Pong {
         payload: std.bytes.Bytes
     }
+    Wake
     Close {
         reason: Option<str>
     }
@@ -87,8 +103,12 @@ priv struct ClientCore {
     rtt_bits: std.sync.Atomic<u64>
     backlog_frames: std.sync.Atomic<i64>
     backlog_bytes: std.sync.Atomic<i64>
+    written_bytes: std.sync.Atomic<u64>
+    queue_sample_us: std.sync.Atomic<u64>
+    queue_peak: std.sync.Mutex<Option<SendQueue>>
     sock: std.sync.Mutex<u64>
     writer_ch: std.sync.Channel<WriterItem>
+    urgent_ch: std.sync.Channel<WriterItem>
     session_ch: std.sync.Channel<SessionRoute>
     reader_ch: std.sync.Channel<ReaderCmd>
     /// 0 open, 1 closing with BYE, 2 closing now, 3 closed.
@@ -99,6 +119,12 @@ priv struct ClientCore {
     reason: std.sync.Mutex<Option<str>>
     done: std.sync.Atomic<u8>
     server_wake: std.sync.Atomic<u64>
+    input_fake: std.sync.Atomic<bool>
+    input_trace: std.sync.Atomic<bool>
+    input_enabled: std.sync.Atomic<bool>
+    input_trusted: std.sync.Atomic<bool>
+    trust_probe: std.sync.Atomic<u8>
+    input_telemetry: std.sync.Atomic<bool>
 }
 
 /// Opaque handle to one client connection; share with [[ClientLink.share]] and release every
@@ -106,8 +132,13 @@ priv struct ClientCore {
 pub struct ClientLink {
     priv core: std.sync.Shared<ClientCore>
     priv writer: std.sync.Sink<WriterItem>
+    priv urgent: std.sync.Sink<WriterItem>
     priv session: std.sync.Sink<SessionRoute>
     priv reader: std.sync.Sink<ReaderCmd>
+    priv input_state: std.sync.Shared<std.sync.Mutex<InputState>>
+    priv touch_log: std.sync.Shared<std.sync.Mutex<sidetab.telemetry.ActivityBucket>>
+    priv scroll_log: std.sync.Shared<std.sync.Mutex<sidetab.telemetry.ActivityBucket>>
+    priv fake_cursor: std.sync.Shared<std.sync.Mutex<Option<(f64, f64)>>>
 }
 
 /// Opens a connection around an accepted socket. Called by the server.
@@ -120,6 +151,8 @@ pub fn ClientLink.open(
 ) -> ClientLink {
     let writer_ch: std.sync.Channel<WriterItem> = std.sync.Channel.unbounded<WriterItem>()
     let writer = writer_ch.sink()
+    let urgent_ch: std.sync.Channel<WriterItem> = std.sync.Channel.unbounded<WriterItem>()
+    let urgent = urgent_ch.sink()
     let session_ch: std.sync.Channel<SessionRoute> = std.sync.Channel.unbounded<SessionRoute>()
     let session = session_ch.sink()
     let reader_ch: std.sync.Channel<ReaderCmd> = std.sync.Channel.unbounded<ReaderCmd>()
@@ -132,8 +165,12 @@ pub fn ClientLink.open(
         rtt_bits: std.sync.Atomic.new<u64>(0u64)
         backlog_frames: std.sync.Atomic.new<i64>(0i64)
         backlog_bytes: std.sync.Atomic.new<i64>(0i64)
+        written_bytes: std.sync.Atomic.new<u64>(0u64)
+        queue_sample_us: std.sync.Atomic.new<u64>(0u64)
+        queue_peak: std.sync.Mutex.new<Option<SendQueue>>(.None)
         sock: std.sync.Mutex.new<u64>(sock)
         writer_ch
+        urgent_ch
         session_ch
         reader_ch
         closing: std.sync.Atomic.new<u8>(0u8)
@@ -143,12 +180,23 @@ pub fn ClientLink.open(
         reason: std.sync.Mutex.new<Option<str>>(.None)
         done: std.sync.Atomic.new<u8>(0u8)
         server_wake: std.sync.Atomic.new<u64>(0u64)
+        input_fake: std.sync.Atomic.new<bool>(false)
+        input_trace: std.sync.Atomic.new<bool>(false)
+        input_enabled: std.sync.Atomic.new<bool>(false)
+        input_trusted: std.sync.Atomic.new<bool>(false)
+        trust_probe: std.sync.Atomic.new<u8>(PROBE_OS)
+        input_telemetry: std.sync.Atomic.new<bool>(false)
     }
     ClientLink {
         core: std.sync.Shared.new<ClientCore>(move core)
         writer
+        urgent
         session
         reader
+        input_state: std.sync.Shared.new_mutex<InputState>(InputState.new())
+        touch_log: std.sync.Shared.new_mutex<sidetab.telemetry.ActivityBucket>(sidetab.telemetry.ActivityBucket.new("touch", 100_000u64))
+        scroll_log: std.sync.Shared.new_mutex<sidetab.telemetry.ActivityBucket>(sidetab.telemetry.ActivityBucket.new("touch", 100_000u64))
+        fake_cursor: std.sync.Shared.new_mutex<Option<(f64, f64)>>(.None)
     }
 }
 
@@ -172,6 +220,115 @@ pub fn ClientLink.set_server_wake(c: ClientLink, wake: u64) {
     })
 }
 
+pub fn ClientLink.set_input_mode(c: ClientLink, fake: bool, trace: bool) {
+    std.sync.Shared.with<ClientCore, ()>(c.core, |core: ClientCore| -> () {
+        core.input_fake.store(fake, std.sync.Ordering.Release)
+        core.input_trace.store(trace, std.sync.Ordering.Release)
+    })
+}
+
+pub fn ClientLink.start_input(c: ClientLink, trusted: bool) {
+    std.sync.Shared.with<ClientCore, ()>(c.core, |core: ClientCore| -> () {
+        core.input_trusted.store(trusted, std.sync.Ordering.Release)
+        core.input_enabled.store(true, std.sync.Ordering.Release)
+    })
+}
+
+pub fn ClientLink.set_input_trusted(c: ClientLink, trusted: bool) {
+    std.sync.Shared.with<ClientCore, ()>(c.core, |core: ClientCore| -> () {
+        core.input_trusted.store(trusted, std.sync.Ordering.Release)
+    })
+}
+
+/// Test seam: replaces the OS answer the reader asks for while it has no input trust.
+pub fn ClientLink.set_trust_probe(c: ClientLink, granted: bool) {
+    std.sync.Shared.with<ClientCore, ()>(c.core, |core: ClientCore| -> () {
+        core.trust_probe.store(if granted { PROBE_GRANTED } else { PROBE_DENIED }, std.sync.Ordering.Release)
+    })
+}
+
+pub fn ClientLink.set_input_telemetry(c: ClientLink, active: bool) {
+    std.sync.Shared.with<ClientCore, ()>(c.core, |core: ClientCore| -> () {
+        core.input_telemetry.store(active, std.sync.Ordering.Release)
+    })
+}
+
+// A release is injected before the input lock is freed, so a new press cannot pass it.
+pub fn ClientLink.set_input_target(c: ClientLink, target: InputTarget) needs { Os } {
+    let fake: bool = ClientLink.is_input_fake(c)
+    std.sync.Shared.with_mutex<InputState, ()>(c.input_state, |mut state: InputState| -> () {
+        let actions: Vec<InputAction> = Vec.with_capacity<InputAction>(2u64)
+        state.set_target(target, mut actions)
+        apply_link_actions(c.fake_cursor, fake, actions)
+    })
+}
+
+pub fn ClientLink.stop_input(c: ClientLink) needs { Os } {
+    let fake: bool = ClientLink.is_input_fake(c)
+    std.sync.Shared.with_mutex<InputState, ()>(c.input_state, |mut state: InputState| -> () {
+        let actions: Vec<InputAction> = Vec.with_capacity<InputAction>(2u64)
+        state.stop(mut actions)
+        apply_link_actions(c.fake_cursor, fake, actions)
+    })
+    std.sync.Shared.with<ClientCore, ()>(c.core, |core: ClientCore| -> () {
+        core.input_enabled.store(false, std.sync.Ordering.Release)
+    })
+}
+
+priv fn apply_link_actions(
+    fake_cursor: std.sync.Shared<std.sync.Mutex<Option<(f64, f64)>>>,
+    fake: bool,
+    actions: Vec<InputAction>,
+) needs { Os } {
+    for action in actions {
+        if fake {
+            apply_fake_cursor(fake_cursor, action)
+        } else {
+            apply_input_action(action)
+        }
+    }
+}
+
+pub fn ClientLink.is_input_fake(c: ClientLink) -> bool {
+    std.sync.Shared.with<ClientCore, bool>(c.core, |core: ClientCore| -> bool {
+        core.input_fake.load(std.sync.Ordering.Acquire)
+    })
+}
+
+pub fn ClientLink.set_fake_cursor(c: ClientLink, x: f64, y: f64) {
+    store_fake_cursor(c.fake_cursor, x, y)
+}
+
+pub fn ClientLink.fake_cursor_position(c: ClientLink) -> Option<(f64, f64)> {
+    read_fake_cursor(c.fake_cursor)
+}
+
+priv fn store_fake_cursor(cursor: std.sync.Shared<std.sync.Mutex<Option<(f64, f64)>>>, x: f64, y: f64) {
+    std.sync.Shared.with_mutex<Option<(f64, f64)>, ()>(cursor, |mut slot: Option<(f64, f64)>| -> () {
+        slot = .Some((x, y))
+    })
+}
+
+priv fn read_fake_cursor(cursor: std.sync.Shared<std.sync.Mutex<Option<(f64, f64)>>>) -> Option<(f64, f64)> {
+    std.sync.Shared.with_mutex<Option<(f64, f64)>, Option<(f64, f64)>>(cursor, |mut slot: Option<(f64, f64)>| -> Option<(f64, f64)> {
+        match slot {
+            .Some(value) => .Some(value),
+            .None => .None,
+        }
+    })
+}
+
+priv fn apply_fake_cursor(cursor: std.sync.Shared<std.sync.Mutex<Option<(f64, f64)>>>, action: InputAction) {
+    match action {
+        .Mouse { x, y, .. } => store_fake_cursor(cursor, x, y),
+        .ReleasePointer { at: point } => match point {
+            .Some(p) => store_fake_cursor(cursor, p.0, p.1),
+            .None => {}
+        },
+        .Scroll { .. } => {}
+    }
+}
+
 pub fn ClientLink.latest_rtt_ms(c: ClientLink) -> f64 {
     std.sync.Shared.with<ClientCore, f64>(c.core, |core: ClientCore| -> f64 {
         std.f64.from_bits(core.rtt_bits.load(std.sync.Ordering.Acquire))
@@ -187,20 +344,59 @@ pub fn ClientLink.backlog(c: ClientLink) -> Backlog {
     })
 }
 
+pub fn ClientLink.note_send_queue(c: ClientLink, sample: SendQueue) {
+    std.sync.Shared.with<ClientCore, ()>(c.core, |core: ClientCore| -> () {
+        keep_peak(core, sample)
+    })
+}
+
+/// The fullest send queue since the last call.
+pub fn ClientLink.take_send_queue(c: ClientLink) -> Option<SendQueue> {
+    std.sync.Shared.with<ClientCore, Option<SendQueue>>(c.core, |core: ClientCore| -> Option<SendQueue> {
+        core.queue_peak.with(|mut peak: Option<SendQueue>| -> Option<SendQueue> {
+            let taken: Option<SendQueue> = peak
+            peak = .None
+            taken
+        })
+    })
+}
+
 pub fn ClientLink.send(c: ClientLink, kind: u8, move payload: std.bytes.Bytes) {
     let open: bool = std.sync.Shared.with<ClientCore, bool>(c.core, |core: ClientCore| -> bool {
         core.closing.load(std.sync.Ordering.Acquire) == 0u8
     })
     if !open { return }
     let tracked: i64 = payload.len().to_i64() + 21i64
-    let waited: bool = backlog_add(c.core, tracked, 0i64)
-    let _ = waited
+    let _ = backlog_add(c.core, tracked, 0i64)
     if !enqueue_writer(c, WriterItem.Send { kind, payload: move payload }) {
         let _ = backlog_sub(c.core, tracked, 0i64)
     }
 }
 
-pub fn ClientLink.send_set(c: ClientLink, move messages: Vec<OutMessage>, token: u64) {
+pub fn ClientLink.send_urgent(c: ClientLink, kind: u8, move payload: std.bytes.Bytes) {
+    let open: bool = std.sync.Shared.with<ClientCore, bool>(c.core, |core: ClientCore| -> bool {
+        core.closing.load(std.sync.Ordering.Acquire) == 0u8
+    })
+    if !open { return }
+    let tracked: i64 = payload.len().to_i64() + 21i64
+    let _ = backlog_add(c.core, tracked, 0i64)
+    let item = WriterItem.Send { kind, payload: move payload }
+    match c.urgent.try_send(move item) {
+        .Ok(_) => {
+            let _ = enqueue_writer(c, WriterItem.Wake)
+        },
+        .Err(.Closed { item: rejected }) => {
+            drop_writer_item(move rejected)
+            let _ = backlog_sub(c.core, tracked, 0i64)
+        },
+        .Err(.Full { item: rejected }) => {
+            drop_writer_item(move rejected)
+            let _ = backlog_sub(c.core, tracked, 0i64)
+        },
+    }
+}
+
+pub fn ClientLink.send_set(c: ClientLink, move messages: Vec<OutMessage>, token: u64, cap_us: u64) {
     if messages.len() == 0u64 { return }
     let open: bool = std.sync.Shared.with<ClientCore, bool>(c.core, |core: ClientCore| -> bool {
         core.closing.load(std.sync.Ordering.Acquire) == 0u8
@@ -211,6 +407,7 @@ pub fn ClientLink.send_set(c: ClientLink, move messages: Vec<OutMessage>, token:
     if !enqueue_writer(c, WriterItem.SendSet {
         messages: move messages
         token
+        cap_us
         tracked_bytes: total
         waited
     }) {
@@ -291,8 +488,13 @@ pub fn ClientLink.share(c: ClientLink) -> ClientLink {
     ClientLink {
         core: std.sync.Shared.share<ClientCore>(c.core)
         writer: std.sync.Sink.share<WriterItem>(c.writer)
+        urgent: std.sync.Sink.share<WriterItem>(c.urgent)
         session: std.sync.Sink.share<SessionRoute>(c.session)
         reader: std.sync.Sink.share<ReaderCmd>(c.reader)
+        input_state: std.sync.Shared.share<std.sync.Mutex<InputState>>(c.input_state)
+        touch_log: std.sync.Shared.share<std.sync.Mutex<sidetab.telemetry.ActivityBucket>>(c.touch_log)
+        scroll_log: std.sync.Shared.share<std.sync.Mutex<sidetab.telemetry.ActivityBucket>>(c.scroll_log)
+        fake_cursor: std.sync.Shared.share<std.sync.Mutex<Option<(f64, f64)>>>(c.fake_cursor)
     }
 }
 
@@ -305,13 +507,22 @@ pub fn ClientLink.dispose(move c: ClientLink) needs { Os } {
 }
 
 pub fn ClientLink.release(move c: ClientLink) {
-    let ClientLink { core, writer, session, reader } = move c
+    let ClientLink { core, writer, urgent, session, reader, input_state, touch_log, scroll_log, fake_cursor } = move c
     std.sync.Shared.release_with<ClientCore>(move core, |move core: ClientCore| -> () {
         core_destroy(move core)
     })
     std.sync.Sink.release<WriterItem>(move writer)
+    std.sync.Sink.release<WriterItem>(move urgent)
     std.sync.Sink.release<SessionRoute>(move session)
     std.sync.Sink.release<ReaderCmd>(move reader)
+    std.sync.Shared.release_mutex<InputState>(move input_state)
+    std.sync.Shared.release_mutex_with<sidetab.telemetry.ActivityBucket>(move touch_log, |move bucket: sidetab.telemetry.ActivityBucket| -> () {
+        let _ = bucket
+    })
+    std.sync.Shared.release_mutex_with<sidetab.telemetry.ActivityBucket>(move scroll_log, |move bucket: sidetab.telemetry.ActivityBucket| -> () {
+        let _ = bucket
+    })
+    std.sync.Shared.release_mutex<Option<(f64, f64)>>(move fake_cursor)
 }
 
 /// Internal: enforces the BYE close delay and the one-second hard limit, and reports when the
@@ -449,6 +660,7 @@ priv fn drop_writer_item(move item: WriterItem) {
         .Send { kind: _, payload } => { let _ = payload },
         .SendSet { messages, .. } => { let _ = messages },
         .Pong { payload } => { let _ = payload },
+        .Wake => (),
         .Close { reason: _ } => (),
     }
 }
@@ -502,8 +714,12 @@ priv fn core_destroy(move core: ClientCore) {
         rtt_bits: _
         backlog_frames: _
         backlog_bytes: _
+        written_bytes: _
+        queue_sample_us: _
+        queue_peak
         sock
         writer_ch
+        urgent_ch
         session_ch
         reader_ch
         closing: _
@@ -513,10 +729,20 @@ priv fn core_destroy(move core: ClientCore) {
         reason
         done: _
         server_wake: _
+        input_fake: _
+        input_trace: _
+        input_enabled: _
+        input_trusted: _
+        trust_probe: _
+        input_telemetry: _
     } = move core
     let _ = std.sync.Mutex.into_inner<u64>(move sock)
     let _ = std.sync.Mutex.into_inner<Option<str>>(move reason)
+    let _ = std.sync.Mutex.into_inner<Option<SendQueue>>(move queue_peak)
     std.sync.Channel.close_drain<WriterItem>(move writer_ch, |move item: WriterItem| -> () {
+        drop_writer_item(move item)
+    })
+    std.sync.Channel.close_drain<WriterItem>(move urgent_ch, |move item: WriterItem| -> () {
         drop_writer_item(move item)
     })
     std.sync.Channel.close_drain<SessionRoute>(move session_ch, |move route: SessionRoute| -> () {
@@ -567,7 +793,56 @@ priv fn close_socket(core: ClientCore) needs { Os } {
 priv fn send_raw(core: ClientCore, data: [u8]) -> bool needs { Os } {
     let h: u64 = socket_handle(core)
     if h == 0u64 { return false }
-    Os.tcp_send(h, data) == 1i32
+    let sent: bool = Os.tcp_send(h, data) == 1i32
+    if sent { let _ = core.written_bytes.fetch_add(data.len(), std.sync.Ordering.AcqRel) }
+    sent
+}
+
+/// Windows only: `send` returns while data still waits in the kernel, which the backlog does not
+/// count. Samples both sides of that, a few times per second.
+priv fn sample_send_queue(core: ClientCore) needs { Os } {
+    let now_us: u64 = Os.now_us()
+    if now_us - core.queue_sample_us.load(std.sync.Ordering.Acquire) < 250_000u64 { return }
+    core.queue_sample_us.store(now_us, std.sync.Ordering.Release)
+    let h: u64 = socket_handle(core)
+    if h == 0u64 { return }
+    let stats: Vec<u64> = Vec.filled(5u64, 0u64)
+    let view: [u64] = stats.slice_mut(0u64, 5u64)
+    if Os.tcp_stats(h, mut view) != 1i32 { return }
+    let written: u64 = core.written_bytes.load(std.sync.Ordering.Acquire)
+    let left: u64 = stats[0u64].saturating_sub(stats[1u64])
+    keep_peak(core, SendQueue {
+        unsent: written.saturating_sub(left)
+        backlog: core.backlog_bytes.load(std.sync.Ordering.Acquire)
+        inflight: stats[2u64]
+        retrans: stats[1u64]
+        rtt_us: stats[3u64]
+        cwnd: stats[4u64]
+    })
+}
+
+priv fn keep_peak(core: ClientCore, sample: SendQueue) {
+    core.queue_peak.with(|mut peak: Option<SendQueue>| -> () {
+        match peak {
+            .Some(old) => {
+                if sample.unsent >= old.unsent {
+                    peak = .Some(sample)
+                } else {
+                    // Retransmits are a running total, so the newest value counts.
+                    let kept: SendQueue = SendQueue {
+                        unsent: old.unsent
+                        backlog: old.backlog
+                        inflight: old.inflight
+                        retrans: sample.retrans
+                        rtt_us: old.rtt_us
+                        cwnd: old.cwnd
+                    }
+                    peak = .Some(kept)
+                }
+            },
+            .None => peak = .Some(sample),
+        }
+    })
 }
 
 priv fn wake_reader_stop(core: ClientCore) {
@@ -653,15 +928,175 @@ priv fn recv_exact(sock: u64, mut buf: std.bytes.Bytes, count: u64, deadline_us:
     ReadOutcome.Ok
 }
 
+priv fn apply_reader_action(
+    fake: bool,
+    trace: bool,
+    to: Sender<EngineMail>,
+    fake_cursor: std.sync.Shared<std.sync.Mutex<Option<(f64, f64)>>>,
+    action: InputAction,
+    received_us: u64,
+) needs { Os } {
+    let applied_us: u64 = Os.now_us()
+    if fake {
+        apply_fake_cursor(fake_cursor, action)
+    } else {
+        apply_input_action(action)
+    }
+    let done_us: u64 = Os.now_us()
+    if trace {
+        let line: str = input_trace_line(action, received_us, applied_us, done_us)
+        let _ = send_engine(to, EngineMail.InputTrace { line })
+    }
+}
+
+priv fn log_reader_telemetry(
+    to: Sender<EngineMail>,
+    touch_log: std.sync.Shared<std.sync.Mutex<sidetab.telemetry.ActivityBucket>>,
+    scroll_log: std.sync.Shared<std.sync.Mutex<sidetab.telemetry.ActivityBucket>>,
+    kind: u8,
+    payload: [u8],
+) needs { Os } {
+    let now_us: u64 = Os.now_us()
+    if kind == sidetab.wire.POINTER {
+        let pointer = match sidetab.wire.parse_pointer(payload) {
+            .Some(value) => value,
+            .None => return,
+        }
+        if pointer.phase == 1u8 {
+            let line_opt: Option<str> = std.sync.Shared.with_mutex<sidetab.telemetry.ActivityBucket, Option<str>>(
+                touch_log,
+                |mut bucket: sidetab.telemetry.ActivityBucket| -> Option<str> {
+                    bucket.hit(now_us, true, pointer.x, pointer.y, "move")
+                },
+            )
+            match line_opt {
+                .Some(line) => { let _ = send_engine(to, EngineMail.InputTrace { line }) },
+                .None => {}
+            }
+        } else {
+            let name: str = if pointer.phase == 0u8 { "down" } else if pointer.phase == 2u8 { "up" } else { "p${pointer.phase.to_u64()}" }
+            let line: str = "{\"t\":\"touch\",\"tsUs\":${now_us},\"ph\":\"${name}\",\"n\":1,\"x\":${fmt_f32_short(pointer.x)},\"y\":${fmt_f32_short(pointer.y)}}"
+            let _ = send_engine(to, EngineMail.InputTrace { line })
+        }
+        return
+    }
+    if kind == sidetab.wire.SCROLL {
+        let scroll = match sidetab.wire.parse_scroll(payload) {
+            .Some(value) => value,
+            .None => return,
+        }
+        let line_opt: Option<str> = std.sync.Shared.with_mutex<sidetab.telemetry.ActivityBucket, Option<str>>(
+            scroll_log,
+            |mut bucket: sidetab.telemetry.ActivityBucket| -> Option<str> {
+                bucket.hit(now_us, true, scroll.dx, scroll.dy, "scroll")
+            },
+        )
+        match line_opt {
+            .Some(line) => { let _ = send_engine(to, EngineMail.InputTrace { line }) },
+            .None => {}
+        }
+        return
+    }
+    if kind == sidetab.wire.RIGHT_CLICK {
+        let click = match sidetab.wire.parse_right_click(payload) {
+            .Some(value) => value,
+            .None => return,
+        }
+        let line: str = "{\"t\":\"touch\",\"tsUs\":${now_us},\"ph\":\"right\",\"n\":1,\"x\":${fmt_f32_short(click.x)},\"y\":${fmt_f32_short(click.y)}}"
+        let _ = send_engine(to, EngineMail.InputTrace { line })
+    }
+}
+
+// A grant takes effect on the first event after it, not at the next periodic check.
+priv fn reader_input_trusted(core: ClientCore, fake: bool) -> bool needs { Os } {
+    if core.input_trusted.load(std.sync.Ordering.Acquire) { return true }
+    let probe: u8 = core.trust_probe.load(std.sync.Ordering.Acquire)
+    let granted: bool = if probe == PROBE_OS {
+        !fake && (Os.permissions(0u32) & CAN_INPUT) != 0u32
+    } else {
+        probe == PROBE_GRANTED
+    }
+    if granted { core.input_trusted.store(true, std.sync.Ordering.Release) }
+    granted
+}
+
+priv fn handle_reader_input(
+    core: ClientCore,
+    to: Sender<EngineMail>,
+    input_state: std.sync.Shared<std.sync.Mutex<InputState>>,
+    touch_log: std.sync.Shared<std.sync.Mutex<sidetab.telemetry.ActivityBucket>>,
+    scroll_log: std.sync.Shared<std.sync.Mutex<sidetab.telemetry.ActivityBucket>>,
+    fake_cursor: std.sync.Shared<std.sync.Mutex<Option<(f64, f64)>>>,
+    kind: u8,
+    payload: [u8],
+    received_us: u64,
+) needs { Os } {
+    let fake: bool = core.input_fake.load(std.sync.Ordering.Acquire)
+    let trusted: bool = reader_input_trusted(core, fake)
+    let trace: bool = core.input_trace.load(std.sync.Ordering.Acquire)
+    let telemetry: bool = core.input_telemetry.load(std.sync.Ordering.Acquire)
+    let cursor: Option<(f64, f64)> = if kind == sidetab.wire.SCROLL {
+        if fake {
+            read_fake_cursor(fake_cursor)
+        } else {
+            let gx: f64 = 0.0f64
+            let gy: f64 = 0.0f64
+            if Os.cursor_position(mut gx, mut gy) == 1i32 { .Some((gx, gy)) } else { .None }
+        }
+    } else {
+        .None
+    }
+    let nudge: Option<Option<(f64, f64)>> = std.sync.Shared.with_mutex<InputState, Option<Option<(f64, f64)>>>(
+        input_state,
+        |mut state: InputState| -> Option<Option<(f64, f64)>> {
+            let out: Vec<InputAction> = Vec.with_capacity<InputAction>(2u64)
+            let _ = state.handle(kind, payload, trusted, cursor, mut out)
+            let should_nudge: bool = state.should_nudge(kind, payload)
+            let focus: Option<(f64, f64)> = state.last_injected
+            for action in out {
+                apply_reader_action(fake, trace, to, fake_cursor, action, received_us)
+            }
+            if should_nudge { .Some(focus) } else { .None }
+        },
+    )
+    match nudge {
+        .Some(point) => send_session(core, SessionMail.NudgeCursor { point }),
+        .None => {}
+    }
+    if telemetry {
+        log_reader_telemetry(to, touch_log, scroll_log, kind, payload)
+    }
+}
+
 priv fn reader_loop(link: ClientLink, to: Sender<EngineMail>) needs { Os } {
     Os.thread_role(THREAD_ROLE_STREAM)
     defer Os.thread_role(THREAD_ROLE_NORMAL)
+    let input_state = std.sync.Shared.share<std.sync.Mutex<InputState>>(link.input_state)
+    let touch_log = std.sync.Shared.share<std.sync.Mutex<sidetab.telemetry.ActivityBucket>>(link.touch_log)
+    let scroll_log = std.sync.Shared.share<std.sync.Mutex<sidetab.telemetry.ActivityBucket>>(link.scroll_log)
+    let fake_cursor = std.sync.Shared.share<std.sync.Mutex<Option<(f64, f64)>>>(link.fake_cursor)
     std.sync.Shared.with<ClientCore, ()>(link.core, |core: ClientCore| -> () {
-        reader_run(core, to)
+        reader_run(core, to, input_state, touch_log, scroll_log, fake_cursor)
     })
+    std.sync.Shared.release_mutex<InputState>(move input_state)
+    std.sync.Shared.release_mutex_with<sidetab.telemetry.ActivityBucket>(move touch_log, |move bucket: sidetab.telemetry.ActivityBucket| -> () {
+        let _ = bucket
+    })
+    std.sync.Shared.release_mutex_with<sidetab.telemetry.ActivityBucket>(move scroll_log, |move bucket: sidetab.telemetry.ActivityBucket| -> () {
+        let _ = bucket
+    })
+    std.sync.Shared.release_mutex<Option<(f64, f64)>>(move fake_cursor)
+    ClientLink.stop_input(link)
 }
 
-priv fn reader_run(core: ClientCore, to: Sender<EngineMail>) needs { Os } {
+priv fn reader_run(
+    core: ClientCore,
+    to: Sender<EngineMail>,
+    input_state: std.sync.Shared<std.sync.Mutex<InputState>>,
+    touch_log: std.sync.Shared<std.sync.Mutex<sidetab.telemetry.ActivityBucket>>,
+    scroll_log: std.sync.Shared<std.sync.Mutex<sidetab.telemetry.ActivityBucket>>,
+    fake_cursor: std.sync.Shared<std.sync.Mutex<Option<(f64, f64)>>>,
+) needs { Os } {
     let sock: u64 = socket_handle(core)
     if sock == 0u64 { return }
     let header: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64)
@@ -728,6 +1163,7 @@ priv fn reader_run(core: ClientCore, to: Sender<EngineMail>) needs { Os } {
             return
         }
         let body_status: ReadOutcome = recv_exact(sock, mut body, wire_len, 0u64)
+        let received_us: u64 = Os.now_us()
         if body_status is .Closed {
             Os.cipher_free(recv_cipher)
             notify_closed(core, "connection closed")
@@ -777,6 +1213,10 @@ priv fn reader_run(core: ClientCore, to: Sender<EngineMail>) needs { Os } {
                     pts_us: ack.pts_micros, stats: ack.stats, received_us: Os.now_us(),
                 })
             }
+        } else if (msg_kind == sidetab.wire.POINTER || msg_kind == sidetab.wire.SCROLL || msg_kind == sidetab.wire.RIGHT_CLICK)
+            && core.input_enabled.load(std.sync.Ordering.Acquire)
+        {
+            handle_reader_input(core, to, input_state, touch_log, scroll_log, fake_cursor, msg_kind, data, received_us)
         } else {
             let copy: Vec<u8> = std.slice.to_vec(data)
             let _ = send_engine(to, EngineMail.ClientMessage { client: core.id, kind: msg_kind, payload: copy })
@@ -902,17 +1342,29 @@ priv fn writer_loop(link: ClientLink) needs { Os, std.tasks.Tasks } {
     ClientLink.release(move own)
 }
 
+priv fn next_writer_item(core: ClientCore) -> Option<WriterItem> {
+    match core.urgent_ch.try_recv() {
+        .Ok(item) => return .Some(item),
+        .Err(_) => {}
+    }
+    try {
+        .Some(core.writer_ch.recv()?)
+    } catch {
+        std.sync.ChannelClosed {} => .None,
+    }
+}
+
 priv fn writer_run(core: ClientCore) needs { Os, std.tasks.Tasks } {
     let send_cipher: u64 = 0u64
     let counter: sidetab.pairing.FrameCounter = sidetab.pairing.FrameCounter.new()
     let enc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 * 1024u64)
     loop {
-        let item: WriterItem = try {
-            core.writer_ch.recv()?
-        } catch {
-            std.sync.ChannelClosed {} => break,
+        let item: WriterItem = match next_writer_item(core) {
+            .Some(value) => move value,
+            .None => break,
         }
         match move item {
+            .Wake => {},
             .CompleteHandshake { host_hello, keys, host_confirm } => {
                 let hello_bytes: i64 = host_hello.len().to_i64() + 5i64
                 let confirm_bytes: i64 = host_confirm.len().to_i64() + 21i64
@@ -969,8 +1421,9 @@ priv fn writer_run(core: ClientCore) needs { Os, std.tasks.Tasks } {
                     fail_send(core, if sealed { "send failed" } else { "encryption failed" })
                     break
                 }
+                if std.os.windows() { sample_send_queue(core) }
             },
-            .SendSet { messages, token, tracked_bytes, waited } => {
+            .SendSet { messages, token, cap_us, tracked_bytes, waited } => {
                 if core.closing.load(std.sync.Ordering.Acquire) == 2u8 || send_cipher == 0u64 {
                     sub_backlog(core, tracked_bytes, 1i64)
                     continue
@@ -987,11 +1440,13 @@ priv fn writer_run(core: ClientCore) needs { Os, std.tasks.Tasks } {
                 let done_us: i64 = Os.now_us().to_i64()
                 send_session(core, SessionMail.SendDone {
                     token
+                    cap_us
                     bytes: tracked_bytes
                     start_us
                     done_us
                     waited
                 })
+                if std.os.windows() { sample_send_queue(core) }
             },
             .Pong { payload } => {
                 let tracked: i64 = payload.len().to_i64() + 21i64

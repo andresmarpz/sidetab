@@ -900,6 +900,9 @@ class PairingDialog(context: Context, private val onDecision: (Boolean) -> Unit)
  */
 class SwitchOverlay(context: Context) : FrameLayout(context) {
 
+    /** Called when the overlay has fully left the screen. */
+    var onHidden: (() -> Unit)? = null
+
     private val ui = Handler(Looper.getMainLooper())
     private val scrim = View(context).apply { setBackgroundColor(0x99000000.toInt()) }
     private val card = LinearLayout(context).apply {
@@ -987,12 +990,14 @@ class SwitchOverlay(context: Context) : FrameLayout(context) {
         scrim.alpha = 1f
         cardHidden = false
         pictureShown = false
+        onHidden?.invoke()
     }
 
     private fun hideIfDone() {
         if (pictureShown && cardHidden) {
             visibility = View.GONE
             alpha = 1f
+            onHidden?.invoke()
         }
     }
 }

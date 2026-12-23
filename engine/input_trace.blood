@@ -1,0 +1,41 @@
+/// One-JSON-line input trace for latency measurement (`SIDETAB_INPUT_TRACE=1`).
+namespace engine;
+
+pub fn fmt_f32_short(x: f32) -> str {
+    let s: str = ""
+    std.text.push_f32_shortest(mut s, x)
+    s
+}
+
+pub fn input_trace_line(action: InputAction, received_us: u64, applied_us: u64, done_us: u64) -> str {
+    let out: str = "{\"t\":\"in\",\"rx\":${received_us},\"ap\":${applied_us},\"done\":${done_us}"
+    match action {
+        .Mouse { action: mouse_action, x, y } => {
+            std.text.push(mut out, ",\"a\":\"mouse\",\"m\":${mouse_action.to_u64()},\"x\":")
+            std.text.push_f64_shortest(mut out, x)
+            std.text.push(mut out, ",\"y\":")
+            std.text.push_f64_shortest(mut out, y)
+        },
+        .ReleasePointer { at: point } => {
+            std.text.push(mut out, ",\"a\":\"release\"")
+            match point {
+                .Some(p) => {
+                    std.text.push(mut out, ",\"x\":")
+                    std.text.push_f64_shortest(mut out, p.0)
+                    std.text.push(mut out, ",\"y\":")
+                    std.text.push_f64_shortest(mut out, p.1)
+                },
+                .None => {}
+            }
+        },
+        .Scroll { dx, dy, at_point, x, y } => {
+            let at: u64 = if at_point { 1u64 } else { 0u64 }
+            std.text.push(mut out, ",\"a\":\"scroll\",\"dx\":${dx},\"dy\":${dy},\"at\":${at},\"x\":")
+            std.text.push_f64_shortest(mut out, x)
+            std.text.push(mut out, ",\"y\":")
+            std.text.push_f64_shortest(mut out, y)
+        },
+    }
+    std.text.push(mut out, "}")
+    out
+}

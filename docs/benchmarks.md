@@ -417,38 +417,44 @@ the tablet path; lower is better, all values in ms.
 Five interleaved rounds per condition (layer/view order alternated), 1 s per round, scripted
 cursor positions at 60/120/240 Hz, idle (`SIDETAB_FAKE_STATIC=1`) and full-motion video
 (`SIDETAB_FAKE_FULL_MOTION=1`, `--no-regions --no-dynamic-resolution`). Table cells are
-p50 / p95 / p99 / max over all samples in the five rounds.
+p50 / p95 / p99 / max of sample -> apply over all samples in the five rounds; CPU is median
+per-round tablet app CPU from `/proc/<pid>/stat` over the measurement window.
 
-- **View** is the old cursor View. `sample -> SF present` is the activity window present fence
-  from `dumpsys SurfaceFlinger --latency` (includes scan-out).
-- **Layer** is a SurfaceControl layer positioned directly from the reader thread. Position-only
-  transactions do not create buffer frames, so SF latency has no row; `sample -> SF commit` is
-  the SurfaceFlinger transaction commit time from `addTransactionCommittedListener`. Scan-out
-  comes at the next refresh (up to 8.3 ms at 120 Hz) and is not included below.
-- **CPU** is median per-round tablet app CPU from `/proc/<pid>/stat` over the measurement window.
-  Host engine CPU was 0.9-1.5% idle and 10.5-10.8% during video.
+- **View** is the old cursor View; **Layer** is a SurfaceControl layer positioned directly from
+  the reader thread.
+- **SF present time is not claimed for the layer.** `SurfaceControl.Transaction` completed
+  callback with `TransactionStats.getPresentFence()` (API 35+) was tried on the Android 16
+  tablet; for position-only transactions the present fence is invalid (`latch=-1`,
+  `SyncFence.isValid=false`) because no buffer frame is latched. The View present fence comes
+  from `dumpsys SurfaceFlinger --latency`, so the two are not like-for-like and no scan-out
+  number is compared here. The earlier 29.8 -> 4.4 ms claim compared View present fence to a
+  layer transaction commit time and is withdrawn.
+- Host engine CPU was 0.9-1.5% idle and 10.5-10.8% during video.
 
-| Load | Rate | Path | sample -> apply p50 / p95 / p99 / max | sample -> SF p50 / p95 / p99 / max | App CPU |
-|---|---|---|---|---|---|
-| idle | 60 Hz | View | 1.46 / 2.78 / 9.55 / 12.48 | 27.87 / 33.93 / 37.74 / 41.01 | 25.4% |
-| idle | 60 Hz | Layer | 1.11 / 1.80 / 4.35 / 8.80 | 6.62 / 8.28 / 9.66 / 15.64 | 20.4% |
-| idle | 120 Hz | View | 1.89 / 8.92 / 10.01 / 12.38 | 29.83 / 32.16 / 39.87 / 41.91 | 41.9% |
-| idle | 120 Hz | Layer | 1.09 / 1.73 / 4.80 / 10.73 | 4.42 / 10.66 / 11.56 / 19.15 | 30.3% |
-| idle | 240 Hz | View | 2.77 / 5.84 / 10.81 / 14.53 | 32.90 / 37.07 / 46.32 / 50.51 | 46.1% |
-| idle | 240 Hz | Layer | 0.89 / 1.53 / 6.34 / 9.81 | 6.20 / 10.14 / 11.83 / 19.33 | 38.6% |
-| motion | 60 Hz | View | 1.31 / 5.65 / 9.14 / 11.90 | 28.54 / 31.87 / 37.31 / 41.97 | 42.0% |
-| motion | 60 Hz | Layer | 1.02 / 1.74 / 5.08 / 12.42 | 9.14 / 10.10 / 11.25 / 18.61 | 34.6% |
-| motion | 120 Hz | View | 5.02 / 7.70 / 9.84 / 12.82 | 29.18 / 36.37 / 38.56 / 45.96 | 58.1% |
-| motion | 120 Hz | Layer | 0.98 / 1.78 / 4.37 / 11.42 | 8.00 / 10.76 / 11.43 / 18.14 | 46.1% |
-| motion | 240 Hz | View | 3.38 / 8.93 / 13.46 / 25.10 | 28.83 / 43.71 / 47.50 / 54.83 | 63.9% |
-| motion | 240 Hz | Layer | 0.96 / 2.39 / 7.08 / 12.91 | 6.74 / 10.43 / 13.68 / 19.23 | 61.5% |
+| Load | Rate | Path | sample -> apply p50 / p95 / p99 / max | App CPU |
+|---|---|---|---|---|
+| idle | 60 Hz | View | 1.46 / 2.78 / 9.55 / 12.48 | 25.4% |
+| idle | 60 Hz | Layer | 1.11 / 1.80 / 4.35 / 8.80 | 20.4% |
+| idle | 120 Hz | View | 1.89 / 8.92 / 10.01 / 12.38 | 41.9% |
+| idle | 120 Hz | Layer | 1.09 / 1.73 / 4.80 / 10.73 | 30.3% |
+| idle | 240 Hz | View | 2.77 / 5.84 / 10.81 / 14.53 | 46.1% |
+| idle | 240 Hz | Layer | 0.89 / 1.53 / 6.34 / 9.81 | 38.6% |
+| motion | 60 Hz | View | 1.31 / 5.65 / 9.14 / 11.90 | 42.0% |
+| motion | 60 Hz | Layer | 1.02 / 1.74 / 5.08 / 12.42 | 34.6% |
+| motion | 120 Hz | View | 5.02 / 7.70 / 9.84 / 12.82 | 58.1% |
+| motion | 120 Hz | Layer | 0.98 / 1.78 / 4.37 / 11.42 | 46.1% |
+| motion | 240 Hz | View | 3.38 / 8.93 / 13.46 / 25.10 | 63.9% |
+| motion | 240 Hz | Layer | 0.96 / 2.39 / 7.08 / 12.91 | 61.5% |
 
 Notes: at 240 Hz the View path coalesced cursor updates on the main thread (about 60% as
 many applied samples as the layer even with a longer polling window); the layer applied every
 sample. The View `sample -> apply` distribution is bimodal (main-thread scheduling); the layer
 stays near 1 ms. Sample-count windows differ slightly because View polling runs `dumpsys` over
 adb inside the short round. Optional layer prediction stays off by default and was not measured.
-The View fallback remains for Android < 12 and layer failures.
+The View fallback remains for Android < 12 and layer failures. The tablet's touch trace
+(`SidetabTouch`) was missing in the first swipe run because the socket write ran on the UI
+thread and threw `NetworkOnMainThreadException`; it is now sent by the dedicated input sender
+thread (see the touch entry below).
 
 ### Engine input path (local fake client)
 
@@ -474,7 +480,32 @@ signal.
 
 ### Touch input (tablet)
 
-The tablet touch trace (`SidetabTouch`) was not present in the first injected-swipe run:
-host input trace recorded 516 pointer actions with 15 clock-sync samples, but zero tablet log
-lines, so no event -> send numbers are claimed yet. The local input table above covers the
-engine half; tablet-side touch latency remains open.
+The first tablet swipe run disconnected on touch: the input path wrote to the socket on the UI
+thread and Android raised `NetworkOnMainThreadException`. Input now goes through a dedicated
+sender thread (`InputQueue`, urgent-display priority, condition wake-up, no per-sample
+allocation) so the UI thread never touches the socket. `tools/device_touch_test.py` ran 10 idle
+and 10 full-motion rounds on the TCL TAB A1 Plus with the signed release APK and the fake-source
+engine (each round: swipe, five fast taps, long press, two-finger scroll, and a swipe while the
+engine is SIGSTOPped for 3 s in idle): all 20 rounds passed with one connection and zero
+disconnects, no `NetworkOnMainThreadException`/`FATAL`, every host down matched by an up with no
+held button, host positions within 1 px of the tablet's written positions, matching action
+counts, and a complete down/up sequence delivered after `SIGCONT`. A separate `InputQueueTest`
+covers move merge, control order, scroll sums and ring growth.
+
+Tablet touch latency, old app vs new app, interleaved (old/new alternating), two runs per load,
+6 swipes per run, 516 matched pointer samples per run (1,032 per app and load), both locks held.
+`event` is the touch sample event time, `write` the tablet socket write end, `rx` the host engine
+socket read, `recorder` the host OS/recorder call (all ms):
+
+| Load | App | event -> socket write p50 / p95 | write -> engine rx p50 / p95 | event -> recorder p50 / p95 / p99 | App CPU |
+|---|---|---|---|---|---|
+| idle | old | 2.056 / 2.626 | 1.012 / 1.263 | 3.080 / 3.761 / 4.725 | 41.2% |
+| idle | new | 2.062 / 2.624 | 0.960 / 1.186 | 3.012 / 3.648 / 4.622 | 27.7% |
+| motion | old | 2.195 / 3.170 | 0.913 / 1.453 | 3.113 / 4.234 / 5.274 | 59.8% |
+| motion | new | 2.172 / 3.226 | 0.977 / 1.322 | 3.159 / 4.352 / 6.585 | 48.0% |
+
+Bootstrap median difference (new - old) for event -> recorder: idle -0.068 ms (95% CI -0.102 to
+-0.012), motion +0.046 ms (95% CI -0.009 to +0.089). The sender thread is therefore latency-neutral
+(not a speed win); it is kept because it fixes the UI-thread network crash and cuts tablet app
+CPU by 13.5 points idle and 11.8 points motion. The largest part of the remaining ~3 ms is
+before the socket write (Android input delivery and app handling).

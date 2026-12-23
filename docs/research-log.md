@@ -870,14 +870,18 @@ portrait). Mac: MacBook Pro M5.
   interleaved View vs layer on the tablet.
 - Numbers: Local 120 Hz pointer rx->ap p95 1.167 -> 0.005 ms, scroll p95 0.024 -> 0.006 ms;
   all 240/240 applied, no missing/duplicate/out-of-order. Tablet 120 Hz idle pointer
-  sample->apply p50 1.89 -> 1.09 ms, p95 8.92 -> 1.73 ms; SF time (View present fence vs layer
-  transaction commit, different end points) 29.83 -> 4.42 ms p50. Interleaved five-round
-  tables for 60/120/240 Hz idle and full-motion video are in `benchmarks.md`; all conditions
-  improved `sample->apply` p50/p95 and tablet CPU fell 5-12 points. View at 240 Hz coalesced
-  about 40% of positions; layer applied all.
+  sample->apply p50 1.89 -> 1.09 ms, p95 8.92 -> 1.73 ms. Interleaved five-round tables for
+  60/120/240 Hz idle and full-motion video are in `benchmarks.md`; all conditions improved
+  `sample->apply` p50/p95 and tablet CPU fell 5-12 points. View at 240 Hz coalesced about 40%
+  of positions; layer applied all.
+- Corrected: the earlier 29.8 -> 4.4 ms SF number compared a View present fence with a layer
+  transaction commit time and is withdrawn. The API 35 `TransactionStats.getPresentFence()`
+  callback returns an invalid fence (`latch=-1`, `isValid=false`) for position-only layer
+  transactions on this Android 16 tablet; no layer scan-out number is claimed.
 - Verdict: KEPT (engine reader input, adaptive cursor, urgent writer, Android layer). OPEN:
-  tablet touch trace (first run had no SidetabTouch lines), optional prediction (default-off,
-  unmeasured), layer SF scan-out time (commit is measured, not present fence).
+  tablet touch sender (first run disconnected on UI-thread socket writes; fixed and measured in
+  the 2026-12-23 touch entry below), optional prediction (default-off, unmeasured), layer SF
+  scan-out time (present fence invalid for position-only transactions).
 - Commit/branch: `5a2d042`, `0b74a64`, `4f7aa4a`, merge `68d5046` on `port/control-path`.
 - Why: removes the engine-loop hop and window redraw on the measured pointer path with no loss
   of input samples and lower tablet CPU; the View fallback stays for older Android and failures.
@@ -887,13 +891,27 @@ portrait). Mac: MacBook Pro M5.
   actions that still cost a call; keeping the fractional remainder and skipping zero deltas
   smooths small scrolls.
 - Method: `core/input_math.blood` `PixelScrollAccumulator`; `engine/input.blood` uses it on Mac
-  only, Windows `ScrollAccumulator` unchanged.
-- Numbers: Unit tests cover 0.8 increments (0 then 1), negative/clamped deltas, NaN and zero
-  video height. Local scroll rx->ap p95 0.024 -> 0.006 ms at 120 Hz; zero scroll actions are
-  skipped.
-- Verdict: KEPT.
+  only, Windows `ScrollAccumulator` unchanged. Checked against the old Swift engine
+  (`git show a7f1934:engine/Sources/sidetab-engine/Input.swift`), which sent
+  `CGEventCreateScrollWheelEvent(nil, .pixel, 2, vertical, horizontal)` after rounding each
+  message separately.
+- Swift comparison: a local AppKit probe (`CGEventCreateScrollWheelEvent` -> `NSEvent`) showed
+  that pixel-unit events already report `kCGScrollWheelEventIsContinuous=1`,
+  `hasPreciseScrollingDeltas=true`, `scrollingDeltaY=wheel1` and `deltaY=wheel1/10`; setting
+  the continuous field explicitly changed nothing, so that line was removed. Apps therefore
+  receive precise pixel deltas (no line snapping) exactly as with the Swift engine. The
+  accumulator fixes an old rounding edge: at factor 0.5, repeated 1 px messages round 0.5 up
+  every time (10 messages -> 10 px with the Swift per-message rounding); keeping the
+  remainder sends 1/0 alternating (10 messages -> 5 px exact). A unit test now asserts that
+  ten 1 px messages at factor 0.5 total 5 px and never exceed 1 px each.
+- Numbers: Unit tests cover 0.8 increments (0 then 1), negative/clamped deltas, NaN, zero video
+  height and the 10x1px total. Local scroll rx->ap p95 0.024 -> 0.006 ms at 120 Hz; zero
+  scroll actions are skipped.
+- Verdict: KEPT (accumulator); explicit `kCGScrollWheelEventIsContinuous` line removed as
+  redundant.
 - Commit/branch: `5a2d042`, `port/control-path`.
-- Why: keeps fractional pixels across samples and removes empty calls; no Windows behavior
+- Why: keeps fractional pixels across samples, removes empty calls and avoids the old 2x
+  round-half-up error without changing event class or line behavior; no Windows behavior
   change.
 
 ### 2026-12-23: Windows tablet-drawn pointer tests and capture rule
@@ -910,3 +928,37 @@ portrait). Mac: MacBook Pro M5.
 - Verdict: KEPT; runtime Windows native self-test not run on this machine.
 - Commit/branch: `4f7aa4a`, `port/control-path`.
 - Why: covers cursor shape variants and makes pointer-only captures a pure decision unit test.
+
+
+### 2026-12-23: tablet touch input sender thread, device touch test and latency
+- Hypothesis: Writing input directly on the UI thread caused `NetworkOnMainThreadException`
+  (socket closed, tablet disconnected). A dedicated urgent-display sender thread with a small
+  merge/order queue keeps the UI responsive, preserves every down/up/right click/scroll sum in
+  order, merges only adjacent moves when the sender is behind and adjacent scroll totals, and
+  keeps the cipher counter order by sealing and writing under the same lock. Input is woken by a
+  condition, not polling, and reuses payload/frame buffers. See the prior entry for pointer/work
+  context; this entry records the touch proof.
+- Method: `android/.../InputQueue.kt` (primitive ring queue), sender thread in
+  `ConnectionManager.kt`, `TouchInput` passes event times and sends UP on cancel,
+  `tools/device_touch_test.py` device test (no disconnect, no NetworkOnMainThread/FATAL, every
+  down has an up, no stuck button, positions within 1 px, counts match, two-finger scroll,
+  long press, fast taps, full-motion video, 3 s engine SIGSTOP then SIGCONT),
+  `InputQueueTest.kt` unit tests, and `tools/device_control_bench.py --action touch` for
+  interleaved old/new latency with the instrumented old app.
+- Numbers: `blood check`, Windows-target `blood check` and `blood test --release` passed (497
+  tests). Android `testDebugUnitTest` passed (including InputQueue tests) and the signed release
+  APK built. Real tablet, both locks, TCL TAB A1 Plus, fake-source engine: 10 idle and 10
+  full-motion rounds passed; per round 1 connection, 0 disconnects, 0 FATAL/NetworkOnMainThread;
+  every down matched an up and no button stayed down; positions within 1 px; action counts
+  matched; during SIGSTOP the tablet logged touch handling and the host received the complete
+  sequence after SIGCONT. Touch latency old vs new (2 interleaved runs per load, 1,032 matched
+  samples per app/load): idle event->recorder p50 3.080 -> 3.012 ms, p95 3.761 -> 3.648; motion
+  p50 3.113 -> 3.159 ms (95% CI of median diff -0.009 to +0.089), p95 4.234 -> 4.352. Event->
+  socket write unchanged (idle p50 2.056 -> 2.062; motion 2.195 -> 2.172). Tablet app CPU fell
+  from 41.2% to 27.7% idle and 59.8% to 48.0% motion.
+- Verdict: KEPT for correctness and CPU (fixes the touch disconnect, zero lost/reordered events,
+  latency-neutral); not claimed as a latency speed win. Open: pointer SF end points (present
+  fence invalid for position-only layer transactions), optional prediction, cursor polling CPU.
+- Commit/branch: touch sender commit and device test commit on `port/control-path`.
+- Why: UI thread must never write to the socket; queue + thread make the input path reliable
+  under video load and network stalls without measurable latency cost.

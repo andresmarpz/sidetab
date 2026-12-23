@@ -456,6 +456,9 @@ def run(args):
     raw = {"input": [], "cursor": []}
     try:
         extra_env = {"SIDETAB_FAKE_FULL_MOTION": "1"} if args.motion else None
+        if args.static:
+            extra_env = dict(extra_env or {})
+            extra_env["SIDETAB_FAKE_STATIC"] = "1"
         engine, tele, client, size, port = start_session(
             args.engine, args.engine_arg or [], out_dir, extra_env=extra_env)
         print("engine: %s port=%d size=%dx%d load=%s" % (
@@ -470,10 +473,19 @@ def run(args):
                     loader_stop.wait(0.25)
             loader = threading.Thread(target=load_keys, daemon=True)
             loader.start()
+        if args.idle:
+            cpu0 = proc_cpu_seconds(engine.proc.pid)
+            wall0 = time.monotonic()
+            time.sleep(args.seconds)
+            wall = time.monotonic() - wall0
+            cpu_pct = (proc_cpu_seconds(engine.proc.pid) - cpu0) / wall * 100.0 if wall > 0 else 0.0
+            print("idle engine cpu=%.2f%% over %.1fs" % (cpu_pct, wall))
+            return
         rates = [int(x) for x in args.rates.split(",")]
+        kinds = [] if args.kinds in ("", "none") else args.kinds.split(",")
         results = []
         for rate in rates:
-            for kind in args.kinds.split(","):
+            for kind in kinds:
                 cpu0 = proc_cpu_seconds(engine.proc.pid)
                 wall0 = time.monotonic()
                 sent = script_phase(client, rate, args.seconds, kind, (size[0] / 2, size[1] / 2))
@@ -566,6 +578,8 @@ def main():
     ap.add_argument("--engine-arg", action="append", default=[])
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--raw", default=None, help="write raw latency samples as JSON")
+    ap.add_argument("--static", action="store_true", help="keep the fake source static")
+    ap.add_argument("--idle", action="store_true", help="only measure engine CPU with no input")
     args = ap.parse_args()
     run(args)
     return 0

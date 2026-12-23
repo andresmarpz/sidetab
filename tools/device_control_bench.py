@@ -103,7 +103,7 @@ def dist_line(name, values_ms):
 
 
 class EngineProc:
-    def __init__(self, engine, label, env_extra, args):
+    def __init__(self, engine, label, env_extra, args, auto_pair=False):
         os.makedirs(TAB_DIR, exist_ok=True)
         self.stdout_path = os.path.join(TAB_DIR, label + ".out")
         self.stderr_path = os.path.join(TAB_DIR, label + ".err")
@@ -122,6 +122,38 @@ class EngineProc:
             argv, stdin=subprocess.PIPE, stdout=self.stdout_file, stderr=self.stderr_file,
             env=env, text=True, bufsize=1,
         )
+        self.pair_stop = False
+        self.pair_thread = None
+        if auto_pair:
+            self.pair_thread = threading.Thread(target=self._auto_pair_loop, daemon=True)
+            self.pair_thread.start()
+
+    def _auto_pair_loop(self):
+        seen = set()
+        while not self.pair_stop and self.proc.poll() is None:
+            for line in self.text().splitlines():
+                if '"pairRequest"' not in line and '"usbPairRequest"' not in line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                key = (event.get("event"), event.get("id"), event.get("token"))
+                if key in seen:
+                    continue
+                seen.add(key)
+                try:
+                    if self.proc.stdin is None:
+                        return
+                    self.proc.stdin.write(json.dumps({
+                        "cmd": "pair", "id": event.get("id"), "accept": True,
+                    }) + "\n")
+                    self.proc.stdin.flush()
+                except OSError:
+                    return
+            time.sleep(0.05)
 
     def wait_ready(self, timeout=15.0):
         deadline = time.monotonic() + timeout
@@ -155,6 +187,7 @@ class EngineProc:
         return False
 
     def stop(self):
+        self.pair_stop = True
         try:
             if self.proc.stdin:
                 self.proc.stdin.close()
@@ -280,6 +313,12 @@ def sample_latency(layer):
     return rows
 
 
+def require_unlocked():
+    win = adb("shell", "dumpsys", "window")
+    if "isKeyguardShowing=true" in win:
+        raise RuntimeError("device is locked")
+
+
 def launch_app(flags, clear_logcat=True):
     if clear_logcat:
         adb("logcat", "-c")
@@ -373,9 +412,11 @@ def pointer_run(args, rate, load, label, force_kind="auto"):
             for line in log.splitlines():
                 if "SidetabCursorSF" not in line:
                     continue
-                m = re.search(r"m sample=(-?\d+) apply=(-?\d+) commit=(-?\d+)", line)
+                m = re.search(
+                    r"m sample=(-?\d+) apply=(-?\d+) latch=(-?\d+) present=(-?\d+)", line)
                 if m:
-                    sf_logs[int(m.group(1))] = (int(m.group(2)), int(m.group(3)))
+                    sf_logs[int(m.group(1))] = (
+                        int(m.group(2)), int(m.group(3)), int(m.group(4)))
         apply_ms = []
         visible_ms = []
         latch_ms = []
@@ -387,12 +428,13 @@ def pointer_run(args, rate, load, label, force_kind="auto"):
                 if kind == "layer":
                     sf_entry = sf_logs.get(sample)
                     if sf_entry is not None:
-                        apply_ns, commit_ns = sf_entry
+                        apply_ns, latch_ns, present_ns = sf_entry
                         apply_ms.append((apply_ns / 1000.0 - offset - sample) / 1000.0)
-                        if commit_ns > 0:
-                            latch_ms.append((commit_ns / 1000.0 - offset - sample) / 1000.0)
-                            visible_ms.append((commit_ns / 1000.0 - offset - sample) / 1000.0)
-                            sf_apply_ms.append((commit_ns - apply_ns) / 1_000_000.0)
+                        if latch_ns > 0:
+                            latch_ms.append((latch_ns / 1000.0 - offset - sample) / 1000.0)
+                        if present_ns > 0:
+                            visible_ms.append((present_ns / 1000.0 - offset - sample) / 1000.0)
+                            sf_apply_ms.append((present_ns - apply_ns) / 1_000_000.0)
                 else:
                     apply_ms.append((draw - offset - sample) / 1000.0)
                     start = draw * 1000
@@ -417,12 +459,10 @@ def pointer_run(args, rate, load, label, force_kind="auto"):
             label, kind, layer, rate, load, len(curps), expected, len(syncs),
             ("%.1f" % offset) if offset is not None else "none", app_cpu, engine_cpu))
         print("  " + dist_line("sample->apply", apply_ms))
+        print("  " + dist_line("sample->SF present", visible_ms))
+        print("  " + dist_line("apply->SF present", sf_apply_ms))
         if kind == "layer":
-            print("  " + dist_line("sample->SF commit", visible_ms))
-            print("  " + dist_line("apply->SF commit", sf_apply_ms))
-        else:
-            print("  " + dist_line("sample->SF present", visible_ms))
-            print("  " + dist_line("apply->SF present", sf_apply_ms))
+            print("  " + dist_line("sample->SF latch", latch_ms))
         if args.verbose:
             print("  layers cursor=%s window=%s" % (cursor_layers[:3], window_layers[:3]))
             log = adb("logcat", "-d", "-s", "Sidetab:I", "Sidetab:W")
@@ -447,7 +487,7 @@ def touch_run(args, load, label):
     else:
         env["SIDETAB_FAKE_FULL_MOTION"] = "1"
     engine_args = args.engine_arg + ["--no-regions", "--no-dynamic-resolution"]
-    engine = EngineProc(args.engine, label, env, engine_args)
+    engine = EngineProc(args.engine, label, env, engine_args, auto_pair=True)
     tele = None
     try:
         engine.wait_ready()
@@ -482,48 +522,49 @@ def touch_run(args, load, label):
         syncs = [l for l in all_lines if l.get("t") == "sync"]
         traces = [l for l in all_lines if l.get("t") == "in"]
         offset = clock_offset_us(syncs)
-        tlog = []
+        writes = []
         for line in log.splitlines():
-            m = re.search(r"p t=(-?\d+) s0=(-?\d+) s1=(-?\d+) ph=(\d+) x=([0-9.eE+-]+) y=([0-9.eE+-]+)", line)
+            m = re.search(r"w t=(-?\d+) w0=(-?\d+) w1=(-?\d+) ph=(\d+) x=([0-9.eE+-]+) y=([0-9.eE+-]+)", line)
             if m:
-                tlog.append(("p", int(m.group(1)), int(m.group(2)), int(m.group(3)),
-                             int(m.group(4)), float(m.group(5)), float(m.group(6))))
-            m = re.search(r"s t=(-?\d+) s0=(-?\d+) s1=(-?\d+) dx=([0-9.eE+-]+) dy=([0-9.eE+-]+)", line)
-            if m:
-                tlog.append(("s", int(m.group(1)), int(m.group(2)), int(m.group(3)),
-                             float(m.group(4)), float(m.group(5))))
+                writes.append({
+                    "t": int(m.group(1)), "w0": int(m.group(2)), "w1": int(m.group(3)),
+                    "ph": int(m.group(4)), "x": float(m.group(5)), "y": float(m.group(6)),
+                })
+        writes.sort(key=lambda e: e["w0"])
         pointer_actions = []
         for t in traces:
             if t.get("a") == "mouse":
                 pointer_actions.append((t, int(t.get("m", 0)), float(t.get("x", 0)), float(t.get("y", 0))))
-        app_send_ms = []
-        event_to_rx = []
+        event_to_write = []
+        event_to_write_start = []
+        write_call = []
+        write_to_rx = []
         rx_to_ap = []
         event_to_ap = []
         matched = 0
         used = set()
+        down = False
         if offset is not None:
-            for entry in tlog:
-                if entry[0] != "p":
-                    continue
-                _, t_ns, s0, s1, ph, nx, ny = entry
-                gx = 1920.0 + nx * 1200.0
-                gy = ny * 800.0
-                event_host = t_ns / 1000.0 - offset
+            for w in writes:
+                ph = w["ph"]
+                if ph == 0:
+                    want_m = 2
+                    down = True
+                elif ph == 2:
+                    want_m = 3
+                    down = False
+                else:
+                    want_m = 1 if down else 0
+                gx = 1920.0 + w["x"] * 1200.0
+                gy = w["y"] * 800.0
+                event_host = w["t"] / 1000.0 - offset
                 best = None
                 for index, (t, mcode, ax, ay) in enumerate(pointer_actions):
-                    if index in used:
+                    if index in used or mcode != want_m:
                         continue
-                    if ph == 0 and mcode != 2:
+                    if abs(ax - gx) + abs(ay - gy) >= 0.5:
                         continue
-                    if ph == 1 and mcode not in (0, 1):
-                        continue
-                    if ph == 2 and mcode != 3:
-                        continue
-                    d = abs(ax - gx) + abs(ay - gy)
-                    if d >= 0.05:
-                        continue
-                    rx = t.get("rx", 0)
+                    rx = int(t.get("rx", 0))
                     if rx < event_host - 20_000.0:
                         continue
                     score = rx - event_host
@@ -534,28 +575,34 @@ def touch_run(args, load, label):
                 used.add(best[1])
                 matched += 1
                 t = best[2]
-                rx = t.get("rx", 0)
-                ap = t.get("ap", 0)
-                app_send_ms.append((s1 - s0) / 1000.0)
-                event_to_rx.append((rx - event_host) / 1000.0)
+                rx = int(t.get("rx", 0))
+                ap = int(t.get("ap", 0))
+                w1_host = w["w1"] / 1000.0 - offset
+                event_to_write_start.append((w["w0"] - w["t"]) / 1_000_000.0)
+                event_to_write.append((w["w1"] - w["t"]) / 1_000_000.0)
+                write_call.append((w["w1"] - w["w0"]) / 1_000_000.0)
+                write_to_rx.append((rx - w1_host) / 1000.0)
                 rx_to_ap.append((ap - rx) / 1000.0)
                 event_to_ap.append((ap - event_host) / 1000.0)
         if getattr(args, "records", None) is not None:
             args.records.append({
                 "action": "touch", "label": label, "load": load, "matched": matched,
-                "event_send_ms": app_send_ms, "event_rx_ms": event_to_rx,
-                "rx_ap_ms": rx_to_ap, "event_ap_ms": event_to_ap,
+                "tablet_writes": len(writes), "host_pointer": len(pointer_actions),
+                "event_write_ms": event_to_write, "event_apply_ms": event_to_ap,
+                "write_rx_ms": write_to_rx, "rx_ap_ms": rx_to_ap,
                 "app_cpu": app_cpu, "engine_cpu": engine_cpu,
             })
-        print("touch label=%s load=%s tablet_log=%d host_pointer=%d matched=%d sync=%d offset=%s app_cpu=%.1f%% engine_cpu=%.1f%%" % (
-            label, load, len(tlog), len(pointer_actions), matched, len(syncs),
+        print("touch label=%s load=%s tablet_writes=%d host_pointer=%d matched=%d sync=%d offset=%s app_cpu=%.1f%% engine_cpu=%.1f%%" % (
+            label, load, len(writes), len(pointer_actions), matched, len(syncs),
             ("%.1f" % offset) if offset is not None else "none", app_cpu, engine_cpu))
-        print("  " + dist_line("event->send", app_send_ms))
-        print("  " + dist_line("event->engine rx", event_to_rx))
+        print("  " + dist_line("event->write start", event_to_write_start))
+        print("  " + dist_line("event->socket write", event_to_write))
+        print("  " + dist_line("  write call", write_call))
+        print("  " + dist_line("write->engine rx", write_to_rx))
         print("  " + dist_line("rx->recorder", rx_to_ap))
         print("  " + dist_line("event->recorder", event_to_ap))
         if args.verbose:
-            print("  first tlog=%s" % (tlog[:3],))
+            print("  first writes=%s" % (writes[:2],))
             print("  first traces=%s" % (traces[:2],))
     finally:
         if tele is not None:
@@ -585,6 +632,7 @@ def main():
         print(out.strip().splitlines()[-1])
         adb("shell", "cmd", "package", "compile", "-m", "speed-profile", "-f",
             "com.andresmarpz.sidetab")
+    require_unlocked()
     try:
         if args.action == "pointer":
             rates = [int(x) for x in args.rates.split(",")] if args.rates else [args.rate]

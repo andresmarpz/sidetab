@@ -25,6 +25,28 @@ class HighResTicker:
         self.kernel32 = None
         self.timer = None
         self.wait_fn = None
+        self.mac_wait = None
+        self.mac_now = None
+        self.mac_timebase = (1, 1)
+        if sys.platform == "darwin":
+            try:
+                libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+                libsystem.mach_absolute_time.restype = ctypes.c_uint64
+                libsystem.mach_wait_until.argtypes = [ctypes.c_uint64]
+                libsystem.mach_wait_until.restype = ctypes.c_int
+                class Timebase(ctypes.Structure):
+                    _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+                timebase = Timebase()
+                libsystem.mach_timebase_info.argtypes = [ctypes.POINTER(Timebase)]
+                libsystem.mach_timebase_info.restype = ctypes.c_int
+                if (libsystem.mach_timebase_info(ctypes.byref(timebase)) == 0
+                        and timebase.denom):
+                    self.mac_wait = libsystem.mach_wait_until
+                    self.mac_now = libsystem.mach_absolute_time
+                    self.mac_timebase = (timebase.numer, timebase.denom)
+                    self.method = "mach_wait_until"
+            except Exception:
+                self.mac_wait = None
         if os.name == "nt":
             try:
                 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -48,6 +70,12 @@ class HighResTicker:
                 self.timer = None
 
     def tick(self, interval_ms):
+        if self.mac_wait is not None:
+            numer, denom = self.mac_timebase
+            delta_ns = interval_ms * 1_000_000.0
+            ticks = max(1, int(delta_ns * denom / numer))
+            self.mac_wait(self.mac_now() + ticks)
+            return
         if self.timer:
             due = ctypes.c_longlong(-int(interval_ms * 10000))
             if self.kernel32.SetWaitableTimer(self.timer, ctypes.byref(due), 0, None, None, 0):
@@ -80,10 +108,6 @@ def main(argv):
     parser.add_argument("--threshold-ms", type=float, default=20.0)
     parser.add_argument("--interval-ms", type=float, default=2.0)
     parser.add_argument("--max-seconds", type=float, default=180.0)
-    parser.add_argument("--io-probe-ms", type=float, default=200.0,
-                        help="interval between tiny atomic write+flush probes; 0 disables")
-    parser.add_argument("--io-threshold-ms", type=float, default=30.0,
-                        help="flush latency that counts as a host storage stall")
     args = parser.parse_args(argv)
 
     ticker = HighResTicker()
@@ -95,12 +119,6 @@ def main(argv):
     started_ns = time.monotonic_ns()
     last = started
     gaps = []
-    io_stalls = []
-    io_samples = 0
-    io_max_ms = 0.0
-    last_io = started
-    io_target = args.out + ".io-target"
-    io_temp = args.out + ".io-tmp-%d" % os.getpid()
     samples = 0
     max_gap = 0.0
     # Let the ticker settle before declaring ready.
@@ -110,67 +128,38 @@ def main(argv):
         "threshold_ms": args.threshold_ms, "interval_ms": args.interval_ms,
         "started_monotonic_ns": started_ns,
     })
+    last = time.perf_counter()
     limit = started + max(args.max_seconds, 1.0)
     try:
         while not os.path.exists(args.stop):
             ticker.tick(args.interval_ms)
             now = time.perf_counter()
             gap_ms = (now - last) * 1000.0
+            late_ms = max(0.0, gap_ms - args.interval_ms)
             if gap_ms > max_gap:
                 max_gap = gap_ms
-            if gap_ms >= args.threshold_ms:
+            if late_ms >= args.threshold_ms:
                 gaps.append({
                     "at_ms": round((now - started) * 1000.0, 3),
                     "gap_ms": round(gap_ms, 3),
+                    "late_ms": round(late_ms, 3),
                 })
             last = now
             samples += 1
-            if args.io_probe_ms > 0 and (now - last_io) * 1000.0 >= args.io_probe_ms:
-                io_start = time.perf_counter()
-                try:
-                    with open(io_temp, "wb") as io_file:
-                        io_file.write(b"host-watch\n")
-                        io_file.flush()
-                        os.fsync(io_file.fileno())
-                    os.replace(io_temp, io_target)
-                except OSError:
-                    try:
-                        os.unlink(io_temp)
-                    except OSError:
-                        pass
-                io_elapsed = (time.perf_counter() - io_start) * 1000.0
-                io_samples += 1
-                if io_elapsed > io_max_ms:
-                    io_max_ms = io_elapsed
-                if io_elapsed >= args.io_threshold_ms:
-                    io_stalls.append({
-                        "at_ms": round((io_start - started) * 1000.0, 3),
-                        "elapsed_ms": round(io_elapsed, 3),
-                    })
-                last_io = time.perf_counter()
             if now >= limit:
                 break
     finally:
         ticker.close()
-        for path in (io_target, io_temp):
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
     elapsed = time.perf_counter() - started
     result = {
         "method": ticker.method,
         "interval_ms": args.interval_ms,
         "threshold_ms": args.threshold_ms,
+        "max_late_ms": round(max_gap - args.interval_ms, 3) if max_gap > args.interval_ms else 0.0,
         "samples": samples,
         "elapsed_ms": round(elapsed * 1000.0, 3),
         "max_gap_ms": round(max_gap, 3),
         "gaps": gaps,
-        "io_probe_ms": args.io_probe_ms,
-        "io_threshold_ms": args.io_threshold_ms,
-        "io_samples": io_samples,
-        "io_max_ms": round(io_max_ms, 3),
-        "io_stalls": io_stalls,
         "stopped_by_timeout": not os.path.exists(args.stop),
     }
     write_json_atomic(args.out, result)

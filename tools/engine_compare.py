@@ -66,8 +66,6 @@ PLANNED_LOOKS = (20, 40, 80)
 HOST_STALL_THRESHOLD_MS = 15.0
 HOST_STALL_INTERVAL_MS = 5.0
 HOST_STALL_MAX_RETRIES = 2
-HOST_IO_STALL_THRESHOLD_MS = 999.0
-HOST_IO_PROBE_MS = 200.0
 BOOTSTRAP_ITERATIONS = 4000
 SELFTEST_ROWS = 30
 
@@ -357,7 +355,7 @@ def wait_for_listening(port, started_mono, timeout=15.0):
     raise stream_check.CheckFailure("engine did not listen on port %d within %.0fs" % (port, timeout))
 
 
-def probe_args_for(scenario, seconds, out_dir, no_cursor=False):
+def probe_args_for(scenario, seconds, out_dir, no_cursor=False, probe_size=None):
     if scenario == "classic":
         args = ["--seconds", str(seconds)]
     elif scenario == "hybrid":
@@ -376,6 +374,8 @@ def probe_args_for(scenario, seconds, out_dir, no_cursor=False):
         raise ValueError("unknown scenario %s" % scenario)
     if no_cursor:
         args.append("--no-cursor")
+    if probe_size:
+        args.extend(["--size", probe_size])
     return args + [
         "--out", os.path.join(out_dir, "out.h264"),
         "--timings", os.path.join(out_dir, "timings.json"),
@@ -389,7 +389,7 @@ def percentile(sorted_values, p):
     return sorted_values[index]
 
 
-def run_one(engine_path, engine_name, scenario, round_number, seconds, port, extra_engine_args=(), keep_intervals=False, probe_no_cursor=False, template_dir=None, probe_template_dir=None, engine_env=None):
+def run_one(engine_path, engine_name, scenario, round_number, seconds, port, extra_engine_args=(), keep_intervals=False, probe_no_cursor=False, template_dir=None, probe_template_dir=None, engine_env=None, probe_size=None):
     out_dir = tempfile.mkdtemp(prefix="sidetab-engine-compare-")
     engine_data_dir = os.path.join(out_dir, "engine")
     probe_data_dir = os.path.join(out_dir, "probe")
@@ -415,7 +415,7 @@ def run_one(engine_path, engine_name, scenario, round_number, seconds, port, ext
     try:
         ready_file = os.path.join(out_dir, "probe.ready")
         start_file = os.path.join(out_dir, "engine.start")
-        probe_args = probe_args_for(scenario, seconds, out_dir, probe_no_cursor)
+        probe_args = probe_args_for(scenario, seconds, out_dir, probe_no_cursor, probe_size)
         probe_carrier = argparse.Namespace(port=port, probe_args=probe_args)
         probe_proc, probe_log_path, probe_log = stream_check.start_probe(
             probe_carrier, out_dir, sys.executable, high_priority=True,
@@ -619,8 +619,6 @@ def start_host_watch(threshold_ms=HOST_STALL_THRESHOLD_MS, interval_ms=HOST_STAL
         sys.executable, HOST_WATCH_SCRIPT,
         "--out", out_path, "--ready", ready_path, "--stop", stop_path,
         "--threshold-ms", str(threshold_ms), "--interval-ms", str(interval_ms),
-        "--io-probe-ms", str(HOST_IO_PROBE_MS),
-        "--io-threshold-ms", str(HOST_IO_STALL_THRESHOLD_MS),
         "--max-seconds", "300",
     ]
     try:
@@ -696,11 +694,6 @@ def stop_host_watch(handle):
                 "gaps": [], "max_gap_ms": None, "stopped_by_timeout": True,
             }
         result.setdefault("gaps", [])
-        result.setdefault("io_stalls", [])
-        result.setdefault("io_samples", 0)
-        result.setdefault("io_max_ms", None)
-        result.setdefault("io_probe_ms", HOST_IO_PROBE_MS)
-        result.setdefault("io_threshold_ms", HOST_IO_STALL_THRESHOLD_MS)
         result.setdefault("threshold_ms", handle["threshold_ms"])
         result.setdefault("interval_ms", handle["interval_ms"])
         result["log_tail"] = stream_check.read_text(handle["log_path"])[-800:]
@@ -1203,13 +1196,11 @@ def render_markdown(results):
             lines.append(
                 "- Gate design: fixed looks `%s`; family alpha %s; engine row alpha %s "
                 "(%d rows); self-test row alpha %s (%d rows); host-stall threshold %s ms, "
-                "max retries %s; storage probes every %s ms with %s ms stall threshold; "
-                "rejected pairs retained in results JSON." % (
+                "max retries %s; rejected pairs retained in results JSON." % (
                     design.get("planned_looks"), design.get("family_alpha"),
                     design.get("engine_row_alpha"), design.get("engine_rows"),
                     design.get("selftest_row_alpha"), design.get("selftest_rows"),
-                    design.get("host_stall_threshold_ms"), design.get("host_stall_max_retries"),
-                    design.get("host_io_probe_ms"), design.get("host_io_stall_threshold_ms")))
+                    design.get("host_stall_threshold_ms"), design.get("host_stall_max_retries")))
         lines.append("- Gate result: **%s** (exit %s)." % (
             results["gate"]["status"].upper(), results["gate"]["exit_code"]))
     lines.append("")
@@ -1442,11 +1433,11 @@ def render_markdown(results):
 
 def scenario_run(engine_path, engine_name, scenario, round_number, seconds, port,
                  extra_engine_args=(), keep_intervals=False, probe_no_cursor=False,
-                 template_dir=None, probe_template_dir=None, engine_env=None):
+                 template_dir=None, probe_template_dir=None, engine_env=None, probe_size=None):
     return run_one(
         engine_path, engine_name, scenario, round_number, seconds, port,
         extra_engine_args, keep_intervals, probe_no_cursor, template_dir, probe_template_dir,
-        engine_env=engine_env)
+        engine_env=engine_env, probe_size=probe_size)
 
 
 def _parse_looks(text):
@@ -1497,6 +1488,8 @@ def main(argv):
     parser.add_argument("--fake-seed", default=None, help="set SIDETAB_FAKE_SEED when scripted")
     parser.add_argument("--capture-fps", type=int, default=None,
                         help="set SIDETAB_CAPTURE_FPS (60 or 120) for scripted scenes")
+    parser.add_argument("--probe-size", default=None,
+                        help="pass WxH to probe.py --size (same for both engines)")
     parser.add_argument("--selftest", default=None,
                         help="Windows native self-test executable for WARP stage gate metrics")
     parser.add_argument("--selftest-only", action="store_true",
@@ -1569,13 +1562,13 @@ def main(argv):
                 "selftest_row_alpha": GATE_ALPHA / (len(looks) * SELFTEST_ROWS),
                 "host_stall_threshold_ms": args.stall_threshold_ms,
                 "host_stall_max_retries": args.stall_max_retries,
-                "host_io_stall_threshold_ms": HOST_IO_STALL_THRESHOLD_MS,
-                "host_io_probe_ms": HOST_IO_PROBE_MS,
                 "bootstrap_iterations": BOOTSTRAP_ITERATIONS,
             },
             "engine_args": ["--no-idle-refresh"] if args.gate else [],
         },
     }
+    if args.probe_size:
+        results["probe_size"] = args.probe_size
     if not args.selftest_only:
         results["old"] = {
             "path": args.old,
@@ -1689,7 +1682,7 @@ def main(argv):
                     warmup = scenario_run(
                         engine_path, side, scenario, 0, min(1.0, args.seconds), port,
                         warmup_extra, False, args.no_cursor, prepared_engine, prepared_probe,
-                        engine_env=engine_env)
+                        engine_env=engine_env, probe_size=args.probe_size)
                     warmup_records.append({
                         "engine": side,
                         "ok": warmup.get("ok"),
@@ -1736,7 +1729,7 @@ def main(argv):
                                 record = scenario_run(
                                     engine_path, side, scenario, pair_index, args.seconds, port,
                                     warmup_extra, True, args.no_cursor, prepared_engine,
-                                    prepared_probe, engine_env=engine_env)
+                                    prepared_probe, engine_env=engine_env, probe_size=args.probe_size)
                                 record["round"] = pair_index
                                 record["attempt"] = attempt
                                 record["order"] = "first" if side == order[0][0] else "second"
@@ -1764,7 +1757,6 @@ def main(argv):
                                 record["host_watch"] = watch_result
                             break
                         gaps = watch_result.get("gaps") or []
-                        io_stalls = watch_result.get("io_stalls") or []
                         watch_error = watch_result.get("error")
                         if watch_error:
                             any_failure = True
@@ -1783,18 +1775,16 @@ def main(argv):
                             "interval_ms": watch_result.get("interval_ms"),
                             "samples": watch_result.get("samples"),
                             "max_gap_ms": watch_result.get("max_gap_ms"),
+                            "max_late_ms": watch_result.get("max_late_ms"),
                             "gaps": gaps,
-                            "io_samples": watch_result.get("io_samples"),
-                            "io_max_ms": watch_result.get("io_max_ms"),
-                            "io_stalls": io_stalls,
                         }
                         for record in pair_records:
                             record["host_watch"] = watch_summary
-                        stalled = bool(gaps or io_stalls)
+                        stalled = bool(gaps)
                         if stalled and attempt < max_attempts:
-                            reason = "host_stall max_gap_ms=%.1f gaps=%d max_io_ms=%s io_stalls=%d threshold_ms=%.1f" % (
-                                watch_result.get("max_gap_ms") or 0.0, len(gaps),
-                                watch_result.get("io_max_ms"), len(io_stalls),
+                            reason = "host_stall max_gap_ms=%.1f max_late_ms=%s gaps=%d threshold_ms=%.1f" % (
+                                watch_result.get("max_gap_ms") or 0.0,
+                                watch_result.get("max_late_ms"), len(gaps),
                                 watch_result.get("threshold_ms") or args.stall_threshold_ms)
                             rejected_pairs.append({
                                 "round": pair_index,
@@ -1807,9 +1797,9 @@ def main(argv):
                                 scenario, pair_index, attempt, reason), flush=True)
                             continue
                         if stalled:
-                            reason = "host_stall retries exhausted max_gap_ms=%.1f gaps=%d max_io_ms=%s io_stalls=%d" % (
-                                watch_result.get("max_gap_ms") or 0.0, len(gaps),
-                                watch_result.get("io_max_ms"), len(io_stalls))
+                            reason = "host_stall retries exhausted max_gap_ms=%.1f max_late_ms=%s gaps=%d" % (
+                                watch_result.get("max_gap_ms") or 0.0,
+                                watch_result.get("max_late_ms"), len(gaps))
                             for record in pair_records:
                                 record["host_stall_exhausted"] = reason
                             print("%s pair %d attempt %d accepted WITH WARNING: %s" % (
@@ -1904,7 +1894,7 @@ def main(argv):
                         record = scenario_run(
                             engine_path, side, scenario, round_index + 1, args.seconds, port,
                             (), False, args.no_cursor, prepared_engine, prepared_probe,
-                            engine_env=engine_env)
+                            engine_env=engine_env, probe_size=args.probe_size)
                         record["order"] = "first" if side == order[0][0] else "second"
                         print("%s round %d %-3s: %s" % (
                             scenario, round_index + 1, side,

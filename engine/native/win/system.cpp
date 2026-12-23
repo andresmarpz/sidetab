@@ -58,33 +58,6 @@ static uint64_t qpc_frequency(void) {
     return frequency;
 }
 
-// Returns floor(value * mul / div) for value < div without 64-bit overflow.
-static uint64_t mul_div_below(uint64_t value, uint64_t mul, uint64_t div) {
-    uint64_t quotient = 0;
-    uint64_t remainder = 0;
-    for (int i = 63; i >= 0; i--) {
-        if (remainder >= div - remainder) {
-            remainder -= div - remainder;
-            if (quotient > (UINT64_MAX - 1) / 2) return UINT64_MAX;
-            quotient = quotient * 2 + 1;
-        } else {
-            remainder *= 2;
-            if (quotient > UINT64_MAX / 2) return UINT64_MAX;
-            quotient *= 2;
-        }
-        if ((mul >> i) & 1) {
-            if (remainder >= div - value) {
-                remainder -= div - value;
-                if (quotient == UINT64_MAX) return UINT64_MAX;
-                quotient += 1;
-            } else {
-                remainder += value;
-            }
-        }
-    }
-    return quotient;
-}
-
 uint64_t st_now_us(void) {
     uint64_t frequency = qpc_frequency();
     if (frequency == 0) return 0;
@@ -96,10 +69,8 @@ uint64_t st_now_us(void) {
     uint64_t ticks = (uint64_t)counter.QuadPart;
     uint64_t seconds = ticks / frequency;
     uint64_t remainder = ticks % frequency;
-    // Split into whole seconds plus a safe fraction: no overflow and no accumulated rounding drift.
-    uint64_t fraction = mul_div_below(remainder, 1000000u, frequency);
-    if (seconds > (UINT64_MAX - fraction) / 1000000u) return UINT64_MAX;
-    return seconds * 1000000u + fraction;
+    // Whole seconds apart from the rest, so the multiplication cannot overflow.
+    return seconds * 1000000u + remainder * 1000000u / frequency;
 }
 
 // ---- DPI awareness -------------------------------------------------------------------------
@@ -625,7 +596,7 @@ size_t st_data_dir(uint8_t *out, size_t cap) {
         }
         if (!blank) {
             static const wchar_t suffix[] = L"Sidetab";
-            size_t need = len + 1 + 7;
+            size_t need = len + 1 + sizeof(suffix) / sizeof(suffix[0]);
             wchar_t *path = (wchar_t *)malloc(need * sizeof(wchar_t));
             if (path) {
                 memcpy(path, appdata, len * sizeof(wchar_t));

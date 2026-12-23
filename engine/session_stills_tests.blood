@@ -55,7 +55,7 @@ priv fn still_hello(width: u32, height: u32) -> sidetab.hello.Hello {
 priv fn make_session(width: u32, height: u32) -> (Session, Mailbox<EngineMail>) needs { Os } {
     let box: Mailbox<EngineMail> = Mailbox.new()
     let sender = box.sender()
-    let link = ClientLink { id_: 1u64 }
+    let link = ClientLink.open(1u64, 0u64, "test", true, HANDSHAKE_TIMEOUT_US)
     let config = SessionConfig {
         id: 1u64
         hello: still_hello(width, height)
@@ -197,7 +197,7 @@ test "focus ordering is nearest first and keeps ties in order" {
         assert ordered[3] == bottom
         assert squared_distance(top, 128.0, 0.0) < squared_distance(bottom, 128.0, 0.0)
         close_session(move s)
-        Mailbox.close(move box)
+        Mailbox.close_with(move box, |move mail: EngineMail| -> () { drop_engine_mail(move mail) })
     }
 }
 
@@ -277,7 +277,7 @@ test "still event frame encodes in the worker and decodes back to the source pix
         std.sync.Shared.release_atomic(move epoch_worker)
         Mailbox.close(move wake_box)
         close_session(move s)
-        Mailbox.close(move box)
+        Mailbox.close_with(move box, |move mail: EngineMail| -> () { drop_engine_mail(move mail) })
     }
 }
 
@@ -342,7 +342,7 @@ test "generation changes drop old results and handle_stills_ready drains stale b
         std.sync.Sink.release(move results_tx)
         std.sync.Channel.release(move requests)
         close_session(move s)
-        Mailbox.close(move box)
+        Mailbox.close_with(move box, |move mail: EngineMail| -> () { drop_engine_mail(move mail) })
     }
 }
 
@@ -430,7 +430,7 @@ test "new dirt during an encode prevents the stale rect from being sent" {
             .None => assert false,
         }
         close_session(move s)
-        Mailbox.close(move box)
+        Mailbox.close_with(move box, |move mail: EngineMail| -> () { drop_engine_mail(move mail) })
     }
 }
 
@@ -482,7 +482,7 @@ test "drain respects backlog formula and stops when the budget runs out" {
         assert s.stills.queue.is_empty()
         assert s.deadlines.still_drain_us == 0i64
         close_session(move s)
-        Mailbox.close(move box)
+        Mailbox.close_with(move box, |move mail: EngineMail| -> () { drop_engine_mail(move mail) })
     }
 }
 
@@ -505,7 +505,7 @@ test "drain clears the queue on a generation change" {
         assert s.stills.queue.is_empty()
         assert s.deadlines.still_drain_us == 0i64
         close_session(move s)
-        Mailbox.close(move box)
+        Mailbox.close_with(move box, |move mail: EngineMail| -> () { drop_engine_mail(move mail) })
     }
 }
 
@@ -552,7 +552,7 @@ test "late capture after stop, failed capture and size mismatch clear in-flight 
         assert s.stills.pending.request_id == 0u32
         assert s.stills.logged_capture_error
         close_session(move s)
-        Mailbox.close(move box)
+        Mailbox.close_with(move box, |move mail: EngineMail| -> () { drop_engine_mail(move mail) })
     }
 }
 
@@ -596,6 +596,6 @@ test "full request queue releases the retained frame and clears in-flight" {
         std.sync.Sink.release(move results_tx)
         std.sync.Channel.close_drain(move requests) { move item => release_still_request(move item) }
         close_session(move s)
-        Mailbox.close(move box)
+        Mailbox.close_with(move box, |move mail: EngineMail| -> () { drop_engine_mail(move mail) })
     }
 }

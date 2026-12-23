@@ -294,6 +294,8 @@ pub fn stop_still_timer(mut s: Session) {
     bump_stills_epoch(s)
     s.stills.pending.request_id = 0u32
     s.stills.pending.rects.clear()
+    // The cancelled batch never reports back.
+    s.stills.in_flight = false
 }
 
 pub fn has_pending_latest_frame(s: Session) -> bool {

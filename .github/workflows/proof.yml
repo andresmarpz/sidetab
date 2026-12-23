@@ -1,8 +1,6 @@
 name: Gate proof
 
 on:
-  push:
-    paths: [.github/workflows/proof.yml]
   workflow_dispatch:
 
 permissions:
@@ -288,7 +286,7 @@ jobs:
             --old engines/current/current.exe \
             --new engines/slow/slow-connect.exe \
             --gate --baseline-name current \
-            --seconds 2 --rounds 30 \
+            --seconds 2 --rounds 100 \
             --scenarios classic \
             --out out/slow-connect.json > out/slow-connect.log 2>&1
           code=$?

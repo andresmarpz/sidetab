@@ -259,6 +259,124 @@ def engine_table(result):
     return lines
 
 
+ROLE_METRICS = (
+    # label, perf stage or run field, statistic, decides under load
+    ("capture to send p50", "cap.sent", "p50", True),
+    ("capture to send p95", "cap.sent", "p95", True),
+    ("encode p50", "set.encode", "p50", False),
+    ("encode p95", "set.encode", "p95", True),
+    ("frame interval p95", "frame_interval", "p95", False),
+    ("frame interval p99", "frame_interval", "p99", False),
+    ("pacing timer late p95", "pace.late", "p95", False),
+)
+
+
+def role_value(run, key, stat):
+    if key == "frame_interval":
+        return run.get("frame_interval_%s_ms" % stat)
+    return ((run.get("perf") or {}).get(key) or {}).get(stat)
+
+
+def role_compare(pairs):
+    """pairs of (priority, mmcss) per round. Clear: 5% and 0.2 ms, in 80% of at least four rounds."""
+    priority = statistics.median(a for a, _ in pairs)
+    mmcss = statistics.median(b for _, b in pairs)
+    delta = statistics.median(b - a for a, b in pairs)
+    limit = max(0.2, abs(priority) * 0.05)
+    better = sum(1 for a, b in pairs if b < a)
+    worse = sum(1 for a, b in pairs if b > a)
+    verdict = "no clear difference"
+    if len(pairs) >= 4 and delta < -limit and better >= 0.8 * len(pairs):
+        verdict = "MMCSS better"
+    elif len(pairs) >= 4 and delta > limit and worse >= 0.8 * len(pairs):
+        verdict = "MMCSS worse"
+    return priority, mmcss, delta, better, verdict
+
+
+def role_engine_rows(runs):
+    rows = []
+    for load in ("idle", "loaded"):
+        for scenario in ("classic", "tiled", "hybrid", "stills"):
+            good = {}
+            for run in runs:
+                if (run.get("load") == load and run.get("scenario") == scenario and run.get("ok")
+                        and run.get("thread_role_seen") == run.get("engine")):
+                    good[(run["engine"], run.get("round"))] = run
+            rounds = sorted({r for _, r in good})
+            for label, key, stat, decides in ROLE_METRICS:
+                pairs = []
+                for r in rounds:
+                    if ("priority", r) in good and ("mmcss", r) in good:
+                        a = role_value(good[("priority", r)], key, stat)
+                        b = role_value(good[("mmcss", r)], key, stat)
+                        if a is not None and b is not None:
+                            pairs.append((float(a), float(b)))
+                if pairs:
+                    rows.append((load, scenario, label, decides, len(pairs), role_compare(pairs)))
+    return rows
+
+
+def role_capture_rows(roles):
+    rows = []
+    for load in ("idle", "loaded"):
+        variants = roles.get(load) or {}
+        for scenario in ("small", "full"):
+            priority = (variants.get("priority") or {}).get(scenario) or []
+            mmcss = (variants.get("mmcss") or {}).get(scenario) or []
+            for stat in ("p50", "p95", "p99"):
+                pairs = []
+                for a, b in zip(priority, mmcss):
+                    av = (a.get("capture_ms") or {}).get(stat) if a.get("ok") else None
+                    bv = (b.get("capture_ms") or {}).get(stat) if b.get("ok") else None
+                    if av is not None and bv is not None and a.get("frames") and b.get("frames"):
+                        pairs.append((float(av), float(bv)))
+                if pairs:
+                    rows.append((load, scenario, "capture " + stat, stat == "p95", len(pairs), role_compare(pairs)))
+    return rows
+
+
+def roles_section(result):
+    parts = result.get("parts") or {}
+    engine = (parts.get("roles") or {}).get("data") or {}
+    capture = ((parts.get("capture") or {}).get("data") or {}).get("roles") or {}
+    lines = ["## Thread priorities vs MMCSS", ""]
+    rows = []
+    engine_rows = role_engine_rows(engine.get("runs") or [])
+    capture_rows = role_capture_rows(capture)
+    if capture and not capture.get("mmcss_joined"):
+        lines.append("The capture test could not join MMCSS, so its rows are left out.")
+        capture_rows = []
+    for title, group in (("New engine on the fake source", engine_rows),
+                         ("Real desktop capture thread", capture_rows)):
+        if not group:
+            lines.extend(["%s: no results." % title, ""])
+            continue
+        rows.extend(group)
+        lines.extend(["%s (ms, median of interleaved rounds; lower is better):" % title, "",
+                      "| CPU | Test | Metric | Priorities | MMCSS | Delta | MMCSS lower in | Verdict |",
+                      "|---|---|---|---:|---:|---:|---:|---|"])
+        for load, scenario, label, _, count, (priority, mmcss, delta, better, verdict) in group:
+            lines.append("| %s | %s | %s | %.2f | %.2f | %+.2f | %d/%d | %s |" % (
+                load, scenario, label, priority, mmcss, delta, better, count, verdict))
+        lines.append("")
+    better = [r for r in rows if r[3] and r[0] == "loaded" and r[5][4] == "MMCSS better"]
+    worse = [r for r in rows if r[3] and r[5][4] == "MMCSS worse"]
+    if not engine_rows or not capture_rows:
+        choice, reason = "Undecided", "one of the two tests has no results"
+    elif better and not worse:
+        choice, reason = "Use MMCSS", "%d deciding rows are better with a busy CPU and none is worse" % len(better)
+    elif better:
+        choice, reason = "Mixed", "%d deciding rows are better and %d are worse" % (len(better), len(worse))
+    else:
+        choice, reason = "Keep thread priorities", "no deciding row is better with a busy CPU (%d worse)" % len(worse)
+    lines.append("**Thread role recommendation: %s** (%s)" % (choice, reason))
+    lines.append("- Rule: capture to send, encode p95 and capture p95 decide. A row is clear when the median "
+                 "difference is over 5% and 0.2 ms and the same side wins 80% of the rounds. Not measured: "
+                 "other programs' network speed, which Windows may limit while a program uses MMCSS.")
+    lines.append("")
+    return lines, {"recommendation": choice, "reason": reason}
+
+
 def collect_capture_samples(capture_data, scenarios=None):
     """Returns variant -> scenario -> list of samples and pass summaries."""
     out = {}
@@ -295,8 +413,8 @@ def capture_section(result):
                  "acquired (p50/p95 ms); CPU is the capture thread per frame. Cursor move uses a synthetic cursor "
                  "in the capture composer; the real pointer is never moved.")
     lines.append("")
-    lines.append("| Scenario | Variant | Frames | Capture p50/p95 ms | Acquire/timeout p50 ms | Thread CPU ms/frame | Process CPU ms/s | Timeouts |")
-    lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
+    lines.append("| Scenario | Variant | Frames | Capture p50/p95 ms | Acquire/timeout p50 ms | Thread CPU ms/frame | Process CPU ms/s | Timeouts | Present to acquire p50/p95 ms | Present interval p50/p95 ms | Missed presents |")
+    lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     agg = collect_capture_samples(data, scenarios=["small", "full", "cursor"])
     all_variant_samples = {}
     for scenario in ("static", "small", "full", "cursor"):
@@ -326,11 +444,19 @@ def capture_section(result):
                 cpu_sec.append(float(p.get("thread_cpu_ms_per_second") or 0.0))
             median = statistics.median(samples) if samples else None
             p95 = pct(samples, 0.95) if samples else None
-            lines.append("| %s | %s | %d | %s / %s | %s | %s | %s | %d |" % (
+            presents = []
+            for key in ("present_delay_ms", "present_interval_ms"):
+                for stat in ("p50", "p95"):
+                    values = [float(p[key][stat]) for p in passes
+                              if isinstance(p, dict) and (p.get(key) or {}).get("n")]
+                    presents.append(fmt(statistics.median(values) if values else None, 2))
+            missed = sum(int(p.get("missed_presents") or 0) for p in passes if isinstance(p, dict))
+            lines.append("| %s | %s | %d | %s / %s | %s | %s | %s | %d | %s / %s | %s / %s | %d |" % (
                 scenario, variant, frames, fmt(median, 3), fmt(p95, 3),
                 fmt(statistics.median(acquire) if acquire else None, 2),
                 fmt(statistics.median(cpu_frame) if cpu_frame else None, 4),
-                fmt(statistics.median(cpu_sec) if cpu_sec else None, 3), timeouts))
+                fmt(statistics.median(cpu_sec) if cpu_sec else None, 3), timeouts,
+                presents[0], presents[1], presents[2], presents[3], missed))
             if scenario in ("small", "full", "cursor") and samples:
                 all_variant_samples.setdefault(variant, []).extend(samples)
     lines.append("")
@@ -648,6 +774,8 @@ def render_report(result):
     lines.append("")
     lines.extend(machine_section(result))
     lines.extend(engine_table(result))
+    role_lines, _ = roles_section(result)
+    lines.extend(role_lines)
     cap_lines, _ = capture_section(result)
     lines.extend(cap_lines)
     reg_lines, _ = regions_section(result)
@@ -676,7 +804,8 @@ def main(argv=None):
     if args.json:
         _, capture_rec = capture_section(result)
         _, regions_rec = regions_section(result)
-        print(json.dumps({"capture": capture_rec, "regions": regions_rec}, indent=2))
+        _, roles_rec = roles_section(result)
+        print(json.dumps({"capture": capture_rec, "regions": regions_rec, "thread_role": roles_rec}, indent=2))
     else:
         sys.stdout.write(render_report(result))
     return 0

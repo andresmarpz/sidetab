@@ -50,7 +50,8 @@ What cost time already:
 From the repository root, all clean:
 
 ```sh
-blood check && blood lint && blood test
+./dev check
+./dev bench   # when it can change speed
 ```
 
 Commit on your own branch, one commit, message `core: port <module> to Blood`. Never push, never

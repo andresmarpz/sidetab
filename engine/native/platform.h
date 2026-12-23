@@ -51,6 +51,8 @@ void st_queue_post(StHandle queue, const StEvent *event);
 void st_queue_wake(StHandle queue);  // any number of wakes before a wait count as one
 // 1: got one, 0: timed out. timeout_us < 0 waits until woken or an event arrives.
 int32_t st_queue_wait(StHandle queue, StEvent *out, int64_t timeout_us);
+// When the event st_queue_wait last returned was posted. Read it on the waiting thread.
+uint64_t st_queue_posted_us(StHandle queue);
 
 // Runs the OS main loop on the main thread until st_main_quit.
 void st_main_run(void);
@@ -92,6 +94,8 @@ enum {
     ST_PERF_CAP_CURSOR = 8,
     ST_PERF_CAP_SYNC = 9,
     ST_PERF_CAP_STILL = 10,
+    ST_PERF_CAP_PRESENT = 11,   // Desktop present to acquired.
+    ST_PERF_CAP_INTERVAL = 12,  // Between desktop presents.
 };
 
 typedef struct StPerfSample {
@@ -235,6 +239,8 @@ typedef struct StBlockCopy {
 StHandle st_regions_new(uint32_t width, uint32_t height);
 void st_regions_free(StHandle regions);
 int32_t st_regions_changed(StHandle regions, StHandle frame, uint32_t *bits, size_t words);
+// 64 px block mask words (ceil(blocksX*blocksY/32)) compared against the reference; read-only.
+int32_t st_regions_changed_blocks(StHandle regions, StHandle frame, uint32_t *bits, size_t words);
 int32_t st_regions_shift_mismatch(StHandle regions, StHandle frame, int32_t dx, int32_t dy, const StPixelRect *area,
                                   uint32_t *bits, size_t words);
 int32_t st_regions_probe_hashes(StHandle regions, StHandle frame, const StPoint *points, size_t count,
@@ -331,6 +337,9 @@ size_t st_tcp_peer_host(StHandle sock, uint8_t *out, size_t cap);
 uint16_t st_tcp_peer_port(StHandle sock);
 int64_t st_tcp_recv(StHandle sock, uint8_t *out, size_t cap, int64_t timeout_us);
 int32_t st_tcp_send(StHandle sock, const uint8_t *data, size_t len);
+// Windows: fills bytes sent, bytes retransmitted, bytes in flight, RTT in microseconds and the
+// congestion window from SIO_TCP_INFO, and returns 1. Elsewhere and on failure: 0.
+int32_t st_tcp_stats(StHandle sock, uint64_t *out, size_t cap);
 void st_tcp_shutdown(StHandle sock);
 void st_tcp_close(StHandle sock);
 

@@ -261,7 +261,7 @@ test "close with reason enforces the one second hard limit on a blocked writer" 
             link.complete_handshake(move hello, keys, move confirm)
             ct_pause(20_000u64)
             for i in 0..32u64 {
-                link.send_set(ct_zero_set(64u64 * 1024u64), 100u64 + i)
+                link.send_set(ct_zero_set(64u64 * 1024u64), 100u64 + i, 0u64)
             }
             let settle_deadline: u64 = Os.now_us() + 1_000_000u64
             let last_frames: i64 = -1i64
@@ -328,7 +328,7 @@ test "close without reason wakes a writer blocked on a slow reader" {
             link.complete_handshake(move hello, keys, move confirm)
             ct_pause(20_000u64)
             for i in 0..32u64 {
-                link.send_set(ct_zero_set(64u64 * 1024u64), 100u64 + i)
+                link.send_set(ct_zero_set(64u64 * 1024u64), 100u64 + i, 0u64)
             }
             ct_pause(50_000u64)
             let queued_bytes = link.backlog()

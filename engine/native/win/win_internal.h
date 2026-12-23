@@ -11,14 +11,32 @@
 #include <string.h>
 #include <wchar.h>
 
+#include "../platform.h"
+
 // Applies the per-executable NVIDIA DRS profile once; no-op without an NVIDIA driver.
 void win_nvapi_drs_apply(void);
 
 // Sets per-monitor-v2 DPI awareness once per process, before coordinates are read.
 void win_ensure_dpi_awareness(void);
 
+// A QueryPerformanceCounter value in the microseconds of st_now_us.
+uint64_t win_qpc_to_us(uint64_t ticks);
 // The scheduling role currently set by st_thread_role on the calling thread.
 uint32_t win_thread_role_current(void);
+// The MMCSS task handle of the calling thread, or NULL.
+HANDLE win_thread_role_task(void);
+// For tests and benchmarks: the MMCSS task that roles join. NULL: thread priorities only.
+void win_thread_role_set_task(const wchar_t *task);
+
+#ifdef __cplusplus
+// MMCSS keeps a task handle until it is reverted, so a native thread must leave its role.
+struct WinThreadRole {
+    explicit WinThreadRole(uint32_t role) { st_thread_role(role); }
+    ~WinThreadRole() { st_thread_role(ST_THREAD_ROLE_NORMAL); }
+    WinThreadRole(const WinThreadRole &) = delete;
+    WinThreadRole &operator=(const WinThreadRole &) = delete;
+};
+#endif
 
 // Appends to a caller buffer while always tracking the full length.
 typedef struct WinOut {

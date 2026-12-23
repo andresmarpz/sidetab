@@ -49,7 +49,7 @@ mkdir -p "$build"
 echo "==> Resources"
 (cd "$root/app/windows" && "$llvm_rc" /fo "$build/sidetab.res" /I . sidetab.rc)
 
-# Blood 0.0.19 only whitelists INCLUDE headers for external packages when the host is Windows.
+# Blood only whitelists INCLUDE headers for external packages when the host is Windows.
 # On a cross build its SDK-root whitelist reads BLOOD_MUSL_SYSROOT; point it at symlinks to the
 # xwin include dirs so the ui package's C headers pass the external-package check.
 sysroot="$build/sysroot"

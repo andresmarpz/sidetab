@@ -534,12 +534,12 @@ test "handshake rejects out-of-range CLIENT_HELLO length" {
                 let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) ?? std.os.from_raw(-1)
                 let link: ClientLink = tv_expect_link(mail, 2_000_000u64)
                 let length: u64 = if bad_len == 0u64 { 0u64 } else { sidetab.wire.MAX_HANDSHAKE_PAYLOAD + 1u64 }
-                tv_check(tv_send_header(fd, sidetab.wire.CLIENT_HELLO, length))
+                assert tv_send_header(fd, sidetab.wire.CLIENT_HELLO, length)
                 let eof: Option<Vec<u8>> = tv_recv_exact(fd, 1u64)
-                tv_check(eof is .None)
+                assert eof is .None
                 std.sys.Net.close_quiet(move fd)
                 let reason: str = tv_expect_client_closed(mail, 2_000_000u64)
-                tv_check(reason == "connection closed")
+                assert reason == "connection closed"
                 ClientLink.release(move link)
             }
             config.stop()
@@ -885,7 +885,7 @@ test "send_set encrypts in order, reports SendDone and presenteds while slow rea
             let b: std.bytes.Bytes = std.bytes.Bytes.new()
             b.push_str("frame-body")
             first.push(OutMessage.new(sidetab.wire.FRAME, move b))
-            link.send_set(move first, 777u64)
+            link.send_set(move first, 777u64, 0u64)
             let msg_a: Option<(u8, Vec<u8>)> = tv_client_recv_frame(mut client)
             let msg_b: Option<(u8, Vec<u8>)> = tv_client_recv_frame(mut client)
             let (ka, pa): (u8, Vec<u8>) = match msg_a {
@@ -905,7 +905,7 @@ test "send_set encrypts in order, reports SendDone and presenteds while slow rea
                 .None => { tv_check(false); SessionMail.Telemetry { active: false } },
             }
             match move done_mail {
-                .SendDone { token, bytes, start_us, done_us, waited } => {
+                .SendDone { token, cap_us: _, bytes, start_us, done_us, waited } => {
                     tv_check(token == 777u64)
                     tv_check(bytes == (5i64 + 21i64) + (10i64 + 21i64))
                     tv_check(done_us >= start_us)
@@ -928,7 +928,7 @@ test "send_set encrypts in order, reports SendDone and presenteds while slow rea
             let sets: u64 = 16u64
             let started: u64 = Os.now_us()
             for i in 0..sets {
-                link.send_set(tv_zero_messages(2u64, msgs_size), 900u64 + i)
+                link.send_set(tv_zero_messages(2u64, msgs_size), 900u64 + i, 0u64)
             }
             let call_elapsed: u64 = Os.now_us() - started
             tv_check(call_elapsed < 200_000u64)
@@ -1237,7 +1237,7 @@ test "presented ack carries stats and generic messages reach the engine" {
                 .None => { tv_check(false); SessionMail.Telemetry { active: false } },
             }
             match move ack_item {
-                .Ack { pts_us, stats } => {
+                .Ack { pts_us, stats, received_us: _ } => {
                     tv_check(pts_us == 123456789u64)
                     match stats {
                         .Some(value) => {

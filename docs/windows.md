@@ -108,9 +108,18 @@ Display Driver** (github.com/VirtualDrivers/Virtual-Display-Driver, MIT).
 - `DXGI_ERROR_ACCESS_LOST` (mode changes, lock screen, UAC secure desktop) recreates
   duplication. During the secure desktop no new frame is sent.
 - `AcquireNextFrame` waits with a timeout. Captured frames are paced to the CONFIG fps.
+- The perf line has `cap.present` (desktop present to acquired) and `cap.interval` (between
+  presents). The log says when the capture GPU query gives up after 100 ms.
 - The capture path detects a software display adapter and disables lossless regions there.
   Set `SIDETAB_REGIONS_WARP=1` to allow WARP for tests. `SIDETAB_CAPTURE_VARIANT` selects a
   capture benchmark variant for the native self-test.
+
+## Scheduling and power
+
+- Capture, encode and stream threads raise their thread priority. `SIDETAB_THREAD_ROLE=mmcss`
+  joins the MMCSS "Capture" task instead, for comparison.
+- While a session streams, a power request keeps the display and the system awake
+  (`powercfg /requests` shows it).
 
 ## Encode
 
@@ -141,6 +150,8 @@ behind frame work.
 ## Network, pairing, stills and regions
 
 - TCP 7878 with `TCP_NODELAY`, listening on IPv4 and IPv6.
+- `send` returns while data still waits in the kernel. The `[perf]` line shows the largest unsent
+  value of the last second (`net.unsent`, from `SIO_TCP_INFO`) beside the engine's own backlog.
 - mDNS advertises `_sidetab._tcp` with the host id, name, OS and protocol version.
 - Allow `sidetab-engine.exe` through Windows Firewall for Private networks only. Windows may
   show the prompt on first bind; check the active network profile is Private.
@@ -164,17 +175,9 @@ behind frame work.
 
 ### Automated
 
-- `blood check`, `blood test --release`, and the Windows target check:
-  `source scripts/windows-sdk.sh; BLOOD_TARGET=x86_64-pc-windows-msvc blood check`.
-- `.github/workflows/blood.yml` runs the Windows native self-test on `windows-latest`, builds
-  `sidetab-engine.exe`, and runs `tools/stream_check.py` (classic, hybrid, stills, tiled,
-  keyframe, regions, regions with copy, two-core affinity) and `tools/interop_v3.py`.
-- `.github/workflows/windows.yml` cross-builds the Windows app, renders every panel scene and
-  popover under WARP with `tools/panel_snapshots.py` (through
-  `tools/windows_panel_e2e.py --snaps`), runs the fake-source `tools/panel_check.py`
-  end-to-end and text-centre check, checks the maximized window clamps to the 600×960 pt
-  maximum, captures a desktop screenshot, and compares the Windows snapshots per region
-  against macOS in the `macos-parity` job with `tools/panel_parity.py`.
+- `./dev check` builds the Windows engine and runs the shared tests on a Mac.
+- `gh workflow run windows.yml --ref <branch>` runs the native self-test, every stream mode, the cursor
+  check and the pairing check on a hosted Windows.
 - The native self-test compiles `engine/native/win/selftest*.cpp` and runs capture, encoder,
   system and region checks. On a machine without a hardware adapter, set
   `SIDETAB_REGIONS_WARP=1` to allow WARP for the region checks.

@@ -408,6 +408,340 @@ test "regions video fallback invalidates and settles" {
     }
 }
 
+
+test "regions video-owned blocks settle back to lossless and later edits are sent" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let sender = mail.sender()
+        let config = sidetab.region_planner.RegionPlannerConfig {
+            hot_min: 5i64
+            settle_us: 0i64
+            budget_bytes: 262_144i64
+            video_bytes_per_block: .None
+            hot_blocks_max: .Some(10i64)
+            exclusive: true
+            sticky_min: .Some(16i64)
+        }
+        let s = new_region_session(move sender, W, H, false, config)
+        let plan = sidetab.hello.HybridPlan {
+            canvas_width: W.to_i64()
+            canvas_height: H.to_i64()
+            native: .None
+            rungs: [
+                sidetab.hello.ScaledRung { width_px: 384i64, height_px: 384i64, max_fps: 60i64 },
+            ]
+            fps: 60i64
+        }
+        s.queue = Os.queue_new()
+        s.video.hybrid_plan = .Some(plan.clone())
+        assert create_scaled_path(mut s, plan, 1u64)
+        s.video.stream_fps = 60i64
+        let model: Vec<u8> = Vec.new<u8>()
+        model.resize_u8(W.to_u64() * H.to_u64() * 4u64, 0u8)
+        let dec = sidetab.region_decode.DecodeScratch.new()
+        let source = pattern_bgra(W, H, 91u32)
+        send_test_frame(mut s, source, W, H, 1_000u64, 1_000u64, 0u64)
+        let d1 = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), false, mut dec)
+        assert d1.ok && d1.messages == 1u64 && d1.refresh
+        assert model_matches(model, source, W.to_u64() * H.to_u64())
+
+        // Drive 16 blocks (4x4 blocks = 256x256 px) through hot -> video ownership.
+        let frame: i64 = 1i64
+        while frame < 8i64 {
+            let x0: i64 = 64i64
+            let y0: i64 = 64i64
+            let x1: i64 = 320i64
+            let y1: i64 = 320i64
+            paint_rect(mut source, W, H, x0, y0, x1, y1, (100i64 + frame).to_u32())
+            let pts = (frame.to_u64() + 1u64) * 1_000u64
+            send_test_frame(mut s, source, W, H, pts, pts, 0u64)
+            if frame == 7i64 {
+                // Frame 7 takes the early video path: the scaled set awaits its real dirty mask.
+                let seen = false
+                let pi: u64 = 0u64
+                while pi < s.video.pending_sets.len() {
+                    if s.video.pending_sets[pi].kind is PendingKind.Scaled {
+                        let mask_opt = s.video.pending_sets[pi].dirty_blocks.clone()
+                        match mask_opt {
+                            .Some(mask) => {
+                                assert mask.count() == 16u64
+                                seen = true
+                            }
+                            .None => {}
+                        }
+                    }
+                    pi += 1u64
+                }
+                assert seen
+            }
+            // Complete any scaled pending set the fake encoder queued and drain the socket.
+            let done = false
+            while !done {
+                let found = false
+                let i: u64 = 0u64
+                while i < s.video.pending_sets.len() {
+                    let set = s.video.pending_sets[i]
+                    if set.kind == PendingKind.Scaled(0i64) {
+                        let set_pts = set.pts_micros
+                        handle_scaled_output(mut s, 0i64, [1u8, 2u8, 3u8], false, set_pts)
+                        found = true
+                        break
+                    }
+                    i += 1u64
+                }
+                if !found { done = true }
+            }
+            let d = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), false, mut dec)
+            assert d.ok
+            // Video-owned captures must not send REGIONs.
+            if frame >= 6i64 {
+                assert d.messages == 0u64
+            }
+            frame += 1i64
+        }
+        // The tablet model still shows the old frame until the blocks settle.
+        assert !model_matches(model, source, W.to_u64() * H.to_u64())
+        region_settle_tick(mut s)
+        let ds = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), false, mut dec)
+        assert ds.ok && ds.messages == 1u64 && !ds.refresh
+        assert model_matches(model, source, W.to_u64() * H.to_u64())
+
+        // An edit in a block that went video -> lossless must be sent lossless again, also when
+        // the early-video guess fires.
+        s.regions.early_video = true
+        paint_rect(mut source, W, H, 70i64, 80i64, 100i64, 110i64, 777u32)
+        let pts = 20_000u64
+        send_test_frame(mut s, source, W, H, pts, pts, 0u64)
+        let de = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), false, mut dec)
+        assert de.ok && de.messages == 1u64 && !de.refresh
+        assert model_matches(model, source, W.to_u64() * H.to_u64())
+        assert s.video.pending_sets.len() == 1u64 && s.video.pending_sets[0u64].prime
+        assert !s.regions.early_video
+
+        let queue = s.queue
+        close_session(move s)
+        if queue != 0u64 { Os.queue_free(queue) }
+        Mailbox.close_with(move mail, |move item: EngineMail| -> () { drop_engine_mail(move item) })
+    }
+}
+
+/// Kind and payload of every message queued for the tablet, in wire order.
+priv fn drain_sent_messages(mut s: Session) -> Vec<(u8, Vec<u8>)> {
+    let items: Vec<WriterItem> = std.sync.Shared.with<ClientCore, Vec<WriterItem>>(
+        s.client.core,
+        |core: ClientCore| -> Vec<WriterItem> {
+            let out: Vec<WriterItem> = Vec.new<WriterItem>()
+            loop {
+                match core.writer_ch.try_recv() {
+                    .Ok(item) => out.push(move item),
+                    .Err(_) => break,
+                }
+            }
+            out
+        },
+    )
+    let out: Vec<(u8, Vec<u8>)> = Vec.new<(u8, Vec<u8>)>()
+    for item in move items {
+        match move item {
+            .SendSet { messages, token: _, tracked_bytes, waited: _ } => {
+                backlog_sub(s.client.core, tracked_bytes, 1i64)
+                for message in move messages {
+                    let kind = message.kind
+                    out.push((kind, message.payload.into_vec()))
+                }
+            }
+            .Send { kind: _, payload } => {
+                backlog_sub(s.client.core, payload.len().to_i64() + 21i64, 0i64)
+                let _ = payload
+            }
+            .CompleteHandshake { host_hello: _, keys: _, host_confirm: _ } => {}
+            .RejectHandshake { host_hello: _ } => {}
+            .Pong { payload: _ } => {}
+            .Wake => {}
+            .Close { reason: _ } => {}
+        }
+    }
+    out
+}
+
+priv fn message_pts(payload: Vec<u8>) -> u64 {
+    let pts: u64 = 0u64
+    for i in 0..8u64 { pts = (pts << 8u64) | payload[i].to_u64() }
+    pts
+}
+
+/// Delivers an encoder output for every pending scaled set.
+priv fn complete_scaled_sets(mut s: Session) needs { Os } {
+    loop {
+        let found: Option<(u64, bool)> = .None
+        for i in 0..s.video.pending_sets.len() {
+            let set = s.video.pending_sets[i]
+            if set.kind == PendingKind.Scaled(0i64) && set.tiles.len() == 0u64 {
+                found = .Some((set.pts_micros, set.keyframe))
+                break
+            }
+        }
+        match found {
+            .Some(next) => handle_scaled_output(mut s, 0i64, [1u8, 2u8, 3u8], next.1, next.0),
+            .None => break,
+        }
+    }
+}
+
+priv const VIDEO_WINDOW_CONFIG: sidetab.region_planner.RegionPlannerConfig = sidetab.region_planner.RegionPlannerConfig {
+    hot_min: 5i64
+    settle_us: 0i64
+    budget_bytes: 262_144i64
+    video_bytes_per_block: .None
+    hot_blocks_max: .Some(10i64)
+    exclusive: true
+    sticky_min: .Some(16i64)
+}
+
+/// Gives a new session a real scaled encoder and leaves a 256x256 px window owned by video.
+priv fn drive_video_ownership(
+    mut s: Session,
+    mut source: Vec<u8>,
+    mut model: Vec<u8>,
+    mut dec: sidetab.region_decode.DecodeScratch,
+) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
+    let plan = sidetab.hello.HybridPlan {
+        canvas_width: W.to_i64()
+        canvas_height: H.to_i64()
+        native: .None
+        rungs: [
+            sidetab.hello.ScaledRung { width_px: 384i64, height_px: 384i64, max_fps: 60i64 },
+        ]
+        fps: 60i64
+    }
+    s.queue = Os.queue_new()
+    s.video.hybrid_plan = .Some(plan.clone())
+    let created = create_scaled_path(mut s, plan, 1u64)
+    s.video.stream_fps = 60i64
+    send_test_frame(mut s, source, W, H, 1_000u64, 1_000u64, 0u64)
+    let refresh = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), false, mut dec)
+    let drained = refresh.ok
+    for frame in 1..8u32 {
+        paint_rect(mut source, W, H, 64i64, 64i64, 320i64, 320i64, 100u32 + frame)
+        let pts = (frame.to_u64() + 1u64) * 1_000u64
+        send_test_frame(mut s, source, W, H, pts, pts, 0u64)
+        complete_scaled_sets(mut s)
+        let sent = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), false, mut dec)
+        drained = drained && sent.ok
+    }
+    assert created && drained && s.regions.early_video
+}
+
+test "regions early video frame stays in the reference chain" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let source = pattern_bgra(W, H, 91u32)
+        let s = new_region_session(move mail.sender(), W, H, false, VIDEO_WINDOW_CONFIG)
+        let model: Vec<u8> = Vec.new<u8>()
+        model.resize_u8(W.to_u64() * H.to_u64() * 4u64, 0u8)
+        let dec = sidetab.region_decode.DecodeScratch.new()
+        drive_video_ownership(mut s, mut source, mut model, mut dec)
+        let last_pts = s.video.last_submitted_pts_micros
+
+        // Quiet capture: the encoder already has the frame, so it must still be sent, unseen.
+        send_test_frame(mut s, source, W, H, 20_000u64, 20_000u64, 0u64)
+        assert s.video.pending_sets.len() == 1u64
+        complete_scaled_sets(mut s)
+        let quiet = drain_sent_messages(mut s)
+        assert quiet.len() == 1u64
+        assert quiet[0u64].0 == sidetab.wire.SCALED_FRAME
+        assert (quiet[0u64].1[8u64] & sidetab.wire.SCALED_FLAG_PRIME) != 0u8
+        assert message_pts(quiet[0u64].1) > last_pts
+        last_pts = message_pts(quiet[0u64].1)
+
+        // Small lossless edit: the REGION does not wait for the encoder, and an early keyframe
+        // is delivered too.
+        s.regions.early_video = true
+        s.video.scaled_needs_key = true
+        paint_rect(mut source, W, H, 400i64, 400i64, 430i64, 430i64, 777u32)
+        send_test_frame(mut s, source, W, H, 30_000u64, 30_000u64, 0u64)
+        let edit = drain_sent_messages(mut s)
+        assert edit.len() == 1u64
+        assert edit[0u64].0 == sidetab.wire.REGION
+        assert message_pts(edit[0u64].1) > last_pts
+        last_pts = message_pts(edit[0u64].1)
+        complete_scaled_sets(mut s)
+        let late = drain_sent_messages(mut s)
+        assert late.len() == 1u64
+        assert late[0u64].0 == sidetab.wire.SCALED_FRAME
+        assert late[0u64].1[8u64]
+            == (sidetab.wire.SCALED_FLAG_PRIME | sidetab.wire.SCALED_FLAG_KEYFRAME)
+        assert message_pts(late[0u64].1) > last_pts
+        assert !s.video.scaled_needs_key
+        assert !s.regions.early_video
+
+        let queue = s.queue
+        close_session(move s)
+        if queue != 0u64 { Os.queue_free(queue) }
+        Mailbox.close_with(move mail, |move item: EngineMail| -> () { drop_engine_mail(move item) })
+    }
+}
+
+/// A video change plus a small edit elsewhere, then a static screen: the edit and the video
+/// window must both become exact from settle alone.
+priv fn check_mixed_frame_settles(
+    mut s: Session,
+    submit_fails: bool,
+) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
+    let source = pattern_bgra(W, H, 91u32)
+    let model: Vec<u8> = Vec.new<u8>()
+    model.resize_u8(W.to_u64() * H.to_u64() * 4u64, 0u8)
+    let dec = sidetab.region_decode.DecodeScratch.new()
+    drive_video_ownership(mut s, mut source, mut model, mut dec)
+
+    if submit_fails {
+        // The rate gate rejects every video submit from here on.
+        s.display.display_hz = 120i64
+        s.video.last_scaled_submit_us = now_us_i64() + 60_000_000i64
+    }
+    paint_rect(mut source, W, H, 64i64, 64i64, 320i64, 320i64, 500u32)
+    paint_rect(mut source, W, H, 400i64, 400i64, 430i64, 430i64, 501u32)
+    send_test_frame(mut s, source, W, H, 30_000u64, 30_000u64, 0u64)
+    let queued_video = s.video.pending_sets.len()
+    assert queued_video == (if submit_fails { 0u64 } else { 1u64 })
+    complete_scaled_sets(mut s)
+
+    for _ in 0..4u32 {
+        region_settle_tick(mut s)
+    }
+    let settled = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), false, mut dec)
+    assert settled.ok && !settled.refresh
+    assert model_matches(model, source, W.to_u64() * H.to_u64())
+}
+
+test "regions mixed video and lossless frame becomes exact without a new capture" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let s = new_region_session(move mail.sender(), W, H, false, VIDEO_WINDOW_CONFIG)
+        check_mixed_frame_settles(mut s, false)
+        let queue = s.queue
+        close_session(move s)
+        if queue != 0u64 { Os.queue_free(queue) }
+        Mailbox.close_with(move mail, |move item: EngineMail| -> () { drop_engine_mail(move item) })
+    }
+}
+
+test "regions mixed frame whose video submit fails becomes exact without a new capture" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let s = new_region_session(move mail.sender(), W, H, false, VIDEO_WINDOW_CONFIG)
+        check_mixed_frame_settles(mut s, true)
+        let queue = s.queue
+        close_session(move s)
+        if queue != 0u64 { Os.queue_free(queue) }
+        Mailbox.close_with(move mail, |move item: EngineMail| -> () { drop_engine_mail(move item) })
+    }
+}
+
 test "regions link overflow moves the capture to video then settles" {
     if std.os.target() is .Windows { return }
     provide { std.sys.Host, Os, std.tasks.PoolTasks } {

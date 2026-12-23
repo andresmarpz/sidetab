@@ -43,19 +43,11 @@ the pinned packages when needed:
 blood pkg fetch
 ```
 
-From the repository root, check and test everything:
+From the repository root:
 
 ```sh
-blood check
-blood lint
-blood test --release
-```
-
-Check the Windows target as well:
-
-```sh
-source scripts/windows-sdk.sh
-BLOOD_TARGET=x86_64-pc-windows-msvc blood check
+./dev check        # does it still work? about 30 seconds, --all adds the panel
+./dev bench        # is it better or worse than the baseline? about 2 minutes
 ```
 
 The shared test vectors in `docs/test-vectors/` are read by `blood test`; keep them in sync
@@ -212,8 +204,8 @@ including resizing and changing the tile grid mid-session.
 3. Add or update tests where behavior is testable. A test must fail when the behavior it names
    breaks; do not add tests that only mirror the implementation.
 4. Run the checks for the components you touched:
-   - shared code, engine or panel: `blood check && blood lint && blood test --release`
-   - Windows target: `source scripts/windows-sdk.sh && BLOOD_TARGET=x86_64-pc-windows-msvc blood check`
+   - shared code or engine: `./dev check`, and `./dev bench` when it can change speed
+   - panel: `./dev check --all`
    - Mac app: `./scripts/build-mac.sh --no-install`
    - Windows app: `./scripts/build-windows.sh`
    - Android: `blood test android/regions/decoder_alloc_tests.blood --engine native --release`

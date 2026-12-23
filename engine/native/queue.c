@@ -54,6 +54,11 @@ int32_t st_bytes_read(StHandle handle, uint8_t *out, size_t cap) {
 
 void st_bytes_free(StHandle handle) { free((void *)(uintptr_t)handle); }
 
+typedef struct Entry {
+    StEvent event;
+    uint64_t posted_us;
+} Entry;
+
 typedef struct Queue {
     Mutex mutex;
 #ifdef _WIN32
@@ -62,8 +67,9 @@ typedef struct Queue {
 #else
     Condition ready;
 #endif
-    StEvent *ring;
+    Entry *ring;
     size_t capacity, head, count;
+    uint64_t taken_posted_us;
     int wake_pending;
 } Queue;
 
@@ -71,7 +77,7 @@ StHandle st_queue_new(void) {
     Queue *queue = calloc(1, sizeof(Queue));
     if (!queue) return 0;
     queue->capacity = 256;
-    queue->ring = calloc(queue->capacity, sizeof(StEvent));
+    queue->ring = calloc(queue->capacity, sizeof(Entry));
     if (!queue->ring) {
         free(queue);
         return 0;
@@ -110,7 +116,7 @@ static void release_event(const StEvent *event) {
 void st_queue_free(StHandle handle) {
     Queue *queue = (Queue *)(uintptr_t)handle;
     if (!queue) return;
-    for (size_t i = 0; i < queue->count; i++) release_event(&queue->ring[(queue->head + i) % queue->capacity]);
+    for (size_t i = 0; i < queue->count; i++) release_event(&queue->ring[(queue->head + i) % queue->capacity].event);
 #ifdef _WIN32
     if (queue->timer) CloseHandle(queue->timer);
     if (queue->posted) CloseHandle(queue->posted);
@@ -123,7 +129,7 @@ void st_queue_free(StHandle handle) {
 }
 
 static int grow(Queue *queue) {
-    StEvent *ring = calloc(queue->capacity * 2, sizeof(StEvent));
+    Entry *ring = calloc(queue->capacity * 2, sizeof(Entry));
     if (!ring) return 0;
     for (size_t i = 0; i < queue->count; i++) ring[i] = queue->ring[(queue->head + i) % queue->capacity];
     free(queue->ring);
@@ -142,7 +148,7 @@ void st_queue_post(StHandle handle, const StEvent *event) {
         return;
     }
     int signal = queue->count == 0 && !queue->wake_pending;
-    queue->ring[(queue->head + queue->count++) % queue->capacity] = *event;
+    queue->ring[(queue->head + queue->count++) % queue->capacity] = (Entry){*event, st_now_us()};
     if (signal) queue_signal(queue);
     mutex_unlock(&queue->mutex);
 }
@@ -197,7 +203,8 @@ int32_t st_queue_wait(StHandle handle, StEvent *out, int64_t timeout_us) {
         *out = (StEvent){.kind = ST_EVENT_WAKE};
         got = 1;
     } else if (queue->count) {
-        *out = queue->ring[queue->head];
+        *out = queue->ring[queue->head].event;
+        queue->taken_posted_us = queue->ring[queue->head].posted_us;
         queue->head = (queue->head + 1) % queue->capacity;
         queue->count--;
         got = 1;
@@ -205,6 +212,8 @@ int32_t st_queue_wait(StHandle handle, StEvent *out, int64_t timeout_us) {
     mutex_unlock(&queue->mutex);
     return got;
 }
+
+uint64_t st_queue_posted_us(StHandle handle) { return ((Queue *)(uintptr_t)handle)->taken_posted_us; }
 
 // Detached OS thread for a long-lived engine loop. fn is a C-callable Blood callback.
 #ifdef _WIN32

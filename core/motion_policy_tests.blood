@@ -1,0 +1,199 @@
+/// Shared hybrid motion policy vectors in docs/test-vectors/hybrid-policy.json.
+namespace sidetab.motion_policy
+
+@std.Json
+@derive(std.Json)
+struct PolicyConfigJson {
+    pub fps: u32
+    pub transport: str
+    pub has_native: bool
+    pub native_tiles: u32
+    pub native_tile_mp: f64 = 0.0
+    pub native_untiled_mp: f64
+    pub rung_mps: Vec<f64>
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct PolicyEventJson {
+    @std.Json(rename: "type")
+    pub kind: str
+    pub now: i64 = 0
+    pub p: u32 = 0
+    pub a: f64 = 0.0
+    pub unknown: bool = false
+    pub rep: str = ""
+    pub unit: u32 = 0
+    pub encode_us: i64 = 0
+    pub bytes: i64 = 0
+    pub cls: u32 = 0
+    pub tablet_us: i64 = 0
+    pub turnaround_us: i64 = 0
+    pub clean: bool = true
+    pub decode_us: Option<i64> = .None
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct PolicyExpectJson {
+    pub index: u32
+    pub rep: str
+    pub rung: Option<i64> = .None
+    pub reason: str
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct PolicyCaseJson {
+    pub name: str
+    pub config: PolicyConfigJson
+    pub events: Vec<PolicyEventJson>
+    pub expect: Vec<PolicyExpectJson>
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct PolicyVectorsJson {
+    pub cases: Vec<PolicyCaseJson>
+}
+
+priv fn load_vectors() -> PolicyVectorsJson needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text: str = std.sys.Fs.read_text("docs/test-vectors/hybrid-policy.json")?
+    std.json.decode<PolicyVectorsJson>(text)?
+}
+
+priv fn reason_name(code: u32) -> str {
+    match code {
+        1u32 => "fits"
+        2u32 => "near"
+        3u32 => "dwell"
+        4u32 => "onset"
+        5u32 => "down"
+        6u32 => "up"
+        7u32 => "hold"
+        8u32 => "motionEnded"
+        9u32 => "probe"
+        10u32 => "probeFailed"
+        11u32 => "probeOk"
+        12u32 => "probeEnd"
+        _ => "",
+    }
+}
+
+priv fn configure(mut p: Policy, config: PolicyConfigJson) -> Policy {
+    let rungs: Vec<f64> = Vec.with_capacity<f64>(config.rung_mps.len())
+    for value in config.rung_mps { rungs.push(value) }
+    let ok = init(
+        mut p,
+        config.fps,
+        config.transport == "wifi",
+        config.has_native,
+        config.native_tiles,
+        config.native_untiled_mp,
+        rungs.view_of(),
+    )
+    assert ok
+    p
+}
+
+priv fn replay(case: PolicyCaseJson) {
+    let cell = Cell { value: 0.0f64, samples: 0u32 }
+    let empty_policy = Policy {
+        budgets: Budgets {
+            frame: 0i64
+            tab_max: 0i64
+            tab_up: 0i64
+            enc_max: 0i64
+            lat_max: 0i64
+            native_tab_max: 0i64
+            native_enc_max: 0i64
+            native_lat_max: 0i64
+            probe_interval: 0i64
+        }
+        us_per_byte: 0.0f64
+        native_untiled_mp: 0.0f64
+        rung_mps: [0.0f64; 16]
+        rung_count: 0u32
+        native_tiles: 0u32
+        has_native: false
+        scaled: false
+        started: false
+        probe_bad: false
+        rung: 0u32
+        onset_frames: 0u32
+        probe_left: 0u32
+        probe_acks: 0u32
+        warmup_left: 0u32
+        skip_count: 0u32
+        last_frame_at: 0i64
+        onset_since: 0i64
+        scaled_since: 0i64
+        up_native_since: 0i64
+        up_rung_since: 0i64
+        rung_changed_at: 0i64
+        last_probe_at: 0i64
+        backlog_bad_since: 0i64
+        wire_base: 0.0f64
+        skips: [0i64; 128]
+        native: NativeCosts {
+            tablet: [cell; 36]
+            stage: [cell; 36]
+            bytes: [cell; 36]
+            encode: [cell; 9]
+        }
+        scaled_costs: ScaledCosts {
+            tablet: [cell; 64]
+            stage: [cell; 64]
+            bytes: [cell; 64]
+            encode: [cell; 16]
+        }
+    }
+    let policy = configure(mut empty_policy, case.config)
+    let seen = 0u64
+    for event in case.events {
+        if event.kind == "decide" {
+            assert seen < case.expect.len()
+            let expected = case.expect[seen]
+            let got = decide(mut policy, event.now, event.p, event.a, event.unknown)
+            let got_rep: str = if got.rung < 0i32 { "n" } else { "s" }
+            let got_rung: Option<i64> = if got.rung < 0i32 { .None } else { .Some(got.rung.to_i64()) }
+            assert expected.rep == got_rep
+            assert expected.rung == got_rung
+            assert expected.reason == reason_name(got.reason)
+            seen += 1u64
+        } else if event.kind == "encoded" {
+            let _ = on_encoded(mut policy, event.rep == "s", event.unit, event.encode_us)
+        } else if event.kind == "ack" {
+            let decode = match event.decode_us {
+                .Some(value) => value,
+                .None => -1i64,
+            }
+            let _ = on_ack(
+                mut policy,
+                event.rep == "s",
+                event.unit,
+                event.cls,
+                event.tablet_us,
+                event.turnaround_us,
+                event.bytes,
+                event.clean,
+                decode,
+            )
+        } else if event.kind == "skip" {
+            let _ = on_skip(mut policy, event.now)
+        } else if event.kind == "backlog" {
+            let _ = on_backlog(mut policy, event.now, event.bytes)
+        } else {
+            assert false
+        }
+    }
+    assert seen == case.expect.len()
+}
+
+test "motion policy vectors" {
+    provide { std.sys.Host } {
+        let vectors = load_vectors()?
+        assert vectors.cases.len() == 16u64
+        for case in vectors.cases { replay(case) }
+    }
+}

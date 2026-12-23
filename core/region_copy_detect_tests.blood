@@ -1,5 +1,5 @@
-/// Copy detection tests: pure `changed_area` / `region_owned` checks, plus the end-to-end
-/// scenarios from `RegionCopyCheck.swift` driven through a CPU model of `RegionGPU`.
+/// Copy detection tests: pure `changed_area` / `region_owned` checks, plus end-to-end
+/// scenarios driven through a CPU model of the region GPU.
 namespace sidetab.region_copy_detect_tests
 
 const WIDTH: u64 = 2400

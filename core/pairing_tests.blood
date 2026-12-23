@@ -569,7 +569,7 @@ test "QR URI, percent encoding, UTF-8 truncation and address selection" {
 }
 
 
-test "Windows address rule matches windows/src/pair_qr.rs" {
+test "Windows address rule ranks real adapters before virtual ones" {
     let entries: [(str, str, bool)] = [
         ("docker0", "172.17.0.1", false),
         ("Ethernet", "192.168.1.42", false),
@@ -639,9 +639,33 @@ test "Windows address rule matches windows/src/pair_qr.rs" {
     assert ranked[2] == "10.0.0.12"
     assert ranked[3] == "10.0.0.13"
 
-    // Rust's Ipv4Addr::is_multicast only covers 224..=239; 240+ is ordinary tier 2.
+    // Only 224..=239 is multicast; 240 and above is an ordinary address.
     let reserved: [(str, str, bool)] = [("Ethernet", "255.255.255.255", false)]
     let kept = sidetab.pairing.select_addresses(reserved, false, .Windows)
     assert kept.len() == 1u64
     assert kept[0] == "255.255.255.255"
+}
+
+test "encrypted frame AAD binds the message type" {
+    provide { std.sys.Host } {
+        let key: [u8; 32] = [7u8; 32]
+        let nonce: [u8; 12] = sidetab.pairing.frame_nonce(0u64) ?? [0u8; 12]
+        let plaintext: Vec<u8> = std.bytes.of_str("{\"ack\":true}")
+        let header: [u8; 5] = sidetab.pairing.frame_aad(sidetab.wire.HOST_HELLO, plaintext.len()) ?? [0u8; 5]
+        let sealed = std.bytes.Bytes.new()
+        std.crypto.aes_gcm_seal(key, nonce, header, plaintext.view_of(), mut sealed)?
+        let opened = std.bytes.Bytes.new()
+        std.crypto.aes_gcm_open(key, nonce, header, sealed.view_of(), mut opened)?
+        assert std.bytes.eq(opened.view_of(), plaintext.view_of())
+        let wrong_header: [u8; 5] = sidetab.pairing.frame_aad(sidetab.wire.HOST_PING, plaintext.len()) ?? [0u8; 5]
+        let failed = try {
+            let out = std.bytes.Bytes.new()
+            std.crypto.aes_gcm_open(key, nonce, wrong_header, sealed.view_of(), mut out)?
+            false
+        } catch {
+            std.crypto.AeadError.BadTag => true
+            err => fail err
+        }
+        assert failed
+    }
 }

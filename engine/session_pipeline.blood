@@ -230,7 +230,7 @@ priv fn display_request_for(s: Session, fps: i64) -> (DisplayRequest, Vec<PointS
         max_pixel_width: max_w
         max_pixel_height: max_h
         refresh_hz: refresh
-        max_refresh_hz: refresh
+        max_refresh_hz: if s.hello.max_fps > 0i64 { sat_u32(s.hello.max_fps) } else { refresh }
         serial: s.serial
         reserved: 0u32
         millimeters_wide: pixel_w.to_f64() / dpi * 25.4
@@ -619,7 +619,9 @@ pub fn start_capture(mut s: Session, display: u64) needs { Os, std.sys.Env } {
     let capture_fps: u32 = encoder_fps(capture_fps_i)
     if s.fake_source {
         stop_fake_capture(mut s)
-        let source = FakeSource.new(stream_w, stream_h, stream_w, stream_h, capture_fps)
+        let desktop_w: u32 = sat_u32(s.hello.width_px)
+        let desktop_h: u32 = sat_u32(s.hello.height_px)
+        let source = FakeSource.new(desktop_w, desktop_h, stream_w, stream_h, capture_fps)
         let held = FakeSource.share(source)
         let old_source = std.mem.replace<Option<FakeSource>>(mut s.capture.fake_source, .Some(held))
         match old_source {
@@ -1751,15 +1753,19 @@ pub fn start_pipeline(mut s: Session) needs { Os, std.sys.Clock, std.sys.Env } {
     set_rung_governor_count(mut s, governor_count)
     let stream_width: u32 = sat_u32(s.video.stream_mode.width_px)
     let stream_height: u32 = sat_u32(s.video.stream_mode.height_px)
-    let env_copy: bool = match std.sys.Env.var_non_empty("SIDETAB_REGION_COPY") {
-        .Some(text) => text == "1",
-        .None => false,
+    if !s.regions.copy_env_checked {
+        let env_copy: bool = match std.sys.Env.var_non_empty("SIDETAB_REGION_COPY") {
+            .Some(text) => text == "1",
+            .None => false,
+        }
+        s.regions.copy_allowed = s.regions.copy_allowed && env_copy
+        s.regions.copy_env_checked = true
     }
     let copy_offered: bool = match s.hello.regions {
         .Some(caps) => caps.copy >= 1i64,
         .None => false,
     }
-    s.regions.copy_negotiated = s.regions.active && s.regions.copy_allowed && env_copy && copy_offered
+    s.regions.copy_negotiated = s.regions.active && s.regions.copy_allowed && copy_offered
     s.regions.last_shift = .None
     let capture_override: Option<i64> = debug_rate("SIDETAB_CAPTURE_FPS")
     let display_override: Option<i64> = match debug_rate("SIDETAB_FORCE_DISPLAY_HZ") {

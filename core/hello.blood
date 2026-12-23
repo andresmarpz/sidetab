@@ -1,6 +1,6 @@
 /// The tablet's HELLO and its negotiated stream modes (`docs/protocol.md`).
-/// Every field comes from the network and is checked like the Swift engine: a wrong type or an
-/// out-of-range number falls back or refuses, never traps.
+/// Every field comes from the network and is checked strictly: a wrong type or an out-of-range
+/// number falls back or refuses, never traps.
 namespace sidetab.hello
 
 @derive(Copy, Eq)
@@ -139,7 +139,7 @@ priv fn raw_is_float(token: [u8]) -> bool {
     false
 }
 
-/// Swift's NSNumber.intValue for a decimal integer: the low 64 bits, two's complement.
+/// Decimal integer to 64 bits: the low 64 bits, two's complement.
 priv fn raw_integer_i64(token: [u8]) -> Option<i64> {
     let n: u64 = token.len
     if n == 0u64 { return .None }

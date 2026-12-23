@@ -1,0 +1,113 @@
+/// Direct contract checks for the Metal/D3D11 region path: reference invalidation, commit,
+/// changed blocks, RGB packing and forced dirty blocks.
+namespace engine;
+
+priv fn gpu_pixels(width: u32, height: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 4u64)
+    out.resize_u8(width.to_u64() * height.to_u64() * 4u64, 0u8)
+    for y in 0..height {
+        for x in 0..width {
+            let at: u64 = (y.to_u64() * width.to_u64() + x.to_u64()) * 4u64
+            out[at] = ((x.to_u64() * 3u64 + y.to_u64()) & 255u64).to_u8()
+            out[at + 1u64] = ((x.to_u64() ^ y.to_u64()) & 255u64).to_u8()
+            out[at + 2u64] = ((7u64 * x.to_u64() + 3u64 * y.to_u64()) & 255u64).to_u8()
+            out[at + 3u64] = 255u8
+        }
+    }
+    out
+}
+
+priv fn gpu_expected_rgb(pixels: [u8], width: u32, rect: PixelRect) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(rect.width.to_u64() * rect.height.to_u64() * 3u64)
+    for y in 0..rect.height {
+        for x in 0..rect.width {
+            let at: u64 = ((rect.y + y).to_u64() * width.to_u64() + (rect.x + x).to_u64()) * 4u64
+            out.push(pixels[at + 2u64])
+            out.push(pixels[at + 1u64])
+            out.push(pixels[at])
+        }
+    }
+    out
+}
+
+priv fn mask_count(mask: sidetab.block_mask.BlockMask) -> u64 {
+    mask.count()
+}
+
+priv fn check_gpu_shape(width: u32, height: u32) needs { Os } {
+    let .Some(gpu) = RegionGpu.new(width, height) else { return }
+    let blocks_x: u64 = (width.to_u64() + 63u64) / 64u64
+    let blocks_y: u64 = (height.to_u64() + 63u64) / 64u64
+    let total = blocks_x * blocks_y
+    let pixels = gpu_pixels(width, height)
+    let dirty: Vec<Rect> = []
+    let first = Os.frame_from_bgra(pixels.view_of(), width, height, dirty.view_of())
+    assert first != 0u64
+
+    gpu.invalidate_reference()
+    let all_changed = RegionGpu.changed_blocks(mut gpu, first)
+    assert mask_count(all_changed) == total
+
+    let full_rect = PixelRect { x: 0u32, y: 0u32, width, height }
+    assert RegionGpu.commit(mut gpu, first, [full_rect])
+    assert mask_count(RegionGpu.changed_blocks(mut gpu, first)) == 0u64
+
+    let first_touched = std.num.min(1u64, blocks_y - 1u64) * blocks_x + std.num.min(2u64, blocks_x - 1u64)
+    let second_touched = std.num.min(4u64, blocks_y - 1u64) * blocks_x + std.num.min(7u64, blocks_x - 1u64)
+    let third_touched = (blocks_y - 1u64) * blocks_x + (blocks_x - 1u64)
+    let touched: Vec<u64> = Vec.with_capacity<u64>(3u64)
+    for candidate in [first_touched, second_touched, third_touched] {
+        let mut_present = false
+        for existing in touched {
+            if existing == candidate { mut_present = true }
+        }
+        if !mut_present { touched.push(candidate) }
+    }
+    for index in touched {
+        let col = index % blocks_x
+        let row = index / blocks_x
+        let mx = col * 64u64 + 7u64
+        let x: u64 = if mx < width.to_u64() { mx } else { width.to_u64() - 1u64 }
+        let my = row * 64u64 + 11u64
+        let y: u64 = if my < height.to_u64() { my } else { height.to_u64() - 1u64 }
+        let at: u64 = (y * width.to_u64() + x) * 4u64
+        pixels[at] = pixels[at] ^ 0x55u8
+        pixels[at + 1u64] = pixels[at + 1u64] ^ 0x33u8
+        pixels[at + 2u64] = pixels[at + 2u64] ^ 0x0fu8
+    }
+    let next = Os.frame_from_bgra(pixels.view_of(), width, height, dirty.view_of())
+    assert next != 0u64
+    let changed = RegionGpu.changed_blocks(mut gpu, next)
+    assert mask_count(changed) == touched.len()
+    for index in touched { assert changed.contains(index) }
+
+    let pack_rect = PixelRect { x: 64u32, y: 0u32, width: 128u32, height: 64u32 }
+    let packed: Vec<u8> = Vec.new<u8>()
+    let packed_len = RegionGpu.pack_and_commit(mut gpu, next, [pack_rect], [], mut packed)
+    let expected = gpu_expected_rgb(pixels.view_of(), width, pack_rect)
+    assert packed_len == expected.len()
+    assert packed.len() == expected.len()
+    for i in 0..expected.len() {
+        assert packed[i] == expected[i]
+    }
+    let remaining = RegionGpu.changed_blocks(mut gpu, next)
+    assert mask_count(remaining) == mask_count(changed)
+
+    let forced = sidetab.block_mask.BlockMask.new(blocks_x, blocks_y, width, height)
+    forced.set(0u64)
+    RegionGpu.invalidate(mut gpu, forced)
+    let after_force = RegionGpu.changed_blocks(mut gpu, next)
+    assert after_force.contains(0u64)
+
+    Os.frame_release(first)
+    Os.frame_release(next)
+    RegionGpu.release(move gpu)
+}
+
+test "region gpu diff, commit, pack and invalidate contract" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os } {
+        check_gpu_shape(2400u32, 1600u32)
+        check_gpu_shape(200u32, 130u32)
+    }
+}

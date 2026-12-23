@@ -53,6 +53,8 @@ refused: Bool, streamFps: Int) -> Int`.
 
 ## 4. Rate governor (pure; Python reference + vectors)
 
+The definitions live in `core/rate_governor.blood`; the snippets below are the original design sketches.
+
 ```swift
 struct RateGovernorConfig {
     var slowHz = 60
@@ -153,11 +155,10 @@ once.
 
 ### 5.3 Settings and control
 
-- `Control.swift`: `configure.highRefresh: Bool` (default false). A change rebuilds the
-  pipeline.
-- `main.swift`: `--high-refresh` / `--no-high-refresh`.
-- `app/src/settings.rs`: persisted `high_refresh: bool`, default false, sent in every
-  `configure`; migration test (missing key → false). `app/src/view.rs`: Advanced toggle
+- `core/control.blood`, `core/settings.blood`: `configure.highRefresh: Bool` (default false)
+  and `--high-refresh` / `--no-high-refresh`. A change rebuilds the pipeline.
+- `app/settings.blood`, panel Advanced page: persisted `high_refresh: bool`, default false,
+  sent in every `configure`; migration test (missing key → false), toggle
   "120 Hz for small updates (experimental)".
 - `docs/protocol.md`: the `configure` field and the telemetry lines.
 
@@ -192,7 +193,7 @@ at 120 Hz.
 ## 8. Tests
 
 - Vectors: `rate[]` and `displayHz[]` in `regions-v1.json`, generated from the Python
-  reference, run by Swift `--check-region-vectors`.
-- Swift: `shouldSubmitVideo` cases inside the same check (a small inline table is fine).
-- Rust app: settings migration test for `high_refresh`.
-- `swift build -c release` (engine, bench), `cd app && cargo test`.
+  reference, run by `core/rate_governor_tests.blood`.
+- `core/rate_governor.blood`: `should_submit_video` cases, and the rate governor vectors.
+- `app/settings_tests.blood`: settings migration test for `high_refresh`.
+- `blood test --release`.

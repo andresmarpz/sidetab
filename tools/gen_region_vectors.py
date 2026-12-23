@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Generates docs/test-vectors/regions-v1.json: the contract between the Mac engine, the tablet
-(Kotlin parser + Rust decoder) and the later Windows port for lossless regions
+"""Generates docs/test-vectors/regions-v1.json: the contract between the Blood engine, the
+Blood tablet decoder and the Kotlin parser for lossless regions
 (docs/specs/01-lossless-regions.md §3.1, §4.4, §8).
 
     python3 tools/gen_region_vectors.py            # writes the JSON
@@ -8,20 +8,21 @@
 
 Sections:
   pattern       how to synthesise the test pixels: R=(7x+3y)&255, G=(x^y)&255, B=(x*y+11)&255
-  messages      raw-codec REGION payloads. Swift must ENCODE them byte for byte from
-                (pts, flags, codec, rects, chunkRawBytes, pattern). Kotlin must parse them.
-                Rust must decode them to rgbaSha256 (rects in order, row-major, RGBA, A=255).
+  messages      raw-codec REGION payloads. The Blood encoder must ENCODE them byte for byte
+                from (pts, flags, codec, rects, chunkRawBytes, pattern). Kotlin must parse
+                them. The Blood decoder must decode them to rgbaSha256 (rects in order,
+                row-major, RGBA, A=255).
   zstdMessages  zstd payloads (made with the zstd CLI, level 1). Everyone decodes and checks
                 rgbaSha256. Encoder byte equality across zstd builds is NOT required.
   lz4Messages   LZ4 block payloads (literal-only blocks, a valid LZ4 block). Decode + sha.
   invalid       payloads that must be rejected. stage "parse": the header/rect/chunk rules,
-                which Kotlin parseRegion, Swift parseRegion and Rust (header check) reject.
-                stage "decode": only fail at decompression (Rust and Swift decoders).
+                which Kotlin parseRegion and the Blood parser reject.
+                stage "decode": only fail at decompression (the Blood decoder).
   planner       step sequences for RegionPlanner (tools/region_planner.py is the reference).
-  copyMessages  REGIONs with the copy layout and fine rects (spec 04 §4), raw codec. Swift must
-                encode them byte for byte (rect pixels from patternNext); parsers must accept
-                them; applying copies (snapshot) then rects to a canvas filled with `pattern`
-                must give canvasRgbaSha256.
+  copyMessages  REGIONs with the copy layout and fine rects (spec 04 §4), raw codec. The
+                Blood encoder must encode them byte for byte (rect pixels from patternNext);
+                parsers must accept them; applying copies (snapshot) then rects to a canvas
+                filled with `pattern` must give canvasRgbaSha256.
   copyInvalid   copy-layout payloads that must be rejected (copyEnabled says whether copy was
                 negotiated for that parse).
   copyPlanner   fineRects / copyRects / probePositions / voteShifts cases

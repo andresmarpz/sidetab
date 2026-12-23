@@ -272,7 +272,7 @@ pub fn crop_and_encode_png_bgra(
     for row in 0..rh {
         let src_row = (ry + row) * stride + rx * 4
         let dst_row = row * filtered_row
-        filtered[dst_row] = 2u8
+        filtered[dst_row] = 1u8
         let prev_r: u8 = 0
         let prev_g: u8 = 0
         let prev_b: u8 = 0

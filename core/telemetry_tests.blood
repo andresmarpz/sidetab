@@ -120,7 +120,7 @@ test "presented report parses big-endian fields and flags" {
     assert PresentedReport.parse(longer.view_of()) is .Some(_)
 }
 
-test "stage summarize matches the Rust percentile tests" {
+test "stage summarize uses nearest-rank percentiles" {
     let v: Vec<f32> = Vec.new()
     for i in 1..=100u64 { v.push(i.to_f32()) }
     let s = summarize(mut v)

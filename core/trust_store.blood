@@ -5,8 +5,8 @@
 /// `FileFormat` when encoding. Both are accepted when decoding.
 namespace sidetab.trust_store
 
-/// `Swift` is compact JSON with sorted keys, written by the macOS engine.
-/// `Windows` is two-space pretty JSON in struct field order, written by the Rust engine.
+/// `Swift` is compact JSON with sorted keys, the macOS layout.
+/// `Windows` is two-space pretty JSON in struct field order, the Windows layout.
 @derive(Eq, Copy, Show)
 pub enum FileFormat { Swift, Windows }
 
@@ -146,7 +146,7 @@ pub fn TrustStore.is_trusted(store: TrustStore, id: str, public_key: str) -> boo
     false
 }
 
-/// Upserts like the Swift engine: an empty name keeps an existing name, re-pairing the same key
+/// Upserts a trust entry: an empty name keeps an existing name, re-pairing the same key
 /// keeps `pairedAt`, and a new client without a name is called `tablet`.
 pub fn TrustStore.add_or_update(
     mut store: TrustStore,
@@ -214,8 +214,8 @@ pub fn parse_host_name(bytes: [u8]) -> Option<str> {
     if !std.json.Value.is_object(parsed) { return .None }
     let .Some(field) = std.json.Value.get_view(parsed, "name") else { return .None }
     let .Some(text) = std.json.Value.as_str(field) else { return .None }
-    let trimmed = text.trim()
-    if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
+    let trimmed = sidetab.text.trim_unicode(text)
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
 }
 
 /// Encodes `host.json` in the format the target engine writes.

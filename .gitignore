@@ -5,14 +5,8 @@
 # Build output
 **/target/
 /dist/
-engine/.build/
-core/build/
 .blood/
-engine/.swiftpm/
-tools/bench/.build/
-tools/bench/.swiftpm/
 app/target/
-windows/target/
 
 # Android
 android/.gradle/

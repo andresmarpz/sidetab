@@ -1,6 +1,6 @@
 /// The Metal region path behind `platform.h`, with the reference invalidation the native shader
 /// cannot know about. `changed_segments` only compares; `reference_invalid` and `force_dirty`
-/// are session state and are cleared exactly where the Swift `RegionGPU` clears them.
+/// are session state that `changed_blocks` consumes and `pack_and_commit` clears.
 ///
 /// Blood trait methods are pure, so the GPU operations are inherent `needs { Os }` methods here
 /// and copy detection is `RegionGpu.detect_copy`, mirroring `core/region_copy_detect.blood`.

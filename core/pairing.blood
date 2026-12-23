@@ -375,8 +375,8 @@ pub enum InterfaceRule { Mac, Windows }
 /// Entries are `(interface name, address text, is_loopback)`. Loopback, link-local, multicast,
 /// unspecified and IPv4-mapped addresses are dropped. With `Mac`, private IPv4 on `en*`
 /// interfaces comes first, then other private IPv4, then other IPv4, then routable IPv6; `Windows`
-/// matches `windows/src/pair_qr.rs` (IPv4 only, private addresses on adapters whose name contains
-/// a virtual-adapter keyword rank after real private IPv4). Addresses sort by tier then
+/// keeps IPv4 only, drops addresses on adapters whose name contains a virtual-adapter keyword
+/// to the last tier after real private IPv4. Addresses sort by tier then
 /// lexicographically, duplicates are dropped, and the result holds at most 4 addresses plus
 /// `127.0.0.1` at the end when `include_loopback` is true.
 pub fn select_addresses(entries: [(str, str, bool)], include_loopback: bool, rule: InterfaceRule) -> Vec<str> {

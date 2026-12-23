@@ -1,6 +1,5 @@
-/// Copy detection and residual rects for one REGION (spec 04 §5.4), a port of
-/// `engine/Sources/sidetab-engine/RegionCopyDetect.swift`. The GPU is reached through `CopyGpu`
-/// so this file stays pure and the Metal shader keeps its buffers and layouts.
+/// Copy detection and residual rects for one REGION (spec 04 §5.4). The GPU is reached through
+/// `CopyGpu` so this file stays pure and the native shader keeps its buffers and layouts.
 namespace sidetab.region_copy_detect
 
 pub const MIN_BLOCKS: u64 = 16

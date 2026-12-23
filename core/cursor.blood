@@ -217,7 +217,7 @@ pub fn composite_cursor_bgra(
     }
 }
 
-// Cursor-tracker maths from Cursor.swift.
+// Cursor-tracker maths: shape keys, position sampling and payloads.
 
 /// Stream pixels per display point.
 pub fn pixel_scale(stream_width: u32, bounds_width: f64) -> f64 {

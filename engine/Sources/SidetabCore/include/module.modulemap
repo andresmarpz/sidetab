@@ -1,4 +1,0 @@
-module SidetabCore {
-    header "../../../../core/build/sidetab_core.h"
-    export *
-}

@@ -447,7 +447,9 @@ H264Encoder *create_backend(const StEncoderConfig &config, LUID &adapter_luid_ou
             }
             return nv;
         }
-        win_log("[encoder] direct NVENC unavailable (%s); trying Media Foundation MFT", nv_error.c_str());
+        if (device) {
+            win_log("[encoder] direct NVENC unavailable (%s); trying Media Foundation MFT", nv_error.c_str());
+        }
 
         std::string hw_error;
         H264Encoder *hw = nullptr;

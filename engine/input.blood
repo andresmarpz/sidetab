@@ -33,7 +33,7 @@ pub enum InputAction {
     Scroll { dx: i32, dy: i32, at_point: bool, x: f64, y: f64 }
 }
 
-/// Input state from Session.swift's inputQueue: the active display target, whether the left
+/// Input state from the session's input queue: the active display target, whether the left
 /// button is held, the last injected point, and the Windows wheel remainder.
 pub struct InputState {
     pub target: InputTarget

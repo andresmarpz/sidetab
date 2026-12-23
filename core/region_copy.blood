@@ -1,7 +1,6 @@
-/// Region COPY helpers (spec 04 §4, §5.3), a port of
-/// `engine/Sources/sidetab-engine/RegionCopy.swift` and `tools/region_copy.py`.
-/// Segment `y * blocksX + c` is one pixel row of one 64 px block column. The scratch structs are
-/// caller-owned so the per-frame path reuses buffers.
+/// Region COPY helpers (spec 04 §4, §5.3): fine rects, copy rects, probe positions and shift
+/// votes. Segment `y * blocksX + c` is one pixel row of one 64 px block column. The scratch
+/// structs are caller-owned so the per-frame path reuses buffers.
 namespace sidetab.region_copy
 
 

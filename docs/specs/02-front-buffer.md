@@ -80,7 +80,7 @@ offering it closes the connection, like any other CONFIG violation.
   run B and §8 pass; that default change is its own commit.
 - A change rebuilds the pipeline, so a new CONFIG is sent. On a CONFIG without `"front"`, the
   tablet switches the surface back to `EGL_BACK_BUFFER` at the next swap.
-- Desktop app (`app/src/settings.rs`, `app/src/view.rs`): persisted `front_buffer: bool`
+- Desktop app (`app/settings.blood`, panel settings page): persisted `front_buffer: bool`
   (default false), Advanced toggle "Low-latency present". Add a migration test: a missing key
   means false.
 - Engine option `--front-buffer` forces it on for bench runs.
@@ -102,14 +102,13 @@ Document both in `docs/protocol.md`.
 | `android/.../Protocol.kt` | HELLO `present`; CONFIG `present` parse into `VideoConfig.frontBuffer: Boolean`. |
 | `android/.../ConnectionManager.kt` | Pass the HELLO flag; validate CONFIG; hand `frontBuffer` to the compositor. |
 | `android/.../MainActivity.kt` | Debug extra `--ez front false`. Overlay shows `front`/`queue` and the render buffer actually in use. |
-| `engine/Sources/sidetab-engine/Session.swift`, `Control.swift`, `main.swift` | Setting, option, CONFIG key, telemetry. |
-| `app/src/settings.rs`, `app/src/view.rs` | Setting and toggle. |
+| `engine/session_*.blood`, `core/control.blood`, `core/settings.blood`, `engine/main.blood` | Setting, option, CONFIG key, telemetry. |
+| `app/settings.blood`, panel views | Setting and toggle. |
 | `tools/flight/flight`, `tools/flight/SPEC.md` | PRESENTED bit 7; `front` column in `frames`; summary splits glass by front/queue. |
-| `tools/bench/Sources/sidetab-bench/main.swift` | Glass for front frames (§7). |
+| `tools/bench/*.blood` | Glass for front frames (§7). |
 | `tools/probe.py` | Offer `present` with `--front`; validate CONFIG. |
 
-Windows engine: no change needed. It never sends `present`, so tablets keep queueing. A later
-port is a one-line CONFIG key plus the setting.
+The Windows host builds the same Blood engine and supports the same `present` CONFIG key.
 
 ## 4. Tablet: device probe
 
@@ -388,6 +387,6 @@ measurement); the `FRONT_GPU` stage in production (§5.3) is the real bound.
   - `CanvasCompositorTest`: a pure damage-accumulator helper (extract it as `FrontDamage`).
     Region rects, mask changes and video-with-unsettled-blocks produce the expected merged
     rects, and a draw with no change produces none.
-- **Swift:** settings parse and `--front-buffer` (unit or `--check-*` style).
-- **Rust app:** settings migration.
+- **Blood:** settings parse and `--front-buffer` in `core/settings_tests.blood`.
+- **Panel:** settings migration in `app/settings_tests.blood`.
 - **Probe:** `python3 tools/probe.py --front` validates the CONFIG key.

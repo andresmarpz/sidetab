@@ -1,5 +1,4 @@
-/// Per-block classification state for the lossless region path (spec 01 §4.4), a port of
-/// `engine/Sources/sidetab-engine/RegionPlanner.swift` and `tools/region_planner.py`.
+/// Per-block classification state for the lossless region path (spec 01 §4.4).
 /// All buffers live in the caller-owned `Planner`, so a frame allocates nothing.
 namespace sidetab.region_planner
 

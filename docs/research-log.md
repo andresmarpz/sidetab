@@ -1,5 +1,8 @@
 # Research log (experiment ledger)
 
+> Historical record. Old source paths named in the entries below (Swift, Rust and
+> `windows/`) exist at commit `a7f1934`; read them with `git show a7f1934:<path>`.
+
 Every experiment, kept or not, with its numbers, so nothing gets retried blindly.
 
 - Results tables stay in [`benchmarks.md`](benchmarks.md) and `research/results/`; this file

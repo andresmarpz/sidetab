@@ -38,7 +38,7 @@ test "defaults match both engines" {
     assert s == Settings.default()
 }
 
-test "parses every Swift engine flag and ignored bad values" {
+test "parses every engine flag and ignored bad values" {
     let argv = args([
         "--control-stdio", "--no-bonjour", "--port", "7879", "--data-dir", "/tmp/sd",
         "--treat-loopback-as-wifi", "--qr-ttl-seconds", "2",

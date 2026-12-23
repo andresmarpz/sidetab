@@ -1,0 +1,58 @@
+name: Win losses scripted source
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  scripted:
+    name: Scripted ${{ matrix.scene }} ${{ matrix.fps }}fps ${{ matrix.scenario }}
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        scene: [caret_spinner, mix]
+        fps: [60]
+        scenario: [classic, tiled, hybrid, stills]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Download the tested package
+        uses: actions/download-artifact@v4
+        with:
+          name: sidetab-pc-bench-package
+          run-id: 51310935567
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: package
+      - name: Run new engine with scripted source
+        run: |
+          mkdir -p package/extracted out
+          python - <<'PY'
+          import zipfile
+          zipfile.ZipFile("package/Sidetab-PC-Bench.zip").extractall("package/extracted")
+          PY
+          cp tools/pc_bench/engine_ab.py package/extracted/Sidetab-PC-Bench/runner/engine_ab.py
+          PY=package/extracted/Sidetab-PC-Bench/python/python.exe
+          "$PY" package/extracted/Sidetab-PC-Bench/runner/engine_ab.py \
+            --scenario "${{ matrix.scenario }}" \
+            --rounds 10 --seconds 4 --pair new-only \
+            --env "SIDETAB_FAKE_SCENARIO=${{ matrix.scene }}" \
+            --env "SIDETAB_CAPTURE_FPS=${{ matrix.fps }}" \
+            --out out/results.json
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-losses-scripted-${{ matrix.scene }}-${{ matrix.fps }}-${{ matrix.scenario }}
+          path: out/
+          if-no-files-found: warn

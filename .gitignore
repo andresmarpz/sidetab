@@ -36,3 +36,5 @@ identity.key
 trusted.json
 .venv/
 __pycache__/
+
+/build/

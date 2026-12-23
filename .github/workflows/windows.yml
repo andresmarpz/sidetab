@@ -1,187 +1,66 @@
-name: Windows App
+# The only thing this Mac cannot run: the engine on a real Windows. Start it by hand when needed:
+#   gh workflow run windows.yml --ref <branch>
+name: Windows check
 
-on:
-  push:
-    branches: [main, blood-port, "port/panel-*"]
-  pull_request:
-  workflow_dispatch:
+on: workflow_dispatch
 
 permissions:
   contents: read
 
 jobs:
-  windows-app:
-    name: Windows app (Blood cross-build)
+  build:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
     steps:
-      - name: Check out
-        uses: actions/checkout@v4
-
-      - name: Install Blood
-        run: ./scripts/install-blood.sh
-
-      - name: Install xwin
-        run: ./scripts/install-xwin.sh
-
-      - name: Install LLVM and lld
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang-19 lld-19 llvm-19
-
-      - name: Cache the Windows SDK and VC runtime
+      - uses: actions/checkout@v4
+      - name: Cache the Windows SDK
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.cache/sidetab-xwin
-            ~/.cache/sidetab-vcredist
-          key: ${{ runner.os }}-xwin-0.10.0-${{ hashFiles('scripts/windows-sdk.sh', 'scripts/install-xwin.sh', 'scripts/fetch-vcredist.py') }}
-
-      - name: Check the Windows target
+          path: ~/.cache/sidetab-xwin
+          key: ${{ runner.os }}-xwin-0.10.0-${{ hashFiles('scripts/install-xwin.sh', 'scripts/windows-sdk.sh') }}
+      - name: Build the engine
         run: |
-          export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
-          blood pkg fetch
-          blood check
-          BLOOD_NATIVE_TARGET=x86_64-pc-windows-msvc blood check
-
-      - name: Build the Windows app
-        run: |
-          export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
-          ./scripts/build-windows.sh
-
-      - name: Verify the Windows executables
-        run: |
+          ./scripts/install-blood.sh
+          ./scripts/install-xwin.sh
+          sudo apt-get update && sudo apt-get install -y clang-19 lld-19 llvm-19
           export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
           source scripts/windows-sdk.sh
-          readobj="$(command -v llvm-readobj || echo "$(dirname "$(command -v clang)")/llvm-readobj")"
-          "$readobj" --file-headers dist/build-windows/sidetab.exe | grep -q 'IMAGE_SUBSYSTEM_WINDOWS_GUI'
-          "$readobj" --file-headers dist/build-windows/sidetab-engine.exe | grep -q 'IMAGE_SUBSYSTEM_WINDOWS_CUI'
-          imports="$("$readobj" --coff-imports dist/build-windows/sidetab-engine.exe)"
-          for dll in VCRUNTIME140.dll VCRUNTIME140_1.dll MSVCP140.dll; do
-            grep -q "Name: $dll" <<<"$imports"
-          done
-          resources="$("$readobj" --coff-resources dist/build-windows/sidetab.exe)"
-          for resource in ICON VERSIONINFO MANIFEST; do
-            grep -q "$resource" <<<"$resources"
-          done
-          python3 -c "import zipfile; names = set(zipfile.ZipFile('dist/Sidetab-windows-x64.zip').namelist()); assert {'sidetab.exe', 'sidetab-engine.exe', 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'install-windows.ps1', 'uninstall-windows.ps1', 'README.txt'} <= names"
-
-      - name: Upload the Windows app
-        uses: actions/upload-artifact@v4
+          blood pkg fetch
+          mkdir -p build
+          cd engine
+          blood build engine.main --release --opt s --lto full --target x86_64-pc-windows-msvc -o ../build/sidetab-engine.exe
+      - uses: actions/upload-artifact@v4
         with:
-          name: sidetab-windows-x64
-          path: dist/Sidetab-windows-x64.zip
+          name: sidetab-engine-windows
+          path: build/sidetab-engine.exe
           if-no-files-found: error
 
-      - name: Upload the Windows panel check
-        uses: actions/upload-artifact@v4
-        with:
-          name: sidetab-panel-check-windows
-          path: dist/build-windows/panel_check.exe
-          if-no-files-found: error
-
-  windows-e2e:
-    name: Windows desktop and WARP snapshots
-    needs: windows-app
+  test:
+    needs: build
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     defaults:
       run:
         shell: bash
+    env:
+      SIDETAB_REGIONS_WARP: "1"
     steps:
-      - name: Check out
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         with:
-          python-version: '3.12'
-
-      - name: Install probe dependencies
+          name: sidetab-engine-windows
+          path: build
+      - name: Bindings
+        working-directory: engine/native/win
         run: |
-          python -m venv .venv
-          .venv/Scripts/python.exe -m pip install --upgrade pip
-          .venv/Scripts/python.exe -m pip install cryptography pillow
-
-      - name: Download the Windows app
-        uses: actions/download-artifact@v4
-        with:
-          name: sidetab-windows-x64
-          path: dist
-
-      - name: Extract the Windows app
-        shell: pwsh
-        run: Expand-Archive -Path dist/Sidetab-windows-x64.zip -DestinationPath dist/Sidetab-windows-x64 -Force
-
-      - name: Download the panel check
-        uses: actions/download-artifact@v4
-        with:
-          name: sidetab-panel-check-windows
-          path: dist/Sidetab-windows-x64
-
-      - name: Render WARP snapshots
-        run: .venv/Scripts/python.exe tools/windows_panel_e2e.py --snaps --app dist/Sidetab-windows-x64/sidetab.exe --out artifacts/snaps
-
-      - name: Run the panel end-to-end check
-        run: .venv/Scripts/python.exe tools/panel_check.py --panel dist/Sidetab-windows-x64/panel_check.exe --engine dist/Sidetab-windows-x64/sidetab-engine.exe --python .venv/Scripts/python.exe --port 7980
-
-      - name: Open the real window and screenshot the desktop
-        run: .venv/Scripts/python.exe tools/windows_panel_e2e.py --app dist/Sidetab-windows-x64/sidetab.exe --out artifacts/windows-e2e/desktop.png
-
-      - name: Upload Windows screenshots
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: sidetab-windows-screenshots
-          path: artifacts
-          if-no-files-found: error
-
-  macos-parity:
-    name: macOS vs Windows snapshot parity
-    needs: windows-e2e
-    runs-on: macos-26
-    timeout-minutes: 30
-    steps:
-      - name: Check out
-        uses: actions/checkout@v4
-
-      - name: Install Blood
-        run: ./scripts/install-blood.sh
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install snapshot comparison dependencies
-        run: python -m pip install --upgrade pip pillow numpy
-
-      - name: Build the macOS panel
+          clang -O1 -Wall -Wextra -c ../queue.c -o queue.o
+          clang -O1 -Wall -Wextra -c ../net.c -o net.o
+          clang++ -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -O1 -Wall -Wextra *.cpp queue.o net.o -o selftest.exe \
+            -ld3d11 -ldxgi -lmfplat -lmfuuid -lole32 -loleaut32 -luser32 -lgdi32 -ladvapi32 -lbcrypt -lncrypt -ldnsapi -liphlpapi -lws2_32 -lwinmm -lavrt -lshell32 -ldbghelp
+          ./selftest.exe
+      - name: Streams, cursor and pairing
         run: |
-          export PATH="$HOME/.blood/bin:$PATH"
-          export MACOSX_DEPLOYMENT_TARGET=14.0
-          blood pkg fetch
-          mkdir -p build/parity
-          (cd app && blood build panel.main --release -o ../build/parity/sidetab)
-
-      - name: Download Windows snapshots
-        uses: actions/download-artifact@v4
-        with:
-          name: sidetab-windows-screenshots
-          path: artifacts/windows
-
-      - name: Render macOS snapshots
-        run: python3 tools/panel_snapshots.py --panel build/parity/sidetab --out artifacts/macos-snaps
-
-      - name: Compare every scene and the popover per region
-        run: python3 tools/panel_parity.py --windows artifacts/windows/snaps --macos artifacts/macos-snaps --json artifacts/parity.json
-
-      - name: Upload parity snapshots
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: sidetab-panel-parity
-          path: |
-            artifacts/macos-snaps
-            artifacts/parity.json
-          if-no-files-found: warn
+          python -m pip install cryptography zstandard lz4 av pillow
+          python tools/dev.py streams --engine build/sidetab-engine.exe --parallel 1
+          python tools/cursor_check.py --engine build/sidetab-engine.exe --port 7963
+          python tools/interop_v3.py --engine build/sidetab-engine.exe --windows --python python

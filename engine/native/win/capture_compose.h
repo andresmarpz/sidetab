@@ -69,6 +69,7 @@ public:
     ID3D11Texture2D *desktop() const { return desktop_.Get(); }
     int slot_count() const { return slot_count_; }
     int last_slot() const { return last_slot_; }
+    void set_last_slot(int slot) { last_slot_ = slot; }
     ID3D11Texture2D *slot_texture(int index) const {
         return index >= 0 && index < slot_count_ ? slots_[index].capture_tex.Get() : nullptr;
     }
@@ -80,6 +81,7 @@ public:
     bool has_desktop_frame() const { return has_desktop_frame_; }
     bool cursor_shader_ready() const { return cursor_gpu_.ready(); }
     void set_cursor_shader_enabled(bool enabled) { use_cursor_shader_ = enabled; }
+    void set_full_copies(bool full) { full_copies_ = full; }
 
     // Copies changed areas of `acquired` into desktop_bgra and marks them stale in every slot.
     // `unknown` or an unusable rect list does one full copy.
@@ -91,12 +93,19 @@ public:
     enum class SlotPick { Ok, Wait, Failed };
     // Returns a free ring slot, creating one if the ring is not full.
     SlotPick pick_slot(int &slot_index, std::string &error);
+    // Brings the slot up to date with desktop_bgra.
+    bool update_slot(int slot_index, std::string &error);
+    // Draws the cursor into an up-to-date slot, using the GPU when `use_gpu` is set.
+    bool draw_cursor(int slot_index, bool use_gpu, std::string &error);
     // Brings the slot up to date with desktop_bgra and draws the cursor into it.
     bool compose_slot(int slot_index, std::string &error);
+    bool submit_capture_gpu();
+    bool wait_capture_gpu_query();
     bool wait_for_capture_gpu();
 
 private:
     bool create_slot(int &slot_index, std::string &error);
+    bool ensure_event_query();
     bool ensure_cursor_staging(uint32_t width, uint32_t height, std::string &error);
     bool composite_cursor_cpu(int slot_index, const StaleRect &rect, std::string &error);
 
@@ -108,6 +117,7 @@ private:
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     bool use_cursor_shader_ = true;
+    bool full_copies_ = false;
 
     ComPtr<ID3D11Texture2D> desktop_;
     ComposeSlot slots_[MAX_SLOTS];

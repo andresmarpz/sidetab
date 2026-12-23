@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -797,80 +798,6 @@ static void exercise_duplication_probe(void) {
 
 // ---- Capture benchmark -------------------------------------------------------------------------
 
-struct LegacyCursor {
-    ComPtr<ID3D11Texture2D> staging;
-    uint32_t staging_w = 0;
-    uint32_t staging_h = 0;
-    std::vector<uint8_t> patch;
-};
-
-static bool legacy_cpu_cursor(ID3D11Device *device, ID3D11DeviceContext *context, ID3D11Texture2D *desktop,
-                              ID3D11Texture2D *slot, const CursorShape &shape, int32_t pos_x, int32_t pos_y,
-                              uint32_t width, uint32_t height, LegacyCursor &scratch, std::string &error) {
-    StaleRect rect;
-    rect.x = pos_x;
-    rect.y = pos_y;
-    rect.width = static_cast<int32_t>(shape.width);
-    rect.height = static_cast<int32_t>(shape.visible_height());
-    if (!clip_stale_rect(rect, static_cast<int32_t>(width), static_cast<int32_t>(height))) return true;
-    uint32_t rw = static_cast<uint32_t>(rect.width);
-    uint32_t rh = static_cast<uint32_t>(rect.height);
-    if (!scratch.staging || scratch.staging_w < rw || scratch.staging_h < rh) {
-        uint32_t sw = rw > 64 ? rw : 64;
-        uint32_t sh = rh > 64 ? rh : 64;
-        if (!create_bgra_texture(device, sw, sh, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ, scratch.staging,
-                                 error)) {
-            return false;
-        }
-        scratch.staging_w = sw;
-        scratch.staging_h = sh;
-    }
-    D3D11_BOX box{};
-    box.left = static_cast<UINT>(rect.x);
-    box.top = static_cast<UINT>(rect.y);
-    box.front = 0;
-    box.right = static_cast<UINT>(static_cast<int64_t>(rect.x) + rw);
-    box.bottom = static_cast<UINT>(static_cast<int64_t>(rect.y) + rh);
-    box.back = 1;
-    size_t stride = static_cast<size_t>(rw) * 4;
-    size_t size = stride * rh;
-    scratch.patch.resize(size);
-    context->CopySubresourceRegion(scratch.staging.Get(), 0, 0, 0, 0, desktop, 0, &box);
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    HRESULT hr = context->Map(scratch.staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
-    if (FAILED(hr) || !mapped.pData) {
-        error = "Map(cursor staging) failed";
-        return false;
-    }
-    if (mapped.RowPitch < stride) {
-        context->Unmap(scratch.staging.Get(), 0);
-        error = "cursor staging pitch too small";
-        return false;
-    }
-    const uint8_t *src = static_cast<const uint8_t *>(mapped.pData);
-    for (uint32_t row = 0; row < rh; ++row) {
-        std::memcpy(scratch.patch.data() + static_cast<size_t>(row) * stride,
-                    src + static_cast<size_t>(row) * mapped.RowPitch, stride);
-    }
-    context->Unmap(scratch.staging.Get(), 0);
-    composite_cursor_bgra(scratch.patch, stride, rect.x, rect.y, rw, rh, shape, pos_x, pos_y);
-    context->UpdateSubresource(slot, 0, &box, scratch.patch.data(), static_cast<UINT>(stride), 0);
-    return true;
-}
-
-static void legacy_wait_gpu(ID3D11DeviceContext *context, ID3D11Query *query) {
-    context->End(query);
-    context->Flush();
-    auto start = std::chrono::steady_clock::now();
-    for (;;) {
-        BOOL done = FALSE;
-        if (FAILED(context->GetData(query, &done, sizeof(BOOL), 0))) break;
-        if (done) break;
-        if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(100)) break;
-        std::this_thread::yield();
-    }
-}
-
 static double bench_percentile_ms(std::vector<double> &times, double percentile) {
     if (times.empty()) return 0.0;
     std::sort(times.begin(), times.end());
@@ -887,29 +814,53 @@ struct BenchScenario {
     bool cursor_moves;
 };
 
+struct BenchVariant {
+    const char *name;
+    bool full_copies;
+    bool gpu_cursor;
+};
+
+enum BenchPhase { BENCH_STALE = 0, BENCH_SLOT, BENCH_CURSOR, BENCH_FLUSH, BENCH_WAIT, BENCH_TOTAL, BENCH_PHASES };
+
+static std::string bench_variant_env(void) {
+    char *value = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&value, &len, "SIDETAB_CAPTURE_VARIANT") != 0 || !value) return std::string();
+    std::string out(value);
+    free(value);
+    return out;
+}
+
+static bool bench_variant_selected(const char *name, const std::string &value) {
+    if (value.empty() || value == "all") return true;
+    size_t name_len = std::strlen(name);
+    const char *cursor = value.c_str();
+    while (*cursor) {
+        while (*cursor == ',' || *cursor == ' ') ++cursor;
+        const char *end = cursor;
+        while (*end && *end != ',' && *end != ' ') ++end;
+        size_t len = static_cast<size_t>(end - cursor);
+        if (len == name_len && std::strncmp(cursor, name, len) == 0) return true;
+        cursor = end;
+        while (*cursor && *cursor != ',') ++cursor;
+    }
+    return false;
+}
+
+static void print_phase(const char *label, std::vector<double> &times) {
+    printf(" %s %.2f/%.2f", label, bench_percentile_ms(times, 0.50), bench_percentile_ms(times, 0.95));
+}
+
 static bool run_capture_benchmark(ID3D11Device *device, ID3D11DeviceContext *context, const char *label,
                                   int frames) {
     const uint32_t width = 2400;
     const uint32_t height = 1600;
     std::string error;
     ComPtr<ID3D11Texture2D> acquired;
-    ComPtr<ID3D11Texture2D> old_desktop;
-    ComPtr<ID3D11Texture2D> old_slot;
-    if (!create_bgra_texture(device, width, height, 0, D3D11_USAGE_DEFAULT, 0, acquired, error) ||
-        !create_bgra_texture(device, width, height, 0, D3D11_USAGE_DEFAULT, 0, old_desktop, error) ||
-        !create_bgra_texture(device, width, height, 0, D3D11_USAGE_DEFAULT, 0, old_slot, error)) {
-        printf("  capture_bench: expected textures, got %s\n", error.c_str());
+    if (!create_bgra_texture(device, width, height, 0, D3D11_USAGE_DEFAULT, 0, acquired, error)) {
+        printf("  capture_bench: expected texture, got %s\n", error.c_str());
         return false;
     }
-    D3D11_QUERY_DESC query_desc{};
-    query_desc.Query = D3D11_QUERY_EVENT;
-    ComPtr<ID3D11Query> old_query;
-    HRESULT hr = device->CreateQuery(&query_desc, old_query.GetAddressOf());
-    if (FAILED(hr) || !old_query) {
-        printf("  capture_bench: expected event query, got 0x%08lX\n", static_cast<unsigned long>(hr));
-        return false;
-    }
-    LegacyCursor legacy;
     CursorShape cursor_shape = make_color_shape(32, 32, 32 * 4, 77);
     const int32_t cursor_base_x = 1000;
     const int32_t cursor_base_y = 800;
@@ -932,101 +883,143 @@ static bool run_capture_benchmark(ID3D11Device *device, ID3D11DeviceContext *con
     scenarios[3].rect = StaleRect{0, 0, 0, 0};
     scenarios[3].cursor_moves = true;
 
+    BenchVariant variants[4];
+    variants[0].name = "full-cpu";
+    variants[0].full_copies = true;
+    variants[0].gpu_cursor = false;
+    variants[1].name = "stale-cpu";
+    variants[1].full_copies = false;
+    variants[1].gpu_cursor = false;
+    variants[2].name = "full-gpu";
+    variants[2].full_copies = true;
+    variants[2].gpu_cursor = true;
+    variants[3].name = "stale-gpu";
+    variants[3].full_copies = false;
+    variants[3].gpu_cursor = true;
+
+    std::string variant_env = bench_variant_env();
+    bool any_variant = false;
+    for (int v = 0; v < 4; ++v) {
+        if (bench_variant_selected(variants[v].name, variant_env)) any_variant = true;
+    }
+    if (!any_variant) {
+        printf("  capture_bench: expected SIDETAB_CAPTURE_VARIANT one of stale-gpu,stale-cpu,full-gpu,full-cpu, "
+               "got '%s'\n",
+               variant_env.c_str());
+        return false;
+    }
+
     CaptureComposer composer;
     std::shared_ptr<WinReleaseGate> gate;
     if (!composer.init(device, context, nullptr, nullptr, gate, true, error)) {
         printf("  capture_bench: expected composer init, got %s\n", error.c_str());
         return false;
     }
-    context->CopyResource(old_desktop.Get(), acquired.Get());
-    context->CopyResource(old_slot.Get(), old_desktop.Get());
-    printf("capture_bench (%s) 2400x1600, %d frames%s:\n", label, frames,
+    printf("capture_bench (%s) 2400x1600, %d frames (+10 warmup), p50/p95 ms%s:\n", label, frames,
            composer.cursor_shader_ready() ? "" : " [cursor shader unavailable, CPU cursor]");
+    printf("  phases: stale=acquired->desktop, slot=desktop->slot, cursor=draw, flush=End+Flush, "
+           "wait=event query\n");
     bool ok = true;
     for (int s = 0; s < 4; ++s) {
         const BenchScenario &scenario = scenarios[s];
-        composer.set_cursor_shader_enabled(true);
-        if (!composer.reset(width, height, error)) {
-            printf("  capture_bench %s: expected reset, got %s\n", scenario.name, error.c_str());
-            return false;
-        }
-        composer.cursor() = CursorState();
-        CursorState &cursor = composer.cursor();
-        cursor.has_shape = true;
-        cursor.shape = cursor_shape;
-        cursor.visible = true;
-        cursor.x = cursor_base_x;
-        cursor.y = cursor_base_y;
-        if (!composer.update_desktop(acquired.Get(), nullptr, 0, true, error)) {
-            printf("  capture_bench %s: expected initial desktop, got %s\n", scenario.name, error.c_str());
-            return false;
-        }
-
-        const int warmup = 5;
-        std::vector<double> old_times;
-        std::vector<double> new_times;
-        old_times.reserve(static_cast<size_t>(frames));
-        new_times.reserve(static_cast<size_t>(frames));
-
-        for (int i = 0; i < warmup + frames; ++i) {
-            bool measure = i >= warmup;
-            int32_t cx = cursor_base_x;
-            int32_t cy = cursor_base_y;
-            if (scenario.cursor_moves) {
-                cx = cursor_base_x + (i * 2) % 200;
-                cy = cursor_base_y + (i * 3) % 150;
-            }
-
-            auto old_start = std::chrono::steady_clock::now();
-            if (scenario.desktop_changes) context->CopyResource(old_desktop.Get(), acquired.Get());
-            context->CopyResource(old_slot.Get(), old_desktop.Get());
-            if (!legacy_cpu_cursor(device, context, old_desktop.Get(), old_slot.Get(), cursor_shape, cx, cy,
-                                   width, height, legacy, error)) {
-                printf("  capture_bench %s: expected legacy cursor, got %s\n", scenario.name, error.c_str());
+        printf("  %s:\n", scenario.name);
+        for (int v = 0; v < 4; ++v) {
+            const BenchVariant &variant = variants[v];
+            if (!bench_variant_selected(variant.name, variant_env)) continue;
+            composer.set_cursor_shader_enabled(true);
+            composer.set_full_copies(variant.full_copies);
+            if (!composer.reset(width, height, error)) {
+                printf("    %s: expected reset, got %s\n", variant.name, error.c_str());
                 return false;
             }
-            legacy_wait_gpu(context, old_query.Get());
-            auto old_end = std::chrono::steady_clock::now();
-            if (measure) {
-                old_times.push_back(
-                    std::chrono::duration<double, std::micro>(old_end - old_start).count());
+            composer.set_full_copies(variant.full_copies);
+            composer.cursor() = CursorState();
+            CursorState &cursor = composer.cursor();
+            cursor.has_shape = true;
+            cursor.shape = cursor_shape;
+            cursor.visible = true;
+            cursor.x = cursor_base_x;
+            cursor.y = cursor_base_y;
+            if (!composer.update_desktop(acquired.Get(), nullptr, 0, true, error)) {
+                printf("    %s: expected initial desktop, got %s\n", variant.name, error.c_str());
+                return false;
             }
 
-            auto new_start = std::chrono::steady_clock::now();
-            if (scenario.desktop_changes) {
-                if (!composer.update_desktop(acquired.Get(), &scenario.rect, 1, false, error)) {
-                    printf("  capture_bench %s: expected desktop update, got %s\n", scenario.name,
+            const int warmup = 10;
+            std::vector<double> times[BENCH_PHASES];
+            for (int p = 0; p < BENCH_PHASES; ++p) times[p].reserve(static_cast<size_t>(frames));
+            std::vector<StaleRect> cursor_dirty;
+            for (int i = 0; i < warmup + frames; ++i) {
+                bool measure = i >= warmup;
+                int32_t cx = cursor_base_x;
+                int32_t cy = cursor_base_y;
+                if (scenario.cursor_moves) {
+                    cx = cursor_base_x + (i * 2) % 200;
+                    cy = cursor_base_y + (i * 3) % 150;
+                }
+                auto t0 = std::chrono::steady_clock::now();
+                if (scenario.cursor_moves) {
+                    cursor.x = cx;
+                    cursor.y = cy;
+                    cursor_dirty.clear();
+                    composer.take_cursor_dirty_rects(false, cursor_dirty);
+                }
+                if (scenario.desktop_changes) {
+                    if (!composer.update_desktop(acquired.Get(), &scenario.rect, 1, false, error)) {
+                        printf("    %s %s: expected desktop update, got %s\n", scenario.name,
+                               variant.name, error.c_str());
+                        return false;
+                    }
+                }
+                auto t1 = std::chrono::steady_clock::now();
+                int slot_index = -1;
+                CaptureComposer::SlotPick pick = composer.pick_slot(slot_index, error);
+                if (pick != CaptureComposer::SlotPick::Ok) {
+                    printf("    %s %s: expected ring slot, got %s\n", scenario.name, variant.name,
+                           pick == CaptureComposer::SlotPick::Wait ? "wait" : error.c_str());
+                    return false;
+                }
+                if (!composer.update_slot(slot_index, error)) {
+                    printf("    %s %s: expected slot update, got %s\n", scenario.name, variant.name,
                            error.c_str());
                     return false;
                 }
+                auto t2 = std::chrono::steady_clock::now();
+                if (!composer.draw_cursor(slot_index, variant.gpu_cursor, error)) {
+                    printf("    %s %s: expected cursor draw, got %s\n", scenario.name, variant.name,
+                           error.c_str());
+                    return false;
+                }
+                composer.set_last_slot(slot_index);
+                auto t3 = std::chrono::steady_clock::now();
+                composer.submit_capture_gpu();
+                auto t4 = std::chrono::steady_clock::now();
+                composer.wait_capture_gpu_query();
+                auto t5 = std::chrono::steady_clock::now();
+                if (measure) {
+                    times[BENCH_STALE].push_back(
+                        std::chrono::duration<double, std::micro>(t1 - t0).count());
+                    times[BENCH_SLOT].push_back(
+                        std::chrono::duration<double, std::micro>(t2 - t1).count());
+                    times[BENCH_CURSOR].push_back(
+                        std::chrono::duration<double, std::micro>(t3 - t2).count());
+                    times[BENCH_FLUSH].push_back(
+                        std::chrono::duration<double, std::micro>(t4 - t3).count());
+                    times[BENCH_WAIT].push_back(
+                        std::chrono::duration<double, std::micro>(t5 - t4).count());
+                    times[BENCH_TOTAL].push_back(
+                        std::chrono::duration<double, std::micro>(t5 - t0).count());
+                }
             }
-            if (scenario.cursor_moves) {
-                cursor.x = cx;
-                cursor.y = cy;
-                std::vector<StaleRect> cursor_dirty;
-                composer.take_cursor_dirty_rects(false, cursor_dirty);
-            }
-            int slot_index = -1;
-            CaptureComposer::SlotPick pick = composer.pick_slot(slot_index, error);
-            if (pick != CaptureComposer::SlotPick::Ok) {
-                printf("  capture_bench %s: expected ring slot, got %s\n", scenario.name,
-                       pick == CaptureComposer::SlotPick::Wait ? "wait" : error.c_str());
-                return false;
-            }
-            if (!composer.compose_slot(slot_index, error)) {
-                printf("  capture_bench %s: expected compose, got %s\n", scenario.name, error.c_str());
-                return false;
-            }
-            composer.wait_for_capture_gpu();
-            auto new_end = std::chrono::steady_clock::now();
-            if (measure) {
-                new_times.push_back(
-                    std::chrono::duration<double, std::micro>(new_end - new_start).count());
-            }
+            printf("    %-10s", variant.name);
+            print_phase("total", times[BENCH_TOTAL]);
+            print_phase("stale", times[BENCH_STALE]);
+            print_phase("slot", times[BENCH_SLOT]);
+            print_phase("cursor", times[BENCH_CURSOR]);
+            print_phase("flush", times[BENCH_FLUSH]);
+            print_phase("wait", times[BENCH_WAIT]);
+            printf("\n");
         }
-        printf("  %-12s old p50 %.2f p95 %.2f ms | new p50 %.2f p95 %.2f ms\n", scenario.name,
-               bench_percentile_ms(old_times, 0.50), bench_percentile_ms(old_times, 0.95),
-               bench_percentile_ms(new_times, 0.50), bench_percentile_ms(new_times, 0.95));
     }
     return ok;
 }
@@ -1078,8 +1071,9 @@ bool exercise_capture(void) {
     ComPtr<ID3D11Device> warp_device;
     ComPtr<ID3D11DeviceContext> warp_context;
     capture_begin("capture_bench_software_warp");
+    printf("capture_bench: software WARP production variant is stale-cpu\n");
     if (create_warp_device(warp_device, warp_context, error)) {
-        ok = run_capture_benchmark(warp_device.Get(), warp_context.Get(), "software WARP", 24) && ok;
+        ok = run_capture_benchmark(warp_device.Get(), warp_context.Get(), "software WARP", 200) && ok;
     } else {
         printf("capture_bench (software WARP): expected device, got %s\n", error.c_str());
         ok = false;

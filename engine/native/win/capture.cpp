@@ -119,6 +119,27 @@ static std::string make_error(const char *what, HRESULT hr) {
     return std::string(buffer);
 }
 
+static bool adapter_is_software(IDXGIAdapter1 *adapter, const std::string &name) {
+    DXGI_ADAPTER_DESC1 desc{};
+    if (adapter && SUCCEEDED(adapter->GetDesc1(&desc)) &&
+        (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) {
+        return true;
+    }
+    std::string lower = name;
+    for (size_t i = 0; i < lower.size(); ++i) {
+        if (lower[i] >= 'A' && lower[i] <= 'Z') lower[i] = static_cast<char>(lower[i] - 'A' + 'a');
+    }
+    return lower.find("basic render driver") != std::string::npos ||
+           lower.find("warp") != std::string::npos;
+}
+
+static std::string capture_variant_env() {
+    char buffer[64];
+    DWORD len = GetEnvironmentVariableA("SIDETAB_CAPTURE_VARIANT", buffer, sizeof(buffer));
+    if (len == 0 || len >= sizeof(buffer)) return std::string();
+    return std::string(buffer, len);
+}
+
 }  // namespace
 
 typedef HRESULT(WINAPI *D3DCompileFn)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *,
@@ -561,7 +582,15 @@ bool CaptureComposer::update_desktop(ID3D11Texture2D *acquired, const StaleRect 
         error = "desktop copy has no texture";
         return false;
     }
-    bool full = unknown || rect_count == 0 || !rects;
+    bool full = full_copies_ || unknown || rect_count == 0 || !rects;
+    if (!full && rect_count == 1) {
+        StaleRect clipped = rects[0];
+        if (clip_stale_rect(clipped, static_cast<int32_t>(width_), static_cast<int32_t>(height_)) &&
+            clipped.x == 0 && clipped.y == 0 && clipped.width == static_cast<int32_t>(width_) &&
+            clipped.height == static_cast<int32_t>(height_)) {
+            full = true;
+        }
+    }
     if (!full) {
         desktop_plan_.clear();
         for (size_t i = 0; i < rect_count; ++i) desktop_plan_.mark_rect(rects[i]);
@@ -753,13 +782,13 @@ bool CaptureComposer::composite_cursor_cpu(int slot_index, const StaleRect &rect
     return true;
 }
 
-bool CaptureComposer::compose_slot(int slot_index, std::string &error) {
+bool CaptureComposer::update_slot(int slot_index, std::string &error) {
     if (slot_index < 0 || slot_index >= slot_count_) {
         error = "compose slot index is out of range";
         return false;
     }
     ComposeSlot &slot = slots_[slot_index];
-    if (slot.stale.is_full()) {
+    if (full_copies_ || slot.stale.is_full()) {
         context_->CopyResource(slot.capture_tex.Get(), desktop_.Get());
     } else {
         for (size_t i = 0; i < slot.stale.count(); ++i) {
@@ -767,42 +796,67 @@ bool CaptureComposer::compose_slot(int slot_index, std::string &error) {
         }
     }
     slot.stale.clear();
-    StaleRect rect;
-    if (cursor_.current_rect(width_, height_, rect)) {
-        bool drawn = false;
-        if (use_cursor_shader_ && cursor_gpu_.ready()) {
-            std::string gpu_error;
-            if (cursor_gpu_.draw(slot.rtv.Get(), cursor_.shape, cursor_.x, cursor_.y, rect, width_,
-                                 height_, gpu_error)) {
-                drawn = true;
-            } else {
-                win_log("[capture] GPU cursor failed, using CPU cursor: %s", gpu_error.c_str());
-                use_cursor_shader_ = false;
-            }
-        }
-        if (!drawn && !composite_cursor_cpu(slot_index, rect, error)) return false;
-        slot.stale.mark_rect(rect);
+    return true;
+}
+
+bool CaptureComposer::draw_cursor(int slot_index, bool use_gpu, std::string &error) {
+    if (slot_index < 0 || slot_index >= slot_count_) {
+        error = "cursor slot index is out of range";
+        return false;
     }
+    ComposeSlot &slot = slots_[slot_index];
+    StaleRect rect;
+    if (!cursor_.current_rect(width_, height_, rect)) return true;
+    bool drawn = false;
+    if (use_gpu && cursor_gpu_.ready()) {
+        std::string gpu_error;
+        if (cursor_gpu_.draw(slot.rtv.Get(), cursor_.shape, cursor_.x, cursor_.y, rect, width_, height_,
+                             gpu_error)) {
+            drawn = true;
+        } else {
+            win_log("[capture] GPU cursor failed, using CPU cursor: %s", gpu_error.c_str());
+            if (use_cursor_shader_) use_cursor_shader_ = false;
+        }
+    }
+    if (!drawn && !composite_cursor_cpu(slot_index, rect, error)) return false;
+    slot.stale.mark_rect(rect);
+    return true;
+}
+
+bool CaptureComposer::compose_slot(int slot_index, std::string &error) {
+    if (!update_slot(slot_index, error)) return false;
+    if (!draw_cursor(slot_index, use_cursor_shader_, error)) return false;
     last_slot_ = slot_index;
     return true;
 }
 
-bool CaptureComposer::wait_for_capture_gpu() {
-    if (!event_query_) {
-        D3D11_QUERY_DESC desc{};
-        desc.Query = D3D11_QUERY_EVENT;
-        desc.MiscFlags = 0;
-        ComPtr<ID3D11Query> query;
-        HRESULT hr = device_->CreateQuery(&desc, query.GetAddressOf());
-        if (FAILED(hr) || !query) {
-            win_log("[capture] CreateQuery(event) failed: 0x%08lX", static_cast<unsigned long>(hr));
-            context_->Flush();
-            return true;
-        }
-        event_query_ = query;
+bool CaptureComposer::ensure_event_query() {
+    if (event_query_) return true;
+    D3D11_QUERY_DESC desc{};
+    desc.Query = D3D11_QUERY_EVENT;
+    desc.MiscFlags = 0;
+    ComPtr<ID3D11Query> query;
+    HRESULT hr = device_->CreateQuery(&desc, query.GetAddressOf());
+    if (FAILED(hr) || !query) {
+        win_log("[capture] CreateQuery(event) failed: 0x%08lX", static_cast<unsigned long>(hr));
+        return false;
+    }
+    event_query_ = query;
+    return true;
+}
+
+bool CaptureComposer::submit_capture_gpu() {
+    if (!ensure_event_query()) {
+        context_->Flush();
+        return true;
     }
     context_->End(event_query_.Get());
     context_->Flush();
+    return true;
+}
+
+bool CaptureComposer::wait_capture_gpu_query() {
+    if (!event_query_) return true;
     auto start = std::chrono::steady_clock::now();
     for (;;) {
         BOOL done = FALSE;
@@ -816,6 +870,11 @@ bool CaptureComposer::wait_for_capture_gpu() {
         std::this_thread::yield();
     }
     return true;
+}
+
+bool CaptureComposer::wait_for_capture_gpu() {
+    submit_capture_gpu();
+    return wait_capture_gpu_query();
 }
 
 namespace {
@@ -1012,11 +1071,34 @@ struct Capture {
         }
         if (!win_create_d3d11_device(adapter.Get(), device, context)) return false;
         if (!win_create_d3d11_device(adapter.Get(), enc_device, enc_context)) return false;
-        if (!composer.init(device.Get(), context.Get(), enc_device.Get(), enc_context.Get(), gate, true,
-                           error)) {
+        bool software_adapter = adapter_is_software(adapter.Get(), adapter_name);
+        bool use_gpu_cursor = !software_adapter;
+        bool full_copies = false;
+        std::string variant = capture_variant_env();
+        if (variant == "stale-gpu") {
+            use_gpu_cursor = true;
+            full_copies = false;
+        } else if (variant == "stale-cpu") {
+            use_gpu_cursor = false;
+            full_copies = false;
+        } else if (variant == "full-gpu") {
+            use_gpu_cursor = true;
+            full_copies = true;
+        } else if (variant == "full-cpu") {
+            use_gpu_cursor = false;
+            full_copies = true;
+        } else if (!variant.empty() && variant != "all") {
+            win_log("[capture] ignoring unknown SIDETAB_CAPTURE_VARIANT '%s'", variant.c_str());
+        }
+        if (!composer.init(device.Get(), context.Get(), enc_device.Get(), enc_context.Get(), gate,
+                           use_gpu_cursor, error)) {
             win_log("[capture] %s", error.c_str());
             return false;
         }
+        composer.set_full_copies(full_copies);
+        composer.set_cursor_shader_enabled(use_gpu_cursor);
+        win_log("[capture] variant: %s copies, %s cursor%s", full_copies ? "full" : "stale",
+                use_gpu_cursor ? "GPU" : "CPU", software_adapter ? " (software adapter)" : "");
         if (!recreate_duplication(error)) {
             win_log("[capture] %s", error.c_str());
             return false;

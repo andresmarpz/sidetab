@@ -1,0 +1,100 @@
+/// One tablet connection as the engine and session loops see it.
+namespace engine;
+
+@derive(Copy, Eq)
+pub struct Backlog {
+    pub frames: i64
+    pub bytes: i64
+}
+
+pub fn Backlog.new(frames: i64, bytes: i64) -> Backlog {
+    Backlog { frames, bytes }
+}
+
+pub struct OutMessage {
+    pub kind: u8
+    pub payload: std.bytes.Bytes
+}
+
+pub fn OutMessage.new(kind: u8, move payload: std.bytes.Bytes) -> OutMessage {
+    OutMessage { kind, payload }
+}
+
+/// Opaque handle to one client connection; share with [[ClientLink.share]] and release every
+/// handle with [[ClientLink.release]].
+pub struct ClientLink {
+    id_: u64
+}
+
+pub fn ClientLink.id(c: ClientLink) -> u64 { c.id_ }
+
+pub fn ClientLink.peer(c: ClientLink) -> str {
+    let _ = c
+    "unknown"
+}
+
+pub fn ClientLink.is_loopback(c: ClientLink) -> bool {
+    let _ = c
+    false
+}
+
+pub fn ClientLink.latest_rtt_ms(c: ClientLink) -> f64 {
+    let _ = c
+    0.0f64
+}
+
+pub fn ClientLink.backlog(c: ClientLink) -> Backlog {
+    let _ = c
+    Backlog { frames: 0i64, bytes: 0i64 }
+}
+
+pub fn ClientLink.send(c: ClientLink, kind: u8, move payload: std.bytes.Bytes) {
+    let _ = c
+    let _ = kind
+    let _ = payload
+}
+
+pub fn ClientLink.send_set(c: ClientLink, move messages: Vec<OutMessage>, token: u64) {
+    let _ = c
+    let _ = messages
+    let _ = token
+}
+
+pub fn ClientLink.complete_handshake(
+    c: ClientLink,
+    move host_hello: std.bytes.Bytes,
+    keys: sidetab.pairing.HandshakeKeys,
+    move host_confirm: std.bytes.Bytes,
+) {
+    let _ = c
+    let _ = host_hello
+    let _ = keys
+    let _ = host_confirm
+}
+
+pub fn ClientLink.reject_handshake(c: ClientLink, move host_hello: std.bytes.Bytes) {
+    let _ = c
+    let _ = host_hello
+}
+
+pub fn ClientLink.close(c: ClientLink, reason: Option<str>) {
+    let _ = c
+    let _ = reason
+}
+
+pub fn ClientLink.attach(c: ClientLink, move session: Sender<SessionMail>) {
+    let _ = c
+    session.close()
+}
+
+pub fn ClientLink.detach(c: ClientLink) {
+    let _ = c
+}
+
+pub fn ClientLink.share(c: ClientLink) -> ClientLink {
+    ClientLink { id_: c.id_ }
+}
+
+pub fn ClientLink.release(move c: ClientLink) {
+    let ClientLink { id_: _ } = move c
+}

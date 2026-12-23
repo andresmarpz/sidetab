@@ -60,6 +60,8 @@ data class VideoConfig(
     val regionsCopy: Boolean = false,
     /** The host asked for front-buffer present (CONFIG `"present":"front"`). */
     val frontBuffer: Boolean = false,
+    /** CONFIG `"pacing":"ready"`: send READY when a frame is accepted, not when it is visible. */
+    val pacingReady: Boolean = false,
 ) {
     val tiles: Int
         get() = tilesX * tilesY

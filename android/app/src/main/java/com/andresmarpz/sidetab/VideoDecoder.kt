@@ -51,6 +51,7 @@ class VideoDecoder(
     private val requestKeyframe: () -> Unit,
     private val onPresented: (Long) -> Unit = {},
     private val onPresentedReport: ((PresentReport) -> Unit)? = null,
+    private val onReady: ((Long) -> Unit)? = null,
     private val adaptiveMaxWidth: Int = 0,
     private val adaptiveMaxHeight: Int = 0,
 ) : VideoPipeline {
@@ -621,6 +622,7 @@ class VideoDecoder(
                     } else {
                         // "Now", not the pts (Mac clock): see TilePresenter.release.
                         active.releaseOutputBuffer(index, System.nanoTime())
+                        onReady?.invoke(info.presentationTimeUs)
                         val presentUs = System.nanoTime() / 1000L
                         onPresented(info.presentationTimeUs)
                         onPresentedReport?.invoke(
@@ -779,7 +781,7 @@ class VideoDecoder(
         const val INPUT_TIMEOUT_US = 10_000L
         const val INPUT_WAIT_MS = 300L
         const val STALE_QUEUED_MS = 2_000L
-        const val OUTPUT_TIMEOUT_US = 10_000L
+        const val OUTPUT_TIMEOUT_US = 100_000L
         const val JOIN_MS = 500L
         const val MIN_INPUT_SIZE = 2 * 1024 * 1024L
         const val INPUT_SLACK_BYTES = 64 * 1024

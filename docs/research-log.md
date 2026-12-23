@@ -90,6 +90,28 @@ portrait). Mac: MacBook Pro M5.
 
 ## Entries (newest first)
 
+### 2026-12-23: READY acceptance pacing extension (tablet side and host proposal)
+- Hypothesis: one slow tablet swap should not make the host skip a capture; the pacing slot can
+  be freed when a frame or REGION is accepted into the compositor, while PRESENTED_ACK stays the
+  true visible time.
+- Method: tablet offers HELLO `"pacing":["ready"]`; CONFIG `"pacing":"ready"` turns it on and
+  the tablet sends READY `0x0B` (`u64 ptsMicros`) when a video set is latched into the
+  compositor or a REGION is applied, before GL composition/copy/swap/fence; PRESENTED_ACK is
+  unchanged and remains the visible-time telemetry. Host side is owned by `port/latency-lab`
+  and was not changed.
+- Numbers: no host A/B yet. Device stages measured today on `mix`: old front FRONT_GPU p50
+  6.20 ms, new damage front p50 2.69 ms (4 of 5 runs fell back to queue); queue `draw` p50
+  0.96–1.28 ms, `swap` p50 0.41 ms, `release` p50 0.45–0.54 ms; front fence waits are the old
+  p50 6.2 ms / p95 10.4 ms. READY takes the draw/copy/swap/fence (and the old 11.8 ms full FBO
+  redraw) out of slot turnaround; proposed host rule: with `pacing:"ready"` count a slot free on
+  READY (same limits: tiles 4, single/scaled/region 3, 0.5 s expiry), keep PRESENTED_ACK for
+  latency/glass; without the CONFIG key keep the current ACK pacing. This targets the
+  `tabletBehind` skips seen in the device runs without lying about visible time.
+- Verdict: **OPEN** (tablet side and unit tests landed; host implementation/proposal pending).
+- Commit/branch: `port/tablet-ready`.
+- Why: decoupling acceptance from presentation is protocol-compatible (new optional keys and a
+  new message type; older hosts ignore them) and removes GPU/swap time from the host pacing loop.
+
 ### 2026-12-23: Windows GPU load fields, 20-round loss re-measure, 60 fps scripted source
 - Hypothesis: the apparent 10 % old vs 0 % new GPU load was a counter fallback, not engine work; most old-vs-new losses were fixed by `port/bench-ab`/`port/latency-lab` already in `blood-port`; the old fake source hides pacing with its 30 Hz clamp and 7/40-tick pause.
 - Method:

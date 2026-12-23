@@ -21,6 +21,7 @@ class HybridStream(
     private val requestKeyframe: (Int) -> Unit,
     private val onPresented: (Long) -> Unit,
     private val onPresentedReport: ((PresentReport) -> Unit)? = null,
+    private val onReady: ((Long) -> Unit)? = null,
 ) : VideoPipeline {
 
     private val firstRung = config.hybrid?.scaled?.firstOrNull()
@@ -157,6 +158,8 @@ class HybridStream(
     init {
         // A decode or pool failure asks the host for a full refresh REGION (§3.3).
         compositor.onRegionError = { requestKeyframe(Protocol.KEYFRAME_TARGET_REGIONS) }
+        val readyCallback = onReady
+        if (readyCallback != null) compositor.onReady = { pts -> readyCallback(pts) }
     }
 
     override fun onConfig(config: VideoConfig) {

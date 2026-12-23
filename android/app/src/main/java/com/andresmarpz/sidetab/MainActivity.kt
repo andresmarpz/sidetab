@@ -729,6 +729,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 onPresented = presented,
                 onPresentedReport = presentedReport,
                 compositor = composer,
+                onReady = { pts -> manager?.sendReady(pts) },
             )
         } else {
             VideoDecoder(
@@ -738,6 +739,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 requestKeyframe = { requestKeyframe() },
                 onPresented = presented,
                 onPresentedReport = presentedReport,
+                onReady = { pts -> manager?.sendReady(pts) },
             )
         }
         created.onConfig(config)
@@ -804,6 +806,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             requestKeyframe = { target -> requestKeyframe(target) },
             onPresented = presented,
             onPresentedReport = presentedReport,
+            onReady = { pts -> manager?.sendReady(pts) },
         )
         created.onConfig(config)
         pipeline = created

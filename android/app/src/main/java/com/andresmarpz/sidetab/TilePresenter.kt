@@ -34,6 +34,7 @@ class TilePresenter(
     private val tileCount: Int,
     private val onPresented: (Long) -> Unit = {},
     private val onPresentedReport: ((PresentReport) -> Unit)? = null,
+    private val onReady: ((Long) -> Unit)? = null,
 ) : OutputPresenter {
 
     private class Held(
@@ -345,7 +346,13 @@ class TilePresenter(
             // The newest pts of the batch names the picture that replaces the stills.
             val ptsUs = shownPts.maxOrNull() ?: PTS_NONE
             composer.submit(frames, renderNs, ptsUs) { presentUs -> announce(shownPts, reports, presentUs) }
+            if (onReady != null) {
+                for (pts in shownPts) onReady.invoke(pts)
+            }
         } else {
+            if (onReady != null) {
+                for (pts in shownPts) onReady.invoke(pts)
+            }
             announce(shownPts, reports, System.nanoTime() / 1000L)
         }
     }

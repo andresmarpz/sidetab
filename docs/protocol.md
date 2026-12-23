@@ -47,6 +47,7 @@ All integers are **big-endian**. All floats are IEEE-754 **f32 big-endian**. JSO
 | `0x07` | PONG | the same 8 bytes as a host PING `0x88` |
 | `0x09` | PRESENTED | Optional latency telemetry (52 bytes; see "Latency telemetry"). Hosts that do not know it ignore it. |
 | `0x0A` | PRESENTED_ACK | `u64 ptsMicros` of a frame or tile set the tablet just showed; in hybrid, 16 bytes with the present and decode times (see "Hybrid motion stream"). Sent only when CONFIG has `"acks": true`; see "Pacing on presentation". |
+| `0x0B` | READY | `u64 ptsMicros` of a frame or REGION the tablet has accepted into its compositor (input buffers free); sent only when CONFIG has `"pacing": "ready"`. See "Acceptance pacing". |
 
 HELLO JSON:
 
@@ -114,6 +115,7 @@ CONFIG JSON:
 - The host may skip captured frames when the network falls behind. Skipping **before** encoding keeps the H.264 reference chain intact, so no keyframe is needed; a frame dropped **after** encoding forces the next frame to be a keyframe.
 - The screen only produces frames when something on it changes. Long pauses with no FRAME are normal. The tablet keeps showing the last frame.
 - **Pacing on presentation (`"acks": true`, optional):** the tablet sends PRESENTED_ACK with the pts of every frame or tile set it shows, right after showing it. The host counts sets sent but not yet acknowledged; at 4 or more it holds new captures and sends only the newest one once an ACK frees a slot (a set unacknowledged for 0.5 s no longer counts). In hybrid the limit is 4 unacknowledged tile sets, or 3 unacknowledged scaled or untiled frames. Without this, a burst on Wi-Fi leaves a decoder backlog that the tablet, decoding a 4-tile set in ~17-19 ms, never works off at 60 fps, and every later frame waits behind it. A tablet that ignores the key never sends an ACK, and the host doesn't pace it.
+- **Acceptance pacing (`"pacing": "ready"`, optional, proposed for the host):** a tablet can send `READY` (`0x0B`, `u64 ptsMicros`) as soon as a frame or REGION is accepted into the compositor, before the GL draw/copy/swap and before the GPU fence. This frees one pacing slot without claiming the frame is visible; PRESENTED_ACK stays the true visible time and is still sent when `"acks": true`. A tablet offers this with HELLO `"pacing":["ready"]`; CONFIG `"pacing":"ready"` turns it on; a missing key keeps the old ACK slot accounting. The host's limits and 0.5 s expiry stay the same (tiles 4, single/scaled/region 3): under READY the slot returns after decode/accept instead of after draw+swap+fence, so a slow swap no longer makes the host skip the next capture, while latency telemetry still uses PRESENTED_ACK. Hosts should ignore READY unless they negotiated it, and older hosts keep pacing on PRESENTED_ACK.
 
 ### Tiled streams (native resolution past the decoder's size limit)
 
@@ -518,7 +520,7 @@ If stdin reaches EOF, the engine shuts down cleanly: it removes the display, clo
 - `lossless`: bool, default true. Turns lossless stills on or off (see "Lossless stills").
 - `dynamicResolution`: bool, default true. Turns the hybrid scaled stream on or off. A change rebuilds the pipeline, like `prefer`. The engine option `--no-dynamic-resolution` turns it off for a whole run.
 - `regions`: bool, default true. Turns the exact lossless region path on or off (see "Lossless regions"). A change rebuilds the pipeline. It needs `lossless` and `dynamicResolution` on; otherwise the engine logs why and uses the old path. The engine option `--no-regions` forces it off for a whole run, and COPY ops are opt-in: set `SIDETAB_REGION_COPY=1` to negotiate them (`--no-region-copy` forces them off), for A/B benchmarks. There is no setting for copy in this version.
-- `frontBuffer`: bool, default false. Asks a tablet that offered `present` in HELLO to draw into its scan-out buffer (see "Front-buffer present"). A change rebuilds the pipeline and sends a new CONFIG. The engine option `--front-buffer` forces it on for a whole run.
+- `frontBuffer`: bool, default false. Asks a tablet that offered `present` in HELLO to draw into its scan-out buffer (see "Front-buffer present"). A change rebuilds the pipeline and sends a new CONFIG. The engine option `--front-buffer` forces it on for a whole run. Enabling front-buffer present does not turn on READY; the host sends `"pacing":"ready"` separately when it wants it.
 - `highRefresh`: bool, default false. Runs the virtual display and SCK capture at 120 Hz while UI updates are small, and paces captures to 60/s while the screen moves (see "High refresh"). A change rebuilds the pipeline. The engine options `--high-refresh` and `--no-high-refresh` override it for a whole run.
 - `position` is one of:
   - `"auto"`: leave the placement to macOS, which remembers it per display serial number. This is the default.

@@ -203,6 +203,9 @@ class CanvasCompositor private constructor(
     /** Called when a REGION could not decode or had no buffer; the pipeline asks for a refresh. */
     var onRegionError: (() -> Unit)? = null
 
+    /** Called when a frame or region is accepted into the canvas, before the GL draw/swap. */
+    var onReady: ((Long) -> Unit)? = null
+
     /** REGIONs shown and not yet acked, in application order. Compose thread only. */
     private val regionShown = ArrayList<ShownRegion>()
 
@@ -612,6 +615,9 @@ class CanvasCompositor private constructor(
             uploadMask()
             maskDirty = false
         }
+        if (folded != null) {
+            for (submission in folded) onReady?.invoke(submission.ptsUs)
+        }
         drawBase(if (offscreen) canvasFbo else 0)
         drawStill()
         if (offscreen && frontWanted) copyCanvas(full = !frontActive || frontCopyMode == "full")
@@ -955,6 +961,7 @@ class CanvasCompositor private constructor(
             }
         }
         buffer?.let { regionBuffers.release(it) }
+        onReady?.invoke(update.ptsUs)
         regionShown.add(ShownRegion(update.ptsUs, region.decodeUs, region.onShown))
     }
 

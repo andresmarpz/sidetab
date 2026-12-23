@@ -291,6 +291,15 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         }
     }
 
+    /**
+     * The frame is in the compositor and its input resources are free; the host can use this
+     * to free one pacing slot while PRESENTED_ACK keeps reporting when the picture is visible.
+     */
+    fun sendReady(ptsUs: Long) {
+        val session = activeSession ?: return
+        if (session.pacingReady) session.offer(Protocol.ready(ptsUs))
+    }
+
     fun sendCursorShown(sampleUs: Long, tabletUs: Long) {
         val session = activeSession ?: return
         if (session.telemetryEnabled) session.offer(Protocol.cursorShown(sampleUs, tabletUs))
@@ -1108,6 +1117,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         @Volatile
         var telemetryEnabled = false
         @Volatile var acksEnabled = false
+        @Volatile var pacingReady = false
 
         val transport: String
             get() = if (endpoint.transport == "usb") "usb" else "wifi"
@@ -1663,6 +1673,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                     configWidth = config.widthPx
                     configHeight = config.heightPx
                     acksEnabled = config.acks
+                    pacingReady = config.pacingReady
                     hybridConfig = config.hybrid
                     regionsCodec = config.regionsCodec
                     regionsCopy = config.regionsCopy
@@ -2199,6 +2210,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                 if (regionsCopy && !regionCopyOffered) return null
                 // Missing means queue; `front` is valid only when this connection offered it.
                 val frontBuffer = parsePresentConfig(json.opt("present"), frontOffered) ?: return null
+                val pacingReady = parsePacingConfig(json.opt("pacing"), offered = true) ?: return null
                 // A hybrid canvas is always the whole screen: STILL, DIRTY and input assume it.
                 val canvasOnScreen = hybrid == null || (width == screenW && height == screenH)
                 val valid = json.optInt("protocol", Protocol.VERSION) == Protocol.VERSION &&
@@ -2230,6 +2242,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
                         regionsCodec = regionsCodec,
                         regionsCopy = regionsCopy,
                         frontBuffer = frontBuffer,
+                        pacingReady = pacingReady,
                     )
                 }
             } catch (t: Throwable) {

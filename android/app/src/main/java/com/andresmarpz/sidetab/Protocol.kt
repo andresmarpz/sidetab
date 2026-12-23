@@ -17,6 +17,7 @@ object Protocol {
     const val ACTIVATE = 0x08
     const val PRESENTED = 0x09
     const val PRESENTED_ACK = 0x0A
+    const val READY = 0x0B
 
     const val CLIENT_HELLO = 0x10
     const val PAIR_REQUEST = 0x11
@@ -209,6 +210,7 @@ object Protocol {
         regions: Boolean = false,
         regionCopy: Boolean = false,
         front: Boolean = false,
+        pacingReady: Boolean = true,
     ): Message {
         val json = StringBuilder()
         json.append("{\"protocol\":").append(VERSION)
@@ -266,6 +268,9 @@ object Protocol {
         }
         if (front) {
             json.append(",\"present\":[\"front\"]")
+        }
+        if (pacingReady) {
+            json.append(",\"pacing\":[\"ready\"]")
         }
         json.append('}')
         return Message(HELLO, json.toString().toByteArray(Charsets.UTF_8))
@@ -341,6 +346,9 @@ object Protocol {
         (if (native) KEYFRAME_TARGET_NATIVE else 0) or (if (scaled) KEYFRAME_TARGET_SCALED else 0)
 
     fun presentedAck(ptsUs: Long): Message = frame(PRESENTED_ACK, 8) { it.putLong(ptsUs) }
+
+    /** The frame was accepted into the compositor: the host may send the next one. */
+    fun ready(ptsUs: Long): Message = frame(READY, 8) { it.putLong(ptsUs) }
 
     /** The ack hybrid mode sends: the pts, its presentation wait and its decode time, in µs. */
     fun presentedAck(ptsUs: Long, tabletUs: Long, decodeUs: Long): Message =
@@ -778,5 +786,13 @@ internal fun parsePresentConfig(value: Any?, offered: Boolean): Boolean? = when 
     value == null || value == org.json.JSONObject.NULL -> false
     value == "queue" -> false
     value == "front" -> if (offered) true else null
+    else -> null
+}
+
+/** CONFIG `pacing`: "ready" turns on the 0x0B acceptance slot free; missing means off. */
+internal fun parsePacingConfig(value: Any?, offered: Boolean): Boolean? = when {
+    value == null || value == org.json.JSONObject.NULL -> false
+    value == "queue" -> false
+    value == "ready" -> if (offered) true else null
     else -> null
 }

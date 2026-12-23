@@ -360,7 +360,7 @@ covers region-owned blocks only; video-owned blocks keep whole-block rects. The 
 to the still texture and settles their destination rects as REGION rects do.
 
 **Tablet side.** The tablet offers `regions` only when all of these hold: it offers `hybrid`, its native
-decoder library (`android/regions-rs`) loaded, the `regionsDisabled` pref is false, and the debug extra
+decoder library (`android/regions`, arm64-v8a only) loaded, the `regionsDisabled` pref is false, and the debug extra
 `--ez regions false` is absent. REGIONs share the still sequence queue with STILLs: the library
 decompresses into a pooled direct RGBA buffer off the draw thread, then each rect is uploaded with
 `glTexSubImage2D` into the still texture and its blocks settle at once (no fade). The ACK carries

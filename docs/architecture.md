@@ -364,7 +364,7 @@ Classes:
 
 ## Build and packaging
 
-- `scripts/build-android.sh` builds the Rust region decoder for Android, runs
+- `scripts/build-android.sh` builds the Blood region decoder (`android/regions`, arm64-v8a) for Android, runs
   `./gradlew assembleRelease testDebugUnitTest`, then copies the signed APK to
   `dist/sidetab.apk` and verifies its signature.
 - `scripts/build-mac.sh`:

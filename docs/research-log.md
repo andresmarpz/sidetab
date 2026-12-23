@@ -40,7 +40,7 @@ portrait). Mac: MacBook Pro M5.
 - AVC/HEVC/VP9 hardware capped at 1920×1088. AV1 software only. Not an option.
 - No root (`ro.debuggable=0`): the decoder HAL cannot be patched or replaced. NDK
   `AMediaCodec` uses the same Codec2 path (same fixed cost).
-- Lossless region decode (`regions-rs`, one core): typing 0.05 ms zstd, drag 0.34 ms,
+- Lossless region decode (the Android region decoder, one core): typing 0.05 ms zstd, drag 0.34 ms,
   full-page scroll 20 ms zstd / 8 ms LZ4 without scroll detection, ~1 ms with it.
 
 **Upload and present** (run B, Neon round 4)
@@ -622,7 +622,7 @@ portrait). Mac: MacBook Pro M5.
 ### 2026-12-06: Stage 1A lossless regions
 - Hypothesis: sending changed 64 px blocks lossless (Metal diff, zstd, REGION `0x8E`) beats
   any H.264 path for UI updates, since the HW decoder costs ~8.5 ms flat.
-- Method: spec 01 stage 1A. `regions-rs` caps a REGION's raw size at the 4096×4096
+- Method: spec 01 stage 1A. the Android region decoder caps a REGION's raw size at the 4096×4096
   protocol maximum, not the TCL canvas (`103b032`), so larger canvases still decode.
 - Numbers (USB, glass p50/p95 ms, off → on): typing 40.1/45.1 → 27.3/35.2 (input glass
   63.8/72.2 → 51.0/59.6, 100% `r`, MAE 0.0108%); scroll 63.3/68.1 → 42.4/50.8; drag

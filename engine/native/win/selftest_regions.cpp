@@ -312,6 +312,53 @@ void cpu_commit(Canvas &reference, const Canvas &current, const std::vector<StPi
     }
 }
 
+// Bilinear BGRA resize, matching color.h win_resize_bgra.
+Canvas cpu_resize_bilinear(const Canvas &src, uint32_t dst_w, uint32_t dst_h) {
+    Canvas out(dst_w, dst_h);
+    for (uint32_t dy = 0; dy < dst_h; ++dy) {
+        double sy = (static_cast<double>(dy) + 0.5) * static_cast<double>(src.height) /
+                        static_cast<double>(dst_h) -
+                    0.5;
+        if (sy < 0.0) sy = 0.0;
+        double max_y = static_cast<double>(src.height - 1);
+        if (sy > max_y) sy = max_y;
+        uint32_t y0 = static_cast<uint32_t>(sy);
+        uint32_t y1 = y0 + 1 < src.height ? y0 + 1 : src.height - 1;
+        double fy = sy - static_cast<double>(y0);
+        for (uint32_t dx = 0; dx < dst_w; ++dx) {
+            double sx = (static_cast<double>(dx) + 0.5) * static_cast<double>(src.width) /
+                            static_cast<double>(dst_w) -
+                        0.5;
+            if (sx < 0.0) sx = 0.0;
+            double max_x = static_cast<double>(src.width - 1);
+            if (sx > max_x) sx = max_x;
+            uint32_t x0 = static_cast<uint32_t>(sx);
+            uint32_t x1 = x0 + 1 < src.width ? x0 + 1 : src.width - 1;
+            double fx = sx - static_cast<double>(x0);
+            uint32_t c00 = src.at(x0, y0);
+            uint32_t c10 = src.at(x1, y0);
+            uint32_t c01 = src.at(x0, y1);
+            uint32_t c11 = src.at(x1, y1);
+            uint32_t channels[4] = {0, 0, 0, 0};
+            for (int c = 0; c < 4; ++c) {
+                double a = static_cast<double>((c00 >> (8 * c)) & 255u);
+                double b = static_cast<double>((c10 >> (8 * c)) & 255u);
+                double d = static_cast<double>((c01 >> (8 * c)) & 255u);
+                double e = static_cast<double>((c11 >> (8 * c)) & 255u);
+                double top = a * (1.0 - fx) + b * fx;
+                double bot = d * (1.0 - fx) + e * fx;
+                long rounded = std::lround(top * (1.0 - fy) + bot * fy);
+                if (rounded < 0) rounded = 0;
+                if (rounded > 255) rounded = 255;
+                channels[c] = static_cast<uint32_t>(rounded);
+            }
+            out.at(dx, dy) = channels[0] | (channels[1] << 8) | (channels[2] << 16) |
+                             (channels[3] << 24);
+        }
+    }
+    return out;
+}
+
 bool compare_bits(const char *what, const std::vector<uint32_t> &expected,
                   const std::vector<uint32_t> &actual) {
     if (expected.size() != actual.size()) {
@@ -1131,50 +1178,7 @@ bool test_canvas(uint32_t width, uint32_t height, const char *label) {
         if (!fresh) {
             failf("scaled frame: st_regions_new expected non-zero, got 0");
         } else {
-            // CPU reference: decode through the OS frame itself is not independent; implement
-            // the documented bilinear formula here.
-            Canvas resized(width, height);
-            for (uint32_t dy = 0; dy < height; ++dy) {
-                double sy = (static_cast<double>(dy) + 0.5) * static_cast<double>(sh) /
-                                static_cast<double>(height) -
-                            0.5;
-                if (sy < 0.0) sy = 0.0;
-                double max_y = static_cast<double>(sh - 1);
-                if (sy > max_y) sy = max_y;
-                uint32_t y0 = static_cast<uint32_t>(sy);
-                uint32_t y1 = y0 + 1 < sh ? y0 + 1 : sh - 1;
-                double fy = sy - static_cast<double>(y0);
-                for (uint32_t dx = 0; dx < width; ++dx) {
-                    double sx = (static_cast<double>(dx) + 0.5) * static_cast<double>(sw) /
-                                    static_cast<double>(width) -
-                                0.5;
-                    if (sx < 0.0) sx = 0.0;
-                    double max_x = static_cast<double>(sw - 1);
-                    if (sx > max_x) sx = max_x;
-                    uint32_t x0 = static_cast<uint32_t>(sx);
-                    uint32_t x1 = x0 + 1 < sw ? x0 + 1 : sw - 1;
-                    double fx = sx - static_cast<double>(x0);
-                    uint32_t c00 = source_canvas.at(x0, y0);
-                    uint32_t c10 = source_canvas.at(x1, y0);
-                    uint32_t c01 = source_canvas.at(x0, y1);
-                    uint32_t c11 = source_canvas.at(x1, y1);
-                    uint32_t channels[4] = {0, 0, 0, 0};
-                    for (int c = 0; c < 4; ++c) {
-                        double a = static_cast<double>((c00 >> (8 * c)) & 255u);
-                        double b = static_cast<double>((c10 >> (8 * c)) & 255u);
-                        double d = static_cast<double>((c01 >> (8 * c)) & 255u);
-                        double e = static_cast<double>((c11 >> (8 * c)) & 255u);
-                        double top = a * (1.0 - fx) + b * fx;
-                        double bot = d * (1.0 - fx) + e * fx;
-                        long rounded = std::lround(top * (1.0 - fy) + bot * fy);
-                        if (rounded < 0) rounded = 0;
-                        if (rounded > 255) rounded = 255;
-                        channels[c] = static_cast<uint32_t>(rounded);
-                    }
-                    resized.at(dx, dy) = channels[0] | (channels[1] << 8) | (channels[2] << 16) |
-                                         (channels[3] << 24);
-                }
-            }
+            Canvas resized = cpu_resize_bilinear(source_canvas, width, height);
             StPixelRect rect{0, 0, width > 129 ? 129u : width, height > 97 ? 97u : height};
             Canvas ref_black(width, height);
             std::vector<uint8_t> expected_raw;
@@ -1605,6 +1609,57 @@ void test_shared_texture() {
            static_cast<unsigned long long>(elapsed));
     expect_i64("shared texture changed", static_cast<int64_t>(expected.size()), rc);
     compare_bits("shared texture changed bits", expected, actual);
+
+    // Shared frame whose size differs from the canvas: the binding scales it to the canvas.
+    const uint32_t SW = W - 37;
+    const uint32_t SH = H - 29;
+    Canvas smaller(SW, SH);
+    for (size_t i = 0; i < smaller.px.size(); ++i) smaller.px[i] = value_from_rng(rng);
+    std::vector<uint8_t> small_bytes = bgra_bytes(smaller);
+    D3D11_TEXTURE2D_DESC small_desc = desc;
+    small_desc.Width = SW;
+    small_desc.Height = SH;
+    ComPtr<ID3D11Texture2D> small_texture;
+    hr = device->CreateTexture2D(&small_desc, nullptr, small_texture.GetAddressOf());
+    if (FAILED(hr) || !small_texture) {
+        printf("[regions] scaled shared texture test skipped: CreateTexture2D failed 0x%08lX\n",
+               static_cast<unsigned long>(hr));
+    } else {
+        context->UpdateSubresource(small_texture.Get(), 0, nullptr, small_bytes.data(), SW * 4, 0);
+        ComPtr<IDXGIResource> small_resource;
+        hr = small_texture.As(&small_resource);
+        HANDLE small_shared = nullptr;
+        if (SUCCEEDED(hr) && small_resource) hr = small_resource->GetSharedHandle(&small_shared);
+        if (FAILED(hr) || !small_shared) {
+            printf("[regions] scaled shared texture test skipped: GetSharedHandle failed 0x%08lX\n",
+                   static_cast<unsigned long>(hr));
+        } else {
+            WinFrame *small_frame = new (std::nothrow) WinFrame();
+            if (!small_frame) {
+                failf("scaled shared texture test: out of memory for WinFrame");
+            } else {
+                small_frame->width = SW;
+                small_frame->height = SH;
+                small_frame->device = device;
+                small_frame->context = context;
+                small_frame->texture = small_texture;
+                small_frame->shared_handle = small_shared;
+                Canvas resized = cpu_resize_bilinear(smaller, W, H);
+                std::vector<uint32_t> small_expected = cpu_changed(black, resized);
+                std::vector<uint32_t> small_actual(small_expected.size(), 0);
+                t0 = st_now_us();
+                int32_t small_rc = st_regions_changed(regions, win_frame_handle(small_frame),
+                                                      small_actual.data(), small_actual.size());
+                elapsed = st_now_us() - t0;
+                printf("[regions] scaled shared texture changed %ux%u -> %ux%u: %llu us\n", SW, SH, W, H,
+                       static_cast<unsigned long long>(elapsed));
+                expect_i64("scaled shared texture changed", static_cast<int64_t>(small_expected.size()),
+                           small_rc);
+                compare_bits("scaled shared texture changed bits", small_expected, small_actual);
+                st_frame_release(win_frame_handle(small_frame));
+            }
+        }
+    }
     st_regions_free(regions);
     st_frame_release(win_frame_handle(frame));
     // Keep the texture and shared handle alive until the WinFrame is gone.

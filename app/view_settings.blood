@@ -304,11 +304,11 @@ fn login_row(mut v: ui.View<UiMsg>, s: State, t: Theme, content_w: f32) {
     })
 }
 
-fn menu_bar_row(mut v: ui.View<UiMsg>, t: Theme, content_w: f32) {
+fn menu_bar_row(mut v: ui.View<UiMsg>, s: State, t: Theme, content_w: f32) {
     let copy_w = if content_w - 32.0 - 16.0 - 36.0 > 0.0 { content_w - 32.0 - 16.0 - 36.0 } else { 0.0 }
     let row_g = setting_row_open(mut v, "menu-bar-row", "Show in menu bar", "", false, ROW_HEIGHT, copy_w)
     setting_row_copy(mut v, t, "Show in menu bar", "", false, copy_w)
-    switch(mut v, "menu-bar-row-switch", "Show in menu bar", true, t, UiMsg.ToggleMenuBar)
+    switch(mut v, "menu-bar-row-switch", "Show in menu bar", s.menu_bar, t, UiMsg.ToggleMenuBar)
     v.end(move row_g)
 }
 
@@ -333,7 +333,7 @@ pub fn general_section(mut v: ui.View<UiMsg>, s: State, t: Theme, content_w: f32
                 login_row(mut v, s, t, content_w)
                 hairline(mut v, "general-rule-1", t)
             }
-            menu_bar_row(mut v, t, content_w)
+            menu_bar_row(mut v, s, t, content_w)
             if std.os.target() is .MacOs {
                 hairline(mut v, "general-rule-2", t)
                 dock_row(mut v, t, content_w)

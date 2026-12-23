@@ -1,0 +1,194 @@
+/// Tray icon and popover runtime: native icon/menu sync, placement and show/hide state.
+namespace panel
+
+/// How long after a blur a tray click still counts as the one that closed it.
+pub const REOPEN_GUARD_NS: u64 = 250_000_000u64
+/// If no frame is presented after opening, the entrance settles by this deadline.
+pub const ENTRANCE_DEADLINE_NS: u64 = 200_000_000u64
+
+@derive(Copy)
+pub struct TrayRect {
+    pub icon: [i32; 4]
+    pub screen: [i32; 4]
+}
+
+pub struct TrayRuntime {
+    /// "Show in menu bar": on unless the Settings page turns it off.
+    pub visible: bool = true
+    pub installed: bool = false
+    pub shown: bool = false
+    pub highlighted: bool = false
+    pub last_icon: u8 = 255u8
+    pub last_menu: u8 = 255u8
+    pub last_highlighted: bool = false
+    pub wake_fd: i32 = -1i32
+    pub has_closed_at: bool = false
+    pub closed_at_ns: u64 = 0u64
+    pub opened_at_ns: u64 = 0u64
+    pub origin_x: f32 = 0.0f32
+    pub origin_y: f32 = 0.0f32
+    pub has_origin: bool = false
+}
+
+pub fn TrayRuntime.new() -> TrayRuntime {
+    TrayRuntime {}
+}
+
+pub fn tray_menu_text() -> str {
+    "Disconnect\nPair tablet…\n-\nOpen Sidetab\nSettings…\nQuit Sidetab"
+}
+
+pub fn map_login_status(raw: u32) -> LoginItemStatus {
+    if raw == LOGIN_ENABLED {
+        LoginItemStatus.Enabled
+    } else if raw == LOGIN_DISABLED {
+        LoginItemStatus.Disabled
+    } else if raw == LOGIN_NEEDS_APPROVAL {
+        LoginItemStatus.RequiresApproval
+    } else {
+        LoginItemStatus.Unsupported
+    }
+}
+
+pub fn read_tray_rect() -> Option<TrayRect> needs { Panel } {
+    let icon = panel.Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    let screen = panel.Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+    if Panel.tray_rect(mut icon, mut screen) == 0i32 {
+        return Option.None
+    }
+    let icon_rect: [i32; 4] = [
+        std.f64.round(icon.x).to_i32(),
+        std.f64.round(icon.y).to_i32(),
+        std.f64.round(icon.width).to_i32(),
+        std.f64.round(icon.height).to_i32(),
+    ]
+    let screen_rect: [i32; 4] = [
+        std.f64.round(screen.x).to_i32(),
+        std.f64.round(screen.y).to_i32(),
+        std.f64.round(screen.width).to_i32(),
+        std.f64.round(screen.height).to_i32(),
+    ]
+    Option.Some(TrayRect { icon: icon_rect, screen: screen_rect })
+}
+
+/// The window's bottom-left origin on macOS (AppKit points) or top-left logical point elsewhere.
+pub fn tray_popover_origin(info: TrayRect, height: f32) -> (f32, f32) needs { Panel } {
+    if std.os.target() is .MacOs {
+        let work: ((i32, i32), (u32, u32)) = ((info.screen[0u64], info.screen[1u64]), (info.screen[2u64].to_u32(), info.screen[3u64].to_u32()))
+        let (x_tl, y_tl) = popover_origin(info.icon, 1.0f32, work)
+        let primary: f64 = Panel.primary_height()
+        if primary > 0.0f64 {
+            let y_bl: f64 = primary - y_tl.to_f64() - height.to_f64()
+            return (x_tl.to_f32(), y_bl.to_f32())
+        }
+        return (x_tl.to_f32(), y_tl.to_f32())
+    }
+    let work: ((i32, i32), (u32, u32)) = ((info.screen[0u64], info.screen[1u64]), (info.screen[2u64].to_u32(), info.screen[3u64].to_u32()))
+    let (x, y) = popover_origin(info.icon, 1.0f32, work)
+    (x.to_f32(), y.to_f32())
+}
+
+/// Marks the popover closed and records the time, without touching the native icon.
+pub fn TrayRuntime.close_state(mut t: TrayRuntime, now_ns: u64) {
+    t.shown = false
+    t.highlighted = false
+    t.closed_at_ns = now_ns
+    t.has_closed_at = true
+}
+
+pub fn tray_set_visible_state(mut t: TrayRuntime, visible: bool, now_ns: u64) {
+    if t.visible == visible {
+        return
+    }
+    t.visible = visible
+    if !visible {
+        t.close_state(now_ns)
+    }
+}
+
+pub fn tray_install(mut t: TrayRuntime, s: State) needs { Panel } {
+    t.wake_fd = Panel.wake_fd()
+    tray_sync(mut t, s)
+}
+
+/// Matches the icon and menu to the state; cheap enough to run from every turn.
+pub fn tray_sync(mut t: TrayRuntime, s: State) needs { Panel } {
+    if !t.visible {
+        if t.installed {
+            Panel.tray_hide()
+            t.installed = false
+            t.last_icon = 255u8
+            t.last_menu = 255u8
+            t.last_highlighted = false
+            t.shown = false
+            t.highlighted = false
+        }
+        return
+    }
+    let icon = icon_state(s)
+    let code: u8 = icon.code()
+    if !t.installed {
+        let label = icon.accessibility()
+        let lb = ui.engine.shell_bytes(label)
+        if Panel.tray_show(code.to_u32(), lb.view_of()) != 0i32 {
+            t.installed = true
+            t.last_icon = code
+            let menu = tray_menu_text()
+            let mb = ui.engine.shell_bytes(menu)
+            Panel.tray_menu(mb.view_of())
+            t.last_menu = if s.client is Option.Some(_) { 1u8 } else { 0u8 }
+            let hl: u32 = if t.highlighted { 1u32 } else { 0u32 }
+            let _ = Panel.tray_highlight(hl)
+            t.last_highlighted = t.highlighted
+        }
+        return
+    }
+    if t.last_icon != code {
+        let label = icon.accessibility()
+        let lb = ui.engine.shell_bytes(label)
+        let _ = Panel.tray_show(code.to_u32(), lb.view_of())
+        t.last_icon = code
+    }
+    let menu_code: u8 = if s.client is Option.Some(_) { 1u8 } else { 0u8 }
+    if t.last_menu != menu_code {
+        let menu = tray_menu_text()
+        let mb = ui.engine.shell_bytes(menu)
+        Panel.tray_menu(mb.view_of())
+        t.last_menu = menu_code
+    }
+    if t.last_highlighted != t.highlighted {
+        let hl: u32 = if t.highlighted { 1u32 } else { 0u32 }
+        let _ = Panel.tray_highlight(hl)
+        t.last_highlighted = t.highlighted
+    }
+}
+
+/// A click on the tray icon: toggles the popover, places it under the icon, and highlights the icon.
+pub fn tray_activate(mut t: TrayRuntime, s: State, now_ns: u64) needs { Panel } {
+    if t.shown {
+        t.close_state(now_ns)
+        return
+    }
+    if t.has_closed_at && now_ns >= t.closed_at_ns && now_ns - t.closed_at_ns < REOPEN_GUARD_NS {
+        return
+    }
+    let info = match read_tray_rect() {
+        Option.Some(value) => value,
+        Option.None => {
+            Panel.focus_app()
+            return
+        },
+    }
+    let height = popover_height(s)
+    let (x, y) = tray_popover_origin(info, height)
+    t.origin_x = x
+    t.origin_y = y
+    t.has_origin = true
+    t.shown = true
+    t.opened_at_ns = now_ns
+    t.highlighted = true
+    if t.installed {
+        let _ = Panel.tray_highlight(1u32)
+        t.last_highlighted = true
+    }
+}

@@ -46,4 +46,7 @@ pub extern service Panel {
     fn set_app_id() = "sp_set_app_id";
     fn focus_app() = "sp_focus_app";
     fn minimize_app() = "sp_minimize_app";
+    fn set_max_size(width: f64, height: f64) -> i32 = "sp_set_max_size";
+    fn system_dark() -> i32 = "sp_system_dark";
+    fn primary_height() -> f64 = "sp_primary_height";
 }

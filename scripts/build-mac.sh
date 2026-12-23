@@ -44,6 +44,8 @@ done
 iconutil -c icns "$iconset" -o "$resources/Sidetab.icns"
 cp "$root/LICENSE" "$resources/LICENSE.txt"
 cp "$root/engine/Sources/CZstd/LICENSE" "$resources/Zstandard.txt"
+mkdir -p "$resources/fonts"
+cp "$root/app/fonts/Inter-Regular.ttf" "$root/app/fonts/Inter-Medium.ttf" "$root/app/fonts/Inter-SemiBold.ttf" "$root/app/fonts/Inter-LICENSE.txt" "$resources/fonts/"
 cp "$binary" "$macos/sidetab"
 cp "$engine" "$macos/sidetab-engine"
 if [ -f "$dist/sidetab.apk" ]; then

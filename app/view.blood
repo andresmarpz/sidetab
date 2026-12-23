@@ -50,6 +50,12 @@ pub enum UiMsg {
     TraySettings,
     TrayQuit,
     TrayDisconnect,
+    TrayEscape,
+    TrayFocus(bool),
+    TrayEvents,
+    AppPoll,
+    QuitApp,
+    Noop,
 }
 
 /// The application state the UI draws from, with the appearance and the frame time.

@@ -363,10 +363,10 @@ pub fn wrap_lines<Msg>(mut v: ui.View<Msg>, text: str, ts: TypeStyle, width: f32
     let font = ts.font(.Left)
     let lines: Vec<str> = Vec.new<str>()
     if text.is_empty() {
-        lines.push("".clone())
+        lines.push("")
         return lines
     }
-    let cur: str = "".clone()
+    let cur: str = ""
     let space_w = v.measure_text(" ", font)
     let cur_w: f32 = 0.0
     for word in text.split(" ") {
@@ -385,7 +385,7 @@ pub fn wrap_lines<Msg>(mut v: ui.View<Msg>, text: str, ts: TypeStyle, width: f32
         }
     }
     if !cur.is_empty() { lines.push(cur) }
-    if lines.is_empty() { lines.push("".clone()) }
+    if lines.is_empty() { lines.push("") }
     lines
 }
 
@@ -727,19 +727,46 @@ pub fn copy_block<Msg>(mut v: ui.View<Msg>, t: Theme, label: str, description: s
     })
 }
 
-/// Registers the bundled Inter faces on a native window. Returns false when the files are absent
-/// (tests and headless shells keep the system fallback).
-pub fn install_fonts(mut sh: ui.Window) -> bool needs { ui.WindowHost } {
-    let ok0 = sh.font(FACE_UI, "app/fonts/Inter-Regular.ttf", 0u8)
-    let ok1 = sh.font(FACE_UI_MEDIUM, "app/fonts/Inter-Medium.ttf", 0u8)
-    let ok2 = sh.font(FACE_UI_SEMIBOLD, "app/fonts/Inter-SemiBold.ttf", 0u8)
-    let ok3 = sh.font(FACE_UI_MEDIUM_TNUM, "app/fonts/Inter-Medium.ttf", 0u8)
-    if ok3 {
-        let _ = sh.font_features(FACE_UI_MEDIUM_TNUM, "tnum=1")
+/// Locates a bundled Inter face from the working directory, beside the executable, in the
+/// macOS bundle's Resources, or in the repository root.
+pub fn font_file_path(file: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let candidates: Vec<str> = Vec.new<str>()
+    candidates.push("app/fonts/${file}")
+    if exe_dir() is Option.Some(dir) {
+        candidates.push(join_host(join_host(dir, "fonts"), file))
+        candidates.push(join_host(dir, file))
+        let resources: str = join_host(join_host(dir, ".."), "Resources")
+        candidates.push(join_host(join_host(resources, "fonts"), file))
+        candidates.push(join_host(resources, file))
     }
-    let ok4 = sh.font(FACE_UI_SEMIBOLD_TNUM, "app/fonts/Inter-SemiBold.ttf", 0u8)
-    if ok4 {
-        let _ = sh.font_features(FACE_UI_SEMIBOLD_TNUM, "tnum=1")
+    if repo_root() is Option.Some(root) {
+        candidates.push(join_host(join_host(join_host(root, "app"), "fonts"), file))
     }
-    ok0 && ok1 && ok2 && ok4
+    for candidate in candidates {
+        if is_file(candidate) {
+            return candidate.clone()
+        }
+    }
+    "app/fonts/${file}"
+}
+
+/// Registers the bundled Inter faces with tabular-figure features on a native window.
+pub fn install_fonts(mut sh: ui.Window) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    let regular = font_file_path("Inter-Regular.ttf")
+    let medium = font_file_path("Inter-Medium.ttf")
+    let semibold = font_file_path("Inter-SemiBold.ttf")
+    let ok0 = sh.font(FACE_UI, regular, 0u8)
+    let ok1 = sh.font(FACE_UI_MEDIUM, medium, 0u8)
+    let ok2 = sh.font(FACE_UI_SEMIBOLD, semibold, 0u8)
+    let ok3 = sh.font(FACE_UI_MEDIUM_TNUM, medium, 0u8)
+    let ok4 = sh.font(FACE_UI_SEMIBOLD_TNUM, semibold, 0u8)
+    let _ = install_font_features(mut sh)
+    ok0 && ok1 && ok2 && ok3 && ok4
+}
+
+/// Applies the tabular-figure OpenType feature to the numeric face slots.
+pub fn install_font_features(mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let a = sh.font_features(FACE_UI_MEDIUM_TNUM, "tnum=1")
+    let b = sh.font_features(FACE_UI_SEMIBOLD_TNUM, "tnum=1")
+    a && b
 }

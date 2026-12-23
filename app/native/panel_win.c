@@ -1051,3 +1051,25 @@ void sp_minimize_app(void) {
                 (unsigned long)GetLastError());
     }
 }
+
+
+int32_t sp_set_max_size(double width, double height) {
+    (void)width;
+    (void)height;
+    return 0;
+}
+
+int32_t sp_system_dark(void) {
+    DWORD light = 1;
+    DWORD size = sizeof(light);
+    if (RegGetValueA(HKEY_CURRENT_USER,
+                     "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     "AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &light, &size) != ERROR_SUCCESS) {
+        return 0;
+    }
+    return light == 0 ? 1 : 0;
+}
+
+double sp_primary_height(void) {
+    return 0.0;
+}

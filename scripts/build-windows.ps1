@@ -52,6 +52,12 @@ New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 
 Copy-Item $AppExe (Join-Path $Stage 'sidetab.exe')
 Copy-Item $EngineExe (Join-Path $Stage 'sidetab-engine.exe')
+$FontsDir = Join-Path $Stage 'fonts'
+New-Item -ItemType Directory -Force -Path $FontsDir | Out-Null
+Copy-Item (Join-Path $Root 'app\fonts\Inter-Regular.ttf') $FontsDir
+Copy-Item (Join-Path $Root 'app\fonts\Inter-Medium.ttf') $FontsDir
+Copy-Item (Join-Path $Root 'app\fonts\Inter-SemiBold.ttf') $FontsDir
+Copy-Item (Join-Path $Root 'app\fonts\Inter-LICENSE.txt') $FontsDir
 Copy-Item (Join-Path $PSScriptRoot 'install-windows.ps1') (Join-Path $Stage 'install-windows.ps1')
 Copy-Item (Join-Path $PSScriptRoot 'uninstall-windows.ps1') (Join-Path $Stage 'uninstall-windows.ps1')
 

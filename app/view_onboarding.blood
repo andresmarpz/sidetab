@@ -370,7 +370,7 @@ fn success_page(mut v: ui.View<UiMsg>, s: State, t: Theme) {
             v.col("success-card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }, |mut v| {
                 preference_row(mut v, t, "login-item-row", "Open at login", "login-item-switch", login, UiMsg.SetLoginItem(!login))
                 hairline(mut v, "success-rule", t)
-                preference_row(mut v, t, "menu-bar-row", "Show in menu bar", "menu-bar-switch", true, UiMsg.ToggleMenuBar)
+                preference_row(mut v, t, "menu-bar-row", "Show in menu bar", "menu-bar-switch", true, UiMsg.Noop)
             })
         })
     })

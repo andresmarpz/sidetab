@@ -203,6 +203,8 @@ pub struct State {
     pub login_item: Option<LoginItemStatus>,
     /// Home or Settings (v2 navigation).
     pub page: Page,
+    /// Whether the menu bar icon is shown this session (not saved yet).
+    pub menu_bar: bool,
     /// The onboarding step on screen; `None` once onboarding is done.
     pub onboarding: Option<Step>,
     /// The Welcome entrance has started. It waits for the first frame so Rune plays it.
@@ -251,6 +253,7 @@ pub fn State.new() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         rename_edit: ui.TextField {},
         login_item: Option.None,
         page: Page.Home,
+        menu_bar: true,
         onboarding: Option.None,
         onboarding_entered: true,
         connect_via: ConnectVia.Wifi,
@@ -312,6 +315,7 @@ pub fn State.sample() -> State {
         rename_edit: ui.TextField {}
         login_item: Option.Some(LoginItemStatus.Disabled)
         page: Page.Home
+        menu_bar: true
         onboarding: Option.None
         onboarding_entered: true
         connect_via: ConnectVia.Wifi

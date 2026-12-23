@@ -616,3 +616,51 @@ void sp_minimize_app(void) {
         if (![window isMiniaturized]) [window miniaturize:nil];
     }
 }
+
+
+int32_t sp_set_max_size(double width, double height) {
+    if (!isfinite(width) || !isfinite(height) || width <= 0.0 || height <= 0.0) return 0;
+    @autoreleasepool {
+        NSWindow *window = sp_main_window();
+        if (!window) {
+            sp_logf("panel: sp_set_max_size: no main window");
+            return 0;
+        }
+        [window setContentMaxSize:NSMakeSize((CGFloat)width, (CGFloat)height)];
+        NSRect content = [window contentRectForFrameRect:window.frame];
+        if (content.size.width > (CGFloat)width || content.size.height > (CGFloat)height) {
+            NSRect next_content = NSMakeRect(content.origin.x, content.origin.y,
+                                             content.size.width > (CGFloat)width ? (CGFloat)width : content.size.width,
+                                             content.size.height > (CGFloat)height ? (CGFloat)height : content.size.height);
+            NSRect next_frame = [window frameRectForContentRect:next_content];
+            next_frame.origin.x = window.frame.origin.x;
+            next_frame.origin.y = (window.frame.origin.y + window.frame.size.height) - next_frame.size.height;
+            [window setFrame:next_frame display:YES];
+        }
+        return 1;
+    }
+}
+
+int32_t sp_system_dark(void) {
+    @autoreleasepool {
+        if (@available(macOS 10.14, *)) {
+            NSAppearance *appearance = NSApp ? NSApp.effectiveAppearance : nil;
+            if (appearance) {
+                NSAppearanceName name = [appearance
+                    bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua, NSAppearanceNameAqua]];
+                return [name isEqualToString:NSAppearanceNameDarkAqua] ? 1 : 0;
+            }
+            NSString *style = [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleInterfaceStyle"];
+            return [style isEqualToString:@"Dark"] ? 1 : 0;
+        }
+        return 0;
+    }
+}
+
+double sp_primary_height(void) {
+    @autoreleasepool {
+        NSArray<NSScreen *> *screens = [NSScreen screens];
+        if (screens.count == 0) return 0.0;
+        return (double)screens[0].frame.size.height;
+    }
+}

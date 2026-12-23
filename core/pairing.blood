@@ -29,17 +29,6 @@ pub struct HandshakeKeys {
     pub host_to_client: [u8; 32]
 }
 
-pub fn is_uncompressed_point(encoded: [u8]) -> bool {
-    encoded.len == POINT_LEN && encoded[0] == 4u8
-}
-
-/// `hex(SHA-256(public key)[:16])`.
-pub fn device_id(public_key: [u8]) -> Option<str> {
-    if !is_uncompressed_point(public_key) { return .None }
-    let digest = std.crypto.sha256(public_key)
-    .Some(std.enc.hex_str(digest[0..16]))
-}
-
 /// `SHA-256("sidetab v3 commit" || clientStatic || clientEphemeral || nonce)`.
 pub fn commit(client_static: [u8], client_ephemeral: [u8], nonce: [u8]) -> Option<[u8; 32]> {
     if client_static.len != POINT_LEN || client_ephemeral.len != POINT_LEN || nonce.len != NONCE_LEN {
@@ -222,8 +211,16 @@ pub fn FrameCounter.is_exhausted(c: FrameCounter) -> bool {
 
 // PairRequest parsing
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, Show)
 pub enum PairMethod { Code, Usb, Qr }
+
+pub fn PairMethod.as_str(m: PairMethod) -> str {
+    match m {
+        .Code => "code",
+        .Usb => "usb",
+        .Qr => "qr",
+    }
+}
 
 @derive(Eq)
 pub struct PairRequest {
@@ -232,17 +229,24 @@ pub struct PairRequest {
     pub token_proof: Option<[u8; 32]>
 }
 
+priv fn parse_json_object(data: [u8]) -> Option<std.json.Doc> from { data } {
+    if !sidetab.hello.swift_json_ok(data) { return .None }
+    let doc: std.json.Doc = try { std.json.Doc.parse_bytes(data)? } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !doc.root().is_object() { return .None }
+    .Some(doc)
+}
+
 /// Strict PAIR_REQUEST JSON: unknown keys are ignored; a `qr` request also needs a 43-character
 /// unpadded base64url `tokenProof`.
 pub fn parse_pair_request(data: [u8]) -> Option<PairRequest> {
-    let value = try {
-        std.json.Value.parse_bytes(data)?
-    } catch {
-        std.json.Bad { .. } => return .None
+    let doc = parse_json_object(data) ?? return .None
+    let object = doc.root()
+    let method_text = match object.get("method") {
+        .Some(n) if n.is_str() => n.as_str() ?? return .None,
+        _ => return .None,
     }
-    if !value.is_object() { return .None }
-    let .Some(method_value) = value.get_view("method") else { return .None }
-    let .Some(method_text) = method_value.as_str() else { return .None }
     let method = if method_text == "code" {
         PairMethod.Code
     } else if method_text == "usb" {
@@ -252,13 +256,17 @@ pub fn parse_pair_request(data: [u8]) -> Option<PairRequest> {
     } else {
         return .None
     }
-    let .Some(nonce_value) = value.get_view("nonce") else { return .None }
-    let .Some(nonce_text) = nonce_value.as_str() else { return .None }
+    let nonce_text = match object.get("nonce") {
+        .Some(n) if n.is_str() => n.as_str() ?? return .None,
+        _ => return .None,
+    }
     let .Some(nonce_bytes) = base64_decode(nonce_text) else { return .None }
     let .Some(nonce) = copy32(nonce_bytes.view_of()) else { return .None }
     let proof: Option<[u8; 32]> = if method is PairMethod.Qr {
-        let .Some(proof_value) = value.get_view("tokenProof") else { return .None }
-        let .Some(proof_text) = proof_value.as_str() else { return .None }
+        let proof_text = match object.get("tokenProof") {
+            .Some(n) if n.is_str() => n.as_str() ?? return .None,
+            _ => return .None,
+        }
         let .Some(proof_bytes) = base64url_decode(proof_text) else { return .None }
         let .Some(proof_array) = copy32(proof_bytes.view_of()) else { return .None }
         .Some(proof_array)
@@ -360,19 +368,32 @@ pub fn truncate_utf8(text: str, max_bytes: u64) -> str {
     text[0..end].clone()
 }
 
+/// Which platform's interface naming rules to apply when ranking LAN addresses.
+@derive(Copy, Eq)
+pub enum InterfaceRule { Mac, Windows }
+
 /// Entries are `(interface name, address text, is_loopback)`. Loopback, link-local, multicast,
-/// unspecified and IPv4-mapped addresses are dropped; private IPv4 on `en*` interfaces comes
-/// first, then other private IPv4, then other IPv4, then routable IPv6. Addresses sort by tier
-/// then lexicographically, duplicates are dropped, and the result holds at most 4 addresses plus
+/// unspecified and IPv4-mapped addresses are dropped. With `Mac`, private IPv4 on `en*`
+/// interfaces comes first, then other private IPv4, then other IPv4, then routable IPv6; `Windows`
+/// matches `windows/src/pair_qr.rs` (IPv4 only, private addresses on adapters whose name contains
+/// a virtual-adapter keyword rank after real private IPv4). Addresses sort by tier then
+/// lexicographically, duplicates are dropped, and the result holds at most 4 addresses plus
 /// `127.0.0.1` at the end when `include_loopback` is true.
-pub fn select_addresses(entries: [(str, str, bool)], include_loopback: bool) -> Vec<str> {
+pub fn select_addresses(entries: [(str, str, bool)], include_loopback: bool, rule: InterfaceRule) -> Vec<str> {
     let found: Vec<AddrEntry> = Vec.with_capacity(entries.len)
     for entry in entries {
         let name: view str = entry.0
         let address: view str = entry.1
         let is_loopback: bool = entry.2
-        if is_loopback || excluded_interface(name) { continue }
-        let .Some(tier) = address_tier(address, name.starts_with("en")) else { continue }
+        if is_loopback { continue }
+        let tier: Option<u32> = match rule {
+            .Mac => {
+                if excluded_interface(name) { continue }
+                address_tier_mac(address, name.starts_with("en"))
+            }
+            .Windows => address_tier_windows(address, name),
+        }
+        let .Some(tier) = tier else { continue }
         found.push(AddrEntry { tier, address: address.to_owned() })
     }
     found.sort_by(|a: AddrEntry, b: AddrEntry| -> std.Ordering {
@@ -489,14 +510,18 @@ priv fn first_hextet(lower: str) -> Option<u64> {
     .Some(value)
 }
 
-priv fn address_tier(address: str, physical: bool) -> Option<u32> {
+priv fn ipv4_private(o: [u8; 4]) -> bool {
+    o[0] == 10u8
+        || (o[0] == 172u8 && o[1] >= 16u8 && o[1] <= 31u8)
+        || (o[0] == 192u8 && o[1] == 168u8)
+}
+
+priv fn address_tier_mac(address: str, physical: bool) -> Option<u32> {
     if ipv4_octets(address) is .Some(o) {
         if o[0] == 127u8 || o[0] == 0u8 { return .None }
         if o[0] == 169u8 && o[1] == 254u8 { return .None }
         if o[0] >= 224u8 { return .None }
-        if o[0] == 10u8
-            || (o[0] == 172u8 && o[1] >= 16u8 && o[1] <= 31u8)
-            || (o[0] == 192u8 && o[1] == 168u8) {
+        if ipv4_private(o) {
             return .Some(if physical { 0u32 } else { 1u32 })
         }
         return .Some(2u32)
@@ -513,6 +538,30 @@ priv fn address_tier(address: str, physical: bool) -> Option<u32> {
         return .Some(if physical { 3u32 } else { 4u32 })
     }
     .None
+}
+
+priv fn interface_is_virtual(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    let keywords: [str; 10] = [
+        "vethernet", "wsl", "docker", "vmware", "virtualbox",
+        "hyper-v", "npcap", "tailscale", "wireguard", "utun",
+    ]
+    for i in 0..10u64 {
+        if lower.contains(keywords[i]) { return true }
+    }
+    false
+}
+
+priv fn address_tier_windows(address: str, name: str) -> Option<u32> {
+    let .Some(o) = ipv4_octets(address) else { return .None }
+    if o[0] == 127u8 { return .None }
+    if o[0] == 0u8 && o[1] == 0u8 && o[2] == 0u8 && o[3] == 0u8 { return .None }
+    if o[0] >= 224u8 && o[0] <= 239u8 { return .None }
+    if o[0] == 169u8 && o[1] == 254u8 { return .None }
+    if ipv4_private(o) {
+        return .Some(if interface_is_virtual(name) { 1u32 } else { 0u32 })
+    }
+    .Some(2u32)
 }
 
 priv fn is_unicode_space(c: u32) -> bool {

@@ -96,41 +96,43 @@ test "parses the three pair request methods" {
     let nonce: str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
     let code_raw: str = "{\"method\":\"code\",\"nonce\":\"${nonce}\"}"
     let code_bytes: Vec<u8> = std.bytes.of_str(code_raw)
-    let parsed = match parse_pair_request_full(code_bytes.view_of()) { .Some(v) => v, .None => { assert false; return } }
-    assert parsed.method is PairMethod.Code
+    let parsed = match sidetab.pairing.parse_pair_request(code_bytes.view_of()) { .Some(v) => v, .None => { assert false; return } }
+    assert parsed.method is sidetab.pairing.PairMethod.Code
     assert parsed.nonce[0] == 0u8
     assert parsed.nonce[31] == 0x1fu8
     assert parsed.token_proof.is_none()
     let usb_raw: str = "{\"method\":\"usb\",\"nonce\":\"${nonce}\"}"
     let usb_bytes: Vec<u8> = std.bytes.of_str(usb_raw)
-    let usb = match parse_pair_request_full(usb_bytes.view_of()) { .Some(v) => v, .None => { assert false; return } }
-    assert usb.method is PairMethod.Usb
+    let usb = match sidetab.pairing.parse_pair_request(usb_bytes.view_of()) { .Some(v) => v, .None => { assert false; return } }
+    assert usb.method is sidetab.pairing.PairMethod.Usb
     let qr_raw: str = "{\"method\":\"qr\",\"nonce\":\"${nonce}\",\"tokenProof\":\"syE6eSgtpVVkEwpbFT8m_0re38FO1QfjTn2jOT5-As0\"}"
     let qr_bytes: Vec<u8> = std.bytes.of_str(qr_raw)
-    let qr = match parse_pair_request_full(qr_bytes.view_of()) { .Some(v) => v, .None => { assert false; return } }
-    assert qr.method is PairMethod.Qr
+    let qr = match sidetab.pairing.parse_pair_request(qr_bytes.view_of()) { .Some(v) => v, .None => { assert false; return } }
+    assert qr.method is sidetab.pairing.PairMethod.Qr
     assert qr.token_proof.is_some()
-    let type_only = parse_pair_request(code_bytes.view_of())
-    assert type_only is .Some(PairMethod.Code)
+    let type_only = sidetab.pairing.parse_pair_request(code_bytes.view_of())
+    assert type_only is .Some
+    let method_only = match type_only { .Some(req) => req.method, .None => sidetab.pairing.PairMethod.Code }
+    assert method_only is sidetab.pairing.PairMethod.Code
 }
 
 test "rejects malformed pair requests" {
     let empty: [u8] = []
-    assert parse_pair_request_full(empty).is_none()
+    assert sidetab.pairing.parse_pair_request(empty).is_none()
     let obj: Vec<u8> = std.bytes.of_str("{}")
-    assert parse_pair_request_full(obj.view_of()).is_none()
+    assert sidetab.pairing.parse_pair_request(obj.view_of()).is_none()
     let no_nonce: Vec<u8> = std.bytes.of_str("{\"method\":\"code\"}")
-    assert parse_pair_request_full(no_nonce.view_of()).is_none()
+    assert sidetab.pairing.parse_pair_request(no_nonce.view_of()).is_none()
     let other: Vec<u8> = std.bytes.of_str("{\"method\":\"other\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"}")
-    assert parse_pair_request_full(other.view_of()).is_none()
+    assert sidetab.pairing.parse_pair_request(other.view_of()).is_none()
     let short_nonce: Vec<u8> = std.bytes.of_str("{\"method\":\"code\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODw==\"}")
-    assert parse_pair_request_full(short_nonce.view_of()).is_none()
+    assert sidetab.pairing.parse_pair_request(short_nonce.view_of()).is_none()
     let qr_no_proof: Vec<u8> = std.bytes.of_str("{\"method\":\"qr\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"}")
-    assert parse_pair_request_full(qr_no_proof.view_of()).is_none()
+    assert sidetab.pairing.parse_pair_request(qr_no_proof.view_of()).is_none()
     let qr_std: Vec<u8> = std.bytes.of_str("{\"method\":\"qr\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"tokenProof\":\"syE6eSgtpVVkEwpbFT8m/0re38FO1QfjTn2jOT5+As0=\"}")
-    assert parse_pair_request_full(qr_std.view_of()).is_none()
+    assert sidetab.pairing.parse_pair_request(qr_std.view_of()).is_none()
     let qr_short: Vec<u8> = std.bytes.of_str("{\"method\":\"qr\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"tokenProof\":\"short\"}")
-    assert parse_pair_request_full(qr_short.view_of()).is_none()
+    assert sidetab.pairing.parse_pair_request(qr_short.view_of()).is_none()
 }
 
 test "builds host confirm and cleartext bye payloads" {
@@ -192,7 +194,7 @@ test "json builders match pairing vectors and escape like foundation" {
         bad_pub[0] = 0x04u8
         bad_pub[64] = 0x01u8
         let bad_slice: [u8] = bad_pub
-        let bad_pub_b64: str = std.enc.base64_str(bad_slice, std.enc.Base64.Standard)
+        let bad_pub_b64: str = sidetab.pairing.base64_encode(bad_slice)
         let bad_digest: [u8; 32] = std.crypto.sha256(bad_slice)
         let bad_digest_bytes: [u8] = bad_digest
         let bad_hex: str = std.enc.hex_str(bad_digest_bytes)
@@ -214,8 +216,8 @@ test "json builders match pairing vectors and escape like foundation" {
         }
         let code_p = doc_str(plaintexts, "pairRequestCode")
         let code_b: Vec<u8> = std.bytes.of_str(code_p)
-        let req = match parse_pair_request_full(code_b.view_of()) { .Some(r) => r, .None => { assert false; return } }
-        assert req.method is PairMethod.Code
+        let req = match sidetab.pairing.parse_pair_request(code_b.view_of()) { .Some(r) => r, .None => { assert false; return } }
+        assert req.method is sidetab.pairing.PairMethod.Code
         let nonce_hex = doc_str(inputs, "clientNonceHex")
         let nonce_bytes: Vec<u8> = std.enc.hex_decode_vec(nonce_hex)?
         assert req.nonce[0] == nonce_bytes[0]

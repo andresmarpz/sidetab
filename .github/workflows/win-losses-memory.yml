@@ -1,0 +1,55 @@
+name: Win losses memory trace
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [port/win-losses]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  trace:
+    name: Trace ${{ matrix.scenario }} memory
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        scenario: [hybrid, stills]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Download the tested package
+        uses: actions/download-artifact@v4
+        with:
+          name: sidetab-pc-bench-package
+          run-id: 51310935567
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: package
+      - name: Trace working set and threads
+        run: |
+          mkdir -p package/extracted out
+          python - <<'PY'
+          import zipfile
+          zipfile.ZipFile("package/Sidetab-PC-Bench.zip").extractall("package/extracted")
+          PY
+          cp tools/pc_bench/mem_trace.py package/extracted/Sidetab-PC-Bench/runner/mem_trace.py
+          PY=package/extracted/Sidetab-PC-Bench/python/python.exe
+          "$PY" package/extracted/Sidetab-PC-Bench/runner/mem_trace.py \
+            --scenario "${{ matrix.scenario }}" --rounds 4 --seconds 4 \
+            --out out/results.json
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-losses-memory-${{ matrix.scenario }}
+          path: out/
+          if-no-files-found: warn

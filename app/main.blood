@@ -27,7 +27,7 @@ fn scene_pair_request(mut s: State, kind: PairKind, code: str, transport: Transp
         transport
         kind
         adb_model: adb_model.clone()
-        expires_at: now_ns + 48_000_000_000u64
+        expires_at: now_ns + 47_000_000_000u64
     })
 }
 
@@ -134,7 +134,7 @@ fn scene_state(name: str, now_ns: u64) -> State {
                 uri: SAMPLE_QR_URI.clone()
                 addresses: addrs
                 port: 7878u16
-                expires_at: now_ns + 118_000_000_000u64
+                expires_at: now_ns + 117_000_000_000u64
                 image
             })
         }
@@ -680,6 +680,7 @@ fn run_real_app(move state: State, minimize_start: bool) -> u8 needs { std.sys.C
     fonts.add(FACE_UI_SEMIBOLD, font_file_path("Inter-SemiBold.ttf"), 0u8)
     fonts.add(FACE_UI_MEDIUM_TNUM, font_file_path("Inter-Medium.ttf"), 0u8)
     fonts.add(FACE_UI_SEMIBOLD_TNUM, font_file_path("Inter-SemiBold.ttf"), 0u8)
+    fonts.add(FACE_UI_TNUM, font_file_path("Inter-Regular.ttf"), 0u8)
     r.set_fonts(move fonts)
     r.sh.clear()
     app_shell(rt, mut r.sh)

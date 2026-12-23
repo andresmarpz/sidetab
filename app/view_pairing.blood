@@ -60,20 +60,21 @@ fn tracked_code<Msg>(mut v: ui.View<Msg>, key: str, text: str, t: Theme) {
 }
 
 fn dialog_panel_style<Msg>(mut v: ui.View<Msg>, t: Theme) -> ui.StyleId {
+    let scrim = scrim_backdrop(t)
     v.style(ui.Style {
         bg: .Some(t.c.layer_01)
         radius: 6.0
         border_w: 0.5
-        border: .Some(t.c.border_base)
+        border: .Some(linear_alpha(t.c.border_base, scrim))
         shadow_blur: 16.0
         shadow_dy: 8.0
-        shadow_alpha: if t.dark { 0.42 } else { 0.16 }
+        shadow_alpha: shadow_alpha(t, scrim)
     })
 }
 
 fn dialog_scrim_style<Msg>(mut v: ui.View<Msg>, t: Theme) -> ui.StyleId {
     // Style backgrounds blend in linear light; these alphas match the old sRGB scrim.
-    let a: f32 = if t.dark { 0.35 } else { 0.552 }
+    let a: f32 = if t.dark { 0.414 } else { 0.552 }
     v.style(ui.Style {
         overlay: true
         blocks_input: true
@@ -110,7 +111,15 @@ pub fn pairing_dialog(mut v: ui.View<UiMsg>, s: State, t: Theme, now_ns: u64, _q
                             let copy_w: f32 = 360.0 - 12.0 - 24.0
                             v.col("copy", ui.Box { w: .Fill, h: .Hug, min_w: 0.0, gap: 4.0 }, |mut v| {
                                 let title_ts = TypeStyle { size: 16.0, face: FACE_UI_MEDIUM, line: 22.0 }
-                                text_block(mut v, "pairing-title", title, title_ts, t.c.text_base, copy_w, .Left)
+                                if wrap_lines(mut v, title, title_ts, copy_w).len() <= 1u64 {
+                                    let title_st = v.style(ui.Style {
+                                        pad: insets(0.0, 0.0, 0.0, 1.0)
+                                        ..title_ts.style(t.c.text_base)
+                                    })
+                                    v.text_box("pairing-title", title, .Fill, .Fixed { pt: 22.0 }, title_st)
+                                } else {
+                                    text_block(mut v, "pairing-title", title, title_ts, t.c.text_base, copy_w, .Left)
+                                }
                                 text_block(mut v, "pairing-detail", detail, t.ty.ui, t.c.text_muted, copy_w, .Left)
                             })
                             icon_button(mut v, "pairing-close", "Don't pair", "xmark", 24.0, 6.0, 16.0, IconButtonKind.Ghost, t, UiMsg.PairReject)
@@ -120,7 +129,7 @@ pub fn pairing_dialog(mut v: ui.View<UiMsg>, s: State, t: Theme, now_ns: u64, _q
                                 bg: .Some(t.c.bg_base)
                                 radius: 10.0
                                 border_w: 1.0
-                                border: .Some(t.c.border_muted)
+                                border: .Some(linear_alpha(t.c.border_muted, t.c.bg_base))
                             })
                             v.col("pairing-code-well", ui.Box {
                                 w: .Fill
@@ -188,7 +197,7 @@ fn qr_pair_body(mut v: ui.View<UiMsg>, s: State, t: Theme, now_ns: u64, image_id
                     bg: .Some(t.c.bg_base)
                     radius: 10.0
                     border_w: 1.0
-                    border: .Some(t.c.border_base)
+                    border: .Some(linear_alpha(t.c.border_base, t.c.bg_base))
                 })
                 v.col("qr-pair-slot", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 200.0 }, align: .Center, justify: .Center, style: slot_st }, |mut v| {
                     center_text(mut v, "label", "Making a code…", t.ty.small_medium, t.c.text_faint)

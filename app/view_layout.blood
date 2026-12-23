@@ -15,6 +15,7 @@ pub const FACE_UI_MEDIUM: u8 = ui.FACE_USER + 1u8
 pub const FACE_UI_SEMIBOLD: u8 = ui.FACE_USER + 2u8
 pub const FACE_UI_MEDIUM_TNUM: u8 = ui.FACE_USER + 3u8
 pub const FACE_UI_SEMIBOLD_TNUM: u8 = ui.FACE_USER + 4u8
+pub const FACE_UI_TNUM: u8 = ui.FACE_USER + 5u8
 
 pub fn rgb(hex: u32) -> ui.Color {
     ui.Color.from_rgb(hex, 1.0)
@@ -165,7 +166,8 @@ pub fn neutral(dark: bool) -> Theme {
         text_small_medium: TypeStyle { size: 13.0, face: FACE_UI_MEDIUM, line: 19.5 }
         text_xsmall: TypeStyle { size: 12.0, face: FACE_UI, line: 18.0 }
         text_xsmall_medium: TypeStyle { size: 12.0, face: FACE_UI_MEDIUM, line: 18.0 }
-        mono: TypeStyle { size: 12.0, face: ui.FACE_MONO, line: 18.0 }
+        // SF Mono / Cascadia Mono carry slightly wider tracking in the old app.
+        mono: TypeStyle { size: 12.3, face: ui.FACE_MONO, line: 18.0 }
     }
     let radius = Radius { xs: 2.0, sm: 4.0, md: 6.0, lg: 8.0, xl: 10.0 }
     let c = if dark {
@@ -269,6 +271,51 @@ pub fn wash(base: ui.Color, overlay: ui.Color) -> ui.Color {
     ui.Color.over_srgb(base, overlay, overlay.a)
 }
 
+/// Resolves an sRGB-authored translucent colour over an opaque `backdrop` for the linear-light
+/// renderer. Borders, hairlines and washes used sRGB blending in the original app; painting the
+/// resolved colour keeps dark low-alpha whites from washing out and brightening.
+pub fn linear_alpha(c: ui.Color, backdrop: ui.Color) -> ui.Color {
+    if c.a >= 0.999 || c.a <= 0.0 { return c }
+    ui.Color.over_srgb(backdrop, c, c.a)
+}
+
+fn srgb_encode_f32(x: f32) -> f32 {
+    let c = if x <= 0.0 { 0.0f32 } else if x >= 1.0 { 1.0f32 } else { x }
+    if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f32.pow(c, 1.0 / 2.4) - 0.055 }
+}
+
+fn srgb_decode_f32(x: f32) -> f32 {
+    let c = if x <= 0.0 { 0.0f32 } else if x >= 1.0 { 1.0f32 } else { x }
+    if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+/// Alpha for the kit's drop shadow (black on screen) over `backdrop`: the shadow token is
+/// sRGB-authored, while the renderer blends it in linear light. Solves the per-channel black
+/// overlay in sRGB, then converts that result to the alpha that reaches it linearly.
+pub fn shadow_alpha(t: Theme, backdrop: ui.Color) -> f32 {
+    let sh = t.c.shadow
+    if sh.a <= 0.0 { return 0.0 }
+    let tr = sh.a * srgb_encode_f32(sh.r) + (1.0 - sh.a) * srgb_encode_f32(backdrop.r)
+    let tg = sh.a * srgb_encode_f32(sh.g) + (1.0 - sh.a) * srgb_encode_f32(backdrop.g)
+    let tb = sh.a * srgb_encode_f32(sh.b) + (1.0 - sh.a) * srgb_encode_f32(backdrop.b)
+    let out_r = srgb_decode_f32(tr)
+    let out_g = srgb_decode_f32(tg)
+    let out_b = srgb_decode_f32(tb)
+    let wr: f32 = if backdrop.r > 0.000001 { 1.0 - out_r / backdrop.r } else { 0.0 }
+    let wg: f32 = if backdrop.g > 0.000001 { 1.0 - out_g / backdrop.g } else { 0.0 }
+    let wb: f32 = if backdrop.b > 0.000001 { 1.0 - out_b / backdrop.b } else { 0.0 }
+    let den = backdrop.r * 0.2126 + backdrop.g * 0.7152 + backdrop.b * 0.0722
+    let a = if den > 0.000001 {
+        (wr * backdrop.r * 0.2126 + wg * backdrop.g * 0.7152 + wb * backdrop.b * 0.0722) / den
+    } else { sh.a }
+    if a < 0.0 { 0.0 } else if a > 1.0 { 1.0 } else { a }
+}
+
+/// The opaque backdrop a scrim leaves over the window, as painted.
+pub fn scrim_backdrop(t: Theme) -> ui.Color {
+    linear_alpha(t.c.scrim, t.c.bg_deep)
+}
+
 pub fn hover_bg(t: Theme, base: ui.Color) -> ui.Color {
     wash(base, t.c.hover)
 }
@@ -297,26 +344,36 @@ pub fn insets(l: f32, t: f32, r: f32, b: f32) -> ui.Insets {
     ui.Insets { left: l, top: t, right: r, bottom: b }
 }
 
-/// Elevated page card: the kit's raised surface (drop shadow and half-point ring).
+/// Elevated page card: the kit's raised surface (drop shadow and half-point ring). The ring
+/// sat on the page in sRGB; resolve it over that backdrop so the inward border matches.
 pub fn card_style(t: Theme) -> ui.Style {
     ui.Style {
         bg: .Some(t.c.bg_base)
         radius: CARD_RADIUS
         border_w: 0.5
-        border: .Some(t.c.border_base)
+        border: .Some(linear_alpha(t.c.border_base, t.c.bg_deep))
         shadow_blur: 2.0
         shadow_dy: 1.0
-        shadow_alpha: if t.dark { 0.42 } else { 0.16 }
+        shadow_alpha: shadow_alpha(t, t.c.bg_deep)
     }
 }
 
+pub fn hairline_style_on(t: Theme, backdrop: ui.Color) -> ui.Style {
+    ui.Style { bg: .Some(linear_alpha(t.c.border_muted, backdrop)) }
+}
+
+/// A one-point rule on a card surface.
 pub fn hairline_style(t: Theme) -> ui.Style {
-    ui.Style { bg: .Some(t.c.border_muted) }
+    hairline_style_on(t, t.c.bg_base)
+}
+
+pub fn hairline_on<Msg>(mut v: ui.View<Msg>, key: str, t: Theme, backdrop: ui.Color) {
+    let st = v.style(hairline_style_on(t, backdrop))
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
 }
 
 pub fn hairline<Msg>(mut v: ui.View<Msg>, key: str, t: Theme) {
-    let st = v.style(hairline_style(t))
-    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+    hairline_on(mut v, key, t, t.c.bg_base)
 }
 
 /// The page content column's inner width at the current viewport.
@@ -486,15 +543,14 @@ pub fn button_style<Msg>(mut v: ui.View<Msg>, t: Theme, kind: ButtonKind, size: 
         color: .Some(ink)
         font: t.ty.ui_medium.font(.Center)
         radius: m.radius
-        pad: insets(m.px, 0.0, m.px, 0.0)
+        // Symmetric vertical padding lets the layout center labels of tall (36 pt) buttons too.
+        pad: insets(m.px, 4.0, m.px, 4.0)
     }
     if kind is ButtonKind.Neutral | ButtonKind.Danger {
         st = ui.Style {
-            border_w: 0.5
-            border: .Some(t.c.border_base)
             shadow_blur: 1.5
             shadow_dy: 1.0
-            shadow_alpha: if t.dark { 0.42 } else { 0.16 }
+            shadow_alpha: shadow_alpha(t, t.c.bg_base)
             ..st
         }
     } else if kind is ButtonKind.Contrast {
@@ -506,11 +562,186 @@ pub fn button_style<Msg>(mut v: ui.View<Msg>, t: Theme, kind: ButtonKind, size: 
             })
             shadow_blur: 1.5
             shadow_dy: 1.0
-            shadow_alpha: if t.dark { 0.42 } else { 0.16 }
+            shadow_alpha: shadow_alpha(t, t.c.bg_deep)
             ..st
         }
     }
     v.style(st)
+}
+
+/// One app glyph, drawn from the original app's SVG geometry when the kit's symbol differs
+/// across platforms. Everything else stays an SF Symbol / segmented Fluent glyph.
+pub fn app_icon<Msg>(mut v: ui.View<Msg>, key: str, symbol: str, box_pt: f32, pt_size: f32, weight: u8, tint: ui.IconTint) {
+    let is_vector = symbol == "xmark"
+        || symbol == "ellipsis"
+        || symbol == "gearshape"
+        || symbol == "chevron.left"
+        || symbol == "checkmark.circle"
+        || symbol == "exclamationmark.triangle"
+        || symbol == "info.circle"
+        || symbol == "doc.on.doc"
+        || symbol == "desktopcomputer"
+        || symbol == "cursorarrow.rays"
+    if !is_vector {
+        v.system_symbol(key, symbol, box_pt, pt_size, weight, tint)
+        return
+    }
+    let ink = match tint {
+        ui.IconTint.Color { color } => color,
+        _ => ui.Color.from_rgb(0xeff0f2, 1.0),
+    }
+    let size = if box_pt > 0.0 { box_pt } else { pt_size }
+    let draw = if pt_size > 0.0 { pt_size } else { size }
+    let off = (size - draw) * 0.5
+    v.canvas_static(key, ui.Size { w: size, h: size }, |mut c: ui.canvas.Ctx| {
+        paint_vector_icon(mut c, symbol, draw, off, ink)
+    })
+}
+
+fn icon_pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+fn icon_line(mut c: ui.canvas.Ctx, ax: f32, ay: f32, bx: f32, by: f32, width: f32, ink: ui.Color, caps: u32) {
+    c.line(icon_pt(ax, ay), icon_pt(bx, by), ui.canvas.StrokeStyle { width, ink, caps })
+}
+
+fn icon_arc(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, a0: f32, a1: f32, width: f32, ink: ui.Color, caps: u32) {
+    c.arc(icon_pt(cx, cy), r, a0, a1, ui.canvas.StrokeStyle { width, ink, caps })
+}
+
+fn icon_cubic(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, x3: f32, y3: f32, width: f32, ink: ui.Color) {
+    c.cubic_bezier(icon_pt(x0, y0), icon_pt(x1, y1), icon_pt(x2, y2), icon_pt(x3, y3), ui.canvas.StrokeStyle { width, ink })
+}
+
+fn icon_round_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, ink: ui.Color) {
+    let rr = if r < w * 0.5 { r } else { w * 0.5 }
+    icon_line(mut c, x + rr, y, x + w - rr, y, width, ink, 0u32)
+    icon_line(mut c, x + w, y + rr, x + w, y + h - rr, width, ink, 0u32)
+    icon_line(mut c, x + w - rr, y + h, x + rr, y + h, width, ink, 0u32)
+    icon_line(mut c, x, y + h - rr, x, y + rr, width, ink, 0u32)
+    let half_pi: f32 = 1.5707963267948966
+    icon_arc(mut c, x + w - rr, y + rr, rr, -half_pi, 0.0, width, ink, 0u32)
+    icon_arc(mut c, x + w - rr, y + h - rr, rr, 0.0, half_pi, width, ink, 0u32)
+    icon_arc(mut c, x + rr, y + h - rr, rr, half_pi, half_pi * 2.0, width, ink, 0u32)
+    icon_arc(mut c, x + rr, y + rr, rr, half_pi * 2.0, half_pi * 3.0, width, ink, 0u32)
+}
+
+fn paint_vector_icon(mut c: ui.canvas.Ctx, symbol: str, size: f32, off: f32, ink: ui.Color) {
+    let tau: f32 = 6.283185307179586
+    if symbol == "xmark" {
+        let k = size / 16.0
+        let w = 1.0 * k
+        icon_line(mut c, off + 4.25 * k, off + 11.75 * k, off + 11.75 * k, off + 4.25 * k, w, ink, 0u32)
+        icon_line(mut c, off + 11.75 * k, off + 11.75 * k, off + 4.25 * k, off + 4.25 * k, w, ink, 0u32)
+    } else if symbol == "ellipsis" {
+        let k = size / 16.0
+        let w = 1.0 * k
+        icon_arc(mut c, off + 3.0 * k, off + 8.0 * k, 1.3 * k, 0.0, tau, w, ink, ui.CAP_ROUND)
+        icon_arc(mut c, off + 8.0 * k, off + 8.0 * k, 1.3 * k, 0.0, tau, w, ink, ui.CAP_ROUND)
+        icon_arc(mut c, off + 13.0 * k, off + 8.0 * k, 1.3 * k, 0.0, tau, w, ink, ui.CAP_ROUND)
+    } else if symbol == "chevron.left" {
+        let k = size / 16.0
+        let st = ui.canvas.StrokeStyle { width: 1.0 * k, ink, caps: ui.CAP_ROUND }
+        c.line(icon_pt(off + 9.5 * k, off + 5.0 * k), icon_pt(off + 6.5 * k, off + 8.0 * k), st)
+        c.line(icon_pt(off + 6.5 * k, off + 8.0 * k), icon_pt(off + 9.5 * k, off + 11.0 * k), st)
+    } else if symbol == "checkmark.circle" {
+        let k = size / 16.0
+        icon_arc(mut c, off + 8.0 * k, off + 8.0 * k, 6.5 * k, 0.0, tau, 1.0 * k, ink, ui.CAP_ROUND)
+        let st = ui.canvas.StrokeStyle { width: 1.0 * k, ink, caps: ui.CAP_ROUND }
+        c.line(icon_pt(off + 5.25 * k, off + 8.25 * k), icon_pt(off + 7.25 * k, off + 10.5 * k), st)
+        c.line(icon_pt(off + 7.25 * k, off + 10.5 * k), icon_pt(off + 11.0 * k, off + 5.75 * k), st)
+    } else if symbol == "exclamationmark.triangle" {
+        let k = size / 16.0
+        let st = ui.canvas.StrokeStyle { width: 1.0 * k, ink, caps: ui.CAP_ROUND }
+        c.line(icon_pt(off + 8.0 * k, off + 2.25 * k), icon_pt(off + 14.25 * k, off + 13.5 * k), st)
+        c.line(icon_pt(off + 14.25 * k, off + 13.5 * k), icon_pt(off + 1.75 * k, off + 13.5 * k), st)
+        c.line(icon_pt(off + 1.75 * k, off + 13.5 * k), icon_pt(off + 8.0 * k, off + 2.25 * k), st)
+        icon_line(mut c, off + 8.0 * k, off + 6.5 * k, off + 8.0 * k, off + 9.5 * k, 1.0 * k, ink, ui.CAP_ROUND)
+        icon_line(mut c, off + 8.0 * k, off + 11.25 * k, off + 8.0 * k, off + 11.75 * k, 1.0 * k, ink, ui.CAP_ROUND)
+    } else if symbol == "info.circle" {
+        let k = size / 16.0
+        icon_arc(mut c, off + 8.0 * k, off + 8.0 * k, 6.5 * k, 0.0, tau, 1.0 * k, ink, ui.CAP_ROUND)
+        icon_line(mut c, off + 8.0 * k, off + 7.5 * k, off + 8.0 * k, off + 11.25 * k, 1.0 * k, ink, ui.CAP_ROUND)
+        icon_line(mut c, off + 8.0 * k, off + 4.75 * k, off + 8.0 * k, off + 5.25 * k, 1.0 * k, ink, ui.CAP_ROUND)
+    } else if symbol == "doc.on.doc" {
+        let k = size / 16.0
+        let w = 1.0 * k
+        icon_line(mut c, off + 4.5 * k, off + 4.5 * k, off + 4.5 * k, off + 2.5 * k, w, ink, 0u32)
+        icon_line(mut c, off + 4.5 * k, off + 2.5 * k, off + 13.5 * k, off + 2.5 * k, w, ink, 0u32)
+        icon_line(mut c, off + 13.5 * k, off + 2.5 * k, off + 13.5 * k, off + 11.5 * k, w, ink, 0u32)
+        icon_line(mut c, off + 13.5 * k, off + 11.5 * k, off + 11.5 * k, off + 11.5 * k, w, ink, 0u32)
+        icon_line(mut c, off + 2.5 * k, off + 4.5 * k, off + 11.5 * k, off + 4.5 * k, w, ink, 0u32)
+        icon_line(mut c, off + 11.5 * k, off + 4.5 * k, off + 11.5 * k, off + 13.5 * k, w, ink, 0u32)
+        icon_line(mut c, off + 11.5 * k, off + 13.5 * k, off + 2.5 * k, off + 13.5 * k, w, ink, 0u32)
+        icon_line(mut c, off + 2.5 * k, off + 13.5 * k, off + 2.5 * k, off + 4.5 * k, w, ink, 0u32)
+    } else if symbol == "gearshape" {
+        let k = size / 24.0
+        let w = 1.5 * k
+        icon_line(mut c, off + 12.2200 * k, off + 2.0000 * k, off + 11.7800 * k, off + 2.0000 * k, w, ink, 0u32)
+        icon_cubic(mut c, off + 11.7800 * k, off + 2.0000 * k, off + 10.6828 * k, off + 2.0000 * k, off + 9.7800 * k, off + 2.9028 * k, off + 9.7800 * k, off + 4.0000 * k, w, ink)
+        icon_line(mut c, off + 9.7800 * k, off + 4.0000 * k, off + 9.7800 * k, off + 4.1800 * k, w, ink, 0u32)
+        icon_cubic(mut c, off + 9.7800 * k, off + 4.1800 * k, off + 9.7793 * k, off + 4.8929 * k, off + 9.3974 * k, off + 5.5535 * k, off + 8.7800 * k, off + 5.9100 * k, w, ink)
+        icon_line(mut c, off + 8.7800 * k, off + 5.9100 * k, off + 8.3500 * k, off + 6.1600 * k, w, ink, 0u32)
+        icon_cubic(mut c, off + 8.3500 * k, off + 6.1600 * k, off + 7.7320 * k, off + 6.5168 * k, off + 6.9680 * k, off + 6.5168 * k, off + 6.3500 * k, off + 6.1600 * k, w, ink)
+        icon_line(mut c, off + 6.3500 * k, off + 6.1600 * k, off + 6.2000 * k, off + 6.0800 * k, w, ink, 0u32)
+        icon_cubic(mut c, off + 6.2000 * k, off + 6.0800 * k, off + 5.2508 * k, off + 5.5324 * k, off + 4.0192 * k, off + 5.8618 * k, off + 3.4700 * k, off + 6.8100 * k, w, ink)
+        icon_line(mut c, off + 3.4700 * k, off + 6.8100 * k, off + 3.2500 * k, off + 7.1900 * k, w, ink, 0u32)
+        icon_cubic(mut c, off + 3.2500 * k, off + 7.1900 * k, off + 2.7024 * k, off + 8.1392 * k, off + 3.0318 * k, off + 9.3708 * k, off + 3.9800 * k, off + 9.9200 * k, w, ink)
+        icon_line(mut c, off + 3.9800 * k, off + 9.9200 * k, off + 4.1300 * k, off + 10.0200 * k, w, ink, 0u32)
+        icon_cubic(mut c, off + 4.1300 * k, off + 10.0200 * k, off + 4.7443 * k, off + 10.3747 * k, off + 5.1257 * k, off + 11.0306 * k, off + 5.1300 * k, off + 11.7400 * k, w, ink)
+        icon_line(mut c, off + 5.1300 * k, off + 11.7400 * k, off + 5.1300 * k, off + 12.2500 * k, w, ink, 0u32)
+        icon_cubic(mut c, off + 5.1300 * k, off + 12.2500 * k, off + 5.1328 * k, off + 12.9665 * k, off + 4.7505 * k, off + 13.6318 * k, off + 4.1300 * k, off + 13.9900 * k, w, ink)
+        icon_line(mut c, off + 4.1300 * k, off + 13.9900 * k, off + 3.9800 * k, off + 14.0800 * k, w, ink, 0u32)
+        icon_cubic(mut c, off + 3.9800 * k, off + 14.0800 * k, off + 3.0318 * k, off + 14.6292 * k, off + 2.7024 * k, off + 15.8608 * k, off + 3.2500 * k, off + 16.8100 * k, w, ink)
+        icon_line(mut c, off + 3.2500 * k, off + 16.8100 * k, off + 3.4700 * k, off + 17.1900 * k, w, ink, 0u32)
+        icon_cubic(mut c, off + 3.4700 * k, off + 17.1900 * k, off + 4.0192 * k, off + 18.1382 * k, off + 5.2508 * k, off + 18.4676 * k, off + 6.2000 * k, off + 17.9200 * k, w, ink)
+        icon_line(mut c, off + 6.2000 * k, off + 17.9200 * k, off + 6.3500 * k, off + 17.8400 * k, w, ink, 0u32)
+        icon_cubic(mut c, off + 6.3500 * k, off + 17.8400 * k, off + 6.9680 * k, off + 17.4832 * k, off + 7.7320 * k, off + 17.4832 * k, off + 8.3500 * k, off + 17.8400 * k, w, ink)
+        icon_line(mut c, off + 8.3500 * k, off + 17.8400 * k, off + 8.7800 * k, off + 18.0900 * k, w, ink, 0u32)
+        icon_cubic(mut c, off + 8.7800 * k, off + 18.0900 * k, off + 9.3974 * k, off + 18.4465 * k, off + 9.7793 * k, off + 19.1071 * k, off + 9.7800 * k, off + 19.8200 * k, w, ink)
+        icon_line(mut c, off + 9.7800 * k, off + 19.8200 * k, off + 9.7800 * k, off + 20.0000 * k, w, ink, 0u32)
+        icon_cubic(mut c, off + 9.7800 * k, off + 20.0000 * k, off + 9.7800 * k, off + 21.0972 * k, off + 10.6828 * k, off + 22.0000 * k, off + 11.7800 * k, off + 22.0000 * k, w, ink)
+        icon_line(mut c, off + 11.7800 * k, off + 22.0000 * k, off + 12.2200 * k, off + 22.0000 * k, w, ink, 0u32)
+        icon_cubic(mut c, off + 12.2200 * k, off + 22.0000 * k, off + 13.3172 * k, off + 22.0000 * k, off + 14.2200 * k, off + 21.0972 * k, off + 14.2200 * k, off + 20.0000 * k, w, ink)
+        icon_line(mut c, off + 14.2200 * k, off + 20.0000 * k, off + 14.2200 * k, off + 19.8200 * k, w, ink, 0u32)
+        icon_cubic(mut c, off + 14.2200 * k, off + 19.8200 * k, off + 14.2207 * k, off + 19.1071 * k, off + 14.6026 * k, off + 18.4465 * k, off + 15.2200 * k, off + 18.0900 * k, w, ink)
+        icon_line(mut c, off + 15.2200 * k, off + 18.0900 * k, off + 15.6500 * k, off + 17.8400 * k, w, ink, 0u32)
+        icon_cubic(mut c, off + 15.6500 * k, off + 17.8400 * k, off + 16.2680 * k, off + 17.4832 * k, off + 17.0320 * k, off + 17.4832 * k, off + 17.6500 * k, off + 17.8400 * k, w, ink)
+        icon_line(mut c, off + 17.6500 * k, off + 17.8400 * k, off + 17.8000 * k, off + 17.9200 * k, w, ink, 0u32)
+        icon_cubic(mut c, off + 17.8000 * k, off + 17.9200 * k, off + 18.7492 * k, off + 18.4676 * k, off + 19.9808 * k, off + 18.1382 * k, off + 20.5300 * k, off + 17.1900 * k, w, ink)
+        icon_line(mut c, off + 20.5300 * k, off + 17.1900 * k, off + 20.7500 * k, off + 16.8000 * k, w, ink, 0u32)
+        icon_cubic(mut c, off + 20.7500 * k, off + 16.8000 * k, off + 21.2976 * k, off + 15.8508 * k, off + 20.9682 * k, off + 14.6192 * k, off + 20.0200 * k, off + 14.0700 * k, w, ink)
+        icon_line(mut c, off + 20.0200 * k, off + 14.0700 * k, off + 19.8700 * k, off + 13.9900 * k, w, ink, 0u32)
+        icon_cubic(mut c, off + 19.8700 * k, off + 13.9900 * k, off + 19.2495 * k, off + 13.6318 * k, off + 18.8672 * k, off + 12.9665 * k, off + 18.8700 * k, off + 12.2500 * k, w, ink)
+        icon_line(mut c, off + 18.8700 * k, off + 12.2500 * k, off + 18.8700 * k, off + 11.7500 * k, w, ink, 0u32)
+        icon_cubic(mut c, off + 18.8700 * k, off + 11.7500 * k, off + 18.8672 * k, off + 11.0335 * k, off + 19.2495 * k, off + 10.3682 * k, off + 19.8700 * k, off + 10.0100 * k, w, ink)
+        icon_line(mut c, off + 19.8700 * k, off + 10.0100 * k, off + 20.0200 * k, off + 9.9200 * k, w, ink, 0u32)
+        icon_cubic(mut c, off + 20.0200 * k, off + 9.9200 * k, off + 20.9682 * k, off + 9.3708 * k, off + 21.2976 * k, off + 8.1392 * k, off + 20.7500 * k, off + 7.1900 * k, w, ink)
+        icon_line(mut c, off + 20.7500 * k, off + 7.1900 * k, off + 20.5300 * k, off + 6.8100 * k, w, ink, 0u32)
+        icon_cubic(mut c, off + 20.5300 * k, off + 6.8100 * k, off + 19.9808 * k, off + 5.8618 * k, off + 18.7492 * k, off + 5.5324 * k, off + 17.8000 * k, off + 6.0800 * k, w, ink)
+        icon_line(mut c, off + 17.8000 * k, off + 6.0800 * k, off + 17.6500 * k, off + 6.1600 * k, w, ink, 0u32)
+        icon_cubic(mut c, off + 17.6500 * k, off + 6.1600 * k, off + 17.0320 * k, off + 6.5168 * k, off + 16.2680 * k, off + 6.5168 * k, off + 15.6500 * k, off + 6.1600 * k, w, ink)
+        icon_line(mut c, off + 15.6500 * k, off + 6.1600 * k, off + 15.2200 * k, off + 5.9100 * k, w, ink, 0u32)
+        icon_cubic(mut c, off + 15.2200 * k, off + 5.9100 * k, off + 14.6026 * k, off + 5.5535 * k, off + 14.2207 * k, off + 4.8929 * k, off + 14.2200 * k, off + 4.1800 * k, w, ink)
+        icon_line(mut c, off + 14.2200 * k, off + 4.1800 * k, off + 14.2200 * k, off + 4.0000 * k, w, ink, 0u32)
+        icon_cubic(mut c, off + 14.2200 * k, off + 4.0000 * k, off + 14.2200 * k, off + 2.9028 * k, off + 13.3172 * k, off + 2.0000 * k, off + 12.2200 * k, off + 2.0000 * k, w, ink)
+        icon_line(mut c, off + 12.2200 * k, off + 2.0000 * k, off + 12.2200 * k, off + 2.0000 * k, w, ink, 0u32)
+        icon_arc(mut c, off + 12.0 * k, off + 12.0 * k, 3.0 * k, 0.0, tau, w, ink, 0u32)
+    } else if symbol == "desktopcomputer" {
+        let k = size / 24.0
+        let w = 1.5 * k
+        icon_round_rect(mut c, off + 2.5 * k, off + 3.5 * k, 19.0 * k, 13.0 * k, 2.0 * k, w, ink)
+        icon_line(mut c, off + 8.5 * k, off + 20.5 * k, off + 15.5 * k, off + 20.5 * k, w, ink, ui.CAP_ROUND)
+        icon_line(mut c, off + 12.0 * k, off + 16.5 * k, off + 12.0 * k, off + 20.5 * k, w, ink, ui.CAP_ROUND)
+    } else if symbol == "cursorarrow.rays" {
+        let k = size / 24.0
+        let w = 1.5 * k
+        icon_round_rect(mut c, off + 2.5 * k, off + 2.5 * k, 19.0 * k, 19.0 * k, 2.0 * k, w, ink)
+        let st = ui.canvas.StrokeStyle { width: w, ink, caps: ui.CAP_ROUND }
+        c.line(icon_pt(off + 12.0 * k, off + 12.5 * k), icon_pt(off + 20.0 * k, off + 16.0 * k), st)
+        c.line(icon_pt(off + 20.0 * k, off + 16.0 * k), icon_pt(off + 16.5 * k, off + 17.5 * k), st)
+        c.line(icon_pt(off + 16.5 * k, off + 17.5 * k), icon_pt(off + 15.0 * k, off + 21.0 * k), st)
+        c.line(icon_pt(off + 15.0 * k, off + 21.0 * k), icon_pt(off + 12.0 * k, off + 12.5 * k), st)
+    }
 }
 
 /// A kit push button. Its one node carries the accessible name and draws the label centered.
@@ -545,11 +776,9 @@ pub fn icon_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, symbol: str, 
         }
         if kind is IconButtonKind.Neutral {
             st = ui.Style {
-                border_w: 0.5
-                border: .Some(t.c.border_base)
                 shadow_blur: 1.5
                 shadow_dy: 1.0
-                shadow_alpha: if t.dark { 0.42 } else { 0.16 }
+                shadow_alpha: shadow_alpha(t, t.c.bg_base)
                 ..st
             }
         }
@@ -559,7 +788,7 @@ pub fn icon_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, symbol: str, 
         let overlay_st = v.style(ui.Style { pad: ui.Insets.all(inset) })
         v.col("overlay", ui.Box { style: overlay_st, h: .Fill, w: .Fill }, |mut v| {
             v.decorative()
-            v.system_symbol("icon", symbol, glyph, glyph, 1u8, ui.IconTint.Color { color: ink })
+            app_icon(mut v, "icon", symbol, glyph, glyph, 1u8, ui.IconTint.Color { color: ink })
         })
     })
 }
@@ -571,7 +800,7 @@ pub fn segmented<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], selected: u6
         bg: .Some(t.c.layer_01)
         radius: 6.0
         border_w: 0.5
-        border: .Some(t.c.border_base)
+        border: .Some(linear_alpha(t.c.border_base, t.c.bg_base))
     })
     let ts = TypeStyle { size: 13.0, face: FACE_UI, line: 13.0 }
     v.row(key, ui.Box { w, h: .Fixed { pt: 28.0 }, gap: 0.0, style: root }, |mut v| {
@@ -591,7 +820,11 @@ pub fn segmented<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], selected: u6
                 pad: ui.Insets.zero()
             }
             if on {
-                st = ui.Style { border_w: 0.5, border: .Some(t.c.border_muted), ..st }
+                st = ui.Style {
+                    border_w: 0.5
+                    border: .Some(linear_alpha(t.c.border_muted, t.c.layer_01))
+                    ..st
+                }
             }
             let seg_st = v.style(st)
             v.button_box("segment${i}", labels[i], .Fill, .Fill, seg_st, pick(i))
@@ -760,13 +993,15 @@ pub fn install_fonts(mut sh: ui.Window) -> bool needs { ui.WindowHost, std.sys.F
     let ok2 = sh.font(FACE_UI_SEMIBOLD, semibold, 0u8)
     let ok3 = sh.font(FACE_UI_MEDIUM_TNUM, medium, 0u8)
     let ok4 = sh.font(FACE_UI_SEMIBOLD_TNUM, semibold, 0u8)
+    let ok5 = sh.font(FACE_UI_TNUM, regular, 0u8)
     let _ = install_font_features(mut sh)
-    ok0 && ok1 && ok2 && ok3 && ok4
+    ok0 && ok1 && ok2 && ok3 && ok4 && ok5
 }
 
 /// Applies the tabular-figure OpenType feature to the numeric face slots.
 pub fn install_font_features(mut sh: ui.Window) -> bool needs { ui.WindowHost } {
     let a = sh.font_features(FACE_UI_MEDIUM_TNUM, "tnum=1")
     let b = sh.font_features(FACE_UI_SEMIBOLD_TNUM, "tnum=1")
-    a && b
+    let c = sh.font_features(FACE_UI_TNUM, "tnum=1")
+    a && b && c
 }

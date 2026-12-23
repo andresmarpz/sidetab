@@ -150,7 +150,7 @@ fn permission_row(mut v: ui.View<UiMsg>, t: Theme, key: str, label: str, detail:
             v.stack("tile", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, style: tile_st }, |mut v| {
                 v.decorative()
                 v.col("tile-pad", ui.Box { w: .Fill, h: .Fill, pad: insets(0.0, 7.0, 0.0, 7.0), align: .Center }, |mut v| {
-                    v.system_symbol("glyph", glyph, 18.0, 18.0, 1u8, ui.IconTint.Color { color: t.c.icon_base })
+                    app_icon(mut v, "glyph", glyph, 18.0, 18.0, 1u8, ui.IconTint.Color { color: t.c.icon_base })
                     v.decorative()
                 })
             })
@@ -161,7 +161,7 @@ fn permission_row(mut v: ui.View<UiMsg>, t: Theme, key: str, label: str, detail:
         })
         if granted {
             v.row("${key}-allowed", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                v.system_symbol("check", "checkmark.circle", 16.0, 16.0, 1u8, ui.IconTint.Color { color: t.c.success.icon })
+                app_icon(mut v, "check", "checkmark.circle", 16.0, 16.0, 1u8, ui.IconTint.Color { color: t.c.success.icon })
                 v.decorative()
                 let st = v.style(t.ty.ui.style(t.c.text_muted))
                 v.text_box("label", "Allowed", .Hug, .Fixed { pt: 20.0 }, st)
@@ -208,7 +208,7 @@ fn driver_page(mut v: ui.View<UiMsg>, s: State, t: Theme, motion: bool) {
                 })
                 if installed {
                     v.row("driver-installed", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                        v.system_symbol("check", "checkmark.circle", 16.0, 16.0, 1u8, ui.IconTint.Color { color: t.c.success.icon })
+                        app_icon(mut v, "check", "checkmark.circle", 16.0, 16.0, 1u8, ui.IconTint.Color { color: t.c.success.icon })
                         v.decorative()
                         let st = v.style(t.ty.ui.style(t.c.text_muted))
                         v.text_box("label", "Installed", .Hug, .Fixed { pt: 20.0 }, st)
@@ -241,7 +241,7 @@ fn qr_slot_box(mut v: ui.View<UiMsg>, t: Theme, message: str, color: ui.Color) {
         bg: .Some(t.c.bg_deep)
         radius: 12.0
         border_w: 1.0
-        border: .Some(t.c.border_base)
+        border: .Some(linear_alpha(t.c.border_base, t.c.bg_deep))
     })
     v.col("onboarding-qr-slot", ui.Box {
         w: .Fixed { pt: QR_SIZE }
@@ -335,7 +335,7 @@ fn usb_card(mut v: ui.View<UiMsg>, s: State, t: Theme) {
         match s.usb_notice {
             Option.Some(notice) => {
                 v.row("onboarding-usb-status", ui.Box { w: .Fill, h: .Hug, pad: insets(20.0, 14.0, 20.0, 14.0), gap: 10.0, align: .Start }, |mut v| {
-                    v.system_symbol("warn", "exclamationmark.triangle", 14.0, 14.0, 1u8, ui.IconTint.Color { color: t.c.warning.icon })
+                    app_icon(mut v, "warn", "exclamationmark.triangle", 14.0, 14.0, 1u8, ui.IconTint.Color { color: t.c.warning.icon })
                     v.decorative()
                     text_block(mut v, "message", notice, t.ty.ui, t.c.warning.fg, 336.0, .Left)
                 })

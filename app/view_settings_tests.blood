@@ -94,7 +94,7 @@ fn shows_text(w: ui.Scene<UiMsg>, wanted: str) -> bool {
 }
 
 fn page_content() -> ui.Id {
-    ui.key("root").child("window").child("viewport").child("page-center").child("content")
+    ui.key("root").child("window").child("scroll-wrap").child("viewport").child("page-center").child("content")
 }
 
 test "the gear opens settings and the back chevron returns home" {

@@ -112,7 +112,7 @@ test "the qr sheet shows the code and a countdown" {
     assert has_node(w, pr_qr_card().child("pair-qr-code"))
     let countdown = pr_text(w, pr_qr_card().child("pair-qr-countdown"))
     assert countdown.starts_with("Expires in ")
-    let content = ui.key("root").child("window").child("viewport").child("page-center").child("content")
+    let content = ui.key("root").child("window").child("scroll-wrap").child("viewport").child("page-center").child("content")
     assert has_node(w, content.child("tablets-card").child("tablets-header").child("pair-qr-button"))
     assert pr_has_label(w, "Close".clone())
 }

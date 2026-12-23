@@ -14,7 +14,7 @@ fn open_window(vw: f32, vh: f32) -> ui.Scene<UiMsg> {
 }
 
 fn content_id() -> ui.Id {
-    ui.key("root").child("window").child("viewport").child("page-center").child("content")
+    ui.key("root").child("window").child("scroll-wrap").child("viewport").child("page-center").child("content")
 }
 
 fn find_node(w: ui.Scene<UiMsg>, id: ui.Id) -> Option<u64> {

@@ -3,6 +3,8 @@ namespace panel
 
 pub const TABLET_APP_URL: str = "https://github.com/andresmarpz/sidetab/releases/latest/download/Sidetab-android.apk"
 
+fn paint_pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
 /// Everything the views can ask the app to do.
 pub enum UiMsg {
     OpenSettings,
@@ -82,14 +84,29 @@ pub fn draw_app(s: AppState, mut v: ui.View<UiMsg>) {
             if s.state.onboarding is Option.Some(step) {
                 onboarding_view(mut v, s.state, step, t, s.now_ns, s.qr_image, s.motion)
             } else {
-                v.scroll("viewport", ui.Box { w: .Fill, h: .Fill }, |mut v| {
-                    v.col("page-center", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
-                        let content_st = v.style(ui.Style { pad: insets(PAGE_GUTTER, 16.0, PAGE_GUTTER, 24.0) })
-                        v.col("content", ui.Box { w: .Fill, h: .Hug, max_w: PAGE_MAX_WIDTH, gap: 16.0, style: content_st }, |mut v| {
-                            match s.state.page {
-                                Page.Home => home_sections(mut v, s.state, t, inner_w),
-                                Page.Settings => settings_sections(mut v, s.state, t, inner_w, s.now_ns),
-                            }
+                let vw = v.vp().w
+                v.stack("scroll-wrap", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                    v.scroll("viewport", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                        v.col("page-center", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
+                            let content_st = v.style(ui.Style { pad: insets(PAGE_GUTTER, 16.0, PAGE_GUTTER, 24.0) })
+                            v.col("content", ui.Box { w: .Fill, h: .Hug, max_w: PAGE_MAX_WIDTH, gap: 16.0, style: content_st }, |mut v| {
+                                match s.state.page {
+                                    Page.Home => home_sections(mut v, s.state, t, inner_w),
+                                    Page.Settings => settings_sections(mut v, s.state, t, inner_w, s.now_ns),
+                                }
+                            })
+                        })
+                    })
+                    // The scrolling page fades under its bottom edge; over bare page
+                    // background the same colour is invisible, so one overlay handles both.
+                    v.col("scroll-fade-box", ui.Box { w: .Fill, h: .Fill, justify: .End }, |mut v| {
+                        v.decorative()
+                        v.canvas_static("scroll-fade", ui.Size { w: vw, h: SCROLL_FADE }, |mut c: ui.canvas.Ctx| {
+                            let top = t.c.bg_deep.with_alpha(0.0)
+                            let bottom = t.c.bg_deep
+                            let flags: u32 = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+                            c.tri(paint_pt(0.0, 0.0), paint_pt(vw, 0.0), paint_pt(vw, SCROLL_FADE), top, top, bottom, flags)
+                            c.tri(paint_pt(0.0, 0.0), paint_pt(vw, SCROLL_FADE), paint_pt(0.0, SCROLL_FADE), top, bottom, bottom, flags)
                         })
                     })
                 })

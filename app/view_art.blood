@@ -490,15 +490,32 @@ fn screen_ink(screen: Screen, sw: f32, sh: f32, px: f32, py: f32) -> ui.Color {
     }
 }
 
-fn glass_ink(sw: f32, sh: f32, px: f32, py: f32) -> ui.Color {
-    // Canvas triangles blend in linear light; scale the sRGB sheen down to match its look.
-    let stops = [
-        GradStop { at: 0.0, c: white(0.0180) }
-        GradStop { at: 0.38, c: white(0.0062) }
-        GradStop { at: 0.385, c: ui.Color.clear() }
-        GradStop { at: 1.0, c: ui.Color.clear() }
-    ]
-    lin_ink(stops, 0.0, 0.0, sw, sh, 118.0, px, py)
+fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+/// The screen's diagonal sheen, sampled from the same 118° linear gradient as the original art.
+/// Values are linear-light alphas matching the old sRGB white overlay (0.09 -> 0.031 -> clear).
+fn glass_alpha(sw: f32, sh: f32, px: f32, py: f32) -> f32 {
+    let rad = 118.0 * PI / 180.0
+    let vx = std.f32.sin(rad)
+    let vy = -std.f32.cos(rad)
+    let len = std.f32.abs(vx) * sw + std.f32.abs(vy) * sh
+    if !(len > 0.0) { return 0.0155 }
+    let d = ((px - sw * 0.5) * vx + (py - sh * 0.5) * vy) / len + 0.5
+    if d <= 0.0 { return 0.0155 }
+    if d < 0.38 { return 0.0155 + (0.0054 - 0.0155) * (d / 0.38) }
+    if d < 0.385 { return 0.0054 * (1.0 - (d - 0.38) / 0.005) }
+    0.0
+}
+
+fn glass_x_at(sw: f32, sh: f32, py: f32, d: f32) -> f32 {
+    let rad = 118.0 * PI / 180.0
+    let vx = std.f32.sin(rad)
+    let vy = -std.f32.cos(rad)
+    let len = std.f32.abs(vx) * sw + std.f32.abs(vy) * sh
+    if !(vx > 0.0001) { return sw }
+    sw * 0.5 + ((d - 0.5) * len - (py - sh * 0.5) * vy) / vx
 }
 
 fn screen_base_y(sh: f32, radius: f32) -> f32 {
@@ -511,10 +528,41 @@ fn paint_screen_band(mut c: ui.canvas.Ctx, sx: f32, sy: f32, sw: f32, sh: f32, r
     })
 }
 
+/// The diagonal sheen has a crisp edge (the old art drew an analytic linear gradient), so mesh
+/// rows are split exactly on the 0.38/0.385 gradient stops instead of smearing them over cells.
 fn paint_glass_band(mut c: ui.canvas.Ctx, sx: f32, sy: f32, sw: f32, sh: f32, radius: f32, ya: f32, yb: f32, rows: u64) {
-    grid_band(mut c, sx, sy, sw, sh, radius, ya, yb, rows, 10u64, |px: f32, py: f32| -> ui.Color {
-        glass_ink(sw, sh, px - sx, py - sy)
-    })
+    if !(sw > 0.0 && sh > 0.0 && yb > ya) { return }
+    for row in 0..rows {
+        let y0r = ya + (yb - ya) * (row.to_f32() / rows.to_f32())
+        let y1r = ya + (yb - ya) * ((row + 1u64).to_f32() / rows.to_f32())
+        let y0 = sy + y0r
+        let y1 = sy + y1r
+        let l0 = rr_x_left(sx, sy, sw, sh, radius, y0)
+        let l1 = rr_x_left(sx, sy, sw, sh, radius, y1)
+        let r0 = rr_x_right(sx, sy, sw, sh, radius, y0)
+        let r1 = rr_x_right(sx, sy, sw, sh, radius, y1)
+        let g0l = clamp_f32(glass_x_at(sw, sh, y0r, 0.38), l0 - sx, r0 - sx)
+        let g1l = clamp_f32(glass_x_at(sw, sh, y1r, 0.38), l1 - sx, r1 - sx)
+        let f0l = clamp_f32(glass_x_at(sw, sh, y0r, 0.385), g0l, r0 - sx)
+        let f1l = clamp_f32(glass_x_at(sw, sh, y1r, 0.385), g1l, r1 - sx)
+        let g0 = sx + g0l
+        let g1 = sx + g1l
+        let f0 = sx + f0l
+        let f1 = sx + f1l
+        let a_l0 = glass_alpha(sw, sh, l0 - sx, y0r)
+        let a_l1 = glass_alpha(sw, sh, l1 - sx, y1r)
+        let c_l0 = white(a_l0)
+        let c_l1 = white(a_l1)
+        let c_mid = white(0.0054)
+        let c_clr = ui.Color.clear()
+        let flags: u32 = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+        // Gradient body from the rounded left silhouette to the 0.38 stop.
+        c.tri(pt(l0, y0), pt(g0, y0), pt(g1, y1), c_l0, c_mid, c_mid, flags)
+        c.tri(pt(l0, y0), pt(g1, y1), pt(l1, y1), c_l0, c_mid, c_l1, flags)
+        // The 0.38..0.385 falloff to transparent, kept as its own thin strip.
+        c.tri(pt(g0, y0), pt(f0, y0), pt(f1, y1), c_mid, c_clr, c_clr, flags)
+        c.tri(pt(g0, y0), pt(f1, y1), pt(g1, y1), c_mid, c_clr, c_mid, flags)
+    }
 }
 
 // ---------------------------------------------------------------- small windows

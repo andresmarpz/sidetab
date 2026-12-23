@@ -169,7 +169,7 @@ test "connect later finishes onboarding" {
     assert app.state.onboarding is Option.None
     assert app.state.settings.onboarded
     test_step(mut w, app)
-    let home = ui.key("root").child("window").child("viewport").child("page-center").child("content")
+    let home = ui.key("root").child("window").child("scroll-wrap").child("viewport").child("page-center").child("content")
     assert has_node(w, home.child("status-card"))
     assert !has_node(w, ob_root())
 }

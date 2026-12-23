@@ -94,7 +94,7 @@ test "the_qr_sheet_shows_the_code_and_a_countdown" {
         Option.None => "",
     }
     assert countdown.starts_with("Expires in ")
-    let content = ui.key("root").child("window").child("viewport").child("page-center").child("content")
+    let content = ui.key("root").child("window").child("scroll-wrap").child("viewport").child("page-center").child("content")
     assert has_node(w, content.child("tablets-card").child("tablets-header").child("pair-qr-button"))
     assert contains_label(button_labels(w), "Close")
 }

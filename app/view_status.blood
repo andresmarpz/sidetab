@@ -169,10 +169,13 @@ fn status_label_row(mut v: ui.View<UiMsg>, s: State, t: Theme) {
             ui.kit.spinner(mut v, "spinner", 14.0, info.color)
         }
         if info.warning {
-            v.system_symbol("warning-icon", "exclamationmark.triangle", 14.0, 14.0, 1u8, ui.IconTint.Color { color: info.color })
+            app_icon(mut v, "warning-icon", "exclamationmark.triangle", 14.0, 14.0, 1u8, ui.IconTint.Color { color: info.color })
             v.decorative()
         }
-        let st = v.style(t.ty.text_xsmall_medium.style(info.color))
+        let st = v.style(ui.Style {
+            pad: insets(0.0, 0.0, 0.0, 1.0)
+            ..t.ty.text_xsmall_medium.style(info.color)
+        })
         v.text_box("status-label", message, .Hug, .Fixed { pt: 18.0 }, st)
     })
 }
@@ -196,8 +199,12 @@ fn stat<Msg>(mut v: ui.View<Msg>, key: str, value: str, label: str, t: Theme) {
     v.col(key, ui.Box { w: .Hug, h: .Hug, gap: 2.0 }, |mut v| {
         let value_ts = TypeStyle { size: 14.0, face: FACE_UI_MEDIUM_TNUM, line: 18.0 }
         txt(mut v, "value", value, value_ts, t.c.text_base, .Hug)
-        let label_ts = TypeStyle { size: 12.0, face: FACE_UI, line: 18.0 }
-        txt(mut v, "label", label, label_ts, t.c.text_muted, .Hug)
+        let label_ts = TypeStyle { size: 12.0, face: FACE_UI_TNUM, line: 18.0 }
+        let label_st = v.style(ui.Style {
+            pad: insets(0.0, 0.0, 0.0, 1.0)
+            ..label_ts.style(t.c.text_muted)
+        })
+        v.text_box("label", label, .Hug, .Fixed { pt: 18.0 }, label_st)
     })
 }
 
@@ -277,7 +284,7 @@ fn error_well_row(mut v: ui.View<UiMsg>, t: Theme, reason: str, well_w: f32) {
             bg: .Some(t.c.bg_deep)
             radius: t.radius.lg
             border_w: 1.0
-            border: .Some(t.c.border_muted)
+            border: .Some(linear_alpha(t.c.border_muted, t.c.bg_deep))
         })
     }, |mut v| {
         text_hug(mut v, "status-error-text", reason, t.ty.mono, t.c.text_muted, text_w, .Left)
@@ -315,7 +322,7 @@ fn airdrop_hint(mut v: ui.View<UiMsg>, s: State, t: Theme) {
         gap: 8.0
         align: .Center
     }, |mut v| {
-        v.system_symbol("hint-icon", "info.circle", 14.0, 14.0, 1u8, ui.IconTint.Color { color: t.c.text_muted })
+        app_icon(mut v, "hint-icon", "info.circle", 14.0, 14.0, 1u8, ui.IconTint.Color { color: t.c.text_muted })
         v.decorative()
         let st = v.style(t.ty.ui.style(t.c.text_muted))
         v.text_box("message", "Set AirDrop to Contacts Only to avoid stutter.", .Hug, .Fixed { pt: 20.0 }, st)
@@ -423,7 +430,7 @@ fn permissions_card(mut v: ui.View<UiMsg>, s: State, t: Theme, content_w: f32) -
     })
     v.col("permissions-card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }, |mut v| {
         v.row("permissions-row", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(14.0), gap: 12.0, align: .Center }, |mut v| {
-            v.system_symbol("permissions-icon", "exclamationmark.triangle", 16.0, 16.0, 1u8, ui.IconTint.Color { color: t.c.warning.fg })
+            app_icon(mut v, "permissions-icon", "exclamationmark.triangle", 16.0, 16.0, 1u8, ui.IconTint.Color { color: t.c.warning.fg })
             v.decorative()
             v.col("permissions-copy", ui.Box { w: .Fill, h: .Hug, min_w: 0.0, gap: 2.0 }, |mut v| {
                 let lbl_st = v.style(t.ty.body_medium.style(t.c.text_base))
@@ -453,7 +460,7 @@ pub fn status_card(mut v: ui.View<UiMsg>, s: State, t: Theme, content_w: f32) {
                 tablet(mut v, "driver-art", t, HERO_ART, Screen.Off, Model.Ipad)
                 v.col("driver-copy", ui.Box { w: .Fill, h: .Hug, min_w: 0.0, gap: 2.0 }, |mut v| {
                     v.row("driver-label-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                        v.system_symbol("driver-warning", "exclamationmark.triangle", 14.0, 14.0, 1u8, ui.IconTint.Color { color: t.c.warning.fg })
+                        app_icon(mut v, "driver-warning", "exclamationmark.triangle", 14.0, 14.0, 1u8, ui.IconTint.Color { color: t.c.warning.fg })
                         v.decorative()
                         let lbl_st = v.style(t.ty.text_xsmall_medium.style(t.c.warning.fg))
                         v.text_box("driver-label", "Display driver needed", .Hug, .Fixed { pt: 18.0 }, lbl_st)

@@ -129,10 +129,10 @@ fn field_style<Msg>(mut v: ui.View<Msg>, t: Theme) -> ui.StyleId {
         bg: .Some(t.c.bg_base)
         radius: 6.0
         border_w: 0.5
-        border: .Some(t.c.border_muted)
+        border: .Some(linear_alpha(t.c.border_muted, t.c.bg_base))
         shadow_blur: 1.5
         shadow_dy: 1.0
-        shadow_alpha: if t.dark { 0.42 } else { 0.16 }
+        shadow_alpha: shadow_alpha(t, t.c.bg_base)
         pad: insets(8.0, 0.0, 8.0, 0.0)
     })
 }
@@ -248,9 +248,7 @@ fn tablet_app_row(mut v: ui.View<UiMsg>, s: State, t: Theme, content_w: f32) {
             color: .Some(t.c.text_faint)
             font: t.ty.ui_medium.font(.Center)
             radius: m.radius
-            pad: insets(m.px, 0.0, m.px, 0.0)
-            border_w: 0.5
-            border: .Some(t.c.border_base)
+            pad: insets(m.px, 4.0, m.px, 4.0)
             opacity: 0.6
         })
         v.button_box(btn_key, btn_label, .Hug, .Fixed { pt: m.h }, st, btn_msg)

@@ -41,6 +41,6 @@ pub fn titlebar(mut v: ui.View<UiMsg>, s: State, t: Theme) {
                 })
             })
         }
-        hairline(mut v, "header-rule", t)
+        hairline_on(mut v, "header-rule", t, t.c.bg_deep)
     })
 }

@@ -15,6 +15,7 @@
 
 #include "../platform.h"
 #include "win.h"
+#include "win_internal.h"
 
 static bool sys_check(const char *name, bool ok) {
     printf("%s: %s\n", name, ok ? "ok" : "FAIL");
@@ -271,20 +272,79 @@ static bool exercise_queue_events(void) {
     return ok;
 }
 
-static bool exercise_thread_roles(void) {
-    int original = GetThreadPriority(GetCurrentThread());
-    st_thread_role(ST_THREAD_ROLE_STREAM);
-    int stream_priority = GetThreadPriority(GetCurrentThread());
-    st_thread_role(ST_THREAD_ROLE_CAPTURE);
-    int capture_priority = GetThreadPriority(GetCurrentThread());
-    st_thread_role(ST_THREAD_ROLE_NORMAL);
-    int restored = GetThreadPriority(GetCurrentThread());
-    printf("thread priorities: original=%d stream=%d capture=%d restored=%d\n",
-           original, stream_priority, capture_priority, restored);
+// The priority the scheduler uses now. MMCSS raises it outside what GetThreadPriority reports.
+static LONG scheduler_priority(void) {
+    struct BasicInfo {
+        LONG exit_status;
+        void *teb;
+        HANDLE ids[2];
+        ULONG_PTR affinity;
+        LONG priority;
+        LONG base_priority;
+    };
+    typedef LONG(NTAPI * QueryFn)(HANDLE, int, void *, ULONG, ULONG *);
+    static QueryFn query = reinterpret_cast<QueryFn>(
+        reinterpret_cast<void *>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread")));
+    BasicInfo info{};
+    if (!query || query(GetCurrentThread(), 0, &info, sizeof(info), nullptr) < 0) return -1;
+    return info.priority;
+}
+
+// MMCSS lowers its threads for part of each period, so the peak is what counts.
+static LONG peak_priority(void) {
+    LONG peak = -1;
+    for (int i = 0; i < 30; ++i) {
+        LONG now = scheduler_priority();
+        if (now > peak) peak = now;
+        Sleep(1);
+    }
+    return peak;
+}
+
+static bool exercise_role_scheduling(void) {
     bool ok = true;
-    ok = sys_check("thread_role_stream_not_realtime", stream_priority != THREAD_PRIORITY_TIME_CRITICAL) && ok;
-    ok = sys_check("thread_role_capture_not_realtime", capture_priority != THREAD_PRIORITY_TIME_CRITICAL) && ok;
-    ok = sys_check("thread_role_restores_priority", restored == original) && ok;
+    std::thread thread([&ok]() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+
+        st_thread_role(ST_THREAD_ROLE_STREAM);
+        ok = sys_check("thread_role_default_is_priorities",
+                       win_thread_role_task() == nullptr &&
+                           GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_HIGHEST) && ok;
+        st_thread_role(ST_THREAD_ROLE_NORMAL);
+
+        win_thread_role_set_task(L"Capture");
+        st_thread_role(ST_THREAD_ROLE_STREAM);
+        HANDLE stream_task = win_thread_role_task();
+        LONG stream = peak_priority();
+        st_thread_role(ST_THREAD_ROLE_CAPTURE);
+        HANDLE capture_task = win_thread_role_task();
+        LONG capture = peak_priority();
+        st_thread_role(ST_THREAD_ROLE_NORMAL);
+        LONG normal = scheduler_priority();
+        printf("mmcss priorities: stream=%ld capture=%ld normal=%ld\n", stream, capture, normal);
+        ok = sys_check("thread_role_stream_joins_mmcss", stream_task != nullptr && stream >= 16) && ok;
+        ok = sys_check("thread_role_change_keeps_task", capture_task == stream_task && capture >= 16) && ok;
+        ok = sys_check("thread_role_normal_leaves_mmcss", win_thread_role_task() == nullptr && normal < 16) && ok;
+        ok = sys_check("thread_role_normal_restores_after_mmcss",
+                       GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_BELOW_NORMAL) && ok;
+
+        const wchar_t *without_task[] = {L"SidetabNoSuchTask", nullptr};
+        for (const wchar_t *task : without_task) {
+            win_thread_role_set_task(task);
+            st_thread_role(ST_THREAD_ROLE_STREAM);
+            int stream_level = GetThreadPriority(GetCurrentThread());
+            st_thread_role(ST_THREAD_ROLE_CAPTURE);
+            int capture_level = GetThreadPriority(GetCurrentThread());
+            HANDLE handle = win_thread_role_task();
+            st_thread_role(ST_THREAD_ROLE_NORMAL);
+            ok = sys_check(task ? "thread_role_fallback_when_mmcss_fails" : "thread_role_priority_only",
+                           handle == nullptr && stream_level == THREAD_PRIORITY_HIGHEST &&
+                               capture_level == THREAD_PRIORITY_ABOVE_NORMAL &&
+                               GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_BELOW_NORMAL) && ok;
+        }
+        win_thread_role_set_task(nullptr);
+    });
+    thread.join();
     return ok;
 }
 
@@ -501,7 +561,7 @@ static bool exercise_wait(void) {
 
 bool exercise_system(void) {
     bool ok = true;
-    ok = exercise_thread_roles() && ok;
+    ok = exercise_role_scheduling() && ok;
     ok = exercise_power_throttling() && ok;
     ok = exercise_gpu_scheduling() && ok;
     ok = exercise_queue_events() && ok;

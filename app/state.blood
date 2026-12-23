@@ -395,8 +395,8 @@ priv struct LoginWorker {
     priv post: Poster
 }
 
-priv fn login_loop(worker: LoginWorker) needs { LoginItemHost } {
-    worker.post.post(Msg.LoginItem(read_status()))
+priv fn login_loop(worker: LoginWorker) needs { LoginItem } {
+    worker.post.post(Msg.LoginItem(LoginItem.status()))
     loop {
         let next: Option<LoginCommand> = try {
             Option.Some(worker.rx.recv()?)
@@ -406,18 +406,9 @@ priv fn login_loop(worker: LoginWorker) needs { LoginItemHost } {
         let .Some(cmd) = next else { break }
         match cmd {
             LoginCommand.Set(enabled) => {
-                match set(enabled) {
-                    std.Result.Ok(_) => (),
-                    std.Result.Err(_) => (),
-                }
-                worker.post.post(Msg.LoginItem(read_status()))
+                worker.post.post(Msg.LoginItem(LoginItem.set(enabled)))
             },
-            LoginCommand.OpenSettings => {
-                match open_settings() {
-                    std.Result.Ok(_) => (),
-                    std.Result.Err(_) => (),
-                }
-            },
+            LoginCommand.OpenSettings => LoginItem.open_settings(),
         }
     }
 }
@@ -452,7 +443,7 @@ pub fn Workers.run(workers: Workers) needs {
     std.sys.Fs,
     std.sys.Env,
     WakerHost,
-    LoginItemHost,
+    LoginItem,
 } {
     scope {
         let engine_task: std.tasks.Task<(), std.tasks.NoError> = fork {

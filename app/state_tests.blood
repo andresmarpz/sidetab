@@ -540,7 +540,7 @@ test "state wires the engine and queues configure from idle refresh" {
         std.sys.Env.Test,
         std.tasks.Tasks = std.tasks.PoolTasks,
         panel.WakerHost.Null,
-        panel.LoginItemHost.Memory,
+        panel.LoginItem.Off,
     } {
         std.sys.Env.Test.set("TMPDIR", "/tmp")
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("state-wire")?

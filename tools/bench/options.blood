@@ -1,0 +1,115 @@
+namespace bench
+
+/// The command-line options `sidetab-bench` accepts, with the same defaults and fallback rules
+/// as the Swift tool.
+pub struct Options {
+    pub workload: str = "drag"
+    pub duration: f64 = 15.0
+    pub duration_explicit: bool = false
+    pub serial: str = ""
+    pub socket_path: str = ""
+    pub screencap_dir: Option<str> = .None
+    pub save_trace_path: Option<str> = .None
+    pub crispness_check: bool = false
+    pub warmup_sec: f64 = 0.6
+    pub settle_sec: f64 = 1.5
+    pub surface_flinger: bool = true
+}
+
+/// `ANDROID_SERIAL`, or empty when unset or empty? Swift uses `?? ""`, so empty stays empty.
+pub fn default_serial(env_value: Option<str>) -> str {
+    match env_value {
+        .Some(v) => v.clone(),
+        .None => ""
+    }
+}
+
+pub fn default_socket_path(home: str) -> str {
+    if home.is_empty() {
+        "Library/Application Support/Sidetab/telemetry.sock"
+    } else if home.len() == 1u64 && home.byte(0u64) == '/' {
+        "${home}Library/Application Support/Sidetab/telemetry.sock"
+    } else {
+        "${home}/Library/Application Support/Sidetab/telemetry.sock"
+    }
+}
+
+fn parse_f64_opt(v: str) -> Option<f64> {
+    let parsed: f64 = try { std.num.parse_f64(v)? } catch { std.Malformed { .. } => return .None }
+    .Some(parsed)
+}
+
+pub enum ParseOutcome {
+    Options { options: Options }
+    Help
+}
+
+pub fn parse_options(args: Vec<str>, home: str, env_serial: Option<str>) -> ParseOutcome {
+    let opts: Options = Options { socket_path: default_socket_path(home), serial: default_serial(env_serial) }
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            return .Help
+        } else if a == "--workload" || a == "-w" {
+            if i + 1u64 < args.len() {
+                i += 1u64
+                opts.workload = args[i].clone()
+            }
+        } else if a == "--duration" || a == "-d" {
+            if i + 1u64 < args.len() {
+                i += 1u64
+                let v: str = args[i]
+                match parse_f64_opt(v) {
+                    .Some(d) => {
+                        opts.duration = d
+                        opts.duration_explicit = true
+                    },
+                    .None => (),
+                }
+            }
+        } else if a == "--serial" || a == "-s" {
+            if i + 1u64 < args.len() {
+                i += 1u64
+                opts.serial = args[i].clone()
+            }
+        } else if a == "--socket" {
+            if i + 1u64 < args.len() {
+                i += 1u64
+                opts.socket_path = args[i].clone()
+            }
+        } else if a == "--screencap-dir" {
+            if i + 1u64 < args.len() {
+                i += 1u64
+                opts.screencap_dir = .Some(args[i].clone())
+            }
+        } else if a == "--save-trace" {
+            if i + 1u64 < args.len() {
+                i += 1u64
+                opts.save_trace_path = .Some(args[i].clone())
+            }
+        } else if a == "--no-sf" {
+            opts.surface_flinger = false
+        } else if a == "--crispness" {
+            opts.crispness_check = true
+        } else if a == "--warmup" {
+            if i + 1u64 < args.len() {
+                i += 1u64
+                let v: str = args[i]
+                match parse_f64_opt(v) {
+                    .Some(d) => opts.warmup_sec = d,
+                    .None => (),
+                }
+            }
+        }
+        i += 1u64
+    }
+    if !opts.duration_explicit && opts.workload == "fullvideo" {
+        opts.duration = 300.0
+    }
+    .Options { options: opts }
+}
+
+pub fn help_text() -> str {
+    "Usage: sidetab-bench [options]\n  --workload drag|scroll|hscroll|full|cgdrag|cursor|transitions|crispness|video|fullvideo|youtube|typing|typing-spinner|onset  (default: drag)\n  --duration <sec>        Workload duration in seconds (default: 15; fullvideo: 300)\n  --serial <adb-serial>   Android adb serial (default: adb device)\n  --socket <path>         Engine telemetry.sock path\n  --screencap-dir <dir>   Save mid-motion & post-motion tablet screencaps\n  --save-trace <path>     Save raw NDJSON telemetry trace\n  --crispness             Run idle crispness MAE check after workload settles\n  --no-sf                 Skip sampling SurfaceFlinger present fences over adb\n"
+}

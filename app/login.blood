@@ -1,5 +1,5 @@
 /// Open at login: maps the panel's native `SMAppService` / Run-registry calls into the UI's
-/// login-item status, and serialises quick toggles so each one reports the state it left.
+/// login-item status.
 namespace panel
 
 @derive(Copy, Eq, Show)
@@ -28,39 +28,25 @@ pub fn status_from_raw(raw: u32) -> LoginItemStatus {
     }
 }
 
-pub fn read_status() -> LoginItemStatus needs { Panel } {
-    status_from_raw(Panel.login_status())
+/// Start at login. The one worker that calls it keeps quick toggles in order.
+pub shareable service LoginItem {
+    fn status() -> LoginItemStatus;
+    /// Returns the status the OS reports after the change.
+    fn set(enabled: bool) -> LoginItemStatus;
+    fn open_settings();
 }
 
-/// Sets the login item and returns the status the OS reports after the change.
-pub fn set(enabled: bool) -> LoginItemStatus needs { Panel } {
-    status_from_raw(Panel.login_set(if enabled { 1u32 } else { 0u32 }))
+pub layer LoginItem.Live: LoginItem needs { LoginSys } {
+    fn status() -> LoginItemStatus { status_from_raw(LoginSys.status()) }
+    fn set(enabled: bool) -> LoginItemStatus { status_from_raw(LoginSys.set(if enabled { 1u32 } else { 0u32 })) }
+    fn open_settings() { LoginSys.open_settings() }
 }
 
-pub fn open_settings() needs { Panel } {
-    Panel.login_settings()
-}
-
-/// Serialises toggles so each one reports the state the OS ended up in, never a stale result
-/// that lands after a newer toggle.
-pub struct LoginToggle {
-    priv lock: std.sync.Shared<std.sync.Mutex<()>>,
-}
-
-pub fn LoginToggle.new() -> LoginToggle {
-    LoginToggle { lock: std.sync.Shared.new_mutex<()>(()) }
-}
-
-pub fn LoginToggle.close(move toggle: LoginToggle) {
-    std.sync.Shared.release_mutex<()>(move toggle.lock)
-}
-
-/// Sets the login item under the toggle lock, then reads back what the OS reports.
-pub fn set_and_read(toggle: LoginToggle, enabled: bool) -> LoginItemStatus needs { Panel } {
-    let status: LoginItemStatus = LoginItemStatus.Unsupported
-    std.sync.Shared.with_mutex<(), ()>(toggle.lock, |mut _g: ()| -> () {
-        let _ = set(enabled)
-        status = read_status()
-    })
-    status
+/// For tests and offscreen pictures: touches nothing.
+pub layer LoginItem.Off: LoginItem {
+    fn status() -> LoginItemStatus { LoginItemStatus.Disabled }
+    fn set(enabled: bool) -> LoginItemStatus {
+        if enabled { LoginItemStatus.Enabled } else { LoginItemStatus.Disabled }
+    }
+    fn open_settings() {}
 }

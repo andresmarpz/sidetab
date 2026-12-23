@@ -1,0 +1,234 @@
+namespace bench
+
+fn write_stdout(bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn out_line(s: str) needs { std.sys.Stdio } {
+    let text: str = "${s}\n"
+    let bytes: [u8] = text
+    let _ = write_stdout(bytes)
+}
+
+fn err_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+fn fmt_rect(x: f64, y: f64, w: f64, h: f64) -> str {
+    let out: str = "("
+    std.text.push_f64_shortest(mut out, x)
+    std.text.push(mut out, ", ")
+    std.text.push_f64_shortest(mut out, y)
+    std.text.push(mut out, ", ")
+    std.text.push_f64_shortest(mut out, w)
+    std.text.push(mut out, ", ")
+    std.text.push_f64_shortest(mut out, h)
+    std.text.push(mut out, ")")
+    out
+}
+
+fn ms_from_sec(sec: f64) -> u32 {
+    if sec <= 0.0 { 0u32 } else { (sec * 1000.0).trunc().to_u32() }
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.os.Libc, BenchMac, BenchMediaSys, std.tasks.PoolTasks } {
+        let args: Vec<str> = std.os.args()
+        let env_serial: Option<str> = std.sys.Env.var("ANDROID_SERIAL")
+        let home: str = std.sys.Env.var("HOME") ?? ""
+        let outcome = parse_options(args, home, env_serial)
+        let opts: Options = match outcome {
+            .Options { options } => options,
+            .Help => {
+                let bytes: [u8] = help_text()
+                let _ = write_stdout(bytes)
+                std.os.exit(0u8)
+                Options {}
+            },
+        }
+        let _ = BenchMac.bench_init()
+        let display: BenchDisplay = BenchDisplay.zero()
+        if BenchMac.bench_find_sidetab_display(mut display) != 1 {
+            err_line("ERROR: Sidetab display not found in NSScreen.screens")
+            std.os.exit(1u8)
+        }
+        err_line("Found Sidetab display id=${display.display_id} screencapture=-D${display.capture_index} frame=${fmt_rect(display.x, display.y, display.width, display.height)} cgBounds=${fmt_rect(display.cg_x, display.cg_y, display.cg_width, display.cg_height)}")
+
+        if opts.workload == "crispness" {
+            let _backdrop: u64 = show_backdrop(display)
+            BenchMac.bench_wait_ms(ms_from_sec(opts.settle_sec))
+            let out_dir: str = match opts.screencap_dir {
+                .Some(d) => d,
+                .None => "/tmp/sidetab-crispness",
+            }
+            let failed: bool = try {
+                let res: CrispnessResult = measure_crispness(display, opts.serial, out_dir, "crispness")?
+                out_line(format_crispness_line(res))
+                out_line("Saved: ${res.mac_path} and ${res.tab_path}")
+                false
+            } catch {
+                MeasureError.CaptureFailed { what } => {
+                    err_line("ERROR crispness: could not capture ${what}")
+                    true
+                },
+                MeasureError.DecodeFailed { path } => {
+                    err_line("ERROR crispness: could not decode PNG at ${path}")
+                    true
+                },
+                MeasureError.SizeMismatch { mac_w, mac_h, tab_w, tab_h } => {
+                    err_line("ERROR crispness: size mismatch: mac ${mac_w}x${mac_h} vs tab ${tab_w}x${tab_h}")
+                    true
+                },
+                MeasureError.EmptyDisplay => {
+                    err_line("ERROR crispness: empty display size")
+                    true
+                },
+            }
+            BenchMac.bench_cleanup()
+            if failed { std.os.exit(1u8) } else { std.os.exit(0u8) }
+        }
+
+        let tele: TelemetryConn = loop {
+            let got: Option<TelemetryConn> = try {
+                .Some(connect_telemetry(opts.socket_path, opts.save_trace_path is .Some(_))?)
+            } catch {
+                std.os.Errno { code } => {
+                    let err: std.os.Errno = std.os.Errno { code }
+                    err_line("ERROR: connect(${opts.socket_path}) failed: ${err.message()}")
+                    BenchMac.bench_cleanup()
+                    std.os.exit(1u8)
+                    .None
+                },
+            }
+            match got {
+                .Some(c) => break c,
+                .None => continue,
+            }
+        }
+
+        wait_poll(mut tele, 500u32)
+        tele.drain_parse()
+        if tele.data.sync_count() < 3u64 {
+            tele.send_command("sync")
+        }
+        wait_poll(mut tele, 300u32)
+        tele.drain_parse()
+        tele.data.reset_window_data()
+
+        let events: RunEvents = RunEvents.new()
+        let session: SessionResult = run_session(opts, display, mut tele, mut events)
+
+        wait_poll(mut tele, 400u32)
+        tele.send_command("sync")
+        wait_poll(mut tele, 350u32)
+        tele.drain_parse()
+
+        let measured_motion_sec: f64 = std.f64.max(0.1, session.outcome.active_sec - opts.warmup_sec)
+        let summary: BenchSummary = summarize(
+            tele.data,
+            session.outcome.window_start_us,
+            session.window_end_us,
+            measured_motion_sec,
+            session.sf.rows.view_of(),
+            events.onset_onsets_us.view_of(),
+            events.onset_stops_us.view_of(),
+            events.input_events_us.view_of(),
+        )
+        if opts.surface_flinger {
+            err_line("SurfaceFlinger rows sampled: ${session.sf.rows.len()}")
+            if opts.workload == "cursor" {
+                err_line("SurfaceFlinger window rows sampled: ${session.win.rows.len()}")
+            }
+        }
+        out_line(summary.format_report(opts.workload, measured_motion_sec))
+
+        if opts.workload == "cursor" {
+            let cursor_events: Vec<u64> = Vec.with_capacity<u64>(events.cursor_events_us.len())
+            for ev in events.cursor_events_us {
+                if ev >= session.outcome.window_start_us {
+                    cursor_events.push(ev)
+                }
+            }
+            out_line(cursor_report(
+                tele.data,
+                cursor_events.view_of(),
+                session.sf.rows.view_of(),
+                session.win.rows.view_of(),
+            ))
+        }
+
+        if opts.workload == "video" {
+            match events.video_mid {
+                .Some(res) => {
+                    out_line(format_video_mae_line(res))
+                    out_line("Screencaps: ${res.mac_path} and ${res.tab_path}")
+                },
+                .None => out_line("Static-region MAE (mid-run): screencap failed"),
+            }
+        }
+
+        match opts.save_trace_path {
+            .Some(trace_path) => {
+                let raw: str = tele.data.raw_trace_text()
+                let raw_bytes: Vec<u8> = std.bytes.of_str(raw)
+                let _ = try {
+                    std.sys.Fs.write_atomic(trace_path, raw_bytes.view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                out_line("Trace saved: ${trace_path}")
+            },
+            .None => (),
+        }
+
+        match opts.screencap_dir {
+            .Some(dir) => {
+                make_dir_all(dir)
+                let post_path: str = join_path(dir, "${opts.workload}_post.png")
+                let _ = capture_tablet(opts.serial, post_path)
+                out_line("Screencaps saved in: ${dir}")
+            },
+            .None => (),
+        }
+
+        if opts.crispness_check {
+            wait_poll(mut tele, ms_from_sec(opts.settle_sec))
+            let dir: str = match opts.screencap_dir {
+                .Some(d) => d,
+                .None => "/tmp/sidetab-crispness",
+            }
+            let _ = try {
+                let res: CrispnessResult = measure_crispness(display, opts.serial, dir, "${opts.workload}_idle")?
+                out_line(format_idle_crispness_line(res))
+                false
+            } catch {
+                MeasureError.CaptureFailed { what } => {
+                    err_line("WARN crispness failed: could not capture ${what}")
+                    true
+                },
+                MeasureError.DecodeFailed { path } => {
+                    err_line("WARN crispness failed: could not decode PNG at ${path}")
+                    true
+                },
+                MeasureError.SizeMismatch { mac_w, mac_h, tab_w, tab_h } => {
+                    err_line("WARN crispness failed: size mismatch: mac ${mac_w}x${mac_h} vs tab ${tab_w}x${tab_h}")
+                    true
+                },
+                MeasureError.EmptyDisplay => {
+                    err_line("WARN crispness failed: empty display size")
+                    true
+                },
+            }
+        }
+
+        tele.close()
+        BenchMac.bench_cleanup()
+        std.os.exit(0u8)
+    }
+}

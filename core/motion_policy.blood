@@ -141,8 +141,10 @@ priv fn area_class_of(a: f64) -> u32 {
     if a < 0.10 { 0 } else if a < 0.25 { 1 } else if a < 0.50 { 2 } else { 3 }
 }
 
-@export("sidetab_policy_area_class")
 pub fn area_class(a: f64) -> u32 { area_class_of(a) }
+
+@export("sidetab_policy_area_class")
+pub fn area_class_export(a: f64) -> u32 { area_class(a) }
 
 // Cost tables
 
@@ -397,7 +399,6 @@ priv fn Policy.decide_scaled(mut p: Policy, now: i64, tiles: u64, a: f64, cls: u
 // C interface. Every call that can trap returns a non-zero value when it did not.
 
 /// `rung_mps` lists the scaled sizes in megapixels, largest first: 1 to 16 of them.
-@export("sidetab_policy_init")
 pub fn init(mut p: Policy, fps: u32, wifi: bool, has_native: bool, native_tiles: u32, native_untiled_mp: f64, rung_mps: [f64]) -> bool
     requires fps > 0 && rung_mps.len > 0 && rung_mps.len <= MAX_RUNGS && native_tiles.to_u64() <= MAX_TILES {
     let frame = 1000000.0 / fps.to_f64()
@@ -439,9 +440,14 @@ pub fn init(mut p: Policy, fps: u32, wifi: bool, has_native: bool, native_tiles:
     true
 }
 
+@export("sidetab_policy_init")
+pub fn init_export(mut p: Policy, fps: u32, wifi: bool, has_native: bool, native_tiles: u32, native_untiled_mp: f64, rung_mps: [f64]) -> bool
+    requires fps > 0 && rung_mps.len > 0 && rung_mps.len <= MAX_RUNGS && native_tiles.to_u64() <= MAX_TILES {
+    init(mut p, fps, wifi, has_native, native_tiles, native_untiled_mp, rung_mps)
+}
+
 /// Picks the path for one captured frame. `tiles` is how many tiles it touches, `a` the fraction
 /// of the picture that changed, and `unknown` a frame whose changes are not known.
-@export("sidetab_policy_decide")
 pub fn decide(mut p: Policy, now: i64, tiles: u32, a: f64, unknown: bool) -> Decision {
     let cls = if unknown { 3u64 } else { area_class_of(a).to_u64() }
     let touched = if unknown { p.native_tiles.to_u64() } else { tiles.to_u64() }
@@ -468,24 +474,36 @@ pub fn decide(mut p: Policy, now: i64, tiles: u32, a: f64, unknown: bool) -> Dec
     if p.scaled { p.decide_scaled(now, touched, a, cls, unknown) } else { p.decide_native(now, touched, a, cls, unknown) }
 }
 
+@export("sidetab_policy_decide")
+pub fn decide_export(mut p: Policy, now: i64, tiles: u32, a: f64, unknown: bool) -> Decision {
+    decide(mut p, now, tiles, a, unknown)
+}
+
 /// Whether the next decision starts from native: native now, or a rest gap will return it there.
-@export("sidetab_policy_starts_native")
 pub fn starts_native(p: Policy, now: i64) -> bool {
     p.has_native && p.probe_left == 0
         && (!p.scaled || (p.last_frame_at != NEVER && now - p.last_frame_at >= REST_GAP))
 }
 
+@export("sidetab_policy_starts_native")
+pub fn starts_native_export(p: Policy, now: i64) -> bool {
+    starts_native(p, now)
+}
+
 /// `unit` is the rung of a scaled frame, or the tile count of a native one.
-@export("sidetab_policy_on_encoded")
 pub fn on_encoded(mut p: Policy, scaled: bool, unit: u32, encode_us: i64) -> bool {
     let at = unit.to_u64()
     if scaled { p.scaled_costs.encode[at].record(encode_us.to_f64()) } else { p.native.encode[at].record(encode_us.to_f64()) }
     true
 }
 
+@export("sidetab_policy_on_encoded")
+pub fn on_encoded_export(mut p: Policy, scaled: bool, unit: u32, encode_us: i64) -> bool {
+    on_encoded(mut p, scaled, unit, encode_us)
+}
+
 /// `clean` is false for a keyframe or a frame sent after a rest: it says nothing about steady
 /// motion cost, so it doesn't feed the tables. A negative `decode_us` means unknown.
-@export("sidetab_policy_on_ack")
 pub fn on_ack(mut p: Policy, scaled: bool, unit: u32, cls: u32, tablet_us: i64, turnaround_us: i64, bytes: i64, clean: bool, decode_us: i64) -> bool
     requires cls < 4 {
     let stage = if decode_us < 0 { tablet_us } else { std.num.max(decode_us, tablet_us - decode_us) }
@@ -517,7 +535,12 @@ pub fn on_ack(mut p: Policy, scaled: bool, unit: u32, cls: u32, tablet_us: i64, 
     true
 }
 
-@export("sidetab_policy_on_skip")
+@export("sidetab_policy_on_ack")
+pub fn on_ack_export(mut p: Policy, scaled: bool, unit: u32, cls: u32, tablet_us: i64, turnaround_us: i64, bytes: i64, clean: bool, decode_us: i64) -> bool
+    requires cls < 4 {
+    on_ack(mut p, scaled, unit, cls, tablet_us, turnaround_us, bytes, clean, decode_us)
+}
+
 pub fn on_skip(mut p: Policy, now: i64) -> bool {
     let count = p.skip_count.to_u64()
     if count == MAX_SKIPS {
@@ -530,14 +553,22 @@ pub fn on_skip(mut p: Policy, now: i64) -> bool {
     true
 }
 
-@export("sidetab_policy_on_backlog")
+@export("sidetab_policy_on_skip")
+pub fn on_skip_export(mut p: Policy, now: i64) -> bool {
+    on_skip(mut p, now)
+}
+
 pub fn on_backlog(mut p: Policy, now: i64, bytes: i64) -> bool {
     if bytes <= BACKLOG_BAD { p.backlog_bad_since = NEVER } else if p.backlog_bad_since == NEVER { p.backlog_bad_since = now }
     true
 }
 
+@export("sidetab_policy_on_backlog")
+pub fn on_backlog_export(mut p: Policy, now: i64, bytes: i64) -> bool {
+    on_backlog(mut p, now, bytes)
+}
+
 /// The predictions behind a decision, for the flight recorder.
-@export("sidetab_policy_predict")
 pub fn predict(p: Policy, scaled: bool, unit: u32, cls: u32, mut out: Prediction) -> bool requires cls < 4 {
     let u = unit.to_u64()
     let c = cls.to_u64()
@@ -547,4 +578,9 @@ pub fn predict(p: Policy, scaled: bool, unit: u32, cls: u32, mut out: Prediction
         Prediction { tablet: rnd(p.native_tablet(u, c)), encode: rnd(p.native_encode(u)), latency: rnd(p.native_latency(u, c)), stage: rnd(p.native_stage(u, c)) }
     }
     true
+}
+
+@export("sidetab_policy_predict")
+pub fn predict_export(p: Policy, scaled: bool, unit: u32, cls: u32, mut out: Prediction) -> bool requires cls < 4 {
+    predict(p, scaled, unit, cls, mut out)
 }

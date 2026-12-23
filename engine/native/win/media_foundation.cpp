@@ -72,11 +72,26 @@ const GUID CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED = {0x98332df8, 0x03cd, 0x476b
                                                       {0x89, 0xfa, 0x3f, 0x9e, 0x44, 0x2d, 0xec, 0x9f}};
 const GUID CODECAPI_AV_ENC_H264_CABAC_ENABLE = {0xee6cad62, 0xd305, 0x4248,
                                                 {0xa5, 0x0e, 0xe1, 0xb2, 0x55, 0xf7, 0xca, 0xf8}};
+const GUID CODECAPI_AV_ENC_COMMON_BUFFER_SIZE = {0x0db96574, 0xb6a4, 0x4c8b,
+                                                 {0x81, 0x06, 0x37, 0x73, 0xde, 0x03, 0x10, 0xcd}};
 
 static_assert(sizeof(D3D11_VIDEO_PROCESSOR_COLOR_SPACE) == 4, "color space bitfield size");
 
 std::atomic<bool> g_logged_max_qp_unsupported{false};
 std::atomic<bool> g_logged_codec_api{false};
+std::atomic<bool> g_logged_hw_codec_api{false};
+std::atomic<bool> g_logged_mean_bitrate_failed{false};
+std::atomic<bool> g_logged_max_bitrate_failed{false};
+std::atomic<bool> g_logged_buffer_size_failed{false};
+std::atomic<bool> g_logged_rate_control_failed{false};
+std::atomic<bool> g_logged_cabac_failed{false};
+
+void log_property_failed_once(std::atomic<bool> &flag, const char *property, HRESULT hr) {
+    bool expected = false;
+    if (flag.compare_exchange_strong(expected, true)) {
+        win_log("[encoder] %s not accepted (0x%08x)", property, static_cast<unsigned>(hr));
+    }
+}
 
 thread_local int tls_com_refs = 0;
 
@@ -112,10 +127,32 @@ HRESULT set_u32_value(ICodecAPI *api, const GUID &key, uint32_t value) {
     return api->SetValue(&key, &var);
 }
 
-void set_mean_and_max_bitrate(ICodecAPI *api, uint32_t bitrate_bps) {
-    (void)set_u32_value(api, CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, bitrate_bps);
+uint32_t one_frame_budget_bytes(uint32_t bitrate_bps, uint32_t fps) {
+    if (fps == 0) fps = 1;
+    uint64_t bytes = static_cast<uint64_t>(bitrate_bps) / (8ull * static_cast<uint64_t>(fps));
+    if (bytes < 1) bytes = 1;
+    if (bytes > 0xFFFFFFFFull) bytes = 0xFFFFFFFFull;
+    return static_cast<uint32_t>(bytes);
+}
+
+// Owns the three bitrate properties together: mean, peak (2x) and, for LowDelayVBR, the
+// one-frame VBV buffer in bytes so frame sizes stay within the session budget.
+bool apply_bitrate_properties(ICodecAPI *api, uint32_t bitrate_bps, bool low_delay_vbr, uint32_t fps) {
+    HRESULT mean_hr = set_u32_value(api, CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, bitrate_bps);
+    if (FAILED(mean_hr)) log_property_failed_once(g_logged_mean_bitrate_failed, "AVEncCommonMeanBitRate", mean_hr);
     uint32_t max_bitrate = bitrate_bps > 0x7FFFFFFFu ? 0xFFFFFFFFu : bitrate_bps * 2u;
-    (void)set_u32_value(api, CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE, max_bitrate);
+    HRESULT max_hr = set_u32_value(api, CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE, max_bitrate);
+    if (FAILED(max_hr)) log_property_failed_once(g_logged_max_bitrate_failed, "AVEncCommonMaxBitRate", max_hr);
+    bool ok = SUCCEEDED(mean_hr) && SUCCEEDED(max_hr);
+    if (low_delay_vbr) {
+        uint32_t buffer_bytes = one_frame_budget_bytes(bitrate_bps, fps);
+        HRESULT buffer_hr = set_u32_value(api, CODECAPI_AV_ENC_COMMON_BUFFER_SIZE, buffer_bytes);
+        if (FAILED(buffer_hr)) {
+            log_property_failed_once(g_logged_buffer_size_failed, "AVEncCommonBufferSize", buffer_hr);
+        }
+        ok = ok && SUCCEEDED(buffer_hr);
+    }
+    return ok;
 }
 
 struct CachedInput {
@@ -473,22 +510,60 @@ bool make_nv12_input_type(uint32_t width, uint32_t height, uint32_t fps, ComPtr<
     return true;
 }
 
-void set_codec_api_pre(ICodecAPI *api, const StEncoderConfig &config, uint32_t bitrate_bps) {
+void set_codec_api_pre(ICodecAPI *api, const StEncoderConfig &config, uint32_t bitrate_bps, bool hardware,
+                       bool &low_delay_vbr_out) {
     (void)set_bool_value(api, CODECAPI_AV_LOW_LATENCY_MODE, true);
     HRESULT bframes = set_u32_value(api, CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, 0);
-    HRESULT rc = set_u32_value(api, CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
-                               (uint32_t)eAVEncCommonRateControlMode_CBR);
-    if (FAILED(rc)) {
+    HRESULT rc = E_FAIL;
+    low_delay_vbr_out = false;
+    if (hardware) {
+        // Hardware MFTs are faster with peak-constrained LowDelayVBR (6.90 -> 5.75 ms on the
+        // reference PC). Adopt it only when the one-frame VBV buffer is accepted too.
         rc = set_u32_value(api, CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
                            (uint32_t)eAVEncCommonRateControlMode_LowDelayVBR);
+        if (SUCCEEDED(rc)) {
+            uint32_t fps = config.fps > 0 ? config.fps : 1;
+            HRESULT buffer_res =
+                set_u32_value(api, CODECAPI_AV_ENC_COMMON_BUFFER_SIZE, one_frame_budget_bytes(bitrate_bps, fps));
+            if (SUCCEEDED(buffer_res)) {
+                low_delay_vbr_out = true;
+            } else {
+                log_property_failed_once(g_logged_buffer_size_failed, "AVEncCommonBufferSize", buffer_res);
+            }
+        } else {
+            log_property_failed_once(g_logged_rate_control_failed, "AVEncCommonRateControlMode(LowDelayVBR)", rc);
+        }
     }
-    (void)set_u32_value(api, CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, bitrate_bps);
-    uint32_t max_bitrate = bitrate_bps > 0x7FFFFFFFu ? 0xFFFFFFFFu : bitrate_bps * 2u;
-    (void)set_u32_value(api, CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE, max_bitrate);
+    if (!low_delay_vbr_out) {
+        rc = set_u32_value(api, CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
+                           (uint32_t)eAVEncCommonRateControlMode_CBR);
+        if (FAILED(rc)) {
+            log_property_failed_once(g_logged_rate_control_failed, "AVEncCommonRateControlMode(CBR)", rc);
+            rc = set_u32_value(api, CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
+                               (uint32_t)eAVEncCommonRateControlMode_LowDelayVBR);
+            if (FAILED(rc)) {
+                log_property_failed_once(g_logged_rate_control_failed, "AVEncCommonRateControlMode(LowDelayVBR)", rc);
+            }
+        }
+    }
     uint32_t fps = config.fps > 0 ? config.fps : 1;
+    (void)apply_bitrate_properties(api, bitrate_bps, low_delay_vbr_out, fps);
     uint32_t gop = fps > (0xFFFFFFFFu / 30u) ? 0xFFFFFFFFu : fps * 30u;
     (void)set_u32_value(api, CODECAPI_AV_ENC_MPV_GOP_SIZE, gop);
-    (void)set_bool_value(api, CODECAPI_AV_ENC_H264_CABAC_ENABLE, true);
+    bool cabac_off = false;
+    if (hardware) {
+        HRESULT cabac_res = set_bool_value(api, CODECAPI_AV_ENC_H264_CABAC_ENABLE, false);
+        if (SUCCEEDED(cabac_res)) {
+            cabac_off = true;
+        } else {
+            log_property_failed_once(g_logged_cabac_failed, "AVEncH264CABACEnable(off)", cabac_res);
+            HRESULT on_res = set_bool_value(api, CODECAPI_AV_ENC_H264_CABAC_ENABLE, true);
+            if (FAILED(on_res)) log_property_failed_once(g_logged_cabac_failed, "AVEncH264CABACEnable(on)", on_res);
+        }
+    } else {
+        HRESULT cabac_res = set_bool_value(api, CODECAPI_AV_ENC_H264_CABAC_ENABLE, true);
+        if (FAILED(cabac_res)) log_property_failed_once(g_logged_cabac_failed, "AVEncH264CABACEnable(on)", cabac_res);
+    }
     // 0 = fastest preset. NVENC's default preset needed ~60% of the engine for four
     // 1200x800 tiles at ~45 fps on real desktop content; the fastest preset roughly halves
     // per-tile encode time (scroll set.encode 16 -> 9 ms p50) at the same bitrate.
@@ -499,17 +574,24 @@ void set_codec_api_pre(ICodecAPI *api, const StEncoderConfig &config, uint32_t b
         win_log("[encoder] codec api: lowLatency=%s qualityVsSpeed=0 %s cbr=%s bframes=0 %s",
                 ok_str(low_latency).c_str(), ok_str(qvs).c_str(), ok_str(rc).c_str(), ok_str(bframes).c_str());
     }
+    if (hardware) {
+        bool log_expected = false;
+        if (g_logged_hw_codec_api.compare_exchange_strong(log_expected, true)) {
+            win_log("[encoder] hardware codec api: rateControl=%s cabac=%s", low_delay_vbr_out ? "LowDelayVBR" : "fallback",
+                    cabac_off ? "off" : "on");
+        }
+    }
 }
 
-void set_codec_api_post(ICodecAPI *api, const StEncoderConfig &config, uint32_t bitrate_bps) {
+void set_codec_api_post(ICodecAPI *api, const StEncoderConfig &config, uint32_t bitrate_bps, bool low_delay_vbr) {
     (void)set_bool_value(api, CODECAPI_AV_LOW_LATENCY_MODE, true);
     (void)set_u32_value(api, CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, 0);
-    (void)set_u32_value(api, CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, bitrate_bps);
-    HRESULT qp_res = set_u32_value(api, CODECAPI_AV_ENC_VIDEO_MAX_QP, config.max_qp);
-    if (FAILED(qp_res)) {
-        bool expected = false;
-        if (g_logged_max_qp_unsupported.compare_exchange_strong(expected, true)) {
-            win_log("[encoder] CODECAPI_AVEncVideoMaxQP not supported (0x%08x)", (unsigned)qp_res);
+    uint32_t fps = config.fps > 0 ? config.fps : 1;
+    (void)apply_bitrate_properties(api, bitrate_bps, low_delay_vbr, fps);
+    if (config.max_qp != 0) {
+        HRESULT qp_res = set_u32_value(api, CODECAPI_AV_ENC_VIDEO_MAX_QP, config.max_qp);
+        if (FAILED(qp_res)) {
+            log_property_failed_once(g_logged_max_qp_unsupported, "CODECAPI_AVEncVideoMaxQP", qp_res);
         }
     }
 }
@@ -641,6 +723,7 @@ public:
     uint32_t normal_bitrate = 0;
     uint32_t high_bitrate = 0;
     bool bitrate_raised = false;
+    bool low_delay_vbr = false;
     AnnexBNormalizer normalizer;
     std::vector<uint8_t> nv12_scratch;
     std::unique_ptr<GpuNv12Converter> gpu_converter;
@@ -887,12 +970,13 @@ public:
 
     void apply_per_frame_codec_api(bool force_keyframe, bool high_quality) {
         if (!codec_api) return;
+        uint32_t fps = config.fps > 0 ? config.fps : 1;
         if (bitrate_raised && !high_quality) {
-            set_mean_and_max_bitrate(codec_api.Get(), normal_bitrate);
+            (void)apply_bitrate_properties(codec_api.Get(), normal_bitrate, low_delay_vbr, fps);
             bitrate_raised = false;
         }
         if (high_quality && !bitrate_raised) {
-            set_mean_and_max_bitrate(codec_api.Get(), high_bitrate);
+            (void)apply_bitrate_properties(codec_api.Get(), high_bitrate, low_delay_vbr, fps);
             bitrate_raised = true;
         }
         if (force_keyframe) {
@@ -998,7 +1082,8 @@ public:
         high_bitrate = high_normalized;
         if (codec_api) {
             uint32_t target = bitrate_raised ? high_bitrate : normal_bitrate;
-            set_mean_and_max_bitrate(codec_api.Get(), target);
+            uint32_t fps = config.fps > 0 ? config.fps : 1;
+            (void)apply_bitrate_properties(codec_api.Get(), target, low_delay_vbr, fps);
         }
     }
 
@@ -1008,7 +1093,8 @@ public:
 namespace {
 
 MfH264Encoder *init_mf_transform(ComPtr<IMFTransform> transform, const std::string &backend_label,
-                                 const StEncoderConfig &config, ID3D11Device *d3d_device, std::string &error) {
+                                 const StEncoderConfig &config, ID3D11Device *d3d_device, bool hardware,
+                                 std::string &error) {
     bool is_async = false;
     bool d3d11_aware = false;
     ComPtr<IMFAttributes> attrs;
@@ -1071,9 +1157,10 @@ MfH264Encoder *init_mf_transform(ComPtr<IMFTransform> transform, const std::stri
     uint32_t normal_bitrate = config.bitrate < 100000 ? 100000 : config.bitrate;
     uint32_t high_bitrate = config.high_bitrate < normal_bitrate ? normal_bitrate : config.high_bitrate;
 
+    bool low_delay_vbr = false;
     ComPtr<ICodecAPI> codec_api;
     (void)transform.As(&codec_api);
-    if (codec_api) set_codec_api_pre(codec_api.Get(), config, normal_bitrate);
+    if (codec_api) set_codec_api_pre(codec_api.Get(), config, normal_bitrate, hardware, low_delay_vbr);
 
     // Output type: H.264 High profile.
     ComPtr<IMFMediaType> out_type;
@@ -1094,7 +1181,7 @@ MfH264Encoder *init_mf_transform(ComPtr<IMFTransform> transform, const std::stri
         return nullptr;
     }
 
-    if (codec_api) set_codec_api_post(codec_api.Get(), config, normal_bitrate);
+    if (codec_api) set_codec_api_post(codec_api.Get(), config, normal_bitrate, low_delay_vbr);
 
     AnnexBNormalizer normalizer;
     ComPtr<IMFMediaType> actual_out;
@@ -1152,6 +1239,7 @@ MfH264Encoder *init_mf_transform(ComPtr<IMFTransform> transform, const std::stri
     enc->normal_bitrate = normal_bitrate;
     enc->high_bitrate = high_bitrate;
     enc->bitrate_raised = false;
+    enc->low_delay_vbr = low_delay_vbr;
     enc->normalizer = std::move(normalizer);
     enc->pending_need_input = 0;
     return enc.release();
@@ -1185,7 +1273,7 @@ MfH264Encoder *try_hardware_mft(const StEncoderConfig &config, ID3D11Device *d3d
         hr = act->ActivateObject(IID_PPV_ARGS(&transform));
         if (SUCCEEDED(hr) && transform) {
             std::string init_error;
-            MfH264Encoder *enc = init_mf_transform(transform, friendly, config, d3d_device, init_error);
+            MfH264Encoder *enc = init_mf_transform(transform, friendly, config, d3d_device, true, init_error);
             if (enc) {
                 created = enc;
                 break;
@@ -1210,7 +1298,7 @@ MfH264Encoder *try_software_mft(const StEncoderConfig &config, std::string &erro
         error = fmt("CoCreateInstance(CLSID_MSH264EncoderMFT) failed: 0x%08x", (unsigned)hr);
         return nullptr;
     }
-    return init_mf_transform(transform, "CMSH264EncoderMFT", config, nullptr, error);
+    return init_mf_transform(transform, "CMSH264EncoderMFT", config, nullptr, false, error);
 }
 
 }  // namespace

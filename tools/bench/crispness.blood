@@ -1,0 +1,227 @@
+namespace bench
+
+/// One display-local exclusion rectangle in AppKit points (bottom-left origin), matching
+/// `CGRect` passed to Swift's `measureMaskedCrispness`.
+@derive(Copy)
+pub struct CrispRect {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+pub struct CrispnessResult {
+    pub mac_width: i64
+    pub mac_height: i64
+    pub tab_width: i64
+    pub tab_height: i64
+    pub mae_percent: f64
+    pub diff_pixel_percent: f64
+    pub max_channel_diff: i64
+    pub diff_pixel_over4_percent: f64
+    pub bad_blocks: i64
+    pub counted_blocks: i64
+    pub mac_path: str
+    pub tab_path: str
+}
+
+/// Per-pixel difference accumulator shared by the full and masked measurements.
+pub struct DiffAccumulator {
+    pub width: i64
+    pub blocks_x: i64
+    pub sum_diff: u64
+    pub diff_px: i64
+    pub diff_px_over4: i64
+    pub max_diff: i64
+    pub counted: i64
+    pub block_max: Vec<i64>
+}
+
+pub fn DiffAccumulator.new(width: i64, height: i64) -> DiffAccumulator {
+    let blocks_x: i64 = (width + 63i64) / 64i64
+    let blocks_y: i64 = (height + 63i64) / 64i64
+    let block_max: Vec<i64> = Vec.filled<i64>((blocks_x * blocks_y).to_u64(), -1i64)
+    DiffAccumulator {
+        width,
+        blocks_x,
+        sum_diff: 0u64,
+        diff_px: 0i64,
+        diff_px_over4: 0i64,
+        max_diff: 0i64,
+        counted: 0i64,
+        block_max,
+    }
+}
+
+pub fn DiffAccumulator.add(mut a: DiffAccumulator, x: i64, y: i64, dr: i64, dg: i64, db: i64) {
+    let m: i64 = std.num.max(dr, std.num.max(dg, db))
+    a.sum_diff += (dr + dg + db).to_u64()
+    if m > 0i64 { a.diff_px += 1i64 }
+    if m > 4i64 { a.diff_px_over4 += 1i64 }
+    if m > a.max_diff { a.max_diff = m }
+    a.counted += 1i64
+    let b: i64 = (y / 64i64) * a.blocks_x + x / 64i64
+    if b >= 0i64 && b < a.block_max.len().to_i64() && m > a.block_max[b.to_u64()] {
+        a.block_max[b.to_u64()] = m
+    }
+}
+
+pub fn DiffAccumulator.result(
+    a: DiffAccumulator,
+    mac_width: i64,
+    mac_height: i64,
+    tab_width: i64,
+    tab_height: i64,
+    mac_path: str,
+    tab_path: str,
+) -> CrispnessResult {
+    let n: f64 = std.num.max(a.counted, 1i64).to_f64()
+    let bad_blocks: i64 = 0i64
+    let counted_blocks: i64 = 0i64
+    for v in a.block_max {
+        if v > 16i64 { bad_blocks += 1i64 }
+        if v >= 0i64 { counted_blocks += 1i64 }
+    }
+    CrispnessResult {
+        mac_width,
+        mac_height,
+        tab_width,
+        tab_height,
+        mae_percent: if a.counted > 0i64 {
+            a.sum_diff.to_f64() / (n * 3.0) / 255.0 * 100.0
+        } else {
+            0.0
+        },
+        diff_pixel_percent: if a.counted > 0i64 { a.diff_px.to_f64() / n * 100.0 } else { 0.0 },
+        max_channel_diff: a.max_diff,
+        diff_pixel_over4_percent: if a.counted > 0i64 {
+            a.diff_px_over4.to_f64() / n * 100.0
+        } else {
+            0.0
+        },
+        bad_blocks,
+        counted_blocks,
+        mac_path: mac_path.clone(),
+        tab_path: tab_path.clone(),
+    }
+}
+
+pub struct PixelImage {
+    pub width: i64
+    pub height: i64
+    pub pixels: Vec<u8>
+}
+
+fn abs_diff(a: u8, b: u8) -> i64 {
+    let x: i64 = a.to_i64() - b.to_i64()
+    if x < 0i64 { -x } else { x }
+}
+
+/// Full-screen comparison of two decoded RGBA/RGBX buffers. Returns `.None` on size mismatch
+/// or empty dimensions, like the Swift throw paths.
+pub fn compare_pixels(
+    mac: PixelImage,
+    tab: PixelImage,
+    mac_path: str,
+    tab_path: str,
+) -> Option<CrispnessResult> {
+    if mac.width != tab.width || mac.height != tab.height || mac.width <= 0i64 || mac.height <= 0i64 {
+        return .None
+    }
+    let w: i64 = mac.width
+    let h: i64 = mac.height
+    if w > 1_000_000i64 || h > 1_000_000i64 { return .None }
+    let need: u64 = w.to_u64() * h.to_u64() * 4u64
+    if mac.pixels.len() < need || tab.pixels.len() < need { return .None }
+    let mp: [u8] = mac.pixels.view_of()
+    let tp: [u8] = tab.pixels.view_of()
+    let acc: DiffAccumulator = DiffAccumulator.new(w, h)
+    let wu: u64 = w.to_u64()
+    for y in 0..h {
+        let i: u64 = y.to_u64() * wu * 4u64
+        for x in 0..w {
+            acc.add(
+                x,
+                y,
+                abs_diff(mp[i], tp[i]),
+                abs_diff(mp[i + 1u64], tp[i + 1u64]),
+                abs_diff(mp[i + 2u64], tp[i + 2u64]),
+            )
+            i += 4u64
+        }
+    }
+    .Some(acc.result(w, h, tab.width, tab.height, mac_path, tab_path))
+}
+
+@derive(Copy)
+struct PixelRectExclusion {
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+}
+
+/// MAE over every pixel outside `exclude_rects` (display-local points, bottom-left origin),
+/// expanding each rectangle by 8 points and clipping it to the image, like the Swift mask.
+pub fn compare_pixels_masked(
+    mac: PixelImage,
+    tab: PixelImage,
+    mac_path: str,
+    tab_path: str,
+    display_width: f64,
+    display_height: f64,
+    exclude_rects: Vec<CrispRect>,
+) -> Option<CrispnessResult> {
+    if mac.width != tab.width || mac.height != tab.height || mac.width <= 0i64 || mac.height <= 0i64 {
+        return .None
+    }
+    if display_width <= 0.0 || display_height <= 0.0 { return .None }
+    let w: i64 = mac.width
+    let h: i64 = mac.height
+    if w > 1_000_000i64 || h > 1_000_000i64 { return .None }
+    let need: u64 = w.to_u64() * h.to_u64() * 4u64
+    if mac.pixels.len() < need || tab.pixels.len() < need { return .None }
+    let sx: f64 = w.to_f64() / display_width
+    let sy: f64 = h.to_f64() / display_height
+    let rects: Vec<PixelRectExclusion> = Vec.with_capacity<PixelRectExclusion>(exclude_rects.len())
+    for r in exclude_rects {
+        let min_x: f64 = r.x - 8.0
+        let max_x: f64 = r.x + r.width + 8.0
+        let min_y: f64 = r.y - 8.0
+        let max_y: f64 = r.y + r.height + 8.0
+        let x0: f64 = std.f64.max(0.0, min_x * sx)
+        let x1: f64 = std.f64.min(w.to_f64(), max_x * sx)
+        let y0: f64 = std.f64.max(0.0, (display_height - max_y) * sy)
+        let y1: f64 = std.f64.min(h.to_f64(), (display_height - min_y) * sy)
+        rects.push(PixelRectExclusion { x0, y0, x1, y1 })
+    }
+    let mp: [u8] = mac.pixels.view_of()
+    let tp: [u8] = tab.pixels.view_of()
+    let acc: DiffAccumulator = DiffAccumulator.new(w, h)
+    let wu: u64 = w.to_u64()
+    for y in 0..h {
+        let yf: f64 = y.to_f64()
+        let i: u64 = y.to_u64() * wu * 4u64
+        for x in 0..w {
+            let xf: f64 = x.to_f64()
+            let skip: bool = for r in rects {
+                if xf >= r.x0 && xf < r.x1 && yf >= r.y0 && yf < r.y1 {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !skip {
+                acc.add(
+                    x,
+                    y,
+                    abs_diff(mp[i], tp[i]),
+                    abs_diff(mp[i + 1u64], tp[i + 1u64]),
+                    abs_diff(mp[i + 2u64], tp[i + 2u64]),
+                )
+            }
+            i += 4u64
+        }
+    }
+    .Some(acc.result(w, h, tab.width, tab.height, mac_path, tab_path))
+}

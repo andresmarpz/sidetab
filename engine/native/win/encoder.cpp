@@ -361,7 +361,6 @@ void process_job(Encoder *encoder, const Job &job) {
         }
         return;
     }
-
     WinFrame *frame = job.frame ? win_frame(job.frame) : nullptr;
     try {
         EncodeRequest request;

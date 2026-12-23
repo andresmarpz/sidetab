@@ -1,0 +1,154 @@
+namespace bench
+
+test "telemetry parsing fills every event and defaults missing fields" {
+    let d: TelemetryData = TelemetryData.new(true)
+    ingest_line(mut d, r#"{"t":"hello","transport":"usb","peer":"Tab","widthPx":2400,"heightPx":1600,"tilesX":2,"tilesY":2,"fps":60,"bitrateMbps":50,"lossless":true,"idleRefresh":false,"displayHz":120}"#)
+    ingest_line(mut d, r#"{"t":"sync","hostSendUs":1000,"tabletUs":100000,"hostRecvUs":1200,"rttUs":200}"#)
+    ingest_line(mut d, r#"{"t":"sent","pts":500000,"scPtsUs":499000,"capUs":500000,"encStartUs":500100,"cutDoneUs":500400,"encDoneUs":501000,"sendStartUs":501000,"sendDoneUs":501200,"bytes":2048,"wireBytes":3000,"dirtyBytes":100,"mask":15,"key":true,"blFrames":0,"blBytes":0,"rep":"","scaleUs":0}"#)
+    ingest_line(mut d, r#"{"t":"pres","pts":500000,"ackRecvUs":510000,"tabPresentUs":505000,"tabRecvFirstUs":503000,"recvSpanUs":2000,"inputWaitUs":500,"decodeUs":9000,"presentHoldUs":10000,"tabDrop":2,"tabInc":1,"inc":true,"key":true,"late":false,"flags":0,"tilesPres":4,"tilesExp":4,"inFlight":2}"#)
+    ingest_line(mut d, r#"{"t":"region","pts":650000,"copies":2,"copyPx":100,"compBytes":200}"#)
+    ingest_line(mut d, r#"{"t":"region","pts":650001,"compBytes":300}"#)
+    ingest_line(mut d, r#"{"t":"still","tsUs":600000,"pts":1,"rects":2,"bytes":2048,"wireBytes":3000,"captureUs":100,"encodeUs":200,"blFrames":0,"blBytes":0}"#)
+    ingest_line(mut d, r#"{"t":"skip","tsUs":610000,"reason":"gov","count":2,"blFrames":0,"blBytes":0,"pendingSets":0}"#)
+    ingest_line(mut d, r#"{"t":"keyframe","tsUs":620000,"pts":500000,"reason":"periodic","bytes":100}"#)
+    ingest_line(mut d, r#"{"t":"ping","tsUs":640000,"rttMs":3.5}"#)
+    ingest_line(mut d, r#"{"t":"cap","ptsUs":499000,"dispUs":498000,"cbUs":498300}"#)
+    ingest_line(mut d, r#"{"t":"curp","sampleUs":100,"tabDrawUs":200}"#)
+    ingest_line(mut d, r#"{"t":"drop","tsUs":630000,"pts":500000,"reason":"late"}"#)
+    ingest_line(mut d, r#"{"t":"switch","tsUs":660000,"from":"n","to":"s0","reason":"onset"}"#)
+    ingest_line(mut d, r#"not json"#)
+    ingest_line(mut d, r#"[1,2]"#)
+    ingest_line(mut d, r#"{"t":5}"#)
+    ingest_line(mut d, r#"{"t":"bogus"} trailing"#)
+
+    assert d.hello is .Some(_)
+    let h = d.hello ?? TelemetryHello {
+        transport: "", peer: "", width_px: 0, height_px: 0, tiles_x: 0, tiles_y: 0, fps: 0,
+        bitrate_mbps: 0.0, lossless: false, idle_refresh: true, display_hz: 0,
+    }
+    assert h.transport == "usb" && h.peer == "Tab"
+    assert h.width_px == 2400 && h.height_px == 1600 && h.display_hz == 120
+    assert d.syncs.len() == 1u64 && d.syncs[0].rtt_us == 200u64
+    assert d.sents.len() == 1u64
+    assert d.sents[0].rep == "n"
+    assert d.sents[0].key && d.sents[0].bytes == 2048i64
+    assert d.presents.len() == 1u64 && d.presents[0].inc
+    assert d.regions.len() == 2u64
+    assert d.regions[0].detected && !d.regions[1].detected
+    assert d.stills.len() == 1u64 && d.skips.len() == 1u64 && d.keyframes.len() == 1u64
+    assert d.pings.len() == 1u64 && d.caps.len() == 1u64 && d.cursor_draws.len() == 1u64
+    assert d.drops.len() == 1u64 && d.switches.len() == 1u64
+    assert d.raw_lines.len() == 18u64
+    assert d.raw_trace_text().starts_with("{\"t\":\"hello\"")
+
+    // reset keeps hello, syncs, regions and raw lines; clears the window events.
+    d.reset_window_data()
+    assert d.sents.len() == 0u64 && d.presents.len() == 0u64 && d.stills.len() == 0u64
+    assert d.caps.len() == 0u64 && d.cursor_draws.len() == 0u64 && d.switches.len() == 0u64
+    assert d.syncs.len() == 1u64 && d.regions.len() == 2u64 && d.raw_lines.len() == 18u64
+    assert d.hello is .Some(_)
+}
+
+test "DistStats matches Swift percentiles and spread" {
+    let v: Vec<f64> = [0.0, 9.0, 1.0, 5.0]
+    let s: DistStats = DistStats.from_values(mut v)
+    assert s.count == 4i64
+    assert s.min == 0.0 && s.max == 9.0
+    assert s.p50 == 5.0 && s.p95 == 9.0 && s.p99 == 9.0
+    assert s.mean == 3.75
+    assert std.f64.abs(s.stddev - std.f64.sqrt(12.6875)) < 1e-12
+    let empty: Vec<f64> = []
+    let z: DistStats = DistStats.from_values(mut empty)
+    assert z.count == 0i64 && z.p50 == 0.0 && z.max == 0.0 && z.stddev == 0.0
+    let neg: Vec<f64> = [-5.0, -1.0]
+    let n: DistStats = DistStats.from_values(mut neg)
+    assert n.min == -5.0 && n.p50 == -1.0 && n.max == -1.0 && n.mean == -3.0
+}
+
+test "summary report matches the old Swift report line for line" {
+    let d: TelemetryData = TelemetryData.new(false)
+    let trace: [str; 12] = [
+        r#"{"t":"hello","transport":"usb","peer":"Tab","widthPx":2400,"heightPx":1600,"tilesX":2,"tilesY":2,"fps":60,"bitrateMbps":50,"lossless":true,"idleRefresh":false,"displayHz":120}"#,
+        r#"{"t":"sync","hostSendUs":1000,"tabletUs":100000,"hostRecvUs":1200,"rttUs":200}"#,
+        r#"{"t":"sent","pts":500000,"scPtsUs":499000,"capUs":500000,"encStartUs":500100,"cutDoneUs":500400,"encDoneUs":501000,"sendStartUs":501000,"sendDoneUs":501200,"bytes":2048,"wireBytes":3000,"dirtyBytes":100,"mask":15,"key":true,"blFrames":0,"blBytes":0,"rep":"n","scaleUs":0}"#,
+        r#"{"t":"cap","ptsUs":499000,"dispUs":498000,"cbUs":498300}"#,
+        r#"{"t":"pres","pts":500000,"ackRecvUs":510000,"tabPresentUs":505000,"tabRecvFirstUs":503000,"recvSpanUs":2000,"inputWaitUs":500,"decodeUs":9000,"presentHoldUs":10000,"tabDrop":2,"tabInc":1,"inc":true,"key":true,"late":false,"flags":0,"tilesPres":4,"tilesExp":4,"inFlight":2}"#,
+        r#"{"t":"still","tsUs":600000,"pts":1,"rects":2,"bytes":2048,"wireBytes":3000,"captureUs":100,"encodeUs":200,"blFrames":0,"blBytes":0}"#,
+        r#"{"t":"skip","tsUs":610000,"reason":"gov","count":2,"blFrames":0,"blBytes":0,"pendingSets":0}"#,
+        r#"{"t":"keyframe","tsUs":620000,"pts":500000,"reason":"periodic","bytes":100}"#,
+        r#"{"t":"drop","tsUs":630000,"pts":500000,"reason":"late"}"#,
+        r#"{"t":"ping","tsUs":640000,"rttMs":3.5}"#,
+        r#"{"t":"region","pts":650000,"copies":2,"copyPx":100,"compBytes":200}"#,
+        r#"{"t":"switch","tsUs":660000,"from":"n","to":"s0","reason":"onset"}"#,
+    ]
+    for line in trace { ingest_line(mut d, line) }
+    let sf: [Row; 1] = [Row { desired_ns: 500_000_000i64, actual_ns: 507_000_000i64 }]
+    let onsets: [u64; 1] = [460_000u64]
+    let stops: [u64; 1] = [650_000u64]
+    let inputs: [u64; 1] = [470_000u64]
+    let summary: BenchSummary = summarize(d, 450_000u64, 700_000u64, 1.0, sf, onsets, stops, inputs)
+    let report: str = summary.format_report("drag", 1.0)
+    let expected: Vec<str> = []
+    expected.push("=== Sidetab Benchmark: drag (1.0s) ===")
+    expected.push("Stream: USB (Tab) | 2400x1600 2x2 @ 60fps | 50 Mbps | lossless=true idleRefresh=false")
+    expected.push("ClockSync: 1 samples | minRTT=0.20 ms | offset=98.90 ms")
+    expected.push("Captures: 1 (1.0 fps) | sent 1 captures (1.0 fps) | presented 1 captures (1.0 fps)")
+    expected.push("Throughput: sent=1 (1.0 fps, 0.0 Mbps) | presented=1 messages, 1 captures (1.0 fps) | unpresented=0")
+    expected.push("E2E (clock-mapped): p50=-93.9  p95=-93.9  p99=-93.9  max= -93.9 ms  | >50ms:0  >80ms:0  >100ms:0  >150ms:0")
+    expected.push("E2E (ack - rtt/2) : p50=  9.9  p95=  9.9  p99=  9.9  max=   9.9 ms")
+    expected.push("Glass (disp->scan): p50=-89.9  p95=-89.9  p99=-89.9  max= -89.9 ms  (n=1, display time -> present fence)")
+    expected.push("Present interval  : p50=  0.0  p95=  0.0  p99=  0.0  max=   0.0 ms  stddev=0.0 ms")
+    expected.push("Stage breakdown (ms):        p50     p95     p99     max")
+    expected.push("  display -> capCb           0.30    0.30    0.30    0.30")
+    expected.push("  scPts -> capCb             1.00    1.00    1.00    1.00")
+    expected.push("  cap -> encStart            0.10    0.10    0.10    0.10")
+    expected.push("  tile cut                   0.30    0.30    0.30    0.30")
+    expected.push("  VideoToolbox encode        0.60    0.60    0.60    0.60")
+    expected.push("  enc -> socket write        0.20    0.20    0.20    0.20")
+    expected.push("  wire transit (one-way)   -96.90  -96.90  -96.90  -96.90")
+    expected.push("  tile recv span             2.00    2.00    2.00    2.00")
+    expected.push("  decoder input wait         0.50    0.50    0.50    0.50")
+    expected.push("  MediaCodec decode          9.00    9.00    9.00    9.00")
+    expected.push("  TilePresenter hold        10.00   10.00   10.00   10.00")
+    expected.push("  release -> scan-out (SF)   2.00    2.00    2.00    2.00")
+    expected.push("Frame size: p50=2 KB p95=2 KB max=2 KB | Backlog: p95=0 fr/0 KB max=0 fr/0 KB | Dec inFlight: p95=2 max=2")
+    expected.push("RTT: min=0.2 p50=3.5 p95=3.5 max=3.5 ms")
+    expected.push("Skips: 2 (gov=2) | Drops: host=1 tabDelta=0 late=0")
+    expected.push("Incomplete sets: inWindow=1 tabDelta=0 | Keyframes: 1 (periodic=1)")
+    expected.push("Stills during motion: 1 batches, 2 rects, 2.0 KB (0.00 MB wire)")
+    expected.push("REGIONs: 1 messages (1 with copies, 2.0 copies/s, 2 copies) | copyPx p50=100 | compBytes p50=200 p95=200")
+    expected.push("reps: n=100%")
+    expected.push("Switches: 1 | reasons: onset=1 | transitions: n->s0=1")
+    expected.push("Input glass (event->scan): p50=-61.9 p95=-61.9 p99=-61.9 max= -61.9 ms (n=1)")
+    assert report == std.text.join(expected, "\n")
+}
+
+test "cursor report renders both modes and no-data" {
+    let d: TelemetryData = TelemetryData.new(false)
+    ingest_line(mut d, r#"{"t":"sync","hostSendUs":1000,"tabletUs":50000,"hostRecvUs":1200,"rttUs":200}"#)
+    let events: [u64; 1] = [10000u64]
+    let no_events: [u64; 0] = []
+    let none = cursor_report(d, no_events, [], [])
+    assert none == "Cursor latency: no data"
+
+    ingest_line(mut d, r#"{"t":"curp","sampleUs":11000,"tabDrawUs":20000}"#)
+    let wsf: [Row; 2] = [
+        Row { desired_ns: 15_000_000i64, actual_ns: 16_000_000i64 },
+        Row { desired_ns: 20_000_000i64, actual_ns: 21_000_000i64 },
+    ]
+    let draws = cursor_report(d, events, [], wsf)
+    assert draws.contains("mode: client-side cursor (1 draws reported)")
+    assert draws.contains("move -> tablet draw   p50=-38.9 p95=-38.9 p99=-38.9 max=-38.9 ms (n=1)")
+    assert draws.contains("move -> scan-out (SF) p50=-37.9 p95=-37.9 p99=-37.9 max=-37.9 ms (n=1)")
+
+    // Video mode uses presented frames and its own SF row window.
+    let v: TelemetryData = TelemetryData.new(false)
+    ingest_line(mut v, r#"{"t":"sync","hostSendUs":1000,"tabletUs":50000,"hostRecvUs":1200,"rttUs":200}"#)
+    ingest_line(mut v, r#"{"t":"pres","pts":7,"tabPresentUs":30000,"late":false,"flags":0}"#)
+    ingest_line(mut v, r#"{"t":"cap","ptsUs":7,"dispUs":20000,"cbUs":20001}"#)
+    let vsf: [Row; 1] = [Row { desired_ns: 29_000_000i64, actual_ns: 31_000_000i64 }]
+    let video = cursor_report(v, events, vsf, [])
+    assert video.contains("mode: cursor in the video")
+    assert video.contains("move -> tablet present p50=-28.9 p95=-28.9 p99=-28.9 max=-28.9 ms (n=1)")
+    assert video.contains("move -> scan-out (SF)  p50=-27.9 p95=-27.9 p99=-27.9 max=-27.9 ms (n=1)")
+}

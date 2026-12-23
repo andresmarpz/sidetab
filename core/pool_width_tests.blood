@@ -1,0 +1,7 @@
+namespace sidetab.pool_width_tests
+
+test "the task pool has room for every blocking loop on a PC with few cores" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert std.tasks.Tasks.width() >= 64u64
+    }
+}

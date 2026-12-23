@@ -1,26 +1,1030 @@
+/// The host engine executable: options, data directory, OS bindings for the engine loop, and the
+/// runtime that turns engine actions into client, server, session and telemetry work.
 namespace engine;
 
-fn add_up(mail: Mailbox<u64>) -> u64 needs { Os } {
-    let sum = 0u64
-    while sum < 6 {
-        if mail.wait(1_000_000) is .Some(_) {
-            while mail.take() is .Some(n) { sum = sum + n }
-        }
-    }
-    sum
+priv fn store_error_text(e: StoreError) -> str {
+    "$e"
 }
 
-fn main() {
-    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
-        let mail: Mailbox<u64> = Mailbox.new()
-        let sender = mail.sender()
-        scope {
-            let reader = fork { add_up(mail) }
-            for n in 1..4u64 { let _ = sender.send(n) }
-            let total = std.tasks.Task.join_ok(move reader)
-            std.sys.Stdio.eprintln("mailbox $total")
-        }
-        sender.close()
-        mail.close()
+/// The real engine host: platform crypto, permissions, interfaces and the data store.
+priv layer EngineHostLive: EngineHost needs { Os, std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    fn random_bytes(count: u64) -> Option<Vec<u8>> {
+        if count > 65536u64 { return .None }
+        let out: Vec<u8> = Vec.with_capacity<u8>(count)
+        for _ in 0..count { out.push_byte(0u8) }
+        let slice: [u8] = out.slice_mut(0u64, count)
+        if Os.random(mut slice) == 0 { return .None }
+        return .Some(out)
     }
+
+    fn p256_generate() -> Option<KeyPair> {
+        let private_key: [u8; 32] = [0u8; 32]
+        let public_key: [u8; 65] = [0u8; 65]
+        if Os.p256_generate(mut private_key, mut public_key) == 0 { return .None }
+        if public_key[0] != 4u8 { return .None }
+        return .Some(KeyPair { private_key, public_key })
+    }
+
+    fn p256_shared(private_key: [u8; 32], peer_public: [u8; 65]) -> Option<[u8; 32]> {
+        let secret: [u8; 32] = [0u8; 32]
+        if Os.p256_shared(private_key, peer_public, mut secret) == 0 { return .None }
+        return .Some(secret)
+    }
+
+    fn permissions() -> u32 {
+        Os.permissions(0u32)
+    }
+
+    fn request_permissions() -> u32 {
+        Os.permissions(1u32)
+    }
+
+    fn network_addresses(include_loopback: bool) -> Vec<str> {
+        let entries: Vec<(str, str, bool)> = Vec.new<(str, str, bool)>()
+        let text: str = interfaces_text()
+        for line in std.text.split(text, "\n") {
+            let trimmed: str = std.text.trim(line)
+            if trimmed.is_empty() { continue }
+            let last_sep: u64 = trimmed.rfind(" ") ?? trimmed.len()
+            if last_sep >= trimmed.len() { continue }
+            let flag: view str = trimmed[(last_sep + 1u64)..trimmed.len()]
+            let head: view str = trimmed[0..last_sep]
+            let mid_sep: u64 = head.rfind(" ") ?? head.len()
+            if mid_sep >= head.len() { continue }
+            let iface: view str = head[0..mid_sep]
+            let address: view str = head[(mid_sep + 1u64)..head.len()]
+            entries.push((iface.to_owned(), address.to_owned(), flag == "1"))
+        }
+        sidetab.pairing.select_addresses(entries, include_loopback, if std.os.windows() { sidetab.pairing.InterfaceRule.Windows } else { sidetab.pairing.InterfaceRule.Mac })
+    }
+
+    fn persist_trusted(data_dir: str, store: sidetab.trust_store.TrustStore) -> Option<str> {
+        try {
+            save_trust(data_dir, store)?;
+            .None
+        } catch {
+            e => .Some(store_error_text(e)),
+        }
+    }
+
+    fn persist_host_name(data_dir: str, name: str) -> Option<str> {
+        try {
+            save_host_name(data_dir, name)?;
+            .None
+        } catch {
+            e => .Some(store_error_text(e)),
+        }
+    }
+
+    fn unix_seconds() -> u64 {
+        unix_secs()
+    }
+
+    fn unix_millis() -> u64 {
+        let ms: i64 = wall_ms()
+        if ms <= 0i64 { 0u64 } else { ms.to_u64() }
+    }
+
+    fn cursor_position() -> Option<(f64, f64)> {
+        let x: f64 = 0.0f64
+        let y: f64 = 0.0f64
+        if Os.cursor_position(mut x, mut y) == 0 { return .None }
+        return .Some((x, y))
+    }
+
+    fn detach_stale() -> bool {
+        Os.display_detach_stale() == 1
+    }
+
+    fn driver_status(fake_source: bool) -> HostDriverStatus {
+        if fake_source {
+            return HostDriverStatus { installed: true, detail: "fake-source virtual display active" }
+        }
+        if !std.os.windows() {
+            return HostDriverStatus { installed: true, detail: "macOS virtual display" }
+        }
+        let detail: [u8; 512] = [0u8; 512]
+        let len: u64 = 0u64
+        let installed: bool = Os.display_driver(mut detail, mut len) != 0
+        let used: u64 = if len > 512u64 { 512u64 } else { len }
+        let text: str = std.text.from_utf8_lossy(detail[0..used])
+        HostDriverStatus { installed, detail: text }
+    }
+}
+
+priv fn interfaces_text() -> str needs { Os } {
+    let cap: u64 = 65536u64
+    let buffer: Vec<u8> = Vec.with_capacity<u8>(cap)
+    for _ in 0..cap { buffer.push_byte(0u8) }
+    let slice: [u8] = buffer.slice_mut(0u64, cap)
+    let written: u64 = Os.interfaces(mut slice)
+    let used: u64 = if written > cap { cap } else { written }
+    std.text.from_utf8_lossy(buffer.view_of()[0..used])
+}
+
+priv fn platform_host_name() -> str needs { Os } {
+    let cap: u64 = 512u64
+    let buffer: Vec<u8> = Vec.with_capacity<u8>(cap)
+    for _ in 0..cap { buffer.push_byte(0u8) }
+    let slice: [u8] = buffer.slice_mut(0u64, cap)
+    let written: u64 = Os.host_name(mut slice)
+    let used: u64 = if written > cap { cap } else { written }
+    let text: str = std.text.from_utf8_lossy(buffer.view_of()[0..used])
+    let trimmed: str = std.text.trim(text)
+    if trimmed.is_empty() { "sidetab-host" } else { trimmed }
+}
+
+priv fn expand_tilde(raw: str) -> str needs { std.sys.Env } {
+    let target: view str = std.text.trim(raw)
+    if target == "~" {
+        match std.sys.home_dir_for(std.path.PathFlavor.Posix) {
+            .Some(home) => return home,
+            .None => return target.to_owned(),
+        }
+    }
+    if target.starts_with("~/") {
+        match std.sys.home_dir_for(std.path.PathFlavor.Posix) {
+            .Some(home) => {
+                let tail: str = target[2u64..target.len()].clone()
+                return std.path.join_in(std.path.PathFlavor.Posix, home, tail)
+            },
+            .None => return target.to_owned(),
+        }
+    }
+    target.to_owned()
+}
+
+priv fn emit_startup_error(control_stdio: bool, message: str) needs { std.sys.Stdio, Os } {
+    let out: EventOut = EventOut.new(control_stdio)
+    out.emit(sidetab.control.Event.error(message))
+    EventOut.release(move out)
+    log(message)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks, TelemetryChmod, EngineHostLive } {
+        let argv: Vec<str> = Vec.new<str>()
+        argv.push("sidetab-engine")
+        let raw_args: Vec<str> = std.os.args()
+        for arg in move raw_args {
+            argv.push(arg)
+        }
+        let link_budget: bool = match std.sys.Env.var("SIDETAB_LINK_BUDGET") {
+            .Some(value) => value != "0",
+            .None => true,
+        }
+        let options: sidetab.settings.Options = try {
+            sidetab.settings.parse_options(argv.view_of(), link_budget)?
+        } catch {
+            sidetab.settings.OptionsError.QrTtlRange => {
+                std.sys.Stdio.eprintln("--qr-ttl-seconds must be between 1 and 600")
+                return 2u8
+            },
+        }
+        if options.help {
+            let text: str = sidetab.settings.help_text()
+            let bytes: Vec<u8> = std.bytes.of_str(text)
+            try {
+                std.sys.Stdio.write_out(bytes.view_of())?
+            } catch {
+                std.sys.IoError { .. } => {}
+            }
+            return 0u8
+        }
+        if options.remove_gpu_profile {
+            Os.remove_gpu_profile()
+            return 0u8
+        }
+        if options.watchdog is .Some(watchdog) {
+            let raw: str = "${watchdog.parent_pid.to_u64()} ${watchdog.adapter_luid_low.to_u64()} ${watchdog.adapter_luid_high.to_i64()} ${watchdog.target_id.to_u64()} ${watchdog.disarm_event}"
+            let bytes: Vec<u8> = std.bytes.of_str(raw)
+            Os.display_watchdog(bytes.view_of())
+            return 0u8
+        }
+        let data_dir: str = resolve_data_dir(options)
+        if data_dir.is_empty() {
+            emit_startup_error(options.control_stdio, "--data-dir is required with --control-stdio")
+            return 1u8
+        }
+        let host_store: HostStore = try {
+            open_host_store(data_dir)?
+        } catch {
+            error => {
+                let message: str = "could not initialize data dir ${data_dir}: ${store_error_text(error)}"
+                emit_startup_error(options.control_stdio, message)
+                return 1u8
+            },
+        }
+        let host_name: str = resolve_host_name(options, host_store)
+        let record_dir: str = default_record_dir()
+        let exit_code: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(u64.MAX)
+        let tasks = scope {
+            let loop_task = fork {
+                provide { std.sys.Env.Snapshot } {
+                    engine_entry(options, host_store, data_dir, host_name, record_dir, exit_code.share())
+                }
+            }
+            Os.main_run()
+            // The engine loop sets the exit code before asking the main loop to quit.
+            let raw: u64 = std.sync.Shared.with(exit_code, |a: std.sync.Atomic<u64>| -> u64 {
+                std.sync.Atomic.load(a, std.sync.Ordering.Acquire)
+            })
+            let code: u8 = if raw == u64.MAX { 1u8 } else { raw.to_u8() }
+            let _task_code: u8 = std.tasks.Task.join_ok(move loop_task)
+            std.sync.Shared.release_atomic<u64>(move exit_code)
+            std.sys.Process.exit(code)
+            0u8
+        }
+        tasks
+    }
+}
+
+priv fn resolve_data_dir(options: sidetab.settings.Options) -> str needs { std.sys.Env } {
+    match options.data_dir {
+        .Some(raw) => {
+            if !std.text.trim(raw).is_empty() { return expand_tilde(raw) }
+        },
+        .None => {},
+    }
+    if options.control_stdio { return "" }
+    default_data_dir()
+}
+
+priv fn resolve_host_name(options: sidetab.settings.Options, host_store: HostStore) -> str needs { std.sys.Fs, Os } {
+    let name: str = match options.host_name {
+        .Some(value) => value.clone(),
+        .None => platform_host_name(),
+    }
+    match load_host_name(host_store.dir) {
+        .Some(saved) => saved,
+        .None => name,
+    }
+}
+
+priv struct LinkEntry {
+    id: u64
+    link: ClientLink
+}
+
+priv struct SessionEntry {
+    id: u64
+    sender: Sender<SessionMail>
+}
+
+priv struct SessionStartup {
+    config: SessionConfig
+    link: ClientLink
+    mail: Mailbox<SessionMail>
+}
+
+priv enum ControlState {
+    Off
+    On { mail: Mailbox<ControlInput> }
+}
+
+priv enum TelemetryState {
+    Off
+    On {
+        handle: TelemetryHandle
+        mail: Mailbox<TelemetryNotice>
+        channel: std.sync.Channel<TelemetryWorker>
+    }
+}
+
+priv fn rt_server_entry(
+    config: ServerConfig,
+    to_engine: Sender<EngineMail>,
+    stop: std.sync.Atomic<bool>,
+) needs { Os, std.tasks.Tasks, std.sys.Clock } {
+    run_server(config, to_engine.share(), stop)
+}
+
+priv fn rt_control_reader_entry(state: ControlState) needs { std.sys.Stdio, Os } {
+    match state {
+        .On { mail } => {
+            let sender = Mailbox.sender(mail)
+            stdin_reader(move sender)
+        },
+        .Off => {}
+    }
+}
+
+priv fn rt_control_forward(
+    state: ControlState,
+    to_engine: Sender<EngineMail>,
+    stop: std.sync.Atomic<bool>,
+) needs { Os } {
+    match state {
+        .On { mail } => {
+            let finished: bool = false
+            while !finished && !stop.load(std.sync.Ordering.Acquire) {
+                match Mailbox.wait(mail, 20_000i64) {
+                    .Some(_) => {
+                        loop {
+                            match Mailbox.take(mail) {
+                                .Some(input) => {
+                                    match input {
+                                        .Command { command } => {
+                                            let _ = send_engine(to_engine, EngineMail.Command { command })
+                                        },
+                                        .Eof => {
+                                            let _ = send_engine(to_engine, EngineMail.ControlClosed)
+                                            finished = true
+                                            break
+                                        },
+                                    }
+                                },
+                                .None => break,
+                            }
+                        }
+                    },
+                    .None => {}
+                }
+            }
+        },
+        .Off => {}
+    }
+}
+
+priv fn rt_telemetry_entry(state: TelemetryState) needs {
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.os.Libc,
+    Os,
+    TelemetryChmod,
+} {
+    match state {
+        .On { channel, .. } => {
+            let got: Option<TelemetryWorker> = try {
+                .Some(channel.recv()?)
+            } catch {
+                std.sync.ChannelClosed { .. } => .None
+            }
+            match move got {
+                .Some(worker) => TelemetryWorker.serve(move worker),
+                .None => {}
+            }
+        },
+        .Off => {}
+    }
+}
+
+priv fn rt_telemetry_forward(
+    state: TelemetryState,
+    to_engine: Sender<EngineMail>,
+    stop: std.sync.Atomic<bool>,
+) needs { Os } {
+    match state {
+        .On { mail, .. } => {
+            let finished: bool = false
+            while !finished && !stop.load(std.sync.Ordering.Acquire) {
+                match Mailbox.wait(mail, 20_000i64) {
+                    .Some(_) => {
+                        loop {
+                            match Mailbox.take(mail) {
+                                .Some(notice) => {
+                                    match notice {
+                                        .Command { text } => {
+                                            let _ = send_engine(to_engine, EngineMail.TelemetryCommand { text })
+                                        },
+                                        .Active { active } => {
+                                            let _ = send_engine(to_engine, EngineMail.TelemetryActive { active })
+                                        },
+                                    }
+                                },
+                                .None => break,
+                            }
+                        }
+                    },
+                    .None => {}
+                }
+            }
+        },
+        .Off => {}
+    }
+}
+
+priv fn rt_telemetry_line(state: TelemetryState, line: str) {
+    match state {
+        .On { handle, .. } => { let _ = TelemetryHandle.emit_line(handle, line) },
+        .Off => {}
+    }
+}
+
+priv fn rt_telemetry_mark(state: TelemetryState, text: str) needs { Os, std.sys.Clock } {
+    match state {
+        .On { handle, .. } => { let _ = TelemetryHandle.emit_mark(handle, text) },
+        .Off => {}
+    }
+}
+
+priv fn rt_telemetry_share(state: TelemetryState) -> Option<TelemetryHandle> {
+    match state {
+        .On { handle, .. } => .Some(TelemetryHandle.share(handle)),
+        .Off => .None,
+    }
+}
+
+priv fn rt_telemetry_stop(state: TelemetryState) {
+    match state {
+        .On { handle, .. } => TelemetryHandle.stop(handle),
+        .Off => {}
+    }
+}
+
+priv fn rt_telemetry_release(move state: TelemetryState) needs { std.sys.Poll, Os } {
+    match move state {
+        .On { handle, mail, channel } => {
+            TelemetryHandle.release(move handle)
+            Mailbox.close(move mail)
+            std.sync.Channel.close_drain(move channel, |move item: TelemetryWorker| -> () {
+                rt_telemetry_worker_drop(move item)
+            })
+        },
+        .Off => {}
+    }
+}
+
+priv fn rt_telemetry_worker_drop(move worker: TelemetryWorker) needs { std.sys.Poll } {
+    TelemetryWorker.close(move worker)
+}
+
+priv fn rt_control_release(move state: ControlState) needs { Os } {
+    match move state {
+        .On { mail } => Mailbox.close(move mail),
+        .Off => {}
+    }
+}
+
+priv fn rt_open_telemetry(data_dir: str, record_dir: str) -> TelemetryState needs { std.sys.Poll, Os } {
+    let notice_box: Mailbox<TelemetryNotice> = Mailbox.new()
+    let notice_sender: Sender<TelemetryNotice> = notice_box.sender()
+    let opened: Result<(TelemetryHandle, TelemetryWorker), std.sys.IoError> = try {
+        .Ok(open_in(data_dir, record_dir, move notice_sender)?)
+    } catch {
+        error => .Err(error),
+    }
+    match opened {
+        .Ok(pair) => {
+            let (handle, worker) = pair
+            let channel: std.sync.Channel<TelemetryWorker> = std.sync.Channel.unbounded<TelemetryWorker>()
+            let sent: Result<(), std.sync.SendError<TelemetryWorker>> = channel.try_send(move worker)
+            match sent {
+                .Ok(_) => {
+                    return TelemetryState.On { handle, mail: notice_box, channel }
+                },
+                .Err(.Closed { item }) => {
+                    rt_telemetry_worker_drop(move item)
+                    TelemetryHandle.release(move handle)
+                    Mailbox.close(move notice_box)
+                    std.sync.Channel.close_drain(move channel, |move item: TelemetryWorker| -> () {
+                        rt_telemetry_worker_drop(move item)
+                    })
+                },
+                .Err(.Full { item }) => {
+                    rt_telemetry_worker_drop(move item)
+                    TelemetryHandle.release(move handle)
+                    Mailbox.close(move notice_box)
+                    std.sync.Channel.close_drain(move channel, |move item: TelemetryWorker| -> () {
+                        rt_telemetry_worker_drop(move item)
+                    })
+                },
+            }
+        },
+        .Err(error) => {
+            Mailbox.close(move notice_box)
+            let line: str = "[telemetry] could not open hub: ${error}"
+            log(line)
+        },
+    }
+    TelemetryState.Off
+}
+
+priv fn rt_session_supervisor(
+    start: std.sync.Channel<SessionStartup>,
+    to_engine: Sender<EngineMail>,
+) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
+    let running: bool = true
+    while running {
+        let next: Option<SessionStartup> = try {
+            .Some(start.recv()?)
+        } catch {
+            std.sync.ChannelClosed { .. } => .None
+        }
+        match move next {
+            .Some(startup) => {
+                let SessionStartup { config, link, mail } = move startup
+                run_session(move config, move link, move mail, to_engine.share())
+            },
+            .None => break,
+        }
+    }
+}
+
+priv fn rt_drop_session_startup(move startup: SessionStartup) needs { Os } {
+    let SessionStartup { config, link, mail } = move startup
+    let SessionConfig {
+        id: _
+        hello: _
+        settings: _
+        host_name: _
+        serial: _
+        region_copy_allowed: _
+        link_budget_enabled: _
+        software_encoder: _
+        fake_source: _
+        telemetry
+    } = move config
+    match move telemetry {
+        .Some(handle) => TelemetryHandle.release(move handle),
+        .None => {}
+    }
+    ClientLink.release(move link)
+    Mailbox.close(move mail)
+}
+
+priv fn rt_link_index(links: Vec<LinkEntry>, client: u64) -> Option<u64> {
+    for i in 0..links.len_linear() {
+        if links.view_linear()[i].id == client { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rt_session_index(entries: Vec<SessionEntry>, id: u64) -> Option<u64> {
+    for i in 0..entries.len_linear() {
+        if entries.view_linear()[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rt_remove_link(mut links: Vec<LinkEntry>, client: u64) {
+    let .Some(i) = rt_link_index(links, client) else { return }
+    let removed: Option<LinkEntry> = links.try_remove(i)
+    let .Some(entry) = move removed else { return }
+    let LinkEntry { id: _, link } = move entry
+    ClientLink.release(move link)
+}
+
+priv fn rt_remove_session(mut entries: Vec<SessionEntry>, id: u64) {
+    let .Some(i) = rt_session_index(entries, id) else { return }
+    let removed: Option<SessionEntry> = entries.try_remove(i)
+    let .Some(entry) = move removed else { return }
+    let SessionEntry { id: _, sender } = move entry
+    Sender.close(move sender)
+}
+
+priv fn rt_front_app(handle: u64, mut engine: Engine, now_us: i64) needs { Os } {
+    if handle == 0u64 { return }
+    let len: u64 = Os.bytes_len(handle)
+    let data: Vec<u8> = Vec.zeroed_u8(len)
+    if len > 0u64 {
+        let view: [u8] = data.slice_mut(0u64, len)
+        let _ = Os.bytes_read(handle, mut view)
+    }
+    Os.bytes_free(handle)
+    let text: str = std.text.from_utf8_lossy(data.view_of())
+    let cut: u64 = text.find("\n") ?? text.len()
+    let name: str = text[0..cut].clone()
+    let bundle: str = if cut < text.len() { text[(cut + 1u64)..text.len()].clone() } else { "" }
+    engine.handle_front_app(name, bundle, now_us)
+}
+
+/// The first encoder of a process takes about 300 ms on macOS while the system starts its encoder
+/// service, later ones 1 ms. Paying that at startup keeps it out of the first tablet's connection.
+priv fn warm_encoder_service(queue: u64, software_encoder: bool) needs { Os } {
+    if std.os.windows() { return }
+    let config = EncoderConfig {
+        id: 0u32
+        width: 64u32
+        height: 64u32
+        fps: 30u32
+        crop: PixelRect { x: 0u32, y: 0u32, width: 0u32, height: 0u32 }
+        bitrate: 1_000_000u32
+        high_bitrate: 4_000_000u32
+        max_qp: 0u32
+        software: if software_encoder { 1u32 } else { 0u32 }
+    }
+    let handle: u64 = Os.encoder_new(queue, config)
+    if handle != 0u64 {
+        Os.encoder_free(handle)
+    }
+}
+
+priv fn rt_input_action(action: InputAction) needs { Os } {
+    match action {
+        .Mouse { action: mouse_action, x, y } => {
+            let _ = Os.input_mouse(mouse_action, x, y)
+        },
+        .ReleasePointer { at } => {
+            let x: f64 = 0.0f64
+            let y: f64 = 0.0f64
+            match at {
+                .Some(point) => {
+                    x = point.0
+                    y = point.1
+                },
+                .None => {
+                    let _ = Os.cursor_position(mut x, mut y)
+                },
+            }
+            let _ = Os.input_mouse(MOUSE_LEFT_UP, x, y)
+        },
+        .Scroll { dx, dy, at_point, x, y } => {
+            let _ = Os.input_scroll(dx, dy, if at_point { 1u32 } else { 0u32 }, x, y)
+        },
+    }
+}
+
+priv fn engine_entry(
+    options: sidetab.settings.Options,
+    host_store: HostStore,
+    data_dir: str,
+    host_name: str,
+    record_dir: str,
+    move exit_handle: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> u8 needs {
+    std.os.Libc,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Env,
+    std.sys.Poll,
+    std.sys.Process,
+    std.tasks.Tasks,
+    Os,
+    EngineHost,
+    TelemetryChmod,
+} {
+    let now_start: i64 = Os.now_us().to_i64()
+    let engine: Engine = Engine.new(
+        options,
+        data_dir,
+        host_name,
+        host_store.identity,
+        host_store.trusted,
+        now_start,
+    )
+    engine.start(now_start)
+
+    let mailbox: Mailbox<EngineMail> = Mailbox.new()
+    let to_engine: Sender<EngineMail> = mailbox.sender()
+    Os.watch_system(mailbox.queue)
+    let server_config: ServerConfig = ServerConfig.new(
+        engine.identity.id,
+        engine.host_name,
+        options.port,
+        !options.no_bonjour,
+        options.treat_loopback_as_wifi,
+    )
+    let server_stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let telemetry_stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let control_stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let control_state: ControlState = if options.control_stdio {
+        ControlState.On { mail: Mailbox.new() }
+    } else {
+        ControlState.Off
+    }
+    let telemetry_state: TelemetryState = rt_open_telemetry(data_dir, record_dir)
+    let session_start: std.sync.Channel<SessionStartup> = std.sync.Channel.unbounded<SessionStartup>()
+
+    scope {
+        let out: EventOut = EventOut.new(options.control_stdio)
+        let session_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            rt_session_supervisor(session_start, to_engine)
+        }
+        let warm_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            warm_encoder_service(mailbox.queue, options.software_encoder)
+        }
+        let control_reader_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            rt_control_reader_entry(control_state)
+        }
+        let control_forward_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            rt_control_forward(control_state, to_engine, control_stop)
+        }
+        let server_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            rt_server_entry(server_config, to_engine, server_stop)
+        }
+        let telemetry_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            rt_telemetry_entry(telemetry_state)
+        }
+        let telemetry_forward_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            rt_telemetry_forward(telemetry_state, to_engine, telemetry_stop)
+        }
+
+        let links: Vec<LinkEntry> = Vec.new_linear<LinkEntry>()
+        let session_entries: Vec<SessionEntry> = Vec.new_linear<SessionEntry>()
+        let exit_code: Option<u8> = .None
+
+        while exit_code is .None {
+            let pending: Vec<Action> = engine.take_actions()
+            if pending.len() > 0u64 {
+                for action in move pending {
+                    match action {
+                        .Emit { event } => out.emit(event),
+                        .Log { text } => log(text),
+                        .ClientCompleteHandshake { client, host_hello, keys, host_confirm } => {
+                            match rt_link_index(links, client) {
+                                .Some(i) => {
+                                    ClientLink.complete_handshake(
+                                        links.view_linear()[i].link,
+                                        std.bytes.Bytes.from_vec(host_hello),
+                                        keys,
+                                        std.bytes.Bytes.from_vec(host_confirm),
+                                    )
+                                },
+                                .None => {}
+                            }
+                        },
+                        .ClientRejectHandshake { client, host_hello } => {
+                            match rt_link_index(links, client) {
+                                .Some(i) => {
+                                    ClientLink.reject_handshake(
+                                        links.view_linear()[i].link,
+                                        std.bytes.Bytes.from_vec(host_hello),
+                                    )
+                                },
+                                .None => {}
+                            }
+                        },
+                        .ClientSend { client, kind, payload } => {
+                            match rt_link_index(links, client) {
+                                .Some(i) => {
+                                    ClientLink.send(
+                                        links.view_linear()[i].link,
+                                        kind,
+                                        std.bytes.Bytes.from_vec(payload),
+                                    )
+                                },
+                                .None => {}
+                            }
+                        },
+                        .ClientClose { client, reason } => {
+                            match rt_link_index(links, client) {
+                                .Some(i) => ClientLink.close(links.view_linear()[i].link, reason),
+                                .None => {}
+                            }
+                        },
+                        .Input { action } => rt_input_action(action),
+                        .StartSession {
+                            id
+                            client
+                            hello
+                            settings
+                            host_name: session_host_name
+                            serial
+                            region_copy_allowed
+                            link_budget_enabled
+                            software_encoder
+                            fake_source
+                        } => {
+                            match rt_link_index(links, client) {
+                                .Some(i) => {
+                                    let session_mail: Mailbox<SessionMail> = Mailbox.new()
+                                    let sender: Sender<SessionMail> = session_mail.sender()
+                                    let link_copy: ClientLink = links.view_linear()[i].link.share()
+                                    let config = SessionConfig {
+                                        id
+                                        hello
+                                        settings
+                                        host_name: session_host_name
+                                        serial
+                                        region_copy_allowed
+                                        link_budget_enabled
+                                        software_encoder
+                                        fake_source
+                                        telemetry: rt_telemetry_share(telemetry_state)
+                                    }
+                                    let startup = SessionStartup {
+                                        config
+                                        link: link_copy
+                                        mail: session_mail
+                                    }
+                                    match session_start.try_send(move startup) {
+                                        .Ok(_) => {
+                                            session_entries.push_linear(SessionEntry { id, sender })
+                                        },
+                                        .Err(.Closed { item }) => {
+                                            rt_drop_session_startup(move item)
+                                            Sender.close(move sender)
+                                        },
+                                        .Err(.Full { item }) => {
+                                            rt_drop_session_startup(move item)
+                                            Sender.close(move sender)
+                                        },
+                                    }
+                                },
+                                .None => {}
+                            }
+                        },
+                        .StopSession { id, reason, bye, close, deactivated } => {
+                            match rt_session_index(session_entries, id) {
+                                .Some(i) => {
+                                    let _ = Sender.send(
+                                        session_entries.view_linear()[i].sender,
+                                        SessionMail.Stop { reason, bye, close, deactivated },
+                                    )
+                                },
+                                .None => {}
+                            }
+                        },
+                        .ReconfigureSession { id, settings, rebuild } => {
+                            match rt_session_index(session_entries, id) {
+                                .Some(i) => {
+                                    let _ = Sender.send(
+                                        session_entries.view_linear()[i].sender,
+                                        SessionMail.Reconfigure { settings, rebuild },
+                                    )
+                                },
+                                .None => {}
+                            }
+                        },
+                        .RenameSession { id, name } => {
+                            match rt_session_index(session_entries, id) {
+                                .Some(i) => {
+                                    let _ = Sender.send(
+                                        session_entries.view_linear()[i].sender,
+                                        SessionMail.HostName { name },
+                                    )
+                                },
+                                .None => {}
+                            }
+                        },
+                        .SessionTelemetry { id, active } => {
+                            match rt_session_index(session_entries, id) {
+                                .Some(i) => {
+                                    let _ = Sender.send(
+                                        session_entries.view_linear()[i].sender,
+                                        SessionMail.Telemetry { active },
+                                    )
+                                },
+                                .None => {}
+                            }
+                        },
+                        .SessionTelemetryCommand { id, text } => {
+                            match rt_session_index(session_entries, id) {
+                                .Some(i) => {
+                                    let _ = Sender.send(
+                                        session_entries.view_linear()[i].sender,
+                                        SessionMail.TelemetryCommand { text },
+                                    )
+                                },
+                                .None => {}
+                            }
+                        },
+                        .SessionMessage { id, kind, payload } => {
+                            match rt_session_index(session_entries, id) {
+                                .Some(i) => {
+                                    let _ = Sender.send(
+                                        session_entries.view_linear()[i].sender,
+                                        SessionMail.Message { kind, payload },
+                                    )
+                                },
+                                .None => {}
+                            }
+                        },
+                        .SessionNudgeCursor { id } => {
+                            match rt_session_index(session_entries, id) {
+                                .Some(i) => {
+                                    let _ = Sender.send(
+                                        session_entries.view_linear()[i].sender,
+                                        SessionMail.NudgeCursor,
+                                    )
+                                }
+                                .None => {}
+                            }
+                        },
+                        .StartServer { .. } => {},
+                        .UpdateAdvertisement { name } => server_config.rename(name),
+                        .StopServer => server_stop.store(true, std.sync.Ordering.Release),
+                        .StartTelemetry { .. } => {},
+                        .TelemetryMark { text } => rt_telemetry_mark(telemetry_state, text),
+                        .TelemetryLine { line } => rt_telemetry_line(telemetry_state, line),
+                        .StopTelemetry => {
+                            telemetry_stop.store(true, std.sync.Ordering.Release)
+                            rt_telemetry_stop(telemetry_state)
+                        },
+                        .Exit { code } => {
+                            exit_code = .Some(code)
+                            break
+                        },
+                    }
+                    if exit_code is .Some { break }
+                }
+                continue
+            }
+            match Mailbox.take(mailbox) {
+                .Some(item) => {
+                    let now_us: i64 = Os.now_us().to_i64()
+                    match item {
+                        .ClientOpened { link } => {
+                            let client_id: u64 = link.id()
+                            let peer: str = link.peer()
+                            let loopback: bool = link.is_loopback()
+                            links.push_linear(LinkEntry { id: client_id, link })
+                            engine.open_client(client_id, peer, loopback)
+                        },
+                        .ClientClosed { client, reason } => {
+                            engine.handle_mail(EngineMail.ClientClosed { client, reason }, now_us)
+                            rt_remove_link(mut links, client)
+                        },
+                        .Session { session, note } => {
+                            let ending: bool = match note {
+                                .Ended { .. } => true,
+                                .Stopped => true,
+                                _ => false,
+                            }
+                            engine.handle_mail(EngineMail.Session { session, note }, now_us)
+                            if ending { rt_remove_session(mut session_entries, session) }
+                        },
+                        .ClientHello { client, payload } => {
+                            engine.handle_client_hello(client, payload.view_of(), now_us)
+                        },
+                        other => {
+                            engine.handle_mail(move other, now_us)
+                        },
+                    }
+                    engine.tick(now_us)
+                },
+                .None => {
+                    let now_us: i64 = Os.now_us().to_i64()
+                    engine.tick(now_us)
+                    if engine.actions.len() > 0u64 { continue }
+                    let timeout_us: i64 = engine.wait_timeout_us(now_us)
+                    match Mailbox.wait(mailbox, timeout_us) {
+                        .Some(event) => {
+                            match event.kind {
+                                EVENT_QUIT => engine.handle_quit_event(now_us),
+                                EVENT_FRONT_APP => rt_front_app(event.handle, mut engine, now_us),
+                                EVENT_WAKE => {},
+                                _ => {
+                                    if event.handle != 0u64 {
+                                        if event.kind == EVENT_FRAME || event.kind == EVENT_STILL {
+                                            Os.frame_release(event.handle)
+                                        } else {
+                                            Os.bytes_free(event.handle)
+                                        }
+                                    }
+                                },
+                            }
+                        },
+                        .None => {}
+                    }
+                },
+            }
+        }
+
+        let final_code: u8 = match exit_code {
+            .Some(value) => value,
+            .None => 0u8,
+        }
+        control_stop.store(true, std.sync.Ordering.Release)
+        server_stop.store(true, std.sync.Ordering.Release)
+        telemetry_stop.store(true, std.sync.Ordering.Release)
+        rt_telemetry_stop(telemetry_state)
+        std.tasks.Task.join_ok<()>(move warm_task)
+        std.tasks.Task.join_ok<()>(move control_forward_task)
+        std.tasks.Task.cancel(move control_reader_task)
+        std.tasks.Task.join_ok<()>(move server_task)
+        std.tasks.Task.join_ok<()>(move telemetry_task)
+        std.tasks.Task.join_ok<()>(move telemetry_forward_task)
+        let had_sessions: bool = session_entries.len_linear() > 0u64
+        std.Vec.drain_with<SessionEntry>(move session_entries, |move entry: SessionEntry| -> () {
+            let SessionEntry { id: _, sender } = move entry
+            Sender.close(move sender)
+        })
+        if had_sessions {
+            std.tasks.Task.cancel(move session_task)
+            std.sync.Channel.close(session_start)
+        } else {
+            std.sync.Channel.close(session_start)
+            std.tasks.Task.join_ok<()>(move session_task)
+        }
+        std.Vec.drain_with<LinkEntry>(move links, |move entry: LinkEntry| -> () {
+            let LinkEntry { id: _, link } = move entry
+            ClientLink.release(move link)
+        })
+        EventOut.release(move out)
+        std.sync.Shared.with(exit_handle, |a: std.sync.Atomic<u64>| -> () {
+            std.sync.Atomic.store(a, final_code.to_u64(), std.sync.Ordering.Release)
+        })
+        Os.main_quit()
+        std.sys.Process.exit(final_code)
+        0u8
+    }
+    // Unreachable at runtime; consumes the outer linear handles on the checked path.
+    ServerConfig.release(move server_config)
+    rt_control_release(move control_state)
+    rt_telemetry_release(move telemetry_state)
+    std.sync.Channel.close_drain(move session_start, |move item: SessionStartup| -> () {
+        rt_drop_session_startup(move item)
+    })
+    Sender.close(move to_engine)
+    let Mailbox { queue: engine_queue, items: engine_items } = move mailbox
+    std.sync.Channel.close_drain(move engine_items, |move item: EngineMail| -> () {
+        drop_engine_mail(move item)
+    })
+    Os.queue_free(engine_queue)
+    std.sync.Shared.release_atomic<u64>(move exit_handle)
+    0u8
 }

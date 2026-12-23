@@ -1,0 +1,33 @@
+/// `bench`: the Sidetab latency benchmark on macOS. Pure telemetry, crispness, SurfaceFlinger
+/// and workload logic lives here; `native/bench_mac.m` only draws panels and handles OS state.
+Package {
+    name: "bench"
+    src: "."
+    entry: "bench.main"
+    deps: [Dep { name: "sidetab", source: .Workspace }]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
+    test_caps: [.Env, .Fs, .Stdio]
+    ffi: Ffi {
+        symbols: ["bench_*"]
+        macos: Link {
+            c_sources: ["native/bench_mac.m"]
+            include_dirs: ["native"]
+            c_flags: ["-std=c11", "-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: [
+                "AppKit",
+                "CoreGraphics",
+                "CoreText",
+                "CoreVideo",
+                "Foundation",
+                "ImageIO",
+                "QuartzCore",
+                "UniformTypeIdentifiers",
+                "WebKit",
+            ]
+        }
+    }
+    batches: [
+        Batch { name: "bench", include: ["tools/bench/*.blood"], exclude: ["tools/bench/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["tools/bench/*_tests.blood"] }
+    ]
+}

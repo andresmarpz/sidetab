@@ -1,0 +1,75 @@
+/// Messages between the engine loop, the session loop and the client threads, plus the input
+/// target the engine loop injects touches into.
+namespace engine;
+
+/// Where touches go. A target with `display_id == 0` (or zero bounds) means nowhere.
+@derive(Copy, Eq)
+pub struct InputTarget {
+    pub display_id: u32 = 0u32
+    pub x: i32 = 0i32
+    pub y: i32 = 0i32
+    /// Bounds in the units the platform injects: points on macOS, pixels on Windows.
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub video_height: u32 = 0u32
+}
+
+pub enum EngineMail {
+    Command { command: sidetab.control.Command }
+    ControlClosed
+    ServerReady { port: u16 }
+    ServerFailed { message: str }
+    ClientOpened { link: ClientLink }
+    ClientHello { client: u64, payload: Vec<u8> }
+    ClientMessage { client: u64, kind: u8, payload: Vec<u8> }
+    ClientClosed { client: u64, reason: str }
+    Session { session: u64, note: SessionNote }
+    TelemetryCommand { text: str }
+    TelemetryActive { active: bool }
+}
+
+pub enum SessionNote {
+    Event { event: sidetab.control.Event }
+    ScaleChanged { scale: f64 }
+    StreamChanged { mode: sidetab.hello.StreamMode, fps: i64 }
+    InputTarget { display: InputTarget }
+    Ended { reason: str }
+    Stopped
+}
+
+pub enum SessionMail {
+    Message { kind: u8, payload: Vec<u8> }
+    Ack { pts_us: u64, stats: Option<sidetab.wire.AckStats> }
+    Presented { payload: Vec<u8>, received_us: u64 }
+    SendDone { token: u64, bytes: i64, start_us: i64, done_us: i64, waited: bool }
+    Reconfigure { settings: sidetab.settings.Settings, rebuild: bool }
+    HostName { name: str }
+    Telemetry { active: bool }
+    TelemetryCommand { text: str }
+    StillsReady { generation: u64 }
+    NudgeCursor
+    Stop { reason: Option<str>, bye: bool, close: bool, deactivated: Option<str> }
+}
+
+/// Consumes one mail item, releasing the client handle it may carry.
+pub fn drop_engine_mail(move mail: EngineMail) {
+    match move mail {
+        .ClientOpened { link } => ClientLink.release(move link),
+        .Command { command } => { let _ = command },
+        .ControlClosed => (),
+        .ServerReady { port: _ } => (),
+        .ServerFailed { message } => { let _ = message },
+        .ClientHello { client: _, payload } => { let _ = payload },
+        .ClientMessage { client: _, kind: _, payload } => { let _ = payload },
+        .ClientClosed { client: _, reason } => { let _ = reason },
+        .Session { session: _, note } => { let _ = note },
+        .TelemetryCommand { text } => { let _ = text },
+        .TelemetryActive { active: _ } => (),
+    }
+}
+
+pub fn send_engine(s: Sender<EngineMail>, move mail: EngineMail) -> bool needs { Os } {
+    s.post(move mail, |move item: EngineMail| -> () {
+        drop_engine_mail(move item)
+    })
+}

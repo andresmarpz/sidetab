@@ -197,8 +197,13 @@ inline void win_log(const char *format, ...) {
     st_log(reinterpret_cast<const uint8_t *>(buffer), n);
 }
 
-// The display worker implements this.
+// The display worker implements these.
 bool win_display_device_name(StHandle display, wchar_t out[32]);
+// The DXGI adapter owning the active virtual display output; false when there is no display.
+bool win_display_adapter(ComPtr<IDXGIAdapter1> &out);
+
+// Applies the process scheduling class once and raises this device's GPU thread priority.
+void win_apply_gpu_scheduling(ID3D11Device *device);
 
 // Creates a D3D11 device on `adapter`, with the video flag when supported.
 inline bool win_create_d3d11_device(IDXGIAdapter *adapter, ComPtr<ID3D11Device> &device,
@@ -224,5 +229,6 @@ inline bool win_create_d3d11_device(IDXGIAdapter *adapter, ComPtr<ID3D11Device> 
     if (SUCCEEDED(device.As(&multithread)) && multithread) {
         multithread->SetMultithreadProtected(TRUE);
     }
+    win_apply_gpu_scheduling(device.Get());
     return true;
 }

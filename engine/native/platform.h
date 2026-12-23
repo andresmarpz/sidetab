@@ -246,12 +246,30 @@ int32_t st_cipher_seal(StHandle cipher, const uint8_t *nonce, size_t nonce_len, 
 int32_t st_cipher_open(StHandle cipher, const uint8_t *nonce, size_t nonce_len, const uint8_t *aad, size_t aad_len,
                        const uint8_t *sealed, size_t sealed_len, uint8_t *out, size_t out_len);
 
+// ---- TCP sockets -------------------------------------------------------------------------
+// Blocking stream sockets. A handle is an OS socket handle, 0 means failure. Every call may be
+// made from any thread. A listener is non-blocking for accept, an accepted socket is blocking
+// with TCP_NODELAY and a bounded send queue. `st_tcp_recv` waits at most `timeout_us` (negative:
+// forever) and returns bytes read (>0), end of file (0), failure (-1) or timeout (-2).
+// `st_tcp_shutdown` wakes a blocked reader and writer without closing the handle.
+
+StHandle st_tcp_listen(uint32_t ipv6, uint16_t port, uint16_t *out_port);
+StHandle st_tcp_accept(StHandle listener);
+size_t st_tcp_peer_host(StHandle sock, uint8_t *out, size_t cap);
+uint16_t st_tcp_peer_port(StHandle sock);
+int64_t st_tcp_recv(StHandle sock, uint8_t *out, size_t cap, int64_t timeout_us);
+int32_t st_tcp_send(StHandle sock, const uint8_t *data, size_t len);
+void st_tcp_shutdown(StHandle sock);
+void st_tcp_close(StHandle sock);
+
 // ---- Computer ----------------------------------------------------------------------------
 
 // Bonjour / DNS-SD. `txt` holds "key=value" lines.
 StHandle st_advertise(const uint8_t *name, size_t name_len, const uint8_t *type, size_t type_len, uint16_t port,
                       const uint8_t *txt, size_t txt_len);
 void st_advertise_stop(StHandle service);
+// Deregisters like st_advertise_stop but returns at once; the OS-side wait runs on a helper thread.
+void st_advertise_stop_async(StHandle service);
 // One line per address: "interface address loopback(0|1)".
 size_t st_interfaces(uint8_t *out, size_t cap);
 size_t st_host_name(uint8_t *out, size_t cap);
@@ -262,8 +280,20 @@ uint32_t st_permissions(uint32_t request);  // request 1: let the OS ask the use
 
 // Posts QUIT and FRONT_APP events to `queue`.
 void st_watch_system(StHandle queue);
-// Low-latency scheduling while a stream runs (App Nap off, 1 ms timers).
+// ---- CPU scheduling ----------------------------------------------------------------------
+
+enum {
+    ST_THREAD_ROLE_NORMAL = 0,
+    ST_THREAD_ROLE_STREAM = 1,   // session, sockets and input injection
+    ST_THREAD_ROLE_CAPTURE = 2,  // native capture and encode workers
+};
+// Changes the calling thread's scheduling role. Normal restores the thread's previous state.
+void st_thread_role(uint32_t role);
+
+// Low-latency scheduling while a stream runs (App Nap off, 1 ms timers, no EcoQoS).
 void st_streaming(uint32_t active);
+// Removes Sidetab's per-app NVIDIA profile only while it still holds the value we wrote.
+void st_remove_gpu_profile(void);
 void st_log(const uint8_t *text, size_t len);  // one line to stderr with a wall-clock time
 
 #ifdef __cplusplus

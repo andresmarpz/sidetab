@@ -34,6 +34,11 @@ Get-Process -Name 'sidetab-engine' -ErrorAction SilentlyContinue |
     Where-Object { $_.Path -and $_.Path.ToLowerInvariant().StartsWith($prefix) } |
     ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue; [void]$_.WaitForExit(3000) }
 
+$Engine = Join-Path $InstallDir 'sidetab-engine.exe'
+if (Test-Path $Engine) {
+    try { & $Engine --remove-gpu-profile | Out-Null } catch { }
+}
+
 if (Test-Path $Shortcut) { Remove-Item -Force $Shortcut }
 if (Test-Path $UninstallKey) { Remove-Item -Recurse -Force $UninstallKey }
 if (Test-Path $InstallDir) { Remove-Item -Recurse -Force $InstallDir }

@@ -1,0 +1,3 @@
+/// Session video placeholders from the session skeleton; the native path lives in
+/// session_native.blood and the scaled path in session_policy.blood.
+namespace engine;

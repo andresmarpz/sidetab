@@ -1,0 +1,629 @@
+namespace panel.state_tests
+
+const QR_URI: str = "sidetab://pair?v=1&id=ab12&n=TCL%20TAB%20A1%20Plus&a=192.168.1.42&p=7878&t=AAECAwQFBgcICQoLDA0ODw"
+const NOW: u64 = 1_000_000_000_000u64
+
+fn new_state() -> panel.State {
+    let s = panel.State.sample()
+    s.engine = panel.EngineState.Starting
+    s.client = Option.None
+    s.display = Option.None
+    s.stats = Option.None
+    s.permissions = Option.None
+    s.tablet = panel.Tablet.Unknown
+    s.identity = Option.None
+    s.tablets.clear()
+    s.clear_presence()
+    s.login_item = Option.None
+    s.last_stats_at = Option.None
+    s.last_error = Option.None
+    s.usb_notice = Option.None
+    s.no_engine_response = false
+    s.pair_request = Option.None
+    s.pair_qr = panel.PairQrState.Idle
+    s.onboarding_qr = panel.PairQrState.Idle
+    s.pair_note = Option.None
+    s.outdated_seen.clear()
+    s.driver = Option.None
+    s.airdrop_everyone = false
+    s.confirm_forget = Option.None
+    s.renaming = false
+    s.page = panel.Page.Home
+    s.onboarding = Option.None
+    s.onboarding_entered = true
+    s.connect_via = panel.ConnectVia.Wifi
+    s.tablet_menu = Option.None
+    s.configure_pending = false
+    s.last_apk_check = Option.None
+    s.onboarding_frames = 0u8
+    s.attention = false
+    s
+}
+
+fn event(mut state: panel.State, ev: sidetab.control.Event, now_ns: u64) {
+    let copy: sidetab.control.Event = ev.clone()
+    let _ = state.apply(panel.Msg.Event(move copy), now_ns)
+}
+
+fn pair_request() -> sidetab.control.Event {
+    sidetab.control.Event.PairRequest {
+        id: "ab12"
+        name: "TCL TAB A1 Plus"
+        code: "042 917"
+        transport: Option.Some("wifi")
+    }
+}
+
+fn usb_pair_request() -> sidetab.control.Event {
+    sidetab.control.Event.UsbPairRequest { id: "ab12", name: "TCL TAB A1 Plus" }
+}
+
+fn note(state: panel.State) -> Option<str> {
+    match state.pair_note {
+        Option.Some(note) => Option.Some(note.0.clone()),
+        Option.None => Option.None,
+    }
+}
+
+fn qr_ready() -> sidetab.control.Event {
+    sidetab.control.Event.PairQr {
+        uri: Option.Some(QR_URI)
+        addresses: ["192.168.1.42"]
+        port: Option.Some(7878u16)
+        ttl_sec: Option.Some(120u64)
+        expired: false
+        reason: Option.None
+        error: Option.None
+    }
+}
+
+fn qr_expired(reason: str) -> sidetab.control.Event {
+    sidetab.control.Event.PairQr {
+        uri: Option.None
+        addresses: []
+        port: Option.None
+        ttl_sec: Option.None
+        expired: true
+        reason: Option.Some(reason.clone())
+        error: Option.None
+    }
+}
+
+fn trusted(clients: Vec<sidetab.control.TrustedEntry>) -> sidetab.control.Event {
+    sidetab.control.Event.Trusted { clients: clients.clone() }
+}
+
+fn entry(id: str, name: str, last_seen: Option<str>) -> sidetab.control.TrustedEntry {
+    sidetab.control.TrustedEntry { id: id.clone(), name: name.clone(), paired_at: Option.None, last_seen: last_seen.clone() }
+}
+
+test "the headless sample matches the Rust default look" {
+    let s = panel.State.sample()
+    assert s.settings == panel.Settings {}
+    assert s.engine is panel.EngineState.Ready
+    match s.client {
+        Option.Some(c) => {
+            assert c.id == Option.Some("8a41d0")
+            assert c.device == "TCL TAB A1 Plus"
+            assert c.transport is panel.Transport.Usb
+            assert c.width_px == 2400u32 && c.height_px == 1600u32
+            assert c.stream_width_px == 2400u32 && c.stream_height_px == 1600u32
+            assert c.fps == 60u32
+        },
+        Option.None => assert false,
+    }
+    match s.display {
+        Option.Some(d) => assert d.width_pt == 1600.0f32 && d.height_pt == 1067.0f32,
+        Option.None => assert false,
+    }
+    match s.stats {
+        Option.Some(st) => assert st.fps == 59.7f32 && st.mbps == 11.2f32 && st.rtt_ms == 3.8f32 && st.skipped == 0u32,
+        Option.None => assert false,
+    }
+    match s.permissions {
+        Option.Some(p) => assert p.screen_recording && p.accessibility && !p.missing(),
+        Option.None => assert false,
+    }
+    assert s.tablet == panel.Tablet.Found { model: "TCL TAB A1 Plus", installed: true, installing: false }
+    assert s.apk == Option.Some("dist/sidetab.apk")
+    assert s.identity == Option.Some(panel.Identity { id: "3f9c2a", name: "Ada's MacBook Pro" })
+    assert s.tablets.len() == 1u64
+    assert s.tablets[0].id == "8a41d0" && s.tablets[0].name == "TCL TAB A1 Plus"
+    assert s.tablets[0].last_seen == Option.Some("2026-12-05T18:20:00Z")
+    assert s.presence("8a41d0") == Option.Some(panel.Presence.Active)
+    assert s.login_item == Option.Some(panel.LoginItemStatus.Disabled)
+    assert s.last_stats_at is Option.Some(_)
+    assert s.page is panel.Page.Home
+    assert s.onboarding is Option.None
+    assert s.onboarding_entered
+    assert s.connect_via is panel.ConnectVia.Wifi
+    assert s.pair_qr is panel.PairQrState.Idle
+    assert s.onboarding_qr is panel.PairQrState.Idle
+    assert s.pair_request is Option.None && s.pair_note is Option.None
+    assert s.driver is Option.None && !s.airdrop_everyone
+    assert s.no_engine_response == false && s.attention == false
+    assert s.confirm_forget is Option.None && !s.renaming
+    assert s.backend is Option.None
+}
+
+test "a silent engine is reported without dropping the client" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let state = new_state()
+        state.pretend_connected(NOW)
+        state.last_stats_at = Option.Some(NOW - panel.STATS_SILENCE_NS - 10_000_000u64)
+        assert state.poll(NOW)
+        assert state.no_engine_response
+        assert state.client is Option.Some(_)
+
+        state.last_stats_at = Option.Some(NOW)
+        assert state.poll(NOW)
+        assert !state.no_engine_response
+    }
+}
+
+test "the silence notice arms a wake only while stats are fresh" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let state = new_state()
+        assert state.liveness_wake(NOW) is Option.None
+        state.pretend_connected(NOW)
+        match state.liveness_wake(NOW) {
+            Option.Some(wait) => assert wait > 4_000_000_000u64 && wait <= panel.STATS_SILENCE_NS,
+            Option.None => assert false,
+        }
+        state.last_stats_at = Option.Some(NOW - panel.STATS_SILENCE_NS - 10_000_000u64)
+        assert state.poll(NOW)
+        assert state.liveness_wake(NOW) is Option.None
+    }
+}
+
+test "engine lifecycle messages repaint the view" {
+    let state = new_state()
+    assert state.apply(panel.Msg.EngineStarting, NOW)
+    assert state.apply(panel.Msg.EngineMissing, NOW)
+    assert state.apply(panel.Msg.EngineFailed("boom"), NOW)
+    assert state.apply(panel.Msg.EngineCooling { retry_in: 3u64, reason: Option.None }, NOW)
+    assert state.engine == panel.EngineState.Cooling { retry_in: 3u64, reason: Option.None }
+}
+
+test "a pair request shows until it is answered" {
+    let state = new_state()
+    state.pair_request = Option.None
+    event(mut state, pair_request(), NOW)
+    let request = match state.pair_request {
+        Option.Some(req) => req,
+        Option.None => { assert false; panel.PairRequest { id: "", name: "", code: "", transport: panel.Transport.Usb, kind: panel.PairKind.Code, adb_model: Option.None, expires_at: 0u64 } },
+    }
+    assert request.code == "042 917" && request.transport is panel.Transport.Wifi
+    assert request.kind is panel.PairKind.Code
+    assert request.adb_model is Option.None
+    match state.liveness_wake(NOW) {
+        Option.Some(wait) => assert wait <= panel.PAIR_TIMEOUT_NS && wait > panel.PAIR_TIMEOUT_NS - 2_000_000_000u64,
+        Option.None => assert false,
+    }
+    state.answer_pair(false)
+    assert state.pair_request is Option.None
+    assert state.liveness_wake(NOW) is Option.None
+}
+
+test "usb pair request shows one click card with adb model" {
+    let state = new_state()
+    state.pair_request = Option.None
+    state.tablet = panel.Tablet.NoDevice
+    event(mut state, usb_pair_request(), NOW)
+    match state.pair_request {
+        Option.Some(request) => {
+            assert request.kind is panel.PairKind.Usb
+            assert request.transport is panel.Transport.Usb
+            assert request.code.is_empty()
+            assert request.adb_model is Option.None
+        },
+        Option.None => assert false,
+    }
+    match state.liveness_wake(NOW) {
+        Option.Some(wait) => assert wait <= panel.PAIR_TIMEOUT_NS,
+        Option.None => assert false,
+    }
+    state.tablet = panel.Tablet.Found { model: "TCL TAB A1 Plus", installed: true, installing: false }
+    event(mut state, usb_pair_request(), NOW)
+    match state.pair_request {
+        Option.Some(request) => assert request.adb_model == Option.Some("TCL TAB A1 Plus"),
+        Option.None => assert false,
+    }
+    state.answer_pair(true)
+    assert state.pair_request is Option.None
+}
+
+test "pair done method sets note" {
+    let state = new_state()
+    event(mut state, pair_request(), NOW)
+    event(mut state, sidetab.control.Event.PairDone {
+        id: "ab12"
+        name: "TCL TAB A1 Plus"
+        accept: true
+        reason: Option.Some("accepted")
+        method: Option.Some("code")
+    }, NOW)
+    assert note(state) == Option.Some("Paired with TCL TAB A1 Plus over Wi-Fi")
+
+    event(mut state, usb_pair_request(), NOW)
+    event(mut state, sidetab.control.Event.PairDone {
+        id: "ab12"
+        name: "TCL TAB A1 Plus"
+        accept: true
+        reason: Option.Some("accepted")
+        method: Option.Some("usb")
+    }, NOW)
+    assert note(state) == Option.Some("Paired with TCL TAB A1 Plus over USB")
+
+    event(mut state, qr_ready(), NOW)
+    event(mut state, sidetab.control.Event.PairDone {
+        id: "cd34"
+        name: "Pixel Tablet"
+        accept: true
+        reason: Option.Some("qr")
+        method: Option.Some("qr")
+    }, NOW)
+    assert note(state) == Option.Some("Paired with Pixel Tablet")
+    assert state.pair_qr is panel.PairQrState.Idle
+
+    event(mut state, sidetab.control.Event.PairDone {
+        id: "ef56"
+        name: "Old Tablet"
+        accept: true
+        reason: Option.Some("qr")
+        method: Option.None
+    }, NOW)
+    assert note(state) == Option.Some("Paired with Old Tablet")
+}
+
+test "outdated client note is deduplicated" {
+    let state = new_state()
+    event(mut state, sidetab.control.Event.OutdatedClient { name: "Old Tablet", protocol: 2i64 }, NOW)
+    assert note(state) == Option.Some("Update Sidetab on Old Tablet")
+
+    state.pair_note = Option.None
+    event(mut state, sidetab.control.Event.OutdatedClient { name: "Old Tablet", protocol: 2i64 }, NOW)
+    assert note(state) is Option.None
+
+    event(mut state, sidetab.control.Event.OutdatedClient { name: "Another Tablet", protocol: 2i64 }, NOW)
+    assert note(state) == Option.Some("Update Sidetab on Another Tablet")
+
+    state.pair_note = Option.None
+    state.outdated_seen.insert("Old Tablet", NOW - panel.OUTDATED_NOTE_NS - 1_000_000_000u64)
+    event(mut state, sidetab.control.Event.OutdatedClient { name: "Old Tablet", protocol: 2i64 }, NOW)
+    assert note(state) == Option.Some("Update Sidetab on Old Tablet")
+}
+
+test "a QR code goes from making to ready and expires" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let state = new_state()
+        state.pair_qr = panel.PairQrState.Idle
+        state.request_pair_qr()
+        assert state.pair_qr is panel.PairQrState.Loading
+
+        event(mut state, qr_ready(), NOW)
+        match state.pair_qr {
+            panel.PairQrState.Ready(qr) => {
+                assert qr.uri == QR_URI && qr.port == 7878u16
+                assert qr.addresses == ["192.168.1.42"]
+            },
+            _ => assert false,
+        }
+        match state.pair_qr_remaining_secs(NOW) {
+            Option.Some(secs) => assert secs <= 120u64,
+            Option.None => assert false,
+        }
+        match state.liveness_wake(NOW) {
+            Option.Some(wait) => assert wait <= 1_000_000_000u64,
+            Option.None => assert false,
+        }
+        let taken: panel.PairQrState = std.mem.take<panel.PairQrState>(mut state.pair_qr)
+        match move taken {
+            panel.PairQrState.Ready(qr) => {
+                let q: panel.PairQr = qr
+                q.expires_at = NOW - 1_000_000u64
+                state.pair_qr = panel.PairQrState.Ready(move q)
+            },
+            _ => assert false,
+        }
+        assert state.poll(NOW)
+        assert state.pair_qr == panel.PairQrState.Expired { reason: "timed out" }
+        assert state.pair_qr_remaining_secs(NOW) is Option.None
+
+        state.request_pair_qr()
+        event(mut state, qr_expired("too many failed attempts"), NOW)
+        assert state.pair_qr == panel.PairQrState.Expired { reason: "too many failed attempts" }
+    }
+}
+
+test "closing the QR sheet ignores a late expiry" {
+    let state = new_state()
+    event(mut state, qr_ready(), NOW)
+    state.close_pair_qr()
+    assert state.pair_qr is panel.PairQrState.Idle
+    event(mut state, qr_expired("timed out"), NOW)
+    assert state.pair_qr is panel.PairQrState.Idle
+}
+
+test "a failed QR request shows the engine message" {
+    let state = new_state()
+    state.request_pair_qr()
+    let message: str = "No local network address found. Connect to Wi-Fi or Ethernet and try again."
+    event(mut state, sidetab.control.Event.PairQr {
+        uri: Option.None
+        addresses: []
+        port: Option.None
+        ttl_sec: Option.None
+        expired: false
+        reason: Option.None
+        error: Option.Some(message.clone())
+    }, NOW)
+    assert state.pair_qr == panel.PairQrState.Error(message)
+}
+
+test "a pair request that nobody answers falls off after a minute" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let state = new_state()
+        event(mut state, pair_request(), NOW)
+        let taken: Option<panel.PairRequest> = std.mem.take<Option<panel.PairRequest>>(mut state.pair_request)
+        match move taken {
+            Option.Some(req) => {
+                req.expires_at = NOW - 1_000_000u64
+                state.pair_request = Option.Some(move req)
+            },
+            Option.None => assert false,
+        }
+        assert state.poll(NOW)
+        assert state.pair_request is Option.None
+    }
+}
+
+test "the trust list names each tablet and its connection state" {
+    let state = new_state()
+    event(mut state, trusted([
+        entry("ab12", "TCL TAB A1 Plus", Option.Some("2026-12-05T18:20:00Z")),
+        entry("cd34", "Old Tablet", Option.Some("2026-11-02T09:00:00Z")),
+    ]), NOW)
+    assert state.tablets.len() == 2u64
+    assert state.tablet_status(state.tablets[0]) == "Last seen 5 Dec"
+
+    event(mut state, sidetab.control.Event.Client {
+        id: Option.Some("ab12")
+        state: "connected"
+        device: Option.Some("TCL TAB A1 Plus")
+        peer: Option.None
+        transport: Option.Some("usb")
+        width_px: Option.Some(2400u32)
+        height_px: Option.Some(1600u32)
+        stream_width_px: Option.None
+        stream_height_px: Option.None
+        tiles_x: Option.None
+        tiles_y: Option.None
+        fps: Option.Some(60u32)
+        reason: Option.None
+    }, NOW)
+    assert state.tablet_status(state.tablets[0]) == "Connected"
+
+    event(mut state, sidetab.control.Event.Client {
+        id: Option.Some("ab12")
+        state: "standby"
+        device: Option.None
+        peer: Option.None
+        transport: Option.None
+        width_px: Option.None
+        height_px: Option.None
+        stream_width_px: Option.None
+        stream_height_px: Option.None
+        tiles_x: Option.None
+        tiles_y: Option.None
+        fps: Option.None
+        reason: Option.None
+    }, NOW)
+    assert state.client is Option.None
+    assert state.tablet_status(state.tablets[0]) == "Standby"
+}
+
+test "forgetting a tablet asks first and a fresh trust list clears the list" {
+    let state = new_state()
+    event(mut state, trusted([entry("ab12", "TCL TAB A1 Plus", Option.None)]), NOW)
+    state.ask_to_forget("ab12")
+    assert state.confirm_forget == Option.Some("ab12")
+    state.cancel_forget()
+    assert state.confirm_forget is Option.None
+
+    state.ask_to_forget("ab12")
+    state.forget("ab12")
+    assert state.confirm_forget is Option.None
+    event(mut state, trusted([]), NOW)
+    assert state.tablets.len() == 0u64
+}
+
+test "a rename is trimmed and an empty or unchanged one is dropped" {
+    let state = new_state()
+    state.identity = Option.Some(panel.Identity { id: "ab12", name: "MacBook" })
+    state.begin_rename()
+    state.rename_edit.select_all()
+    assert state.rename_edit.selected() == "MacBook"
+    state.rename_edit.set("  Ada's Laptop  ")
+    state.rename_edit.select_all()
+    assert state.rename_edit.selected() == "  Ada's Laptop  "
+    state.commit_rename()
+    assert !state.renaming
+    assert state.computer_name() == "Ada's Laptop"
+
+    state.begin_rename()
+    state.rename_edit.set("   ")
+    state.commit_rename()
+    assert state.computer_name() == "Ada's Laptop"
+}
+
+test "a last seen timestamp reads as a day" {
+    let state = new_state()
+    assert state.tablet_status(panel.PairedTablet { id: "x", name: "X", last_seen: Option.Some("2026-12-05T18:20:00Z") }) == "Last seen 5 Dec"
+    assert state.tablet_status(panel.PairedTablet { id: "x", name: "X", last_seen: Option.Some("2026-01-31T00:00:00Z") }) == "Last seen 31 Jan"
+    assert state.tablet_status(panel.PairedTablet { id: "x", name: "X", last_seen: Option.Some("not a date") }) == "Not connected"
+}
+
+test "settings actions change state without a backend" {
+    let state = new_state()
+    state.set_scale(0u64)
+    assert state.settings.scale == 1.0f32
+    state.set_fps(2u64)
+    assert state.settings.fps == 120u32
+    state.set_bitrate(3u64)
+    assert state.settings.bitrate_mbps == 80u32
+    state.set_prefer(1u64)
+    assert state.settings.prefer is panel.Prefer.Smoothness
+    state.set_position(1u64)
+    assert state.settings.position is panel.Position.Left
+    state.toggle_idle_refresh()
+    assert !state.settings.idle_refresh
+    state.toggle_dynamic_resolution()
+    assert !state.settings.dynamic_resolution
+    let before_regions: bool = state.settings.regions
+    state.toggle_regions()
+    assert state.settings.regions == !before_regions
+    state.toggle_front_buffer()
+    assert state.settings.front_buffer
+    state.toggle_high_refresh()
+    assert state.settings.high_refresh
+}
+
+test "onboarding starts on welcome and waits for the entrance frames" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let state = new_state()
+        state.start_onboarding(panel.Step.Welcome)
+        assert state.onboarding == Option.Some(panel.Step.Welcome)
+        assert !state.onboarding_entered
+        assert !state.poll(NOW)
+        assert !state.onboarding_entered
+        assert state.poll(NOW)
+        assert state.onboarding_entered
+        state.step_onboarding(panel.Step.Connect)
+        assert state.onboarding == Option.Some(panel.Step.Connect)
+        assert state.onboarding_qr is panel.PairQrState.Loading
+        state.set_connect_via(panel.ConnectVia.Usb)
+        assert state.connect_via is panel.ConnectVia.Usb
+        assert state.onboarding_qr is panel.PairQrState.Idle
+        state.set_connect_via(panel.ConnectVia.Wifi)
+        assert state.onboarding_qr is panel.PairQrState.Loading
+        state.finish_onboarding()
+        assert state.onboarding is Option.None
+        assert state.settings.onboarded
+        assert state.page is panel.Page.Home
+        state.step_onboarding(panel.Step.Welcome)
+        assert state.onboarding is Option.None
+    }
+}
+
+test "a trusted tablet already paired skips onboarding" {
+    let state = new_state()
+    state.start_onboarding(panel.Step.Welcome)
+    event(mut state, trusted([entry("ab12", "TCL TAB A1 Plus", Option.None)]), NOW)
+    assert state.onboarding is Option.None
+    assert state.settings.onboarded
+}
+
+fn write_script(dir: str, name: str, body: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let at: str = panel.join_host(dir, name)
+    let _ = std.sys.Fs.write(at, std.bytes.of_str(body))?
+    match panel.run_for("/bin/chmod", ["+x", at.clone()], 5_000_000_000u64) {
+        std.Result.Ok(_) => (),
+        std.Result.Err(_) => fail std.sys.io(std.sys.IoKind.Other { code: 1 }, at),
+    }
+}
+
+test "state wires the engine and queues configure from idle refresh" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        std.sys.Env.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        panel.WakerHost.Null,
+        panel.LoginItem.Off,
+    } {
+        std.sys.Env.Test.set("TMPDIR", "/tmp")
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("state-wire")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let engine_log: str = panel.join_host(dir, "stdin.log")
+        let engine_body: str = r#"#!/bin/sh
+printf '%s\n' '{"event":"ready","port":7878,"service":"Test Mac"}'
+cat > '__DIR__/stdin.log'
+"#.replace("__DIR__", dir)
+        write_script(dir, "engine.sh", engine_body)?
+        let adb_body: str = "#!/bin/sh\nprintf 'List of devices attached\\n'\n"
+        write_script(dir, "adb", adb_body)?
+        std.sys.Env.Test.set("SIDETAB_ENGINE", panel.join_host(dir, "engine.sh"))
+        std.sys.Env.Test.set("ADB", panel.join_host(dir, "adb"))
+
+        let state = new_state()
+        state.settings.idle_refresh = true
+        state.setup(panel.Waker.window(0u64))
+        assert state.backend is Option.Some(_)
+
+        match state.take_workers() {
+            Option.Some(workers) => {
+                scope {
+                    let task: std.tasks.Task<(), std.tasks.NoError> = fork { workers.run() }
+                    let deadline: u64 = std.sys.Clock.now() + 10_000_000_000u64
+                    let ready: bool = false
+                    while !ready && std.sys.Clock.now() < deadline {
+                        let now: u64 = std.sys.Clock.now()
+                        let _ = state.poll(now)
+                        if state.engine is panel.EngineState.Ready {
+                            ready = true
+                        } else {
+                            std.sys.Clock.sleep(std.time.millis(10i64))
+                        }
+                    }
+                    assert ready
+                    // The Ready event leaves configure pending; the next poll sends it.
+                    let _ = state.poll(std.sys.Clock.now())
+                    let deadline2: u64 = std.sys.Clock.now() + 5_000_000_000u64
+                    let configured: bool = false
+                    while !configured && std.sys.Clock.now() < deadline2 {
+                        if panel.is_file(engine_log) && read_file(engine_log).contains("\"idleRefresh\":true") {
+                            configured = true
+                        } else {
+                            std.sys.Clock.sleep(std.time.millis(10i64))
+                        }
+                    }
+                    assert configured
+                    state.toggle_idle_refresh()
+                    let deadline3: u64 = std.sys.Clock.now() + 5_000_000_000u64
+                    let updated: bool = false
+                    while !updated && std.sys.Clock.now() < deadline3 {
+                        let text: str = read_file(engine_log)
+                        if text.contains("\"idleRefresh\":false") && text.contains("\"lossless\":false") {
+                            updated = true
+                        } else {
+                            std.sys.Clock.sleep(std.time.millis(10i64))
+                        }
+                    }
+                    assert updated
+                    state.shutdown()
+                    std.tasks.Task.join_ok<()>(move task)
+                }
+                panel.Workers.release(move workers)
+            },
+            Option.None => assert false,
+        }
+        if state.backend is Option.Some(_) {
+            state.shutdown()
+        }
+    }
+}
+
+fn read_file(path: str) -> str needs { std.sys.Fs } {
+    let result: std.Result<str, ()> = try {
+        std.Result.Ok(std.sys.Fs.read_text(path)?)
+    } catch {
+        e => { let _ = e; std.Result.Err(()) },
+    }
+    match result {
+        std.Result.Ok(text) => text,
+        std.Result.Err(_) => "",
+    }
+}

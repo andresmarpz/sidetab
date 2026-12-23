@@ -1,0 +1,433 @@
+namespace bench
+
+// ---- Telemetry socket ------------------------------------------------------------------
+
+pub struct TelemetryConn {
+    pub fd: std.os.Fd
+    pub pending: Vec<u8>
+    pub incoming: Vec<str>
+    pub eof: bool
+    pub data: TelemetryData
+}
+
+pub fn connect_telemetry(path: str, save_raw: bool) -> TelemetryConn needs { std.os.Libc } fails { std.os.Errno } {
+    let fd: std.os.Fd = std.os.unix_connect(path)?
+    try {
+        let raw: i32 = fd.borrow().raw_fd()
+        std.os.fcntl_nonblocking(raw, true)?
+    } catch {
+        std.os.Errno { code } => {
+            std.os.close_quiet(move fd)
+            fail std.os.Errno { code }
+        },
+    }
+    TelemetryConn {
+        fd,
+        pending: Vec.new(),
+        incoming: Vec.new(),
+        eof: false,
+        data: TelemetryData.new(save_raw),
+    }
+}
+
+pub fn TelemetryConn.send_command(c: TelemetryConn, cmd: str) needs { std.os.Libc } {
+    if c.eof { return }
+    let line: str = if cmd.ends_with("\n") { cmd.clone() } else { "${cmd}\n" }
+    let bytes: [u8] = line
+    let raw: i32 = c.fd.borrow().raw_fd()
+    let off: u64 = 0u64
+    while off < bytes.len {
+        let n: i64 = try {
+            std.os.Libc.write(raw, bytes[off..bytes.len])?
+        } catch {
+            std.os.Errno { .. } => break,
+        }
+        if n <= 0i64 { break }
+        off += n.to_u64()
+    }
+}
+
+pub fn TelemetryConn.close(move c: TelemetryConn) needs { std.os.Libc } {
+    if !c.eof {
+        let raw: i32 = c.fd.borrow().raw_fd()
+        let _ = try { std.os.Libc.shutdown(raw, 2i32)? } catch { std.os.Errno { .. } => 0i32 }
+    }
+    std.os.close_quiet(move c.fd)
+}
+
+fn append_pending_lines(mut c: TelemetryConn) {
+    let start: u64 = 0u64
+    let n: u64 = c.pending.len()
+    loop {
+        if start >= n { break }
+        let nl: u64 = std.bytes.find_byte(c.pending.view_of(), start, n, 10u8)
+        if nl >= n { break }
+        if nl > start {
+            let bytes: [u8] = c.pending.view_of()[start..nl]
+            let line: str = std.text.from_utf8_slice(bytes) ?? ""
+            if line.len() > 0u64 {
+                c.incoming.push(line)
+            }
+        }
+        start = nl + 1u64
+    }
+    if start > 0u64 {
+        let remaining: Vec<u8> = Vec.with_capacity<u8>(n - start)
+        remaining.push_bytes(c.pending.view_of()[start..n])
+        c.pending = move remaining
+    }
+}
+
+pub fn TelemetryConn.poll_read(mut c: TelemetryConn) needs { std.os.Libc } {
+    if c.eof || c.fd.borrow().raw_fd() < 0i32 { return }
+    let buf: Vec<u8> = Vec.filled<u8>(65536u64, 0u8)
+    loop {
+        let rbuf: [u8] = buf.slice_mut(0u64, 65536u64)
+        let got: u64 = try {
+            c.fd.read(mut rbuf)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN {
+                    break
+                }
+                c.eof = true
+                break
+            },
+        }
+        if got == 0u64 {
+            c.eof = true
+            break
+        }
+        c.pending.push_bytes(buf.view_of()[0..got])
+        append_pending_lines(mut c)
+        if got < 65536u64 { break }
+    }
+}
+
+pub fn TelemetryConn.drain_parse(mut c: TelemetryConn) {
+    if c.incoming.is_empty() { return }
+    for i in 0..c.incoming.len() {
+        ingest_line(mut c.data, c.incoming[i])
+    }
+    c.incoming.clear()
+}
+
+// ---- Process helpers -------------------------------------------------------------------
+
+pub fn join_path(dir: str, name: str) -> str {
+    if dir.ends_with("/") {
+        "${dir}${name}"
+    } else {
+        "${dir}/${name}"
+    }
+}
+
+fn make_dir_all(path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if exists { return }
+    if path.len() > 1u64 {
+        let slash: u64 = if path.ends_with("/") { path.len() - 1u64 } else { path.len() }
+        let cut: u64 = loop (i: u64 = slash) {
+            if i == 0u64 { break 0u64 }
+            if path.byte(i - 1u64) == '/' { break i - 1u64 }
+            continue(i - 1u64)
+        }
+        if cut > 0u64 {
+            let parent: str = path[0u64..cut]
+            make_dir_all(parent)
+        }
+    }
+    let created: bool = try { std.sys.Fs.create_dir(path)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = created
+}
+
+pub fn find_adb() -> str needs { std.sys.Fs, std.sys.Env } {
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    let candidates: [str; 3] = [
+        "/opt/homebrew/bin/adb",
+        "/usr/local/bin/adb",
+        "${home}/Library/Android/sdk/platform-tools/adb",
+    ]
+    for c in candidates {
+        let ok: bool = try { std.sys.Fs.exists(c)? } catch { std.sys.IoError { .. } => false }
+        if ok { return c.clone() }
+    }
+    "/usr/bin/env"
+}
+
+pub fn capture_tablet_with_adb(adb: str, serial: str, path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(adb)
+    if !serial.is_empty() {
+        std.sys.arg(mut cmd, "-s")
+        std.sys.arg(mut cmd, serial)
+    }
+    std.sys.arg(mut cmd, "exec-out")
+    std.sys.arg(mut cmd, "screencap")
+    std.sys.arg(mut cmd, "-p")
+    let out: std.sys.BytesOutput = try {
+        std.sys.run_bytes(cmd, 64u64 * 1024u64 * 1024u64)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let ok: bool = match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+    if !ok { return false }
+    try {
+        std.sys.Fs.write_atomic(path, out.stdout.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn capture_tablet(serial: str, path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let adb: str = find_adb()
+    capture_tablet_with_adb(adb, serial, path)
+}
+
+pub fn capture_mac_index(capture_index: u32, path: str) -> bool needs { BenchMediaSys } {
+    let b: [u8] = path
+    BenchMediaSys.bench_capture_display_png(capture_index, b) == 1
+}
+
+// ---- Crispness -------------------------------------------------------------------------
+
+pub enum MeasureError {
+    CaptureFailed { what: str }
+    DecodeFailed { path: str }
+    SizeMismatch { mac_w: i64, mac_h: i64, tab_w: i64, tab_h: i64 }
+    EmptyDisplay
+}
+
+pub fn measure_error_message(e: MeasureError) -> str {
+    match e {
+        .CaptureFailed { what } => "could not capture ${what}",
+        .DecodeFailed { path } => "could not decode PNG at ${path}",
+        .SizeMismatch { mac_w, mac_h, tab_w, tab_h } => "size mismatch: mac ${mac_w}x${mac_h} vs tab ${tab_w}x${tab_h}",
+        .EmptyDisplay => "empty display size",
+    }
+}
+
+pub fn load_png_pixels(path: str) -> Option<PixelImage> needs { BenchMediaSys } {
+    let b: [u8] = path
+    let handle: u64 = BenchMediaSys.bench_image_open(b)
+    if handle == 0u64 { return .None }
+    let w: u32 = BenchMediaSys.bench_image_width(handle)
+    let h: u32 = BenchMediaSys.bench_image_height(handle)
+    if w == 0u32 || h == 0u32 {
+        BenchMediaSys.bench_image_close(handle)
+        return .None
+    }
+    let need: u64 = w.to_u64() * h.to_u64() * 4u64
+    let pixels: Vec<u8> = Vec.filled<u8>(need, 0u8)
+    let pix_slice: [u8] = pixels.slice_mut(0u64, need)
+    let ok: i32 = BenchMediaSys.bench_image_copy_pixels(handle, mut pix_slice)
+    BenchMediaSys.bench_image_close(handle)
+    if ok != 1 { return .None }
+    .Some(PixelImage { width: w.to_i64(), height: h.to_i64(), pixels })
+}
+
+pub fn measure_crispness(
+    display: BenchDisplay,
+    serial: str,
+    out_dir: str,
+    tag: str,
+) -> CrispnessResult needs { BenchMediaSys, std.sys.Fs, std.sys.Process, std.sys.Env } fails { MeasureError } {
+    make_dir_all(out_dir)
+    let mac_path: str = join_path(out_dir, "${tag}_mac.png")
+    let tab_path: str = join_path(out_dir, "${tag}_tab.png")
+    if !capture_mac_index(display.capture_index, mac_path) {
+        fail MeasureError.CaptureFailed { what: "mac display" }
+    }
+    if !capture_tablet(serial, tab_path) {
+        fail MeasureError.CaptureFailed { what: "tablet" }
+    }
+    let mac: PixelImage = load_png_pixels(mac_path) ?? fail MeasureError.DecodeFailed { path: mac_path }
+    let tab: PixelImage = load_png_pixels(tab_path) ?? fail MeasureError.DecodeFailed { path: tab_path }
+    if mac.width != tab.width || mac.height != tab.height || mac.width <= 0i64 || mac.height <= 0i64 {
+        fail MeasureError.SizeMismatch { mac_w: mac.width, mac_h: mac.height, tab_w: tab.width, tab_h: tab.height }
+    }
+    match compare_pixels(mac, tab, mac_path, tab_path) {
+        .Some(res) => res,
+        .None => fail MeasureError.SizeMismatch { mac_w: mac.width, mac_h: mac.height, tab_w: tab.width, tab_h: tab.height },
+    }
+}
+
+pub fn measure_masked_crispness(
+    adb: str,
+    serial: str,
+    capture_index: u32,
+    out_dir: str,
+    tag: str,
+    display_width: f64,
+    display_height: f64,
+    exclude_rects: Vec<CrispRect>,
+) -> CrispnessResult needs { BenchMediaSys, std.sys.Fs, std.sys.Process } fails { MeasureError } {
+    make_dir_all(out_dir)
+    let mac_path: str = join_path(out_dir, "${tag}_mac.png")
+    let tab_path: str = join_path(out_dir, "${tag}_tab.png")
+    if !capture_mac_index(capture_index, mac_path) {
+        fail MeasureError.CaptureFailed { what: "mac display" }
+    }
+    if !capture_tablet_with_adb(adb, serial, tab_path) {
+        fail MeasureError.CaptureFailed { what: "tablet" }
+    }
+    let mac: PixelImage = load_png_pixels(mac_path) ?? fail MeasureError.DecodeFailed { path: mac_path }
+    let tab: PixelImage = load_png_pixels(tab_path) ?? fail MeasureError.DecodeFailed { path: tab_path }
+    if mac.width != tab.width || mac.height != tab.height || mac.width <= 0i64 || mac.height <= 0i64 {
+        fail MeasureError.SizeMismatch { mac_w: mac.width, mac_h: mac.height, tab_w: tab.width, tab_h: tab.height }
+    }
+    if display_width <= 0.0 || display_height <= 0.0 {
+        fail MeasureError.EmptyDisplay
+    }
+    match compare_pixels_masked(mac, tab, mac_path, tab_path, display_width, display_height, exclude_rects) {
+        .Some(res) => res,
+        .None => fail MeasureError.SizeMismatch { mac_w: mac.width, mac_h: mac.height, tab_w: tab.width, tab_h: tab.height },
+    }
+}
+
+pub fn format_crispness_line(res: CrispnessResult) -> str {
+    "Crispness (${res.mac_width}x${res.mac_height}): MAE=${fmt_f64(res.mae_percent, 4u64)}% diffPx=${fmt_f64(res.diff_pixel_percent, 2u64)}% diffPx>4=${fmt_f64(res.diff_pixel_over4_percent, 2u64)}% maxChannelDiff=${res.max_channel_diff} badBlocks>16=${res.bad_blocks}/${res.counted_blocks}"
+}
+
+pub fn format_idle_crispness_line(res: CrispnessResult) -> str {
+    "Post-motion idle crispness (${res.mac_width}x${res.mac_height}): MAE=${fmt_f64(res.mae_percent, 4u64)}% diffPx=${fmt_f64(res.diff_pixel_percent, 2u64)}% diffPx>4=${fmt_f64(res.diff_pixel_over4_percent, 2u64)}% maxChannelDiff=${res.max_channel_diff} badBlocks>16=${res.bad_blocks}/${res.counted_blocks}"
+}
+
+pub fn format_video_mae_line(res: CrispnessResult) -> str {
+    "Static-region MAE (mid-run, ${res.mac_width}x${res.mac_height}): ${fmt_f64(res.mae_percent, 4u64)}% over static area | diffPx=${fmt_f64(res.diff_pixel_percent, 2u64)}% diffPx>4=${fmt_f64(res.diff_pixel_over4_percent, 2u64)}% maxChannelDiff=${res.max_channel_diff} badBlocks>16=${res.bad_blocks}/${res.counted_blocks} | mask=animated panel + chat column"
+}
+
+// ---- SurfaceFlinger sampler ------------------------------------------------------------
+
+fn adb_env_output(serial: str, extra_args: Vec<str>) -> Option<Vec<u8>> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut cmd, "adb")
+    if !serial.is_empty() {
+        std.sys.arg(mut cmd, "-s")
+        std.sys.arg(mut cmd, serial)
+    }
+    for a in extra_args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out: std.sys.BytesOutput = try {
+        std.sys.run_bytes(cmd, 0u64)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(out.stdout)
+}
+
+fn list_sf_layers(serial: str, kind: LayerKind) -> Vec<str> needs { std.sys.Process } {
+    let args: Vec<str> = ["shell", "dumpsys SurfaceFlinger --list"]
+    let out: Option<Vec<u8>> = adb_env_output(serial, args)
+    match out {
+        .None => return Vec.new(),
+        .Some(bytes) => {
+            let text: str = try {
+                std.text.from_utf8_slice(bytes.view_of())?
+            } catch {
+                std.Malformed { .. } => return Vec.new(),
+            }
+            parse_layer_list(text, kind)
+        },
+    }
+}
+
+pub struct SamplerState {
+    pub rows: Vec<Row>
+    pub refresh_period_ns: i64
+    pub layers: Vec<str>
+}
+
+pub fn SamplerState.new() -> SamplerState {
+    SamplerState { rows: Vec.new(), refresh_period_ns: 0i64, layers: Vec.new() }
+}
+
+fn sample_sf_once(mut state: SamplerState, serial: str, kind: LayerKind) needs { std.sys.Process } {
+    if state.layers.is_empty() {
+        state.layers = list_sf_layers(serial, kind)
+    }
+    if state.layers.is_empty() { return }
+    let script: str = ""
+    for i in 0..state.layers.len() {
+        if i > 0u64 { std.text.push(mut script, "; ") }
+        std.text.push(mut script, "dumpsys SurfaceFlinger --latency \"")
+        std.text.push(mut script, state.layers[i])
+        std.text.push(mut script, "\"; echo @@")
+    }
+    let args: Vec<str> = ["shell", script]
+    let out: Option<Vec<u8>> = adb_env_output(serial, args)
+    match out {
+        .None => return,
+        .Some(bytes) => {
+            let text: str = try {
+                std.text.from_utf8_slice(bytes.view_of())?
+            } catch {
+                std.Malformed { .. } => return,
+            }
+            let parsed: LatencyParse = parse_latency_output(text)
+            if !parsed.any_row {
+                state.layers.clear()
+            }
+            for i in 0..parsed.rows.len() {
+                let r: Row = parsed.rows[i]
+                if !state.rows.contains(r) {
+                    state.rows.push(r)
+                }
+            }
+            if parsed.refresh_period_ns > 0i64 {
+                state.refresh_period_ns = parsed.refresh_period_ns
+            }
+        },
+    }
+}
+
+fn sampler_loop(
+    serial: str,
+    kind: LayerKind,
+    move stop: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> SamplerState needs { std.sys.Process, std.sys.Clock } {
+    let state: SamplerState = SamplerState.new()
+    let out: SamplerState = loop {
+        let flag: u64 = std.sync.Shared.with(stop, |a: std.sync.Atomic<u64>| -> u64 {
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if flag != 0u64 { break state }
+        sample_sf_once(mut state, serial, kind)
+        std.time.sleep(std.time.millis(1200i64))
+    }
+    std.sync.Shared.release_atomic(move stop)
+    out
+}
+
+pub struct SamplerHandle {
+    pub stop: std.sync.Shared<std.sync.Atomic<u64>>
+    pub serial: str
+    pub kind: LayerKind
+}
+
+pub fn start_sampler_task(serial: str, kind: LayerKind) -> SamplerHandle {
+    SamplerHandle {
+        stop: std.sync.Shared.new_atomic<u64>(0u64),
+        serial: serial.clone(),
+        kind,
+    }
+}
+
+/// Runs the sampler loop on the current thread until `stop` is set. Used by the scoped task.
+pub fn sampler_entry(
+    serial: str,
+    kind: LayerKind,
+    move stop: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> SamplerState needs { std.sys.Process, std.sys.Clock } {
+    sampler_loop(serial, kind, move stop)
+}
+
+/// Performs the final sample after the background loop stopped.
+pub fn sampler_finalize(mut state: SamplerState, serial: str, kind: LayerKind) needs { std.sys.Process } {
+    sample_sf_once(mut state, serial, kind)
+}

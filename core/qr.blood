@@ -1,5 +1,6 @@
-/// QR Code Model 2 encoder: byte mode, error correction level M, versions 1 to 40, automatic
-/// mask choice. The algorithm follows Project Nayuki's qrcodegen so matrices match it.
+/// QR Code Model 2 encoder: byte mode, versions 1 to 40, automatic ECC boosting (M -> Q -> H when
+/// the data still fits the same version) and automatic mask choice. The algorithm follows
+/// Project Nayuki's qrcodegen so matrices match it.
 namespace sidetab.qr
 
 pub const MAX_VERSION: u32 = 40
@@ -26,7 +27,8 @@ pub fn Code.module(code: Code, x: u32, y: u32) -> bool {
     code.modules[y * code.size + x] != 0u8
 }
 
-/// Encodes `text`'s UTF-8 bytes in byte mode at level M, choosing the smallest version that fits.
+/// Encodes `text`'s UTF-8 bytes in byte mode, choosing the smallest version that fits level M
+/// and boosting to Q then H while the same version still holds the data.
 pub fn encode(text: str) -> Code fails { EncodeError } {
     let bytes: [u8] = text
     encode_bytes(bytes)?
@@ -43,8 +45,9 @@ pub fn encode_bytes(bytes: [u8]) -> Code fails { EncodeError } {
             continue
         }
         let need: u64 = 4u64 + count_bits + n * 8u64
-        if need <= data_codewords(v) * 8u64 {
-            return encode_version(bytes, v)
+        if need <= data_codewords(v, 0u32) * 8u64 {
+            let level: u32 = boost_level(v, need)
+            return encode_version(bytes, v, level)
         }
         v += 1u32
     }
@@ -64,6 +67,30 @@ priv const NUM_BLOCKS_M: [u8; 41] = [
     37u8, 38u8, 40u8, 43u8, 45u8, 47u8, 49u8,
 ]
 
+priv const ECC_PER_BLOCK_Q: [u8; 41] = [
+    0u8, 13u8, 22u8, 18u8, 26u8, 18u8, 24u8, 18u8, 22u8, 20u8, 24u8, 28u8, 26u8, 24u8, 20u8, 30u8,
+    24u8, 28u8, 28u8, 26u8, 30u8, 28u8, 30u8, 30u8, 30u8, 30u8, 28u8, 30u8, 30u8, 30u8, 30u8, 30u8,
+    30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8,
+]
+
+priv const NUM_BLOCKS_Q: [u8; 41] = [
+    0u8, 1u8, 1u8, 2u8, 2u8, 4u8, 4u8, 6u8, 6u8, 8u8, 8u8, 8u8, 10u8, 12u8, 16u8, 12u8, 17u8, 16u8,
+    18u8, 21u8, 20u8, 23u8, 23u8, 25u8, 27u8, 29u8, 34u8, 34u8, 35u8, 38u8, 40u8, 43u8, 45u8, 48u8,
+    51u8, 53u8, 56u8, 59u8, 62u8, 65u8, 68u8,
+]
+
+priv const ECC_PER_BLOCK_H: [u8; 41] = [
+    0u8, 17u8, 28u8, 22u8, 16u8, 22u8, 28u8, 26u8, 26u8, 24u8, 28u8, 24u8, 28u8, 22u8, 24u8, 24u8,
+    30u8, 28u8, 28u8, 26u8, 28u8, 30u8, 24u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8,
+    30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8,
+]
+
+priv const NUM_BLOCKS_H: [u8; 41] = [
+    0u8, 1u8, 1u8, 2u8, 4u8, 4u8, 4u8, 5u8, 6u8, 8u8, 8u8, 11u8, 11u8, 16u8, 16u8, 18u8, 16u8, 19u8,
+    21u8, 25u8, 25u8, 25u8, 34u8, 30u8, 32u8, 35u8, 37u8, 40u8, 42u8, 45u8, 48u8, 51u8, 54u8, 57u8,
+    60u8, 63u8, 66u8, 70u8, 74u8, 77u8, 81u8,
+]
+
 priv fn raw_data_modules(ver: u32) -> u64 {
     let v: u64 = ver.to_u64()
     let result: u64 = (16u64 * v + 128u64) * v + 64u64
@@ -77,10 +104,45 @@ priv fn raw_data_modules(ver: u32) -> u64 {
     result
 }
 
-priv fn data_codewords(ver: u32) -> u64 {
+priv fn ecc_per_block(level: u32, v: u64) -> u64 {
+    match level {
+        0u32 => ECC_PER_BLOCK_M[v].to_u64(),
+        1u32 => ECC_PER_BLOCK_Q[v].to_u64(),
+        _ => ECC_PER_BLOCK_H[v].to_u64(),
+    }
+}
+
+priv fn num_blocks(level: u32, v: u64) -> u64 {
+    match level {
+        0u32 => NUM_BLOCKS_M[v].to_u64(),
+        1u32 => NUM_BLOCKS_Q[v].to_u64(),
+        _ => NUM_BLOCKS_H[v].to_u64(),
+    }
+}
+
+priv fn format_bits(level: u32) -> u32 {
+    match level {
+        1u32 => 3u32,
+        2u32 => 2u32,
+        _ => 0u32,
+    }
+}
+
+priv fn data_codewords(ver: u32, level: u32) -> u64 {
     let v: u64 = ver.to_u64()
-    raw_data_modules(ver) / 8u64
-        - ECC_PER_BLOCK_M[v].to_u64() * NUM_BLOCKS_M[v].to_u64()
+    raw_data_modules(ver) / 8u64 - ecc_per_block(level, v) * num_blocks(level, v)
+}
+
+/// The best error correction level (M -> Q -> H) that still holds `need` bits in `ver`.
+priv fn boost_level(ver: u32, need: u64) -> u32 {
+    let level: u32 = 0u32
+    if need <= data_codewords(ver, 1u32) * 8u64 {
+        level = 1u32
+    }
+    if need <= data_codewords(ver, 2u32) * 8u64 {
+        level = 2u32
+    }
+    level
 }
 
 priv const MAX_ECC: u64 = 30u64
@@ -128,10 +190,10 @@ priv fn rs_remainder(data: [u8], divisor: [u8], degree: u64) -> [u8; 30] {
     result
 }
 
-priv fn add_ecc_interleave(data: Vec<u8>, ver: u32) -> Vec<u8> {
+priv fn add_ecc_interleave(data: Vec<u8>, ver: u32, level: u32) -> Vec<u8> {
     let v: u64 = ver.to_u64()
-    let numblocks: u64 = NUM_BLOCKS_M[v].to_u64()
-    let blockecclen: u64 = ECC_PER_BLOCK_M[v].to_u64()
+    let numblocks: u64 = num_blocks(level, v)
+    let blockecclen: u64 = ecc_per_block(level, v)
     let rawcodewords: u64 = raw_data_modules(ver) / 8u64
     let numshortblocks: u64 = numblocks - rawcodewords % numblocks
     let shortblocklen: u64 = rawcodewords / numblocks
@@ -189,9 +251,9 @@ fn Bits.put_bits(mut b: Bits, value: u32, count: u32) {
     }
 }
 
-priv fn build_data(bytes: [u8], ver: u32) -> Vec<u8> {
-    let cap_bits: u64 = data_codewords(ver) * 8u64
-    let bits: Bits = Bits { bytes: Vec.with_capacity(data_codewords(ver)), len: 0u64 }
+priv fn build_data(bytes: [u8], ver: u32, level: u32) -> Vec<u8> {
+    let cap_bits: u64 = data_codewords(ver, level) * 8u64
+    let bits: Bits = Bits { bytes: Vec.with_capacity(data_codewords(ver, level)), len: 0u64 }
     bits.put_bits(4u32, 4u32)
     let count_bits: u32 = if ver <= 9u32 { 8u32 } else { 16u32 }
     bits.put_bits(bytes.len.to_u32(), count_bits)
@@ -262,9 +324,9 @@ priv fn bit_at(value: u32, i: u32) -> bool {
     ((value >> i) & 1u32) != 0u32
 }
 
-// Error correction level M has format bits 0.
-priv fn draw_format_bits(mut g: Grid, mask: u32) {
-    let data: u32 = mask & 7u32
+// Format bits for M, Q and H are 0, 3 and 2 respectively.
+priv fn draw_format_bits(mut g: Grid, level: u32, mask: u32) {
+    let data: u32 = (format_bits(level) << 3u32) | (mask & 7u32)
     let rem: u32 = data
     for _ in 0..10 {
         rem = (rem << 1u32) ^ ((rem >> 9u32) * 0x537u32)
@@ -306,7 +368,7 @@ priv fn draw_version(mut g: Grid, ver: u32) {
     }
 }
 
-priv fn draw_function_patterns(mut g: Grid, ver: u32) {
+priv fn draw_function_patterns(mut g: Grid, ver: u32, level: u32) {
     let size: i32 = g.size
     for i in 0..size {
         let dark: bool = i % 2i32 == 0i32
@@ -345,7 +407,7 @@ priv fn draw_function_patterns(mut g: Grid, ver: u32) {
             i += 1i32
         }
     }
-    draw_format_bits(mut g, 0u32)
+    draw_format_bits(mut g, level, 0u32)
     draw_version(mut g, ver)
 }
 
@@ -541,23 +603,23 @@ priv fn penalty_score(g: Grid) -> i32 {
     result
 }
 
-priv fn encode_version(bytes: [u8], ver: u32) -> Code {
+priv fn encode_version(bytes: [u8], ver: u32, level: u32) -> Code {
     let size: i32 = (ver * 4u32 + 17u32).to_i32()
     let size_u: u64 = size.to_u64()
-    let data: Vec<u8> = build_data(bytes, ver)
-    let all: Vec<u8> = add_ecc_interleave(data, ver)
+    let data: Vec<u8> = build_data(bytes, ver, level)
+    let all: Vec<u8> = add_ecc_interleave(data, ver, level)
     let g: Grid = Grid {
         size,
         modules: Vec.filled(size_u * size_u, 0u8),
         function: Vec.filled(size_u * size_u, 0u8),
     }
-    draw_function_patterns(mut g, ver)
+    draw_function_patterns(mut g, ver, level)
     draw_codewords(mut g, all)
     let min_penalty: i32 = std.i32.MAX
     let best_mask: u32 = 0u32
     for i in 0..8u32 {
         apply_mask(mut g, i)
-        draw_format_bits(mut g, i)
+        draw_format_bits(mut g, level, i)
         let penalty: i32 = penalty_score(g)
         if penalty < min_penalty {
             min_penalty = penalty
@@ -566,6 +628,6 @@ priv fn encode_version(bytes: [u8], ver: u32) -> Code {
         apply_mask(mut g, i)
     }
     apply_mask(mut g, best_mask)
-    draw_format_bits(mut g, best_mask)
+    draw_format_bits(mut g, level, best_mask)
     Code { version: ver, size: size.to_u32(), mask: best_mask, modules: g.modules }
 }

@@ -1,0 +1,44 @@
+namespace engine;
+
+shareable extern service ThreadHooks {
+    fn qos() -> u32 = "st_test_thread_qos";
+}
+
+const QOS_USER_INTERACTIVE: u32 = 0x21u32
+const QOS_DEFAULT: u32 = 0x15u32
+
+priv fn role_round_trip() -> bool needs { Os, ThreadHooks } {
+    let base: u32 = ThreadHooks.qos()
+    Os.thread_role(THREAD_ROLE_STREAM)
+    let stream: u32 = ThreadHooks.qos()
+    Os.thread_role(THREAD_ROLE_CAPTURE)
+    let capture: u32 = ThreadHooks.qos()
+    Os.thread_role(THREAD_ROLE_NORMAL)
+    let normal: u32 = ThreadHooks.qos()
+    stream == QOS_USER_INTERACTIVE
+        && capture == QOS_USER_INTERACTIVE
+        && normal == base
+}
+
+test "thread role sets user interactive and restores the worker QoS" {
+    provide { std.sys.Host, Os, ThreadHooks, std.tasks.PoolTasks } {
+        let ch: std.sync.Channel<bool> = std.sync.Channel.new(4)
+        let sink = ch.sink()
+        scope {
+            let task = fork {
+                let _ = sink.try_send(role_round_trip())
+            }
+            let first = try { ch.recv()? } catch { std.sync.ChannelClosed {} => false }
+            std.tasks.Task.join_ok<()>(move task)
+            assert first
+            let second_task = fork {
+                let _ = sink.try_send(role_round_trip())
+            }
+            let second = try { ch.recv()? } catch { std.sync.ChannelClosed {} => false }
+            std.tasks.Task.join_ok<()>(move second_task)
+            assert second
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release<bool>(move ch)
+    }
+}

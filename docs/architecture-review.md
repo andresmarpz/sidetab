@@ -84,8 +84,9 @@ motion stream, a motion policy with EWMA cost tables, a still tracker, settle se
 cold-decoder keyframes and the 1920×1088 decoder cap. A region codec makes most of that
 unnecessary.
 
-**Measured (prototype `research/region-codec`, real Chrome renders at 2400×1600, M5 single
-thread; full table in `research/results/region-encode-m5.md`):**
+**Measured (prototype `tools/region_codec`, originally Rust `research/region-codec` at `cebaa66`;
+real Chrome renders at 2400×1600, M5 single thread; full table in
+`research/results/region-encode-m5.md`):**
 
 | Workload (per frame) | Exact dirty area | zstd-1 | LZ4 | H.264 VT tile P-frame (lossy) | Encode (zstd-1) | Decode + canvas copy, M5 (LZ4) |
 |---|---|---|---|---|---|---|
@@ -200,7 +201,8 @@ From 17,000 recorded frames, decode time as a function of frame size:
   2400×1600, including commit, wait and readback.
   - **0.45–0.96 ms p50** with pooled IOSurfaces (as SCK delivers them);
   - 1.1 ms worst case, with a new surface every frame;
-  - the reverted CPU diff cost 3–9 ms (`research/metal-diff`).
+  - the reverted CPU diff cost 3–9 ms (Metal prototype, `research/results/metal-diff-m5.txt`,
+    code at `cebaa66`).
   - This replaces SCK's unreliable dirty rects, the root cause of most wrong policy switches
     in the flight recordings. The row hashes feed scroll detection; the prototype's CPU scroll
     match (19 ms) is a reference implementation only.
@@ -314,10 +316,12 @@ How each result changes the plan:
 
 ## Prototypes and data
 
-- `research/region-codec/`: corpus renderer (headless Chrome, offscreen) and the Rust
-  encode/decode study. `research/results/region-*.md` are the M5 numbers.
+- `tools/region_codec/`: corpus renderer (headless Chrome, offscreen) and the Blood
+  encode/decode study (uses `core/` codecs). `research/results/region-*.md` are the M5 numbers;
+  the original Rust study is in commit `cebaa66`.
 - `research/swdecode/`: libavcodec per-frame decode timer. `research/results/swdecode-m5.txt`.
-- `research/metal-diff/`: Metal exact block diff + row hashes. `research/results/metal-diff-m5.txt`.
+- `research/metal-diff/` (removed): Metal exact block diff + row hashes.
+  `research/results/metal-diff-m5.txt`; code in commit `cebaa66`.
 - `research/decode-lab/`: on-device decode matrix (run A).
 - `research/present-lab/`: front-buffer vs double-buffer present and upload test APK (runs B, C).
 - Tablet facts (read-only, 2026-12-06):

@@ -1,8 +1,9 @@
-// Windows resources for sidetab.exe, compiled by build.rs. The icon comes from
+// Windows resources for sidetab.exe, compiled by scripts/build-windows.sh. The icon comes from
 // brand/app-icon.svg via scripts/make-windows-icon.py.
 #include <winver.h>
 
 1 ICON "sidetab.ico"
+1 24 "sidetab.manifest"
 
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION     0,2,0,0

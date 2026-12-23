@@ -16,36 +16,49 @@ pub enum Tablet {
 /// The messages the non-visual modules post to the UI.
 @derive(Eq)
 pub enum Msg {
-    Tablet(Tablet),
+    Event(sidetab.control.Event)
+    EngineStarting
+    EngineMissing
+    EngineFailed(str)
+    EngineExited { code: Option<i32>, log: Option<str> }
+    EngineCooling { retry_in: u64, reason: Option<str> }
+    Tablet(Tablet)
     /// A problem with the USB forwarding, or `None` when it recovers.
-    UsbNotice(Option<str>),
-    Note(str),
+    UsbNotice(Option<str>)
+    Note(str)
     /// The open-at-login registration as the operating system reports it.
-    LoginItem(LoginItemStatus),
+    LoginItem(LoginItemStatus)
     /// A marker forwarded to the engine's flight recorder.
-    FlightMark(str),
+    FlightMark(str)
 }
 
 /// The sending half: share it with each worker task that reports to the UI.
 pub struct Poster {
     priv sink: std.sync.Sink<Msg>,
+    priv wake: std.sync.Sink<()>,
 }
 
 /// The UI half: drain it each frame. Consume with [[Mailbox.close]].
 pub struct Mailbox {
     priv ch: std.sync.Channel<Msg>,
+    priv wake: Option<std.sync.Channel<()>>,
 }
 
-/// Opens one unbounded message channel and its two ends.
+/// Opens one unbounded message channel, its bounded wake channel and both posters.
 pub fn Mailbox.open() -> (Mailbox, Poster) {
     let ch: std.sync.Channel<Msg> = std.sync.Channel.new<Msg>(0u64)
+    let wake: std.sync.Channel<()> = std.sync.Channel.new<()>(1u64)
     let sink: std.sync.Sink<Msg> = ch.sink()
-    (Mailbox { ch }, Poster { sink })
+    let wake_sink: std.sync.Sink<()> = wake.sink()
+    (Mailbox { ch, wake: Option.Some(wake) }, Poster { sink, wake: wake_sink })
 }
 
 /// Another producer handle for the same UI channel.
 pub fn Poster.share(post: Poster) -> Poster {
-    Poster { sink: std.sync.Sink.share<Msg>(post.sink) }
+    Poster {
+        sink: std.sync.Sink.share<Msg>(post.sink)
+        wake: std.sync.Sink.share<()>(post.wake)
+    }
 }
 
 /// Queues one message; a closed mailbox drops it like the old channel sender did.
@@ -55,11 +68,17 @@ pub fn Poster.post(post: Poster, move message: Msg) {
         std.Result.Ok(_) => (),
         std.Result.Err(_) => (),
     }
+    let woke: std.Result<(), std.sync.SendError<()>> = post.wake.try_send(())
+    match woke {
+        std.Result.Ok(_) => (),
+        std.Result.Err(_) => (),
+    }
 }
 
 /// Releases this producer handle; when it was the last one the mailbox sees closed.
 pub fn Poster.release(move post: Poster) {
     std.sync.Sink.release<Msg>(move post.sink)
+    std.sync.Sink.release<()>(move post.wake)
 }
 
 /// Moves every queued message out, oldest first.
@@ -69,7 +88,17 @@ pub fn Mailbox.drain(box: Mailbox) -> Vec<Msg> {
     out
 }
 
+/// Takes the wake channel for a worker that posts a UI wake event on each token.
+pub fn Mailbox.take_wake(mut box: Mailbox) -> Option<std.sync.Channel<()>> {
+    std.mem.take<Option<std.sync.Channel<()>>>(mut box.wake)
+}
+
 /// Closes the mailbox, freeing any queued messages and its block reference.
 pub fn Mailbox.close(move box: Mailbox) {
-    std.sync.Channel.release<Msg>(move box.ch)
+    let Mailbox { ch, wake } = move box
+    std.sync.Channel.release<Msg>(move ch)
+    match move wake {
+        Option.Some(wake_ch) => std.sync.Channel.release<()>(move wake_ch),
+        Option.None => (),
+    }
 }

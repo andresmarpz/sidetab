@@ -1,0 +1,39 @@
+namespace tablet;
+
+test "decode allocates nothing after warm-up" {
+    provide { std.tasks.PoolTasks } {
+        let src: Vec<u8> = Vec.zeroed_u8(300u64)
+        let chunks: [i32; 2] = [300i32, 300i32]
+        let dst: Vec<u8> = Vec.zeroed_u8(400u64)
+        let scratch = Scratch.new()
+        let out: [u8] = dst.view_of_mut()
+        let r0 = decode(mut scratch, 0, src.view_of(), 0, 300, chunks, mut out)
+        let r1 = decode(mut scratch, 0, src.view_of(), 0, 300, chunks, mut dst.view_of_mut())
+        assert r0 == 400 && r1 == 400
+        let before = std.perf.heap_allocs()
+        let r2 = decode(mut scratch, 0, src.view_of(), 0, 300, chunks, mut dst.view_of_mut())
+        let after = std.perf.heap_allocs()
+        assert r2 == 400
+        assert after == before
+    }
+}
+
+test "large parallel decode allocates nothing after warm-up" {
+    provide { std.tasks.PoolTasks } {
+        let half: u64 = 800_001u64
+        let total: u64 = half * 2u64
+        let src: Vec<u8> = Vec.zeroed_u8(total)
+        let chunks: [i32; 4] = [half.to_i32(), half.to_i32(), half.to_i32(), half.to_i32()]
+        let dst: Vec<u8> = Vec.zeroed_u8(total / 3u64 * 4u64)
+        let scratch = Scratch.new()
+        let out: [u8] = dst.view_of_mut()
+        let r0 = decode(mut scratch, 0, src.view_of(), 0, total.to_i32(), chunks, mut out)
+        let r1 = decode(mut scratch, 0, src.view_of(), 0, total.to_i32(), chunks, mut dst.view_of_mut())
+        assert r0 == (total / 3u64 * 4u64).to_i32() && r1 == r0
+        let before = std.perf.heap_allocs()
+        let r2 = decode(mut scratch, 0, src.view_of(), 0, total.to_i32(), chunks, mut dst.view_of_mut())
+        let after = std.perf.heap_allocs()
+        assert r2 == r0
+        assert after == before
+    }
+}

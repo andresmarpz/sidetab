@@ -15,7 +15,7 @@ Otherwise `c2.qti` fails with `err 12` and decodelab is killed.
 | `c2.qti.hevc.decoder.low_latency`, Surface output | 8.1–8.3 ms | drops frames on hover/codescroll |
 | `c2.android.avc.decoder` (software) | ~116 ms | 7-frame output delay even with `KEY_LOW_LATENCY`: unusable |
 
-Region decompress plus copy, `regions-rs`, aarch64, on one core:
+Region decompress plus copy, the Android region decoder, aarch64, on one core:
 
 | Payload | LZ4 p50/p95 | zstd p50/p95 | Copy only |
 |---|---|---|---|

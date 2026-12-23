@@ -51,7 +51,7 @@ pub struct Client {
     pub fps: u32,
 }
 
-@derive(Eq)
+@derive(Copy, Eq)
 pub struct Display {
     pub width_pt: f32,
     pub height_pt: f32,
@@ -220,6 +220,8 @@ pub struct State {
     pub last_apk_check: Option<u64>,
     /// Launch frames the Welcome entrance has waited, so Rune plays it after the first one.
     pub onboarding_frames: u8,
+    /// A pairing request asked the window to come forward.
+    pub attention: bool,
 }
 
 /// Startup state: saved settings, no engine yet.
@@ -227,42 +229,43 @@ pub fn State.new() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let settings: Settings = Settings.load()
     let first_run: bool = !settings.onboarded
     let s: State = State {
-        settings: settings.clone(),
-        engine: EngineState.Starting,
-        client: Option.None,
-        display: Option.None,
-        stats: Option.None,
-        permissions: Option.None,
-        tablet: Tablet.Unknown,
-        last_error: Option.None,
-        apk: apk(),
-        usb_notice: Option.None,
-        no_engine_response: false,
-        identity: Option.None,
-        pair_request: Option.None,
-        pair_qr: PairQrState.Idle,
-        onboarding_qr: PairQrState.Idle,
-        pair_note: Option.None,
-        tablets: Vec.new<PairedTablet>(),
-        presence: std.Map.new<str, Presence>(),
-        outdated_seen: std.Map.new<str, u64>(),
-        driver: Option.None,
-        airdrop_everyone: false,
-        confirm_forget: Option.None,
-        renaming: false,
-        rename_edit: ui.TextField {},
-        login_item: Option.None,
-        page: Page.Home,
-        menu_bar: true,
-        onboarding: Option.None,
-        onboarding_entered: true,
-        connect_via: ConnectVia.Wifi,
-        tablet_menu: Option.None,
-        backend: Option.None,
-        configure_pending: false,
-        last_stats_at: Option.None,
-        last_apk_check: Option.None,
-        onboarding_frames: 0u8,
+        settings: settings
+        engine: EngineState.Starting
+        client: Option.None
+        display: Option.None
+        stats: Option.None
+        permissions: Option.None
+        tablet: Tablet.Unknown
+        last_error: Option.None
+        apk: apk()
+        usb_notice: Option.None
+        no_engine_response: false
+        identity: Option.None
+        pair_request: Option.None
+        pair_qr: PairQrState.Idle
+        onboarding_qr: PairQrState.Idle
+        pair_note: Option.None
+        tablets: Vec.new<PairedTablet>()
+        presence: std.Map.new<str, Presence>()
+        outdated_seen: std.Map.new<str, u64>()
+        driver: Option.None
+        airdrop_everyone: false
+        confirm_forget: Option.None
+        renaming: false
+        rename_edit: ui.TextField {}
+        login_item: Option.None
+        page: Page.Home
+        menu_bar: true
+        onboarding: Option.None
+        onboarding_entered: true
+        connect_via: ConnectVia.Wifi
+        tablet_menu: Option.None
+        backend: Option.None
+        configure_pending: false
+        last_stats_at: Option.None
+        last_apk_check: Option.None
+        onboarding_frames: 0u8
+        attention: false
     }
     if first_run {
         s.start_onboarding(Step.Welcome)
@@ -325,12 +328,269 @@ pub fn State.sample() -> State {
         last_stats_at: Option.Some(std.perf.now_ns())
         last_apk_check: Option.None
         onboarding_frames: 0u8
+        attention: false
     }
 }
 
-pub fn State.setup(mut s: State, waker: Waker) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let _ = s.backend
-    let _ = waker.host()
+/// Connected scene used by the headless look and tests.
+pub fn State.pretend_connected(mut s: State, now_ns: u64) {
+    s.engine = EngineState.Ready
+    s.identity = Option.Some(Identity { id: "3f9c2a", name: "Ada's MacBook Pro" })
+    s.client = Option.Some(Client {
+        id: Option.Some("8a41d0")
+        device: "TCL TAB A1 Plus"
+        transport: Transport.Usb
+        width_px: 2400u32
+        height_px: 1600u32
+        stream_width_px: 2400u32
+        stream_height_px: 1600u32
+        fps: 60u32
+    })
+    s.display = Option.Some(Display { width_pt: 1600.0f32, height_pt: 1067.0f32 })
+    s.stats = Option.Some(Stats { fps: 59.7f32, mbps: 11.2f32, rtt_ms: 3.8f32, skipped: 0u32 })
+    s.permissions = Option.Some(Permissions { screen_recording: true, accessibility: true })
+    s.tablet = Tablet.Found { model: "TCL TAB A1 Plus", installed: true, installing: false }
+    s.apk = Option.Some("dist/sidetab.apk")
+    s.tablets = [PairedTablet {
+        id: "8a41d0"
+        name: "TCL TAB A1 Plus"
+        last_seen: Option.Some("2026-12-05T18:20:00Z")
+    }]
+    s.set_presence("8a41d0", Presence.Active)
+    s.login_item = Option.Some(LoginItemStatus.Disabled)
+    s.last_stats_at = Option.Some(now_ns)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Backend handles and background workers
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum LoginCommand {
+    Set(bool)
+    OpenSettings
+}
+
+priv struct SaveWorker {
+    priv rx: std.sync.Channel<Settings>
+}
+
+priv fn save_loop(worker: SaveWorker) needs { std.sys.Env, std.sys.Fs } {
+    loop {
+        let first: Option<Settings> = try {
+            Option.Some(worker.rx.recv()?)
+        } catch {
+            std.sync.ChannelClosed { .. } => Option.None,
+        }
+        let .Some(next) = first else { break }
+        let latest: Settings = next
+        loop {
+            match worker.rx.try_recv() {
+                std.Result.Ok(later) => latest = later,
+                std.Result.Err(_) => break,
+            }
+        }
+        latest.save()
+    }
+}
+
+priv struct LoginWorker {
+    priv rx: std.sync.Channel<LoginCommand>
+    priv post: Poster
+}
+
+priv fn login_loop(worker: LoginWorker) needs { LoginItem } {
+    worker.post.post(Msg.LoginItem(LoginItem.status()))
+    loop {
+        let next: Option<LoginCommand> = try {
+            Option.Some(worker.rx.recv()?)
+        } catch {
+            std.sync.ChannelClosed { .. } => Option.None,
+        }
+        let .Some(cmd) = next else { break }
+        match cmd {
+            LoginCommand.Set(enabled) => {
+                worker.post.post(Msg.LoginItem(LoginItem.set(enabled)))
+            },
+            LoginCommand.OpenSettings => LoginItem.open_settings(),
+        }
+    }
+}
+
+priv struct Backend {
+    priv mailbox: Mailbox
+    priv engine: Engine
+    priv adb: AdbHandle
+    priv saver: std.sync.Sink<Settings>
+    priv login: std.sync.Sink<LoginCommand>
+    priv client_connected: std.sync.Shared<std.sync.Atomic<bool>>
+    priv workers: Option<Workers>
+}
+
+/// The background tasks a running panel needs; call `take_workers` after `State.setup`.
+pub struct Workers {
+    priv engine: EngineWorker
+    priv adb: Adb
+    priv saver: SaveWorker
+    priv login: LoginWorker
+    priv wake: std.sync.Channel<()>
+    priv waker: Waker
+    priv quitting: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+/// Runs the engine, adb watcher, settings saver, login worker and UI wake watcher until
+/// `State.shutdown` signals them. Fork this inside a scope; release with `Workers.release`.
+pub fn Workers.run(workers: Workers) needs {
+    std.tasks.Tasks,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Env,
+    WakerHost,
+    LoginItem,
+} {
+    scope {
+        let engine_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            EngineWorker.run(workers.engine)
+        }
+        let adb_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            Adb.run(workers.adb)
+        }
+        let saver_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            save_loop(workers.saver)
+        }
+        let login_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            login_loop(workers.login)
+        }
+        let wake_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            wake_loop(workers.wake, workers.waker, workers.quitting)
+        }
+        std.tasks.Task.join_ok<()>(move engine_task)
+        std.tasks.Task.join_ok<()>(move adb_task)
+        std.tasks.Task.join_ok<()>(move saver_task)
+        std.tasks.Task.join_ok<()>(move login_task)
+        std.tasks.Task.join_ok<()>(move wake_task)
+    }
+}
+
+/// Releases every handle the workers held. Call after `Workers.run` has returned.
+pub fn Workers.release(move workers: Workers) {
+    let Workers { engine, adb, saver, login, wake, waker, quitting } = move workers
+    let _ = waker
+    EngineWorker.release(move engine)
+    Adb.release(move adb)
+    std.sync.Channel.release<Settings>(move saver.rx)
+    std.sync.Channel.release<LoginCommand>(move login.rx)
+    login.post.release()
+    std.sync.Channel.release<()>(move wake)
+    std.sync.Shared.release_atomic<bool>(move quitting)
+}
+
+/// Creates the backend handles and returns without starting any task; the caller takes the
+/// workers with `State.take_workers` and forks `Workers.run` inside a scope.
+pub fn State.setup(mut s: State, waker: Waker) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let (mailbox, poster) = Mailbox.open()
+    let wake: std.sync.Channel<()> = match mailbox.take_wake() {
+        Option.Some(ch) => ch,
+        Option.None => std.sync.Channel.new<()>(1u64),
+    }
+    let epoch: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    let pid: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new_atomic<u32>(0u32)
+    let quitting: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+    let connected: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+    let (engine, engine_worker) = Engine.start_with_limits(
+        poster.share(),
+        epoch.share(),
+        move pid,
+        quitting.share(),
+        Option.None,
+        data_dir(),
+        DEFAULT_LIMITS,
+    )
+    let (adb_handle, adb_worker) = Adb.new(poster.share(), epoch, connected.share())
+    let save_ch: std.sync.Channel<Settings> = std.sync.Channel.new<Settings>(0u64)
+    let saver: std.sync.Sink<Settings> = save_ch.sink()
+    let login_ch: std.sync.Channel<LoginCommand> = std.sync.Channel.new<LoginCommand>(0u64)
+    let login_sink: std.sync.Sink<LoginCommand> = login_ch.sink()
+    let login_worker: LoginWorker = LoginWorker { rx: login_ch, post: poster.share() }
+    let workers: Workers = Workers {
+        engine: engine_worker
+        adb: adb_worker
+        saver: SaveWorker { rx: save_ch }
+        login: login_worker
+        wake
+        waker
+        quitting
+    }
+    poster.release()
+    let backend: Backend = Backend {
+        mailbox
+        engine
+        adb: adb_handle
+        saver
+        login: login_sink
+        client_connected: connected
+        workers: Option.Some(workers)
+    }
+    match std.hot.try_box_new<Backend>(move backend) {
+        std.Result.Ok(raw) => {
+            s.backend = Option.Some(raw)
+        },
+        std.Result.Err(backend) => {
+            release_unstarted_backend(move backend)
+            s.backend = Option.None
+        },
+    }
+    s.apk = apk()
+}
+
+priv fn release_unstarted_backend(move backend: Backend) {
+    let Backend { mailbox, engine, adb, saver, login, client_connected, workers } = move backend
+    match move workers {
+        Option.Some(w) => Workers.release(move w),
+        Option.None => (),
+    }
+    Engine.shutdown(move engine)
+    AdbHandle.quit(adb)
+    AdbHandle.close(move adb)
+    std.sync.Sink.release<Settings>(move saver)
+    std.sync.Sink.release<LoginCommand>(move login)
+    std.sync.Shared.release_atomic<bool>(move client_connected)
+    mailbox.close()
+}
+
+/// Takes the worker handles out of the backend so the caller can fork `Workers.run`.
+pub fn State.take_workers(mut s: State) -> Option<Workers> {
+    match s.backend {
+        Option.Some(raw) => std.hot.try_with_box_mut<Backend, Option<Workers>>(raw, |mut b: Backend| -> Option<Workers> {
+            std.mem.take<Option<Workers>>(mut b.workers)
+        }) ?? Option.None,
+        Option.None => Option.None,
+    }
+}
+
+priv fn backend_drain(mut s: State) -> Vec<Msg> {
+    match s.backend {
+        Option.Some(raw) => std.hot.try_with_box_mut<Backend, Vec<Msg>>(raw, |mut b: Backend| -> Vec<Msg> {
+            b.mailbox.drain()
+        }) ?? Vec.new<Msg>(),
+        Option.None => Vec.new<Msg>(),
+    }
+}
+
+priv fn store_bool(flag: std.sync.Shared<std.sync.Atomic<bool>>, value: bool, ordering: std.sync.Ordering) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(flag, |a: std.sync.Atomic<bool>| -> () {
+        std.sync.Atomic.store<bool>(a, value, ordering)
+    })
+}
+
+priv fn sync_connected(mut s: State) {
+    if s.backend is Option.Some(raw) {
+        let connected: bool = s.client is Option.Some(_)
+        let _ = std.hot.try_with_box_mut<Backend, ()>(raw, |mut b: Backend| -> () {
+            store_bool(b.client_connected, connected, std.sync.Ordering.Relaxed)
+        })
+    }
 }
 
 /// Headless scene: a connected client whose stats stopped arriving.
@@ -344,7 +604,7 @@ pub fn State.pretend_engine_silent(mut s: State, now_ns: u64) {
 }
 
 /// Drains background messages; true when anything visible changed.
-pub fn State.poll(mut s: State, now_ns: u64) -> bool {
+pub fn State.poll(mut s: State, now_ns: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
     let changed: bool = false
     // The Welcome entrance waits out the launch frame, then mounts so it can animate.
     if s.onboarding is Option.Some(Step.Welcome) && !s.onboarding_entered {
@@ -355,9 +615,45 @@ pub fn State.poll(mut s: State, now_ns: u64) -> bool {
             changed = true
         }
     }
-    if s.expire_pairing(now_ns) { changed = true }
-    if s.update_liveness(now_ns) { changed = true }
+    if s.backend is Option.Some(_) {
+        let messages: Vec<Msg> = backend_drain(mut s)
+        for message in move messages {
+            if s.apply(message, now_ns) {
+                changed = true
+            }
+        }
+        sync_connected(mut s)
+        if s.configure_pending {
+            s.configure_pending = false
+            s.configure()
+        }
+    }
+    if s.expire_pairing(now_ns) {
+        changed = true
+    }
+    if s.refresh_apk(now_ns) {
+        changed = true
+    }
+    if s.update_liveness(now_ns) {
+        changed = true
+    }
     changed
+}
+
+/// Re-reads the bundled apk path while a tablet reports the app missing.
+priv fn State.refresh_apk(mut s: State, now_ns: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if s.apk is Option.None && s.tablet is Tablet.Found { installed: false, .. } {
+        let due: bool = match s.last_apk_check {
+            Option.None => true,
+            Option.Some(at) => saturating_sub(now_ns, at) >= 2_000_000_000u64,
+        }
+        if due {
+            s.last_apk_check = Option.Some(now_ns)
+            s.apk = apk()
+            return s.apk is Option.Some(_)
+        }
+    }
+    false
 }
 
 /// Time until the next timed change: the pairing card expiring, the confirmation going
@@ -443,6 +739,45 @@ priv fn State.update_liveness(mut s: State, now_ns: u64) -> bool {
 /// Applies one queued background message; true when anything visible changed.
 pub fn State.apply(mut s: State, move message: Msg, now_ns: u64) -> bool {
     match move message {
+        Msg.Event(event) => {
+            s.apply_event(event, now_ns)
+            true
+        },
+        Msg.EngineStarting => {
+            s.engine = EngineState.Starting
+            s.clear_client()
+            s.clear_pairing()
+            true
+        },
+        Msg.EngineMissing => {
+            s.engine = EngineState.Missing
+            true
+        },
+        Msg.EngineFailed(reason) => {
+            s.engine = EngineState.Failed(reason)
+            true
+        },
+        Msg.EngineCooling { retry_in, reason } => {
+            s.clear_client()
+            s.clear_pairing()
+            s.last_error = Option.None
+            s.engine = EngineState.Cooling { retry_in, reason }
+            true
+        },
+        Msg.EngineExited { code, log } => {
+            s.clear_client()
+            s.clear_pairing()
+            let reason: str = match code {
+                Option.Some(value) => "Engine stopped (exit ${value})"
+                Option.None => "Engine stopped"
+            }
+            if log is Option.Some(line) {
+                reason = "${reason}: ${line}"
+            }
+            s.last_error = Option.Some(reason)
+            s.engine = EngineState.Starting
+            true
+        },
         Msg.Note(note) => {
             s.last_error = Option.Some(note)
             true
@@ -477,10 +812,320 @@ pub fn State.apply(mut s: State, move message: Msg, now_ns: u64) -> bool {
 
 /// Asks the engine's flight recorder for a marker; queued for the background worker.
 pub fn State.mark_flight(mut s: State, text: str) {
-    let _ = s.backend
-    let _ = text
+    if s.backend is Option.Some(raw) {
+        let _ = std.hot.try_with_box_mut<Backend, ()>(raw, |mut b: Backend| -> () {
+            b.engine.mark(text)
+        })
+    }
 }
 
+priv fn State.clear_client(mut s: State) {
+    s.client = Option.None
+    s.display = Option.None
+    s.stats = Option.None
+    s.last_stats_at = Option.None
+    s.no_engine_response = false
+}
+
+/// Each engine run starts without a pairing card, a confirmation, a QR code, or live connections.
+priv fn State.clear_pairing(mut s: State) {
+    s.pair_request = Option.None
+    s.pair_qr = PairQrState.Idle
+    s.onboarding_qr = PairQrState.Idle
+    s.pair_note = Option.None
+    s.presence.clear()
+    s.driver = Option.None
+    s.confirm_forget = Option.None
+}
+
+priv fn State.apply_event(mut s: State, move event: sidetab.control.Event, now_ns: u64) {
+    match move event {
+        sidetab.control.Event.Ready { .. } => {
+            s.engine = EngineState.Ready
+            s.last_error = Option.None
+            s.configure_pending = true
+            // An engine restart drops the inline code; the Connect step asks for another.
+            if s.onboarding is Option.Some(Step.Connect)
+                && s.connect_via is ConnectVia.Wifi
+                && (s.onboarding_qr is PairQrState.Idle || s.onboarding_qr is PairQrState.Loading)
+            {
+                s.request_onboarding_qr()
+            }
+        },
+        sidetab.control.Event.Permissions { screen_recording, accessibility } => {
+            s.permissions = Option.Some(Permissions { screen_recording, accessibility })
+        },
+        sidetab.control.Event.Client {
+            id, state, device, transport,
+            width_px, height_px, stream_width_px, stream_height_px, fps, reason, ..
+        } => {
+            s.apply_client(move id, state, move device, move transport, width_px, height_px, stream_width_px, stream_height_px, fps, move reason, now_ns)
+        },
+        sidetab.control.Event.Identity { id, name } => {
+            s.identity = Option.Some(Identity { id, name })
+        },
+        sidetab.control.Event.PairRequest { id, name, code, transport } => {
+            let t: Transport = Transport.parse(match transport {
+                Option.Some(value) => value
+                Option.None => "usb"
+            })
+            s.pair_request = Option.Some(PairRequest {
+                id
+                name
+                code
+                transport: t
+                kind: PairKind.Code
+                adb_model: Option.None
+                expires_at: now_ns + PAIR_TIMEOUT_NS
+            })
+            s.attention = true
+        },
+        sidetab.control.Event.UsbPairRequest { id, name } => {
+            let adb_model: Option<str> = match s.tablet {
+                Tablet.Found { model, .. } => Option.Some(model.clone()),
+                _ => Option.None,
+            }
+            s.pair_request = Option.Some(PairRequest {
+                id
+                name
+                code: ""
+                transport: Transport.Usb
+                kind: PairKind.Usb
+                adb_model
+                expires_at: now_ns + PAIR_TIMEOUT_NS
+            })
+            s.attention = true
+        },
+        sidetab.control.Event.PairDone { id, name, accept, reason, method } => {
+            let transport: Option<Transport> = match s.pair_request {
+                Option.Some(request) => if request.id == id { Option.Some(request.transport) } else { Option.None },
+                Option.None => Option.None,
+            }
+            if s.pair_request is Option.Some(request) && request.id == id {
+                s.pair_request = Option.None
+            }
+            if accept {
+                let chosen: Option<str> = match method {
+                    Option.Some(value) => Option.Some(value),
+                    Option.None => match reason {
+                        Option.Some(why) => if why == "qr" { Option.Some("qr") } else { Option.None },
+                        Option.None => Option.None,
+                    },
+                }
+                let text: str = paired_note(name, chosen, transport)
+                s.pair_note = Option.Some((text, now_ns + PAIR_NOTE_NS))
+                if chosen is Option.Some(value) && value == "qr" {
+                    s.pair_qr = PairQrState.Idle
+                }
+            }
+        },
+        sidetab.control.Event.PairQr { uri, addresses, port, ttl_sec, expired, reason, error } => {
+            // In onboarding the Connect step draws the code itself; the modal sheet stays shut.
+            let onboarding_target: bool = s.onboarding is Option.Some(_)
+            let current: PairQrState = if onboarding_target {
+                std.mem.take<PairQrState>(mut s.onboarding_qr)
+            } else {
+                std.mem.take<PairQrState>(mut s.pair_qr)
+            }
+            let next: PairQrState = apply_pair_qr(move current, move uri, move addresses, port, ttl_sec, expired, move reason, move error, now_ns)
+            if onboarding_target {
+                s.onboarding_qr = next
+            } else {
+                s.pair_qr = next
+            }
+        },
+        sidetab.control.Event.OutdatedClient { name, .. } => {
+            let kept: std.Map<str, u64> = std.Map.new<str, u64>()
+            for entry in s.outdated_seen.entries() {
+                let age: u64 = saturating_sub(now_ns, entry.1)
+                if age < OUTDATED_NOTE_NS {
+                    kept.insert(entry.0.clone(), entry.1)
+                }
+            }
+            s.outdated_seen = kept
+            if !s.outdated_seen.contains(name.clone()) {
+                s.outdated_seen.insert(name.clone(), now_ns)
+                s.pair_note = Option.Some(("Update Sidetab on ${name}", now_ns + PAIR_NOTE_NS))
+            }
+        },
+        sidetab.control.Event.Trusted { clients } => {
+            let next: Vec<PairedTablet> = Vec.with_capacity(clients.len())
+            for client in move clients {
+                next.push(PairedTablet { id: client.id, name: client.name, last_seen: client.last_seen })
+            }
+            s.tablets = move next
+            let kept: std.Map<str, Presence> = std.Map.new<str, Presence>()
+            for entry in s.presence.entries() {
+                if tablets_have(s.tablets, entry.0) {
+                    kept.insert(entry.0.clone(), entry.1)
+                }
+            }
+            s.presence = kept
+            if s.confirm_forget is Option.Some(id) && !tablets_have(s.tablets, id) {
+                s.confirm_forget = Option.None
+            }
+            // A tablet is already paired (an existing install), so skip onboarding entirely.
+            if s.tablets.len() > 0u64 && s.onboarding is Option.Some(Step.Welcome) {
+                s.finish_onboarding()
+            }
+        },
+        sidetab.control.Event.AirDrop { everyone } => {
+            s.airdrop_everyone = everyone
+        },
+        sidetab.control.Event.Driver { installed, url } => {
+            s.driver = Option.Some(Driver { installed, url })
+        },
+        sidetab.control.Event.Display { width_pt, height_pt, .. } => {
+            s.display = Option.Some(Display { width_pt, height_pt })
+        },
+        sidetab.control.Event.Stats { fps, mbps, rtt_ms, skipped, .. } => {
+            s.stats = Option.Some(Stats { fps, mbps, rtt_ms, skipped })
+            s.last_stats_at = Option.Some(now_ns)
+            s.no_engine_response = false
+        },
+        sidetab.control.Event.Error { message } => {
+            s.last_error = Option.Some(message)
+        },
+        sidetab.control.Event.Scale { .. } => (),
+        sidetab.control.Event.Unknown => (),
+    }
+}
+
+priv fn tablets_have(tablets: Vec<PairedTablet>, id: str) -> bool {
+    for tablet in tablets {
+        if tablet.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn State.apply_client(
+    mut s: State,
+    move id: Option<str>,
+    state: str,
+    move device: Option<str>,
+    move transport: Option<str>,
+    width_px: Option<u32>,
+    height_px: Option<u32>,
+    stream_width_px: Option<u32>,
+    stream_height_px: Option<u32>,
+    fps: Option<u32>,
+    move reason: Option<str>,
+    now_ns: u64,
+) {
+    if state == "connected" {
+        let w: u32 = match width_px { Option.Some(v) => v, Option.None => 0u32 }
+        let h: u32 = match height_px { Option.Some(v) => v, Option.None => 0u32 }
+        if id is Option.Some(client_id) {
+            s.presence.insert(client_id.clone(), Presence.Active)
+        }
+        s.client = Option.Some(Client {
+            id
+            device: match device { Option.Some(v) => v, Option.None => "Tablet" }
+            transport: Transport.parse(match transport { Option.Some(v) => v, Option.None => "usb" })
+            width_px: w
+            height_px: h
+            stream_width_px: match stream_width_px { Option.Some(v) => v, Option.None => w }
+            stream_height_px: match stream_height_px { Option.Some(v) => v, Option.None => h }
+            fps: match fps { Option.Some(v) => v, Option.None => 0u32 }
+        })
+        s.stats = Option.None
+        s.last_error = Option.None
+        s.last_stats_at = Option.Some(now_ns)
+        s.no_engine_response = false
+        // Pairing is done the moment a tablet connects; show the confirmation.
+        s.step_onboarding(Step.Success)
+        return
+    }
+    if state == "standby" {
+        if id is Option.Some(client_id) {
+            s.presence.insert(client_id.clone(), Presence.Standby)
+            if s.client is Option.Some(client) && client.id is Option.Some(active) && active == client_id {
+                s.clear_client()
+            }
+        }
+        return
+    }
+    let affects_active: bool = match id {
+        Option.None => true,
+        Option.Some(req_id) => match s.client {
+            Option.Some(client) => match client.id {
+                Option.Some(active) => active == req_id,
+                Option.None => false,
+            },
+            Option.None => false,
+        },
+    }
+    if affects_active {
+        s.clear_client()
+        if reason is Option.Some(why)
+            && !why.is_empty()
+            && why != "disconnected by host"
+            && why != "replaced"
+        {
+            s.last_error = Option.Some("Disconnected: ${why}")
+        }
+    }
+    if id is Option.Some(client_id) {
+        let _ = s.presence.remove(client_id.clone())
+    }
+}
+
+/// Applies a `pairQR` event to whichever QR the window shows: the sheet's or onboarding's.
+priv fn apply_pair_qr(
+    move current: PairQrState,
+    move uri: Option<str>,
+    move addresses: Vec<str>,
+    port: Option<u16>,
+    ttl_sec: Option<u64>,
+    expired: bool,
+    move reason: Option<str>,
+    move error: Option<str>,
+    now_ns: u64,
+) -> PairQrState {
+    match move error {
+        Option.Some(message) => return PairQrState.Error(message),
+        Option.None => (),
+    }
+    if expired {
+        if current is PairQrState.Ready(_) || current is PairQrState.Loading {
+            let why: str = match move reason {
+                Option.Some(v) => v,
+                Option.None => "timed out",
+            }
+            return PairQrState.Expired { reason: why }
+        }
+        return current
+    }
+    match move uri {
+        Option.Some(target) => {
+            let p: u16 = match port { Option.Some(v) => v, Option.None => 7878u16 }
+            let ttl: u64 = match ttl_sec { Option.Some(v) => v, Option.None => 120u64 }
+            let res: std.Result<QrImage, sidetab.qr.EncodeError> = try {
+                std.Result.Ok(QrImage.encode(target)?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            match res {
+                std.Result.Ok(image) => {
+                    return PairQrState.Ready(PairQr {
+                        uri: target
+                        addresses
+                        port: p
+                        expires_at: now_ns + ttl * 1_000_000_000u64
+                        image
+                    })
+                },
+                std.Result.Err(err) => {
+                    return PairQrState.Error("could not encode QR: ${std.text.show(err)}")
+                },
+            }
+        },
+        Option.None => (),
+    }
+    current
+}
 pub fn State.set_connect_via(mut s: State, via: ConnectVia) {
     if s.connect_via == via {
         return
@@ -498,6 +1143,11 @@ pub fn State.set_connect_via(mut s: State, via: ConnectVia) {
 /// Asks the engine for the code the Connect step draws inline.
 pub fn State.request_onboarding_qr(mut s: State) {
     s.onboarding_qr = PairQrState.Loading
+    if s.engine.running() && s.backend is Option.Some(raw) {
+        let _ = std.hot.try_with_box_mut<Backend, ()>(raw, |mut b: Backend| -> () {
+            b.engine.pair_qr()
+        })
+    }
 }
 
 /// Drops the inline code and its single-use token.
@@ -506,6 +1156,11 @@ pub fn State.close_onboarding_qr(mut s: State) {
         return
     }
     s.onboarding_qr = PairQrState.Idle
+    if s.backend is Option.Some(raw) {
+        let _ = std.hot.try_with_box_mut<Backend, ()>(raw, |mut b: Backend| -> () {
+            b.engine.cancel_pair_qr()
+        })
+    }
 }
 
 /// Seconds left on the inline code, for the Connect step's countdown.
@@ -519,6 +1174,11 @@ pub fn State.onboarding_qr_remaining_secs(s: State, now_ns: u64) -> Option<u64> 
 /// Asks the engine for a fresh single-use QR code.
 pub fn State.request_pair_qr(mut s: State) {
     s.pair_qr = PairQrState.Loading
+    if s.engine.running() && s.backend is Option.Some(raw) {
+        let _ = std.hot.try_with_box_mut<Backend, ()>(raw, |mut b: Backend| -> () {
+            b.engine.pair_qr()
+        })
+    }
 }
 
 /// Closes the QR sheet and tells the engine to drop the token.
@@ -527,6 +1187,11 @@ pub fn State.close_pair_qr(mut s: State) {
         return
     }
     s.pair_qr = PairQrState.Idle
+    if s.backend is Option.Some(raw) {
+        let _ = std.hot.try_with_box_mut<Backend, ()>(raw, |mut b: Backend| -> () {
+            b.engine.cancel_pair_qr()
+        })
+    }
 }
 
 /// Seconds left on the QR code, for the sheet's countdown.
@@ -548,7 +1213,11 @@ pub fn State.cancel_forget(mut s: State) {
 
 pub fn State.forget(mut s: State, id: str) {
     s.confirm_forget = Option.None
-    let _ = id
+    if s.backend is Option.Some(raw) {
+        let _ = std.hot.try_with_box_mut<Backend, ()>(raw, |mut b: Backend| -> () {
+            b.engine.forget(id.clone())
+        })
+    }
 }
 
 pub fn State.begin_rename(mut s: State) {
@@ -572,10 +1241,14 @@ pub fn State.commit_rename(mut s: State) {
     if name.is_empty() || name == s.computer_name() {
         return
     }
-    let _ = name
-    if s.identity is Option.Some(id) {
-        let updated = Identity { id: id.id.clone(), name: name.clone() }
-        s.identity = Option.Some(updated)
+    if s.backend is Option.Some(raw_backend) {
+        let _ = std.hot.try_with_box_mut<Backend, ()>(raw_backend, |mut b: Backend| -> () {
+            b.engine.rename(name.clone())
+        })
+    }
+    if s.identity is Option.Some(identity) {
+        let id_text: str = identity.id.clone()
+        s.identity = Option.Some(Identity { id: id_text, name: name.clone() })
     }
 }
 
@@ -603,12 +1276,12 @@ pub fn State.clear_presence(mut s: State) {
 /// "Connected", "Standby", or when the tablet was last seen.
 pub fn State.tablet_status(s: State, tablet: PairedTablet) -> str {
     match s.presence(tablet.id) {
-        Option.Some(Presence.Active) => "Connected"
-        Option.Some(Presence.Standby) => "Standby"
+        Option.Some(Presence.Active) => "Connected",
+        Option.Some(Presence.Standby) => "Standby",
         Option.None => match tablet.last_seen {
             Option.Some(iso) => match short_date(iso) {
-                Option.Some(date) => "Last seen ${date}"
-                Option.None => "Not connected"
+                Option.Some(date) => "Last seen ${date}",
+                Option.None => "Not connected",
             },
             Option.None => "Not connected",
         },
@@ -681,10 +1354,21 @@ pub fn State.toggle_high_refresh(mut s: State) {
 /// Shows the requested state at once, then lets the operating system confirm or correct it.
 pub fn State.set_login_item(mut s: State, enabled: bool) {
     s.login_item = Option.Some(if enabled { LoginItemStatus.Enabled } else { LoginItemStatus.Disabled })
+    if s.backend is Option.Some(raw) {
+        let _ = std.hot.try_with_box_mut<Backend, ()>(raw, |mut b: Backend| -> () {
+            let sent: std.Result<(), std.sync.SendError<LoginCommand>> = b.login.try_send(LoginCommand.Set(enabled))
+            match sent { std.Result.Ok(_) => (), std.Result.Err(_) => () }
+        })
+    }
 }
 
 pub fn State.open_login_settings(mut s: State) {
-    let _ = s.backend
+    if s.backend is Option.Some(raw) {
+        let _ = std.hot.try_with_box_mut<Backend, ()>(raw, |mut b: Backend| -> () {
+            let sent: std.Result<(), std.sync.SendError<LoginCommand>> = b.login.try_send(LoginCommand.OpenSettings)
+            match sent { std.Result.Ok(_) => (), std.Result.Err(_) => () }
+        })
+    }
 }
 
 pub fn State.set_bitrate(mut s: State, index: u64) {
@@ -696,33 +1380,87 @@ pub fn State.set_bitrate(mut s: State, index: u64) {
 }
 
 pub fn State.disconnect(mut s: State) {
-    let _ = s.backend
+    if s.backend is Option.Some(raw) {
+        let _ = std.hot.try_with_box_mut<Backend, ()>(raw, |mut b: Backend| -> () {
+            b.engine.disconnect()
+        })
+    }
 }
 
 pub fn State.install_tablet_app(mut s: State) {
-    let _ = s.backend
+    if s.backend is Option.Some(raw) {
+        let _ = std.hot.try_with_box_mut<Backend, ()>(raw, |mut b: Backend| -> () {
+            b.adb.install()
+        })
+    }
 }
 
 pub fn State.open_on_tablet(mut s: State) {
-    let _ = s.backend
+    if s.backend is Option.Some(raw) {
+        let _ = std.hot.try_with_box_mut<Backend, ()>(raw, |mut b: Backend| -> () {
+            b.adb.launch()
+        })
+    }
 }
 
 /// Sends `quit`, gives the engine up to two seconds, then saves the settings.
-pub fn State.shutdown(mut s: State) needs { std.tasks.Tasks } {
-    let _ = s.backend
+pub fn State.shutdown(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+    if s.backend is Option.None {
+        return
+    }
+    let raw: u64 = match s.backend {
+        Option.Some(value) => value,
+        Option.None => return,
+    }
+    s.backend = Option.None
+    let boxed: Option<Backend> = std.hot.try_box_into_inner<Backend>(raw)
+    let .Some(backend) = boxed else { return }
+    let Backend { mailbox, engine, adb, saver, login, client_connected, workers } = move backend
+    match move workers {
+        Option.Some(w) => Workers.release(move w),
+        Option.None => (),
+    }
+    AdbHandle.quit(adb)
+    AdbHandle.close(move adb)
+    for message in mailbox.drain() {
+        match message {
+            Msg.FlightMark(text) => Engine.mark(engine, text),
+            _ => (),
+        }
+    }
+    Engine.shutdown(move engine)
+    let saved: std.Result<(), std.sync.SendError<Settings>> = saver.try_send(s.settings)
+    match saved { std.Result.Ok(_) => (), std.Result.Err(_) => () }
+    std.sync.Sink.release<Settings>(move saver)
+    std.sync.Sink.release<LoginCommand>(move login)
+    std.sync.Shared.release_atomic<bool>(move client_connected)
+    mailbox.close()
+    s.settings.save()
 }
 
 /// Saves the settings and hands them to a running engine.
 pub fn State.configure(mut s: State) {
-    let _ = s.backend
+    if s.backend is Option.Some(raw) {
+        let settings: Settings = s.settings
+        let running: bool = s.engine.running()
+        let _ = std.hot.try_with_box_mut<Backend, ()>(raw, |mut b: Backend| -> () {
+            let sent: std.Result<(), std.sync.SendError<Settings>> = b.saver.try_send(settings)
+            match sent { std.Result.Ok(_) => (), std.Result.Err(_) => () }
+            if running {
+                b.engine.configure(settings)
+            }
+        })
+    }
 }
 
 /// The user's answer to the pairing card.
 pub fn State.answer_pair(mut s: State, accept: bool) {
-    if s.pair_request is Option.Some(request) {
-        let _ = request
-        let _ = accept
-        s.pair_request = Option.None
+    let taken: Option<PairRequest> = std.mem.take<Option<PairRequest>>(mut s.pair_request)
+    let .Some(request) = taken else { return }
+    if s.backend is Option.Some(raw) {
+        let _ = std.hot.try_with_box_mut<Backend, ()>(raw, |mut b: Backend| -> () {
+            b.engine.pair(request.id.clone(), accept)
+        })
     }
 }
 
@@ -806,29 +1544,5 @@ priv fn parse_u64_opt(text: str) -> Option<u64> {
         Option.Some(std.num.parse_u64(text)?)
     } catch {
         std.Malformed { .. } | std.Overflow => Option.None,
-    }
-}
-
-/// Opens one of the System Settings privacy panes by URL.
-pub fn open_privacy_pane(pane: str) needs { std.sys.Process } {
-    let cmd: std.sys.Command = std.sys.command("open")
-    std.sys.arg(mut cmd, pane.clone())
-    let result: std.Result<std.sys.Output, std.sys.IoError> = try { std.Result.Ok<std.sys.Output, std.sys.IoError>(std.sys.Process.run_status(cmd)?) } catch { e => std.Result.Err<std.sys.Output, std.sys.IoError>(e) }
-    let _ = result
-}
-
-/// Opens a link in the user's browser, the driver's download page on Windows among them.
-pub fn open_url(url: str) needs { std.sys.Process } {
-    if std.os.target() is .Windows {
-        let cmd: std.sys.Command = std.sys.command("cmd")
-        std.sys.arg(mut cmd, "/C")
-        std.sys.arg(mut cmd, "start")
-        std.sys.arg(mut cmd, "")
-        std.sys.arg(mut cmd, url.clone())
-        let _ = try { std.Result.Ok<std.sys.Output, std.sys.IoError>(std.sys.Process.run_status(cmd)?) } catch { e => std.Result.Err<std.sys.Output, std.sys.IoError>(e) }
-    } else {
-        let cmd: std.sys.Command = std.sys.command("open")
-        std.sys.arg(mut cmd, url.clone())
-        let _ = try { std.Result.Ok<std.sys.Output, std.sys.IoError>(std.sys.Process.run_status(cmd)?) } catch { e => std.Result.Err<std.sys.Output, std.sys.IoError>(e) }
     }
 }

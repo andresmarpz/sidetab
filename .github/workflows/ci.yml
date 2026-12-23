@@ -13,10 +13,10 @@ permissions:
   contents: read
 
 jobs:
-  engine:
-    name: Engine (Swift)
-    runs-on: macos-latest
-    timeout-minutes: 30
+  macos-app:
+    name: macOS app (Blood)
+    runs-on: macos-15
+    timeout-minutes: 45
     steps:
       - name: Check out
         uses: actions/checkout@v4
@@ -24,48 +24,92 @@ jobs:
       - name: Install Blood
         run: ./scripts/install-blood.sh
 
-      - name: Check and build the shared core
+      - name: Install librsvg
+        run: brew install librsvg
+
+      - name: Check and test Blood
         run: |
-          (cd core && ~/.blood/bin/blood check && ~/.blood/bin/blood lint)
-          ./scripts/build-core.sh
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood pkg fetch
+          blood check
+          BLOOD_NATIVE_TARGET=x86_64-pc-windows-msvc blood check
+          blood test --release
 
-      - name: Build the engine
-        working-directory: engine
-        run: swift build -c release
+      - name: Build the Mac app
+        run: ./scripts/build-mac.sh --no-install
 
-      - name: Check the motion policy vectors
-        run: engine/.build/release/sidetab-engine --check-policy-vectors docs/test-vectors/hybrid-policy.json
+      - name: Verify the Mac bundle
+        run: |
+          plutil -lint dist/Sidetab.app/Contents/Info.plist
+          plutil -lint dist/Sidetab.app/Contents/Library/LaunchAgents/com.andresmarpz.sidetab.login.plist
+          test "$(plutil -extract CFBundleIdentifier raw dist/Sidetab.app/Contents/Info.plist)" = "com.andresmarpz.sidetab"
+          codesign --verify --deep --strict dist/Sidetab.app
+          for exe in sidetab sidetab-engine; do
+            otool -l "dist/Sidetab.app/Contents/MacOS/$exe" | grep -A3 LC_BUILD_VERSION | grep -q 'minos 14.0'
+          done
 
-  app:
-    name: Control panel (Rust)
-    runs-on: macos-latest
+  windows-app:
+    name: Windows app (Blood cross-build)
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - name: Check out
         uses: actions/checkout@v4
 
-      - name: Cache Cargo
+      - name: Install Blood
+        run: ./scripts/install-blood.sh
+
+      - name: Install xwin
+        run: ./scripts/install-xwin.sh
+
+      - name: Install LLVM and lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19 llvm-19
+
+      - name: Cache the Windows SDK and VC runtime
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            app/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('app/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
+            ~/.cache/sidetab-xwin
+            ~/.cache/sidetab-vcredist
+          key: ${{ runner.os }}-xwin-0.10.0-${{ hashFiles('scripts/windows-sdk.sh', 'scripts/install-xwin.sh', 'scripts/fetch-vcredist.py') }}
 
-      - name: Install the pinned toolchain
-        working-directory: app
-        run: rustup show
+      - name: Check the Windows target
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
+          blood pkg fetch
+          blood check
+          BLOOD_NATIVE_TARGET=x86_64-pc-windows-msvc blood check
 
-      - name: Build
-        working-directory: app
-        run: cargo build --release
+      - name: Build the Windows app
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
+          ./scripts/build-windows.sh
 
-      - name: Test
-        working-directory: app
-        run: cargo test --release
+      - name: Verify the Windows executables
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
+          source scripts/windows-sdk.sh
+          readobj="$(command -v llvm-readobj || echo "$(dirname "$(command -v clang)")/llvm-readobj")"
+          "$readobj" --file-headers dist/build-windows/sidetab.exe | grep -q 'IMAGE_SUBSYSTEM_WINDOWS_GUI'
+          "$readobj" --file-headers dist/build-windows/sidetab-engine.exe | grep -q 'IMAGE_SUBSYSTEM_WINDOWS_CUI'
+          imports="$("$readobj" --coff-imports dist/build-windows/sidetab-engine.exe)"
+          for dll in VCRUNTIME140.dll VCRUNTIME140_1.dll MSVCP140.dll; do
+            grep -q "Name: $dll" <<<"$imports"
+          done
+          resources="$("$readobj" --coff-resources dist/build-windows/sidetab.exe)"
+          for resource in ICON VERSIONINFO MANIFEST; do
+            grep -q "$resource" <<<"$resources"
+          done
+          python3 -c "import zipfile; names = set(zipfile.ZipFile('dist/Sidetab-windows-x64.zip').namelist()); assert {'sidetab.exe', 'sidetab-engine.exe', 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'install-windows.ps1', 'uninstall-windows.ps1', 'README.txt'} <= names"
+
+      - name: Upload the Windows app
+        uses: actions/upload-artifact@v4
+        with:
+          name: sidetab-windows-x64
+          path: dist/Sidetab-windows-x64.zip
+          if-no-files-found: error
 
   android:
     name: Tablet app (Android)
@@ -90,25 +134,21 @@ jobs:
       - name: Install the SDK packages
         run: |
           yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" > /dev/null
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;29.0.14206865" > /dev/null
 
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
-
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --version ^3
+      - name: Install Blood
+        run: ./scripts/install-blood.sh
 
       - name: Test the region decoder
-        working-directory: android/regions-rs
-        run: cargo test
+        run: ~/.blood/bin/blood test android/regions/decoder_alloc_tests.blood --engine native --release
 
       - name: Build the region decoder
-        working-directory: android/regions-rs
         run: |
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
-          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o ../app/src/main/jniLibs build --release
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
+          rm -rf android/app/src/main/jniLibs
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          ~/.blood/bin/blood build tablet --emit cdylib --target android-arm64 --opt 3 --lto thin \
+            -o android/app/src/main/jniLibs/arm64-v8a/libsidetab_regions.so
 
       - name: Run the JVM unit tests
         working-directory: android

@@ -1,0 +1,46 @@
+namespace region_codec_tests
+
+test "parse rects round trip" {
+    let rects = region_codec.parse_rects("0,0,16,16;32,48,64,16")
+    assert rects.len() == 2
+    assert rects[0].x == 0u64 && rects[0].y == 0u64 && rects[0].w == 16u64 && rects[0].h == 16u64
+    assert rects[1].x == 32u64 && rects[1].y == 48u64 && rects[1].w == 64u64 && rects[1].h == 16u64
+}
+
+test "bbox covers all rects" {
+    let rects: [region_codec.Rect; 2] = [
+        region_codec.Rect { x: 16u64, y: 32u64, w: 64u64, h: 16u64 },
+        region_codec.Rect { x: 128u64, y: 0u64, w: 16u64, h: 32u64 },
+    ]
+    let bb = region_codec.bbox(rects) ?? region_codec.Rect { x: 0u64, y: 0u64, w: 0u64, h: 0u64 }
+    assert bb.x == 16u64 && bb.y == 0u64 && bb.w == 128u64 && bb.h == 48u64
+}
+
+test "png unfilter reverses sub and up" {
+    let raw: Vec<u8> = Vec.filled(2 * (2 * 3 + 1), 0u8)
+    raw[0] = 1u8
+    raw[1] = 10u8
+    raw[2] = 20u8
+    raw[3] = 30u8
+    raw[4] = 10u8
+    raw[5] = 20u8
+    raw[6] = 30u8
+    raw[7] = 2u8
+    raw[8] = 1u8
+    raw[9] = 2u8
+    raw[10] = 3u8
+    raw[11] = 4u8
+    raw[12] = 5u8
+    raw[13] = 6u8
+    let _ = try {
+        region_codec.png_unfilter(mut raw.view_of_mut(), 2u64, 2u64, 3u64)?
+        true
+    } catch {
+        region_codec.Error.Io | region_codec.Error.BadPng | region_codec.Error.Inflate
+        | region_codec.Error.Decode => false,
+    }
+    assert raw[1] == 10u8 && raw[2] == 20u8 && raw[3] == 30u8
+    assert raw[4] == 20u8 && raw[5] == 40u8 && raw[6] == 60u8
+    assert raw[8] == 11u8 && raw[9] == 22u8 && raw[10] == 33u8
+    assert raw[11] == 24u8 && raw[12] == 45u8 && raw[13] == 66u8
+}

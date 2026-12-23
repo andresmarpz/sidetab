@@ -1,0 +1,834 @@
+/// Headless region path tests: a real RegionGpu, IOSurface-backed frames from Os, and a tablet
+/// model decoded with core/region_decode. Every REGION and COPY is applied to the model and must
+/// match the source frame's RGB bytes once the pipeline settles.
+namespace engine;
+
+priv const W: u32 = 512u32;
+priv const H: u32 = 512u32;
+
+priv fn put_bgra(mut buf: Vec<u8>, width: u32, x: u32, y: u32, r: u8, g: u8, b: u8) {
+    let at: u64 = (y.to_u64() * width.to_u64() + x.to_u64()) * 4u64
+    buf[at] = b
+    buf[at + 1u64] = g
+    buf[at + 2u64] = r
+    buf[at + 3u64] = 255u8
+}
+
+priv fn pattern_bgra(width: u32, height: u32, seed: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 4u64)
+    out.resize_u8(width.to_u64() * height.to_u64() * 4u64, 0u8)
+    let s = seed.to_u64()
+    for y in 0..height {
+        for x in 0..width {
+            let xu = x.to_u64()
+            let yu = y.to_u64()
+            let r: u8 = ((xu * 37u64 + yu * 91u64 + (xu * yu) % 251u64 + s * 29u64) & 255u64).to_u8()
+            let g: u8 = ((xu * 17u64 ^ yu * 53u64) + yu / 3u64 + s * 47u64 & 255u64).to_u8()
+            let b: u8 = ((xu * 11u64 + yu * 23u64 + (xu / 5u64) * 7u64 + s * 61u64) & 255u64).to_u8()
+            put_bgra(mut out, width, x, y, r, g, b)
+        }
+    }
+    out
+}
+
+priv fn paint_rect(
+    mut buf: Vec<u8>,
+    width: u32,
+    height: u32,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    seed: u32,
+) {
+    let y = y0
+    while y < y1 {
+        if y >= 0i64 && y < height.to_i64() {
+            let x = x0
+            while x < x1 {
+                if x >= 0i64 && x < width.to_i64() {
+                    let xu = x.to_u64()
+                    let yu = y.to_u64()
+                    let s = seed.to_u64()
+                    let r: u8 = ((xu * 19u64 + yu * 7u64 + s * 31u64) & 255u64).to_u8()
+                    let g: u8 = ((xu * 5u64 + yu * 41u64 + s * 17u64) & 255u64).to_u8()
+                    let b: u8 = ((xu * 13u64 + yu * 29u64 + s * 53u64) & 255u64).to_u8()
+                    put_bgra(mut buf, width, x.to_u32(), y.to_u32(), r, g, b)
+                }
+                x += 1i64
+            }
+        }
+        y += 1i64
+    }
+}
+
+priv fn copy_bgra(old: Vec<u8>, width: u32, height: u32, rule: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 4u64)
+    out.resize_u8(width.to_u64() * height.to_u64() * 4u64, 0u8)
+    for y in 0..height {
+        for x in 0..width {
+            let src_y = y.to_i64() - rule.to_i64()
+            if src_y >= 0i64 && src_y < height.to_i64() {
+                let at: u64 = (y.to_u64() * width.to_u64() + x.to_u64()) * 4u64
+                let src: u64 = (src_y.to_u64() * width.to_u64() + x.to_u64()) * 4u64
+                for i in 0..4u64 { out[at + i] = old[src + i] }
+            } else {
+                let xu = x.to_u64()
+                let yu = y.to_u64()
+                let r: u8 = ((xu * 43u64 + yu * 67u64 + 17u64) & 255u64).to_u8()
+                let g: u8 = ((xu * 3u64 + yu * 89u64 + 23u64) & 255u64).to_u8()
+                let b: u8 = ((xu * 71u64 + yu * 5u64 + 29u64) & 255u64).to_u8()
+                put_bgra(mut out, width, x, y, r, g, b)
+            }
+        }
+    }
+    out
+}
+
+priv fn region_test_hello(width: u32, height: u32) -> sidetab.hello.Hello {
+    let scaled: Vec<sidetab.hello.ScaledRung> = Vec.with_capacity(1u64)
+    scaled.push(sidetab.hello.ScaledRung {
+        width_px: (width.to_i64() * 3i64) / 4i64
+        height_px: (height.to_i64() * 3i64) / 4i64
+        max_fps: 60i64
+    })
+    sidetab.hello.Hello {
+        device: "test"
+        width_px: width.to_i64()
+        height_px: height.to_i64()
+        density_dpi: 2.0
+        max_fps: 120i64
+        decoder: .None
+        modes: []
+        supports_png_stills: true
+        hybrid: .Some(sidetab.hello.HybridCaps { scaled, adaptive: false })
+        regions: .Some(sidetab.hello.RegionCaps {
+            codecs: ["zstd", "raw"]
+            max_raw_bytes: width.to_i64() * height.to_i64() * 3i64
+            copy: 1i64
+        })
+        present: []
+        supports_cursor: false
+        active: true
+    }
+}
+
+priv fn new_region_session(
+    move to_engine: Sender<EngineMail>,
+    width: u32,
+    height: u32,
+    copy_negotiated: bool,
+    config: sidetab.region_planner.RegionPlannerConfig,
+) -> Session needs { Os } {
+    let settings = sidetab.settings.Settings {}
+    let hello = region_test_hello(width, height)
+    let session_config = SessionConfig {
+        id: 1u64
+        hello
+        settings
+        host_name: "test"
+        serial: 1u32
+        region_copy_allowed: true
+        link_budget_enabled: false
+        software_encoder: true
+        fake_source: false
+        telemetry: .None
+    }
+    let link = ClientLink.open(7u64, 0u64, "test", true, HANDSHAKE_TIMEOUT_US)
+    let session = Session.new(move session_config, move link, move to_engine)
+    session.regions.active = true
+    session.regions.codec = sidetab.region_codec.Codec.Zstd
+    session.regions.copy_allowed = true
+    session.regions.copy_negotiated = copy_negotiated
+    let bx = (width.to_i64() + 63i64) / 64i64
+    let by = (height.to_i64() + 63i64) / 64i64
+    session.regions.planner = .Some(sidetab.region_planner.Planner.new(bx, by, config))
+    let gpu = RegionGpu.new(width, height)
+    session.regions.gpu = gpu
+    request_region_refresh(mut session)
+    session
+}
+
+priv fn send_test_frame(
+    mut s: Session,
+    source: Vec<u8>,
+    width: u32,
+    height: u32,
+    pts_us: u64,
+    cap_us: u64,
+    display_us: u64,
+) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
+    let dirty: Vec<Rect> = []
+    let handle = Os.frame_from_bgra(source.view_of(), width, height, dirty.view_of())
+    assert handle != 0u64
+    let frame = LatestFrame {
+        capture: 1u64
+        buffer: handle
+        pts_us
+        sc_pts_us: pts_us
+        cap_us
+        display_us
+        dirty: []
+        unknown_dirty: false
+    }
+    handle_region_frame(mut s, move frame)
+}
+
+priv struct RegionDrain {
+    pub ok: bool,
+    pub messages: u64,
+    pub refresh: bool,
+    pub copies: i64,
+    pub copy_pixels: i64,
+    pub payloads: Vec<Vec<u8>>,
+}
+
+priv fn drain_sent_regions(
+    mut s: Session,
+    mut model: Vec<u8>,
+    width: u64,
+    height: u64,
+    copy_enabled: bool,
+    mut dec: sidetab.region_decode.DecodeScratch,
+) -> RegionDrain needs { Os } {
+    let result = RegionDrain {
+        ok: true
+        messages: 0u64
+        refresh: false
+        copies: 0i64
+        copy_pixels: 0i64
+        payloads: Vec.new<Vec<u8>>()
+    }
+    let items: Vec<WriterItem> = std.sync.Shared.with<ClientCore, Vec<WriterItem>>(
+        s.client.core,
+        |core: ClientCore| -> Vec<WriterItem> {
+            let out: Vec<WriterItem> = Vec.new<WriterItem>()
+            loop {
+                match core.writer_ch.try_recv() {
+                    .Ok(item) => out.push(move item),
+                    .Err(_) => break,
+                }
+            }
+            out
+        },
+    )
+    for item in move items {
+        match move item {
+            .SendSet { messages, token: _, tracked_bytes, waited: _ } => {
+                backlog_sub(s.client.core, tracked_bytes, 1i64)
+                for message in move messages {
+                    if message.kind == sidetab.wire.REGION {
+                        let payload: Vec<u8> = message.payload.into_vec()
+                        let decoded = try {
+                            sidetab.region_decode.decode_into(
+                                payload.view_of(), width, height, width * height * 3u64,
+                                copy_enabled, mut model, mut dec
+                            )?
+                            true
+                        } catch {
+                            sidetab.region_codec.Error.BadCodec
+                            | sidetab.region_codec.Error.BadChunk(_)
+                            | sidetab.region_codec.Error.Length(_)
+                            | sidetab.region_codec.Error.TooLarge
+                            | sidetab.region_codec.Error.Truncated
+                            | sidetab.region_codec.Error.BadCopy
+                            | sidetab.region_codec.Error.BadInput
+                            | sidetab.region_codec.Error.CompressFailed => false,
+                        }
+                        if !decoded {
+                            result.ok = false
+                        } else {
+                            if (dec.header.flags & sidetab.region_codec.FLAG_REFRESH) != 0u8 {
+                                result.refresh = true
+                            }
+                            for copy in dec.header.copies {
+                                result.copies += 1i64
+                                result.copy_pixels += copy.w.to_i64() * copy.h.to_i64()
+                            }
+                            result.messages += 1u64
+                            result.payloads.push(payload)
+                        }
+                    } else {
+                        let _ = message.payload
+                    }
+                }
+            }
+            .Send { kind: _, payload } => {
+                let tracked = payload.len().to_i64() + 21i64
+                backlog_sub(s.client.core, tracked, 0i64)
+                let _ = payload
+            }
+            .CompleteHandshake { host_hello: _, keys: _, host_confirm: _ } => {}
+            .RejectHandshake { host_hello: _ } => {}
+            .Pong { payload: _ } => {}
+            .Close { reason: _ } => {}
+        }
+    }
+    result
+}
+
+priv fn model_matches(model: Vec<u8>, source: Vec<u8>, pixels: u64) -> bool {
+    for i in 0..pixels {
+        let at = i * 4u64
+        if model[at] != source[at + 2u64]
+            || model[at + 1u64] != source[at + 1u64]
+            || model[at + 2u64] != source[at]
+            || model[at + 3u64] != 255u8 {
+            return false
+        }
+    }
+    true
+}
+
+test "regions refresh edit and scroll copy" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let sender = mail.sender()
+        let config = sidetab.region_planner.RegionPlannerConfig {
+            hot_min: 5i64
+            settle_us: 0i64
+            budget_bytes: 262_144i64
+            video_bytes_per_block: .None
+            hot_blocks_max: .Some(25i64)
+            exclusive: true
+            sticky_min: .Some(16i64)
+        }
+        let s = new_region_session(move sender, W, H, true, config)
+        let model: Vec<u8> = Vec.new<u8>()
+        model.resize_u8(W.to_u64() * H.to_u64() * 4u64, 0u8)
+        let dec = sidetab.region_decode.DecodeScratch.new()
+        let source = pattern_bgra(W, H, 1u32)
+        send_test_frame(mut s, source, W, H, 1_000u64, 1_000u64, 0u64)
+        // The refresh REGION must match the core encoder byte for byte.
+        let refresh_pix = refresh_rects(W.to_i64(), H.to_i64())
+        let core_rects: Vec<sidetab.region_codec.Rect> =
+            Vec.with_capacity<sidetab.region_codec.Rect>(refresh_pix.len())
+        for r in refresh_pix {
+            core_rects.push(sidetab.region_codec.Rect {
+                x: r.x.to_u32()
+                y: r.y.to_u32()
+                w: r.width.to_u32()
+                h: r.height.to_u32()
+            })
+        }
+        let rgb: Vec<u8> = Vec.with_capacity(W.to_u64() * H.to_u64() * 3u64)
+        for y in 0..H {
+            for x in 0..W {
+                let at: u64 = (y.to_u64() * W.to_u64() + x.to_u64()) * 4u64
+                rgb.push_byte(source[at + 2u64])
+                rgb.push_byte(source[at + 1u64])
+                rgb.push_byte(source[at])
+            }
+        }
+        let enc_scratch = sidetab.region_codec.EncodeScratch.new()
+        let expected_payload: Vec<u8> = Vec.new<u8>()
+        let encoded_len = sidetab.region_codec.encode(
+            1_000u64, sidetab.region_codec.FLAG_REFRESH, sidetab.region_codec.Codec.Zstd,
+            [], core_rects.view_of(), rgb.view_of(), sidetab.region_codec.HOST_CHUNK_RAW,
+            mut enc_scratch, mut expected_payload
+        ) ?? 0u64
+        assert encoded_len > 0u64
+        assert expected_payload.len() > 0u64
+        let d1 = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+        assert d1.ok && d1.messages == 1u64 && d1.refresh && d1.copies == 0i64
+        assert std.bytes.eq(d1.payloads[0u64].view_of(), expected_payload.view_of())
+        assert model_matches(model, source, W.to_u64() * H.to_u64())
+        assert s.video.frames_sent == 1i64
+        assert s.video.unacked_sets.len() == 1u64
+
+        // A small typed change: one small rect inside one block.
+        paint_rect(mut source, W, H, 70i64, 80i64, 120i64, 110i64, 2u32)
+        send_test_frame(mut s, source, W, H, 2_000u64, 2_000u64, 0u64)
+        let d2 = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+        assert d2.ok && d2.messages == 1u64 && !d2.refresh && d2.copies == 0i64
+        assert model_matches(model, source, W.to_u64() * H.to_u64())
+
+        // Scroll the whole canvas down by 37 px.
+        let old = source.clone()
+        let scrolled = copy_bgra(old, W, H, 37u32)
+        source = scrolled
+        send_test_frame(mut s, source, W, H, 3_000u64, 3_001u64, 0u64)
+        let d3 = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+        assert d3.ok && d3.messages >= 1u64 && d3.copies > 0i64
+        assert model_matches(model, source, W.to_u64() * H.to_u64())
+
+        close_session(move s)
+        Mailbox.close_with(move mail, |move item: EngineMail| -> () { drop_engine_mail(move item) })
+    }
+}
+
+test "regions video fallback invalidates and settles" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let sender = mail.sender()
+        let config = sidetab.region_planner.RegionPlannerConfig {
+            hot_min: 5i64
+            settle_us: 0i64
+            budget_bytes: 262_144i64
+            video_bytes_per_block: .None
+            hot_blocks_max: .Some(0i64)
+            exclusive: true
+            sticky_min: .Some(16i64)
+        }
+        let s = new_region_session(move sender, W, H, true, config)
+        let model: Vec<u8> = Vec.new<u8>()
+        model.resize_u8(W.to_u64() * H.to_u64() * 4u64, 0u8)
+        let dec = sidetab.region_decode.DecodeScratch.new()
+        let source = pattern_bgra(W, H, 7u32)
+        send_test_frame(mut s, source, W, H, 1_000u64, 1_000u64, 0u64)
+        let d0 = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+        assert d0.ok && d0.messages == 1u64
+        assert model_matches(model, source, W.to_u64() * H.to_u64())
+
+        // Five changes in one block make it hot; hotBlocksMax 0 sends it to video.
+        let step: i64 = 0i64
+        while step < 6i64 {
+            paint_rect(mut source, W, H, 70i64, 80i64, 120i64, 110i64, (10i64 + step).to_u32())
+            let pts = (2_000u64 + step.to_u64() * 1_000u64)
+            send_test_frame(mut s, source, W, H, pts, pts, 0u64)
+            let d = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+            assert d.ok
+            if step < 4i64 {
+                assert d.messages == 1u64
+                assert model_matches(model, source, W.to_u64() * H.to_u64())
+            }
+            step += 1i64
+        }
+        assert s.video.pending_sets.len() == 0u64
+        // The failed video submit left the block video-owned and force-dirty; settle sends it.
+        region_settle_tick(mut s)
+        let ds = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+        assert ds.ok && ds.messages == 1u64
+        assert model_matches(model, source, W.to_u64() * H.to_u64())
+        close_session(move s)
+        Mailbox.close_with(move mail, |move item: EngineMail| -> () { drop_engine_mail(move item) })
+    }
+}
+
+test "regions link overflow moves the capture to video then settles" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let sender = mail.sender()
+        let config = sidetab.region_planner.RegionPlannerConfig {
+            hot_min: 5i64
+            settle_us: 0i64
+            budget_bytes: 262_144i64
+            video_bytes_per_block: .None
+            hot_blocks_max: .Some(25i64)
+            exclusive: true
+            sticky_min: .Some(16i64)
+        }
+        let s = new_region_session(move sender, W, H, true, config)
+        let model: Vec<u8> = Vec.new<u8>()
+        model.resize_u8(W.to_u64() * H.to_u64() * 4u64, 0u8)
+        let dec = sidetab.region_decode.DecodeScratch.new()
+        let source = pattern_bgra(W, H, 9u32)
+        send_test_frame(mut s, source, W, H, 1_000u64, 1_000u64, 0u64)
+        let d0 = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+        assert d0.ok && d0.messages == 1u64
+        assert model_matches(model, source, W.to_u64() * H.to_u64())
+
+        s.link.enabled = true
+        s.link.active = true
+        s.link.region_bucket = .Some(sidetab.link_budget.RegionBucket.new(0i64, 0i64))
+        paint_rect(mut source, W, H, 140i64, 150i64, 240i64, 230i64, 33u32)
+        send_test_frame(mut s, source, W, H, 2_000u64, 2_000u64, 0u64)
+        assert s.video.pending_sets.len() == 0u64
+        assert s.link.overflow_count == 1i64
+        assert s.link.overflow_bytes > 0i64
+        let d_overflow = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+        assert d_overflow.ok && d_overflow.messages == 0u64
+        // The overflowed capture is video-owned; settle converges it once the link allows.
+        s.link.active = false
+        region_settle_tick(mut s)
+        let ds = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+        assert ds.ok && ds.messages == 1u64
+        assert model_matches(model, source, W.to_u64() * H.to_u64())
+        close_session(move s)
+        Mailbox.close_with(move mail, |move item: EngineMail| -> () { drop_engine_mail(move item) })
+    }
+}
+
+test "regions deferred frame skip and refresh request" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let sender = mail.sender()
+        let config = sidetab.region_planner.RegionPlannerConfig {
+            hot_min: 5i64
+            settle_us: 0i64
+            budget_bytes: 262_144i64
+            video_bytes_per_block: .None
+            hot_blocks_max: .Some(25i64)
+            exclusive: true
+            sticky_min: .Some(16i64)
+        }
+        let s = new_region_session(move sender, W, H, true, config)
+        s.regions.rate_governor = .Some(sidetab.rate_governor.RateGovernor.new(
+            sidetab.rate_governor.RateGovernorConfig {
+                slow_hz: 30i64
+                exit_us: 250_000i64
+                margin_us: 2_000i64
+                capture_interval_us: 8_333i64
+                motion_blocks: 1i64
+            }
+        ))
+        let model: Vec<u8> = Vec.new<u8>()
+        model.resize_u8(W.to_u64() * H.to_u64() * 4u64, 0u8)
+        let dec = sidetab.region_decode.DecodeScratch.new()
+        let source = pattern_bgra(W, H, 13u32)
+        send_test_frame(mut s, source, W, H, 1_000u64, 1_000u64, 0u64)
+        let d0 = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+        assert d0.ok && d0.messages == 1u64
+        assert model_matches(model, source, W.to_u64() * H.to_u64())
+
+        // A motion capture enters slow mode.
+        paint_rect(mut source, W, H, 20i64, 20i64, 70i64, 60i64, 41u32)
+        send_test_frame(mut s, source, W, H, 2_000u64, 2_000u64, 20_000u64)
+        assert current_region_rate(s) == 30i64
+        let d1 = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+        assert d1.ok && d1.messages == 1u64
+        assert model_matches(model, source, W.to_u64() * H.to_u64())
+
+        // Too soon: the capture is deferred, not processed.
+        paint_rect(mut source, W, H, 90i64, 90i64, 140i64, 130i64, 42u32)
+        send_test_frame(mut s, source, W, H, 3_000u64, 3_000u64, 21_000u64)
+        assert s.regions.deferred_region_frame is .Some(_)
+        assert s.deadlines.deferred_region_us != 0i64
+        assert s.regions.decimated_frames == 1i64
+        assert s.video.pending_sets.len() == 0u64
+        assert s.regions.last_processed_cap_us == 2_000u64
+        let d_defer = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+        assert d_defer.ok && d_defer.messages == 0u64
+
+        // A later capture is admitted and replaces (releases) the deferred one.
+        paint_rect(mut source, W, H, 160i64, 160i64, 210i64, 200i64, 43u32)
+        send_test_frame(mut s, source, W, H, 4_000u64, 4_000u64, 60_000u64)
+        assert s.regions.deferred_region_frame is .None
+        let d2 = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+        assert d2.ok && d2.messages == 1u64
+        assert model_matches(model, source, W.to_u64() * H.to_u64())
+
+        // Defer again, then fire the timer path.
+        paint_rect(mut source, W, H, 230i64, 230i64, 280i64, 270i64, 44u32)
+        send_test_frame(mut s, source, W, H, 5_000u64, 5_000u64, 61_000u64)
+        assert s.regions.deferred_region_frame is .Some(_)
+        assert s.regions.decimated_frames == 2i64
+        fire_deferred_region_frame(mut s)
+        assert s.regions.deferred_region_frame is .None
+        assert s.deadlines.deferred_region_us == 0i64
+        let d3 = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+        assert d3.ok && d3.messages == 1u64
+        assert model_matches(model, source, W.to_u64() * H.to_u64())
+        assert s.regions.last_processed_cap_us == 5_000u64
+
+        // Skip checks: three unacked captures make the fourth capture skip without committing.
+        s.video.unacked_sets.clear()
+        s.video.acks_seen = true
+        let step: u64 = 0u64
+        while step < 3u64 {
+            paint_rect(
+                mut source, W, H, 300i64 + step.to_i64() * 20i64, 300i64,
+                330i64 + step.to_i64() * 20i64, 330i64, (50i64 + step.to_i64()).to_u32()
+            )
+            let pts = 6_000u64 + step * 1_000u64
+            send_test_frame(mut s, source, W, H, pts, pts, 100_000u64 + step.to_i64().to_u64() * 100_000u64)
+            let ds = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+            assert ds.ok && ds.messages == 1u64
+            assert model_matches(model, source, W.to_u64() * H.to_u64())
+            step += 1u64
+        }
+        assert s.video.unacked_sets.len() == 3u64
+        let now = Os.now_us().to_i64()
+        for i in 0..3u64 { s.video.unacked_sets[i].sent_at_us = now }
+        let skipped_before = s.video.skipped_frames
+        paint_rect(mut source, W, H, 380i64, 360i64, 420i64, 400i64, 77u32)
+        send_test_frame(mut s, source, W, H, 9_000u64, 9_000u64, 500_000u64)
+        assert s.video.skipped_frames == skipped_before + 1i64
+        let d4 = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+        assert d4.ok && d4.messages == 0u64
+        // The skipped capture was not committed to the reference; the next admitted one sends it.
+        assert !model_matches(model, source, W.to_u64() * H.to_u64())
+        record_ack(mut s, 8_000u64, .None)
+        send_test_frame(mut s, source, W, H, 10_000u64, 10_000u64, 700_000u64)
+        let d5 = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+        assert d5.ok && d5.messages == 1u64
+        assert model_matches(model, source, W.to_u64() * H.to_u64())
+
+        // Refresh request waits 50 ms, then the settle tick sends a refresh from last_buffer.
+        request_region_refresh(mut s)
+        assert s.regions.needs_refresh
+        region_settle_tick(mut s)
+        let d_early = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+        assert d_early.ok && d_early.messages == 0u64
+        std.sys.Clock.sleep(std.time.millis(60i64))
+        region_settle_tick(mut s)
+        let d6 = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+        assert d6.ok && d6.messages == 1u64 && d6.refresh
+        assert model_matches(model, source, W.to_u64() * H.to_u64())
+        assert !s.regions.needs_refresh
+        close_session(move s)
+        Mailbox.close_with(move mail, |move item: EngineMail| -> () { drop_engine_mail(move item) })
+    }
+}
+
+priv fn copy_bgra_h(old: Vec<u8>, width: u32, height: u32, du: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 4u64)
+    out.resize_u8(width.to_u64() * height.to_u64() * 4u64, 0u8)
+    for y in 0..height {
+        for x in 0..width {
+            let src_x = x.to_i64() - du.to_i64()
+            if src_x >= 0i64 && src_x < width.to_i64() {
+                let at: u64 = (y.to_u64() * width.to_u64() + x.to_u64()) * 4u64
+                let src: u64 = (y.to_u64() * width.to_u64() + src_x.to_u64()) * 4u64
+                for i in 0..4u64 { out[at + i] = old[src + i] }
+            } else {
+                let xu = x.to_u64()
+                let yu = y.to_u64()
+                let r: u8 = ((xu * 31u64 + yu * 59u64 + 41u64) & 255u64).to_u8()
+                let g: u8 = ((xu * 7u64 + yu * 83u64 + 43u64) & 255u64).to_u8()
+                let b: u8 = ((xu * 67u64 + yu * 3u64 + 47u64) & 255u64).to_u8()
+                put_bgra(mut out, width, x, y, r, g, b)
+            }
+        }
+    }
+    out
+}
+
+test "regions 320 random steps stay byte-exact" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let sender = mail.sender()
+        let config = sidetab.region_planner.RegionPlannerConfig {
+            hot_min: 5i64
+            settle_us: 0i64
+            budget_bytes: 262_144i64
+            video_bytes_per_block: .None
+            hot_blocks_max: .Some(25i64)
+            exclusive: true
+            sticky_min: .Some(16i64)
+        }
+        let s = new_region_session(move sender, W, H, true, config)
+        let model: Vec<u8> = Vec.new<u8>()
+        model.resize_u8(W.to_u64() * H.to_u64() * 4u64, 0u8)
+        let dec = sidetab.region_decode.DecodeScratch.new()
+        let source = pattern_bgra(W, H, 21u32)
+        let rng: u64 = 0x9e3779b97f4a7c15u64
+        let step: u64 = 0u64
+        let small_edits: u64 = 0u64
+        let big_edits: u64 = 0u64
+        let scrolls: u64 = 0u64
+        let hscrolls: u64 = 0u64
+        let copies_seen: i64 = 0i64
+        let refreshes_seen: i64 = 0i64
+        while step < 320u64 {
+            rng = rng.wrapping_mul(6364136223846793005u64)
+                .wrapping_add(1442695040888963407u64)
+            let roll = (rng >> 32u64) % 32u64
+            if roll < 5u64 {
+                let x0 = ((rng >> 8u64) % 400u64).to_i64()
+                let y0 = ((rng >> 16u64) % 400u64).to_i64()
+                let rw = (8u64 + (rng >> 24u64) % 40u64).to_i64()
+                let rh = (8u64 + (rng >> 40u64) % 32u64).to_i64()
+                paint_rect(mut source, W, H, x0, y0, x0 + rw, y0 + rh, (rng & 0xffffu64).to_u32())
+                small_edits += 1u64
+            } else if roll < 10u64 {
+                let x0 = ((rng >> 8u64) % 120u64).to_i64()
+                let y0 = ((rng >> 16u64) % 120u64).to_i64()
+                let rw = (200u64 + (rng >> 24u64) % 120u64).to_i64()
+                let rh = (160u64 + (rng >> 40u64) % 120u64).to_i64()
+                paint_rect(mut source, W, H, x0, y0, x0 + rw, y0 + rh, (rng & 0xffffu64).to_u32())
+                big_edits += 1u64
+            } else if roll < 22u64 {
+                let dy = (1u64 + (rng >> 8u64) % 90u64).to_u32()
+                source = copy_bgra(source, W, H, dy)
+                scrolls += 1u64
+            } else if roll < 28u64 {
+                let dx = (1u64 + (rng >> 16u64) % 60u64).to_u32()
+                source = copy_bgra_h(source, W, H, dx)
+                hscrolls += 1u64
+            }
+            let pts = (step + 1u64) * 1_000u64
+            let cap = pts + 10u64
+            send_test_frame(mut s, source, W, H, pts, cap, 0u64)
+            let d1 = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+            assert d1.ok
+            copies_seen += d1.copies
+            if d1.refresh { refreshes_seen += 1i64 }
+            region_settle_tick(mut s)
+            let d2 = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+            assert d2.ok
+            copies_seen += d2.copies
+            if d2.refresh { refreshes_seen += 1i64 }
+            assert model_matches(model, source, W.to_u64() * H.to_u64())
+            assert s.video.pending_sets.len() == 0u64
+            step += 1u64
+        }
+        assert small_edits > 0u64
+        assert big_edits > 0u64
+        assert scrolls > 0u64
+        assert hscrolls > 0u64
+        assert copies_seen > 0i64
+        close_session(move s)
+        Mailbox.close_with(move mail, |move item: EngineMail| -> () { drop_engine_mail(move item) })
+    }
+}
+
+test "regions without copy and lz4 stay exact" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let sender = mail.sender()
+        let config = sidetab.region_planner.RegionPlannerConfig {
+            hot_min: 5i64
+            settle_us: 0i64
+            budget_bytes: 262_144i64
+            video_bytes_per_block: .None
+            hot_blocks_max: .Some(25i64)
+            exclusive: true
+            sticky_min: .Some(16i64)
+        }
+        let s = new_region_session(move sender, W, H, false, config)
+        s.regions.codec = sidetab.region_codec.Codec.Lz4
+        let model: Vec<u8> = Vec.new<u8>()
+        model.resize_u8(W.to_u64() * H.to_u64() * 4u64, 0u8)
+        let dec = sidetab.region_decode.DecodeScratch.new()
+        let source = pattern_bgra(W, H, 55u32)
+        send_test_frame(mut s, source, W, H, 1_000u64, 1_000u64, 0u64)
+        let d1 = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), false, mut dec)
+        assert d1.ok && d1.messages == 1u64 && d1.refresh
+        assert model_matches(model, source, W.to_u64() * H.to_u64())
+        paint_rect(mut source, W, H, 13i64, 17i64, 61i64, 92i64, 56u32)
+        send_test_frame(mut s, source, W, H, 2_000u64, 2_000u64, 0u64)
+        let d2 = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), false, mut dec)
+        assert d2.ok && d2.messages == 1u64 && !d2.refresh && d2.copies == 0i64
+        assert model_matches(model, source, W.to_u64() * H.to_u64())
+        s.regions.codec = sidetab.region_codec.Codec.Raw
+        paint_rect(mut source, W, H, 200i64, 180i64, 260i64, 230i64, 57u32)
+        send_test_frame(mut s, source, W, H, 3_000u64, 3_000u64, 0u64)
+        let d3 = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), false, mut dec)
+        assert d3.ok && d3.messages == 1u64
+        assert model_matches(model, source, W.to_u64() * H.to_u64())
+        close_session(move s)
+        Mailbox.close_with(move mail, |move item: EngineMail| -> () { drop_engine_mail(move item) })
+    }
+}
+
+test "regions failed pack frame requests a refresh" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let sender = mail.sender()
+        let config = sidetab.region_planner.RegionPlannerConfig {
+            hot_min: 5i64
+            settle_us: 0i64
+            budget_bytes: 262_144i64
+            video_bytes_per_block: .None
+            hot_blocks_max: .Some(25i64)
+            exclusive: true
+            sticky_min: .Some(16i64)
+        }
+        let s = new_region_session(move sender, W, H, true, config)
+        let model: Vec<u8> = Vec.new<u8>()
+        model.resize_u8(W.to_u64() * H.to_u64() * 4u64, 0u8)
+        let dec = sidetab.region_decode.DecodeScratch.new()
+        let source = pattern_bgra(W, H, 61u32)
+        send_test_frame(mut s, source, W, H, 1_000u64, 1_000u64, 0u64)
+        let d1 = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+        assert d1.ok && d1.messages == 1u64
+        assert model_matches(model, source, W.to_u64() * H.to_u64())
+        paint_rect(mut source, W, H, 30i64, 30i64, 90i64, 80i64, 62u32)
+        // A frame with no buffer fails pack; the refresh is requested and nothing is queued.
+        let bad = LatestFrame {
+            capture: 1u64
+            buffer: 0u64
+            pts_us: 2_000u64
+            sc_pts_us: 2_000u64
+            cap_us: 2_000u64
+            display_us: 0u64
+            dirty: []
+            unknown_dirty: false
+        }
+        handle_region_frame(mut s, move bad)
+        assert s.regions.needs_refresh
+        assert s.regions.fail_streak == 1i64
+        assert s.video.pending_sets.len() == 0u64
+        let dbad = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+        assert dbad.ok && dbad.messages == 0u64
+        // The next good capture is answered with a full refresh.
+        send_test_frame(mut s, source, W, H, 3_000u64, 3_000u64, 0u64)
+        let d2 = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+        assert d2.ok && d2.messages == 1u64 && d2.refresh
+        assert s.regions.fail_streak == 0i64
+        assert model_matches(model, source, W.to_u64() * H.to_u64())
+        close_session(move s)
+        Mailbox.close_with(move mail, |move item: EngineMail| -> () { drop_engine_mail(move item) })
+    }
+}
+
+test "regions turn off after repeated pack failures and rebuild" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let sender = mail.sender()
+        let config = sidetab.region_planner.RegionPlannerConfig {
+            hot_min: 5i64
+            settle_us: 0i64
+            budget_bytes: 262_144i64
+            video_bytes_per_block: .None
+            hot_blocks_max: .Some(25i64)
+            exclusive: true
+            sticky_min: .Some(16i64)
+        }
+        let s = new_region_session(move sender, W, H, true, config)
+        s.fake_source = true
+        let queue = Os.queue_new()
+        s.queue = queue
+        assert s.regions.active && !s.regions.unavailable
+        let generation_before = s.pipeline_generation
+        let step: i64 = 0i64
+        while step < 3i64 {
+            let bad = LatestFrame {
+                capture: 1u64
+                buffer: 0u64
+                pts_us: 2_000u64 + step.to_u64() * 1_000u64
+                sc_pts_us: 2_000u64 + step.to_u64() * 1_000u64
+                cap_us: 2_000u64 + step.to_u64() * 1_000u64
+                display_us: 0u64
+                dirty: []
+                unknown_dirty: false
+            }
+            handle_region_frame(mut s, move bad)
+            if step < 2i64 {
+                assert s.regions.active
+                assert !s.regions.unavailable
+                assert s.regions.fail_streak == step + 1i64
+            }
+            step += 1i64
+        }
+        assert s.regions.unavailable
+        assert !s.regions.active
+        assert s.regions.gpu is .None
+        assert s.regions.planner is .None
+        assert s.regions.fail_streak == 0i64
+        assert s.regions.deferred_region_frame is .None
+        assert s.video.pending_sets.len() == 0u64
+        assert s.started
+        assert s.pipeline_generation >= generation_before + 2u64
+        assert s.video.hybrid_plan is .Some(_)
+        assert s.display.fake_display is .Some(_)
+        let model: Vec<u8> = Vec.new<u8>()
+        model.resize_u8(W.to_u64() * H.to_u64() * 4u64, 0u8)
+        let dec = sidetab.region_decode.DecodeScratch.new()
+        let d = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
+        assert d.ok && d.messages == 0u64
+        teardown_pipeline(mut s)
+        close_session(move s)
+        Os.queue_free(queue)
+        Mailbox.close_with(move mail, |move item: EngineMail| -> () { drop_engine_mail(move item) })
+    }
+}

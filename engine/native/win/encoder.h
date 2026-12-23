@@ -9,7 +9,7 @@
 #include <vector>
 
 struct EncodedSample {
-    std::vector<uint8_t> annex_b;
+    StHandle bytes = 0;  // event-owned st_bytes_new handle, written directly from the source
     bool keyframe = false;
     uint64_t pts_us = 0;
 };
@@ -28,6 +28,11 @@ struct EncodeOutcome {
     bool has_sample = false;
     EncodedSample sample;
     uint64_t scale_us = 0;
+    uint64_t convert_us = 0;
+    uint64_t copy_us = 0;
+    uint64_t process_input_us = 0;
+    uint64_t process_output_us = 0;
+    uint64_t total_us = 0;
 };
 
 class H264Encoder {
@@ -43,22 +48,21 @@ H264Encoder *create_nvenc_encoder(const StEncoderConfig &config, ID3D11Device *d
 H264Encoder *create_mf_encoder(const StEncoderConfig &config, bool hardware, ID3D11Device *device, std::string &error);
 void encoder_thread_com_cleanup();
 
+// Benchmark control: forces the pre-optimisation scalar path and skips the new software MFT
+// properties so the self-test can print before/after numbers in one run.
+extern bool win_encoder_bench_baseline_enabled;
+void win_encoder_bench_set_baseline(bool enabled);
+
 // Annex-B normalizer shared by both backends.
 struct AnnexBNormalizer {
     std::vector<std::vector<uint8_t>> sps;
     std::vector<std::vector<uint8_t>> pps;
 
     void seed_parameter_sets(const uint8_t *data, size_t len);
-    bool normalize(const uint8_t *raw, size_t raw_len, bool hinted_keyframe, std::vector<uint8_t> &out,
-                   bool &is_keyframe);
+    // Writes the normalized stream either as a view of raw (zero-copy identity) or in scratch.
+    bool normalize(const uint8_t *raw, size_t raw_len, bool hinted_keyframe, const uint8_t *&out_data,
+                   size_t &out_len, bool &is_keyframe, std::vector<uint8_t> &scratch);
 
 private:
     void observe_param_set(const uint8_t *nal, size_t len);
 };
-
-// BGRA -> NV12 (BT.709 studio range) and CPU bilinear scaling shared by the backends.
-void bgra_to_nv12(const uint8_t *bgra, size_t stride, uint32_t width, uint32_t height, std::vector<uint8_t> &dst);
-void bgra_region_to_nv12(const uint8_t *bgra, size_t stride, uint32_t x, uint32_t y, uint32_t tile_w,
-                         uint32_t tile_h, std::vector<uint8_t> &dst);
-void resize_bgra(const uint8_t *src, size_t src_stride, uint32_t src_w, uint32_t src_h, uint32_t dst_w,
-                 uint32_t dst_h, std::vector<uint8_t> &dst);

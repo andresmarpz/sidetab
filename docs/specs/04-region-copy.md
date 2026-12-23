@@ -354,7 +354,7 @@ used. Exit 0/1.
 
 - `python3 tools/probe.py --regions --copy`: offers copy, validates CONFIG, parses REGIONs
   with copies (layout and rules only).
-- `cargo test` (regions-rs), `./gradlew testDebugUnitTest`, `swift build -c release` (engine
+- `blood test` for `android/regions`, `./gradlew testDebugUnitTest`, `swift build -c release` (engine
   and bench), `--check-region-vectors`, `--check-region-copy` all pass.
 
 ## 9. Edge cases

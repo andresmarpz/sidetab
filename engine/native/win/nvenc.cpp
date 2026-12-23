@@ -8,6 +8,7 @@
 // `NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY`. See `docs/windows-nvenc.md`.
 
 #include "encoder.h"
+#include "color.h"
 
 #include <d3d11_1.h>
 #include <d3d11_4.h>
@@ -266,6 +267,7 @@ bool create_private_d3d11(IDXGIAdapter1 *adapter, ComPtr<ID3D11Device> &device, 
     }
     ComPtr<ID3D11Multithread> multithread;
     if (SUCCEEDED(device.As(&multithread))) multithread->SetMultithreadProtected(TRUE);
+    win_apply_gpu_scheduling(device.Get());
     return true;
 }
 
@@ -390,6 +392,9 @@ public:
     bool bitrate_dirty = false;
     uint32_t frame_idx = 0;
     AnnexBNormalizer normalizer;
+    std::vector<uint8_t> normalize_scratch;
+    std::vector<uint8_t> cropped_scratch;
+    std::vector<uint8_t> resized_scratch;
 
     ~NvEncH264Encoder() override {
         if (!api) return;
@@ -670,8 +675,10 @@ public:
         size_t stride = fw * 4;
         size_t out_w = config.width;
         size_t out_h = config.height;
-        std::vector<uint8_t> cropped;
-        std::vector<uint8_t> resized;
+        std::vector<uint8_t> &cropped = cropped_scratch;
+        std::vector<uint8_t> &resized = resized_scratch;
+        cropped.clear();
+        resized.clear();
         const uint8_t *source = pixels;
         size_t buffer_stride = stride;
         uint32_t cx = 0, cy = 0;
@@ -691,7 +698,7 @@ public:
                         pixels + ((size_t)req.crop_y + row) * stride + (size_t)req.crop_x * 4;
                     std::memcpy(cropped.data() + row * cw * 4, src_row, cw * 4);
                 }
-                resize_bgra(cropped.data(), cw * 4, (uint32_t)cw, (uint32_t)ch, config.width, config.height, resized);
+                win_resize_bgra(cropped.data(), cw * 4, (uint32_t)cw, (uint32_t)ch, config.width, config.height, resized);
                 source = resized.data();
                 buffer_stride = out_w * 4;
                 source_w = out_w;
@@ -699,7 +706,7 @@ public:
                 source_size = resized.size();
             }
         } else if (fw != out_w || fh != out_h) {
-            resize_bgra(pixels, stride, frame->width, frame->height, config.width, config.height, resized);
+            win_resize_bgra(pixels, stride, frame->width, frame->height, config.width, config.height, resized);
             source = resized.data();
             buffer_stride = out_w * 4;
             source_w = out_w;
@@ -778,21 +785,30 @@ public:
         size_t bs_len = lock.read_u32(36);
         uint64_t out_pts = lock.read_u64(40);
         uint32_t pic_type = lock.read_u32(64);
-        std::vector<uint8_t> bytes;
-        if (bs_ptr && bs_len > 0) bytes.assign(bs_ptr, bs_ptr + bs_len);
+        bool is_key = pic_type == NV_ENC_PIC_TYPE_IDR || pic_type == NV_ENC_PIC_TYPE_I;
+        const uint8_t *normalized_data = nullptr;
+        size_t normalized_len = 0;
+        bool keyframe = false;
+        bool normalized = false;
+        if (bs_ptr && bs_len > 0) {
+            normalized = normalizer.normalize(bs_ptr, bs_len, is_key, normalized_data, normalized_len, keyframe,
+                                              normalize_scratch);
+        }
+        StHandle event_bytes = 0;
+        if (normalized) event_bytes = st_bytes_new(normalized_data, normalized_len);
 
         api->unlock_bitstream(encoder, bitstream);
         api->unmap_input_resource(encoder, mapped_res);
 
-        bool is_key = pic_type == NV_ENC_PIC_TYPE_IDR || pic_type == NV_ENC_PIC_TYPE_I;
-        std::vector<uint8_t> annex_b;
-        bool keyframe = false;
-        if (normalizer.normalize(bytes.empty() ? nullptr : bytes.data(), bytes.size(), is_key, annex_b, keyframe)) {
-            outcome.has_sample = true;
-            outcome.sample.annex_b = std::move(annex_b);
-            outcome.sample.keyframe = keyframe;
-            outcome.sample.pts_us = out_pts > 0 ? out_pts : request.pts_us;
+        if (!normalized) return true;
+        if (!event_bytes) {
+            error = "st_bytes_new failed";
+            return false;
         }
+        outcome.has_sample = true;
+        outcome.sample.bytes = event_bytes;
+        outcome.sample.keyframe = keyframe;
+        outcome.sample.pts_us = out_pts > 0 ? out_pts : request.pts_us;
         return true;
     }
 

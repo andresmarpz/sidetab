@@ -1,0 +1,93 @@
+namespace engine;
+
+priv fn queue_event_test(kind: u32, value: u64) -> Event {
+    Event {
+        kind
+        source: 0u32
+        handle: 0u64
+        a: value
+        b: 0u64
+        c: 0u64
+    }
+}
+
+test "queue wake coalesces and preserves event order" {
+    provide { std.sys.Host, Os } {
+        let queue: u64 = Os.queue_new()
+        assert queue != 0u64
+        defer Os.queue_free(queue)
+        Os.queue_wake(queue)
+        Os.queue_wake(queue)
+        let event = queue_event_test(0u32, 0u64)
+        assert Os.queue_wait(queue, mut event, 0i64) == 1i32
+        assert event.kind == EVENT_WAKE
+        assert Os.queue_wait(queue, mut event, 0i64) == 0i32
+        for i in 0..4u64 {
+            Os.queue_post(queue, queue_event_test(100u32 + i.to_u32(), i))
+        }
+        for i in 0..4u64 {
+            assert Os.queue_wait(queue, mut event, 100_000i64) == 1i32
+            assert event.kind == 100u32 + i.to_u32()
+            assert event.a == i
+        }
+        assert Os.queue_wait(queue, mut event, 0i64) == 0i32
+    }
+}
+
+test "queue wait times out with sub-millisecond accuracy" {
+    provide { std.sys.Host, Os } {
+        let queue: u64 = Os.queue_new()
+        assert queue != 0u64
+        defer Os.queue_free(queue)
+        let event = queue_event_test(0u32, 0u64)
+        let start: u64 = Os.now_us()
+        let got: i32 = Os.queue_wait(queue, mut event, 4_000i64)
+        let elapsed: u64 = Os.now_us() - start
+        assert got == 0i32
+        assert elapsed >= 2_500u64
+        assert elapsed < 100_000u64
+        let start2: u64 = Os.now_us()
+        assert Os.queue_wait(queue, mut event, 1_000i64) == 0i32
+        let elapsed2: u64 = Os.now_us() - start2
+        assert elapsed2 >= 500u64
+        assert elapsed2 < 100_000u64
+    }
+}
+
+test "queue post wakes a blocked waiter and loses no events" {
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let queue: u64 = Os.queue_new()
+        assert queue != 0u64
+        defer Os.queue_free(queue)
+        let result: std.sync.Channel<u64> = std.sync.Channel.new(1)
+        let sink = result.sink()
+        scope {
+            let waiter = fork {
+                let event = queue_event_test(0u32, 0u64)
+                let got: i32 = Os.queue_wait(queue, mut event, 2_000_000i64)
+                let first: u64 = if got == 1i32 && event.kind == 300u32 { event.a } else { 999u64 }
+                let count: u64 = if first == 0u64 { 1u64 } else { 0u64 }
+                let i: u64 = 0u64
+                while i < 49u64 {
+                    let item = queue_event_test(0u32, 0u64)
+                    if Os.queue_wait(queue, mut item, 2_000_000i64) != 1i32 { break }
+                    if item.kind != 300u32 || item.a != count { break }
+                    count += 1u64
+                    i += 1u64
+                }
+                let _ = sink.try_send(count)
+                let _ = first
+            }
+            let until: u64 = Os.now_us() + 5_000u64
+            while Os.now_us() < until {}
+            for i in 0..50u64 {
+                Os.queue_post(queue, queue_event_test(300u32, i))
+            }
+            let count = try { result.recv()? } catch { std.sync.ChannelClosed {} => 0u64 }
+            assert count == 50u64
+            std.tasks.Task.join_ok<()>(move waiter)
+        }
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release<u64>(move result)
+    }
+}

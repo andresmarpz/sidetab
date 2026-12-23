@@ -1,0 +1,2031 @@
+/// The host engine loop's decisions and state: clients, handshakes, pairing, the single active
+/// session, commands, timers and shutdown. Pure state; every side effect is an [[Action]] the
+/// runtime applies, or an [[EngineHost]] call a test can fake.
+namespace engine;
+
+pub const PAIRING_TIMEOUT_US: i64 = 60_000_000i64
+pub const PERMISSIONS_INTERVAL_US: i64 = 5_000_000i64
+pub const SHUTDOWN_TIMEOUT_US: i64 = 1_500_000i64
+pub const OUTDATED_INTERVAL_US: i64 = 10_000_000i64
+pub const LIMITED_LOG_INTERVAL_US: i64 = 1_000_000i64
+pub const VDD_RELEASE_URL: str = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest"
+
+@derive(Eq)
+pub struct KeyPair {
+    pub private_key: [u8; 32]
+    pub public_key: [u8; 65]
+}
+
+@derive(Eq)
+pub struct HostDriverStatus {
+    pub installed: bool
+    pub detail: str
+}
+
+/// The host calls the engine needs synchronously. A test provides deterministic values.
+pub shareable service EngineHost {
+    fn random_bytes(count: u64) -> Option<Vec<u8>>;
+    fn p256_generate() -> Option<KeyPair>;
+    fn p256_shared(private_key: [u8; 32], peer_public: [u8; 65]) -> Option<[u8; 32]>;
+    fn permissions() -> u32;
+    fn request_permissions() -> u32;
+    fn network_addresses(include_loopback: bool) -> Vec<str>;
+    /// None on success, otherwise the failure message.
+    fn persist_trusted(data_dir: str, store: sidetab.trust_store.TrustStore) -> Option<str>;
+    fn persist_host_name(data_dir: str, name: str) -> Option<str>;
+    fn unix_seconds() -> u64;
+    fn unix_millis() -> u64;
+    fn cursor_position() -> Option<(f64, f64)>;
+    fn detach_stale() -> bool;
+    fn driver_status(fake_source: bool) -> HostDriverStatus;
+}
+
+@derive(Copy, Eq)
+pub enum ClientState { AwaitingHandshake, Untrusted, AwaitingHello, Standby, Active }
+
+@derive(Copy, Eq)
+pub enum ReportedState { None, Standby, Connected }
+
+pub struct HandshakeSecrets {
+    pub client_static: [u8; 65]
+    pub client_ephemeral: [u8; 65]
+    pub commit: [u8; 32]
+    pub host_nonce: [u8; 32]
+    pub keys: sidetab.pairing.HandshakeKeys
+}
+
+pub struct ClientRecord {
+    pub client: u64
+    pub peer: str
+    pub is_loopback: bool
+    pub state: ClientState
+    pub reported_state: ReportedState
+    pub id: Option<str>
+    pub name: str
+    pub public_key_base64: Option<str>
+    pub secrets: Option<HandshakeSecrets>
+    pub revealed: bool
+    pub hello: Option<sidetab.hello.Hello>
+}
+
+pub struct PendingPairing {
+    pub client: u64
+    pub method: sidetab.pairing.PairMethod
+    pub id: str
+    pub name: str
+    pub public_key_base64: str
+    pub code: Option<str>
+    pub client_accepted: Option<bool>
+    pub host_accepted: Option<bool>
+    pub deadline_us: i64
+}
+
+@derive(Copy)
+pub struct ActiveSession {
+    pub id: u64
+    pub client: u64
+    pub mode: sidetab.hello.StreamMode
+    pub fps: i64
+}
+
+priv struct TimedKey {
+    key: str
+    at_us: i64
+}
+
+@derive(Copy)
+priv struct PermState {
+    screen: bool
+    ax: bool
+}
+
+pub struct FrontApp {
+    pub name: str
+    pub bundle: str
+}
+
+/// Everything the runtime does for one decision, in order.
+pub enum Action {
+    Emit { event: sidetab.control.Event }
+    Log { text: str }
+    ClientCompleteHandshake {
+        client: u64
+        host_hello: Vec<u8>
+        keys: sidetab.pairing.HandshakeKeys
+        host_confirm: Vec<u8>
+    }
+    ClientRejectHandshake { client: u64, host_hello: Vec<u8> }
+    ClientSend { client: u64, kind: u8, payload: Vec<u8> }
+    ClientClose { client: u64, reason: Option<str> }
+    Input { action: InputAction }
+    StartSession {
+        id: u64
+        client: u64
+        hello: sidetab.hello.Hello
+        settings: sidetab.settings.Settings
+        host_name: str
+        serial: u32
+        region_copy_allowed: bool
+        link_budget_enabled: bool
+        software_encoder: bool
+        fake_source: bool
+    }
+    StopSession {
+        id: u64
+        reason: Option<str>
+        bye: bool
+        close: bool
+        deactivated: Option<str>
+    }
+    ReconfigureSession { id: u64, settings: sidetab.settings.Settings, rebuild: bool }
+    RenameSession { id: u64, name: str }
+    SessionTelemetry { id: u64, active: bool }
+    SessionTelemetryCommand { id: u64, text: str }
+    SessionMessage { id: u64, kind: u8, payload: Vec<u8> }
+    SessionNudgeCursor { id: u64 }
+    StartServer {
+        host_id: str
+        service_name: str
+        port: u16
+        advertise: bool
+        treat_loopback_as_wifi: bool
+    }
+    UpdateAdvertisement { name: str }
+    StopServer
+    StartTelemetry { data_dir: str }
+    StopTelemetry
+    TelemetryMark { text: str }
+    TelemetryLine { line: str }
+    Exit { code: u8 }
+}
+
+pub struct Engine {
+    pub options: sidetab.settings.Options
+    pub data_dir: str
+    pub host_name: str
+    pub settings: sidetab.settings.Settings
+    pub identity: Identity
+    pub trust: sidetab.trust_store.TrustStore
+    pub clients: Vec<ClientRecord>
+    pub pending_pairing: Option<PendingPairing>
+    pub limiter: sidetab.handshake_limiter.HandshakeLimiter
+    pub active_qr: Option<sidetab.pairing.QrToken>
+    last_outdated: Vec<TimedKey>
+    last_limited: Vec<TimedKey>
+    pub session: Option<ActiveSession>
+    next_session_id: u64
+    last_permissions: Option<PermState>
+    last_airdrop: Option<bool>
+    pub shutting_down: bool
+    pub exited: bool
+    pub ready_reported: bool
+    pub pending_exit: Option<u8>
+    pending_exit_deadline_us: i64
+    pub stopping_session: Option<u64>
+    exit_code: Option<u8>
+    exit_deadline_us: i64
+    next_periodic_us: i64
+    pub server_port: u16
+    pub telemetry_active: bool
+    pub last_front_app: Option<FrontApp>
+    pub last_driver_installed: Option<bool>
+    pub last_driver_check_us: i64
+    last_standby_ping_us: i64
+    pub input: InputState
+    pub touch_log: sidetab.telemetry.ActivityBucket
+    pub scroll_log: sidetab.telemetry.ActivityBucket
+    pub actions: Vec<Action>
+}
+
+pub fn Engine.new(
+    options: sidetab.settings.Options,
+    data_dir: str,
+    host_name: str,
+    identity: Identity,
+    trust: sidetab.trust_store.TrustStore,
+    now_us: i64,
+) -> Engine {
+    Engine {
+        settings: options.settings
+        options: options.clone()
+        data_dir: data_dir.clone()
+        host_name: host_name.clone()
+        identity: identity.clone()
+        trust: trust.clone()
+        clients: Vec.with_capacity<ClientRecord>(8u64)
+        pending_pairing: .None
+        limiter: if options.relaxed_handshake_limit {
+            sidetab.handshake_limiter.HandshakeLimiter.with_limits(
+                1000.0,
+                sidetab.handshake_limiter.GLOBAL_RATE,
+                1000.0,
+                sidetab.handshake_limiter.IP_RATE,
+                now_us,
+            )
+        } else {
+            sidetab.handshake_limiter.HandshakeLimiter.new(now_us)
+        }
+        active_qr: .None
+        last_outdated: Vec.with_capacity<TimedKey>(4u64)
+        last_limited: Vec.with_capacity<TimedKey>(4u64)
+        session: .None
+        next_session_id: 1u64
+        last_permissions: .None
+        last_airdrop: .None
+        shutting_down: false
+        exited: false
+        ready_reported: false
+        pending_exit: .None
+        pending_exit_deadline_us: 0i64
+        stopping_session: .None
+        exit_code: .None
+        exit_deadline_us: 0i64
+        next_periodic_us: now_us + PERMISSIONS_INTERVAL_US
+        last_standby_ping_us: now_us
+        server_port: 0u16
+        telemetry_active: false
+        last_front_app: .None
+        last_driver_installed: .None
+        last_driver_check_us: now_us
+        input: InputState.new()
+        touch_log: sidetab.telemetry.ActivityBucket.new("touch", 100_000u64)
+        scroll_log: sidetab.telemetry.ActivityBucket.new("touch", 100_000u64)
+        actions: Vec.with_capacity<Action>(16u64)
+    }
+}
+
+pub fn Engine.take_actions(mut e: Engine) -> Vec<Action> {
+    let out = std.mem.take(mut e.actions)
+    e.actions = Vec.with_capacity<Action>(16u64)
+    out
+}
+
+/// A fake screen needs nobody's permission and must not move the real pointer.
+priv fn permissions(e: Engine) -> u32 needs { EngineHost } {
+    if e.options.fake_source { CAN_CAPTURE } else { EngineHost.permissions() }
+}
+
+// ---- Startup -------------------------------------------------------------------------------
+
+pub fn Engine.start(mut e: Engine, now_us: i64) -> () needs { EngineHost } {
+    let start_line: str = "starting sidetab-engine v3 (id ${e.identity.id}) on port ${e.options.port.to_u64()}, serial ${e.options.serial.to_u64()}, data-dir ${e.data_dir}, scale ${fmt_f64(e.settings.scale)}, ${e.settings.fps.to_u64()} fps, ${fmt_f64(e.settings.bitrate_mbps)} Mbps, position ${e.settings.position.wire()}, lossless ${bool_text(e.settings.lossless)})"
+    record_log(mut e, start_line)
+    emit_identity(mut e)
+    emit_trusted(mut e)
+
+    if std.os.windows() {
+        if !e.options.fake_source && EngineHost.detach_stale() {
+            record_log(mut e, "[vdd] detached stale virtual display")
+        }
+        emit_driver_status(mut e, true, now_us)
+    } else {
+        let flags = permissions(e)
+        if (flags & CAN_CAPTURE) == 0u32 {
+            record_log(mut e, "screen recording permission missing, requesting it")
+            let _ = EngineHost.request_permissions()
+        }
+        emit_permissions(mut e, true)
+        emit_airdrop(mut e)
+    }
+
+    e.actions.push(Action.StartTelemetry { data_dir: e.data_dir.clone() })
+    e.actions.push(Action.StartServer {
+        host_id: e.identity.id.clone()
+        service_name: e.host_name.clone()
+        port: e.options.port
+        advertise: !e.options.no_bonjour
+        treat_loopback_as_wifi: e.options.treat_loopback_as_wifi
+    })
+}
+
+// ---- Mail and OS events --------------------------------------------------------------------
+
+pub fn Engine.handle_mail(mut e: Engine, move mail: EngineMail, now_us: i64) -> () needs { EngineHost } {
+    match move mail {
+        .Command { command } => process_command(mut e, command, now_us),
+        .ControlClosed => e.shutdown(0u8, now_us),
+        .ServerReady { port } => handle_server_ready(mut e, port, now_us),
+        .ServerFailed { message } => handle_server_failed(mut e, message, now_us),
+        .ClientOpened { link } => {
+            // The runtime keeps ClientLink handles itself and calls open_client; this arm
+            // only serves a caller that hands the link straight through.
+            let client = link.id()
+            let peer = link.peer()
+            let loopback = link.is_loopback()
+            ClientLink.release(move link)
+            open_client(mut e, client, peer, loopback)
+        },
+        .ClientHello { client, payload } => e.handle_client_hello(client, payload.view_of(), now_us),
+        .ClientMessage { client, kind, payload } => {
+            handle_client_message(mut e, client, kind, payload.view_of(), now_us)
+        },
+        .ClientClosed { client, reason } => handle_client_closed(mut e, client, reason),
+        .Session { session, note } => handle_session_note(mut e, session, note, now_us),
+        .TelemetryCommand { text } => process_telemetry_command(mut e, text, now_us),
+        .TelemetryActive { active } => handle_telemetry_active(mut e, active),
+    }
+}
+
+pub fn Engine.handle_quit_event(mut e: Engine, now_us: i64) -> () {
+    record_log(mut e, "received shutdown signal")
+    finish_shutdown(mut e, 0u8, now_us)
+}
+
+pub fn Engine.handle_front_app(mut e: Engine, name: str, bundle: str, now_us: i64) {
+    e.last_front_app = .Some(FrontApp { name: name.clone(), bundle: bundle.clone() })
+    if e.telemetry_active {
+        emit_front_app_line(mut e, name, bundle, now_us)
+    }
+}
+
+/// The next timer deadline, as a mailbox wait timeout in microseconds.
+pub fn Engine.wait_timeout_us(e: Engine, now_us: i64) -> i64 {
+    if e.shutting_down && e.stopping_session is .Some {
+        return remaining(e.exit_deadline_us, now_us)
+    }
+    let next = i64.MAX
+    if e.pending_pairing is .Some(p) {
+        if p.deadline_us < next { next = p.deadline_us }
+    }
+    if e.active_qr is .Some(token) {
+        if token.expires_at_us < next { next = token.expires_at_us }
+    }
+    if e.pending_exit is .Some {
+        if e.pending_exit_deadline_us < next { next = e.pending_exit_deadline_us }
+    }
+    if !e.shutting_down && e.next_periodic_us < next {
+        next = e.next_periodic_us
+    }
+    if std.os.windows() && !e.shutting_down {
+        let next_ping = e.last_standby_ping_us + 2_000_000i64
+        if next_ping < next { next = next_ping }
+    }
+    if next == i64.MAX { 1_000_000i64 } else { remaining(next, now_us) }
+}
+
+priv fn remaining(deadline: i64, now_us: i64) -> i64 {
+    if deadline <= now_us { 0i64 } else { deadline - now_us }
+}
+
+/// Fire due timers after a wait or a batch of mail.
+pub fn Engine.tick(mut e: Engine, now_us: i64) -> () needs { EngineHost } {
+    if e.pending_pairing is .Some(p) && now_us >= p.deadline_us {
+        let pending = match e.pending_pairing {
+            .Some(value) => value.clone(),
+            .None => return,
+        }
+        e.pending_pairing = .None
+        finish_pairing(mut e, pending, false, "timed out", now_us)
+    }
+    if e.active_qr is .Some(token) && now_us >= token.expires_at_us {
+        invalidate_qr(mut e, .Some("timed out"))
+    }
+    if e.pending_exit is .Some && now_us >= e.pending_exit_deadline_us {
+        let code = match e.pending_exit {
+            .Some(value) => value,
+            .None => 0u8,
+        }
+        e.pending_exit = .None
+        finish_shutdown(mut e, code, now_us)
+    }
+    if e.shutting_down && !e.exited && e.stopping_session is .Some && now_us >= e.exit_deadline_us {
+        exit_now(mut e)
+    }
+    if !e.shutting_down && now_us >= e.next_periodic_us {
+        if std.os.windows() {
+            if e.last_driver_installed == .Some(false) {
+                emit_driver_status(mut e, false, now_us)
+            }
+        } else {
+            emit_permissions(mut e, false)
+            emit_airdrop(mut e)
+        }
+        e.next_periodic_us = now_us + PERMISSIONS_INTERVAL_US
+    }
+    if std.os.windows() && !e.shutting_down && now_us - e.last_standby_ping_us >= 2_000_000i64 {
+        e.last_standby_ping_us = now_us
+        let count: u64 = e.clients.len()
+        for i in 0..count {
+            let client: u64 = e.clients[i].client
+            if e.clients[i].state is .Standby {
+                let ping = std.bytes.Bytes.new()
+                ping.push_u64_be(now_us.to_u64())
+                e.actions.push(Action.ClientSend {
+                    client
+                    kind: sidetab.wire.HOST_PING
+                    payload: ping.into_vec()
+                })
+            }
+        }
+    }
+}
+
+// ---- Server callbacks ----------------------------------------------------------------------
+
+priv fn handle_server_ready(mut e: Engine, port: u16, now_us: i64) {
+    e.server_port = port
+    emit(mut e, sidetab.control.Event.ready(port, e.host_name))
+    record_log(mut e, "listening on port ${port.to_u64()}, Bonjour name ${e.host_name}")
+    e.ready_reported = true
+    if e.pending_exit is .Some {
+        let code = match e.pending_exit {
+            .Some(value) => value,
+            .None => 0u8,
+        }
+        e.pending_exit = .None
+        finish_shutdown(mut e, code, now_us)
+    }
+}
+
+priv fn handle_server_failed(mut e: Engine, message: str, now_us: i64) {
+    emit(mut e, sidetab.control.Event.error(message))
+    record_log(mut e, "server error: ${message}")
+    e.pending_exit = .None
+    finish_shutdown(mut e, 1u8, now_us)
+}
+
+// ---- Clients -------------------------------------------------------------------------------
+
+pub fn Engine.client_index(e: Engine, client: u64) -> Option<u64> {
+    for i in 0..e.clients.len() {
+        if e.clients[i].client == client { return .Some(i) }
+    }
+    .None
+}
+
+
+
+pub fn Engine.open_client(mut e: Engine, client: u64, peer: str, is_loopback: bool) {
+    record_log(mut e, "client connected from ${peer}")
+    e.clients.push(ClientRecord {
+        client
+        peer: peer.clone()
+        is_loopback
+        state: .AwaitingHandshake
+        reported_state: .None
+        id: .None
+        name: "tablet"
+        public_key_base64: .None
+        secrets: .None
+        revealed: false
+        hello: .None
+    })
+}
+
+priv fn handle_client_closed(mut e: Engine, client: u64, reason: str) {
+    let peer = match e.client_index(client) {
+        .Some(i) => e.clients[i].peer.clone(),
+        .None => "unknown",
+    }
+    record_log(mut e, "client ${peer} closed: ${reason}")
+    let record = match drop_client(mut e, client) {
+        .Some(value) => value.clone(),
+        .None => return,
+    }
+    if pending_matches(e, client) {
+        if e.pending_pairing is .Some {
+            let pending = match e.pending_pairing.clone() {
+                .Some(value) => value.clone(),
+                .None => return,
+            }
+            e.pending_pairing = .None
+            cancel_pending_pairing(mut e, pending, "disconnected", false)
+        }
+    }
+    if session_client(e) == .Some(client) {
+        stop_active_session(mut e, .Some(reason.clone()), false, false, .None)
+    }
+    emit_client_disconnected_if_needed(mut e, record, reason)
+}
+
+priv fn drop_client(mut e: Engine, client: u64) -> Option<ClientRecord> {
+    match e.client_index(client) {
+        .Some(i) => e.clients.try_remove(i),
+        .None => .None,
+    }
+}
+
+priv fn pending_matches(e: Engine, client: u64) -> bool {
+    match e.pending_pairing.clone() {
+        .Some(p) => p.client == client,
+        .None => false,
+    }
+}
+
+priv fn session_client(e: Engine) -> Option<u64> {
+    match e.session {
+        .Some(s) => .Some(s.client),
+        .None => .None,
+    }
+}
+
+// ---- Handshake and CLIENT_HELLO ------------------------------------------------------------
+
+pub fn Engine.handle_client_hello(mut e: Engine, client: u64, payload: [u8], now_us: i64) -> () needs { EngineHost } {
+    let index = match e.client_index(client) {
+        .Some(i) => i,
+        .None => return,
+    }
+    if e.clients[index].state != .AwaitingHandshake { return }
+    let peer = e.clients[index].peer.clone()
+    let is_loopback = e.clients[index].is_loopback
+    match sidetab.wire.parse_client_hello(payload) {
+        .Invalid => {
+            record_log(mut e, "invalid CLIENT_HELLO from ${peer}")
+            close_client(mut e, client, .Some("invalid handshake"))
+        },
+        .Outdated { protocol, name } => {
+            let host_hello = version_mismatch_hello(e)
+            e.actions.push(Action.ClientRejectHandshake { client, host_hello })
+            emit_outdated(mut e, name, protocol, peer, now_us)
+        },
+        .Ok(client_hello) => {
+            let known = sidetab.trust_store.TrustStore.is_trusted(
+                e.trust,
+                client_hello.id,
+                client_hello.public_key_base64,
+            )
+            if !known && !e.limiter.allow(peer, now_us) {
+                log_limited(mut e, peer, now_us)
+                close_client(mut e, client, .Some("too many pairing attempts"))
+                return
+            }
+            let reply = match build_handshake(e, client_hello, payload) {
+                .Some(value) => value.clone(),
+                .None => {
+                    record_log(mut e, "handshake failed for ${peer}: handshake key agreement failed")
+                    close_client(mut e, client, .Some("handshake failed"))
+                    return
+                },
+            }
+            let handshake_ok = true
+            if !handshake_ok { return }
+            let host_hello = reply.host_hello
+            let keys = reply.keys
+            let host_nonce = reply.host_nonce
+            match e.client_index(client) {
+                .Some(i) => {
+                    e.clients[i].id = .Some(client_hello.id.clone())
+                    e.clients[i].name = client_hello.name.clone()
+                    e.clients[i].public_key_base64 = .Some(client_hello.public_key_base64.clone())
+                    e.clients[i].secrets = .Some(HandshakeSecrets {
+                        client_static: client_hello.public_key
+                        client_ephemeral: client_hello.ephemeral
+                        commit: client_hello.commit
+                        host_nonce
+                        keys: keys.clone()
+                    })
+                    e.clients[i].state = if known { .AwaitingHello } else { .Untrusted }
+                },
+                .None => return,
+            }
+            let transport: str = if is_loopback { "usb" } else { "wifi" }
+            record_log(mut e, "handshake complete with ${client_hello.name} (${client_hello.id}) from ${peer}, known=${bool_text(known)}, transport=${transport}")
+            let host_confirm: Vec<u8> = std.bytes.of_str(sidetab.pairing.host_confirm_payload(known))
+            e.actions.push(Action.ClientCompleteHandshake { client, host_hello, keys, host_confirm })
+        },
+    }
+}
+
+priv struct HandshakeReply {
+    host_hello: Vec<u8>
+    keys: sidetab.pairing.HandshakeKeys
+    host_nonce: [u8; 32]
+}
+
+priv fn build_handshake(
+    e: Engine,
+    client_hello: sidetab.wire.ClientHello,
+    raw_client_hello: [u8],
+) -> Option<HandshakeReply> needs { EngineHost } {
+    let pair = match EngineHost.p256_generate() {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let KeyPair { private_key, public_key } = pair
+    let nonce_bytes = match EngineHost.random_bytes(32u64) {
+        .Some(value) => value.clone(),
+        .None => return .None,
+    }
+    if nonce_bytes.len() < 32u64 { return .None }
+    let host_nonce: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { host_nonce[i] = nonce_bytes[i] }
+    let host_ephemeral_pub = public_key
+    let host_hello_object = sidetab.wire.HostHello {
+        id: e.identity.id.clone()
+        name: e.host_name.clone()
+        os: os_name()
+        public_key: e.identity.public_key_b64.clone()
+        ephemeral: sidetab.pairing.base64_encode(host_ephemeral_pub)
+        nonce: sidetab.pairing.base64_encode(host_nonce)
+    }
+    let hello_bytes = std.bytes.Bytes.new()
+    sidetab.wire.append_host_hello_payload(mut hello_bytes, host_hello_object)
+    let host_hello = hello_bytes.into_vec()
+    let dh1 = match EngineHost.p256_shared(private_key, client_hello.ephemeral) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let dh2 = match EngineHost.p256_shared(private_key, client_hello.public_key) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let dh3 = match EngineHost.p256_shared(e.identity.private_key, client_hello.ephemeral) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let keys = match sidetab.pairing.derive_from_messages(
+        dh1,
+        dh2,
+        dh3,
+        raw_client_hello,
+        host_hello.view_of(),
+    ) {
+        .Some(value) => value.clone(),
+        .None => return .None,
+    }
+    .Some(HandshakeReply { host_hello, keys, host_nonce })
+}
+
+priv fn version_mismatch_hello(e: Engine) -> Vec<u8> {
+    let public_key: [u8] = e.identity.public_key
+    sidetab.handshake.version_mismatch_hello(e.identity.id, e.host_name, os_name(), public_key)
+}
+
+priv fn os_name() -> str {
+    if std.os.windows() { "windows" } else { "macos" }
+}
+
+priv fn emit_outdated(mut e: Engine, name: str, protocol: i64, peer: str, now_us: i64) {
+    let key = sidetab.handshake_limiter.source_key(peer)
+    if timed_recently(e.last_outdated, key, now_us, OUTDATED_INTERVAL_US) { return }
+    prune_timed(mut e.last_outdated, now_us, OUTDATED_INTERVAL_US)
+    e.last_outdated.push(TimedKey { key: key.clone(), at_us: now_us })
+    emit(mut e, sidetab.control.Event.outdated_client(name, protocol))
+    record_log(mut e, "outdated client ${name} (protocol ${protocol})")
+}
+
+priv fn log_limited(mut e: Engine, peer: str, now_us: i64) {
+    let key = sidetab.handshake_limiter.source_key(peer)
+    if timed_recently(e.last_limited, key, now_us, LIMITED_LOG_INTERVAL_US) { return }
+    prune_timed(mut e.last_limited, now_us, LIMITED_LOG_INTERVAL_US)
+    e.last_limited.push(TimedKey { key: key.clone(), at_us: now_us })
+    record_log(mut e, "limited unknown handshake from ${key}")
+}
+
+priv fn timed_recently(items: Vec<TimedKey>, key: str, now_us: i64, interval: i64) -> bool {
+    for item in items {
+        if item.key == key && now_us - item.at_us < interval { return true }
+    }
+    false
+}
+
+priv fn prune_timed(mut items: Vec<TimedKey>, now_us: i64, interval: i64) {
+    items.retain(|item: TimedKey| -> bool {
+        now_us - item.at_us < interval
+    })
+}
+
+// ---- Client messages -----------------------------------------------------------------------
+
+priv fn handle_client_message(mut e: Engine, client: u64, kind: u8, payload: [u8], now_us: i64) -> () needs { EngineHost } {
+    let index = match e.client_index(client) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let state = e.clients[index].state
+    let record_id = e.clients[index].id.clone()
+    let peer = e.clients[index].peer.clone()
+    match state {
+        .AwaitingHandshake => {},
+        .Untrusted => {
+            if kind == sidetab.wire.PAIR_REQUEST {
+                handle_pair_request(mut e, client, payload, now_us)
+            } else if kind == sidetab.wire.PAIR_CONFIRM {
+                if pending_matches(e, client) {
+                    handle_pair_confirm(mut e, client, payload, now_us)
+                } else {
+                    close_client(mut e, client, .Some("not paired"))
+                }
+            } else {
+                if pending_matches(e, client) {
+                    if e.pending_pairing is .Some {
+                        let pending = match e.pending_pairing.clone() {
+                            .Some(value) => value.clone(),
+                            .None => return,
+                        }
+                        e.pending_pairing = .None
+                        cancel_pending_pairing(mut e, pending, "not paired", false)
+                    }
+                }
+                let who: str = match record_id { .Some(v) => v, .None => peer.clone() }
+                record_log(mut e, "unpaired client ${who} sent 0x${hex_kind(kind)}, rejecting")
+                close_client(mut e, client, .Some("not paired"))
+            }
+        },
+        .AwaitingHello => {
+            if kind == sidetab.wire.PAIR_REQUEST {
+                handle_pair_request(mut e, client, payload, now_us)
+            } else if kind == sidetab.wire.PAIR_CONFIRM {
+                if pending_matches(e, client) {
+                    handle_pair_confirm(mut e, client, payload, now_us)
+                }
+            } else if kind == sidetab.wire.HELLO {
+                if pending_matches(e, client) {
+                    if e.pending_pairing is .Some {
+                        let pending = match e.pending_pairing.clone() {
+                            .Some(value) => value.clone(),
+                            .None => return,
+                        }
+                        e.pending_pairing = .None
+                        cancel_pending_pairing(mut e, pending, "pairing cancelled", false)
+                    }
+                    close_client(mut e, client, .Some("pairing in progress"))
+                    return
+                }
+                handle_hello(mut e, client, payload, now_us)
+            } else {
+                let who: str = match record_id { .Some(v) => v, .None => peer.clone() }
+                record_log(mut e, "expected HELLO from ${who}, got 0x${hex_kind(kind)}")
+                close_client(mut e, client, .Some("hello required"))
+            }
+        },
+        .Standby => {
+            if kind == sidetab.wire.ACTIVATE {
+                handle_activate(mut e, client, payload, now_us)
+            } else if kind == sidetab.wire.HELLO {
+                handle_hello(mut e, client, payload, now_us)
+            }
+        },
+        .Active => {
+            if kind == sidetab.wire.ACTIVATE {
+                handle_activate(mut e, client, payload, now_us)
+            } else if kind == sidetab.wire.HELLO {
+                handle_hello(mut e, client, payload, now_us)
+            } else if session_client(e) == .Some(client) {
+                if kind == sidetab.wire.POINTER || kind == sidetab.wire.SCROLL || kind == sidetab.wire.RIGHT_CLICK {
+                    e.handle_input(kind, payload, now_us)
+                } else if e.session is .Some(s) {
+                    let session_id = s.id
+                    e.actions.push(Action.SessionMessage {
+                        id: session_id
+                        kind
+                        payload: payload.to_vec()
+                    })
+                }
+            }
+        },
+    }
+}
+
+priv fn input_trusted(mut e: Engine) -> bool needs { EngineHost } {
+    match e.last_permissions {
+        .Some(last) if last.ax => true,
+        _ => {
+            let flags: u32 = permissions(e)
+            let ax: bool = (flags & CAN_INPUT) != 0u32
+            if ax {
+                match e.last_permissions {
+                    .Some(last) => {
+                        e.last_permissions = .Some(PermState { screen: last.screen, ax: true })
+                    },
+                    .None => {}
+                }
+            }
+            ax
+        },
+    }
+}
+
+pub fn Engine.handle_input(mut e: Engine, kind: u8, payload: [u8], now_us: i64) -> () needs { EngineHost } {
+    log_input_telemetry(mut e, kind, payload, now_us)
+    let trusted = input_trusted(mut e)
+    let cursor: Option<(f64, f64)> = match EngineHost.cursor_position() {
+        .Some(value) => .Some(value),
+        .None => .None,
+    }
+    let out = Vec.with_capacity<InputAction>(4u64)
+    let _ = e.input.handle(kind, payload, trusted, cursor, mut out)
+    let nudge: bool = e.input.should_nudge(kind, payload)
+    let session_id: Option<u64> = match e.session {
+        .Some(s) => .Some(s.id),
+        .None => .None,
+    }
+    for action in out {
+        e.actions.push(Action.Input { action })
+    }
+    if nudge {
+        match session_id {
+            .Some(id) => e.actions.push(Action.SessionNudgeCursor { id }),
+            .None => {},
+        }
+    }
+}
+
+priv fn log_input_telemetry(mut e: Engine, kind: u8, payload: [u8], now_us: i64) {
+    if kind == sidetab.wire.POINTER {
+        let pointer = match sidetab.wire.parse_pointer(payload) {
+            .Some(value) => value,
+            .None => return,
+        };
+        if !e.telemetry_active { return }
+        if pointer.phase == 1u8 {
+            match e.touch_log.hit(now_us.to_u64(), true, pointer.x, pointer.y, "move") {
+                .Some(line) => e.actions.push(Action.TelemetryLine { line }),
+                .None => {},
+            }
+        } else {
+            let name: str = if pointer.phase == 0u8 { "down" } else if pointer.phase == 2u8 { "up" } else { "p${pointer.phase.to_u64()}" }
+            let line: str = "{\"t\":\"touch\",\"tsUs\":${now_us.to_u64()},\"ph\":\"${name}\",\"n\":1,\"x\":${fmt_f32(pointer.x)},\"y\":${fmt_f32(pointer.y)}}"
+            e.actions.push(Action.TelemetryLine { line })
+        }
+        return
+    }
+    if kind == sidetab.wire.SCROLL {
+        let scroll = match sidetab.wire.parse_scroll(payload) {
+            .Some(value) => value,
+            .None => return,
+        };
+        if !e.telemetry_active { return }
+        match e.scroll_log.hit(now_us.to_u64(), true, scroll.dx, scroll.dy, "scroll") {
+            .Some(line) => e.actions.push(Action.TelemetryLine { line }),
+            .None => {},
+        }
+        return
+    }
+    if kind == sidetab.wire.RIGHT_CLICK {
+        let click = match sidetab.wire.parse_right_click(payload) {
+            .Some(value) => value,
+            .None => return,
+        };
+        if !e.telemetry_active { return }
+        let line: str = "{\"t\":\"touch\",\"tsUs\":${now_us.to_u64()},\"ph\":\"right\",\"n\":1,\"x\":${fmt_f32(click.x)},\"y\":${fmt_f32(click.y)}}"
+        e.actions.push(Action.TelemetryLine { line })
+    }
+}
+
+// ---- Pairing -------------------------------------------------------------------------------
+
+priv fn handle_pair_request(mut e: Engine, client: u64, payload: [u8], now_us: i64) -> () needs { EngineHost } {
+    let index = match e.client_index(client) {
+        .Some(i) => i,
+        .None => return,
+    }
+    let peer = e.clients[index].peer.clone()
+    if e.clients[index].revealed {
+        record_log(mut e, "invalid PAIR_REQUEST from ${peer}")
+        close_client(mut e, client, .None)
+        return
+    }
+    let request = match sidetab.pairing.parse_pair_request(payload) {
+        .Some(value) => value.clone(),
+        .None => {
+            record_log(mut e, "invalid PAIR_REQUEST from ${peer}")
+            close_client(mut e, client, .None)
+            return
+        },
+    }
+    let commit_ok = match e.clients[index].secrets {
+        .Some(secrets) => {
+            match sidetab.pairing.commit(secrets.client_static, secrets.client_ephemeral, request.nonce) {
+                .Some(commit) => sidetab.pairing.constant_time_eq(commit, secrets.commit),
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+    if !commit_ok {
+        record_log(mut e, "invalid PAIR_REQUEST from ${peer}")
+        close_client(mut e, client, .None)
+        return
+    }
+    e.clients[index].revealed = true
+    match request.method {
+        .Code => handle_code_pair_request(mut e, client, request, now_us),
+        .Usb => handle_usb_pair_request(mut e, client, now_us),
+        .Qr => handle_qr_pair_request(mut e, client, request, now_us),
+    }
+}
+
+priv fn handle_code_pair_request(
+    mut e: Engine,
+    client: u64,
+    request: sidetab.pairing.PairRequest,
+    now_us: i64,
+) {
+    let index = match e.client_index(client) { .Some(i) => i, .None => return }
+    let id = match e.clients[index].id.clone() { .Some(v) => v, .None => return }
+    let public_key = match e.clients[index].public_key_base64.clone() { .Some(v) => v, .None => return }
+    let name = e.clients[index].name.clone()
+    let is_loopback = e.clients[index].is_loopback
+    let code = match e.clients[index].secrets {
+        .Some(secrets) => sidetab.pairing.pair_code(secrets.keys.prk, request.nonce, secrets.host_nonce),
+        .None => return,
+    }
+    if !claim_pairing_slot(mut e, client) { return }
+    let pending = PendingPairing {
+        client
+        method: .Code
+        id: id.clone()
+        name: name.clone()
+        public_key_base64: public_key
+        code: .Some(code.clone())
+        client_accepted: .None
+        host_accepted: .None
+        deadline_us: now_us + PAIRING_TIMEOUT_US
+    }
+    e.pending_pairing = .Some(pending)
+    let transport: str = if is_loopback { "usb" } else { "wifi" }
+    record_log(mut e, "pairing requested by ${name} (${id}) over ${transport}")
+    emit(mut e, sidetab.control.Event.pair_request(id, name, code, transport))
+}
+
+priv fn handle_usb_pair_request(mut e: Engine, client: u64, now_us: i64) {
+    let index = match e.client_index(client) { .Some(i) => i, .None => return }
+    let id = match e.clients[index].id.clone() { .Some(v) => v, .None => return }
+    let public_key = match e.clients[index].public_key_base64.clone() { .Some(v) => v, .None => return }
+    let name = e.clients[index].name.clone()
+    let is_loopback = e.clients[index].is_loopback
+    if !is_loopback {
+        let reason: str = "usb pairing is only allowed over usb"
+        record_log(mut e, "refusing usb pairing from ${id}: not loopback")
+        send_pair_result(mut e, client, false, reason)
+        close_client(mut e, client, .Some(reason))
+        return
+    }
+    if !claim_pairing_slot(mut e, client) { return }
+    let pending = PendingPairing {
+        client
+        method: .Usb
+        id: id.clone()
+        name: name.clone()
+        public_key_base64: public_key
+        code: .None
+        client_accepted: .Some(true)
+        host_accepted: .None
+        deadline_us: now_us + PAIRING_TIMEOUT_US
+    }
+    e.pending_pairing = .Some(pending)
+    record_log(mut e, "usb pairing requested by ${name} (${id})")
+    emit(mut e, sidetab.control.Event.usb_pair_request(id, name))
+}
+
+priv fn handle_qr_pair_request(
+    mut e: Engine,
+    client: u64,
+    request: sidetab.pairing.PairRequest,
+    now_us: i64,
+) -> () needs { EngineHost } {
+    let index = match e.client_index(client) { .Some(i) => i, .None => return }
+    let .Some(id) = e.clients[index].id.clone() else { close_client(mut e, client, .None); return }
+    let .Some(public_key) = e.clients[index].public_key_base64.clone() else { close_client(mut e, client, .None); return }
+    let name = e.clients[index].name.clone()
+    let transcript = match e.clients[index].secrets {
+        .Some(secrets) => secrets.keys.transcript,
+        .None => { close_client(mut e, client, .None); return }
+    }
+    let proof = match request.token_proof {
+        .Some(value) => value,
+        .None => { close_client(mut e, client, .None); return }
+    }
+    let reason: str = "qr code expired or invalid"
+    let active = match e.active_qr {
+        .Some(token) => !token.is_expired(now_us),
+        .None => false,
+    }
+    if !active {
+        if e.active_qr is .Some(token) && token.is_expired(now_us) {
+            invalidate_qr(mut e, .Some("timed out"))
+        }
+        record_log(mut e, "QR pairing from ${id} refused: no active token")
+        send_pair_result(mut e, client, false, reason)
+        close_client(mut e, client, .Some(reason))
+        return
+    }
+    let token = match e.active_qr {
+        .Some(value) => value,
+        .None => return,
+    }
+    let valid = sidetab.pairing.verify_qr_proof(token.token, transcript, proof)
+    if !valid {
+        let locked = token.record_failure()
+        e.active_qr = .Some(token)
+        if locked {
+            invalidate_qr(mut e, .Some("too many failed attempts"))
+        }
+        record_log(mut e, "QR pairing from ${id} refused: bad proof")
+        send_pair_result(mut e, client, false, reason)
+        close_client(mut e, client, .Some(reason))
+        return
+    }
+    invalidate_qr(mut e, .None)
+    if e.pending_pairing is .Some(pending) {
+        if pending.id == id && pending.client != client {
+            match e.pending_pairing.clone() {
+                .Some(value) => {
+                    e.pending_pairing = .None
+                    cancel_pending_pairing(mut e, value, "replaced", true)
+                },
+                .None => {},
+            }
+        }
+    }
+    replace_duplicate_connections(mut e, client)
+    let now = rfc3339_now()
+    let _ = sidetab.trust_store.TrustStore.add_or_update(mut e.trust, id, name, public_key, now)
+    match EngineHost.persist_trusted(e.data_dir, e.trust) {
+        .None => emit_trusted(mut e),
+        .Some(error) => {
+            record_log(mut e, "failed to persist QR paired client ${id}: ${error}")
+            send_pair_result(mut e, client, false, "storage error")
+            close_client(mut e, client, .Some("storage error"))
+            return
+        },
+    }
+    let record_name = match e.client_index(client) {
+        .Some(i) => {
+            e.clients[i].state = .AwaitingHello
+            e.clients[i].secrets = .None
+            e.clients[i].name.clone()
+        },
+        .None => name.clone(),
+    }
+    record_log(mut e, "paired ${record_name} (${id}): qr")
+    emit(mut e, sidetab.control.Event.pair_done(id, record_name, true, "qr", .Qr))
+    send_pair_result(mut e, client, true, "qr")
+}
+
+priv fn claim_pairing_slot(mut e: Engine, client: u64) -> bool {
+    let index = match e.client_index(client) { .Some(i) => i, .None => return false }
+    let id = match e.clients[index].id.clone() { .Some(v) => v, .None => return false }
+    match e.pending_pairing.clone() {
+        .None => true,
+        .Some(existing) => {
+            if existing.id != id {
+                record_log(mut e, "rejecting pairing from ${id}: busy pairing with ${existing.id}")
+                close_client(mut e, client, .Some("busy pairing"))
+                return false
+            }
+            e.pending_pairing = .None
+            let notify = existing.client != client
+            cancel_pending_pairing(mut e, existing, "replaced", notify)
+            true
+        },
+    }
+}
+
+priv fn handle_pair_confirm(mut e: Engine, client: u64, payload: [u8], now_us: i64) -> () needs { EngineHost } {
+    let pending = match e.pending_pairing.clone() {
+        .Some(p) if p.client == client => p,
+        _ => return,
+    }
+    let accept = match sidetab.wire.parse_pair_confirm(payload) {
+        .Some(value) => value,
+        .None => {
+            e.pending_pairing = .None
+            finish_pairing(mut e, pending, false, "invalid confirmation", now_us)
+            return
+        },
+    }
+    if pending.method is .Usb {
+        if !accept {
+            e.pending_pairing = .None
+            finish_pairing(mut e, pending, false, "declined by tablet", now_us)
+        }
+        return
+    }
+    if !accept {
+        e.pending_pairing = .None
+        finish_pairing(mut e, pending, false, "declined by tablet", now_us)
+        return
+    }
+    match e.pending_pairing.clone() {
+        .Some(p) => {
+            e.pending_pairing = .Some(PendingPairing {
+                client: p.client
+                method: p.method
+                id: p.id
+                name: p.name
+                public_key_base64: p.public_key_base64
+                code: p.code
+                client_accepted: .Some(true)
+                host_accepted: p.host_accepted
+                deadline_us: p.deadline_us
+            })
+            if p.host_accepted == .Some(true) {
+                e.pending_pairing = .None
+                finish_pairing(mut e, pending, true, "accepted", now_us)
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn handle_pair_command(mut e: Engine, id: str, accept: bool, now_us: i64) -> () needs { EngineHost } {
+    let pending = match e.pending_pairing.clone() {
+        .Some(p) if p.id == id => p,
+        _ => {
+            record_log(mut e, "ignoring pair command for ${id}: no matching pending request")
+            return
+        },
+    }
+    if pending.method is .Usb || !accept {
+        e.pending_pairing = .None
+        let reason: str = if accept { "accepted" } else { "declined by host" }
+        finish_pairing(mut e, pending, accept, reason, now_us)
+        return
+    }
+    match e.pending_pairing.clone() {
+        .Some(p) => {
+            let client_accepted = p.client_accepted
+            e.pending_pairing = .Some(PendingPairing {
+                client: p.client
+                method: p.method
+                id: p.id
+                name: p.name
+                public_key_base64: p.public_key_base64
+                code: p.code
+                client_accepted
+                host_accepted: .Some(true)
+                deadline_us: p.deadline_us
+            })
+            if client_accepted == .Some(true) {
+                e.pending_pairing = .None
+                finish_pairing(mut e, pending, true, "accepted", now_us)
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn finish_pairing(
+    mut e: Engine,
+    pending: PendingPairing,
+    accept: bool,
+    reason: str,
+    _now_us: i64,
+) -> () needs { EngineHost } {
+    if accept {
+        replace_duplicate_connections(mut e, pending.client)
+        let now = rfc3339_now()
+        let _ = sidetab.trust_store.TrustStore.add_or_update(
+            mut e.trust,
+            pending.id,
+            pending.name,
+            pending.public_key_base64,
+            now,
+        )
+        match EngineHost.persist_trusted(e.data_dir, e.trust) {
+            .Some(error) => {
+                record_log(mut e, "failed to persist paired client ${pending.id}: ${error}")
+                emit(mut e, sidetab.control.Event.pair_done(pending.id, pending.name, false, "storage error", pending.method))
+                send_pair_result(mut e, pending.client, false, "storage error")
+                close_client(mut e, pending.client, .Some("storage error"))
+                return
+            },
+            .None => emit_trusted(mut e),
+        }
+        match e.client_index(pending.client) {
+            .Some(i) => {
+                e.clients[i].state = .AwaitingHello
+                e.clients[i].secrets = .None
+            },
+            .None => {},
+        }
+        record_log(mut e, "paired ${pending.name} (${pending.id}): ${reason}")
+        emit(mut e, sidetab.control.Event.pair_done(pending.id, pending.name, true, reason, pending.method))
+        send_pair_result(mut e, pending.client, true, reason)
+        return
+    }
+    record_log(mut e, "pairing failed for ${pending.name} (${pending.id}): ${reason}")
+    emit(mut e, sidetab.control.Event.pair_done(pending.id, pending.name, false, reason, pending.method))
+    send_pair_result(mut e, pending.client, false, reason)
+    close_client(mut e, pending.client, .Some(reason.clone()))
+}
+
+priv fn cancel_pending_pairing(
+    mut e: Engine,
+    pending: PendingPairing,
+    reason: str,
+    notify_peer: bool,
+) {
+    emit(mut e, sidetab.control.Event.pair_done(pending.id, pending.name, false, reason, pending.method))
+    if notify_peer {
+        send_pair_result(mut e, pending.client, false, reason)
+        close_client(mut e, pending.client, .Some(reason.clone()))
+    }
+}
+
+priv fn send_pair_result(mut e: Engine, client: u64, accept: bool, reason: str) {
+    let out = std.bytes.Bytes.new()
+    sidetab.wire.append_pair_result_payload(mut out, accept, reason)
+    e.actions.push(Action.ClientSend {
+        client
+        kind: sidetab.wire.PAIR_RESULT
+        payload: out.into_vec()
+    })
+}
+
+// ---- QR token ------------------------------------------------------------------------------
+
+priv fn handle_pair_qr_command(mut e: Engine, now_us: i64) -> () needs { EngineHost } {
+    invalidate_qr(mut e, .None)
+    if e.server_port == 0u16 {
+        emit(mut e, sidetab.control.Event.pair_qr_error("Server is still starting. Try again in a moment."))
+        return
+    }
+    let addresses = EngineHost.network_addresses(e.options.treat_loopback_as_wifi)
+    if addresses.len() == 0u64 {
+        emit(mut e, sidetab.control.Event.pair_qr_error("No local network address found. Connect to Wi-Fi or Ethernet and try again."))
+        return
+    }
+    let random = match EngineHost.random_bytes(16u64) {
+        .Some(value) => value.clone(),
+        .None => {
+            record_log(mut e, "could not generate QR token: random generation failed")
+            emit(mut e, sidetab.control.Event.pair_qr_error("Could not create a pairing code."))
+            return
+        },
+    }
+    if random.len() < 16u64 {
+        record_log(mut e, "could not generate QR token: random generation failed")
+        emit(mut e, sidetab.control.Event.pair_qr_error("Could not create a pairing code."))
+        return
+    }
+    let token_bytes: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { token_bytes[i] = random[i] }
+    let ttl = e.options.qr_ttl_seconds
+    let ttl_u32: u32 = if ttl > 600u64 { 600u32 } else { ttl.to_u32() }
+    let token = sidetab.pairing.QrToken.new(token_bytes, ttl_u32, now_us)
+    e.active_qr = .Some(token)
+    let uri = sidetab.pairing.build_pair_uri(
+        e.identity.id,
+        e.host_name,
+        addresses,
+        e.server_port,
+        token_bytes,
+    )
+    record_log(mut e, "generated QR pairing token (ttl ${ttl}s, ${addresses.len()} address(es))")
+    emit(mut e, sidetab.control.Event.pair_qr(uri, addresses, e.server_port, ttl))
+}
+
+priv fn invalidate_qr(mut e: Engine, expired_reason: Option<str>) {
+    e.active_qr = .None
+    if expired_reason is .Some(reason) {
+        emit(mut e, sidetab.control.Event.pair_qr_expired(reason))
+    }
+}
+
+// ---- HELLO, activation and sessions --------------------------------------------------------
+
+priv fn handle_hello(mut e: Engine, client: u64, payload: [u8], now_us: i64) -> () needs { EngineHost } {
+    let hello = match sidetab.hello.Hello.parse(payload) {
+        .Some(value) => value.clone(),
+        .None => {
+            let index = match e.client_index(client) { .Some(i) => i, .None => return }
+            let who: str = match e.clients[index].id.clone() {
+                .Some(value) => value.clone(),
+                .None => e.clients[index].peer.clone(),
+            }
+            record_log(mut e, "invalid HELLO from ${who}")
+            close_client(mut e, client, .Some("invalid hello"))
+            return
+        },
+    }
+    let index = match e.client_index(client) { .Some(i) => i, .None => return }
+    let .Some(id) = e.clients[index].id.clone() else { close_client(mut e, client, .Some("not paired")); return }
+    let .Some(public_key) = e.clients[index].public_key_base64.clone() else { close_client(mut e, client, .Some("not paired")); return }
+    if !sidetab.trust_store.TrustStore.is_trusted(e.trust, id, public_key) {
+        close_client(mut e, client, .Some("not paired"))
+        return
+    }
+    replace_duplicate_connections(mut e, client)
+    let index = match e.client_index(client) { .Some(i) => i, .None => return }
+    let display_name: str = if hello.device.is_empty() { e.clients[index].name.clone() } else { hello.device.clone() }
+    e.clients[index].name = display_name.clone()
+    e.clients[index].hello = .Some(hello.clone())
+    if sidetab.trust_store.TrustStore.touch(mut e.trust, id, .Some(display_name), rfc3339_now()) {
+        if EngineHost.persist_trusted(e.data_dir, e.trust) is .None {
+            emit_trusted(mut e)
+        }
+    }
+    if hello.active {
+        activate_client(mut e, client, now_us)
+    } else if session_client(e) == .Some(client) {
+        deactivate_active_client(mut e, .None, now_us)
+    } else {
+        if e.client_index(client) is .Some(i) {
+            e.clients[i].state = .Standby
+        }
+        emit_client_standby(mut e, client)
+    }
+}
+
+priv fn handle_activate(mut e: Engine, client: u64, payload: [u8], now_us: i64) -> () needs { EngineHost } {
+    let active = match sidetab.wire.parse_activate(payload) {
+        .Some(value) => value,
+        .None => {
+            let index = match e.client_index(client) { .Some(i) => i, .None => return }
+            let who: str = match e.clients[index].id.clone() {
+                .Some(value) => value.clone(),
+                .None => e.clients[index].peer.clone(),
+            }
+            record_log(mut e, "invalid ACTIVATE payload from ${who}")
+            return
+        },
+    }
+    let index = match e.client_index(client) { .Some(i) => i, .None => return }
+    if e.clients[index].hello is .None {
+        close_client(mut e, client, .Some("hello required"))
+        return
+    }
+    let name = e.clients[index].name.clone()
+    let id_text: str = match e.clients[index].id.clone() { .Some(v) => v, .None => "?" }
+    if active {
+        if e.clients[index].state is .Active && session_client(e) == .Some(client) {
+            return
+        }
+        record_log(mut e, "activating client ${name} (${id_text})")
+        activate_client(mut e, client, now_us)
+    } else if e.clients[index].state is .Active && session_client(e) == .Some(client) {
+        record_log(mut e, "deactivating client ${name} (${id_text})")
+        deactivate_active_client(mut e, .None, now_us)
+    }
+}
+
+priv fn activate_client(mut e: Engine, client: u64, now_us: i64) -> () needs { EngineHost } {
+    let index = match e.client_index(client) { .Some(i) => i, .None => return }
+    let hello = match e.clients[index].hello {
+        .Some(value) => value.clone(),
+        .None => return,
+    }
+    let name = e.clients[index].name.clone()
+    let id_text: str = match e.clients[index].id.clone() { .Some(v) => v, .None => "?" }
+    let _ = id_text
+    if (permissions(e) & CAN_CAPTURE) == 0u32 {
+        record_log(mut e, "not activating ${name}: screen recording permission missing")
+        if session_client(e) == .Some(client) {
+            deactivate_active_client(mut e, .None, now_us)
+        }
+        if e.client_index(client) is .Some(i) {
+            e.clients[i].state = .Standby
+        }
+        emit_client_standby(mut e, client)
+        let payload = std.bytes.Bytes.new()
+        sidetab.wire.append_deactivated_payload(mut payload, "Allow Screen Recording for Sidetab on ${e.host_name}, then tap it again")
+        e.actions.push(Action.ClientSend {
+            client
+            kind: sidetab.wire.DEACTIVATED
+            payload: payload.into_vec()
+        })
+        emit_permissions(mut e, true)
+        return
+    }
+    if e.session is .Some(current) {
+        if current.client == client {
+            stop_active_session(mut e, .None, false, false, .None)
+        } else {
+            deactivate_active_client(mut e, .Some("another tablet took over"), now_us)
+        }
+    }
+    let (mode, fps, _plan, _has_native) = initial_stream(hello, e.settings)
+    let session_id = e.next_session_id
+    e.next_session_id += 1u64
+    if e.client_index(client) is .Some(i) {
+        e.clients[i].state = .Active
+    }
+    e.session = .Some(ActiveSession { id: session_id, client, mode, fps })
+    emit_client_connected(mut e, client, hello, mode, fps)
+    e.actions.push(Action.StartSession {
+        id: session_id
+        client
+        hello
+        settings: e.settings
+        host_name: e.host_name.clone()
+        serial: e.options.serial
+        region_copy_allowed: !e.options.no_region_copy
+        link_budget_enabled: e.options.link_budget
+        software_encoder: e.options.software_encoder
+        fake_source: e.options.fake_source
+    })
+}
+
+priv fn deactivate_active_client(mut e: Engine, reason: Option<str>, _now_us: i64) {
+    let current = match e.session {
+        .Some(value) => value,
+        .None => return,
+    }
+    e.session = .None
+    stop_input(mut e)
+    if e.client_index(current.client) is .Some(i) {
+        e.clients[i].state = .Standby
+    }
+    emit_client_standby(mut e, current.client)
+    e.actions.push(Action.StopSession {
+        id: current.id
+        reason: .None
+        bye: false
+        close: false
+        deactivated: reason.clone()
+    })
+}
+
+priv fn stop_active_session(
+    mut e: Engine,
+    reason: Option<str>,
+    bye: bool,
+    close: bool,
+    deactivated: Option<str>,
+) {
+    let current = match e.session {
+        .Some(value) => value,
+        .None => return,
+    }
+    e.session = .None
+    stop_input(mut e)
+    e.actions.push(Action.StopSession {
+        id: current.id
+        reason: reason.clone()
+        bye
+        close
+        deactivated: deactivated.clone()
+    })
+}
+
+priv fn stop_input(mut e: Engine) {
+    let out = Vec.with_capacity<InputAction>(2u64)
+    e.input.stop(mut out)
+    for action in out {
+        e.actions.push(Action.Input { action })
+    }
+}
+
+priv fn replace_duplicate_connections(mut e: Engine, keeping: u64) {
+    let id = match e.client_index(keeping) {
+        .Some(i) => match e.clients[i].id.clone() {
+            .Some(value) => value.clone(),
+            .None => return,
+        },
+        .None => return,
+    }
+    let duplicates = Vec.with_capacity<u64>(2u64)
+    for i in 0..e.clients.len() {
+        let other = e.clients[i]
+        if other.client != keeping && other.id is .Some(other_id) && other_id == id {
+            duplicates.push(other.client)
+        }
+    }
+    for other in duplicates {
+        let peer = match e.client_index(other) {
+            .Some(i) => e.clients[i].peer.clone(),
+            .None => continue,
+        }
+        record_log(mut e, "replacing previous connection from ${id} (${peer})")
+        if pending_matches(e, other) {
+            if e.pending_pairing is .Some {
+                let pending = match e.pending_pairing.clone() {
+                    .Some(value) => value.clone(),
+                    .None => continue,
+                }
+                e.pending_pairing = .None
+                cancel_pending_pairing(mut e, pending, "replaced", true)
+            }
+        }
+        if session_client(e) == .Some(other) {
+            stop_active_session(mut e, .Some("replaced"), false, false, .None)
+        }
+        let record = drop_client(mut e, other)
+        close_client(mut e, other, .Some("replaced"))
+        if record is .Some(value) {
+            emit_client_disconnected_if_needed(mut e, value, "replaced")
+        }
+    }
+}
+
+priv fn handle_session_note(
+    mut e: Engine,
+    session_id: u64,
+    note: SessionNote,
+    now_us: i64,
+) {
+    match note {
+        .Event { event } => emit(mut e, event),
+        .ScaleChanged { scale } => {
+            e.settings.scale = scale
+        },
+        .StreamChanged { mode, fps } => {
+            if e.session is .Some(s) && s.id == session_id {
+                e.session = .Some(ActiveSession { id: s.id, client: s.client, mode, fps })
+                emit_client_connected_current(mut e, s.client, mode, fps)
+            }
+        },
+        .InputTarget { display } => {
+            if e.session is .Some(s) && s.id == session_id {
+                let out = Vec.with_capacity<InputAction>(2u64)
+                e.input.set_target(display, mut out)
+                for action in out {
+                    e.actions.push(Action.Input { action })
+                }
+            }
+        },
+        .Ended { reason } => {
+            session_ended(mut e, session_id, reason)
+        },
+        .Stopped => {
+            if e.shutting_down && e.stopping_session == .Some(session_id) {
+                e.stopping_session = .None
+                exit_now(mut e)
+            } else if e.session is .Some(s) && s.id == session_id {
+                session_ended(mut e, session_id, "connection closed")
+            }
+        },
+    }
+}
+
+priv fn session_ended(mut e: Engine, session_id: u64, reason: str) {
+    let current = match e.session {
+        .Some(value) if value.id == session_id => value,
+        _ => return,
+    }
+    e.session = .None
+    stop_input(mut e)
+    if drop_client(mut e, current.client) is .Some(record) {
+        emit_client_disconnected_if_needed(mut e, record, reason)
+    }
+}
+
+// ---- Control commands ----------------------------------------------------------------------
+
+priv fn process_command(mut e: Engine, command: sidetab.control.Command, now_us: i64) -> () needs { EngineHost } {
+    match command {
+        .Configure { scale, fps, bitrate_mbps, position, prefer, idle_refresh, lossless, dynamic_resolution, regions, front_buffer, high_refresh } => {
+            apply_configure(
+                mut e,
+                sidetab.settings.ConfigureUpdate {
+                    scale
+                    fps
+                    bitrate_mbps
+                    position: position.clone()
+                    prefer: prefer.clone()
+                    idle_refresh
+                    lossless
+                    dynamic_resolution
+                    regions
+                    front_buffer
+                    high_refresh
+                },
+            )
+        },
+        .Disconnect { id } => handle_disconnect(mut e, id, now_us),
+        .Pair { id, accept } => handle_pair_command(mut e, id, accept, now_us),
+        .PairQR => handle_pair_qr_command(mut e, now_us),
+        .CancelPairQR => invalidate_qr(mut e, .None),
+        .Forget { id } => handle_forget(mut e, id, now_us),
+        .Rename { name } => handle_rename(mut e, name, now_us),
+        .Mark { text } => e.actions.push(Action.TelemetryMark { text: text.clone() }),
+        .Quit => {
+            record_log(mut e, "quit requested")
+            e.shutdown(0u8, now_us)
+        },
+    }
+}
+
+priv fn apply_configure(mut e: Engine, update: sidetab.settings.ConfigureUpdate) {
+    let old = e.settings
+    let new_settings = updated_settings(old, update, e.options.guards())
+    if new_settings == old { return }
+    e.settings = new_settings
+    let rebuild = e.settings.scale != old.scale
+        || e.settings.fps != old.fps
+        || e.settings.bitrate_mbps != old.bitrate_mbps
+        || e.settings.prefer != old.prefer
+        || e.settings.dynamic_resolution != old.dynamic_resolution
+        || e.settings.regions != old.regions
+        || e.settings.front_buffer != old.front_buffer
+        || e.settings.high_refresh != old.high_refresh
+    let s = e.settings
+    let line: str = "configure: scale ${fmt_f64(s.scale)}, ${s.fps.to_u64()} fps, ${fmt_f64(s.bitrate_mbps)} Mbps, position ${s.position.wire()}, prefer ${s.prefer.wire()}, idleRefresh ${bool_text(s.idle_refresh)}, lossless ${bool_text(s.lossless)}, dynamicResolution ${bool_text(s.dynamic_resolution)}, regions ${bool_text(s.regions)}, frontBuffer ${bool_text(s.front_buffer)}, highRefresh ${bool_text(s.high_refresh)}"
+    record_log(mut e, line)
+    if e.session is .Some(session) {
+        e.actions.push(Action.ReconfigureSession {
+            id: session.id
+            settings: e.settings
+            rebuild
+        })
+    }
+}
+
+priv fn updated_settings(
+    base: sidetab.settings.Settings,
+    update: sidetab.settings.ConfigureUpdate,
+    guards: sidetab.settings.SettingsGuards,
+) -> sidetab.settings.Settings {
+    let s = sidetab.settings.Settings {
+        scale: base.scale
+        fps: base.fps
+        bitrate_mbps: base.bitrate_mbps
+        position: base.position
+        prefer: base.prefer
+        idle_refresh: base.idle_refresh
+        lossless: base.lossless
+        dynamic_resolution: base.dynamic_resolution
+        regions: base.regions
+        front_buffer: base.front_buffer
+        high_refresh: base.high_refresh
+    }
+    if update.scale is .Some(value) {
+        if value >= 1.0 && value <= 4.0 { s.scale = value }
+    }
+    if update.fps is .Some(value) {
+        if value >= 10i64 && value <= 120i64 { s.fps = value.to_u32() }
+    }
+    if update.bitrate_mbps is .Some(value) {
+        if value >= 1.0 && value <= 200.0 { s.bitrate_mbps = value }
+    }
+    if update.position is .Some(text) {
+        if sidetab.settings.Position.parse(text) is .Some(value) { s.position = value }
+    }
+    if update.prefer is .Some(text) {
+        if sidetab.settings.Prefer.parse(text) is .Some(value) { s.prefer = value }
+    }
+    if update.idle_refresh is .Some(value) { s.idle_refresh = value }
+    if update.lossless is .Some(value) { s.lossless = value }
+    if update.dynamic_resolution is .Some(value) { s.dynamic_resolution = value }
+    if update.regions is .Some(value) { s.regions = if guards.no_regions { false } else { value } }
+    if update.front_buffer is .Some(value) { s.front_buffer = guards.force_front || value }
+    if update.high_refresh is .Some(value) { s.high_refresh = if guards.no_high_refresh { false } else { value } }
+    s
+}
+
+priv fn handle_disconnect(mut e: Engine, id: Option<str>, now_us: i64) {
+    match id {
+        .Some(value) => {
+            record_log(mut e, "disconnect requested (id: ${value})")
+            let matches = Vec.with_capacity<u64>(2u64)
+            for i in 0..e.clients.len() {
+                let record = e.clients[i]
+                if record.id is .Some(record_id) && record_id == value {
+                    matches.push(record.client)
+                }
+            }
+            for client in matches {
+                disconnect_client(mut e, client, "disconnected by host", now_us)
+            }
+        },
+        .None => {
+            record_log(mut e, "disconnect requested (id: active)")
+            if e.session is .Some(session) {
+                disconnect_client(mut e, session.client, "disconnected by host", now_us)
+            }
+        },
+    }
+}
+
+priv fn disconnect_client(mut e: Engine, client: u64, reason: str, _now_us: i64) {
+    let record = match drop_client(mut e, client) {
+        .Some(value) => value.clone(),
+        .None => return,
+    }
+    if pending_matches(e, client) {
+        if e.pending_pairing is .Some {
+            let pending = match e.pending_pairing.clone() {
+                .Some(value) => value.clone(),
+                .None => return,
+            }
+            e.pending_pairing = .None
+            cancel_pending_pairing(mut e, pending, reason, false)
+        }
+    }
+    if session_client(e) == .Some(client) {
+        stop_active_session(mut e, .Some(reason.clone()), true, true, .None)
+    } else {
+        close_client(mut e, client, .Some(reason.clone()))
+    }
+    emit_client_disconnected_if_needed(mut e, record, reason)
+}
+
+priv fn handle_forget(mut e: Engine, id: str, now_us: i64) -> () needs { EngineHost } {
+    record_log(mut e, "forget requested for ${id}")
+    if sidetab.trust_store.TrustStore.remove(mut e.trust, id) {
+        match EngineHost.persist_trusted(e.data_dir, e.trust) {
+            .None => emit_trusted(mut e),
+            .Some(error) => record_log(mut e, "failed to save trusted.json after forget: ${error}"),
+        }
+    }
+    if e.pending_pairing is .Some(pending) && pending.id == id {
+        match e.pending_pairing.clone() {
+            .Some(value) => {
+                e.pending_pairing = .None
+                cancel_pending_pairing(mut e, value, "unpaired", true)
+            },
+            .None => {},
+        }
+    }
+    let matches = Vec.with_capacity<u64>(2u64)
+    for i in 0..e.clients.len() {
+        let record = e.clients[i]
+        if record.id is .Some(record_id) && record_id == id {
+            matches.push(record.client)
+        }
+    }
+    for client in matches {
+        disconnect_client(mut e, client, "unpaired", now_us)
+    }
+}
+
+priv fn handle_rename(mut e: Engine, name: str, _now_us: i64) -> () needs { EngineHost } {
+    let trimmed = name.trim()
+    if trimmed.is_empty() || trimmed == e.host_name { return }
+    e.host_name = trimmed.clone()
+    match EngineHost.persist_host_name(e.data_dir, trimmed) {
+        .Some(error) => record_log(mut e, "failed to save host name: ${error}"),
+        .None => {},
+    }
+    record_log(mut e, "renamed host to ${trimmed}")
+    e.actions.push(Action.UpdateAdvertisement { name: trimmed.clone() })
+    if e.session is .Some(session) {
+        e.actions.push(Action.RenameSession { id: session.id, name: trimmed })
+    }
+    emit_identity(mut e)
+}
+
+// ---- Telemetry -----------------------------------------------------------------------------
+
+priv fn process_telemetry_command(mut e: Engine, text: str, now_us: i64) {
+    if text == "hello" || text == "info" {
+        if e.telemetry_active {
+            match e.last_front_app {
+                .Some(app) => emit_front_app_line(mut e, app.name, app.bundle, now_us),
+                .None => emit_front_app_line(mut e, "", "", now_us),
+            }
+        }
+    }
+    if e.session is .Some(session) {
+        e.actions.push(Action.SessionTelemetryCommand { id: session.id, text: text.clone() })
+    }
+}
+
+priv fn handle_telemetry_active(mut e: Engine, active: bool) {
+    e.telemetry_active = active
+    if e.session is .Some(session) {
+        e.actions.push(Action.SessionTelemetry { id: session.id, active })
+    }
+}
+
+priv fn emit_front_app_line(mut e: Engine, name: str, bundle: str, now_us: i64) {
+    let line: str = "{\"t\":\"app\",\"tsUs\":${now_us.to_u64()},\"name\":${sidetab.telemetry.quote(name)},\"bundle\":${sidetab.telemetry.quote(bundle)}}"
+    e.actions.push(Action.TelemetryLine { line })
+}
+
+// ---- Events, permissions and shutdown ------------------------------------------------------
+
+priv fn emit(mut e: Engine, event: sidetab.control.Event) {
+    e.actions.push(Action.Emit { event: event.clone() })
+}
+
+priv fn record_log(mut e: Engine, text: str) {
+    e.actions.push(Action.Log { text: text.clone() })
+}
+
+priv fn close_client(mut e: Engine, client: u64, reason: Option<str>) {
+    e.actions.push(Action.ClientClose { client, reason: reason.clone() })
+}
+
+priv fn emit_identity(mut e: Engine) {
+    emit(mut e, sidetab.control.Event.identity(e.identity.id, e.host_name))
+}
+
+priv fn emit_trusted(mut e: Engine) {
+    emit(mut e, sidetab.control.Event.trusted(e.trust.clients))
+}
+
+priv fn emit_driver_status(mut e: Engine, force: bool, now_us: i64) -> () needs { EngineHost } {
+    let status = EngineHost.driver_status(e.options.fake_source)
+    let changed = e.last_driver_installed != .Some(status.installed)
+    if force || changed || !status.installed {
+        emit(mut e, sidetab.control.Event.driver(status.installed, VDD_RELEASE_URL))
+        if changed {
+            record_log(mut e, "[driver] ${status.detail} (installed=${bool_text(status.installed)})")
+        }
+    }
+    e.last_driver_installed = .Some(status.installed)
+    e.last_driver_check_us = now_us
+}
+
+priv fn emit_permissions(mut e: Engine, force: bool) -> () needs { EngineHost } {
+    let flags = permissions(e)
+    let screen = (flags & CAN_CAPTURE) != 0u32
+    let ax = (flags & CAN_INPUT) != 0u32
+    let changed = match e.last_permissions {
+        .None => true,
+        .Some(last) => last.screen != screen || last.ax != ax,
+    }
+    if force || changed || !screen || !ax {
+        emit(mut e, sidetab.control.Event.permissions(screen, ax))
+    }
+    e.last_permissions = .Some(PermState { screen, ax })
+}
+
+priv fn emit_airdrop(mut e: Engine) -> () needs { EngineHost } {
+    let flags = permissions(e)
+    let everyone = (flags & AIRDROP_EVERYONE) != 0u32
+    if e.last_airdrop == .Some(everyone) { return }
+    e.last_airdrop = .Some(everyone)
+    emit(mut e, sidetab.control.Event.airdrop(everyone))
+}
+
+priv fn emit_client_connected(
+    mut e: Engine,
+    client: u64,
+    hello: sidetab.hello.Hello,
+    mode: sidetab.hello.StreamMode,
+    fps: i64,
+) {
+    match e.client_index(client) {
+        .Some(i) => {
+            let id = e.clients[i].id.clone()
+            let peer = e.clients[i].peer.clone()
+            let transport: str = if e.clients[i].is_loopback { "usb" } else { "wifi" }
+            e.clients[i].reported_state = .Connected
+            emit(mut e, sidetab.control.Event.client_connected(
+                id
+                hello.device
+                peer
+                transport
+                clamp_u32(hello.width_px)
+                clamp_u32(hello.height_px)
+                clamp_u32(mode.width_px)
+                clamp_u32(mode.height_px)
+                clamp_u32(mode.tiles_x)
+                clamp_u32(mode.tiles_y)
+                clamp_u32(fps)
+            ))
+        },
+        .None => {},
+    }
+}
+
+priv fn emit_client_connected_current(
+    mut e: Engine,
+    client: u64,
+    mode: sidetab.hello.StreamMode,
+    fps: i64,
+) {
+    match e.client_index(client) {
+        .Some(i) => {
+            match e.clients[i].hello {
+                .Some(hello) => {
+                    let id = e.clients[i].id.clone()
+                    let peer = e.clients[i].peer.clone()
+                    let transport: str = if e.clients[i].is_loopback { "usb" } else { "wifi" }
+                    e.clients[i].reported_state = .Connected
+                    emit(mut e, sidetab.control.Event.client_connected(
+                        id
+                        hello.device
+                        peer
+                        transport
+                        clamp_u32(hello.width_px)
+                        clamp_u32(hello.height_px)
+                        clamp_u32(mode.width_px)
+                        clamp_u32(mode.height_px)
+                        clamp_u32(mode.tiles_x)
+                        clamp_u32(mode.tiles_y)
+                        clamp_u32(fps)
+                    ))
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn emit_client_standby(mut e: Engine, client: u64) {
+    match e.client_index(client) {
+        .Some(i) => {
+            let id = e.clients[i].id.clone()
+            let name = e.clients[i].name.clone()
+            let peer = e.clients[i].peer.clone()
+            let transport: str = if e.clients[i].is_loopback { "usb" } else { "wifi" }
+            e.clients[i].reported_state = .Standby
+            match e.clients[i].hello {
+                .Some(hello) => {
+                    let width: Option<u32> = .Some(clamp_u32(hello.width_px))
+                    let height: Option<u32> = .Some(clamp_u32(hello.height_px))
+                    emit(mut e, sidetab.control.Event.client_standby(id, hello.device, peer, transport, width, height))
+                },
+                .None => {
+                    emit(mut e, sidetab.control.Event.client_standby(id, name, peer, transport, .None, .None))
+                },
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn emit_client_disconnected_if_needed(
+    mut e: Engine,
+    record: ClientRecord,
+    reason: str,
+) {
+    if record.reported_state is .None { return }
+    emit(mut e, sidetab.control.Event.client_disconnected(record.id, reason))
+}
+
+// ---- Shutdown ------------------------------------------------------------------------------
+
+pub fn Engine.shutdown(mut e: Engine, code: u8, now_us: i64) {
+    if e.shutting_down { return }
+    if !e.ready_reported {
+        if e.pending_exit is .Some { return }
+        e.pending_exit = .Some(code)
+        e.pending_exit_deadline_us = now_us + SHUTDOWN_TIMEOUT_US
+        return
+    }
+    finish_shutdown(mut e, code, now_us)
+}
+
+priv fn finish_shutdown(mut e: Engine, code: u8, now_us: i64) {
+    if e.shutting_down { return }
+    e.shutting_down = true
+    e.exit_code = .Some(code)
+    record_log(mut e, "shutting down")
+    if e.pending_pairing is .Some {
+        match e.pending_pairing.clone() {
+            .Some(pending) => {
+                e.pending_pairing = .None
+                cancel_pending_pairing(mut e, pending, "pairing cancelled", true)
+            },
+            .None => {},
+        }
+    }
+    e.pending_pairing = .None
+    invalidate_qr(mut e, .None)
+    e.clients.clear()
+    e.actions.push(Action.StopTelemetry)
+    e.actions.push(Action.StopServer)
+    if e.session is .Some(session) {
+        e.session = .None
+        stop_input(mut e)
+        e.actions.push(Action.StopSession {
+            id: session.id
+            reason: .None
+            bye: false
+            close: true
+            deactivated: .None
+        })
+        e.stopping_session = .Some(session.id)
+        e.exit_code = .Some(code)
+        e.exit_deadline_us = now_us + SHUTDOWN_TIMEOUT_US
+        return
+    }
+    exit_now(mut e)
+}
+
+priv fn exit_now(mut e: Engine) {
+    if e.exited { return }
+    e.exited = true
+    let code: u8 = match e.exit_code {
+        .Some(value) => value,
+        .None => 0u8,
+    }
+    e.actions.push(Action.Exit { code })
+}
+
+// ---- Small helpers -------------------------------------------------------------------------
+
+priv fn rfc3339_now() -> str needs { EngineHost } {
+    sidetab.trust_store.format_unix_rfc3339(EngineHost.unix_seconds())
+}
+
+fn bool_text(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn clamp_u32(v: i64) -> u32 {
+    if v <= 0i64 { 0u32 } else if v >= 4294967295i64 { 4294967295u32 } else { v.to_u32() }
+}
+
+priv fn fmt_f64(x: f64) -> str {
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, x)
+    let dot: u64 = s.find(".") ?? s.len()
+    let lower_e: u64 = s.find("e") ?? s.len()
+    let upper_e: u64 = s.find("E") ?? s.len()
+    if dot == s.len() && lower_e == s.len() && upper_e == s.len() {
+        s.push(".0")
+    }
+    s
+}
+
+priv fn fmt_f32(x: f32) -> str {
+    let s: str = ""
+    std.text.push_f32_shortest(mut s, x)
+    s
+}
+
+priv fn hex_kind(kind: u8) -> str {
+    let text: str = ""
+    std.text.push_hex_u64(mut text, kind.to_u64(), 1u64)
+    text
+}

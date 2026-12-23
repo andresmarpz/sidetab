@@ -1,0 +1,468 @@
+namespace engine;
+
+priv fn pipe_test_hello(width: i64, height: i64, supports_cursor: bool) -> sidetab.hello.Hello {
+    let modes: Vec<sidetab.hello.StreamMode> = Vec.new<sidetab.hello.StreamMode>()
+    modes.push(sidetab.hello.StreamMode {
+        width_px: width
+        height_px: height
+        max_fps: 60i64
+        tiles_x: 1i64
+        tiles_y: 1i64
+    })
+    sidetab.hello.Hello {
+        device: "test"
+        width_px: width
+        height_px: height
+        density_dpi: 240.0
+        max_fps: 60i64
+        decoder: .None
+        modes
+        supports_png_stills: false
+        hybrid: .None
+        regions: .None
+        present: Vec.new<str>()
+        supports_cursor
+        active: true
+    }
+}
+
+priv fn pipe_test_config(
+    width: i64,
+    height: i64,
+    fake_source: bool,
+    link_budget_enabled: bool,
+    supports_cursor: bool,
+) -> SessionConfig {
+    SessionConfig {
+        id: 1u64
+        hello: pipe_test_hello(width, height, supports_cursor)
+        settings: sidetab.settings.Settings { bitrate_mbps: 5.0 }
+        host_name: "test"
+        serial: 1u32
+        region_copy_allowed: false
+        link_budget_enabled
+        software_encoder: true
+        fake_source
+        telemetry: .None
+    }
+}
+
+priv fn pipe_test_session(
+    width: i64,
+    height: i64,
+    fake_source: bool,
+    link_budget_enabled: bool,
+    supports_cursor: bool,
+) -> (Session, Mailbox<EngineMail>) needs { Os } {
+    let mailbox: Mailbox<EngineMail> = Mailbox.new()
+    let sender = Mailbox.sender(mailbox)
+    let link = ClientLink.open(7u64, 0u64, "test", false, HANDSHAKE_TIMEOUT_US)
+    let config = pipe_test_config(width, height, fake_source, link_budget_enabled, supports_cursor)
+    let session = Session.new(move config, move link, move sender)
+    (session, mailbox)
+}
+
+priv fn pipe_test_cleanup(move s: Session, move mailbox: Mailbox<EngineMail>) needs { Os } {
+    let queue = s.queue
+    close_session(move s)
+    if queue != 0u64 { Os.queue_free(queue) }
+    Mailbox.close_with(move mailbox, |move mail: EngineMail| -> () { drop_engine_mail(move mail) })
+}
+
+priv fn pipe_test_notes(mailbox: Mailbox<EngineMail>) -> Vec<SessionNote> {
+    let notes: Vec<SessionNote> = Vec.new<SessionNote>()
+    loop {
+        match mailbox.take() {
+            .Some(mail) => match move mail {
+                .Session { session: _, note } => notes.push(note),
+                other => drop_engine_mail(move other),
+            },
+            .None => break,
+        }
+    }
+    notes
+}
+
+test "deadlines nearest wait picks the earliest and clamps" {
+    let d = Deadlines.new()
+    assert d.nearest_wait_us(100i64) == 1_000_000i64
+    d.tick_us = 2_000_000i64
+    assert d.nearest_wait_us(1_000_000i64) == 1_000_000i64
+    d.link_us = 1_250_000i64
+    d.clock_us = 1_100_000i64
+    d.idle_us = 1_500_000i64
+    d.retry_us = 1_200_000i64
+    assert d.nearest_wait_us(1_000_000i64) == 100_000i64
+    d.link_us = 900_000i64
+    assert d.nearest_wait_us(1_000_000i64) == 0i64
+    d.link_us = 50_000_000i64
+    assert d.nearest_wait_us(1_000_000i64) == 100_000i64
+    assert d.nearest_wait_us(0i64) == 1_000_000i64
+}
+
+test "initial stream chooses hybrid or classic mode" {
+    let modes: Vec<sidetab.hello.StreamMode> = Vec.new<sidetab.hello.StreamMode>()
+    modes.push(sidetab.hello.StreamMode { width_px: 1280i64, height_px: 800i64, max_fps: 120i64, tiles_x: 1i64, tiles_y: 1i64 })
+    modes.push(sidetab.hello.StreamMode { width_px: 1920i64, height_px: 1200i64, max_fps: 60i64, tiles_x: 1i64, tiles_y: 1i64 })
+    let scaled: Vec<sidetab.hello.ScaledRung> = Vec.new<sidetab.hello.ScaledRung>()
+    scaled.push(sidetab.hello.ScaledRung { width_px: 640i64, height_px: 360i64, max_fps: 60i64 })
+    let hello = sidetab.hello.Hello {
+        device: "test"
+        width_px: 1280i64
+        height_px: 800i64
+        density_dpi: 240.0
+        max_fps: 120i64
+        decoder: .None
+        modes
+        supports_png_stills: true
+        hybrid: .Some(sidetab.hello.HybridCaps { scaled, adaptive: false })
+        regions: .None
+        present: Vec.new<str>()
+        supports_cursor: false
+        active: true
+    }
+    let dynamic = sidetab.settings.Settings { fps: 60u32, dynamic_resolution: true }
+    let (mode, fps, plan, has_native) = initial_stream(hello, dynamic)
+    assert plan is .Some(_)
+    assert has_native
+    assert fps == 60i64
+    assert mode.width_px == 1280i64 && mode.height_px == 800i64
+    let classic = sidetab.settings.Settings { fps: 60u32, dynamic_resolution: false }
+    let (mode2, fps2, plan2, has_native2) = initial_stream(hello, classic)
+    assert plan2 is .None && !has_native2
+    assert fps2 == 60i64
+    assert mode2.width_px == 1280i64
+    let smooth = sidetab.settings.Settings { fps: 60u32, prefer: sidetab.settings.Prefer.Smoothness, dynamic_resolution: false }
+    let (mode3, fps3, _, _) = initial_stream(hello, smooth)
+    assert mode3.width_px == 1280i64
+    assert fps3 == 60i64
+}
+
+test "reconfigure decision matches Swift heavy, scale, position and rebuild rules" {
+    let base = sidetab.settings.Settings.default()
+    let idle = decide_reconfigure(base, sidetab.settings.Settings { idle_refresh: false }, 2.0, false)
+    assert idle.cancel_idle && !idle.heavy
+    assert decide_reconfigure(base, sidetab.settings.Settings { fps: 30u32 }, 2.0, false).heavy
+    assert decide_reconfigure(base, sidetab.settings.Settings { prefer: sidetab.settings.Prefer.Smoothness }, 2.0, false).heavy
+    assert decide_reconfigure(base, sidetab.settings.Settings { bitrate_mbps: 40.0 }, 2.0, false).heavy
+    assert decide_reconfigure(base, sidetab.settings.Settings { dynamic_resolution: false }, 2.0, false).heavy
+    assert decide_reconfigure(base, sidetab.settings.Settings { regions: false }, 2.0, false).heavy
+    assert decide_reconfigure(base, sidetab.settings.Settings { front_buffer: true }, 2.0, false).heavy
+    assert decide_reconfigure(base, sidetab.settings.Settings { high_refresh: true }, 2.0, false).heavy
+    assert !decide_reconfigure(base, sidetab.settings.Settings { lossless: false }, 2.0, false).heavy
+    assert decide_reconfigure(base, sidetab.settings.Settings { lossless: false }, 2.0, true).heavy
+    let scaled = decide_reconfigure(base, sidetab.settings.Settings { scale: 1.5 }, 2.0, false)
+    assert scaled.scale_changed && !scaled.move_display && !scaled.no_op_rebuild && !scaled.heavy
+    let scaled_left = decide_reconfigure(base, sidetab.settings.Settings { scale: 1.5, position: sidetab.settings.Position.Left }, 2.0, false)
+    assert scaled_left.scale_changed && scaled_left.position_changed && scaled_left.move_display
+    let auto_left = decide_reconfigure(base, sidetab.settings.Settings { position: sidetab.settings.Position.Left, scale: 1.5 }, 1.5, false)
+    assert auto_left.position_changed && auto_left.move_display && !auto_left.scale_changed && !auto_left.no_op_rebuild
+    let tiny = decide_reconfigure(base, sidetab.settings.Settings { scale: 2.001 }, 2.0, false)
+    assert !tiny.scale_changed && tiny.no_op_rebuild
+    let moved = decide_reconfigure(base, sidetab.settings.Settings { position: sidetab.settings.Position.Left }, 2.0, false)
+    assert moved.position_changed && moved.move_display && !moved.scale_changed && !moved.no_op_rebuild && !moved.heavy
+    let lossless = decide_reconfigure(base, sidetab.settings.Settings { lossless: false }, 2.0, false)
+    assert lossless.lossless_changed
+}
+
+test "stop_locked tears down deadlines, display and notes in order" {
+    provide { Os } {
+        let (s, mailbox) = pipe_test_session(128i64, 64i64, true, false, false)
+        s.started = true
+        s.pipeline_generation = 4u64
+        s.deadlines = Deadlines {
+            tick_us: 11i64
+            idle_us: 12i64
+            idle_token: 3u64
+            settle_us: 13i64
+            settle_token: 4u64
+            retry_us: 14i64
+            still_us: 15i64
+            still_drain_us: 16i64
+            deferred_region_us: 17i64
+            region_settle_us: 18i64
+            link_us: 19i64
+            clock_us: 20i64
+        }
+        s.link.clock_sync_left = 5i64
+        s.display.fake_display = .Some(FakeDisplay.new())
+        s.display.display = 1u64
+        stop_locked(mut s, .Some("done"), false, false, .None)
+        assert s.stopped
+        assert !s.started
+        assert s.pipeline_generation == 5u64
+        assert s.deadlines.tick_us == 0i64 && s.deadlines.idle_us == 0i64
+        assert s.deadlines.settle_us == 0i64 && s.deadlines.retry_us == 0i64
+        assert s.deadlines.still_us == 0i64 && s.deadlines.still_drain_us == 0i64
+        assert s.deadlines.deferred_region_us == 0i64 && s.deadlines.region_settle_us == 0i64
+        assert s.deadlines.link_us == 0i64 && s.deadlines.clock_us == 0i64
+        assert s.link.clock_sync_left == 0i64
+        assert s.display.fake_display is .None && s.display.display == 0u64
+        assert s.display.display_id == 0u32
+        let notes = pipe_test_notes(mailbox)
+        assert notes.len() == 2u64
+        match notes[0] {
+            .InputTarget { display } => assert display.display_id == 0u32 && display.width == 0u32 && display.height == 0u32,
+            _ => assert false,
+        }
+        match notes[1] {
+            .Ended { reason } => assert reason == "done",
+            _ => assert false,
+        }
+        pipe_test_cleanup(move s, move mailbox)
+    }
+}
+
+test "teardown_pipeline clears session state and deadlines" {
+    provide { Os } {
+        let (s, mailbox) = pipe_test_session(128i64, 64i64, true, false, false)
+        s.started = true
+        s.pipeline_generation = 9u64
+        s.deadlines.tick_us = 5i64
+        s.deadlines.idle_us = 6i64
+        s.deadlines.link_us = 7i64
+        s.deadlines.clock_us = 8i64
+        s.deadlines.still_us = 9i64
+        s.deadlines.still_drain_us = 10i64
+        s.deadlines.region_settle_us = 11i64
+        s.display.fake_display = .Some(FakeDisplay.new())
+        s.display.display = 1u64
+        s.video.has_native = true
+        s.video.hybrid_plan = .Some(sidetab.hello.HybridPlan {
+            canvas_width: 128i64
+            canvas_height: 64i64
+            native: .None
+            rungs: Vec.new<sidetab.hello.ScaledRung>()
+            fps: 60i64
+        })
+        s.video.deferred_rep = PendingKind.Tiles
+        s.video.pending_dirty_mask = 7u8
+        s.video.still_sent = true
+        s.video.idle_retries = 3i64
+        teardown_pipeline(mut s)
+        assert !s.started
+        assert s.pipeline_generation == 10u64
+        assert s.deadlines.tick_us == 0i64 && s.deadlines.idle_us == 0i64
+        assert s.deadlines.link_us == 0i64 && s.deadlines.clock_us == 0i64
+        assert s.deadlines.still_us == 0i64 && s.deadlines.still_drain_us == 0i64
+        assert s.deadlines.region_settle_us == 0i64
+        assert s.display.fake_display is .None && s.display.display == 0u64
+        assert s.video.hybrid_plan is .None && !s.video.has_native
+        assert s.video.deferred_rep == PendingKind.Native
+        assert s.video.pending_dirty_mask == 0u8
+        assert !s.video.still_sent && s.video.idle_retries == 0i64
+        let notes = pipe_test_notes(mailbox)
+        assert notes.len() == 1u64
+        assert notes[0] is .InputTarget { .. }
+        pipe_test_cleanup(move s, move mailbox)
+    }
+}
+
+test "fake display opens without OS display and uses Ninetynine id" {
+    provide { Os, std.sys.Clock.Fixed } {
+        let (s, mailbox) = pipe_test_session(320i64, 240i64, true, false, false)
+        let handle = open_display(mut s, 60i64)
+        assert handle == .Some(1u64)
+        let mode = match current_display_mode(s) {
+            .Some(value) => value,
+            .None => DisplayMode { display_id: 0u32, active: 0u32, x: 0i32, y: 0i32, point_width: 0u32, point_height: 0u32, pixel_width: 0u32, pixel_height: 0u32, refresh_hz: 0.0, scale: 0.0 },
+        }
+        assert mode.display_id == 99u32
+        assert mode.active == 1u32
+        assert mode.pixel_width == 320u32 && mode.pixel_height == 240u32
+        assert mode.scale == 2.0f64
+        assert mode.refresh_hz == 60.0f64
+        pipe_test_cleanup(move s, move mailbox)
+    }
+}
+
+test "fake source posts the same EVENT_FRAME path" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let (s, mailbox) = pipe_test_session(128i64, 64i64, true, false, false)
+        s.queue = Os.queue_new()
+        let queue: u64 = s.queue
+        let fake_channel: std.sync.Channel<FakeCaptureCommand> = std.sync.Channel.unbounded<FakeCaptureCommand>()
+        let old_tx = std.mem.replace<Option<std.sync.Sink<FakeCaptureCommand>>>(
+            mut s.fake_capture_tx,
+            .Some(fake_channel.sink()),
+        )
+        match old_tx {
+            .Some(tx) => std.sync.Sink.release<FakeCaptureCommand>(move tx),
+            .None => {}
+        }
+        scope {
+            let task = fork { fake_capture_worker(queue, fake_channel) }
+            start_capture(mut s, 0u64)
+            let event = Event { kind: 0u32, source: 0u32, handle: 0u64, a: 0u64, b: 0u64, c: 0u64 }
+            let got: i32 = Os.queue_wait(queue, mut event, 2_000_000i64)
+            assert got != 0i32
+            assert event.kind == EVENT_FRAME
+            assert event.handle != 0u64
+            let info = FrameInfo { width: 0u32, height: 0u32, format: 0u32, dirty_count: 0u32 }
+            assert Os.frame_info(event.handle, mut info) == 1i32
+            assert info.width == 128u32 && info.height == 64u32
+            assert info.format == FORMAT_BGRA
+            Os.frame_release(event.handle)
+            stop_locked(mut s, .None, false, false, .None)
+            close_fake_capture_control(mut s)
+            let _ = std.tasks.Task.join_ok<()>(move task)
+        }
+        std.sync.Channel.close_drain<FakeCaptureCommand>(move fake_channel, |move cmd: FakeCaptureCommand| -> () {
+            release_fake_capture_command(move cmd)
+        })
+        pipe_test_cleanup(move s, move mailbox)
+    }
+}
+
+test "link budget state, samples and clock sync deadlines match Swift bookkeeping" {
+    provide { Os } {
+        let (s, mailbox) = pipe_test_session(128i64, 64i64, false, true, false)
+        assert backlog_limit_bytes(s) == 1_500_000i64
+        start_link_budget(mut s)
+        assert s.link.active
+        assert s.link.meter is .Some(_)
+        assert s.link.rung_governor is .Some(_)
+        assert s.link.region_bucket is .Some(_)
+        assert s.link.video_target_bps == 5_000_000i64
+        assert backlog_limit_bytes(s) == 200_000i64
+        assert s.deadlines.link_us != 0i64
+        record_video_sent(mut s, 1_234i64)
+        assert s.link.video_bytes_window.len() == 1u64
+        let sample_us: i64 = s.link.video_bytes_window[0].us
+        assert video_bytes_in_last_second(mut s, sample_us + 500_000i64) == 1_234.0f64
+        assert video_bytes_in_last_second(mut s, sample_us + 1_000_001i64) == 0.0f64
+        handle_send_done(mut s, 1_000i64, sample_us, sample_us + 5_000i64, true)
+        stop_link_budget(mut s)
+        assert !s.link.active && s.link.meter is .None
+        assert s.link.rung_governor is .None && s.link.region_bucket is .None
+        assert s.deadlines.link_us == 0i64 && s.link.video_bytes_window.len() == 0u64
+        let now = now_us_i64()
+        s.pipeline_generation = 7u64
+        s.link.clock_sync_generation = 7u64
+        s.link.clock_sync_left = 2i64
+        s.link.clock_sync_next_us = now - 1i64
+        s.deadlines.clock_us = now - 1i64
+        fire_clock_sync(mut s)
+        assert s.link.clock_sync_left == 1i64
+        assert s.deadlines.clock_us == now + 14_999i64
+        s.deadlines.clock_us = now - 1i64
+        fire_clock_sync(mut s)
+        assert s.link.clock_sync_left == 0i64 && s.deadlines.clock_us == 0i64
+        s.link.clock_sync_left = 4i64
+        s.link.clock_sync_generation = 6u64
+        s.deadlines.clock_us = now - 1i64
+        fire_clock_sync(mut s)
+        assert s.link.clock_sync_left == 0i64 && s.deadlines.clock_us == 0i64
+        pipe_test_cleanup(move s, move mailbox)
+    }
+}
+
+priv fn pipe_test_png_chunks(png: [u8], mut width: u32, mut height: u32, mut idat: Vec<u8>) {
+    assert png.len >= 8u64
+    assert std.bytes.eq(png[0..8], b"\x89PNG\r\n\x1a\n")
+    let at: u64 = 8u64
+    let saw_ihdr = false
+    let saw_iend = false
+    while at < png.len {
+        assert at + 12u64 <= png.len
+        let len = std.bytes.load_u32_be(png, at).to_u64()
+        assert at + 12u64 + len <= png.len
+        let name = png[at + 4u64..at + 8u64]
+        let data = png[at + 8u64..at + 8u64 + len]
+        let want_crc = std.bytes.load_u32_be(png, at + 8u64 + len)
+        let got_crc = std.hash.crc32(png[at + 4u64..at + 8u64 + len])
+        assert want_crc == got_crc
+        if std.bytes.eq(name, b"IHDR") {
+            assert len == 13u64
+            width = std.bytes.load_u32_be(data, 0u64)
+            height = std.bytes.load_u32_be(data, 4u64)
+            assert data[8] == 8u8 && data[9] == 6u8
+            saw_ihdr = true
+        } else if std.bytes.eq(name, b"IDAT") {
+            for b in data {
+                idat.push(b)
+            }
+        } else if std.bytes.eq(name, b"IEND") {
+            saw_iend = true
+        }
+        at += 12u64 + len
+    }
+    assert saw_ihdr && saw_iend
+}
+
+test "cursor png encoder writes valid RGBA chunks" {
+    let pixels: Vec<u8> = [
+        10u8, 20u8, 30u8, 255u8,
+        40u8, 50u8, 60u8, 128u8,
+        70u8, 80u8, 90u8, 255u8,
+        100u8, 110u8, 120u8, 255u8,
+    ].to_vec()
+    let png = match encode_rgba_png(2u32, 2u32, pixels.view_of()) {
+        .Some(value) => value,
+        .None => {
+            assert false
+            return
+        }
+    }
+    let png_bytes: [u8] = png.view_of()
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let idat: Vec<u8> = Vec.new<u8>()
+    pipe_test_png_chunks(png_bytes, mut width, mut height, mut idat)
+    assert width == 2u32 && height == 2u32
+    let raw = try {
+        std.compress.deflate.inflate_zlib(idat.view_of(), std.compress.deflate.Options.default())?
+    } catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert raw.len() == 18u64
+    assert raw[0] == 0u8
+    assert raw[1] == 10u8 && raw[2] == 20u8 && raw[3] == 30u8 && raw[4] == 255u8
+    assert raw[5] == 40u8 && raw[8] == 128u8
+    assert raw[9] == 0u8 && raw[10] == 70u8 && raw[17] == 255u8
+    let one: [u8] = [255u8, 255u8, 255u8, 255u8]
+    assert encode_rgba_png(0u32, 1u32, one) is .None
+    assert encode_rgba_png(1u32, 0u32, one) is .None
+    assert encode_rgba_png(513u32, 1u32, one) is .None
+    assert encode_rgba_png(1u32, 1u32, [1u8, 2u8, 3u8]) is .None
+}
+
+test "cursor sampler worker sleeps idle and exits when the session ends" {
+    provide { Os, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let sampler = CursorSampler.new()
+        let channel: std.sync.Channel<CursorCommand> = sampler.worker_channel()
+        let points = sampler.share_points()
+        let client = ClientLink.open(3u64, 0u64, "test", true, HANDSHAKE_TIMEOUT_US)
+        let telemetry: Option<TelemetryHandle> = .None
+        scope {
+            let task = fork { cursor_worker(channel, points, client, telemetry) }
+            sampler.close_control()
+            let _ = std.tasks.Task.join_ok<()>(move task)
+        }
+        std.sync.Channel.release<CursorCommand>(move channel)
+        std.sync.Shared.release_mutex<CursorPointState>(move points)
+        ClientLink.release(move client)
+        match move telemetry {
+            .Some(handle) => TelemetryHandle.release(move handle),
+            .None => {}
+        }
+        CursorSampler.release(move sampler)
+    }
+}
+
+test "SessionMail NudgeCursor reaches the cursor worker" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let (s, mailbox) = pipe_test_session(128i64, 64i64, true, false, true)
+        let channel: std.sync.Channel<CursorCommand> = s.cursor.worker_channel()
+        handle_mail(mut s, SessionMail.NudgeCursor)
+        match channel.recv_timeout(100_000_000u64) {
+            .Ok(cmd) => assert cmd is CursorCommand.Nudge,
+            .Err(_) => assert false,
+        }
+        std.sync.Channel.release<CursorCommand>(move channel)
+        pipe_test_cleanup(move s, move mailbox)
+    }
+}

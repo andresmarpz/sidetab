@@ -10,17 +10,30 @@ export PATH="$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$PATH"
 
 printf 'sdk.dir=%s\n' "$ANDROID_HOME" > "$ROOT/android/local.properties"
 
-# cargo-ndk needs an NDK path; take the newest one installed when the caller named none.
+# Blood's std.compress.zstd Android build needs NDK r29's clang 21; r27 is too old.
+ndk_version="29.0.14206865"
 if [ -z "${ANDROID_NDK_HOME:-}" ]; then
-    newest_ndk="$(ls -1 "$ANDROID_HOME/ndk" 2>/dev/null | sort -V | tail -n 1 || true)"
-    if [ -n "$newest_ndk" ]; then
-        export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$newest_ndk"
-    fi
+    export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ndk_version"
+fi
+if [ ! -d "$ANDROID_NDK_HOME" ] || ! grep -Eq '^Pkg\.Revision = 29\.' "$ANDROID_NDK_HOME/source.properties" 2>/dev/null; then
+    echo "error: Android NDK 29 is required at $ANDROID_NDK_HOME (Blood's Android zstd decoder needs clang 21, which NDK 29 ships; NDK 27 fails to build)." >&2
+    echo "Install it with: sdkmanager \"ndk;$ndk_version\" and leave ANDROID_NDK_HOME unset or point it at that NDK." >&2
+    exit 1
 fi
 
-# The region decoder: a JNI cdylib for all three ABIs, packaged from app/src/main/jniLibs.
-(cd "$ROOT/android/regions-rs" && cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
-    -o ../app/src/main/jniLibs build --release)
+blood="${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}"
+if [ ! -x "$blood" ]; then
+    echo "error: Blood is missing; run scripts/install-blood.sh first" >&2
+    exit 1
+fi
+
+# The region decoder: one JNI cdylib for arm64-v8a only (Blood has no 32-bit ARM or x86-64 Android target).
+# Other ABIs load no library, offer no regions in HELLO, and stream video.
+jni="$ROOT/android/app/src/main/jniLibs"
+rm -rf "$jni"
+mkdir -p "$jni/arm64-v8a"
+(cd "$ROOT" && "$blood" build tablet --emit cdylib --target android-arm64 --opt 3 --lto thin \
+    -o "$jni/arm64-v8a/libsidetab_regions.so")
 
 "$ROOT/scripts/make-android-keystore.sh"
 

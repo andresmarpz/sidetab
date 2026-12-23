@@ -40,13 +40,17 @@ pub extern service Panel {
     fn tray_rect(mut icon: Rect, mut screen: Rect) -> i32 = "sp_tray_rect";
     fn next_event(mut out: Event) -> i32 = "sp_next_event";
     fn wake_fd() -> i32 = "sp_wake_fd";
-    fn login_status() -> u32 = "sp_login_status";
-    fn login_set(enabled: u32) -> u32 = "sp_login_set";
-    fn login_settings() = "sp_login_settings";
     fn set_app_id() = "sp_set_app_id";
     fn focus_app() = "sp_focus_app";
     fn minimize_app() = "sp_minimize_app";
     fn set_max_size(width: f64, height: f64) -> i32 = "sp_set_max_size";
     fn system_dark() -> i32 = "sp_system_dark";
     fn primary_height() -> f64 = "sp_primary_height";
+}
+
+/// Safe from any thread, unlike the rest: the panel calls it from a worker.
+pub shareable extern service LoginSys {
+    fn status() -> u32 = "sp_login_status";
+    fn set(enabled: u32) -> u32 = "sp_login_set";
+    fn open_settings() = "sp_login_settings";
 }

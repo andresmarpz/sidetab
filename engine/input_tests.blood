@@ -1,0 +1,205 @@
+/// Tests for the engine-loop touch input transitions.
+namespace engine.tests.input;
+
+priv fn pointer_payload(phase: u8, x: f32, y: f32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(9u64)
+    out.push_byte(phase)
+    out.push_u32_be(std.f32.to_bits(x))
+    out.push_u32_be(std.f32.to_bits(y))
+    out
+}
+
+priv fn scroll_payload(dx: f32, dy: f32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8u64)
+    out.push_u32_be(std.f32.to_bits(dx))
+    out.push_u32_be(std.f32.to_bits(dy))
+    out
+}
+
+priv fn click_payload(x: f32, y: f32) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8u64)
+    out.push_u32_be(std.f32.to_bits(x))
+    out.push_u32_be(std.f32.to_bits(y))
+    out
+}
+
+priv fn target() -> engine.InputTarget {
+    engine.InputTarget {
+        display_id: 7u32
+        x: -100i32
+        y: 50i32
+        width: 1000u32
+        height: 500u32
+        video_height: 1000u32
+    }
+}
+
+test "pointer down, drag, move and up keep button and last point state" {
+    let state = engine.InputState.new()
+    let ignored = Vec.new<engine.InputAction>()
+    state.set_target(target(), mut ignored)
+    let down = pointer_payload(0u8, 0.5f32, 0.5f32)
+    let actions = Vec.new<engine.InputAction>()
+    assert state.handle(sidetab.wire.POINTER, down.view_of(), true, .None, mut actions)
+    assert actions.len() == 1u64
+    assert actions[0] == engine.InputAction.Mouse { action: engine.MOUSE_LEFT_DOWN, x: 400.0f64, y: 300.0f64 }
+    assert state.should_nudge(sidetab.wire.POINTER, down.view_of())
+    assert state.pointer_down
+    assert state.last_point == .Some((400.0f64, 300.0f64))
+
+    let drag = Vec.new<engine.InputAction>()
+    assert state.handle(sidetab.wire.POINTER, pointer_payload(1u8, 1.0f32, 1.0f32).view_of(), true, .None, mut drag)
+    assert drag[0] == engine.InputAction.Mouse { action: engine.MOUSE_DRAG, x: 899.0f64, y: 549.0f64 }
+    assert state.pointer_down
+    assert state.last_point == .Some((899.0f64, 549.0f64))
+
+    let up = Vec.new<engine.InputAction>()
+    assert state.handle(sidetab.wire.POINTER, pointer_payload(2u8, 0.25f32, 0.25f32).view_of(), true, .None, mut up)
+    assert up[0] == engine.InputAction.Mouse { action: engine.MOUSE_LEFT_UP, x: 150.0f64, y: 175.0f64 }
+    assert !state.pointer_down
+    assert state.last_point == .Some((150.0f64, 175.0f64))
+}
+
+test "pointer move without button is a plain move and unknown phase is ignored" {
+    let state = engine.InputState.new()
+    let ignored = Vec.new<engine.InputAction>()
+    state.set_target(target(), mut ignored)
+    let moved = Vec.new<engine.InputAction>()
+    assert state.handle(sidetab.wire.POINTER, pointer_payload(1u8, 0.0f32, 0.0f32).view_of(), true, .None, mut moved)
+    assert moved[0] == engine.InputAction.Mouse { action: engine.MOUSE_MOVE, x: -100.0f64, y: 50.0f64 }
+    assert !state.pointer_down
+    let unknown = Vec.new<engine.InputAction>()
+    assert state.handle(sidetab.wire.POINTER, pointer_payload(9u8, 0.2f32, 0.2f32).view_of(), true, .None, mut unknown)
+    assert unknown.len() == 0u64
+    assert state.should_nudge(sidetab.wire.POINTER, pointer_payload(9u8, 0.2f32, 0.2f32).view_of())
+    assert state.last_point == .Some((-100.0f64, 50.0f64))
+}
+
+test "pointer release on an invalid up releases the last held point" {
+    let state = engine.InputState.new()
+    let ignored = Vec.new<engine.InputAction>()
+    state.set_target(target(), mut ignored)
+    let down = Vec.new<engine.InputAction>()
+    let _ = state.handle(sidetab.wire.POINTER, pointer_payload(0u8, 0.5f32, 0.5f32).view_of(), true, .None, mut down)
+    let bad_up = Vec.new<engine.InputAction>()
+    let _ = state.handle(sidetab.wire.POINTER, pointer_payload(2u8, std.f32.NAN, 0.5f32).view_of(), true, .None, mut bad_up)
+    assert !state.pointer_down
+    assert bad_up.len() == 1u64
+    assert bad_up[0] == engine.InputAction.ReleasePointer { at: .Some((400.0f64, 300.0f64)) }
+    assert state.should_nudge(sidetab.wire.POINTER, pointer_payload(2u8, std.f32.NAN, 0.5f32).view_of())
+}
+
+test "input is ignored without a target and without permission, but nudge stays" {
+    let state = engine.InputState.new()
+    let none = Vec.new<engine.InputAction>()
+    assert state.handle(sidetab.wire.POINTER, pointer_payload(0u8, 0.5f32, 0.5f32).view_of(), true, .None, mut none)
+    assert none.len() == 0u64
+    assert !state.should_nudge(sidetab.wire.POINTER, pointer_payload(0u8, 0.5f32, 0.5f32).view_of())
+    let ignored = Vec.new<engine.InputAction>()
+    state.set_target(target(), mut ignored)
+    let untrusted = Vec.new<engine.InputAction>()
+    assert state.handle(sidetab.wire.POINTER, pointer_payload(0u8, 0.5f32, 0.5f32).view_of(), false, .None, mut untrusted)
+    assert untrusted.len() == 0u64
+    assert state.should_nudge(sidetab.wire.POINTER, pointer_payload(0u8, 0.5f32, 0.5f32).view_of())
+    assert !state.pointer_down
+    assert !state.should_nudge(sidetab.wire.SCROLL, scroll_payload(0.0f32, 1.0f32).view_of())
+    let empty_actions = Vec.new<engine.InputAction>()
+    assert state.handle(sidetab.wire.SCROLL, scroll_payload(0.0f32, 1.0f32).view_of(), false, .None, mut empty_actions) == true
+    let empty_actions2 = Vec.new<engine.InputAction>()
+    assert !state.handle(sidetab.wire.HELLO, scroll_payload(0.0f32, 1.0f32).view_of(), true, .None, mut empty_actions2)
+}
+
+test "target change and stop release a held button" {
+    let state = engine.InputState.new()
+    let ignored = Vec.new<engine.InputAction>()
+    state.set_target(target(), mut ignored)
+    let sink = Vec.new<engine.InputAction>()
+    let _ = state.handle(sidetab.wire.POINTER, pointer_payload(0u8, 0.5f32, 0.5f32).view_of(), true, .None, mut sink)
+    let changed = Vec.new<engine.InputAction>()
+    let other = target()
+    other.display_id = 8u32
+    state.set_target(other, mut changed)
+    assert changed.len() == 1u64
+    assert changed[0] == engine.InputAction.ReleasePointer { at: .Some((400.0f64, 300.0f64)) }
+    assert !state.pointer_down
+    let sink = Vec.new<engine.InputAction>()
+    let _ = state.handle(sidetab.wire.POINTER, pointer_payload(0u8, 0.5f32, 0.5f32).view_of(), true, .None, mut sink)
+    let stopped = Vec.new<engine.InputAction>()
+    state.stop(mut stopped)
+    assert stopped.len() == 1u64
+    assert stopped[0] == engine.InputAction.ReleasePointer { at: .Some((400.0f64, 300.0f64)) }
+    assert !state.target.is_active()
+    assert !state.pointer_down
+}
+
+test "scroll maps pixels and points at the display centre when the cursor is outside" {
+    let state = engine.InputState.new()
+    let ignored = Vec.new<engine.InputAction>()
+    state.set_target(target(), mut ignored)
+    let outside = Vec.new<engine.InputAction>()
+    let _ = state.handle(
+        sidetab.wire.SCROLL,
+        scroll_payload(2.5f32, -3.5f32).view_of(),
+        true,
+        .Some((-500.0f64, 0.0f64)),
+        mut outside,
+    )
+    // factor = 500 / 1000 = 0.5; horizontal 2.5*0.5=1.25 -> 1, vertical -3.5*0.5=-1.75 -> -2.
+    assert outside[0] == engine.InputAction.Scroll {
+        dx: 1i32
+        dy: -2i32
+        at_point: true
+        x: 400.0f64
+        y: 300.0f64
+    }
+    let inside = Vec.new<engine.InputAction>()
+    let _ = state.handle(
+        sidetab.wire.SCROLL,
+        scroll_payload(0.0f32, 1000000.0f32).view_of(),
+        true,
+        .Some((0.0f64, 100.0f64)),
+        mut inside,
+    )
+    assert inside[0] == engine.InputAction.Scroll {
+        dx: 0i32
+        dy: 500000i32
+        at_point: false
+        x: 0.0f64
+        y: 0.0f64
+    }
+    let bad = Vec.new<engine.InputAction>()
+    let _ = state.handle(sidetab.wire.SCROLL, scroll_payload(std.f32.NAN, 1.0f32).view_of(), true, .None, mut bad)
+    assert bad.len() == 0u64
+}
+
+test "scroll at a missing cursor still points at the centre" {
+    let state = engine.InputState.new()
+    let ignored = Vec.new<engine.InputAction>()
+    state.set_target(target(), mut ignored)
+    let actions = Vec.new<engine.InputAction>()
+    let _ = state.handle(sidetab.wire.SCROLL, scroll_payload(0.0f32, 2.0f32).view_of(), true, .None, mut actions)
+    assert actions[0] == engine.InputAction.Scroll {
+        dx: 0i32
+        dy: 1i32
+        at_point: true
+        x: 400.0f64
+        y: 300.0f64
+    }
+}
+
+test "right click posts down and up at the mapped point" {
+    let state = engine.InputState.new()
+    let ignored = Vec.new<engine.InputAction>()
+    state.set_target(target(), mut ignored)
+    let actions = Vec.new<engine.InputAction>()
+    let _ = state.handle(sidetab.wire.RIGHT_CLICK, click_payload(0.0f32, 1.0f32).view_of(), true, .None, mut actions)
+    assert actions.len() == 2u64
+    assert actions[0] == engine.InputAction.Mouse { action: engine.MOUSE_RIGHT_DOWN, x: -100.0f64, y: 549.0f64 }
+    assert actions[1] == engine.InputAction.Mouse { action: engine.MOUSE_RIGHT_UP, x: -100.0f64, y: 549.0f64 }
+    let bad = Vec.new<engine.InputAction>()
+    let _ = state.handle(sidetab.wire.RIGHT_CLICK, click_payload(std.f32.INFINITY, 0.0f32).view_of(), true, .None, mut bad)
+    assert bad.len() == 0u64
+    let short = Vec.new<engine.InputAction>()
+    let _ = state.handle(sidetab.wire.RIGHT_CLICK, "abc", true, .None, mut short)
+    assert short.len() == 0u64
+}

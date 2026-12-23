@@ -42,6 +42,10 @@ pub fn Prefer.parse(text: str) -> Option<Prefer> {
     .None
 }
 
+/// Platform default for lossless regions: Windows stays off until the D3D11 path is
+/// benchmarked on a real GPU; flip here once it is.
+pub const REGIONS_DEFAULT: bool = if std.os.target() is .Windows { false } else { true }
+
 @derive(Copy, Eq)
 pub struct Settings {
     pub scale: f64 = 2.0
@@ -52,7 +56,7 @@ pub struct Settings {
     pub idle_refresh: bool = true
     pub lossless: bool = true
     pub dynamic_resolution: bool = true
-    pub regions: bool = true
+    pub regions: bool = REGIONS_DEFAULT
     pub front_buffer: bool = false
     pub high_refresh: bool = false
 }
@@ -188,6 +192,7 @@ pub struct WatchdogArgs {
 }
 
 pub struct Options {
+    pub help: bool = false
     pub control_stdio: bool = false
     pub port: u16 = 7878
     pub no_bonjour: bool = false
@@ -205,7 +210,12 @@ pub struct Options {
     pub software_encoder: bool = false
     pub host_name: Option<str> = .None
     pub relaxed_handshake_limit: bool = false
+    pub remove_gpu_profile: bool = false
     pub watchdog: Option<WatchdogArgs> = .None
+}
+
+pub fn help_text() -> str {
+    "Usage: sidetab-engine [options]\n  --control-stdio              control protocol on stdin/stdout\n  --port N                     listen port (default 7878)\n  --serial N                   serial number (default 1)\n  --data-dir PATH              data directory\n  --name NAME                  display name\n  --treat-loopback-as-wifi     treat loopback clients as Wi-Fi\n  --no-bonjour                 do not advertise over Bonjour\n  --qr-ttl-seconds N           QR token lifetime, 1 to 600 (default 120)\n  --scale F                    scale, 1 to 4\n  --fps N                      frame rate, 10 to 120\n  --bitrate MBPS               bitrate, 1 to 200\n  --position auto|left|right   virtual display side\n  --prefer sharpness|smoothness\n  --no-idle-refresh  --no-lossless  --no-dynamic-resolution\n  --no-regions  --no-region-copy  --front-buffer  --no-link-budget\n  --high-refresh  --no-high-refresh\n  --fake-source  --software-encoder\n  --remove-gpu-profile         remove Sidetab's NVIDIA profile and exit\n"
 }
 
 pub fn Options.default() -> Options {
@@ -227,8 +237,12 @@ pub fn parse_options(args: [str], link_budget_default: bool) -> Options fails { 
     let i: u64 = 1
     while i < args.len() {
         let arg = args[i]
-        if arg == "--control-stdio" {
+        if arg == "--help" || arg == "-h" {
+            opts.help = true
+        } else if arg == "--control-stdio" {
             opts.control_stdio = true
+        } else if arg == "--remove-gpu-profile" {
+            opts.remove_gpu_profile = true
         } else if arg == "--no-bonjour" {
             opts.no_bonjour = true
         } else if arg == "--fake-source" {

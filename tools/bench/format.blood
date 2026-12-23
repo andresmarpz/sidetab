@@ -1,0 +1,51 @@
+namespace bench
+
+/// C `printf` fixed-point spelling with ties-to-even rounding, like Swift `String(format:)`.
+pub fn fmt_f64(x: f64, decimals: u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(x, decimals)
+}
+
+pub fn pad_left_spaces(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let out: str = ""
+    for _ in 0..width - s.len() {
+        std.text.push(mut out, " ")
+    }
+    std.text.push(mut out, s)
+    out
+}
+
+pub fn pad_right_spaces(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let out: str = s.clone()
+    for _ in 0..width - s.len() {
+        std.text.push(mut out, " ")
+    }
+    out
+}
+
+/// `%<width>.<decimals>f`
+pub fn fmt_f64_w(x: f64, decimals: u64, width: u64) -> str {
+    pad_left_spaces(fmt_f64(x, decimals), width)
+}
+
+pub fn fmt_i64(x: i64) -> str {
+    let s: str = ""
+    std.text.push_i64(mut s, x)
+    s
+}
+
+pub fn fmt_u64(x: u64) -> str {
+    let s: str = ""
+    std.text.push_u64(mut s, x)
+    s
+}
+
+pub fn fmt_bool(x: bool) -> str {
+    if x { "true" } else { "false" }
+}
+
+/// `String(format: "%@...", name ...)` row with left-padded 24-byte name (`%-24s`).
+pub fn report_row(name: str, p50: f64, p95: f64, p99: f64, max: f64) -> str {
+    "  ${pad_right_spaces(name, 24u64)} ${fmt_f64_w(p50, 2u64, 6u64)}  ${fmt_f64_w(p95, 2u64, 6u64)}  ${fmt_f64_w(p99, 2u64, 6u64)}  ${fmt_f64_w(max, 2u64, 6u64)}"
+}

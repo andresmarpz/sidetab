@@ -1,0 +1,1051 @@
+/// One tablet connection as the engine and session loops see it: a shared state block, a writer
+/// loop fed by a channel, and a reader loop on the client's own task.
+namespace engine;
+
+pub const HANDSHAKE_TIMEOUT_US: u64 = 15_000_000u64
+priv const CLOSE_BYE_DELAY_US: u64 = 50_000u64
+priv const CLOSE_HARD_LIMIT_US: u64 = 1_000_000u64
+
+@derive(Copy, Eq)
+pub struct Backlog {
+    pub frames: i64,
+    pub bytes: i64
+}
+
+pub fn Backlog.new(frames: i64, bytes: i64) -> Backlog {
+    Backlog { frames, bytes }
+}
+
+pub struct OutMessage {
+    pub kind: u8
+    pub payload: std.bytes.Bytes
+}
+
+pub fn OutMessage.new(kind: u8, move payload: std.bytes.Bytes) -> OutMessage {
+    OutMessage { kind, payload }
+}
+
+priv enum WriterItem {
+    CompleteHandshake {
+        host_hello: std.bytes.Bytes
+        keys: sidetab.pairing.HandshakeKeys
+        host_confirm: std.bytes.Bytes
+    }
+    RejectHandshake {
+        host_hello: std.bytes.Bytes
+    }
+    Send {
+        kind: u8
+        payload: std.bytes.Bytes
+    }
+    SendSet {
+        messages: Vec<OutMessage>
+        token: u64
+        tracked_bytes: i64
+        waited: bool
+    }
+    Pong {
+        payload: std.bytes.Bytes
+    }
+    Close {
+        reason: Option<str>
+    }
+}
+
+priv enum SessionRoute {
+    Attach {
+        session: Sender<SessionMail>
+    }
+    Detach
+    Mail {
+        mail: SessionMail
+    }
+    CloseStarted
+    CloseNow
+    Stop
+}
+
+@derive(Copy)
+priv enum ReaderCmd {
+    Cipher { key: [u8; 32] }
+    Reject
+    Closed
+}
+
+@derive(Copy)
+priv enum ReadOutcome {
+    Ok
+    Closed
+    Timeout
+}
+
+priv struct ClientCore {
+    id: u64
+    peer: str
+    is_loopback: bool
+    handshake_timeout_us: u64
+    rtt_bits: std.sync.Atomic<u64>
+    backlog_frames: std.sync.Atomic<i64>
+    backlog_bytes: std.sync.Atomic<i64>
+    sock: std.sync.Mutex<u64>
+    writer_ch: std.sync.Channel<WriterItem>
+    session_ch: std.sync.Channel<SessionRoute>
+    reader_ch: std.sync.Channel<ReaderCmd>
+    /// 0 open, 1 closing with BYE, 2 closing now, 3 closed.
+    closing: std.sync.Atomic<u8>
+    handshaked: std.sync.Atomic<u8>
+    deadline_us: std.sync.Atomic<u64>
+    notified: std.sync.Atomic<u8>
+    reason: std.sync.Mutex<Option<str>>
+    done: std.sync.Atomic<u8>
+}
+
+/// Opaque handle to one client connection; share with [[ClientLink.share]] and release every
+/// handle with [[ClientLink.release]].
+pub struct ClientLink {
+    priv core: std.sync.Shared<ClientCore>
+    priv writer: std.sync.Sink<WriterItem>
+    priv session: std.sync.Sink<SessionRoute>
+    priv reader: std.sync.Sink<ReaderCmd>
+}
+
+/// Opens a connection around an accepted socket. Called by the server.
+pub fn ClientLink.open(
+    id: u64,
+    sock: u64,
+    peer: str,
+    is_loopback: bool,
+    handshake_timeout_us: u64,
+) -> ClientLink {
+    let writer_ch: std.sync.Channel<WriterItem> = std.sync.Channel.unbounded<WriterItem>()
+    let writer = writer_ch.sink()
+    let session_ch: std.sync.Channel<SessionRoute> = std.sync.Channel.unbounded<SessionRoute>()
+    let session = session_ch.sink()
+    let reader_ch: std.sync.Channel<ReaderCmd> = std.sync.Channel.unbounded<ReaderCmd>()
+    let reader = reader_ch.sink()
+    let core: ClientCore = ClientCore {
+        id
+        peer: peer.clone()
+        is_loopback
+        handshake_timeout_us
+        rtt_bits: std.sync.Atomic.new<u64>(0u64)
+        backlog_frames: std.sync.Atomic.new<i64>(0i64)
+        backlog_bytes: std.sync.Atomic.new<i64>(0i64)
+        sock: std.sync.Mutex.new<u64>(sock)
+        writer_ch
+        session_ch
+        reader_ch
+        closing: std.sync.Atomic.new<u8>(0u8)
+        handshaked: std.sync.Atomic.new<u8>(0u8)
+        deadline_us: std.sync.Atomic.new<u64>(0u64)
+        notified: std.sync.Atomic.new<u8>(0u8)
+        reason: std.sync.Mutex.new<Option<str>>(.None)
+        done: std.sync.Atomic.new<u8>(0u8)
+    }
+    ClientLink {
+        core: std.sync.Shared.new<ClientCore>(move core)
+        writer
+        session
+        reader
+    }
+}
+
+pub fn ClientLink.id(c: ClientLink) -> u64 {
+    std.sync.Shared.with<ClientCore, u64>(c.core, |core: ClientCore| -> u64 { core.id })
+}
+
+pub fn ClientLink.peer(c: ClientLink) -> str {
+    std.sync.Shared.with<ClientCore, str>(c.core, |core: ClientCore| -> str { core.peer.clone() })
+}
+
+pub fn ClientLink.is_loopback(c: ClientLink) -> bool {
+    std.sync.Shared.with<ClientCore, bool>(c.core, |core: ClientCore| -> bool { core.is_loopback })
+}
+
+pub fn ClientLink.latest_rtt_ms(c: ClientLink) -> f64 {
+    std.sync.Shared.with<ClientCore, f64>(c.core, |core: ClientCore| -> f64 {
+        std.f64.from_bits(core.rtt_bits.load(std.sync.Ordering.Acquire))
+    })
+}
+
+pub fn ClientLink.backlog(c: ClientLink) -> Backlog {
+    std.sync.Shared.with<ClientCore, Backlog>(c.core, |core: ClientCore| -> Backlog {
+        Backlog {
+            frames: core.backlog_frames.load(std.sync.Ordering.Acquire)
+            bytes: core.backlog_bytes.load(std.sync.Ordering.Acquire)
+        }
+    })
+}
+
+pub fn ClientLink.send(c: ClientLink, kind: u8, move payload: std.bytes.Bytes) {
+    let open: bool = std.sync.Shared.with<ClientCore, bool>(c.core, |core: ClientCore| -> bool {
+        core.closing.load(std.sync.Ordering.Acquire) == 0u8
+    })
+    if !open { return }
+    let tracked: i64 = payload.len().to_i64() + 21i64
+    let waited: bool = backlog_add(c.core, tracked, 0i64)
+    let _ = waited
+    if !enqueue_writer(c, WriterItem.Send { kind, payload: move payload }) {
+        let _ = backlog_sub(c.core, tracked, 0i64)
+    }
+}
+
+pub fn ClientLink.send_set(c: ClientLink, move messages: Vec<OutMessage>, token: u64) {
+    if messages.len() == 0u64 { return }
+    let open: bool = std.sync.Shared.with<ClientCore, bool>(c.core, |core: ClientCore| -> bool {
+        core.closing.load(std.sync.Ordering.Acquire) == 0u8
+    })
+    if !open { return }
+    let total: i64 = messages_wire_bytes(messages)
+    let waited: bool = backlog_add(c.core, total, 1i64)
+    if !enqueue_writer(c, WriterItem.SendSet {
+        messages: move messages
+        token
+        tracked_bytes: total
+        waited
+    }) {
+        let _ = backlog_sub(c.core, total, 1i64)
+    }
+}
+
+pub fn ClientLink.complete_handshake(
+    c: ClientLink,
+    move host_hello: std.bytes.Bytes,
+    keys: sidetab.pairing.HandshakeKeys,
+    move host_confirm: std.bytes.Bytes,
+) {
+    let open: bool = std.sync.Shared.with<ClientCore, bool>(c.core, |core: ClientCore| -> bool {
+        if core.closing.load(std.sync.Ordering.Acquire) != 0u8 { return false }
+        let (_, won) = core.handshaked.compare_exchange(0u8, 1u8, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        won
+    })
+    if !open { return }
+    let key: [u8; 32] = keys.client_to_host
+    let copy = copy_keys(keys)
+    if enqueue_writer(c, WriterItem.CompleteHandshake {
+        host_hello: move host_hello
+        keys: copy
+        host_confirm: move host_confirm
+    }) {
+        let _ = enqueue_reader(c, ReaderCmd.Cipher { key })
+    }
+}
+
+pub fn ClientLink.reject_handshake(c: ClientLink, move host_hello: std.bytes.Bytes) {
+    let claimed: bool = std.sync.Shared.with<ClientCore, bool>(c.core, |core: ClientCore| -> bool {
+        let (_, won) = core.closing.compare_exchange(0u8, 1u8, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        won
+    })
+    if !claimed { return }
+    let _ = enqueue_writer(c, WriterItem.RejectHandshake { host_hello: move host_hello })
+    let _ = enqueue_reader(c, ReaderCmd.Reject)
+}
+
+pub fn ClientLink.close(c: ClientLink, reason: Option<str>) {
+    let bye: bool = match reason {
+        .Some(_) => true,
+        .None => false,
+    }
+    let target: u8 = if bye { 1u8 } else { 2u8 }
+    let claimed: bool = std.sync.Shared.with<ClientCore, bool>(c.core, |core: ClientCore| -> bool {
+        let (_, won) = core.closing.compare_exchange(0u8, target, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        won
+    })
+    if !claimed { return }
+    let close_reason: Option<str> = match reason {
+        .Some(text) => .Some(text.clone()),
+        .None => .None,
+    }
+    if !enqueue_writer(c, WriterItem.Close { reason: close_reason }) {
+        drop_writer_item(WriterItem.Close { reason: .None })
+    }
+    let _ = enqueue_session(c, if bye { SessionRoute.CloseStarted } else { SessionRoute.CloseNow })
+    let _ = enqueue_reader(c, ReaderCmd.Closed)
+}
+
+pub fn ClientLink.attach(c: ClientLink, move session: Sender<SessionMail>) {
+    let _ = enqueue_session(c, SessionRoute.Attach { session: move session })
+}
+
+pub fn ClientLink.detach(c: ClientLink) {
+    let _ = enqueue_session(c, SessionRoute.Detach)
+}
+
+pub fn ClientLink.share(c: ClientLink) -> ClientLink {
+    ClientLink {
+        core: std.sync.Shared.share<ClientCore>(c.core)
+        writer: std.sync.Sink.share<WriterItem>(c.writer)
+        session: std.sync.Sink.share<SessionRoute>(c.session)
+        reader: std.sync.Sink.share<ReaderCmd>(c.reader)
+    }
+}
+
+/// Closes the socket and releases a link the server never handed off.
+pub fn ClientLink.dispose(move c: ClientLink) needs { Os } {
+    std.sync.Shared.with<ClientCore, ()>(c.core, |core: ClientCore| -> () {
+        close_socket(core)
+    })
+    ClientLink.release(move c)
+}
+
+pub fn ClientLink.release(move c: ClientLink) {
+    let ClientLink { core, writer, session, reader } = move c
+    std.sync.Shared.release_with<ClientCore>(move core, |move core: ClientCore| -> () {
+        core_destroy(move core)
+    })
+    std.sync.Sink.release<WriterItem>(move writer)
+    std.sync.Sink.release<SessionRoute>(move session)
+    std.sync.Sink.release<ReaderCmd>(move reader)
+}
+
+/// Internal: enforces the BYE close delay and the one-second hard limit, and reports when the
+/// connection task has finished.
+pub fn ClientLink.tick(c: ClientLink, now_us: u64) -> () needs { Os } {
+    std.sync.Shared.with<ClientCore, ()>(c.core, |core: ClientCore| -> () {
+        let state: u8 = core.closing.load(std.sync.Ordering.Acquire)
+        if state == 0u8 || state == 3u8 { return }
+        if state == 2u8 {
+            shutdown_socket(core)
+            return
+        }
+        let deadline: u64 = core.deadline_us.load(std.sync.Ordering.Acquire)
+        if deadline == 0u64 {
+            let _ = core.deadline_us.compare_exchange(0u64, now_us + CLOSE_HARD_LIMIT_US, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        } else if now_us >= deadline {
+            shutdown_socket(core)
+        }
+    })
+}
+
+pub fn ClientLink.is_done(c: ClientLink) -> bool {
+    std.sync.Shared.with<ClientCore, bool>(c.core, |core: ClientCore| -> bool {
+        core.done.load(std.sync.Ordering.Acquire) != 0u8
+    })
+}
+
+/// Runs one accepted connection: reader on this task, writer in a child task.
+pub fn client_connection_task(move link: ClientLink, move to: Sender<EngineMail>) needs { Os, std.tasks.Tasks } {
+    scope {
+        let writer_task = fork { writer_loop(link) }
+        let session_task = fork { connection_mail_loop(link) }
+        reader_loop(link, to)
+        std.tasks.Task.join_ok<()>(move writer_task)
+        let _ = enqueue_session(link, SessionRoute.Stop)
+        std.tasks.Task.join_ok<()>(move session_task)
+    }
+    std.sync.Shared.with<ClientCore, ()>(link.core, |core: ClientCore| -> () {
+        close_socket(core)
+        core.closing.store(3u8, std.sync.Ordering.Release)
+        let reason: str = closed_reason(core)
+        core.done.store(1u8, std.sync.Ordering.Release)
+        let id: u64 = core.id
+        let _ = send_engine(to, EngineMail.ClientClosed { client: id, reason })
+    })
+    ClientLink.release(move link)
+    Sender.close(move to)
+}
+
+priv fn copy_keys(keys: sidetab.pairing.HandshakeKeys) -> sidetab.pairing.HandshakeKeys {
+    sidetab.pairing.HandshakeKeys {
+        transcript: keys.transcript
+        prk: keys.prk
+        client_to_host: keys.client_to_host
+        host_to_client: keys.host_to_client
+    }
+}
+
+priv fn enqueue_writer(c: ClientLink, move item: WriterItem) -> bool {
+    match c.writer.try_send(move item) {
+        .Ok(_) => true,
+        .Err(.Closed { item: rejected }) => {
+            drop_writer_item(move rejected)
+            false
+        },
+        .Err(.Full { item: rejected }) => {
+            drop_writer_item(move rejected)
+            false
+        },
+    }
+}
+
+priv fn enqueue_session(c: ClientLink, move route: SessionRoute) -> bool {
+    match c.session.try_send(move route) {
+        .Ok(_) => true,
+        .Err(.Closed { item: rejected }) => {
+            drop_session_route(move rejected)
+            false
+        },
+        .Err(.Full { item: rejected }) => {
+            drop_session_route(move rejected)
+            false
+        },
+    }
+}
+
+priv fn enqueue_session_core(core: ClientCore, move route: SessionRoute) -> bool {
+    match core.session_ch.try_send(move route) {
+        .Ok(_) => true,
+        .Err(.Closed { item: rejected }) => {
+            drop_session_route(move rejected)
+            false
+        },
+        .Err(.Full { item: rejected }) => {
+            drop_session_route(move rejected)
+            false
+        },
+    }
+}
+
+priv fn drop_session_route(move route: SessionRoute) {
+    match move route {
+        .Attach { session } => Sender.close(move session),
+        .Detach => (),
+        .Mail { mail } => { let _ = mail },
+        .CloseStarted => (),
+        .CloseNow => (),
+        .Stop => (),
+    }
+}
+
+priv fn enqueue_reader(c: ClientLink, move item: ReaderCmd) -> bool {
+    c.reader.try_send(move item) is .Ok(_)
+}
+
+priv fn drop_writer_item(move item: WriterItem) {
+    match move item {
+        .CompleteHandshake { host_hello, keys: _, host_confirm } => {
+            let _ = host_hello
+            let _ = host_confirm
+        },
+        .RejectHandshake { host_hello } => { let _ = host_hello },
+        .Send { kind: _, payload } => { let _ = payload },
+        .SendSet { messages, .. } => { let _ = messages },
+        .Pong { payload } => { let _ = payload },
+        .Close { reason: _ } => (),
+    }
+}
+
+priv fn backlog_add(core: std.sync.Shared<ClientCore>, bytes: i64, frames: i64) -> bool {
+    std.sync.Shared.with<ClientCore, bool>(core, |c: ClientCore| -> bool {
+        let waited: bool = c.backlog_bytes.load(std.sync.Ordering.Acquire) > 0i64
+        let _ = c.backlog_bytes.fetch_add(bytes, std.sync.Ordering.AcqRel)
+        if frames != 0i64 { let _ = c.backlog_frames.fetch_add(frames, std.sync.Ordering.AcqRel) }
+        waited
+    })
+}
+
+priv fn backlog_sub(core: std.sync.Shared<ClientCore>, bytes: i64, frames: i64) -> bool {
+    std.sync.Shared.with<ClientCore, bool>(core, |c: ClientCore| -> bool {
+        sub_backlog(c, bytes, frames)
+        true
+    })
+}
+
+priv fn messages_wire_bytes(messages: Vec<OutMessage>) -> i64 {
+    let total: i64 = 0i64
+    for message in messages {
+        total += message.payload.len().to_i64() + 21i64
+    }
+    total
+}
+
+priv fn sub_backlog(core: ClientCore, bytes: i64, frames: i64) {
+    sub_clamped(core.backlog_bytes, bytes)
+    if frames != 0i64 { sub_clamped(core.backlog_frames, frames) }
+}
+
+priv fn sub_clamped(a: std.sync.Atomic<i64>, delta: i64) {
+    let amount: i64 = if delta < 0i64 { 0i64 } else { delta }
+    if amount == 0i64 { return }
+    loop {
+        let cur: i64 = a.load(std.sync.Ordering.Acquire)
+        let next: i64 = if cur > amount { cur - amount } else { 0i64 }
+        let (_, ok) = a.compare_exchange(cur, next, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if ok { break }
+    }
+}
+
+priv fn core_destroy(move core: ClientCore) {
+    let ClientCore {
+        id: _
+        peer: _
+        is_loopback: _
+        handshake_timeout_us: _
+        rtt_bits: _
+        backlog_frames: _
+        backlog_bytes: _
+        sock
+        writer_ch
+        session_ch
+        reader_ch
+        closing: _
+        handshaked: _
+        deadline_us: _
+        notified: _
+        reason
+        done: _
+    } = move core
+    let _ = std.sync.Mutex.into_inner<u64>(move sock)
+    let _ = std.sync.Mutex.into_inner<Option<str>>(move reason)
+    std.sync.Channel.close_drain<WriterItem>(move writer_ch, |move item: WriterItem| -> () {
+        drop_writer_item(move item)
+    })
+    std.sync.Channel.close_drain<SessionRoute>(move session_ch, |move route: SessionRoute| -> () {
+        drop_session_route(move route)
+    })
+    std.sync.Channel.release<ReaderCmd>(move reader_ch)
+}
+
+priv fn closed_reason(core: ClientCore) -> str {
+    if core.notified.load(std.sync.Ordering.Acquire) != 0u8 {
+        return core.reason.with(|mut slot: Option<str>| -> str {
+            match slot {
+                .Some(text) => text.clone(),
+                .None => "connection closed",
+            }
+        })
+    }
+    "connection closed"
+}
+
+priv fn notify_closed(core: ClientCore, reason: str) {
+    let (_, won) = core.notified.compare_exchange(0u8, 1u8, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+    if !won { return }
+    core.reason.with(|mut slot: Option<str>| -> () {
+        slot = .Some(reason.clone())
+    })
+}
+
+priv fn socket_handle(core: ClientCore) -> u64 {
+    core.sock.with(|mut h: u64| -> u64 { h })
+}
+
+priv fn shutdown_socket(core: ClientCore) needs { Os } {
+    core.sock.with(|mut h: u64| -> () {
+        if h != 0u64 { Os.tcp_shutdown(h) }
+    })
+}
+
+priv fn close_socket(core: ClientCore) needs { Os } {
+    let h: u64 = core.sock.with(|mut slot: u64| -> u64 {
+        let old: u64 = slot
+        slot = 0u64
+        old
+    })
+    if h != 0u64 { Os.tcp_close(h) }
+}
+
+priv fn send_raw(core: ClientCore, data: [u8]) -> bool needs { Os } {
+    let h: u64 = socket_handle(core)
+    if h == 0u64 { return false }
+    Os.tcp_send(h, data) == 1i32
+}
+
+priv fn wake_reader_stop(core: ClientCore) {
+    let _ = core.reader_ch.try_send(ReaderCmd.Closed)
+}
+
+priv fn abort_writer(core: ClientCore) needs { Os } {
+    let state: u8 = core.closing.load(std.sync.Ordering.Acquire)
+    if state == 0u8 || state == 1u8 {
+        core.closing.store(2u8, std.sync.Ordering.Release)
+    }
+    let _ = core_enqueue_writer(core, WriterItem.Close { reason: .None })
+    shutdown_socket(core)
+    wake_reader_stop(core)
+}
+
+priv fn begin_close_with_reason(core: ClientCore, reason: str) needs { Os } {
+    let (_, won) = core.closing.compare_exchange(0u8, 1u8, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+    if !won {
+        abort_writer(core)
+        return
+    }
+    let _ = core_enqueue_writer(core, WriterItem.Close { reason: .Some(reason.clone()) })
+    wake_reader_stop(core)
+}
+
+priv fn send_session(core: ClientCore, move mail: SessionMail) {
+    let _ = enqueue_session_core(core, SessionRoute.Mail { mail: move mail })
+}
+
+priv fn core_enqueue_writer(core: ClientCore, move item: WriterItem) -> bool {
+    match core.writer_ch.try_send(move item) {
+        .Ok(_) => true,
+        .Err(.Closed { item: rejected }) => {
+            drop_writer_item(move rejected)
+            false
+        },
+        .Err(.Full { item: rejected }) => {
+            drop_writer_item(move rejected)
+            false
+        },
+    }
+}
+
+priv fn record_pong(core: ClientCore, payload: [u8]) needs { Os } {
+    if payload.len < 8u64 { return }
+    let sent: u64 = std.bytes.load_u64_be(payload, 0u64)
+    let now: u64 = Os.now_us()
+    if sent > 0u64 && now > sent && now - sent < 5_000_000u64 {
+        let rtt: f64 = (now - sent).to_f64() / 1000.0
+        core.rtt_bits.store(std.f64.to_bits(rtt), std.sync.Ordering.Release)
+    }
+}
+
+priv fn recv_exact(sock: u64, mut buf: std.bytes.Bytes, count: u64, deadline_us: u64) -> ReadOutcome needs { Os } {
+    buf.clear()
+    buf.resize(count, 0u8)
+    let at: u64 = 0u64
+    while at < count {
+        let timeout: i64 = if deadline_us == 0u64 {
+            -1i64
+        } else {
+            let now: u64 = Os.now_us()
+            if now >= deadline_us { return ReadOutcome.Timeout }
+            (deadline_us - now).to_i64()
+        }
+        let piece: [u8] = buf.slice_mut(at, count)
+        let n: i64 = Os.tcp_recv(sock, mut piece, timeout)
+        if n < 0i64 {
+            if n == -2i64 && deadline_us != 0u64 { return ReadOutcome.Timeout }
+            return ReadOutcome.Closed
+        }
+        if n == 0i64 { return ReadOutcome.Closed }
+        at += n.to_u64()
+    }
+    ReadOutcome.Ok
+}
+
+priv fn reader_loop(link: ClientLink, to: Sender<EngineMail>) needs { Os } {
+    Os.thread_role(THREAD_ROLE_STREAM)
+    defer Os.thread_role(THREAD_ROLE_NORMAL)
+    std.sync.Shared.with<ClientCore, ()>(link.core, |core: ClientCore| -> () {
+        reader_run(core, to)
+    })
+}
+
+priv fn reader_run(core: ClientCore, to: Sender<EngineMail>) needs { Os } {
+    let sock: u64 = socket_handle(core)
+    if sock == 0u64 { return }
+    let header: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64)
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let deadline: u64 = Os.now_us() + core.handshake_timeout_us
+    let header_len: u64 = 5u64
+
+    // Handshake: CLIENT_HELLO in the clear, then pause until the engine installs the cipher.
+    let first: ReadOutcome = recv_exact(sock, mut header, header_len, deadline)
+    if first is .Timeout {
+        begin_close_with_reason(core, "handshake timed out")
+        return
+    }
+    if first is .Closed {
+        notify_closed(core, "connection closed")
+        abort_writer(core)
+        return
+    }
+    let h: [u8] = header.view_of()
+    let kind: u8 = h[0]
+    let length: u64 = std.bytes.load_u32_be(h, 1u64).to_u64()
+    if kind != sidetab.wire.CLIENT_HELLO {
+        begin_close_with_reason(core, "handshake required")
+        return
+    }
+    if !sidetab.wire.handshake_length_valid(length) {
+        let (_, _won) = core.closing.compare_exchange(0u8, 2u8, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        let _ = core_enqueue_writer(core, WriterItem.Close { reason: .None })
+        return
+    }
+    let payload_read: ReadOutcome = recv_exact(sock, mut body, length, deadline)
+    if payload_read is .Timeout {
+        begin_close_with_reason(core, "handshake timed out")
+        return
+    }
+    if payload_read is .Closed {
+        notify_closed(core, "connection closed")
+        abort_writer(core)
+        return
+    }
+    let hello_bytes: Vec<u8> = std.slice.to_vec(body.view_of())
+    let _ = send_engine(to, EngineMail.ClientHello { client: core.id, payload: hello_bytes })
+
+    let recv_cipher: u64 = wait_for_cipher(core)
+    if recv_cipher == 0u64 { return }
+
+    let recv_counter: sidetab.pairing.FrameCounter = sidetab.pairing.FrameCounter.new()
+    loop {
+        if core.closing.load(std.sync.Ordering.Acquire) != 0u8 { break }
+        let status: ReadOutcome = recv_exact(sock, mut header, 5u64, 0u64)
+        if status is .Closed {
+            notify_closed(core, "connection closed")
+            abort_writer(core)
+            break
+        }
+        let hh: [u8] = header.view_of()
+        let msg_kind: u8 = hh[0]
+        let wire_len: u64 = std.bytes.load_u32_be(hh, 1u64).to_u64()
+        if wire_len < 16u64 || wire_len > sidetab.wire.MAX_PAYLOAD + 16u64 {
+            Os.cipher_free(recv_cipher)
+            notify_closed(core, "invalid encrypted frame length")
+            abort_writer(core)
+            return
+        }
+        let body_status: ReadOutcome = recv_exact(sock, mut body, wire_len, 0u64)
+        if body_status is .Closed {
+            Os.cipher_free(recv_cipher)
+            notify_closed(core, "connection closed")
+            abort_writer(core)
+            return
+        }
+        let .Some(nonce) = recv_counter.take_nonce() else {
+            Os.cipher_free(recv_cipher)
+            notify_closed(core, "authentication failed")
+            abort_writer(core)
+            return
+        }
+        let plain_len: u64 = wire_len - 16u64
+        plain.clear()
+        plain.resize(plain_len, 0u8)
+        let header_copy: [u8; 5] = [hh[0], hh[1], hh[2], hh[3], hh[4]]
+        let plain_slice: [u8] = plain.slice_mut(0u64, plain_len)
+        let opened: i32 = Os.cipher_open(
+            recv_cipher,
+            nonce,
+            header_copy,
+            body.view_of(),
+            mut plain_slice,
+        )
+        if opened != 1i32 {
+            Os.cipher_free(recv_cipher)
+            notify_closed(core, "authentication failed")
+            abort_writer(core)
+            return
+        }
+        let data: [u8] = plain.view_of()
+        if msg_kind == sidetab.wire.PING {
+            let tracked: i64 = data.len.to_i64() + 21i64
+            let _ = core.backlog_bytes.fetch_add(tracked, std.sync.Ordering.AcqRel)
+            let pong: std.bytes.Bytes = copy_bytes(data)
+            let sent = core_enqueue_writer(core, WriterItem.Pong { payload: move pong })
+            if !sent { sub_backlog(core, tracked, 0i64) }
+        } else if msg_kind == sidetab.wire.PONG {
+            record_pong(core, data)
+        } else if msg_kind == sidetab.wire.PRESENTED {
+            let received: u64 = Os.now_us()
+            let copy: Vec<u8> = std.slice.to_vec(data)
+            send_session(core, SessionMail.Presented { payload: copy, received_us: received })
+        } else if msg_kind == sidetab.wire.PRESENTED_ACK {
+            if sidetab.wire.parse_presented_ack(data) is .Some(ack) {
+                send_session(core, SessionMail.Ack { pts_us: ack.pts_micros, stats: ack.stats })
+            }
+        } else {
+            let copy: Vec<u8> = std.slice.to_vec(data)
+            let _ = send_engine(to, EngineMail.ClientMessage { client: core.id, kind: msg_kind, payload: copy })
+        }
+    }
+    Os.cipher_free(recv_cipher)
+}
+
+priv fn wait_for_cipher(core: ClientCore) -> u64 needs { Os } {
+    loop {
+        let cmd: ReaderCmd = try {
+            core.reader_ch.recv()?
+        } catch {
+            std.sync.ChannelClosed {} => return 0u64,
+        }
+        match move cmd {
+            .Cipher { key } => {
+                let cipher: u64 = Os.cipher_new(key)
+                if cipher == 0u64 {
+                    notify_closed(core, "encryption failed")
+                    abort_writer(core)
+                    return 0u64
+                }
+                return cipher
+            },
+            .Reject => {
+                return 0u64
+            },
+            .Closed => {
+                return 0u64
+            },
+        }
+    }
+    0u64
+}
+
+priv fn connection_mail_loop(link: ClientLink) needs { Os } {
+    let own: ClientLink = ClientLink.share(link)
+    std.sync.Shared.with<ClientCore, ()>(own.core, |core: ClientCore| -> () {
+        session_run(core)
+    })
+    ClientLink.release(move own)
+}
+
+priv fn session_run(core: ClientCore) needs { Os } {
+    let session: Option<Sender<SessionMail>> = .None
+    let deadline: u64 = 0u64
+    loop {
+        let route: Option<SessionRoute> = if deadline == 0u64 {
+            try {
+                .Some(core.session_ch.recv()?)
+            } catch {
+                std.sync.ChannelClosed {} => .None,
+            }
+        } else {
+            let now: u64 = Os.now_us()
+            if now >= deadline {
+                shutdown_socket(core)
+                deadline = 0u64
+                continue
+            }
+            let waited: std.Result<SessionRoute, std.sync.RecvTimeoutError> =
+                core.session_ch.recv_timeout((deadline - now) * 1000u64)
+            match waited {
+                .Ok(item) => .Some(item),
+                .Err(.Timeout) => {
+                    shutdown_socket(core)
+                    deadline = 0u64
+                    continue
+                },
+                .Err(.Closed) => .None,
+            }
+        }
+        let cmd: SessionRoute = match move route {
+            .Some(value) => value,
+            .None => break,
+        }
+        match move cmd {
+            .Attach { session: next } => {
+                match move session {
+                    .Some(old) => Sender.close(move old),
+                    .None => (),
+                }
+                session = .Some(move next)
+            },
+            .Detach => {
+                match move session {
+                    .Some(old) => Sender.close(move old),
+                    .None => (),
+                }
+                session = .None
+            },
+            .Mail { mail } => {
+                if session is .Some(sender) {
+                    let _ = sender.send(move mail)
+                }
+            },
+            .CloseStarted => {
+                if deadline == 0u64 {
+                    deadline = Os.now_us() + CLOSE_HARD_LIMIT_US
+                }
+            },
+            .CloseNow => {
+                shutdown_socket(core)
+                deadline = 0u64
+            },
+            .Stop => break,
+        }
+    }
+    match move session {
+        .Some(old) => Sender.close(move old),
+        .None => (),
+    }
+}
+
+priv fn writer_loop(link: ClientLink) needs { Os, std.tasks.Tasks } {
+    Os.thread_role(THREAD_ROLE_STREAM)
+    defer Os.thread_role(THREAD_ROLE_NORMAL)
+    let own: ClientLink = ClientLink.share(link)
+    std.sync.Shared.with<ClientCore, ()>(own.core, |core: ClientCore| -> () {
+        writer_run(core)
+    })
+    ClientLink.release(move own)
+}
+
+priv fn writer_run(core: ClientCore) needs { Os, std.tasks.Tasks } {
+    let send_cipher: u64 = 0u64
+    let counter: sidetab.pairing.FrameCounter = sidetab.pairing.FrameCounter.new()
+    let enc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 * 1024u64)
+    loop {
+        let item: WriterItem = try {
+            core.writer_ch.recv()?
+        } catch {
+            std.sync.ChannelClosed {} => break,
+        }
+        match move item {
+            .CompleteHandshake { host_hello, keys, host_confirm } => {
+                let hello_bytes: i64 = host_hello.len().to_i64() + 5i64
+                let confirm_bytes: i64 = host_confirm.len().to_i64() + 21i64
+                let _ = core.backlog_bytes.fetch_add(hello_bytes + confirm_bytes, std.sync.Ordering.AcqRel)
+                enc.clear()
+                let built: bool = sidetab.wire.append_frame(mut enc, sidetab.wire.HOST_HELLO, host_hello.view_of())
+                let sent_hello: bool = built && send_raw(core, enc.view_of())
+                sub_backlog(core, hello_bytes, 0i64)
+                if !sent_hello {
+                    sub_backlog(core, confirm_bytes, 0i64)
+                    fail_send(core, "send failed")
+                    break
+                }
+                send_cipher = Os.cipher_new(keys.host_to_client)
+                if send_cipher == 0u64 {
+                    sub_backlog(core, confirm_bytes, 0i64)
+                    fail_send(core, "encryption failed")
+                    break
+                }
+                enc.clear()
+                let sealed: bool = append_encrypted(send_cipher, mut counter, mut enc, sidetab.wire.HOST_CONFIRM, host_confirm.view_of())
+                let sent_confirm: bool = sealed && send_raw(core, enc.view_of())
+                sub_backlog(core, confirm_bytes, 0i64)
+                if !sent_confirm {
+                    fail_send(core, if sealed { "send failed" } else { "encryption failed" })
+                    break
+                }
+            },
+            .RejectHandshake { host_hello } => {
+                let bytes: i64 = host_hello.len().to_i64() + 5i64
+                let _ = core.backlog_bytes.fetch_add(bytes, std.sync.Ordering.AcqRel)
+                enc.clear()
+                let built: bool = sidetab.wire.append_frame(mut enc, sidetab.wire.HOST_HELLO, host_hello.view_of())
+                let sent: bool = built && send_raw(core, enc.view_of())
+                sub_backlog(core, bytes, 0i64)
+                if !sent { notify_closed(core, "send failed") }
+                if (try std.tasks.sleep(std.time.nanos(CLOSE_BYE_DELAY_US * 1000u64))) is .Err(_) { () }
+                shutdown_socket(core)
+                if send_cipher != 0u64 { Os.cipher_free(send_cipher) }
+                send_cipher = 0u64
+                break
+            },
+            .Send { kind, payload } => {
+                let tracked: i64 = payload.len().to_i64() + 21i64
+                if core.closing.load(std.sync.Ordering.Acquire) == 2u8 || send_cipher == 0u64 {
+                    sub_backlog(core, tracked, 0i64)
+                    continue
+                }
+                enc.clear()
+                let sealed: bool = append_encrypted(send_cipher, mut counter, mut enc, kind, payload.view_of())
+                let sent: bool = sealed && send_raw(core, enc.view_of())
+                sub_backlog(core, tracked, 0i64)
+                if !sent {
+                    fail_send(core, if sealed { "send failed" } else { "encryption failed" })
+                    break
+                }
+            },
+            .SendSet { messages, token, tracked_bytes, waited } => {
+                if core.closing.load(std.sync.Ordering.Acquire) == 2u8 || send_cipher == 0u64 {
+                    sub_backlog(core, tracked_bytes, 1i64)
+                    continue
+                }
+                let start_us: i64 = Os.now_us().to_i64()
+                enc.clear()
+                let sealed: bool = append_set(send_cipher, mut counter, mut enc, messages)
+                let sent: bool = sealed && send_raw(core, enc.view_of())
+                sub_backlog(core, tracked_bytes, 1i64)
+                if !sent {
+                    fail_send(core, if sealed { "send failed" } else { "encryption failed" })
+                    break
+                }
+                let done_us: i64 = Os.now_us().to_i64()
+                send_session(core, SessionMail.SendDone {
+                    token
+                    bytes: tracked_bytes
+                    start_us
+                    done_us
+                    waited
+                })
+            },
+            .Pong { payload } => {
+                let tracked: i64 = payload.len().to_i64() + 21i64
+                if core.closing.load(std.sync.Ordering.Acquire) == 2u8 || send_cipher == 0u64 {
+                    sub_backlog(core, tracked, 0i64)
+                    continue
+                }
+                enc.clear()
+                let sealed: bool = append_encrypted(send_cipher, mut counter, mut enc, sidetab.wire.HOST_PONG, payload.view_of())
+                let sent: bool = sealed && send_raw(core, enc.view_of())
+                sub_backlog(core, tracked, 0i64)
+                if !sent {
+                    fail_send(core, if sealed { "send failed" } else { "encryption failed" })
+                    break
+                }
+            },
+            .Close { reason } => {
+                match reason {
+                    .Some(text) => {
+                        enc.clear()
+                        let built: bool = if send_cipher != 0u64 {
+                            let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+                            sidetab.wire.append_bye_payload(mut payload, text)
+                            let ok: bool = append_encrypted(send_cipher, mut counter, mut enc, sidetab.wire.BYE, payload.view_of())
+                            ok
+                        } else {
+                            let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+                            sidetab.wire.append_cleartext_bye_payload(mut payload, text)
+                            sidetab.wire.append_frame(mut enc, sidetab.wire.BYE, payload.view_of())
+                        }
+                        let bytes: i64 = enc.len().to_i64()
+                        let _ = core.backlog_bytes.fetch_add(bytes, std.sync.Ordering.AcqRel)
+                        let sent: bool = built && send_raw(core, enc.view_of())
+                        sub_backlog(core, bytes, 0i64)
+                        if !sent { notify_closed(core, "send failed") }
+                        if (try std.tasks.sleep(std.time.nanos(CLOSE_BYE_DELAY_US * 1000u64))) is .Err(_) { () }
+                        shutdown_socket(core)
+                    },
+                    .None => {
+                        shutdown_socket(core)
+                    },
+                }
+                if send_cipher != 0u64 { Os.cipher_free(send_cipher) }
+                send_cipher = 0u64
+                break
+            },
+        }
+    }
+    if send_cipher != 0u64 { Os.cipher_free(send_cipher) }
+}
+
+priv fn append_encrypted(
+    cipher: u64,
+    mut counter: sidetab.pairing.FrameCounter,
+    mut out: std.bytes.Bytes,
+    kind: u8,
+    payload: [u8],
+) -> bool needs { Os } {
+    let .Some(nonce) = counter.take_nonce() else { return false }
+    let .Some(header) = sidetab.pairing.frame_aad(kind, payload.len) else { return false }
+    let wire_len: u64 = payload.len + 16u64
+    out.push_byte(kind)
+    out.push_u32_be(wire_len.to_u32())
+    let start: u64 = out.len()
+    out.resize(start + wire_len, 0u8)
+    let dest: [u8] = out.slice_mut(start, start + wire_len)
+    let ok: i32 = Os.cipher_seal(cipher, nonce, header, payload, mut dest)
+    ok == 1i32
+}
+
+priv fn append_set(
+    cipher: u64,
+    mut counter: sidetab.pairing.FrameCounter,
+    mut out: std.bytes.Bytes,
+    messages: Vec<OutMessage>,
+) -> bool needs { Os } {
+    for message in messages {
+        if !append_encrypted(cipher, mut counter, mut out, message.kind, message.payload.view_of()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fail_send(core: ClientCore, reason: str) needs { Os } {
+    notify_closed(core, reason)
+    shutdown_socket(core)
+    wake_reader_stop(core)
+}
+
+priv fn copy_bytes(data: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len)
+    out.push_bytes(data)
+    out
+}

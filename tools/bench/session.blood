@@ -1,0 +1,195 @@
+namespace bench
+
+pub struct SessionResult {
+    pub outcome: RunOutcome
+    pub window_end_us: u64
+    pub sf: SamplerState
+    pub win: SamplerState
+}
+
+pub struct MidOutcome {
+    pub video_ok: Option<CrispnessResult>
+    pub video_error: Option<str>
+    pub tablet_ok: bool
+}
+
+fn MidOutcome.none() -> MidOutcome {
+    MidOutcome { video_ok: .None, video_error: .None, tablet_ok: false }
+}
+
+pub struct MidJob {
+    pub kind: u32,
+    pub workload: str,
+    pub dir: str,
+    pub serial: str,
+    pub adb: str,
+    pub capture_index: u32,
+    pub display_width: f64,
+    pub display_height: f64,
+}
+
+/// Runs in a scoped task: waits for the runner's midpoint trigger, captures the screenshots
+/// and (for `video`) measures the masked static region, then hands the finished result back.
+priv fn mid_worker_entry(
+    job: MidJob,
+    move trigger: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> MidOutcome needs { BenchMediaSys, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if job.kind == 0u32 {
+        std.sync.Shared.release_atomic(move trigger)
+        return MidOutcome.none()
+    }
+    let outcome: MidOutcome = loop {
+        let flag: u64 = std.sync.Shared.with(trigger, |a: std.sync.Atomic<u64>| -> u64 {
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if flag == 2u64 { break MidOutcome.none() }
+        if flag == 1u64 {
+            if job.kind == 1u32 {
+                let (panel_rect, chat_rect) = video_layout(job.display_width, job.display_height)
+                let excludes: Vec<CrispRect> = []
+                excludes.push(panel_rect)
+                excludes.push(chat_rect)
+                break try {
+                    let res: CrispnessResult = measure_masked_crispness(
+                        job.adb,
+                        job.serial,
+                        job.capture_index,
+                        job.dir,
+                        "video_mid",
+                        job.display_width,
+                        job.display_height,
+                        excludes,
+                    )?
+                    MidOutcome { video_ok: .Some(res), video_error: .None, tablet_ok: false }
+                } catch {
+                    MeasureError.CaptureFailed { what } => MidOutcome { video_ok: .None, video_error: .Some("could not capture ${what}"), tablet_ok: false },
+                    MeasureError.DecodeFailed { path } => MidOutcome { video_ok: .None, video_error: .Some("could not decode PNG at ${path}"), tablet_ok: false },
+                    MeasureError.SizeMismatch { mac_w, mac_h, tab_w, tab_h } => MidOutcome { video_ok: .None, video_error: .Some("size mismatch: mac ${mac_w}x${mac_h} vs tab ${tab_w}x${tab_h}"), tablet_ok: false },
+                    MeasureError.EmptyDisplay => MidOutcome { video_ok: .None, video_error: .Some("empty display size"), tablet_ok: false },
+                }
+            } else {
+                make_dir_all(job.dir)
+                let path: str = join_path(job.dir, "${job.workload}_mid.png")
+                let ok: bool = capture_tablet_with_adb(job.adb, job.serial, path)
+                break MidOutcome { video_ok: .None, video_error: .None, tablet_ok: ok }
+            }
+        }
+        std.time.sleep(std.time.millis(10i64))
+    }
+    std.sync.Shared.release_atomic(move trigger)
+    outcome
+}
+
+pub fn sampler_task_entry(
+    enabled: bool,
+    serial: str,
+    kind: LayerKind,
+    move stop: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> SamplerState needs { std.sys.Process, std.sys.Clock } {
+    if !enabled {
+        std.sync.Shared.release_atomic(move stop)
+        return SamplerState.new()
+    }
+    sampler_entry(serial, kind, move stop)
+}
+
+pub fn run_session(
+    opts: Options,
+    display: BenchDisplay,
+    mut tele: TelemetryConn,
+    mut events: RunEvents,
+) -> SessionResult needs {
+    BenchMac, BenchMediaSys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio,
+    std.sys.Clock, std.tasks.Tasks,
+} {
+    let do_sf: bool = opts.surface_flinger
+    let do_window: bool = opts.surface_flinger && opts.workload == "cursor"
+    let mid_kind: u32 = if opts.workload == "video" {
+        1u32
+    } else if opts.screencap_dir is .Some(_) {
+        2u32
+    } else {
+        0u32
+    }
+    let mid_dir: str = if opts.workload == "video" {
+        match opts.screencap_dir {
+            .Some(d) => d.clone(),
+            .None => "/tmp/sidetab-bench-video",
+        }
+    } else {
+        match opts.screencap_dir {
+            .Some(d) => d.clone(),
+            .None => "",
+        }
+    }
+    let adb: str = if mid_kind != 0u32 { find_adb() } else { "" }
+    let serial1: str = opts.serial.clone()
+    let serial2: str = opts.serial.clone()
+    let serial_mid: str = opts.serial.clone()
+    let mid_workload: str = opts.workload.clone()
+    let capture_index: u32 = display.capture_index
+    let display_width: f64 = display.width
+    let display_height: f64 = display.height
+    let mid_job: MidJob = MidJob {
+        kind: mid_kind,
+        workload: mid_workload,
+        dir: mid_dir,
+        serial: serial_mid,
+        adb,
+        capture_index,
+        display_width,
+        display_height,
+    }
+    let stop: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    let mid_stop: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    let bundle = scope {
+        let t1 = fork {
+            sampler_task_entry(do_sf, serial1.clone(), LayerKind.Video, std.sync.Shared.share(stop))
+        }
+        let t2 = fork {
+            sampler_task_entry(do_window, serial2.clone(), LayerKind.Window, std.sync.Shared.share(stop))
+        }
+        let t3 = fork {
+            mid_worker_entry(mid_job.clone(), std.sync.Shared.share(mid_stop))
+        }
+        let outcome: RunOutcome = run_workload(opts, display, mut tele, mut events, mid_stop)
+        let end_us: u64 = now_uptime_us()
+        std.sync.Shared.with(stop, |a: std.sync.Atomic<u64>| -> () {
+            a.store(1u64, std.sync.Ordering.Release)
+        })
+        let mid_state: u64 = std.sync.Shared.with(mid_stop, |a: std.sync.Atomic<u64>| -> u64 {
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if mid_state == 0u64 {
+            std.sync.Shared.with(mid_stop, |a: std.sync.Atomic<u64>| -> () {
+                a.store(2u64, std.sync.Ordering.Release)
+            })
+        }
+        let sf: SamplerState = std.tasks.Task.join_ok(move t1)
+        let win: SamplerState = std.tasks.Task.join_ok(move t2)
+        let mid: MidOutcome = std.tasks.Task.join_ok(move t3)
+        (outcome, end_us, sf, win, mid)
+    }
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_atomic(move mid_stop)
+    let (outcome, end_us, sf, win, mid) = bundle
+    let video_ok = mid.video_ok
+    let video_error = mid.video_error
+    match video_ok {
+        .Some(res) => events.video_mid = .Some(res),
+        .None => (),
+    }
+    match video_error {
+        .Some(msg) => std.sys.Stdio.eprintln("WARN video mid-run MAE failed: ${msg}"),
+        .None => (),
+    }
+    let mut_sf: SamplerState = sf
+    let mut_win: SamplerState = win
+    if do_sf {
+        sampler_finalize(mut mut_sf, opts.serial, LayerKind.Video)
+    }
+    if do_window {
+        sampler_finalize(mut mut_win, opts.serial, LayerKind.Window)
+    }
+    SessionResult { outcome, window_end_us: end_us, sf: mut_sf, win: mut_win }
+}

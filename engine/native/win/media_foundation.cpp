@@ -11,6 +11,7 @@
 //   quality floor (AVEncVideoMaxQP), and Annex-B SPS/PPS normalization on every keyframe.
 
 #include "encoder.h"
+#include "color.h"
 
 #include <d3d11_1.h>
 #include <d3d11_4.h>
@@ -65,17 +66,42 @@ const GUID CODECAPI_AV_ENC_MPV_GOP_SIZE = {0x95f31b26, 0x95a4, 0x41aa,
                                            {0x93, 0x03, 0x24, 0x6a, 0x7f, 0xc6, 0xee, 0xf1}};
 const GUID CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME = {0x398c1b98, 0x8353, 0x475a,
                                                     {0x9e, 0xf2, 0x8f, 0x26, 0x5d, 0x26, 0x03, 0x45}};
-const GUID CODECAPI_AV_ENC_VIDEO_MAX_QP = {0xaa50c3e2, 0xb207, 0x402b,
-                                           {0x95, 0x57, 0x74, 0xb9, 0x23, 0x23, 0x20, 0xd1}};
+const GUID CODECAPI_AV_ENC_VIDEO_MAX_QP = {0x3daf6f66, 0xa6a7, 0x45e0,
+                                           {0xa8, 0xe5, 0xf2, 0x74, 0x3f, 0x46, 0xa3, 0xa2}};
 const GUID CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED = {0x98332df8, 0x03cd, 0x476b,
                                                       {0x89, 0xfa, 0x3f, 0x9e, 0x44, 0x2d, 0xec, 0x9f}};
 const GUID CODECAPI_AV_ENC_H264_CABAC_ENABLE = {0xee6cad62, 0xd305, 0x4248,
                                                 {0xa5, 0x0e, 0xe1, 0xb2, 0x55, 0xf7, 0xca, 0xf8}};
+const GUID CODECAPI_AV_ENC_COMMON_BUFFER_SIZE = {0x0db96574, 0xb6a4, 0x4c8b,
+                                                 {0x81, 0x06, 0x37, 0x73, 0xde, 0x03, 0x10, 0xcd}};
+const GUID CODECAPI_AV_ENC_NUM_WORKER_THREADS = {0xb0c8bf60, 0x16f7, 0x4951,
+                                                 {0xa3, 0x0b, 0x1d, 0xb1, 0x60, 0x92, 0x93, 0xd6}};
+const GUID CODECAPI_AV_ENC_SLICE_CONTROL_MODE = {0xe9e782ef, 0x5f18, 0x44c9,
+                                                 {0xa9, 0x0b, 0xe9, 0xc3, 0xc2, 0xc1, 0x7b, 0x0b}};
+const GUID CODECAPI_AV_ENC_SLICE_CONTROL_SIZE = {0x92f51df3, 0x07a5, 0x4172,
+                                                 {0xae, 0xfe, 0xc6, 0x9c, 0xa3, 0xb6, 0x0e, 0x35}};
 
 static_assert(sizeof(D3D11_VIDEO_PROCESSOR_COLOR_SPACE) == 4, "color space bitfield size");
 
 std::atomic<bool> g_logged_max_qp_unsupported{false};
 std::atomic<bool> g_logged_codec_api{false};
+std::atomic<bool> g_logged_hw_codec_api{false};
+std::atomic<bool> g_logged_mean_bitrate_failed{false};
+std::atomic<bool> g_logged_max_bitrate_failed{false};
+std::atomic<bool> g_logged_buffer_size_failed{false};
+std::atomic<bool> g_logged_rate_control_failed{false};
+std::atomic<bool> g_logged_cabac_failed{false};
+std::atomic<bool> g_logged_worker_threads_failed{false};
+std::atomic<bool> g_logged_slice_failed{false};
+std::atomic<bool> g_logged_quality_speed_failed{false};
+std::atomic<bool> g_logged_sw_codec_api{false};
+
+void log_property_failed_once(std::atomic<bool> &flag, const char *property, HRESULT hr) {
+    bool expected = false;
+    if (flag.compare_exchange_strong(expected, true)) {
+        win_log("[encoder] %s not accepted (0x%08x)", property, static_cast<unsigned>(hr));
+    }
+}
 
 thread_local int tls_com_refs = 0;
 
@@ -109,6 +135,34 @@ HRESULT set_u32_value(ICodecAPI *api, const GUID &key, uint32_t value) {
     var.vt = VT_UI4;
     var.ulVal = value;
     return api->SetValue(&key, &var);
+}
+
+uint32_t one_frame_budget_bytes(uint32_t bitrate_bps, uint32_t fps) {
+    if (fps == 0) fps = 1;
+    uint64_t bytes = static_cast<uint64_t>(bitrate_bps) / (8ull * static_cast<uint64_t>(fps));
+    if (bytes < 1) bytes = 1;
+    if (bytes > 0xFFFFFFFFull) bytes = 0xFFFFFFFFull;
+    return static_cast<uint32_t>(bytes);
+}
+
+// Owns the three bitrate properties together: mean, peak (2x) and, for LowDelayVBR, the
+// one-frame VBV buffer in bytes so frame sizes stay within the session budget.
+bool apply_bitrate_properties(ICodecAPI *api, uint32_t bitrate_bps, bool low_delay_vbr, uint32_t fps) {
+    HRESULT mean_hr = set_u32_value(api, CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, bitrate_bps);
+    if (FAILED(mean_hr)) log_property_failed_once(g_logged_mean_bitrate_failed, "AVEncCommonMeanBitRate", mean_hr);
+    uint32_t max_bitrate = bitrate_bps > 0x7FFFFFFFu ? 0xFFFFFFFFu : bitrate_bps * 2u;
+    HRESULT max_hr = set_u32_value(api, CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE, max_bitrate);
+    if (FAILED(max_hr)) log_property_failed_once(g_logged_max_bitrate_failed, "AVEncCommonMaxBitRate", max_hr);
+    bool ok = SUCCEEDED(mean_hr) && SUCCEEDED(max_hr);
+    if (low_delay_vbr) {
+        uint32_t buffer_bytes = one_frame_budget_bytes(bitrate_bps, fps);
+        HRESULT buffer_hr = set_u32_value(api, CODECAPI_AV_ENC_COMMON_BUFFER_SIZE, buffer_bytes);
+        if (FAILED(buffer_hr)) {
+            log_property_failed_once(g_logged_buffer_size_failed, "AVEncCommonBufferSize", buffer_hr);
+        }
+        ok = ok && SUCCEEDED(buffer_hr);
+    }
+    return ok;
 }
 
 struct CachedInput {
@@ -192,10 +246,16 @@ struct GpuNv12Converter {
             // Output: RGB_Range=0, YCbCr_Matrix=1 (BT.709), Nominal_Range=1 (16..235)
             D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs{};
             D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_cs{};
-            uint32_t in_bits = (1u << 2) | (2u << 5);
-            uint32_t out_bits = (1u << 2) | (1u << 5);
-            std::memcpy(&in_cs, &in_bits, sizeof(in_cs));
-            std::memcpy(&out_cs, &out_bits, sizeof(out_cs));
+            in_cs.Usage = 0;
+            in_cs.RGB_Range = 0;
+            in_cs.YCbCr_Matrix = 1;
+            in_cs.YCbCr_xvYCC = 0;
+            in_cs.Nominal_Range = 2;
+            out_cs.Usage = 0;
+            out_cs.RGB_Range = 0;
+            out_cs.YCbCr_Matrix = 1;
+            out_cs.YCbCr_xvYCC = 0;
+            out_cs.Nominal_Range = 1;
             video_context->VideoProcessorSetStreamColorSpace(processor.Get(), 0, &in_cs);
             video_context->VideoProcessorSetOutputColorSpace(processor.Get(), &out_cs);
         }
@@ -460,43 +520,129 @@ bool make_nv12_input_type(uint32_t width, uint32_t height, uint32_t fps, ComPtr<
     return true;
 }
 
-void set_codec_api_pre(ICodecAPI *api, const StEncoderConfig &config, uint32_t bitrate_bps) {
+void set_codec_api_pre(ICodecAPI *api, const StEncoderConfig &config, uint32_t bitrate_bps, bool hardware,
+                       bool &low_delay_vbr_out) {
     (void)set_bool_value(api, CODECAPI_AV_LOW_LATENCY_MODE, true);
     HRESULT bframes = set_u32_value(api, CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, 0);
-    HRESULT rc = set_u32_value(api, CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
-                               (uint32_t)eAVEncCommonRateControlMode_CBR);
-    if (FAILED(rc)) {
+    HRESULT rc = E_FAIL;
+    low_delay_vbr_out = false;
+    if (hardware) {
+        // Hardware MFTs are faster with peak-constrained LowDelayVBR (6.90 -> 5.75 ms on the
+        // reference PC). Adopt it only when the one-frame VBV buffer is accepted too.
         rc = set_u32_value(api, CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
                            (uint32_t)eAVEncCommonRateControlMode_LowDelayVBR);
+        if (SUCCEEDED(rc)) {
+            uint32_t fps = config.fps > 0 ? config.fps : 1;
+            HRESULT buffer_res =
+                set_u32_value(api, CODECAPI_AV_ENC_COMMON_BUFFER_SIZE, one_frame_budget_bytes(bitrate_bps, fps));
+            if (SUCCEEDED(buffer_res)) {
+                low_delay_vbr_out = true;
+            } else {
+                log_property_failed_once(g_logged_buffer_size_failed, "AVEncCommonBufferSize", buffer_res);
+            }
+        } else {
+            log_property_failed_once(g_logged_rate_control_failed, "AVEncCommonRateControlMode(LowDelayVBR)", rc);
+        }
     }
-    (void)set_u32_value(api, CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, bitrate_bps);
-    uint32_t max_bitrate = bitrate_bps > 0x7FFFFFFFu ? 0xFFFFFFFFu : bitrate_bps * 2u;
-    (void)set_u32_value(api, CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE, max_bitrate);
+    if (!low_delay_vbr_out) {
+        rc = set_u32_value(api, CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
+                           (uint32_t)eAVEncCommonRateControlMode_CBR);
+        if (FAILED(rc)) {
+            log_property_failed_once(g_logged_rate_control_failed, "AVEncCommonRateControlMode(CBR)", rc);
+            rc = set_u32_value(api, CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
+                               (uint32_t)eAVEncCommonRateControlMode_LowDelayVBR);
+            if (FAILED(rc)) {
+                log_property_failed_once(g_logged_rate_control_failed, "AVEncCommonRateControlMode(LowDelayVBR)", rc);
+            }
+        }
+    }
     uint32_t fps = config.fps > 0 ? config.fps : 1;
+    (void)apply_bitrate_properties(api, bitrate_bps, low_delay_vbr_out, fps);
     uint32_t gop = fps > (0xFFFFFFFFu / 30u) ? 0xFFFFFFFFu : fps * 30u;
     (void)set_u32_value(api, CODECAPI_AV_ENC_MPV_GOP_SIZE, gop);
-    (void)set_bool_value(api, CODECAPI_AV_ENC_H264_CABAC_ENABLE, true);
+    bool cabac_off = false;
+    if (hardware) {
+        HRESULT cabac_res = set_bool_value(api, CODECAPI_AV_ENC_H264_CABAC_ENABLE, false);
+        if (SUCCEEDED(cabac_res)) {
+            cabac_off = true;
+        } else {
+            log_property_failed_once(g_logged_cabac_failed, "AVEncH264CABACEnable(off)", cabac_res);
+            HRESULT on_res = set_bool_value(api, CODECAPI_AV_ENC_H264_CABAC_ENABLE, true);
+            if (FAILED(on_res)) log_property_failed_once(g_logged_cabac_failed, "AVEncH264CABACEnable(on)", on_res);
+        }
+    } else {
+        HRESULT cabac_res = set_bool_value(api, CODECAPI_AV_ENC_H264_CABAC_ENABLE, true);
+        if (FAILED(cabac_res)) log_property_failed_once(g_logged_cabac_failed, "AVEncH264CABACEnable(on)", cabac_res);
+    }
     // 0 = fastest preset. NVENC's default preset needed ~60% of the engine for four
     // 1200x800 tiles at ~45 fps on real desktop content; the fastest preset roughly halves
     // per-tile encode time (scroll set.encode 16 -> 9 ms p50) at the same bitrate.
     HRESULT qvs = set_u32_value(api, CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, 0);
+    if (FAILED(qvs)) log_property_failed_once(g_logged_quality_speed_failed, "AVEncCommonQualityVsSpeed", qvs);
+    if (!hardware && !win_encoder_bench_baseline_enabled) {
+        SYSTEM_INFO sys_info;
+        GetSystemInfo(&sys_info);
+        uint32_t workers = sys_info.dwNumberOfProcessors;
+        if (workers < 1) workers = 1;
+        if (workers > 16) workers = 16;
+        HRESULT threads_res = set_u32_value(api, CODECAPI_AV_ENC_NUM_WORKER_THREADS, workers);
+        if (FAILED(threads_res)) {
+            log_property_failed_once(g_logged_worker_threads_failed, "AVEncNumWorkerThreads", threads_res);
+        }
+        uint32_t mb_rows = (config.height + 15u) / 16u;
+        uint32_t rows_per_slice = 0;
+        uint32_t slices = 0;
+        HRESULT slice_res = E_FAIL;
+        if (mb_rows > 1) {
+            uint32_t target = workers < mb_rows ? workers : mb_rows;
+            if (target >= 2) {
+                rows_per_slice = (mb_rows + target - 1u) / target;
+                HRESULT mode_res = set_u32_value(api, CODECAPI_AV_ENC_SLICE_CONTROL_MODE, 2);
+                if (FAILED(mode_res)) {
+                    log_property_failed_once(g_logged_slice_failed, "AVEncSliceControlMode", mode_res);
+                    slice_res = mode_res;
+                } else {
+                    slice_res = set_u32_value(api, CODECAPI_AV_ENC_SLICE_CONTROL_SIZE, rows_per_slice);
+                    if (FAILED(slice_res)) {
+                        log_property_failed_once(g_logged_slice_failed, "AVEncSliceControlSize", slice_res);
+                        (void)set_u32_value(api, CODECAPI_AV_ENC_SLICE_CONTROL_SIZE, mb_rows);
+                    } else {
+                        slices = (mb_rows + rows_per_slice - 1u) / rows_per_slice;
+                    }
+                }
+            }
+        }
+        bool sw_expected = false;
+        if (g_logged_sw_codec_api.compare_exchange_strong(sw_expected, true)) {
+            win_log("[encoder] software codec api: workers=%u %s, slices=%u x %u rows %s, qualityVsSpeed=0 %s",
+                    workers, ok_str(threads_res).c_str(), slices, rows_per_slice, ok_str(slice_res).c_str(),
+                    ok_str(qvs).c_str());
+        }
+    }
     HRESULT low_latency = set_bool_value(api, CODECAPI_AV_LOW_LATENCY_MODE, true);
     bool expected = false;
     if (g_logged_codec_api.compare_exchange_strong(expected, true)) {
         win_log("[encoder] codec api: lowLatency=%s qualityVsSpeed=0 %s cbr=%s bframes=0 %s",
                 ok_str(low_latency).c_str(), ok_str(qvs).c_str(), ok_str(rc).c_str(), ok_str(bframes).c_str());
     }
+    if (hardware) {
+        bool log_expected = false;
+        if (g_logged_hw_codec_api.compare_exchange_strong(log_expected, true)) {
+            win_log("[encoder] hardware codec api: rateControl=%s cabac=%s", low_delay_vbr_out ? "LowDelayVBR" : "fallback",
+                    cabac_off ? "off" : "on");
+        }
+    }
 }
 
-void set_codec_api_post(ICodecAPI *api, const StEncoderConfig &config, uint32_t bitrate_bps) {
+void set_codec_api_post(ICodecAPI *api, const StEncoderConfig &config, uint32_t bitrate_bps, bool low_delay_vbr) {
     (void)set_bool_value(api, CODECAPI_AV_LOW_LATENCY_MODE, true);
     (void)set_u32_value(api, CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, 0);
-    (void)set_u32_value(api, CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, bitrate_bps);
-    HRESULT qp_res = set_u32_value(api, CODECAPI_AV_ENC_VIDEO_MAX_QP, config.max_qp);
-    if (FAILED(qp_res)) {
-        bool expected = false;
-        if (g_logged_max_qp_unsupported.compare_exchange_strong(expected, true)) {
-            win_log("[encoder] CODECAPI_AVEncVideoMaxQP not supported (0x%08x)", (unsigned)qp_res);
+    uint32_t fps = config.fps > 0 ? config.fps : 1;
+    (void)apply_bitrate_properties(api, bitrate_bps, low_delay_vbr, fps);
+    if (config.max_qp != 0) {
+        HRESULT qp_res = set_u32_value(api, CODECAPI_AV_ENC_VIDEO_MAX_QP, config.max_qp);
+        if (FAILED(qp_res)) {
+            log_property_failed_once(g_logged_max_qp_unsupported, "CODECAPI_AVEncVideoMaxQP", qp_res);
         }
     }
 }
@@ -538,35 +684,6 @@ bool make_memory_buffer(const uint8_t *bytes, size_t len, ComPtr<IMFMediaBuffer>
     return true;
 }
 
-bool extract_sample_bytes(IMFSample *sample, std::vector<uint8_t> &out, std::string &error) {
-    ComPtr<IMFMediaBuffer> buf;
-    HRESULT hr = sample->ConvertToContiguousBuffer(&buf);
-    if (FAILED(hr)) {
-        error = fmt("ConvertToContiguousBuffer failed: 0x%08x", (unsigned)hr);
-        return false;
-    }
-    if (!buf) {
-        error = "ConvertToContiguousBuffer returned null buffer";
-        return false;
-    }
-    uint8_t *ptr = nullptr;
-    DWORD cur_len = 0;
-    hr = buf->Lock(&ptr, nullptr, &cur_len);
-    if (FAILED(hr)) {
-        error = fmt("Lock(out) failed: 0x%08x", (unsigned)hr);
-        return false;
-    }
-    if (cur_len > 0 && !ptr) {
-        buf->Unlock();
-        error = "Lock(out) returned null buffer";
-        return false;
-    }
-    out.clear();
-    if (cur_len > 0) out.assign(ptr, ptr + cur_len);
-    (void)buf->Unlock();
-    return true;
-}
-
 bool read_activate_name(IMFActivate *act, std::string &out) {
     UINT32 len = 0;
     if (FAILED(act->GetStringLength(MFT_FRIENDLY_NAME_Attribute, &len))) return false;
@@ -604,6 +721,7 @@ bool create_private_encoder_device(ID3D11Device *parent, ComPtr<ID3D11Device> &d
     if (!device || !context) return false;
     ComPtr<ID3D11Multithread> multithread;
     if (SUCCEEDED(device.As(&multithread))) multithread->SetMultithreadProtected(TRUE);
+    win_apply_gpu_scheduling(device.Get());
     return true;
 }
 
@@ -628,7 +746,11 @@ public:
     uint32_t normal_bitrate = 0;
     uint32_t high_bitrate = 0;
     bool bitrate_raised = false;
+    bool low_delay_vbr = false;
     AnnexBNormalizer normalizer;
+    std::vector<uint8_t> normalize_scratch;
+    std::vector<uint8_t> cropped_scratch;
+    std::vector<uint8_t> resized_scratch;
     std::vector<uint8_t> nv12_scratch;
     std::unique_ptr<GpuNv12Converter> gpu_converter;
     size_t pending_need_input = 0;
@@ -644,7 +766,8 @@ public:
         private_context.Reset();
     }
 
-    bool build_input_sample(const EncodeRequest &req, ComPtr<IMFSample> &sample, std::string &error) {
+    bool build_input_sample(const EncodeRequest &req, ComPtr<IMFSample> &sample, std::string &error,
+                            uint64_t &convert_us, uint64_t &copy_us) {
         sample.Reset();
         HRESULT hr = MFCreateSample(&sample);
         if (FAILED(hr)) {
@@ -665,7 +788,7 @@ public:
 
         const WinFrame *frame = req.frame;
         if (frame->texture.Get() != nullptr) {
-            return attach_gpu_frame(req, sample, error);
+            return attach_gpu_frame(req, sample, error, convert_us, copy_us);
         }
 
         size_t fw = frame->width;
@@ -678,11 +801,14 @@ public:
             error = "CPU frame buffer is smaller than its dimensions";
             return false;
         }
-        std::vector<uint8_t> cropped;
-        std::vector<uint8_t> resized;
+        std::vector<uint8_t> &cropped = cropped_scratch;
+        std::vector<uint8_t> &resized = resized_scratch;
+        cropped.clear();
+        resized.clear();
+        uint64_t convert_start = st_now_us();
         if (req.has_crop) {
             if (req.crop_w == config.width && req.crop_h == config.height) {
-                bgra_region_to_nv12(pixels, stride, req.crop_x, req.crop_y, req.crop_w, req.crop_h, nv12_scratch);
+                win_bgra_region_to_nv12(pixels, stride, req.crop_x, req.crop_y, req.crop_w, req.crop_h, nv12_scratch);
             } else {
                 size_t cw = req.crop_w;
                 size_t ch = req.crop_h;
@@ -692,15 +818,17 @@ public:
                         pixels + ((size_t)req.crop_y + row) * stride + (size_t)req.crop_x * 4;
                     std::memcpy(cropped.data() + row * cw * 4, src_row, cw * 4);
                 }
-                resize_bgra(cropped.data(), cw * 4, (uint32_t)cw, (uint32_t)ch, config.width, config.height, resized);
-                bgra_to_nv12(resized.data(), out_w * 4, config.width, config.height, nv12_scratch);
+                win_resize_bgra(cropped.data(), cw * 4, (uint32_t)cw, (uint32_t)ch, config.width, config.height, resized);
+                win_bgra_to_nv12(resized.data(), out_w * 4, config.width, config.height, nv12_scratch);
             }
         } else if (fw == out_w && fh == out_h) {
-            bgra_to_nv12(pixels, stride, config.width, config.height, nv12_scratch);
+            win_bgra_to_nv12(pixels, stride, config.width, config.height, nv12_scratch);
         } else {
-            resize_bgra(pixels, stride, frame->width, frame->height, config.width, config.height, resized);
-            bgra_to_nv12(resized.data(), out_w * 4, config.width, config.height, nv12_scratch);
+            win_resize_bgra(pixels, stride, frame->width, frame->height, config.width, config.height, resized);
+            win_bgra_to_nv12(resized.data(), out_w * 4, config.width, config.height, nv12_scratch);
         }
+        convert_us += st_now_us() - convert_start;
+        uint64_t copy_start = st_now_us();
         ComPtr<IMFMediaBuffer> mf_buf;
         if (!make_memory_buffer(nv12_scratch.data(), nv12_scratch.size(), mf_buf, error)) return false;
         hr = sample->AddBuffer(mf_buf.Get());
@@ -708,10 +836,12 @@ public:
             error = fmt("AddBuffer(NV12) failed: 0x%08x", (unsigned)hr);
             return false;
         }
+        copy_us += st_now_us() - copy_start;
         return true;
     }
 
-    bool attach_gpu_frame(const EncodeRequest &req, ComPtr<IMFSample> &sample, std::string &error) {
+    bool attach_gpu_frame(const EncodeRequest &req, ComPtr<IMFSample> &sample, std::string &error,
+                          uint64_t &convert_us, uint64_t &copy_us) {
         const WinFrame *gpu = req.frame;
         bool use_shared = private_device.Get() != nullptr && gpu->shared_handle != 0;
         bool need_new = !gpu_converter || gpu_converter->src_w != gpu->width || gpu_converter->src_h != gpu->height ||
@@ -749,7 +879,9 @@ public:
         }
 
         ComPtr<ID3D11Texture2D> nv12_tex;
+        uint64_t convert_start = st_now_us();
         if (!gpu_converter->convert(gpu, src_rect, use_shared, nv12_tex, error)) return false;
+        convert_us += st_now_us() - convert_start;
 
         if (uses_d3d_manager) {
             ComPtr<IDXGISurface> surface;
@@ -758,8 +890,10 @@ public:
                 error = fmt("QI IDXGISurface failed: 0x%08x", (unsigned)hr);
                 return false;
             }
+            uint64_t copy_start = st_now_us();
             ComPtr<IMFMediaBuffer> buf;
             hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), surface.Get(), 0, FALSE, &buf);
+            copy_us += st_now_us() - copy_start;
             if (FAILED(hr)) {
                 error = fmt("MFCreateDXGISurfaceBuffer failed: 0x%08x", (unsigned)hr);
                 return false;
@@ -770,9 +904,11 @@ public:
                 return false;
             }
         } else {
+            uint64_t copy_start = st_now_us();
             if (!gpu_converter->copy_nv12_to_cpu(nv12_tex.Get(), nv12_scratch, error)) return false;
             ComPtr<IMFMediaBuffer> buf;
             if (!make_memory_buffer(nv12_scratch.data(), nv12_scratch.size(), buf, error)) return false;
+            copy_us += st_now_us() - copy_start;
             HRESULT hr = sample->AddBuffer(buf.Get());
             if (FAILED(hr)) {
                 error = fmt("AddBuffer(NV12 CPU) failed: 0x%08x", (unsigned)hr);
@@ -783,7 +919,7 @@ public:
     }
 
     bool pull_one_output(uint64_t fallback_pts, bool &has_sample, EncodedSample &out_sample_encoded,
-                         std::string &error) {
+                         std::string &error, uint64_t &process_output_us, uint64_t &copy_us) {
         has_sample = false;
         for (;;) {
             ComPtr<IMFSample> caller_sample;
@@ -812,7 +948,9 @@ public:
             out_buf.pSample = provided;
             out_buf.pEvents = nullptr;
             DWORD status = 0;
+            uint64_t process_start = st_now_us();
             HRESULT hr = transform->ProcessOutput(0, 1, &out_buf, &status);
+            process_output_us += st_now_us() - process_start;
             ComPtr<IMFSample> taken;
             if (out_buf.pSample) {
                 taken.Attach(out_buf.pSample);
@@ -827,8 +965,26 @@ public:
                     has_sample = false;
                     return true;
                 }
-                std::vector<uint8_t> bytes;
-                if (!extract_sample_bytes(taken.Get(), bytes, error)) return false;
+                ComPtr<IMFMediaBuffer> out_buffer;
+                HRESULT buffer_hr = taken->ConvertToContiguousBuffer(&out_buffer);
+                if (FAILED(buffer_hr) || !out_buffer) {
+                    error = fmt("ConvertToContiguousBuffer failed: 0x%08x", (unsigned)buffer_hr);
+                    return false;
+                }
+                uint8_t *locked = nullptr;
+                DWORD locked_len = 0;
+                uint64_t extract_start = st_now_us();
+                buffer_hr = out_buffer->Lock(&locked, nullptr, &locked_len);
+                copy_us += st_now_us() - extract_start;
+                if (FAILED(buffer_hr)) {
+                    error = fmt("Lock(out) failed: 0x%08x", (unsigned)buffer_hr);
+                    return false;
+                }
+                if (locked_len > 0 && !locked) {
+                    (void)out_buffer->Unlock();
+                    error = "Lock(out) returned null buffer";
+                    return false;
+                }
                 UINT32 clean_val = 0;
                 if (FAILED(taken->GetUINT32(MFSampleExtension_CleanPoint, &clean_val))) clean_val = 0;
                 bool clean_point = clean_val != 0;
@@ -837,11 +993,25 @@ public:
                 if (SUCCEEDED(taken->GetSampleTime(&sample_time)) && sample_time >= 0) {
                     sample_pts = (uint64_t)(sample_time / 10);
                 }
-                std::vector<uint8_t> annex_b;
+                const uint8_t *normalized_data = nullptr;
+                size_t normalized_len = 0;
                 bool keyframe = false;
-                if (normalizer.normalize(bytes.empty() ? nullptr : bytes.data(), bytes.size(), clean_point, annex_b,
-                                         keyframe)) {
-                    out_sample_encoded.annex_b = std::move(annex_b);
+                bool normalized = false;
+                uint64_t copy_start = st_now_us();
+                StHandle event_bytes = 0;
+                if (locked_len > 0) {
+                    normalized = normalizer.normalize(locked, locked_len, clean_point, normalized_data, normalized_len,
+                                                      keyframe, normalize_scratch);
+                    if (normalized) event_bytes = st_bytes_new(normalized_data, normalized_len);
+                }
+                copy_us += st_now_us() - copy_start;
+                (void)out_buffer->Unlock();
+                if (normalized) {
+                    if (!event_bytes) {
+                        error = "st_bytes_new failed";
+                        return false;
+                    }
+                    out_sample_encoded.bytes = event_bytes;
                     out_sample_encoded.keyframe = keyframe;
                     out_sample_encoded.pts_us = sample_pts;
                     has_sample = true;
@@ -874,12 +1044,13 @@ public:
 
     void apply_per_frame_codec_api(bool force_keyframe, bool high_quality) {
         if (!codec_api) return;
+        uint32_t fps = config.fps > 0 ? config.fps : 1;
         if (bitrate_raised && !high_quality) {
-            (void)set_u32_value(codec_api.Get(), CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, normal_bitrate);
+            (void)apply_bitrate_properties(codec_api.Get(), normal_bitrate, low_delay_vbr, fps);
             bitrate_raised = false;
         }
         if (high_quality && !bitrate_raised) {
-            (void)set_u32_value(codec_api.Get(), CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, high_bitrate);
+            (void)apply_bitrate_properties(codec_api.Get(), high_bitrate, low_delay_vbr, fps);
             bitrate_raised = true;
         }
         if (force_keyframe) {
@@ -889,11 +1060,14 @@ public:
 
     bool encode(const EncodeRequest &request, EncodeOutcome &outcome, std::string &error) override {
         outcome = {};
-        uint64_t vp_start = st_now_us();
+        uint64_t total_start = st_now_us();
+        uint64_t vp_start = total_start;
+        uint64_t copy_us = 0;
         ComPtr<IMFSample> sample;
-        if (!build_input_sample(request, sample, error)) return false;
+        if (!build_input_sample(request, sample, error, outcome.convert_us, copy_us)) return false;
         apply_per_frame_codec_api(request.force_keyframe, request.high_quality);
         outcome.scale_us = st_now_us() - vp_start;
+        outcome.copy_us = copy_us;
 
         if (is_async) {
             if (!event_gen) {
@@ -918,11 +1092,15 @@ public:
                 } else if (et == METransformHaveOutput) {
                     bool has = false;
                     EncodedSample ignored;
-                    if (!pull_one_output(request.pts_us, has, ignored, error)) return false;
+                    if (!pull_one_output(request.pts_us, has, ignored, error, outcome.process_output_us, copy_us)) {
+                        return false;
+                    }
                 }
             }
             pending_need_input--;
+            uint64_t input_start = st_now_us();
             HRESULT hr = transform->ProcessInput(input_stream_id, sample.Get(), 0);
+            outcome.process_input_us += st_now_us() - input_start;
             if (FAILED(hr)) {
                 error = fmt("async ProcessInput failed: 0x%08x", (unsigned)hr);
                 return false;
@@ -945,18 +1123,26 @@ public:
                 } else if (et == METransformHaveOutput) {
                     bool has = false;
                     EncodedSample out;
-                    if (!pull_one_output(request.pts_us, has, out, error)) return false;
+                    if (!pull_one_output(request.pts_us, has, out, error, outcome.process_output_us, copy_us)) {
+                        return false;
+                    }
                     if (has) {
                         outcome.has_sample = true;
                         outcome.sample = std::move(out);
+                        outcome.copy_us = copy_us;
+                        outcome.total_us = st_now_us() - total_start;
                         return true;
                     }
                 }
             }
+            outcome.copy_us = copy_us;
+            outcome.total_us = st_now_us() - total_start;
             return true;
         }
 
+        uint64_t input_start = st_now_us();
         HRESULT hr = transform->ProcessInput(input_stream_id, sample.Get(), 0);
+        outcome.process_input_us += st_now_us() - input_start;
         if (FAILED(hr)) {
             error = fmt("ProcessInput failed: 0x%08x", (unsigned)hr);
             return false;
@@ -966,7 +1152,7 @@ public:
         for (;;) {
             bool has = false;
             EncodedSample out;
-            if (!pull_one_output(request.pts_us, has, out, error)) return false;
+            if (!pull_one_output(request.pts_us, has, out, error, outcome.process_output_us, copy_us)) return false;
             if (!has) break;
             latest = std::move(out);
             have_latest = true;
@@ -975,6 +1161,8 @@ public:
             outcome.has_sample = true;
             outcome.sample = std::move(latest);
         }
+        outcome.copy_us = copy_us;
+        outcome.total_us = st_now_us() - total_start;
         return true;
     }
 
@@ -985,7 +1173,8 @@ public:
         high_bitrate = high_normalized;
         if (codec_api) {
             uint32_t target = bitrate_raised ? high_bitrate : normal_bitrate;
-            (void)set_u32_value(codec_api.Get(), CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, target);
+            uint32_t fps = config.fps > 0 ? config.fps : 1;
+            (void)apply_bitrate_properties(codec_api.Get(), target, low_delay_vbr, fps);
         }
     }
 
@@ -995,7 +1184,8 @@ public:
 namespace {
 
 MfH264Encoder *init_mf_transform(ComPtr<IMFTransform> transform, const std::string &backend_label,
-                                 const StEncoderConfig &config, ID3D11Device *d3d_device, std::string &error) {
+                                 const StEncoderConfig &config, ID3D11Device *d3d_device, bool hardware,
+                                 std::string &error) {
     bool is_async = false;
     bool d3d11_aware = false;
     ComPtr<IMFAttributes> attrs;
@@ -1058,9 +1248,10 @@ MfH264Encoder *init_mf_transform(ComPtr<IMFTransform> transform, const std::stri
     uint32_t normal_bitrate = config.bitrate < 100000 ? 100000 : config.bitrate;
     uint32_t high_bitrate = config.high_bitrate < normal_bitrate ? normal_bitrate : config.high_bitrate;
 
+    bool low_delay_vbr = false;
     ComPtr<ICodecAPI> codec_api;
     (void)transform.As(&codec_api);
-    if (codec_api) set_codec_api_pre(codec_api.Get(), config, normal_bitrate);
+    if (codec_api) set_codec_api_pre(codec_api.Get(), config, normal_bitrate, hardware, low_delay_vbr);
 
     // Output type: H.264 High profile.
     ComPtr<IMFMediaType> out_type;
@@ -1081,7 +1272,7 @@ MfH264Encoder *init_mf_transform(ComPtr<IMFTransform> transform, const std::stri
         return nullptr;
     }
 
-    if (codec_api) set_codec_api_post(codec_api.Get(), config, normal_bitrate);
+    if (codec_api) set_codec_api_post(codec_api.Get(), config, normal_bitrate, low_delay_vbr);
 
     AnnexBNormalizer normalizer;
     ComPtr<IMFMediaType> actual_out;
@@ -1139,6 +1330,7 @@ MfH264Encoder *init_mf_transform(ComPtr<IMFTransform> transform, const std::stri
     enc->normal_bitrate = normal_bitrate;
     enc->high_bitrate = high_bitrate;
     enc->bitrate_raised = false;
+    enc->low_delay_vbr = low_delay_vbr;
     enc->normalizer = std::move(normalizer);
     enc->pending_need_input = 0;
     return enc.release();
@@ -1172,7 +1364,7 @@ MfH264Encoder *try_hardware_mft(const StEncoderConfig &config, ID3D11Device *d3d
         hr = act->ActivateObject(IID_PPV_ARGS(&transform));
         if (SUCCEEDED(hr) && transform) {
             std::string init_error;
-            MfH264Encoder *enc = init_mf_transform(transform, friendly, config, d3d_device, init_error);
+            MfH264Encoder *enc = init_mf_transform(transform, friendly, config, d3d_device, true, init_error);
             if (enc) {
                 created = enc;
                 break;
@@ -1197,7 +1389,7 @@ MfH264Encoder *try_software_mft(const StEncoderConfig &config, std::string &erro
         error = fmt("CoCreateInstance(CLSID_MSH264EncoderMFT) failed: 0x%08x", (unsigned)hr);
         return nullptr;
     }
-    return init_mf_transform(transform, "CMSH264EncoderMFT", config, nullptr, error);
+    return init_mf_transform(transform, "CMSH264EncoderMFT", config, nullptr, false, error);
 }
 
 }  // namespace

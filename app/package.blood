@@ -8,7 +8,7 @@ Package {
         Dep { name: "ui.tokens", source: .Blood }
     ]
     ffi: Ffi {
-        symbols: ["sp_*", "blood_login_*"]
+        symbols: ["sp_*", "blood_ui_post_event"]
         macos: Link {
             c_sources: ["native/panel_log.c", "native/panel_mac.m"]
             c_flags: ["-Wall", "-Wextra", "-fobjc-arc"]

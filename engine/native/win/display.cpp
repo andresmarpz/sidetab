@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <math.h>
+#include <mutex>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,6 +62,9 @@ typedef struct ConfigPaths {
     DISPLAYCONFIG_MODE_INFO *modes;
     UINT32 mode_count;
 } ConfigPaths;
+
+static std::mutex g_display_adapter_mutex;
+static ComPtr<IDXGIAdapter1> g_display_adapter;
 
 static bool same_luid(LUID a, LUID b) {
     return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
@@ -251,6 +255,63 @@ static bool active_source_for_target(VddTargetId target, wchar_t gdi[32], uint32
     }
     config_paths_free(&config);
     return found;
+}
+
+static bool resolve_display_adapter(const Geometry *geometry, const VddTargetId *target,
+                                    ComPtr<IDXGIAdapter1> &out) {
+    ComPtr<IDXGIFactory1> factory;
+    HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(factory.GetAddressOf()));
+    if (FAILED(hr) || !factory) {
+        win_log("[vdd] CreateDXGIFactory1 failed: 0x%08lX", static_cast<unsigned long>(hr));
+        return false;
+    }
+    ComPtr<IDXGIAdapter1> luid_match;
+    for (UINT adapter_index = 0;; adapter_index++) {
+        ComPtr<IDXGIAdapter1> adapter;
+        hr = factory->EnumAdapters1(adapter_index, adapter.GetAddressOf());
+        if (FAILED(hr) || !adapter) break;
+        DXGI_ADAPTER_DESC1 adapter_desc{};
+        if (SUCCEEDED(adapter->GetDesc1(&adapter_desc)) &&
+            same_luid(adapter_desc.AdapterLuid, target->adapter_luid) && !luid_match) {
+            luid_match = adapter;
+        }
+        for (UINT output_index = 0;; output_index++) {
+            ComPtr<IDXGIOutput> output;
+            hr = adapter->EnumOutputs(output_index, output.GetAddressOf());
+            if (FAILED(hr) || !output) break;
+            DXGI_OUTPUT_DESC output_desc{};
+            if (SUCCEEDED(output->GetDesc(&output_desc))) {
+                wchar_t name[32];
+                copy_wide32(name, output_desc.DeviceName);
+                if (win_wide_eq_ci(name, geometry->device_name)) {
+                    out = adapter;
+                    return true;
+                }
+            }
+        }
+    }
+    // Fall back to the CCD target's adapter LUID when DXGI output names lag a mode change.
+    if (luid_match) {
+        out = luid_match;
+        return true;
+    }
+    return false;
+}
+
+static void forget_display_adapter() {
+    std::lock_guard<std::mutex> lock(g_display_adapter_mutex);
+    g_display_adapter.Reset();
+}
+
+static void remember_display_adapter(const Geometry *geometry, const VddTargetId *target) {
+    ComPtr<IDXGIAdapter1> adapter;
+    if (!resolve_display_adapter(geometry, target, adapter)) {
+        win_log("[vdd] could not find the DXGI adapter owning the display output");
+        forget_display_adapter();
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_display_adapter_mutex);
+    g_display_adapter = adapter;
 }
 
 static bool attach_target(VddTargetId target) {
@@ -726,7 +787,7 @@ struct Display {
 
 static bool geometry_equal(const Geometry *a, const Geometry *b) {
     if (a->x != b->x || a->y != b->y || a->pixel_width != b->pixel_width || a->pixel_height != b->pixel_height ||
-        a->display_id != b->display_id) {
+        a->display_id != b->display_id || !win_wide_eq_ci(a->device_name, b->device_name)) {
         return false;
     }
     double scale_diff = a->scale > b->scale ? a->scale - b->scale : b->scale - a->scale;
@@ -753,6 +814,7 @@ static DWORD WINAPI display_watcher_thread(LPVOID param) {
         display->has_geom = true;
         LeaveCriticalSection(&display->lock);
         if (changed) {
+            remember_display_adapter(&geometry, &display->target);
             StEvent event;
             memset(&event, 0, sizeof(event));
             event.kind = ST_EVENT_DISPLAY_CHANGED;
@@ -931,6 +993,7 @@ StHandle st_display_create(StHandle queue, const StDisplayRequest *request, cons
         return 0;
     }
     display->has_geom = true;
+    remember_display_adapter(&display->geom, &display->target);
 
     display->stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (display->stop_event) {
@@ -976,6 +1039,7 @@ void st_display_destroy(StHandle handle) {
     }
     display->has_geom = false;
     LeaveCriticalSection(&display->lock);
+    forget_display_adapter();
 
     DeleteCriticalSection(&display->lock);
     free(display);
@@ -1021,6 +1085,7 @@ int32_t st_display_reapply(StHandle handle) {
         win_log("[vdd] could not query geometry after display_reapply");
     }
     LeaveCriticalSection(&display->lock);
+    if (ok) remember_display_adapter(&geometry, &display->target);
     return ok ? 1 : 0;
 }
 
@@ -1056,6 +1121,7 @@ int32_t st_display_mode(StHandle handle, StDisplayMode *out) {
     display->has_geom = true;
     fill_display_mode(&geometry, out);
     LeaveCriticalSection(&display->lock);
+    remember_display_adapter(&geometry, &display->target);
     return 1;
 }
 
@@ -1166,6 +1232,7 @@ int32_t st_display_select(StHandle handle, const StDisplayMode *wanted) {
     display->geom = geometry;
     display->has_geom = true;
     LeaveCriticalSection(&display->lock);
+    remember_display_adapter(&geometry, &display->target);
     return 1;
 }
 
@@ -1194,6 +1261,7 @@ int32_t st_display_move(StHandle handle, int32_t x, int32_t y) {
     display->geom = geometry;
     display->has_geom = true;
     LeaveCriticalSection(&display->lock);
+    remember_display_adapter(&geometry, &display->target);
     return 1;
 }
 
@@ -1431,4 +1499,11 @@ bool win_display_device_name(StHandle handle, wchar_t out[32]) {
     if (ok) copy_wide32(out, display->geom.device_name);
     LeaveCriticalSection(&display->lock);
     return ok;
+}
+
+bool win_display_adapter(ComPtr<IDXGIAdapter1> &out) {
+    std::lock_guard<std::mutex> lock(g_display_adapter_mutex);
+    if (!g_display_adapter) return false;
+    out = g_display_adapter;
+    return true;
 }

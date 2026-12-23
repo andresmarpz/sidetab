@@ -1,4 +1,4 @@
-name: Windows Engine
+name: Windows App
 
 on:
   push:
@@ -10,47 +10,65 @@ permissions:
   contents: read
 
 jobs:
-  build-and-test:
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: pwsh
+  windows-app:
+    name: Windows app (Blood cross-build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out
+        uses: actions/checkout@v4
 
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Blood
+        run: ./scripts/install-blood.sh
 
-      - name: Cache Cargo registry and build
+      - name: Install xwin
+        run: ./scripts/install-xwin.sh
+
+      - name: Install LLVM and lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19 llvm-19
+
+      - name: Cache the Windows SDK and VC runtime
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            windows/target
-          key: ${{ runner.os }}-windows-engine-${{ hashFiles('windows/Cargo.toml', 'windows/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-windows-engine-
+            ~/.cache/sidetab-xwin
+            ~/.cache/sidetab-vcredist
+          key: ${{ runner.os }}-xwin-0.10.0-${{ hashFiles('scripts/windows-sdk.sh', 'scripts/install-xwin.sh', 'scripts/fetch-vcredist.py') }}
 
-      - name: Build sidetab-engine (release)
-        working-directory: windows
-        run: cargo build --release
+      - name: Check the Windows target
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
+          blood pkg fetch
+          blood check
+          BLOOD_NATIVE_TARGET=x86_64-pc-windows-msvc blood check
 
-      - name: Run unit tests and Rust loopback e2e (software MFT)
-        working-directory: windows
-        run: cargo test --release -- --nocapture
+      - name: Build the Windows app
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
+          ./scripts/build-windows.sh
 
-      - name: Set up Python for tools/probe.py
-        uses: actions/setup-python@v5
+      - name: Verify the Windows executables
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
+          source scripts/windows-sdk.sh
+          readobj="$(command -v llvm-readobj || echo "$(dirname "$(command -v clang)")/llvm-readobj")"
+          "$readobj" --file-headers dist/build-windows/sidetab.exe | grep -q 'IMAGE_SUBSYSTEM_WINDOWS_GUI'
+          "$readobj" --file-headers dist/build-windows/sidetab-engine.exe | grep -q 'IMAGE_SUBSYSTEM_WINDOWS_CUI'
+          imports="$("$readobj" --coff-imports dist/build-windows/sidetab-engine.exe)"
+          for dll in VCRUNTIME140.dll VCRUNTIME140_1.dll MSVCP140.dll; do
+            grep -q "Name: $dll" <<<"$imports"
+          done
+          resources="$("$readobj" --coff-resources dist/build-windows/sidetab.exe)"
+          for resource in ICON VERSIONINFO MANIFEST; do
+            grep -q "$resource" <<<"$resources"
+          done
+          python3 -c "import zipfile; names = set(zipfile.ZipFile('dist/Sidetab-windows-x64.zip').namelist()); assert {'sidetab.exe', 'sidetab-engine.exe', 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'install-windows.ps1', 'uninstall-windows.ps1', 'README.txt'} <= names"
+
+      - name: Upload the Windows app
+        uses: actions/upload-artifact@v4
         with:
-          python-version: '3.12'
-
-      - name: Install probe.py dependencies
-        run: |
-          python -m venv .venv
-          .venv\Scripts\python.exe -m pip install --upgrade pip
-          .venv\Scripts\python.exe -m pip install cryptography pillow
-
-      - name: Check protocol v3 pairing against the Windows engine
-        run: |
-          .venv\Scripts\python.exe tools/interop_v3.py --windows --engine windows/target/release/sidetab-engine.exe
+          name: sidetab-windows-x64
+          path: dist/Sidetab-windows-x64.zip
+          if-no-files-found: error

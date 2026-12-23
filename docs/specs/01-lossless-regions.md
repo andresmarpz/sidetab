@@ -513,88 +513,60 @@ New line, one per REGION queued:
 
 ### 5.1 Toolchain (one-time, document in `CONTRIBUTING.md`)
 
-The SDK has no NDK or cmdline-tools today. Install them:
+The region decoder is Blood (`android/regions`), built with the pinned toolchain and NDK 29:
 
 ```sh
-curl -LO https://dl.google.com/android/repository/commandlinetools-mac-11076708_latest.zip
-mkdir -p ~/Library/Android/sdk/cmdline-tools && unzip -q commandlinetools-mac-*_latest.zip -d /tmp/clt \
-  && mv /tmp/clt/cmdline-tools ~/Library/Android/sdk/cmdline-tools/latest
-~/Library/Android/sdk/cmdline-tools/latest/bin/sdkmanager "ndk;27.2.12479018"
-cargo install cargo-ndk --version ^3
-rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+./scripts/install-blood.sh
+sdkmanager "ndk;29.0.14206865"
 ```
 
-### 5.2 Rust crate `android/regions-rs/` (cdylib `sidetab_regions`)
+NDK 29 is required because its clang 21 builds `std.compress.zstd` for Android; NDK 27 fails.
 
-- `Cargo.toml`:
-  - `crate-type = ["cdylib", "rlib"]`;
-  - dependencies: `zstd = { version = "0.13", default-features = false }`,
-    `lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode"] }`,
-    `jni = "0.21"`;
-  - release profile: `lto = true`, `codegen-units = 1`, `panic = "abort"`.
-- `src/lib.rs`, pure API with unit tests:
+### 5.2 Blood package `android/regions/` (cdylib `sidetab_regions`)
 
-  ```rust
-  pub enum Codec { Raw = 0, Zstd = 1, Lz4 = 2 }
-  pub struct Chunk { pub raw_len: u32, pub comp_len: u32 }
-  #[derive(Debug, PartialEq)] pub enum RegionError { BadCodec, BadChunk(usize), Length(usize), TooLarge, Truncated }
-  /// Decompresses `chunks` from `data` into `rgb` (len == Σ raw_len), in parallel when
-  /// Σ raw_len > 524_288 (std::thread::scope, at most 4 threads, contiguous chunk ranges).
-  pub fn decompress(codec: Codec, data: &[u8], chunks: &[Chunk], rgb: &mut [u8]) -> Result<(), RegionError>;
-  /// RGB24 -> RGBA (alpha 255); `rgba.len() == rgb.len() / 3 * 4`. Parallel above 524_288 pixels.
-  pub fn expand_rgba(rgb: &[u8], rgba: &mut [u8]);
-  ```
-
-  - Never panic on any input: every length is checked before slicing. Use
-    `zstd::bulk::decompress_to_buffer` (it fails on overflow) and check the returned size
-    equals `raw_len`.
-  - LZ4: `lz4_flex::block::decompress_into`, same check.
-- `src/jni.rs`:
-
-  ```rust
-  #[no_mangle] pub extern "system" fn Java_com_andresmarpz_sidetab_RegionCodec_nativeDecode(
-      env: JNIEnv, _: JClass, codec: jint, src: JByteArray, srcOff: jint, srcLen: jint,
-      chunks: JIntArray /* [raw0, comp0, raw1, comp1, ...] */, dst: JByteBuffer /* direct */) -> jint
-  ```
-
+- `package.blood` names the `tablet` package, depends on `sidetab` (workspace), lists the JNI
+  symbols, and links `jni.c` as a common C source.
+- `decoder.blood`:
+  - `pub fn Scratch.new() -> Scratch` owns the parsed chunk table and up to four group RGB/zstd
+    buffers; one scratch is kept in C behind a lock (`sidetab_scratch_get/set`) and leased from
+    `std.hot` for each call, so decode allocates nothing after warm-up.
+  - `pub const PARALLEL_RAW: u64 = 524_288` and `PARALLEL_PIXELS: u64 = 524_288`.
+  - `@export("Java_com_andresmarpz_sidetab_RegionCodec_nativeDecode")` forwards the JNI handles
+    to `jni.c`; the C bridge pins the byte/int arrays (`GetPrimitiveArrayCritical`), reads the
+    direct buffer (`GetDirectBufferAddress`/`Capacity`), and calls the `@c_fn` Blood callback with
+    slices. `std.tasks.par_for_chunks_mut` splits decompression across at most four groups above
+    `PARALLEL_RAW` and RGBA expansion across at most four pixel ranges above `PARALLEL_PIXELS`
+    (PoolTasks reuse one process pool; small regions stay single-threaded).
+  - Reuses `sidetab.region_decode.decompress_chunks` and `expand_rgba` from `core/`; every
+    hostile input length is checked before use.
   - Returns the RGBA bytes written (≥ 0), or a negative error:
     - −1 bad codec
-    - −2 bad chunk table
+    - −2 bad chunk table or source range
     - −3 decompress failed or wrong length
     - −4 dst too small or not direct
-    - −5 too large (Σ raw > 11,520,000 or chunk raw > 1 MiB)
-  - Copies the source region out with `get_byte_array_region` into a thread-local `Vec<u8>`,
-    so no critical section spans the decompress.
-  - Decompresses into a thread-local RGB `Vec<u8>` (grown, never shrunk), then expands into
-    `dst`.
-- `tests/` cover:
-  - each codec round trip with the shared vectors (§8);
-  - truncated data;
-  - `comp_len` past the end;
-  - `raw_len` mismatch;
-  - zero chunks;
-  - huge `raw_len`;
-  - 10,000 random byte strings as input, which must return `Err` and never panic.
-
-  Run them with `cargo test` on the Mac (host target).
+    - −5 too large (Σ raw > 50,331,648 or chunk raw > 1 MiB)
+    (a trap inside the export returns 0, which Kotlin treats as −3 for a non-empty region).
+- `decoder_alloc_tests.blood` checks that small and parallel decodes allocate nothing after
+  warm-up. The shared vectors in `docs/test-vectors/regions-v1.json` are checked by the core
+  `region_decode_tests.blood` tests; `ProtocolRegionTest` checks the JNI decoder on a device.
+- Only `arm64-v8a` is built (Blood has no 32-bit ARM or x86-64 Android target). On other ABIs
+  `RegionCodec.available` is false, HELLO omits `regions` and the host streams video.
 
 ### 5.3 Build integration
 
-- `scripts/build-android.sh`: before Gradle, run
+- `scripts/build-android.sh` checks NDK 29 at `ANDROID_NDK_HOME` or
+  `$ANDROID_HOME/ndk/29.0.14206865`, removes `android/app/src/main/jniLibs/`, and runs:
 
   ```sh
-  (cd android/regions-rs && cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 \
-      -o ../app/src/main/jniLibs build --release)
+  blood build tablet --emit cdylib --target android-arm64 --opt 3 --lto thin \
+    -o android/app/src/main/jniLibs/arm64-v8a/libsidetab_regions.so
   ```
 
-  Fail the script if it fails.
-- `.gitignore`: `android/app/src/main/jniLibs/` and `android/regions-rs/target/`.
+- `.gitignore`: `android/app/src/main/jniLibs/`.
 - `android/app/proguard-rules.pro`:
   `-keepclasseswithmembernames class com.andresmarpz.sidetab.RegionCodec { native <methods>; }`.
-- `.github/workflows/ci.yml` and `release.yml`: add steps that install `cargo-ndk` and the three
-  Rust targets, and run the cargo-ndk command (GitHub's Ubuntu runners ship an NDK at
-  `$ANDROID_NDK_LATEST_HOME`; export `ANDROID_NDK_HOME` from it). Do not trigger CI; edit the
-  files only.
+- `.github/workflows/ci.yml` and `release.yml` Android jobs install NDK 29 and Blood via
+  `scripts/install-blood.sh`, then build the decoder before Gradle.
 
 ### 5.4 Kotlin
 
@@ -714,8 +686,7 @@ one-line comment pointing to this spec. The code stays for the classic and hybri
     7 and the over-budget fallback.
 - **Swift:** `sidetab-engine --check-region-vectors docs/test-vectors/regions-v1.json` checks
   encode, parse, planner and zstd decode.
-- **Rust:** `cargo test` in `android/regions-rs` reads the same JSON (path relative to the
-  manifest).
+- **Blood:** `blood test android/regions/decoder_alloc_tests.blood --engine native --release` covers allocation; the JNI decoder is checked against the shared vectors.
 - **Kotlin:** `ProtocolRegionTest` (parse and invalid vectors), `StillBookTest` additions (edge
   case 2), `RegionHelloTest` (edge case 9). Run with `./gradlew testDebugUnitTest`.
 - **`tools/probe.py`:**
@@ -764,7 +735,7 @@ Scope:
 Acceptance:
 
 - `sidetab-engine --check-region-vectors docs/test-vectors/regions-v1.json` → exit 0;
-  `cargo test` (regions-rs) → pass; `./gradlew testDebugUnitTest` → pass;
+  `blood test` for `android/regions` → pass; `./gradlew testDebugUnitTest` → pass;
   `cd app && cargo test` → pass.
 - `python3 tools/probe.py --regions` against a live engine → exit 0.
 - On the tablet, with the user's setup (USB, 120 Hz):
@@ -811,6 +782,7 @@ Sketch, for planning:
 - **REGION_COPY `0x8F`** `{u64 pts, u16 count, count × {u16 sx, sy, w, h, dx, dy}}`, applied
   on the tablet as GPU copies inside the canvas texture before the REGION with the same pts.
 - The host detects a vertical shift per dirty bounding box with Metal row hashes (the kernel in
-  `research/metal-diff/diff.swift`) and a CPU match over ±400 rows.
+  `research/metal-diff/diff.swift`, removed; code in commit `cebaa66`) and a CPU match over
+  ±400 rows.
 - Expected bytes: 5–15 KB per scroll frame instead of 145–225 KB (measured).
 - This lets Wi-Fi keep scrolls lossless.

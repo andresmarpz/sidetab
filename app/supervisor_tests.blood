@@ -1,0 +1,557 @@
+namespace panel.supervisor_tests
+
+fn test_script(prefix: str, body: str) -> (std.r#test.TempDir, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix(prefix)?
+    errdefer std.r#test.TempDir.close_quiet(move td)
+    let dir: str = td.path()
+    let at: str = panel.join_host(dir, "engine.sh")
+    let text: str = "#!/bin/sh\n${body.replace("__DIR__", dir)}"
+    let _ = std.sys.Fs.write(at, std.bytes.of_str(text))?
+    match panel.run_for("/bin/chmod", ["+x", at.clone()], 5_000_000_000u64) {
+        std.Result.Ok(_) => (),
+        std.Result.Err(_) => fail std.sys.io(std.sys.IoKind.Other { code: 1 }, at),
+    }
+    (td, at)
+}
+
+fn read_log_result(path: str) -> std.Result<str, ()> needs { std.sys.Fs } {
+    try {
+        std.Result.Ok(std.sys.Fs.read_text(path)?)
+    } catch {
+        e => { let _ = e; std.Result.Err(()) },
+    }
+}
+
+fn read_log(path: str) -> str needs { std.sys.Fs } {
+    match read_log_result(path) {
+        std.Result.Ok(text) => text,
+        std.Result.Err(_) => "",
+    }
+}
+
+fn absorb(mailbox: panel.Mailbox, move seen: Vec<panel.Msg>) -> Vec<panel.Msg> {
+    let out: Vec<panel.Msg> = seen
+    for message in move mailbox.drain() {
+        out.push(move message)
+    }
+    out
+}
+
+fn count_engine_exited(seen: Vec<panel.Msg>) -> u64 {
+    let n: u64 = 0u64
+    for message in seen {
+        match message {
+            panel.Msg.EngineExited { .. } => n += 1u64,
+            _ => (),
+        }
+    }
+    n
+}
+
+fn has_ready(seen: Vec<panel.Msg>) -> bool {
+    for message in seen {
+        match message {
+            panel.Msg.Event(event) => match event {
+                sidetab.control.Event.Ready { port: 7878u16, .. } => return true,
+                _ => (),
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn has_starting(seen: Vec<panel.Msg>) -> bool {
+    for message in seen {
+        match message {
+            panel.Msg.EngineStarting => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+fn has_failed(seen: Vec<panel.Msg>) -> bool {
+    for message in seen {
+        match message {
+            panel.Msg.EngineFailed(_) => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+fn has_cooling(seen: Vec<panel.Msg>) -> bool {
+    for message in seen {
+        match message {
+            panel.Msg.EngineCooling { .. } => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+fn cooling_index(seen: Vec<panel.Msg>) -> Option<u64> {
+    let i: u64 = 0u64
+    for message in seen {
+        match message {
+            panel.Msg.EngineCooling { .. } => return Option.Some(i),
+            _ => (),
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn has_starting_after(seen: Vec<panel.Msg>, start: u64) -> bool {
+    let i: u64 = 0u64
+    for message in seen {
+        if i > start {
+            match message {
+                panel.Msg.EngineStarting => return true,
+                _ => (),
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn cooling_retry_in(seen: Vec<panel.Msg>) -> u64 {
+    for message in seen {
+        match message {
+            panel.Msg.EngineCooling { retry_in, .. } => return retry_in,
+            _ => (),
+        }
+    }
+    0u64
+}
+
+fn exited_logs(move seen: Vec<panel.Msg>) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = Vec.new<Option<str>>()
+    for message in move seen {
+        match message {
+            panel.Msg.EngineExited { log, .. } => out.push(move log),
+            _ => (),
+        }
+    }
+    out
+}
+
+fn wait_until(mailbox: panel.Mailbox, move seen: Vec<panel.Msg>, want: str, timeout_ns: u64) -> Vec<panel.Msg> needs { std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ns
+    loop {
+        seen = absorb(mailbox, move seen)
+        let ok: bool = if want == "ready" { has_ready(seen)
+            } else if want == "starting" { has_starting(seen)
+            } else if want == "cooling" { has_cooling(seen)
+            } else if want == "two_exited" { count_engine_exited(seen) >= 2u64
+            } else if want == "failed" { has_failed(seen)
+            } else { false }
+        if ok || std.sys.Clock.now() >= deadline {
+            break seen
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+}
+
+fn wait_file_contains(path: str, needle: str, timeout_ns: u64) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ns
+    loop {
+        if read_log(path).contains(needle) {
+            return true
+        }
+        if std.sys.Clock.now() >= deadline {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+}
+
+fn wait_file_exists(path: str, timeout_ns: u64) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ns
+    loop {
+        if panel.is_file(path) {
+            return true
+        }
+        if std.sys.Clock.now() >= deadline {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+}
+
+test "rate limit counts starts inside the window with time passed in" {
+    let r = panel.Restarts.new()
+    let limits = panel.Limits { limit: 2u64, window_ns: 100u64, delay_ns: 10u64 }
+    assert r.rate_limit(0u64, limits) is Option.None
+    assert r.rate_limit(10u64, limits) is Option.None
+    assert r.rate_limit(20u64, limits) == Option.Some(80u64)
+    assert r.rate_limit(60u64, limits) == Option.Some(40u64)
+    // The window slides past the first start at 110: 10 is still in, 0 is out.
+    assert r.rate_limit(110u64, limits) == Option.None
+    r.clear()
+    assert r.rate_limit(111u64, limits) is Option.None
+}
+
+test "a fake engine reports events and receives configure and quit" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let script_body: str = r#"
+printf '%s\n' '{"event":"ready","port":7878,"service":"Test Mac"}'
+printf '%s\n' '{"event":"client","state":"connected","device":"Test Tab","transport":"usb","widthPx":1920,"heightPx":1200,"streamWidthPx":1920,"streamHeightPx":1200,"fps":60}'
+printf '%s\n' '{"event":"stats","fps":59.7,"mbps":11.2,"rttMs":3.8,"skipped":0}'
+cat > '__DIR__/stdin.log'
+"#
+        let (td, script) = test_script("supervisor-normal", script_body)?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let (mailbox, poster) = panel.Mailbox.open()
+        let epoch = std.sync.Shared.new_atomic<u64>(0u64)
+        let pid = std.sync.Shared.new_atomic<u32>(0u32)
+        let quitting = std.sync.Shared.new_atomic<bool>(false)
+        let limits = panel.Limits { limit: 5u64, window_ns: 60_000_000_000u64, delay_ns: 20_000_000u64 }
+        let (engine, worker) = panel.Engine.start_with_limits(move poster, move epoch, move pid, move quitting, Option.Some(script), Option.None, limits)
+        let seen: Vec<panel.Msg> = []
+        scope {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { panel.EngineWorker.run(worker) }
+            seen = wait_until(mailbox, move seen, "ready", 10_000_000_000u64)
+            assert has_ready(seen)
+            let got_stats: bool = false
+            for message in seen {
+                match message {
+                    panel.Msg.Event(event) => match event {
+                        sidetab.control.Event.Stats { skipped: 0u32, rtt_ms, .. } => {
+                            if rtt_ms == 3.8f32 { got_stats = true }
+                        },
+                        _ => (),
+                    },
+                    _ => (),
+                }
+            }
+            assert got_stats
+
+            engine.configure(panel.Settings {})
+            let stdin_log: str = panel.join_host(dir, "stdin.log")
+            assert wait_file_contains(stdin_log, "\"cmd\":\"configure\"", 5_000_000_000u64)
+            let sent: str = read_log(stdin_log)
+            assert sent.contains("\"scale\":2.0")
+            assert sent.contains("\"prefer\":\"sharpness\"")
+            assert sent.contains("\"idleRefresh\":true")
+            assert sent.contains("\"lossless\":true")
+            assert sent.contains("\"dynamicResolution\":true")
+            assert sent.contains("\"regions\":true")
+            assert sent.contains("\"frontBuffer\":false")
+            assert sent.contains("\"highRefresh\":false")
+            engine.configure(panel.Settings { idle_refresh: false, ..panel.Settings {} })
+            assert wait_file_contains(stdin_log, "\"idleRefresh\":false", 5_000_000_000u64)
+            let sent2: str = read_log(stdin_log)
+            assert sent2.contains("\"lossless\":false")
+
+            engine.shutdown()
+            std.tasks.Task.join_ok<()>(move task)
+        }
+        panel.EngineWorker.release(move worker)
+        assert read_log(panel.join_host(dir, "stdin.log")).contains("\"cmd\":\"quit\"")
+        mailbox.close()
+    }
+}
+
+test "the engine starts with a data dir and receives the pairing commands" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let script_body: str = r#"
+printf '%s\n' "$@" > '__DIR__/args.log'
+printf '%s\n' '{"event":"ready","port":7878,"service":"Test Mac"}'
+cat > '__DIR__/stdin.log'
+"#
+        let (td, script) = test_script("supervisor-data", script_body)?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let data: str = panel.join_host(dir, "data")
+        let (mailbox, poster) = panel.Mailbox.open()
+        let epoch = std.sync.Shared.new_atomic<u64>(0u64)
+        let pid = std.sync.Shared.new_atomic<u32>(0u32)
+        let quitting = std.sync.Shared.new_atomic<bool>(false)
+        let limits = panel.Limits { limit: 5u64, window_ns: 60_000_000_000u64, delay_ns: 20_000_000u64 }
+        let (engine, worker) = panel.Engine.start_with_limits(move poster, move epoch, move pid, move quitting, Option.Some(script), Option.Some(data.clone()), limits)
+        let seen: Vec<panel.Msg> = []
+        scope {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { panel.EngineWorker.run(worker) }
+            seen = wait_until(mailbox, move seen, "ready", 10_000_000_000u64)
+            assert has_ready(seen)
+            let args: Vec<str> = read_log(panel.join_host(dir, "args.log")).lines()
+            assert args.len() == 3u64
+            assert args[0] == "--control-stdio"
+            assert args[1] == "--data-dir"
+            assert args[2] == data
+
+            engine.pair("ab12", true)
+            engine.pair("cd34", false)
+            engine.forget("ab12")
+            engine.rename("Ada's MacBook Pro")
+            engine.pair_qr()
+            engine.cancel_pair_qr()
+            let stdin_log: str = panel.join_host(dir, "stdin.log")
+            assert wait_file_contains(stdin_log, "\"cmd\":\"cancelPairQR\"", 5_000_000_000u64)
+            let sent: str = read_log(stdin_log)
+            assert sent.contains("{\"accept\":true,\"cmd\":\"pair\",\"id\":\"ab12\"}")
+            assert sent.contains("{\"accept\":false,\"cmd\":\"pair\",\"id\":\"cd34\"}")
+            assert sent.contains("{\"cmd\":\"forget\",\"id\":\"ab12\"}")
+            assert sent.contains("{\"cmd\":\"rename\",\"name\":\"Ada's MacBook Pro\"}")
+            assert sent.contains("{\"cmd\":\"pairQR\"}")
+            assert sent.contains("{\"cmd\":\"cancelPairQR\"}")
+
+            engine.shutdown()
+            std.tasks.Task.join_ok<()>(move task)
+        }
+        panel.EngineWorker.release(move worker)
+        assert read_log(panel.join_host(dir, "stdin.log")).contains("\"cmd\":\"quit\"")
+        mailbox.close()
+    }
+}
+
+test "a crash loop cools down for the window then resumes" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (td, script) = test_script("supervisor-cool", "exit 1\n")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let (mailbox, poster) = panel.Mailbox.open()
+        let epoch = std.sync.Shared.new_atomic<u64>(0u64)
+        let pid = std.sync.Shared.new_atomic<u32>(0u32)
+        let quitting = std.sync.Shared.new_atomic<bool>(false)
+        let limits = panel.Limits { limit: 2u64, window_ns: 500_000_000u64, delay_ns: 20_000_000u64 }
+        let (engine, worker) = panel.Engine.start_with_limits(move poster, move epoch, move pid, move quitting, Option.Some(script), Option.None, limits)
+        let seen: Vec<panel.Msg> = []
+        scope {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { panel.EngineWorker.run(worker) }
+            seen = wait_until(mailbox, move seen, "cooling", 10_000_000_000u64)
+            assert has_cooling(seen)
+            let ci: u64 = match cooling_index(seen) { Option.Some(v) => v, Option.None => 0u64 }
+            assert cooling_retry_in(seen) >= 1u64
+            let deadline: u64 = std.sys.Clock.now() + 10_000_000_000u64
+            let resumed: bool = false
+            while !resumed && std.sys.Clock.now() < deadline {
+                seen = absorb(mailbox, move seen)
+                if has_starting_after(seen, ci) {
+                    resumed = true
+                } else {
+                    std.sys.Clock.sleep(std.time.millis(10i64))
+                }
+            }
+            assert resumed
+            engine.shutdown()
+            std.tasks.Task.join_ok<()>(move task)
+        }
+        panel.EngineWorker.release(move worker)
+        mailbox.close()
+    }
+}
+
+test "the exit reason comes from the run that just ended" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let body: str = r#"
+runs=0
+[ -f '__DIR__/runs' ] && runs=$(cat '__DIR__/runs')
+runs=$((runs+1))
+printf '%s' "$runs" > '__DIR__/runs'
+if [ "$runs" = "1" ]; then echo 'first run failed' >&2; fi
+exit 1
+"#
+        let (td, script) = test_script("supervisor-stderr", body)?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let (mailbox, poster) = panel.Mailbox.open()
+        let epoch = std.sync.Shared.new_atomic<u64>(0u64)
+        let pid = std.sync.Shared.new_atomic<u32>(0u32)
+        let quitting = std.sync.Shared.new_atomic<bool>(false)
+        let limits = panel.Limits { limit: 5u64, window_ns: 1_000_000_000u64, delay_ns: 20_000_000u64 }
+        let (engine, worker) = panel.Engine.start_with_limits(move poster, move epoch, move pid, move quitting, Option.Some(script), Option.None, limits)
+        let seen: Vec<panel.Msg> = []
+        scope {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { panel.EngineWorker.run(worker) }
+            seen = wait_until(mailbox, move seen, "two_exited", 10_000_000_000u64)
+            let logs: Vec<Option<str>> = exited_logs(seen)
+            assert logs.len() >= 2u64
+            assert logs[0] == Option.Some("first run failed")
+            assert logs[1] is Option.None
+            engine.shutdown()
+            std.tasks.Task.join_ok<()>(move task)
+        }
+        panel.EngineWorker.release(move worker)
+        mailbox.close()
+    }
+}
+
+test "a silent engine stays started without reporting events" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let body: str = "cat > '__DIR__/stdin.log'\n"
+        let (td, script) = test_script("supervisor-silent", body)?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let (mailbox, poster) = panel.Mailbox.open()
+        let epoch = std.sync.Shared.new_atomic<u64>(0)
+        let pid = std.sync.Shared.new_atomic<u32>(0u32)
+        let quitting = std.sync.Shared.new_atomic<bool>(false)
+        let limits = panel.Limits { limit: 5u64, window_ns: 1_000_000_000u64, delay_ns: 20_000_000u64 }
+        let (engine, worker) = panel.Engine.start_with_limits(move poster, move epoch, move pid, move quitting, Option.Some(script), Option.None, limits)
+        let seen: Vec<panel.Msg> = []
+        scope {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { panel.EngineWorker.run(worker) }
+            seen = wait_until(mailbox, move seen, "starting", 10_000_000_000u64)
+            assert has_starting(seen)
+            std.sys.Clock.sleep(std.time.millis(150i64))
+            seen = absorb(mailbox, move seen)
+            let quiet: bool = true
+            for message in seen {
+                match message {
+                    panel.Msg.EngineStarting => (),
+                    _ => quiet = false,
+                }
+            }
+            assert quiet
+            engine.shutdown()
+            std.tasks.Task.join_ok<()>(move task)
+        }
+        panel.EngineWorker.release(move worker)
+        assert wait_file_contains(panel.join_host(dir, "stdin.log"), "\"cmd\":\"quit\"", 2_000_000_000u64)
+        mailbox.close()
+    }
+}
+
+test "garbage lines are ignored and a later event arrives" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let body: str = r#"
+printf '%s\n' 'not json'
+printf '\n'
+printf '%s\n' '{"event":4}'
+printf '%s\n' '{"event":"ready","port":7878,"service":"Test Mac"}'
+cat > /dev/null
+"#
+        let (td, script) = test_script("supervisor-garbage", body)?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let (mailbox, poster) = panel.Mailbox.open()
+        let epoch = std.sync.Shared.new_atomic<u64>(0)
+        let pid = std.sync.Shared.new_atomic<u32>(0u32)
+        let quitting = std.sync.Shared.new_atomic<bool>(false)
+        let limits = panel.Limits { limit: 5u64, window_ns: 1_000_000_000u64, delay_ns: 20_000_000u64 }
+        let (engine, worker) = panel.Engine.start_with_limits(move poster, move epoch, move pid, move quitting, Option.Some(script), Option.None, limits)
+        let seen: Vec<panel.Msg> = []
+        scope {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { panel.EngineWorker.run(worker) }
+            seen = wait_until(mailbox, move seen, "ready", 10_000_000_000u64)
+            assert has_ready(seen)
+            engine.shutdown()
+            std.tasks.Task.join_ok<()>(move task)
+        }
+        panel.EngineWorker.release(move worker)
+        mailbox.close()
+    }
+}
+
+test "a huge garbage line does not block the next event" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let body: str = r#"
+head -c 262144 /dev/zero | tr '\0' 'x'
+printf '\n'
+printf '%s\n' '{"event":"ready","port":7878,"service":"Test Mac"}'
+cat > /dev/null
+"#
+        let (td, script) = test_script("supervisor-huge", body)?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let (mailbox, poster) = panel.Mailbox.open()
+        let epoch = std.sync.Shared.new_atomic<u64>(0)
+        let pid = std.sync.Shared.new_atomic<u32>(0u32)
+        let quitting = std.sync.Shared.new_atomic<bool>(false)
+        let limits = panel.Limits { limit: 5u64, window_ns: 1_000_000_000u64, delay_ns: 20_000_000u64 }
+        let (engine, worker) = panel.Engine.start_with_limits(move poster, move epoch, move pid, move quitting, Option.Some(script), Option.None, limits)
+        let seen: Vec<panel.Msg> = []
+        scope {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { panel.EngineWorker.run(worker) }
+            seen = wait_until(mailbox, move seen, "ready", 10_000_000_000u64)
+            assert has_ready(seen)
+            engine.shutdown()
+            std.tasks.Task.join_ok<()>(move task)
+        }
+        panel.EngineWorker.release(move worker)
+        mailbox.close()
+    }
+}
+
+test "quit kills an engine that hangs" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let body: str = r#"
+echo $$ > '__DIR__/pid'
+trap '' TERM
+while true; do sleep 1; done
+"#
+        let (td, script) = test_script("supervisor-hang", body)?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let (mailbox, poster) = panel.Mailbox.open()
+        let epoch = std.sync.Shared.new_atomic<u64>(0)
+        let pid = std.sync.Shared.new_atomic<u32>(0u32)
+        let quitting = std.sync.Shared.new_atomic<bool>(false)
+        let limits = panel.Limits { limit: 5u64, window_ns: 1_000_000_000u64, delay_ns: 20_000_000u64 }
+        let (engine, worker) = panel.Engine.start_with_limits(move poster, move epoch, move pid, move quitting, Option.Some(script), Option.None, limits)
+        let seen: Vec<panel.Msg> = []
+        scope {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { panel.EngineWorker.run(worker) }
+            seen = wait_until(mailbox, move seen, "starting", 10_000_000_000u64)
+            assert has_starting(seen)
+            let pid_path: str = panel.join_host(dir, "pid")
+            assert wait_file_exists(pid_path, 5_000_000_000u64)
+            let raw_pid: str = read_log(pid_path)
+            let child_pid: u64 = std.num.parse_u64(raw_pid.trim()) ?? 0u64
+            assert child_pid > 0u64
+            let started: u64 = std.sys.Clock.now()
+            engine.shutdown()
+            std.tasks.Task.join_ok<()>(move task)
+            let elapsed: u64 = std.sys.Clock.now() - started
+            assert elapsed >= 1_800_000_000u64
+            assert elapsed < 8_000_000_000u64
+            let alive: bool = try {
+                std.sys.Process.kill(child_pid, 0i32)?
+                true
+            } catch {
+                std.os.Errno { code } => code != std.os.ESRCH,
+            }
+            assert !alive
+        }
+        panel.EngineWorker.release(move worker)
+        mailbox.close()
+    }
+}
+
+test "a missing engine executable reports a failure and cools down" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("supervisor-missing")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let missing: str = panel.join_host(td.path(), "does-not-exist")
+        let (mailbox, poster) = panel.Mailbox.open()
+        let epoch = std.sync.Shared.new_atomic<u64>(0u64)
+        let pid = std.sync.Shared.new_atomic<u32>(0u32)
+        let quitting = std.sync.Shared.new_atomic<bool>(false)
+        let limits = panel.Limits { limit: 1u64, window_ns: 500_000_000u64, delay_ns: 20_000_000u64 }
+        let (engine, worker) = panel.Engine.start_with_limits(move poster, move epoch, move pid, move quitting, Option.Some(missing), Option.None, limits)
+        let seen: Vec<panel.Msg> = []
+        scope {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { panel.EngineWorker.run(worker) }
+            seen = wait_until(mailbox, move seen, "failed", 5_000_000_000u64)
+            let failed: bool = false
+            for message in seen {
+                match message {
+                    panel.Msg.EngineFailed(reason) => {
+                        if reason.contains("Could not start") && reason.contains("does-not-exist") {
+                            failed = true
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            assert failed
+            seen = wait_until(mailbox, move seen, "cooling", 5_000_000_000u64)
+            assert has_cooling(seen)
+            engine.shutdown()
+            std.tasks.Task.join_ok<()>(move task)
+        }
+        panel.EngineWorker.release(move worker)
+        mailbox.close()
+    }
+}

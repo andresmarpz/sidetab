@@ -259,6 +259,11 @@ pub fn Engine.take_actions(mut e: Engine) -> Vec<Action> {
     out
 }
 
+/// A fake screen needs nobody's permission and must not move the real pointer.
+priv fn permissions(e: Engine) -> u32 needs { EngineHost } {
+    if e.options.fake_source { CAN_CAPTURE } else { EngineHost.permissions() }
+}
+
 // ---- Startup -------------------------------------------------------------------------------
 
 pub fn Engine.start(mut e: Engine, now_us: i64) -> () needs { EngineHost } {
@@ -273,7 +278,7 @@ pub fn Engine.start(mut e: Engine, now_us: i64) -> () needs { EngineHost } {
         }
         emit_driver_status(mut e, true, now_us)
     } else {
-        let flags = EngineHost.permissions()
+        let flags = permissions(e)
         if (flags & CAN_CAPTURE) == 0u32 {
             record_log(mut e, "screen recording permission missing, requesting it")
             let _ = EngineHost.request_permissions()
@@ -775,7 +780,7 @@ priv fn input_trusted(mut e: Engine) -> bool needs { EngineHost } {
     match e.last_permissions {
         .Some(last) if last.ax => true,
         _ => {
-            let flags: u32 = EngineHost.permissions()
+            let flags: u32 = permissions(e)
             let ax: bool = (flags & CAN_INPUT) != 0u32
             if ax {
                 match e.last_permissions {
@@ -1354,7 +1359,7 @@ priv fn activate_client(mut e: Engine, client: u64, now_us: i64) -> () needs { E
     let name = e.clients[index].name.clone()
     let id_text: str = match e.clients[index].id.clone() { .Some(v) => v, .None => "?" }
     let _ = id_text
-    if (EngineHost.permissions() & CAN_CAPTURE) == 0u32 {
+    if (permissions(e) & CAN_CAPTURE) == 0u32 {
         record_log(mut e, "not activating ${name}: screen recording permission missing")
         if session_client(e) == .Some(client) {
             deactivate_active_client(mut e, .None, now_us)
@@ -1805,7 +1810,7 @@ priv fn emit_driver_status(mut e: Engine, force: bool, now_us: i64) -> () needs 
 }
 
 priv fn emit_permissions(mut e: Engine, force: bool) -> () needs { EngineHost } {
-    let flags = EngineHost.permissions()
+    let flags = permissions(e)
     let screen = (flags & CAN_CAPTURE) != 0u32
     let ax = (flags & CAN_INPUT) != 0u32
     let changed = match e.last_permissions {
@@ -1819,7 +1824,7 @@ priv fn emit_permissions(mut e: Engine, force: bool) -> () needs { EngineHost } 
 }
 
 priv fn emit_airdrop(mut e: Engine) -> () needs { EngineHost } {
-    let flags = EngineHost.permissions()
+    let flags = permissions(e)
     let everyone = (flags & AIRDROP_EVERYONE) != 0u32
     if e.last_airdrop == .Some(everyone) { return }
     e.last_airdrop = .Some(everyone)

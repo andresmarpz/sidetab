@@ -1,0 +1,226 @@
+namespace bench
+
+/// Typed text source for the typing workloads, matching the Swift string byte for byte.
+pub const TYPING_SAMPLE: str = "The quick brown fox jumps over the lazy dog. 0123456789 - typing stays inside tile zero. "
+
+pub fn zero_pad_u64(x: u64, width: u64) -> str {
+    let out: str = ""
+    std.text.push_u64_pad_start(mut out, x, width, std.text.Char(48u32))
+    out
+}
+
+pub fn zero_pad_i64(x: i64, width: u64) -> str {
+    let out: str = ""
+    if x < 0i64 {
+        std.text.push(mut out, "-")
+        std.text.push_u64_pad_start(mut out, (-x).to_u64(), width, std.text.Char(48u32))
+    } else {
+        std.text.push_u64_pad_start(mut out, x.to_u64(), width, std.text.Char(48u32))
+    }
+    out
+}
+
+pub fn hex_lower_u64(x: u64) -> str {
+    let out: str = ""
+    if x == 0u64 {
+        "0"
+    } else {
+        let digits: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+        let buf: [u8; 16] = [0; 16]
+        let n: u64 = 0u64
+        let v: u64 = x
+        while v > 0u64 {
+            buf[n] = digits[v % 16u64]
+            n += 1u64
+            v = v / 16u64
+        }
+        let i: u64 = n
+        while i > 0u64 {
+            i -= 1u64
+            std.text.push_scalar(mut out, buf[i].to_u32())
+        }
+        out
+    }
+}
+
+/// `RichBackdrop`, `DragCard` and the other views' text helpers.
+pub fn format_two_digits(x: i64) -> str {
+    if x < 0i64 {
+        let out: str = "-"
+        std.text.push_u64_pad_start(mut out, (-x).to_u64(), 2u64, std.text.Char(48u32))
+        out
+    } else {
+        zero_pad_u64(x.to_u64(), 2u64)
+    }
+}
+
+pub fn scroll_line_text(line_idx: i64) -> str {
+    let pts: i64 = line_idx * 16667i64
+    let index_mod: i64 = line_idx % 4i64
+    let latency: f64 = (line_idx % 50i64).to_f64() * 0.7
+    "${zero_pad_i64(line_idx, 6u64)} | tile-scroll | pts=${zero_pad_i64(pts, 8u64)} | func renderTile(index: ${index_mod}, mask: 0x0F, qp: 36) -> latency=${fmt_f64(latency, 1u64)} ms | ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789"
+}
+
+/// One long horizontal row, about 9,000 px wide, unique per row.
+pub fn hscroll_line(row: i64) -> str {
+    let out: str = ""
+    let token: i64 = 0i64
+    while token < 70i64 {
+        if token > 0i64 { std.text.push(mut out, " ") }
+        let pass: i64 = (token * 37i64) % 97i64
+        let mask: i64 = (token * 13i64) % 255i64
+        std.text.push(mut out, "t${row}_${token}·render(pass: ${pass}, mask: 0x${hex_lower_u64(mask.to_u64())})")
+        token += 1i64
+    }
+    out
+}
+
+pub fn drag_card_text(frame_number: i64, i: i64) -> str {
+    let lines: [str; 4] = [
+        "Latency benchmark: crossing all 4 tile seams (2x2 @ 1200x800)",
+        "Color edge check: R=255 G=0 B=0 | R=0 G=255 B=0 | R=0 G=128 B=255",
+        "Target USB: p95 <= 50ms, p99 <= 80ms, max <= 120ms, >= 55 fps",
+        "Checking tearing, streaking, stale stills, and head-of-line blocks",
+    ]
+    let n: i64 = frame_number + i
+    let body: str = lines[(i % 4i64).to_u64()]
+    "[${zero_pad_i64(n, 4u64)}] ${body}"
+}
+
+pub fn video_ticker_text(phase: f64) -> str {
+    let n: i64 = (phase * 60.0).trunc().to_i64() + 1i64
+    let angle: f64 = phase * 23.0 % 360.0
+    "TICKER ${zero_pad_i64(n, 6u64)} · gradient ${fmt_f64_w(angle, 1u64, 5u64)}° · video workload · moving content stays inside this panel"
+}
+
+/// Drag/onset window position: 500x340 window swinging from display center.
+pub fn drag_window_origin(
+    frame_x: f64,
+    frame_y: f64,
+    frame_w: f64,
+    frame_h: f64,
+    t: f64,
+) -> (f64, f64) {
+    let win_w: f64 = 500.0
+    let win_h: f64 = 340.0
+    let ax: f64 = (frame_w - win_w) * 0.45
+    let ay: f64 = (frame_h - win_h) * 0.45
+    let cx: f64 = frame_x + (frame_w - win_w) * 0.5
+    let cy: f64 = frame_y + (frame_h - win_h) * 0.5
+    let x: f64 = (cx + ax * std.f64.sin(t * 2.0 * std.f64.PI * 0.37)).round()
+    let y: f64 = (cy + ay * std.f64.cos(t * 2.0 * std.f64.PI * 0.53)).round()
+    (x, y)
+}
+
+pub fn transitions_window_origin(
+    frame_x: f64,
+    frame_y: f64,
+    frame_w: f64,
+    frame_h: f64,
+    t: f64,
+) -> (f64, f64) {
+    let win_w: f64 = 500.0
+    let win_h: f64 = 340.0
+    let ax: f64 = (frame_w - win_w) * 0.45
+    let ay: f64 = (frame_h - win_h) * 0.45
+    let cx: f64 = frame_x + (frame_w - win_w) * 0.5
+    let cy: f64 = frame_y + (frame_h - win_h) * 0.5
+    let x: f64 = (cx + ax * std.f64.sin(t * 2.0 * std.f64.PI * 0.41)).round()
+    let y: f64 = (cy + ay * std.f64.cos(t * 2.0 * std.f64.PI * 0.57)).round()
+    (x, y)
+}
+
+pub fn cgdrag_start_origin(frame_x: f64, frame_y: f64, frame_w: f64, frame_h: f64) -> (f64, f64) {
+    let x: f64 = frame_x + frame_w * 0.5 - 240.0
+    let y: f64 = frame_y + frame_h * 0.5 - 160.0
+    (x, y)
+}
+
+pub fn cgdrag_radius_x(frame_w: f64) -> f64 {
+    let limit: f64 = std.num.min(300.0, (frame_w - 480.0) * 0.44)
+    limit
+}
+
+pub fn cgdrag_radius_y(frame_h: f64) -> f64 {
+    let limit: f64 = std.num.min(190.0, (frame_h - 320.0) * 0.42)
+    limit
+}
+
+pub fn cgdrag_point(start_cg_x: f64, start_cg_y: f64, rx: f64, ry: f64, t: f64) -> (f64, f64) {
+    let pt_x: f64 = (start_cg_x + rx * std.f64.sin(t * 2.0 * std.f64.PI * 0.4)).round()
+    let pt_y: f64 = (start_cg_y + ry * std.f64.sin(t * 2.0 * std.f64.PI * 0.65)).round()
+    (pt_x, pt_y)
+}
+
+pub fn cgdrag_release_point(start_cg_x: f64, start_cg_y: f64, rx: f64, ry: f64, t: f64) -> (f64, f64) {
+    let pt_x: f64 = start_cg_x + rx * std.f64.sin(t * 2.0 * std.f64.PI * 0.4)
+    let pt_y: f64 = start_cg_y + ry * std.f64.sin(t * 2.0 * std.f64.PI * 0.65)
+    (pt_x, pt_y)
+}
+
+pub fn cursor_point(center_cg_x: f64, center_cg_y: f64, rx: f64, ry: f64, t: f64) -> (f64, f64) {
+    let pt_x: f64 = (center_cg_x + rx * std.f64.sin(t * 2.0 * std.f64.PI * 0.4)).round()
+    let pt_y: f64 = (center_cg_y + ry * std.f64.cos(t * 2.0 * std.f64.PI * 0.65)).round()
+    (pt_x, pt_y)
+}
+
+pub fn appkit_to_cg(x: f64, y: f64, primary_height: f64) -> (f64, f64) {
+    (x, primary_height - y)
+}
+
+pub struct ChatState {
+    pub lines: Vec<str>
+    pub seq: i64
+}
+
+pub fn ChatState.new() -> ChatState {
+    ChatState { lines: Vec.new(), seq: 0i64 }
+}
+
+pub fn ChatState.append_line(mut c: ChatState, view_height: f64) {
+    c.seq += 1i64
+    let stamp: str = "${format_two_digits(c.seq / 60i64)}:${format_two_digits(c.seq % 60i64)}"
+    let work_ms: i64 = (c.seq * 137i64) % 997i64
+    c.lines.push("${stamp} user${c.seq}: overlapping work ${work_ms} ms")
+    let raw_max: i64 = ((view_height - 64.0) / 20.0).trunc().to_i64()
+    let max_lines: i64 = std.num.max(1i64, raw_max)
+    let count: i64 = c.lines.len().to_i64()
+    if count > max_lines {
+        let drop: u64 = (count - max_lines).to_u64()
+        let kept: Vec<str> = Vec.with_capacity<str>(c.lines.len() - drop)
+        for i in drop..c.lines.len() {
+            kept.push(c.lines[i].clone())
+        }
+        c.lines = move kept
+    }
+}
+
+pub struct TypingState {
+    pub text: str
+    pub spinner_phase: Option<f64>
+    pub latch_flash_phase: i64
+}
+
+pub fn TypingState.new(with_spinner: bool) -> TypingState {
+    if with_spinner {
+        TypingState { text: "", spinner_phase: .Some(0.0), latch_flash_phase: 1i64 }
+    } else {
+        TypingState { text: "", spinner_phase: .None, latch_flash_phase: 0i64 }
+    }
+}
+
+pub fn TypingState.append_next(mut t: TypingState) {
+    let sample_len: u64 = TYPING_SAMPLE.len()
+    let idx: u64 = t.text.len() % sample_len
+    let ch: str = TYPING_SAMPLE[idx..idx + 1u64]
+    std.text.push(mut t.text, ch)
+}
+
+/// `scrollOffset` speed for scroll/hscroll/typing cadences.
+pub const SCROLL_SPEED: f64 = 360.0
+pub const HSCROLL_SPEED: f64 = 140.0
+pub const TYPING_INTERVAL_SEC: f64 = 0.12
+
+pub fn typing_due(t: f64) -> i64 {
+    (t / TYPING_INTERVAL_SEC).trunc().to_i64()
+}

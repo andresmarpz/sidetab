@@ -1,0 +1,190 @@
+/// Pure pieces of the v3 handshake not covered by `sidetab.wire`: key derivation from the three
+/// ECDH shared secrets, HOST_HELLO payload checking, version-mismatch construction, and the
+/// client-side HOST_HELLO / HOST_CONFIRM parsers.
+namespace sidetab.handshake
+
+/// Derives the session keys from the three ECDH shared secrets and the two hello payloads.
+///
+/// The shared secrets are the 32-byte X coordinates of:
+/// - `dh1 = ECDH(host ephemeral private, client ephemeral public)`
+///   (the client computes the same value as ECDH(client ephemeral private, host ephemeral public))
+/// - `dh2 = ECDH(host ephemeral private, client static public)`
+///   (the client computes the same value as ECDH(client static private, host ephemeral public))
+/// - `dh3 = ECDH(host static private, client ephemeral public)`
+///   (the client computes the same value as ECDH(client ephemeral private, host static public))
+///
+/// The two payloads must be the exact bytes sent or received on the wire; the transcript hashes
+/// those bytes verbatim and never re-serializes the JSON.
+pub fn derive_handshake_keys(
+    dh1: [u8; 32],
+    dh2: [u8; 32],
+    dh3: [u8; 32],
+    client_hello_payload: [u8],
+    host_hello_payload: [u8],
+) -> Option<sidetab.pairing.HandshakeKeys> {
+    sidetab.pairing.derive_from_messages(dh1, dh2, dh3, client_hello_payload, host_hello_payload)
+}
+
+/// Whether `payload` is byte-for-byte the canonical HOST_HELLO payload for `hello`. A host must
+/// pass the same bytes it sends to [[derive_handshake_keys]].
+pub fn host_hello_payload_matches(hello: sidetab.wire.HostHello, payload: [u8]) -> bool {
+    let built = std.bytes.Bytes.new()
+    sidetab.wire.append_host_hello_payload(mut built, hello)
+    std.bytes.eq(built.view_of(), payload)
+}
+
+/// The cleartext HOST_HELLO a v3 host sends to an older client: the host's static key is repeated
+/// as `ephemeral` and `nonce` is 16 zero bytes. Matches Swift `versionMismatchHello` bytes.
+pub fn version_mismatch_hello(host_id: str, host_name: str, os: str, host_static_public: [u8]) -> Vec<u8> {
+    let public_key = sidetab.pairing.base64_encode(host_static_public)
+    let zero_nonce: [u8; 16] = [0u8; 16]
+    let nonce = sidetab.pairing.base64_encode(zero_nonce)
+    let out = std.bytes.Bytes.new()
+    sidetab.wire.append_version_mismatch_hello_payload(mut out, sidetab.wire.VersionMismatchHello {
+        id: host_id.clone(),
+        name: host_name.clone(),
+        os: os.clone(),
+        public_key,
+        nonce,
+    })
+    out.into_vec()
+}
+
+@derive(Eq)
+pub struct HostHello {
+    pub protocol: i64,
+    pub id: str,
+    pub name: str,
+    pub os: str,
+    pub public_key: [u8; 65],
+    pub public_key_base64: str,
+    pub ephemeral: [u8; 65],
+    pub nonce: [u8; 32],
+}
+
+@derive(Eq)
+pub enum HostHelloParse {
+    Ok(HostHello),
+    Outdated { protocol: i64, name: str, os: str },
+    Invalid,
+}
+
+/// Parses a received HOST_HELLO. A host hello for another protocol version returns the fields the
+/// client needs to report an outdated computer; everything else must pass every check.
+pub fn parse_host_hello(data: [u8]) -> HostHelloParse {
+    let doc = parse_json_object(data) ?? return .Invalid
+    let object = doc.root()
+    let protocol_node = object.get("protocol") ?? return .Invalid
+    let protocol = strict_protocol(protocol_node) ?? return .Invalid
+    if protocol != 3i64 {
+        let raw_name = match object.get("name") {
+            .Some(n) if n.is_str() => n.as_str() ?? "",
+            _ => "",
+        }
+        let name = if raw_name.is_empty() { "computer" } else { raw_name.clone() }
+        let os = match object.get("os") {
+            .Some(n) if n.is_str() => n.as_str() ?? "",
+            _ => "",
+        }
+        return .Outdated { protocol, name, os: os.clone() }
+    }
+    let id = match object.get("id") {
+        .Some(n) if n.is_str() => n.as_str() ?? return .Invalid,
+        _ => return .Invalid,
+    }
+    let name_value = match object.get("name") {
+        .Some(n) if n.is_str() => n.as_str() ?? return .Invalid,
+        _ => return .Invalid,
+    }
+    let os_value = match object.get("os") {
+        .Some(n) if n.is_str() => n.as_str() ?? return .Invalid,
+        _ => return .Invalid,
+    }
+    let public_b64 = match object.get("publicKey") {
+        .Some(n) if n.is_str() => n.as_str() ?? return .Invalid,
+        _ => return .Invalid,
+    }
+    let ephemeral_b64 = match object.get("ephemeral") {
+        .Some(n) if n.is_str() => n.as_str() ?? return .Invalid,
+        _ => return .Invalid,
+    }
+    let nonce_b64 = match object.get("nonce") {
+        .Some(n) if n.is_str() => n.as_str() ?? return .Invalid,
+        _ => return .Invalid,
+    }
+    let public_bytes = sidetab.pairing.base64_decode(public_b64) ?? return .Invalid
+    let ephemeral_bytes = sidetab.pairing.base64_decode(ephemeral_b64) ?? return .Invalid
+    let nonce_bytes = sidetab.pairing.base64_decode(nonce_b64) ?? return .Invalid
+    if public_bytes.len() != 65u64 || ephemeral_bytes.len() != 65u64 || nonce_bytes.len() != 32u64 {
+        return .Invalid
+    }
+    if !sidetab.wire.p256_point_valid(public_bytes.view_of())
+        || !sidetab.wire.p256_point_valid(ephemeral_bytes.view_of()) {
+        return .Invalid
+    }
+    let public_key: [u8; 65] = copy65(public_bytes)
+    let ephemeral: [u8; 65] = copy65(ephemeral_bytes)
+    let nonce: [u8; 32] = copy32(nonce_bytes)
+    let public_key_slice: [u8] = public_key
+    let expected_id = sidetab.trust_store.device_id(public_key_slice) ?? return .Invalid
+    if id != expected_id { return .Invalid }
+    let name = if name_value.is_empty() { "computer" } else { name_value.clone() }
+    let public_key_base64 = sidetab.pairing.base64_encode(public_key_slice)
+    .Ok(HostHello {
+        protocol,
+        id: id.clone(),
+        name,
+        os: os_value.clone(),
+        public_key,
+        public_key_base64,
+        ephemeral,
+        nonce,
+    })
+}
+
+/// HOST_CONFIRM: a JSON object whose `known` is a JSON boolean.
+pub fn parse_host_confirm(data: [u8]) -> Option<bool> {
+    let doc = parse_json_object(data) ?? return .None
+    let node = doc.root().get("known") ?? return .None
+    sidetab.hello.parse_strict_bool(node)
+}
+
+priv fn parse_json_object(data: [u8]) -> Option<std.json.Doc> from { data } {
+    if !sidetab.hello.swift_json_ok(data) { return .None }
+    let doc: std.json.Doc = try { std.json.Doc.parse_bytes(data)? } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !doc.root().is_object() { return .None }
+    .Some(doc)
+}
+
+/// Strict JSON integer: booleans, fractions and exponents are invalid.
+priv fn strict_protocol(node: std.json.DocNode) -> Option<i64> {
+    if node.is_bool() || !node.is_number() { return .None }
+    let token: [u8] = node.raw_bytes()
+    if token.len() == 0u64 { return .None }
+    let negative = token[0] == 45u8
+    let i: u64 = if negative { 1u64 } else { 0u64 }
+    if i >= token.len() { return .None }
+    let acc: u64 = 0u64
+    while i < token.len() {
+        let b: u8 = token[i]
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc.wrapping_mul(10u64).wrapping_add((b - 48u8).to_u64())
+        i += 1u64
+    }
+    let bits: u64 = if negative { 0u64.wrapping_sub(acc) } else { acc }
+    .Some(bits.to_i64())
+}
+
+priv fn copy65(src: [u8]) -> [u8; 65] {
+    let out: [u8; 65] = [0u8; 65]
+    for i in 0..65u64 { out[i] = src[i] }
+    out
+}
+
+priv fn copy32(src: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = src[i] }
+    out
+}

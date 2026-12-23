@@ -5,17 +5,6 @@
 /// JSON keys and field names match `app/src/engine.rs` and both engines.
 namespace sidetab.control
 
-@derive(Eq, Copy, Show)
-pub enum PairMethod { Code, Usb, Qr }
-
-pub fn PairMethod.wire(m: PairMethod) -> str {
-    match m {
-        .Code => "code",
-        .Usb => "usb",
-        .Qr => "qr",
-    }
-}
-
 /// One entry of a `trusted` event, with the optional fields the panel's parser accepts.
 @derive(Eq)
 pub struct TrustedEntry {
@@ -380,13 +369,13 @@ pub fn Event.usb_pair_request(id: str, name: str) -> Event {
     Event.UsbPairRequest { id: id.clone(), name: name.clone() }
 }
 
-pub fn Event.pair_done(id: str, name: str, accept: bool, reason: str, method: PairMethod) -> Event {
+pub fn Event.pair_done(id: str, name: str, accept: bool, reason: str, method: sidetab.pairing.PairMethod) -> Event {
     Event.PairDone {
         id: id.clone()
         name: name.clone()
         accept
         reason: .Some(reason.clone())
-        method: .Some(method.wire())
+        method: .Some(method.as_str())
     }
 }
 

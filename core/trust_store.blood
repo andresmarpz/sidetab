@@ -238,23 +238,19 @@ pub fn encode_host_name(name: str, format: FileFormat) -> Vec<u8> {
 
 /// First 16 bytes of SHA-256 of a 65-byte uncompressed SEC1 point, as 32 lowercase hex chars.
 pub fn device_id(sec1: [u8]) -> Option<str> {
-    if sec1.len() != 65 { return .None }
+    if sec1.len() != 65 || sec1[0] != 4u8 { return .None }
     let digest = std.crypto.sha256(sec1)
     .Some(std.enc.hex_str(digest[0..16]))
 }
 
 /// Standard padded base64 of an uncompressed SEC1 public key.
 pub fn encode_public_key(sec1: [u8]) -> str {
-    std.enc.base64_str(sec1, std.enc.Base64.Standard)
+    sidetab.pairing.base64_encode(sec1)
 }
 
 /// Checks the 65-byte uncompressed SEC1 shape. Curve membership is the crypto binding's job.
 pub fn parse_sec1_shape(base64_text: str) -> Option<[u8; 65]> {
-    let raw = try {
-        std.enc.base64_decode_vec(base64_text.trim(), std.enc.Base64.Standard)?
-    } catch {
-        std.Malformed { .. } => return .None
-    }
+    let raw = sidetab.pairing.base64_decode(base64_text) ?? return .None
     if raw.len() != 65 || raw[0] != 4u8 { return .None }
     let out = [0u8; 65]
     for i in 0..65 { out[i] = raw[i] }

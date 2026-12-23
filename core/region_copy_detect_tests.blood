@@ -1,0 +1,969 @@
+/// Copy detection tests: pure `changed_area` / `region_owned` checks, plus the end-to-end
+/// scenarios from `RegionCopyCheck.swift` driven through a CPU model of `RegionGPU`.
+namespace sidetab.region_copy_detect_tests
+
+const WIDTH: u64 = 2400
+const HEIGHT: u64 = 1600
+const TEXT_LEFT: i64 = 213
+const TEXT_RIGHT: i64 = 2201
+const SCROLL_STEP: i64 = 37
+const HASH_PRIME: u64 = 0x100_0000_01B3
+const HASH_P63: u64 = 0x30FF_95B7_CBCC_507B
+
+priv struct Stats {
+    copies: u64,
+    copy_rects: Vec<sidetab.region_copy.RegionCopy>,
+    rects: u64,
+    sent_bytes: u64,
+    verifies: u64,
+    has_shift: bool,
+    shift_dx: i64,
+    shift_dy: i64,
+}
+
+/// A CPU model of `RegionGPU` over 0xAARRGGBB pixels, using SIMD for block comparisons.
+pub struct CpuGpu {
+    pub width: u64,
+    pub height: u64,
+    pub blocks_x: u64,
+    pub blocks_y: u64,
+    pub reference: Vec<u32>,
+    pub current: Vec<u32>,
+    scratch: Vec<u32>,
+    pub reference_invalid: bool,
+    pub clock: u64,
+}
+
+pub fn CpuGpu.new(width: u64, height: u64) -> CpuGpu {
+    let n = width * height
+    let reference: Vec<u32> = Vec.filled(n, 0u32)
+    let current: Vec<u32> = Vec.filled(n, 0u32)
+    let scratch: Vec<u32> = Vec.filled(n, 0u32)
+    CpuGpu {
+        width
+        height
+        blocks_x: (width + 63) / 64
+        blocks_y: (height + 63) / 64
+        reference
+        current
+        scratch
+        reference_invalid: false
+        clock: 0
+    }
+}
+
+priv fn block_differs_u32(a: [u32], a_at: u64, b: [u32], b_at: u64, count: u64) -> bool {
+    let i: u64 = 0
+    while i + 8 <= count {
+        let va = std.simd.u32x8.load_slice(a, a_at + i)
+        let vb = std.simd.u32x8.load_slice(b, b_at + i)
+        if (va != vb).bitmask() != 0u32 { return true }
+        i += 8
+    }
+    while i < count {
+        if a[a_at + i] != b[b_at + i] { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn CpuGpu.changed_segments(mut g: CpuGpu, mut out: sidetab.region_copy.SegmentMask) {
+    if g.reference_invalid {
+        out.set_all()
+        return
+    }
+    out.clear()
+    let cur: [u32] = g.current.view_of()
+    let ref: [u32] = g.reference.view_of()
+    let width = g.width
+    let y: u64 = 0
+    while y < g.height {
+        let row = y * width
+        let c: u64 = 0
+        while c < g.blocks_x {
+            let x0 = c * 64
+            let x1 = if x0 + 64 < width { x0 + 64 } else { width }
+            if x1 > x0 && block_differs_u32(cur, row + x0, ref, row + x0, x1 - x0) {
+                out.set(y * g.blocks_x + c)
+            }
+            c += 1
+        }
+        y += 1
+    }
+}
+
+pub fn CpuGpu.commit_rects(mut g: CpuGpu, rects: [sidetab.region_copy.PixelRect]) {
+    let cur: [u32] = g.current.view_of()
+    let width = g.width
+    for rect in rects {
+        if rect.width <= 0 || rect.height <= 0 { continue }
+        let row: i64 = 0
+        while row < rect.height {
+            let src = ((rect.y + row).to_u64() * width + rect.x.to_u64())
+            let w = rect.width.to_u64()
+            if src + w <= g.reference.len() {
+                let _ = std.slice.copy_from(mut g.reference[src..src + w], cur[src..src + w])
+            }
+            row += 1
+        }
+    }
+}
+
+pub fn CpuGpu.pack_and_commit(
+    mut g: CpuGpu,
+    rects: [sidetab.region_copy.PixelRect],
+    also_commit: [sidetab.region_copy.PixelRect],
+    mut raw: Vec<u8>
+) {
+    raw.clear()
+    let cur: [u32] = g.current.view_of()
+    let width = g.width
+    for rect in rects {
+        if rect.width <= 0 || rect.height <= 0 { continue }
+        let row: i64 = 0
+        while row < rect.height {
+            let base = ((rect.y + row).to_u64() * width + rect.x.to_u64())
+            let x: u64 = 0
+            while x < rect.width.to_u64() {
+                let v = cur[base + x]
+                raw.push(((v >> 16) & 0xFF).to_u8())
+                raw.push(((v >> 8) & 0xFF).to_u8())
+                raw.push((v & 0xFF).to_u8())
+                x += 1
+            }
+            row += 1
+        }
+    }
+    g.commit_rects(rects)
+    g.commit_rects(also_commit)
+    g.reference_invalid = false
+}
+
+impl sidetab.region_copy_detect.CopyGpu for CpuGpu {
+    fn shift_mismatch(
+        mut g: Self,
+        dx: i64,
+        dy: i64,
+        area: sidetab.region_copy.PixelRect,
+        mut out: sidetab.region_copy.SegmentMask
+    ) {
+        out.clear()
+        if area.width <= 0 || area.height <= 0 { return }
+        let width = g.width.to_i64()
+        let height = g.height.to_i64()
+        let x_start = std.num.max(0i64, area.x)
+        let x_end = std.num.min(width, area.x + area.width)
+        if x_start >= x_end { return }
+        let cur: [u32] = g.current.view_of()
+        let ref: [u32] = g.reference.view_of()
+        let y = area.y
+        let y_end = area.y + area.height
+        while y < y_end && y < height {
+            if y >= 0 {
+                let sy = y - dy
+                let c0 = x_start / 64
+                let c1 = (x_end - 1) / 64
+                let row_base = y.to_u64() * g.width
+                if sy < 0 || sy >= height {
+                    let c = c0
+                    while c <= c1 {
+                        out.set(y.to_u64() * g.blocks_x + c.to_u64())
+                        c += 1
+                    }
+                } else {
+                    let ref_base = sy.to_u64() * g.width
+                    let c = c0
+                    while c <= c1 {
+                        let bx0 = std.num.max(x_start, c * 64)
+                        let bx1 = std.num.min(x_end, (c + 1) * 64)
+                        if bx0 < bx1 {
+                            let vx0 = std.num.max(bx0, dx)
+                            let vx1 = std.num.min(bx1, width + dx)
+                            let mismatch = vx0 > bx0 || vx1 < bx1
+                            if !mismatch && vx0 < vx1 {
+                                let cur_off = row_base + vx0.to_u64()
+                                let ref_off = ref_base + (vx0 - dx).to_u64()
+                                if block_differs_u32(
+                                    cur, cur_off, ref, ref_off, (vx1 - vx0).to_u64()
+                                ) {
+                                    mismatch = true
+                                }
+                            }
+                            if mismatch {
+                                out.set(y.to_u64() * g.blocks_x + c.to_u64())
+                            }
+                        }
+                        c += 1
+                    }
+                }
+            }
+            y += 1
+        }
+    }
+
+    fn apply_copies(mut g: Self, copies: [sidetab.region_copy.RegionCopy]) -> bool {
+        if copies.len() == 0 { return true }
+        let width = g.width.to_i64()
+        let height = g.height.to_i64()
+        let ref_view: [u32] = g.reference.view_of()
+        for copy in copies {
+            if copy.w <= 0 || copy.h <= 0 { continue }
+            let row: i64 = 0
+            while row < copy.h {
+                let sy = copy.sy + row
+                if sy >= 0 && sy < height && copy.sx >= 0 && copy.sx + copy.w <= width {
+                    let src = (sy.to_u64() * g.width + copy.sx.to_u64())
+                    let w = copy.w.to_u64()
+                    let _ = std.slice.copy_from(mut g.scratch[src..src + w], ref_view[src..src + w])
+                }
+                row += 1
+            }
+        }
+        let scratch_view: [u32] = g.scratch.view_of()
+        for copy in copies {
+            if copy.w <= 0 || copy.h <= 0 { continue }
+            let row: i64 = 0
+            while row < copy.h {
+                let sy = copy.sy + row
+                let dy = copy.dy + row
+                if sy >= 0 && sy < height && dy >= 0 && dy < height
+                    && copy.sx >= 0 && copy.sx + copy.w <= width
+                    && copy.dx >= 0 && copy.dx + copy.w <= width {
+                    let src = (sy.to_u64() * g.width + copy.sx.to_u64())
+                    let dst = (dy.to_u64() * g.width + copy.dx.to_u64())
+                    let w = copy.w.to_u64()
+                    let _ = std.slice.copy_from(mut g.reference[dst..dst + w], scratch_view[src..src + w])
+                }
+                row += 1
+            }
+        }
+        true
+    }
+
+    fn probe_hashes(
+        mut g: Self,
+        positions: [sidetab.region_copy.ProbePosition],
+        mut hashes: [u64],
+        mut uniforms: [u32]
+    ) -> bool {
+        if positions.len() > 512 || hashes.len() < positions.len() || uniforms.len() < positions.len() {
+            return false
+        }
+        let cur: [u32] = g.current.view_of()
+        for i in 0..positions.len() {
+            let p = positions[i]
+            let x = p.x.to_u64()
+            let y = p.y.to_u64()
+            if x + 64 > g.width || y >= g.height { return false }
+            let base = y * g.width + x
+            let first = cur[base]
+            let h: u64 = 0
+            let uniform = true
+            let k: u64 = 0
+            while k < 64 {
+                let v = cur[base + k]
+                if v != first { uniform = false }
+                h = h.wrapping_mul(HASH_PRIME).wrapping_add(v.to_u64())
+                k += 1
+            }
+            hashes[i] = h
+            uniforms[i] = if uniform { 1u32 } else { 0u32 }
+        }
+        true
+    }
+
+    fn reference_matches(
+        mut g: Self,
+        sorted_hashes: [u64],
+        area: sidetab.region_copy.PixelRect,
+        limit: u64,
+        mut out: Vec<sidetab.region_copy.ProbeMatch>
+    ) {
+        if sorted_hashes.len() == 0 || sorted_hashes.len() > 512 { return }
+        if area.width < 64 || area.height < 1 { return }
+        let width = g.width.to_i64()
+        let height = g.height.to_i64()
+        let x0 = area.x
+        let y0 = area.y
+        let x_count = std.num.min(area.width, width - x0)
+        let y_count = std.num.min(area.height, height - y0)
+        if x0 < 0 || y0 < 0 || x_count < 64 { return }
+        let ref_view: [u32] = g.reference.view_of()
+        let last_x = x_count - 64
+        let row: i64 = 0
+        while row < y_count {
+            let py = y0 + row
+            let row_base = py.to_u64() * g.width
+            let h: u64 = 0
+            let k: u64 = 0
+            let first = x0.to_u64()
+            while k < 64 {
+                h = h.wrapping_mul(HASH_PRIME).wrapping_add(ref_view[row_base + first + k].to_u64())
+                k += 1
+            }
+            let gx: i64 = 0
+            while gx <= last_x {
+                let lo: u64 = 0
+                let hi: u64 = sorted_hashes.len()
+                while lo < hi {
+                    let mid = (lo + hi) >> 1
+                    if sorted_hashes[mid] < h { lo = mid + 1 } else { hi = mid }
+                }
+                if lo < sorted_hashes.len() && sorted_hashes[lo] == h && out.len() < limit {
+                    out.push(sidetab.region_copy.ProbeMatch {
+                        x: (x0 + gx).to_i32()
+                        y: py.to_i32()
+                        probe: lo.to_i32()
+                    })
+                }
+                if gx < last_x {
+                    let drop = ref_view[row_base + (x0 + gx).to_u64()].to_u64()
+                    h = h.wrapping_sub(drop.wrapping_mul(HASH_P63))
+                        .wrapping_mul(HASH_PRIME)
+                        .wrapping_add(ref_view[row_base + (x0 + gx + 64).to_u64()].to_u64())
+                }
+                gx += 1
+            }
+            row += 1
+        }
+    }
+
+    fn now_us(g: Self) -> u64 { g.clock }
+}
+
+priv fn hash(a: u64, b: u64, seed: u64) -> u64 {
+    let value = a.wrapping_mul(0x9E37_79B9_7F4A_7C15u64)
+    value = value ^ b.wrapping_mul(0xC2B2_AE3D_27D4_EB4Fu64)
+    value = value ^ seed
+    value = value ^ (value >> 33)
+    value = value.wrapping_mul(0xFF51_AFD7_ED55_8CCDu64)
+    value = value ^ (value >> 33)
+    value
+}
+
+priv fn page_background(width: u64, height: u64, light: bool) -> Vec<u32> {
+    let base: u32 = if light { 0xFF0E_1216u32 } else { 0xFF0C_0E12u32 }
+    let page: Vec<u32> = Vec.filled(width * height, 0u32)
+    let y: u64 = 0
+    while y < height {
+        let x: u64 = 0
+        while x < width {
+            page[y * width + x] = base | ((x / 8 + y) % 5).to_u32()
+            x += 1
+        }
+        y += 1
+    }
+    page
+}
+
+priv fn text_page(seed: u64, lines: u64) -> Vec<u32> {
+    let page_width = (TEXT_RIGHT - TEXT_LEFT).to_u64()
+    let page_height = lines * 22
+    let page = page_background(page_width, page_height, false)
+    let ink: [u32; 5] = [0xFFE8_E8E8, 0xFF7A_D8FF, 0xFFA6_F28C, 0xFFFF_C766, 0xFFFF_8CA6]
+    let line: u64 = 0
+    while line < lines {
+        let y0 = line * 22
+        let line_color = ink[hash(line, 7, seed) % 5u64]
+        let dy: u64 = 4
+        while dy < 15 {
+            let y = y0 + dy
+            if y < page_height {
+                let cell: u64 = 0
+                while cell < page_width / 8 {
+                    if hash(line, cell, seed) % 17 >= 4 {
+                        let dx: u64 = 0
+                        while dx < 8 {
+                            if hash(line * 64 + dy, cell * 8 + dx, seed) % 100 < 14 {
+                                page[y * page_width + cell * 8 + dx] = line_color
+                            }
+                            dx += 1
+                        }
+                    }
+                    cell += 1
+                }
+            }
+            dy += 1
+        }
+        let gd: u64 = 0
+        while gd < 9 {
+            let gx: u64 = 0
+            while gx < 3 {
+                if hash(line, gd * 8 + gx + 1, seed) % 3 != 0 {
+                    page[(y0 + gd) * page_width + 2 + gx] = 0xFF3A_4654
+                }
+                gx += 1
+            }
+            gd += 1
+        }
+        line += 1
+    }
+    page
+}
+
+priv fn text_page_widths() -> Vec<u32> {
+    text_page(0x9E37_79B9_7F4A_7C15u64, 120)
+}
+
+priv fn horizontal_page() -> Vec<u32> {
+    let page_width = (TEXT_RIGHT - TEXT_LEFT).to_u64() + 52 * 8
+    let page_height = HEIGHT
+    let page = page_background(page_width, page_height, true)
+    let ink: [u32; 4] = [0xFFE6_E6E6, 0xFF9A_D8FF, 0xFFB4_F09A, 0xFFFF_D080]
+    let line: u64 = 0
+    while line < page_height / 22 {
+        let y0 = line * 22
+        let line_color = ink[hash(line, 11, 0xC0FFEEu64) % 4u64]
+        let dy: u64 = 4
+        while dy < 16 {
+            let y = y0 + dy
+            if y < page_height {
+                let cell: u64 = 0
+                while cell < page_width / 8 {
+                    if hash(line, cell, 0xC0FFEEu64) % 19 >= 4 {
+                        let dx: u64 = 0
+                        while dx < 8 {
+                            if hash(line * 64 + dy, cell * 8 + dx, 0xC0FFEEu64) % 100 < 14 {
+                                page[y * page_width + cell * 8 + dx] = line_color
+                            }
+                            dx += 1
+                        }
+                    }
+                    cell += 1
+                }
+            }
+            dy += 1
+        }
+        line += 1
+    }
+    page
+}
+
+priv fn backdrop_pixels() -> Vec<u32> {
+    let pixels: Vec<u32> = Vec.filled(WIDTH * HEIGHT, 0xFF14_161Au32)
+    let y: u64 = 0
+    while y < HEIGHT {
+        let x: u64 = 0
+        while x < WIDTH {
+            let value: u32 = if ((x / 40) & 1) == ((y / 40) & 1) { 0xFF17_1A1F } else { 0xFF1B_1F25 }
+            if x % 40 == 0 || y % 40 == 0 { value = 0xFF2C_333D }
+            pixels[y * WIDTH + x] = value
+            x += 1
+        }
+        y += 1
+    }
+    pixels
+}
+
+priv fn window_pixels() -> Vec<u32> {
+    let w: u64 = 900
+    let h: u64 = 600
+    let pixels: Vec<u32> = Vec.filled(w * h, 0xFF23_2A33u32)
+    let state: u64 = 0xABCD_EF01_2345_6789u64
+    let row: u64 = 0
+    while row < h {
+        let column: u64 = 0
+        while column < w {
+            state = state ^ (state << 13)
+            state = state ^ (state >> 7)
+            state = state ^ (state << 17)
+            let bits = state
+            let value = pixels[row * w + column]
+            if column % 37 < 2 || row % 29 < 2 { value = 0xFF3A_4654 }
+            if bits % 97 == 0 { value = 0xFF9E_C6FF }
+            pixels[row * w + column] = value
+            column += 1
+        }
+        row += 1
+    }
+    pixels
+}
+
+pub struct Harness {
+    pub gpu: CpuGpu,
+    pub planner: sidetab.region_planner.Planner,
+    detect_state: sidetab.region_copy_detect.DetectState,
+    pub tablet: Vec<u8>,
+    copy_canvas: sidetab.region_copy.CopyCanvas,
+    pub last_shift: Option<sidetab.region_copy_detect.Previous>,
+    backdrop: Vec<u32>,
+    window_content: Vec<u32>,
+    split: sidetab.region_planner.Split,
+    decision: sidetab.region_planner.Decision,
+    rect_scratch: sidetab.region_copy.RectScratch,
+    rect_groups: sidetab.region_copy_detect.RectGroups,
+    empty: sidetab.block_mask.BlockMask,
+    scratch_segments: sidetab.region_copy.SegmentMask,
+    raw: Vec<u8>,
+    packed: Vec<sidetab.region_copy.PixelRect>,
+    sent_rects: Vec<sidetab.region_copy.PixelRect>,
+}
+
+pub fn Harness.new() -> Harness {
+    let gpu = CpuGpu.new(WIDTH, HEIGHT)
+    let config = sidetab.region_planner.RegionPlannerConfig {
+        hot_min: 5
+        settle_us: 100_000
+        budget_bytes: 262_144
+    }
+    let planner = sidetab.region_planner.Planner.new(
+        gpu.blocks_x.to_i64(), gpu.blocks_y.to_i64(), config
+    )
+    let detect_state = sidetab.region_copy_detect.DetectState.new(
+        gpu.blocks_x, gpu.blocks_y, WIDTH, HEIGHT
+    )
+    let tablet: Vec<u8> = Vec.filled(WIDTH * HEIGHT * 3, 0u8)
+    let split = sidetab.region_planner.Split.new(gpu.blocks_x, gpu.blocks_y, WIDTH.to_u32(), HEIGHT.to_u32())
+    let decision = sidetab.region_planner.Decision.new(gpu.blocks_x, gpu.blocks_y, WIDTH.to_u32(), HEIGHT.to_u32())
+    let empty = sidetab.block_mask.BlockMask.new(
+        gpu.blocks_x, gpu.blocks_y, WIDTH.to_u32(), HEIGHT.to_u32()
+    )
+    let scratch_segments = sidetab.region_copy.SegmentMask.new(
+        gpu.blocks_x.to_i64(), HEIGHT.to_i64(), .Some(WIDTH.to_i64())
+    )
+    let packed: Vec<sidetab.region_copy.PixelRect> = []
+    let sent_rects: Vec<sidetab.region_copy.PixelRect> = []
+    Harness {
+        gpu
+        planner
+        detect_state
+        tablet
+        copy_canvas: sidetab.region_copy.CopyCanvas.new()
+        last_shift: .None
+        backdrop: backdrop_pixels()
+        window_content: window_pixels()
+        split
+        decision
+        rect_scratch: sidetab.region_copy.RectScratch.new()
+        rect_groups: sidetab.region_copy_detect.RectGroups.new()
+        empty
+        scratch_segments
+        raw: []
+        packed
+        sent_rects
+    }
+}
+
+pub fn Harness.fill_backdrop(mut h: Harness) {
+    // RegionCopyCheck copies from the start of `backdrop` on every row, so all rows use row 0.
+    let src: [u32] = h.backdrop.view_of()[0..WIDTH]
+    let cur: [u32] = h.gpu.current.view_of_mut()
+    let y: u64 = 0
+    while y < HEIGHT {
+        let row = y * WIDTH
+        let _ = std.slice.copy_from(mut cur[row..row + WIDTH], src)
+        y += 1
+    }
+}
+
+pub fn Harness.draw_thumb(mut h: Harness, top: i64) {
+    let y = std.num.max(0i64, top)
+    let y_end = std.num.min(HEIGHT.to_i64(), top + 240)
+    let cur: [u32] = h.gpu.current.view_of_mut()
+    while y < y_end {
+        let row = y.to_u64() * WIDTH
+        let x: u64 = 2220
+        while x < 2232 {
+            cur[row + x] = 0xFFC8_C8C8
+            x += 1
+        }
+        y += 1
+    }
+}
+
+pub fn Harness.render_page(mut h: Harness, page: [u32], offset: i64, thumb_top: i64) {
+    h.fill_backdrop()
+    let page_width = (TEXT_RIGHT - TEXT_LEFT).to_u64()
+    let rows = page.len() / page_width
+    let cur: [u32] = h.gpu.current.view_of_mut()
+    let y: u64 = 0
+    while y < HEIGHT {
+        let source_row = y.to_i64() + offset
+        if source_row >= 0 && source_row.to_u64() + 1 <= rows {
+            let dest = y * WIDTH + TEXT_LEFT.to_u64()
+            let src = source_row.to_u64() * page_width
+            let _ = std.slice.copy_from(mut cur[dest..dest + page_width], page[src..src + page_width])
+        }
+        y += 1
+    }
+    h.draw_thumb(thumb_top)
+}
+
+pub fn Harness.render_horizontal(mut h: Harness, page: [u32], offset: i64, thumb_top: i64) {
+    h.fill_backdrop()
+    let visible = (TEXT_RIGHT - TEXT_LEFT).to_u64()
+    let page_width = visible + 52 * 8
+    let cur: [u32] = h.gpu.current.view_of_mut()
+    let y: u64 = 0
+    while y < HEIGHT {
+        let dest = y * WIDTH + TEXT_LEFT.to_u64()
+        let src = y * page_width + offset.to_u64()
+        let _ = std.slice.copy_from(mut cur[dest..dest + visible], page[src..src + visible])
+        y += 1
+    }
+    h.draw_thumb(thumb_top)
+}
+
+pub fn Harness.render_window(mut h: Harness, x: i64, y: i64) {
+    h.fill_backdrop()
+    let cur: [u32] = h.gpu.current.view_of_mut()
+    let row: u64 = 0
+    while row < 600 {
+        let dest = ((y.to_u64() + row) * WIDTH + x.to_u64())
+        let src = row * 900
+        let _ = std.slice.copy_from(mut cur[dest..dest + 900], h.window_content[src..src + 900])
+        row += 1
+    }
+}
+
+pub fn Harness.render_region(mut h: Harness, page: [u32], x: i64, y: i64) {
+    let page_width = (TEXT_RIGHT - TEXT_LEFT).to_u64()
+    let cur: [u32] = h.gpu.current.view_of_mut()
+    let row: u64 = 0
+    while row < 600 {
+        let dest = ((y.to_u64() + row) * WIDTH + x.to_u64())
+        let src = row * page_width
+        let _ = std.slice.copy_from(mut cur[dest..dest + 900], page[src..src + 900])
+        row += 1
+    }
+}
+
+pub fn Harness.start_page(mut h: Harness, page: [u32], offset: i64) {
+    h.render_page(page, offset, 120)
+    h.start_surface()
+}
+
+pub fn Harness.start_surface(mut h: Harness) {
+    h.gpu.reference_invalid = true
+    h.scratch_segments.reset_shape(
+        h.gpu.blocks_x.to_i64(), HEIGHT.to_i64(), .Some(WIDTH.to_i64())
+    )
+    h.gpu.changed_segments(mut h.scratch_segments)
+    let all = h.scratch_segments.blocks(h.gpu.blocks_y)
+    let rects: Vec<sidetab.region_copy.PixelRect> = []
+    let row: u64 = 0
+    while row < h.gpu.blocks_y {
+        let y = row * 64
+        let height = if y + 64 < HEIGHT { 64u64 } else { HEIGHT - y }
+        rects.push(sidetab.region_copy.PixelRect.new(0, y.to_i64(), WIDTH.to_i64(), height.to_i64()))
+        row += 1
+    }
+    let empty_rects: Vec<sidetab.region_copy.PixelRect> = []
+    h.gpu.pack_and_commit(rects.view_of(), empty_rects.view_of(), mut h.raw)
+    let mut_offset: u64 = 0
+    for rect in rects {
+        let length = rect.pixel_bytes().to_u64()
+        sidetab.region_copy.upload(
+            h.raw[mut_offset..mut_offset + length], rect, mut h.tablet, WIDTH, HEIGHT
+        )
+        mut_offset += length
+    }
+    h.planner.commit(all, h.empty)
+    h.last_shift = .None
+}
+
+pub fn Harness.upload_raw(mut h: Harness, offset: u64, rects: [sidetab.region_copy.PixelRect]) {
+    let at = offset
+    for rect in rects {
+        let length = rect.pixel_bytes().to_u64()
+        sidetab.region_copy.upload(
+            h.raw[at..at + length], rect, mut h.tablet, WIDTH, HEIGHT
+        )
+        at += length
+    }
+}
+
+pub fn Harness.verify(mut h: Harness) {
+    let mismatched: u64 = 0
+    let cur: [u32] = h.gpu.current.view_of()
+    let tablet: [u8] = h.tablet.view_of()
+    let y: u64 = 0
+    while y < HEIGHT {
+        let block_row = y / 64
+        let row = y * WIDTH
+        let column: u64 = 0
+        while column < h.gpu.blocks_x {
+            if !h.planner.is_video_owned((block_row * h.gpu.blocks_x + column).to_i64()) {
+                let start = column * 64
+                let end = if start + 64 < WIDTH { start + 64 } else { WIDTH }
+                let x = start
+                while x < end {
+                    let v = cur[row + x]
+                    let index = (row + x) * 3
+                    if tablet[index] != ((v >> 16) & 0xFF).to_u8()
+                        || tablet[index + 1] != ((v >> 8) & 0xFF).to_u8()
+                        || tablet[index + 2] != (v & 0xFF).to_u8() {
+                        mismatched += 1
+                    }
+                    x += 1
+                }
+            }
+            column += 1
+        }
+        y += 1
+    }
+    assert mismatched == 0
+}
+
+pub fn Harness.process(mut h: Harness, now_us: i64) -> Stats {
+    h.scratch_segments.reset_shape(
+        h.gpu.blocks_x.to_i64(), HEIGHT.to_i64(), .Some(WIDTH.to_i64())
+    )
+    h.gpu.changed_segments(mut h.scratch_segments)
+    let residual = h.scratch_segments.clone()
+    let changed = residual.blocks(h.gpu.blocks_y)
+    let mut_copies: Vec<sidetab.region_copy.RegionCopy> = []
+    let residual_mask = residual
+    let changed_mask = changed
+    if changed_mask.count() >= sidetab.region_copy_detect.MIN_BLOCKS {
+        let previous = h.last_shift
+        sidetab.region_copy_detect.detect(
+            mut h.detect_state, residual_mask, h.planner, WIDTH, HEIGHT, previous, mut h.gpu
+        )
+        assert !h.detect_state.apply_failed
+        mut_copies = h.detect_state.copies.clone()
+        residual_mask = h.detect_state.segments.clone()
+        changed_mask = h.detect_state.changed.clone()
+        h.last_shift = if h.detect_state.has_shift {
+            .Some(sidetab.region_copy_detect.Previous.new(
+                h.detect_state.shift_dx, h.detect_state.shift_dy, h.detect_state.ratio
+            ))
+        } else {
+            .None
+        }
+    }
+    let copies = mut_copies
+    let residual = residual_mask
+    let changed = changed_mask
+    h.planner.observe(changed, now_us, mut h.split)
+    h.copy_canvas.apply(copies.view_of(), mut h.tablet.view_of_mut(), WIDTH, HEIGHT)
+    h.sent_rects.clear()
+    let sent_bytes: u64 = 0
+    if !changed.is_empty() {
+        sidetab.region_copy_detect.rects_into(
+            .Some(residual), h.split, WIDTH.to_i64(), HEIGHT.to_i64(),
+            mut h.rect_scratch, mut h.rect_groups
+        )
+        h.packed.clear()
+        for rect in h.rect_groups.hot { h.packed.push(rect) }
+        for rect in h.rect_groups.cold { h.packed.push(rect) }
+        let hot_raw: u64 = {
+            let total: u64 = 0
+            for rect in h.rect_groups.hot { total += rect.pixel_bytes().to_u64() }
+            total
+        }
+        h.gpu.pack_and_commit(
+            h.packed.view_of(), h.rect_groups.sticky.view_of(), mut h.raw
+        )
+        let hot_bytes: i64 = if h.rect_groups.hot.is_empty() { 0 } else { 1 }
+        let cold_bytes: i64 = if h.rect_groups.cold.is_empty() { 0 } else { 1 }
+        h.planner.decide(
+            h.split.sticky, h.split.hot_new, hot_bytes,
+            h.split.cold, cold_bytes, mut h.decision
+        )
+        assert h.decision.video.count() == h.split.sticky.count()
+        let include_hot = false
+        if !h.rect_groups.hot.is_empty() && !h.decision.lossless.is_empty() {
+            let first_hot: i64 = -1
+            let bits = h.split.hot_new.cols * h.split.hot_new.rows
+            let wi: u64 = 0
+            while wi < h.split.hot_new.words.len() && first_hot < 0 {
+                let word = h.split.hot_new.words[wi]
+                let base = wi << 6
+                let rest = word
+                while rest != 0 {
+                    let idx = base + std.u64.trailing_zeros(rest)
+                    if idx < bits {
+                        first_hot = idx.to_i64()
+                        break
+                    }
+                    rest = rest & (rest - 1)
+                }
+                wi += 1
+            }
+            include_hot = first_hot >= 0 && h.decision.lossless.contains(first_hot.to_u64())
+        }
+        if !h.decision.lossless.is_empty() {
+            if include_hot {
+                for rect in h.rect_groups.hot { h.sent_rects.push(rect) }
+                h.upload_raw(0, h.rect_groups.hot.view_of())
+                sent_bytes += hot_raw
+            }
+            if !h.rect_groups.cold.is_empty() {
+                for rect in h.rect_groups.cold { h.sent_rects.push(rect) }
+                h.upload_raw(hot_raw, h.rect_groups.cold.view_of())
+                for rect in h.rect_groups.cold { sent_bytes += rect.pixel_bytes().to_u64() }
+            }
+        }
+        h.planner.commit(h.decision.lossless, h.split.sticky)
+    } else {
+        h.planner.commit(h.empty, h.empty)
+    }
+    h.verify()
+    Stats {
+        copies: copies.len()
+        copy_rects: copies
+        rects: h.sent_rects.len()
+        sent_bytes
+        verifies: h.detect_state.verifies
+        has_shift: h.detect_state.has_shift
+        shift_dx: h.detect_state.shift_dx
+        shift_dy: h.detect_state.shift_dy
+    }
+}
+
+priv fn has_copy_with_shift(frames: [Stats], dx: i64, dy: i64) -> bool {
+    for frame in frames {
+        if frame.copies > 0 && frame.has_shift && frame.shift_dx == dx && frame.shift_dy == dy {
+            return true
+        }
+    }
+    false
+}
+
+test "copy check case 1 vertical scroll" {
+    let page = text_page_widths()
+    let harness = Harness.new()
+    harness.start_page(page.view_of(), 0)
+    let frames: Vec<Stats> = []
+    let index: i64 = 1
+    while index <= 8 {
+        harness.render_page(
+            page.view_of(), index * SCROLL_STEP, 120 + index * 23
+        )
+        frames.push(harness.process(index * 16_667))
+        index += 1
+    }
+    let copied: u64 = 0
+    for frame in frames { if frame.copies > 0 { copied += 1 } }
+    assert copied == frames.len()
+}
+
+test "copy check case 2 horizontal scroll" {
+    let page = horizontal_page()
+    let harness = Harness.new()
+    harness.render_horizontal(page.view_of(), 0, 120)
+    harness.start_surface()
+    let frames: Vec<Stats> = []
+    let index: i64 = 1
+    while index <= 6 {
+        harness.render_horizontal(page.view_of(), index * 52, 120 + index * 17)
+        frames.push(harness.process(index * 16_667))
+        index += 1
+    }
+    assert has_copy_with_shift(frames.view_of(), -52, 0)
+}
+
+test "copy check case 3 window move" {
+    let harness = Harness.new()
+    harness.render_window(600, 500)
+    harness.start_surface()
+    let frames: Vec<Stats> = []
+    let step: i64 = 1
+    while step <= 4 {
+        harness.render_window(600 - 23 * step, 500 + 11 * step)
+        frames.push(harness.process(step * 16_667))
+        step += 1
+    }
+    assert has_copy_with_shift(frames.view_of(), -23, 11)
+}
+
+test "copy check case 4 repeated scroll" {
+    let page = text_page_widths()
+    let harness = Harness.new()
+    harness.start_page(page.view_of(), 0)
+    let frames: Vec<Stats> = []
+    let index: i64 = 1
+    while index <= 10 {
+        harness.render_page(page.view_of(), index * SCROLL_STEP, 120 + index * 23)
+        frames.push(harness.process(index * 16_667))
+        index += 1
+    }
+    let copied: u64 = 0
+    let probes: u64 = 0
+    let i: u64 = 0
+    while i < frames.len() {
+        if frames[i].copies > 0 { copied += 1 }
+        if i >= 1 && frames[i].verifies == 1 { probes += 1 }
+        i += 1
+    }
+    assert copied >= 8
+    assert probes >= 8
+}
+
+test "copy check case 5 no shift" {
+    let page = text_page_widths()
+    let harness = Harness.new()
+    harness.start_page(page.view_of(), 0)
+    let fresh = text_page(0x5DEECE66Du64, 40)
+    harness.render_region(fresh.view_of(), 700, 400)
+    let stats = harness.process(16_667)
+    assert stats.copies == 0
+    assert stats.sent_bytes > 0
+}
+
+test "copy check case 6 video owned source" {
+    let page = text_page_widths()
+    let harness = Harness.new()
+    harness.start_page(page.view_of(), 0)
+    let video = sidetab.block_mask.BlockMask.new(
+        harness.gpu.blocks_x, harness.gpu.blocks_y, WIDTH.to_u32(), HEIGHT.to_u32()
+    )
+    let column: u64 = 0
+    while column < harness.gpu.blocks_x {
+        video.set(2 * harness.gpu.blocks_x + column)
+        column += 1
+    }
+    harness.planner.commit(harness.empty, video)
+    let frames: Vec<Stats> = []
+    let index: i64 = 1
+    while index <= 5 {
+        harness.render_page(page.view_of(), index * SCROLL_STEP, 120 + index * 23)
+        frames.push(harness.process(index * 16_667))
+        index += 1
+    }
+    let copied: u64 = 0
+    let video_top: i64 = 2 * 64
+    let video_bottom: i64 = video_top + 64
+    for frame in frames {
+        if frame.copies > 0 { copied += 1 }
+        for copy in frame.copy_rects {
+            let dest_ok = copy.dy + copy.h <= video_top || copy.dy >= video_bottom
+            let src_ok = copy.sy + copy.h <= video_top || copy.sy >= video_bottom
+            assert dest_ok && src_ok
+        }
+    }
+    assert copied == frames.len()
+}
+
+test "changed area and region ownership" {
+    let mask = sidetab.block_mask.BlockMask.new(4, 4, 256u32, 256u32)
+    assert sidetab.region_copy_detect.changed_area(mask, 256, 256) ==
+        sidetab.region_copy.PixelRect.new(0, 0, 0, 0)
+    mask.set(5)
+    mask.set(10)
+    assert sidetab.region_copy_detect.changed_area(mask, 256, 256) ==
+        sidetab.region_copy.PixelRect.new(64, 64, 128, 128)
+    // Clip the last column to a canvas width that is not a multiple of 64.
+    let narrow = sidetab.block_mask.BlockMask.new(3, 2, 136u32, 128u32)
+    narrow.set(2)
+    assert sidetab.region_copy_detect.changed_area(narrow, 136, 128) ==
+        sidetab.region_copy.PixelRect.new(128, 0, 8, 64)
+
+    let config = sidetab.region_planner.RegionPlannerConfig {}
+    let planner = sidetab.region_planner.Planner.new(2, 2, config)
+    let empty = sidetab.block_mask.BlockMask.new(2, 2, 128u32, 128u32)
+    let video = sidetab.block_mask.BlockMask.new(2, 2, 128u32, 128u32)
+    video.set(0)
+    planner.commit(empty, video)
+    let matched = sidetab.region_copy.SegmentMask.new(2, 128, .Some(128))
+    matched.set(0)   // y 0, column 0: destination block 0 is video-owned
+    matched.set(2)   // y 1, column 0: destination block 0 is video-owned
+    matched.set(3)   // y 1, column 1: region-owned with shift (0, 0)
+    let kept = sidetab.region_copy_detect.region_owned(matched, 0, 0, planner, 128, 128)
+    assert kept.count() == 1
+    assert kept.contains(3)
+    // A shift whose source column touches block 0 drops segment 3 too.
+    let shifted = sidetab.region_copy_detect.region_owned(matched, 1, 0, planner, 128, 128)
+    assert shifted.count() == 0
+}

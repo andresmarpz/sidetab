@@ -9,7 +9,8 @@ Package {
     ffi: Ffi {
         symbols: ["st_*"]
         macos: Link {
-            c_sources: ["native/queue.c"]
+            c_sources: ["native/queue.c", "native/mac/frame.m", "native/mac/display.m", "native/mac/capture.m", "native/mac/encoder.m", "native/mac/regions.m"]
+            frameworks: ["Foundation", "CoreFoundation", "CoreGraphics", "CoreMedia", "CoreVideo", "IOSurface", "Metal", "ScreenCaptureKit", "VideoToolbox"]
             c_flags: ["-Wall", "-Wextra", "-fobjc-arc"]
         }
         windows: Link {

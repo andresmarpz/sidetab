@@ -173,6 +173,8 @@ void st_encoder_free(StHandle encoder);  // waits for its queue; no event follow
 // ---- Lossless regions on the GPU ---------------------------------------------------------
 // 0 from st_regions_new means "not on this machine": the session then streams video.
 // Segment bits: bit (y * blocks_x + block_x) is one 64 px wide, 1 px high strip.
+// The reference starts black and st_regions_changed only compares. When the tablet's canvas may
+// differ from the reference (new session, lost frame), the session must treat all as changed.
 
 typedef struct StPoint {
     uint32_t x, y;

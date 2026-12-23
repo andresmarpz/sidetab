@@ -258,11 +258,11 @@ pub fn emit_link_line(mut s: Session, now_us: i64) {
     }
     let sample_mbps: str = match sample_bps {
         .Some(value) => std.text.fmt_f64_fixed_ties_even(value * 8.0 / 1_000_000.0, 2u64),
-        .None => "null".clone(),
+        .None => "null",
     }
     let min_rtt_text: str = match min_rtt {
         .Some(value) => std.text.fmt_f64_fixed_ties_even(value, 1u64),
-        .None => "null".clone(),
+        .None => "null",
     }
     let goodput_mbps: f64 = goodput_bps * 8.0 / 1_000_000.0
     let cap_mbps: f64 = cap_bps * 8.0 / 1_000_000.0
@@ -282,7 +282,7 @@ pub fn start_timer(mut s: Session) needs { Os } {
     s.deadlines.tick_us = now_us_i64() + 1_000_000i64
 }
 
-pub fn tick(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Env, std.sys.Clock } {
+pub fn tick(mut s: Session) needs { Os, std.sys.Env } {
     if s.stopped { return }
     poll_display_mode(mut s)
     if is_tiled(s) {
@@ -353,7 +353,7 @@ pub fn emit_telemetry_hello(s: Session) needs { Os } {
     }
     let budgets: str = match s.video.policy {
         .Some(policy) => ",${policy_budgets_json(policy)}",
-        .None => "".clone(),
+        .None => "",
     }
     let adaptive: bool = s.regions.rate_governor is .Some(_)
     let present: str = if front_presented(s) { "front" } else { "queue" }

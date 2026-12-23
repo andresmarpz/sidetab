@@ -197,6 +197,7 @@ pub struct StillItem {
     pub encode_us: u64,
 }
 
+@derive(Copy)
 pub struct VideoBytesSample {
     pub us: i64,
     pub bytes: i64,
@@ -209,6 +210,7 @@ pub struct RegionGroup {
     pub comp_bytes: i64,
 }
 
+@derive(Copy)
 pub struct RegionDetectInfo {
     pub copies: i64,
     pub copy_pixels: i64,
@@ -896,7 +898,7 @@ pub fn handle_mail(mut s: Session, item: SessionMail) needs { Os, std.tasks.Task
     }
 }
 
-fn fire_deadlines(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
+fn fire_deadlines(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Env } {
     let now = now_us_i64()
     if s.deadlines.deferred_region_us != 0i64 && now >= s.deadlines.deferred_region_us {
         s.deadlines.deferred_region_us = 0i64

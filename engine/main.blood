@@ -576,6 +576,27 @@ priv fn rt_front_app(handle: u64, mut engine: Engine, now_us: i64) needs { Os } 
     engine.handle_front_app(name, bundle, now_us)
 }
 
+/// Starts VideoToolbox before the first session asks for an encoder, so session setup does not
+/// wait for the platform encoder service; the warm encoder is released immediately.
+priv fn warm_encoder_service(queue: u64, software_encoder: bool) needs { Os } {
+    if std.os.windows() { return }
+    let config = EncoderConfig {
+        id: 0u32
+        width: 64u32
+        height: 64u32
+        fps: 30u32
+        crop: PixelRect { x: 0u32, y: 0u32, width: 0u32, height: 0u32 }
+        bitrate: 1_000_000u32
+        high_bitrate: 4_000_000u32
+        max_qp: 0u32
+        software: if software_encoder { 1u32 } else { 0u32 }
+    }
+    let handle: u64 = Os.encoder_new(queue, config)
+    if handle != 0u64 {
+        Os.encoder_free(handle)
+    }
+}
+
 priv fn rt_input_action(action: InputAction) needs { Os } {
     match action {
         .Mouse { action: mouse_action, x, y } => {
@@ -689,6 +710,7 @@ priv fn engine_entry(
                         .ClientCompleteHandshake { client, host_hello, keys, host_confirm } => {
                             match rt_link_index(links, client) {
                                 .Some(i) => {
+                                    warm_encoder_service(mailbox.queue, options.software_encoder)
                                     ClientLink.complete_handshake(
                                         links.view_linear()[i].link,
                                         std.bytes.Bytes.from_vec(host_hello),

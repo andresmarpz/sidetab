@@ -385,3 +385,19 @@ A/B/D: `research/results/stage1a-device.md`.
 | `video` | 64.4/72.2 | **39.2/47.4** |
 | `fullvideo` | 65.9/73.5 | **36.8/53.4** (87.7/107.2 before the cap) |
 | `youtube` | 67.5/83.7 | **38.1/54.9** |
+
+### Motion policy: Swift to Blood (2026-12-22)
+
+`--bench-policy 300` on a MacBook Pro M5: 300 generated sessions, 962,627 frames, median of 15 passes.
+A frame is every policy call one capture makes. Both builds return the same digest, also over
+3,000 sessions (9,627,287 frames), so every decision and prediction is unchanged.
+
+| Build | ns/frame |
+|---|---|
+| Swift, cost tables in dictionaries (before) | 254 |
+| Swift, cost tables in flat arrays (control, not kept) | 67–69 |
+| Blood, flat arrays (now) | 67–70 |
+
+- The gain comes from the flat tables, not from the language.
+- It does not show in glass latency: 0.2 µs of an 8.3 ms frame.
+- The engine grew from 2,457,440 to 2,473,616 bytes. A clean engine build stays at 41 s.

@@ -187,6 +187,54 @@ priv fn identity_from_parts(private_key: [u8; 32], public_key: [u8; 65]) -> Iden
 
 /// Loads `identity.key`, or creates one when the file is absent. A damaged existing key fails and
 /// is left untouched.
+priv fn identity_public_cache_path(data_dir: str) -> str {
+    std.path.join(data_dir, "identity.pub")
+}
+
+priv fn read_identity_public_cache(data_dir: str, scalar: [u8; 32]) -> Option<[u8; 65]> needs { std.sys.Fs } {
+    let path = identity_public_cache_path(data_dir)
+    let present: Result<bool, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.exists(path)?)
+    } catch {
+        e => .Err(e)
+    }
+    let exists = match present {
+        .Ok(value) => value,
+        .Err(_) => false,
+    }
+    if !exists { return .None }
+    let data: Result<Vec<u8>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read(path)?)
+    } catch {
+        e => .Err(e)
+    }
+    let bytes = match data {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    }
+    if bytes.len() != 97u64 || bytes[0] != 4u8 { return .None }
+    let digest: [u8; 32] = std.crypto.sha256(scalar)
+    for i in 0..32u64 {
+        if bytes[65u64 + i] != digest[i] { return .None }
+    }
+    let public_key: [u8; 65] = [0; 65]
+    for i in 0..65u64 { public_key[i] = bytes[i] }
+    .Some(public_key)
+}
+
+priv fn write_identity_public_cache(data_dir: str, scalar: [u8; 32], public_key: [u8; 65]) needs { std.sys.Fs, std.os.Libc } {
+    let bytes: Vec<u8> = Vec.with_capacity(97u64)
+    for i in 0..65u64 { bytes.push(public_key[i]) }
+    let digest: [u8; 32] = std.crypto.sha256(scalar)
+    for i in 0..32u64 { bytes.push(digest[i]) }
+    let path = identity_public_cache_path(data_dir)
+    try {
+        write_private(path, bytes.view_of())?
+    } catch {
+        error => {}
+    }
+}
+
 pub fn load_or_create_identity(data_dir: str) -> Identity needs { std.sys.Fs, std.os.Libc, Os } fails { StoreError } {
     ensure_directory(data_dir)?
     let path: str = std.path.join(data_dir, "identity.key")
@@ -206,7 +254,14 @@ pub fn load_or_create_identity(data_dir: str) -> Identity needs { std.sys.Fs, st
             let .Some(scalar) = sidetab.trust_store.parse_identity_scalar(bytes.view_of()) else {
                 fail StoreError.InvalidIdentity
             }
-            let identity: Identity = identity_from_scalar(scalar)?
+            let identity: Identity = match read_identity_public_cache(data_dir, scalar) {
+                .Some(public_key) => identity_from_parts(scalar, public_key)?,
+                .None => {
+                    let loaded = identity_from_scalar(scalar)?
+                    write_identity_public_cache(data_dir, scalar, loaded.public_key)
+                    loaded
+                },
+            }
             chmod_path(path, 0o600)
             identity
         }
@@ -221,6 +276,7 @@ pub fn load_or_create_identity(data_dir: str) -> Identity needs { std.sys.Fs, st
             }
             let identity: Identity = identity_from_parts(private_key, public_key)?
             write_private(path, private_key)?
+            write_identity_public_cache(data_dir, private_key, identity.public_key)
             identity
         }
     }

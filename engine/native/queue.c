@@ -167,7 +167,27 @@ void st_queue_wake(StHandle handle) {
 }
 
 #ifdef _WIN32
+static void queue_spin_wait(Queue *queue, int64_t timeout_us) {
+    LARGE_INTEGER frequency;
+    LARGE_INTEGER start;
+    LARGE_INTEGER now;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&start);
+    for (;;) {
+        if (WaitForSingleObject(queue->posted, 0) == WAIT_OBJECT_0) return;
+        QueryPerformanceCounter(&now);
+        if (frequency.QuadPart <= 0) return;
+        double elapsed_us =
+            (double)(now.QuadPart - start.QuadPart) * 1000000.0 / (double)frequency.QuadPart;
+        if (elapsed_us >= (double)timeout_us) return;
+    }
+}
+
 static void queue_wait_timeout(Queue *queue, int64_t timeout_us) {
+    if (timeout_us <= 1500) {
+        queue_spin_wait(queue, timeout_us);
+        return;
+    }
     if (queue->timer) {
         const int64_t max_wait_us = 365LL * 24 * 3600 * 1000000LL;
         if (timeout_us > max_wait_us) timeout_us = max_wait_us;

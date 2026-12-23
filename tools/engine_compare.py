@@ -383,7 +383,7 @@ def run_one(engine_path, engine_name, scenario, round_number, seconds, port, ext
             engine_proc.close_files()
         if template_out and os.path.isdir(engine_data_dir):
             os.makedirs(template_out, exist_ok=True)
-            for name in ("host.json", "identity.key"):
+            for name in ("host.json", "identity.key", "identity.pub"):
                 source = os.path.join(engine_data_dir, name)
                 if os.path.isfile(source):
                     shutil.copy2(source, os.path.join(template_out, name))

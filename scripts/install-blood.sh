@@ -9,15 +9,15 @@ target="$HOME/.blood/toolchains/v$version"
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64)
     platform="macos-arm64"
-    sha256="7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128"
+    sha256="37dc883a2d77a5331526331da3afc10ed796ebaae739c5d676e05614f3cd4d92"
     ;;
   Linux-x86_64|Linux-amd64)
     platform="linux-x86_64"
-    sha256="1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8"
+    sha256="84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7"
     ;;
   Linux-aarch64|Linux-arm64)
     platform="linux-arm64"
-    sha256="248d179c4d42c238a05ab8508b5de2c9ee32782290532274e8056393e46d1e90"
+    sha256="0a743a752bc9577bb88f3b4a73ca159025f5397d893754c868adaec1799b280c"
     ;;
   *)
     echo "error: Blood $version has no release for $(uname -s) $(uname -m)" >&2

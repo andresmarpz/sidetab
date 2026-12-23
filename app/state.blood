@@ -570,7 +570,8 @@ pub fn State.commit_rename(mut s: State) {
     }
     let _ = name
     if s.identity is Option.Some(id) {
-        id.name = name.clone()
+        let updated = Identity { id: id.id.clone(), name: name.clone() }
+        s.identity = Option.Some(updated)
     }
 }
 

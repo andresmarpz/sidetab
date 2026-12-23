@@ -209,6 +209,77 @@ fn scene_state(name: str, now_ns: u64) -> State {
     s
 }
 
+
+/// Applies one UI message to the state; true when the message was consumed.
+pub fn apply_msg(mut s: State, move msg: UiMsg, now_ns: u64) -> bool {
+    let _ = now_ns
+    match move msg {
+        UiMsg.OpenSettings => { s.page = Page.Settings; true },
+        UiMsg.CloseSettings => { s.page = Page.Home; true },
+        UiMsg.Disconnect => { s.disconnect(); true },
+        UiMsg.ShowQr => {
+            if s.pair_qr is PairQrState.Idle { s.request_pair_qr() }
+            true
+        },
+        UiMsg.CloseQr => { s.close_pair_qr(); true },
+        UiMsg.PairAccept => { s.answer_pair(true); true },
+        UiMsg.PairReject => { s.answer_pair(false); true },
+        UiMsg.SetScale(index) => { s.set_scale(index); true },
+        UiMsg.SetFps(index) => { s.set_fps(index); true },
+        UiMsg.SetBitrate(index) => { s.set_bitrate(index); true },
+        UiMsg.ToggleMenuBar => false,
+        UiMsg.ToggleDockIcon => false,
+        UiMsg.SetLoginItem(enabled) => { s.set_login_item(enabled); true },
+        UiMsg.OpenLoginSettings => { s.open_login_settings(); true },
+        UiMsg.BeginRename => { s.begin_rename(); true },
+        UiMsg.CancelRename => { s.cancel_rename(); true },
+        UiMsg.SaveRename => { s.commit_rename(); true },
+        UiMsg.RenameChange(change) => {
+            let _ = s.rename_edit.apply_change(change)
+            true
+        },
+        UiMsg.ToggleDynamicResolution => { s.toggle_dynamic_resolution(); true },
+        UiMsg.ToggleRegions => { s.toggle_regions(); true },
+        UiMsg.ToggleFrontBuffer => { s.toggle_front_buffer(); true },
+        UiMsg.ToggleHighRefresh => { s.toggle_high_refresh(); true },
+        UiMsg.InstallTabletApp => { s.install_tablet_app(); true },
+        UiMsg.OpenOnTablet => { s.open_on_tablet(); true },
+        UiMsg.GetDriver => false,
+        UiMsg.CopyError(_text) => false,
+        UiMsg.OpenUrl(_url) => false,
+        UiMsg.OpenPrivacy(_pane) => false,
+        UiMsg.ToggleTabletMenu(id) => { toggle_tablet_menu(mut s, id); true },
+        UiMsg.CloseTabletMenu => {
+            let had = s.tablet_menu is Option.Some(_)
+            s.tablet_menu = Option.None
+            had
+        },
+        UiMsg.AskForget(id) => {
+            s.tablet_menu = Option.None
+            s.ask_to_forget(id)
+            true
+        },
+        UiMsg.CancelForget => {
+            let had = s.confirm_forget is Option.Some(_)
+            s.cancel_forget()
+            had
+        },
+        UiMsg.Forget(id) => { s.forget(id); true },
+        UiMsg.OnboardingNext(step) => { s.step_onboarding(step); true },
+        UiMsg.OnboardingFinish => { s.finish_onboarding(); true },
+        UiMsg.OnboardingSetVia(index) => { s.set_connect_via(ConnectVia.from_index(index)); true },
+        UiMsg.OnboardingNewCode => { s.request_onboarding_qr(); true },
+        UiMsg.OnboardingOpenPrivacy(_pane) => false,
+        UiMsg.OnboardingGetDriver(_url) => false,
+        UiMsg.TrayFps(index) => { s.set_fps(index); true },
+        UiMsg.TrayPair => { s.request_pair_qr(); true },
+        UiMsg.TrayOpen => false,
+        UiMsg.TraySettings => { s.page = Page.Settings; true },
+        UiMsg.TrayQuit => false,
+        UiMsg.TrayDisconnect => { s.disconnect(); true },
+    }
+}
+
 /// Render one headless scene to a PNG: `--snap OUT.png --scene NAME --theme light|dark`.
 pub fn main() -> u8 {
     provide { ui.WindowHost, std.sys.SystemEnv, std.sys.SystemStdio } {

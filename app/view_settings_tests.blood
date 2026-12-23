@@ -1,0 +1,232 @@
+namespace panel
+
+struct TestApp {
+    now: u64 = 0u64
+    dark: bool = false
+    state: State
+}
+
+fn test_app(move state: State) -> TestApp {
+    TestApp { now: 0u64, dark: false, state }
+}
+
+fn test_draw(app: TestApp, mut v: ui.View<UiMsg>) {
+    draw_app(AppState.new(app.state.clone(), app.dark, app.now), mut v)
+}
+
+fn test_on(mut app: TestApp, move msg: UiMsg, move cmds: ui.Cmds<UiMsg>) -> ui.Cmds<UiMsg> {
+    let _ = apply_msg(mut app.state, move msg, app.now)
+    cmds
+}
+
+fn test_step(mut w: ui.Scene<UiMsg>, app: TestApp) {
+    w.invalidate()
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, test_draw)
+}
+
+fn test_click(mut w: ui.Scene<UiMsg>, mut app: TestApp, id: ui.Id) {
+    let r = match w.rect_of(id) {
+        Option.Some(r) => r,
+        Option.None => { assert false; return }
+    }
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    let mv: ui.Input = .Move { x, y }
+    let down: ui.Input = .Down { x, y }
+    let up: ui.Input = .Up { x, y }
+    w.input_with(mut app, mv, test_draw, test_on)
+    w.input_with(mut app, down, test_draw, test_on)
+    w.input_with(mut app, up, test_draw, test_on)
+}
+
+fn settings_window() -> ui.Scene<UiMsg> {
+    let w = ui.Scene.open<UiMsg>(2048u64, 560.0, 1000.0)
+    w.prefer(.Instant)
+    w
+}
+
+fn settings_state() -> State {
+    let s = State.sample()
+    s.settings = Settings {}
+    s.engine = EngineState.Ready
+    s.identity = Option.Some(Identity { id: "3f9c2a".clone(), name: "Ada's MacBook Pro".clone() })
+    s.client = Option.Some(Client {
+        id: Option.Some("8a41d0".clone())
+        device: "TCL TAB A1 Plus".clone()
+        transport: Transport.Usb
+        width_px: 2400u32
+        height_px: 1600u32
+        stream_width_px: 2400u32
+        stream_height_px: 1600u32
+        fps: 60u32
+    })
+    s.display = Option.Some(Display { width_pt: 1600.0f32, height_pt: 1067.0f32 })
+    s.login_item = Option.None
+    s.page = Page.Settings
+    s
+}
+
+fn has_node(w: ui.Scene<UiMsg>, id: ui.Id) -> bool {
+    match w.slab.v.decl.find(id) {
+        Option.Some(_) => true,
+        Option.None => false,
+    }
+}
+
+fn shows_text(w: ui.Scene<UiMsg>, wanted: str) -> bool {
+    let decl = w.slab.v.decl
+    for i in 0..decl.len() {
+        if decl.kind[i] is ui.engine.Kind.Text {
+            let at = decl.text_at[i].to_u64()
+            let len = decl.text_len[i].to_u64()
+            if at + len <= decl.bytes.len() {
+                let raw = std.bytes.to_str(decl.bytes[at..at + len]) ?? ""
+                if raw == wanted { return true }
+            }
+        }
+    }
+    false
+}
+
+fn page_content() -> ui.Id {
+    ui.key("root").child("window").child("viewport").child("page-center").child("content")
+}
+
+test "the gear opens settings and the back chevron returns home" {
+    let start = settings_state()
+    start.page = Page.Home
+    let w = settings_window()
+    let app = test_app(move start)
+    test_step(mut w, app)
+    let win = ui.key("root").child("window")
+    let gear = win.child("titlebar").child("header").child("header-trailing").child("trail-inner").child("open-settings-wrap").child("open-settings")
+    let back = win.child("titlebar").child("header").child("header-leading").child("lead-inner").child("close-settings-wrap").child("close-settings")
+    assert has_node(w, gear)
+    assert !has_node(w, back)
+    test_click(mut w, mut app, gear)
+    assert app.state.page is Page.Settings
+    test_step(mut w, app)
+    assert !has_node(w, gear)
+    assert has_node(w, back)
+    assert shows_text(w, "Settings".clone())
+    test_click(mut w, mut app, back)
+    assert app.state.page is Page.Home
+    test_step(mut w, app)
+    assert has_node(w, gear)
+}
+
+test "onboarding keeps a bare titlebar" {
+    let s = State.sample()
+    s.onboarding = Option.Some(Step.Welcome)
+    s.onboarding_entered = true
+    let w = settings_window()
+    let app = test_app(move s)
+    test_step(mut w, app)
+    let win = ui.key("root").child("window")
+    assert has_node(w, win.child("titlebar").child("header"))
+    assert !has_node(w, win.child("titlebar").child("header").child("header-trailing").child("trail-inner").child("open-settings-wrap").child("open-settings"))
+    assert !has_node(w, win.child("titlebar").child("header").child("header-leading").child("lead-inner").child("close-settings-wrap").child("close-settings"))
+    assert !shows_text(w, "Sidetab".clone())
+}
+
+test "the settings page groups display connection general and about" {
+    let s = settings_state()
+    let w = settings_window()
+    let app = test_app(move s)
+    test_step(mut w, app)
+    let c = page_content()
+    let display = c.child("display-section")
+    let connection = c.child("connection-section")
+    let general = c.child("general-section")
+    let advanced = c.child("advanced-section")
+    let about = c.child("about-section")
+    let rd = match w.rect_of(display) { Option.Some(r) => r.y, Option.None => -1.0 }
+    let rc = match w.rect_of(connection) { Option.Some(r) => r.y, Option.None => -1.0 }
+    let rg = match w.rect_of(general) { Option.Some(r) => r.y, Option.None => -1.0 }
+    let ra = match w.rect_of(advanced) { Option.Some(r) => r.y, Option.None => -1.0 }
+    let rb = match w.rect_of(about) { Option.Some(r) => r.y, Option.None => -1.0 }
+    assert rd >= 0.0 && rd < rc && rc < rg && rg < ra && ra < rb
+    let display_card = display.child("display-card")
+    assert has_node(w, display_card.child("size-row").child("scale-control"))
+    assert has_node(w, display_card.child("fps-row").child("fps-control"))
+    assert has_node(w, display_card.child("quality-row").child("quality-control"))
+    let connection_card = connection.child("connection-card")
+    assert has_node(w, connection_card.child("computer-row"))
+    assert has_node(w, connection_card.child("pair-qr-row"))
+    assert has_node(w, connection_card.child("tablet-app-row"))
+    let general_card = general.child("general-card")
+    assert has_node(w, general_card.child("menu-bar-row").child("menu-bar-row-switch"))
+    assert !has_node(w, general_card.child("login-item-row"))
+    if std.os.target() is .MacOs {
+        assert has_node(w, general_card.child("dock-row").child("dock-row-switch"))
+    }
+    let advanced_card = advanced.child("advanced-card")
+    assert has_node(w, advanced_card.child("dynamic-resolution-row").child("dynamic-resolution-row-switch"))
+    assert has_node(w, advanced_card.child("regions-row").child("regions-row-switch"))
+    assert has_node(w, advanced_card.child("front-buffer-row").child("front-buffer-row-switch"))
+    assert has_node(w, advanced_card.child("high-refresh-row").child("high-refresh-row-switch"))
+    assert has_node(w, about.child("about-card").child("about-row"))
+}
+
+test "the advanced switches flip the engine settings" {
+    let s = settings_state()
+    let before_motion = s.settings.dynamic_resolution
+    let before_regions = s.settings.regions
+    let before_front = s.settings.front_buffer
+    let before_high = s.settings.high_refresh
+    let w = settings_window()
+    let app = test_app(move s)
+    test_step(mut w, app)
+    let card = page_content().child("advanced-section").child("advanced-card")
+    test_click(mut w, mut app, card.child("dynamic-resolution-row").child("dynamic-resolution-row-switch").child("action"))
+    test_click(mut w, mut app, card.child("regions-row").child("regions-row-switch").child("action"))
+    test_click(mut w, mut app, card.child("front-buffer-row").child("front-buffer-row-switch").child("action"))
+    test_click(mut w, mut app, card.child("high-refresh-row").child("high-refresh-row-switch").child("action"))
+    assert app.state.settings.dynamic_resolution == !before_motion
+    assert app.state.settings.regions == !before_regions
+    assert app.state.settings.front_buffer == !before_front
+    assert app.state.settings.high_refresh == !before_high
+}
+
+test "the size row shows the points at the chosen scale" {
+    let s = settings_state()
+    let w = settings_window()
+    let app = test_app(move s)
+    test_step(mut w, app)
+    assert shows_text(w, "Looks like 1200 × 800".clone())
+    app.state.set_scale(0u64)
+    test_step(mut w, app)
+    assert shows_text(w, "Looks like 2400 × 1600".clone())
+}
+
+test "about reports the engine and the virtual display refresh" {
+    let s = settings_state()
+    let w = settings_window()
+    let app = test_app(move s)
+    test_step(mut w, app)
+    assert shows_text(w, "Engine ready · Virtual display 60 Hz".clone())
+    assert shows_text(w, "Version 0.2.0".clone())
+}
+
+test "the computer name renames in place on settings" {
+    let s = settings_state()
+    let w = settings_window()
+    let app = test_app(move s)
+    test_step(mut w, app)
+    let card = page_content().child("connection-section").child("connection-card")
+    let row = card.child("computer-row")
+    assert has_node(w, row)
+    test_click(mut w, mut app, row.child("rename-computer"))
+    assert app.state.renaming
+    test_step(mut w, app)
+    assert has_node(w, card.child("computer-rename").child("editor").child("computer-name-input"))
+    assert !has_node(w, row)
+    app.state.rename_edit.set("Ada's Laptop")
+    let save = card.child("computer-rename").child("editor").child("rename-actions").child("rename-save")
+    test_click(mut w, mut app, save)
+    assert !app.state.renaming
+    assert app.state.computer_name() == "Ada's Laptop"
+    test_step(mut w, app)
+    assert has_node(w, row)
+}

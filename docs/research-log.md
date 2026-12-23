@@ -858,3 +858,55 @@ portrait). Mac: MacBook Pro M5.
   - Typing input glass improved only 3.1 ms; the target was 5.
   - Control (gate 0 = R2 code alone, at 120 Hz): drag 36.3/52.4 vs 37.6/49.7 at 60 Hz, video 59.6 uFPS, so 120 Hz is closer to breaking even than round 2 suggested.
   - `high_refresh` stays default off. Log: 283dff9 on the branch.
+
+### 2026-12-23: control path: reader-thread input, adaptive cursor, SurfaceControl pointer
+- Hypothesis: Handling tablet input on the connection reader thread, sending urgent writer
+  messages ahead of video, polling the cursor faster after movement, and moving the cursor on a
+  SurfaceControl layer removes the engine-loop hop and the window redraw from the pointer path.
+- Method: `engine/client.blood` reader-direct input with shared trust/target/fake/trace state
+  and stop-on-disconnect release; `engine/session_cursor.blood` 1 ms poll for 150 ms after a
+  move and `send_urgent` for cursor position/shape; `android/.../CursorLayer.kt` API 31+ layer
+  with View fallback; `tools/control_bench.py` local before/after; `tools/device_control_bench.py`
+  interleaved View vs layer on the tablet.
+- Numbers: Local 120 Hz pointer rx->ap p95 1.167 -> 0.005 ms, scroll p95 0.024 -> 0.006 ms;
+  all 240/240 applied, no missing/duplicate/out-of-order. Tablet 120 Hz idle pointer
+  sample->apply p50 1.89 -> 1.09 ms, p95 8.92 -> 1.73 ms; SF time (View present fence vs layer
+  transaction commit, different end points) 29.83 -> 4.42 ms p50. Interleaved five-round
+  tables for 60/120/240 Hz idle and full-motion video are in `benchmarks.md`; all conditions
+  improved `sample->apply` p50/p95 and tablet CPU fell 5-12 points. View at 240 Hz coalesced
+  about 40% of positions; layer applied all.
+- Verdict: KEPT (engine reader input, adaptive cursor, urgent writer, Android layer). OPEN:
+  tablet touch trace (first run had no SidetabTouch lines), optional prediction (default-off,
+  unmeasured), layer SF scan-out time (commit is measured, not present fence).
+- Commit/branch: `5a2d042`, `0b74a64`, `4f7aa4a`, merge `68d5046` on `port/control-path`.
+- Why: removes the engine-loop hop and window redraw on the measured pointer path with no loss
+  of input samples and lower tablet CPU; the View fallback stays for older Android and failures.
+
+### 2026-12-23: Mac pixel scroll accumulator and zero-scroll skip
+- Hypothesis: Rounding each accumulated Mac scroll message loses fractions and emits zero
+  actions that still cost a call; keeping the fractional remainder and skipping zero deltas
+  smooths small scrolls.
+- Method: `core/input_math.blood` `PixelScrollAccumulator`; `engine/input.blood` uses it on Mac
+  only, Windows `ScrollAccumulator` unchanged.
+- Numbers: Unit tests cover 0.8 increments (0 then 1), negative/clamped deltas, NaN and zero
+  video height. Local scroll rx->ap p95 0.024 -> 0.006 ms at 120 Hz; zero scroll actions are
+  skipped.
+- Verdict: KEPT.
+- Commit/branch: `5a2d042`, `port/control-path`.
+- Why: keeps fractional pixels across samples and removes empty calls; no Windows behavior
+  change.
+
+### 2026-12-23: Windows tablet-drawn pointer tests and capture rule
+- Hypothesis: The Windows engine's cursor shape and pointer-excluded capture paths need
+  regression tests; a pointer-only move must not encode a frame when the tablet draws the
+  pointer.
+- Method: Extracted `cursor_shape_from_icon` and test hooks in `engine/native/win/input.cpp`;
+  added `exercise_cursor_shapes` and hidden/mono/color/mask/animated checks; extracted
+  `capture_should_emit` in `capture_compose.h`; added `tools/cursor_check.py` to the Windows
+  end-to-end CI job.
+- Numbers: Native self-test compile verified for the four changed files with the Windows SDK
+  headers (clang-cl); runtime self-test is left to the Windows CI job. `cursor_check.py` passed
+  locally against the fake-source engine (3 cursor positions, 1 56x80 cursor shape).
+- Verdict: KEPT; runtime Windows native self-test not run on this machine.
+- Commit/branch: `4f7aa4a`, `port/control-path`.
+- Why: covers cursor shape variants and makes pointer-only captures a pure decision unit test.

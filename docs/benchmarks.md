@@ -404,3 +404,77 @@ A frame is every policy call one capture makes. Both builds return the same dige
 - The gain comes from the flat tables, not from the language.
 - It does not show in glass latency: 0.2 µs of an 8.3 ms frame.
 - The engine grew from 2,457,440 to 2,473,616 bytes. A clean engine build stays at 41 s.
+
+
+## Control path (Blood port, 2026-12-23)
+
+Branch `port/control-path` (base `313f680`, merged with `blood-port`) on the TCL tablet over USB,
+120 Hz panel, fake-source engine. All measurements are latency from the scripted host sample to
+the tablet path; lower is better, all values in ms.
+
+### Pointer visibility: View overlay vs SurfaceControl layer
+
+Five interleaved rounds per condition (layer/view order alternated), 1 s per round, scripted
+cursor positions at 60/120/240 Hz, idle (`SIDETAB_FAKE_STATIC=1`) and full-motion video
+(`SIDETAB_FAKE_FULL_MOTION=1`, `--no-regions --no-dynamic-resolution`). Table cells are
+p50 / p95 / p99 / max over all samples in the five rounds.
+
+- **View** is the old cursor View. `sample -> SF present` is the activity window present fence
+  from `dumpsys SurfaceFlinger --latency` (includes scan-out).
+- **Layer** is a SurfaceControl layer positioned directly from the reader thread. Position-only
+  transactions do not create buffer frames, so SF latency has no row; `sample -> SF commit` is
+  the SurfaceFlinger transaction commit time from `addTransactionCommittedListener`. Scan-out
+  comes at the next refresh (up to 8.3 ms at 120 Hz) and is not included below.
+- **CPU** is median per-round tablet app CPU from `/proc/<pid>/stat` over the measurement window.
+  Host engine CPU was 0.9-1.5% idle and 10.5-10.8% during video.
+
+| Load | Rate | Path | sample -> apply p50 / p95 / p99 / max | sample -> SF p50 / p95 / p99 / max | App CPU |
+|---|---|---|---|---|---|
+| idle | 60 Hz | View | 1.46 / 2.78 / 9.55 / 12.48 | 27.87 / 33.93 / 37.74 / 41.01 | 25.4% |
+| idle | 60 Hz | Layer | 1.11 / 1.80 / 4.35 / 8.80 | 6.62 / 8.28 / 9.66 / 15.64 | 20.4% |
+| idle | 120 Hz | View | 1.89 / 8.92 / 10.01 / 12.38 | 29.83 / 32.16 / 39.87 / 41.91 | 41.9% |
+| idle | 120 Hz | Layer | 1.09 / 1.73 / 4.80 / 10.73 | 4.42 / 10.66 / 11.56 / 19.15 | 30.3% |
+| idle | 240 Hz | View | 2.77 / 5.84 / 10.81 / 14.53 | 32.90 / 37.07 / 46.32 / 50.51 | 46.1% |
+| idle | 240 Hz | Layer | 0.89 / 1.53 / 6.34 / 9.81 | 6.20 / 10.14 / 11.83 / 19.33 | 38.6% |
+| motion | 60 Hz | View | 1.31 / 5.65 / 9.14 / 11.90 | 28.54 / 31.87 / 37.31 / 41.97 | 42.0% |
+| motion | 60 Hz | Layer | 1.02 / 1.74 / 5.08 / 12.42 | 9.14 / 10.10 / 11.25 / 18.61 | 34.6% |
+| motion | 120 Hz | View | 5.02 / 7.70 / 9.84 / 12.82 | 29.18 / 36.37 / 38.56 / 45.96 | 58.1% |
+| motion | 120 Hz | Layer | 0.98 / 1.78 / 4.37 / 11.42 | 8.00 / 10.76 / 11.43 / 18.14 | 46.1% |
+| motion | 240 Hz | View | 3.38 / 8.93 / 13.46 / 25.10 | 28.83 / 43.71 / 47.50 / 54.83 | 63.9% |
+| motion | 240 Hz | Layer | 0.96 / 2.39 / 7.08 / 12.91 | 6.74 / 10.43 / 13.68 / 19.23 | 61.5% |
+
+Notes: at 240 Hz the View path coalesced cursor updates on the main thread (about 60% as
+many applied samples as the layer even with a longer polling window); the layer applied every
+sample. The View `sample -> apply` distribution is bimodal (main-thread scheduling); the layer
+stays near 1 ms. Sample-count windows differ slightly because View polling runs `dumpsys` over
+adb inside the short round. Optional layer prediction stays off by default and was not measured.
+The View fallback remains for Android < 12 and layer failures.
+
+### Engine input path (local fake client)
+
+`tools/control_bench.py` on the same machine, fake-source engine, 2 s per rate:
+reader-thread injection (`rx` bytes read -> `ap` just before injection) and cursor wire time
+(host send -> client receive). The baseline engine was the old engine-loop input path with the
+same trace patch. Engine CPU was 5.5-7.6% of one core in both builds.
+
+| Rate | Kind | Before rx->ap p50 / p95 / p99 / max | After rx->ap p50 / p95 / p99 / max |
+|---|---|---|---|
+| 60 Hz | pointer | 0.013 / 0.068 / 2.239 / 2.939 | 0.002 / 0.007 / 0.010 / 0.010 |
+| 60 Hz | scroll | 0.013 / 0.036 / 1.214 / 2.580 | 0.003 / 0.005 / 0.006 / 0.007 |
+| 120 Hz | pointer | 0.011 / 1.167 / 4.149 / 5.843 | 0.002 / 0.005 / 0.009 / 0.013 |
+| 120 Hz | scroll | 0.009 / 0.024 / 0.070 / 1.760 | 0.002 / 0.006 / 0.009 / 0.014 |
+| 240 Hz | pointer | 0.007 / 0.028 / 3.365 / 4.984 | 0.001 / 0.005 / 0.010 / 0.016 |
+| 240 Hz | scroll | 0.007 / 0.467 / 4.024 / 5.720 | 0.001 / 0.004 / 0.007 / 0.014 |
+
+Cursor wire time at 120 Hz went from p95 2.633 / max 10.709 to p95 0.515 / max 10.721 (the
+adaptive 1 ms poll after motion mainly trims the tail; all 239/240 positions were received).
+All input runs had zero missing, duplicate or out-of-order actions. Run-to-run variance on the
+shared machine is high, so treat small p50 differences as noise and the tail reduction as the
+signal.
+
+### Touch input (tablet)
+
+The tablet touch trace (`SidetabTouch`) was not present in the first injected-swipe run:
+host input trace recorded 516 pointer actions with 15 clock-sync samples, but zero tablet log
+lines, so no event -> send numbers are claimed yet. The local input table above covers the
+engine half; tablet-side touch latency remains open.

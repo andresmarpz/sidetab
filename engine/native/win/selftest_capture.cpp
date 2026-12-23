@@ -917,6 +917,8 @@ static bool run_capture_benchmark(ID3D11Device *device, ID3D11DeviceContext *con
     }
     printf("capture_bench (%s) 2400x1600, %d frames (+10 warmup), p50/p95 ms%s:\n", label, frames,
            composer.cursor_shader_ready() ? "" : " [cursor shader unavailable, CPU cursor]");
+    printf("  phases: stale=acquired->desktop, slot=desktop->slot, cursor=draw, flush=End+Flush, "
+           "wait=event query\n");
     bool ok = true;
     for (int s = 0; s < 4; ++s) {
         const BenchScenario &scenario = scenarios[s];

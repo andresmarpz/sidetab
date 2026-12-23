@@ -812,8 +812,11 @@ static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
     }
 }
 
+static std::once_flag g_nvapi_once;
+
 void st_watch_system(StHandle queue) {
     win_ensure_dpi_awareness();
+    std::call_once(g_nvapi_once, win_nvapi_drs_apply);
     InterlockedExchangePointer(&g_watch_queue, (PVOID)(uintptr_t)queue);
     if (!SetConsoleCtrlHandler(console_ctrl_handler, TRUE)) {
         win_log("[system] SetConsoleCtrlHandler failed (%lu)", (unsigned long)GetLastError());
@@ -843,8 +846,6 @@ static void set_power_throttling(uint32_t streaming) {
         }
     }
 }
-
-static std::once_flag g_nvapi_once;
 
 void st_streaming(uint32_t active) {
     if (active) {

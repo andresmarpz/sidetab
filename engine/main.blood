@@ -206,6 +206,7 @@ pub fn main() -> u8 {
             emit_startup_error(options.control_stdio, "--data-dir is required with --control-stdio")
             return 1u8
         }
+        let early_server_binding: Option<ServerBinding> = bind_port(options.port)
         let host_store: HostStore = try {
             open_host_store(data_dir)?
         } catch {
@@ -221,7 +222,10 @@ pub fn main() -> u8 {
         let tasks = scope {
             let loop_task = fork {
                 provide { std.sys.Env.Snapshot } {
-                    engine_entry(options, host_store, data_dir, host_name, record_dir, exit_code.share())
+                    engine_entry(
+                        options, early_server_binding, host_store, data_dir, host_name, record_dir,
+                        exit_code.share(),
+                    )
                 }
             }
             Os.main_run()
@@ -705,6 +709,7 @@ priv fn rt_input_action(action: InputAction) needs { Os } {
 
 priv fn engine_entry(
     options: sidetab.settings.Options,
+    early_server_binding: Option<ServerBinding>,
     host_store: HostStore,
     data_dir: str,
     host_name: str,
@@ -723,7 +728,6 @@ priv fn engine_entry(
     EngineHost,
     TelemetryChmod,
 } {
-    let early_server_binding: Option<ServerBinding> = bind_port(options.port)
     let now_start: i64 = Os.now_us().to_i64()
     let engine: Engine = Engine.new(
         options,

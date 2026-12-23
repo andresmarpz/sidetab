@@ -309,6 +309,28 @@ pub fn still_backlog_fits(backlog: Backlog, wire_bytes: i64, limit: i64) -> bool
     backlog.frames <= 1i64 && (backlog.bytes == 0i64 || backlog.bytes + wire_bytes <= limit)
 }
 
+/// Poll interval until the next unsettled still block can become ready.
+pub fn still_next_delay_us(s: Session) -> i64 needs { Os } {
+    let fallback: i64 = 50_000i64
+    if s.stopped || s.stills.in_flight || !s.stills.has_sent_video_frame || !s.stills.queue.is_empty() {
+        return fallback
+    }
+    let tracker = match s.stills.tracker {
+        .Some(value) => value,
+        .None => return fallback,
+    }
+    let quiet: f64 = if s.video.hybrid_plan is .Some(_) { 0.15 } else { 0.2 }
+    let now = now_secs()
+    let due = match tracker.next_ready_at(now, quiet) {
+        .Some(value) => value,
+        .None => return fallback,
+    }
+    let delay_s = due - now
+    if delay_s <= 0.0 { return fallback }
+    let delay_us = (delay_s * 1_000_000.0).to_i64() + 2_000i64
+    if delay_us < 2_000i64 { 2_000i64 } else if delay_us > fallback { fallback } else { delay_us }
+}
+
 pub fn start_still_timer(mut s: Session) needs { Os } {
     // Regions replace stills and their timers (spec §7).
     if s.regions.active { return }

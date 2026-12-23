@@ -932,8 +932,8 @@ fn fire_deadlines(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Clock, st
         link_tick(mut s)
     }
     if !s.stopped && s.deadlines.still_us != 0i64 && now >= s.deadlines.still_us {
-        s.deadlines.still_us = now + 50_000i64
         still_tick(mut s)
+        s.deadlines.still_us = now + still_next_delay_us(s)
     }
     if !s.stopped && s.deadlines.idle_us != 0i64 && now >= s.deadlines.idle_us {
         let token = s.deadlines.idle_token

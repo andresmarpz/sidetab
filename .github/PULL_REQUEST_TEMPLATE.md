@@ -12,8 +12,10 @@ Closes #
 
 <!-- Commands, devices, and what you saw. "Not tested" is an acceptable answer. -->
 
-- [ ] `swift build -c release` in `engine/` (if the engine changed)
-- [ ] `cargo build --release && cargo test` in `app/` (if the app changed)
+- [ ] `blood check && blood test --release` (if shared code, engine or panel changed)
+- [ ] `BLOOD_TARGET=x86_64-pc-windows-msvc blood check` (if the Windows target changed)
+- [ ] `./scripts/build-mac.sh --no-install` (if the Mac app changed)
+- [ ] `./scripts/build-windows.sh` (if the Windows app changed)
 - [ ] `./gradlew testDebugUnitTest assembleDebug` in `android/` (if the tablet app changed)
 - [ ] Tested with a tablet over USB
 - [ ] Tested with a tablet over Wi-Fi

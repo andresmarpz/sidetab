@@ -2,10 +2,10 @@
 
 There are two protocols:
 
-1. **Wire protocol**: between the Mac engine (`engine/`, Swift) and the tablet app (`android/`, Kotlin). It runs over TCP.
-2. **Control protocol**: between the desktop app (`app/`, Rust + Rune) and the engine. The engine runs as a child process and they talk over its stdin and stdout.
+1. **Wire protocol**: between the host engine (`engine/`, Blood) and the tablet app (`android/`, Kotlin). It runs over TCP.
+2. **Control protocol**: between the desktop app (`app/`, Blood) and the engine. The engine runs as a child process and they talk over its stdin and stdout.
 
-**Wire protocol v3** adds pairing (numeric comparison with commit-reveal, one-click USB, QR code), encryption, several computers per tablet and the Windows host. There is no fallback to older versions: HELLO and CONFIG carry `"protocol":3`, and a peer that speaks another version is told to update (`pairing.md` §2.6). Read `pairing.md` together with this file: where they disagree, `pairing.md` wins. The Windows engine (`windows/`, see `windows.md`) speaks exactly the same protocols as the Mac engine.
+**Wire protocol v3** adds pairing (numeric comparison with commit-reveal, one-click USB, QR code), encryption, several computers per tablet and the Windows host. There is no fallback to older versions: HELLO and CONFIG carry `"protocol":3`, and a peer that speaks another version is told to update (`pairing.md` §2.6). Read `pairing.md` together with this file: where they disagree, `pairing.md` wins. The same engine source builds for Windows (`engine/`, see `windows.md`) and speaks the same protocols as the macOS build.
 
 The framing below describes application messages after the [v3 handshake](pairing.md).
 

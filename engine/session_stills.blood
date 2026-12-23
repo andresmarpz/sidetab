@@ -1,0 +1,112 @@
+/// Session lossless stills: timer, PNG encode worker, drain queue and focus ordering.
+namespace engine;
+
+/// Placeholder handle for the stills encode fork; the stills worker fills its state.
+pub struct StillsWorker {
+    pub running: bool,
+}
+
+pub fn still_max_block_rows(s: Session) -> u64 {
+    if ClientLink.is_loopback(s.client) {
+        sidetab.stills.MAX_STILL_BLOCK_ROWS
+    } else {
+        sidetab.stills.MAX_STILL_BLOCK_ROWS_WIFI
+    }
+}
+
+pub fn still_inflight_bytes(s: Session) -> u64 {
+    if ClientLink.is_loopback(s.client) {
+        sidetab.stills.STILL_INFLIGHT_USB_BYTES
+    } else {
+        sidetab.stills.STILL_INFLIGHT_WIFI_BYTES
+    }
+}
+
+pub fn start_still_timer(mut s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn stop_still_timer(mut s: Session) {
+    let _ = s
+}
+
+pub fn has_pending_latest_frame(s: Session) -> bool {
+    s.capture.latest_frame is .Some(_)
+}
+
+pub fn still_tick(mut s: Session) needs { Os, std.tasks.Tasks } {
+    let _ = s
+}
+
+pub fn handle_still_event(mut s: Session, request_id: u32, frame: u64) needs { Os } {
+    let _ = s
+    let _ = request_id
+    let _ = frame
+}
+
+pub fn handle_stills_ready(mut s: Session, generation: u64) needs { Os } {
+    let _ = s
+    let _ = generation
+}
+
+pub fn handle_still_encoded(
+    mut s: Session,
+    encoded: Vec<(sidetab.block_mask.BlockRect, Vec<u8>)>,
+    pts_micros: u64,
+    snapshot_epoch: u64,
+    generation: u64,
+    still_generation: u64,
+    capture_us: u64,
+    encode_us: u64,
+) needs { Os } {
+    let _ = s
+    let _ = encoded
+    let _ = pts_micros
+    let _ = snapshot_epoch
+    let _ = generation
+    let _ = still_generation
+    let _ = capture_us
+    let _ = encode_us
+}
+
+pub fn start_still_drain_timer(mut s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn stop_still_drain_timer(mut s: Session) {
+    let _ = s
+}
+
+pub fn clear_still_queue(mut s: Session) {
+    let _ = s
+}
+
+pub fn drain_still_queue(mut s: Session, generation: u64) needs { Os } {
+    let _ = s
+    let _ = generation
+}
+
+pub fn order_by_focus(
+    mut s: Session,
+    move rects: Vec<sidetab.block_mask.BlockRect>,
+) -> Vec<sidetab.block_mask.BlockRect> {
+    let _ = s
+    rects
+}
+
+pub fn squared_distance(rect: sidetab.block_mask.BlockRect, point_x: f64, point_y: f64) -> f64 {
+    let dx = rect.x.to_f64() + rect.width.to_f64() / 2.0 - point_x
+    let dy = rect.y.to_f64() + rect.height.to_f64() / 2.0 - point_y
+    dx * dx + dy * dy
+}
+
+pub fn focus_point(mut s: Session) -> (f64, f64) {
+    let (width, height) = match s.video.hybrid_plan {
+        .Some(plan) => (plan.canvas_width.to_f64(), plan.canvas_height.to_f64()),
+        .None => (s.video.stream_mode.width_px.to_f64(), s.video.stream_mode.height_px.to_f64()),
+    }
+    match cursor_last_point(s) {
+        .Some(point) => (point.0.to_f64() * width, point.1.to_f64() * height),
+        .None => (width / 2.0, 0.0),
+    }
+}

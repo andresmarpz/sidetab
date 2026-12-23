@@ -1,0 +1,615 @@
+/// The Metal region path behind `platform.h`, with the reference invalidation the native shader
+/// cannot know about. `changed_segments` only compares; `reference_invalid` and `force_dirty`
+/// are session state and are cleared exactly where the Swift `RegionGPU` clears them.
+///
+/// Blood trait methods are pure, so the GPU operations are inherent `needs { Os }` methods here
+/// and copy detection is `RegionGpu.detect_copy`, mirroring `core/region_copy_detect.blood`.
+namespace engine;
+
+pub struct RegionGpu {
+    regions: u64,
+    pub width: u32,
+    pub height: u32,
+    pub blocks_x: u64,
+    pub blocks_y: u64,
+    /// Frame the copy-detection trial methods read; bound by `changed_segments` or `detect_copy`.
+    frame: u64,
+    reference_invalid: bool,
+    force_dirty: sidetab.block_mask.BlockMask,
+    bits: Vec<u32>,
+    points: Vec<Point>,
+    match_buf: Vec<Match>,
+    copies_buf: Vec<BlockCopy>,
+}
+
+pub fn RegionGpu.new(width: u32, height: u32) -> Option<RegionGpu> needs { Os } {
+    if width <= 1u32 || height <= 1u32 {
+        return .None
+    }
+    let regions = Os.regions_new(width, height)
+    if regions == 0u64 {
+        return .None
+    }
+    let blocks_x = (width.to_u64() + 63u64) / 64u64
+    let blocks_y = (height.to_u64() + 63u64) / 64u64
+    let segments = height.to_u64() * blocks_x
+    let words = (segments + 31u64) / 32u64
+    let bits: Vec<u32> = Vec.filled(words, 0u32)
+    let points: Vec<Point> = Vec.filled(512u64, Point { x: 0u32, y: 0u32 })
+    let match_buf: Vec<Match> = Vec.filled(65_536u64, Match { x: 0i32, y: 0i32, probe: 0i32 })
+    let copies_buf: Vec<BlockCopy> = Vec.with_capacity(64u64)
+    .Some(RegionGpu {
+        regions
+        width
+        height
+        blocks_x
+        blocks_y
+        frame: 0u64
+        reference_invalid: false
+        force_dirty: sidetab.block_mask.BlockMask.new(blocks_x, blocks_y, width, height)
+        bits
+        points
+        match_buf
+        copies_buf
+    })
+}
+
+pub fn RegionGpu.release(move gpu: RegionGpu) needs { Os } {
+    Os.regions_free(gpu.regions)
+}
+
+pub fn RegionGpu.set_frame(mut gpu: RegionGpu, frame: u64) {
+    gpu.frame = frame
+}
+
+pub fn RegionGpu.full_mask(gpu: RegionGpu) -> sidetab.block_mask.BlockMask {
+    let mask = sidetab.block_mask.BlockMask.new(gpu.blocks_x, gpu.blocks_y, gpu.width, gpu.height)
+    mask.set_all()
+    mask
+}
+
+pub fn RegionGpu.full_mask_into(gpu: RegionGpu, mut out: sidetab.block_mask.BlockMask) {
+    out.reset_shape(gpu.blocks_x, gpu.blocks_y, gpu.width, gpu.height)
+    out.set_all()
+}
+
+pub fn RegionGpu.empty_mask(gpu: RegionGpu) -> sidetab.block_mask.BlockMask {
+    sidetab.block_mask.BlockMask.new(gpu.blocks_x, gpu.blocks_y, gpu.width, gpu.height)
+}
+
+pub fn RegionGpu.invalidate_reference(mut gpu: RegionGpu) {
+    gpu.reference_invalid = true
+}
+
+pub fn RegionGpu.invalidate(mut gpu: RegionGpu, blocks: sidetab.block_mask.BlockMask) {
+    gpu.force_dirty.form_union(blocks)
+}
+
+priv fn segment_mask_shape(gpu: RegionGpu) -> (i64, i64, Option<i64>) {
+    (gpu.blocks_x.to_i64(), gpu.height.to_i64(), .Some(gpu.width.to_i64()))
+}
+
+priv fn segments_from_bits(bits: [u32], mut out: sidetab.region_copy.SegmentMask) {
+    let wi: u64 = 0
+    while wi < bits.len() {
+        let word = bits[wi]
+        let base = wi << 5
+        let rest = word
+        while rest != 0u32 {
+            let bit = std.u32.trailing_zeros(rest).to_u64()
+            out.set(base + bit)
+            rest = rest & (rest - 1u32)
+        }
+        wi += 1
+    }
+}
+
+/// Segments (pixel rows of 64 px block columns) differing from the reference.
+pub fn RegionGpu.changed_segments(
+    mut gpu: RegionGpu,
+    frame: u64,
+    mut out: sidetab.region_copy.SegmentMask
+) needs { Os } {
+    gpu.frame = frame
+    let (bx, h, w) = segment_mask_shape(gpu)
+    out.reset_shape(bx, h, w)
+    if gpu.reference_invalid {
+        out.set_all()
+        gpu.force_dirty.clear()
+        return
+    }
+    let n = gpu.bits.len()
+    let bits_view: [u32] = gpu.bits.slice_mut(0u64, n)
+    let words = if n == 0u64 { 0i32 } else { Os.regions_changed(gpu.regions, frame, mut bits_view) }
+    if words != n.to_i32() {
+        out.set_all()
+        return
+    }
+    segments_from_bits(bits_view, mut out)
+    let dirty: [u64] = []
+    gpu.force_dirty.for_each_set_index(|block: u64| {
+        out.set_block(block)
+    })
+    gpu.force_dirty.clear()
+}
+
+/// Blocks differing from the reference; `scratch` holds the intermediate segment mask.
+pub fn RegionGpu.changed_blocks_into(
+    mut gpu: RegionGpu,
+    frame: u64,
+    mut scratch: sidetab.region_copy.SegmentMask,
+    mut out: sidetab.block_mask.BlockMask
+) needs { Os } {
+    gpu.changed_segments(frame, mut scratch)
+    scratch.blocks_into(gpu.blocks_y, mut out)
+}
+
+pub fn RegionGpu.changed_blocks(mut gpu: RegionGpu, frame: u64) -> sidetab.block_mask.BlockMask needs { Os } {
+    let (bx, h, w) = segment_mask_shape(gpu)
+    let scratch = sidetab.region_copy.SegmentMask.new(bx, h, w)
+    let out = sidetab.block_mask.BlockMask.new(gpu.blocks_x, gpu.blocks_y, gpu.width, gpu.height)
+    gpu.changed_blocks_into(frame, mut scratch, mut out)
+    out
+}
+
+/// Packs `rects` into `out` as RGB24 and copies `rects` plus `also_commit` into the reference.
+/// Returns the packed byte length, 0 on failure. `out` is replaced.
+pub fn RegionGpu.pack_and_commit(
+    mut gpu: RegionGpu,
+    frame: u64,
+    rects: [PixelRect],
+    also_commit: [PixelRect],
+    mut out: Vec<u8>
+) -> u64 needs { Os } {
+    let expected: u64 = 0u64
+    for r in rects {
+        let bytes = r.width.to_u64().saturating_mul(r.height.to_u64()).saturating_mul(3u64)
+        expected = std.u64.saturating_add(expected, bytes)
+    }
+    if expected > 0xffff_ffffu64 {
+        out.clear()
+        return 0u64
+    }
+    out.resize_u8(expected, 0u8)
+    let slice: [u8] = out.slice_mut(0u64, expected)
+    let packed = Os.regions_pack(gpu.regions, frame, rects, also_commit, mut slice)
+    gpu.frame = frame
+    gpu.reference_invalid = false
+    if packed != expected {
+        out.clear()
+        return 0u64
+    }
+    expected
+}
+
+/// Copies `rects` into the reference without packing (video-path blocks).
+pub fn RegionGpu.commit(
+    mut gpu: RegionGpu,
+    frame: u64,
+    rects: [PixelRect]
+) -> bool needs { Os } {
+    let ok = Os.regions_commit(gpu.regions, frame, rects) == 1i32
+    gpu.frame = frame
+    gpu.reference_invalid = false
+    ok
+}
+
+priv fn to_platform_rect(r: sidetab.region_copy.PixelRect) -> Option<PixelRect> {
+    if r.x < 0i64 || r.y < 0i64 || r.width < 0i64 || r.height < 0i64
+        || r.x > std.u32.MAX.to_i64() || r.y > std.u32.MAX.to_i64()
+        || r.width > std.u32.MAX.to_i64() || r.height > std.u32.MAX.to_i64() {
+        return .None
+    }
+    .Some(PixelRect {
+        x: r.x.to_u32()
+        y: r.y.to_u32()
+        width: r.width.to_u32()
+        height: r.height.to_u32()
+    })
+}
+
+/// Trials the GPU operations with the frame bound by `changed_segments` or `set_frame`.
+pub fn RegionGpu.shift_mismatch(
+    mut g: RegionGpu,
+    dx: i64,
+    dy: i64,
+    area: sidetab.region_copy.PixelRect,
+    mut out: sidetab.region_copy.SegmentMask
+) needs { Os } {
+    let (bx, h, w) = segment_mask_shape(g)
+    out.reset_shape(bx, h, w)
+    if area.width <= 0i64 || area.height <= 0i64 {
+        return
+    }
+    let .Some(pixel_area) = to_platform_rect(area) else {
+        out.set_all()
+        return
+    }
+    if dx < std.i32.MIN.to_i64() || dx > std.i32.MAX.to_i64()
+        || dy < std.i32.MIN.to_i64() || dy > std.i32.MAX.to_i64() {
+        out.set_all()
+        return
+    }
+    let n = g.bits.len()
+    let bits_view: [u32] = g.bits.slice_mut(0u64, n)
+    let words = if n == 0u64 {
+        0i32
+    } else {
+        Os.regions_shift_mismatch(
+            g.regions, g.frame, dx.to_i32(), dy.to_i32(), pixel_area, mut bits_view
+        )
+    }
+    if words != n.to_i32() {
+        out.set_all()
+        return
+    }
+    segments_from_bits(bits_view, mut out)
+}
+
+pub fn RegionGpu.apply_copies(
+    mut g: RegionGpu,
+    copies: [sidetab.region_copy.RegionCopy]
+) -> bool needs { Os } {
+    if copies.len() == 0u64 {
+        return true
+    }
+    if copies.len() > 65_536u64 {
+        return false
+    }
+    g.copies_buf.clear()
+    for c in copies {
+        if c.sx < 0i64 || c.sy < 0i64 || c.dx < 0i64 || c.dy < 0i64
+            || c.w <= 0i64 || c.h <= 0i64
+            || c.sx > std.u32.MAX.to_i64() || c.sy > std.u32.MAX.to_i64()
+            || c.dx > std.u32.MAX.to_i64() || c.dy > std.u32.MAX.to_i64()
+            || c.w > std.u32.MAX.to_i64() || c.h > std.u32.MAX.to_i64() {
+            return false
+        }
+        g.copies_buf.push(BlockCopy {
+            sx: c.sx.to_u32()
+            sy: c.sy.to_u32()
+            dx: c.dx.to_u32()
+            dy: c.dy.to_u32()
+            width: c.w.to_u32()
+            height: c.h.to_u32()
+        })
+    }
+    Os.regions_apply_copies(g.regions, g.copies_buf.view_of()) == 1i32
+}
+
+pub fn RegionGpu.probe_hashes(
+    mut g: RegionGpu,
+    positions: [sidetab.region_copy.ProbePosition],
+    mut hashes: [u64],
+    mut uniforms: [u32]
+) -> bool needs { Os } {
+    let n = positions.len()
+    if n == 0u64 {
+        return true
+    }
+    if n > 512u64 || hashes.len() < n || uniforms.len() < n {
+        return false
+    }
+    for i in 0..n {
+        let p = positions[i]
+        g.points[i] = Point { x: p.x, y: p.y }
+    }
+    let points_view: [Point] = g.points.slice_mut(0u64, n)
+    let result = Os.regions_probe_hashes(
+        g.regions, g.frame, points_view, mut hashes, mut uniforms
+    )
+    result == n.to_i32()
+}
+
+pub fn RegionGpu.reference_matches(
+    mut g: RegionGpu,
+    sorted_hashes: [u64],
+    area: sidetab.region_copy.PixelRect,
+    limit: u64,
+    mut out: Vec<sidetab.region_copy.ProbeMatch>
+) needs { Os } {
+    out.clear()
+    let .Some(pixel_area) = to_platform_rect(area) else { return }
+    let cap: u64 = std.num.min(limit, 65_536u64)
+    if cap == 0u64 {
+        return
+    }
+    let buf: [Match] = g.match_buf.slice_mut(0u64, cap)
+    let total = Os.regions_reference_matches(g.regions, sorted_hashes, pixel_area, mut buf)
+    if total < 0i64 {
+        return
+    }
+    let stored: u64 = std.num.min(total.to_u64(), cap)
+    for i in 0..stored {
+        let m = buf[i]
+        out.push(sidetab.region_copy.ProbeMatch { x: m.x, y: m.y, probe: m.probe })
+    }
+}
+
+// Copy detection (`core/region_copy_detect.blood`) over the effectful RegionGpu methods. States
+// are caller-owned and reused across frames.
+
+@derive(Copy)
+priv struct OrderEntry {
+    hash: u64,
+    probe: u64,
+}
+
+pub struct CopyDetect {
+    pub segments: sidetab.region_copy.SegmentMask,
+    pub changed: sidetab.block_mask.BlockMask,
+    pub copies: Vec<sidetab.region_copy.RegionCopy>,
+    pub has_shift: bool,
+    pub shift_dx: i64,
+    pub shift_dy: i64,
+    pub verifies: u64,
+    pub detect_us: u64,
+    pub apply_us: u64,
+    pub apply_failed: bool,
+    pub ratio: f64,
+    mismatch: sidetab.region_copy.SegmentMask,
+    matched: sidetab.region_copy.SegmentMask,
+    owned: sidetab.region_copy.SegmentMask,
+    candidate_copies: Vec<sidetab.region_copy.RegionCopy>,
+    rect_scratch: sidetab.region_copy.RectScratch,
+    tried: Vec<sidetab.region_copy.RegionShift>,
+    probes: Vec<sidetab.region_copy.ProbePosition>,
+    probe_hashes: Vec<u64>,
+    probe_uniforms: Vec<u32>,
+    vote_probes: Vec<sidetab.region_copy.Probe>,
+    seen: Map<u64, u64>,
+    order: Vec<OrderEntry>,
+    sorted_hashes: Vec<u64>,
+    matches: Vec<sidetab.region_copy.ProbeMatch>,
+    vote_scratch: sidetab.region_copy.VoteScratch,
+    candidates: Vec<sidetab.region_copy.RegionShift>,
+}
+
+pub fn CopyDetect.new(blocks_x: u64, blocks_y: u64, canvas_w: u64, canvas_h: u64) -> CopyDetect {
+    let bx = blocks_x.to_i64()
+    let cw = canvas_w.to_i64()
+    let segments = sidetab.region_copy.SegmentMask.new(bx, canvas_h.to_i64(), .Some(cw))
+    let changed = sidetab.block_mask.BlockMask.new(
+        blocks_x, blocks_y, canvas_w.to_u32(), canvas_h.to_u32()
+    )
+    let copies: Vec<sidetab.region_copy.RegionCopy> =
+        Vec.with_capacity(sidetab.region_copy.MAX_COPIES)
+    let mismatch = sidetab.region_copy.SegmentMask.new(bx, canvas_h.to_i64(), .Some(cw))
+    let matched = sidetab.region_copy.SegmentMask.new(bx, canvas_h.to_i64(), .Some(cw))
+    let owned = sidetab.region_copy.SegmentMask.new(bx, canvas_h.to_i64(), .Some(cw))
+    let candidate_copies: Vec<sidetab.region_copy.RegionCopy> =
+        Vec.with_capacity(sidetab.region_copy.MAX_COPIES)
+    let tried: Vec<sidetab.region_copy.RegionShift> = Vec.with_capacity(8u64)
+    let probes: Vec<sidetab.region_copy.ProbePosition> =
+        Vec.with_capacity(sidetab.region_copy.MAX_PROBES)
+    let probe_hashes: Vec<u64> = Vec.with_capacity(sidetab.region_copy.MAX_PROBES)
+    let probe_uniforms: Vec<u32> = Vec.with_capacity(sidetab.region_copy.MAX_PROBES)
+    for _ in 0..sidetab.region_copy.MAX_PROBES {
+        probe_hashes.push(0u64)
+        probe_uniforms.push(0u32)
+    }
+    let vote_probes: Vec<sidetab.region_copy.Probe> =
+        Vec.with_capacity(sidetab.region_copy.MAX_PROBES)
+    let sorted_hashes: Vec<u64> = Vec.with_capacity(sidetab.region_copy.MAX_PROBES)
+    let matches: Vec<sidetab.region_copy.ProbeMatch> = Vec.with_capacity(1024u64)
+    let candidates: Vec<sidetab.region_copy.RegionShift> = Vec.with_capacity(4u64)
+    CopyDetect {
+        segments
+        changed
+        copies
+        has_shift: false
+        shift_dx: 0
+        shift_dy: 0
+        verifies: 0
+        detect_us: 0
+        apply_us: 0
+        apply_failed: false
+        ratio: 0.0
+        mismatch
+        matched
+        owned
+        candidate_copies
+        rect_scratch: sidetab.region_copy.RectScratch.new()
+        tried
+        probes
+        probe_hashes
+        probe_uniforms
+        vote_probes
+        seen: Map.new()
+        order: Vec.with_capacity(sidetab.region_copy.MAX_PROBES)
+        sorted_hashes
+        matches
+        vote_scratch: sidetab.region_copy.VoteScratch.new()
+        candidates
+    }
+}
+
+priv fn tried_contains(
+    tried: [sidetab.region_copy.RegionShift],
+    dx: i64,
+    dy: i64
+) -> bool {
+    for shift in tried {
+        if shift.dx == dx && shift.dy == dy {
+            return true
+        }
+    }
+    false
+}
+
+priv fn copy_verify(
+    mut gpu: RegionGpu,
+    mut state: CopyDetect,
+    planner: sidetab.region_planner.Planner,
+    canvas_w: u64,
+    canvas_h: u64,
+    total_segments: u64,
+    area: sidetab.region_copy.PixelRect,
+    dx: i64,
+    dy: i64
+) -> bool needs { Os } {
+    state.verifies += 1
+    gpu.shift_mismatch(dx, dy, area, mut state.mismatch)
+    state.matched.subtract_into(state.segments, state.mismatch)
+    sidetab.region_copy_detect.region_owned_into(
+        state.matched, dx, dy, planner, canvas_w, canvas_h, mut state.owned
+    )
+    let needed = std.num.max(sidetab.region_copy_detect.REFERENCE_MATCH_ACCEPT, total_segments / 2u64)
+    if state.owned.count() < needed {
+        return false
+    }
+    if !sidetab.region_copy.copy_rects_into(
+        state.owned, dx, dy, canvas_w.to_i64(), mut state.rect_scratch, mut state.candidate_copies
+    ) {
+        return false
+    }
+    let apply_start = gpu.now_us_os()
+    let applied = gpu.apply_copies(state.candidate_copies.view_of())
+    state.apply_us = gpu.now_us_os() - apply_start
+    if !applied {
+        state.apply_failed = true
+        return false
+    }
+    std.mem.swap(mut state.copies, mut state.candidate_copies)
+    state.segments.form_subtract(state.owned)
+    state.segments.blocks_into(planner.blocks_y, mut state.changed)
+    state.has_shift = true
+    state.shift_dx = dx
+    state.shift_dy = dy
+    state.ratio = state.owned.count().to_f64() / std.num.max(1u64, total_segments).to_f64()
+    true
+}
+
+priv fn copy_vote_probes(
+    mut gpu: RegionGpu,
+    mut state: CopyDetect,
+    area: sidetab.region_copy.PixelRect
+) -> bool needs { Os } {
+    let n = state.probes.len()
+    let hashes_view: [u64] = state.probe_hashes.slice_mut(0u64, n)
+    let uniforms_view: [u32] = state.probe_uniforms.slice_mut(0u64, n)
+    if !gpu.probe_hashes(state.probes.view_of(), mut hashes_view, mut uniforms_view) {
+        return false
+    }
+    state.vote_probes.clear()
+    for i in 0..n {
+        let pos = state.probes[i]
+        state.vote_probes.push(sidetab.region_copy.Probe {
+            x: pos.x.to_i64()
+            y: pos.y.to_i64()
+            hash: state.probe_hashes[i]
+            uniform: state.probe_uniforms[i] != 0u32
+        })
+    }
+    state.seen.clear()
+    for p in state.vote_probes {
+        let count = state.seen.lookup(p.hash) ?? 0u64
+        state.seen.insert(p.hash, count + 1u64)
+    }
+    state.order.clear()
+    for i in 0..n {
+        let p = state.vote_probes[i]
+        if !p.uniform && (state.seen.lookup(p.hash) ?? 0u64) == 1u64 {
+            state.order.push(OrderEntry { hash: p.hash, probe: i })
+        }
+    }
+    state.candidates.clear()
+    if state.order.is_empty() {
+        return true
+    }
+    state.order.sort_by(|a: OrderEntry, b: OrderEntry| -> std.Ordering { a.hash.cmp(b.hash) })
+    state.sorted_hashes.clear()
+    for entry in state.order {
+        state.sorted_hashes.push(entry.hash)
+    }
+    gpu.reference_matches(
+        state.sorted_hashes.view_of(), area,
+        sidetab.region_copy_detect.PROBE_MATCH_LIMIT, mut state.matches
+    )
+    let order_len = state.order.len()
+    for m in mut state.matches {
+        let sorted = m.probe.to_i64()
+        m.probe = if sorted >= 0i64 && sorted.to_u64() < order_len {
+            state.order[sorted.to_u64()].probe.to_i32()
+        } else {
+            -1i32
+        }
+    }
+    sidetab.region_copy.vote_shifts_into(
+        state.vote_probes.view_of(), state.matches.view_of(),
+        mut state.vote_scratch, mut state.candidates
+    )
+    true
+}
+
+fn RegionGpu.now_us_os(g: RegionGpu) -> u64 needs { Os } {
+    let _ = g
+    Os.now_us()
+}
+
+/// Steps 1-3 of spec 04 §5.4 over the Metal operations, mirroring `CopyGpu.detect`.
+pub fn RegionGpu.detect_copy(
+    mut gpu: RegionGpu,
+    mut state: CopyDetect,
+    frame: u64,
+    input: sidetab.region_copy.SegmentMask,
+    planner: sidetab.region_planner.Planner,
+    canvas_w: u64,
+    canvas_h: u64,
+    previous: Option<sidetab.region_copy_detect.Previous>
+) needs { Os } {
+    gpu.frame = frame
+    let started = gpu.now_us_os()
+    state.segments.copy_from(input)
+    state.segments.blocks_into(planner.blocks_y, mut state.changed)
+    state.copies.clear()
+    state.has_shift = false
+    state.shift_dx = 0i64
+    state.shift_dy = 0i64
+    state.ratio = 0.0
+    state.apply_us = 0u64
+    state.apply_failed = false
+    state.verifies = 0u64
+    let total_segments = state.segments.count()
+    let area = sidetab.region_copy_detect.changed_area(state.changed, canvas_w, canvas_h)
+    state.tried.clear()
+    if previous is .Some(prev) {
+        if copy_verify(
+            mut gpu, mut state, planner, canvas_w, canvas_h, total_segments, area, prev.dx, prev.dy
+        ) {
+            state.detect_us = gpu.now_us_os() - started
+            return
+        }
+        state.tried.push(sidetab.region_copy.RegionShift.new(prev.dx, prev.dy))
+    }
+    let last_was_strong = match previous {
+        .Some(prev) => prev.ratio >= sidetab.region_copy_detect.TRUSTED_RATIO
+        .None => false
+    }
+    if !last_was_strong {
+        sidetab.region_copy.probe_positions_into(
+            state.changed, canvas_w.to_i64(), canvas_h.to_i64(),
+            sidetab.region_copy.MAX_PROBES, mut state.probes
+        )
+        if !state.probes.is_empty() && copy_vote_probes(mut gpu, mut state, area) {
+            let i: u64 = 0
+            while i < state.candidates.len() {
+                if state.verifies >= sidetab.region_copy_detect.MAX_VERIFIES {
+                    break
+                }
+                let candidate = state.candidates[i]
+                if !tried_contains(state.tried.view_of(), candidate.dx, candidate.dy) {
+                    state.tried.push(candidate)
+                    if copy_verify(
+                        mut gpu, mut state, planner, canvas_w, canvas_h, total_segments, area,
+                        candidate.dx, candidate.dy
+                    ) {
+                        break
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    state.detect_us = gpu.now_us_os() - started
+}

@@ -1,0 +1,67 @@
+name: Win losses AB
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [port/win-losses]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  compare:
+    name: Compare ${{ matrix.pair }} ${{ matrix.scenario }}
+    runs-on: windows-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        scenario: [classic, tiled, hybrid, stills]
+        pair: [old-new, old-old]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install probe dependencies
+        run: python -m pip install --upgrade pip cryptography pillow
+      - name: Download the tested package
+        uses: actions/download-artifact@v4
+        with:
+          name: sidetab-pc-bench-package
+          run-id: 51310935567
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: package
+      - name: Compare engines
+        run: |
+          mkdir -p engines out
+          python - <<'PY'
+          import zipfile
+          z = zipfile.ZipFile("package/Sidetab-PC-Bench.zip")
+          for side in ("old", "new"):
+              src = "Sidetab-PC-Bench/engines/sidetab-engine-%s.exe" % side
+              with open("engines/%s.exe" % side, "wb") as dst:
+                  dst.write(z.read(src))
+          PY
+          new=engines/new.exe
+          if [ "${{ matrix.pair }}" = "old-old" ]; then new=engines/old.exe; fi
+          set +e
+          python tools/engine_compare.py \
+            --old engines/old.exe --new "$new" --gate --baseline-name old \
+            --seconds 4 --rounds 20 --scenarios "${{ matrix.scenario }}" --no-cursor \
+            --out out/results.json
+          code=$?
+          set -e
+          echo "$code" > out/exit_code.txt
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-losses-${{ matrix.pair }}-${{ matrix.scenario }}
+          path: out/
+          if-no-files-found: warn

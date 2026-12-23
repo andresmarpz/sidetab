@@ -28,6 +28,8 @@ import android.view.Gravity
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.InputDevice
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
@@ -164,6 +166,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         manager?.debugHybridAllowed = DebugHooks.hybridAllowed(this, intent)
         manager?.debugRegionsAllowed = DebugHooks.regionsAllowed(this, intent)
         manager?.debugRegionCopyAllowed = DebugHooks.regionCopyAllowed(this, intent)
+        manager?.inputTrace = traceFlags.contains("touch")
         upscaleMode = DebugHooks.upscale(this, intent) ?: "linear"
         frontAllowed = DebugHooks.frontAllowed(this, intent)
         frontCopyMode = DebugHooks.frontCopy(this, intent)
@@ -174,16 +177,16 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         // The probe has to finish before HELLO, or the connection omits `present` (§4.1).
         FrontBuffer.prefetch(this)
         val inputSink = object : InputSink {
-            override fun pointer(phase: Int, x: Float, y: Float) {
-                manager?.sendPointer(phase, x, y)
+            override fun pointer(phase: Int, x: Float, y: Float, timeNanos: Long) {
+                manager?.sendPointer(phase, x, y, timeNanos)
             }
 
-            override fun scroll(dx: Float, dy: Float) {
-                manager?.sendScroll(dx, dy)
+            override fun scroll(dx: Float, dy: Float, timeNanos: Long) {
+                manager?.sendScroll(dx, dy, timeNanos)
             }
 
-            override fun rightClick(x: Float, y: Float) {
-                manager?.sendRightClick(x, y)
+            override fun rightClick(x: Float, y: Float, timeNanos: Long) {
+                manager?.sendRightClick(x, y, timeNanos)
             }
         }
         touch = TouchInput(
@@ -204,9 +207,14 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         super.onNewIntent(intent)
         if (intent == null) return
         setIntent(intent)
+        intent.getStringExtra("trace")?.let { traceFlags = it }
         manager?.debugHybridAllowed = DebugHooks.hybridAllowed(this, intent)
         manager?.debugRegionsAllowed = DebugHooks.regionsAllowed(this, intent)
         manager?.debugRegionCopyAllowed = DebugHooks.regionCopyAllowed(this, intent)
+        manager?.inputTrace = traceFlags.contains("touch")
+        if (traceFlags.contains("touch") && intent.hasExtra("testGesture")) {
+            runTestGesture(intent.getStringExtra("testGesture") ?: "")
+        }
         upscaleMode = DebugHooks.upscale(this, intent) ?: "linear"
         frontAllowed = DebugHooks.frontAllowed(this, intent)
         frontCopyMode = DebugHooks.frontCopy(this, intent)
@@ -326,6 +334,87 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     override fun onPause() {
         cursorLayer?.setActive(false)
         super.onPause()
+    }
+
+    /** Diagnostic-only gestures and overlays for device tests (`trace=touch`). */
+    private fun runTestGesture(name: String) {
+        when (name) {
+            "scroll" -> runTestScrollGesture()
+            "hostlist" -> showHostList(manual = true)
+            "hidehosts" -> hideHostList()
+            "stats" -> toggleStats()
+            "switchoverlay" -> {
+                switchOverlay.finishNow()
+                switchOverlay.begin("Test computer", "macos")
+                updateCursorObscured()
+            }
+            "hideswitch" -> {
+                switchOverlay.finishNow()
+                updateCursorObscured()
+            }
+            "shapes" -> runTestShapeChange()
+        }
+    }
+
+    private fun runTestShapeChange() {
+        fun png(size: Int, argb: Int): ByteArray {
+            val bitmap = android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888)
+            bitmap.eraseColor(argb)
+            val out = java.io.ByteArrayOutputStream()
+            bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
+            bitmap.recycle()
+            return out.toByteArray()
+        }
+        val small = png(12, 0xFFFF2020.toInt())
+        val large = png(48, 0xFF20A0FF.toInt())
+        onCursorShape(2, 2, small)
+        ui.postDelayed({ onCursorShape(6, 6, large) }, 1200L)
+    }
+
+    private fun runTestScrollGesture() {
+        val view = inputView
+        val w = view.width
+        val h = view.height
+        if (w <= 0 || h <= 0) return
+        val downTime = SystemClock.uptimeMillis()
+        val props = Array(2) {
+            android.view.MotionEvent.PointerProperties().apply {
+                id = it
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            }
+        }
+        fun send(action: Int, count: Int, x0: Float, y0: Float, x1: Float, y1: Float, delay: Long) {
+            ui.postDelayed({
+                val coords = Array(2) { MotionEvent.PointerCoords() }
+                coords[0].x = x0
+                coords[0].y = y0
+                coords[1].x = x1
+                coords[1].y = y1
+                val now = SystemClock.uptimeMillis()
+                val event = MotionEvent.obtain(
+                    downTime, now, action, count, props, coords,
+                    0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0,
+                )
+                view.dispatchTouchEvent(event)
+                event.recycle()
+            }, delay)
+        }
+        val x0 = w * 0.35f
+        val x1 = w * 0.65f
+        val y0 = h * 0.45f
+        val span = h * 0.2f
+        send(MotionEvent.ACTION_DOWN, 1, x0, y0, 0f, 0f, 0L)
+        val pointerDown = MotionEvent.ACTION_POINTER_DOWN or
+            (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+        send(pointerDown, 2, x0, y0, x1, y0, 40L)
+        for (step in 1..8) {
+            val y = y0 + span * step / 8f
+            send(MotionEvent.ACTION_MOVE, 2, x0, y, x1, y, 40L + step * 16L)
+        }
+        val pointerUp = MotionEvent.ACTION_POINTER_UP or
+            (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+        send(pointerUp, 2, x0, y0 + span, x1, y0 + span, 220L)
+        send(MotionEvent.ACTION_UP, 1, x0, y0 + span, 0f, 0f, 240L)
     }
 
     private fun cursorPredictEnabled(): Boolean = try {

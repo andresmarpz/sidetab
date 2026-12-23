@@ -15,9 +15,9 @@ import kotlin.math.hypot
  * those. Coordinates are normalized inside the video picture.
  */
 interface InputSink {
-    fun pointer(phase: Int, x: Float, y: Float)
-    fun scroll(dx: Float, dy: Float)
-    fun rightClick(x: Float, y: Float)
+    fun pointer(phase: Int, x: Float, y: Float, timeNanos: Long)
+    fun scroll(dx: Float, dy: Float, timeNanos: Long)
+    fun rightClick(x: Float, y: Float, timeNanos: Long)
 }
 
 class TouchInput(
@@ -81,7 +81,7 @@ class TouchInput(
             MotionEvent.ACTION_MOVE -> onMove(event)
             MotionEvent.ACTION_POINTER_UP -> onFingerUp(event)
             MotionEvent.ACTION_UP -> onUp(v, event)
-            MotionEvent.ACTION_CANCEL -> onCancel(v)
+            MotionEvent.ACTION_CANCEL -> onCancel(v, event)
         }
         return true
     }
@@ -175,11 +175,11 @@ class TouchInput(
         scrollY -= dy
         if (touchTrace) {
             val s0 = System.nanoTime()
-            sink.scroll(dx, dy)
+            sink.scroll(dx, dy, timeNanos)
             val s1 = System.nanoTime()
             Log.println(Log.DEBUG, TAG_TOUCH, "s t=$timeNanos s0=$s0 s1=$s1 dx=$dx dy=$dy")
         } else {
-            sink.scroll(dx, dy)
+            sink.scroll(dx, dy, timeNanos)
         }
     }
 
@@ -205,11 +205,14 @@ class TouchInput(
         mode = Mode.IDLE
     }
 
-    private fun onCancel(v: View) {
+    private fun onCancel(v: View, event: MotionEvent) {
         v.removeCallbacks(longPress)
         if (threeFinger) {
             threeFinger = false
             gesture.cancel()
+        }
+        if (mode == Mode.POINTER && !longPressFired) {
+            sendPointer(Protocol.PHASE_UP, lastX, lastY, eventTimeNanos(event))
         }
         mode = Mode.IDLE
     }
@@ -239,12 +242,12 @@ class TouchInput(
         val width = view?.width ?: return
         val height = view?.height ?: return
         if (width <= 0 || height <= 0) return
+        val t = System.nanoTime()
         if (touchTrace) {
-            val t = System.nanoTime()
-            sink.rightClick(clamp(downX / width), clamp(downY / height))
+            sink.rightClick(clamp(downX / width), clamp(downY / height), t)
             Log.println(Log.DEBUG, TAG_TOUCH, "r t=$t s0=$t s1=${System.nanoTime()} x=${clamp(downX / width)} y=${clamp(downY / height)}")
         } else {
-            sink.rightClick(clamp(downX / width), clamp(downY / height))
+            sink.rightClick(clamp(downX / width), clamp(downY / height), t)
         }
     }
 
@@ -256,11 +259,11 @@ class TouchInput(
         val ny = clamp(y / height)
         if (touchTrace) {
             val s0 = System.nanoTime()
-            sink.pointer(phase, nx, ny)
+            sink.pointer(phase, nx, ny, timeNanos)
             val s1 = System.nanoTime()
             Log.println(Log.DEBUG, TAG_TOUCH, "p t=$timeNanos s0=$s0 s1=$s1 ph=$phase x=$nx y=$ny")
         } else {
-            sink.pointer(phase, nx, ny)
+            sink.pointer(phase, nx, ny, timeNanos)
         }
     }
 

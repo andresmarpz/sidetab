@@ -169,6 +169,11 @@ static bool public_from_legacy_blob(const uint8_t scalar[32], uint8_t x[32], uin
     return ok;
 }
 
+static thread_local bool g_public_valid = false;
+static thread_local uint8_t g_public_scalar[32];
+static thread_local uint8_t g_public_x[32];
+static thread_local uint8_t g_public_y[32];
+
 static bool public_from_scalar(const uint8_t scalar[32], uint8_t x[32], uint8_t y[32]) {
     bool all_zero = true;
     for (int i = 0; i < 32; i++) {
@@ -181,13 +186,25 @@ static bool public_from_scalar(const uint8_t scalar[32], uint8_t x[32], uint8_t 
         win_log("[crypto] P-256 private scalar is zero");
         return false;
     }
+    if (g_public_valid && memcmp(g_public_scalar, scalar, 32) == 0) {
+        memcpy(x, g_public_x, 32);
+        memcpy(y, g_public_y, 32);
+        return true;
+    }
     LONG why = 0;
-    if (public_from_pkcs8(scalar, x, y, &why)) return true;
-    if (public_from_legacy_blob(scalar, x, y, BCRYPT_KEY_VALIDATION_REGENERATE, &why)) return true;
-    if (public_from_legacy_blob(scalar, x, y, BCRYPT_NO_KEY_VALIDATION, &why)) return true;
-    win_log("[crypto] could not derive P-256 public key from the private scalar (0x%08lX)",
-        (unsigned long)(uint32_t)why);
-    return false;
+    bool ok = public_from_legacy_blob(scalar, x, y, BCRYPT_KEY_VALIDATION_REGENERATE, &why);
+    if (!ok) ok = public_from_pkcs8(scalar, x, y, &why);
+    if (!ok) ok = public_from_legacy_blob(scalar, x, y, BCRYPT_NO_KEY_VALIDATION, &why);
+    if (!ok) {
+        win_log("[crypto] could not derive P-256 public key from the private scalar (0x%08lX)",
+            (unsigned long)(uint32_t)why);
+        return false;
+    }
+    memcpy(g_public_scalar, scalar, 32);
+    memcpy(g_public_x, x, 32);
+    memcpy(g_public_y, y, 32);
+    g_public_valid = true;
+    return true;
 }
 
 int32_t st_p256_generate(uint8_t *private_key, size_t private_len, uint8_t *public_key, size_t public_len) {

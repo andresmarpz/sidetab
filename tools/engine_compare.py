@@ -673,10 +673,14 @@ def _parse_selftest_output(text):
     return old_values, new_values
 
 
-def run_selftest_gate(selftest_path, rounds):
+def run_selftest_gate(selftest_path, rounds, max_rounds=None):
+    if max_rounds is None:
+        max_rounds = max(rounds, 20)
     section = {
         "path": selftest_path,
         "rounds": rounds,
+        "max_rounds": max_rounds,
+        "rounds_measured": 0,
         "note": SELFTEST_NOTE,
         "metrics": {},
         "status": "broken",
@@ -686,7 +690,8 @@ def run_selftest_gate(selftest_path, rounds):
     env = os.environ.copy()
     env["SIDETAB_REGIONS_WARP"] = "1"
     env["SIDETAB_CAPTURE_VARIANT"] = "full-cpu,stale-cpu"
-    for round_number in range(1, rounds + 1):
+
+    def run_round(round_number):
         try:
             popen_extra = {}
             if os.name == "nt":
@@ -697,40 +702,59 @@ def run_selftest_gate(selftest_path, rounds):
             )
         except (OSError, subprocess.TimeoutExpired) as error:
             section["error"] = "selftest round %d failed to run: %s" % (round_number, error)
-            return section
+            return False
         output = result.stdout + "\n" + result.stderr
         if result.returncode != 0:
             section["error"] = "selftest round %d exited with code %s; tail: %s" % (
                 round_number, result.returncode, output[-1500:])
-            return section
+            return False
         old_values, new_values = _parse_selftest_output(output)
         if not old_values or set(old_values) != set(new_values):
             section["error"] = "selftest round %d lacked paired stage values" % round_number
-            return section
+            return False
         per_round.append((old_values, new_values))
         print("selftest round %d: %d paired stage metrics" % (round_number, len(old_values)),
               flush=True)
-    keys = sorted(per_round[0][0])
-    for key in keys:
-        old_values = [item[0][key] for item in per_round]
-        new_values = [item[1][key] for item in per_round]
-        abs_floor = 0.02 if key.startswith("selftest/timer/") else 0.05
-        gate = paired_gate(
-            old_values, new_values, True, abs_floor, 0.05,
-            "selftest:%s:%d" % (key, len(old_values)), pass_pct=0.0
-        )
-        gate["old_values"] = old_values
-        gate["new_values"] = new_values
-        section["metrics"][key] = gate
-    statuses = [entry["status"] for entry in section["metrics"].values()]
-    if "broken" in statuses:
-        section["status"] = "broken"
-    elif "fail" in statuses:
-        section["status"] = "fail"
-    elif "inconclusive" in statuses:
-        section["status"] = "inconclusive"
-    else:
-        section["status"] = "pass"
+        return True
+
+    def evaluate():
+        keys = sorted(per_round[0][0])
+        metrics = {}
+        for key in keys:
+            old_values = [item[0][key] for item in per_round]
+            new_values = [item[1][key] for item in per_round]
+            abs_floor = 0.02 if key.startswith("selftest/timer/") else 0.05
+            gate = paired_gate(
+                old_values, new_values, True, abs_floor, 0.05,
+                "selftest:%s:%d" % (key, len(old_values)), pass_pct=0.0
+            )
+            gate["old_values"] = old_values
+            gate["new_values"] = new_values
+            metrics[key] = gate
+        statuses = [entry["status"] for entry in metrics.values()]
+        if "broken" in statuses:
+            status = "broken"
+        elif "fail" in statuses:
+            status = "fail"
+        elif "inconclusive" in statuses:
+            status = "inconclusive"
+        else:
+            status = "pass"
+        section["metrics"] = metrics
+        section["status"] = status
+        section["rounds_measured"] = len(per_round)
+        return status
+
+    while len(per_round) < rounds:
+        if not run_round(len(per_round) + 1):
+            return section
+    status = evaluate()
+    while status == "inconclusive" and len(per_round) < max_rounds:
+        target = min(max_rounds, len(per_round) + 5)
+        while len(per_round) < target:
+            if not run_round(len(per_round) + 1):
+                return section
+        status = evaluate()
     return section
 
 
@@ -1047,6 +1071,8 @@ def main(argv):
                         help="Windows native self-test executable for WARP stage gate metrics")
     parser.add_argument("--selftest-rounds", type=int, default=5,
                         help="paired runs of the native self-test stage metrics (default 5)")
+    parser.add_argument("--selftest-max-rounds", type=int, default=20,
+                        help="maximum self-test rounds when stage metrics are inconclusive")
     args = parser.parse_args(argv)
     if args.rounds < 1:
         parser.error("--rounds must be at least 1")
@@ -1056,6 +1082,8 @@ def main(argv):
         parser.error("--max-rounds must be at least --rounds")
     if args.selftest_rounds < 1:
         parser.error("--selftest-rounds must be at least 1")
+    if args.selftest_max_rounds < args.selftest_rounds:
+        parser.error("--selftest-max-rounds must be at least --selftest-rounds")
     scenarios = [s.strip() for s in args.scenarios.split(",") if s.strip()]
     for scenario in scenarios:
         if scenario not in SCENARIOS:
@@ -1207,7 +1235,8 @@ def main(argv):
             results["gate"]["status"] = "pass"
             results["gate"]["exit_code"] = 0
         if args.selftest:
-            selftest = run_selftest_gate(args.selftest, args.selftest_rounds)
+            selftest = run_selftest_gate(
+                args.selftest, args.selftest_rounds, args.selftest_max_rounds)
             results["selftest"] = selftest
             if selftest["status"] == "fail" and results["gate"]["exit_code"] == 0:
                 results["gate"]["status"] = "fail"

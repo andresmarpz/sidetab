@@ -1,0 +1,32 @@
+namespace panel.mail_tests
+
+test "messages posted from shared posters drain in order" {
+    let (mailbox, poster) = panel.Mailbox.open()
+    let second = poster.share()
+    poster.post(panel.Msg.Note("first"))
+    second.post(panel.Msg.FlightMark("second"))
+    second.post(panel.Msg.Tablet(panel.Tablet.Found { model: "TCL Tab", installed: true, installing: false }))
+    let messages: Vec<panel.Msg> = mailbox.drain()
+    assert messages.len() == 3u64
+    assert messages[0] == panel.Msg.Note("first")
+    assert messages[1] == panel.Msg.FlightMark("second")
+    assert messages[2] == panel.Msg.Tablet(panel.Tablet.Found { model: "TCL Tab", installed: true, installing: false })
+    assert mailbox.drain().len() == 0u64
+    poster.release()
+    second.release()
+    mailbox.close()
+}
+
+test "usb notices and login status messages keep their values" {
+    let (mailbox, poster) = panel.Mailbox.open()
+    poster.post(panel.Msg.UsbNotice(std.Option.Some("forwarding failed")))
+    poster.post(panel.Msg.UsbNotice(std.Option.None))
+    poster.post(panel.Msg.LoginItem(panel.LoginItemStatus.RequiresApproval))
+    let messages: Vec<panel.Msg> = mailbox.drain()
+    assert messages.len() == 3u64
+    assert messages[0] == panel.Msg.UsbNotice(std.Option.Some("forwarding failed"))
+    assert messages[1] == panel.Msg.UsbNotice(std.Option.None)
+    assert messages[2] == panel.Msg.LoginItem(panel.LoginItemStatus.RequiresApproval)
+    poster.release()
+    mailbox.close()
+}

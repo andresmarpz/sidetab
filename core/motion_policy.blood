@@ -137,10 +137,12 @@ priv fn area_factor(cls: u64) -> f64 {
     }
 }
 
-@export("sidetab_policy_area_class")
-pub fn area_class(a: f64) -> u32 {
+priv fn area_class_of(a: f64) -> u32 {
     if a < 0.10 { 0 } else if a < 0.25 { 1 } else if a < 0.50 { 2 } else { 3 }
 }
+
+@export("sidetab_policy_area_class")
+pub fn area_class(a: f64) -> u32 { area_class_of(a) }
 
 // Cost tables
 
@@ -441,7 +443,7 @@ pub fn init(mut p: Policy, fps: u32, wifi: bool, has_native: bool, native_tiles:
 /// of the picture that changed, and `unknown` a frame whose changes are not known.
 @export("sidetab_policy_decide")
 pub fn decide(mut p: Policy, now: i64, tiles: u32, a: f64, unknown: bool) -> Decision {
-    let cls = if unknown { 3u64 } else { area_class(a).to_u64() }
+    let cls = if unknown { 3u64 } else { area_class_of(a).to_u64() }
     let touched = if unknown { p.native_tiles.to_u64() } else { tiles.to_u64() }
     if p.last_probe_at == NEVER { p.last_probe_at = now }
 

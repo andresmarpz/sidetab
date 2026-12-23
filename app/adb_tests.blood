@@ -1,0 +1,601 @@
+namespace panel.adb_tests
+
+const TABLET: str = "List of devices attached\nR58M12345\tdevice product:e3q model:TCL_Tab_1A_Plus device:e3q transport_id:1\n"
+
+const SCRIPT: str = r##"#!/bin/sh
+dir="__DIR__"
+printf '%s\n' "$*" >> "$dir/calls.log"
+if [ "$1" = "devices" ]; then
+  if [ -f "$dir/slow-devices" ]; then
+    sleep 5
+  fi
+  if [ -f "$dir/fail-devices" ]; then
+    echo "error: cannot connect to daemon" >&2
+    exit 1
+  fi
+  cat "$dir/devices.txt"
+  exit 0
+fi
+if [ "$1" = "-s" ]; then
+  shift
+  serial="$1"
+  shift
+  case "$1" in
+    reverse)
+      if [ -f "$dir/fail-reverse" ]; then
+        echo "error: closed" >&2
+        exit 1
+      fi
+      echo "tcp:7878 tcp:7878"
+      ;;
+    install)
+      delay=0
+      [ -f "$dir/install-delay" ] && delay=$(cat "$dir/install-delay")
+      sleep "$delay"
+      if [ -f "$dir/fail-install" ]; then
+        echo "Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]" >&2
+        exit 1
+      fi
+      touch "$dir/installed-$serial"
+      echo "Success"
+      ;;
+    shell)
+      shift
+      if [ -f "$dir/fail-shell" ]; then
+        echo "error: closed" >&2
+        exit 1
+      fi
+      case "$1" in
+        pm)
+          [ -f "$dir/installed-$serial" ] && echo "package:com.andresmarpz.sidetab"
+          ;;
+        getprop)
+          if [ -f "$dir/characteristics-$serial" ]; then cat "$dir/characteristics-$serial"; else echo "default"; fi
+          ;;
+        wm)
+          if [ "$2" = "size" ]; then cat "$dir/size-$serial"; else cat "$dir/density-$serial"; fi
+          ;;
+        am)
+          touch "$dir/launched-$serial"
+          echo "Starting: Intent { cmp=com.andresmarpz.sidetab/.MainActivity }"
+          ;;
+        settings)
+          case "$2" in
+            get)
+              if [ -f "$dir/refresh-$serial" ]; then cat "$dir/refresh-$serial"; else echo "null"; fi
+              ;;
+            put)
+              printf '%s\n' "$5" > "$dir/refresh-$serial"
+              ;;
+            delete)
+              rm -f "$dir/refresh-$serial"
+              ;;
+          esac
+          ;;
+      esac
+      ;;
+  esac
+  exit 0
+fi
+"##
+
+struct Fake {
+    priv dir: str,
+    priv adb: str,
+}
+
+fn fake_set(f: Fake, name: str, contents: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.write(panel.join_host(f.dir, name), std.bytes.of_str(contents))?
+}
+
+fn fake_touch(f: Fake, name: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.write(panel.join_host(f.dir, name), std.bytes.of_str(""))?
+}
+
+fn fake_remove(f: Fake, name: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(panel.join_host(f.dir, name))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn fake_has(f: Fake, name: str) -> bool needs { std.sys.Fs } {
+    panel.is_file(panel.join_host(f.dir, name))
+}
+
+fn fake_calls(f: Fake) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(panel.join_host(f.dir, "calls.log")) ?? ""
+}
+
+fn fake_count(f: Fake, needle: str) -> u64 needs { std.sys.Fs } {
+    let calls: str = fake_calls(f)
+    let n: u64 = 0u64
+    for line in calls.lines() {
+        if line.contains(needle) { n += 1u64 }
+    }
+    n
+}
+
+fn make_fake(prefix: str, devices: str) -> (std.r#test.TempDir, Fake) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix(prefix)?
+    errdefer std.r#test.TempDir.close_quiet(move td)
+    let dir: str = td.path()
+    let adb: str = panel.join_host(dir, "adb")
+    let _ = std.sys.Fs.write(panel.join_host(dir, "devices.txt"), std.bytes.of_str(devices))?
+    let _ = std.sys.Fs.write(adb.clone(), std.bytes.of_str(SCRIPT.replace("__DIR__", dir)))?
+    match panel.run_for("/bin/chmod", ["+x", adb.clone()], panel.PROBE_TIMEOUT_NS) {
+        std.Result.Ok(_) => (),
+        std.Result.Err(_) => fail std.sys.io(std.sys.IoKind.Other { code: 1 }, adb),
+    }
+    (td, Fake { dir, adb })
+}
+
+priv fn pos_of(c: Vec<str>, at: str) -> u64 {
+    for i in 0..c.len() {
+        if c[i] == at { return i }
+    }
+    999u64
+}
+
+fn env_of(client: bool, epoch: u64, installing: std.Option<str>) -> panel.TickEnv {
+    panel.TickEnv { client_connected: client, engine_epoch: epoch, installing_serial: installing.clone() }
+}
+
+struct TickResult {
+    tablet: std.Option<panel.Tablet>,
+    install_serial: str,
+    install_apk: str,
+    has_install: bool,
+}
+
+fn tick_drive(mut w: panel.Watcher, env: panel.TickEnv, spawn_install: bool) -> TickResult needs { std.sys.Process } {
+    let out: TickResult = TickResult { tablet: std.Option.None, install_serial: "", install_apk: "", has_install: false }
+    let step: panel.AdbStep = w.begin_tick()
+    loop {
+        match step {
+            panel.AdbStep.Run { request } => {
+                let adb: str = w.adb.clone() ?? ""
+                let args: Vec<str> = panel.Request.args(request)
+                let reply: std.Result<str, panel.RunError> = panel.run_for(adb, args.view_of(), panel.Request.timeout_ns(request))
+                step = w.resume(env, reply)
+            },
+            panel.AdbStep.StartInstall { serial, apk } => {
+                if !out.has_install {
+                    out.has_install = true
+                    out.install_serial = serial.clone()
+                    out.install_apk = apk.clone()
+                }
+                if spawn_install {
+                    let env_inst: panel.TickEnv = panel.TickEnv {
+                        client_connected: env.client_connected,
+                        engine_epoch: env.engine_epoch,
+                        installing_serial: std.Option.Some(serial.clone()),
+                    }
+                    step = w.resume_install(env_inst, true)
+                } else {
+                    step = w.resume_install(env, false)
+                }
+            },
+            panel.AdbStep.Done { tablet } => {
+                out.tablet = std.Option.Some(tablet)
+                break
+            },
+        }
+    }
+    out
+}
+
+fn messages_have_flight(messages: Vec<panel.Msg>, needle: str) -> bool {
+    for m in messages {
+        match m {
+            panel.Msg.FlightMark(text) => if text.contains(needle) { return true },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn messages_count_usb_some(messages: Vec<panel.Msg>) -> u64 {
+    let n: u64 = 0u64
+    for m in messages {
+        match m {
+            panel.Msg.UsbNotice(std.Option.Some(_)) => n += 1u64,
+            _ => (),
+        }
+    }
+    n
+}
+
+fn messages_have_usb_none(messages: Vec<panel.Msg>) -> bool {
+    for m in messages {
+        match m {
+            panel.Msg.UsbNotice(std.Option.None) => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+test "devices in state device are all listed with their models" {
+    let both = panel.parse_devices("List of devices attached\nR58M12345\tdevice product:e3q model:TCL_Tab_1A_Plus device:e3q transport_id:1\nSM123\tdevice model:Pixel_8\n")
+    assert both.attached.len() == 2u64
+    assert both.attached[0].serial == "R58M12345"
+    assert both.attached[0].model == std.Option.Some("TCL Tab 1A Plus")
+    assert both.attached[1].serial == "SM123"
+    assert both.attached[1].model == std.Option.Some("Pixel 8")
+    let unauthorized = panel.parse_devices("List of devices attached\nR58M12345\tunauthorized\n")
+    assert unauthorized.attached.len() == 0u64 && unauthorized.unauthorized
+    let offline = panel.parse_devices("List of devices attached\nR58M12345\toffline\n")
+    assert offline.attached.len() == 0u64 && offline.offline
+    assert panel.parse_devices("List of devices attached\n") == panel.Devices.empty()
+}
+
+test "screen parsing, tablet classification and refresh parsing follow the probes" {
+    assert panel.parse_size("Physical size: 2400x1600") == std.Option.Some((2400u32, 1600u32))
+    assert panel.parse_size("Physical size: 1080x2400\nOverride size: 1200x800") == std.Option.Some((1200u32, 800u32))
+    assert panel.parse_size("junk") is std.Option.None
+    assert panel.parse_density("Physical density: 420") == std.Option.Some(420u32)
+    assert panel.parse_density("Physical density: 420\nOverride density: 240") == std.Option.Some(240u32)
+    assert panel.classify_tablet_from_probes("tablet", "", "") == std.Option.Some(true)
+    assert panel.classify_tablet_from_probes("default", "Physical size: 1080x2400", "Physical density: 420") == std.Option.Some(false)
+    assert panel.classify_tablet_from_probes("default", "Physical size: 1920x1200", "Physical density: 240") == std.Option.Some(true)
+    assert panel.classify_tablet_from_probes("default", "Physical size: 1920x1200", "Physical density: 0") is std.Option.None
+    assert panel.classify_tablet_from_probes("default", "junk", "Physical density: 240") is std.Option.None
+
+    assert panel.parse_refresh_rate(" 120.0\n") == panel.SavedRefreshRate.Value("120.0")
+    assert panel.parse_refresh_rate("null") is panel.SavedRefreshRate.Unset
+    assert panel.parse_refresh_rate("  ") is panel.SavedRefreshRate.Unset
+    assert panel.is_at_least_120("120.0")
+    assert panel.is_at_least_120("119.5")
+    assert !panel.is_at_least_120("119.4")
+    assert !panel.is_at_least_120("null")
+}
+
+test "adb is found in the sdk folders before a login shell is asked" {
+    let home: str = "/Users/test"
+    let path_dirs: [str; 2] = ["/usr/bin", "/opt/bin"]
+    let c: Vec<str> = panel.adb_candidates(
+        panel.Os.Mac,
+        std.Option.Some("/custom/adb"),
+        std.Option.Some("/android"),
+        std.Option.Some("/sdkroot"),
+        std.Option.Some(home),
+        std.Option.None,
+        path_dirs,
+    )
+    assert pos_of(c, "/custom/adb") == 0u64
+    assert pos_of(c, "/android/platform-tools/adb") < pos_of(c, "/opt/homebrew/bin/adb")
+    assert pos_of(c, "/sdkroot/platform-tools/adb") < pos_of(c, "/usr/local/bin/adb")
+    assert pos_of(c, "/Users/test/Android/Sdk/platform-tools/adb") < pos_of(c, "/usr/bin/adb")
+    assert pos_of(c, "/usr/bin/adb") < pos_of(c, "/opt/bin/adb")
+}
+
+test "on windows adb comes from the sdk folder with its exe name" {
+    let local: str = "C:\\Users\\ada\\AppData\\Local"
+    let path_dirs: [str; 1] = ["C:\\Windows"]
+    let c: Vec<str> = panel.adb_candidates(
+        panel.Os.Windows,
+        std.Option.Some("C:\\tools\\adb.exe"),
+        std.Option.Some("C:\\android"),
+        std.Option.Some("C:\\sdk"),
+        std.Option.None,
+        std.Option.Some(local.clone()),
+        path_dirs,
+    )
+    assert c[0] == "C:\\tools\\adb.exe"
+    let android: str = panel.join_for(panel.Os.Windows, panel.join_for(panel.Os.Windows, "C:\\android", "platform-tools"), "adb.exe")
+    let sdk: str = panel.join_for(panel.Os.Windows, panel.join_for(panel.Os.Windows, "C:\\sdk", "platform-tools"), "adb.exe")
+    let standard: str = panel.join_for(panel.Os.Windows, panel.join_for(panel.Os.Windows, panel.join_for(panel.Os.Windows, panel.join_for(panel.Os.Windows, local, "Android"), "Sdk"), "platform-tools"), "adb.exe")
+    let path: str = panel.join_for(panel.Os.Windows, "C:\\Windows", "adb.exe")
+    assert pos_of(c, android) < pos_of(c, path)
+    assert pos_of(c, sdk) < pos_of(c, path)
+    assert pos_of(c, standard) < pos_of(c, path)
+}
+
+test "the first candidate that exists is used" {
+    provide { std.sys.Host } {
+        let (td, fake) = make_fake("adb-first", TABLET)?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert panel.first_file(["missing", fake.adb.clone(), "also-missing"]) == std.Option.Some(fake.adb.clone())
+        assert panel.first_file(["missing"]) is std.Option.None
+    }
+}
+
+test "signature mismatches are classified from adb output" {
+    let mismatch = panel.RunError.Failed("Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]")
+    assert panel.is_signature_mismatch(mismatch)
+    assert panel.is_signature_mismatch(panel.RunError.Failed("adb: failed to install /x/sidetab.apk: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: Existing package com.andresmarpz.sidetab signatures do not match newer version; ignoring!]"))
+    assert !panel.is_signature_mismatch(panel.RunError.Failed("Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]"))
+    assert !panel.is_signature_mismatch(panel.RunError.Timeout)
+    assert !panel.is_signature_mismatch(panel.RunError.Missing("INSTALL_FAILED_UPDATE_INCOMPATIBLE"))
+    let line: str = "adb: failed to install a.apk: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures do not match]"
+    let found: std.Option<str> = panel.signature_mismatch_line("Performing Streamed Install\n", "WARNING: linker: unused DT entry\n${line}\n")
+    assert found == std.Option.Some(line)
+    assert panel.signature_mismatch_line("Performing Streamed Install\nFailure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]\n", "warning\n") is std.Option.Some("Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]")
+    assert panel.signature_mismatch_line("Success\n", "warning\n") is std.Option.None
+    assert panel.install_failure_note(panel.RunError.Failed("Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE]")) == panel.SIGNATURE_MISMATCH_NOTE
+    assert panel.install_failure_note(panel.RunError.Failed("Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]")).starts_with("Could not install the tablet app:")
+    assert panel.is_install_failure_note(panel.SIGNATURE_MISMATCH_NOTE)
+    assert panel.is_install_failure_note("Could not install the tablet app: x")
+    assert !panel.is_install_failure_note("Engine stopped (exit 1)")
+}
+
+test "usb forwarding is reapplied while no client is connected and only success is remembered" {
+    provide { std.sys.Host } {
+        let (td, fake) = make_fake("adb-reverse", TABLET)?
+        defer std.r#test.TempDir.close_quiet(move td)
+        fake_set(fake, "characteristics-R58M12345", "tablet")?
+        fake_touch(fake, "installed-R58M12345")?
+        let w = panel.Watcher.new(std.Option.Some(fake.adb.clone()), std.Option.None)
+        let env = env_of(false, 0u64, std.Option.None)
+        let first = tick_drive(mut w, env, true)
+        assert first.tablet == std.Option.Some(panel.Tablet.Found { model: "TCL Tab 1A Plus", installed: true, installing: false })
+        let n1 = fake_count(fake, "-s R58M12345 reverse")
+        assert n1 == 1u64
+        let _ = tick_drive(mut w, env, true)
+        assert fake_count(fake, "-s R58M12345 reverse") == n1 + 1u64
+        let connected = env_of(true, 0u64, std.Option.None)
+        let quiet = fake_count(fake, "-s R58M12345 reverse")
+        let _ = tick_drive(mut w, connected, true)
+        assert fake_count(fake, "-s R58M12345 reverse") == quiet
+        let restarted = env_of(true, 1u64, std.Option.None)
+        let _ = tick_drive(mut w, restarted, true)
+        assert fake_count(fake, "-s R58M12345 reverse") == quiet + 1u64
+        fake_touch(fake, "fail-reverse")?
+        let epoch2 = env_of(true, 2u64, std.Option.None)
+        let _ = tick_drive(mut w, epoch2, true)
+        let failed = fake_count(fake, "-s R58M12345 reverse")
+        let _ = tick_drive(mut w, epoch2, true)
+        assert fake_count(fake, "-s R58M12345 reverse") == failed + 1u64
+    }
+}
+
+test "a persistent forwarding failure is reported once and retracted on recovery" {
+    provide { std.sys.Host } {
+        let (td, fake) = make_fake("adb-reverse-notice", TABLET)?
+        defer std.r#test.TempDir.close_quiet(move td)
+        fake_set(fake, "characteristics-R58M12345", "tablet")?
+        fake_touch(fake, "installed-R58M12345")?
+        fake_touch(fake, "fail-reverse")?
+        let w = panel.Watcher.new(std.Option.Some(fake.adb.clone()), std.Option.None)
+        let env = env_of(true, 1u64, std.Option.None)
+        let notes: u64 = 0u64
+        for _ in 0..6u32 {
+            let _ = tick_drive(mut w, env, true)
+            notes += messages_count_usb_some(w.take_messages())
+        }
+        assert notes == 1u64
+        fake_remove(fake, "fail-reverse")
+        let _ = tick_drive(mut w, env, true)
+        let recovered: Vec<panel.Msg> = w.take_messages()
+        assert messages_have_usb_none(recovered)
+        assert !w.managed[0u64].reverse_notified
+    }
+}
+
+test "an install starts off the watcher and a finished install relaunches the app" {
+    provide { std.sys.Host } {
+        let (td, fake) = make_fake("adb-install", TABLET)?
+        defer std.r#test.TempDir.close_quiet(move td)
+        fake_set(fake, "characteristics-R58M12345", "tablet")?
+        let apk_path: str = panel.join_host(fake.dir, "sidetab.apk")
+        let w = panel.Watcher.new(std.Option.Some(fake.adb.clone()), std.Option.Some(apk_path.clone()))
+        let env = env_of(false, 0u64, std.Option.None)
+        let started: u64 = std.sys.Clock.now()
+        let first = tick_drive(mut w, env, true)
+        assert std.sys.Clock.now() - started < 1_000_000_000u64
+        assert first.tablet == std.Option.Some(panel.Tablet.Found { model: "TCL Tab 1A Plus", installed: false, installing: true })
+        assert first.has_install && first.install_serial == "R58M12345" && first.install_apk == apk_path
+        assert !fake_has(fake, "installed-R58M12345")
+        // Run the install the worker task would run, then deliver its outcome.
+        let args: Vec<str> = panel.install_args(first.install_serial.clone(), apk_path)
+        let installed_ok: bool = match panel.run_for(fake.adb.clone(), args.view_of(), panel.INSTALL_TIMEOUT_NS) {
+            std.Result.Ok(_) => true,
+            std.Result.Err(_) => false,
+        }
+        assert installed_ok
+        assert fake_has(fake, "installed-R58M12345")
+        w.outcome = std.Option.Some(panel.Outcome { serial: first.install_serial.clone(), installed: std.Option.Some(true) })
+        w.recheck = true
+        let after = tick_drive(mut w, env, true)
+        assert after.tablet == std.Option.Some(panel.Tablet.Found { model: "TCL Tab 1A Plus", installed: true, installing: false })
+        assert fake_has(fake, "launched-R58M12345")
+    }
+}
+
+test "only tablets are installed and launched but every device gets forwarding" {
+    provide { std.sys.Host } {
+        let (td, fake) = make_fake("adb-two-devices", "List of devices attached\nPHONE\tdevice model:Pixel_8\nTABLET\tdevice model:TCL_Tab\n")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        fake_set(fake, "size-PHONE", "Physical size: 1080x2400")?
+        fake_set(fake, "density-PHONE", "Physical density: 420")?
+        fake_set(fake, "size-TABLET", "Physical size: 1920x1200")?
+        fake_set(fake, "density-TABLET", "Physical density: 240")?
+        let apk_path: str = panel.join_host(fake.dir, "sidetab.apk")
+        let w = panel.Watcher.new(std.Option.Some(fake.adb.clone()), std.Option.Some(apk_path))
+        let env = env_of(false, 0u64, std.Option.None)
+        let first = tick_drive(mut w, env, true)
+        assert first.tablet == std.Option.Some(panel.Tablet.Found { model: "TCL Tab", installed: false, installing: true })
+        assert w.managed.len() == 2u64
+        assert fake_count(fake, "-s PHONE reverse") >= 1u64 && fake_count(fake, "-s TABLET reverse") >= 1u64
+        assert first.has_install && first.install_serial == "TABLET"
+        let args: Vec<str> = panel.install_args(first.install_serial.clone(), first.install_apk.clone())
+        let _ = panel.run_for(fake.adb.clone(), args.view_of(), panel.INSTALL_TIMEOUT_NS)
+        w.outcome = std.Option.Some(panel.Outcome { serial: first.install_serial.clone(), installed: std.Option.Some(true) })
+        w.recheck = true
+        let _ = tick_drive(mut w, env, true)
+        assert fake_has(fake, "installed-TABLET")
+        assert !fake_has(fake, "installed-PHONE")
+        assert fake_has(fake, "launched-TABLET")
+        assert !fake_has(fake, "launched-PHONE")
+    }
+}
+
+test "a probe that fails while adbd wakes up is retried without installing" {
+    provide { std.sys.Host } {
+        let (td, fake) = make_fake("adb-probe-retry", TABLET)?
+        defer std.r#test.TempDir.close_quiet(move td)
+        fake_set(fake, "characteristics-R58M12345", "tablet")?
+        fake_touch(fake, "installed-R58M12345")?
+        fake_touch(fake, "fail-shell")?
+        let apk_path: str = panel.join_host(fake.dir, "sidetab.apk")
+        let w = panel.Watcher.new(std.Option.Some(fake.adb.clone()), std.Option.Some(apk_path))
+        let env = env_of(false, 0u64, std.Option.None)
+        let first = tick_drive(mut w, env, true)
+        assert first.tablet == std.Option.Some(panel.Tablet.Found { model: "TCL Tab 1A Plus", installed: false, installing: false })
+        assert fake_count(fake, "install -r") == 0u64
+        fake_remove(fake, "fail-shell")
+        let second = tick_drive(mut w, env, true)
+        assert second.tablet == std.Option.Some(panel.Tablet.Found { model: "TCL Tab 1A Plus", installed: true, installing: false })
+        assert fake_count(fake, "install -r") == 0u64
+    }
+}
+
+test "a reinstall relaunches an app that was already launched" {
+    provide { std.sys.Host } {
+        let (td, fake) = make_fake("adb-reinstall", TABLET)?
+        defer std.r#test.TempDir.close_quiet(move td)
+        fake_set(fake, "characteristics-R58M12345", "tablet")?
+        fake_touch(fake, "installed-R58M12345")?
+        let w = panel.Watcher.new(std.Option.Some(fake.adb.clone()), std.Option.None)
+        let env = env_of(false, 0u64, std.Option.None)
+        let first = tick_drive(mut w, env, true)
+        assert first.tablet == std.Option.Some(panel.Tablet.Found { model: "TCL Tab 1A Plus", installed: true, installing: false })
+        assert fake_count(fake, "am start") == 1u64
+        let args: Vec<str> = panel.install_args("R58M12345", panel.join_host(fake.dir, "sidetab.apk"))
+        let _ = panel.run_for(fake.adb.clone(), args.view_of(), panel.INSTALL_TIMEOUT_NS)
+        w.outcome = std.Option.Some(panel.Outcome { serial: "R58M12345", installed: std.Option.Some(true) })
+        w.recheck = true
+        let _ = tick_drive(mut w, env, true)
+        assert fake_count(fake, "am start") == 2u64
+    }
+}
+
+test "a hung adb call is killed at its timeout" {
+    provide { std.sys.Host } {
+        let (td, fake) = make_fake("adb-timeout", TABLET)?
+        defer std.r#test.TempDir.close_quiet(move td)
+        fake_touch(fake, "slow-devices")?
+        let started: u64 = std.sys.Clock.now()
+        let result = panel.run_for(fake.adb.clone(), ["devices", "-l"], 200_000_000u64)
+        assert result is std.Result.Err(panel.RunError.Timeout)
+        assert std.sys.Clock.now() - started < 3_000_000_000u64
+    }
+}
+
+test "a failing adb server keeps the last attach state but a missing adb does not" {
+    provide { std.sys.Host } {
+        let (td, fake) = make_fake("adb-transient", TABLET)?
+        defer std.r#test.TempDir.close_quiet(move td)
+        fake_set(fake, "characteristics-R58M12345", "tablet")?
+        fake_touch(fake, "installed-R58M12345")?
+        let w = panel.Watcher.new(std.Option.Some(fake.adb.clone()), std.Option.None)
+        let env = env_of(false, 0u64, std.Option.None)
+        let first = tick_drive(mut w, env, true)
+        assert first.tablet == std.Option.Some(panel.Tablet.Found { model: "TCL Tab 1A Plus", installed: true, installing: false })
+        fake_touch(fake, "fail-devices")?
+        let second = tick_drive(mut w, env, true)
+        assert second.tablet == std.Option.Some(panel.Tablet.Found { model: "TCL Tab 1A Plus", installed: true, installing: false })
+        let third = tick_drive(mut w, env, true)
+        assert third.tablet == std.Option.Some(panel.Tablet.Found { model: "TCL Tab 1A Plus", installed: true, installing: false })
+        let fourth = tick_drive(mut w, env, true)
+        assert fourth.tablet == std.Option.Some(panel.Tablet.NoDevice)
+        w.adb = std.Option.Some(panel.join_host(fake.dir, "no-such-adb"))
+        let fifth = tick_drive(mut w, env, true)
+        assert fifth.tablet == std.Option.Some(panel.Tablet.NoAdb)
+        assert w.adb is std.Option.None
+    }
+}
+
+test "peak refresh rate is held at 120, reapplied and restored on disconnect" {
+    provide { std.sys.Host } {
+        let (td, fake) = make_fake("adb-refresh-hold", TABLET)?
+        defer std.r#test.TempDir.close_quiet(move td)
+        fake_set(fake, "characteristics-R58M12345", "tablet")?
+        fake_touch(fake, "installed-R58M12345")?
+        fake_set(fake, "refresh-R58M12345", "60.0")?
+        let w = panel.Watcher.new(std.Option.Some(fake.adb.clone()), std.Option.None)
+        let connected = env_of(true, 0u64, std.Option.None)
+        let _ = tick_drive(mut w, connected, true)
+        let current: str = std.sys.Fs.read_text(panel.join_host(fake.dir, "refresh-R58M12345")) ?? ""
+        assert current.trim() == "120.0"
+        assert messages_have_flight(w.take_messages(), "set peak_refresh_rate 60.0 -> 120.0")
+
+        fake_set(fake, "refresh-R58M12345", "60.0")?
+        let _ = tick_drive(mut w, connected, true)
+        let _ = tick_drive(mut w, connected, true)
+        let reapplied: str = std.sys.Fs.read_text(panel.join_host(fake.dir, "refresh-R58M12345")) ?? ""
+        assert reapplied.trim() == "120.0"
+        assert messages_have_flight(w.take_messages(), "re-applied peak_refresh_rate 60.0 -> 120.0")
+
+        let disconnected = env_of(false, 0u64, std.Option.None)
+        let _ = tick_drive(mut w, disconnected, true)
+        let restored: str = std.sys.Fs.read_text(panel.join_host(fake.dir, "refresh-R58M12345")) ?? ""
+        assert restored.trim() == "60.0"
+        let puts_after: u64 = fake_count(fake, "settings put system peak_refresh_rate")
+        let _ = tick_drive(mut w, disconnected, true)
+        assert fake_count(fake, "settings put system peak_refresh_rate") == puts_after
+    }
+}
+
+test "unset peak refresh rate is deleted on quit and unplug is safe" {
+    provide { std.sys.Host } {
+        let (td, fake) = make_fake("adb-refresh-quit", TABLET)?
+        defer std.r#test.TempDir.close_quiet(move td)
+        fake_set(fake, "characteristics-R58M12345", "tablet")?
+        fake_touch(fake, "installed-R58M12345")?
+        let w = panel.Watcher.new(std.Option.Some(fake.adb.clone()), std.Option.None)
+        let connected = env_of(true, 0u64, std.Option.None)
+        let _ = tick_drive(mut w, connected, true)
+        assert fake_has(fake, "refresh-R58M12345")
+        panel.restore_all_with_process(mut w)
+        assert !fake_has(fake, "refresh-R58M12345")
+        assert messages_have_flight(w.take_messages(), "restored peak_refresh_rate -> unset")
+
+        let _ = tick_drive(mut w, connected, true)
+        fake_set(fake, "devices.txt", "List of devices attached\n")?
+        let _ = tick_drive(mut w, connected, true)
+        assert w.managed.len() == 0u64
+        panel.restore_all_with_process(mut w)
+    }
+}
+
+test "the worker task reports through the channel and stops on quit" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (td, fake) = make_fake("adb-worker", TABLET)?
+        defer std.r#test.TempDir.close_quiet(move td)
+        fake_set(fake, "characteristics-R58M12345", "tablet")?
+        fake_touch(fake, "installed-R58M12345")?
+        let (mailbox, poster) = panel.Mailbox.open()
+        let epoch: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let connected: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+        let (handle, worker) = panel.Adb.new(move poster, move epoch, move connected)
+        // Point the watcher at the fake script.
+        std.sync.Shared.with_mutex<panel.Watcher, ()>(worker.watcher, |mut w: panel.Watcher| -> () {
+            w.adb = std.Option.Some(fake.adb.clone())
+        })
+        scope {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { panel.Adb.run(worker) }
+            let waiting: bool = true
+            let got_tablet: bool = false
+            let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
+            while waiting {
+                for message in move mailbox.drain() {
+                    match message {
+                        panel.Msg.Tablet(tablet) => {
+                            assert tablet == panel.Tablet.Found { model: "TCL Tab 1A Plus", installed: true, installing: false }
+                            got_tablet = true
+                            waiting = false
+                        },
+                        _ => (),
+                    }
+                }
+                if std.sys.Clock.now() >= deadline { waiting = false }
+                if waiting { std.sys.Clock.sleep(std.time.millis(20i64)) }
+            }
+            assert got_tablet
+            handle.quit()
+            std.tasks.Task.join_ok<()>(move task)
+        }
+        handle.close()
+        worker.release()
+        mailbox.close()
+    }
+}

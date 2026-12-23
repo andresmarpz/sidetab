@@ -1,0 +1,20 @@
+/// The desktop control panel: engine supervision, adb, settings and the window on top.
+Package {
+    name: "panel"
+    deps: [
+        Dep { name: "sidetab" }
+    ]
+    ffi: Ffi {
+        symbols: ["sp_*", "blood_login_*"]
+        macos: Link {
+            c_sources: ["native/panel_log.c", "native/panel_mac.m"]
+            c_flags: ["-Wall", "-Wextra", "-fobjc-arc"]
+            frameworks: ["AppKit", "Foundation", "ServiceManagement"]
+        }
+        windows: Link {
+            c_sources: ["native/panel_log.c", "native/panel_win.c"]
+            c_flags: ["-Wall", "-Wextra"]
+            libs: ["advapi32", "shell32", "user32"]
+        }
+    }
+}

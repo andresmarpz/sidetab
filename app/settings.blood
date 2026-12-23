@@ -1,0 +1,291 @@
+/// The app's saved display settings.
+namespace panel
+
+pub const SCALES: [f32; 4] = [1.0f32, 1.25f32, 1.5f32, 2.0f32]
+pub const FRAME_RATES: [u32; 3] = [30u32, 60u32, 120u32]
+pub const BITRATES: [u32; 4] = [15u32, 30u32, 50u32, 80u32]
+pub const QUALITY_LABELS: [str; 4] = ["Saver", "High", "Max", "USB max"]
+
+/// Which the engine gives up first when the tablet's decoder cannot do both:
+/// the native stream size, or the requested frame rate.
+@derive(Copy, Eq, std.Default)
+pub enum Prefer {
+    @std.Default(default) Sharpness,
+    Smoothness,
+}
+
+pub fn Prefer.protocol(prefer: Prefer) -> str {
+    match prefer {
+        Prefer.Sharpness => "sharpness",
+        Prefer.Smoothness => "smoothness",
+    }
+}
+
+pub fn Prefer.index(prefer: Prefer) -> u64 {
+    match prefer {
+        Prefer.Sharpness => 0u64,
+        Prefer.Smoothness => 1u64,
+    }
+}
+
+/// Unknown saved values read as the default.
+pub fn parse_prefer(raw: str) -> Prefer {
+    if raw == "smoothness" { Prefer.Smoothness } else { Prefer.Sharpness }
+}
+
+impl std.Json for Prefer {
+    fn to_json(x: Prefer, mut out: [u8], mut at: u64) {
+        let raw: str = match x {
+            Prefer.Sharpness => "sharpness",
+            Prefer.Smoothness => "smoothness",
+        }
+        std.json.put_str(mut out, mut at, raw)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Prefer fails { std.json.Bad } {
+        let raw: str = std.json.get_str(bytes, mut at)?
+        parse_prefer(raw)
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Prefer fails { std.json.Bad } {
+        let _ = depth
+        let raw: str = std.json.get_str(bytes, mut at)?
+        parse_prefer(raw)
+    }
+
+    fn absent() -> Prefer fails { std.json.Bad } {
+        Prefer.Sharpness
+    }
+}
+
+@derive(Copy, Eq, std.Default, std.Json)
+pub enum Position {
+    @std.Default(default) @std.Json(rename: "auto") Auto,
+    @std.Json(rename: "left") Left,
+    @std.Json(rename: "right") Right,
+}
+
+pub fn Position.protocol(position: Position) -> str {
+    match position {
+        Position.Auto => "auto",
+        Position.Left => "left",
+        Position.Right => "right",
+    }
+}
+
+@derive(Copy, Eq, std.Default, std.Json)
+pub struct Settings {
+    pub scale: f32 = 2.0f32,
+    pub fps: u32 = 60u32,
+    pub bitrate_mbps: u32 = 50u32,
+    pub prefer: Prefer = Prefer.Sharpness,
+    pub idle_refresh: bool = true,
+    /// Whether the engine may lower the stream resolution while the screen moves.
+    pub dynamic_resolution: bool = true,
+    /// Whether UI changes are sent as exact pixels instead of H.264.
+    pub regions: bool = true,
+    /// Whether a tablet that offers it draws into its scan-out buffer (low-latency present).
+    pub front_buffer: bool = false,
+    /// Whether the virtual display runs at 120 Hz while updates are small (experimental).
+    pub high_refresh: bool = false,
+    pub position: Position = Position.Auto,
+    /// Whether the Advanced disclosure stays open.
+    pub advanced: bool = false,
+    /// Onboarding finished (or skipped because tablets were already paired).
+    pub onboarded: bool = false,
+}
+
+priv fn abs_f32(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+priv fn abs_diff_u32(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn nearest_scale(wanted: f32) -> f32 {
+    let best: f32 = SCALES[0u64]
+    let best_dist: f32 = abs_f32(best - wanted)
+    for i in 1u64..4u64 {
+        let cand: f32 = SCALES[i]
+        let d: f32 = abs_f32(cand - wanted)
+        if d < best_dist {
+            best = cand
+            best_dist = d
+        }
+    }
+    best
+}
+
+priv fn nearest_u32(values: [u32], wanted: u32) -> u32 {
+    let best: u32 = values[0u64]
+    let best_dist: u32 = abs_diff_u32(best, wanted)
+    for i in 1u64..values.len() {
+        let cand: u32 = values[i]
+        let d: u32 = abs_diff_u32(cand, wanted)
+        if d < best_dist {
+            best = cand
+            best_dist = d
+        }
+    }
+    best
+}
+
+pub fn Settings.dir() -> std.Option<str> needs { std.sys.Env } {
+    data_dir()
+}
+
+pub fn Settings.path() -> std.Option<str> needs { std.sys.Env } {
+    match Settings.dir() {
+        std.Option.Some(dir) => std.Option.Some(join_host(dir, "settings.json")),
+        std.Option.None => std.Option.None,
+    }
+}
+
+/// Reads the saved settings, falling back to defaults when the file is absent or unreadable.
+pub fn Settings.load() -> Settings needs { std.sys.Env, std.sys.Fs } {
+    let text: std.Option<str> = match Settings.path() {
+        std.Option.Some(path) => try {
+            std.Option.Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => std.Option.None,
+        },
+        std.Option.None => std.Option.None,
+    }
+    let parsed: std.Option<Settings> = match text {
+        std.Option.Some(raw) => try {
+            std.Option.Some(std.json.decode<Settings>(raw)?)
+        } catch {
+            std.json.Bad { .. } => std.Option.None,
+        },
+        std.Option.None => std.Option.None,
+    }
+    match parsed {
+        std.Option.Some(value) => value.sanitized(),
+        std.Option.None => Settings {}.sanitized(),
+    }
+}
+
+pub fn Settings.sanitized(settings: Settings) -> Settings {
+    let out: Settings = settings
+    out.scale = nearest_scale(settings.scale)
+    out.fps = nearest_u32(FRAME_RATES, settings.fps)
+    // The old presets keep their meaning: Saver was 10, Balanced 20, Max 40 Mbps.
+    out.bitrate_mbps = match settings.bitrate_mbps {
+        10u32 => 15u32,
+        20u32 => 30u32,
+        40u32 => 50u32,
+        other => nearest_u32(BITRATES, other),
+    }
+    out
+}
+
+pub fn Settings.save(settings: Settings) needs { std.sys.Env, std.sys.Fs } {
+    match Settings.dir() {
+        std.Option.Some(dir) => {
+            let ignored: std.Result<(), std.sys.IoError> = Settings.save_in(dir, settings)
+            match ignored {
+                std.Result.Ok(_) => (),
+                std.Result.Err(_) => (),
+            }
+        },
+        std.Option.None => (),
+    }
+}
+
+/// Writes beside the real file and renames it into place, so a crash never leaves a
+/// half-written settings.json.
+pub fn Settings.save_in(dir: str, settings: Settings) -> std.Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    let text: str = std.json.encode_pretty<Settings>(settings)
+    let body: str = "${text}\n"
+    try {
+        let _ = std.sys.Fs.make_dir_all(dir)?
+        let _ = std.sys.Fs.write_atomic(join_host(dir, "settings.json"), body)?
+        std.Result.Ok(())
+    } catch { e => std.Result.Err(e) }
+}
+
+pub fn Settings.scale_index(settings: Settings) -> u64 {
+    for i in 0u64..4u64 {
+        if abs_f32(SCALES[i] - settings.scale) < 0.001f32 {
+            return i
+        }
+    }
+    3u64
+}
+
+pub fn Settings.fps_index(settings: Settings) -> u64 {
+    for i in 0u64..3u64 {
+        if FRAME_RATES[i] == settings.fps {
+            return i
+        }
+    }
+    1u64
+}
+
+pub fn Settings.bitrate_index(settings: Settings) -> u64 {
+    for i in 0u64..4u64 {
+        if BITRATES[i] == settings.bitrate_mbps {
+            return i
+        }
+    }
+    2u64
+}
+
+pub fn Settings.prefer_index(settings: Settings) -> u64 {
+    settings.prefer.index()
+}
+
+pub fn Settings.position_index(settings: Settings) -> u64 {
+    match settings.position {
+        Position.Auto => 0u64,
+        Position.Left => 1u64,
+        Position.Right => 2u64,
+    }
+}
+
+/// Writes settings on a worker task, collapsing bursts into one write.
+pub struct Saver {
+    priv tx: std.sync.Sink<Settings>,
+}
+
+pub struct SaverWorker {
+    priv rx: std.sync.Channel<Settings>,
+}
+
+pub fn Saver.new() -> (Saver, SaverWorker) {
+    let ch: std.sync.Channel<Settings> = std.sync.Channel.new<Settings>(0u64)
+    let tx: std.sync.Sink<Settings> = ch.sink()
+    (Saver { tx }, SaverWorker { rx: ch })
+}
+
+pub fn Saver.save(saver: Saver, settings: Settings) {
+    let sent: std.Result<(), std.sync.SendError<Settings>> = saver.tx.try_send(settings)
+    match sent {
+        std.Result.Ok(_) => (),
+        std.Result.Err(_) => (),
+    }
+}
+
+pub fn Saver.close(move saver: Saver) {
+    std.sync.Sink.release<Settings>(move saver.tx)
+}
+
+pub fn SaverWorker.run(move worker: SaverWorker) needs { std.sys.Env, std.sys.Fs } {
+    loop {
+        let first: std.Option<Settings> = try {
+            std.Option.Some(worker.rx.recv()?)
+        } catch {
+            std.sync.ChannelClosed { .. } => std.Option.None,
+        }
+        let .Some(next) = first else { break }
+        loop {
+            match worker.rx.try_recv() {
+                std.Result.Ok(later) => next = later,
+                std.Result.Err(_) => break,
+            }
+        }
+        next.save()
+    }
+    std.sync.Channel.release<Settings>(move worker.rx)
+}

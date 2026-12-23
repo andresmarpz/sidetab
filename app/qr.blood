@@ -10,7 +10,8 @@ pub struct QrImage {
     pub modules: u32,
 }
 
-/// Encodes `uri` in byte mode at error correction level M into an RGBA8 image.
+/// Encodes `uri` in byte mode at error correction level M (boosted to Q or H when it still fits
+/// the same version) into an RGBA8 image.
 pub fn QrImage.encode(uri: str) -> QrImage fails { sidetab.qr.EncodeError } {
     let code = sidetab.qr.encode(uri)?
     let modules: u32 = code.size

@@ -21,12 +21,12 @@ test "usb notices and login status messages keep their values" {
     let (mailbox, poster) = panel.Mailbox.open()
     poster.post(panel.Msg.UsbNotice(std.Option.Some("forwarding failed")))
     poster.post(panel.Msg.UsbNotice(std.Option.None))
-    poster.post(panel.Msg.LoginItem(panel.LoginItemStatus.RequiresApproval))
+    poster.post(panel.Msg.LoginItem(panel.LoginItemStatus.NeedsApproval))
     let messages: Vec<panel.Msg> = mailbox.drain()
     assert messages.len() == 3u64
     assert messages[0] == panel.Msg.UsbNotice(std.Option.Some("forwarding failed"))
     assert messages[1] == panel.Msg.UsbNotice(std.Option.None)
-    assert messages[2] == panel.Msg.LoginItem(panel.LoginItemStatus.RequiresApproval)
+    assert messages[2] == panel.Msg.LoginItem(panel.LoginItemStatus.NeedsApproval)
     poster.release()
     mailbox.close()
 }

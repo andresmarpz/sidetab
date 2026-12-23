@@ -1,5 +1,7 @@
-/// QR encoder known-answer tests. Matrices come from qrcodegen 1.8.0 encoding the same bytes
-/// with a single byte segment at ECC level M and no ECC boosting.
+/// QR encoder known-answer tests. Matrices come from qrcodegen 1.8.0 encoding the same bytes at
+/// level Medium with automatic ECC boosting M -> Q -> H when the same version still holds the
+/// data. `reference_hello_h` uses byte mode (`encode_binary`) because `encode_text` would pick
+/// alphanumeric mode for `HELLO`.
 namespace sidetab.qr_tests
 
 priv fn rows_of(code: sidetab.qr.Code) -> Vec<str> {
@@ -29,29 +31,58 @@ priv fn build_v10() -> Vec<u8> {
     }
     v
 }
-priv fn reference_hello() -> [str; 21] {
+priv fn reference_hello_h() -> [str; 21] {
     [
-        "#######.##.#..#######",
-        "#.....#..##.#.#.....#",
-        "#.###.#..####.#.###.#",
-        "#.###.#.#..#..#.###.#",
-        "#.###.#.#...#.#.###.#",
-        "#.....#.#.##..#.....#",
+        "#######..#..#.#######",
+        "#.....#.###...#.....#",
+        "#.###.#..#.##.#.###.#",
+        "#.###.#..###..#.###.#",
+        "#.###.#..##.#.#.###.#",
+        "#.....#.###...#.....#",
         "#######.#.#.#.#######",
-        "........#####........",
-        "#...#.######.#####..#",
-        "...###..#.###..#.####",
-        "#.##..#.#.##..###..#.",
-        "###..#...#...##.#....",
-        "..#.###..#..###...##.",
-        "........###.###..#.##",
-        "#######.##..##...#.#.",
-        "#.....#....##..#...#.",
-        "#.###.#.#..#..###.#.#",
-        "#.###.#....##....#.##",
-        "#.###.#..###..####...",
-        "#.....#..#...##......",
-        "#######.#...#####.#.#",
+        "........###.#........",
+        "....####.#..#.##...#.",
+        "#.###..###...###.####",
+        "##..####.##.#..##..#.",
+        ".###.#..#.###.#.#....",
+        "####..######......##.",
+        "........###......#.##",
+        "#######.#...###..#.#.",
+        "#.....#.####.###...#.",
+        "#.###.#.#..#...##.#.#",
+        "#.###.#..#.#..#..#.##",
+        "#.###.#..#.#.#.###...",
+        "#.....#....#.##......",
+        "#######..#.##..##.#.#",
+    ]
+}
+priv fn reference_short_q() -> [str; 25] {
+    [
+        "#######.###.#..#..#######",
+        "#.....#.######.##.#.....#",
+        "#.###.#.#.##..#.#.#.###.#",
+        "#.###.#.#..#..##..#.###.#",
+        "#.###.#.#.###..#..#.###.#",
+        "#.....#.....##.#..#.....#",
+        "#######.#.#.#.#.#.#######",
+        "........####.#..#........",
+        ".##.#.##..##..###.#.#####",
+        "#####..#.####....##.....#",
+        "###.###...#.##..#..#..###",
+        ".....#.###..#......#...#.",
+        ".####.#..#.##...####.#.##",
+        ".......#.#####..###..#..#",
+        "#.#.###.#####.#..###..###",
+        ".####......#...#.#..#..#.",
+        "#..#..##.##.##..######...",
+        "........#.#...###...##.##",
+        "#######.##..#####.#.##.##",
+        "#.....#....#....#...##..#",
+        "#.###.#.###..#..######..#",
+        "#.###.#...##.#.#...####..",
+        "#.###.#.####...##...#...#",
+        "#.....#.#.##.##.#...##.#.",
+        "#######..#.#########...##",
     ]
 }
 priv fn reference_sample() -> [str; 49] {
@@ -218,10 +249,14 @@ priv fn reference_v10() -> [str; 57] {
     ]
 }
 
-test "byte-mode M symbols match qrcodegen for version 1 and the pairing URI" {
+test "encoded symbols match qrcodegen with ECC boosting for short text and the pairing URI" {
     let hello = sidetab.qr.encode("HELLO")?
     assert hello.version == 1u32 && hello.size == 21u32 && hello.mask == 4u32
-    assert rows_of(hello) == reference_hello()
+    assert rows_of(hello) == reference_hello_h()
+
+    let short = sidetab.qr.encode("https://sidetab.app")?
+    assert short.version == 2u32 && short.size == 25u32 && short.mask == 0u32
+    assert rows_of(short) == reference_short_q()
 
     let uri = sidetab.qr.encode("sidetab://pair?v=1&id=0123456789abcdef0123456789abcdef&n=Ada%27s%20MacBook%20Pro&a=192.168.1.42&p=7878&t=AAECAwQFBgcICQoLDA0ODw")?
     assert uri.version == 8u32 && uri.size == 49u32 && uri.mask == 2u32

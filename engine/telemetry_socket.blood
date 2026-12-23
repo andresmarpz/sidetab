@@ -2,8 +2,6 @@
 /// recorder under `~/Library/Logs/Sidetab/flight/`. macOS only; Windows is inert like the Rust engine.
 namespace engine;
 
-pub const FILE_CAP: i64 = 20i64 * 1024i64 * 1024i64
-pub const TOTAL_CAP: i64 = 200i64 * 1024i64 * 1024i64
 pub const CLOCK_INTERVAL_NS: u64 = 10_000_000_000u64
 
 /// What the hub reports back to the engine loop.
@@ -161,7 +159,7 @@ pub fn TelemetryHandle.emit_line(h: TelemetryHandle, line: str) -> bool {
 
 pub fn TelemetryHandle.emit_mark(h: TelemetryHandle, text: str) -> bool needs { std.sys.Clock, Os } {
     if !h.is_active() { return false }
-    let line: str = mark_line(uptime_us(), wall_ms(), text)
+    let line: str = sidetab.telemetry.mark_line(uptime_us(), wall_ms(), text)
     match h.ops.try_send(.Line { line }) {
         .Ok(_) => {
             h.wake.wake()
@@ -186,88 +184,6 @@ pub fn TelemetryWorker.close(move w: TelemetryWorker) needs { std.sys.Poll } {
     std.sync.Shared.release_atomic<bool>(move active)
     std.sync.Channel.release(move ops)
     Sender.close(move notices)
-}
-
-/// Local mirror of `sidetab.telemetry.TelemetryCommand` until the pacing branch merges.
-pub enum TelemetrySocketCommand {
-    RecordOn
-    RecordOff
-    RecordStatus
-    Mark { text: str }
-    Other { text: str }
-}
-
-pub fn parse_socket_command(raw: str) -> Option<TelemetrySocketCommand> {
-    let cmd: str = raw.trim()
-    if cmd.len == 0 { return .None }
-    if cmd == "record on" { return .Some(.RecordOn) }
-    if cmd == "record off" { return .Some(.RecordOff) }
-    if cmd == "record status" { return .Some(.RecordStatus) }
-    if cmd.starts_with("mark") {
-        let rest: view str = cmd[4..cmd.len]
-        return .Some(.Mark { text: rest.trim().clone() })
-    }
-    .Some(.Other { text: cmd })
-}
-
-pub fn quote(text: str) -> str {
-    let out: str = "\""
-    for c in text.chars() {
-        if c == 34u32 {
-            std.text.push(mut out, "\\\"")
-        } else if c == 92u32 {
-            std.text.push(mut out, "\\\\")
-        } else if c == 47u32 {
-            std.text.push(mut out, "\\/")
-        } else if c == 8u32 {
-            std.text.push(mut out, "\\b")
-        } else if c == 12u32 {
-            std.text.push(mut out, "\\f")
-        } else if c == 10u32 {
-            std.text.push(mut out, "\\n")
-        } else if c == 13u32 {
-            std.text.push(mut out, "\\r")
-        } else if c == 9u32 {
-            std.text.push(mut out, "\\t")
-        } else if c < 32u32 {
-            std.text.push(mut out, "\\u00")
-            let hi: u32 = (c >> 4u32) & 15u32
-            let lo: u32 = c & 15u32
-            std.text.push_scalar(mut out, if hi < 10u32 { 48u32 + hi } else { 87u32 + hi })
-            std.text.push_scalar(mut out, if lo < 10u32 { 48u32 + lo } else { 87u32 + lo })
-        } else {
-            std.text.push_scalar(mut out, c)
-        }
-    }
-    std.text.push(mut out, "\"")
-    out
-}
-
-pub fn line_bytes(line: str) -> Vec<u8> {
-    let payload: str = line.clone()
-    if !payload.ends_with("\n") { payload.push("\n") }
-    std.bytes.of_str(payload)
-}
-
-pub fn clock_line(ts_us: u64, wall_ms: i64) -> str {
-    "{\"t\":\"clock\",\"tsUs\":${ts_us},\"wallMs\":${wall_ms}}"
-}
-
-pub fn mark_line(ts_us: u64, wall_ms: i64, text: str) -> str {
-    "{\"t\":\"mark\",\"tsUs\":${ts_us},\"wallMs\":${wall_ms},\"text\":${quote(text)}}"
-}
-
-pub fn rec_off_line(ts_us: u64) -> str {
-    "{\"t\":\"rec\",\"tsUs\":${ts_us},\"event\":\"off\"}"
-}
-
-pub fn rec_open_line(ts_us: u64, pid: i64) -> str {
-    "{\"t\":\"rec\",\"tsUs\":${ts_us},\"event\":\"open\",\"pid\":${pid}}"
-}
-
-pub fn status_line(recording: bool, file: str, bytes: i64) -> str {
-    let rec: str = if recording { "true" } else { "false" }
-    "{\"t\":\"status\",\"recording\":${rec},\"file\":${quote(file)},\"bytes\":${bytes}}"
 }
 
 /// Path chmod for the socket (`0600`); the engine root must provide this service like `Os`.
@@ -321,8 +237,8 @@ pub fn TelemetryWorker.serve(move worker: TelemetryWorker)
         file_path: ""
         file_bytes: 0i64
         next_clock_ns: 0u64
-        file_cap: FILE_CAP
-        total_cap: TOTAL_CAP
+        file_cap: sidetab.telemetry.FILE_CAP
+        total_cap: sidetab.telemetry.TOTAL_CAP
     }
     if !(std.os.target() is .Windows) {
         hub.listener = start_socket(socket_path)
@@ -643,9 +559,9 @@ priv fn open_file(
         .Ok(fd) => {
             hub.file_fd = std.os.into_raw(move fd)
             log("[telemetry] flight recorder writing $path")
-            let open_line: str = rec_open_line(uptime_us(), std.os.current_pid().to_i64())
+            let open_line: str = sidetab.telemetry.rec_open_line(uptime_us(), std.os.current_pid().to_i64())
             write_locked(mut hub, open_line, mut poller, notices, active)
-            let clock: str = clock_line(uptime_us(), wall_ms())
+            let clock: str = sidetab.telemetry.clock_line(uptime_us(), wall_ms())
             write_locked(mut hub, clock, mut poller, notices, active)
             let _ = notices.send(.Command { text: "hello" })
         }
@@ -667,7 +583,7 @@ priv fn set_recording(
         open_file(mut hub, mut poller, notices, active)
         hub.next_clock_ns = std.sys.Clock.now() + CLOCK_INTERVAL_NS
     } else {
-        let off_line: str = rec_off_line(uptime_us())
+        let off_line: str = sidetab.telemetry.rec_off_line(uptime_us())
         write_locked(mut hub, off_line, mut poller, notices, active)
         hub.next_clock_ns = 0u64
         close_file(mut hub)
@@ -681,7 +597,7 @@ priv fn write_clock(
     notices: Sender<TelemetryNotice>,
     active: std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { std.sys.Poll, std.sys.Fs, std.sys.Clock, std.os.Libc, Os } {
-    let line: str = clock_line(uptime_us(), wall_ms())
+    let line: str = sidetab.telemetry.clock_line(uptime_us(), wall_ms())
     write_locked(mut hub, line, mut poller, notices, active)
 }
 
@@ -715,7 +631,7 @@ priv fn write_locked(
     notices: Sender<TelemetryNotice>,
     active: std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { std.sys.Poll, std.sys.Fs, std.sys.Clock, std.os.Libc, Os } {
-    let bytes: Vec<u8> = line_bytes(line)
+    let bytes: Vec<u8> = sidetab.telemetry.line_bytes(line)
     if hub.file_fd >= 0i32 {
         write_file(mut hub, bytes.view_of())
         if hub.file_bytes >= hub.file_cap {
@@ -930,7 +846,7 @@ priv fn read_client(
 priv fn reply_status(hub: Hub, token: std.sys.Token) needs { std.os.Libc } {
     let .Some(index) = find_client_token(hub, token) else { return }
     let file: str = if hub.file_fd >= 0i32 { hub.file_path.clone() } else { "" }
-    let line: str = status_line(hub.recording, file, hub.file_bytes)
+    let line: str = sidetab.telemetry.status_line(hub.recording, file, hub.file_bytes)
     let payload: str = line.clone()
     payload.push("\n")
     let bytes: Vec<u8> = std.bytes.of_str(payload)
@@ -950,22 +866,22 @@ priv fn handle_command(
     notices: Sender<TelemetryNotice>,
     active: std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs { std.sys.Poll, std.sys.Fs, std.sys.Clock, std.os.Libc, Os } {
-    match parse_socket_command(cmd) {
+    match sidetab.telemetry.parse_command(cmd) {
         .None => {}
-        .Some(.RecordOn) => {
+        .Some(sidetab.telemetry.TelemetryCommand.RecordOn) => {
             set_recording(mut hub, true, true, mut poller, notices, active)
             reply_status(hub, requester)
         }
-        .Some(.RecordOff) => {
+        .Some(sidetab.telemetry.TelemetryCommand.RecordOff) => {
             set_recording(mut hub, false, true, mut poller, notices, active)
             reply_status(hub, requester)
         }
-        .Some(.RecordStatus) => reply_status(hub, requester),
-        .Some(.Mark { text }) => {
-            let line: str = mark_line(uptime_us(), wall_ms(), text)
+        .Some(sidetab.telemetry.TelemetryCommand.RecordStatus) => reply_status(hub, requester),
+        .Some(sidetab.telemetry.TelemetryCommand.Mark { text }) => {
+            let line: str = sidetab.telemetry.mark_line(uptime_us(), wall_ms(), text)
             write_locked(mut hub, line, mut poller, notices, active)
         }
-        .Some(.Other { text }) => {
+        .Some(sidetab.telemetry.TelemetryCommand.Other { text }) => {
             let _ = notices.send(.Command { text })
         }
     }

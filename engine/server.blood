@@ -80,7 +80,7 @@ struct ClientDescriptor {
     port: u16
 }
 
-const ACCEPT_POLL_NANOS: u64 = 10_000_000u64
+const ACCEPT_POLL_NANOS: u64 = 2_000_000u64
 
 /// Opens the listening sockets synchronously so the port is ready before the caller starts forks.
 pub fn bind_port(port: u16) -> Option<ServerBinding> needs { Os } {

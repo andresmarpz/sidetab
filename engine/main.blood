@@ -206,7 +206,6 @@ pub fn main() -> u8 {
             emit_startup_error(options.control_stdio, "--data-dir is required with --control-stdio")
             return 1u8
         }
-        let early_server_binding: Option<ServerBinding> = bind_port(options.port)
         let host_store: HostStore = try {
             open_host_store(data_dir)?
         } catch {
@@ -216,6 +215,7 @@ pub fn main() -> u8 {
                 return 1u8
             },
         }
+        let early_server_binding: Option<ServerBinding> = bind_port(options.port)
         let host_name: str = resolve_host_name(options, host_store)
         let record_dir: str = default_record_dir()
         let exit_code: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(u64.MAX)

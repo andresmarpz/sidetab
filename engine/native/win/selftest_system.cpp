@@ -37,6 +37,13 @@ static double qpc_ns_between(LARGE_INTEGER start, LARGE_INTEGER end) {
     return static_cast<double>(end.QuadPart - start.QuadPart) * 1e9 / static_cast<double>(frequency.QuadPart);
 }
 
+static void busy_wait_us(int64_t us) {
+    if (us <= 0) return;
+    LARGE_INTEGER start = qpc_now();
+    while (qpc_ns_between(start, qpc_now()) < static_cast<double>(us) * 1000.0) {
+    }
+}
+
 struct TimingStats {
     double p50;
     double p95;
@@ -112,6 +119,7 @@ static bool exercise_queue_timing(void) {
         int64_t target_us = targets[t];
         results[static_cast<size_t>(t)].old_1ms_late.reserve(samples);
         for (int i = 0; i < samples; ++i) {
+            busy_wait_us(static_cast<int64_t>((i * 997) % 1000));
             results[static_cast<size_t>(t)].old_1ms_late.push_back(
                 measure_legacy_wait_us(&legacy, target_us) - static_cast<double>(target_us));
         }
@@ -161,10 +169,10 @@ static bool exercise_queue_timing(void) {
             EnterCriticalSection(&legacy.cs);
             SetEvent(ready_event);
             while (!woken) SleepConditionVariableCS(&legacy.cv, &legacy.cs, 1000);
+            LeaveCriticalSection(&legacy.cs);
             LARGE_INTEGER wake = qpc_now();
             wake_ticks.store(wake.QuadPart);
             wake_ok.store(1);
-            LeaveCriticalSection(&legacy.cs);
         });
         WaitForSingleObject(ready_event, INFINITE);
         EnterCriticalSection(&legacy.cs);

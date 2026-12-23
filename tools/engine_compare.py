@@ -207,7 +207,7 @@ def wait_for_listening(port, started_mono, timeout=15.0):
                 return (time.perf_counter() - started_mono) * 1000.0
         finally:
             sock.close()
-        time.sleep(0.002)
+        time.sleep(0)
     raise stream_check.CheckFailure("engine did not listen on port %d within %.0fs" % (port, timeout))
 
 

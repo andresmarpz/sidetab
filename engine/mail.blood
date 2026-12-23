@@ -26,6 +26,7 @@ pub enum EngineMail {
     Session { session: u64, note: SessionNote }
     TelemetryCommand { text: str }
     TelemetryActive { active: bool }
+    InputTrace { line: str }
 }
 
 pub enum SessionNote {
@@ -41,7 +42,7 @@ pub enum SessionMail {
     Message { kind: u8, payload: Vec<u8> }
     Ack { pts_us: u64, stats: Option<sidetab.wire.AckStats> }
     Presented { payload: Vec<u8>, received_us: u64 }
-    SendDone { token: u64, bytes: i64, start_us: i64, done_us: i64, waited: bool }
+    SendDone { token: u64, cap_us: u64, bytes: i64, start_us: i64, done_us: i64, waited: bool }
     Reconfigure { settings: sidetab.settings.Settings, rebuild: bool }
     HostName { name: str }
     Telemetry { active: bool }
@@ -65,6 +66,7 @@ pub fn drop_engine_mail(move mail: EngineMail) {
         .Session { session: _, note } => { let _ = note },
         .TelemetryCommand { text } => { let _ = text },
         .TelemetryActive { active: _ } => (),
+        .InputTrace { line } => { let _ = line },
     }
 }
 

@@ -57,13 +57,19 @@ PROBE_TIMEOUT = 120.0
 PERF_RE = re.compile(r"\[perf\] fps=(\d+) skipped=(\d+) inflight=(\d+) (.*)$")
 STAGE_RE = re.compile(r"(\S+)=([\d.]+)/([\d.]+)/([\d.]+)\(n(\d+)\)")
 NVAPI_SKIP_LINE = "[nvapi] skipped: SIDETAB_NO_GPU_PROFILE=1"
+ROLE_LOG_LINES = {"mmcss": "[role] using MMCSS task", "priority": "[role] using thread priorities"}
 
 SECONDS = float(os.environ.get("SIDETAB_BENCH_SECONDS", "4.0"))
 ROUNDS = int(os.environ.get("SIDETAB_BENCH_ROUNDS", "3"))
 FAST = os.environ.get("SIDETAB_BENCH_FAST", "") == "1"
+ROLE_SCENARIOS = ("hybrid",)  # what the tablet app asks for
+ROLE_SECONDS = 4.0
+ROLE_ROUNDS = int(os.environ.get("SIDETAB_BENCH_ROLE_ROUNDS", "4"))
 if FAST:
     SECONDS = min(SECONDS, 2.0)
     ROUNDS = min(ROUNDS, 1)
+    ROLE_SECONDS = 2.0
+    ROLE_ROUNDS = 1
 
 
 def shared_monotonic_ns():
@@ -115,6 +121,8 @@ class EngineProcess:
                 flags |= 0x08000000  # CREATE_NO_WINDOW
                 if high_priority:
                     flags |= 0x00000080  # HIGH_PRIORITY_CLASS
+                else:
+                    flags |= 0x00000020  # NORMAL_PRIORITY_CLASS
             self.proc = subprocess.Popen(
                 argv,
                 stdin=subprocess.PIPE,
@@ -283,12 +291,15 @@ def finish_probe(proc, log, timeout=PROBE_TIMEOUT):
     return code, None
 
 
-def parse_perf(text):
+def parse_perf(text, skip=0):
     stages = {}
     lines = 0
     for line in text.splitlines():
         match = PERF_RE.search(line)
         if not match:
+            continue
+        if skip > 0:
+            skip -= 1
             continue
         lines += 1
         for name, p50, p95, worst, count in STAGE_RE.findall(match.group(4)):
@@ -370,6 +381,25 @@ class SamplerThread:
             self.thread.join(timeout=2.0)
 
 
+def start_cpu_load(job):
+    """One busy process per logical processor at normal priority, as a game or a build does."""
+    flags = 0x08000000 | 0x00000020 if os.name == "nt" else 0  # CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS
+    processes = []
+    for _ in range(os.cpu_count() or 1):
+        process = subprocess.Popen([sys.executable, "-c", "while True: pass"], creationflags=flags)
+        if job is not None:
+            job.assign(process)
+        processes.append(process)
+    return processes
+
+
+def stop_cpu_load(processes):
+    for process in processes:
+        process.kill()
+    for process in processes:
+        process.wait(timeout=10)
+
+
 def wait_for_file(path, proc=None, timeout=20.0):
     deadline = time.perf_counter() + timeout
     while not os.path.exists(path):
@@ -382,7 +412,7 @@ def wait_for_file(path, proc=None, timeout=20.0):
 
 def run_engine_once(run_dir, engine_path, engine_name, scenario, round_number, port,
                     seconds, template_engine_dir=None, template_probe_dir=None, job=None,
-                    env=None, keep_run_dir=False):
+                    env=None, keep_run_dir=False, engine_high_priority=True, cpu_load=False):
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     record = {
@@ -398,6 +428,8 @@ def run_engine_once(run_dir, engine_path, engine_name, scenario, round_number, p
     probe_log = None
     sampler_thread = None
     gpu_thread = None
+    load = []
+    load_timer = None
     try:
         engine_data = run_dir / "engine"
         probe_data = run_dir / "probe"
@@ -428,15 +460,19 @@ def run_engine_once(run_dir, engine_path, engine_name, scenario, round_number, p
         with open(temp_start, "w", encoding="utf-8") as handle:
             handle.write(str(started))
         os.replace(temp_start, start_file)
-        engine_proc = EngineProcess(argv, run_dir, high_priority=True, job=job, env=env)
+        engine_proc = EngineProcess(argv, run_dir, high_priority=engine_high_priority, job=job, env=env)
         engine_proc.wait_ready()
         engine_proc.ensure_running("after ready")
+        if cpu_load:
+            # Busy cores from the start can stop the probe from connecting; the stream is what counts.
+            load_timer = threading.Timer(1.0, lambda: load.extend(start_cpu_load(job)))
+            load_timer.start()
         before = win_support.sample_process(engine_proc.proc)
         if before is None:
             raise CheckFailure("could not read engine CPU/memory")
         sampler = SamplerThread(engine_proc.proc)
         sampler.start()
-        gpu_thread = win_support.GpuSamplerThread()
+        gpu_thread = win_support.GpuSamplerThread(pid=engine_proc.proc.pid)
         gpu_thread.start()
         code, probe_error = finish_probe(probe_proc, probe_log)
         probe_proc = None
@@ -489,23 +525,31 @@ def run_engine_once(run_dir, engine_path, engine_name, scenario, round_number, p
         record["frame_interval_p99_ms"] = percentile(intervals, 0.99)
         record["frame_intervals_ms"] = intervals
         record["exe_size_bytes"] = os.path.getsize(engine_path)
-        gpu_sample = gpu_thread.stop(engine_proc.proc.pid)
+        gpu_sample = gpu_thread.stop()
         if gpu_sample is None:
             record["gpu"] = {"error": gpu_thread.error() or "no GPU counter samples"}
         else:
-            if gpu_thread.error() and "error" not in gpu_sample:
+            if gpu_thread.error() and not gpu_sample.get("note"):
                 gpu_sample["note"] = gpu_thread.error()
             record["gpu"] = gpu_sample
-        perf, perf_lines = parse_perf(engine_proc.log_text())
+        # With a late CPU load the first window is from before it.
+        perf, perf_lines = parse_perf(engine_proc.log_text(), skip=1 if cpu_load else 0)
         record["perf"] = perf
         record["perf_lines"] = perf_lines
         record["nvapi_guard_observed"] = NVAPI_SKIP_LINE in engine_proc.log_text()
+        for role, line in ROLE_LOG_LINES.items():
+            if line in engine_proc.log_text():
+                record["thread_role_seen"] = role
         quit_elapsed = engine_proc.quit()
         record["quit_ms"] = quit_elapsed * 1000.0
         record["ok"] = True
     except Exception as error:
         record["error"] = "%s: %s" % (type(error).__name__, error)
     finally:
+        if load_timer is not None:
+            load_timer.cancel()
+            load_timer.join()
+        stop_cpu_load(load)
         if probe_proc is not None:
             try:
                 probe_proc.kill()
@@ -714,6 +758,7 @@ class Bench:
         if not OLD_ENGINE.is_file():
             raise RuntimeError("old engine is missing")
         templates = self.make_templates(env)
+        self.templates = templates
         modes = ["classic", "tiled", "hybrid", "stills"]
         runs = []
         errors = []
@@ -769,22 +814,76 @@ class Bench:
             print("  engine errors: %d" % len(errors), flush=True)
         return data
 
+    def part_roles(self):
+        """New engine only: thread priorities against MMCSS, idle and with every core busy."""
+        if not NEW_ENGINE.is_file():
+            raise RuntimeError("new engine is missing")
+        etpl, ptpl = self.templates.get("new", (None, None))
+        print("  Half of these runs keep all CPU cores busy for a few seconds each.", flush=True)
+        runs = []
+        errors = []
+        port = 7960
+        for scenario in ROLE_SCENARIOS:
+            for load_name in ("idle", "loaded"):
+                for r in range(1, ROLE_ROUNDS + 1):
+                    order = ["priority", "mmcss"]
+                    if r % 2 == 0:
+                        order.reverse()
+                    for variant in order:
+                        port = 7960 + ((port - 7960 + 1) % 8)
+                        env = os.environ.copy()
+                        env["SIDETAB_THREAD_ROLE"] = variant
+                        rec = run_engine_once(
+                            WORK / "roles" / ("%s_%s_%s_r%d" % (load_name, scenario, variant, r)),
+                            NEW_ENGINE, variant, scenario, r, port, ROLE_SECONDS,
+                            template_engine_dir=etpl, template_probe_dir=ptpl,
+                            job=self.job, env=env, engine_high_priority=False,
+                            cpu_load=load_name == "loaded")
+                        rec["load"] = load_name
+                        rec.pop("frame_intervals_ms", None)
+                        rec.pop("gpu", None)
+                        if rec.get("error"):
+                            rec["error"] = self.sanitize(rec["error"])
+                        if not rec.get("ok"):
+                            errors.append("%s %s round %d %s: %s" % (
+                                load_name, scenario, r, variant, rec.get("error")))
+                        elif rec.get("thread_role_seen") != variant:
+                            errors.append("%s %s round %d %s: the engine did not report this thread role" % (
+                                load_name, scenario, r, variant))
+                        print("  %s %s round %d %s: %s" % (
+                            load_name, scenario, r, variant,
+                            "ok" if rec.get("ok") else "FAILED"), flush=True)
+                        runs.append(rec)
+        return {
+            "ok": not errors,
+            "error": errors[0] if errors else None,
+            "seconds": ROLE_SECONDS,
+            "rounds": ROLE_ROUNDS,
+            "cpus": os.cpu_count(),
+            "scenarios": list(ROLE_SCENARIOS),
+            "runs": runs,
+            "errors": errors,
+        }
+
     def part_capture(self):
         if not NATIVE.is_file():
             raise RuntimeError("native helper is missing")
         capture_seconds = 0.6 if FAST else 1.1
         passes = 1 if FAST else 2
-        est_seconds = 4 * 4 * passes * (capture_seconds + 0.45)
+        role_rounds = 1 if FAST else 4
+        est_seconds = (4 * 4 * passes + 2 * 2 * 2 * role_rounds) * (capture_seconds + 0.45)
         print("")
         print("Capture test: a borderless test window will cover the main display for about %d seconds." % int(est_seconds + 8))
         print("It closes itself at the end. No screen images are stored; only timings and numbers.")
+        print("Its second half keeps all CPU cores busy for under half a minute.")
         print("Please do not touch the mouse or keyboard until it finishes.", flush=True)
         for left in (4, 3, 2, 1):
             print("  capture test starts in %d ..." % left, flush=True)
             time.sleep(1.0)
         data = self.run_native(
             "capture", WORK / "capture.json",
-            extra_args=("--seconds", str(capture_seconds), "--passes", str(passes)),
+            extra_args=("--seconds", str(capture_seconds), "--passes", str(passes),
+                        "--role-rounds", str(role_rounds)),
             timeout=300,
         )
         if not data.get("window_closed"):
@@ -799,6 +898,11 @@ class Bench:
                             first_error = p.get("error")
                         if ((p.get("capture_ms") or {}).get("samples") or []):
                             any_samples = True
+        for load in ((data.get("roles") or {}).get(name) for name in ("idle", "loaded")):
+            for variant in (load or {}).values():
+                for p in (x for passes_list in variant.values() for x in passes_list):
+                    if p.get("error") and not first_error:
+                        first_error = p.get("error")
         if first_error:
             data["error"] = first_error
         if not any_samples and first_error:
@@ -982,7 +1086,8 @@ def main(argv=None):
         (os.environ.get("COMPUTERNAME", ""), "<host>"),
     ]
     bench.job = win_support.Job()
-    total_est = 8 + (ROUNDS * 4 * 2 * (SECONDS + 2.2)) + 65 + 8 + 35 + 8 + 5
+    roles_est = 2 * len(ROLE_SCENARIOS) * ROLE_ROUNDS * 2 * (ROLE_SECONDS + 2.5)
+    total_est = 8 + (ROUNDS * 4 * 2 * (SECONDS + 2.2)) + roles_est + 115 + 8 + 35 + 8 + 5
     if FAST:
         total_est = 90
     started = time.perf_counter()
@@ -997,7 +1102,8 @@ def main(argv=None):
     part_plan = [
         ("system", "Machine info and folder check", 8),
         ("engines", "Old Rust engine vs new Blood engine (interleaved)", max(30, int(ROUNDS * 4 * 2 * (SECONDS + 2.2)))),
-        ("capture", "Capture variants using a test window", 65),
+        ("roles", "Thread priorities vs MMCSS, idle and with a busy CPU", max(20, int(roles_est))),
+        ("capture", "Capture variants using a test window", 115),
         ("regions", "Lossless regions on the GPU", 8),
         ("encoders", "Hardware encoders (NVENC and Media Foundation)", 35),
         ("timers", "Timers and queue wake-ups", 8),

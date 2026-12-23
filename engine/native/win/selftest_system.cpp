@@ -10,11 +10,13 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <vector>
 
 #include "../platform.h"
 #include "win.h"
+#include "win_internal.h"
 
 static bool sys_check(const char *name, bool ok) {
     printf("%s: %s\n", name, ok ? "ok" : "FAIL");
@@ -271,20 +273,79 @@ static bool exercise_queue_events(void) {
     return ok;
 }
 
-static bool exercise_thread_roles(void) {
-    int original = GetThreadPriority(GetCurrentThread());
-    st_thread_role(ST_THREAD_ROLE_STREAM);
-    int stream_priority = GetThreadPriority(GetCurrentThread());
-    st_thread_role(ST_THREAD_ROLE_CAPTURE);
-    int capture_priority = GetThreadPriority(GetCurrentThread());
-    st_thread_role(ST_THREAD_ROLE_NORMAL);
-    int restored = GetThreadPriority(GetCurrentThread());
-    printf("thread priorities: original=%d stream=%d capture=%d restored=%d\n",
-           original, stream_priority, capture_priority, restored);
+// The priority the scheduler uses now. MMCSS raises it outside what GetThreadPriority reports.
+static LONG scheduler_priority(void) {
+    struct BasicInfo {
+        LONG exit_status;
+        void *teb;
+        HANDLE ids[2];
+        ULONG_PTR affinity;
+        LONG priority;
+        LONG base_priority;
+    };
+    typedef LONG(NTAPI * QueryFn)(HANDLE, int, void *, ULONG, ULONG *);
+    static QueryFn query = reinterpret_cast<QueryFn>(
+        reinterpret_cast<void *>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread")));
+    BasicInfo info{};
+    if (!query || query(GetCurrentThread(), 0, &info, sizeof(info), nullptr) < 0) return -1;
+    return info.priority;
+}
+
+// MMCSS lowers its threads for part of each period, so the peak is what counts.
+static LONG peak_priority(void) {
+    LONG peak = -1;
+    for (int i = 0; i < 30; ++i) {
+        LONG now = scheduler_priority();
+        if (now > peak) peak = now;
+        Sleep(1);
+    }
+    return peak;
+}
+
+static bool exercise_role_scheduling(void) {
     bool ok = true;
-    ok = sys_check("thread_role_stream_not_realtime", stream_priority != THREAD_PRIORITY_TIME_CRITICAL) && ok;
-    ok = sys_check("thread_role_capture_not_realtime", capture_priority != THREAD_PRIORITY_TIME_CRITICAL) && ok;
-    ok = sys_check("thread_role_restores_priority", restored == original) && ok;
+    std::thread thread([&ok]() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+
+        st_thread_role(ST_THREAD_ROLE_STREAM);
+        ok = sys_check("thread_role_default_is_priorities",
+                       win_thread_role_task() == nullptr &&
+                           GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_HIGHEST) && ok;
+        st_thread_role(ST_THREAD_ROLE_NORMAL);
+
+        win_thread_role_set_task(L"Capture");
+        st_thread_role(ST_THREAD_ROLE_STREAM);
+        HANDLE stream_task = win_thread_role_task();
+        LONG stream = peak_priority();
+        st_thread_role(ST_THREAD_ROLE_CAPTURE);
+        HANDLE capture_task = win_thread_role_task();
+        LONG capture = peak_priority();
+        st_thread_role(ST_THREAD_ROLE_NORMAL);
+        LONG normal = scheduler_priority();
+        printf("mmcss priorities: stream=%ld capture=%ld normal=%ld\n", stream, capture, normal);
+        ok = sys_check("thread_role_stream_joins_mmcss", stream_task != nullptr && stream >= 16) && ok;
+        ok = sys_check("thread_role_change_keeps_task", capture_task == stream_task && capture >= 16) && ok;
+        ok = sys_check("thread_role_normal_leaves_mmcss", win_thread_role_task() == nullptr && normal < 16) && ok;
+        ok = sys_check("thread_role_normal_restores_after_mmcss",
+                       GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_BELOW_NORMAL) && ok;
+
+        const wchar_t *without_task[] = {L"SidetabNoSuchTask", nullptr};
+        for (const wchar_t *task : without_task) {
+            win_thread_role_set_task(task);
+            st_thread_role(ST_THREAD_ROLE_STREAM);
+            int stream_level = GetThreadPriority(GetCurrentThread());
+            st_thread_role(ST_THREAD_ROLE_CAPTURE);
+            int capture_level = GetThreadPriority(GetCurrentThread());
+            HANDLE handle = win_thread_role_task();
+            st_thread_role(ST_THREAD_ROLE_NORMAL);
+            ok = sys_check(task ? "thread_role_fallback_when_mmcss_fails" : "thread_role_priority_only",
+                           handle == nullptr && stream_level == THREAD_PRIORITY_HIGHEST &&
+                               capture_level == THREAD_PRIORITY_ABOVE_NORMAL &&
+                               GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_BELOW_NORMAL) && ok;
+        }
+        win_thread_role_set_task(nullptr);
+    });
+    thread.join();
     return ok;
 }
 
@@ -304,6 +365,40 @@ static bool exercise_power_throttling(void) {
     printf("power_throttling streaming: control=0x%lx state=0x%lx\n",
            (unsigned long)state.ControlMask, (unsigned long)state.StateMask);
     return sys_check("power_throttling_streaming_unthrottled", throttled == 0);
+}
+
+// `powercfg /requests` lists every power request with its reason. It needs an elevated shell.
+static bool read_power_requests(std::string &out) {
+    FILE *pipe = _popen("powercfg /requests 2>&1", "r");
+    if (!pipe) return false;
+    char buffer[512];
+    out.clear();
+    while (fgets(buffer, sizeof(buffer), pipe)) out += buffer;
+    return _pclose(pipe) == 0;
+}
+
+static bool exercise_display_awake(void) {
+    const char *reason = "Sidetab is showing this screen on a tablet";
+    std::string before, during, after;
+    if (!read_power_requests(before)) {
+        printf("display_awake: powercfg /requests unavailable (not elevated)\n");
+        return true;
+    }
+    st_streaming(1);
+    st_streaming(1);
+    st_streaming(0);
+    bool read_during = read_power_requests(during);
+    st_streaming(0);
+    bool read_after = read_power_requests(after);
+    size_t display = during.find("DISPLAY:");
+    size_t entry = during.find(reason);
+    bool held = read_during && display != std::string::npos && entry != std::string::npos && entry > display &&
+        entry < during.find("SYSTEM:");
+    bool ok = sys_check("display_awake_while_a_session_streams", held && before.find(reason) == std::string::npos);
+    ok = sys_check("display_awake_released_after_the_last_session",
+                   read_after && after.find(reason) == std::string::npos) && ok;
+    if (!ok) printf("%s", during.c_str());
+    return ok;
 }
 
 static bool exercise_gpu_scheduling(void) {
@@ -450,6 +545,72 @@ static bool exercise_sockets(void) {
     return ok;
 }
 
+// A peer that does not read, so the send queue fills. Loopback does not lose packets.
+static bool exercise_tcp_stats(void) {
+    uint16_t port = 0;
+    StHandle listener = st_tcp_listen(0u, 0u, &port);
+    SOCKET peer = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(port);
+    // A small receive window: without it loopback moves the unread data to the peer's buffer.
+    int window = 8 * 1024;
+    setsockopt(peer, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char *>(&window), sizeof(window));
+    bool connected = listener && peer != INVALID_SOCKET &&
+        connect(peer, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0;
+    StHandle sock = 0;
+    for (int i = 0; connected && i < 1000 && sock == 0; ++i) {
+        sock = st_tcp_accept(listener);
+        if (!sock) Sleep(1);
+    }
+    if (listener) st_tcp_close(listener);
+    if (!sock) {
+        if (peer != INVALID_SOCKET) closesocket(peer);
+        return sys_check("tcp_stats_connect", false);
+    }
+
+    const size_t total = 8 * 1024 * 1024;
+    const size_t chunk = 64 * 1024;
+    std::vector<uint8_t> payload(chunk, 0x5a);
+    std::atomic<uint64_t> written{0};
+    std::thread sender([&]() {
+        while (written.load() < total && st_tcp_send(sock, payload.data(), chunk) == 1) written += chunk;
+    });
+    Sleep(500);
+    uint64_t blocked[5] = {};
+    uint64_t blocked_written = written.load();
+    bool got_blocked = st_tcp_stats(sock, blocked, 5) == 1;
+
+    std::vector<char> buffer(chunk);
+    for (size_t got = 0; got < total;) {
+        int n = recv(peer, buffer.data(), static_cast<int>(buffer.size()), 0);
+        if (n <= 0) break;
+        got += static_cast<size_t>(n);
+    }
+    sender.join();
+    uint64_t drained[5] = {};
+    bool got_drained = st_tcp_stats(sock, drained, 5) == 1;
+
+    uint64_t start = st_now_us();
+    uint64_t scratch[5];
+    for (int i = 0; i < 1000; ++i) st_tcp_stats(sock, scratch, 5);
+    double call_us = static_cast<double>(st_now_us() - start) / 1000.0;
+
+    long long unsent = static_cast<long long>(blocked_written) -
+        static_cast<long long>(blocked[0] - blocked[1]);
+    printf("tcp_stats peer not reading: written=%llu bytes_out=%llu unsent=%lld inflight=%llu; "
+           "after drain: bytes_out=%llu retrans=%llu; %.2f us per call\n",
+           (unsigned long long)blocked_written, (unsigned long long)blocked[0], unsent,
+           (unsigned long long)blocked[2], (unsigned long long)drained[0], (unsigned long long)drained[1], call_us);
+    bool ok = sys_check("tcp_stats_available", got_blocked && got_drained);
+    ok = sys_check("tcp_stats_counts_unsent_data", unsent > 0 && unsent < static_cast<long long>(total)) && ok;
+    ok = sys_check("tcp_stats_bytes_out_matches_sent", drained[0] - drained[1] == total) && ok;
+    closesocket(peer);
+    st_tcp_close(sock);
+    return ok;
+}
+
 static bool exercise_wait(void) {
     bool ok = true;
     StHandle wait = st_wait_new();
@@ -501,12 +662,14 @@ static bool exercise_wait(void) {
 
 bool exercise_system(void) {
     bool ok = true;
-    ok = exercise_thread_roles() && ok;
+    ok = exercise_role_scheduling() && ok;
     ok = exercise_power_throttling() && ok;
+    ok = exercise_display_awake() && ok;
     ok = exercise_gpu_scheduling() && ok;
     ok = exercise_queue_events() && ok;
     ok = exercise_queue_timing() && ok;
     ok = exercise_sockets() && ok;
+    ok = exercise_tcp_stats() && ok;
     ok = exercise_wait() && ok;
     return ok;
 }

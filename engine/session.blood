@@ -938,9 +938,12 @@ pub fn handle_mail(mut s: Session, item: SessionMail) needs { Os, std.tasks.Task
         .Message { kind, payload } => handle(mut s, kind, payload),
         .Ack { pts_us, stats } => record_ack(mut s, pts_us, stats),
         .Presented { payload, received_us } => handle_presented(s, payload, received_us),
-        .SendDone { token, bytes, start_us, done_us, waited } => {
+        .SendDone { token, cap_us, bytes, start_us, done_us, waited } => {
             if s.perf_enabled && done_us >= start_us {
                 perf_record_ms(mut s, "send.write", (done_us - start_us).to_f64() / 1000.0)
+                if cap_us != 0u64 && done_us >= cap_us.to_i64() {
+                    perf_record_ms(mut s, "cap.sent", (done_us - cap_us.to_i64()).to_f64() / 1000.0)
+                }
             }
             handle_send_done(mut s, bytes, start_us, done_us, waited)
             complete_send_report(mut s, token, bytes, start_us, done_us)
@@ -1058,11 +1061,22 @@ pub fn run_session(
         .None => {}
     }
     let queue: u64 = session.queue
+    let script_hz: u32 = 0u32
+    match std.sys.Env.var_non_empty("SIDETAB_FAKE_CURSOR_HZ") {
+        .Some(text) => {
+            let parsed: i64 = try { std.num.parse_i64(std.text.trim(text))? } catch {
+                std.Malformed { .. } => 0i64,
+                std.Overflow { .. } => 0i64,
+            }
+            if parsed > 0i64 && parsed <= 1000i64 { script_hz = parsed.to_u32() }
+        },
+        .None => {}
+    }
     Os.streaming(1u32)
     Os.thread_role(THREAD_ROLE_STREAM)
     scope {
         let cursor_task = fork {
-            cursor_worker(cursor_channel, cursor_points, cursor_client, cursor_telemetry)
+            cursor_worker(cursor_channel, cursor_points, cursor_client, cursor_telemetry, script_hz)
         }
         let fake_task = fork {
             fake_capture_worker(queue, fake_channel)

@@ -259,6 +259,31 @@ def processes_under(directory):
     return found
 
 
+def process_tree_pids(root_pid):
+    """Returns root_pid plus all of its descendants from one process snapshot."""
+    try:
+        root = int(root_pid)
+    except (TypeError, ValueError):
+        return []
+    if not IS_WINDOWS:
+        return [root]
+    children = {}
+    for entry in list_processes(False):
+        parent = entry.get("ppid")
+        if parent is None:
+            continue
+        children.setdefault(int(parent), []).append(int(entry["pid"]))
+    seen = {root}
+    stack = [root]
+    while stack:
+        pid = stack.pop()
+        for child in children.get(pid, ()):
+            if child not in seen:
+                seen.add(child)
+                stack.append(child)
+    return sorted(seen)
+
+
 class GpuSampler:
     """Reads GPU Engine utilization from Windows performance counters; no admin rights needed."""
 
@@ -417,12 +442,14 @@ class GpuSampler:
 
 
 class GpuSamplerThread:
-    def __init__(self, interval=0.2):
+    def __init__(self, pid=None, interval=0.2):
+        self.pid = int(pid) if pid is not None else None
         self.interval = interval
         self.sampler = GpuSampler()
         self.samples = []
         self.stop_event = threading.Event()
         self.thread = None
+        self.result = None
 
     def start(self):
         if not self.sampler.ok:
@@ -435,33 +462,51 @@ class GpuSamplerThread:
             sample = self.sampler.sample()
             if sample is not None:
                 sample["time"] = time.perf_counter()
+                if self.pid is not None:
+                    sample["process_pids"] = process_tree_pids(self.pid)
                 self.samples.append(sample)
             self.stop_event.wait(self.interval)
 
-    def stop(self, pid=None):
+    def stop(self):
         self.stop_event.set()
         if self.thread is not None:
             self.thread.join(timeout=2.0)
+        if self.result is not None:
+            return self.result
         self.sampler.close()
         if not self.samples:
             return None
-        if pid is not None:
-            values = [s.get("per_pid", {}).get(pid) for s in self.samples]
-            values = [v for v in values if v is not None]
-            if values:
-                return {
-                    "source": self.sampler.source,
-                    "process_util_avg_pct": sum(values) / len(values),
-                    "process_util_max_pct": max(values),
-                    "samples": len(values),
-                }
-        total = [s.get("total", 0.0) for s in self.samples]
-        return {
+        total_values = [float(s["total"]) for s in self.samples if "total" in s]
+        result = {
             "source": self.sampler.source,
-            "total_util_avg_pct": sum(total) / len(total),
-            "total_util_max_pct": max(total),
-            "samples": len(total),
+            "samples": len(self.samples),
+            "total_samples": len(total_values),
+            "total_util_avg_pct": (sum(total_values) / len(total_values)) if total_values else None,
+            "total_util_max_pct": max(total_values) if total_values else None,
+            "process_samples": 0,
+            "process_visible": False,
+            "process_util_avg_pct": None,
+            "process_util_max_pct": None,
         }
+        if self.pid is not None:
+            process_values = []
+            for sample in self.samples:
+                per_pid = sample.get("per_pid") or {}
+                pids = sample.get("process_pids") or [self.pid]
+                values = [float(per_pid[int(pid)]) for pid in pids if int(pid) in per_pid]
+                if values:
+                    process_values.append(sum(values))
+            if process_values:
+                result["process_samples"] = len(process_values)
+                result["process_visible"] = True
+                result["process_util_avg_pct"] = sum(process_values) / len(process_values)
+                result["process_util_max_pct"] = max(process_values)
+            else:
+                result["note"] = "process not visible to the counter"
+        if self.sampler.error:
+            result["note"] = ((result.get("note") + "; ") if result.get("note") else "") + self.sampler.error
+        self.result = result
+        return result
 
     def error(self):
         return self.sampler.error

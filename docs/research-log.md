@@ -90,6 +90,31 @@ portrait). Mac: MacBook Pro M5.
 
 ## Entries (newest first)
 
+### 2026-12-23: hold new captures until the tablet's first ack
+- Hypothesis: after the capture handshake, the worst frames are still in the first 250 ms. The host does not pace before the first ACK, so frames queue while the tablet sets up its surfaces and decoder.
+- Method: one set in flight until the first ACK (250 ms cap for tablets without ACKs); a REGION skipped in that window is kept and sent after 50 ms if no newer capture arrives. Also tried: keeping every skipped REGION (not only at startup), resending it at once on ACK, and no hidden prime.
+- Numbers (final version against the commit before it):
+  - Lab, `video_window` and `fullvideo`, seeds 22-27, 12 pairs per link, p50 / p95 ms: USB 41.0 / 46.6 → 40.9 / 47.1; Wi-Fi 51.7 / 84.8 → 51.4 / 76.3; bad Wi-Fi 66.1 / 228.4 → 64.4 / **153.1**.
+  - Losses: bad Wi-Fi time-to-sharp **+12.8 ms** (95% CI 5.9 to 18.9); USB fps **-0.3** (-0.5 to -0.2). The other 8 workloads did not finish.
+  - Tablet: not run for the final version. The version that kept every skipped REGION, 7 paired runs: p50 22.0 → 22.1, p95 68.5 → 49.7, p99 224 → 89 ms (pooled frames), fps +1.4, time-to-sharp **+10 ms** (1 to 20).
+  - Keeping every skipped REGION and resending on ACK added 10 ms to bad Wi-Fi p50. Dropping the prime did not help.
+- Verdict: **OPEN**. Not merged.
+- Commit/branch: local branch `port/startup-hold`, not pushed.
+- Why: large gain on the first frames, but time-to-sharp got worse and the final version has no tablet or full-workload run.
+
+### 2026-12-23: ack pacing by time, adaptive 4 and READY instead of the limit of 3
+- Hypothesis: the limit of 3 unacked sets (4 tile sets) allows only a 50 ms round trip at 60 fps, so one late swap costs a capture.
+- Method: four host variants against the limit of 3: hold while the oldest unacked set is older than a window (50, 55, 60 or 66 ms); limit 4 that drops to 3 after 500 ms at the limit; `READY` from `port/tablet-ready` freeing the slot. Lab: interleaved, 6 workloads, seeds 1-3. Tablet (USB, `port/tablet-ready` app for all variants): 7 paired groups (`video_window` 3, `fullvideo` 3, `mix` 1). Accept only if fps rises and p95 does not.
+- Numbers (change against the limit of 3, 95% CI):
+  - 66 ms window, lab: Wi-Fi fps +3.5, p95 **+8.4 ms** (1.7 to 16.4); bad Wi-Fi fps +8.0, p50 **+1.5 ms** (0.6 to 2.7), p95 +6.7 (-2.3 to 15.3); USB fps +0.5, p95 rises on `video_window` (+5.8, 0.6 to 9.6) and `typing` (+2.4, 0.2 to 4.0).
+  - 50 / 55 / 60 ms windows, lab: fps +2.1 to +5.4, but Wi-Fi p95 +4.9 to +6.6 and bad Wi-Fi p50 +1.3 to +1.9 (CI above 0 for all three).
+  - Adaptive 4, lab: Wi-Fi p95 **+14.9** (2.3 to 29.2), bad Wi-Fi **+17.6** (4.0 to 33.9). Tablet `video_window` p95 **+19.1** (10.9 to 27.5).
+  - READY, lab: no fps gain on Wi-Fi or bad Wi-Fi (-0.1). Tablet: fps +0.2 (-0.4 to 0.7), `video_window` p95 +3.7 (2.4 to 5.7).
+  - 66 ms window, tablet: fps +1.1 (0.5 to 1.8), p95 -3.5 (-10.9 to 3.4), mostly from startup; steady USB streaming almost never hits the limit.
+- Verdict: **REJECTED** (all four). The limit of 3 stays.
+- Commit/branch: none (experiment code not kept).
+- Why: a deeper limit buys fps on Wi-Fi only by letting frames queue, which costs latency; on USB there is little to gain.
+
 ### 2026-12-23: startup capture handshake and prime order — tablet tail stutter
 - Hypothesis: the tablet's video p95 tail is startup, not steady decode: the host captures before the client's sink exists, the app's first `KEYFRAME_REQUEST` arrives after the hidden prime started, and regions queue behind the prime's first-encode warm-up. The tablet worker's 36 paired runs also saw 100 ms outliers in `video_window`, `fullvideo` and `mix` with the old and new tablet app alike, pointing at the engine or the pacing between host and tablet.
 - Method: `engine/session_pipeline.blood` holds `start_capture` until the first `KEYFRAME_REQUEST` (120 ms cap) so frames are not drawn before the sink exists; with regions on and no link budget, the opening refresh `REGION` is submitted before the hidden prime so its PTS precedes the prime on the wire; pending REGION sets may queue up to 8 while the prime is encoding; `engine/session_native.blood` exposes `prime_holding`. `tools/latency_lab.py` sends `KEYFRAME_REQUEST` on CONFIG like the app's `setSink`, and `--device`/`--device-all` refuse a locked tablet like the harness scripts.
@@ -101,6 +126,35 @@ portrait). Mac: MacBook Pro M5.
 - Verdict: **KEPT** (lab and tablet p95).
 - Commit/branch: `port/latency-lab`.
 - Why: removes the duplicate startup keyframe window and keeps exact refresh ahead of the prime encode; device p95 falls 67 ms on `video_window` and 6-20 ms on `fullvideo` with p50 unchanged; the remaining startup skips are pacing (item 2).
+
+### 2026-12-23: Windows thread roles never joined MMCSS; with the fix, MMCSS is not better on CI
+- Hypothesis: `st_thread_role` never called `AvSetMmThreadCharacteristicsW` (saved-priority flag set just before the condition that required it clear), so joining MMCSS "Capture" as intended may give steadier capture, encode and send.
+- Method: self test (task handle after STREAM and CAPTURE, kept over role changes, returned on NORMAL, priority restored, fallback when registration fails) fails on the old condition and passes with the fix on Windows Server 2022 and 2025. A/B with `SIDETAB_THREAD_ROLE=priority|mmcss`, engine at normal priority class, fake source, four modes, 12 interleaved rounds, idle and with one busy normal-priority process per logical processor (4 vCPU runners, software H.264; run `51344705875`). New perf stage `cap.sent` (capture to send done).
+- Numbers: idle, both images: every capture-to-send, encode and frame-interval p50/p95/p99 within 1 % of each other. Loaded (85 and 80 of 96 runs, job hit 45 min; stills 6 and 4 rounds): no consistent difference. Encode p95 ms priorities -> MMCSS: 2022 classic 15.17 -> 15.83 (MMCSS worse in 9/12), 2022 hybrid 16.01 -> 15.13 (better 9/12); encode p99 2025 classic 13.87 -> 15.96, hybrid 14.75 -> 17.99 (worse 8/12). Capture to send follows encode. A third condition with load above normal priority starved the test harness and gave no data.
+- Old engines: the Rust engine (`a7f1934`, `dbfbb50`) never joined MMCSS and set no thread priority (only `timeBeginPeriod(1)`); the C++ bindings at `a7f1934` already had this bug.
+- Verdict: **KEPT** bug fix, thread priorities stay the default. The MMCSS path stays only until the PC benchmark has run on real NVENC hardware; remove it if that says the same.
+- Not tested: real GPU, real capture under a game, other programs' network speed. Microsoft documents that MMCSS limits network receive to 10 packets per millisecond while multimedia threads run (Vista-era article; `NetworkThrottlingIndex` is 10 on the runners).
+
+### 2026-12-23: Windows measurements for present time, GPU give-ups and the kernel send queue
+- Hypothesis: the engine lacks three facts: how old a desktop present is when acquired, whether the capture GPU query ever gives up, and how much data `send` has accepted that is not sent.
+- Method: perf stages `cap.present` and `cap.interval` from `LastPresentTime`; a log line when the query gives up after 100 ms; `SIO_TCP_INFO` sampled every 250 ms while sending, its peak written on the `[perf]` line (first tried as its own `[net]` line, four lines per second). Checked on both runner images with a self test (peer that does not read), a 1.2 Mbit/s reader in front of the engine, and the real capture thread on the runner desktop (WARP, 64 Hz).
+- Numbers: slow reader: our backlog read 319 bytes while the kernel still held 354 KB (2022) and 466 KB (2025), about 2.4 to 3 s at that rate; the largest unsent value was 763 KB beside a backlog of 869 KB. So the backlog counts only what has not reached `send`. Real capture: `cap.present` p50 0.07 ms, p95 15.5 ms (one refresh); no GPU give-up. Cost: `SIO_TCP_INFO` 1.6 to 2.0 us per call and four per second; 15 ns per perf sample.
+- Verdict: **KEPT** (measurements only; no policy change). Open: count the kernel's unsent bytes in the Windows backlog rule.
+
+### 2026-12-23: Windows GPU load fields, 20-round loss re-measure, 60 fps scripted source
+- Hypothesis: the apparent 10 % old vs 0 % new GPU load was a counter fallback, not engine work; most old-vs-new losses were fixed by `port/bench-ab`/`port/latency-lab` already in `blood-port`; the old fake source hides pacing with its 30 Hz clamp and 7/40-tick pause.
+- Method:
+  - Audited every raw field in engine runs of package run `51303268605`: old had only `gpu.total_util_*`, new only `gpu.process_util_*`; new also had two transient PDH notes. Fixed in `9bdcbcb`: `GpuSamplerThread(pid=...)` snapshots the engine process tree by PID each 0.2 s, records process + children and whole-machine values in every run, marks missing per-PID samples with `process_visible=false` and `process not visible to the counter`, never substitutes total for process. `read_windows_bench.py` prints separate process and whole-machine columns; `read_tests.py::test_gpu_like_with_like` covers one visible side.
+  - Package rebuilt from merged `blood-port` (`63ae073`, new engine `6b110fa8…`) and tested on WARP in run `51310935567` (all 7 parts OK, artifact `17652924808`, zip SHA-256 `2ca5b440…`). GPU: both engines record only whole-machine totals (~9–10 % avg) on WARP; both report `process not visible to the counter` (old never creates a D3D11 device; new does not appear after the software-adapter probe skip).
+  - 20 interleaved rounds per mode, old/new and old/old control, exact package harness (`bench_runner.run_engine_once`, 2400×1600, `--no-cursor`, `--no-idle-refresh`, 4 s): runs `51314989826` artifacts `win-losses-package-*`. Old/old control median noise: pacing p95 ±0.3 ms, first frame −1.8..+0.4 ms, hybrid steady memory +0.06 MB; tiled steady −0.20..+0.25 MB. (`tools/engine_compare.py` was not used for tiled/classic/stills because its probe args leave probe default canvas 1920×1200 instead of package 2400×1600; the initial run was discarded.)
+  - 60 fps scripted source (`caret_spinner`, `mix`; 10 rounds new-only; run `51316099877`) and working-set trace (50 ms sampling of RSS/private/threads, 4 rounds per mode; run `51317419133`/`51317884101`).
+- Numbers:
+  - Before (run `51303268605`, 3 rounds) → after (run `51314989826`, 20 rounds; old after in parentheses): pacing p95 hybrid 58.78 → 34.55 ms (old 35.82, CI new-old −2.54..−0.47), stills 58.49 → 34.96 (old 35.72, −0.98..−0.08); first frame hybrid 103.06 → 64.76 (old 113.99, −70.7 CI), tiled 104.61 → 77.21 (old 77.53, noise), classic 96.70 → 64.05 (old 63.82, noise), stills 92.10 → 63.54 (old 65.71, noise); first still stills 330.74 → 247.73 (old 264.33, −16.1), hybrid 294.66 → 199.88 (old 209.72, −9.4); peak memory hybrid 284.46 → 228.39 MB (old 231.45, −2.96), stills 237.25 → 188.20 (old 190.30, −2.32). Perf stages explain it: `t0.vp` 8.8→3.7 ms, `set.encode` 16.1→11.3 ms, hybrid scaled `t100.total` 81.7→28.4, `cap.still` 2.3→0, `still.read/png` 0.0.
+  - Remaining real (small, below 3 % gate floor): steady memory hybrid +2.21 MB (CI +1.98..+4.52, floor 6.35), stills +1.73 (CI +0.65..+2.73, floor 5.15); classic/tiled peak/steady +0.5–0.75 MB. Trace: new engine enters ready at 10.64 MB RSS / 11.2 MB private vs old 8.66 / 1.9 (+1.98 MB; executable 3.08 vs 2.57 MB, extra MSVCP140/VCRUNTIME140_1 imports and one more thread); RSS is flat after the first second through 4.5 s, no growth/leak; old transient still buffers explain its 7–15 MB higher peak. A local `--opt s --lto full` build is 2.59 MB (vs 3.08 MB). Residual pacing: tiled p95 +0.24 ms (within old/old CI), hybrid p50 +0.05 ms; fps within 0.04.
+  - 60 fps scripted (`caret_spinner`): p50/p95/p99 16.63/17.36/18.04 ms classic, 16.62/17.45/18.02 tiled, 16.62/17.53/18.84 hybrid, 16.62/17.54/18.18 stills; ~60.9 active fps. `mix`: classic 14.45/24.14/35.75, tiled 15.36/29.17/33.42, hybrid 17.00/30.79/52.75 and 48.3 active fps, stills 14.73/24.24/36.30 (WARP software H.264; source stops at tick 144, so full-4s fps is not meaningful). Old Rust fake source is fixed to 30 Hz + pause; it cannot run the scripted source, so an old/new 60 fps row is not available without altering old.
+- Verdict: **KEPT** (GPU field fix in package; `port/bench-ab` changes removed all major losses; residual steady working-set delta is startup footprint, not a leak; no Blood engine change made).
+- Commit/branch: `port/win-losses` (`9bdcbcb`, `63ae073`, `0421372`, `e561be3`; package artifact `17652924808`).
+- Why: the old-vs-new losses in the `313f680` engine were already fixed by streamed PNG stills, lazy scaled encoders, early bind/identity cache, software-adapter probe skip and smaller working set in `port/bench-ab`; the 60 fps scripted source confirms pacing was hidden by the old 30 Hz fake source; steady memory is static binary/CRT/thread working set and stays flat.
 
 ### 2026-12-23: latency lab — closed loop, model check and real-tablet judge
 - Hypothesis: a simulated tablet speaking the real protocol, decoding the real payloads and using measured stage constants can score the real engine per workload/link; the device can calibrate the model and then judge changes.
@@ -870,3 +924,153 @@ portrait). Mac: MacBook Pro M5.
   - Typing input glass improved only 3.1 ms; the target was 5.
   - Control (gate 0 = R2 code alone, at 120 Hz): drag 36.3/52.4 vs 37.6/49.7 at 60 Hz, video 59.6 uFPS, so 120 Hz is closer to breaking even than round 2 suggested.
   - `high_refresh` stays default off. Log: 283dff9 on the branch.
+
+### 2026-12-23: control path: reader-thread input, adaptive cursor, SurfaceControl pointer
+- Hypothesis: Handling tablet input on the connection reader thread, sending urgent writer
+  messages ahead of video, polling the cursor faster after movement, and moving the cursor on a
+  SurfaceControl layer removes the engine-loop hop and the window redraw from the pointer path.
+- Method: `engine/client.blood` reader-direct input with shared trust/target/fake/trace state
+  and stop-on-disconnect release; `engine/session_cursor.blood` 1 ms poll for 150 ms after a
+  move and `send_urgent` for cursor position/shape; `android/.../CursorLayer.kt` API 31+ layer
+  with View fallback; `tools/control_bench.py` local before/after; `tools/device_control_bench.py`
+  interleaved View vs layer on the tablet.
+- Numbers: Local 120 Hz pointer rx->ap p95 1.167 -> 0.005 ms, scroll p95 0.024 -> 0.006 ms;
+  all 240/240 applied, no missing/duplicate/out-of-order. Tablet 120 Hz idle pointer
+  sample->apply p50 1.89 -> 1.09 ms, p95 8.92 -> 1.73 ms. Interleaved five-round tables for
+  60/120/240 Hz idle and full-motion video are in `benchmarks.md`; all conditions improved
+  `sample->apply` p50/p95 and tablet CPU fell 5-12 points. View at 240 Hz coalesced about 40%
+  of positions; layer applied all.
+- Corrected: the earlier 29.8 -> 4.4 ms SF number compared a View present fence with a layer
+  transaction commit time and is withdrawn. The API 35 `TransactionStats.getPresentFence()`
+  callback returns an invalid fence (`latch=-1`, `isValid=false`) for position-only layer
+  transactions on this Android 16 tablet; no layer scan-out number is claimed.
+- Verdict: KEPT (engine reader input, adaptive cursor, urgent writer, Android layer). OPEN:
+  tablet touch sender (first run disconnected on UI-thread socket writes; fixed and measured in
+  the 2026-12-23 touch entry below), optional prediction (default-off, unmeasured), layer SF
+  scan-out time (present fence invalid for position-only transactions).
+- Commit/branch: `5a2d042`, `0b74a64`, `4f7aa4a`, merge `68d5046` on `port/control-path`.
+- Why: removes the engine-loop hop and window redraw on the measured pointer path with no loss
+  of input samples and lower tablet CPU; the View fallback stays for older Android and failures.
+
+### 2026-12-23: Mac pixel scroll accumulator and zero-scroll skip
+- Hypothesis: Rounding each accumulated Mac scroll message loses fractions and emits zero
+  actions that still cost a call; keeping the fractional remainder and skipping zero deltas
+  smooths small scrolls.
+- Method: `core/input_math.blood` `PixelScrollAccumulator`; `engine/input.blood` uses it on Mac
+  only, Windows `ScrollAccumulator` unchanged. Checked against the old Swift engine
+  (`git show a7f1934:engine/Sources/sidetab-engine/Input.swift`), which sent
+  `CGEventCreateScrollWheelEvent(nil, .pixel, 2, vertical, horizontal)` after rounding each
+  message separately.
+- Swift comparison: a local AppKit probe (`CGEventCreateScrollWheelEvent` -> `NSEvent`) showed
+  that pixel-unit events already report `kCGScrollWheelEventIsContinuous=1`,
+  `hasPreciseScrollingDeltas=true`, `scrollingDeltaY=wheel1` and `deltaY=wheel1/10`; setting
+  the continuous field explicitly changed nothing, so that line was removed. Apps therefore
+  receive precise pixel deltas (no line snapping) exactly as with the Swift engine. The
+  accumulator fixes an old rounding edge: at factor 0.5, repeated 1 px messages round 0.5 up
+  every time (10 messages -> 10 px with the Swift per-message rounding); keeping the
+  remainder sends 1/0 alternating (10 messages -> 5 px exact). A unit test now asserts that
+  ten 1 px messages at factor 0.5 total 5 px and never exceed 1 px each.
+- Numbers: Unit tests cover 0.8 increments (0 then 1), negative/clamped deltas, NaN, zero video
+  height and the 10x1px total. Local scroll rx->ap p95 0.024 -> 0.006 ms at 120 Hz; zero
+  scroll actions are skipped.
+- Verdict: KEPT (accumulator); explicit `kCGScrollWheelEventIsContinuous` line removed as
+  redundant.
+- Commit/branch: `5a2d042`, `port/control-path`.
+- Why: keeps fractional pixels across samples, removes empty calls and avoids the old 2x
+  round-half-up error without changing event class or line behavior; no Windows behavior
+  change.
+
+### 2026-12-23: Windows tablet-drawn pointer tests and capture rule
+- Hypothesis: The Windows engine's cursor shape and pointer-excluded capture paths need
+  regression tests; a pointer-only move must not encode a frame when the tablet draws the
+  pointer.
+- Method: Extracted `cursor_shape_from_icon` and test hooks in `engine/native/win/input.cpp`;
+  added `exercise_cursor_shapes` and hidden/mono/color/mask/animated checks; extracted
+  `capture_should_emit` in `capture_compose.h`; added `tools/cursor_check.py` to the Windows
+  end-to-end CI job.
+- Numbers: Native self-test compile verified for the four changed files with the Windows SDK
+  headers (clang-cl); runtime self-test is left to the Windows CI job. `cursor_check.py` passed
+  locally against the fake-source engine (3 cursor positions, 1 56x80 cursor shape).
+- Verdict: KEPT; runtime Windows native self-test not run on this machine.
+- Commit/branch: `4f7aa4a`, `port/control-path`.
+- Why: covers cursor shape variants and makes pointer-only captures a pure decision unit test.
+
+
+### 2026-12-23: tablet touch input sender thread, device touch test and latency
+- Hypothesis: Writing input directly on the UI thread caused `NetworkOnMainThreadException`
+  (socket closed, tablet disconnected). A dedicated urgent-display sender thread with a small
+  merge/order queue keeps the UI responsive, preserves every down/up/right click/scroll sum in
+  order, merges only adjacent moves when the sender is behind and adjacent scroll totals, and
+  keeps the cipher counter order by sealing and writing under the same lock. Input is woken by a
+  condition, not polling, and reuses payload/frame buffers. See the prior entry for pointer/work
+  context; this entry records the touch proof.
+- Method: `android/.../InputQueue.kt` (primitive ring queue), sender thread in
+  `ConnectionManager.kt`, `TouchInput` passes event times and sends UP on cancel,
+  `tools/device_touch_test.py` device test (no disconnect, no NetworkOnMainThread/FATAL, every
+  down has an up, no stuck button, positions within 1 px, counts match, two-finger scroll,
+  long press, fast taps, full-motion video, 3 s engine SIGSTOP then SIGCONT),
+  `InputQueueTest.kt` unit tests, and `tools/device_control_bench.py --action touch` for
+  interleaved old/new latency with the instrumented old app.
+- Numbers: `blood check`, Windows-target `blood check` and `blood test --release` passed (497
+  tests). Android `testDebugUnitTest` passed (including InputQueue tests) and the signed release
+  APK built. Real tablet, both locks, TCL TAB A1 Plus, fake-source engine: 10 idle and 10
+  full-motion rounds passed; per round 1 connection, 0 disconnects, 0 FATAL/NetworkOnMainThread;
+  every down matched an up and no button stayed down; positions within 1 px; action counts
+  matched; during SIGSTOP the tablet logged touch handling and the host received the complete
+  sequence after SIGCONT. Touch latency old vs new (2 interleaved runs per load, 1,032 matched
+  samples per app/load): idle event->recorder p50 3.080 -> 3.012 ms, p95 3.761 -> 3.648; motion
+  p50 3.113 -> 3.159 ms (95% CI of median diff -0.009 to +0.089), p95 4.234 -> 4.352. Event->
+  socket write unchanged (idle p50 2.056 -> 2.062; motion 2.195 -> 2.172). Tablet app CPU fell
+  from 41.2% to 27.7% idle and 59.8% to 48.0% motion.
+- Verdict: KEPT for correctness and CPU (fixes the touch disconnect, zero lost/reordered events,
+  latency-neutral); not claimed as a latency speed win. Open: pointer SF end points (present
+  fence invalid for position-only layer transactions), optional prediction, cursor polling CPU.
+- Commit/branch: touch sender commit and device test commit on `port/control-path`.
+- Why: UI thread must never write to the socket; queue + thread make the input path reliable
+  under video load and network stalls without measurable latency cost.
+
+### 2026-12-23: control path review fixes and pointer polling rate
+- Hypothesis: review of the control path found test hooks open to any app, a pointer hidden by the
+  stats overlay, merged drag samples, a release injected outside the input lock, a slow
+  Accessibility grant and a 1 ms poll with no measured benefit.
+- Method: `DebugHooks` split plus a `bench` build type (release code, test hooks); layer hidden
+  only behind the computer list and switch overlay; `InputQueue` merges moves only when 32 events
+  wait; releases injected under the input lock; the reader asks the OS again while untrusted.
+  `tools/device_cursor_visual.py`, `tools/device_touch_test.py --release-apk`,
+  `tools/device_control_bench.py --load video`.
+- Numbers: Pointer rate and View/layer tables in `benchmarks.md`. Screenshots: position, size and
+  single pointer correct at four corners, over stats, after overlays, rotation, resume and at half
+  stream size; none behind the computer list, switch overlay, home screen or after disconnect.
+  An Accessibility grant now applies on the first event after it (before: up to 5 s). A revoke
+  reaches the engine flag within 5 s; the macOS input call refuses it at once. Both were tested
+  with a scripted probe, not by changing the real permission. Windows always reports input as
+  permitted. The new test for the release under the lock fails without the fix.
+- Verdict: KEPT; 1 ms polling DEAD (150% tablet CPU at 1000 messages a second, later apply).
+  OPEN: a moving pointer raises late video frames from about 1% to 5-11%, with the View pointer
+  too. No scan-out time for the layer.
+- Commit/branch: `port/control-path`.
+- Why: every pointer move is one more composition on the tablet; above the panel rate it only
+  adds CPU.
+
+
+### 2026-12-23: how much could a second connection for small messages win?
+- Hypothesis: cursor messages pass video in our own queue but not video already in the shared TCP
+  connection, so a second small connection (cursor, acks, ping, key frame requests) could cut
+  their delay. Measure the upper limit before building anything.
+- Method: `tools/cursor_link_delay.py`: latency-lab client and link model (one FIFO link), this
+  branch's engine, 250 scripted cursor positions a second, engine send time -> modeled arrival,
+  `endlessvideo` against a static picture, 5 seeds of 8 s per link, about 8,600 samples per cell.
+- Numbers (ms, p50 / p95 / p99):
+
+  | Link | With video | No video | Difference | Video Mbps |
+  |---|---|---|---|---|
+  | usb | 1.27 / 3.92 / 8.92 | 1.25 / 1.71 / 6.61 | 0.01 / 2.22 / 2.31 | 50.5 |
+  | wifi | 6.85 / 15.88 / 32.62 | 4.66 / 10.09 / 29.73 | 2.20 / 5.80 / 2.89 | 48.7 |
+  | badwifi | 20.38 / 54.03 / 78.04 | 10.58 / 47.65 / 72.51 | 9.80 / 6.37 / 5.53 | 33.7 |
+
+  p95 difference per seed: usb 2.1-2.3, wifi 3.4-9.0, badwifi 2.7-11.4.
+- Verdict: OPEN, not dead. The p95 difference is above 2 ms on wifi (5.8) and just above on usb
+  (2.2). badwifi: 6.4 ms p95, 9.8 ms p50. Nothing built.
+- Why: these are upper limits from a model, not a tablet. The model counts all queued video
+  ahead of a cursor message and has no socket backpressure. A second connection would still
+  share the same cable or radio, so the real gain should be smaller.

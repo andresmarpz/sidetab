@@ -121,8 +121,53 @@ def test_engine_losses_first():
     assert loss_index < win_index, "losses are not listed first"
 
 
+def test_gpu_like_with_like():
+    result = base_result()
+    runs = [
+        {"engine": "old", "scenario": "classic", "round": 1, "ok": True,
+         "gpu": {"source": "pdh", "samples": 10, "total_samples": 10,
+                 "total_util_avg_pct": 10.0, "total_util_max_pct": 30.0,
+                 "process_visible": False, "process_samples": 0,
+                 "process_util_avg_pct": None, "process_util_max_pct": None,
+                 "note": "process not visible to the counter"}},
+        {"engine": "new", "scenario": "classic", "round": 1, "ok": True,
+         "gpu": {"source": "pdh", "samples": 10, "total_samples": 10,
+                 "total_util_avg_pct": 9.0, "total_util_max_pct": 25.0,
+                 "process_visible": True, "process_samples": 10,
+                 "process_util_avg_pct": 0.0, "process_util_max_pct": 0.0}},
+    ]
+    result["parts"]["engines"] = {"data": {"runs": runs}}
+    text = "\n".join(reader.engine_table(result))
+    assert "| Mode | Old process | New process | Old whole machine | New whole machine |" in text, text
+    row = next(line for line in text.splitlines() if line.startswith("| classic |"))
+    assert "| classic | n/a (process not visible to the counter) | 0.0 / 0.0 | 10.0 / 30.0 | 9.0 / 25.0 |" == row, row
+
+
+def role_result(loaded_mmcss_ms):
+    runs = []
+    for load in ("idle", "loaded"):
+        for rnd in range(1, 6):
+            for role in ("priority", "mmcss"):
+                value = loaded_mmcss_ms if load == "loaded" and role == "mmcss" else 10.0
+                runs.append({"engine": role, "thread_role_seen": role, "load": load, "scenario": "classic",
+                             "round": rnd, "ok": True, "perf": {"cap.sent": {"p50": value, "p95": value}}})
+    capture_pass = {"ok": True, "frames": 30, "capture_ms": {"p50": 2.0, "p95": 3.0, "p99": 4.0}}
+    both = {role: {"small": [capture_pass] * 4} for role in ("priority", "mmcss")}
+    result = base_result()
+    result["parts"]["roles"] = {"data": {"runs": runs}}
+    result["parts"]["capture"] = {"data": {"roles": {"mmcss_joined": True, "idle": both, "loaded": both}}}
+    return result
+
+
+def test_thread_role_verdict():
+    for loaded_mmcss_ms, want in ((6.0, "Use MMCSS"), (10.1, "Keep thread priorities"),
+                                  (14.0, "Keep thread priorities")):
+        _, rec = reader.roles_section(role_result(loaded_mmcss_ms))
+        assert rec["recommendation"] == want, (loaded_mmcss_ms, rec)
+
+
 if __name__ == "__main__":
     for fn in (test_capture_noise, test_capture_switch, test_regions_noise_and_clear,
-               test_engine_losses_first):
+               test_engine_losses_first, test_gpu_like_with_like, test_thread_role_verdict):
         fn()
         print(fn.__name__, "ok")

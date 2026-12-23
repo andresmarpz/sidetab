@@ -129,6 +129,50 @@ pub fn ScrollAccumulator.reset(mut acc: ScrollAccumulator) {
     acc.rem_y = 0.0
 }
 
+/// Pixel scroll accumulator for macOS pixel-unit events: keeps the fractional pixel so many
+/// small scroll deltas add up instead of each rounding on its own.
+@derive(Copy)
+pub struct PixelScrollAccumulator {
+    rem_x: f64,
+    rem_y: f64,
+}
+
+pub fn PixelScrollAccumulator.new() -> PixelScrollAccumulator {
+    PixelScrollAccumulator { rem_x: 0.0, rem_y: 0.0 }
+}
+
+pub fn PixelScrollAccumulator.reset(mut acc: PixelScrollAccumulator) {
+    acc.rem_x = 0.0
+    acc.rem_y = 0.0
+}
+
+pub fn PixelScrollAccumulator.accumulate(
+    mut acc: PixelScrollAccumulator,
+    bounds: DisplayBounds,
+    video_height: u32,
+    dx: f32,
+    dy: f32,
+) -> Option<ScrollPixels> {
+    if !std.f32.is_finite(dx)
+        || !std.f32.is_finite(dy)
+        || bounds.width <= 0.0
+        || bounds.height <= 0.0
+        || video_height == 0
+    {
+        return .None
+    }
+    let factor = bounds.height / video_height.to_f64()
+    acc.rem_x += dx.to_f64() * factor
+    acc.rem_y += dy.to_f64() * factor
+    let rounded_x = std.f64.round(acc.rem_x)
+    let rounded_y = std.f64.round(acc.rem_y)
+    let horizontal = clamp_to_i32(rounded_x)
+    let vertical = clamp_to_i32(rounded_y)
+    acc.rem_x = if rounded_x == horizontal.to_f64() { acc.rem_x - rounded_x } else { 0.0 }
+    acc.rem_y = if rounded_y == vertical.to_f64() { acc.rem_y - rounded_y } else { 0.0 }
+    .Some(ScrollPixels { vertical, horizontal })
+}
+
 /// Clamps a rounded scroll delta to the Int32 range used by `CGEvent`.
 pub fn clamp_to_i32(value: f64) -> i32 {
     if !std.f64.is_finite(value) {

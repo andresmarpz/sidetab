@@ -168,6 +168,8 @@ pub const PERF_CAP_COPY: u32 = 7u32
 pub const PERF_CAP_CURSOR: u32 = 8u32
 pub const PERF_CAP_SYNC: u32 = 9u32
 pub const PERF_CAP_STILL: u32 = 10u32
+pub const PERF_CAP_PRESENT: u32 = 11u32
+pub const PERF_CAP_INTERVAL: u32 = 12u32
 
 pub const WAIT_TIMEOUT: i32 = 0i32
 pub const WAIT_WAKE: i32 = 1i32
@@ -272,6 +274,7 @@ pub shareable extern service Os {
     fn tcp_peer_port(sock: u64) -> u16 = "st_tcp_peer_port";
     fn tcp_recv(sock: u64, mut out: [u8], timeout_us: i64) -> i64 = "st_tcp_recv";
     fn tcp_send(sock: u64, data: [u8]) -> i32 = "st_tcp_send";
+    fn tcp_stats(sock: u64, mut out: [u64]) -> i32 = "st_tcp_stats";
     fn tcp_shutdown(sock: u64) = "st_tcp_shutdown";
     fn tcp_close(sock: u64) = "st_tcp_close";
     fn advertise(name: [u8], kind: [u8], port: u16, txt: [u8]) -> u64 = "st_advertise";

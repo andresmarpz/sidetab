@@ -52,6 +52,18 @@ android {
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.findByName("release")
         }
+        // Release code plus the src/debug test hooks, for device tests and latency runs.
+        // Never publish it: any app on the tablet can drive the hooks.
+        create("bench") {
+            initWith(getByName("release"))
+            matchingFallbacks += "release"
+        }
+    }
+
+    sourceSets {
+        getByName("bench") {
+            java.srcDir("src/debug/java")
+        }
     }
 
     compileOptions {

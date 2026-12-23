@@ -153,6 +153,7 @@ pub struct FakeCapture {
     pub frame_index: u64
     pub buffer: Vec<u8>
     pub last_box: Option<sidetab.block_mask.DirtyRect>
+    pub full_motion: bool
 }
 
 pub fn effective_fps(fps: u32) -> u32 {
@@ -187,6 +188,7 @@ pub fn FakeCapture.new_at(
         frame_index: 0u64
         buffer
         last_box: .None
+        full_motion: false
     }
 }
 
@@ -244,6 +246,12 @@ pub fn FakeCapture.advance(mut c: FakeCapture, now_ns: u64) -> Option<FakeStep> 
         .None => {}
     }
     c.last_box = .Some(next_box)
+    if c.full_motion {
+        dirty.clear()
+        if c.stream_width > 0u32 && c.stream_height > 0u32 {
+            dirty.push(sidetab.block_mask.DirtyRect.new(0i32, 0i32, c.stream_width.to_i32(), c.stream_height.to_i32()))
+        }
+    }
     let pts_us: u64 = if now_ns > c.started_ns { (now_ns - c.started_ns) / 1000u64 } else { 0u64 }
     c.frame_index += 1u64
     c.next_emit_ns = now_ns + c.frame_interval_ns
@@ -305,6 +313,8 @@ pub struct FakeSource {
     pub change_at_ns: u64
     pub change_width: u32
     pub change_height: u32
+    pub full_motion: bool
+    pub static_capture: bool
     pub scenario: u32
     pub seed: u64
     pub script_fps: u32
@@ -344,6 +354,8 @@ pub fn FakeSource.new_with_layout(
         change_at_ns
         change_width
         change_height
+        full_motion: false
+        static_capture: false
         scenario: SCENARIO_NONE
         seed: 0u64
         script_fps: fps
@@ -370,6 +382,8 @@ pub fn FakeSource.share(s: FakeSource) -> FakeSource {
         change_at_ns: s.change_at_ns
         change_width: s.change_width
         change_height: s.change_height
+        full_motion: s.full_motion
+        static_capture: s.static_capture
         scenario: s.scenario
         seed: s.seed
         script_fps: s.script_fps
@@ -457,8 +471,14 @@ pub fn run_fake_capture(queue: u64, move source: FakeSource, stop: std.tasks.Can
         source.fps,
         start,
     )
+    if source.full_motion { capture.full_motion = true }
+    let static_capture: bool = source.static_capture
     let resized: bool = false
     while !stop.is_cancelled() {
+        if static_capture && capture.frame_index > 0u64 {
+            std.sys.Clock.sleep(std.time.nanos(50_000_000u64))
+            continue
+        }
         let now: u64 = std.sys.Clock.now()
         if !resized && source.change_at_ns > 0u64 && source.change_width > 1u32
             && source.change_height > 1u32 && now >= start + source.change_at_ns {

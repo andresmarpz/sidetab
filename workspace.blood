@@ -1,2 +1,2 @@
 /// `core` is the logic every platform shares. Later members build on it.
-Workspace { members: ["core", "engine"] }
+Workspace { members: ["core", "engine", "app", "android/regions"] }

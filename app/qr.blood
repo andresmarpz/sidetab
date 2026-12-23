@@ -1,0 +1,39 @@
+/// The pairing QR code: encoded once into an RGBA8 texture, one texel per module with a
+/// four-module white quiet zone, so drawing it costs no encoding.
+namespace panel
+
+pub const QUIET_ZONE_MODULES: u32 = 4
+
+@derive(Eq)
+pub struct QrImage {
+    pub pixels: Vec<u8>,
+    pub modules: u32,
+}
+
+/// Encodes `uri` in byte mode at error correction level M (boosted to Q or H when it still fits
+/// the same version) into an RGBA8 image.
+pub fn QrImage.encode(uri: str) -> QrImage fails { sidetab.qr.EncodeError } {
+    let code = sidetab.qr.encode(uri)?
+    let modules: u32 = code.size
+    let side: u32 = modules + 2u32 * QUIET_ZONE_MODULES
+    let pixels: Vec<u8> = Vec.filled(side.to_u64() * side.to_u64() * 4u64, 255u8)
+    for y in 0..modules {
+        for x in 0..modules {
+            if !code.module(x, y) {
+                continue
+            }
+            let at: u64 = ((y + QUIET_ZONE_MODULES).to_u64() * side.to_u64()
+                + (x + QUIET_ZONE_MODULES).to_u64()) * 4u64
+            pixels[at] = 0u8
+            pixels[at + 1u64] = 0u8
+            pixels[at + 2u64] = 0u8
+            pixels[at + 3u64] = 255u8
+        }
+    }
+    QrImage { pixels, modules }
+}
+
+/// The backing texture side, quiet zone included.
+pub fn QrImage.texel_side(image: QrImage) -> u32 {
+    image.modules + 2u32 * QUIET_ZONE_MODULES
+}

@@ -1,0 +1,75 @@
+/// The channel background threads post to and the UI drains each frame.
+namespace panel
+
+/// The adb watcher's view of the tablet connection.
+@derive(Eq, Show)
+pub enum Tablet {
+    /// The adb watcher has not reported yet.
+    Unknown,
+    NoAdb,
+    NoDevice,
+    Unauthorized,
+    Offline,
+    Found { model: str, installed: bool, installing: bool },
+}
+
+/// The messages the non-visual modules post to the UI.
+@derive(Eq)
+pub enum Msg {
+    Tablet(Tablet),
+    /// A problem with the USB forwarding, or `None` when it recovers.
+    UsbNotice(Option<str>),
+    Note(str),
+    /// The open-at-login registration as the operating system reports it.
+    LoginItem(LoginItemStatus),
+    /// A marker forwarded to the engine's flight recorder.
+    FlightMark(str),
+}
+
+/// The sending half: share it with each worker task that reports to the UI.
+pub struct Poster {
+    priv sink: std.sync.Sink<Msg>,
+}
+
+/// The UI half: drain it each frame. Consume with [[Mailbox.close]].
+pub struct Mailbox {
+    priv ch: std.sync.Channel<Msg>,
+}
+
+/// Opens one unbounded message channel and its two ends.
+pub fn Mailbox.open() -> (Mailbox, Poster) {
+    let ch: std.sync.Channel<Msg> = std.sync.Channel.new<Msg>(0u64)
+    let sink: std.sync.Sink<Msg> = ch.sink()
+    (Mailbox { ch }, Poster { sink })
+}
+
+/// Another producer handle for the same UI channel.
+pub fn Poster.share(post: Poster) -> Poster {
+    Poster { sink: std.sync.Sink.share<Msg>(post.sink) }
+}
+
+/// Queues one message; a closed mailbox drops it like the old channel sender did.
+pub fn Poster.post(post: Poster, move message: Msg) {
+    let sent: std.Result<(), std.sync.SendError<Msg>> = post.sink.try_send(move message)
+    match sent {
+        std.Result.Ok(_) => (),
+        std.Result.Err(_) => (),
+    }
+}
+
+/// Releases this producer handle; when it was the last one the mailbox sees closed.
+pub fn Poster.release(move post: Poster) {
+    std.sync.Sink.release<Msg>(move post.sink)
+}
+
+/// Moves every queued message out, oldest first.
+pub fn Mailbox.drain(box: Mailbox) -> Vec<Msg> {
+    let out: Vec<Msg> = Vec.new<Msg>()
+    let _ = std.sync.Channel.drain<Msg>(box.ch, mut out)
+    out
+}
+
+/// Closes the mailbox, freeing any queued messages and its block reference.
+pub fn Mailbox.close(move box: Mailbox) {
+    std.sync.Channel.release<Msg>(move box.ch)
+}

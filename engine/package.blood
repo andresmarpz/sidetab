@@ -14,8 +14,8 @@ Package {
             c_flags: ["-Wall", "-Wextra", "-fobjc-arc"]
         }
         windows: Link {
-            c_sources: ["native/queue.c", "native/net.c", "native/win/frame.cpp", "native/win/capture.cpp", "native/win/display.cpp", "native/win/input.cpp", "native/win/crypto.cpp", "native/win/system.cpp"]
-            libs: ["advapi32", "bcrypt", "d3d11", "dnsapi", "dxgi", "gdi32", "iphlpapi", "ncrypt", "user32", "winmm", "ws2_32"]
+            c_sources: ["native/queue.c", "native/net.c", "native/win/frame.cpp", "native/win/capture.cpp", "native/win/display.cpp", "native/win/input.cpp", "native/win/crypto.cpp", "native/win/system.cpp", "native/win/encoder.cpp", "native/win/media_foundation.cpp", "native/win/nvenc.cpp"]
+            libs: ["advapi32", "bcrypt", "d3d11", "dnsapi", "dxgi", "gdi32", "iphlpapi", "mfplat", "mfuuid", "ncrypt", "ole32", "oleaut32", "user32", "winmm", "ws2_32"]
             c_flags: ["-Wall", "-Wextra"]
         }
     }

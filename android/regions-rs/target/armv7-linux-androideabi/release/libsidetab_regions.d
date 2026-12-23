@@ -1,0 +1,1 @@
+/Users/andres/dev/sidetab/android/regions-rs/target/armv7-linux-androideabi/release/libsidetab_regions.rlib: /Users/andres/dev/sidetab/android/regions-rs/build.rs /Users/andres/dev/sidetab/android/regions-rs/src/lib.rs

@@ -1,5 +1,6 @@
 // DXGI Desktop Duplication capture with cursor compositing and lossless stills.
 #include "win.h"
+#include "color.h"
 
 #include <dxgi1_2.h>
 #include <dxgi1_5.h>
@@ -86,17 +87,6 @@ static bool dirty_scale(const DirtyRect &r, uint32_t src_w, uint32_t src_h, uint
     scaled.width = sat_i32(static_cast<int64_t>(x1) - x0);
     scaled.height = sat_i32(static_cast<int64_t>(y1) - y0);
     return dirty_clip(scaled, dst_w, dst_h, out);
-}
-
-static bool safe_bgra_size(uint32_t width, uint32_t height, size_t &bytes) {
-    if (width == 0 || height == 0) return false;
-    size_t w = static_cast<size_t>(width);
-    size_t h = static_cast<size_t>(height);
-    if (w > SIZE_MAX / h) return false;
-    size_t pixels = w * h;
-    if (pixels > SIZE_MAX / 4) return false;
-    bytes = pixels * 4;
-    return true;
 }
 
 enum class CursorShapeKind { Monochrome, Color, MaskedColor };
@@ -244,56 +234,6 @@ static void composite_cursor_bgra(std::vector<uint8_t> &dst, size_t dst_stride, 
             }
         }
     }
-}
-
-static std::vector<uint8_t> resize_bgra(const std::vector<uint8_t> &src, size_t src_stride, uint32_t src_w,
-                                        uint32_t src_h, uint32_t dst_w, uint32_t dst_h) {
-    if (src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0) return {};
-    if (src_w == dst_w && src_h == dst_h && src_stride == static_cast<size_t>(src_w) * 4) {
-        return std::vector<uint8_t>(src.begin(), src.begin() + static_cast<size_t>(src_w) * src_h * 4);
-    }
-    size_t dst_size = 0;
-    if (!safe_bgra_size(dst_w, dst_h, dst_size)) return {};
-    std::vector<uint8_t> dst(dst_size, 0);
-    size_t sw = src_w;
-    size_t sh = src_h;
-    size_t dw = dst_w;
-    size_t dh = dst_h;
-    for (size_t y = 0; y < dh; ++y) {
-        double sy = (static_cast<double>(y) + 0.5) * static_cast<double>(sh) / static_cast<double>(dh) - 0.5;
-        if (sy < 0.0) sy = 0.0;
-        double max_y = static_cast<double>(sh > 0 ? sh - 1 : 0);
-        if (sy > max_y) sy = max_y;
-        size_t y0 = static_cast<size_t>(std::floor(sy));
-        size_t y1 = y0 + 1 < sh ? y0 + 1 : sh - 1;
-        double fy = sy - static_cast<double>(y0);
-        for (size_t x = 0; x < dw; ++x) {
-            double sx = (static_cast<double>(x) + 0.5) * static_cast<double>(sw) / static_cast<double>(dw) - 0.5;
-            if (sx < 0.0) sx = 0.0;
-            double max_x = static_cast<double>(sw > 0 ? sw - 1 : 0);
-            if (sx > max_x) sx = max_x;
-            size_t x0 = static_cast<size_t>(std::floor(sx));
-            size_t x1 = x0 + 1 < sw ? x0 + 1 : sw - 1;
-            double fx = sx - static_cast<double>(x0);
-            size_t i00 = y0 * src_stride + x0 * 4;
-            size_t i10 = y0 * src_stride + x1 * 4;
-            size_t i01 = y1 * src_stride + x0 * 4;
-            size_t i11 = y1 * src_stride + x1 * 4;
-            size_t out = (y * dw + x) * 4;
-            for (size_t c = 0; c < 4; ++c) {
-                double top = static_cast<double>(src[i00 + c]) * (1.0 - fx) +
-                             static_cast<double>(src[i10 + c]) * fx;
-                double bot = static_cast<double>(src[i01 + c]) * (1.0 - fx) +
-                             static_cast<double>(src[i11 + c]) * fx;
-                double value = top * (1.0 - fy) + bot * fy;
-                long rounded = std::lround(value);
-                if (rounded < 0) rounded = 0;
-                if (rounded > 255) rounded = 255;
-                dst[out + c] = static_cast<uint8_t>(rounded);
-            }
-        }
-    }
-    return dst;
 }
 
 static std::string narrow_wstring(const wchar_t *text) {
@@ -915,7 +855,7 @@ struct Capture {
             }
             size_t row_bytes = static_cast<size_t>(capture_width) * 4;
             size_t raw_size = 0;
-            if (!safe_bgra_size(capture_width, capture_height, raw_size) ||
+            if (!win_bgra_size(capture_width, capture_height, raw_size) ||
                 static_cast<size_t>(mapped.RowPitch) < row_bytes) {
                 context->Unmap(still_staging.Get(), 0);
                 win_log("[capture] still staging map size mismatch");
@@ -931,7 +871,7 @@ struct Capture {
             context->Unmap(still_staging.Get(), 0);
 
             size_t stream_size = 0;
-            if (!safe_bgra_size(stream_width, stream_height, stream_size)) {
+            if (!win_bgra_size(stream_width, stream_height, stream_size)) {
                 win_log("[capture] invalid stream size %ux%u for still", stream_width, stream_height);
                 post_still_failed(request_id);
                 return;
@@ -940,7 +880,8 @@ struct Capture {
             if (capture_width == stream_width && capture_height == stream_height) {
                 pixels = std::move(raw);
             } else {
-                pixels = resize_bgra(raw, row_bytes, capture_width, capture_height, stream_width, stream_height);
+                win_resize_bgra(raw.data(), row_bytes, capture_width, capture_height, stream_width, stream_height,
+                                pixels);
             }
             if (pixels.size() != stream_size) {
                 win_log("[capture] still resize size mismatch");
@@ -1163,7 +1104,7 @@ StHandle st_capture_start(StHandle queue, StHandle display, const StCaptureConfi
             return 0;
         }
         size_t stream_size = 0;
-        if (!safe_bgra_size(config->width, config->height, stream_size)) {
+        if (!win_bgra_size(config->width, config->height, stream_size)) {
             win_log("[capture] st_capture_start: invalid stream size %ux%u", config->width, config->height);
             return 0;
         }

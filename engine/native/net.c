@@ -247,7 +247,7 @@ uint16_t st_tcp_peer_port(StHandle handle) {
 // Waits for readability with a deadline. Returns 1 ready, 0 timeout, -1 error.
 static int wait_readable(Sock sock, int64_t timeout_us) {
     if (timeout_us < 0) return 1;
-    int ms = timeout_us >= 2147483647i64 ? 2147483647 : (int)((timeout_us + 999) / 1000);
+    int ms = timeout_us >= 2147483647LL ? 2147483647 : (int)((timeout_us + 999) / 1000);
 #ifdef _WIN32
     WSAPOLLFD pfd;
     pfd.fd = sock;

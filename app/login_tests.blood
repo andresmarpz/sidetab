@@ -1,0 +1,16 @@
+namespace panel.login_tests
+
+test "native login words map to the UI status and unsupported is the fallback" {
+    assert panel.status_from_raw(panel.LOGIN_ENABLED) is panel.LoginItemStatus.Enabled
+    assert panel.status_from_raw(panel.LOGIN_DISABLED) is panel.LoginItemStatus.Disabled
+    assert panel.status_from_raw(panel.LOGIN_NEEDS_APPROVAL) is panel.LoginItemStatus.NeedsApproval
+    assert panel.status_from_raw(panel.LOGIN_UNSUPPORTED) is panel.LoginItemStatus.Unsupported
+    assert panel.status_from_raw(99u32) is panel.LoginItemStatus.Unsupported
+    assert panel.LoginItemStatus.Enabled.is_enabled()
+    assert !panel.LoginItemStatus.Disabled.is_enabled()
+    assert !panel.LoginItemStatus.NeedsApproval.is_enabled()
+    assert !panel.LoginItemStatus.Unsupported.is_supported()
+    assert panel.LoginItemStatus.Disabled.is_supported()
+    assert panel.LoginItemStatus.Enabled.is_supported()
+    assert panel.LoginItemStatus.NeedsApproval.is_supported()
+}

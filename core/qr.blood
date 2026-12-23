@@ -1,0 +1,633 @@
+/// QR Code Model 2 encoder: byte mode, versions 1 to 40, automatic ECC boosting (M -> Q -> H when
+/// the data still fits the same version) and automatic mask choice. The algorithm follows
+/// Project Nayuki's qrcodegen so matrices match it.
+namespace sidetab.qr
+
+pub const MAX_VERSION: u32 = 40
+/// The maximum byte-mode payload any M symbol holds (version 40).
+pub const MAX_BYTES: u64 = 2331
+
+@derive(Copy, Eq, Show)
+pub enum EncodeError {
+    TooLong,
+}
+
+/// A finished symbol. `modules` is row-major, one byte per module (`1` dark, `0` light).
+pub struct Code {
+    pub version: u32,
+    pub size: u32,
+    pub mask: u32,
+    pub modules: Vec<u8>,
+}
+
+pub fn Code.module(code: Code, x: u32, y: u32) -> bool {
+    if x >= code.size || y >= code.size {
+        return false
+    }
+    code.modules[y * code.size + x] != 0u8
+}
+
+/// Encodes `text`'s UTF-8 bytes in byte mode, choosing the smallest version that fits level M
+/// and boosting to Q then H while the same version still holds the data.
+pub fn encode(text: str) -> Code fails { EncodeError } {
+    let bytes: [u8] = text
+    encode_bytes(bytes)?
+}
+
+pub fn encode_bytes(bytes: [u8]) -> Code fails { EncodeError } {
+    let n: u64 = bytes.len
+    if n > MAX_BYTES { fail EncodeError.TooLong }
+    let v: u32 = 1u32
+    while v <= MAX_VERSION {
+        let count_bits: u64 = if v <= 9u32 { 8u64 } else { 16u64 }
+        if (count_bits == 8u64 && n > 255u64) || (count_bits == 16u64 && n > 65535u64) {
+            v += 1u32
+            continue
+        }
+        let need: u64 = 4u64 + count_bits + n * 8u64
+        if need <= data_codewords(v, 0u32) * 8u64 {
+            let level: u32 = boost_level(v, need)
+            return encode_version(bytes, v, level)
+        }
+        v += 1u32
+    }
+    fail EncodeError.TooLong
+}
+
+// Reed-Solomon block parameters for error correction level M (ISO/IEC 18004 tables).
+priv const ECC_PER_BLOCK_M: [u8; 41] = [
+    0u8, 10u8, 16u8, 26u8, 18u8, 24u8, 16u8, 18u8, 22u8, 22u8, 26u8, 30u8, 22u8, 22u8, 24u8, 24u8,
+    28u8, 28u8, 26u8, 26u8, 26u8, 26u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8,
+    28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8,
+]
+
+priv const NUM_BLOCKS_M: [u8; 41] = [
+    0u8, 1u8, 1u8, 1u8, 2u8, 2u8, 4u8, 4u8, 4u8, 5u8, 5u8, 5u8, 8u8, 9u8, 9u8, 10u8, 10u8, 11u8,
+    13u8, 14u8, 16u8, 17u8, 17u8, 18u8, 20u8, 21u8, 23u8, 25u8, 26u8, 28u8, 29u8, 31u8, 33u8, 35u8,
+    37u8, 38u8, 40u8, 43u8, 45u8, 47u8, 49u8,
+]
+
+priv const ECC_PER_BLOCK_Q: [u8; 41] = [
+    0u8, 13u8, 22u8, 18u8, 26u8, 18u8, 24u8, 18u8, 22u8, 20u8, 24u8, 28u8, 26u8, 24u8, 20u8, 30u8,
+    24u8, 28u8, 28u8, 26u8, 30u8, 28u8, 30u8, 30u8, 30u8, 30u8, 28u8, 30u8, 30u8, 30u8, 30u8, 30u8,
+    30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8,
+]
+
+priv const NUM_BLOCKS_Q: [u8; 41] = [
+    0u8, 1u8, 1u8, 2u8, 2u8, 4u8, 4u8, 6u8, 6u8, 8u8, 8u8, 8u8, 10u8, 12u8, 16u8, 12u8, 17u8, 16u8,
+    18u8, 21u8, 20u8, 23u8, 23u8, 25u8, 27u8, 29u8, 34u8, 34u8, 35u8, 38u8, 40u8, 43u8, 45u8, 48u8,
+    51u8, 53u8, 56u8, 59u8, 62u8, 65u8, 68u8,
+]
+
+priv const ECC_PER_BLOCK_H: [u8; 41] = [
+    0u8, 17u8, 28u8, 22u8, 16u8, 22u8, 28u8, 26u8, 26u8, 24u8, 28u8, 24u8, 28u8, 22u8, 24u8, 24u8,
+    30u8, 28u8, 28u8, 26u8, 28u8, 30u8, 24u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8,
+    30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8, 30u8,
+]
+
+priv const NUM_BLOCKS_H: [u8; 41] = [
+    0u8, 1u8, 1u8, 2u8, 4u8, 4u8, 4u8, 5u8, 6u8, 8u8, 8u8, 11u8, 11u8, 16u8, 16u8, 18u8, 16u8, 19u8,
+    21u8, 25u8, 25u8, 25u8, 34u8, 30u8, 32u8, 35u8, 37u8, 40u8, 42u8, 45u8, 48u8, 51u8, 54u8, 57u8,
+    60u8, 63u8, 66u8, 70u8, 74u8, 77u8, 81u8,
+]
+
+priv fn raw_data_modules(ver: u32) -> u64 {
+    let v: u64 = ver.to_u64()
+    let result: u64 = (16u64 * v + 128u64) * v + 64u64
+    if v >= 2u64 {
+        let numalign: u64 = v / 7u64 + 2u64
+        result -= (25u64 * numalign - 10u64) * numalign - 55u64
+        if v >= 7u64 {
+            result -= 36u64
+        }
+    }
+    result
+}
+
+priv fn ecc_per_block(level: u32, v: u64) -> u64 {
+    match level {
+        0u32 => ECC_PER_BLOCK_M[v].to_u64(),
+        1u32 => ECC_PER_BLOCK_Q[v].to_u64(),
+        _ => ECC_PER_BLOCK_H[v].to_u64(),
+    }
+}
+
+priv fn num_blocks(level: u32, v: u64) -> u64 {
+    match level {
+        0u32 => NUM_BLOCKS_M[v].to_u64(),
+        1u32 => NUM_BLOCKS_Q[v].to_u64(),
+        _ => NUM_BLOCKS_H[v].to_u64(),
+    }
+}
+
+priv fn format_bits(level: u32) -> u32 {
+    match level {
+        1u32 => 3u32,
+        2u32 => 2u32,
+        _ => 0u32,
+    }
+}
+
+priv fn data_codewords(ver: u32, level: u32) -> u64 {
+    let v: u64 = ver.to_u64()
+    raw_data_modules(ver) / 8u64 - ecc_per_block(level, v) * num_blocks(level, v)
+}
+
+/// The best error correction level (M -> Q -> H) that still holds `need` bits in `ver`.
+priv fn boost_level(ver: u32, need: u64) -> u32 {
+    let level: u32 = 0u32
+    if need <= data_codewords(ver, 1u32) * 8u64 {
+        level = 1u32
+    }
+    if need <= data_codewords(ver, 2u32) * 8u64 {
+        level = 2u32
+    }
+    level
+}
+
+priv const MAX_ECC: u64 = 30u64
+
+@overflow(wrap)
+priv fn gf_mul(x: u8, y: u8) -> u8 {
+    let z: u8 = 0u8
+    let i: u8 = 8u8
+    while i > 0u8 {
+        i -= 1u8
+        z = (z << 1u8) ^ ((z >> 7u8) * 0x1Du8)
+        z ^= ((y >> i) & 1u8) * x
+    }
+    z
+}
+
+priv fn rs_divisor(degree: u64) -> [u8; 30] {
+    let result: [u8; 30] = [0u8; 30]
+    result[degree - 1u64] = 1u8
+    let root: u8 = 1u8
+    for _ in 0..degree {
+        for j in 0..degree {
+            result[j] = gf_mul(result[j], root)
+            if j + 1u64 < degree {
+                result[j] ^= result[j + 1u64]
+            }
+        }
+        root = gf_mul(root, 2u8)
+    }
+    result
+}
+
+priv fn rs_remainder(data: [u8], divisor: [u8], degree: u64) -> [u8; 30] {
+    let result: [u8; 30] = [0u8; 30]
+    for b in data {
+        let factor: u8 = b ^ result[0]
+        for j in 1u64..degree {
+            result[j - 1u64] = result[j]
+        }
+        result[degree - 1u64] = 0u8
+        for j in 0..degree {
+            result[j] ^= gf_mul(divisor[j], factor)
+        }
+    }
+    result
+}
+
+priv fn add_ecc_interleave(data: Vec<u8>, ver: u32, level: u32) -> Vec<u8> {
+    let v: u64 = ver.to_u64()
+    let numblocks: u64 = num_blocks(level, v)
+    let blockecclen: u64 = ecc_per_block(level, v)
+    let rawcodewords: u64 = raw_data_modules(ver) / 8u64
+    let numshortblocks: u64 = numblocks - rawcodewords % numblocks
+    let shortblocklen: u64 = rawcodewords / numblocks
+    let blockslot: u64 = shortblocklen + 1u64
+    let divisor: [u8; 30] = rs_divisor(blockecclen)
+    let blocks: Vec<u8> = Vec.filled(blockslot * numblocks, 0u8)
+    let k: u64 = 0u64
+    for i in 0..numblocks {
+        let datlen: u64 = shortblocklen - blockecclen + (if i >= numshortblocks { 1u64 } else { 0u64 })
+        let base: u64 = i * blockslot
+        for j in 0..datlen {
+            blocks[base + j] = data[k + j]
+        }
+        k += datlen
+        let blockdata: [u8] = blocks[base..base + datlen]
+        let ecc: [u8; 30] = rs_remainder(blockdata, divisor, blockecclen)
+        let ecc_at: u64 = if i < numshortblocks { datlen + 1u64 } else { datlen }
+        for j in 0..blockecclen {
+            blocks[base + ecc_at + j] = ecc[j]
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(rawcodewords)
+    for i in 0..=shortblocklen {
+        for j in 0..numblocks {
+            if i == shortblocklen - blockecclen && j < numshortblocks {
+                continue
+            }
+            out.push(blocks[j * blockslot + i])
+        }
+    }
+    out
+}
+
+struct Bits {
+    bytes: Vec<u8>,
+    len: u64,
+}
+
+fn Bits.put_bits(mut b: Bits, value: u32, count: u32) {
+    let n: u32 = count
+    while n > 0u32 {
+        n -= 1u32
+        let bit: u32 = (value >> n) & 1u32
+        let at_bit: u64 = b.len & 7u64
+        if at_bit == 0u64 {
+            b.bytes.push_byte(0u8)
+        }
+        if bit != 0u32 {
+            let at: u64 = b.len >> 3u64
+            let shift: u8 = (7u64 - at_bit).to_u8()
+            let mask: u8 = 1u8 << shift
+            b.bytes[at] = b.bytes[at] | mask
+        }
+        b.len += 1u64
+    }
+}
+
+priv fn build_data(bytes: [u8], ver: u32, level: u32) -> Vec<u8> {
+    let cap_bits: u64 = data_codewords(ver, level) * 8u64
+    let bits: Bits = Bits { bytes: Vec.with_capacity(data_codewords(ver, level)), len: 0u64 }
+    bits.put_bits(4u32, 4u32)
+    let count_bits: u32 = if ver <= 9u32 { 8u32 } else { 16u32 }
+    bits.put_bits(bytes.len.to_u32(), count_bits)
+    for b in bytes {
+        bits.put_bits(b.to_u32(), 8u32)
+    }
+    let left: u64 = cap_bits - bits.len
+    let term: u64 = if left < 4u64 { left } else { 4u64 }
+    bits.put_bits(0u32, term.to_u32())
+    while (bits.len & 7u64) != 0u64 {
+        bits.put_bits(0u32, 1u32)
+    }
+    let use_ec: bool = true
+    while bits.len < cap_bits {
+        bits.put_bits(if use_ec { 0xECu32 } else { 0x11u32 }, 8u32)
+        use_ec = !use_ec
+    }
+    bits.bytes
+}
+
+struct Grid {
+    size: i32,
+    modules: Vec<u8>,
+    function: Vec<u8>,
+}
+
+priv fn grid_index(size: i32, x: i32, y: i32) -> u64 {
+    (y * size + x).to_u64()
+}
+
+priv fn Grid.module(g: Grid, x: i32, y: i32) -> bool {
+    g.modules[grid_index(g.size, x, y)] != 0u8
+}
+
+priv fn Grid.set_function(mut g: Grid, x: i32, y: i32, dark: bool) {
+    let at: u64 = grid_index(g.size, x, y)
+    g.modules[at] = if dark { 1u8 } else { 0u8 }
+    g.function[at] = 1u8
+}
+
+priv fn abs_i32(x: i32) -> i32 {
+    if x < 0i32 { -x } else { x }
+}
+
+priv fn finder(mut g: Grid, x0: i32, y0: i32) {
+    for dy in -4i32..=4i32 {
+        for dx in -4i32..=4i32 {
+            let xx: i32 = x0 + dx
+            let yy: i32 = y0 + dy
+            if xx >= 0i32 && xx < g.size && yy >= 0i32 && yy < g.size {
+                let dist: i32 = if abs_i32(dx) > abs_i32(dy) { abs_i32(dx) } else { abs_i32(dy) }
+                g.set_function(xx, yy, dist != 2i32 && dist != 4i32)
+            }
+        }
+    }
+}
+
+priv fn alignment(mut g: Grid, x0: i32, y0: i32) {
+    for dy in -2i32..=2i32 {
+        for dx in -2i32..=2i32 {
+            let dist: i32 = if abs_i32(dx) > abs_i32(dy) { abs_i32(dx) } else { abs_i32(dy) }
+            g.set_function(x0 + dx, y0 + dy, dist != 1i32)
+        }
+    }
+}
+
+priv fn bit_at(value: u32, i: u32) -> bool {
+    ((value >> i) & 1u32) != 0u32
+}
+
+// Format bits for M, Q and H are 0, 3 and 2 respectively.
+priv fn draw_format_bits(mut g: Grid, level: u32, mask: u32) {
+    let data: u32 = (format_bits(level) << 3u32) | (mask & 7u32)
+    let rem: u32 = data
+    for _ in 0..10 {
+        rem = (rem << 1u32) ^ ((rem >> 9u32) * 0x537u32)
+    }
+    let bits: u32 = (data << 10u32 | rem) ^ 0x5412u32
+    for i in 0..6u32 {
+        g.set_function(8i32, i.to_i32(), bit_at(bits, i))
+    }
+    g.set_function(8i32, 7i32, bit_at(bits, 6u32))
+    g.set_function(8i32, 8i32, bit_at(bits, 7u32))
+    g.set_function(7i32, 8i32, bit_at(bits, 8u32))
+    for i in 9u32..15u32 {
+        g.set_function(14i32 - i.to_i32(), 8i32, bit_at(bits, i))
+    }
+    let size: i32 = g.size
+    for i in 0..8u32 {
+        g.set_function(size - 1i32 - i.to_i32(), 8i32, bit_at(bits, i))
+    }
+    for i in 8u32..15u32 {
+        g.set_function(8i32, size - 15i32 + i.to_i32(), bit_at(bits, i))
+    }
+    g.set_function(8i32, size - 8i32, true)
+}
+
+priv fn draw_version(mut g: Grid, ver: u32) {
+    if ver < 7u32 { return }
+    let data: u32 = ver
+    let rem: u32 = data
+    for _ in 0..12 {
+        rem = (rem << 1u32) ^ ((rem >> 11u32) * 0x1F25u32)
+    }
+    let bits: u32 = data << 12u32 | rem
+    for i in 0..18u32 {
+        let dark: bool = bit_at(bits, i)
+        let a: i32 = g.size - 11i32 + (i % 3u32).to_i32()
+        let b: i32 = (i / 3u32).to_i32()
+        g.set_function(a, b, dark)
+        g.set_function(b, a, dark)
+    }
+}
+
+priv fn draw_function_patterns(mut g: Grid, ver: u32, level: u32) {
+    let size: i32 = g.size
+    for i in 0..size {
+        let dark: bool = i % 2i32 == 0i32
+        g.set_function(6i32, i, dark)
+        g.set_function(i, 6i32, dark)
+    }
+    finder(mut g, 3i32, 3i32)
+    finder(mut g, size - 4i32, 3i32)
+    finder(mut g, 3i32, size - 4i32)
+    if ver >= 2u32 {
+        let numalign: i32 = (ver / 7u32 + 2u32).to_i32()
+        let step: i32 = if ver == 32u32 {
+            26i32
+        } else {
+            (((ver * 4u32 + (numalign.to_u32()) * 2u32 + 1u32) / (numalign.to_u32() * 2u32 - 2u32)) * 2u32).to_i32()
+        }
+        let positions: [i32; 7] = [0i32; 7]
+        positions[0] = 6i32
+        let k: i32 = 1i32
+        while k < numalign {
+            positions[k.to_u64()] = size - 7i32 - (numalign - 1i32 - k) * step
+            k += 1i32
+        }
+        let i: i32 = 0i32
+        while i < numalign {
+            let j: i32 = 0i32
+            while j < numalign {
+                let skip: bool = (i == 0i32 && j == 0i32)
+                    || (i == 0i32 && j == numalign - 1i32)
+                    || (i == numalign - 1i32 && j == 0i32)
+                if !skip {
+                    alignment(mut g, positions[i.to_u64()], positions[j.to_u64()])
+                }
+                j += 1i32
+            }
+            i += 1i32
+        }
+    }
+    draw_format_bits(mut g, level, 0u32)
+    draw_version(mut g, ver)
+}
+
+priv fn draw_codewords(mut g: Grid, data: Vec<u8>) {
+    let size: i32 = g.size
+    let total_bits: u64 = data.len() * 8u64
+    let bit_index: u64 = 0u64
+    let right: i32 = size - 1i32
+    while right >= 1i32 {
+        if right == 6i32 {
+            right = 5i32
+        }
+        let vert: i32 = 0i32
+        while vert < size {
+            let j: i32 = 0i32
+            while j < 2i32 {
+                let x: i32 = right - j
+                let upward: bool = ((right + 1i32) & 2i32) == 0i32
+                let y: i32 = if upward { size - 1i32 - vert } else { vert }
+                let at: u64 = grid_index(size, x, y)
+                if g.function[at] == 0u8 && bit_index < total_bits {
+                    let byte: u8 = data[bit_index >> 3u64]
+                    let shift: u8 = 7u8 - (bit_index & 7u64).to_u8()
+                    g.modules[at] = if ((byte >> shift) & 1u8) != 0u8 { 1u8 } else { 0u8 }
+                    bit_index += 1u64
+                }
+                j += 1i32
+            }
+            vert += 1i32
+        }
+        right -= 2i32
+    }
+}
+
+priv fn mask_bit(mask: u32, x: i32, y: i32) -> bool {
+    match mask {
+        0u32 => (x + y) % 2i32 == 0i32,
+        1u32 => y % 2i32 == 0i32,
+        2u32 => x % 3i32 == 0i32,
+        3u32 => (x + y) % 3i32 == 0i32,
+        4u32 => (x / 3i32 + y / 2i32) % 2i32 == 0i32,
+        5u32 => x * y % 2i32 + x * y % 3i32 == 0i32,
+        6u32 => (x * y % 2i32 + x * y % 3i32) % 2i32 == 0i32,
+        _ => ((x + y) % 2i32 + x * y % 3i32) % 2i32 == 0i32,
+    }
+}
+
+priv fn apply_mask(mut g: Grid, mask: u32) {
+    let size: i32 = g.size
+    let y: i32 = 0i32
+    while y < size {
+        let x: i32 = 0i32
+        while x < size {
+            let at: u64 = grid_index(size, x, y)
+            if g.function[at] == 0u8 && mask_bit(mask, x, y) {
+                g.modules[at] ^= 1u8
+            }
+            x += 1i32
+        }
+        y += 1i32
+    }
+}
+
+@derive(Copy)
+struct FinderPenalty {
+    qr_size: i32,
+    run_history: [i32; 7],
+}
+
+fn FinderPenalty.add_history(mut h: FinderPenalty, run: i32) {
+    let current: i32 = run
+    if h.run_history[0] == 0i32 {
+        current += h.qr_size
+    }
+    let i: u64 = 6u64
+    while i > 0u64 {
+        i -= 1u64
+        h.run_history[i + 1u64] = h.run_history[i]
+    }
+    h.run_history[0] = current
+}
+
+fn FinderPenalty.count_patterns(h: FinderPenalty) -> i32 {
+    let rh: [i32; 7] = h.run_history
+    let n: i32 = rh[1u64]
+    let core: bool = n > 0i32 && rh[2u64] == n && rh[3u64] == n * 3i32 && rh[4u64] == n && rh[5u64] == n
+    let count: i32 = 0i32
+    if core && rh[0u64] >= n * 4i32 && rh[6u64] >= n {
+        count += 1i32
+    }
+    if core && rh[6u64] >= n * 4i32 && rh[0u64] >= n {
+        count += 1i32
+    }
+    count
+}
+
+fn FinderPenalty.terminate_and_count(mut h: FinderPenalty, dark: bool, run: i32) -> i32 {
+    let current: i32 = run
+    if dark {
+        h.add_history(current)
+        current = 0i32
+    }
+    current += h.qr_size
+    h.add_history(current)
+    h.count_patterns()
+}
+
+priv fn penalty_score(g: Grid) -> i32 {
+    let size: i32 = g.size
+    let result: i32 = 0i32
+    let y: i32 = 0i32
+    while y < size {
+        let runcolor: bool = false
+        let runx: i32 = 0i32
+        let history: FinderPenalty = FinderPenalty { qr_size: size, run_history: [0i32; 7] }
+        let x: i32 = 0i32
+        while x < size {
+            let color: bool = g.module(x, y)
+            if color == runcolor {
+                runx += 1i32
+                if runx == 5i32 {
+                    result += 3i32
+                } else if runx > 5i32 {
+                    result += 1i32
+                }
+            } else {
+                history.add_history(runx)
+                if !runcolor {
+                    result += history.count_patterns() * 40i32
+                }
+                runcolor = color
+                runx = 1i32
+            }
+            x += 1i32
+        }
+        result += history.terminate_and_count(runcolor, runx) * 40i32
+        y += 1i32
+    }
+    let x: i32 = 0i32
+    while x < size {
+        let runcolor: bool = false
+        let runy: i32 = 0i32
+        let history: FinderPenalty = FinderPenalty { qr_size: size, run_history: [0i32; 7] }
+        let yy: i32 = 0i32
+        while yy < size {
+            let color: bool = g.module(x, yy)
+            if color == runcolor {
+                runy += 1i32
+                if runy == 5i32 {
+                    result += 3i32
+                } else if runy > 5i32 {
+                    result += 1i32
+                }
+            } else {
+                history.add_history(runy)
+                if !runcolor {
+                    result += history.count_patterns() * 40i32
+                }
+                runcolor = color
+                runy = 1i32
+            }
+            yy += 1i32
+        }
+        result += history.terminate_and_count(runcolor, runy) * 40i32
+        x += 1i32
+    }
+    let by: i32 = 0i32
+    while by < size - 1i32 {
+        let bx: i32 = 0i32
+        while bx < size - 1i32 {
+            let color: bool = g.module(bx, by)
+            if color == g.module(bx + 1i32, by)
+                && color == g.module(bx, by + 1i32)
+                && color == g.module(bx + 1i32, by + 1i32)
+            {
+                result += 3i32
+            }
+            bx += 1i32
+        }
+        by += 1i32
+    }
+    let dark: i32 = 0i32
+    for i in 0..g.modules.len() {
+        if g.modules[i] != 0u8 {
+            dark += 1i32
+        }
+    }
+    let total: i32 = size * size
+    let diff: i32 = dark * 20i32 - total * 10i32
+    let absdiff: i32 = if diff < 0i32 { -diff } else { diff }
+    let k: i32 = (absdiff + total - 1i32) / total - 1i32
+    result += k * 10i32
+    result
+}
+
+priv fn encode_version(bytes: [u8], ver: u32, level: u32) -> Code {
+    let size: i32 = (ver * 4u32 + 17u32).to_i32()
+    let size_u: u64 = size.to_u64()
+    let data: Vec<u8> = build_data(bytes, ver, level)
+    let all: Vec<u8> = add_ecc_interleave(data, ver, level)
+    let g: Grid = Grid {
+        size,
+        modules: Vec.filled(size_u * size_u, 0u8),
+        function: Vec.filled(size_u * size_u, 0u8),
+    }
+    draw_function_patterns(mut g, ver, level)
+    draw_codewords(mut g, all)
+    let min_penalty: i32 = std.i32.MAX
+    let best_mask: u32 = 0u32
+    for i in 0..8u32 {
+        apply_mask(mut g, i)
+        draw_format_bits(mut g, level, i)
+        let penalty: i32 = penalty_score(g)
+        if penalty < min_penalty {
+            min_penalty = penalty
+            best_mask = i
+        }
+        apply_mask(mut g, i)
+    }
+    apply_mask(mut g, best_mask)
+    draw_format_bits(mut g, level, best_mask)
+    Code { version: ver, size: size.to_u32(), mask: best_mask, modules: g.modules }
+}

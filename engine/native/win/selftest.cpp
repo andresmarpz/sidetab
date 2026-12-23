@@ -3,10 +3,20 @@
 
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
 
 static bool check(const char *name, bool ok) {
     printf("%s: %s\n", name, ok ? "ok" : "FAIL");
     return ok;
+}
+
+static bool expect_u64(const char *name, uint64_t expected, uint64_t actual) {
+    if (expected == actual) return true;
+    printf("  %s: expected %llu, got %llu\n", name, static_cast<unsigned long long>(expected),
+           static_cast<unsigned long long>(actual));
+    return false;
 }
 
 static bool exercise_crypto(void) {
@@ -108,6 +118,745 @@ static int exercise_frames(void) {
     return 0;
 }
 
+// ---- Encoder tests -----------------------------------------------------------------------------
+
+struct TestEvent {
+    uint32_t kind = 0;
+    uint32_t source = 0;
+    uint64_t a = 0;
+    uint64_t b = 0;
+    uint64_t c = 0;
+    std::vector<uint8_t> bytes;
+};
+
+static StHandle make_test_frame(uint32_t width, uint32_t height, uint32_t seed) {
+    size_t bytes = static_cast<size_t>(width) * height * 4;
+    std::vector<uint8_t> pixels(bytes);
+    uint32_t state = seed * 2654435761u + 12345u;
+    for (size_t i = 0; i + 3 < bytes; i += 4) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        pixels[i] = static_cast<uint8_t>(state);
+        pixels[i + 1] = static_cast<uint8_t>(state >> 8);
+        pixels[i + 2] = static_cast<uint8_t>(state >> 16);
+        pixels[i + 3] = 255;
+    }
+    return st_frame_from_bgra(pixels.data(), pixels.size(), width, height, nullptr, 0);
+}
+
+static void drain_events(StHandle queue, std::vector<TestEvent> &events) {
+    StEvent raw;
+    while (st_queue_wait(queue, &raw, 0)) {
+        TestEvent event;
+        event.kind = raw.kind;
+        event.source = raw.source;
+        event.a = raw.a;
+        event.b = raw.b;
+        event.c = raw.c;
+        if (raw.handle) {
+            if (raw.kind == ST_EVENT_SAMPLE) {
+                size_t len = st_bytes_len(raw.handle);
+                event.bytes.resize(len);
+                if (len) st_bytes_read(raw.handle, event.bytes.data(), len);
+            }
+            st_bytes_free(raw.handle);
+        }
+        events.push_back(std::move(event));
+    }
+}
+
+static void split_nals(const std::vector<uint8_t> &data, std::vector<std::pair<size_t, size_t>> &nals) {
+    nals.clear();
+    std::vector<std::pair<size_t, size_t>> starts;
+    size_t i = 0;
+    while (i + 2 < data.size()) {
+        if (data[i] == 0 && data[i + 1] == 0) {
+            if (data[i + 2] == 1) {
+                starts.push_back(std::make_pair(i, i + 3));
+                i += 3;
+                continue;
+            } else if (i + 3 < data.size() && data[i + 2] == 0 && data[i + 3] == 1) {
+                starts.push_back(std::make_pair(i, i + 4));
+                i += 4;
+                continue;
+            }
+        }
+        i++;
+    }
+    for (size_t idx = 0; idx < starts.size(); idx++) {
+        size_t start = starts[idx].second;
+        size_t end = idx + 1 < starts.size() ? starts[idx + 1].first : data.size();
+        if (start < end) nals.push_back(std::make_pair(start, end));
+    }
+}
+
+static std::string nal_types_string(const std::vector<uint8_t> &data) {
+    std::vector<std::pair<size_t, size_t>> nals;
+    split_nals(data, nals);
+    std::string out;
+    char part[16];
+    for (size_t i = 0; i < nals.size(); i++) {
+        if (i) out += ",";
+        snprintf(part, sizeof(part), "%u", static_cast<unsigned>(data[nals[i].first] & 0x1f));
+        out += part;
+    }
+    return out;
+}
+
+static bool keyframe_starts_sps_pps(const std::vector<uint8_t> &data) {
+    std::vector<std::pair<size_t, size_t>> nals;
+    split_nals(data, nals);
+    if (nals.size() < 3) return false;
+    if ((data[nals[0].first] & 0x1f) != 7) return false;
+    if ((data[nals[1].first] & 0x1f) != 8) return false;
+    for (size_t i = 0; i < nals.size(); i++) {
+        if ((data[nals[i].first] & 0x1f) == 5) return true;
+    }
+    return false;
+}
+
+struct BitReader {
+    const uint8_t *data = nullptr;
+    size_t len = 0;
+    size_t bit = 0;
+};
+
+static bool read_bits(BitReader &br, int count, uint32_t &out) {
+    out = 0;
+    for (int i = 0; i < count; i++) {
+        if (br.bit >= br.len * 8) return false;
+        uint8_t byte = br.data[br.bit / 8];
+        int shift = 7 - static_cast<int>(br.bit % 8);
+        out = (out << 1) | ((byte >> shift) & 1u);
+        br.bit++;
+    }
+    return true;
+}
+
+static bool read_ue(BitReader &br, uint32_t &out) {
+    uint32_t zeros = 0;
+    for (;;) {
+        uint32_t bit = 0;
+        if (!read_bits(br, 1, bit)) return false;
+        if (bit) break;
+        zeros++;
+        if (zeros > 31) return false;
+    }
+    uint32_t suffix = 0;
+    for (uint32_t i = 0; i < zeros; i++) {
+        uint32_t bit = 0;
+        if (!read_bits(br, 1, bit)) return false;
+        suffix = (suffix << 1) | bit;
+    }
+    out = (zeros == 0) ? 0 : ((1u << zeros) - 1u) + suffix;
+    return true;
+}
+
+static bool read_se(BitReader &br, int32_t &out) {
+    uint32_t code = 0;
+    if (!read_ue(br, code)) return false;
+    if (code & 1u) {
+        out = static_cast<int32_t>((code + 1u) / 2u);
+    } else {
+        out = -static_cast<int32_t>(code / 2u);
+    }
+    return true;
+}
+
+static bool parse_sps_dimensions(const std::vector<uint8_t> &annexb, uint32_t &width, uint32_t &height,
+                                 std::string &error) {
+    std::vector<std::pair<size_t, size_t>> nals;
+    split_nals(annexb, nals);
+    const uint8_t *sps = nullptr;
+    size_t sps_len = 0;
+    for (size_t i = 0; i < nals.size(); i++) {
+        if ((annexb[nals[i].first] & 0x1f) == 7) {
+            sps = annexb.data() + nals[i].first;
+            sps_len = nals[i].second - nals[i].first;
+            break;
+        }
+    }
+    if (!sps || sps_len < 4) {
+        error = "no SPS NAL";
+        return false;
+    }
+    std::vector<uint8_t> rbsp;
+    rbsp.reserve(sps_len);
+    int zeros = 0;
+    for (size_t i = 1; i < sps_len; i++) {
+        uint8_t b = sps[i];
+        if (zeros >= 2 && b == 3) {
+            zeros = 0;
+            continue;
+        }
+        rbsp.push_back(b);
+        zeros = b == 0 ? zeros + 1 : 0;
+    }
+    BitReader br;
+    br.data = rbsp.data();
+    br.len = rbsp.size();
+    uint32_t profile_idc = 0, constraints = 0, level_idc = 0, sps_id = 0;
+    if (!read_bits(br, 8, profile_idc) || !read_bits(br, 8, constraints) || !read_bits(br, 8, level_idc) ||
+        !read_ue(br, sps_id)) {
+        error = "truncated SPS header";
+        return false;
+    }
+    bool high = profile_idc == 100 || profile_idc == 110 || profile_idc == 122 || profile_idc == 244 ||
+                profile_idc == 44 || profile_idc == 83 || profile_idc == 86 || profile_idc == 118 ||
+                profile_idc == 128 || profile_idc == 138 || profile_idc == 139 || profile_idc == 134 ||
+                profile_idc == 135;
+    uint32_t chroma_format_idc = 1;
+    if (high) {
+        if (!read_ue(br, chroma_format_idc)) {
+            error = "truncated SPS chroma";
+            return false;
+        }
+        if (chroma_format_idc == 3) {
+            uint32_t separate = 0;
+            if (!read_bits(br, 1, separate)) {
+                error = "truncated SPS separate colour plane";
+                return false;
+            }
+        }
+        uint32_t value = 0;
+        if (!read_ue(br, value) || !read_ue(br, value)) {
+            error = "truncated SPS bit depth";
+            return false;
+        }
+        uint32_t flag = 0;
+        if (!read_bits(br, 1, flag)) {
+            error = "truncated SPS bypass flag";
+            return false;
+        }
+        if (!read_bits(br, 1, flag)) {
+            error = "truncated SPS scaling flag";
+            return false;
+        }
+        if (flag) {
+            error = "SPS scaling matrix not supported";
+            return false;
+        }
+    }
+    uint32_t value = 0;
+    if (!read_ue(br, value)) {
+        error = "truncated SPS frame_num";
+        return false;
+    }
+    uint32_t poc_type = 0;
+    if (!read_ue(br, poc_type)) {
+        error = "truncated SPS poc type";
+        return false;
+    }
+    if (poc_type == 0) {
+        if (!read_ue(br, value)) {
+            error = "truncated SPS poc lsb";
+            return false;
+        }
+    } else if (poc_type == 1) {
+        uint32_t flag = 0;
+        int32_t offset = 0;
+        uint32_t cycle = 0;
+        if (!read_bits(br, 1, flag) || !read_se(br, offset) || !read_se(br, offset) || !read_ue(br, cycle)) {
+            error = "truncated SPS poc type 1";
+            return false;
+        }
+        for (uint32_t i = 0; i < cycle; i++) {
+            if (!read_se(br, offset)) {
+                error = "truncated SPS poc cycle";
+                return false;
+            }
+        }
+    }
+    if (!read_ue(br, value)) {
+        error = "truncated SPS reference frames";
+        return false;
+    }
+    if (!read_bits(br, 1, value)) {
+        error = "truncated SPS gaps flag";
+        return false;
+    }
+    uint32_t pic_width_in_mbs_minus1 = 0;
+    uint32_t pic_height_in_map_units_minus1 = 0;
+    if (!read_ue(br, pic_width_in_mbs_minus1) || !read_ue(br, pic_height_in_map_units_minus1)) {
+        error = "truncated SPS dimensions";
+        return false;
+    }
+    uint32_t frame_mbs_only_flag = 0;
+    if (!read_bits(br, 1, frame_mbs_only_flag)) {
+        error = "truncated SPS frame_mbs_only";
+        return false;
+    }
+    if (!frame_mbs_only_flag) {
+        if (!read_bits(br, 1, value)) {
+            error = "truncated SPS mb_adaptive";
+            return false;
+        }
+    }
+    uint32_t crop_left = 0, crop_right = 0, crop_top = 0, crop_bottom = 0;
+    if (!read_bits(br, 1, value)) {
+        error = "truncated SPS direct_8x8";
+        return false;
+    }
+    uint32_t crop_flag = 0;
+    if (!read_bits(br, 1, crop_flag)) {
+        error = "truncated SPS crop flag";
+        return false;
+    }
+    if (crop_flag) {
+        if (!read_ue(br, crop_left) || !read_ue(br, crop_right) || !read_ue(br, crop_top) ||
+            !read_ue(br, crop_bottom)) {
+            error = "truncated SPS crop offsets";
+            return false;
+        }
+    }
+    uint32_t sub_width = 1, sub_height = 1;
+    if (chroma_format_idc == 1) {
+        sub_width = 2;
+        sub_height = 2;
+    } else if (chroma_format_idc == 2) {
+        sub_width = 2;
+        sub_height = 1;
+    }
+    uint32_t crop_unit_x = chroma_format_idc == 0 ? 1 : sub_width;
+    uint32_t crop_unit_y = chroma_format_idc == 0 ? (2 - frame_mbs_only_flag) : sub_height * (2 - frame_mbs_only_flag);
+    width = (pic_width_in_mbs_minus1 + 1) * 16 - crop_unit_x * (crop_left + crop_right);
+    height = (2 - frame_mbs_only_flag) * (pic_height_in_map_units_minus1 + 1) * 16 -
+             crop_unit_y * (crop_top + crop_bottom);
+    return true;
+}
+
+static bool check_sample_event(const char *label, uint32_t index, const TestEvent &event, uint32_t source,
+                               uint64_t pts) {
+    if (event.kind != ST_EVENT_SAMPLE) {
+        printf("  %s event %u: expected kind %u (SAMPLE), got %u\n", label, index, (unsigned)ST_EVENT_SAMPLE,
+               (unsigned)event.kind);
+        return false;
+    }
+    bool ok = true;
+    ok = expect_u64("source", source, event.source) && ok;
+    ok = expect_u64("pts", pts, event.a) && ok;
+    return ok;
+}
+
+static bool run_simple_encoder(const char *label, const StEncoderConfig &config, uint32_t source_w,
+                               uint32_t source_h, uint32_t frame_count, uint32_t expected_w, uint32_t expected_h) {
+    StHandle queue = st_queue_new();
+    if (!queue) {
+        printf("  %s: expected queue handle, got 0\n", label);
+        return false;
+    }
+    uint64_t started = st_now_us();
+    StHandle encoder = st_encoder_new(queue, &config);
+    if (!encoder) {
+        printf("  %s: expected st_encoder_new to succeed, got 0\n", label);
+        st_queue_free(queue);
+        return false;
+    }
+    std::vector<uint64_t> pts;
+    for (uint32_t i = 0; i < frame_count; i++) {
+        StHandle frame = make_test_frame(source_w, source_h, i);
+        if (!frame) {
+            printf("  %s: frame %u creation expected non-zero, got 0\n", label, i);
+            st_encoder_free(encoder);
+            st_queue_free(queue);
+            return false;
+        }
+        uint64_t p = 1000000ull + static_cast<uint64_t>(i) * 16667ull;
+        pts.push_back(p);
+        st_encoder_submit(encoder, frame, p, i == 0 ? ST_ENCODE_KEYFRAME : 0);
+        st_frame_release(frame);
+    }
+    st_encoder_free(encoder);
+    uint64_t finished = st_now_us();
+    std::vector<TestEvent> events;
+    drain_events(queue, events);
+    double elapsed_ms = static_cast<double>(finished - started) / 1000.0;
+    printf("encoder %s %ux%u -> %ux%u, %u frames: %.1f ms (%.2f ms/frame)\n", label, source_w, source_h,
+           config.width, config.height, frame_count, elapsed_ms, elapsed_ms / frame_count);
+
+    bool ok = true;
+    if (!expect_u64("event count", frame_count, events.size())) ok = false;
+    size_t limit = events.size() < frame_count ? events.size() : frame_count;
+    for (size_t i = 0; i < limit; i++) {
+        if (!check_sample_event(label, static_cast<uint32_t>(i), events[i], config.id, pts[i])) ok = false;
+    }
+    if (events.empty()) {
+        printf("  %s: expected at least 1 event, got 0\n", label);
+        ok = false;
+    } else if (events[0].kind == ST_EVENT_SAMPLE) {
+        if (events[0].b != 1) {
+            printf("  %s first sample: expected keyframe flag 1, got %llu\n", label,
+                   static_cast<unsigned long long>(events[0].b));
+            ok = false;
+        }
+        if (!keyframe_starts_sps_pps(events[0].bytes)) {
+            printf("  %s first sample: expected SPS,PPS,IDR start, got NAL types %s\n", label,
+                   nal_types_string(events[0].bytes).c_str());
+            ok = false;
+        }
+        uint32_t width = 0, height = 0;
+        std::string parse_error;
+        if (!parse_sps_dimensions(events[0].bytes, width, height, parse_error)) {
+            printf("  %s SPS: expected %ux%u, parse failed: %s\n", label, expected_w, expected_h,
+                   parse_error.c_str());
+            ok = false;
+        } else {
+            if (width != expected_w || height != expected_h) {
+                printf("  %s SPS: expected %ux%u, got %ux%u\n", label, expected_w, expected_h, width, height);
+                ok = false;
+            }
+        }
+    }
+    st_queue_free(queue);
+    return check(label, ok);
+}
+
+static bool exercise_encoder_1280x800(void) {
+    const char *label = "encoder_1280x800_60";
+    StHandle queue = st_queue_new();
+    if (!queue) {
+        printf("  %s: expected queue handle, got 0\n", label);
+        return false;
+    }
+    StEncoderConfig config{};
+    config.id = 10;
+    config.width = 1280;
+    config.height = 800;
+    config.fps = 60;
+    config.bitrate = 200000;
+    config.high_bitrate = 200000;
+    config.max_qp = 51;
+    config.software = 1;
+    uint64_t started = st_now_us();
+    StHandle encoder = st_encoder_new(queue, &config);
+    if (!encoder) {
+        printf("  %s: expected st_encoder_new to succeed, got 0\n", label);
+        st_queue_free(queue);
+        return false;
+    }
+    const uint32_t frame_count = 60;
+    std::vector<uint64_t> pts;
+    for (uint32_t i = 0; i < frame_count; i++) {
+        if (i == 30) {
+            // 30 frames are already queued asynchronously while the caller keeps submitting.
+            st_encoder_set_bitrate(encoder, 200000, 12000000);
+        }
+        StHandle frame = make_test_frame(1280, 800, i);
+        if (!frame) {
+            printf("  %s: frame %u creation expected non-zero, got 0\n", label, i);
+            st_encoder_free(encoder);
+            st_queue_free(queue);
+            return false;
+        }
+        uint64_t p = 1000000ull + static_cast<uint64_t>(i) * 16667ull;
+        pts.push_back(p);
+        uint32_t flags = 0;
+        if (i == 0 || i == 40) flags |= ST_ENCODE_KEYFRAME;
+        if (i >= 30) flags |= ST_ENCODE_HIGH_BITRATE;
+        st_encoder_submit(encoder, frame, p, flags);
+        st_frame_release(frame);
+    }
+    st_encoder_free(encoder);
+    uint64_t finished = st_now_us();
+    std::vector<TestEvent> events;
+    drain_events(queue, events);
+    double elapsed_ms = static_cast<double>(finished - started) / 1000.0;
+    printf("encoder %s 1280x800, %u frames: %.1f ms (%.2f ms/frame)\n", label, frame_count, elapsed_ms,
+           elapsed_ms / frame_count);
+
+    bool ok = true;
+    if (!expect_u64("event count", frame_count, events.size())) ok = false;
+    size_t limit = events.size() < frame_count ? events.size() : frame_count;
+    for (size_t i = 0; i < limit; i++) {
+        if (!check_sample_event(label, static_cast<uint32_t>(i), events[i], config.id, pts[i])) ok = false;
+        if (events[i].kind == ST_EVENT_SAMPLE) {
+            bool key = events[i].b != 0;
+            if (key && !keyframe_starts_sps_pps(events[i].bytes)) {
+                printf("  %s event %zu: keyframe expected SPS,PPS,IDR start, got NAL types %s\n", label, i,
+                       nal_types_string(events[i].bytes).c_str());
+                ok = false;
+            }
+        }
+    }
+    if (events.empty() || events[0].kind != ST_EVENT_SAMPLE) {
+        printf("  %s first sample: expected SAMPLE, got %s\n", label,
+               events.empty() ? "no event" : (events[0].kind == ST_EVENT_SAMPLE_DROPPED ? "DROPPED" : "other"));
+        ok = false;
+    } else {
+        if (events[0].b != 1) {
+            printf("  %s first sample: expected keyframe flag 1, got %llu\n", label,
+                   static_cast<unsigned long long>(events[0].b));
+            ok = false;
+        }
+        if (!keyframe_starts_sps_pps(events[0].bytes)) {
+            printf("  %s first sample: expected SPS,PPS,IDR start, got NAL types %s\n", label,
+                   nal_types_string(events[0].bytes).c_str());
+            ok = false;
+        }
+        uint32_t width = 0, height = 0;
+        std::string parse_error;
+        if (!parse_sps_dimensions(events[0].bytes, width, height, parse_error)) {
+            printf("  %s SPS: expected 1280x800, parse failed: %s\n", label, parse_error.c_str());
+            ok = false;
+        } else if (width != 1280 || height != 800) {
+            printf("  %s SPS: expected 1280x800, got %ux%u\n", label, width, height);
+            ok = false;
+        }
+    }
+    if (events.size() > 40 && events[40].kind == ST_EVENT_SAMPLE) {
+        if (events[40].b != 1) {
+            printf("  %s event 40: expected forced keyframe flag 1, got %llu\n", label,
+                   static_cast<unsigned long long>(events[40].b));
+            ok = false;
+        }
+        if (!keyframe_starts_sps_pps(events[40].bytes)) {
+            printf("  %s event 40: expected SPS,PPS,IDR start, got NAL types %s\n", label,
+                   nal_types_string(events[40].bytes).c_str());
+            ok = false;
+        }
+    } else {
+        printf("  %s event 40: expected SAMPLE, got %s\n", label,
+               events.size() > 40 ? "DROPPED/other" : "missing");
+        ok = false;
+    }
+    if (events.size() >= frame_count) {
+        double low_sum = 0.0, high_sum = 0.0;
+        int low_count = 0, high_count = 0;
+        for (size_t i = 10; i <= 29 && i < events.size(); i++) {
+            low_sum += static_cast<double>(events[i].bytes.size());
+            low_count++;
+        }
+        for (size_t i = 41; i <= 59 && i < events.size(); i++) {
+            high_sum += static_cast<double>(events[i].bytes.size());
+            high_count++;
+        }
+        double low_avg = low_count ? low_sum / low_count : 0.0;
+        double high_avg = high_count ? high_sum / high_count : 0.0;
+        printf("encoder %s bitrate sizes: low avg %.0f bytes, high avg %.0f bytes\n", label, low_avg, high_avg);
+        if (!(high_avg > low_avg * 2.0) || !(high_avg > low_avg + 200.0)) {
+            printf("  %s set_bitrate effect: expected high_avg > 2 * low_avg and > low_avg + 200, "
+                   "got low_avg=%.1f high_avg=%.1f\n", label, low_avg, high_avg);
+            ok = false;
+        }
+    }
+    st_queue_free(queue);
+    return check(label, ok);
+}
+
+static bool exercise_encoder_bad_configs(void) {
+    StHandle queue = st_queue_new();
+    if (!queue) {
+        printf("  bad configs: expected queue handle, got 0\n");
+        return false;
+    }
+    StEncoderConfig base{};
+    base.id = 20;
+    base.width = 640;
+    base.height = 400;
+    base.fps = 60;
+    base.bitrate = 1000000;
+    base.high_bitrate = 4000000;
+    base.max_qp = 51;
+    base.software = 1;
+    bool ok = true;
+    struct BadCase {
+        const char *name;
+        StHandle queue;
+        StEncoderConfig config;
+        bool null_config;
+    };
+    std::vector<BadCase> cases;
+    BadCase c;
+    c.name = "null_config";
+    c.queue = queue;
+    c.null_config = true;
+    cases.push_back(c);
+    c.null_config = false;
+    c.name = "missing_queue";
+    c.queue = 0;
+    c.config = base;
+    cases.push_back(c);
+    c.queue = queue;
+    c.name = "zero_width";
+    c.config = base;
+    c.config.width = 0;
+    cases.push_back(c);
+    c.name = "zero_height";
+    c.config = base;
+    c.config.height = 0;
+    cases.push_back(c);
+    c.name = "width_1";
+    c.config = base;
+    c.config.width = 1;
+    cases.push_back(c);
+    c.name = "height_1";
+    c.config = base;
+    c.config.height = 1;
+    cases.push_back(c);
+    c.name = "odd_width";
+    c.config = base;
+    c.config.width = 639;
+    cases.push_back(c);
+    c.name = "odd_height";
+    c.config = base;
+    c.config.height = 399;
+    cases.push_back(c);
+    c.name = "huge_width";
+    c.config = base;
+    c.config.width = 2147483648u;
+    cases.push_back(c);
+    c.name = "odd_crop_width";
+    c.config = base;
+    c.config.crop.x = 0;
+    c.config.crop.y = 0;
+    c.config.crop.width = 639;
+    c.config.crop.height = 400;
+    cases.push_back(c);
+    c.name = "zero_crop_height";
+    c.config = base;
+    c.config.crop.x = 0;
+    c.config.crop.y = 0;
+    c.config.crop.width = 640;
+    c.config.crop.height = 0;
+    cases.push_back(c);
+    for (size_t i = 0; i < cases.size(); i++) {
+        StHandle handle = st_encoder_new(cases[i].queue, cases[i].null_config ? nullptr : &cases[i].config);
+        if (handle) {
+            printf("  bad config %s: expected st_encoder_new 0, got non-zero\n", cases[i].name);
+            st_encoder_free(handle);
+            ok = false;
+        }
+    }
+    st_queue_free(queue);
+    return check("encoder_bad_configs", ok);
+}
+
+static bool exercise_encoder_free_queued(void) {
+    const char *label = "encoder_free_queued";
+    StHandle queue = st_queue_new();
+    if (!queue) {
+        printf("  %s: expected queue handle, got 0\n", label);
+        return false;
+    }
+    StEncoderConfig config{};
+    config.id = 21;
+    config.width = 640;
+    config.height = 400;
+    config.fps = 60;
+    config.bitrate = 1000000;
+    config.high_bitrate = 4000000;
+    config.max_qp = 51;
+    config.software = 1;
+    StHandle encoder = st_encoder_new(queue, &config);
+    if (!encoder) {
+        printf("  %s: expected st_encoder_new to succeed, got 0\n", label);
+        st_queue_free(queue);
+        return false;
+    }
+    const uint32_t frame_count = 8;
+    std::vector<uint64_t> pts;
+    for (uint32_t i = 0; i < frame_count; i++) {
+        StHandle frame = make_test_frame(640, 400, i);
+        if (!frame) {
+            printf("  %s: frame %u creation expected non-zero, got 0\n", label, i);
+            st_encoder_free(encoder);
+            st_queue_free(queue);
+            return false;
+        }
+        uint64_t p = 2000000ull + static_cast<uint64_t>(i) * 16667ull;
+        pts.push_back(p);
+        st_encoder_submit(encoder, frame, p, i == 0 ? ST_ENCODE_KEYFRAME : 0);
+        st_frame_release(frame);
+    }
+    uint64_t started = st_now_us();
+    st_encoder_free(encoder);
+    uint64_t finished = st_now_us();
+    std::vector<TestEvent> events;
+    drain_events(queue, events);
+    double elapsed_ms = static_cast<double>(finished - started) / 1000.0;
+    printf("encoder %s %u queued frames freed: %.1f ms\n", label, frame_count, elapsed_ms);
+    bool ok = true;
+    if (!expect_u64("event count", frame_count, events.size())) ok = false;
+    for (size_t i = 0; i < events.size() && i < frame_count; i++) {
+        if (events[i].kind != ST_EVENT_SAMPLE && events[i].kind != ST_EVENT_SAMPLE_DROPPED) {
+            printf("  %s event %zu: expected SAMPLE or SAMPLE_DROPPED, got %u\n", label, i,
+                   static_cast<unsigned>(events[i].kind));
+            ok = false;
+        }
+        ok = expect_u64("source", config.id, events[i].source) && ok;
+        ok = expect_u64("pts", pts[i], events[i].a) && ok;
+    }
+    StEvent extra;
+    memset(&extra, 0, sizeof(extra));
+    int32_t waited = st_queue_wait(queue, &extra, 150000);
+    if (waited != 0) {
+        printf("  %s after free: expected no event, got wait=%d kind=%u\n", label, static_cast<int>(waited),
+               static_cast<unsigned>(extra.kind));
+        if (extra.handle) st_bytes_free(extra.handle);
+        ok = false;
+    }
+    st_queue_free(queue);
+    return check(label, ok);
+}
+
+static bool exercise_encoders(void) {
+    bool ok = true;
+    ok = exercise_encoder_bad_configs() && ok;
+    ok = exercise_encoder_1280x800() && ok;
+
+    StEncoderConfig native_640{};
+    native_640.id = 11;
+    native_640.width = 640;
+    native_640.height = 400;
+    native_640.fps = 60;
+    native_640.bitrate = 1000000;
+    native_640.high_bitrate = 4000000;
+    native_640.max_qp = 51;
+    native_640.software = 1;
+    ok = run_simple_encoder("encoder_640x400", native_640, 640, 400, 4, 640, 400) && ok;
+
+    StEncoderConfig scaled{};
+    scaled.id = 12;
+    scaled.width = 640;
+    scaled.height = 400;
+    scaled.fps = 60;
+    scaled.bitrate = 1000000;
+    scaled.high_bitrate = 4000000;
+    scaled.max_qp = 51;
+    scaled.software = 1;
+    ok = run_simple_encoder("encoder_scaled", scaled, 1280, 800, 4, 640, 400) && ok;
+
+    StEncoderConfig cropped{};
+    cropped.id = 13;
+    cropped.width = 640;
+    cropped.height = 400;
+    cropped.fps = 60;
+    cropped.crop.x = 320;
+    cropped.crop.y = 200;
+    cropped.crop.width = 640;
+    cropped.crop.height = 400;
+    cropped.bitrate = 1000000;
+    cropped.high_bitrate = 4000000;
+    cropped.max_qp = 51;
+    cropped.software = 1;
+    ok = run_simple_encoder("encoder_crop", cropped, 1280, 800, 4, 640, 400) && ok;
+
+    StEncoderConfig fallback{};
+    fallback.id = 14;
+    fallback.width = 640;
+    fallback.height = 400;
+    fallback.fps = 60;
+    fallback.bitrate = 1000000;
+    fallback.high_bitrate = 4000000;
+    fallback.max_qp = 51;
+    fallback.software = 0;
+    ok = run_simple_encoder("encoder_software0_fallback", fallback, 640, 400, 4, 640, 400) && ok;
+
+    ok = exercise_encoder_free_queued() && ok;
+    return ok;
+}
+
 int main(void) {
     bool ok = true;
     uint8_t host[256];
@@ -135,6 +884,7 @@ int main(void) {
     int frames = exercise_frames();
     if (frames) printf("frame step %d failed\n", frames);
     ok = check("frames", frames == 0) && ok;
+    ok = exercise_encoders() && ok;
     st_streaming(1);
     st_streaming(0);
     st_log((const uint8_t *)"test log line", 13);

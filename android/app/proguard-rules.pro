@@ -8,7 +8,7 @@
 # the AAPT-generated rules. Add a rule only with a comment naming the reflective or JNI
 # use that requires it.
 
-# RegionCodec.nativeDecode is the JNI entry of android/regions-rs.
+# RegionCodec.nativeDecode is the JNI entry of android/regions.
 -keepclasseswithmembernames class com.andresmarpz.sidetab.RegionCodec { native <methods>; }
 
 # Keep crash stack traces readable in release builds.

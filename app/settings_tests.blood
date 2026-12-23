@@ -1,0 +1,85 @@
+namespace panel.settings_tests
+
+test "saved settings take the engine defaults and snap to values it accepts" {
+    let empty: panel.Settings = std.json.decode<panel.Settings>("{}")?
+    assert empty.scale == 2.0f32 && empty.fps == 60u32 && empty.bitrate_mbps == 50u32
+    assert empty.prefer is panel.Prefer.Sharpness && empty.idle_refresh
+    assert empty.dynamic_resolution
+    assert empty.regions
+    assert !empty.front_buffer
+    assert !empty.high_refresh
+    assert empty.position is panel.Position.Auto
+    assert !empty.advanced
+    assert !empty.onboarded
+
+    let edited: panel.Settings = std.json.decode<panel.Settings>("{\"scale\":1.3,\"fps\":50,\"bitrate_mbps\":33,\"prefer\":\"smoothness\",\"dynamic_resolution\":false,\"regions\":false,\"front_buffer\":true,\"high_refresh\":true,\"position\":\"left\",\"advanced\":true}")?
+    assert edited.prefer is panel.Prefer.Smoothness && edited.idle_refresh
+    assert !edited.dynamic_resolution
+    assert !edited.regions
+    assert edited.front_buffer
+    assert edited.high_refresh
+    assert edited.advanced
+    let snapped: panel.Settings = edited.sanitized()
+    assert snapped.scale == 1.25f32 && snapped.fps == 60u32 && snapped.bitrate_mbps == 30u32
+    assert snapped.position is panel.Position.Left
+}
+
+test "settings from before the new options migrate to the nearest preset" {
+    let old: panel.Settings = std.json.decode<panel.Settings>("{\"scale\":1.0,\"fps\":30,\"bitrate_mbps\":40,\"position\":\"right\"}")?
+    let migrated: panel.Settings = old.sanitized()
+    assert migrated.scale == 1.0f32 && migrated.fps == 30u32
+    assert migrated.regions
+    assert !migrated.front_buffer
+    assert !migrated.high_refresh
+    assert migrated.bitrate_mbps == 50u32
+    assert migrated.prefer is panel.Prefer.Sharpness && migrated.idle_refresh
+    assert migrated.position is panel.Position.Right
+
+    let cases: [(u32, u32); 5] = [(10u32, 15u32), (20u32, 30u32), (40u32, 50u32), (12u32, 15u32), (70u32, 80u32)]
+    for (before, after) in cases {
+        let settings = panel.Settings { bitrate_mbps: before, ..panel.Settings {} }.sanitized()
+        assert settings.bitrate_mbps == after
+    }
+
+    let unknown: panel.Settings = std.json.decode<panel.Settings>("{\"prefer\":\"crisp\",\"idle_refresh\":false}")?
+    assert unknown.prefer is panel.Prefer.Sharpness && !unknown.idle_refresh
+}
+
+test "indices and protocol names follow the controls" {
+    let s = panel.Settings { scale: 1.25f32, fps: 120u32, bitrate_mbps: 80u32, prefer: panel.Prefer.Smoothness, position: panel.Position.Left, ..panel.Settings {} }
+    assert s.scale_index() == 1u64 && s.fps_index() == 2u64 && s.bitrate_index() == 3u64
+    assert s.prefer_index() == 1u64 && s.position_index() == 1u64
+    let def = panel.Settings {}
+    assert def.scale_index() == 3u64 && def.fps_index() == 1u64 && def.bitrate_index() == 2u64
+    assert def.prefer_index() == 0u64 && def.position_index() == 0u64
+    assert panel.Prefer.Sharpness.protocol() == "sharpness"
+    assert panel.Prefer.Smoothness.protocol() == "smoothness"
+    assert panel.Position.Auto.protocol() == "auto"
+    assert panel.Position.Left.protocol() == "left"
+    assert panel.Position.Right.protocol() == "right"
+}
+
+test "the JSON text matches serde_json pretty output and replaces the file atomically" {
+    let expected: str = "{\n  \"scale\": 2.0,\n  \"fps\": 60,\n  \"bitrate_mbps\": 50,\n  \"prefer\": \"sharpness\",\n  \"idle_refresh\": true,\n  \"dynamic_resolution\": true,\n  \"regions\": true,\n  \"front_buffer\": false,\n  \"high_refresh\": false,\n  \"position\": \"auto\",\n  \"advanced\": false,\n  \"onboarded\": false\n}"
+    assert std.json.encode_pretty<panel.Settings>(panel.Settings {}) == expected
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("panel-settings")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let path: str = panel.join_host(dir, "settings.json")
+        std.sys.Fs.write(path.clone(), std.bytes.of_str("old\n"))?
+        let settings = panel.Settings { scale: 1.25f32, ..panel.Settings {} }
+        let saved: std.Result<(), std.sys.IoError> = panel.Settings.save_in(dir, settings)
+        assert saved is std.Result.Ok(())
+        let stored: str = std.sys.Fs.read_text(path.clone())?
+        assert stored == "{\n  \"scale\": 1.25,\n  \"fps\": 60,\n  \"bitrate_mbps\": 50,\n  \"prefer\": \"sharpness\",\n  \"idle_refresh\": true,\n  \"dynamic_resolution\": true,\n  \"regions\": true,\n  \"front_buffer\": false,\n  \"high_refresh\": false,\n  \"position\": \"auto\",\n  \"advanced\": false,\n  \"onboarded\": false\n}\n"
+        let entries = std.sys.Fs.list(dir)?
+        for entry in entries {
+            assert !entry.name.starts_with("settings.json.tmp")
+        }
+        // A saved file decodes back to the same settings.
+        let decoded: panel.Settings = std.json.decode<panel.Settings>(stored)?
+        assert decoded == settings
+    }
+}

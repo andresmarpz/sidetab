@@ -44,8 +44,7 @@ pub struct DecodeScratch {
     priv taken: Vec<u64>
     priv rgb: Vec<u8>
     priv snapshot: Vec<u8>
-    priv chunk_buf: buf<u8>
-    priv zstd: sidetab.region_zstd.DecompressScratch
+    priv zstd: std.compress.zstd.DecompressScratch
 }
 
 pub fn DecodeScratch.new() -> DecodeScratch {
@@ -54,8 +53,7 @@ pub fn DecodeScratch.new() -> DecodeScratch {
         taken: Vec.new<u64>()
         rgb: Vec.new<u8>()
         snapshot: Vec.new<u8>()
-        chunk_buf: std.buf.new<u8>()
-        zstd: sidetab.region_zstd.DecompressScratch.new()
+        zstd: std.compress.zstd.DecompressScratch.new()
     }
 }
 
@@ -272,12 +270,12 @@ pub fn decompress_chunks(
     codec: sidetab.region_codec.Codec, data: [u8], chunks: [sidetab.region_codec.Chunk],
     mut rgb: Vec<u8>, mut scratch: DecodeScratch
 ) fails { sidetab.region_codec.Error } {
-    decompress_chunks_zstd(codec, data, chunks, mut rgb, mut scratch.zstd, mut scratch.chunk_buf)?
+    decompress_chunks_impl(codec, data, chunks, mut rgb, mut scratch.zstd)?
 }
 
-priv fn decompress_chunks_zstd(
+priv fn decompress_chunks_impl(
     codec: sidetab.region_codec.Codec, data: [u8], chunks: [sidetab.region_codec.Chunk],
-    mut rgb: Vec<u8>, mut zstd: sidetab.region_zstd.DecompressScratch, mut chunk_buf: buf<u8>
+    mut rgb: Vec<u8>, mut zstd: std.compress.zstd.DecompressScratch
 ) fails { sidetab.region_codec.Error } {
     if chunks.len == 0 { fail sidetab.region_codec.Error.BadChunk(0) }
     let comp_total: u64 = 0
@@ -310,12 +308,14 @@ priv fn decompress_chunks_zstd(
                 rgb.push_bytes(src)
             }
             sidetab.region_codec.Codec.Zstd => {
-                sidetab.region_zstd.ensure_buf(mut chunk_buf, raw_len)
-                let n: u64 = sidetab.region_zstd.decompress_buf(
-                    src, raw_len, mut zstd, mut chunk_buf
+                let base: u64 = rgb.len()
+                let n: u64 = std.compress.zstd.decompress_with_scratch_into(
+                    src, raw_len, mut zstd, mut rgb
                 ) ?? 0
-                if n != raw_len { fail sidetab.region_codec.Error.Length(n) }
-                rgb.push_bytes(chunk_buf.slice_u8(0, n))
+                if n != raw_len {
+                    rgb.truncate(base)
+                    fail sidetab.region_codec.Error.Length(n)
+                }
             }
             sidetab.region_codec.Codec.Lz4 => {
                 let base: u64 = rgb.len()
@@ -415,8 +415,8 @@ priv fn apply_decoded(
         if s.header.raw_bytes != 0 { fail sidetab.region_codec.Error.BadChunk(0) }
         s.rgb.clear()
     } else {
-        decompress_chunks_zstd(
-            s.header.codec, comp, s.header.chunks.view_of(), mut s.rgb, mut s.zstd, mut s.chunk_buf
+        decompress_chunks_impl(
+            s.header.codec, comp, s.header.chunks.view_of(), mut s.rgb, mut s.zstd
         )?
     }
     if s.rgb.len() != s.header.raw_bytes { fail sidetab.region_codec.Error.Length(s.rgb.len()) }

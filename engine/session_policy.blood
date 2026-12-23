@@ -508,58 +508,6 @@ pub fn submit_scaled(
     true
 }
 
-pub struct ScaledSendReport {
-    pub token: u64
-    pub pts: u64
-    pub sc_pts_us: u64
-    pub cap_us: u64
-    pub enc_start_us: u64
-    pub enc_done_us: u64
-    pub bytes: i64
-    pub dirty_bytes: i64
-    pub key: bool
-    pub rung: i64
-    pub scale_us: u64
-    pub bl_frames: i64
-    pub bl_bytes: i64
-}
-
-priv fn begin_scaled_send_report(
-    mut s: Session,
-    pts: u64,
-    sc_pts_us: u64,
-    cap_us: u64,
-    enc_start_us: u64,
-    enc_done_us: u64,
-    bytes: i64,
-    dirty_bytes: i64,
-    key: bool,
-    rung: i64,
-    scale_us: u64,
-) -> u64 {
-    if !telemetry_active(s) { return 0u64 }
-    let bl = ClientLink.backlog(s.client)
-    let token = s.video.next_scaled_send_token
-    s.video.next_scaled_send_token = token.wrapping_add(1u64)
-    s.video.scaled_send_reports.push(ScaledSendReport {
-        token
-        pts
-        sc_pts_us
-        cap_us
-        enc_start_us
-        enc_done_us
-        bytes
-        dirty_bytes
-        key
-        rung
-        scale_us
-        bl_frames: bl.frames
-        bl_bytes: bl.bytes
-    })
-    token
-}
-
-/// Emits the pending `sent` line for a scaled frame's send token, if it is ours.
 pub fn complete_scaled_send_report(
     mut s: Session,
     token: u64,
@@ -567,23 +515,7 @@ pub fn complete_scaled_send_report(
     start_us: i64,
     done_us: i64,
 ) {
-    if token == 0u64 { return }
-    let index: i64 = -1i64
-    let i: u64 = 0u64
-    while i < s.video.scaled_send_reports.len() {
-        if s.video.scaled_send_reports[i].token == token {
-            index = i.to_i64()
-            break
-        }
-        i += 1u64
-    }
-    if index < 0i64 { return }
-    let report = match std.Vec.try_remove(mut s.video.scaled_send_reports, index.to_u64()) {
-        .Some(value) => value,
-        .None => return,
-    }
-    let line: str = "{\"t\":\"sent\",\"pts\":${report.pts},\"scPtsUs\":${report.sc_pts_us},\"capUs\":${report.cap_us},\"encStartUs\":${report.enc_start_us},\"cutDoneUs\":${report.enc_start_us},\"encDoneUs\":${report.enc_done_us},\"sendStartUs\":${start_us},\"sendDoneUs\":${done_us},\"bytes\":${report.bytes},\"wireBytes\":${bytes},\"dirtyBytes\":${report.dirty_bytes},\"mask\":1,\"key\":${report.key},\"blFrames\":${report.bl_frames},\"blBytes\":${report.bl_bytes},\"rep\":\"s${report.rung}\",\"scaleUs\":${report.scale_us}}"
-    emit_telemetry_line(s, line)
+    complete_send_report(mut s, token, bytes, start_us, done_us)
 }
 
 pub fn flush_scaled(mut s: Session, move set: PendingSet, rung: i64) needs { Os } {
@@ -665,9 +597,10 @@ pub fn flush_scaled(mut s: Session, move set: PendingSet, rung: i64) needs { Os 
         let line: str = "{\"t\":\"keyframe\",\"tsUs\":${enc_done_us},\"pts\":${set.pts_micros},\"reason\":\"${reason}\",\"bytes\":${frame_bytes}}"
         emit_telemetry_line(s, line)
     }
-    let token = begin_scaled_send_report(
-        mut s, set.pts_micros, set.sc_pts_us, set.cap_us, set.enc_start_us,
-        enc_done_us, frame_bytes.to_i64(), dirty_bytes.to_i64(), key, rung, set.scale_us
+    let token = begin_send_report(
+        mut s, SEND_REPORT_SCALED, set.pts_micros, set.sc_pts_us, set.cap_us,
+        set.enc_start_us, set.enc_start_us, enc_done_us, frame_bytes.to_i64(),
+        dirty_bytes.to_i64(), 1u8, key, false, rung, set.scale_us
     )
     let messages: Vec<OutMessage> = Vec.with_capacity<OutMessage>(if dirty_payload is .Some(_) { 2u64 } else { 1u64 })
     match move dirty_payload {
@@ -828,12 +761,12 @@ pub fn policy_area(
     (p, a)
 }
 
-fn round4(value: f64) -> f64 {
+fn policy_round4(value: f64) -> f64 {
     (value * 10_000.0).round() / 10_000.0
 }
 
 fn push_round4(mut out: str, value: f64) {
-    out.push_f64_shortest(round4(value))
+    out.push_f64_shortest(policy_round4(value))
 }
 
 fn reason_name(code: u32) -> str {

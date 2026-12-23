@@ -1,0 +1,538 @@
+namespace engine;
+
+priv const UNTILED_HELLO: str = "{\"protocol\":3,\"device\":\"test\",\"widthPx\":320,\"heightPx\":240,\"maxFps\":60}"
+
+priv const TILED_HELLO: str = "{\"protocol\":3,\"device\":\"test\",\"widthPx\":320,\"heightPx\":240,\"maxFps\":60,\"modes\":[{\"widthPx\":320,\"heightPx\":240,\"maxFps\":60,\"tilesX\":2,\"tilesY\":1}]}"
+
+priv const STILLS_HELLO: str = "{\"protocol\":3,\"device\":\"test\",\"widthPx\":320,\"heightPx\":240,\"maxFps\":60,\"stills\":[\"png\"]}"
+
+priv fn native_parse_hello(text: str) -> Option<sidetab.hello.Hello> {
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    sidetab.hello.Hello.parse(raw.view_of())
+}
+
+priv fn native_test_session(
+    move hello: sidetab.hello.Hello,
+    settings: sidetab.settings.Settings,
+    move sender: Sender<EngineMail>,
+) -> Session {
+    let config = SessionConfig {
+        id: 1u64
+        hello
+        settings
+        host_name: "test"
+        serial: 1u32
+        region_copy_allowed: false
+        link_budget_enabled: false
+        software_encoder: true
+        fake_source: false
+        telemetry: .None
+    }
+    Session.new(move config, ClientLink { id_: 1u64 }, move sender)
+}
+
+priv fn make_test_encoder(
+    queue: u64,
+    id: u32,
+    width: u32,
+    height: u32,
+    crop: PixelRect,
+) -> u64 needs { Os } {
+    let config = EncoderConfig {
+        id
+        width
+        height
+        fps: 60u32
+        crop
+        bitrate: 2_000_000u32
+        high_bitrate: 0u32
+        max_qp: 0u32
+        software: 1u32
+    }
+    Os.encoder_new(queue, config)
+}
+
+priv fn make_test_frame(width: u32, height: u32, value: u8) -> u64 needs { Os } {
+    let pixels: Vec<u8> = Vec.filled<u8>(width.to_u64() * height.to_u64() * 4u64, value)
+    let dirty: Vec<Rect> = Vec.new<Rect>()
+    Os.frame_from_bgra(pixels.view_of(), width, height, dirty.view_of())
+}
+
+priv fn wait_encoder_event(queue: u64) -> Event needs { Os } {
+    let deadline = Os.now_us() + 8_000_000u64
+    loop {
+        let now = Os.now_us()
+        if now >= deadline {
+            return Event { kind: 0u32, source: 0u32, handle: 0u64, a: 0u64, b: 0u64, c: 0u64 }
+        }
+        let event = Event { kind: 0u32, source: 0u32, handle: 0u64, a: 0u64, b: 0u64, c: 0u64 }
+        if Os.queue_wait(queue, mut event, (deadline - now).to_i64()) == 0 {
+            return Event { kind: 0u32, source: 0u32, handle: 0u64, a: 0u64, b: 0u64, c: 0u64 }
+        }
+        if event.kind == EVENT_SAMPLE || event.kind == EVENT_SAMPLE_DROPPED {
+            return event
+        }
+    }
+}
+
+priv fn frame_alive(frame: u64, width: u32, height: u32) -> bool needs { Os } {
+    let info = FrameInfo { width: 0u32, height: 0u32, format: 0u32, dirty_count: 0u32 }
+    if Os.frame_info(frame, mut info) == 0i32 {
+        return false
+    }
+    info.width == width && info.height == height
+}
+
+priv fn dummy_pending(now: f64) -> PendingSet {
+    PendingSet {
+        kind: PendingKind.Tiles
+        pts_micros: 999_999u64
+        mask: 1u8
+        keyframe: true
+        prime: false
+        started: now
+        sc_pts_us: 0u64
+        cap_us: 0u64
+        enc_start_us: 0u64
+        cut_done_us: 0u64
+        key_reason: .None
+        dirty_blocks: .None
+        cls: 3i64
+        scale_us: 0u64
+        tiles: []
+        region_info: .None
+    }
+}
+
+test "pure session decisions" {
+    assert advance_pts(0u64, 100u64) == 100u64
+    assert advance_pts(100u64, 100u64) == 101u64
+    assert advance_pts(100u64, 90u64) == 101u64
+    assert clean_sample_rule(0i64, 249_999i64, false)
+    assert !clean_sample_rule(0i64, 250_000i64, false)
+    assert !clean_sample_rule(1_000_000i64, 1_000_001i64, true)
+    assert clean_sample_rule(1_000_000i64, 1_100_000i64, false)
+    assert unacked_limit(PendingKind.Tiles) == 4u64
+    assert unacked_limit(PendingKind.Native) == 3u64
+    assert unacked_limit(PendingKind.Region) == 3u64
+    assert unacked_limit(PendingKind.Scaled { rung: 0i64 }) == 3u64
+    let fresh: [f64; 2] = [1.0f64, 2.0f64]
+    assert oldest_stale_tile(fresh, 6.0f64, 10.0f64) is .None
+    let stale: [f64; 2] = [1.0f64, 5.0f64]
+    assert oldest_stale_tile(stale, 0.0f64, 12.0f64) == .Some(0i64)
+    assert oldest_stale_tile(stale, 9.0f64, 12.0f64) is .None
+}
+
+test "untiled frame is pending, sent, acknowledged and dropped" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let .Some(hello) = native_parse_hello(UNTILED_HELLO) else { assert false; return }
+        let mailbox: Mailbox<EngineMail> = Mailbox.new()
+        let s = native_test_session(move hello, sidetab.settings.Settings.default(), mailbox.sender())
+        let queue: u64 = Os.queue_new()
+        let encoder = make_test_encoder(queue, 1u32, 320u32, 240u32, PixelRect { x: 0u32, y: 0u32, width: 0u32, height: 0u32 })
+        assert encoder != 0u64
+        s.video.encoder = encoder
+        s.video.encoder_slots.push(EncoderSlot { id: 1u32, kind: EncoderKind.Native, rung: 0i64, index: 0i64 })
+
+        let frame = make_test_frame(320u32, 240u32, 0x20u8)
+        assert frame != 0u64
+        handle_frame(mut s, frame, 1_000u64, 1_000u64, 500u64, [], true, 3i64)
+        assert s.video.last_buffer == frame
+        Os.frame_release(frame)
+        Os.encoder_free(encoder)
+        s.video.encoder = 0u64
+        assert s.video.pending_sets.len() == 1u64
+        assert s.video.pending_sets[0].kind == PendingKind.Native
+        assert s.video.untiled_in_flight == 1i64
+        assert s.video.frames_sent == 0i64
+        assert s.deadlines.idle_us != 0i64
+        assert s.deadlines.idle_token == s.video.frame_sequence
+
+        let first = wait_encoder_event(queue)
+        assert first.kind == EVENT_SAMPLE
+        assert first.source == 1u32
+        assert first.a == 1_000u64
+        assert first.b == 1u64
+        let first_data = take_bytes_handle(first.handle)
+        let frame_bytes = first_data.len().to_i64()
+        assert frame_bytes > 0i64
+        send_frame(mut s, move first_data, true, first.a)
+        assert s.video.pending_sets.len() == 0u64
+        assert s.video.untiled_in_flight == 0i64
+        assert s.video.unacked_sets.len() == 1u64
+        assert s.video.unacked_sets[0].pts == 1_000u64
+        assert s.video.unacked_sets[0].kind == PendingKind.Native
+        assert s.video.unacked_sets[0].unit == 1i64
+        assert s.video.unacked_sets[0].bytes == frame_bytes
+        assert !s.video.unacked_sets[0].clean
+        assert s.video.frames_sent == 1i64
+        assert s.video.bytes_sent == frame_bytes
+        assert s.stills.has_sent_video_frame
+
+        record_ack(mut s, 1_000u64, .None)
+        assert s.video.acks_seen
+        assert s.video.unacked_sets.len() == 0u64
+
+        let frame2 = make_test_frame(320u32, 240u32, 0x60u8)
+        let encoder2 = make_test_encoder(queue, 1u32, 320u32, 240u32, PixelRect { x: 0u32, y: 0u32, width: 0u32, height: 0u32 })
+        assert encoder2 != 0u64
+        s.video.encoder = encoder2
+        handle_frame(mut s, frame2, 2_000u64, 2_000u64, 600u64, [], true, 3i64)
+        assert s.video.pending_sets.len() == 1u64
+        Os.frame_release(frame2)
+        Os.encoder_free(encoder2)
+        s.video.encoder = 0u64
+        let second = wait_encoder_event(queue)
+        assert second.kind == EVENT_SAMPLE
+        assert second.a == 2_000u64
+        let second_data = take_bytes_handle(second.handle)
+        assert second_data.len() > 0u64
+        handle_untiled_drop(mut s, second.a)
+        assert s.video.pending_sets.len() == 0u64
+        assert s.video.frames_sent == 1i64
+        assert s.video.native_needs_key
+        assert s.video.native_key_reason == "drop"
+        assert s.video.deferred_frame_pending
+        assert s.deadlines.retry_us != 0i64
+        cancel_congestion_retry(mut s)
+        assert s.deadlines.retry_us == 0i64
+
+        close_session(move s)
+        Os.queue_free(queue)
+        mailbox.close()
+    }
+}
+
+test "tiled set waits for tiles, flushes, acknowledges and drops" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let .Some(hello) = native_parse_hello(TILED_HELLO) else { assert false; return }
+        let mailbox: Mailbox<EngineMail> = Mailbox.new()
+        let s = native_test_session(move hello, sidetab.settings.Settings.default(), mailbox.sender())
+        let queue: u64 = Os.queue_new()
+        let enc0 = make_test_encoder(queue, 2u32, 160u32, 240u32, PixelRect { x: 0u32, y: 0u32, width: 160u32, height: 240u32 })
+        let enc1 = make_test_encoder(queue, 3u32, 160u32, 240u32, PixelRect { x: 160u32, y: 0u32, width: 160u32, height: 240u32 })
+        assert enc0 != 0u64 && enc1 != 0u64
+        s.video.tile_encoders.push(enc0)
+        s.video.tile_encoders.push(enc1)
+        s.video.encoder_slots.push(EncoderSlot { id: 2u32, kind: EncoderKind.Tiles, rung: 0i64, index: 0i64 })
+        s.video.encoder_slots.push(EncoderSlot { id: 3u32, kind: EncoderKind.Tiles, rung: 0i64, index: 1i64 })
+        let .Some(grid) = sidetab.tiles.TileGrid.new(320u32, 240u32, 2u32, 1u32) else { assert false; return }
+        s.tiles.grid = .Some(grid)
+
+        let frame = make_test_frame(320u32, 240u32, 0x30u8)
+        handle_tiled_frame(mut s, frame, 1_000u64, 1_000u64, 500u64, [], true, 3i64)
+        Os.frame_release(frame)
+        Os.encoder_free(enc0)
+        Os.encoder_free(enc1)
+        s.video.tile_encoders = Vec.new<u64>()
+        assert s.video.pending_sets.len() == 1u64
+        assert s.video.pending_sets[0].kind == PendingKind.Tiles
+        assert s.video.pending_sets[0].mask == 3u8
+        assert s.video.pending_sets[0].keyframe
+        assert s.video.frames_sent == 0i64
+
+        let a = wait_encoder_event(queue)
+        assert a.kind == EVENT_SAMPLE
+        assert a.a == 1_000u64
+        let a_data = take_bytes_handle(a.handle)
+        assert a_data.len() > 0u64
+        let tile_a: i64 = if a.source == 2u32 { 0i64 } else { 1i64 }
+        handle_tile_output(mut s, tile_a, move a_data, a.b != 0u64, a.a)
+        assert s.video.pending_sets.len() == 1u64
+        assert s.video.frames_sent == 0i64
+
+        let b = wait_encoder_event(queue)
+        assert b.kind == EVENT_SAMPLE
+        assert b.a == 1_000u64
+        let b_data = take_bytes_handle(b.handle)
+        assert b_data.len() > 0u64
+        let tile_b: i64 = if b.source == 2u32 { 0i64 } else { 1i64 }
+        handle_tile_output(mut s, tile_b, move b_data, b.b != 0u64, b.a)
+
+        assert s.video.pending_sets.len() == 0u64
+        assert s.video.unacked_sets.len() == 1u64
+        assert s.video.unacked_sets[0].kind == PendingKind.Tiles
+        assert s.video.unacked_sets[0].unit == 2i64
+        assert s.video.frames_sent == 1i64
+        assert s.video.bytes_sent > 0i64
+        assert s.video.last_native_buffer == frame
+        assert s.stills.has_sent_video_frame
+
+        record_ack(mut s, 1_000u64, .None)
+        assert s.video.unacked_sets.len() == 0u64
+
+        let frame2 = make_test_frame(320u32, 240u32, 0x70u8)
+        let enc0b = make_test_encoder(queue, 2u32, 160u32, 240u32, PixelRect { x: 0u32, y: 0u32, width: 160u32, height: 240u32 })
+        let enc1b = make_test_encoder(queue, 3u32, 160u32, 240u32, PixelRect { x: 160u32, y: 0u32, width: 160u32, height: 240u32 })
+        assert enc0b != 0u64 && enc1b != 0u64
+        s.video.tile_encoders.push(enc0b)
+        s.video.tile_encoders.push(enc1b)
+        handle_tiled_frame(mut s, frame2, 2_000u64, 2_000u64, 600u64, [], true, 3i64)
+        Os.frame_release(frame2)
+        assert s.video.pending_sets.len() == 1u64
+        assert s.video.last_buffer == frame2
+        handle_tile_drop(mut s, 0i64, 2_000u64)
+        Os.encoder_free(enc0b)
+        Os.encoder_free(enc1b)
+        s.video.tile_encoders = Vec.new<u64>()
+        assert s.video.pending_sets.len() == 0u64
+        assert s.video.frames_sent == 1i64
+        assert s.video.native_needs_key
+        assert s.video.native_key_reason == "drop"
+        assert s.video.last_native_buffer == 0u64
+        assert s.video.deferred_frame_pending
+        assert s.deadlines.retry_us != 0i64
+
+        let late_a = wait_encoder_event(queue)
+        if late_a.kind == EVENT_SAMPLE {
+            let late_data = take_bytes_handle(late_a.handle)
+            handle_tile_output(mut s, 0i64, move late_data, late_a.b != 0u64, late_a.a)
+        }
+        let late_b = wait_encoder_event(queue)
+        if late_b.kind == EVENT_SAMPLE {
+            let late_data = take_bytes_handle(late_b.handle)
+            handle_tile_output(mut s, 1i64, move late_data, late_b.b != 0u64, late_b.a)
+        }
+        assert s.video.pending_sets.len() == 0u64
+        assert s.video.frames_sent == 1i64
+
+        close_session(move s)
+        Os.queue_free(queue)
+        mailbox.close()
+    }
+}
+
+test "dirty blocks track and transfer without copies" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let .Some(hello) = native_parse_hello(STILLS_HELLO) else { assert false; return }
+        let mailbox: Mailbox<EngineMail> = Mailbox.new()
+        let s = native_test_session(move hello, sidetab.settings.Settings.default(), mailbox.sender())
+        let tracker = sidetab.stills.StillTracker.new(320u32, 240u32, true, 0.0f64)
+        let empty = sidetab.stills.StillTracker.empty_mask(tracker)
+        s.stills.pending_dirty_blocks = .Some(move empty)
+        s.stills.tracker = .Some(move tracker)
+        let rect = sidetab.block_mask.DirtyRect.new(0i32, 0i32, 64i32, 64i32)
+        record_dirty_blocks(mut s, [rect], false, 1.0f64)
+        let took = take_pending_dirty_blocks(mut s)
+        match took {
+            .Some(mask) => {
+                assert !mask.is_empty()
+                assert mask.count() == 1u64
+                assert mask.contains(0u64)
+            }
+            .None => assert false,
+        }
+        match s.stills.pending_dirty_blocks {
+            .Some(mask) => assert mask.is_empty(),
+            .None => assert false,
+        }
+        assert take_pending_dirty_blocks(mut s) is .None
+
+        let none_dirty: [sidetab.block_mask.DirtyRect] = []
+        record_dirty_blocks(mut s, none_dirty, true, 2.0f64)
+        match take_pending_dirty_blocks(mut s) {
+            .Some(mask) => {
+                assert mask.count() == 20u64
+                assert mask.contains(0u64)
+                assert mask.contains(19u64)
+            }
+            .None => assert false,
+        }
+
+        assert !clean_sample(mut s, Rep.Native, false, 1_000_000i64)
+        assert clean_sample(mut s, Rep.Native, false, 1_100_000i64)
+        assert !clean_sample(mut s, Rep.Native, true, 1_150_000i64)
+        assert !clean_sample(mut s, Rep.Scaled, false, 1_200_000i64)
+        assert clean_sample(mut s, Rep.Scaled, false, 1_400_000i64)
+
+        close_session(move s)
+        mailbox.close()
+    }
+}
+
+test "stopped and missing encoder release their frame without storing it" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let .Some(hello) = native_parse_hello(UNTILED_HELLO) else { assert false; return }
+        let mailbox: Mailbox<EngineMail> = Mailbox.new()
+        let s = native_test_session(move hello, sidetab.settings.Settings.default(), mailbox.sender())
+        let frame = make_test_frame(320u32, 240u32, 0x40u8)
+        handle_frame(mut s, frame, 1_000u64, 1_000u64, 500u64, [], true, 3i64)
+        Os.frame_release(frame)
+        assert s.video.last_buffer == 0u64
+        assert s.video.pending_sets.len() == 0u64
+        let frame2 = make_test_frame(320u32, 240u32, 0x50u8)
+        s.stopped = true
+        handle_frame(mut s, frame2, 2_000u64, 2_000u64, 600u64, [], true, 3i64)
+        Os.frame_release(frame2)
+        assert s.video.last_buffer == 0u64
+        close_session(move s)
+        mailbox.close()
+    }
+}
+
+test "borrowed frames survive early returns through a second handle" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let .Some(h1) = native_parse_hello(UNTILED_HELLO) else { assert false; return }
+        let mb1: Mailbox<EngineMail> = Mailbox.new()
+        let s1 = native_test_session(move h1, sidetab.settings.Settings.default(), mb1.sender())
+        let f1 = make_test_frame(320u32, 240u32, 0x11u8)
+        assert f1 != 0u64
+        Os.frame_retain(f1)
+        s1.stopped = true
+        handle_frame(mut s1, f1, 1_000u64, 1_000u64, 500u64, [], true, 3i64)
+        Os.frame_release(f1)
+        assert s1.video.last_buffer == 0u64
+        assert frame_alive(f1, 320u32, 240u32)
+        close_session(move s1)
+        assert frame_alive(f1, 320u32, 240u32)
+        Os.frame_release(f1)
+        mb1.close()
+
+        let .Some(h2) = native_parse_hello(UNTILED_HELLO) else { assert false; return }
+        let mb2: Mailbox<EngineMail> = Mailbox.new()
+        let s2 = native_test_session(move h2, sidetab.settings.Settings.default(), mb2.sender())
+        let f2 = make_test_frame(320u32, 240u32, 0x22u8)
+        Os.frame_retain(f2)
+        handle_frame(mut s2, f2, 1_000u64, 1_000u64, 500u64, [], true, 3i64)
+        Os.frame_release(f2)
+        assert s2.video.last_buffer == 0u64
+        assert frame_alive(f2, 320u32, 240u32)
+        close_session(move s2)
+        assert frame_alive(f2, 320u32, 240u32)
+        Os.frame_release(f2)
+        mb2.close()
+
+        let .Some(h3) = native_parse_hello(TILED_HELLO) else { assert false; return }
+        let mb3: Mailbox<EngineMail> = Mailbox.new()
+        let s3 = native_test_session(move h3, sidetab.settings.Settings.default(), mb3.sender())
+        let f3 = make_test_frame(320u32, 240u32, 0x33u8)
+        Os.frame_retain(f3)
+        s3.stopped = true
+        handle_tiled_frame(mut s3, f3, 1_000u64, 1_000u64, 500u64, [], true, 3i64)
+        Os.frame_release(f3)
+        assert s3.video.last_buffer == 0u64
+        assert frame_alive(f3, 320u32, 240u32)
+        close_session(move s3)
+        assert frame_alive(f3, 320u32, 240u32)
+        Os.frame_release(f3)
+        mb3.close()
+
+        let .Some(h4) = native_parse_hello(TILED_HELLO) else { assert false; return }
+        let mb4: Mailbox<EngineMail> = Mailbox.new()
+        let s4 = native_test_session(move h4, sidetab.settings.Settings.default(), mb4.sender())
+        let f4 = make_test_frame(320u32, 240u32, 0x44u8)
+        Os.frame_retain(f4)
+        handle_tiled_frame(mut s4, f4, 1_000u64, 1_000u64, 500u64, [], true, 3i64)
+        Os.frame_release(f4)
+        assert s4.video.last_buffer == 0u64
+        assert frame_alive(f4, 320u32, 240u32)
+        close_session(move s4)
+        assert frame_alive(f4, 320u32, 240u32)
+        Os.frame_release(f4)
+        mb4.close()
+    }
+}
+
+test "stored frames are retained and released exactly once" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let .Some(h1) = native_parse_hello(UNTILED_HELLO) else { assert false; return }
+        let mb1: Mailbox<EngineMail> = Mailbox.new()
+        let s1 = native_test_session(move h1, sidetab.settings.Settings.default(), mb1.sender())
+        let q1 = Os.queue_new()
+        let e1 = make_test_encoder(q1, 1u32, 320u32, 240u32, PixelRect { x: 0u32, y: 0u32, width: 0u32, height: 0u32 })
+        assert e1 != 0u64
+        s1.video.encoder = e1
+        let f1 = make_test_frame(320u32, 240u32, 0x55u8)
+        Os.frame_retain(f1)
+        handle_frame(mut s1, f1, 1_000u64, 1_000u64, 500u64, [], true, 3i64)
+        assert s1.video.last_buffer == f1
+        Os.frame_release(f1)
+        assert frame_alive(f1, 320u32, 240u32)
+        close_session(move s1)
+        Os.queue_free(q1)
+        assert frame_alive(f1, 320u32, 240u32)
+        Os.frame_release(f1)
+        mb1.close()
+
+        let .Some(h2) = native_parse_hello(UNTILED_HELLO) else { assert false; return }
+        let mb2: Mailbox<EngineMail> = Mailbox.new()
+        let s2 = native_test_session(move h2, sidetab.settings.Settings.default(), mb2.sender())
+        s2.video.encoder = 1u64
+        s2.video.untiled_in_flight = 2i64
+        let f2 = make_test_frame(320u32, 240u32, 0x66u8)
+        Os.frame_retain(f2)
+        handle_frame(mut s2, f2, 1_000u64, 1_000u64, 500u64, [], true, 3i64)
+        assert s2.video.last_buffer == f2
+        s2.video.encoder = 0u64
+        Os.frame_release(f2)
+        assert frame_alive(f2, 320u32, 240u32)
+        close_session(move s2)
+        assert frame_alive(f2, 320u32, 240u32)
+        Os.frame_release(f2)
+        mb2.close()
+
+        let .Some(h3) = native_parse_hello(TILED_HELLO) else { assert false; return }
+        let mb3: Mailbox<EngineMail> = Mailbox.new()
+        let s3 = native_test_session(move h3, sidetab.settings.Settings.default(), mb3.sender())
+        let q3 = Os.queue_new()
+        let t30 = make_test_encoder(q3, 2u32, 160u32, 240u32, PixelRect { x: 0u32, y: 0u32, width: 160u32, height: 240u32 })
+        let t31 = make_test_encoder(q3, 3u32, 160u32, 240u32, PixelRect { x: 160u32, y: 0u32, width: 160u32, height: 240u32 })
+        assert t30 != 0u64 && t31 != 0u64
+        s3.video.tile_encoders.push(t30)
+        s3.video.tile_encoders.push(t31)
+        let .Some(grid3) = sidetab.tiles.TileGrid.new(320u32, 240u32, 2u32, 1u32) else { assert false; return }
+        s3.tiles.grid = .Some(grid3)
+        let f3 = make_test_frame(320u32, 240u32, 0x77u8)
+        Os.frame_retain(f3)
+        handle_tiled_frame(mut s3, f3, 1_000u64, 1_000u64, 500u64, [], true, 3i64)
+        assert s3.video.last_buffer == f3
+        assert s3.video.last_native_buffer == f3
+        Os.frame_release(f3)
+        assert frame_alive(f3, 320u32, 240u32)
+
+        std.Vec.clear(mut s3.video.pending_sets)
+        s3.video.pending_sets.push(dummy_pending(now_secs()))
+        discard_sets_from(mut s3, 0u64, "test")
+        assert s3.video.last_native_buffer == 0u64
+        assert s3.video.last_buffer == f3
+        assert frame_alive(f3, 320u32, 240u32)
+        s3.video.deferred_frame_pending = false
+        send_immediate_keyframe_if_possible(mut s3)
+        assert s3.video.last_native_buffer == f3
+        assert frame_alive(f3, 320u32, 240u32)
+
+        std.Vec.clear(mut s3.video.pending_sets)
+        s3.video.pending_sets.push(dummy_pending(now_secs()))
+        discard_sets_from(mut s3, 0u64, "test")
+        assert s3.video.last_native_buffer == 0u64
+        s3.video.deferred_frame_pending = false
+        send_idle_refresh(mut s3)
+        assert s3.video.last_native_buffer == f3
+        assert frame_alive(f3, 320u32, 240u32)
+
+        close_session(move s3)
+        Os.queue_free(q3)
+        assert frame_alive(f3, 320u32, 240u32)
+        Os.frame_release(f3)
+        mb3.close()
+
+        let .Some(h4) = native_parse_hello(TILED_HELLO) else { assert false; return }
+        let mb4: Mailbox<EngineMail> = Mailbox.new()
+        let s4 = native_test_session(move h4, sidetab.settings.Settings.default(), mb4.sender())
+        let .Some(grid4) = sidetab.tiles.TileGrid.new(320u32, 240u32, 2u32, 1u32) else { assert false; return }
+        s4.tiles.grid = .Some(grid4)
+        let f4 = make_test_frame(320u32, 240u32, 0x88u8)
+        Os.frame_retain(f4)
+        handle_tiled_frame(mut s4, f4, 1_000u64, 1_000u64, 500u64, [], true, 3i64)
+        assert s4.video.last_buffer == f4
+        assert s4.video.last_native_buffer == 0u64
+        assert s4.video.native_key_reason == "cutFailed"
+        Os.frame_release(f4)
+        assert frame_alive(f4, 320u32, 240u32)
+        close_session(move s4)
+        assert frame_alive(f4, 320u32, 240u32)
+        Os.frame_release(f4)
+        mb4.close()
+    }
+}
+

@@ -67,45 +67,10 @@ priv fn new_test_session(with_encoder: bool) -> (Session, Mailbox<EngineMail>) n
 }
 
 priv fn cleanup_test_session(move s: Session, move mailbox: Mailbox<EngineMail>) needs { Os } {
-    let Session {
-        client,
-        to_engine,
-        telemetry,
-        capture,
-        video,
-        regions,
-        queue,
-        ..
-    } = move s
-    match capture.latest_frame {
-        .Some(frame) => if frame.buffer != 0u64 { Os.frame_release(frame.buffer) },
-        .None => {}
-    }
-    match regions.deferred_region_frame {
-        .Some(pending) => if pending.0.buffer != 0u64 { Os.frame_release(pending.0.buffer) },
-        .None => {}
-    }
-    if video.last_buffer != 0u64 { Os.frame_release(video.last_buffer) }
-    if video.last_native_buffer != 0u64 { Os.frame_release(video.last_native_buffer) }
-    if video.encoder != 0u64 { Os.encoder_free(video.encoder) }
-    for encoder in video.tile_encoders {
-        if encoder != 0u64 { Os.encoder_free(encoder) }
-    }
-    for encoder in video.scaled_encoders {
-        if encoder != 0u64 { Os.encoder_free(encoder) }
-    }
+    let queue = s.queue
+    close_session(move s)
     if queue != 0u64 { Os.queue_free(queue) }
-    match telemetry {
-        .Some(handle) => TelemetryHandle.release(move handle),
-        .None => {}
-    }
-    sender_close_quiet(move to_engine)
-    ClientLink.release(move client)
     Mailbox.close(move mailbox)
-}
-
-priv fn sender_close_quiet(move sender: Sender<EngineMail>) {
-    Sender.close(move sender)
 }
 
 priv fn make_frame() -> u64 needs { Os } {
@@ -419,17 +384,8 @@ test "scaled frame submits, skips at the gate, and flushes bookkeeping" {
     update_scaled_set(mut s, 100u64, 42u64)
     assert s.video.pending_sets[0].scale_us == 42u64
     handle_scaled_output(mut s, 0i64, [1u8, 2u8, 3u8], true, 100u64)
-    assert s.video.pending_sets[0].tiles.len() == 1u64
-    assert s.video.pending_sets[0].tiles[0].keyframe && s.video.pending_sets[0].tiles[0].data.len() == 3u64
-    handle_scaled_drop(mut s, 0i64, 999u64)
-    assert s.video.pending_sets.len() == 2u64
-    let removed = s.video.pending_sets.try_remove(0u64)
-    match removed {
-        .Some(set) => {
-            flush_scaled(mut s, set, 0i64)
-        }
-        .None => assert false,
-    }
+    assert s.video.pending_sets.len() == 1u64
+    assert s.video.pending_sets[0].pts_micros == 101u64
     assert s.video.scaled_in_flight == 1i64
     assert s.video.unacked_sets.len() == 1u64
     assert s.video.unacked_sets[0].pts == 100u64
@@ -439,6 +395,14 @@ test "scaled frame submits, skips at the gate, and flushes bookkeeping" {
     assert s.video.frames_sent == 1i64 && s.video.bytes_sent == 3i64
     assert s.video.encode_count == 1i64 && s.video.tablet_scaled_rung == 0i64
     assert s.stills.has_sent_video_frame
+    handle_scaled_output(mut s, 0i64, [4u8, 5u8], false, 101u64)
+    assert s.video.pending_sets.len() == 0u64
+    assert s.video.scaled_in_flight == 0i64
+    assert s.video.unacked_sets.len() == 2u64
+    assert s.video.unacked_sets[1].pts == 101u64
+    assert s.video.unacked_sets[1].bytes == 2i64
+    assert s.video.frames_sent == 2i64 && s.video.bytes_sent == 5i64
+    assert s.video.encode_count == 2i64
     cleanup_test_session(move s, move ch)
     }
 }

@@ -138,6 +138,9 @@ QR_PROOF_LABEL = b"sidetab v3 qr pair"
 NONCE_LEN = 32
 MAX_COUNTER = 1 << 31
 MAX_HANDSHAKE = 65536
+
+# Monotonic timestamps for --timings (client-side connection and stream measurements).
+_TIMING = {"tcp_connected": None}
 MAX_ENC_FRAME = 16 * 1024 * 1024 + 16
 HOST_CONFIRM_TIMEOUT = 5.0
 
@@ -541,6 +544,7 @@ def _parse_client_reply(host_hello_bytes, expect_host_id):
 def connect_and_handshake(host, port, store, client_name, allow_new_host=False,
                           expect_host_id=None, proto=PROTOCOL):
     sock = socket.create_connection((host, port), timeout=5)
+    _TIMING["tcp_connected"] = time.monotonic()
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     sock.settimeout(10)
 
@@ -1709,6 +1713,8 @@ def main():
                     help="send KEYFRAME_REQUEST (0x05) at N seconds and assert a full keyframe arrives within 500 ms")
     ap.add_argument("--expect-configs", type=int, default=1,
                     help="minimum number of CONFIG messages expected")
+    ap.add_argument("--timings", default=None,
+                    help="write client-side connection and frame timing JSON to this path")
     a = ap.parse_args()
     if a.copy:
         a.regions = True
@@ -1727,6 +1733,8 @@ def main():
         sys.exit(run_two_clients_test(a))
 
     w, h = map(int, a.size.split("x"))
+    _TIMING.clear()
+    _TIMING["tcp_connected"] = None
     store = ClientIdentityStore(a.data_dir)
     target = resolve_target(a)
     conn, locally_trusted, host, port = dial(a, store, a.name, target)
@@ -1828,6 +1836,7 @@ def main():
     stream_w, stream_h = 0, 0
     tiles_x, tiles_y = 1, 1
     start = time.time()
+    stream_start_mono = time.monotonic()
     stream_start = start if initial_active else None
     last_ping = 0.0
     tapped = False
@@ -1869,6 +1878,15 @@ def main():
     last_video_before_first_still = None
     first_still_at = None
     first_still_latency_ms = None
+    first_frame_mono = None
+    first_still_mono = None
+    frame_times = []
+
+    def note_frame(mono):
+        nonlocal first_frame_mono
+        if first_frame_mono is None:
+            first_frame_mono = mono
+        frame_times.append(mono)
 
     def reset_overlay(width, height):
         nonlocal grid_cols, grid_rows, block_owner, still_store, still_refs, pending_dirty, set_dirty
@@ -2015,6 +2033,7 @@ def main():
             break
 
         recv_time = time.time()
+        recv_mono = time.monotonic()
         if pending_dirty is not None and t not in (FRAME, TILE, SCALED_FRAME):
             fail("DIRTY (pts=%d) was not immediately followed by FRAME, TILE or SCALED_FRAME (got 0x%02x)"
                  % (pending_dirty[0], t))
@@ -2194,6 +2213,7 @@ def main():
                 region_copy_px += sum(cw * ch for _, _, _, _, cw, ch in info["copies"])
             region_msgs += 1
             region_bytes += len(p)
+            note_frame(recv_mono)
             ack(pts, region=True)
         elif t == STILL:
             if not is_currently_active:
@@ -2233,6 +2253,8 @@ def main():
                 continue
             apply_still(s_pts, sx, sy, sw, sh, img_bytes)
             still_msgs += 1
+            if first_still_mono is None:
+                first_still_mono = recv_mono
             wire_bytes = len(p) + 5 + 16
             still_bytes += wire_bytes
             still_timestamps.append((recv_time, wire_bytes))
@@ -2254,6 +2276,7 @@ def main():
             pts, flags = struct.unpack(">QB", p[:9])
             data = p[9:]
             frames_seen += 1
+            note_frame(recv_mono)
             note_hybrid_pts(pts, "FRAME")
             note_unacked(pts, MAX_UNACKED_SINGLE, "frames")
             ack(pts)
@@ -2354,6 +2377,7 @@ def main():
             set_all_sps_pps = set_all_sps_pps and has_sps_pps
             set_indices.append(index)
             if len(set_indices) == popcount(mask):
+                note_frame(recv_mono)
                 ack(pts)
                 if first_still_at is None:
                     last_video_before_first_still = recv_time
@@ -2388,6 +2412,7 @@ def main():
             if flags & ~0x03:
                 fail("SCALED_FRAME flags 0x%02x have reserved bits set" % flags)
             note_hybrid_pts(pts, "SCALED_FRAME")
+            note_frame(recv_mono)
             if hybrid_config is None or rung >= len(hybrid_config):
                 fail("SCALED_FRAME rung %d has no CONFIG hybrid.scaled entry" % rung)
                 continue
@@ -2460,6 +2485,25 @@ def main():
         else:
             print("unknown type 0x%02x len %d" % (t, len(p)), flush=True)
 
+    stream_end_mono = time.monotonic()
+    if a.timings:
+        tcp_connected = _TIMING.get("tcp_connected")
+        intervals = []
+        for i in range(1, len(frame_times)):
+            intervals.append(round((frame_times[i] - frame_times[i - 1]) * 1000.0, 4))
+        stream_seconds = max(0.0, stream_end_mono - stream_start_mono)
+        timing = {
+            "first_frame_ms": round((first_frame_mono - tcp_connected) * 1000.0, 4)
+                if tcp_connected is not None and first_frame_mono is not None else None,
+            "first_still_ms": round((first_still_mono - tcp_connected) * 1000.0, 4)
+                if tcp_connected is not None and first_still_mono is not None else None,
+            "stream_seconds": round(stream_seconds, 6),
+            "frame_count": len(frame_times),
+            "still_count": still_msgs,
+            "frame_intervals_ms": intervals,
+        }
+        with open(a.timings, "w", encoding="utf-8") as handle:
+            json.dump(timing, handle)
     conn.close()
     if frames_write:
         frames_write.close()

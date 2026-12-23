@@ -1,0 +1,184 @@
+name: Engine compare
+
+on:
+  push:
+    branches: [port/bench-ab]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-new-build:
+    name: Build new Windows engine
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: ./scripts/install-blood.sh
+      - name: Fetch Blood packages
+        run: ~/.blood/bin/blood pkg fetch
+      - name: Install xwin
+        run: ./scripts/install-xwin.sh
+      - name: Install LLVM and lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19 llvm-19
+      - name: Cache the Windows SDK
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/sidetab-xwin
+          key: ${{ runner.os }}-xwin-0.10.0-${{ hashFiles('scripts/install-xwin.sh', 'scripts/windows-sdk.sh') }}
+      - name: Build the new Windows engine
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
+          source scripts/windows-sdk.sh
+          mkdir -p build
+          cd engine
+          blood build engine.main --release --symbols --target x86_64-pc-windows-msvc -o ../build/sidetab-engine.exe
+      - name: Upload the new engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: sidetab-engine-windows-new
+          path: build/sidetab-engine.exe
+          if-no-files-found: error
+
+  windows-old-build:
+    name: Build old Windows engine
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the old commit
+        uses: actions/checkout@v4
+        with:
+          ref: dbfbb50e53e24724029d22b63567842caea78a0d
+          path: old
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            old/windows/target
+          key: ${{ runner.os }}-cargo-old-windows-${{ hashFiles('old/windows/Cargo.lock', 'old/windows/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-old-windows-
+      - name: Build the old Windows engine
+        working-directory: old/windows
+        run: cargo build --release
+      - name: Upload the old engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: sidetab-engine-windows-old
+          path: old/windows/target/release/sidetab-engine.exe
+          if-no-files-found: error
+
+  windows-bench:
+    name: Compare Windows engines
+    needs: [windows-new-build, windows-old-build]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the new engine
+        uses: actions/download-artifact@v4
+        with:
+          name: sidetab-engine-windows-new
+          path: engines/new
+      - name: Download the old engine
+        uses: actions/download-artifact@v4
+        with:
+          name: sidetab-engine-windows-old
+          path: engines/old
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install probe dependencies
+        run: python -m pip install --upgrade pip cryptography pillow
+      - name: Run the engine comparison
+        run: |
+          python tools/engine_compare.py \
+            --old engines/old/sidetab-engine.exe \
+            --new engines/new/sidetab-engine.exe \
+            --rounds 10 --seconds 4 \
+            --scenarios classic,hybrid,stills,tiled \
+            --out results.json
+      - name: Upload results.json
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-compare-windows-results
+          path: results.json
+          if-no-files-found: error
+
+  macos-compare:
+    name: Compare macOS engines
+    runs-on: macos-15
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out the old commit
+        uses: actions/checkout@v4
+        with:
+          ref: dbfbb50e53e24724029d22b63567842caea78a0d
+          path: old
+      - name: Cache SwiftPM builds
+        uses: actions/cache@v4
+        with:
+          path: |
+            old/engine/.build
+            old/engine/.swiftpm
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-swiftpm-old-${{ hashFiles('old/engine/Package.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-swiftpm-old-
+      - name: Install Blood
+        run: ./scripts/install-blood.sh
+      - name: Fetch Blood packages
+        run: ~/.blood/bin/blood pkg fetch
+      - name: Build the new macOS engine
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          export MACOSX_DEPLOYMENT_TARGET=14.0
+          mkdir -p build
+          cd engine
+          blood build engine.main --release --symbols -o ../build/sidetab-engine
+      - name: Build the old Swift engine
+        run: |
+          cd old/engine
+          swift build -c release
+      - name: Compare when the old engine has a fake source
+        run: |
+          if grep -q -- '--fake-source' old/engine/Sources/sidetab-engine/main.swift; then
+            python3 -m venv .venv
+            .venv/bin/python -m pip install --upgrade pip cryptography pillow
+            .venv/bin/python tools/engine_compare.py \
+              --old old/engine/.build/release/sidetab-engine \
+              --new build/sidetab-engine \
+              --rounds 10 --seconds 4 \
+              --scenarios classic,hybrid,stills,tiled,regions \
+              --out results.json
+          else
+            printf '%s\n' '{"status":"not_run","platform":"macos","reason":"The old Swift engine at dbfbb50 has no --fake-source mode. It creates a real virtual display and ScreenCaptureKit stream, asks for screen recording permission and cannot be driven headlessly. The old/new macOS comparison is therefore not run."}' > results.json
+            echo "macOS comparison skipped: old Swift engine has no --fake-source mode"
+          fi
+      - name: Upload results.json
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-compare-macos-results
+          path: results.json
+          if-no-files-found: warn

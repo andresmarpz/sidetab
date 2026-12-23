@@ -18,6 +18,7 @@ SCENARIO_FULLVIDEO = 7
 SCENARIO_APP_SWITCH = 8
 SCENARIO_LONG_STILL = 9
 SCENARIO_MIX = 10
+SCENARIO_VIDEO_PAUSE = 11
 
 SCENARIOS = {
     "typing": SCENARIO_TYPING,
@@ -39,6 +40,8 @@ SCENARIOS = {
     "long_still": SCENARIO_LONG_STILL,
     "still": SCENARIO_LONG_STILL,
     "mix": SCENARIO_MIX,
+    "video_pause": SCENARIO_VIDEO_PAUSE,
+    "video-pause": SCENARIO_VIDEO_PAUSE,
 }
 SCENARIO_NAMES = {
     SCENARIO_TYPING: "typing",
@@ -51,6 +54,7 @@ SCENARIO_NAMES = {
     SCENARIO_APP_SWITCH: "app_switch",
     SCENARIO_LONG_STILL: "long_still",
     SCENARIO_MIX: "mix",
+    SCENARIO_VIDEO_PAUSE: "video_pause",
 }
 
 BAR_H = 64
@@ -495,6 +499,8 @@ class Scene:
             return self._step_long_still(tick)
         if s == SCENARIO_MIX:
             return self._step_mix(tick)
+        if s == SCENARIO_VIDEO_PAUSE:
+            return self._step_video_pause(tick)
         return False
 
     def _step_typing(self, tick):
@@ -635,6 +641,29 @@ class Scene:
         draw_text(self.img, 540, 360, 3, "LONG STILL", (242, 238, 236))
         draw_lines(self.img, 540, 430, 2, 26, 0, 16, 100, self.seed, 0)
         return True
+
+    def _step_video_pause(self, tick):
+        if tick > 144:
+            return False
+        if tick == 0:
+            self.tile = make_noise_tile(self.width + 256, self.height - 64 + 128, 8, self.seed)
+        video = tick <= 23 or (60 <= tick <= 83) or (120 <= tick <= 143)
+        if video:
+            body_h = self.height - 64
+            sx = (tick * 8) % 256
+            sy = (tick * 4) % 128
+            self._copy(0, 64, self.tile, sx, sy, self.width, body_h)
+            return True
+        if tick == 36:
+            fill_rect(self.img, 200, 300, 120, 80, (240, 240, 240))
+            return True
+        if tick == 96:
+            fill_rect(self.img, 420, 300, 120, 80, (200, 200, 200))
+            return True
+        if tick == 144:
+            fill_rect(self.img, 640, 300, 120, 80, (160, 160, 160))
+            return True
+        return False
 
     def _step_mix(self, tick):
         if tick == 0:

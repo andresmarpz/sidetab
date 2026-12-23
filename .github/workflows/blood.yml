@@ -100,8 +100,8 @@ jobs:
         run: |
           PY=.venv/Scripts/python.exe
           ENGINE=build/sidetab-engine.exe
-          SIDETAB_REGIONS_WARP=1 $PY tools/stream_check.py --engine "$ENGINE" --port 7946 --label regions -- --hybrid --regions --seconds 5
-          SIDETAB_REGIONS_WARP=1 SIDETAB_REGION_COPY=1 $PY tools/stream_check.py --engine "$ENGINE" --port 7947 --label regions-copy -- --regions --copy --seconds 5
+          SIDETAB_REGIONS_WARP=1 $PY tools/stream_check.py --engine "$ENGINE" --port 7946 --label regions --enable-regions -- --hybrid --regions --seconds 5
+          SIDETAB_REGIONS_WARP=1 SIDETAB_REGION_COPY=1 $PY tools/stream_check.py --engine "$ENGINE" --port 7947 --label regions-copy --enable-regions -- --regions --copy --seconds 5
       - name: Run hybrid stream check with two cores
         run: |
           .venv/Scripts/python.exe tools/stream_check.py --engine build/sidetab-engine.exe \

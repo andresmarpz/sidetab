@@ -142,6 +142,25 @@ class EngineProcess:
                     "engine exited with code %s before the ready event" % self.proc.returncode)
         raise CheckFailure("engine did not emit ready within %.0fs" % READY_TIMEOUT)
 
+    def send_command(self, command):
+        try:
+            self._send(command)
+        except (BrokenPipeError, OSError, ValueError):
+            self.ensure_running("before sending a command")
+            raise CheckFailure("could not write to the engine's control channel")
+
+    def wait_log_contains(self, text, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if text in self.log_text():
+                return True
+            if self.proc.poll() is not None:
+                raise CheckFailure(
+                    "engine exited with code %s while waiting for %r in the log" % (
+                        self.proc.returncode, text))
+            time.sleep(0.05)
+        return False
+
     def ensure_running(self, when):
         code = self.proc.poll()
         if code is not None:
@@ -246,6 +265,8 @@ def parse_args(argv):
     parser.add_argument("--python", default=sys.executable, help="Python with probe.py dependencies")
     parser.add_argument("--affinity", default=None, metavar="MASK",
                         help="Windows CPU affinity mask for the engine, e.g. 3 for two cores")
+    parser.add_argument("--enable-regions", action="store_true",
+                        help="send configure regions=true over the control channel before the probe")
     parser.add_argument("--engine-arg", action="append", default=[],
                         help="extra argument passed to the engine (repeatable)")
     parser.add_argument("probe_args", nargs=argparse.REMAINDER,
@@ -291,6 +312,10 @@ def main(argv):
         engine_proc = EngineProcess(engine_argv, out_dir, affinity=args.affinity)
         engine_proc.wait_ready()
         engine_proc.ensure_running("after ready")
+        if args.enable_regions:
+            engine_proc.send_command({"cmd": "configure", "regions": True})
+            if not engine_proc.wait_log_contains("regions true", 2.0):
+                time.sleep(0.2)
         code, probe_log, error = run_probe(args, out_dir, args.python)
         engine_exit = engine_proc.proc.poll()
         if error:

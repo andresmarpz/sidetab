@@ -1,0 +1,176 @@
+namespace sidetab.tests.cursor
+
+test "monochrome cursor all four cases" {
+    // 4x1 cursor:
+    // px0: AND=0 XOR=0 -> black
+    // px1: AND=0 XOR=1 -> white
+    // px2: AND=1 XOR=0 -> transparent
+    // px3: AND=1 XOR=1 -> invert
+    let shape = sidetab.cursor.CursorShape {
+        kind: .Monochrome,
+        width: 4,
+        height: 2,
+        pitch: 1,
+        data: [0b0011_0000u8, 0b0101_0000u8].to_vec(),
+    }
+    let bg: Vec<u8> = Vec.filled(16, 100u8)
+    sidetab.cursor.composite_cursor_bgra(mut bg.view_of_mut(), 16, 0, 0, 4, 1, shape, 0, 0)
+    assert bg[0..3] == [0u8, 0, 0]
+    assert bg[4..7] == [255u8, 255, 255]
+    assert bg[8..11] == [100u8, 100, 100]
+    assert bg[12..15] == [155u8, 155, 155]
+}
+
+test "color and masked color cursors" {
+    let color = sidetab.cursor.CursorShape {
+        kind: .Color,
+        width: 1,
+        height: 1,
+        pitch: 4,
+        data: [200u8, 0, 100, 128].to_vec(),
+    }
+    let bg: Vec<u8> = [0u8, 100, 0, 255].to_vec()
+    sidetab.cursor.composite_cursor_bgra(mut bg.view_of_mut(), 4, 0, 0, 1, 1, color, 0, 0)
+    let db = bg[0].to_i32() - 100
+    let dg = bg[1].to_i32() - 50
+    let dr = bg[2].to_i32() - 50
+    assert (if db < 0 { -db } else { db }) <= 2
+    assert (if dg < 0 { -dg } else { dg }) <= 2
+    assert (if dr < 0 { -dr } else { dr }) <= 2
+
+    let masked = sidetab.cursor.CursorShape {
+        kind: .MaskedColor,
+        width: 2,
+        height: 1,
+        pitch: 8,
+        data: [10u8, 20, 30, 0x00, 0xff, 0x00, 0x0f, 0xff].to_vec(),
+    }
+    let bg2: Vec<u8> = [0u8, 0, 0, 255, 0x0f, 0x55, 0xf0, 255].to_vec()
+    sidetab.cursor.composite_cursor_bgra(mut bg2.view_of_mut(), 8, 0, 0, 2, 1, masked, 0, 0)
+    assert bg2[0..3] == [10u8, 20, 30]
+    assert bg2[4..7] == [0xf0u8, 0x55, 0xff]
+}
+
+test "cursor dirty rects track old and new" {
+    let state = sidetab.cursor.CursorState.new()
+    state.shape = .Some(sidetab.cursor.CursorShape {
+        kind: .Color,
+        width: 32,
+        height: 32,
+        pitch: 128,
+        data: Vec.filled(32 * 128, 0u8),
+    })
+    state.visible = true
+    state.x = 100
+    state.y = 200
+    let d1 = state.take_dirty_rects(1920, 1080, true)
+    assert d1.len() == 1
+    assert d1[0] == sidetab.block_mask.DirtyRect.new(100, 200, 32, 32)
+
+    state.x = 300
+    state.y = 400
+    let d2 = state.take_dirty_rects(1920, 1080, false)
+    assert d2.len() == 2
+    assert d2[0] == sidetab.block_mask.DirtyRect.new(100, 200, 32, 32)
+    assert d2[1] == sidetab.block_mask.DirtyRect.new(300, 400, 32, 32)
+
+    state.visible = false
+    let d3 = state.take_dirty_rects(1920, 1080, false)
+    assert d3.len() == 1
+    assert d3[0] == sidetab.block_mask.DirtyRect.new(300, 400, 32, 32)
+    assert state.last_drawn_rect() is .None
+}
+
+test "composite clips to sub-buffer origin and ignores transparent color pixels" {
+    let shape = sidetab.cursor.CursorShape {
+        kind: .Color,
+        width: 2,
+        height: 1,
+        pitch: 8,
+        data: [1u8, 2, 3, 0, 4, 5, 6, 255].to_vec(),
+    }
+    let buf: Vec<u8> = Vec.filled(8, 9u8)
+    // Buffer origin (10,10); cursor at (10,10) so pixels land at x=0 and x=1.
+    sidetab.cursor.composite_cursor_bgra(mut buf.view_of_mut(), 8, 10, 10, 2, 1, shape, 10, 10)
+    // First pixel is transparent and skipped; second overwrites x=1.
+    assert buf[0..4] == [9u8, 9, 9, 9]
+    assert buf[4..8] == [4u8, 5, 6, 255]
+}
+
+test "shape hash matches FNV-1a over every pixel byte" {
+    assert sidetab.cursor.shape_hash([]) == 0xcbf29ce484222325u64
+    assert sidetab.cursor.shape_hash([0u8, 1, 2, 255]) == 0x4475de7f98e17855u64
+    assert sidetab.cursor.shape_hash([200u8, 100, 50, 255]) == 0x3c2eba0381b8bf5au64
+}
+
+test "shape key change detection includes size hotspot and hash" {
+    let base = sidetab.cursor.shape_key(32, 32, 2, 3, 0xabcdu64)
+    assert sidetab.cursor.shape_changed(.None, base)
+    assert !sidetab.cursor.shape_changed(.Some(base), base)
+    assert sidetab.cursor.shape_changed(.Some(base), sidetab.cursor.shape_key(33, 32, 2, 3, 0xabcdu64))
+    assert sidetab.cursor.shape_changed(.Some(base), sidetab.cursor.shape_key(32, 32, 4, 3, 0xabcdu64))
+    assert sidetab.cursor.shape_changed(.Some(base), sidetab.cursor.shape_key(32, 32, 2, 3, 0xabceu64))
+    let from_px = sidetab.cursor.shape_key_from_pixels(4, 4, 0, 0, [0u8, 1, 2, 255])
+    assert from_px.hash == 0x4475de7f98e17855u64
+}
+
+test "cursor scaling rounds sizes and clamps hotspot payload" {
+    let scale = sidetab.cursor.pixel_scale(2880, 1440.0)
+    assert scale == 2.0
+    assert sidetab.cursor.pixel_scale(2880, 0.0) == 2.0
+    let .Some((w, h)) = sidetab.cursor.scaled_cursor_size(16.0, 16.0, scale) else { assert false; return }
+    assert w == 32 && h == 32
+    let .Some((w2, h2)) = sidetab.cursor.scaled_cursor_size(15.4, 15.6, 1.0) else { assert false; return }
+    assert w2 == 15 && h2 == 16
+    assert sidetab.cursor.scaled_cursor_size(0.0, 10.0, 1.0) is .None
+    assert sidetab.cursor.scaled_cursor_size(300.0, 10.0, 2.0) is .None
+    let .Some((hx, hy)) = sidetab.cursor.scale_hotspot(1.25, 2.5, 2.0) else { assert false; return }
+    assert hx == 3 && hy == 5
+    assert sidetab.cursor.clamp_u16(-5) == 0
+    assert sidetab.cursor.clamp_u16(70000) == 65535
+    let payload = sidetab.cursor.shape_payload(-5, 70000, b"\x89PNG")
+    assert payload == [0u8, 0, 255, 255, 0x89, 0x50, 0x4e, 0x47]
+}
+
+test "cursor position sampling detects changes and half-open display edges" {
+    let bounds = sidetab.input_math.DisplayBounds.new(-100.0, 0.0, 200.0, 100.0)
+    let state = sidetab.cursor.PositionState.new()
+    // Edge maxX is exclusive, minX inclusive.
+    assert !sidetab.cursor.bounds_contains(bounds, 100.0, 50.0)
+    assert sidetab.cursor.bounds_contains(bounds, -100.0, 0.0)
+    assert sidetab.cursor.bounds_contains(bounds, 99.9, 99.9)
+
+    let .Some(p1) = state.sample(bounds, 0.0, 50.0) else { assert false; return }
+    assert p1.visible
+    assert p1.x == 0.5
+    assert p1.y == 0.5
+    assert state.sample(bounds, 0.0, 50.0) is .None
+    let .Some(p2) = state.sample(bounds, 50.0, 50.0) else { assert false; return }
+    assert p2.x == 0.75
+    assert state.sample(bounds, 50.0, 50.0) is .None
+
+    let .Some((nx, ny)) = state.last_normalized_point() else { assert false; return }
+    assert nx == 0.75 && ny == 0.5
+
+    // Leave the display: one invisible update, then invisible repeats are deduplicated.
+    let .Some(out) = state.sample(bounds, 500.0, 50.0) else { assert false; return }
+    assert !out.visible
+    assert state.sample(bounds, 600.0, 50.0) is .None
+    assert state.last_normalized_point() is .None
+
+    state.reset()
+    assert state.last_normalized_point() is .None
+}
+
+test "cursor position payload encodes big-endian float and timestamp" {
+    let pos = sidetab.cursor.CursorPosition { x: 0.5, y: -0.25, visible: true }
+    let payload = sidetab.cursor.position_payload(pos, 0x0102030405060708u64)
+    assert payload.len() == 17
+    assert payload[0] == 1
+    // 0.5f32 = 0x3f000000, -0.25f32 = 0xbe800000
+    assert payload[1..5] == [0x3fu8, 0, 0, 0]
+    assert payload[5..9] == [0xbeu8, 0x80, 0, 0]
+    assert payload[9..17] == [1u8, 2, 3, 4, 5, 6, 7, 8]
+    let hidden = sidetab.cursor.position_payload(sidetab.cursor.CursorPosition { x: 0.0, y: 0.0, visible: false }, 0)
+    assert hidden[0] == 0
+}

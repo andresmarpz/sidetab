@@ -1,0 +1,391 @@
+/// Codec-independent cursor state, shape hashing and cursor-tracker math.
+namespace sidetab.cursor
+
+@derive(Copy, Eq)
+pub enum CursorShapeKind { Monochrome, Color, MaskedColor }
+
+pub struct CursorShape {
+    pub kind: CursorShapeKind
+    pub width: u32
+    pub height: u32
+    pub pitch: u32
+    pub data: Vec<u8>
+}
+
+pub fn CursorShape.visible_height(shape: CursorShape) -> u32 {
+    match shape.kind {
+        CursorShapeKind.Monochrome => shape.height / 2,
+        CursorShapeKind.Color | CursorShapeKind.MaskedColor => shape.height,
+    }
+}
+
+pub struct CursorState {
+    pub shape: Option<CursorShape>
+    pub visible: bool
+    pub x: i32
+    pub y: i32
+    last_drawn_rect: Option<sidetab.block_mask.DirtyRect>
+}
+
+pub fn CursorState.new() -> CursorState {
+    CursorState {
+        shape: .None,
+        visible: false,
+        x: 0,
+        y: 0,
+        last_drawn_rect: .None,
+    }
+}
+
+pub fn CursorState.current_rect(state: CursorState, frame_w: u32, frame_h: u32) -> Option<sidetab.block_mask.DirtyRect> {
+    if !state.visible {
+        return .None
+    }
+    match state.shape {
+        .None => .None,
+        .Some(shape) => {
+            let h = shape.visible_height()
+            if shape.width == 0 || h == 0 {
+                return .None
+            }
+            sidetab.block_mask.DirtyRect {
+                x: state.x,
+                y: state.y,
+                width: shape.width.to_i32(),
+                height: h.to_i32(),
+            }.clip(frame_w.to_i32(), frame_h.to_i32())
+        },
+    }
+}
+
+/// Emits the previous and current cursor rects when the cursor moved, toggled or changed shape.
+pub fn CursorState.take_dirty_rects(
+    mut state: CursorState,
+    frame_w: u32,
+    frame_h: u32,
+    shape_changed: bool,
+) -> Vec<sidetab.block_mask.DirtyRect> {
+    let now_rect = state.current_rect(frame_w, frame_h)
+    let out: Vec<sidetab.block_mask.DirtyRect> = []
+    if shape_changed || now_rect != state.last_drawn_rect {
+        match state.last_drawn_rect {
+            .Some(prev) => out.push(prev),
+            .None => {},
+        }
+        match now_rect {
+            .Some(curr) => out.push(curr),
+            .None => {},
+        }
+        state.last_drawn_rect = now_rect
+    }
+    out
+}
+
+pub fn CursorState.last_drawn_rect(state: CursorState) -> Option<sidetab.block_mask.DirtyRect> {
+    state.last_drawn_rect
+}
+
+/// Composites `shape` into a BGRA buffer at `(pos_x, pos_y)`, optionally offset by a sub-buffer origin.
+pub fn composite_cursor_bgra(
+    mut dst: [u8],
+    dst_stride: u64,
+    buf_origin_x: i32,
+    buf_origin_y: i32,
+    buf_w: u32,
+    buf_h: u32,
+    shape: CursorShape,
+    pos_x: i32,
+    pos_y: i32,
+) {
+    let vis_h = shape.visible_height()
+    if shape.width == 0 || vis_h == 0 || buf_w == 0 || buf_h == 0 {
+        return
+    }
+    let pitch = shape.pitch.to_u64()
+    let data = shape.data
+    let sy: i64 = 0
+    while sy < vis_h.to_i64() {
+        let fy = pos_y.to_i64() + sy
+        let dy = fy - buf_origin_y.to_i64()
+        if dy < 0 || dy >= buf_h.to_i64() {
+            sy += 1
+            continue
+        }
+        let sx: i64 = 0
+        while sx < shape.width.to_i64() {
+            let fx = pos_x.to_i64() + sx
+            let dx = fx - buf_origin_x.to_i64()
+            if dx < 0 || dx >= buf_w.to_i64() {
+                sx += 1
+                continue
+            }
+            let dst_idx = std.u64.saturating_mul(dy.to_u64(), dst_stride)
+                .saturating_add(dx.to_u64() * 4)
+            if dst_idx > dst.len() || dst.len() - dst_idx < 4 {
+                sx += 1
+                continue
+            }
+            match shape.kind {
+                CursorShapeKind.Monochrome => {
+                    let byte_col = sx.to_u64() / 8
+                    let mask = 0x80u8 >> (sx.to_u64() & 7).to_u8()
+                    let and_off = std.u64.saturating_add(std.u64.saturating_mul(sy.to_u64(), pitch), byte_col)
+                    let xor_row = sy.to_u64() + vis_h.to_u64()
+                    let xor_off = std.u64.saturating_add(std.u64.saturating_mul(xor_row, pitch), byte_col)
+                    if and_off >= data.len() || xor_off >= data.len() {
+                        sx += 1
+                        continue
+                    }
+                    let and_bit = (data[and_off] & mask) != 0
+                    let xor_bit = (data[xor_off] & mask) != 0
+                    if !and_bit && !xor_bit {
+                        dst[dst_idx] = 0
+                        dst[dst_idx + 1] = 0
+                        dst[dst_idx + 2] = 0
+                        dst[dst_idx + 3] = 255
+                    } else if !and_bit && xor_bit {
+                        dst[dst_idx] = 255
+                        dst[dst_idx + 1] = 255
+                        dst[dst_idx + 2] = 255
+                        dst[dst_idx + 3] = 255
+                    } else if and_bit && xor_bit {
+                        dst[dst_idx] = 255 - dst[dst_idx]
+                        dst[dst_idx + 1] = 255 - dst[dst_idx + 1]
+                        dst[dst_idx + 2] = 255 - dst[dst_idx + 2]
+                        dst[dst_idx + 3] = 255
+                    }
+                },
+                CursorShapeKind.Color => {
+                    let src_idx = std.u64.saturating_add(
+                        std.u64.saturating_mul(sy.to_u64(), pitch),
+                        sx.to_u64() * 4,
+                    )
+                    if src_idx > data.len() || data.len() - src_idx < 4 {
+                        sx += 1
+                        continue
+                    }
+                    let sb = data[src_idx].to_u32()
+                    let sg = data[src_idx + 1].to_u32()
+                    let sr = data[src_idx + 2].to_u32()
+                    let sa = data[src_idx + 3].to_u32()
+                    if sa == 0 {
+                        sx += 1
+                        continue
+                    }
+                    if sa == 255 {
+                        dst[dst_idx] = sb.to_u8()
+                        dst[dst_idx + 1] = sg.to_u8()
+                        dst[dst_idx + 2] = sr.to_u8()
+                        dst[dst_idx + 3] = 255
+                    } else {
+                        let inv = 255 - sa
+                        dst[dst_idx] = ((sb * sa + dst[dst_idx].to_u32() * inv + 127) / 255).to_u8()
+                        dst[dst_idx + 1] = ((sg * sa + dst[dst_idx + 1].to_u32() * inv + 127) / 255).to_u8()
+                        dst[dst_idx + 2] = ((sr * sa + dst[dst_idx + 2].to_u32() * inv + 127) / 255).to_u8()
+                        dst[dst_idx + 3] = 255
+                    }
+                },
+                CursorShapeKind.MaskedColor => {
+                    let src_idx = std.u64.saturating_add(
+                        std.u64.saturating_mul(sy.to_u64(), pitch),
+                        sx.to_u64() * 4,
+                    )
+                    if src_idx > data.len() || data.len() - src_idx < 4 {
+                        sx += 1
+                        continue
+                    }
+                    let sb = data[src_idx]
+                    let sg = data[src_idx + 1]
+                    let sr = data[src_idx + 2]
+                    let mask = data[src_idx + 3]
+                    if mask == 0 {
+                        dst[dst_idx] = sb
+                        dst[dst_idx + 1] = sg
+                        dst[dst_idx + 2] = sr
+                        dst[dst_idx + 3] = 255
+                    } else {
+                        dst[dst_idx] = dst[dst_idx] ^ sb
+                        dst[dst_idx + 1] = dst[dst_idx + 1] ^ sg
+                        dst[dst_idx + 2] = dst[dst_idx + 2] ^ sr
+                        dst[dst_idx + 3] = 255
+                    }
+                },
+            }
+            sx += 1
+        }
+        sy += 1
+    }
+}
+
+// Cursor-tracker maths from Cursor.swift.
+
+/// Stream pixels per display point.
+pub fn pixel_scale(stream_width: u32, bounds_width: f64) -> f64 {
+    if bounds_width > 0.0 { stream_width.to_f64() / bounds_width } else { 2.0 }
+}
+
+/// Rounds a point-sized cursor image to stream pixels; valid sizes are 1..=512 per side.
+pub fn scaled_cursor_size(image_width_pt: f64, image_height_pt: f64, pixel_scale: f64) -> Option<(u32, u32)> {
+    if image_width_pt <= 0.0 || image_height_pt <= 0.0 || !std.f64.is_finite(pixel_scale) || pixel_scale <= 0.0 {
+        return .None
+    }
+    let w = std.f64.round(image_width_pt * pixel_scale)
+    let h = std.f64.round(image_height_pt * pixel_scale)
+    if !std.f64.is_finite(w) || !std.f64.is_finite(h) || w < 1.0 || h < 1.0 || w > 512.0 || h > 512.0 {
+        return .None
+    }
+    .Some((w.to_u32(), h.to_u32()))
+}
+
+/// Rounds the hotspot from display points into stream pixels.
+pub fn scale_hotspot(hot_x_pt: f64, hot_y_pt: f64, pixel_scale: f64) -> Option<(i64, i64)> {
+    if !std.f64.is_finite(pixel_scale) || pixel_scale <= 0.0 {
+        return .None
+    }
+    let x = std.f64.round(hot_x_pt * pixel_scale)
+    let y = std.f64.round(hot_y_pt * pixel_scale)
+    let limit = 9_000_000_000_000_000_000.0
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || x < -limit || y < -limit || x > limit || y > limit {
+        return .None
+    }
+    .Some((x.to_i64(), y.to_i64()))
+}
+
+pub fn clamp_u16(v: i64) -> u16 {
+    if v < 0 {
+        0
+    } else if v > 65535 {
+        65535
+    } else {
+        v.to_u16()
+    }
+}
+
+/// FNV-1a over every BGRA pixel byte, matching `CursorTracker.render`'s hash.
+pub fn shape_hash(pixels: [u8]) -> u64 {
+    let hash: u64 = 0xcbf29ce484222325u64
+    for b in pixels {
+        hash = std.u64.wrapping_mul(hash ^ b.to_u64(), 0x100000001b3u64)
+    }
+    hash
+}
+
+@derive(Copy, Eq)
+pub struct ShapeKey {
+    pub width: u32
+    pub height: u32
+    pub hot_x: i64
+    pub hot_y: i64
+    pub hash: u64
+}
+
+pub fn shape_key(width: u32, height: u32, hot_x: i64, hot_y: i64, hash: u64) -> ShapeKey {
+    ShapeKey { width, height, hot_x, hot_y, hash }
+}
+
+pub fn shape_key_from_pixels(width: u32, height: u32, hot_x: i64, hot_y: i64, pixels: [u8]) -> ShapeKey {
+    ShapeKey { width, height, hot_x, hot_y, hash: shape_hash(pixels) }
+}
+
+pub fn shape_changed(last: Option<ShapeKey>, next: ShapeKey) -> bool {
+    match last {
+        .None => true,
+        .Some(prev) => prev != next,
+    }
+}
+
+@derive(Copy)
+pub struct CursorPosition {
+    pub x: f32
+    pub y: f32
+    pub visible: bool
+}
+
+/// CoreGraphics `CGRectContainsPoint`: half-open on the maximum edges.
+pub fn bounds_contains(bounds: sidetab.input_math.DisplayBounds, x: f64, y: f64) -> bool {
+    if bounds.width <= 0.0 || bounds.height <= 0.0 {
+        return false
+    }
+    x >= bounds.min_x && x < bounds.min_x + bounds.width
+        && y >= bounds.min_y && y < bounds.min_y + bounds.height
+}
+
+/// Pure `samplePosition` change check: returns the new sample only when position or visibility changed.
+pub fn position_sample(
+    bounds: sidetab.input_math.DisplayBounds,
+    global_x: f64,
+    global_y: f64,
+    last: Option<CursorPosition>,
+) -> Option<CursorPosition> {
+    if bounds.width <= 0.0 || bounds.height <= 0.0 {
+        return .None
+    }
+    let visible = bounds_contains(bounds, global_x, global_y)
+    let x = ((global_x - bounds.min_x) / bounds.width).to_f32()
+    let y = ((global_y - bounds.min_y) / bounds.height).to_f32()
+    match last {
+        .Some(prev) => {
+            if prev.visible == visible && (!visible || (prev.x == x && prev.y == y)) {
+                return .None
+            }
+        },
+        .None => {},
+    }
+    .Some(CursorPosition { x, y, visible })
+}
+
+@derive(Copy)
+pub struct PositionState {
+    last: Option<CursorPosition>
+}
+
+pub fn PositionState.new() -> PositionState {
+    PositionState { last: .None }
+}
+
+pub fn PositionState.reset(mut s: PositionState) {
+    s.last = .None
+}
+
+/// Samples a new position into the state, returning it only when a CURSOR_POS message is due.
+pub fn PositionState.sample(
+    mut s: PositionState,
+    bounds: sidetab.input_math.DisplayBounds,
+    global_x: f64,
+    global_y: f64,
+) -> Option<CursorPosition> {
+    match position_sample(bounds, global_x, global_y, s.last) {
+        .Some(pos) => {
+            s.last = .Some(pos)
+            .Some(pos)
+        },
+        .None => .None,
+    }
+}
+
+/// Last sampled position while it is visible inside the display, for focus ordering.
+pub fn PositionState.last_normalized_point(s: PositionState) -> Option<(f32, f32)> {
+    match s.last {
+        .Some(pos) if pos.visible => .Some((pos.x, pos.y)),
+        _ => .None,
+    }
+}
+
+/// CURSOR_POS payload: visible flag, big-endian f32 x and y, big-endian u64 host microseconds.
+pub fn position_payload(pos: CursorPosition, timestamp_micros: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(17)
+    out.push(if pos.visible { 1u8 } else { 0u8 })
+    out.push_u32_be(pos.x.to_bits())
+    out.push_u32_be(pos.y.to_bits())
+    out.push_u64_be(timestamp_micros)
+    out
+}
+
+/// CURSOR_SHAPE payload: clamped big-endian u16 hotspot coordinates followed by the PNG.
+pub fn shape_payload(hot_x: i64, hot_y: i64, png: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(png.len() + 4)
+    out.push_u16_be(clamp_u16(hot_x))
+    out.push_u16_be(clamp_u16(hot_y))
+    out.push_bytes(png)
+    out
+}

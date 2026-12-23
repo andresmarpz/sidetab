@@ -1,0 +1,110 @@
+/// Sparse luma probe for still invalidation against a full-frame dirty claim.
+namespace sidetab.content_probe
+
+pub const BLOCK_SIZE: u64 = 64
+pub const GRID: u64 = 4
+pub const TOLERANCE: i32 = 2
+
+pub struct ContentProbe {
+    pub width: u32
+    pub height: u32
+    cols: u64
+    rows: u64
+    reference: Option<Vec<u8>>,
+}
+
+pub fn ContentProbe.new(width: u32, height: u32) -> ContentProbe {
+    let cols = (width.to_u64() + BLOCK_SIZE - 1) / BLOCK_SIZE
+    let rows = (height.to_u64() + BLOCK_SIZE - 1) / BLOCK_SIZE
+    ContentProbe { width, height, cols, rows, reference: .None }
+}
+
+pub fn ContentProbe.reset(mut p: ContentProbe) {
+    p.reference = .None
+}
+
+priv fn ContentProbe.sample(p: ContentProbe, luma: [u8], row_bytes: u64) -> Option<Vec<u8>> {
+    if p.width == 0 || p.height == 0 {
+        return .None
+    }
+    let step = BLOCK_SIZE / GRID
+    let count = p.cols * p.rows * GRID * GRID
+    let out: Vec<u8> = Vec.filled(count, 0u8)
+    let max_x = p.width.to_u64() - 1
+    let max_y = p.height.to_u64() - 1
+    let i: u64 = 0
+    for by in 0..p.rows {
+        for bx in 0..p.cols {
+            for sy in 0..GRID {
+                let y = std.num.min(by * BLOCK_SIZE + sy * step + step / 2, max_y)
+                let row_start = std.u64.saturating_mul(y, row_bytes)
+                for sx in 0..GRID {
+                    let x = std.num.min(bx * BLOCK_SIZE + sx * step + step / 2, max_x)
+                    let at = std.u64.saturating_add(row_start, x)
+                    if at >= luma.len() {
+                        return .None
+                    }
+                    out[i] = luma[at]
+                    i += 1
+                }
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// Records a new reference sample. Returns false when the buffer is too short for the grid.
+pub fn ContentProbe.refresh(mut p: ContentProbe, luma: [u8], row_bytes: u64) -> bool {
+    match p.sample(luma, row_bytes) {
+        .Some(samples) => {
+            p.reference = .Some(samples)
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Returns the 64 px blocks that differ from the reference by more than 2 luma levels and makes
+/// the new sample the reference. A first call with no reference returns None after storing it.
+pub fn ContentProbe.changed_rects(mut p: ContentProbe, luma: [u8], row_bytes: u64) -> Option<Vec<sidetab.block_mask.DirtyRect>> {
+    let .Some(current) = p.sample(luma, row_bytes) else { return .None }
+    let previous = std.mem.take<Option<Vec<u8>>>(mut p.reference)
+    match previous {
+        .None => {
+            p.reference = .Some(current)
+            .None
+        },
+        .Some(prev) => {
+            if prev.len() != current.len() {
+                p.reference = .Some(current)
+                return .None
+            }
+            let per_block = GRID * GRID
+            let rects: Vec<sidetab.block_mask.DirtyRect> = []
+            for block in 0..(p.cols * p.rows) {
+                let base = block * per_block
+                let changed = for i in base..(base + per_block) {
+                    let now = current[i].to_i32()
+                    let before = prev[i].to_i32()
+                    let diff = if now >= before { now - before } else { before - now }
+                    if diff > TOLERANCE {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if changed {
+                    let col = block % p.cols
+                    let row = block / p.cols
+                    let x = col * BLOCK_SIZE
+                    let y = row * BLOCK_SIZE
+                    let w = std.num.min(BLOCK_SIZE, p.width.to_u64() - x)
+                    let h = std.num.min(BLOCK_SIZE, p.height.to_u64() - y)
+                    rects.push(sidetab.block_mask.DirtyRect { x: x.to_i32(), y: y.to_i32(), width: w.to_i32(), height: h.to_i32() })
+                }
+            }
+            p.reference = .Some(current)
+            .Some(rects)
+        },
+    }
+}

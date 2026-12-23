@@ -1,0 +1,220 @@
+/// BGRA to NV12 colour conversion and CPU resize helpers.
+namespace sidetab.color
+
+@inline
+priv fn luma(r: i32, g: i32, b: i32) -> u8 {
+    let raw = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16
+    std.num.clamp(raw, 16, 235).to_u8()
+}
+
+@inline
+priv fn chroma_u(r: i32, g: i32, b: i32) -> u8 {
+    let raw = ((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128
+    std.num.clamp(raw, 16, 240).to_u8()
+}
+
+@inline
+priv fn chroma_v(r: i32, g: i32, b: i32) -> u8 {
+    let raw = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128
+    std.num.clamp(raw, 16, 240).to_u8()
+}
+
+@inline
+priv fn bgra_row_fits(bgra_len: u64, rows: u64, stride: u64, row_bytes: u64) -> bool {
+    if rows == 0 {
+        return true
+    }
+    let last = std.u64.saturating_mul(rows - 1, stride)
+    let need = std.u64.saturating_add(last, row_bytes)
+    need <= bgra_len
+}
+
+/// Converts a full BGRA (8-bit/channel) image to tightly packed BT.709 video-range NV12.
+pub fn bgra_to_nv12(bgra: [u8], stride: u64, width: u32, height: u32, mut dst: Vec<u8>) -> bool {
+    if width % 2 != 0 || height % 2 != 0 {
+        return false
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let row_bytes = w * 4
+    if stride < row_bytes {
+        return false
+    }
+    if !bgra_row_fits(bgra.len(), h, stride, row_bytes) {
+        return false
+    }
+    let y_len = w * h
+    let uv_len = w * (h / 2)
+    dst.clear()
+    dst.resize_u8(y_len + uv_len, 0u8)
+    let row: u64 = 0
+    while row < h {
+        let row0 = row * stride
+        let row1 = (row + 1) * stride
+        let uv_base = y_len + (row / 2) * w
+        let col: u64 = 0
+        while col < w {
+            let i0 = col * 4
+            let i1 = i0 + 4
+            let b00 = bgra[row0 + i0].to_i32()
+            let g00 = bgra[row0 + i0 + 1].to_i32()
+            let r00 = bgra[row0 + i0 + 2].to_i32()
+            let b01 = bgra[row0 + i1].to_i32()
+            let g01 = bgra[row0 + i1 + 1].to_i32()
+            let r01 = bgra[row0 + i1 + 2].to_i32()
+            let b10 = bgra[row1 + i0].to_i32()
+            let g10 = bgra[row1 + i0 + 1].to_i32()
+            let r10 = bgra[row1 + i0 + 2].to_i32()
+            let b11 = bgra[row1 + i1].to_i32()
+            let g11 = bgra[row1 + i1 + 1].to_i32()
+            let r11 = bgra[row1 + i1 + 2].to_i32()
+
+            dst[row * w + col] = luma(r00, g00, b00)
+            dst[row * w + col + 1] = luma(r01, g01, b01)
+            dst[(row + 1) * w + col] = luma(r10, g10, b10)
+            dst[(row + 1) * w + col + 1] = luma(r11, g11, b11)
+
+            let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2
+            let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2
+            let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2
+            dst[uv_base + col] = chroma_u(r_avg, g_avg, b_avg)
+            dst[uv_base + col + 1] = chroma_v(r_avg, g_avg, b_avg)
+            col += 2
+        }
+        row += 2
+    }
+    true
+}
+
+/// Converts a BGRA region `(x, y, tile_w, tile_h)` directly to tightly packed NV12.
+pub fn bgra_region_to_nv12(
+    bgra: [u8],
+    stride: u64,
+    x: u32,
+    y: u32,
+    tile_w: u32,
+    tile_h: u32,
+    mut dst: Vec<u8>,
+) -> bool {
+    if tile_w % 2 != 0 || tile_h % 2 != 0 {
+        return false
+    }
+    let w = tile_w.to_u64()
+    let h = tile_h.to_u64()
+    let ox = x.to_u64()
+    let oy = y.to_u64()
+    let row_end = std.u64.saturating_add(std.u64.saturating_add(ox, w), 0u64)
+    let row_bytes = std.u64.saturating_mul(row_end, 4)
+    if stride < row_bytes {
+        return false
+    }
+    if !bgra_row_fits(bgra.len(), h, stride, row_bytes) {
+        return false
+    }
+    let y_len = w * h
+    let uv_len = w * (h / 2)
+    dst.clear()
+    dst.resize_u8(y_len + uv_len, 0u8)
+    let row: u64 = 0
+    while row < h {
+        let base0 = std.u64.saturating_add(oy, row)
+        let base1 = std.u64.saturating_add(oy, row + 1)
+        let row0 = base0 * stride
+        let row1 = base1 * stride
+        let uv_base = y_len + (row / 2) * w
+        let col: u64 = 0
+        while col < w {
+            let i0 = ox * 4 + col * 4
+            let i1 = i0 + 4
+            let b00 = bgra[row0 + i0].to_i32()
+            let g00 = bgra[row0 + i0 + 1].to_i32()
+            let r00 = bgra[row0 + i0 + 2].to_i32()
+            let b01 = bgra[row0 + i1].to_i32()
+            let g01 = bgra[row0 + i1 + 1].to_i32()
+            let r01 = bgra[row0 + i1 + 2].to_i32()
+            let b10 = bgra[row1 + i0].to_i32()
+            let g10 = bgra[row1 + i0 + 1].to_i32()
+            let r10 = bgra[row1 + i0 + 2].to_i32()
+            let b11 = bgra[row1 + i1].to_i32()
+            let g11 = bgra[row1 + i1 + 1].to_i32()
+            let r11 = bgra[row1 + i1 + 2].to_i32()
+
+            dst[row * w + col] = luma(r00, g00, b00)
+            dst[row * w + col + 1] = luma(r01, g01, b01)
+            dst[(row + 1) * w + col] = luma(r10, g10, b10)
+            dst[(row + 1) * w + col + 1] = luma(r11, g11, b11)
+
+            let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2
+            let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2
+            let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2
+            dst[uv_base + col] = chroma_u(r_avg, g_avg, b_avg)
+            dst[uv_base + col + 1] = chroma_v(r_avg, g_avg, b_avg)
+            col += 2
+        }
+        row += 2
+    }
+    true
+}
+
+@inline
+priv fn round_u8(v: f64) -> u8 {
+    std.f64.round(v).clamp(0.0, 255.0).to_u8()
+}
+
+/// Bilinear BGRA resize used on the CPU fallback path when capture size differs from stream size.
+pub fn resize_bgra(
+    src: [u8],
+    src_stride: u64,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Option<Vec<u8>> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return .None
+    }
+    let sw = src_w.to_u64()
+    let sh = src_h.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    if src_stride < sw * 4 || !bgra_row_fits(src.len(), sh, src_stride, sw * 4) {
+        return .None
+    }
+    if src_w == dst_w && src_h == dst_h && src_stride == sw * 4 {
+        return .Some(src[0..sw * sh * 4].to_vec())
+    }
+    let pixels = dw * dh
+    if pixels > std.u64.MAX / 4 {
+        return .None
+    }
+    let dst: Vec<u8> = Vec.filled(pixels * 4, 0u8)
+    let src_f = src
+    let dst_f = dst.view_of_mut()
+    let sw_f = sw.to_f64()
+    let sh_f = sh.to_f64()
+    let dw_f = dw.to_f64()
+    let dh_f = dh.to_f64()
+    for y in 0..dh {
+        let sy = ((y.to_f64() + 0.5) * sh_f / dh_f - 0.5).clamp(0.0, (sh - 1).to_f64())
+        let y0 = sy.floor().to_u64()
+        let y1 = std.num.min(y0 + 1, sh - 1)
+        let fy = sy - y0.to_f64()
+        for x in 0..dw {
+            let sx = ((x.to_f64() + 0.5) * sw_f / dw_f - 0.5).clamp(0.0, (sw - 1).to_f64())
+            let x0 = sx.floor().to_u64()
+            let x1 = std.num.min(x0 + 1, sw - 1)
+            let fx = sx - x0.to_f64()
+            let i00 = y0 * src_stride + x0 * 4
+            let i10 = y0 * src_stride + x1 * 4
+            let i01 = y1 * src_stride + x0 * 4
+            let i11 = y1 * src_stride + x1 * 4
+            let out = (y * dw + x) * 4
+            for c in 0..4 {
+                let top = src_f[i00 + c].to_f64() * (1.0 - fx) + src_f[i10 + c].to_f64() * fx
+                let bot = src_f[i01 + c].to_f64() * (1.0 - fx) + src_f[i11 + c].to_f64() * fx
+                dst_f[out + c] = round_u8(top * (1.0 - fy) + bot * fy)
+            }
+        }
+    }
+    .Some(dst)
+}

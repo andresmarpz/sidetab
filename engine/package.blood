@@ -15,7 +15,7 @@ Package {
         }
         windows: Link {
             c_sources: ["native/queue.c", "native/win/frame.cpp", "native/win/capture.cpp", "native/win/display.cpp", "native/win/input.cpp", "native/win/crypto.cpp", "native/win/system.cpp"]
-            libraries: ["advapi32", "bcrypt", "d3d11", "dnsapi", "dxgi", "gdi32", "iphlpapi", "ncrypt", "user32", "winmm", "ws2_32"]
+            libs: ["advapi32", "bcrypt", "d3d11", "dnsapi", "dxgi", "gdi32", "iphlpapi", "ncrypt", "user32", "winmm", "ws2_32"]
             c_flags: ["-Wall", "-Wextra"]
         }
     }

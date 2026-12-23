@@ -25,8 +25,9 @@
 
 namespace {
 
-constexpr UINT ACQUIRE_TIMEOUT_MS = 4;  // Short so still requests do not wait behind a full timeout.
-constexpr UINT RETRY_TIMEOUT_MS = 20;
+constexpr UINT ACQUIRE_TIMEOUT_MS = 20;
+constexpr UINT STILL_ACQUIRE_TIMEOUT_MS = 4;
+constexpr uint64_t STILL_ACTIVE_US = 1000000;
 
 static int32_t sat_i32(int64_t value) {
     if (value > INT32_MAX) return INT32_MAX;
@@ -246,20 +247,32 @@ bool CursorGpu::init_shaders(ID3D11Device *device, ID3D11DeviceContext *context,
     ComPtr<ID3DBlob> ps_blob;
     bool ok = compile_cursor_shader(compile, "VSMain", "vs_5_0", vs_blob, error) &&
               compile_cursor_shader(compile, "PSMain", "ps_5_0", ps_blob, error);
-    FreeLibrary(module);
-    if (!ok) return false;
+    if (!ok) {
+        FreeLibrary(module);
+        return false;
+    }
     HRESULT hr = device_->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(),
                                              nullptr, vertex_shader_.GetAddressOf());
     if (FAILED(hr) || !vertex_shader_) {
         error = make_error("CreateVertexShader(cursor) failed", hr);
+        vs_blob.Reset();
+        ps_blob.Reset();
+        FreeLibrary(module);
         return false;
     }
     hr = device_->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr,
                                     pixel_shader_.GetAddressOf());
     if (FAILED(hr) || !pixel_shader_) {
         error = make_error("CreatePixelShader(cursor) failed", hr);
+        vs_blob.Reset();
+        ps_blob.Reset();
+        FreeLibrary(module);
         return false;
     }
+    // The blobs and their Release calls live in d3dcompiler_47.dll, so unload it only after they are gone.
+    vs_blob.Reset();
+    ps_blob.Reset();
+    FreeLibrary(module);
     D3D11_BUFFER_DESC buffer_desc{};
     buffer_desc.ByteWidth = sizeof(CursorConstants);
     buffer_desc.Usage = D3D11_USAGE_DYNAMIC;
@@ -858,6 +871,7 @@ struct Capture {
     std::wstring device_name;
     std::shared_ptr<WinReleaseGate> gate;
     std::atomic<bool> stop{false};
+    std::atomic<uint64_t> last_still_us{0};
     std::mutex still_mutex;
     std::vector<uint32_t> still_requests;
     std::vector<uint32_t> still_scratch;
@@ -893,6 +907,15 @@ struct Capture {
           shows_cursor(config.shows_cursor != 0),
           device_name(std::move(name)),
           gate(std::make_shared<WinReleaseGate>()) {}
+
+    UINT acquire_timeout_ms() const {
+        uint64_t last = last_still_us.load(std::memory_order_relaxed);
+        if (last != 0) {
+            uint64_t now = st_now_us();
+            if (now >= last && now - last < STILL_ACTIVE_US) return STILL_ACQUIRE_TIMEOUT_MS;
+        }
+        return ACQUIRE_TIMEOUT_MS;
+    }
 
     void wait_interruptible(uint32_t milliseconds) const {
         if (gate && gate->event) {
@@ -1010,7 +1033,7 @@ struct Capture {
             if (pick == CaptureComposer::SlotPick::Ok) return SlotStatus::Ok;
             if (pick == CaptureComposer::SlotPick::Failed) return SlotStatus::Failed;
             // Hold the frame until a released ring slot is available; do not drop its dirty data.
-            wait_interruptible(ACQUIRE_TIMEOUT_MS);
+            wait_interruptible(acquire_timeout_ms());
             if (stop.load()) return SlotStatus::Stopped;
             process_pending_stills();
         }
@@ -1252,7 +1275,7 @@ struct Capture {
                     win_log("[capture] waiting to reacquire desktop duplication: %s", error.c_str());
                     logged_access_lost = true;
                 }
-                wait_interruptible(RETRY_TIMEOUT_MS);
+                wait_interruptible(ACQUIRE_TIMEOUT_MS);
                 return 0;
             }
         }
@@ -1260,7 +1283,7 @@ struct Capture {
         ComPtr<IDXGIOutputDuplication> dupl = duplication;
         DXGI_OUTDUPL_FRAME_INFO frame_info{};
         ComPtr<IDXGIResource> resource;
-        HRESULT acquire = dupl->AcquireNextFrame(ACQUIRE_TIMEOUT_MS, &frame_info, resource.GetAddressOf());
+        HRESULT acquire = dupl->AcquireNextFrame(acquire_timeout_ms(), &frame_info, resource.GetAddressOf());
         if (FAILED(acquire)) {
             if (acquire == DXGI_ERROR_WAIT_TIMEOUT) return 0;
             if (acquire == DXGI_ERROR_ACCESS_LOST) {
@@ -1496,6 +1519,7 @@ void st_capture_still(StHandle handle, uint32_t request_id) {
             std::lock_guard<std::mutex> lock(capture->still_mutex);
             if (capture->stop.load()) return;
             capture->still_requests.push_back(request_id);
+            capture->last_still_us.store(st_now_us(), std::memory_order_relaxed);
         }
         if (capture->gate) capture->gate->signal();
     } catch (const std::bad_alloc &) {

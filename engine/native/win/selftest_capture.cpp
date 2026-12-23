@@ -40,6 +40,11 @@ struct CaptureTestRng {
     }
 };
 
+static void capture_begin(const char *name) {
+    printf("[test] %s\n", name);
+    fflush(stdout);
+}
+
 static bool capture_check(const char *name, bool ok) {
     printf("%s: %s\n", name, ok ? "ok" : "FAIL");
     return ok;
@@ -1058,15 +1063,21 @@ int capture_bench_main(void) {
 
 bool exercise_capture(void) {
     bool ok = true;
+    capture_begin("capture_stale_rects");
     ok = exercise_stale_rects() && ok;
+    capture_begin("capture_cursor_shader");
     ok = exercise_cursor_shader() && ok;
+    capture_begin("capture_compose_gpu");
     ok = exercise_compose_path(true, "capture_compose_gpu", 0x1234u) && ok;
+    capture_begin("capture_compose_cpu");
     ok = exercise_compose_path(false, "capture_compose_cpu", 0x5678u) && ok;
+    capture_begin("capture_duplication_probe");
     exercise_duplication_probe();
 
     std::string error;
     ComPtr<ID3D11Device> warp_device;
     ComPtr<ID3D11DeviceContext> warp_context;
+    capture_begin("capture_bench_software_warp");
     if (create_warp_device(warp_device, warp_context, error)) {
         ok = run_capture_benchmark(warp_device.Get(), warp_context.Get(), "software WARP", 24) && ok;
     } else {

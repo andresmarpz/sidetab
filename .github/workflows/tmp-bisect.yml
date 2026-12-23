@@ -24,7 +24,7 @@ jobs:
           export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
           source scripts/windows-sdk.sh
           mkdir -p dist
-          for c in 313f6807 ac82371 2def1b1 3567d96 03dd736; do
+          for c in 313f6807 7d7507b 8ee5e07 b630f28 9253f2c 18788e6 922986e 592882f; do
             git worktree add --detach "w-$c" "$c"
             (cd "w-$c/engine" && blood pkg fetch && blood build engine.main --release --opt s --lto full --symbols --target x86_64-pc-windows-msvc -o "../../dist/$c.exe") || echo "BUILD FAILED $c"
           done
@@ -53,4 +53,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with: {name: out, path: out}
-# run 2
+# run 3

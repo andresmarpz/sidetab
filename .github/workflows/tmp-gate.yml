@@ -16,9 +16,16 @@ permissions:
 
 jobs:
   tool-test:
-    name: Windows tool test ${{ inputs.scenario }}
+    name: Windows ${{ matrix.label }} ${{ inputs.scenario || 'classic' }}
     runs-on: windows-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include:
+          - {label: new-new, artifact: sidetab-engine-windows-new}
+          - {label: old-old, artifact: sidetab-engine-windows-legacy}
     defaults:
       run:
         shell: bash
@@ -29,7 +36,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p engines
-          gh run download 51299121125 --repo "${{ github.repository }}" -n sidetab-engine-windows-new -D engines
+          gh run download 51299121125 --repo "${{ github.repository }}" -n "${{ matrix.artifact }}" -D engines
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -42,8 +49,8 @@ jobs:
             --old engines/sidetab-engine.exe \
             --new engines/sidetab-engine.exe \
             --gate --baseline-name test --no-cursor \
-            --seconds ${{ inputs.seconds }} \
-            --scenarios "${{ inputs.scenario }}" \
+            --seconds ${{ inputs.seconds || '2' }} \
+            --scenarios "${{ inputs.scenario || 'classic' }}" \
             --out out/results.json > out/results.log 2>&1
           code=$?
           echo "gate exit=$code"
@@ -52,6 +59,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: tool-test-${{ inputs.scenario }}
+          name: tool-test-${{ matrix.label }}-${{ inputs.scenario || 'classic' }}
           path: out
           if-no-files-found: warn

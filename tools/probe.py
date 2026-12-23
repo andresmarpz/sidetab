@@ -1797,6 +1797,7 @@ def main():
                 sys.exit(1)
             time.sleep(0.0005)
     conn, locally_trusted, host, port = dial(a, store, a.name, target)
+    _TIMING["handshake_done_ns"] = shared_monotonic_ns()
 
     ensure_paired(
         conn, store, host, port, locally_trusted, a.pair,
@@ -1804,11 +1805,13 @@ def main():
         pair_timeout=a.pair_timeout, force_pair=a.force_pair, qr=qr_options(a),
         bad_commit=a.bad_commit, malformed=a.malformed_pair_request
     )
+    _TIMING["paired_ns"] = shared_monotonic_ns()
 
     initial_active = not (a.standby or a.activate_after is not None)
     conn.send(HELLO, make_hello(a.name, w, h, a.modes, a.stills, active=initial_active,
                                 hybrid=a.hybrid, regions=a.regions, copy=a.copy, front=a.front,
                                 cursor=not a.no_cursor, hybrid_scaled=a.hybrid_scaled))
+    _TIMING["client_hello_ns"] = shared_monotonic_ns()
     print("sent HELLO protocol=3 active=%s hybrid=%s regions=%s front=%s" % (
         initial_active, a.hybrid, a.regions, a.front), flush=True)
     if a.hybrid and abs(3 / 2 - w / h) / (w / h) > 0.01:
@@ -2189,6 +2192,8 @@ def main():
             if frames_write:
                 frames_write.close()
                 frames_write = None
+            if "config_ns" not in _TIMING:
+                _TIMING["config_ns"] = shared_monotonic_ns()
             print("CONFIG #%d" % configs_seen, config, flush=True)
             if a.modes and (tiles_x * tiles_y) > 1:
                 print("tiled stream: %dx%d, %dx%d total" % (
@@ -2577,7 +2582,16 @@ def main():
                 center = int(change.get("frame", 0))
                 for idx in range(max(0, center - 3), min(len(intervals), center + 4)):
                     switch_intervals.append(intervals[idx])
+        def phase_ms(key):
+            value = _TIMING.get(key)
+            if value is None or start_ns is None:
+                return None
+            return round((value - start_ns) / 1_000_000.0, 4)
         timing = {
+            "handshake_done_ms": phase_ms("handshake_done_ns"),
+            "paired_ms": phase_ms("paired_ns"),
+            "client_hello_ms": phase_ms("client_hello_ns"),
+            "config_received_ms": phase_ms("config_ns"),
             "first_frame_ms": round((first_frame_mono - tcp_connected) * 1000.0, 4)
                 if tcp_connected is not None and first_frame_mono is not None else None,
             "first_still_ms": round((first_still_mono - tcp_connected) * 1000.0, 4)

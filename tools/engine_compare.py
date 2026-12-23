@@ -503,6 +503,10 @@ def run_one(engine_path, engine_name, scenario, round_number, seconds, port, ext
         record["still_count"] = int(timings.get("still_count") or 0)
         record["protocol_reply_ms"] = timings.get("protocol_reply_ms")
         record["listen_ms"] = timings.get("listen_ms")
+        record["handshake_done_ms"] = timings.get("handshake_done_ms")
+        record["paired_ms"] = timings.get("paired_ms")
+        record["client_hello_ms"] = timings.get("client_hello_ms")
+        record["config_received_ms"] = timings.get("config_received_ms")
         record["connect_first_frame_ms"] = timings.get("first_frame_ms")
         record["connect_first_still_ms"] = timings.get("first_still_ms")
         record["cpu_per_stream_s"] = cpu_delta / stream_seconds if stream_seconds > 0.0 else None
@@ -739,8 +743,8 @@ def paired_gate(old_values, new_values, higher_is_worse, abs_floor, pct_floor, s
     return result
 
 
-def pooled_interval_gate(old_runs, new_runs, key, quantile, seed_key, alpha=GATE_ALPHA):
-    """Pool all raw intervals per side per look; paired cluster bootstrap of the change."""
+def pooled_interval_gates(old_runs, new_runs, seed_key, alpha=GATE_ALPHA, look=None):
+    """Pool raw frame intervals per side; paired cluster bootstrap of pooled p50 and p95."""
     old_by_round = {r["round"]: r for r in old_runs if r.get("ok")}
     new_by_round = {r["round"]: r for r in new_runs if r.get("ok")}
     pairs = []
@@ -748,24 +752,34 @@ def pooled_interval_gate(old_runs, new_runs, key, quantile, seed_key, alpha=GATE
         old_record = old_by_round.get(round_number)
         new_record = new_by_round.get(round_number)
         if not old_record or not new_record:
-            return {"status": "broken", "reason": "a paired round failed or missed this metric",
-                    "alpha": alpha}
+            error = {"status": "broken", "reason": "a paired round failed or missed frame intervals",
+                     "alpha": alpha}
+            return {"frame_interval_p50_ms": dict(error),
+                    "frame_interval_p95_ms": dict(error)}
         old_intervals = old_record.get("frame_intervals_ms")
         new_intervals = new_record.get("frame_intervals_ms")
         if not old_intervals or not new_intervals:
-            return {"status": "broken", "reason": "frame intervals missing", "alpha": alpha}
+            error = {"status": "broken", "reason": "frame intervals missing", "alpha": alpha}
+            return {"frame_interval_p50_ms": dict(error),
+                    "frame_interval_p95_ms": dict(error)}
         pairs.append((sorted(float(x) for x in old_intervals),
                       sorted(float(x) for x in new_intervals)))
     if not pairs:
-        return {"status": "broken", "reason": "no frame intervals", "alpha": alpha}
+        error = {"status": "broken", "reason": "no frame intervals", "alpha": alpha}
+        return {"frame_interval_p50_ms": dict(error),
+                "frame_interval_p95_ms": dict(error)}
     old_all = sorted(value for pair in pairs for value in pair[0])
     new_all = sorted(value for pair in pairs for value in pair[1])
-    old_stat = percentile(old_all, quantile)
-    new_stat = percentile(new_all, quantile)
-    point_diff = new_stat - old_stat
-    rng = random.Random(zlib.crc32(("engine:pooled:%s:%s:%d" % (key, seed_key, len(pairs))).encode("utf-8")))
+    stats = {}
+    for quantile, key in ((0.5, "frame_interval_p50_ms"), (0.95, "frame_interval_p95_ms")):
+        old_stat = percentile(old_all, quantile)
+        new_stat = percentile(new_all, quantile)
+        stats[key] = {
+            "quantile": quantile, "old_stat": old_stat, "new_stat": new_stat,
+            "point": new_stat - old_stat, "boot": [],
+        }
+    rng = random.Random(zlib.crc32(("engine:pooled:%s:%d" % (seed_key, len(pairs))).encode("utf-8")))
     n = len(pairs)
-    boot = []
     for _ in range(BOOTSTRAP_ITERATIONS):
         old_pool = []
         new_pool = []
@@ -775,23 +789,28 @@ def pooled_interval_gate(old_runs, new_runs, key, quantile, seed_key, alpha=GATE
             new_pool.extend(new_values)
         old_pool.sort()
         new_pool.sort()
-        boot.append(percentile(new_pool, quantile) - percentile(old_pool, quantile))
-    boot.sort()
-    ci_low = percentile(boot, alpha / 2.0)
-    ci_high = percentile(boot, 1.0 - alpha / 2.0)
-    floor = max(0.5, abs(old_stat) * 0.02)
-    result = classify_gate(
-        old_stat, new_stat, point_diff, ci_low, ci_high, floor, 0.05
-    )
-    result.update({
-        "n": n,
-        "old_median": old_stat,
-        "new_median": new_stat,
-        "pooled": True,
-        "raw_samples_old": len(old_all),
-        "raw_samples_new": len(new_all),
-        "alpha": alpha,
-    })
+        stats["frame_interval_p50_ms"]["boot"].append(
+            percentile(new_pool, 0.5) - percentile(old_pool, 0.5))
+        stats["frame_interval_p95_ms"]["boot"].append(
+            percentile(new_pool, 0.95) - percentile(old_pool, 0.95))
+    result = {}
+    for key, data in stats.items():
+        boot = sorted(data["boot"])
+        ci_low = percentile(boot, alpha / 2.0)
+        ci_high = percentile(boot, 1.0 - alpha / 2.0)
+        floor = max(0.5, abs(data["old_stat"]) * 0.02)
+        entry = classify_gate(
+            data["old_stat"], data["new_stat"], data["point"], ci_low, ci_high, floor, 0.05)
+        entry.update({
+            "n": n,
+            "old_median": data["old_stat"],
+            "new_median": data["new_stat"],
+            "pooled": True,
+            "raw_samples_old": len(old_all),
+            "raw_samples_new": len(new_all),
+            "alpha": alpha,
+        })
+        result[key] = entry
     return result
 
 
@@ -802,6 +821,11 @@ def evaluate_engine_gate(old_runs, new_runs, alpha, decided=None, look=None, act
     new_by_round = {r["round"]: r for r in new_runs}
     if active_keys is None:
         active_keys = [item[0] for item in METRICS]
+    pooled_entries = None
+    if any(key in active_keys and key not in decided
+           for key in ("frame_interval_p50_ms", "frame_interval_p95_ms")):
+        pooled_entries = pooled_interval_gates(
+            old_runs, new_runs, "engine:look:%d:%d" % (look, len(old_runs)), alpha, look=look)
     for key, label, unit, higher_is_worse, abs_floor in METRICS:
         if key not in active_keys:
             gate[key] = {"status": "not_applicable", "reason": "not measured in this scenario",
@@ -810,11 +834,8 @@ def evaluate_engine_gate(old_runs, new_runs, alpha, decided=None, look=None, act
         if key in decided:
             gate[key] = dict(decided[key])
             continue
-        if key in ("frame_interval_p50_ms", "frame_interval_p95_ms"):
-            quantile = 0.5 if key == "frame_interval_p50_ms" else 0.95
-            entry = pooled_interval_gate(
-                old_runs, new_runs, key, quantile,
-                "engine:look:%s:%s:%d" % (key, look, len(old_runs)), alpha)
+        if key in ("frame_interval_p50_ms", "frame_interval_p95_ms") and pooled_entries is not None:
+            entry = pooled_entries[key]
         else:
             old_values = []
             new_values = []
@@ -1378,10 +1399,10 @@ def _look_status(gate_entries):
     statuses = [entry.get("status") for entry in gate_entries.values()]
     if "broken" in statuses:
         return "broken"
-    if "fail" in statuses:
-        return "fail"
     if "inconclusive" in statuses:
         return "inconclusive"
+    if "fail" in statuses:
+        return "fail"
     return "pass"
 
 
@@ -1525,21 +1546,56 @@ def main(argv):
         port_counter += 1
         return port
 
-    def prepare_identity_dir(prefix):
-        directory = tempfile.mkdtemp(prefix=prefix)
+    def prepared_pair():
+        import base64
+        import hashlib
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+
         order = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
-        while True:
-            value = int.from_bytes(os.urandom(32), "big")
-            if 1 <= value < order:
-                break
-        path = os.path.join(directory, "identity.key")
-        with open(path, "wb") as handle:
-            handle.write(value.to_bytes(32, "big"))
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-        return directory
+
+        def new_identity(directory):
+            directory = tempfile.mkdtemp(prefix=directory)
+            while True:
+                value = int.from_bytes(os.urandom(32), "big")
+                if 1 <= value < order:
+                    break
+            path = os.path.join(directory, "identity.key")
+            with open(path, "wb") as handle:
+                handle.write(value.to_bytes(32, "big"))
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+            key = ec.derive_private_key(value, ec.SECP256R1())
+            pub = key.public_key().public_bytes(
+                serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+            return directory, pub, hashlib.sha256(pub).digest()[:16].hex()
+
+        engine_dir, host_pub, host_id = new_identity("sidetab-engine-prepared-")
+        probe_dir, client_pub, client_id = new_identity("sidetab-probe-prepared-")
+        now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        trusted = {"clients": [{
+            "id": client_id,
+            "name": "probe",
+            "publicKey": base64.b64encode(client_pub).decode("ascii"),
+            "pairedAt": now,
+            "lastSeen": now,
+        }]}
+        hosts = {"hosts": [{
+            "id": host_id,
+            "name": "engine",
+            "publicKey": base64.b64encode(host_pub).decode("ascii"),
+            "lastAddress": "127.0.0.1",
+            "lastPort": args.port_base,
+            "pairedAt": now,
+            "lastSeen": now,
+        }]}
+        for directory, name, obj in ((engine_dir, "trusted.json", trusted),
+                                      (probe_dir, "hosts.json", hosts)):
+            with open(os.path.join(directory, name), "w", encoding="utf-8") as handle:
+                json.dump(obj, handle, sort_keys=True, indent=2)
+        return engine_dir, probe_dir
 
     if args.selftest and (args.gate or args.selftest_only):
         # The engine family and self-test family are each Bonferroni-corrected over their
@@ -1548,8 +1604,7 @@ def main(argv):
         pass
 
     if not args.selftest_only:
-        prepared_engine = prepare_identity_dir("sidetab-engine-prepared-")
-        prepared_probe = prepare_identity_dir("sidetab-probe-prepared-")
+        prepared_engine, prepared_probe = prepared_pair()
     else:
         prepared_engine = prepared_probe = None
     try:
@@ -1749,12 +1804,12 @@ def main(argv):
                                   for sc in results["scenarios"].values()):
                 results["gate"]["status"] = "broken"
                 results["gate"]["exit_code"] = 2
-            elif any(sc.get("status") == "fail" for sc in results["scenarios"].values()):
-                results["gate"]["status"] = "fail"
-                results["gate"]["exit_code"] = 1
             elif any(sc.get("status") == "inconclusive" for sc in results["scenarios"].values()):
                 results["gate"]["status"] = "inconclusive"
                 results["gate"]["exit_code"] = 2
+            elif any(sc.get("status") == "fail" for sc in results["scenarios"].values()):
+                results["gate"]["status"] = "fail"
+                results["gate"]["exit_code"] = 1
             else:
                 results["gate"]["status"] = "pass"
                 results["gate"]["exit_code"] = 0
@@ -1800,12 +1855,12 @@ def main(argv):
                 else:
                     results["gate"]["status"] = "pass"
                     results["gate"]["exit_code"] = 0
+            elif selftest["status"] in ("broken", "inconclusive"):
+                results["gate"]["status"] = "inconclusive" if selftest["status"] == "inconclusive" else "broken"
+                results["gate"]["exit_code"] = 2
             elif selftest["status"] == "fail" and results["gate"]["exit_code"] == 0:
                 results["gate"]["status"] = "fail"
                 results["gate"]["exit_code"] = 1
-            elif selftest["status"] in ("broken", "inconclusive") and results["gate"]["exit_code"] == 0:
-                results["gate"]["status"] = "inconclusive" if selftest["status"] == "inconclusive" else "broken"
-                results["gate"]["exit_code"] = 2
     finally:
         if prepared_engine:
             shutil.rmtree(prepared_engine, ignore_errors=True)

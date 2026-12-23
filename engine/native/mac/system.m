@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include <dns_sd.h>
+#include <pthread/qos.h>
 
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
@@ -385,6 +386,53 @@ uint32_t st_permissions(uint32_t request) {
         CFRelease(mode);
     }
     return result;
+}
+
+// ---- CPU scheduling ----------------------------------------------------------------------
+
+static _Thread_local uint32_t thread_role_current = ST_THREAD_ROLE_NORMAL;
+static _Thread_local qos_class_t thread_role_base_qos = QOS_CLASS_DEFAULT;
+static _Thread_local int thread_role_base_relpri = 0;
+static _Thread_local int thread_role_base_valid = 0;
+
+uint32_t st_mac_thread_role_current(void) {
+    return thread_role_current;
+}
+
+void st_thread_role(uint32_t role) {
+    if (role > ST_THREAD_ROLE_CAPTURE) {
+        st_logf("st_thread_role: unknown role %u", role);
+        return;
+    }
+    if (role == thread_role_current) return;
+    if (role == ST_THREAD_ROLE_NORMAL) {
+        if (thread_role_current != ST_THREAD_ROLE_NORMAL && thread_role_base_valid) {
+            int err = pthread_set_qos_class_self_np(thread_role_base_qos, thread_role_base_relpri);
+            if (err != 0) st_logf("st_thread_role: restore QoS failed: %s", strerror(err));
+        }
+        thread_role_base_valid = 0;
+        thread_role_current = ST_THREAD_ROLE_NORMAL;
+        return;
+    }
+    if (!thread_role_base_valid) {
+        qos_class_t qos = QOS_CLASS_DEFAULT;
+        int relpri = 0;
+        if (pthread_get_qos_class_np(pthread_self(), &qos, &relpri) == 0) {
+            thread_role_base_qos = qos;
+            thread_role_base_relpri = relpri;
+            thread_role_base_valid = 1;
+        }
+    }
+    int err = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    if (err != 0) st_logf("st_thread_role: set QoS failed: %s", strerror(err));
+    thread_role_current = role;
+}
+
+uint32_t st_test_thread_qos(void) {
+    qos_class_t qos = QOS_CLASS_UNSPECIFIED;
+    int relpri = 0;
+    if (pthread_get_qos_class_np(pthread_self(), &qos, &relpri) != 0) return 0u;
+    return (uint32_t)qos;
 }
 
 // ---- System events -----------------------------------------------------------------------

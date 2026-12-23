@@ -22,6 +22,9 @@ void st_wipe(void *data, size_t len);
 // Copies at most `cap` bytes and returns the full length.
 size_t st_put_bytes(const uint8_t *data, size_t len, uint8_t *out, size_t cap);
 
+// The scheduling role currently set by st_thread_role on the calling thread.
+uint32_t st_mac_thread_role_current(void);
+
 #if defined(__cplusplus)
 }
 #endif

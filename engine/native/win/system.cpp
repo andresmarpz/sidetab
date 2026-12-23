@@ -6,6 +6,7 @@
 #include <iphlpapi.h>
 #include <windns.h>
 #include <mmsystem.h>
+#include <avrt.h>
 #include <wctype.h>
 
 #include <stdio.h>
@@ -15,6 +16,70 @@
 #include "win_internal.h"
 
 struct Advertise;
+
+// ---- CPU scheduling ----------------------------------------------------------------------
+
+static _Thread_local uint32_t thread_role_current = ST_THREAD_ROLE_NORMAL;
+static _Thread_local int thread_role_saved_priority = THREAD_PRIORITY_NORMAL;
+static _Thread_local int thread_role_priority_saved = 0;
+static _Thread_local HANDLE thread_role_task = NULL;
+
+uint32_t win_thread_role_current(void) {
+    return thread_role_current;
+}
+
+static void role_leave_mmcss(void) {
+    if (thread_role_task) {
+        if (!AvRevertMmThreadCharacteristics(thread_role_task)) {
+            win_log("[role] AvRevertMmThreadCharacteristics failed (%lu)", (unsigned long)GetLastError());
+        }
+        thread_role_task = NULL;
+    }
+    if (thread_role_priority_saved) {
+        if (!SetThreadPriority(GetCurrentThread(), thread_role_saved_priority)) {
+            win_log("[role] SetThreadPriority restore failed (%lu)", (unsigned long)GetLastError());
+        }
+        thread_role_priority_saved = 0;
+    }
+}
+
+void st_thread_role(uint32_t role) {
+    if (role > ST_THREAD_ROLE_CAPTURE) {
+        win_log("[role] unknown role %u", (unsigned)role);
+        return;
+    }
+    if (role == thread_role_current) return;
+    if (role == ST_THREAD_ROLE_NORMAL) {
+        role_leave_mmcss();
+        thread_role_current = ST_THREAD_ROLE_NORMAL;
+        return;
+    }
+    if (!thread_role_priority_saved && !thread_role_task) {
+        int priority = GetThreadPriority(GetCurrentThread());
+        if (priority != THREAD_PRIORITY_ERROR_RETURN) {
+            thread_role_saved_priority = priority;
+            thread_role_priority_saved = 1;
+        }
+    }
+    // "Capture" is MMCSS's background capture/encode task: Medium category,
+    // Background Only, so it keeps its share without a window or foreground focus.
+    if (!thread_role_task && !thread_role_priority_saved) {
+        DWORD task_index = 0;
+        thread_role_task = AvSetMmThreadCharacteristicsW(L"Capture", &task_index);
+    }
+    AVRT_PRIORITY priority = role == ST_THREAD_ROLE_STREAM ? AVRT_PRIORITY_CRITICAL : AVRT_PRIORITY_HIGH;
+    if (thread_role_task) {
+        if (!AvSetMmThreadPriority(thread_role_task, priority)) {
+            win_log("[role] AvSetMmThreadPriority failed (%lu)", (unsigned long)GetLastError());
+        }
+    } else {
+        int fallback = role == ST_THREAD_ROLE_STREAM ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_ABOVE_NORMAL;
+        if (!SetThreadPriority(GetCurrentThread(), fallback)) {
+            win_log("[role] SetThreadPriority failed (%lu)", (unsigned long)GetLastError());
+        }
+    }
+    thread_role_current = role;
+}
 
 // ---- Process main loop ---------------------------------------------------------------------
 

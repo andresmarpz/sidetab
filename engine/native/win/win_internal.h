@@ -14,6 +14,9 @@
 // Sets per-monitor-v2 DPI awareness once per process, before coordinates are read.
 void win_ensure_dpi_awareness(void);
 
+// The scheduling role currently set by st_thread_role on the calling thread.
+uint32_t win_thread_role_current(void);
+
 // Appends to a caller buffer while always tracking the full length.
 typedef struct WinOut {
     uint8_t *out;

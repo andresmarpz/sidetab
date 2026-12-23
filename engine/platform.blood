@@ -243,5 +243,10 @@ pub shareable extern service Os {
     fn permissions(request: u32) -> u32 = "st_permissions";
     fn watch_system(queue: u64) = "st_watch_system";
     fn streaming(active: u32) = "st_streaming";
+    fn thread_role(role: u32) = "st_thread_role";
     fn log(text: [u8]) = "st_log";
 }
+
+pub const THREAD_ROLE_NORMAL: u32 = 0u32
+pub const THREAD_ROLE_STREAM: u32 = 1u32
+pub const THREAD_ROLE_CAPTURE: u32 = 2u32

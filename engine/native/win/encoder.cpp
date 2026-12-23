@@ -489,6 +489,7 @@ H264Encoder *create_backend(const StEncoderConfig &config, LUID &adapter_luid_ou
 }
 
 unsigned __stdcall encoder_thread_main(void *parameter) {
+    st_thread_role(ST_THREAD_ROLE_CAPTURE);
     Encoder *encoder = static_cast<Encoder *>(parameter);
     H264Encoder *backend = nullptr;
     {

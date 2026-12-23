@@ -857,6 +857,8 @@ static bool exercise_encoders(void) {
     return ok;
 }
 
+bool exercise_system(void);
+
 int main(void) {
     bool ok = true;
     uint8_t host[256];
@@ -885,6 +887,7 @@ int main(void) {
     if (frames) printf("frame step %d failed\n", frames);
     ok = check("frames", frames == 0) && ok;
     ok = exercise_encoders() && ok;
+    ok = exercise_system() && ok;
     st_streaming(1);
     st_streaming(0);
     st_log((const uint8_t *)"test log line", 13);

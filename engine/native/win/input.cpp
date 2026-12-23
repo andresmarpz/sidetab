@@ -62,8 +62,19 @@ static bool send_mouse(int32_t dx, int32_t dy, uint32_t data, DWORD flags) {
     return true;
 }
 
+static uint32_t input_role_stream_enter(void) {
+    uint32_t previous = win_thread_role_current();
+    st_thread_role(ST_THREAD_ROLE_STREAM);
+    return previous;
+}
+
+static void input_role_leave(uint32_t previous) {
+    st_thread_role(previous);
+}
+
 int32_t st_input_mouse(uint32_t action, double x, double y) {
     win_ensure_dpi_awareness();
+    uint32_t previous_role = input_role_stream_enter();
     DWORD flags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE;
     switch (action) {
         case ST_MOUSE_MOVE:
@@ -83,19 +94,23 @@ int32_t st_input_mouse(uint32_t action, double x, double y) {
             break;
         default:
             win_log("[input] unknown mouse action %u", (unsigned)action);
+            input_role_leave(previous_role);
             return 0;
     }
     int32_t ax = 0, ay = 0;
-    if (!map_absolute(x, y, &ax, &ay)) return 0;
-    return send_mouse(ax, ay, 0, flags) ? 1 : 0;
+    if (!map_absolute(x, y, &ax, &ay)) { input_role_leave(previous_role); return 0; }
+    int32_t result = send_mouse(ax, ay, 0, flags) ? 1 : 0;
+    input_role_leave(previous_role);
+    return result;
 }
 
 int32_t st_input_scroll(int32_t dx, int32_t dy, uint32_t at_point, double x, double y) {
     win_ensure_dpi_awareness();
+    uint32_t previous_role = input_role_stream_enter();
     int ok = 1;
     if (at_point) {
         int32_t ax = 0, ay = 0;
-        if (!map_absolute(x, y, &ax, &ay)) return 0;
+        if (!map_absolute(x, y, &ax, &ay)) { input_role_leave(previous_role); return 0; }
         if (!send_mouse(ax, ay, 0, MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE)) ok = 0;
     }
     // dx and dy are already Windows wheel units (120 per notch), accumulated by the caller.
@@ -105,6 +120,7 @@ int32_t st_input_scroll(int32_t dx, int32_t dy, uint32_t at_point, double x, dou
     if (dx != 0) {
         if (!send_mouse(0, 0, (uint32_t)dx, MOUSEEVENTF_HWHEEL)) ok = 0;
     }
+    input_role_leave(previous_role);
     return ok;
 }
 

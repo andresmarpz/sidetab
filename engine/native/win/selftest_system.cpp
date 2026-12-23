@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "../platform.h"
+#include "win.h"
 
 static bool sys_check(const char *name, bool ok) {
     printf("%s: %s\n", name, ok ? "ok" : "FAIL");
@@ -271,10 +272,26 @@ static bool exercise_power_throttling(void) {
     return sys_check("power_throttling_streaming_unthrottled", throttled == 0);
 }
 
+static bool exercise_gpu_scheduling(void) {
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                                   D3D11_SDK_VERSION, device.GetAddressOf(), &level, context.GetAddressOf());
+    if (FAILED(hr) || !device) {
+        printf("gpu_scheduling: WARP device unavailable (0x%08lx)\n", (unsigned long)hr);
+        return true;
+    }
+    win_apply_gpu_scheduling(device.Get());
+    win_apply_gpu_scheduling(device.Get());
+    return sys_check("gpu_scheduling_helper_runs", true);
+}
+
 bool exercise_system(void) {
     bool ok = true;
     ok = exercise_thread_roles() && ok;
     ok = exercise_power_throttling() && ok;
+    ok = exercise_gpu_scheduling() && ok;
     ok = exercise_queue_events() && ok;
     ok = exercise_queue_timing() && ok;
     return ok;

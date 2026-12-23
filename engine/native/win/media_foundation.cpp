@@ -617,6 +617,7 @@ bool create_private_encoder_device(ID3D11Device *parent, ComPtr<ID3D11Device> &d
     if (!device || !context) return false;
     ComPtr<ID3D11Multithread> multithread;
     if (SUCCEEDED(device.As(&multithread))) multithread->SetMultithreadProtected(TRUE);
+    win_apply_gpu_scheduling(device.Get());
     return true;
 }
 

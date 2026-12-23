@@ -7,6 +7,8 @@
 #include <windns.h>
 #include <mmsystem.h>
 #include <avrt.h>
+#include <winternl.h>
+#include <d3dkmthk.h>
 #include <wctype.h>
 
 #include <stdio.h>
@@ -17,6 +19,63 @@
 #include "win_internal.h"
 
 struct Advertise;
+
+// ---- GPU scheduling -----------------------------------------------------------------------
+
+static std::once_flag g_gpu_process_once;
+static std::once_flag g_gpu_log_once;
+
+static void gpu_scheduling_fail(const char *what, unsigned long code) {
+    std::call_once(g_gpu_log_once, [what, code]() {
+        win_log("[gpu] %s failed (0x%lx); continuing without GPU priority", what, code);
+    });
+}
+
+static void apply_process_gpu_scheduling(void) {
+    HANDLE token = NULL;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
+        LUID luid;
+        if (LookupPrivilegeValueW(NULL, L"SeIncreaseBasePriorityPrivilege", &luid)) {
+            TOKEN_PRIVILEGES privileges;
+            memset(&privileges, 0, sizeof(privileges));
+            privileges.PrivilegeCount = 1;
+            privileges.Privileges[0].Luid = luid;
+            privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            AdjustTokenPrivileges(token, FALSE, &privileges, sizeof(privileges), NULL, NULL);
+        }
+        CloseHandle(token);
+    }
+    HMODULE gdi32 = GetModuleHandleW(L"gdi32.dll");
+    if (!gdi32) gdi32 = LoadLibraryW(L"gdi32.dll");
+    if (!gdi32) {
+        gpu_scheduling_fail("load gdi32", (unsigned long)GetLastError());
+        return;
+    }
+    typedef NTSTATUS(APIENTRY *SetProcessPriorityFn)(HANDLE, D3DKMT_SCHEDULINGPRIORITYCLASS);
+    SetProcessPriorityFn set_priority = reinterpret_cast<SetProcessPriorityFn>(
+        GetProcAddress(gdi32, "D3DKMTSetProcessSchedulingPriorityClass"));
+    if (!set_priority) {
+        gpu_scheduling_fail("D3DKMTSetProcessSchedulingPriorityClass", (unsigned long)GetLastError());
+        return;
+    }
+    // HIGH rather than REALTIME: realtime can freeze NVIDIA encoders, especially with HAGS.
+    NTSTATUS status = set_priority(GetCurrentProcess(), D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH);
+    if (status < 0) gpu_scheduling_fail("D3DKMTSetProcessSchedulingPriorityClass", (unsigned long)status);
+}
+
+void win_apply_gpu_scheduling(ID3D11Device *device) {
+    if (!device) return;
+    std::call_once(g_gpu_process_once, apply_process_gpu_scheduling);
+    IDXGIDevice *dxgi_device = NULL;
+    HRESULT hr = device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void **>(&dxgi_device));
+    if (FAILED(hr) || !dxgi_device) {
+        gpu_scheduling_fail("QueryInterface(IDXGIDevice)", (unsigned long)hr);
+        return;
+    }
+    hr = dxgi_device->SetGPUThreadPriority(7);
+    dxgi_device->Release();
+    if (FAILED(hr)) gpu_scheduling_fail("IDXGIDevice::SetGPUThreadPriority", (unsigned long)hr);
+}
 
 // ---- CPU scheduling ----------------------------------------------------------------------
 

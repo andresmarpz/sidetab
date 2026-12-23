@@ -782,6 +782,7 @@ Sketch, for planning:
 - **REGION_COPY `0x8F`** `{u64 pts, u16 count, count × {u16 sx, sy, w, h, dx, dy}}`, applied
   on the tablet as GPU copies inside the canvas texture before the REGION with the same pts.
 - The host detects a vertical shift per dirty bounding box with Metal row hashes (the kernel in
-  `research/metal-diff/diff.swift`) and a CPU match over ±400 rows.
+  `research/metal-diff/diff.swift`, removed; code in commit `cebaa66`) and a CPU match over
+  ±400 rows.
 - Expected bytes: 5–15 KB per scroll frame instead of 145–225 KB (measured).
 - This lets Wi-Fi keep scrolls lossless.

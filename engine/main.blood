@@ -868,8 +868,16 @@ priv fn engine_entry(
                                 .None => {}
                             }
                         },
-                        .SessionNudgeCursor { id: _ } => {
-                            // The session owns its cursor sampler; it needs a SessionMail nudge op.
+                        .SessionNudgeCursor { id } => {
+                            match rt_session_index(session_entries, id) {
+                                .Some(i) => {
+                                    let _ = Sender.send(
+                                        session_entries.view_linear()[i].sender,
+                                        SessionMail.NudgeCursor,
+                                    )
+                                }
+                                .None => {}
+                            }
                         },
                         .StartServer { .. } => {},
                         .UpdateAdvertisement { name } => server_config.rename(name),

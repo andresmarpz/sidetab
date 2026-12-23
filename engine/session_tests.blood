@@ -452,3 +452,17 @@ test "cursor sampler worker sleeps idle and exits when the session ends" {
         CursorSampler.release(move sampler)
     }
 }
+
+test "SessionMail NudgeCursor reaches the cursor worker" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let (s, mailbox) = pipe_test_session(128i64, 64i64, true, false, true)
+        let channel: std.sync.Channel<CursorCommand> = s.cursor.worker_channel()
+        handle_mail(mut s, SessionMail.NudgeCursor)
+        match channel.recv_timeout(100_000_000u64) {
+            .Ok(cmd) => assert cmd is CursorCommand.Nudge,
+            .Err(_) => assert false,
+        }
+        std.sync.Channel.release<CursorCommand>(move channel)
+        pipe_test_cleanup(move s, move mailbox)
+    }
+}

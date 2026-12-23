@@ -47,6 +47,7 @@ pub enum SessionMail {
     Telemetry { active: bool }
     TelemetryCommand { text: str }
     StillsReady { generation: u64 }
+    NudgeCursor
     Stop { reason: Option<str>, bye: bool, close: bool, deactivated: Option<str> }
 }
 

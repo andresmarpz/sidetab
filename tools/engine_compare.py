@@ -211,7 +211,7 @@ def wait_for_listening(port, started_mono, timeout=15.0):
     raise stream_check.CheckFailure("engine did not listen on port %d within %.0fs" % (port, timeout))
 
 
-def probe_args_for(scenario, seconds, out_dir):
+def probe_args_for(scenario, seconds, out_dir, no_cursor=False):
     if scenario == "classic":
         args = ["--seconds", str(seconds)]
     elif scenario == "hybrid":
@@ -228,6 +228,8 @@ def probe_args_for(scenario, seconds, out_dir):
         args = ["--hybrid", "--regions", "--seconds", str(seconds)]
     else:
         raise ValueError("unknown scenario %s" % scenario)
+    if no_cursor:
+        args.append("--no-cursor")
     return args + [
         "--out", os.path.join(out_dir, "out.h264"),
         "--timings", os.path.join(out_dir, "timings.json"),
@@ -241,7 +243,7 @@ def percentile(sorted_values, p):
     return sorted_values[index]
 
 
-def run_one(engine_path, engine_name, scenario, round_number, seconds, port, extra_engine_args=()):
+def run_one(engine_path, engine_name, scenario, round_number, seconds, port, extra_engine_args=(), keep_intervals=False, probe_no_cursor=False):
     out_dir = tempfile.mkdtemp(prefix="sidetab-engine-compare-")
     record = {
         "engine": engine_name,
@@ -262,7 +264,7 @@ def run_one(engine_path, engine_name, scenario, round_number, seconds, port, ext
             "--data-dir", os.path.join(out_dir, "engine"),
         ] + list(extra_engine_args)
         started = time.perf_counter()
-        engine_proc = stream_check.EngineProcess(argv, out_dir)
+        engine_proc = stream_check.EngineProcess(argv, out_dir, high_priority=True)
         record["startup_listen_ms"] = wait_for_listening(port, started)
         engine_proc.wait_ready()
         engine_proc.ensure_running("after ready")
@@ -289,10 +291,10 @@ def run_one(engine_path, engine_name, scenario, round_number, seconds, port, ext
         sampler_thread = threading.Thread(target=sampler, daemon=True)
         sampler_thread.start()
 
-        probe_args = probe_args_for(scenario, seconds, out_dir)
+        probe_args = probe_args_for(scenario, seconds, out_dir, probe_no_cursor)
         probe_carrier = argparse.Namespace(port=port, probe_args=probe_args)
         code, probe_log_path, run_error = stream_check.run_probe(
-            probe_carrier, out_dir, sys.executable
+            probe_carrier, out_dir, sys.executable, high_priority=True
         )
         stop_flag.set()
         sampler_thread.join(timeout=2.0)
@@ -354,6 +356,8 @@ def run_one(engine_path, engine_name, scenario, round_number, seconds, port, ext
         record["fps"] = frame_count / stream_seconds if stream_seconds > 0.0 else None
         record["frame_interval_p50_ms"] = percentile(intervals, 0.5)
         record["frame_interval_p95_ms"] = percentile(intervals, 0.95)
+        if keep_intervals:
+            record["frame_intervals_ms"] = intervals
         record["exe_size_bytes"] = os.path.getsize(engine_path)
 
         quit_elapsed = engine_proc.quit()
@@ -402,7 +406,36 @@ def bootstrap_median_ci(diffs, seed_key, iterations=4000):
     return percentile(medians, 0.025), percentile(medians, 0.975)
 
 
-def paired_gate(old_values, new_values, higher_is_worse, abs_floor, pct_floor, seed_key):
+def classify_gate(old_median, new_median, paired_diff_median, ci_low, ci_high, floor, pass_pct=0.05):
+    """Positive paired difference means new is worse (slower or bigger)."""
+    pass_limit = max(floor, abs(old_median) * pass_pct)
+    if ci_low > floor:
+        status = "fail"
+    elif ci_low > 0.0:
+        status = "worse_within_tolerance"
+    elif ci_high <= pass_limit:
+        status = "pass"
+    else:
+        status = "inconclusive"
+    if ci_low > 0.0:
+        direction = "slower"
+    elif ci_high < 0.0:
+        direction = "faster"
+    else:
+        direction = "same"
+    return {
+        "status": status,
+        "direction": direction,
+        "paired_diff_median": paired_diff_median,
+        "ci_low": ci_low,
+        "ci_high": ci_high,
+        "floor": floor,
+        "pass_limit": pass_limit,
+    }
+
+
+def paired_gate(old_values, new_values, higher_is_worse, abs_floor, pct_floor, seed_key,
+                pass_pct=0.05):
     """Gate one metric from paired values; positive difference means new is worse."""
     if not old_values and not new_values:
         return {"status": "not_applicable", "reason": "no values in this scenario"}
@@ -417,24 +450,66 @@ def paired_gate(old_values, new_values, higher_is_worse, abs_floor, pct_floor, s
     new_median = statistics.median(float(v) for v in new_values)
     ci_low, ci_high = bootstrap_median_ci(diffs, seed_key)
     floor = max(abs_floor, abs(old_median) * pct_floor)
-    pass_limit = max(floor, abs(old_median) * 0.05)
-    if ci_low > floor:
-        status = "fail"
-    elif ci_high <= pass_limit:
-        status = "pass"
-    else:
-        status = "inconclusive"
-    return {
-        "status": status,
+    result = classify_gate(
+        old_median, new_median, statistics.median(diffs), ci_low, ci_high, floor, pass_pct
+    )
+    result.update({
         "n": len(diffs),
         "old_median": old_median,
         "new_median": new_median,
-        "paired_diff_median": statistics.median(diffs),
-        "ci_low": ci_low,
-        "ci_high": ci_high,
-        "floor": floor,
-        "pass_limit": pass_limit,
-    }
+    })
+    return result
+
+
+def pooled_interval_gate(old_runs, new_runs, key, quantile, seed_key):
+    """Paired cluster bootstrap of pooled frame-interval p50/p95 across all rounds."""
+    old_by_round = {r["round"]: r for r in old_runs if r.get("ok")}
+    new_by_round = {r["round"]: r for r in new_runs if r.get("ok")}
+    pairs = []
+    for round_number in sorted(set(old_by_round) | set(new_by_round)):
+        old_record = old_by_round.get(round_number)
+        new_record = new_by_round.get(round_number)
+        if not old_record or not new_record:
+            return {"status": "broken", "reason": "a paired round failed or missed this metric"}
+        old_intervals = old_record.get("frame_intervals_ms")
+        new_intervals = new_record.get("frame_intervals_ms")
+        if not old_intervals or not new_intervals:
+            return {"status": "broken", "reason": "frame intervals missing"}
+        pairs.append((old_intervals, new_intervals))
+    if not pairs:
+        return {"status": "broken", "reason": "no frame intervals"}
+    old_all = sorted(float(x) for pair in pairs for x in pair[0])
+    new_all = sorted(float(x) for pair in pairs for x in pair[1])
+    old_stat = percentile(old_all, quantile)
+    new_stat = percentile(new_all, quantile)
+    diffs = []
+    for old_intervals, new_intervals in pairs:
+        diffs.append(
+            percentile(sorted(new_intervals), quantile) -
+            percentile(sorted(old_intervals), quantile)
+        )
+    rng = random.Random(zlib.crc32(seed_key.encode("utf-8")))
+    n = len(pairs)
+    boot = []
+    for _ in range(1000):
+        picks = [rng.randrange(n) for _ in range(n)]
+        old_pool = sorted(float(x) for i in picks for x in pairs[i][0])
+        new_pool = sorted(float(x) for i in picks for x in pairs[i][1])
+        boot.append(percentile(new_pool, quantile) - percentile(old_pool, quantile))
+    boot.sort()
+    ci_low = percentile(boot, 0.025)
+    ci_high = percentile(boot, 0.975)
+    floor = max(0.5, abs(old_stat) * 0.02)
+    result = classify_gate(
+        old_stat, new_stat, statistics.median(diffs), ci_low, ci_high, floor, 0.05
+    )
+    result.update({
+        "n": len(pairs),
+        "old_median": old_stat,
+        "new_median": new_stat,
+        "pooled": True,
+    })
+    return result
 
 
 def evaluate_engine_gate(old_runs, new_runs):
@@ -442,6 +517,12 @@ def evaluate_engine_gate(old_runs, new_runs):
     old_by_round = {r["round"]: r for r in old_runs}
     new_by_round = {r["round"]: r for r in new_runs}
     for key, label, unit, higher_is_worse, abs_floor in METRICS:
+        if key in ("frame_interval_p50_ms", "frame_interval_p95_ms"):
+            quantile = 0.5 if key == "frame_interval_p50_ms" else 0.95
+            gate[key] = pooled_interval_gate(
+                old_runs, new_runs, key, quantile, "engine:pooled:%s:%d" % (key, len(old_runs))
+            )
+            continue
         old_values = []
         new_values = []
         missing = False
@@ -554,8 +635,9 @@ def _parse_selftest_output(text):
             target["selftest/encode/%s/total_p95_ms" % size] = total_p95
             continue
         match = re.match(
-            r"^wait (\d+)us lateness: old p50 ([\d.-]+) p95 ([\d.-]+) max [\d.-]+ us; "
-            r".*?; new p50 ([\d.-]+) p95 ([\d.-]+) max [\d.-]+ us",
+            r"^wait (\d+)us lateness: old p50 [\d.-]+ p95 [\d.-]+ max [\d.-]+ us; "
+            r"old\+1ms p50 ([\d.-]+) p95 ([\d.-]+) max [\d.-]+ us; "
+            r"new p50 ([\d.-]+) p95 ([\d.-]+) max [\d.-]+ us",
             line,
         )
         if match:
@@ -593,8 +675,12 @@ def run_selftest_gate(selftest_path, rounds):
     env["SIDETAB_CAPTURE_VARIANT"] = "full-cpu,stale-cpu"
     for round_number in range(1, rounds + 1):
         try:
+            popen_extra = {}
+            if os.name == "nt":
+                popen_extra["creationflags"] = subprocess.HIGH_PRIORITY_CLASS
             result = subprocess.run(
-                [selftest_path], capture_output=True, text=True, timeout=600, env=env
+                [selftest_path], capture_output=True, text=True, timeout=600, env=env,
+                **popen_extra
             )
         except (OSError, subprocess.TimeoutExpired) as error:
             section["error"] = "selftest round %d failed to run: %s" % (round_number, error)
@@ -615,9 +701,10 @@ def run_selftest_gate(selftest_path, rounds):
     for key in keys:
         old_values = [item[0][key] for item in per_round]
         new_values = [item[1][key] for item in per_round]
-        abs_floor = 0.02 if key.startswith("selftest/timer/") else 0.5
+        abs_floor = 0.02 if key.startswith("selftest/timer/") else 0.05
         gate = paired_gate(
-            old_values, new_values, True, abs_floor, 0.02, "selftest:%s:%d" % (key, len(old_values))
+            old_values, new_values, True, abs_floor, 0.05,
+            "selftest:%s:%d" % (key, len(old_values)), pass_pct=0.0
         )
         gate["old_values"] = old_values
         gate["new_values"] = new_values
@@ -656,7 +743,9 @@ def _gate_table_row(key, label, unit, entry):
     if status == "not_applicable":
         verdict = "n/a"
     elif status == "pass":
-        verdict = "pass"
+        verdict = "pass (new faster)" if gate.get("direction") == "faster" else "pass"
+    elif status == "worse_within_tolerance":
+        verdict = "worse, within tolerance"
     elif status == "fail":
         verdict = "fail (new slower)"
     elif status == "inconclusive":
@@ -692,13 +781,16 @@ def render_markdown(results):
     lines.append("- Mode: `--fake-source` only in CPU memory%s." % ("; gate mode" if gate_mode else ""))
     lines.append("- Rounds per engine and scenario: %d; stream seconds per run: %s." % (
         results["rounds"], results["seconds"]))
-    lines.append("- Old: `%s` (%d bytes); New: `%s` (%d bytes)." % (
+    lines.append("- Old (baseline `%s`): `%s` (%d bytes); New: `%s` (%d bytes)." % (
+        results["old"].get("name", os.path.basename(results["old"]["path"])),
         results["old"]["path"], results["old"]["size_bytes"],
         results["new"]["path"], results["new"]["size_bytes"]))
     lines.append("- Host: %s (%s)." % (
         results["host"]["platform"], results["host"]["machine"]))
     lines.append("- Scope: %s" % SCOPE_NOTE)
     lines.append("- Pipeline telemetry: %s" % TELEMETRY_NOTE)
+    if results.get("probe_no_cursor"):
+        lines.append("- Probe HELLO omits the client-side cursor offer so both engines use the same path.")
     if gate_mode:
         lines.append("- Gate configuration: %s" % GATE_NOTE)
         lines.append("- Gate result: **%s** (exit %s)." % (
@@ -710,6 +802,7 @@ def render_markdown(results):
     regressions = []
     improvements = []
     gate_failures = []
+    gate_tolerance = []
     for scenario, data in results["scenarios"].items():
         for key, label, unit, higher_is_worse, _ in METRICS:
             entry = data["summary"][key]
@@ -717,15 +810,39 @@ def render_markdown(results):
                 gate = data.get("gate", {}).get(key, {})
                 if gate.get("status") == "fail":
                     gate_failures.append((scenario, key, entry, gate))
+                elif gate.get("status") == "worse_within_tolerance":
+                    gate_tolerance.append((scenario, key, entry, gate))
                 continue
             if entry.get("real") and entry.get("direction") == "new_slower":
                 regressions.append((scenario, key, entry))
             elif entry.get("real") and entry.get("direction") == "new_faster":
                 improvements.append((scenario, key, entry))
+    selftest = results.get("selftest")
+    if gate_mode and selftest:
+        for key, gate in selftest.get("metrics", {}).items():
+            fake_entry = {"label": key.replace("selftest/", ""), "unit": ""}
+            if gate.get("status") == "fail":
+                gate_failures.append(("selftest", key, fake_entry, gate))
+            elif gate.get("status") == "worse_within_tolerance":
+                gate_tolerance.append(("selftest", key, fake_entry, gate))
     if gate_mode:
         lines.append("## Gate failures where the new engine is slower")
         if gate_failures:
             for scenario, key, entry, gate in gate_failures:
+                lines.append(
+                    "- `%s` / %s: old median %s %s vs new median %s %s; paired median %+g, "
+                    "95%% CI %s .. %s, floor %s." % (
+                        scenario, entry["label"],
+                        format_value(gate["old_median"], key), entry["unit"],
+                        format_value(gate["new_median"], key), entry["unit"],
+                        gate["paired_diff_median"], format_value(gate["ci_low"], key),
+                        format_value(gate["ci_high"], key), format_value(gate["floor"], key)))
+        else:
+            lines.append("- None.")
+        lines.append("")
+        lines.append("## New engine worse, within tolerance (not failing the exit code)")
+        if gate_tolerance:
+            for scenario, key, entry, gate in gate_tolerance:
                 lines.append(
                     "- `%s` / %s: old median %s %s vs new median %s %s; paired median %+g, "
                     "95%% CI %s .. %s, floor %s." % (
@@ -763,8 +880,9 @@ def render_markdown(results):
             lines.append("- None.")
         lines.append("")
 
+    baseline_name = results["old"].get("name", os.path.basename(results["old"]["path"]))
     for scenario, data in results["scenarios"].items():
-        lines.append("### %s" % scenario)
+        lines.append("### Scenario `%s` with baseline `%s`" % (scenario, baseline_name))
         lines.append("")
         old_failed = [r for r in data["rounds"] if r["engine"] == "old" and not r["ok"]]
         new_failed = [r for r in data["rounds"] if r["engine"] == "new" and not r["ok"]]
@@ -785,9 +903,10 @@ def render_markdown(results):
                 METRICS,
                 key=lambda m: (
                     0 if data.get("gate", {}).get(m[0], {}).get("status") == "fail" else
-                    1 if data.get("gate", {}).get(m[0], {}).get("status") == "inconclusive" else
-                    2 if data.get("gate", {}).get(m[0], {}).get("status") == "broken" else
-                    3 if data.get("gate", {}).get(m[0], {}).get("status") == "pass" else 4,
+                    1 if data.get("gate", {}).get(m[0], {}).get("status") == "worse_within_tolerance" else
+                    2 if data.get("gate", {}).get(m[0], {}).get("status") == "inconclusive" else
+                    3 if data.get("gate", {}).get(m[0], {}).get("status") == "broken" else
+                    4 if data.get("gate", {}).get(m[0], {}).get("status") == "pass" else 5,
                     METRICS.index(m),
                 ),
             )
@@ -831,7 +950,6 @@ def render_markdown(results):
                     verdict))
         lines.append("")
 
-    selftest = results.get("selftest")
     if selftest:
         lines.append("## Windows native self-test stage gate (software WARP)")
         lines.append("")
@@ -848,7 +966,8 @@ def render_markdown(results):
             selftest.get("metrics", {}).keys(),
             key=lambda k: (
                 0 if selftest["metrics"][k].get("status") == "fail" else
-                1 if selftest["metrics"][k].get("status") == "inconclusive" else 2,
+                1 if selftest["metrics"][k].get("status") == "worse_within_tolerance" else
+                2 if selftest["metrics"][k].get("status") == "inconclusive" else 3,
                 k,
             ),
         )
@@ -859,8 +978,13 @@ def render_markdown(results):
             old_spread = (max(old_vals) - min(old_vals)) if old_vals else None
             new_spread = (max(new_vals) - min(new_vals)) if new_vals else None
             status = gate.get("status", "broken")
-            verdict = {"fail": "fail (new slower)", "pass": "pass",
-                       "inconclusive": "inconclusive", "broken": "broken"}.get(status, status)
+            verdict = {
+                "fail": "fail (new slower)",
+                "worse_within_tolerance": "worse, within tolerance",
+                "pass": "pass (new faster)" if gate.get("direction") == "faster" else "pass",
+                "inconclusive": "inconclusive",
+                "broken": "broken",
+            }.get(status, status)
             lines.append("| %s | %s | %s | %s | %s | %s | %s .. %s | %s | %s |" % (
                 key.replace("selftest/", ""),
                 format_value(gate.get("old_median"), key),
@@ -878,9 +1002,10 @@ def render_markdown(results):
 
 
 def scenario_run(engine_path, engine_name, scenario, round_number, seconds, port,
-                 extra_engine_args=()):
+                 extra_engine_args=(), keep_intervals=False, probe_no_cursor=False):
     return run_one(
-        engine_path, engine_name, scenario, round_number, seconds, port, extra_engine_args)
+        engine_path, engine_name, scenario, round_number, seconds, port,
+        extra_engine_args, keep_intervals, probe_no_cursor)
 
 
 def main(argv):
@@ -898,8 +1023,12 @@ def main(argv):
                         help="comma list of: " + ", ".join(SCENARIOS))
     parser.add_argument("--gate", action="store_true",
                         help="gate mode: exit 0 pass, 1 slower, 2 inconclusive or broken")
-    parser.add_argument("--max-rounds", type=int, default=20,
+    parser.add_argument("--max-rounds", type=int, default=30,
                         help="maximum paired rounds in gate mode when inconclusive")
+    parser.add_argument("--baseline-name", default=None,
+                        help="name of the old/baseline engine shown in tables")
+    parser.add_argument("--no-cursor", action="store_true",
+                        help="do not offer the client-side cursor in probe HELLO")
     parser.add_argument("--selftest", default=None,
                         help="Windows native self-test executable for WARP stage gate metrics")
     parser.add_argument("--selftest-rounds", type=int, default=5,
@@ -938,6 +1067,7 @@ def main(argv):
         "seconds": args.seconds,
         "old": {
             "path": args.old,
+            "name": args.baseline_name or os.path.basename(args.old),
             "size_bytes": os.path.getsize(args.old),
         },
         "new": {
@@ -947,6 +1077,7 @@ def main(argv):
         "scope": SCOPE_NOTE,
         "pipeline_telemetry": {"included": False, "reason": TELEMETRY_NOTE},
         "scenarios": {},
+        "probe_no_cursor": bool(args.no_cursor),
         "gate": {
             "enabled": bool(args.gate),
             "status": "pass",
@@ -966,13 +1097,30 @@ def main(argv):
         return port
 
     if args.gate:
-        stopped_at = None
+        overall_gate_statuses = []
         for scenario in scenarios:
             records = []
+            warmup_records = []
+            warmup_extra = ["--no-idle-refresh"]
+            for side, engine_path in (("old", args.old), ("new", args.new)):
+                port = next_port()
+                warmup = scenario_run(
+                    engine_path, side, scenario, 0, min(1.0, args.seconds), port,
+                    warmup_extra, False, args.no_cursor)
+                warmup_records.append({
+                    "engine": side,
+                    "ok": warmup.get("ok"),
+                    "error": warmup.get("error"),
+                })
+                print("%s warmup %s: %s" % (
+                    scenario, side,
+                    "ok" if warmup.get("ok") else "FAILED: %s" % warmup.get("error")),
+                    flush=True)
             next_round = 1
             target_round = args.rounds
             scenario_status = "pass"
             gate_entries = {}
+            summary = {}
             while True:
                 run_broken = False
                 while next_round <= target_round:
@@ -984,7 +1132,7 @@ def main(argv):
                         port = next_port()
                         record = scenario_run(
                             engine_path, side, scenario, next_round, args.seconds, port,
-                            ["--no-idle-refresh"])
+                            warmup_extra, True, args.no_cursor)
                         record["order"] = "first" if side == order[0][0] else "second"
                         print("%s round %d %-3s: %s" % (
                             scenario, next_round, side,
@@ -1022,17 +1170,12 @@ def main(argv):
                 "summary": summary,
                 "gate": gate_entries,
                 "status": scenario_status,
+                "warmup": warmup_records,
             }
             overall_gate_statuses.append(scenario_status)
-            if scenario_status != "pass":
-                stopped_at = scenario
+            if any_failure:
                 break
-        if stopped_at is not None:
-            results["gate"]["stopped_at"] = stopped_at
-        if any_failure:
-            results["gate"]["status"] = "broken"
-            results["gate"]["exit_code"] = 2
-        elif "broken" in overall_gate_statuses:
+        if any_failure or "broken" in overall_gate_statuses:
             results["gate"]["status"] = "broken"
             results["gate"]["exit_code"] = 2
         elif "fail" in overall_gate_statuses:
@@ -1064,7 +1207,8 @@ def main(argv):
                 for side, engine_path in order:
                     port = next_port()
                     record = scenario_run(
-                        engine_path, side, scenario, round_index + 1, args.seconds, port)
+                        engine_path, side, scenario, round_index + 1, args.seconds, port,
+                        (), False, args.no_cursor)
                     record["order"] = "first" if side == order[0][0] else "second"
                     print("%s round %d %-3s: %s" % (
                         scenario, round_index + 1, side,

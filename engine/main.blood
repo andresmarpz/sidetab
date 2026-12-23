@@ -723,6 +723,7 @@ priv fn engine_entry(
     EngineHost,
     TelemetryChmod,
 } {
+    let early_server_binding: Option<ServerBinding> = bind_port(options.port)
     let now_start: i64 = Os.now_us().to_i64()
     let engine: Engine = Engine.new(
         options,
@@ -744,7 +745,6 @@ priv fn engine_entry(
         !options.no_bonjour,
         options.treat_loopback_as_wifi,
     )
-    let server_binding: Option<ServerBinding> = bind_server(server_config)
     let server_stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
     let telemetry_stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
     let control_stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
@@ -759,7 +759,7 @@ priv fn engine_entry(
     scope {
         let out: EventOut = EventOut.new(options.control_stdio)
         let server_task: std.tasks.Task<(), std.tasks.NoError> = fork {
-            rt_server_entry(server_config, server_binding, to_engine, server_stop)
+            rt_server_entry(server_config, early_server_binding, to_engine, server_stop)
         }
         let session_task: std.tasks.Task<(), std.tasks.NoError> = fork {
             rt_session_supervisor(session_start, to_engine)

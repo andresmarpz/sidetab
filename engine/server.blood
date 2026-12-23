@@ -83,11 +83,15 @@ struct ClientDescriptor {
 const ACCEPT_POLL_NANOS: u64 = 10_000_000u64
 
 /// Opens the listening sockets synchronously so the port is ready before the caller starts forks.
-pub fn bind_server(config: ServerConfig) -> Option<ServerBinding> needs { Os } {
-    match open_listeners(config.port) {
+pub fn bind_port(port: u16) -> Option<ServerBinding> needs { Os } {
+    match open_listeners(port) {
         .Some(listeners) => .Some(ServerBinding { listener: listeners }),
         .None => .None,
     }
+}
+
+pub fn bind_server(config: ServerConfig) -> Option<ServerBinding> needs { Os } {
+    bind_port(config.port)
 }
 
 /// Runs the listener until `stop` is set. Call it in a fork.

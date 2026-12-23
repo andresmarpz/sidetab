@@ -6,7 +6,7 @@
 
 #ifdef _WIN32
 #ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0600
+#define _WIN32_WINNT 0x0602
 #endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -62,7 +62,7 @@ typedef struct Queue {
 #ifdef _WIN32
     HANDLE posted;
     HANDLE timer;
-    CONDITION_VARIABLE ready;
+    volatile LONG wait_flag;
     int condition_waiters;
 #else
     Condition ready;
@@ -92,7 +92,6 @@ StHandle st_queue_new(void) {
     }
     queue->timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     if (!queue->timer) queue->timer = CreateWaitableTimerW(NULL, FALSE, NULL);
-    InitializeConditionVariable(&queue->ready);
 #else
     condition_init(&queue->ready);
 #endif
@@ -102,7 +101,8 @@ StHandle st_queue_new(void) {
 static void queue_signal(Queue *queue) {
 #ifdef _WIN32
     SetEvent(queue->posted);
-    if (queue->condition_waiters > 0) WakeAllConditionVariable(&queue->ready);
+    InterlockedIncrement(&queue->wait_flag);
+    WakeByAddressAll((PVOID)&queue->wait_flag);
 #else
     condition_signal(&queue->ready);
 #endif
@@ -192,8 +192,12 @@ int32_t st_queue_wait(StHandle handle, StEvent *out, int64_t timeout_us) {
         if (timeout_us >= 500000) {
             DWORD ms = (DWORD)((timeout_us + 999) / 1000);
             if (ms > 0x7FFFFFFF) ms = 0x7FFFFFFF;
+            LONG observed = queue->wait_flag;
             queue->condition_waiters += 1;
-            SleepConditionVariableCS(&queue->ready, &queue->mutex, ms);
+            mutex_unlock(&queue->mutex);
+            WaitOnAddress((volatile VOID *)&queue->wait_flag, &observed,
+                          sizeof(observed), ms);
+            mutex_lock(&queue->mutex);
             queue->condition_waiters -= 1;
         } else {
             ResetEvent(queue->posted);

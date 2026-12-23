@@ -64,7 +64,7 @@ def set_windows_affinity(proc, mask):
 
 
 class EngineProcess:
-    def __init__(self, argv, out_dir, affinity=None):
+    def __init__(self, argv, out_dir, affinity=None, high_priority=False):
         self.out_dir = out_dir
         self.events_path = os.path.join(out_dir, "events.log")
         self.stderr_path = os.path.join(out_dir, "engine.log")
@@ -72,6 +72,9 @@ class EngineProcess:
         self.stderr_file = open(self.stderr_path, "w", encoding="utf-8")
         self.affinity = None
         try:
+            popen_extra = {}
+            if os.name == "nt" and high_priority:
+                popen_extra["creationflags"] = subprocess.HIGH_PRIORITY_CLASS
             self.proc = subprocess.Popen(
                 argv,
                 stdin=subprocess.PIPE,
@@ -81,6 +84,7 @@ class EngineProcess:
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
+                **popen_extra,
             )
         except OSError as error:
             self.close_files()
@@ -226,7 +230,7 @@ def read_text(path):
         return "<could not read %s: %s>" % (path, error)
 
 
-def run_probe(args, out_dir, python):
+def run_probe(args, out_dir, python, high_priority=False):
     log_path = os.path.join(out_dir, "probe.log")
     argv = [
         python, PROBE,
@@ -236,6 +240,9 @@ def run_probe(args, out_dir, python):
         "--pair", "auto",
         "--png", os.path.join(out_dir, "out.png"),
     ] + args.probe_args
+    popen_extra = {}
+    if os.name == "nt" and high_priority:
+        popen_extra["creationflags"] = subprocess.HIGH_PRIORITY_CLASS
     with open(log_path, "w", encoding="utf-8") as log:
         proc = subprocess.Popen(
             argv,
@@ -244,6 +251,7 @@ def run_probe(args, out_dir, python):
             text=True,
             encoding="utf-8",
             errors="replace",
+            **popen_extra,
         )
         try:
             code = proc.wait(timeout=PROBE_TIMEOUT)

@@ -176,10 +176,23 @@ jobs:
           if-no-files-found: error
 
   windows-bench:
-    name: Gate Windows engines
+    name: Gate Windows ${{ matrix.baseline }} ${{ matrix.scenario }}
     needs: [baselines, windows-new-build, windows-blood-build, windows-legacy-build]
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {baseline: legacy, scenario: classic, selftest: true}
+          - {baseline: legacy, scenario: hybrid, selftest: false}
+          - {baseline: legacy, scenario: stills, selftest: false}
+          - {baseline: legacy, scenario: tiled, selftest: false}
+          - {baseline: blood, scenario: classic, selftest: false}
+          - {baseline: blood, scenario: hybrid, selftest: false}
+          - {baseline: blood, scenario: stills, selftest: false}
+          - {baseline: blood, scenario: tiled, selftest: false}
+          - {baseline: blood, scenario: regions, selftest: false}
     defaults:
       run:
         shell: bash
@@ -190,16 +203,18 @@ jobs:
         with:
           name: sidetab-engine-windows-new
           path: engines/new
-      - name: Download the baseline Blood engine
-        uses: actions/download-artifact@v4
-        with:
-          name: sidetab-engine-windows-blood
-          path: engines/blood
       - name: Download the legacy engine
+        if: matrix.baseline == 'legacy'
         uses: actions/download-artifact@v4
         with:
           name: sidetab-engine-windows-legacy
-          path: engines/legacy
+          path: engines/old
+      - name: Download the baseline Blood engine
+        if: matrix.baseline == 'blood'
+        uses: actions/download-artifact@v4
+        with:
+          name: sidetab-engine-windows-blood
+          path: engines/old
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -207,6 +222,7 @@ jobs:
       - name: Install probe dependencies
         run: python -m pip install --upgrade pip cryptography pillow
       - name: Build the Windows self-test for WARP stage gates
+        if: matrix.selftest
         run: |
           mkdir -p build
           cd engine/native/win
@@ -215,47 +231,32 @@ jobs:
           clang -O1 -Wall -Wextra -c ../net.c -o net.o
           clang++ -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -g -gcodeview -O1 -Wall -Wextra *.cpp queue.o net.o -o ../../../build/selftest.exe \
             -Wl,/IGNORE:4099 -ld3d11 -ldxgi -lmfplat -lmfuuid -lole32 -loleaut32 -luser32 -lgdi32 -ladvapi32 -lbcrypt -lncrypt -ldnsapi -liphlpapi -lws2_32 -lwinmm -lavrt -lshell32 -ldbghelp
-      - name: Gate against the legacy and last accepted Blood engines
+      - name: Run the engine gate
         run: |
-          set +e
-          python tools/engine_compare.py \
-            --old engines/legacy/sidetab-engine.exe \
-            --new engines/new/sidetab-engine.exe \
-            --gate --seconds 3 --rounds 10 --max-rounds 14 \
-            --scenarios classic,hybrid,stills,tiled \
-            --selftest build/selftest.exe --selftest-rounds 10 \
-            --out out/legacy/results.json
-          legacy_code=$?
-          python tools/engine_compare.py \
-            --old engines/blood/sidetab-engine.exe \
-            --new engines/new/sidetab-engine.exe \
-            --gate --seconds 3 --rounds 10 --max-rounds 14 \
-            --scenarios classic,hybrid,stills,tiled,regions \
-            --out out/blood/results.json
-          blood_code=$?
-          echo "legacy gate exit=$legacy_code blood gate exit=$blood_code"
-          if [ "$legacy_code" -ne 0 ] || [ "$blood_code" -ne 0 ]; then
-            if [ "$legacy_code" -eq 0 ] || [ "$blood_code" -eq 0 ]; then
-              :
-            fi
-            if [ "$legacy_code" -eq 1 ] || [ "$blood_code" -eq 1 ]; then
-              exit 1
-            fi
-            exit 2
+          args=(
+            --old engines/old/sidetab-engine.exe
+            --new engines/new/sidetab-engine.exe
+            --gate
+            --baseline-name "${{ matrix.baseline }}"
+            --seconds 5
+            --rounds 10
+            --max-rounds 30
+            --scenarios "${{ matrix.scenario }}"
+            --out out/results.json
+          )
+          if [ "${{ matrix.baseline }}" = "legacy" ]; then
+            args+=(--no-cursor)
           fi
-      - name: Upload legacy comparison results.json
+          if [ "${{ matrix.selftest }}" = "true" ]; then
+            args+=(--selftest build/selftest.exe --selftest-rounds 10)
+          fi
+          python tools/engine_compare.py "${args[@]}"
+      - name: Upload results.json
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: engine-compare-windows-legacy-results
-          path: out/legacy/results.json
-          if-no-files-found: warn
-      - name: Upload blood comparison results.json
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: engine-compare-windows-blood-results
-          path: out/blood/results.json
+          name: engine-compare-windows-${{ matrix.baseline }}-${{ matrix.scenario }}-results
+          path: out/results.json
           if-no-files-found: warn
 
   macos-bench:
@@ -317,7 +318,8 @@ jobs:
           python tools/engine_compare.py \
             --old build/sidetab-engine-blood \
             --new build/sidetab-engine \
-            --gate --seconds 3 --rounds 10 --max-rounds 14 \
+            --gate --baseline-name blood \
+            --seconds 5 --rounds 10 --max-rounds 30 \
             --scenarios classic,hybrid,stills,tiled,regions \
             --out out/results.json
       - name: Upload results.json

@@ -84,15 +84,21 @@ jobs:
           PY=.venv/Scripts/python.exe
           ENGINE=build/sidetab-engine.exe
           $PY tools/stream_check.py --engine "$ENGINE" --port 7940 --label classic -- --seconds 5
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7948 --label classic-diff -- --seconds 5 --size 1920x1200 --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60}]'
           $PY tools/stream_check.py --engine "$ENGINE" --port 7941 --label hybrid -- --hybrid --seconds 5
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7949 --label hybrid-diff -- --hybrid --seconds 5 --size 1920x1280
           $PY tools/stream_check.py --engine "$ENGINE" --port 7942 --label stills -- --stills --seconds 5
-          $PY tools/stream_check.py --engine "$ENGINE" --port 7943 --label tiled -- --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60,"tilesX":2,"tilesY":2}]' --seconds 5
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7950 --label stills-diff -- --stills --seconds 5 --size 2400x1600 --modes '[{"widthPx":1920,"heightPx":1280,"maxFps":60}]'
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7943 --label tiled -- --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60,"tilesX":2,"tilesY":2}]' --seconds 5 --size 1920x1200
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7951 --label tiled-match -- --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60,"tilesX":2,"tilesY":2}]' --seconds 5 --size 2400x1600
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7952 --label tiled-large -- --modes '[{"widthPx":1920,"heightPx":1280,"maxFps":60,"tilesX":2,"tilesY":2}]' --seconds 5 --size 2400x1600
           $PY tools/stream_check.py --engine "$ENGINE" --port 7944 --label keyframe -- --seconds 5 --keyframe-request-at 2
       - name: Run stream checks with regions
         run: |
           PY=.venv/Scripts/python.exe
           ENGINE=build/sidetab-engine.exe
           SIDETAB_REGIONS_WARP=1 $PY tools/stream_check.py --engine "$ENGINE" --port 7946 --label regions --enable-regions -- --hybrid --regions --seconds 5
+          SIDETAB_REGIONS_WARP=1 $PY tools/stream_check.py --engine "$ENGINE" --port 7953 --label regions-diff --enable-regions -- --hybrid --regions --size 1920x1280 --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60}]' --seconds 5
           SIDETAB_REGIONS_WARP=1 SIDETAB_REGION_COPY=1 $PY tools/stream_check.py --engine "$ENGINE" --port 7947 --label regions-copy --enable-regions -- --regions --copy --seconds 5
           $PY tools/stream_check.py --engine "$ENGINE" --port 7945 --label two-cores --affinity 3 -- --hybrid --seconds 5
       - name: Run pairing interop
@@ -139,15 +145,21 @@ jobs:
           PY=.venv/bin/python
           ENGINE=build/sidetab-engine
           $PY tools/stream_check.py --engine "$ENGINE" --port 7940 --label classic -- --seconds 5
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7948 --label classic-diff -- --seconds 5 --size 1920x1200 --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60}]'
           $PY tools/stream_check.py --engine "$ENGINE" --port 7941 --label hybrid -- --hybrid --seconds 5
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7949 --label hybrid-diff -- --hybrid --seconds 5 --size 1920x1280
           $PY tools/stream_check.py --engine "$ENGINE" --port 7942 --label stills -- --stills --seconds 5
-          $PY tools/stream_check.py --engine "$ENGINE" --port 7943 --label tiled -- --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60,"tilesX":2,"tilesY":2}]' --seconds 5
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7950 --label stills-diff -- --stills --seconds 5 --size 2400x1600 --modes '[{"widthPx":1920,"heightPx":1280,"maxFps":60}]'
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7943 --label tiled -- --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60,"tilesX":2,"tilesY":2}]' --seconds 5 --size 1920x1200
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7951 --label tiled-match -- --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60,"tilesX":2,"tilesY":2}]' --seconds 5 --size 2400x1600
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7952 --label tiled-large -- --modes '[{"widthPx":1920,"heightPx":1280,"maxFps":60,"tilesX":2,"tilesY":2}]' --seconds 5 --size 2400x1600
           $PY tools/stream_check.py --engine "$ENGINE" --port 7944 --label keyframe -- --seconds 5 --keyframe-request-at 2
       - name: Run stream checks with regions
         run: |
           PY=.venv/bin/python
           ENGINE=build/sidetab-engine
           $PY tools/stream_check.py --engine "$ENGINE" --port 7946 --label regions -- --hybrid --regions --seconds 5
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7953 --label regions-diff -- --hybrid --regions --size 1920x1280 --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60}]' --seconds 5
           SIDETAB_REGION_COPY=1 $PY tools/stream_check.py --engine "$ENGINE" --port 7947 --label regions-copy -- --regions --copy --seconds 5
       - name: Run pairing interop
         run: |

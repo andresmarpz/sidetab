@@ -579,7 +579,9 @@ void set_codec_api_pre(ICodecAPI *api, const StEncoderConfig &config, uint32_t b
     // per-tile encode time (scroll set.encode 16 -> 9 ms p50) at the same bitrate.
     HRESULT qvs = set_u32_value(api, CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, 0);
     if (FAILED(qvs)) log_property_failed_once(g_logged_quality_speed_failed, "AVEncCommonQualityVsSpeed", qvs);
-    if (!hardware && !win_encoder_bench_baseline_enabled) {
+    static const uint64_t PARALLEL_MIN_PIXELS = 500000ull;
+    bool parallel_software = static_cast<uint64_t>(config.width) * config.height >= PARALLEL_MIN_PIXELS;
+    if (!hardware && !win_encoder_bench_baseline_enabled && parallel_software) {
         SYSTEM_INFO sys_info;
         GetSystemInfo(&sys_info);
         uint32_t workers = sys_info.dwNumberOfProcessors;

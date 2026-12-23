@@ -1394,7 +1394,7 @@ def composite_overlay(base_png, out_png, stream_w, stream_h, block_owner, still_
     return None
 
 
-def make_hello(name, w, h, modes_json, stills, active, hybrid=False, regions=False, copy=False, front=False):
+def make_hello(name, w, h, modes_json, stills, active, hybrid=False, regions=False, copy=False, front=False, cursor=True):
     hello = {
         "protocol": PROTOCOL,
         "device": name,
@@ -1417,8 +1417,9 @@ def make_hello(name, w, h, modes_json, stills, active, hybrid=False, regions=Fal
     if front:
         hello["present"] = ["front"]
     # Like the current tablet: ask for the client-side cursor. A host that doesn't draw it
-    # (the Windows engine) must ignore the key and keep the pointer in the video.
-    hello["cursor"] = ["png"]
+    # must ignore the key and keep the pointer in the video.
+    if cursor:
+        hello["cursor"] = ["png"]
     return json.dumps(hello).encode("utf-8")
 
 
@@ -1713,6 +1714,8 @@ def main():
                     help="send KEYFRAME_REQUEST (0x05) at N seconds and assert a full keyframe arrives within 500 ms")
     ap.add_argument("--expect-configs", type=int, default=1,
                     help="minimum number of CONFIG messages expected")
+    ap.add_argument("--no-cursor", action="store_true",
+                    help="do not offer client-side cursor drawing in HELLO")
     ap.add_argument("--timings", default=None,
                     help="write client-side connection and frame timing JSON to this path")
     a = ap.parse_args()
@@ -1748,7 +1751,8 @@ def main():
 
     initial_active = not (a.standby or a.activate_after is not None)
     conn.send(HELLO, make_hello(a.name, w, h, a.modes, a.stills, active=initial_active,
-                                hybrid=a.hybrid, regions=a.regions, copy=a.copy, front=a.front))
+                                hybrid=a.hybrid, regions=a.regions, copy=a.copy, front=a.front,
+                                cursor=not a.no_cursor))
     print("sent HELLO protocol=3 active=%s hybrid=%s regions=%s front=%s" % (
         initial_active, a.hybrid, a.regions, a.front), flush=True)
     if a.hybrid and abs(3 / 2 - w / h) / (w / h) > 0.01:

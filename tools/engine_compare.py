@@ -16,6 +16,12 @@ Gate design (fixed before a run; never extended after seeing a result):
   inconclusive, and any inconclusive row makes the gate exit 2 (blocked).
 - Paired rows use the exact distribution-free interval for the median difference (the
   order statistics of the sign test).
+- Which side runs first is random but balanced: two pairs of each order in every block of
+  four (seeded by the scenario name). Strict alternation repeats every four launches, and on
+  a 4-core Windows runner one launch in four has several times more long frame gaps, which
+  then lands on the same side every time and reports identical engines as slower.
+- The startup scenario measures process start to first protocol reply from several launches
+  per side and pair; streaming scenarios do not report that row.
 - Tail frame-interval rows pool every raw interval from each side's accepted rounds and
   bootstrap whole paired rounds (paired cluster bootstrap of the pooled p50/p95 change),
   instead of taking a median of per-round p95 values.
@@ -65,12 +71,15 @@ def shared_monotonic_ns():
 sys.path.insert(0, HERE)
 import stream_check  # reuses EngineProcess, run_probe and the check error type
 
-SCENARIOS = ("classic", "hybrid", "stills", "tiled", "regions")
+# "startup" only launches engines and handshakes; the others stream.
+SCENARIOS = ("startup", "classic", "hybrid", "stills", "tiled", "regions")
 
 # Gate design constants (fixed before a run; CLI overrides exist for local harness tests only).
 GATE_ALPHA = 0.05
 PLANNED_LOOKS = (20, 40, 80, 160, 320)
 SELFTEST_MAX_LOOK = 80
+# One engine launch is cheap and noisy, so each pair takes the median of several per side.
+STARTUP_LAUNCHES = 8
 # Engine load alone delays the watcher by up to 54 ms on hosted runners, so only longer gaps count.
 HOST_STALL_THRESHOLD_MS = 100.0
 HOST_STALL_INTERVAL_MS = 5.0
@@ -1443,6 +1452,56 @@ def render_markdown(results):
     return "\n".join(lines)
 
 
+def startup_run(engine_path, engine_name, round_number, ports, template_dir, probe_template_dir,
+                engine_env=None, extra_engine_args=()):
+    """Median process-start-to-first-protocol-reply over one launch per port."""
+    import contextlib
+    import io
+    import probe
+
+    record = {"engine": engine_name, "round": round_number, "scenario": "startup",
+              "port": ports[0], "ok": False, "error": None}
+    samples = []
+    for port in ports:
+        out_dir = tempfile.mkdtemp(prefix="sidetab-engine-startup-")
+        engine_proc = None
+        connection = None
+        output = io.StringIO()
+        try:
+            data_dir = os.path.join(out_dir, "engine")
+            shutil.copytree(template_dir, data_dir)
+            probe_dir = os.path.join(out_dir, "probe")
+            shutil.copytree(probe_template_dir, probe_dir)
+            store = probe.ClientIdentityStore(probe_dir)
+            argv = [os.path.abspath(engine_path), "--control-stdio", "--fake-source",
+                    "--no-bonjour", "--port", str(port), "--data-dir", data_dir]
+            probe._TIMING.clear()
+            probe._TIMING["start_ns"] = shared_monotonic_ns()
+            engine_proc = stream_check.EngineProcess(
+                argv + list(extra_engine_args), out_dir, high_priority=True, env=engine_env)
+            with contextlib.redirect_stdout(output):
+                connection, _ = probe.connect_and_handshake(
+                    "127.0.0.1", port, store, "probe")
+            reply_ns = probe._TIMING["protocol_reply_ns"] - probe._TIMING["start_ns"]
+            samples.append(reply_ns / 1_000_000.0)
+        except (Exception, SystemExit) as error:
+            record["error"] = "%s: %s; %s" % (type(error).__name__, error, output.getvalue()[-600:])
+            if engine_proc is not None:
+                record["engine_log_tail"] = engine_proc.log_text()[-1200:]
+            return record
+        finally:
+            if connection is not None:
+                connection.close()
+            if engine_proc is not None:
+                engine_proc.stop()
+                engine_proc.close_files()
+            shutil.rmtree(out_dir, ignore_errors=True)
+    record["protocol_reply_samples_ms"] = [round(x, 3) for x in samples]
+    record["protocol_reply_ms"] = statistics.median(samples)
+    record["ok"] = True
+    return record
+
+
 def scenario_run(engine_path, engine_name, scenario, round_number, seconds, port,
                  extra_engine_args=(), keep_intervals=False, probe_no_cursor=False,
                  template_dir=None, probe_template_dir=None, engine_env=None, probe_size=None):
@@ -1515,7 +1574,7 @@ def main(argv):
                         help="stream seconds per probe run (default 4)")
     parser.add_argument("--port-base", type=int, default=7960,
                         help="first port; ten ports from here are used (default 7960)")
-    parser.add_argument("--scenarios", default="classic,hybrid,stills,tiled",
+    parser.add_argument("--scenarios", default="startup,classic,hybrid,stills,tiled",
                         help="comma list of: " + ", ".join(SCENARIOS))
     parser.add_argument("--gate", action="store_true",
                         help="gate mode: exit 0 pass, 1 slower, 2 inconclusive or broken")
@@ -1725,10 +1784,15 @@ def main(argv):
                 for side, engine_path in (("old", args.old), ("new", args.new)):
                     port = next_port()
                     with quiet:
-                        warmup = scenario_run(
-                            engine_path, side, scenario, 0, min(1.0, args.seconds), port,
-                            warmup_extra, False, args.no_cursor, prepared_engine, prepared_probe,
-                            engine_env=engine_env, probe_size=args.probe_size)
+                        if scenario == "startup":
+                            warmup = startup_run(
+                                engine_path, side, 0, [port], prepared_engine, prepared_probe,
+                                engine_env, warmup_extra)
+                        else:
+                            warmup = scenario_run(
+                                engine_path, side, scenario, 0, min(1.0, args.seconds), port,
+                                warmup_extra, False, args.no_cursor, prepared_engine,
+                                prepared_probe, engine_env=engine_env, probe_size=args.probe_size)
                     warmup_records.append({
                         "engine": side,
                         "ok": warmup.get("ok"),
@@ -1742,9 +1806,13 @@ def main(argv):
                 rejected_pairs = []
                 look_trace = []
                 decided = {}
-                active_keys = [key for key, _, _, _, _ in METRICS
-                               if not (key == "connect_first_still_ms"
-                                       and scenario not in ("stills", "hybrid"))]
+                if scenario == "startup":
+                    active_keys = ["protocol_reply_ms"]
+                else:
+                    active_keys = [key for key, _, _, _, _ in METRICS
+                                   if key != "protocol_reply_ms"
+                                   and not (key == "connect_first_still_ms"
+                                            and scenario not in ("stills", "hybrid"))]
                 gate_entries = {
                     key: ({"status": "inconclusive", "reason": "no look reached"}
                           if key in active_keys else
@@ -1755,13 +1823,17 @@ def main(argv):
                 stopped_at_look = None
                 pair_broken = False
                 max_attempts = 1 + args.stall_max_retries
+                order_rng = random.Random(zlib.crc32(("order:" + scenario).encode("utf-8")))
+                first_sides = []
                 for pair_index in range(1, looks[-1] + 1):
                     if pair_broken:
                         break
-                    if pair_index % 2 == 1:
-                        order = [("old", args.old), ("new", args.new)]
-                    else:
-                        order = [("new", args.new), ("old", args.old)]
+                    if not first_sides:
+                        first_sides = ["old", "old", "new", "new"]
+                        order_rng.shuffle(first_sides)
+                    order = [("old", args.old), ("new", args.new)]
+                    if first_sides.pop() == "new":
+                        order.reverse()
                     accepted_this_pair = None
                     for attempt in range(1, max_attempts + 1):
                         with quiet:
@@ -1772,11 +1844,18 @@ def main(argv):
                             failed_here = False
                             try:
                                 for side, engine_path in order:
-                                    port = next_port()
-                                    record = scenario_run(
-                                        engine_path, side, scenario, pair_index, args.seconds, port,
-                                        warmup_extra, True, args.no_cursor, prepared_engine,
-                                        prepared_probe, engine_env=engine_env, probe_size=args.probe_size)
+                                    if scenario == "startup":
+                                        record = startup_run(
+                                            engine_path, side, pair_index,
+                                            [next_port() for _ in range(STARTUP_LAUNCHES)],
+                                            prepared_engine, prepared_probe, engine_env,
+                                            warmup_extra)
+                                    else:
+                                        record = scenario_run(
+                                            engine_path, side, scenario, pair_index, args.seconds,
+                                            next_port(), warmup_extra, True, args.no_cursor,
+                                            prepared_engine, prepared_probe, engine_env=engine_env,
+                                            probe_size=args.probe_size)
                                     record["round"] = pair_index
                                     record["attempt"] = attempt
                                     record["order"] = "first" if side == order[0][0] else "second"

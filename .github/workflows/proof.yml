@@ -1,5 +1,5 @@
 name: Gate proof
-# run 3
+# run 4
 
 on:
   push:
@@ -72,7 +72,7 @@ jobs:
       fail-fast: false
       matrix:
         side: [old-old, new-new]
-        scenario: [classic, hybrid, stills, tiled, regions]
+        scenario: [startup, classic, hybrid, stills, tiled, regions]
         trial: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         exclude:
           - {side: old-old, scenario: regions}
@@ -129,7 +129,7 @@ jobs:
           path: out/results.json
 
   slow:
-    name: Slow ${{ matrix.kind }} ${{ matrix.trial }}
+    name: Slow ${{ matrix.kind }} ${{ matrix.scenario }} ${{ matrix.trial }}
     needs: build
     runs-on: windows-latest
     timeout-minutes: 40
@@ -137,7 +137,12 @@ jobs:
       fail-fast: false
       matrix:
         kind: [frames-1000, frames-2000, connect-3, connect-26]
+        scenario: [startup, classic]
         trial: [1, 2, 3]
+        exclude:
+          - {kind: frames-1000, scenario: startup}
+          - {kind: frames-2000, scenario: startup}
+          - {kind: connect-3, scenario: classic}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -149,12 +154,12 @@ jobs:
         run: |
           set +e
           python tools/engine_compare.py --old engines/current.exe --new "engines/${{ matrix.kind }}.exe" \
-            --gate --baseline-name current --seconds 2 --scenarios classic --out out/results.json
+            --gate --baseline-name current --seconds 2 --scenarios "${{ matrix.scenario }}" --out out/results.json
           code=$?
           echo "gate exit=$code"
           test "$code" = 1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: slow-${{ matrix.kind }}-${{ matrix.trial }}
+          name: slow-${{ matrix.kind }}-${{ matrix.scenario }}-${{ matrix.trial }}
           path: out/results.json

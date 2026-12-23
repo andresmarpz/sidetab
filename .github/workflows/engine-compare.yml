@@ -188,13 +188,15 @@ jobs:
     timeout-minutes: 40
     strategy:
       fail-fast: false
-      max-parallel: 10
+      max-parallel: 12
       matrix:
         include:
+          - {baseline: legacy, scenario: startup}
           - {baseline: legacy, scenario: classic}
           - {baseline: legacy, scenario: hybrid}
           - {baseline: legacy, scenario: stills}
           - {baseline: legacy, scenario: tiled}
+          - {baseline: blood, scenario: startup, fake_scenario: typing, capture_fps: 60}
           - {baseline: blood, scenario: classic, fake_scenario: typing, capture_fps: 60}
           - {baseline: blood, scenario: hybrid, fake_scenario: window_drag, capture_fps: 60}
           - {baseline: blood, scenario: stills, fake_scenario: typing, capture_fps: 120}
@@ -301,7 +303,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [classic, hybrid, stills, tiled, regions]
+        scenario: [startup, classic, hybrid, stills, tiled, regions]
     defaults:
       run:
         shell: bash

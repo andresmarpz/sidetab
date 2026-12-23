@@ -1,0 +1,238 @@
+/// Tile geometry and mask logic shared by the still and video paths.
+namespace sidetab.tiles
+
+pub const MAX_TILES: u64 = 8
+
+priv fn clamp_i32(v: i64) -> i32 {
+    if v < std.i32.MIN.to_i64() {
+        std.i32.MIN
+    } else if v > std.i32.MAX.to_i64() {
+        std.i32.MAX
+    } else {
+        v.to_i32()
+    }
+}
+
+pub fn sidetab.block_mask.DirtyRect.new(x: i32, y: i32, width: i32, height: i32) -> sidetab.block_mask.DirtyRect {
+    sidetab.block_mask.DirtyRect { x, y, width, height }
+}
+
+pub fn sidetab.block_mask.DirtyRect.is_empty(r: sidetab.block_mask.DirtyRect) -> bool {
+    r.width <= 0 || r.height <= 0
+}
+
+/// Orders the two corners, as CoreGraphics `standardized` does.
+pub fn sidetab.block_mask.DirtyRect.standardized(r: sidetab.block_mask.DirtyRect) -> sidetab.block_mask.DirtyRect {
+    let x0 = r.x.to_i64()
+    let x1 = x0 + r.width.to_i64()
+    let y0 = r.y.to_i64()
+    let y1 = y0 + r.height.to_i64()
+    let lo_x = std.num.min(x0, x1)
+    let hi_x = std.num.max(x0, x1)
+    let lo_y = std.num.min(y0, y1)
+    let hi_y = std.num.max(y0, y1)
+    sidetab.block_mask.DirtyRect {
+        x: clamp_i32(lo_x),
+        y: clamp_i32(lo_y),
+        width: clamp_i32(hi_x - lo_x),
+        height: clamp_i32(hi_y - lo_y),
+    }
+}
+
+pub fn sidetab.block_mask.DirtyRect.clip(r: sidetab.block_mask.DirtyRect, max_w: i32, max_h: i32) -> Option<sidetab.block_mask.DirtyRect> {
+    let x0 = std.num.max(r.x, 0)
+    let y0 = std.num.max(r.y, 0)
+    let x1 = std.num.min(std.i32.saturating_add(r.x, r.width), max_w)
+    let y1 = std.num.min(std.i32.saturating_add(r.y, r.height), max_h)
+    if x1 > x0 && y1 > y0 {
+        .Some(sidetab.block_mask.DirtyRect.new(x0, y0, x1 - x0, y1 - y0))
+    } else {
+        .None
+    }
+}
+
+pub fn sidetab.block_mask.DirtyRect.expanded(r: sidetab.block_mask.DirtyRect, pad: i32) -> sidetab.block_mask.DirtyRect {
+    let twice = std.i32.saturating_mul(pad, 2)
+    sidetab.block_mask.DirtyRect {
+        x: std.i32.saturating_sub(r.x, pad),
+        y: std.i32.saturating_sub(r.y, pad),
+        width: std.i32.saturating_add(r.width, twice),
+        height: std.i32.saturating_add(r.height, twice),
+    }
+}
+
+pub fn sidetab.block_mask.DirtyRect.intersects(r: sidetab.block_mask.DirtyRect, other: sidetab.block_mask.DirtyRect) -> bool {
+    if r.is_empty() || other.is_empty() {
+        return false
+    }
+    let ax1 = std.i32.saturating_add(r.x, r.width)
+    let ay1 = std.i32.saturating_add(r.y, r.height)
+    let bx1 = std.i32.saturating_add(other.x, other.width)
+    let by1 = std.i32.saturating_add(other.y, other.height)
+    r.x < bx1 && ax1 > other.x && r.y < by1 && ay1 > other.y
+}
+
+pub fn sidetab.block_mask.DirtyRect.scale_to(r: sidetab.block_mask.DirtyRect, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Option<sidetab.block_mask.DirtyRect> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || r.is_empty() {
+        return .None
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return r.clip(dst_w.to_i32(), dst_h.to_i32())
+    }
+    let sx = dst_w.to_f64() / src_w.to_f64()
+    let sy = dst_h.to_f64() / src_h.to_f64()
+    let x0 = (r.x.to_f64() * sx).floor().to_i32_sat()
+    let y0 = (r.y.to_f64() * sy).floor().to_i32_sat()
+    let x1 = ((r.x.to_i64() + r.width.to_i64()).to_f64() * sx).ceil().to_i32_sat()
+    let y1 = ((r.y.to_i64() + r.height.to_i64()).to_f64() * sy).ceil().to_i32_sat()
+    sidetab.block_mask.DirtyRect.new(x0, y0, clamp_i32(x1.to_i64() - x0.to_i64()), clamp_i32(y1.to_i64() - y0.to_i64()))
+        .clip(dst_w.to_i32(), dst_h.to_i32())
+}
+
+/// A grid of equal even-sized tiles covering the whole frame.
+@repr(C) @derive(Copy, Eq)
+pub struct TileGrid {
+    pub width: u32
+    pub height: u32
+    pub tiles_x: u32
+    pub tiles_y: u32
+    pub tile_width: u32
+    pub tile_height: u32
+}
+
+pub fn TileGrid.new(width: u32, height: u32, tiles_x: u32, tiles_y: u32) -> Option<TileGrid> {
+    if tiles_x == 0 || tiles_y == 0 {
+        return .None
+    }
+    if tiles_x.to_u64() * tiles_y.to_u64() > MAX_TILES {
+        return .None
+    }
+    if width <= 1 || height <= 1 || width % tiles_x != 0 || height % tiles_y != 0 {
+        return .None
+    }
+    let tile_width = width / tiles_x
+    let tile_height = height / tiles_y
+    if tile_width % 2 != 0 || tile_height % 2 != 0 {
+        return .None
+    }
+    .Some(TileGrid { width, height, tiles_x, tiles_y, tile_width, tile_height })
+}
+
+pub fn TileGrid.tile_count(g: TileGrid) -> u64 {
+    g.tiles_x.to_u64() * g.tiles_y.to_u64()
+}
+
+pub fn TileGrid.full_mask(g: TileGrid) -> u8 {
+    ((1u32 << g.tile_count().to_u32()) - 1u32).to_u8()
+}
+
+pub fn TileGrid.tile_rect(g: TileGrid, index: u64) -> sidetab.block_mask.DirtyRect {
+    let col = (index % g.tiles_x.to_u64()).to_u32()
+    let row = (index / g.tiles_x.to_u64()).to_u32()
+    sidetab.block_mask.DirtyRect.new(
+        (col * g.tile_width).to_i32(),
+        (row * g.tile_height).to_i32(),
+        g.tile_width.to_i32(),
+        g.tile_height.to_i32(),
+    )
+}
+
+/// Mirrors the Mac tile cutter: valid rects standardize, expand 2 px, and hit every overlapped tile.
+pub fn TileGrid.mask_for_dirty_rects(g: TileGrid, rects: [sidetab.block_mask.DirtyRect]) -> u8 {
+    let valid: Vec<sidetab.block_mask.DirtyRect> = []
+    for raw in rects {
+        let rect = raw.standardized()
+        if !rect.is_empty() {
+            valid.push(rect.expanded(2))
+        }
+    }
+    if valid.is_empty() {
+        return g.full_mask()
+    }
+    let mask: u8 = 0
+    for index in 0..g.tile_count() {
+        let tile = g.tile_rect(index)
+        let hit = for rect in valid {
+            if rect.intersects(tile) {
+                break true
+            }
+        } else {
+            false
+        }
+        if hit {
+            mask |= (1u8 << index.to_u8())
+        }
+    }
+    if mask == 0 { g.full_mask() } else { mask }
+}
+
+/// Cuts one tile's BGRA pixels out of a full-frame BGRA buffer. Returns false on bad bounds.
+pub fn TileGrid.cut_bgra_tile(g: TileGrid, src: [u8], src_stride: u64, index: u64, mut dst: Vec<u8>) -> bool {
+    if index >= g.tile_count() {
+        return false
+    }
+    let rect = g.tile_rect(index)
+    let tw = rect.width.to_u64()
+    let th = rect.height.to_u64()
+    let row_bytes = tw * 4u64
+    let x = rect.x.to_u64()
+    let y = rect.y.to_u64()
+    let x_off = x * 4u64
+    if src_stride < x_off + row_bytes || th == 0 {
+        return false
+    }
+    let last_row = y + th - 1u64
+    if last_row > (std.u64.MAX - x_off - row_bytes) / src_stride {
+        return false
+    }
+    if src.len() < last_row * src_stride + x_off + row_bytes {
+        return false
+    }
+    dst.clear()
+    dst.resize_u8(row_bytes * th, 0u8)
+    for row in 0..th {
+        let src_start = (y + row) * src_stride + x_off
+        let dst_start = row * row_bytes
+        let _ = std.slice.copy_bytes(mut dst.slice_mut(dst_start, dst_start + row_bytes), src[src_start..src_start + row_bytes])
+    }
+    true
+}
+
+/// Cuts one tile's tightly packed NV12 planes from a tightly packed NV12 frame.
+pub fn TileGrid.cut_nv12_tile(g: TileGrid, src: [u8], index: u64, mut dst: Vec<u8>) -> bool {
+    if index >= g.tile_count() {
+        return false
+    }
+    let rect = g.tile_rect(index)
+    let fw = g.width.to_u64()
+    let fh = g.height.to_u64()
+    let tw = rect.width.to_u64()
+    let th = rect.height.to_u64()
+    let x = rect.x.to_u64()
+    let y = rect.y.to_u64()
+    let frame_y = fw * fh
+    let frame_uv = fw * (fh / 2u64)
+    if frame_y > std.u64.MAX - frame_uv || src.len() < frame_y + frame_uv {
+        return false
+    }
+    if x + tw > fw || y + th > fh {
+        return false
+    }
+    let y_size = tw * th
+    let uv_size = tw * (th / 2u64)
+    dst.clear()
+    dst.resize_u8(y_size + uv_size, 0u8)
+    for row in 0..th {
+        let s = (y + row) * fw + x
+        let d = row * tw
+        let _ = std.slice.copy_bytes(mut dst.slice_mut(d, d + tw), src[s..s + tw])
+    }
+    let src_uv_base = frame_y
+    let dst_uv_base = y_size
+    for row in 0..(th / 2u64) {
+        let s = src_uv_base + (y / 2u64 + row) * fw + x
+        let d = dst_uv_base + row * tw
+        let _ = std.slice.copy_bytes(mut dst.slice_mut(d, d + tw), src[s..s + tw])
+    }
+    true
+}

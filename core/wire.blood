@@ -194,28 +194,6 @@ pub enum ClientHelloParse {
     Invalid,
 }
 
-@derive(Copy, Eq)
-pub enum PairMethod {
-    Code,
-    Usb,
-    Qr,
-}
-
-pub fn PairMethod.as_str(m: PairMethod) -> str {
-    match m {
-        .Code => "code",
-        .Usb => "usb",
-        .Qr => "qr",
-    }
-}
-
-@derive(Eq)
-pub struct PairRequest {
-    pub method: PairMethod,
-    pub nonce: [u8; 32],
-    pub token_proof: Option<[u8; 32]>,
-}
-
 // Outer framing
 
 @derive(Copy, Eq)
@@ -735,32 +713,8 @@ priv fn outdated_name(node: Option<std.json.DocNode>) -> str {
     if cut.is_empty() { "a tablet" } else { cut }
 }
 
-priv fn decode_b64_standard(s: str) -> Option<Vec<u8>> {
-    let bytes: [u8] = s
-    let decoded: Vec<u8> = try {
-        std.enc.base64_decode_vec_with(bytes, std.enc.Base64.Standard, std.enc.Base64Mode.Strict)?
-    } catch {
-        std.Malformed { .. } => return .None,
-    }
-    .Some(decoded)
-}
-
-priv fn decode_b64_url_nopad(s: str) -> Option<Vec<u8>> {
-    if s.is_empty() { return .None }
-    let bytes: [u8] = s
-    for b in bytes {
-        let ok: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
-            || (b >= '0' && b <= '9') || b == '-' || b == '_'
-        if !ok { return .None }
-    }
-    if bytes.len % 4u64 == 1u64 { return .None }
-    let decoded: Vec<u8> = try {
-        std.enc.base64_decode_vec_with(bytes, std.enc.Base64.UrlNoPad, std.enc.Base64Mode.Strict)?
-    } catch {
-        std.Malformed { .. } => return .None,
-    }
-    .Some(decoded)
-}
+/// SEC1 uncompressed P-256 point check for callers outside wire (client HOST_HELLO parsing).
+pub fn p256_point_valid(point: [u8]) -> bool { p256_point_ok(point) }
 
 /// SEC1 uncompressed P-256 point check: 0x04 || x || y, both below p, y^2 = x^3 - 3x + b.
 priv fn p256_point_ok(point: [u8]) -> bool {
@@ -836,9 +790,9 @@ pub fn parse_client_hello(data: [u8]) -> ClientHelloParse {
         .Some(n) if n.is_str() => n.as_str() ?? return .Invalid,
         _ => return .Invalid,
     }
-    let public_bytes: Vec<u8> = decode_b64_standard(public_b64) ?? return .Invalid
-    let ephemeral_bytes: Vec<u8> = decode_b64_standard(ephemeral_b64) ?? return .Invalid
-    let commit_bytes: Vec<u8> = decode_b64_standard(commit_b64) ?? return .Invalid
+    let public_bytes: Vec<u8> = sidetab.pairing.base64_decode(public_b64) ?? return .Invalid
+    let ephemeral_bytes: Vec<u8> = sidetab.pairing.base64_decode(ephemeral_b64) ?? return .Invalid
+    let commit_bytes: Vec<u8> = sidetab.pairing.base64_decode(commit_b64) ?? return .Invalid
     if public_bytes.len() != 65u64 || ephemeral_bytes.len() != 65u64 || commit_bytes.len() != 32u64 {
         return .Invalid
     }
@@ -859,60 +813,6 @@ pub fn parse_client_hello(data: [u8]) -> ClientHelloParse {
     let ephemeral: [u8; 65] = copy65(ephemeral_bytes)
     let commit: [u8; 32] = copy32(commit_bytes)
     let public_key_slice: [u8] = public_key
-    let public_key_base64: str = std.enc.base64_str(public_key_slice, std.enc.Base64.Standard)
+    let public_key_base64: str = sidetab.pairing.base64_encode(public_key_slice)
     .Ok(ClientHello { id: id.clone(), name, public_key, public_key_base64, ephemeral, commit })
-}
-
-/// Pair request method only (the nonce and proof belong to the pairing module).
-pub fn parse_pair_request_type(data: [u8]) -> Option<PairMethod> {
-    let doc: std.json.Doc = parse_json_doc(data) ?? return .None
-    let method = match doc.root().get("method") {
-        .Some(n) if n.is_str() => n.as_str() ?? return .None,
-        _ => return .None,
-    }
-    match_method(method)
-}
-
-priv fn match_method(method: str) -> Option<PairMethod> {
-    if method == "code" { .Some(.Code) }
-    else if method == "usb" { .Some(.Usb) }
-    else if method == "qr" { .Some(.Qr) }
-    else { .None }
-}
-
-/// Full PAIR_REQUEST parse matching the Swift engine and the old Rust tests.
-pub fn parse_pair_request_full(data: [u8]) -> Option<PairRequest> {
-    let doc: std.json.Doc = parse_json_doc(data) ?? return .None
-    let object: std.json.DocNode = doc.root()
-    let method_text = match object.get("method") {
-        .Some(n) if n.is_str() => n.as_str() ?? return .None,
-        _ => return .None,
-    }
-    let method = match_method(method_text) ?? return .None
-    let nonce_text = match object.get("nonce") {
-        .Some(n) if n.is_str() => n.as_str() ?? return .None,
-        _ => return .None,
-    }
-    let nonce_bytes: Vec<u8> = decode_b64_standard(nonce_text) ?? return .None
-    if nonce_bytes.len() != 32u64 { return .None }
-    let nonce: [u8; 32] = copy32(nonce_bytes)
-    let token_proof: Option<[u8; 32]> = .None
-    if method is .Qr {
-        let proof_text = match object.get("tokenProof") {
-            .Some(n) if n.is_str() => n.as_str() ?? return .None,
-            _ => return .None,
-        }
-        let proof_bytes: Vec<u8> = decode_b64_url_nopad(proof_text) ?? return .None
-        if proof_bytes.len() != 32u64 { return .None }
-        token_proof = .Some(copy32(proof_bytes))
-    }
-    .Some(PairRequest { method, nonce, token_proof })
-}
-
-/// PAIR_REQUEST payload returning only its method; a malformed request is rejected.
-pub fn parse_pair_request(data: [u8]) -> Option<PairMethod> {
-    match parse_pair_request_full(data) {
-        .Some(request) => .Some(request.method),
-        .None => .None,
-    }
 }

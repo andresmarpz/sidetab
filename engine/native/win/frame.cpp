@@ -1,0 +1,486 @@
+// BGRA frames: CPU pixels or a shared GPU texture, read back through a separate D3D11 device.
+#include "win.h"
+
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <string>
+
+namespace {
+
+bool pixel_bytes(uint32_t width, uint32_t height, size_t &bytes) {
+    if (width == 0 || height == 0) {
+        bytes = 0;
+        return true;
+    }
+    size_t w = static_cast<size_t>(width);
+    size_t h = static_cast<size_t>(height);
+    if (w > SIZE_MAX / h) return false;
+    size_t pixels = w * h;
+    if (pixels > SIZE_MAX / 4) return false;
+    bytes = pixels * 4;
+    return true;
+}
+
+bool cpu_pixels_valid(const WinFrame *frame) {
+    size_t bytes = 0;
+    return pixel_bytes(frame->width, frame->height, bytes) && frame->pixels.size() >= bytes;
+}
+
+struct StillReader {
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<ID3D11Texture2D> staging;
+    uint32_t staging_width = 0;
+    uint32_t staging_height = 0;
+    struct Opened {
+        HANDLE handle;
+        ComPtr<ID3D11Texture2D> texture;
+    };
+    std::vector<Opened> opened;
+};
+
+std::mutex g_reader_mutex;
+StillReader g_reader;
+
+bool ensure_reader(const WinFrame *frame) {
+    if (g_reader.device && g_reader.context) return true;
+    ComPtr<IDXGIDevice> dxgi_device;
+    HRESULT hr = frame->device->QueryInterface(__uuidof(IDXGIDevice),
+                                               reinterpret_cast<void **>(dxgi_device.GetAddressOf()));
+    if (FAILED(hr) || !dxgi_device) {
+        win_log("[frame] still reader adapter lookup failed: 0x%08lX", static_cast<unsigned long>(hr));
+        return false;
+    }
+    ComPtr<IDXGIAdapter> adapter;
+    hr = dxgi_device->GetAdapter(adapter.GetAddressOf());
+    if (FAILED(hr) || !adapter) {
+        win_log("[frame] still reader GetAdapter failed: 0x%08lX", static_cast<unsigned long>(hr));
+        return false;
+    }
+    ComPtr<IDXGIAdapter1> adapter1;
+    hr = adapter.As(&adapter1);
+    if (FAILED(hr) || !adapter1) {
+        win_log("[frame] still reader IDXGIAdapter1 failed: 0x%08lX", static_cast<unsigned long>(hr));
+        return false;
+    }
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    if (!win_create_d3d11_device(adapter1.Get(), device, context)) return false;
+    g_reader.device = device;
+    g_reader.context = context;
+    return true;
+}
+
+bool ensure_staging(const WinFrame *frame, uint32_t width, uint32_t height) {
+    if (g_reader.staging && g_reader.staging_width >= width && g_reader.staging_height >= height) {
+        return true;
+    }
+    uint32_t staging_width = width > frame->width ? width : frame->width;
+    uint32_t staging_height = height > frame->height ? height : frame->height;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = staging_width;
+    desc.Height = staging_height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.SampleDesc.Quality = 0;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.MiscFlags = 0;
+    ComPtr<ID3D11Texture2D> staging;
+    HRESULT hr = g_reader.device->CreateTexture2D(&desc, nullptr, staging.GetAddressOf());
+    if (FAILED(hr) || !staging) {
+        win_log("[frame] CreateTexture2D(still staging) failed: 0x%08lX", static_cast<unsigned long>(hr));
+        return false;
+    }
+    g_reader.staging = staging;
+    g_reader.staging_width = staging_width;
+    g_reader.staging_height = staging_height;
+    return true;
+}
+
+bool open_shared_texture(const WinFrame *frame, ComPtr<ID3D11Texture2D> &out) {
+    for (const auto &entry : g_reader.opened) {
+        if (entry.handle == frame->shared_handle) {
+            out = entry.texture;
+            return true;
+        }
+    }
+    ComPtr<ID3D11Texture2D> texture;
+    HRESULT hr = g_reader.device->OpenSharedResource(frame->shared_handle, __uuidof(ID3D11Texture2D),
+                                                     reinterpret_cast<void **>(texture.GetAddressOf()));
+    if (FAILED(hr) || !texture) {
+        win_log("[frame] OpenSharedResource(still) failed: 0x%08lX", static_cast<unsigned long>(hr));
+        return false;
+    }
+    if (g_reader.opened.size() >= 16) g_reader.opened.clear();
+    StillReader::Opened entry;
+    entry.handle = frame->shared_handle;
+    entry.texture = texture;
+    g_reader.opened.push_back(entry);
+    out = texture;
+    return true;
+}
+
+// Copies one BGRA region out of a GPU frame through the still-reader device.
+bool read_gpu_region(const WinFrame *frame, uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+                     uint8_t *out, size_t out_stride) {
+    if (!frame->device || !frame->texture) {
+        win_log("[frame] GPU frame has no texture or device");
+        return false;
+    }
+    if (!frame->shared_handle) {
+        win_log("[frame] frame texture is not shareable");
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_reader_mutex);
+    if (!ensure_reader(frame)) return false;
+    ComPtr<ID3D11Texture2D> source;
+    if (!open_shared_texture(frame, source)) {
+        // The display may have moved to another GPU, or the reader's device was lost: start over once.
+        g_reader = StillReader();
+        if (!ensure_reader(frame) || !open_shared_texture(frame, source)) return false;
+    }
+    if (!ensure_staging(frame, width, height)) return false;
+
+    D3D11_BOX box{};
+    box.left = x;
+    box.top = y;
+    box.front = 0;
+    box.right = x + width;
+    box.bottom = y + height;
+    box.back = 1;
+    // Always a boxed copy: the staging texture only grows and may be larger than this frame.
+    g_reader.context->CopySubresourceRegion(g_reader.staging.Get(), 0, 0, 0, 0, source.Get(), 0, &box);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    HRESULT hr = g_reader.context->Map(g_reader.staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(hr) || !mapped.pData) {
+        win_log("[frame] Map(still staging) failed: 0x%08lX", static_cast<unsigned long>(hr));
+        return false;
+    }
+    const uint8_t *source_bytes = static_cast<const uint8_t *>(mapped.pData);
+    size_t row_bytes = static_cast<size_t>(width) * 4;
+    if (static_cast<size_t>(mapped.RowPitch) < row_bytes) {
+        g_reader.context->Unmap(g_reader.staging.Get(), 0);
+        win_log("[frame] still staging pitch %u is smaller than %zu", mapped.RowPitch, row_bytes);
+        return false;
+    }
+    for (uint32_t row = 0; row < height; ++row) {
+        std::memcpy(out + static_cast<size_t>(row) * out_stride,
+                    source_bytes + static_cast<size_t>(row) * mapped.RowPitch, row_bytes);
+    }
+    g_reader.context->Unmap(g_reader.staging.Get(), 0);
+    return true;
+}
+
+bool read_region(const WinFrame *frame, uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+                 uint8_t *out, size_t out_stride) {
+    if (frame->texture) return read_gpu_region(frame, x, y, width, height, out, out_stride);
+    if (!cpu_pixels_valid(frame)) {
+        win_log("[frame] CPU frame pixel buffer is smaller than its dimensions");
+        return false;
+    }
+    size_t source_stride = static_cast<size_t>(frame->width) * 4;
+    size_t row_bytes = static_cast<size_t>(width) * 4;
+    for (uint32_t row = 0; row < height; ++row) {
+        const uint8_t *src = frame->pixels.data() + static_cast<size_t>(y + row) * source_stride +
+                             static_cast<size_t>(x) * 4;
+        std::memcpy(out + static_cast<size_t>(row) * out_stride, src, row_bytes);
+    }
+    return true;
+}
+
+}  // namespace
+
+extern "C" {
+
+StHandle st_frame_from_bgra(const uint8_t *pixels, size_t len, uint32_t width, uint32_t height,
+                            const StRect *dirty, size_t dirty_count) {
+    try {
+        if (width == 0 || height == 0) {
+            win_log("[frame] invalid frame size %ux%u", width, height);
+            return 0;
+        }
+        size_t needed = 0;
+        if (!pixel_bytes(width, height, needed)) {
+            win_log("[frame] invalid frame size %ux%u", width, height);
+            return 0;
+        }
+        if (len < needed) {
+            win_log("[frame] BGRA length %zu is less than %zu", len, needed);
+            return 0;
+        }
+        if (dirty_count > SIZE_MAX / sizeof(StRect)) {
+            win_log("[frame] dirty rect count %zu is too large", dirty_count);
+            return 0;
+        }
+        if (!pixels || (dirty_count && !dirty)) {
+            win_log("[frame] missing pixel or dirty buffer");
+            return 0;
+        }
+        std::unique_ptr<WinFrame> frame(new WinFrame());
+        frame->width = width;
+        frame->height = height;
+        frame->pixels.assign(pixels, pixels + needed);
+        if (dirty_count) frame->dirty.assign(dirty, dirty + dirty_count);
+        return win_frame_handle(frame.release());
+    } catch (const std::bad_alloc &) {
+        win_log("[frame] st_frame_from_bgra: out of memory");
+        return 0;
+    } catch (...) {
+        win_log("[frame] st_frame_from_bgra failed");
+        return 0;
+    }
+}
+
+void st_frame_retain(StHandle handle) {
+    WinFrame *frame = win_frame(handle);
+    if (frame) frame->refs.fetch_add(1, std::memory_order_relaxed);
+}
+
+void st_frame_release(StHandle handle) {
+    WinFrame *frame = win_frame(handle);
+    if (!frame) return;
+    int previous = frame->refs.fetch_sub(1, std::memory_order_acq_rel);
+    if (previous == 1) {
+        if (frame->gate) frame->gate->signal();
+        delete frame;
+    } else if (previous == 2 && frame->gate) {
+        // A ring slot is free again once only the capture's base reference remains.
+        frame->gate->signal();
+    }
+}
+
+int32_t st_frame_info(StHandle handle, StFrameInfo *out) {
+    try {
+        WinFrame *frame = win_frame(handle);
+        if (!frame || !out) {
+            win_log("[frame] st_frame_info: invalid frame or output");
+            return 0;
+        }
+        out->width = frame->width;
+        out->height = frame->height;
+        out->format = ST_FORMAT_BGRA;
+        out->dirty_count = static_cast<uint32_t>(frame->dirty.size());
+        return 1;
+    } catch (...) {
+        win_log("[frame] st_frame_info failed");
+        return 0;
+    }
+}
+
+size_t st_frame_dirty(StHandle handle, StRect *out, size_t cap) {
+    try {
+        WinFrame *frame = win_frame(handle);
+        if (!frame) {
+            win_log("[frame] st_frame_dirty: invalid frame");
+            return 0;
+        }
+        if (cap && !out) {
+            win_log("[frame] st_frame_dirty: missing output buffer");
+            return 0;
+        }
+        size_t count = frame->dirty.size();
+        size_t copy = count < cap ? count : cap;
+        for (size_t i = 0; i < copy; ++i) out[i] = frame->dirty[i];
+        return count;
+    } catch (...) {
+        win_log("[frame] st_frame_dirty failed");
+        return 0;
+    }
+}
+
+int32_t st_frame_read(StHandle handle, uint32_t plane, const StPixelRect *rect, uint8_t *out, size_t cap) {
+    try {
+        WinFrame *frame = win_frame(handle);
+        if (!frame || !rect) {
+            win_log("[frame] st_frame_read: invalid frame or rect");
+            return 0;
+        }
+        if (plane != 0) {
+            win_log("[frame] st_frame_read: BGRA has only plane 0, got %u", plane);
+            return 0;
+        }
+        uint64_t right = static_cast<uint64_t>(rect->x) + rect->width;
+        uint64_t bottom = static_cast<uint64_t>(rect->y) + rect->height;
+        if (right > frame->width || bottom > frame->height) {
+            win_log("[frame] st_frame_read: rect %u,%u %ux%u outside %ux%u", rect->x, rect->y, rect->width,
+                    rect->height, frame->width, frame->height);
+            return 0;
+        }
+        size_t bytes = 0;
+        if (!pixel_bytes(rect->width, rect->height, bytes)) {
+            win_log("[frame] st_frame_read: rect size overflow");
+            return 0;
+        }
+        if (cap < bytes) {
+            win_log("[frame] st_frame_read: buffer too small (%zu < %zu)", cap, bytes);
+            return 0;
+        }
+        if (bytes == 0) return 1;
+        if (!out) {
+            win_log("[frame] st_frame_read: missing output buffer");
+            return 0;
+        }
+        if (!read_region(frame, rect->x, rect->y, rect->width, rect->height, out,
+                         static_cast<size_t>(rect->width) * 4)) {
+            return 0;
+        }
+        return 1;
+    } catch (const std::bad_alloc &) {
+        win_log("[frame] st_frame_read: out of memory");
+        return 0;
+    } catch (...) {
+        win_log("[frame] st_frame_read failed");
+        return 0;
+    }
+}
+
+int32_t st_frame_sample(StHandle handle, const uint32_t *xs, size_t x_count, const uint32_t *ys, size_t y_count,
+                        uint8_t *out, size_t cap) {
+    try {
+        WinFrame *frame = win_frame(handle);
+        if (!frame) {
+            win_log("[frame] st_frame_sample: invalid frame");
+            return 0;
+        }
+        if ((x_count && !xs) || (y_count && !ys)) {
+            win_log("[frame] st_frame_sample: missing coordinate array");
+            return 0;
+        }
+        if (x_count && y_count > SIZE_MAX / x_count / 4) {
+            win_log("[frame] st_frame_sample: sample count overflow");
+            return 0;
+        }
+        size_t bytes = x_count * y_count * 4;
+        if (cap < bytes) {
+            win_log("[frame] st_frame_sample: buffer too small (%zu < %zu)", cap, bytes);
+            return 0;
+        }
+        uint32_t min_x = frame->width;
+        uint32_t max_x = 0;
+        uint32_t min_y = frame->height;
+        uint32_t max_y = 0;
+        for (size_t i = 0; i < x_count; ++i) {
+            if (xs[i] >= frame->width) {
+                win_log("[frame] st_frame_sample: x=%u outside width %u", xs[i], frame->width);
+                return 0;
+            }
+            if (xs[i] < min_x) min_x = xs[i];
+            if (xs[i] > max_x) max_x = xs[i];
+        }
+        for (size_t j = 0; j < y_count; ++j) {
+            if (ys[j] >= frame->height) {
+                win_log("[frame] st_frame_sample: y=%u outside height %u", ys[j], frame->height);
+                return 0;
+            }
+            if (ys[j] < min_y) min_y = ys[j];
+            if (ys[j] > max_y) max_y = ys[j];
+        }
+        if (bytes == 0) return 1;
+        if (!out) {
+            win_log("[frame] st_frame_sample: missing output buffer");
+            return 0;
+        }
+        if (!frame->texture) {
+            if (!cpu_pixels_valid(frame)) {
+                win_log("[frame] st_frame_sample: CPU frame pixel buffer too small");
+                return 0;
+            }
+            size_t stride = static_cast<size_t>(frame->width) * 4;
+            size_t offset = 0;
+            for (size_t j = 0; j < y_count; ++j) {
+                const uint8_t *row = frame->pixels.data() + static_cast<size_t>(ys[j]) * stride;
+                for (size_t i = 0; i < x_count; ++i) {
+                    std::memcpy(out + offset, row + static_cast<size_t>(xs[i]) * 4, 4);
+                    offset += 4;
+                }
+            }
+            return 1;
+        }
+        uint32_t box_width = max_x - min_x + 1;
+        uint32_t box_height = max_y - min_y + 1;
+        size_t box_bytes = 0;
+        if (!pixel_bytes(box_width, box_height, box_bytes)) {
+            win_log("[frame] st_frame_sample: bounding box overflow");
+            return 0;
+        }
+        std::vector<uint8_t> box(box_bytes);
+        size_t box_stride = static_cast<size_t>(box_width) * 4;
+        if (!read_gpu_region(frame, min_x, min_y, box_width, box_height, box.data(), box_stride)) return 0;
+        size_t offset = 0;
+        for (size_t j = 0; j < y_count; ++j) {
+            const uint8_t *row = box.data() + static_cast<size_t>(ys[j] - min_y) * box_stride;
+            for (size_t i = 0; i < x_count; ++i) {
+                std::memcpy(out + offset, row + static_cast<size_t>(xs[i] - min_x) * 4, 4);
+                offset += 4;
+            }
+        }
+        return 1;
+    } catch (const std::bad_alloc &) {
+        win_log("[frame] st_frame_sample: out of memory");
+        return 0;
+    } catch (...) {
+        win_log("[frame] st_frame_sample failed");
+        return 0;
+    }
+}
+
+int32_t st_frame_rect_equal(StHandle a_handle, StHandle b_handle, const StPixelRect *rect) {
+    try {
+        WinFrame *a = win_frame(a_handle);
+        WinFrame *b = win_frame(b_handle);
+        if (!a || !b || !rect) {
+            win_log("[frame] st_frame_rect_equal: invalid frame or rect");
+            return 0;
+        }
+        if (a->width != b->width || a->height != b->height) return 0;
+        uint64_t a_right = static_cast<uint64_t>(rect->x) + rect->width;
+        uint64_t a_bottom = static_cast<uint64_t>(rect->y) + rect->height;
+        if (a_right > a->width || a_bottom > a->height || a_right > b->width || a_bottom > b->height) {
+            win_log("[frame] st_frame_rect_equal: rect outside frame");
+            return 0;
+        }
+        size_t bytes = 0;
+        if (!pixel_bytes(rect->width, rect->height, bytes)) {
+            win_log("[frame] st_frame_rect_equal: rect size overflow");
+            return 0;
+        }
+        if (bytes == 0 || a == b) return 1;
+        if (!a->texture && !b->texture) {
+            if (!cpu_pixels_valid(a) || !cpu_pixels_valid(b)) {
+                win_log("[frame] st_frame_rect_equal: CPU frame pixel buffer too small");
+                return 0;
+            }
+            size_t a_stride = static_cast<size_t>(a->width) * 4;
+            size_t b_stride = static_cast<size_t>(b->width) * 4;
+            size_t row_bytes = static_cast<size_t>(rect->width) * 4;
+            for (uint32_t row = 0; row < rect->height; ++row) {
+                const uint8_t *pa = a->pixels.data() + static_cast<size_t>(rect->y + row) * a_stride +
+                                    static_cast<size_t>(rect->x) * 4;
+                const uint8_t *pb = b->pixels.data() + static_cast<size_t>(rect->y + row) * b_stride +
+                                    static_cast<size_t>(rect->x) * 4;
+                if (std::memcmp(pa, pb, row_bytes) != 0) return 0;
+            }
+            return 1;
+        }
+        size_t stride = static_cast<size_t>(rect->width) * 4;
+        std::vector<uint8_t> a_bytes(bytes);
+        std::vector<uint8_t> b_bytes(bytes);
+        if (!read_region(a, rect->x, rect->y, rect->width, rect->height, a_bytes.data(), stride)) return 0;
+        if (!read_region(b, rect->x, rect->y, rect->width, rect->height, b_bytes.data(), stride)) return 0;
+        return std::memcmp(a_bytes.data(), b_bytes.data(), bytes) == 0 ? 1 : 0;
+    } catch (const std::bad_alloc &) {
+        win_log("[frame] st_frame_rect_equal: out of memory");
+        return 0;
+    } catch (...) {
+        win_log("[frame] st_frame_rect_equal failed");
+        return 0;
+    }
+}
+
+}  // extern "C"

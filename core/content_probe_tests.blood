@@ -1,0 +1,75 @@
+namespace sidetab.tests.content_probe
+
+priv fn set_pixel(mut luma: Vec<u8>, stride: u64, x: u64, y: u64, v: u8) {
+    luma[y * stride + x] = v
+}
+
+test "content probe samples a 4x4 luma grid per block and detects changes over tolerance" {
+    let w = 128u32
+    let h = 128u32
+    let stride = 160u64
+    let frame: Vec<u8> = Vec.filled(stride * h.to_u64(), 40u8)
+    let probe = sidetab.content_probe.ContentProbe.new(w, h)
+    assert probe.refresh(frame.view_of(), stride)
+    // No prior reference on first changed call after reset.
+    probe.reset()
+    assert probe.changed_rects(frame.view_of(), stride) is .None
+    // Second call compares against the first.
+    let .Some(first) = probe.changed_rects(frame.view_of(), stride) else { assert false; return }
+    assert first.is_empty()
+
+    // Within tolerance (2) does not change the block.
+    let near = frame.clone()
+    set_pixel(mut near, stride, 72, 8, 42u8)
+    let .Some(none) = probe.changed_rects(near.view_of(), stride) else { assert false; return }
+    assert none.is_empty()
+
+    // Three levels beyond the new reference (42) marks block (1, 0).
+    let changed = near.clone()
+    set_pixel(mut changed, stride, 72, 8, 45u8)
+    let .Some(rects) = probe.changed_rects(changed.view_of(), stride) else { assert false; return }
+    assert rects.len() == 1
+    assert rects[0].x == 64
+    assert rects[0].y == 0
+    assert rects[0].width == 64
+    assert rects[0].height == 64
+}
+
+test "content probe clips edge block rects to width and height" {
+    let w = 130u32
+    let h = 70u32
+    let stride = 132u64
+    let frame: Vec<u8> = Vec.filled(stride * h.to_u64(), 10u8)
+    let probe = sidetab.content_probe.ContentProbe.new(w, h)
+    assert probe.changed_rects(frame.view_of(), stride) is .None
+
+    let edge = frame.clone()
+    // Rightmost sample of block column 2 clamps to x=129; last row block clamps y=69.
+    set_pixel(mut edge, stride, 129, 8, 20u8)
+    set_pixel(mut edge, stride, 8, 69, 20u8)
+    let .Some(rects) = probe.changed_rects(edge.view_of(), stride) else { assert false; return }
+    assert rects.len() == 2
+    let right = rects[0]
+    assert right.x == 128
+    assert right.y == 0
+    assert right.width == 2
+    assert right.height == 64
+    let bottom = rects[1]
+    assert bottom.x == 0
+    assert bottom.y == 64
+    assert bottom.width == 64
+    assert bottom.height == 6
+}
+
+test "content probe rejects short buffers without losing its reference" {
+    let frame: Vec<u8> = Vec.filled(64u64 * 64u64, 0u8)
+    let probe = sidetab.content_probe.ContentProbe.new(64, 64)
+    assert probe.changed_rects(frame.view_of(), 64) is .None
+    assert !probe.refresh([0u8; 10], 64)
+    // A failing changed_rects returns None and leaves the reference intact.
+    assert probe.changed_rects([0u8; 10], 64) is .None
+    let next: Vec<u8> = Vec.filled(64u64 * 64u64, 5u8)
+    let .Some(rects) = probe.changed_rects(next.view_of(), 64) else { assert false; return }
+    assert rects.len() == 1
+    assert rects[0].x == 0 && rects[0].y == 0 && rects[0].width == 64 && rects[0].height == 64
+}

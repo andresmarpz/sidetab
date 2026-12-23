@@ -1,0 +1,217 @@
+/// Annex-B parsing and normalization for H.264 access units.
+namespace sidetab.h264
+
+priv fn scan_annex_b(data: [u8]) -> Vec<(u64, u64)> {
+    let starts: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    let n = data.len()
+    while i + 2 < n {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if data[i + 2] == 1 {
+                starts.push((i, i + 3))
+                i += 3
+                continue
+            } else if i + 3 < n && data[i + 2] == 0 && data[i + 3] == 1 {
+                starts.push((i, i + 4))
+                i += 4
+                continue
+            }
+        }
+        i += 1
+    }
+    let nals: Vec<(u64, u64)> = []
+    for idx in 0..starts.len() {
+        let payload_start = starts[idx].1
+        let payload_end = if idx + 1 < starts.len() { starts[idx + 1].0 } else { n }
+        if payload_start < payload_end {
+            nals.push((payload_start, payload_end))
+        }
+    }
+    nals
+}
+
+/// Payload byte ranges of an Annex-B stream (3-byte or 4-byte start codes).
+pub fn nal_ranges(data: [u8]) -> Vec<(u64, u64)> {
+    scan_annex_b(data)
+}
+
+/// Splits an Annex-B stream into owned NAL payloads.
+pub fn split_annex_b_nals(data: [u8]) -> Vec<Vec<u8>> {
+    let ranges = scan_annex_b(data)
+    let nals: Vec<Vec<u8>> = Vec.with_capacity(ranges.len())
+    for r in ranges {
+        nals.push(data[r.0..r.1].to_vec())
+    }
+    nals
+}
+
+pub fn nal_types(data: [u8]) -> Vec<u8> {
+    let ranges = scan_annex_b(data)
+    let types: Vec<u8> = Vec.with_capacity(ranges.len())
+    for r in ranges {
+        types.push(data[r.0] & 0x1f)
+    }
+    types
+}
+
+pub struct AnnexBNormalizer {
+    sps: Vec<Vec<u8>>,
+    pps: Vec<Vec<u8>>,
+}
+
+pub fn AnnexBNormalizer.new() -> AnnexBNormalizer {
+    AnnexBNormalizer { sps: [], pps: [] }
+}
+
+/// Seeds SPS/PPS from an out-of-band Annex-B sequence header.
+pub fn AnnexBNormalizer.seed_parameter_sets(mut norm: AnnexBNormalizer, blob: [u8]) {
+    let ranges = scan_annex_b(blob)
+    for r in ranges {
+        norm.observe_param_set(blob[r.0..r.1])
+    }
+}
+
+priv fn AnnexBNormalizer.observe_param_set(mut norm: AnnexBNormalizer, nal: [u8]) {
+    if nal.is_empty() {
+        return
+    }
+    match nal[0] & 0x1f {
+        7 => {
+            let found = for s in norm.sps {
+                if std.bytes.eq(s.view_of(), nal) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                norm.sps.clear()
+                norm.sps.push(nal.to_vec())
+            }
+        },
+        8 => {
+            let found = for p in norm.pps {
+                if std.bytes.eq(p.view_of(), nal) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                norm.pps.clear()
+                norm.pps.push(nal.to_vec())
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn push_nal(mut out: Vec<u8>, nal: [u8]) {
+    out.push_bytes(b"\x00\x00\x00\x01")
+    out.push_bytes(nal)
+}
+
+/// Normalizes one access unit with 4-byte start codes, strips AUD NALs, and prepends SPS/PPS
+/// to keyframes. Returns `(bytes, is_keyframe)`, or None when no slice/other NAL remains.
+pub fn AnnexBNormalizer.normalize(mut norm: AnnexBNormalizer, raw: [u8], hinted_keyframe: bool) -> Option<(Vec<u8>, bool)> {
+    let ranges = scan_annex_b(raw)
+    if ranges.is_empty() {
+        return .None
+    }
+    let has_idr = false
+    let frame_sps: Vec<(u64, u64)> = []
+    let frame_pps: Vec<(u64, u64)> = []
+    let other_nals: Vec<(u64, u64)> = []
+
+    for r in ranges {
+        let nal = raw[r.0..r.1]
+        if nal.is_empty() {
+            continue
+        }
+        match nal[0] & 0x1f {
+            7 => {
+                norm.observe_param_set(nal)
+                frame_sps.push(r)
+            },
+            8 => {
+                norm.observe_param_set(nal)
+                frame_pps.push(r)
+            },
+            9 => {
+                // Access unit delimiters are dropped so keyframes start with SPS + PPS.
+            },
+            5 => {
+                has_idr = true
+                other_nals.push(r)
+            },
+            _ => other_nals.push(r),
+        }
+    }
+
+    if other_nals.is_empty() {
+        return .None
+    }
+
+    let is_keyframe = hinted_keyframe || has_idr
+    let out: Vec<u8> = Vec.with_capacity_u8(raw.len() + 64)
+    if is_keyframe {
+        if !frame_sps.is_empty() {
+            for r in frame_sps {
+                push_nal(mut out, raw[r.0..r.1])
+            }
+        } else {
+            for s in norm.sps {
+                push_nal(mut out, s.view_of())
+            }
+        }
+        if !frame_pps.is_empty() {
+            for r in frame_pps {
+                push_nal(mut out, raw[r.0..r.1])
+            }
+        } else {
+            for p in norm.pps {
+                push_nal(mut out, p.view_of())
+            }
+        }
+    }
+    for r in other_nals {
+        push_nal(mut out, raw[r.0..r.1])
+    }
+    .Some((out, is_keyframe))
+}
+
+/// Converts an AVCC length-prefixed access unit to Annex-B. On a keyframe the supplied
+/// parameter sets (in format order) are emitted first. `nal_header_length` is clamped to 1..=4.
+pub fn avcc_to_annex_b(data: [u8], nal_header_length: u32, keyframe: bool, parameter_sets: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    if data.is_empty() {
+        return .None
+    }
+    let header_size = std.num.max(1u32, std.num.min(nal_header_length, 4u32)).to_u64()
+    let out: Vec<u8> = Vec.with_capacity_u8(data.len() + 128)
+    if keyframe {
+        for ps in parameter_sets {
+            if ps.is_empty() {
+                continue
+            }
+            out.push_bytes(b"\x00\x00\x00\x01")
+            out.push_bytes(ps.view_of())
+        }
+    }
+    let offset: u64 = 0
+    let wrote_video_nal = false
+    while offset + header_size <= data.len() {
+        let nal_length: u64 = 0
+        for byte_index in 0..header_size {
+            nal_length = (nal_length << 8) | data[offset + byte_index].to_u64()
+        }
+        offset += header_size
+        if nal_length == 0 || nal_length > data.len() - offset {
+            break
+        }
+        out.push_bytes(b"\x00\x00\x00\x01")
+        out.push_bytes(data[offset..offset + nal_length])
+        offset += nal_length
+        wrote_video_nal = true
+    }
+    if wrote_video_nal { .Some(out) } else { .None }
+}

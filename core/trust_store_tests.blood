@@ -173,6 +173,9 @@ test "identity helpers match the shared pairing vectors" {
         assert host.len() == 65
         assert device_id(host) == .Some(host_id.clone())
         assert device_id(client) == .Some(client_id.clone())
+        let bad_prefix = host.clone()
+        bad_prefix[0] = 0u8
+        assert device_id(bad_prefix.view_of()) is .None
         assert encode_public_key(host) == host_b64.clone()
         assert encode_public_key(client) == client_b64.clone()
         let parsed_host = parse_sec1_shape(host_b64)
@@ -183,7 +186,7 @@ test "identity helpers match the shared pairing vectors" {
             }
             .None => assert false,
         }
-        assert parse_sec1_shape(" ${host_b64} ") is .Some
+        assert parse_sec1_shape(" ${host_b64} ") is .None
         assert parse_sec1_shape("not-base64") is .None
         assert parse_sec1_shape("BAIX") is .None
 

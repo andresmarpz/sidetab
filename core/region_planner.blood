@@ -1,0 +1,298 @@
+/// Per-block classification state for the lossless region path (spec 01 §4.4), a port of
+/// `engine/Sources/sidetab-engine/RegionPlanner.swift` and `tools/region_planner.py`.
+/// All buffers live in the caller-owned `Planner`, so a frame allocates nothing.
+namespace sidetab.region_planner
+
+@derive(Eq)
+pub struct RegionPlannerConfig {
+    pub hot_min: i64 = 5
+    pub settle_us: i64 = 100_000
+    pub budget_bytes: i64 = 262_144
+    pub video_bytes_per_block: Option<i64> = .None
+    pub hot_blocks_max: Option<i64> = .None
+    pub exclusive: bool = false
+    pub sticky_min: Option<i64> = .None
+}
+
+@derive(Copy, Eq)
+priv struct MaskShape {
+    cols: u64,
+    rows: u64,
+    width_px: u32,
+    height_px: u32,
+}
+
+/// The three groups one `observe` call returns. The caller keeps one across frames.
+pub struct Split {
+    pub sticky: sidetab.block_mask.BlockMask,
+    pub hot_new: sidetab.block_mask.BlockMask,
+    pub cold: sidetab.block_mask.BlockMask,
+}
+
+/// The lossless and video sets one `decide` call returns. The caller keeps one across frames.
+pub struct Decision {
+    pub lossless: sidetab.block_mask.BlockMask,
+    pub video: sidetab.block_mask.BlockMask,
+}
+
+pub struct Planner {
+    pub blocks_x: u64,
+    pub blocks_y: u64,
+    pub config: RegionPlannerConfig,
+    priv history: Vec<u8>,
+    priv video_owned: Vec<u8>,
+    priv last_change_us: Vec<i64>,
+    /// Only the canvas shape is used from the last seen mask.
+    priv template: Option<MaskShape>,
+}
+
+pub fn Split.new(cols: u64, rows: u64, width_px: u32, height_px: u32) -> Split {
+    Split {
+        sticky: sidetab.block_mask.BlockMask.new(cols, rows, width_px, height_px)
+        hot_new: sidetab.block_mask.BlockMask.new(cols, rows, width_px, height_px)
+        cold: sidetab.block_mask.BlockMask.new(cols, rows, width_px, height_px)
+    }
+}
+
+pub fn Decision.new(cols: u64, rows: u64, width_px: u32, height_px: u32) -> Decision {
+    Decision {
+        lossless: sidetab.block_mask.BlockMask.new(cols, rows, width_px, height_px)
+        video: sidetab.block_mask.BlockMask.new(cols, rows, width_px, height_px)
+    }
+}
+
+priv fn mask_count(m: sidetab.block_mask.BlockMask) -> u64 {
+    let bits = m.cols * m.rows
+    let total: u64 = 0
+    let wi: u64 = 0
+    while wi < m.words.len() {
+        let word = m.words[wi]
+        let base = wi << 6
+        let rest = word
+        while rest != 0 {
+            let index = base + std.u64.trailing_zeros(rest)
+            if index < bits { total += 1 }
+            rest = rest & (rest - 1)
+        }
+        wi += 1
+    }
+    total
+}
+
+priv fn shape_of(m: sidetab.block_mask.BlockMask) -> MaskShape {
+    MaskShape { cols: m.cols, rows: m.rows, width_px: m.width_px, height_px: m.height_px }
+}
+
+pub fn Planner.new(blocks_x: i64, blocks_y: i64, config: RegionPlannerConfig) -> Planner {
+    let bx = (if blocks_x < 1 { 1i64 } else { blocks_x }).to_u64()
+    let by = (if blocks_y < 1 { 1i64 } else { blocks_y }).to_u64()
+    let count = bx * by
+    let history: Vec<u8> = Vec.with_capacity(count)
+    let video_owned: Vec<u8> = Vec.with_capacity(count)
+    let last_change_us: Vec<i64> = Vec.with_capacity(count)
+    for _ in 0..count {
+        history.push(0u8)
+        video_owned.push(0u8)
+        last_change_us.push(0i64)
+    }
+    Planner {
+        blocks_x: bx
+        blocks_y: by
+        config: config.clone()
+        history
+        video_owned
+        last_change_us
+        template: .None
+    }
+}
+
+pub fn Planner.block_count(p: Planner) -> u64 { p.blocks_x * p.blocks_y }
+
+pub fn Planner.reset(mut p: Planner) {
+    let n = p.history.len()
+    for i in 0..n {
+        p.history[i] = 0u8
+        p.video_owned[i] = 0u8
+        p.last_change_us[i] = 0i64
+    }
+}
+
+pub fn Planner.observe(mut p: Planner, changed: sidetab.block_mask.BlockMask, now_us: i64, mut out: Split) {
+    p.template = .Some(shape_of(changed))
+    let n = p.history.len()
+    let changed_bits = changed.cols * changed.rows
+    for i in 0..n {
+        let h = p.history[i].to_u64()
+        p.history[i] = ((h << 1) & 0xFF).to_u8()
+    }
+    let sticky_count: u64 = 0
+    let wi: u64 = 0
+    while wi < changed.words.len() {
+        let word = changed.words[wi]
+        let base = wi << 6
+        let rest = word
+        while rest != 0 {
+            let index = base + std.u64.trailing_zeros(rest)
+            if index < changed_bits && index < n {
+                p.history[index] = p.history[index] | 1u8
+                p.last_change_us[index] = now_us
+                if p.video_owned[index] != 0 { sticky_count += 1 }
+            }
+            rest = rest & (rest - 1)
+        }
+        wi += 1
+    }
+    let keep_sticky = match p.config.sticky_min {
+        .Some(min) => sticky_count.to_i64() >= min
+        .None => true
+    }
+    out.sticky.reset_like(changed)
+    out.hot_new.reset_like(changed)
+    out.cold.reset_like(changed)
+    let wi2: u64 = 0
+    while wi2 < changed.words.len() {
+        let word = changed.words[wi2]
+        let base = wi2 << 6
+        let rest = word
+        while rest != 0 {
+            let index = base + std.u64.trailing_zeros(rest)
+            if index < changed_bits && index < n {
+                if p.video_owned[index] != 0 && keep_sticky {
+                    out.sticky.set(index)
+                } else if std.u8.popcount(p.history[index]).to_i64() >= p.config.hot_min {
+                    out.hot_new.set(index)
+                } else {
+                    out.cold.set(index)
+                }
+            }
+            rest = rest & (rest - 1)
+        }
+        wi2 += 1
+    }
+}
+
+pub fn Planner.decide(
+    mut p: Planner,
+    sticky: sidetab.block_mask.BlockMask,
+    hot_new: sidetab.block_mask.BlockMask,
+    hot_new_bytes: i64,
+    cold: sidetab.block_mask.BlockMask,
+    cold_bytes: i64,
+    mut out: Decision
+) {
+    if p.template is .None {
+        p.template = .Some(if !hot_new.is_empty() {
+            shape_of(hot_new)
+        } else if !cold.is_empty() {
+            shape_of(cold)
+        } else {
+            shape_of(sticky)
+        })
+    }
+    let hot_count = mask_count(hot_new)
+    let hot_is_video: bool = false
+    if hot_count > 0 {
+        if p.config.video_bytes_per_block is .Some(per_block) {
+            if hot_new_bytes > per_block * hot_count.to_i64() { hot_is_video = true }
+        }
+        if p.config.hot_blocks_max is .Some(cap) {
+            if hot_count.to_i64() > cap { hot_is_video = true }
+        }
+    }
+    out.video.copy_from(sticky)
+    out.lossless.copy_from(cold)
+    if hot_is_video {
+        out.video.form_union(hot_new)
+    } else {
+        out.lossless.form_union(hot_new)
+    }
+    let lossless_bytes = cold_bytes + (if hot_is_video { 0i64 } else { hot_new_bytes })
+    if !out.lossless.is_empty() && lossless_bytes > p.config.budget_bytes {
+        out.video.form_union(out.lossless)
+        out.lossless.clear()
+    }
+    if p.config.exclusive && !out.video.is_empty() && !out.lossless.is_empty() {
+        out.video.form_union(out.lossless)
+        out.lossless.clear()
+    }
+}
+
+pub fn Planner.commit(mut p: Planner, lossless: sidetab.block_mask.BlockMask, video: sidetab.block_mask.BlockMask) {
+    if p.template is .None {
+        p.template = .Some(if !lossless.is_empty() { shape_of(lossless) } else { shape_of(video) })
+    }
+    let n = p.video_owned.len()
+    let lossless_bits = lossless.cols * lossless.rows
+    let wi: u64 = 0
+    while wi < lossless.words.len() {
+        let word = lossless.words[wi]
+        let base = wi << 6
+        let rest = word
+        while rest != 0 {
+            let index = base + std.u64.trailing_zeros(rest)
+            if index < lossless_bits && index < n { p.video_owned[index] = 0u8 }
+            rest = rest & (rest - 1)
+        }
+        wi += 1
+    }
+    let video_bits = video.cols * video.rows
+    let wi2: u64 = 0
+    while wi2 < video.words.len() {
+        let word = video.words[wi2]
+        let base = wi2 << 6
+        let rest = word
+        while rest != 0 {
+            let index = base + std.u64.trailing_zeros(rest)
+            if index < video_bits && index < n { p.video_owned[index] = 1u8 }
+            rest = rest & (rest - 1)
+        }
+        wi2 += 1
+    }
+}
+
+/// Progressive refresh: blocks committed to the reference whose video frame is on its way
+/// still need a settle after `settleUs` (spec 05 §5.3).
+pub fn Planner.touch(mut p: Planner, blocks: sidetab.block_mask.BlockMask, now_us: i64) {
+    if p.template is .None { p.template = .Some(shape_of(blocks)) }
+    let n = p.last_change_us.len()
+    let bits = blocks.cols * blocks.rows
+    let wi: u64 = 0
+    while wi < blocks.words.len() {
+        let word = blocks.words[wi]
+        let base = wi << 6
+        let rest = word
+        while rest != 0 {
+            let index = base + std.u64.trailing_zeros(rest)
+            if index < bits && index < n { p.last_change_us[index] = now_us }
+            rest = rest & (rest - 1)
+        }
+        wi += 1
+    }
+}
+
+pub fn Planner.settle_due(mut p: Planner, now_us: i64, mut out: sidetab.block_mask.BlockMask) {
+    let shape = match p.template {
+        .Some(t) => t
+        .None => MaskShape {
+            cols: p.blocks_x
+            rows: p.blocks_y
+            width_px: (p.blocks_x * sidetab.block_mask.BLOCK_SIZE).to_u32()
+            height_px: (p.blocks_y * sidetab.block_mask.BLOCK_SIZE).to_u32()
+        }
+    }
+    out.reset_shape(shape.cols, shape.rows, shape.width_px, shape.height_px)
+    let n = p.video_owned.len()
+    for index in 0..n {
+        if p.video_owned[index] != 0 && now_us - p.last_change_us[index] >= p.config.settle_us {
+            out.set(index)
+        }
+    }
+}
+
+/// Whether the tablet sees this block through video, so its still is not exact.
+pub fn Planner.is_video_owned(p: Planner, block: i64) -> bool {
+    if block < 0 { return false }
+    let index = block.to_u64()
+    if index >= p.video_owned.len() { return false }
+    p.video_owned[index] != 0
+}

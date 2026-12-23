@@ -1,0 +1,49 @@
+namespace sidetab.tests.tiles
+
+test "dirty mask hits only touched tiles with 2px border" {
+    let .Some(grid) = sidetab.tiles.TileGrid.new(2400, 1600, 2, 2) else { assert false; return }
+    assert grid.full_mask() == 0x0f
+    assert grid.mask_for_dirty_rects([]) == 0x0f
+    assert grid.mask_for_dirty_rects([sidetab.block_mask.DirtyRect.new(10, 10, 100, 100)]) == 0x01
+    // Right at seam x=1199 -> expanded by 2 touches tile 0 and tile 1.
+    assert grid.mask_for_dirty_rects([sidetab.block_mask.DirtyRect.new(1190, 10, 10, 10)]) == 0x03
+    assert grid.mask_for_dirty_rects([sidetab.block_mask.DirtyRect.new(1300, 900, 50, 50)]) == 0x08
+}
+
+test "nv12 tile cut extracts exact subregion" {
+    let .Some(grid) = sidetab.tiles.TileGrid.new(4, 4, 2, 2) else { assert false; return }
+    // Y: 4x4 (0..16), UV: 4x2 (100..108)
+    let src: Vec<u8> = Vec.with_capacity_u8(24)
+    for i in 0u8..16u8 {
+        src.push(i)
+    }
+    for i in 0u8..8u8 {
+        src.push(100u8 + i)
+    }
+    let out: Vec<u8> = []
+    // Bottom-right tile (index 3): x=2, y=2, 2x2
+    assert grid.cut_nv12_tile(src.view_of(), 3, mut out)
+    assert out == [10u8, 11, 14, 15, 106, 107]
+    assert !grid.cut_nv12_tile(src.view_of(), 4, mut out)
+}
+
+test "bgra tile cut extracts padded tile and validates bounds" {
+    let .Some(grid) = sidetab.tiles.TileGrid.new(4, 4, 2, 2) else { assert false; return }
+    let stride = 20u64
+    let src: Vec<u8> = Vec.filled(stride * 4, 0u8)
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            let at = y * stride + x * 4
+            src[at] = (y * 10 + x).to_u8()
+            src[at + 1] = 1u8
+            src[at + 2] = 2u8
+            src[at + 3] = 255u8
+        }
+    }
+    let out: Vec<u8> = []
+    // Bottom-right tile starts at (2,2): pixels 22,23,32,33.
+    assert grid.cut_bgra_tile(src.view_of(), stride, 3, mut out)
+    assert out.len() == 16
+    assert out[0] == 22 && out[4] == 23 && out[8] == 32 && out[12] == 33
+    assert !grid.cut_bgra_tile(src.view_of(), 8, 3, mut out)
+}

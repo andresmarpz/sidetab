@@ -222,7 +222,7 @@ priv fn encode_rgb_png(width: u32, height: u32, filtered: [u8]) -> Option<Vec<u8
     std.bytes.store_u32_be_slice(mut ihdr, 4, height)
     ihdr[8] = 8
     ihdr[9] = 2
-    let compressed = std.compress.deflate.deflate_zlib_level(filtered, 1u8)
+    let compressed = std.compress.deflate.deflate_zlib_level(filtered, 3u8)
     let out: Vec<u8> = Vec.with_capacity_u8(57 + compressed.len())
     out.push_bytes(b"\x89PNG\r\n\x1a\n")
     png_chunk(mut out, b"IHDR", ihdr)

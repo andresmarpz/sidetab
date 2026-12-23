@@ -83,6 +83,7 @@ pub struct PolicyDecision {
     pub rep: Rep,
     pub rung: Option<i64>,
     pub reason: str,
+    pub cls: i64 = 3i64,
 }
 
 @derive(Copy, Eq)
@@ -297,6 +298,8 @@ pub struct VideoState {
     pub last_native_sent_us: i64,
     pub last_scaled_sent_us: i64,
     pub last_scaled_submit_us: i64,
+    pub scaled_send_reports: Vec<ScaledSendReport>,
+    pub next_scaled_send_token: u64,
 }
 
 pub struct TilesState {
@@ -365,6 +368,7 @@ pub struct LinkState {
 
 pub struct Session {
     pub id: u64,
+    pub queue: u64,
     pub client: ClientLink,
     pub to_engine: Sender<EngineMail>,
     pub hello: sidetab.hello.Hello,
@@ -441,6 +445,7 @@ pub fn Session.new(
     let active_scale = settings.scale
     Session {
         id
+        queue: 0u64
         client: link
         to_engine
         hello
@@ -533,6 +538,8 @@ pub fn Session.new(
             last_native_sent_us: 0i64
             last_scaled_sent_us: 0i64
             last_scaled_submit_us: 0i64
+            scaled_send_reports: []
+            next_scaled_send_token: 0x4000_0000_0000_0000u64
         }
         tiles: TilesState {
             grid: .None
@@ -745,7 +752,7 @@ fn drain_mailbox(mut s: Session, mail: Mailbox<SessionMail>) needs { Os, std.tas
 fn dispatch_sample(
     mut s: Session,
     source: u32,
-    data: Vec<u8>,
+    move data: Vec<u8>,
     pts_us: u64,
     keyframe: bool,
     scale_us: u64,
@@ -756,7 +763,7 @@ fn dispatch_sample(
             .Tiles => handle_tile_output(mut s, slot.index, data, keyframe, pts_us),
             .Scaled => {
                 update_scaled_set(mut s, pts_us, scale_us)
-                handle_scaled_output(mut s, slot.rung, data, keyframe, pts_us)
+                handle_scaled_output(mut s, slot.rung, move data, keyframe, pts_us)
             }
         },
         .None => {}
@@ -818,7 +825,7 @@ fn handle_native_event(
         }
         EVENT_SAMPLE => {
             let data = take_bytes_handle(event.handle)
-            dispatch_sample(mut s, event.source, data, event.a, event.b != 0u64, event.c)
+            dispatch_sample(mut s, event.source, move data, event.a, event.b != 0u64, event.c)
         }
         EVENT_SAMPLE_DROPPED => dispatch_dropped(mut s, event.source, event.a),
         EVENT_ENCODER_FAILED => {
@@ -841,8 +848,9 @@ pub fn handle_mail(mut s: Session, item: SessionMail) needs { Os, std.tasks.Task
         .Message { kind, payload } => handle(mut s, kind, payload),
         .Ack { pts_us, stats } => record_ack(mut s, pts_us, stats),
         .Presented { payload, received_us } => handle_presented(s, payload, received_us),
-        .SendDone { token: _, bytes, start_us, done_us, waited } => {
+        .SendDone { token, bytes, start_us, done_us, waited } => {
             handle_send_done(mut s, bytes, start_us, done_us, waited)
+            complete_scaled_send_report(mut s, token, bytes, start_us, done_us)
         }
         .Reconfigure { settings, rebuild } => reconfigure(mut s, settings, rebuild),
         .HostName { name } => update_host_name(mut s, name),

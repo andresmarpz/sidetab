@@ -443,7 +443,7 @@ test "regions video-owned blocks settle back to lossless and later edits are sen
         assert d1.ok && d1.messages == 1u64 && d1.refresh
         assert model_matches(model, source, W.to_u64() * H.to_u64())
 
-        // Drive 20 blocks (4x5 blocks = 256x256 px) through hot -> video ownership.
+        // Drive 16 blocks (4x4 blocks = 256x256 px) through hot -> video ownership.
         let frame: i64 = 1i64
         while frame < 8i64 {
             let x0: i64 = 64i64
@@ -453,6 +453,25 @@ test "regions video-owned blocks settle back to lossless and later edits are sen
             paint_rect(mut source, W, H, x0, y0, x1, y1, (100i64 + frame).to_u32())
             let pts = (frame.to_u64() + 1u64) * 1_000u64
             send_test_frame(mut s, source, W, H, pts, pts, 0u64)
+            if frame == 7i64 {
+                // Frame 7 takes the early video path: the scaled set awaits its real dirty mask.
+                let seen = false
+                let pi: u64 = 0u64
+                while pi < s.video.pending_sets.len() {
+                    if s.video.pending_sets[pi].kind is PendingKind.Scaled {
+                        let mask_opt = s.video.pending_sets[pi].dirty_blocks.clone()
+                        match mask_opt {
+                            .Some(mask) => {
+                                assert mask.count() == 16u64
+                                seen = true
+                            }
+                            .None => {}
+                        }
+                    }
+                    pi += 1u64
+                }
+                assert seen
+            }
             // Complete any scaled pending set the fake encoder queued and drain the socket.
             let done = false
             while !done {
@@ -485,13 +504,18 @@ test "regions video-owned blocks settle back to lossless and later edits are sen
         assert ds.ok && ds.messages == 1u64 && !ds.refresh
         assert model_matches(model, source, W.to_u64() * H.to_u64())
 
-        // An edit in a block that went video -> lossless must be sent lossless again.
+        // An edit in a block that went video -> lossless must be sent lossless again. Let the
+        // early-video guess fire too: its scaled set must be dropped and the lossless edit sent.
+        s.regions.early_video = true
         paint_rect(mut source, W, H, 70i64, 80i64, 100i64, 110i64, 777u32)
         let pts = 20_000u64
         send_test_frame(mut s, source, W, H, pts, pts, 0u64)
         let de = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), false, mut dec)
         assert de.ok && de.messages == 1u64 && !de.refresh
         assert model_matches(model, source, W.to_u64() * H.to_u64())
+        assert s.video.pending_sets.len() == 0u64
+        assert s.regions.early_saved is .None
+        assert !s.regions.early_video
 
         close_session(move s)
         Mailbox.close_with(move mail, |move item: EngineMail| -> () { drop_engine_mail(move item) })

@@ -105,6 +105,63 @@ pub fn RegionScratch.new() -> RegionScratch {
     }
 }
 
+priv fn clear_early_saved(mut s: Session) {
+    let old = std.mem.take<Option<EarlyVideoSaved>>(mut s.regions.early_saved)
+    match old {
+        .Some(saved) => { let _ = saved }
+        .None => {}
+    }
+}
+
+priv fn restore_early_saved(mut s: Session, move saved: EarlyVideoSaved) {
+    s.video.scaled_needs_key = saved.needs_key
+    s.video.scaled_key_reason = saved.key_reason
+    s.video.scaled_last_key_at = saved.key_at
+    s.video.last_scaled_submit_us = saved.submit_us
+    s.video.last_scaled_submit_rung = saved.submit_rung
+    s.video.deferred_frame_pending = saved.deferred_pending
+    s.video.deferred_rep = saved.deferred_rep
+    s.video.last_frame_rep = saved.last_frame_rep
+    s.video.frame_sequence = saved.frame_sequence
+    s.video.still_sent = saved.still_sent
+    s.video.idle_retries = saved.idle_retries
+}
+
+priv fn discard_early_scaled(mut s: Session, pts: u64) {
+    let i: u64 = 0u64
+    while i < s.video.pending_sets.len() {
+        let set = s.video.pending_sets[i]
+        if set.pts_micros == pts && (set.kind is PendingKind.Scaled) {
+            let _ = std.Vec.try_remove(mut s.video.pending_sets, i)
+            adjust_in_flight(mut s, PendingKind.Scaled(0i64), -1i64)
+            break
+        }
+        i += 1u64
+    }
+    let old = std.mem.take<Option<EarlyVideoSaved>>(mut s.regions.early_saved)
+    match old {
+        .Some(saved) => restore_early_saved(mut s, move saved)
+        .None => {}
+    }
+}
+
+priv fn set_scaled_pending_dirty(
+    mut s: Session,
+    pts: u64,
+    move mask: sidetab.block_mask.BlockMask,
+) -> bool {
+    let i: u64 = 0u64
+    while i < s.video.pending_sets.len() {
+        let set = s.video.pending_sets[i]
+        if set.pts_micros == pts && (set.kind is PendingKind.Scaled) {
+            s.video.pending_sets[i].dirty_blocks = .Some(mask)
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn region_bool_text(value: bool) -> str {
     if value { "true" } else { "false" }
 }
@@ -968,6 +1025,55 @@ priv fn process_region_frame_inner(
     let diff_us: u64 = 0u64
     let has_segments = false
     let copy_active = region_copy_active(s)
+    let early_pending = false
+    let early_pts = 0u64
+    if !copy_active && !s.regions.needs_refresh && s.regions.early_video
+        && s.video.scaled_encoders.len() > 0u64 && frame.buffer != 0u64 {
+        let early_rung = region_video_rung(s)
+        let can_early = true
+        if s.regions.active && s.display.display_hz > s.video.stream_fps
+            && !sidetab.rate_governor.should_submit_video(
+                now_us_i64(), s.video.last_scaled_submit_us, s.video.stream_fps
+            ) {
+            can_early = false
+        }
+        if can_early {
+            let bl = ClientLink.backlog(s.client)
+            if bl.frames > 2i64 || bl.bytes > backlog_limit_bytes(s) {
+                can_early = false
+            }
+        }
+        if can_early && tablet_behind(mut s, PendingKind.Scaled(early_rung)) {
+            can_early = false
+        }
+        if can_early {
+            s.regions.early_saved = .Some(EarlyVideoSaved {
+                needs_key: s.video.scaled_needs_key
+                key_reason: s.video.scaled_key_reason.clone()
+                key_at: s.video.scaled_last_key_at
+                submit_us: s.video.last_scaled_submit_us
+                submit_rung: s.video.last_scaled_submit_rung
+                deferred_pending: s.video.deferred_frame_pending
+                deferred_rep: s.video.deferred_rep
+                last_frame_rep: s.video.last_frame_rep
+                frame_sequence: s.video.frame_sequence
+                still_sent: s.video.still_sent
+                idle_retries: s.video.idle_retries
+            })
+            let pts = region_next_pts(mut s, frame.pts_us) + 1u64
+            let empty_mask = region_empty_mask(s)
+            let no_dirty: Vec<sidetab.block_mask.DirtyRect> = Vec.new()
+            if handle_scaled_frame(
+                mut s, frame.buffer, frame.pts_us, frame.sc_pts_us, frame.cap_us,
+                no_dirty, false, early_rung, 0i64, .Some(empty_mask), .Some(pts), false
+            ) {
+                early_pending = true
+                early_pts = pts
+            } else {
+                clear_early_saved(mut s)
+            }
+        }
+    }
     if s.regions.needs_refresh {
         let all = gpu.full_mask()
         scratch.changed.copy_from(all)
@@ -984,6 +1090,11 @@ priv fn process_region_frame_inner(
         diff_us = Os.now_us().saturating_sub(diff_start)
     }
     if scratch.changed.is_empty() {
+        if early_pending {
+            discard_early_scaled(mut s, early_pts)
+            early_pending = false
+        }
+        s.regions.early_video = false
         region_note_success(mut s)
         finish_region_frame(mut s, frame_us, frame.cap_us, false, "quiet")
         return
@@ -1005,6 +1116,7 @@ priv fn process_region_frame_inner(
                 frame.sc_pts_us, enc_start_us, diff_us, started
             )
         }
+        s.regions.early_video = false
         finish_region_frame(mut s, frame_us, frame.cap_us, false, "quiet")
         return
     }
@@ -1109,7 +1221,13 @@ priv fn process_region_frame_inner(
         return
     }
 
-    let skip_pack = !copy_active && !split.sticky.is_empty()
+    let sticky_changed = !split.sticky.is_empty()
+    if early_pending && !sticky_changed {
+        discard_early_scaled(mut s, early_pts)
+        early_pending = false
+        early_pts = 0u64
+    }
+    let skip_pack = !copy_active && sticky_changed
     let has_hot = false
     let has_cold = false
     let pack_us: u64 = 0u64
@@ -1182,7 +1300,10 @@ priv fn process_region_frame_inner(
         scratch.copies.clear()
         copies_to_video = true
     }
-    let region_pts = region_next_pts(mut s, frame.pts_us)
+    let region_pts = early_pts
+    if !early_pending {
+        region_pts = region_next_pts(mut s, frame.pts_us)
+    }
     let flags: u8 = if scratch.copies.is_empty() {
         0u8
     } else {
@@ -1296,24 +1417,55 @@ priv fn process_region_frame_inner(
 
     let video_submitted = false
     if !decision.video.is_empty() {
-        let video_mask = decision.video.clone()
-        video_submitted = handle_scaled_frame(
-            mut s,
-            frame.buffer,
-            frame.pts_us,
-            frame.sc_pts_us,
-            frame.cap_us,
-            frame.dirty,
-            frame.unknown_dirty,
-            region_video_rung(s),
-            0i64,
-            .Some(video_mask),
-            .Some(region_pts + 1u64),
-            false,
-        )
-        if !video_submitted {
-            gpu.invalidate(decision.video)
+        if early_pending {
+            if set_scaled_pending_dirty(mut s, early_pts, decision.video.clone()) {
+                video_submitted = true
+                clear_early_saved(mut s)
+            } else {
+                discard_early_scaled(mut s, early_pts)
+                early_pending = false
+                let video_mask = decision.video.clone()
+                video_submitted = handle_scaled_frame(
+                    mut s,
+                    frame.buffer,
+                    frame.pts_us,
+                    frame.sc_pts_us,
+                    frame.cap_us,
+                    frame.dirty,
+                    frame.unknown_dirty,
+                    region_video_rung(s),
+                    0i64,
+                    .Some(video_mask),
+                    .Some(early_pts + 1u64),
+                    false,
+                )
+                if !video_submitted {
+                    gpu.invalidate(decision.video)
+                }
+            }
+        } else {
+            let video_mask = decision.video.clone()
+            video_submitted = handle_scaled_frame(
+                mut s,
+                frame.buffer,
+                frame.pts_us,
+                frame.sc_pts_us,
+                frame.cap_us,
+                frame.dirty,
+                frame.unknown_dirty,
+                region_video_rung(s),
+                0i64,
+                .Some(video_mask),
+                .Some(region_pts + 1u64),
+                false,
+            )
+            if !video_submitted {
+                gpu.invalidate(decision.video)
+            }
         }
+    } else if early_pending {
+        discard_early_scaled(mut s, early_pts)
+        early_pending = false
     }
     if copies_to_video && !video_submitted {
         s.regions.last_shift = .None
@@ -1339,6 +1491,7 @@ priv fn process_region_frame_inner(
         region_count(scratch.changed),
         copied,
     )
+    s.regions.early_video = !copy_active && sticky_changed && video_submitted
     finish_region_frame(mut s, frame_us, frame.cap_us, motion.0, motion.1)
 }
 
@@ -1615,6 +1768,7 @@ priv fn region_settle_tick_inner(
     if due.is_empty() {
         return
     }
+    s.regions.early_video = false
     if s.link.active && s.link.region_bucket is .Some(_) {
         let tokens = region_bucket_tokens(s)
         let threshold = (sidetab.link_budget.SETTLE_RESERVE

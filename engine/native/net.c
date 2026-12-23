@@ -1,4 +1,7 @@
 // TCP sockets for the engine's server: thin POSIX/Winsock bindings behind platform.h.
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 #define _WIN32_WINNT 0x0600
 #include "platform.h"
 

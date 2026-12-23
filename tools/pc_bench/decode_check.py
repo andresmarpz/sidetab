@@ -43,8 +43,8 @@ def verify_encoder_file(h264_path, ref_path, ref_w, ref_h, expected_frames=None)
             result["error"] = "decoded size %dx%d != %dx%d" % (
                 img.size[0], img.size[1], ref.size[0], ref.size[1])
             return result
-        def score(candidate):
-            diff = ImageChops.difference(candidate, ref)
+        def score(candidate, reference):
+            diff = ImageChops.difference(candidate, reference)
             stat = ImageStat.Stat(diff)
             mae_value = sum(stat.mean) / 3.0
             extrema = diff.getextrema()
@@ -56,13 +56,13 @@ def verify_encoder_file(h264_path, ref_path, ref_w, ref_h, expected_frames=None)
             t = Image.blend(r, g, wg / (wr + wg))
             return Image.blend(t, b, wb / (wr + wg + wb))
 
-        mae_raw, max_raw = score(img)
+        mae_raw, max_raw = score(img, ref)
         # H.264 decoders without VUI may use a different range or matrix; compare luma under
         # both BT.709 and BT.601 decoding against the BT.709 reference luma.
         ref_luma = luma(ref, 0.2126, 0.7152, 0.0722)
-        mae_l709, max_l709 = score(luma(img, 0.2126, 0.7152, 0.0722), ref_luma)
-        mae_l601, max_l601 = score(luma(img, 0.299, 0.587, 0.114), ref_luma)
-        mae_luma, max_luma = (mae_l709, max_l709) if mae_l709 <= mae_l601 else (mae_l601, max_l601)
+        mae_l709, _ = score(luma(img, 0.2126, 0.7152, 0.0722), ref_luma)
+        mae_l601, _ = score(luma(img, 0.299, 0.587, 0.114), ref_luma)
+        mae_luma = min(mae_l709, mae_l601)
         result["mae"] = round(float(mae_raw), 4)
         result["mae_luma"] = round(float(mae_luma), 4)
         result["mae_luma_709"] = round(mae_l709, 4)

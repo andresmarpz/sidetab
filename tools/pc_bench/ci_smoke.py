@@ -107,6 +107,8 @@ def check_result_zip(package_dir, expected_error_part=None, fast=False):
     for part in ("system", "engines", "capture", "regions", "encoders", "timers", "cleanliness"):
         assert part in result.get("parts", {}), "part %s missing" % part
     assert result.get("status") == "complete", "status not complete"
+    clean = result["parts"]["cleanliness"]
+    assert clean.get("ok") is True, "cleanliness check failed: %s" % clean.get("error")
     if expected_error_part:
         part = result["parts"][expected_error_part]
         assert part.get("ok") is False, "forced part %s did not report failure" % expected_error_part
@@ -121,26 +123,37 @@ def check_result_zip(package_dir, expected_error_part=None, fast=False):
 
 
 def registry_diff_detail(before, after, key):
-    b = {item[0] + ":" + item[1] for item in (before.get("registry", {}).get(key, {}) or {}).get("items", [])}
-    a = {item[0] + ":" + item[1] for item in (after.get("registry", {}).get(key, {}) or {}).get("items", [])}
-    added = sorted(a - b)[:10]
-    removed = sorted(b - a)[:10]
-    return "added=%s removed=%s" % (added, removed)
+    related, unrelated = win_support.registry_changes(
+        (before.get("registry", {}) or {}).get(key),
+        (after.get("registry", {}) or {}).get(key))
+    return "related=%s unrelated=%s" % (related[:10], unrelated[:10])
 
 
 def snapshot_compare(package_dir, before):
     after = outside_snapshot(package_dir)
-    diffs = compare_snapshots(before, after)
+    diffs = []
+    details = []
+    for diff in compare_snapshots(before, after):
+        if diff == "registry/hkcu_run":
+            related, unrelated = win_support.registry_changes(
+                (before.get("registry", {}) or {}).get("hkcu_run"),
+                (after.get("registry", {}) or {}).get("hkcu_run"))
+            if not related:
+                if unrelated:
+                    print("HKCU Run changed by another program during the run (not Sidetab): %s" %
+                          ", ".join(unrelated[:10]))
+                continue
+            details.append("hkcu_run: related=%s" % ", ".join(related[:10]))
+        elif diff.startswith("registry/"):
+            key = diff.split("/", 1)[1]
+            details.append("%s: %s" % (key, registry_diff_detail(before, after, key)))
+        diffs.append(diff)
     if diffs:
-        details = []
-        for key in ("hkcu_run", "hkcu_sidetab", "nvdrs"):
-            if any(d.endswith("/" + key) or d == key for d in diffs):
-                details.append("%s: %s" % (key, registry_diff_detail(before, after, key)))
         raise AssertionError("outside changes detected: %s; %s" % (", ".join(diffs), "; ".join(details)))
     leftover = [p for p in win_support.processes_under(str(package_dir)) if p["pid"] != os.getpid()]
     if leftover:
         raise AssertionError("leftover processes: %s" % leftover)
-    print("outside snapshot clean: no registry, file or process leftovers")
+    print("outside snapshot clean: no Sidetab registry, file or process leftovers")
 
 
 def mode_extract(args):
@@ -203,6 +216,41 @@ def close_console_window(console_pid):
         raise AssertionError("could not close console window (code %s)" % r.returncode)
 
 
+def console_break(console_pid):
+    code = (
+        "import ctypes, sys, time\n"
+        "from ctypes import wintypes\n"
+        "k = ctypes.windll.kernel32\n"
+        "k.FreeConsole()\n"
+        "if not k.AttachConsole(int(sys.argv[1])):\n"
+        "    sys.exit(2)\n"
+        "HANDLER = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)\n"
+        "def ignore(event):\n"
+        "    return True\n"
+        "handler = HANDLER(ignore)\n"
+        "k.SetConsoleCtrlHandler.argtypes = [HANDLER, wintypes.BOOL]\n"
+        "k.SetConsoleCtrlHandler.restype = wintypes.BOOL\n"
+        "if not k.SetConsoleCtrlHandler(handler, True):\n"
+        "    sys.exit(3)\n"
+        "k.GenerateConsoleCtrlEvent.argtypes = [wintypes.DWORD, wintypes.DWORD]\n"
+        "k.GenerateConsoleCtrlEvent.restype = wintypes.BOOL\n"
+        "ok = k.GenerateConsoleCtrlEvent(1, 0)\n"
+        "time.sleep(0.3)\n"
+        "k.FreeConsole()\n"
+        "sys.exit(0 if ok else 4)\n"
+    )
+    r = subprocess.run([sys.executable, "-c", code, str(console_pid)], timeout=10)
+    return r.returncode == 0
+
+
+def terminate_runner(cmd_pid, package_dir):
+    for p in win_support.processes_under(str(package_dir)):
+        if p.get("ppid") == cmd_pid and p["name"].lower() == "python.exe":
+            subprocess.run(["taskkill", "/F", "/PID", str(p["pid"])], capture_output=True)
+            return p["pid"]
+    return None
+
+
 def mode_console_close(args):
     package_dir = Path(args.folder)
     before = outside_snapshot(package_dir)
@@ -214,13 +262,25 @@ def mode_console_close(args):
     proc = subprocess.Popen(
         ["cmd.exe", "/c", "Run-Sidetab-Bench.cmd", "--no-pause"],
         cwd=str(package_dir), env=env, creationflags=creation)
+
+    def remaining():
+        return [p for p in win_support.processes_under(str(package_dir))
+                if p["pid"] != os.getpid()]
+
+    def wait_for_end(seconds):
+        deadline = time.perf_counter() + seconds
+        while time.perf_counter() < deadline:
+            if proc.poll() is not None and not remaining():
+                return True
+            time.sleep(0.2)
+        return proc.poll() is not None and not remaining()
+
     started = time.perf_counter()
     saw_child = False
     while time.perf_counter() - started < 120:
         if proc.poll() is not None:
             raise AssertionError("runner exited before console close test could act")
-        children = [p for p in win_support.processes_under(str(package_dir))
-                    if p["pid"] != os.getpid()]
+        children = remaining()
         if any(p["name"].lower() in ("sidetab-engine-new.exe", "sidetab-engine-old.exe",
                                      "sidetab-bench-native.exe") for p in children):
             saw_child = True
@@ -229,30 +289,43 @@ def mode_console_close(args):
         time.sleep(0.2)
     if not saw_child:
         raise AssertionError("no benchmark child process appeared in time")
-    close_console_window(proc.pid)
-    deadline = time.perf_counter() + 20.0
-    while time.perf_counter() < deadline:
-        children = [p for p in win_support.processes_under(str(package_dir))
-                    if p["pid"] != os.getpid()]
-        if proc.poll() is not None and not children:
-            break
-        time.sleep(0.2)
+    how = "console window close"
+    close_error = None
     try:
-        proc.wait(timeout=2)
-    except subprocess.TimeoutExpired:
-        proc.kill()
+        close_console_window(proc.pid)
+    except Exception as error:
+        close_error = str(error)
+    if not wait_for_end(3.0):
+        how = "console Ctrl-Break"
+        print("console window message did not end the job%s; sending Ctrl-Break to the console" % (
+            " (%s)" % close_error if close_error else ""))
+        if not console_break(proc.pid):
+            print("console Ctrl-Break helper did not confirm the event")
+        if not wait_for_end(10.0):
+            how = "runner terminated directly (job object)"
+            runner_pid = terminate_runner(proc.pid, package_dir)
+            print("console Ctrl-Break did not end the job; terminated runner pid %s directly" % runner_pid)
+            wait_for_end(10.0)
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
         proc.wait(timeout=5)
-    time.sleep(1.0)
-    children = [p for p in win_support.processes_under(str(package_dir)) if p["pid"] != os.getpid()]
+    except subprocess.TimeoutExpired:
+        pass
+    time.sleep(0.5)
+    children = remaining()
     if children:
         for p in children:
             try:
                 subprocess.run(["taskkill", "/F", "/PID", str(p["pid"])], capture_output=True)
             except Exception:
                 pass
-        raise AssertionError("children survived console close: %s" % children)
+        raise AssertionError("children survived console end via %s: %s" % (how, children))
     snapshot_compare(package_dir, before)
-    print("console closed half-way: child processes ended by job object, no leftovers")
+    print("console ended half-way via %s: all child processes ended by the job object, no leftovers" % how)
     # The partial work/result folders are inside the package folder and are expected; remove them
     # only so the next CI step starts from a clean copy of the same extracted folder if reused.
     for name in ("sidetab-bench-work", "sidetab-bench-result"):

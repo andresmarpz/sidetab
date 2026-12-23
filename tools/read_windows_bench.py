@@ -612,6 +612,9 @@ def cleanliness_section(result):
         return lines
     guard = data.get("nvapi_guard") or {}
     lines.append("- Outside-folder changes: %s" % (", ".join(data.get("outside_differences") or []) or "none"))
+    other_run = int(data.get("other_hkcu_run_changes") or 0)
+    if other_run:
+        lines.append("- HKCU Run values changed by another program during the run: %d (not Sidetab; values not stored)" % other_run)
     lines.append("- Leftover package processes: %s" % (
         ", ".join(p.get("name", "") for p in (data.get("leftover_processes") or [])) or "none"))
     lines.append("- Display modes unchanged: %s" % data.get("displays_unchanged"))

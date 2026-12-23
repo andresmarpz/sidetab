@@ -873,12 +873,20 @@ class Bench:
             after_clean["files"]["temp_sidetab_named"] = win_support.snapshot_file_tree(
                 temp_dir, max_files=500, name_contains="sidetab")
         diffs = []
+        other_hkcu_run = 0
         for section in ("registry", "files", "named"):
             before_map = (self.before_clean or {}).get(section, {})
             after_map = after_clean.get(section, {})
             for key in sorted(set(before_map) | set(after_map)):
-                if before_map.get(key) != after_map.get(key):
-                    diffs.append("%s/%s" % (section, key))
+                if before_map.get(key) == after_map.get(key):
+                    continue
+                if section == "registry" and key == "hkcu_run":
+                    related, unrelated = win_support.registry_changes(
+                        before_map.get(key), after_map.get(key))
+                    other_hkcu_run += len(unrelated)
+                    if not related:
+                        continue
+                diffs.append("%s/%s" % (section, key))
         leftover = win_support.processes_under(str(BASE))
         leftover_public = [{"name": p["name"], "pid": p["pid"]} for p in leftover
                            if p["pid"] != os.getpid()]
@@ -900,6 +908,7 @@ class Bench:
         return {
             "ok": not diffs and not leftover_public and displays_unchanged is not False,
             "outside_differences": diffs,
+            "other_hkcu_run_changes": other_hkcu_run,
             "leftover_processes": leftover_public,
             "displays_unchanged": displays_unchanged,
             "nvapi_guard": guard,
@@ -907,7 +916,8 @@ class Bench:
             "folders_checked": ["TEMP names matching sidetab", "APPDATA Sidetab",
                                 "LOCALAPPDATA Sidetab", "Startup folder",
                                 "ProgramData NVIDIA Drm files"],
-            "note": "Differs only mean a change occurred while the benchmark ran; no paths or values are stored.",
+            "note": "Diffs only mean a Sidetab-related change happened while the benchmark ran; "
+                    "other HKCU Run changes are counted, but no paths, names or values are stored.",
         }
 
 

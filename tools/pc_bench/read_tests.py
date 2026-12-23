@@ -62,6 +62,9 @@ def test_capture_switch():
     }}
     _, rec = reader.capture_section(result)
     assert rec["recommendation"] == "Use stale-cpu", rec
+    result["parts"]["capture"]["data"]["hardware"] = False
+    _, rec = reader.capture_section(result)
+    assert rec["recommendation"] == "Noise too high", rec
 
 
 def test_regions_noise_and_clear():
@@ -92,6 +95,9 @@ def test_regions_noise_and_clear():
     result["parts"]["regions"]["data"]["full_canvas"]["total_ms"]["p50"] = 9.0
     _, rec = reader.regions_section(result)
     assert rec["recommendation"].startswith("REGIONS_DEFAULT = false"), rec
+    result["parts"]["regions"]["data"]["hardware"] = False
+    _, rec = reader.regions_section(result)
+    assert rec["recommendation"].startswith("Noise too high (software WARP"), rec
 
 
 def test_engine_losses_first():

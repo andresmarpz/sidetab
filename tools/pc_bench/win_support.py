@@ -223,7 +223,8 @@ def list_processes(with_path=False):
         if not kernel32.Process32FirstW(snap, ctypes.byref(entry)):
             return []
         while True:
-            record = {"pid": int(entry.th32ProcessID), "name": entry.szExeFile}
+            record = {"pid": int(entry.th32ProcessID), "ppid": int(entry.th32ParentProcessID),
+                      "name": entry.szExeFile}
             if with_path:
                 record["path"] = _process_image_path(record["pid"])
             entries.append(record)
@@ -494,13 +495,14 @@ def sanitize_text(text, replacements):
     return out
 
 
-def snapshot_registry_tree(root, subkey, limit_depth=3):
+def snapshot_registry_tree(root, subkey, limit_depth=3, match_terms=()):
     """Returns a hashable, path-free snapshot of a registry tree (read-only)."""
     try:
         import winreg
     except ImportError:
         return {"available": False, "error": "winreg missing"}
     items = []
+    terms = [str(term).lower() for term in (match_terms or ()) if term]
 
     def walk(key_path, handle, depth):
         try:
@@ -517,7 +519,9 @@ def snapshot_registry_tree(root, subkey, limit_depth=3):
                     digest = hashlib.sha256(raw).hexdigest()
                 except Exception:
                     digest = "unhashable"
-                items.append((key_path, "value:" + str(name), digest))
+                text = (str(name) + " " + str(value)).lower()
+                related = 1 if any(term in text for term in terms) else 0
+                items.append((key_path, "value:" + str(name), digest, related))
             index = 0
             while depth < limit_depth:
                 try:
@@ -530,7 +534,8 @@ def snapshot_registry_tree(root, subkey, limit_depth=3):
                     full_path = subkey + "\\" + child_path if child_path else subkey
                     child_handle = winreg.OpenKey(root, full_path, 0, winreg.KEY_READ)
                 except OSError:
-                    items.append((child_path, "key", "denied"))
+                    related = 1 if any(term in child_path.lower() for term in terms) else 0
+                    items.append((child_path, "key", "denied", related))
                     continue
                 try:
                     walk(child_path, child_handle, depth + 1)
@@ -550,6 +555,36 @@ def snapshot_registry_tree(root, subkey, limit_depth=3):
     finally:
         winreg.CloseKey(handle)
     return {"available": True, "exists": True, "items": sorted(items)}
+
+
+def registry_changes(before_tree, after_tree):
+    """Split changed registry entries into Sidetab-related and unrelated labels (no values)."""
+    before_tree = before_tree or {}
+    after_tree = after_tree or {}
+
+    def index(tree):
+        out = {}
+        for item in tree.get("items") or []:
+            if not isinstance(item, (list, tuple)) or len(item) < 3:
+                continue
+            label = ((str(item[0]) + "\\") if item[0] else "") + str(item[1])
+            out[label] = (str(item[2]), bool(item[3]) if len(item) > 3 else False)
+        return out
+
+    before = index(before_tree)
+    after = index(after_tree)
+    related = []
+    unrelated = []
+    if before_tree.get("exists") != after_tree.get("exists"):
+        related.append("(key presence changed)")
+    for label in sorted(set(before) | set(after)):
+        if before.get(label) == after.get(label):
+            continue
+        is_related = ("sidetab" in label.lower()
+                      or (before.get(label) or (None, False))[1]
+                      or (after.get(label) or (None, False))[1])
+        (related if is_related else unrelated).append(label)
+    return related, unrelated
 
 
 def snapshot_file_tree(directory, max_files=2000, name_contains=None):
@@ -610,7 +645,8 @@ def snapshot_cleanliness(base_dir, labels):
     try:
         import winreg
         snapshot["registry"]["hkcu_run"] = snapshot_registry_tree(
-            winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run")
+            winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run",
+            match_terms=(base_dir, "sidetab"))
         snapshot["registry"]["hkcu_sidetab"] = snapshot_registry_tree(
             winreg.HKEY_CURRENT_USER, r"Software\Sidetab")
         snapshot["registry"]["nvdrs"] = snapshot_registry_tree(

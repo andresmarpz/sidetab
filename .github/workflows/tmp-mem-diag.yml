@@ -1,0 +1,81 @@
+name: tmp mem diag
+on:
+  push:
+    branches: [port/bench-ab]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  diag:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download old and new engines from run 51245349880
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 51245349880 --repo "${{ github.repository }}" -n sidetab-engine-windows-legacy -D engines/old
+          gh run download 51245349880 --repo "${{ github.repository }}" -n sidetab-engine-windows-new -D engines/new
+          ls -l engines/old engines/new
+      - name: Install psutil and run diagnostic
+        run: |
+          python -m pip install --quiet psutil cryptography pillow
+          python - <<'PY'
+          import argparse, ctypes, json, os, shutil, socket, subprocess, sys, tempfile, threading, time
+          import psutil
+          sys.path.insert(0, "tools")
+          import stream_check
+
+          def snapshot(pid):
+              p = psutil.Process(pid)
+              mi = p.memory_info()
+              return {
+                  "rss": mi.rss,
+                  "private": getattr(mi, "private", None),
+                  "vms": mi.vms,
+                  "threads": p.num_threads(),
+                  "handles": p.num_handles(),
+              }
+
+          def run(engine, name, scenario):
+              out = tempfile.mkdtemp()
+              argv = [os.path.abspath(engine), "--control-stdio", "--fake-source", "--no-idle-refresh",
+                      "--no-bonjour", "--port", "7965", "--data-dir", os.path.join(out, "e")]
+              proc = stream_check.EngineProcess(argv, out, high_priority=True)
+              deadline = time.time() + 10
+              while time.time() < deadline:
+                  s = socket.socket(); s.settimeout(0.05); r = s.connect_ex(("127.0.0.1", 7965)); s.close()
+                  if r == 0: break
+                  time.sleep(0.005)
+              proc.wait_ready()
+              samples = []
+              stop = threading.Event()
+              def sampler():
+                  while not stop.is_set():
+                      samples.append(snapshot(proc.proc.pid))
+                      stop.wait(0.1)
+              t = threading.Thread(target=sampler, daemon=True); t.start()
+              args = ["--seconds", "3", "--out", os.path.join(out, "out.h264")]
+              if scenario == "hybrid": args = ["--hybrid"] + args
+              carrier = argparse.Namespace(port=7965, probe_args=args)
+              code, log, err = stream_check.run_probe(carrier, out, sys.executable, high_priority=True)
+              stop.set(); t.join(2)
+              proc.quit(); proc.stop(); proc.close_files()
+              shutil.rmtree(out, ignore_errors=True)
+              if not samples:
+                  print(name, scenario, "no samples"); return
+              rss = sorted(x["rss"] for x in samples)
+              priv = sorted(x["private"] for x in samples if x["private"] is not None)
+              print(name, scenario, "code", code,
+                    "rss_med_mb", round(rss[len(rss)//2]/1048576,2),
+                    "rss_max_mb", round(rss[-1]/1048576,2),
+                    "priv_med_mb", round(priv[len(priv)//2]/1048576,2) if priv else None,
+                    "threads_med", sorted(x["threads"] for x in samples)[len(samples)//2],
+                    "handles_med", sorted(x["handles"] for x in samples)[len(samples)//2])
+          for scenario in ("classic", "hybrid"):
+              for name, path in (("old", "engines/old/sidetab-engine.exe"), ("new", "engines/new/sidetab-engine.exe")):
+                  run(path, name, scenario)
+          PY

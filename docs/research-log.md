@@ -970,3 +970,15 @@ portrait). Mac: MacBook Pro M5.
 - Verdict: **OPEN** for full 4-round claim; directionally **KEPT** for code.
 - Commit/branch: `b9ea6b2`, `port/mac-capture`.
 - Why: valid rounds show lower drag CPU and latency, scroll p50 down and no scroll skips, fewer fullvideo/youtube skips except one youtube skip; 1 base + 2 final rounds is not the required 4 per variant. Rerun only after the tablet is unlocked.
+
+### 2026-12-23: merge and post-merge verification
+- Method: merged `blood-port` (`75f967d`) into `port/mac-capture` (`d658a59`), resolved no conflicts; the video-owned region test now creates a real scaled queue and rung encoder through `create_scaled_path` (`d582284`), since lazy scaled encoders reject a placeholder 0 handle.
+- Numbers:
+  - `blood check` on macOS and `BLOOD_TARGET=x86_64-pc-windows-msvc`: both ok.
+  - `blood test --release`: 496 executed, 496 passed.
+  - `tools/stage_compare/run.py --gate --verify` after merge: 53 pass, 2 inconclusive (`region_diff_1200`, `copy_detect_probe_1200`), 0 fail, every digest ok, PNG pixel verify identical for all stills and cursor stages.
+  - Stream checks from `.github/workflows/blood-macos.yml`: 22/22 pass, including regions, regions-copy, all resize/size-change and idle wake checks.
+  - Real-frame pixel mask check (pre-merge engine, unchanged region code after merge): 3709 frames, 1,631,191 blocks, 0 mismatches.
+- Tablet lock: `tablet.lock` released; no real-capture runs while `deviceLocked=1`. Invalid A/B runs `ab2base`, `ab3base`, `ab3final`, `ab4final`, `ab4base` excluded; valid rounds remain 1 base + 2 final.
+- Verdict: **READY** except the 4-round A/B claim (requires 2 more valid final and 3 more valid base rounds once the tablet is unlocked).
+- Commit/branch: `d658a59`, `d582284`, `port/mac-capture`.

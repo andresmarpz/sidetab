@@ -685,7 +685,45 @@ test "oversized encrypted frames close with invalid encrypted frame length" {
     }
 }
 
-test "granting input trust takes effect on the same reader without reconnect" {
+priv fn tv_input_target() -> InputTarget {
+    InputTarget {
+        display_id: 1u32
+        x: 0i32
+        y: 0i32
+        width: 1280u32
+        height: 800u32
+        video_height: 800u32
+    }
+}
+
+priv fn tv_pointer_payload(phase: u8, x: f32, y: f32) -> Vec<u8> {
+    let payload: Vec<u8> = Vec.with_capacity<u8>(9u64)
+    payload.push_byte(phase)
+    payload.push_u32_be(std.f32.to_bits(x))
+    payload.push_u32_be(std.f32.to_bits(y))
+    payload
+}
+
+/// Waits for one injected-input trace line; false when none arrives in time.
+priv fn tv_saw_input(mail: Mailbox<EngineMail>, timeout_us: u64) -> bool needs { Os } {
+    let deadline: u64 = Os.now_us() + timeout_us
+    loop {
+        let now: u64 = Os.now_us()
+        if now >= deadline { return false }
+        let maybe: Option<EngineMail> = tv_next_mail(mail, deadline - now)
+        match move maybe {
+            .Some(msg) => match move msg {
+                .InputTrace { line } => if line.starts_with("{\"t\":\"in\"") { return true },
+                .ClientOpened { link: opened } => ClientLink.release(move opened),
+                other => drop_engine_mail(move other),
+            },
+            .None => return false,
+        }
+    }
+    false
+}
+
+test "input trust is granted on the first event and revoked in the same session" {
     provide { std.sys.Host, Os, std.tasks.PoolTasks, WorkerStart } {
         let mail: Mailbox<EngineMail> = Mailbox.new()
         let to: Sender<EngineMail> = mail.sender()
@@ -697,57 +735,29 @@ test "granting input trust takes effect on the same reader without reconnect" {
             let (link, client): (ClientLink, TClient) = tv_connect_handshake(mail, std.sys.SocketAddr.localhost(port))
             ClientLink.set_input_mode(link, true, true)
             ClientLink.start_input(link, false)
-            ClientLink.set_input_target(link, InputTarget {
-                display_id: 1u32
-                x: 0i32
-                y: 0i32
-                width: 1280u32
-                height: 800u32
-                video_height: 800u32
-            })
-            let payload: Vec<u8> = Vec.with_capacity<u8>(9u64)
-            payload.push_byte(1u8)
-            payload.push_u32_be(std.f32.to_bits(0.5f32))
-            payload.push_u32_be(std.f32.to_bits(0.5f32))
-            tv_check(client_tv_send_frame(mut client, sidetab.wire.POINTER, payload.view_of()))
-            let saw_trace: bool = false
-            let quiet_until: u64 = Os.now_us() + 300_000u64
-            while Os.now_us() < quiet_until {
-                let maybe: Option<EngineMail> = tv_next_mail(mail, 50_000u64)
-                match move maybe {
-                    .Some(msg) => match move msg {
-                        .InputTrace { line } => { let _ = line; saw_trace = true },
-                        .ClientOpened { link: opened } => ClientLink.release(move opened),
-                        other => drop_engine_mail(move other),
-                    },
-                    .None => {}
-                }
-            }
-            tv_check(!saw_trace)
+            ClientLink.set_trust_probe(link, false)
+            ClientLink.set_input_target(link, tv_input_target())
+            let center: Vec<u8> = tv_pointer_payload(1u8, 0.5f32, 0.5f32)
+            let corner: Vec<u8> = tv_pointer_payload(1u8, 0.25f32, 0.25f32)
+            tv_check(client_tv_send_frame(mut client, sidetab.wire.POINTER, center.view_of()))
+            tv_check(!tv_saw_input(mail, 300_000u64))
 
-            ClientLink.set_input_trusted(link, true)
-            tv_check(client_tv_send_frame(mut client, sidetab.wire.POINTER, payload.view_of()))
-            let got_trace: bool = false
-            let deadline: u64 = Os.now_us() + 2_000_000u64
-            while Os.now_us() < deadline && !got_trace {
-                let maybe: Option<EngineMail> = tv_next_mail(mail, 100_000u64)
-                match move maybe {
-                    .Some(msg) => match move msg {
-                        .InputTrace { line } => {
-                            if line.starts_with("{\"t\":\"in\"") { got_trace = true } else { let _ = line }
-                        },
-                        .ClientOpened { link: opened } => ClientLink.release(move opened),
-                        other => drop_engine_mail(move other),
-                    },
-                    .None => {}
-                }
-            }
-            tv_check(got_trace)
+            // The OS grants permission: the next event applies, with no engine round trip.
+            ClientLink.set_trust_probe(link, true)
+            tv_check(client_tv_send_frame(mut client, sidetab.wire.POINTER, center.view_of()))
+            tv_check(tv_saw_input(mail, 2_000_000u64))
             match ClientLink.fake_cursor_position(link) {
-                .Some(point) => {
-                    tv_check(point.0 == 640.0f64)
-                    tv_check(point.1 == 400.0f64)
-                },
+                .Some(point) => tv_check(point.0 == 640.0f64 && point.1 == 400.0f64),
+                .None => tv_check(false),
+            }
+
+            // The engine reports a revoke and the OS agrees: later events are dropped.
+            ClientLink.set_trust_probe(link, false)
+            ClientLink.set_input_trusted(link, false)
+            tv_check(client_tv_send_frame(mut client, sidetab.wire.POINTER, corner.view_of()))
+            tv_check(!tv_saw_input(mail, 300_000u64))
+            match ClientLink.fake_cursor_position(link) {
+                .Some(point) => tv_check(point.0 == 640.0f64),
                 .None => tv_check(false),
             }
             client.close()
@@ -757,6 +767,97 @@ test "granting input trust takes effect on the same reader without reconnect" {
             std.tasks.Task.join_ok<()>(move server_task)
         }
         to.close()
+        tv_close_mailbox(move mail)
+        ServerConfig.release(move config)
+    }
+}
+
+/// Holds the fake input sink, so any injection blocks until `release` gets a message.
+priv fn tv_hold_sink(move link: ClientLink, move to: Sender<EngineMail>, release: Mailbox<EngineMail>)
+    needs { Os } {
+    std.sync.Shared.with_mutex<Option<(f64, f64)>, ()>(link.fake_cursor, |mut slot: Option<(f64, f64)>| -> () {
+        let _ = send_engine(to, EngineMail.InputTrace { line: "held" })
+        let message: Option<EngineMail> = tv_next_mail(release, 5_000_000u64)
+        match move message {
+            .Some(value) => drop_engine_mail(move value),
+            .None => {}
+        }
+    })
+    to.close()
+    ClientLink.release(move link)
+}
+
+priv fn tv_stop_input(move link: ClientLink) needs { Os } {
+    ClientLink.stop_input(link)
+    ClientLink.release(move link)
+}
+
+priv fn tv_retarget(move link: ClientLink, move to: Sender<EngineMail>) needs { Os } {
+    ClientLink.set_input_target(link, tv_input_target())
+    let _ = send_engine(to, EngineMail.InputTrace { line: "retargeted" })
+    to.close()
+    ClientLink.release(move link)
+}
+
+priv fn tv_wait_line(mail: Mailbox<EngineMail>, expected: str, timeout_us: u64) -> bool needs { Os } {
+    let deadline: u64 = Os.now_us() + timeout_us
+    loop {
+        let now: u64 = Os.now_us()
+        if now >= deadline { return false }
+        let maybe: Option<EngineMail> = tv_next_mail(mail, deadline - now)
+        match move maybe {
+            .Some(msg) => match move msg {
+                .InputTrace { line } => if line == expected { return true },
+                .ClientOpened { link: opened } => ClientLink.release(move opened),
+                other => drop_engine_mail(move other),
+            },
+            .None => return false,
+        }
+    }
+    false
+}
+
+test "a release on stop is injected before the input lock is freed" {
+    provide { std.sys.Host, Os, std.tasks.PoolTasks, WorkerStart } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let release: Mailbox<EngineMail> = Mailbox.new()
+        let to: Sender<EngineMail> = mail.sender()
+        let go: Sender<EngineMail> = release.sender()
+        let config: ServerConfig = ServerConfig.new("host-id", "Test Host", 0u16, false, false)
+        let port: u16 = 0u16
+        scope {
+            let server_task = fork { tv_start_server_fork(config, to) }
+            port = tv_wait_port(mail)
+            let (link, client): (ClientLink, TClient) = tv_connect_handshake(mail, std.sys.SocketAddr.localhost(port))
+            ClientLink.set_input_mode(link, true, true)
+            ClientLink.start_input(link, true)
+            ClientLink.set_input_target(link, tv_input_target())
+            let down: Vec<u8> = tv_pointer_payload(0u8, 0.5f32, 0.5f32)
+            tv_check(client_tv_send_frame(mut client, sidetab.wire.POINTER, down.view_of()))
+            tv_check(tv_saw_input(mail, 2_000_000u64))
+
+            let holder = fork { tv_hold_sink(ClientLink.share(link), to.share(), release) }
+            tv_check(tv_wait_line(mail, "held", 2_000_000u64))
+            let stopper = fork { tv_stop_input(ClientLink.share(link)) }
+            tv_pause(100_000u64)
+            // A new press needs the same lock as this call, so it cannot overtake the release.
+            let next = fork { tv_retarget(ClientLink.share(link), to.share()) }
+            tv_check(!tv_wait_line(mail, "retargeted", 200_000u64))
+            let _ = send_engine(go, EngineMail.InputTrace { line: "go" })
+            tv_check(tv_wait_line(mail, "retargeted", 2_000_000u64))
+            std.tasks.Task.join_ok<()>(move holder)
+            std.tasks.Task.join_ok<()>(move stopper)
+            std.tasks.Task.join_ok<()>(move next)
+
+            client.close()
+            let _ = tv_expect_client_closed(mail, 2_000_000u64)
+            ClientLink.release(move link)
+            config.stop()
+            std.tasks.Task.join_ok<()>(move server_task)
+        }
+        go.close()
+        to.close()
+        tv_close_mailbox(move release)
         tv_close_mailbox(move mail)
         ServerConfig.release(move config)
     }

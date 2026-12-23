@@ -5,6 +5,9 @@ namespace engine;
 pub const HANDSHAKE_TIMEOUT_US: u64 = 15_000_000u64
 priv const CLOSE_BYE_DELAY_US: u64 = 50_000u64
 priv const CLOSE_HARD_LIMIT_US: u64 = 1_000_000u64
+priv const PROBE_OS: u8 = 0u8
+priv const PROBE_GRANTED: u8 = 1u8
+priv const PROBE_DENIED: u8 = 2u8
 
 @derive(Copy, Eq)
 pub struct Backlog {
@@ -105,6 +108,7 @@ priv struct ClientCore {
     input_trace: std.sync.Atomic<bool>
     input_enabled: std.sync.Atomic<bool>
     input_trusted: std.sync.Atomic<bool>
+    trust_probe: std.sync.Atomic<u8>
     input_telemetry: std.sync.Atomic<bool>
 }
 
@@ -162,6 +166,7 @@ pub fn ClientLink.open(
         input_trace: std.sync.Atomic.new<bool>(false)
         input_enabled: std.sync.Atomic.new<bool>(false)
         input_trusted: std.sync.Atomic.new<bool>(false)
+        trust_probe: std.sync.Atomic.new<u8>(PROBE_OS)
         input_telemetry: std.sync.Atomic.new<bool>(false)
     }
     ClientLink {
@@ -217,38 +222,49 @@ pub fn ClientLink.set_input_trusted(c: ClientLink, trusted: bool) {
     })
 }
 
+/// Test seam: replaces the OS answer the reader asks for while it has no input trust.
+pub fn ClientLink.set_trust_probe(c: ClientLink, granted: bool) {
+    std.sync.Shared.with<ClientCore, ()>(c.core, |core: ClientCore| -> () {
+        core.trust_probe.store(if granted { PROBE_GRANTED } else { PROBE_DENIED }, std.sync.Ordering.Release)
+    })
+}
+
 pub fn ClientLink.set_input_telemetry(c: ClientLink, active: bool) {
     std.sync.Shared.with<ClientCore, ()>(c.core, |core: ClientCore| -> () {
         core.input_telemetry.store(active, std.sync.Ordering.Release)
     })
 }
 
+// A release is injected before the input lock is freed, so a new press cannot pass it.
 pub fn ClientLink.set_input_target(c: ClientLink, target: InputTarget) needs { Os } {
-    let out: Vec<InputAction> = std.sync.Shared.with_mutex<InputState, Vec<InputAction>>(c.input_state, |mut state: InputState| -> Vec<InputAction> {
+    let fake: bool = ClientLink.is_input_fake(c)
+    std.sync.Shared.with_mutex<InputState, ()>(c.input_state, |mut state: InputState| -> () {
         let actions: Vec<InputAction> = Vec.with_capacity<InputAction>(2u64)
         state.set_target(target, mut actions)
-        actions
+        apply_link_actions(c.fake_cursor, fake, actions)
     })
-    apply_link_actions(c, out)
 }
 
 pub fn ClientLink.stop_input(c: ClientLink) needs { Os } {
-    let out: Vec<InputAction> = std.sync.Shared.with_mutex<InputState, Vec<InputAction>>(c.input_state, |mut state: InputState| -> Vec<InputAction> {
+    let fake: bool = ClientLink.is_input_fake(c)
+    std.sync.Shared.with_mutex<InputState, ()>(c.input_state, |mut state: InputState| -> () {
         let actions: Vec<InputAction> = Vec.with_capacity<InputAction>(2u64)
         state.stop(mut actions)
-        actions
+        apply_link_actions(c.fake_cursor, fake, actions)
     })
-    apply_link_actions(c, out)
     std.sync.Shared.with<ClientCore, ()>(c.core, |core: ClientCore| -> () {
         core.input_enabled.store(false, std.sync.Ordering.Release)
     })
 }
 
-priv fn apply_link_actions(c: ClientLink, actions: Vec<InputAction>) needs { Os } {
-    let fake: bool = ClientLink.is_input_fake(c)
+priv fn apply_link_actions(
+    fake_cursor: std.sync.Shared<std.sync.Mutex<Option<(f64, f64)>>>,
+    fake: bool,
+    actions: Vec<InputAction>,
+) needs { Os } {
     for action in actions {
         if fake {
-            apply_fake_cursor(c.fake_cursor, action)
+            apply_fake_cursor(fake_cursor, action)
         } else {
             apply_input_action(action)
         }
@@ -678,6 +694,7 @@ priv fn core_destroy(move core: ClientCore) {
         input_trace: _
         input_enabled: _
         input_trusted: _
+        trust_probe: _
         input_telemetry: _
     } = move core
     let _ = std.sync.Mutex.into_inner<u64>(move sock)
@@ -901,6 +918,19 @@ priv fn log_reader_telemetry(
     }
 }
 
+// A grant takes effect on the first event after it, not at the next periodic check.
+priv fn reader_input_trusted(core: ClientCore, fake: bool) -> bool needs { Os } {
+    if core.input_trusted.load(std.sync.Ordering.Acquire) { return true }
+    let probe: u8 = core.trust_probe.load(std.sync.Ordering.Acquire)
+    let granted: bool = if probe == PROBE_OS {
+        !fake && (Os.permissions(0u32) & CAN_INPUT) != 0u32
+    } else {
+        probe == PROBE_GRANTED
+    }
+    if granted { core.input_trusted.store(true, std.sync.Ordering.Release) }
+    granted
+}
+
 priv fn handle_reader_input(
     core: ClientCore,
     to: Sender<EngineMail>,
@@ -912,8 +942,8 @@ priv fn handle_reader_input(
     payload: [u8],
     received_us: u64,
 ) needs { Os } {
-    let trusted: bool = core.input_trusted.load(std.sync.Ordering.Acquire)
     let fake: bool = core.input_fake.load(std.sync.Ordering.Acquire)
+    let trusted: bool = reader_input_trusted(core, fake)
     let trace: bool = core.input_trace.load(std.sync.Ordering.Acquire)
     let telemetry: bool = core.input_telemetry.load(std.sync.Ordering.Acquire)
     let cursor: Option<(f64, f64)> = if kind == sidetab.wire.SCROLL {

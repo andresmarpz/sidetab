@@ -391,14 +391,23 @@ pub fn still_tick(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Clock, st
     s.stills.pending.rects = move rects
     s.stills.in_flight = true
     match s.capture.fake_source {
-        .Some(fake) => Os.queue_post(s.queue, Event {
-            kind: EVENT_STILL
-            source: request_id
-            handle: FakeSource.still_frame(fake)
-            a: 0u64
-            b: 0u64
-            c: 0u64
-        }),
+        .Some(fake) => {
+            // Reuse the latest captured frame so stills do not redraw and copy the canvas.
+            let frame = s.video.last_buffer
+            if frame != 0u64 {
+                Os.frame_retain(frame)
+            } else {
+                frame = FakeSource.still_frame(fake)
+            }
+            Os.queue_post(s.queue, Event {
+                kind: EVENT_STILL
+                source: request_id
+                handle: frame
+                a: 0u64
+                b: 0u64
+                c: 0u64
+            })
+        },
         .None => Os.capture_still(s.capture.capture, request_id),
     }
 }

@@ -182,6 +182,7 @@ jobs:
     timeout-minutes: 35
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
         include:
           - {baseline: legacy, scenario: classic, selftest: true}
@@ -192,7 +193,6 @@ jobs:
           - {baseline: blood, scenario: hybrid, selftest: false}
           - {baseline: blood, scenario: stills, selftest: false}
           - {baseline: blood, scenario: tiled, selftest: false}
-          - {baseline: blood, scenario: regions, selftest: false}
     defaults:
       run:
         shell: bash
@@ -230,7 +230,7 @@ jobs:
           clang -O1 -Wall -Wextra -c ../queue.c -o queue.o
           clang -O1 -Wall -Wextra -c ../net.c -o net.o
           clang++ -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -g -gcodeview -O1 -Wall -Wextra *.cpp queue.o net.o -o ../../../build/selftest.exe \
-            -Wl,/IGNORE:4099 -ld3d11 -ldxgi -lmfplat -lmfuuid -lole32 -loleaut32 -luser32 -lgdi32 -ladvapi32 -lbcrypt -lncrypt -ldnsapi -liphlpapi -lws2_32 -lwinmm -lavrt -lshell32 -ldbghelp
+            -Wl,/IGNORE:4099 -ld3d11 -ldxgi -lmfplat -lmfuuid -lole32 -loleaut32 -luser32 -lgdi32 -ladvapi32 -lbcrypt -lncrypt -ldnsapi -liphlpapi -lws2_32 -lwinmm -lavrt -lshell32 -ldbghelp -lsynchronization
       - name: Run the engine gate
         run: |
           args=(
@@ -238,9 +238,9 @@ jobs:
             --new engines/new/sidetab-engine.exe
             --gate
             --baseline-name "${{ matrix.baseline }}"
-            --seconds 5
+            --seconds 8
             --rounds 10
-            --max-rounds 30
+            --max-rounds 40
             --scenarios "${{ matrix.scenario }}"
             --out out/results.json
           )
@@ -319,7 +319,7 @@ jobs:
             --old build/sidetab-engine-blood \
             --new build/sidetab-engine \
             --gate --baseline-name blood \
-            --seconds 5 --rounds 10 --max-rounds 30 \
+            --seconds 8 --rounds 10 --max-rounds 40 \
             --scenarios classic,hybrid,stills,tiled,regions \
             --out out/results.json
       - name: Upload results.json

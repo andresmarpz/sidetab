@@ -4,6 +4,11 @@ on:
   workflow_dispatch:
   push:
     branches: [port/win-losses]
+    paths:
+      - 'engine/**'
+      - 'tools/pc_bench/engine_ab.py'
+      - 'tools/pc_bench/bench_runner.py'
+      - 'tools/pc_bench/win_support.py'
 
 permissions:
   contents: read

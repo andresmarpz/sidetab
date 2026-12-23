@@ -2,6 +2,8 @@ name: Win losses scripted source
 
 on:
   workflow_dispatch:
+  push:
+    branches: [port/win-losses]
 
 permissions:
   contents: read

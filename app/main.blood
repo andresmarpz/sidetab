@@ -252,13 +252,15 @@ pub fn apply_msg(mut s: State, move msg: UiMsg, now_ns: u64) -> bool {
         UiMsg.OpenUrl(_url) => false,
         UiMsg.OpenPrivacy(_pane) => false,
         UiMsg.ToggleTabletMenu(id) => { toggle_tablet_menu(mut s, id); true },
+        UiMsg.ToggleTabletMenuAt(id, rect) => { toggle_tablet_menu_at(mut s, id, rect); true },
+        UiMsg.TabletMenuFocus => false,
         UiMsg.CloseTabletMenu => {
             let had = s.tablet_menu is Option.Some(_)
-            s.tablet_menu = Option.None
+            close_tablet_menu(mut s)
             had
         },
         UiMsg.AskForget(id) => {
-            s.tablet_menu = Option.None
+            close_tablet_menu(mut s)
             s.ask_to_forget(id)
             true
         },
@@ -485,6 +487,45 @@ pub fn app_update(mut rt: AppRuntime, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>)
         UiMsg.OpenLoginSettings => { let _ = apply_msg(mut rt.app.state, UiMsg.OpenLoginSettings, now) },
         UiMsg.SetLoginItem(enabled) => { let _ = apply_msg(mut rt.app.state, UiMsg.SetLoginItem(enabled), now) },
         UiMsg.GetDriver => { rt.pending_open_url = Option.Some(DRIVER_URL) },
+        UiMsg.ToggleTabletMenu(id) => {
+            let was_open: bool = match rt.app.state.tablet_menu {
+                Option.Some(cur) => cur == id,
+                Option.None => false,
+            }
+            let _ = apply_msg(mut rt.app.state, UiMsg.ToggleTabletMenu(id.clone()), now)
+            if was_open {
+                cmds.focus(tablet_menu_trigger_id(id))
+            } else {
+                cmds.focus(tablet_menu_item_id(id))
+            }
+        },
+        UiMsg.ToggleTabletMenuAt(id, rect) => {
+            let was_open: bool = match rt.app.state.tablet_menu {
+                Option.Some(cur) => cur == id,
+                Option.None => false,
+            }
+            let _ = apply_msg(mut rt.app.state, UiMsg.ToggleTabletMenuAt(id.clone(), rect), now)
+            if was_open {
+                cmds.focus(tablet_menu_trigger_id(id))
+            } else {
+                cmds.focus(tablet_menu_item_id(id))
+            }
+        },
+        UiMsg.TabletMenuFocus => {
+            let target: Option<str> = rt.app.state.tablet_menu.clone()
+            match target {
+                Option.Some(id) => cmds.focus(tablet_menu_item_id(id)),
+                Option.None => (),
+            }
+        },
+        UiMsg.CloseTabletMenu => {
+            let target: Option<str> = rt.app.state.tablet_menu.clone()
+            let _ = apply_msg(mut rt.app.state, UiMsg.CloseTabletMenu, now)
+            match target {
+                Option.Some(id) => cmds.focus(tablet_menu_trigger_id(id)),
+                Option.None => (),
+            }
+        },
         other => { let _ = apply_msg(mut rt.app.state, move other, now) },
     }
 }

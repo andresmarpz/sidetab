@@ -362,3 +362,108 @@ test "home exposes names, roles and selected states to assistive technology" {
     let title = content.child("status-card").child("status-head").child("hero-copy").child("status-title")
     assert w.a11y.speak(title).contains("TCL TAB A1 Plus")
 }
+
+test "the more menu anchors to its trigger and flips up when there is no room below" {
+    let below = tablet_menu_place(ui.Rect.new(200.0, 300.0, 24.0, 24.0), 160.0, 32.0, 520.0, 720.0)
+    assert below.0 == 64.0f32 && below.1 == 330.0f32 && !below.2
+    let above = tablet_menu_place(ui.Rect.new(200.0, 680.0, 24.0, 24.0), 160.0, 32.0, 520.0, 720.0)
+    assert above.0 == 64.0f32 && above.1 == 642.0f32 && above.2
+    let edge = tablet_menu_place(ui.Rect.new(4.0, 100.0, 24.0, 24.0), 160.0, 32.0, 520.0, 720.0)
+    assert edge.0 == 8.0f32 && edge.1 == 130.0f32 && !edge.2
+    let narrow = tablet_menu_place(ui.Rect.new(500.0, 100.0, 24.0, 24.0), 160.0, 32.0, 520.0, 720.0)
+    assert narrow.0 == 512.0f32 - 160.0f32
+}
+
+test "clicking more opens its menu anchored right-aligned under the trigger" {
+    let s = State.sample()
+    s.settings = Settings {}
+    s.tablets.clear()
+    s.tablets.push(paired("ab12", "TCL TAB A1 Plus", Option.None))
+    let w = open_window(560.0, 900.0)
+    let app = test_app(move s)
+    test_step(mut w, app)
+    let trigger_id = tablet_menu_trigger_id("ab12")
+    let trigger_rect = match w.rect_of(trigger_id) {
+        Option.Some(r) => r,
+        Option.None => { assert false; ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+    }
+    test_click(mut w, mut app, trigger_id)
+    assert app.state.tablet_menu == Option.Some("ab12")
+    assert app.state.tablet_menu_anchor is Option.Some(_)
+    test_step(mut w, app)
+    let menu_id = ui.key("root").child("tablet-menu-ab12-menu").child("frame").child("panel")
+    let menu = match w.rect_of(menu_id) {
+        Option.Some(r) => r,
+        Option.None => { assert false; ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+    }
+    let (want_x, want_y, _up) = tablet_menu_place(trigger_rect, 160.0, 32.0, 560.0, 900.0)
+    assert (menu.x - want_x).abs() < 0.01 && (menu.y - want_y).abs() < 0.01
+    assert (menu.w - 160.0).abs() < 0.01 && (menu.h - 32.0).abs() < 0.01
+}
+
+test "the tablet menu handles arrow keys, Return and Escape" {
+    let s = State.sample()
+    s.settings = Settings {}
+    s.tablets.clear()
+    s.tablets.push(paired("ab12", "TCL TAB A1 Plus", Option.None))
+    let w = open_window(560.0, 900.0)
+    let app = test_app(move s)
+    test_step(mut w, app)
+    toggle_tablet_menu(mut app.state, "ab12")
+    test_step(mut w, app)
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Down }, test_draw, test_on)
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Up }, test_draw, test_on)
+    assert app.state.tablet_menu == Option.Some("ab12")
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Escape }, test_draw, test_on)
+    assert app.state.tablet_menu is Option.None
+    test_step(mut w, app)
+    assert !has(w, ui.key("root").child("tablet-menu-ab12-menu"))
+    toggle_tablet_menu(mut app.state, "ab12")
+    test_step(mut w, app)
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Enter }, test_draw, test_on)
+    assert app.state.tablet_menu is Option.None
+    assert app.state.confirm_forget == Option.Some("ab12")
+    test_step(mut w, app)
+    assert has(w, content_id().child("tablets-card").child("tablets-grid").child("forget-confirm"))
+}
+
+test "app_update focuses the menu item on open and returns focus to the trigger on Escape" {
+    let rt = AppRuntime.new(State.sample(), false, 0u64)
+    rt.app.state.tablets = [paired("ab12", "TCL TAB A1 Plus", Option.None)]
+    let cmds = ui.Cmds.new<UiMsg>()
+    app_update(mut rt, UiMsg.ToggleTabletMenuAt("ab12", ui.Rect.new(200.0, 300.0, 24.0, 24.0)), mut cmds)
+    match cmds.pop() {
+        Option.Some(ui.Effect.Focus { key }) => assert key == tablet_menu_item_id("ab12"),
+        _ => assert false,
+    }
+    let cmds_keys = ui.Cmds.new<UiMsg>()
+    app_update(mut rt, UiMsg.TabletMenuFocus, mut cmds_keys)
+    match cmds_keys.pop() {
+        Option.Some(ui.Effect.Focus { key }) => assert key == tablet_menu_item_id("ab12"),
+        _ => assert false,
+    }
+    let _ = apply_msg(mut rt.app.state, UiMsg.CloseTabletMenu, 0u64)
+    let cmds2 = ui.Cmds.new<UiMsg>()
+    // Re-open, then close through Escape's message to check the focus return request.
+    let _ = apply_msg(mut rt.app.state, UiMsg.ToggleTabletMenuAt("ab12", ui.Rect.new(200.0, 300.0, 24.0, 24.0)), 0u64)
+    app_update(mut rt, UiMsg.CloseTabletMenu, mut cmds2)
+    match cmds2.pop() {
+        Option.Some(ui.Effect.Focus { key }) => assert key == tablet_menu_trigger_id("ab12"),
+        _ => assert false,
+    }
+    assert rt.app.state.tablet_menu is Option.None
+}
+
+test "the rendered menu opens above a trigger near the bottom edge" {
+    let s = State.sample()
+    s.tablets = [paired("ab12", "TCL TAB A1 Plus", Option.None)]
+    s.tablet_menu = Option.Some("ab12")
+    s.tablet_menu_anchor = Option.Some(ui.Rect.new(200.0, 680.0, 24.0, 24.0))
+    let w = open_window(520.0, 720.0)
+    let _ = frame(mut w, move s)
+    let panel = match w.rect_of(ui.key("root").child("tablet-menu-ab12-menu").child("frame").child("panel")) {
+        Option.Some(r) => r,
+        Option.None => { assert false; ui.Rect.new(0.0, 0.0, 0.0, 0.0) }
+    }
+    assert (panel.x - 64.0).abs() < 0.01 && (panel.y - 642.0).abs() < 0.01
+}

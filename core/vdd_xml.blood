@@ -1,0 +1,169 @@
+/// Updates Virtual Display Driver's `vdd_settings.xml` while preserving all existing settings.
+///
+/// Format relied on from VirtualDrivers/Virtual-Display-Driver
+/// `Virtual Display Driver (HDR)/MttVDD/Driver.cpp` (commit dc71c439285e, release 26.12.3):
+/// - `loadSettings()` reads `<monitors><count>`, `<global><g_refresh_rate>`, and
+///   `<resolutions><resolution><width>W</width><height>H</height><refresh_rate>R</refresh_rate></resolution>`.
+/// - `loadSettings()` clamps `<count>0</count>` to 1, so we ensure `<count>` is at least 1.
+namespace sidetab.vdd_xml
+
+priv fn find_opt(s: str, needle: str) -> Option<u64> {
+    try { .Some(s.find(needle)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn parse_rounded_u32(text: str) -> Option<u32> {
+    try {
+        let value = std.num.parse_f64(text.trim())?
+        let rounded = std.f64.round(value)
+        if !std.f64.is_finite(rounded) || rounded <= 0.0 {
+            .Some(0u32)
+        } else if rounded >= std.u32.MAX.to_f64() {
+            .Some(std.u32.MAX)
+        } else {
+            .Some(rounded.to_u32())
+        }
+    } catch { std.Malformed { .. } => .None }
+}
+
+priv fn parse_tag_u32s(xml: str, tag: str) -> Vec<u32> {
+    let open = std.text.concat("<", tag)
+    let open = std.text.concat(open, ">")
+    let close = std.text.concat("</", tag)
+    let close = std.text.concat(close, ">")
+    let out: Vec<u32> = Vec.new()
+    let rest = xml
+    while true {
+        let .Some(start) = find_opt(rest, open) else { break }
+        let after_open: view str = rest[start + open.len()..]
+        let .Some(end) = find_opt(after_open, close) else { break }
+        if parse_rounded_u32(after_open[..end]) is .Some(value) {
+            out.push(value)
+        }
+        rest = after_open[end + close.len()..]
+    }
+    out
+}
+
+priv fn parse_existing_resolutions(xml: str) -> Vec<(u32, u32, u32)> {
+    let out: Vec<(u32, u32, u32)> = Vec.new()
+    let rest = xml
+    while true {
+        let .Some(start) = find_opt(rest, "<resolution>") else { break }
+        let after_open: view str = rest[start + 12..]
+        let .Some(end) = find_opt(after_open, "</resolution>") else { break }
+        let block: view str = after_open[..end]
+        let widths = parse_tag_u32s(block, "width")
+        let heights = parse_tag_u32s(block, "height")
+        let rates = parse_tag_u32s(block, "refresh_rate")
+        if widths.len() > 0 && heights.len() > 0 {
+            let w = widths[0]
+            let h = heights[0]
+            if rates.len() == 0 {
+                out.push((w, h, 60))
+            } else {
+                for i in 0..rates.len() {
+                    out.push((w, h, rates[i]))
+                }
+            }
+        }
+        rest = after_open[end + 13..]
+    }
+    out
+}
+
+priv fn push_resolution(mut out: std.text.Builder, w: u32, h: u32, fps: u32) {
+    out.push_str("        <resolution>\n            <width>")
+    out.push_u64(w.to_u64())
+    out.push_str("</width>\n            <height>")
+    out.push_u64(h.to_u64())
+    out.push_str("</height>\n            <refresh_rate>")
+    out.push_u64(fps.to_u64())
+    out.push_str("</refresh_rate>\n        </resolution>\n")
+}
+
+priv fn default_vdd_xml(resolutions: [(u32, u32, u32)]) -> str {
+    let res_block = std.text.Builder.with_capacity(256)
+    for resolution in resolutions {
+        push_resolution(mut res_block, resolution.0, resolution.1, resolution.2)
+    }
+    let out = std.text.Builder.with_capacity(res_block.len() + 768)
+    out.push_str("<?xml version='1.0' encoding='utf-8'?>\n<vdd_settings>\n    <monitors>\n        <count>1</count>\n    </monitors>\n    <gpu>\n        <friendlyname>default</friendlyname>\n    </gpu>\n    <global>\n        <g_refresh_rate>60</g_refresh_rate>\n        <g_refresh_rate>120</g_refresh_rate>\n    </global>\n    <resolutions>\n")
+    out.push_str(res_block.to_str())
+    out.push_str("    </resolutions>\n    <logging>\n        <SendLogsThroughPipe>false</SendLogsThroughPipe>\n        <logging>false</logging>\n        <debuglogging>false</debuglogging>\n    </logging>\n    <colour>\n        <SDR10bit>false</SDR10bit>\n        <HDRPlus>false</HDRPlus>\n        <ColourFormat>RGB</ColourFormat>\n    </colour>\n    <cursor>\n        <HardwareCursor>true</HardwareCursor>\n        <CursorMaxX>128</CursorMaxX>\n        <CursorMaxY>128</CursorMaxY>\n        <AlphaCursorSupport>true</AlphaCursorSupport>\n        <XorCursorSupportLevel>2</XorCursorSupportLevel>\n    </cursor>\n</vdd_settings>\n")
+    out.to_str()
+}
+
+pub fn ensure_vdd_resolutions(existing_xml: Option<str>, resolutions: [(u32, u32, u32)]) -> (str, bool) {
+    let has_settings = match existing_xml {
+        .Some(xml) => xml.contains("<vdd_settings>"),
+        .None => false,
+    }
+    if !has_settings {
+        return (default_vdd_xml(resolutions), true)
+    }
+    let .Some(source) = existing_xml else { return (default_vdd_xml(resolutions), true) }
+    let xml = source.clone()
+    let changed = false
+
+    // Ensure <count> is >= 1.
+    let start = find_opt(xml, "<count>")
+    let end = find_opt(xml, "</count>")
+    if start is .Some(s) && end is .Some(e) {
+        let val_start = s + 7
+        if val_start <= e {
+            let current = try { std.num.parse_u32(xml[val_start..e].trim())? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => 0u32
+            }
+            if current == 0 {
+                let next = std.text.Builder.with_capacity(xml.len() + 1)
+                next.push_str(xml[..val_start])
+                next.push_str("1")
+                next.push_str(xml[e..])
+                xml = next.to_str()
+                changed = true
+            }
+        }
+    }
+
+    let existing_pairs = parse_existing_resolutions(xml)
+    let global_rates = parse_tag_u32s(xml, "g_refresh_rate")
+
+    let additions = std.text.Builder.new()
+    for resolution in resolutions {
+        let w = resolution.0
+        let h = resolution.1
+        let fps = resolution.2
+        let has_exact = for pair in existing_pairs {
+            if pair.0 == w && pair.1 == h && (pair.2 == fps || global_rates.contains(fps)) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_exact {
+            push_resolution(mut additions, w, h, fps)
+        }
+    }
+
+    if additions.len() > 0 {
+        if find_opt(xml, "</resolutions>") is .Some(pos) {
+            let next = std.text.Builder.with_capacity(xml.len() + additions.len())
+            next.push_str(xml[..pos])
+            next.push_str(additions.to_str())
+            next.push_str(xml[pos..])
+            xml = next.to_str()
+            changed = true
+        } else if find_opt(xml, "</vdd_settings>") is .Some(pos) {
+            let next = std.text.Builder.with_capacity(xml.len() + additions.len() + 32)
+            next.push_str(xml[..pos])
+            next.push_str("    <resolutions>\n")
+            next.push_str(additions.to_str())
+            next.push_str("    </resolutions>\n")
+            next.push_str(xml[pos..])
+            xml = next.to_str()
+            changed = true
+        }
+    }
+
+    (xml, changed)
+}

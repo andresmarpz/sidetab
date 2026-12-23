@@ -226,6 +226,14 @@ pub shareable extern service Os {
     fn cipher_free(cipher: u64) = "st_cipher_free";
     fn cipher_seal(cipher: u64, nonce: [u8], aad: [u8], plain: [u8], mut out: [u8]) -> i32 = "st_cipher_seal";
     fn cipher_open(cipher: u64, nonce: [u8], aad: [u8], sealed: [u8], mut out: [u8]) -> i32 = "st_cipher_open";
+    fn tcp_listen(ipv6: u32, port: u16, mut out_port: u16) -> u64 = "st_tcp_listen";
+    fn tcp_accept(listener: u64) -> u64 = "st_tcp_accept";
+    fn tcp_peer_host(sock: u64, mut out: [u8]) -> u64 = "st_tcp_peer_host";
+    fn tcp_peer_port(sock: u64) -> u16 = "st_tcp_peer_port";
+    fn tcp_recv(sock: u64, mut out: [u8], timeout_us: i64) -> i64 = "st_tcp_recv";
+    fn tcp_send(sock: u64, data: [u8]) -> i32 = "st_tcp_send";
+    fn tcp_shutdown(sock: u64) = "st_tcp_shutdown";
+    fn tcp_close(sock: u64) = "st_tcp_close";
     fn advertise(name: [u8], kind: [u8], port: u16, txt: [u8]) -> u64 = "st_advertise";
     fn advertise_stop(service: u64) = "st_advertise_stop";
     fn interfaces(mut out: [u8]) -> u64 = "st_interfaces";

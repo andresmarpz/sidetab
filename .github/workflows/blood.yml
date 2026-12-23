@@ -1,0 +1,28 @@
+name: Blood
+
+on:
+  push:
+    branches: [blood-port]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-native:
+    name: Windows bindings
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run the self-test
+        working-directory: engine/native/win
+        run: |
+          clang --version
+          clang -O1 -Wall -Wextra -c ../queue.c -o queue.o
+          clang++ -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -O1 -Wall -Wextra selftest.cpp frame.cpp capture.cpp display.cpp input.cpp crypto.cpp system.cpp queue.o -o selftest.exe \
+            -ld3d11 -ldxgi -luser32 -lgdi32 -ladvapi32 -lbcrypt -lncrypt -ldnsapi -liphlpapi -lws2_32 -lwinmm -lshell32
+          ./selftest.exe

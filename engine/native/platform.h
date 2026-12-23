@@ -246,6 +246,22 @@ int32_t st_cipher_seal(StHandle cipher, const uint8_t *nonce, size_t nonce_len, 
 int32_t st_cipher_open(StHandle cipher, const uint8_t *nonce, size_t nonce_len, const uint8_t *aad, size_t aad_len,
                        const uint8_t *sealed, size_t sealed_len, uint8_t *out, size_t out_len);
 
+// ---- TCP sockets -------------------------------------------------------------------------
+// Blocking stream sockets. A handle is an OS socket handle, 0 means failure. Every call may be
+// made from any thread. A listener is non-blocking for accept, an accepted socket is blocking
+// with TCP_NODELAY and a bounded send queue. `st_tcp_recv` waits at most `timeout_us` (negative:
+// forever) and returns bytes read (>0), end of file (0), failure (-1) or timeout (-2).
+// `st_tcp_shutdown` wakes a blocked reader and writer without closing the handle.
+
+StHandle st_tcp_listen(uint32_t ipv6, uint16_t port, uint16_t *out_port);
+StHandle st_tcp_accept(StHandle listener);
+size_t st_tcp_peer_host(StHandle sock, uint8_t *out, size_t cap);
+uint16_t st_tcp_peer_port(StHandle sock);
+int64_t st_tcp_recv(StHandle sock, uint8_t *out, size_t cap, int64_t timeout_us);
+int32_t st_tcp_send(StHandle sock, const uint8_t *data, size_t len);
+void st_tcp_shutdown(StHandle sock);
+void st_tcp_close(StHandle sock);
+
 // ---- Computer ----------------------------------------------------------------------------
 
 // Bonjour / DNS-SD. `txt` holds "key=value" lines.

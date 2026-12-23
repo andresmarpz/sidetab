@@ -75,3 +75,77 @@ Build for Windows from macOS or Linux:
 source scripts/windows-sdk.sh
 blood build engine.main --opt 3 --target x86_64-pc-windows-msvc -o build/sidetab-engine.exe
 ```
+
+### Threads and seams
+
+```
+stdin ──► control reader ─┐                          ┌─► OS capture, encoders, display
+listener ─► per client:   ├─► engine loop ──► session loop ─► regions, stills workers
+  reader ─────────────────┘   (clients,       (one stream)        │
+  writer ◄── ClientLink ◄──────pairing) ◄── SessionNote ──────────┘
+```
+
+`client.blood` (owner: server). A `ClientLink` is one tablet's connection as the other loops see it.
+`share()` gives another handle; every function is safe from any thread and never blocks on the network.
+
+```blood
+pub fn ClientLink.id(c: ClientLink) -> u64
+pub fn ClientLink.peer(c: ClientLink) -> str
+pub fn ClientLink.is_loopback(c: ClientLink) -> bool           // false with --treat-loopback-as-wifi
+pub fn ClientLink.latest_rtt_ms(c: ClientLink) -> f64
+pub fn ClientLink.backlog(c: ClientLink) -> Backlog            // { frames: i64, bytes: i64 }, wire bytes
+pub fn ClientLink.send(c: ClientLink, kind: u8, move payload: std.bytes.Bytes)
+// One or more messages encrypted into one write, counted as one frame. `token` comes back in SendDone.
+pub fn ClientLink.send_set(c: ClientLink, move messages: Vec<OutMessage>, token: u64)
+pub fn ClientLink.complete_handshake(c: ClientLink, move host_hello: std.bytes.Bytes, keys: sidetab.pairing.HandshakeKeys, move host_confirm: std.bytes.Bytes)
+pub fn ClientLink.reject_handshake(c: ClientLink, move host_hello: std.bytes.Bytes)
+pub fn ClientLink.close(c: ClientLink, reason: Option<str>)    // BYE first when there is a reason
+pub fn ClientLink.attach(c: ClientLink, move session: Sender<SessionMail>)  // acks and send reports go there
+pub fn ClientLink.detach(c: ClientLink)
+pub fn ClientLink.share(c: ClientLink) -> ClientLink
+pub fn ClientLink.release(move c: ClientLink)
+```
+
+`server.blood` (owner: server): `run_server(config, move to: Sender<EngineMail>, stop)` runs in a fork.
+
+`mail.blood` (owner: server) holds what travels between the loops:
+
+```blood
+pub enum EngineMail {
+    Command { command: sidetab.control.Command }
+    ControlClosed
+    ServerReady { port: u16 }
+    ServerFailed { message: str }
+    ClientOpened { link: ClientLink }
+    ClientHello { client: u64, payload: Vec<u8> }
+    ClientMessage { client: u64, kind: u8, payload: Vec<u8> }
+    ClientClosed { client: u64, reason: str }
+    Session { session: u64, note: SessionNote }
+    TelemetryCommand { text: str }
+    TelemetryActive { active: bool }
+}
+pub enum SessionNote {                                          // session -> engine
+    Event { event: sidetab.control.Event }
+    ScaleChanged { scale: f64 }
+    StreamChanged { mode: sidetab.hello.StreamMode, fps: i64 }
+    InputTarget { display: InputTarget }                        // where touches go; empty: nowhere
+    Ended { reason: str }
+    Stopped                                                      // the display is gone, the thread ends
+}
+pub enum SessionMail {                                          // engine, client and workers -> session
+    Message { kind: u8, payload: Vec<u8> }
+    Ack { pts_us: u64, stats: Option<sidetab.wire.AckStats> }
+    Presented { payload: Vec<u8>, received_us: u64 }
+    SendDone { token: u64, bytes: i64, start_us: i64, done_us: i64, waited: bool }
+    Reconfigure { settings: sidetab.settings.Settings, rebuild: bool }
+    HostName { name: str }
+    Telemetry { active: bool }
+    TelemetryCommand { text: str }
+    StillsReady { generation: u64 }                              // the results wait in the stills worker
+    Stop { reason: Option<str>, bye: bool, close: bool, deactivated: Option<str> }
+}
+```
+
+`engine.blood` (owner: engine loop) keeps clients, pairing and the one session. It also injects
+pointer, scroll and click input itself: it is never busy with frames, so touches do not wait.
+`session.blood` and `session_*.blood` (owner: session): `run_session(config, link, mail, move to_engine)`.

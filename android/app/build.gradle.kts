@@ -45,6 +45,8 @@ android {
     buildTypes {
         debug {
             isMinifyEnabled = false
+            // Debug test APKs must update-install over the release app with the same signing key.
+            signingConfigs.findByName("release")?.let { signingConfig = it }
         }
         release {
             isMinifyEnabled = true

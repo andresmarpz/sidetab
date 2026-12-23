@@ -1,0 +1,785 @@
+/// Lossless region-update corpus benchmark.
+///
+/// `encode <corpus> <out>`: builds frame sequences from the rendered UI corpus, finds the exact
+/// dirty 16x16 blocks between consecutive frames (optionally after a vertical scroll match),
+/// packs the dirty rectangles as RGB24, encodes them with the production codecs in
+/// `sidetab.region_codec`, prints wire sizes and timings, and writes every REGION message to
+/// `<out>` for the decode run.
+///
+/// `decode <out>`: decodes every message written by `encode` with `sidetab.region_decode` into a
+/// 2400x1600 RGBA canvas (the CPU side of a glTexSubImage2D upload) and prints p50/p95 times.
+namespace region_codec
+
+pub const W: u64 = 2400
+pub const H: u64 = 1600
+pub const B: u64 = 16
+const CHANNELS: u64 = 4
+
+@derive(Copy, Eq, Show)
+enum Error {
+    Io
+    BadPng
+    Inflate
+    Decode
+}
+
+@derive(Copy)
+struct Rect {
+    x: u64
+    y: u64
+    w: u64
+    h: u64
+}
+
+fn fs_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Io,
+    }
+}
+
+fn fs_read_text(path: str) -> str needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Io,
+        std.Malformed { .. } => fail Error.Io,
+    }
+}
+
+fn fs_write(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Io,
+    }
+}
+
+fn fs_make_dir_all(path: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Io,
+    }
+}
+
+fn fs_list(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.list(path)?
+    } catch {
+        std.sys.IoError { .. } => fail Error.Io,
+    }
+}
+
+fn out_line(s: str) needs { std.sys.Stdio } {
+    let text: str = "${s}\n"
+    let bytes: [u8] = text
+    let _ = try {
+        std.sys.Stdio.write_out(bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn err_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+fn fmt_f64(x: f64, decimals: u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(x, decimals)
+}
+
+fn fmt_u64(x: u64) -> str {
+    let out: str = ""
+    std.text.push_u64(mut out, x)
+    out
+}
+
+fn pad3(x: u64) -> str {
+    let out: str = ""
+    std.text.push_u64_pad_start(mut out, x, 3u64, std.text.Char(48u32))
+    out
+}
+
+fn pct(values: Vec<f64>, p: f64) -> f64 {
+    if values.len() == 0 { return 0.0 }
+    let sorted = values.clone()
+    sorted.sort_by(|a: f64, b: f64| -> std.Ordering {
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    })
+    let idx: u64 = ((sorted.len() - 1).to_f64() * p).round().to_u64()
+    sorted[idx]
+}
+
+@overflow(wrap)
+priv fn png_add(a: u8, b: u8) -> u8 { a + b }
+
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let ai: i64 = a.to_i64()
+    let bi: i64 = b.to_i64()
+    let ci: i64 = c.to_i64()
+    let p: i64 = ai + bi - ci
+    let pa: i64 = if p >= ai { p - ai } else { ai - p }
+    let pb: i64 = if p >= bi { p - bi } else { bi - p }
+    let pc: i64 = if p >= ci { p - ci } else { ci - p }
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+/// Unfilters 8-bit RGB/RGBA rows in place. `bpp` is 3 or 4.
+fn png_unfilter(mut raw: [u8], w: u64, h: u64, bpp: u64) fails { Error } {
+    let stride: u64 = w * bpp
+    let row_size: u64 = stride + 1
+    if raw.len() < row_size * h { fail Error.BadPng }
+    let y: u64 = 0
+    while y < h {
+        let row: u64 = y * row_size
+        let filter: u8 = raw[row]
+        let at: u64 = row + 1
+        let prev: u64 = if y > 0 { row - row_size + 1 } else { 0 }
+        if filter > 4 { fail Error.BadPng }
+        let x: u64 = 0
+        while x < stride {
+            let left: u8 = if x >= bpp { raw[at + x - bpp] } else { 0 }
+            let up: u8 = if y > 0 { raw[prev + x] } else { 0 }
+            let up_left: u8 = if y > 0 && x >= bpp { raw[prev + x - bpp] } else { 0 }
+            let cur: u8 = raw[at + x]
+            let fixed: u8 = match filter {
+                0 => cur
+                1 => png_add(cur, left)
+                2 => png_add(cur, up)
+                3 => png_add(cur, ((left.to_u64() + up.to_u64()) / 2u64).to_u8())
+                _ => png_add(cur, paeth(left, up, up_left))
+            }
+            raw[at + x] = fixed
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Decodes an 8-bit non-interlaced RGB or RGBA PNG into RGBA rows.
+fn load_png(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let data: Vec<u8> = fs_read(path)?
+    if data.len() < 33 { fail Error.BadPng }
+    if !std.bytes.eq(data[0..8], [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]) {
+        fail Error.BadPng
+    }
+    let w: u64 = 0
+    let h: u64 = 0
+    let bit_depth: u8 = 0
+    let color: u8 = 0
+    let interlace: u8 = 0
+    let saw_ihdr: bool = false
+    let idat: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    let pos: u64 = 8
+    while pos + 12 <= data.len() {
+        let len: u64 = std.bytes.load_u32_be(data, pos).to_u64()
+        if len > data.len() - pos - 12 { fail Error.BadPng }
+        let kind: [u8] = data[pos + 4..pos + 8]
+        let payload: u64 = pos + 8
+        if kind[0] == 73u8 && kind[1] == 72u8 && kind[2] == 68u8 && kind[3] == 82u8 {
+            if len < 13 || saw_ihdr { fail Error.BadPng }
+            w = std.bytes.load_u32_be(data, payload).to_u64()
+            h = std.bytes.load_u32_be(data, payload + 4).to_u64()
+            bit_depth = data[payload + 8]
+            color = data[payload + 9]
+            interlace = data[payload + 12]
+            saw_ihdr = true
+        } else if kind[0] == 73u8 && kind[1] == 68u8 && kind[2] == 65u8 && kind[3] == 84u8 {
+            idat.push_bytes(data[payload..payload + len])
+        } else if kind[0] == 73u8 && kind[1] == 69u8 && kind[2] == 78u8 && kind[3] == 68u8 {
+            break
+        }
+        pos += 12 + len
+    }
+    if !saw_ihdr || w == 0 || h == 0 || bit_depth != 8 || interlace != 0 { fail Error.BadPng }
+    let bpp: u64 = if color == 2u8 { 3 } else if color == 6u8 { 4 } else { fail Error.BadPng }
+    let expected: u64 = (w * bpp + 1) * h
+    let raw: Vec<u8> = try {
+        std.compress.deflate.inflate_zlib(
+            idat.view_of(),
+            std.compress.deflate.Options {
+                max_out: expected + 1024u64
+                size_hint: expected
+            }
+        )?
+    } catch {
+        std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated
+        | std.compress.deflate.Error.OutputTooLarge | std.compress.deflate.Error.ChecksumMismatch
+        | std.compress.deflate.Error.BlockLimit | std.compress.deflate.Error.UnsupportedDictionary => fail Error.Inflate,
+    }
+    png_unfilter(mut raw.view_of_mut(), w, h, bpp)?
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * CHANNELS)
+    let stride: u64 = w * bpp
+    let row_size: u64 = stride + 1
+    let y: u64 = 0
+    while y < h {
+        let at: u64 = y * row_size + 1
+        if bpp == 4 {
+            out.push_bytes(raw[at..at + stride])
+        } else {
+            let x: u64 = 0
+            while x < w {
+                let p: u64 = at + x * 3
+                out.push_byte(raw[p])
+                out.push_byte(raw[p + 1])
+                out.push_byte(raw[p + 2])
+                out.push_byte(255u8)
+                x += 1
+            }
+        }
+        y += 1
+    }
+    out
+}
+
+/// Exact dirty 16x16 blocks, merged into rects: runs per block row, then equal runs stacked.
+fn dirty_rects(a: [u8], b: [u8]) -> Vec<Rect> {
+    let bw: u64 = W / B
+    let bh: u64 = H / B
+    let dirty: Vec<bool> = Vec.filled(bw * bh, false)
+    let by: u64 = 0
+    while by < bh {
+        let y: u64 = by * B
+        while y < by * B + B {
+            let row: u64 = y * W * CHANNELS
+            let bx: u64 = 0
+            while bx < bw {
+                if !dirty[by * bw + bx] {
+                    let s: u64 = row + bx * B * CHANNELS
+                    if !std.bytes.eq(a[s..s + B * CHANNELS], b[s..s + B * CHANNELS]) {
+                        dirty[by * bw + bx] = true
+                    }
+                }
+                bx += 1
+            }
+            y += 1
+        }
+        by += 1
+    }
+    let out: Vec<Rect> = Vec.new<Rect>()
+    let open: Vec<u64> = Vec.new<u64>()
+    let by2: u64 = 0
+    while by2 < bh {
+        let next_open: Vec<u64> = Vec.new<u64>()
+        let bx: u64 = 0
+        while bx < bw {
+            if !dirty[by2 * bw + bx] {
+                bx += 1
+                continue
+            }
+            let start: u64 = bx
+            while bx < bw && dirty[by2 * bw + bx] {
+                bx += 1
+            }
+            let x: u64 = start * B
+            let w: u64 = (bx - start) * B
+            let found: i64 = -1i64
+            for i in 0..open.len() {
+                let idx: u64 = open[i]
+                if out[idx].x == x && out[idx].w == w && found < 0 {
+                    found = idx.to_i64()
+                }
+            }
+            if found >= 0 {
+                let idx: u64 = found.to_u64()
+                out[idx].h += B
+                next_open.push(idx)
+            } else {
+                out.push(Rect { x, y: by2 * B, w, h: B })
+                next_open.push(out.len() - 1)
+            }
+        }
+        open.clear()
+        for idx in next_open {
+            open.push(idx)
+        }
+        by2 += 1
+    }
+    out
+}
+
+fn bbox(rects: [Rect]) -> Option<Rect> {
+    if rects.len() == 0 { return .None }
+    let x0: u64 = rects[0].x
+    let y0: u64 = rects[0].y
+    let x1: u64 = x0 + rects[0].w
+    let y1: u64 = y0 + rects[0].h
+    for r in rects {
+        if r.x < x0 { x0 = r.x }
+        if r.y < y0 { y0 = r.y }
+        if r.x + r.w > x1 { x1 = r.x + r.w }
+        if r.y + r.h > y1 { y1 = r.y + r.h }
+    }
+    .Some(Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+}
+
+/// FNV-1a over one row slice.
+@overflow(wrap)
+fn row_hash(f: [u8], y: u64, x: u64, w: u64) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let at: u64 = (y * W + x) * CHANNELS
+    let end: u64 = at + w * CHANNELS
+    let i: u64 = at
+    while i < end {
+        h = h ^ f[i].to_u64()
+        h = h * 0x100000001b3u64
+        i += 1
+    }
+    h
+}
+
+/// Finds the vertical shift dy (cur row y == prev row y+dy) inside the dirty bbox that explains
+/// the most rows. Returns the predicted frame (prev with the bbox rows shifted) and dy.
+fn scroll_predict(prev: Vec<u8>, cur: [u8], bb: Rect) -> Option<(Vec<u8>, i64)> {
+    let hp: Vec<u64> = Vec.with_capacity<u64>(H)
+    let y: u64 = 0
+    while y < H {
+        hp.push(row_hash(prev.view_of(), y, bb.x, bb.w))
+        y += 1
+    }
+    let hc: Vec<u64> = Vec.with_capacity<u64>(bb.h)
+    let cy: u64 = bb.y
+    while cy < bb.y + bb.h {
+        hc.push(row_hash(cur, cy, bb.x, bb.w))
+        cy += 1
+    }
+    let best_n: u64 = 0
+    let best_dy: i64 = 0
+    let dy: i64 = -400i64
+    while dy <= 400i64 {
+        if dy != 0 {
+            let n: u64 = 0
+            let i: u64 = 0
+            while i < hc.len() {
+                let py: i64 = (bb.y + i).to_i64() + dy
+                if py >= bb.y.to_i64() && py < (bb.y + bb.h).to_i64() {
+                    if hp[py.to_u64()] == hc[i] && hp[bb.y + i] != hc[i] { n += 1 }
+                }
+                i += 1
+            }
+            if n > best_n {
+                best_n = n
+                best_dy = dy
+            }
+        }
+        dy += 1
+    }
+    if best_n < bb.h / 4u64 { return .None }
+    let pred: Vec<u8> = prev.clone()
+    let pred_slice: [u8] = pred.view_of_mut()
+    let prev_slice: [u8] = prev.view_of()
+    let y2: u64 = bb.y
+    while y2 < bb.y + bb.h {
+        let py: i64 = y2.to_i64() + best_dy
+        if py >= bb.y.to_i64() && py < (bb.y + bb.h).to_i64() {
+            let d: u64 = (y2 * W + bb.x) * CHANNELS
+            let s: u64 = (py.to_u64() * W + bb.x) * CHANNELS
+            let n: u64 = bb.w * CHANNELS
+            let i: u64 = 0
+            while i < n {
+                pred_slice[d + i] = prev_slice[s + i]
+                i += 1
+            }
+        }
+        y2 += 1
+    }
+    .Some((pred, best_dy))
+}
+
+fn pack_rgb(f: [u8], rects: [Rect]) -> Vec<u8> {
+    let total: u64 = 0
+    for r in rects { total += r.w * r.h * 3u64 }
+    let out: Vec<u8> = Vec.with_capacity<u8>(total)
+    for r in rects {
+        let y: u64 = r.y
+        while y < r.y + r.h {
+            let x: u64 = r.x
+            while x < r.x + r.w {
+                let p: u64 = (y * W + x) * CHANNELS
+                out.push_byte(f[p])
+                out.push_byte(f[p + 1])
+                out.push_byte(f[p + 2])
+                x += 1
+            }
+            y += 1
+        }
+    }
+    out
+}
+
+fn core_rects(rects: [Rect]) -> Vec<sidetab.region_codec.Rect> {
+    let out: Vec<sidetab.region_codec.Rect> = Vec.with_capacity<sidetab.region_codec.Rect>(rects.len())
+    for r in rects {
+        out.push(sidetab.region_codec.Rect {
+            x: r.x.to_u32()
+            y: r.y.to_u32()
+            w: r.w.to_u32()
+            h: r.h.to_u32()
+        })
+    }
+    out
+}
+
+/// Best of `reps` encode timings, returning the message and the best time in ms.
+fn encode_codec(
+    rgb: [u8], rects: [sidetab.region_codec.Rect], codec: sidetab.region_codec.Codec,
+    mut scratch: sidetab.region_codec.EncodeScratch, reps: u64
+) -> (Vec<u8>, f64) fails { Error } {
+    let out: Vec<u8> = Vec.new<u8>()
+    let best: f64 = -1.0
+    let i: u64 = 0
+    while i < reps {
+        let t0: u64 = std.perf.now_ns()
+        let n: u64 = sidetab.region_codec.encode(
+            0u64, 0u8, codec, [], rects, rgb, sidetab.region_codec.HOST_CHUNK_RAW, mut scratch, mut out
+        ) ?? 0
+        let elapsed: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        if n == 0 { fail Error.Decode }
+        if best < 0.0 || elapsed < best { best = elapsed }
+        i += 1
+    }
+    (out, best)
+}
+
+/// One scrollable sequence row. Returns the p50/p95 sizes and timings.
+struct RowResult {
+    dirty: Vec<f64>
+    raw: Vec<f64>
+    lz4: Vec<f64>
+    zstd: Vec<f64>
+    enc_lz4: Vec<f64>
+    enc_zstd: Vec<f64>
+    detect: Vec<f64>
+}
+
+fn load_dir_frames(dir: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { Error } {
+    let entries = fs_list(dir)?
+    let frames: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    for entry in entries {
+        let name: str = entry.name
+        if !name.ends_with(".png") { continue }
+        frames.push(load_png(std.path.join(dir, name))?)
+    }
+    frames
+}
+
+fn process_sequence(
+    name: str, dir_name: str, frames: Vec<Vec<u8>>, use_scroll: bool, out_dir: Option<str>,
+    move manifest: str
+) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let scratch_lz4: sidetab.region_codec.EncodeScratch = sidetab.region_codec.EncodeScratch.new()
+    let scratch_zstd: sidetab.region_codec.EncodeScratch = sidetab.region_codec.EncodeScratch.new()
+    let res: RowResult = RowResult {
+        dirty: Vec.new<f64>(), raw: Vec.new<f64>(), lz4: Vec.new<f64>(),
+        zstd: Vec.new<f64>(), enc_lz4: Vec.new<f64>(), enc_zstd: Vec.new<f64>(),
+        detect: Vec.new<f64>(),
+    }
+    let seq_dir: str = match out_dir {
+        .Some(base) => std.path.join(base, dir_name),
+        .None => "",
+    }
+    match out_dir {
+        .Some(_) => fs_make_dir_all(seq_dir)?,
+        .None => (),
+    }
+    let i: u64 = 1
+    while i < frames.len() {
+        let prev: [u8] = frames[i - 1].view_of()
+        let cur: [u8] = frames[i].view_of()
+        let t0: u64 = std.perf.now_ns()
+        let rects: Vec<Rect> = dirty_rects(prev, cur)
+        let dy: i64 = 0
+        if use_scroll && rects.len() > 0 {
+            let bb = bbox(rects.view_of()) ?? Rect { x: 0, y: 0, w: 0, h: 0 }
+            match scroll_predict(frames[i - 1].clone(), cur, bb) {
+                .Some((pred, d)) => {
+                    let shifted: Vec<Rect> = dirty_rects(pred.view_of(), cur)
+                    rects.clear()
+                    for r in shifted { rects.push(r) }
+                    dy = d
+                },
+                .None => (),
+            }
+        }
+        res.detect.push((std.perf.now_ns() - t0).to_f64() / 1_000_000.0)
+        let px: u64 = 0
+        for r in rects { px += r.w * r.h }
+        res.dirty.push(px.to_f64() / 1_000_000.0)
+        let rgb: Vec<u8> = pack_rgb(cur, rects.view_of())
+        let raw_len: u64 = rgb.len()
+        res.raw.push(raw_len.to_f64() / 1024.0)
+        let cr: Vec<sidetab.region_codec.Rect> = core_rects(rects.view_of())
+        let lz4_res: (Vec<u8>, f64) = encode_codec(
+            rgb.view_of(), cr.view_of(), sidetab.region_codec.Codec.Lz4, mut scratch_lz4, 3u64
+        )?
+        let zstd_res: (Vec<u8>, f64) = encode_codec(
+            rgb.view_of(), cr.view_of(), sidetab.region_codec.Codec.Zstd, mut scratch_zstd, 3u64
+        )?
+        let lz4_msg: Vec<u8> = lz4_res.0
+        let zstd_msg: Vec<u8> = zstd_res.0
+        res.lz4.push(lz4_msg.len().to_f64() / 1024.0)
+        res.zstd.push(zstd_msg.len().to_f64() / 1024.0)
+        res.enc_lz4.push(lz4_res.1)
+        res.enc_zstd.push(zstd_res.1)
+        match out_dir {
+            .Some(_) => {
+                let frame_name: str = pad3(i)
+                fs_write(std.path.join(seq_dir, "${frame_name}.lz4"), lz4_msg)?
+                fs_write(std.path.join(seq_dir, "${frame_name}.zst"), zstd_msg)?
+                let rects_text: str = ""
+                for ri in 0..rects.len() {
+                    if ri > 0 { std.text.push(mut rects_text, ";") }
+                    let r = rects[ri]
+                    std.text.push(mut rects_text, "${r.x},${r.y},${r.w},${r.h}")
+                }
+                let line: str = "${dir_name} ${frame_name} ${raw_len} ${dy} ${rects_text}\n"
+                std.text.push(mut manifest, line)
+            },
+            .None => (),
+        }
+        i += 1
+    }
+    out_line(row_line(name, frames.len() - 1, use_scroll, res))
+    manifest
+}
+
+fn span(values: Vec<f64>) -> str {
+    "${fmt_f64(pct(values, 0.5), 1u64)} / ${fmt_f64(pct(values, 0.95), 1u64)}"
+}
+
+fn ms_span(values: Vec<f64>) -> str {
+    "${fmt_f64(pct(values, 0.5), 2u64)}/${fmt_f64(pct(values, 0.95), 2u64)}"
+}
+
+fn row_line(name: str, frames: u64, use_scroll: bool, res: RowResult) -> str {
+    let dirty_vals: Vec<f64> = res.dirty
+    let a: f64 = pct(dirty_vals, 0.5)
+    let b: f64 = pct(dirty_vals, 0.95)
+    "| ${name} | ${frames} | ${if use_scroll { "yes" } else { "no" }} | ${fmt_f64(a, 3u64)} / ${fmt_f64(b, 3u64)} | ${span(res.raw)} | ${span(res.lz4)} | ${span(res.zstd)} | ${ms_span(res.enc_lz4)}, ${ms_span(res.enc_zstd)} | ${fmt_f64(pct(res.detect, 0.5), 2u64)} |"
+}
+
+fn encode(corpus: str, out: str) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    fs_make_dir_all(out)?
+    let manifest: str = ""
+    out_line("| sequence | frames | scroll | dirty Mpx p50/p95 | raw KB p50/p95 | lz4 KB p50/p95 | zstd KB p50/p95 | enc ms p50/p95 (lz4, zstd) | detect ms p50 |")
+    out_line("|---|---|---|---|---|---|---|---|---|")
+    for spec in [("typing", false), ("hover", false), ("drag", false), ("codescroll", true)] {
+        let frames: Vec<Vec<u8>> = load_dir_frames(std.path.join(corpus, spec.0))?
+        let modes: [bool; 2] = if spec.1 { [false, true] } else { [false, false] }
+        let mode_count: u64 = if spec.1 { 2u64 } else { 1u64 }
+        let m: u64 = 0
+        while m < mode_count {
+            let use_scroll: bool = modes[m]
+            let dir_name: str = if use_scroll { "${spec.0}-scroll" } else { spec.0 }
+            manifest = process_sequence(spec.0, dir_name, frames, use_scroll, .Some(out.clone()), move manifest)?
+            m += 1
+        }
+    }
+    let tall: Vec<u8> = load_png(std.path.join(corpus, "article-tall.png"))?
+    let tall_w: u64 = W
+    let tall_h: u64 = tall.len() / (W * CHANNELS)
+    if tall_w != W || tall_h < H { fail Error.BadPng }
+    let header: Vec<u8> = Vec.with_capacity<u8>(W * 104 * CHANNELS)
+    header.push_bytes(tall[0..W * 104 * CHANNELS])
+    for speed in [8u64, 40u64] {
+        let frames: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+        let k: u64 = 0
+        while k < 25 {
+            let off: u64 = 104 + k * speed
+            let need: u64 = (off + H - 104) * W * CHANNELS
+            if need > tall.len() { fail Error.BadPng }
+            let f: Vec<u8> = Vec.with_capacity<u8>(W * H * CHANNELS)
+            f.push_bytes(header.view_of())
+            f.push_bytes(tall[off * W * CHANNELS..need])
+            frames.push(f)
+            k += 1
+        }
+        let seq_name: str = "pagescroll${speed}"
+        manifest = process_sequence(seq_name, seq_name, frames, false, .Some(out.clone()), move manifest)?
+        manifest = process_sequence(seq_name, "${seq_name}-scroll", frames, true, .Some(out.clone()), move manifest)?
+    }
+    fs_write(std.path.join(out, "manifest.txt"), std.bytes.of_str(manifest))?
+}
+
+fn parse_rects(text: str) -> Vec<Rect> {
+    let out: Vec<Rect> = Vec.new<Rect>()
+    if text.len() == 0 { return out }
+    for part in text.split(";") {
+        let nums: Vec<str> = part.split(",")
+        if nums.len() != 4 { continue }
+        let x: u64 = std.num.parse_u64(nums[0]) ?? 0
+        let y: u64 = std.num.parse_u64(nums[1]) ?? 0
+        let w: u64 = std.num.parse_u64(nums[2]) ?? 0
+        let h: u64 = std.num.parse_u64(nums[3]) ?? 0
+        out.push(Rect { x, y, w, h })
+    }
+    out
+}
+
+/// Reads the codec, chunk table and compressed-data offset from a REGION message written by
+/// `encode`. The 16 px study rects are finer than the 64 px wire grid, so the wire parser is not
+/// used here; decompression still goes through `sidetab.region_decode.decompress_chunks`.
+fn message_chunks(message: [u8]) -> (sidetab.region_codec.Codec, Vec<sidetab.region_codec.Chunk>, u64) fails { Error } {
+    if message.len() < 12 { fail Error.Decode }
+    let flags: u8 = message[8]
+    let codec: sidetab.region_codec.Codec = match sidetab.region_codec.Codec.from_id(message[9]) {
+        .Some(c) => c,
+        .None => fail Error.Decode,
+    }
+    let offset: u64 = 10
+    if flags & sidetab.region_codec.FLAG_COPIES != 0 {
+        if offset + 2 > message.len() { fail Error.Decode }
+        let copies: u64 = std.bytes.load_u16_be(message, offset).to_u64()
+        offset += 2
+        if copies > sidetab.region_codec.MAX_COPIES || copies * 12 > message.len() - offset { fail Error.Decode }
+        offset += copies * 12
+    }
+    if offset + 2 > message.len() { fail Error.Decode }
+    let rect_count: u64 = std.bytes.load_u16_be(message, offset).to_u64()
+    offset += 2
+    if rect_count > sidetab.region_codec.MAX_RECTS || rect_count * 8 > message.len() - offset { fail Error.Decode }
+    offset += rect_count * 8
+    if offset + 2 > message.len() { fail Error.Decode }
+    let chunk_count: u64 = std.bytes.load_u16_be(message, offset).to_u64()
+    offset += 2
+    if chunk_count > sidetab.region_codec.MAX_CHUNKS || chunk_count * 8 > message.len() - offset { fail Error.Decode }
+    let chunks: Vec<sidetab.region_codec.Chunk> = Vec.with_capacity<sidetab.region_codec.Chunk>(chunk_count)
+    let i: u64 = 0
+    while i < chunk_count {
+        let raw_len: u64 = std.bytes.load_u32_be(message, offset).to_u64()
+        let comp_len: u64 = std.bytes.load_u32_be(message, offset + 4).to_u64()
+        if raw_len == 0 || raw_len > sidetab.region_codec.MAX_CHUNK_RAW { fail Error.Decode }
+        chunks.push(sidetab.region_codec.Chunk { raw_len: raw_len.to_u32(), comp_len: comp_len.to_u32() })
+        offset += 8
+        i += 1
+    }
+    (codec, chunks, offset)
+}
+
+fn blit_rgb(mut canvas: [u8], rgb: [u8], rects: [Rect]) fails { Error } {
+    let off: u64 = 0
+    for r in rects {
+        let y: u64 = r.y
+        while y < r.y + r.h {
+            let d: u64 = (y * W + r.x) * CHANNELS
+            let x: u64 = 0
+            while x < r.w {
+                let s: u64 = off + x * 3u64
+                let dp: u64 = d + x * 4u64
+                if s + 3u64 > rgb.len() || dp + 4u64 > canvas.len() { fail Error.Decode }
+                canvas[dp] = rgb[s]
+                canvas[dp + 1] = rgb[s + 1]
+                canvas[dp + 2] = rgb[s + 2]
+                canvas[dp + 3] = 255u8
+                x += 1
+            }
+            off += r.w * 3u64
+            y += 1
+        }
+    }
+}
+
+fn decode_frame(
+    message: Vec<u8>, rects: [Rect], mut canvas: Vec<u8>,
+    mut scratch: sidetab.region_decode.DecodeScratch
+) -> f64 fails { Error } {
+    let (codec, chunks, data_offset) = message_chunks(message.view_of())?
+    if chunks.len() == 0 { return 0.0 }
+    if data_offset > message.len() { fail Error.Decode }
+    let comp: [u8] = message.view_of()[data_offset..message.len()]
+    let rgb: Vec<u8> = Vec.new<u8>()
+    let best: f64 = -1.0
+    let i: u64 = 0
+    while i < 5 {
+        let t0: u64 = std.perf.now_ns()
+        let ok: bool = try {
+            sidetab.region_decode.decompress_chunks(
+                codec, comp, chunks.view_of(), mut rgb, mut scratch
+            )?
+            blit_rgb(mut canvas.view_of_mut(), rgb.view_of(), rects)?
+            true
+        } catch {
+            sidetab.region_codec.Error.BadCodec
+            | sidetab.region_codec.Error.BadChunk(_)
+            | sidetab.region_codec.Error.Length(_)
+            | sidetab.region_codec.Error.TooLarge
+            | sidetab.region_codec.Error.Truncated
+            | sidetab.region_codec.Error.BadCopy
+            | sidetab.region_codec.Error.BadInput
+            | sidetab.region_codec.Error.CompressFailed
+            | Error.Io | Error.BadPng | Error.Inflate | Error.Decode => false,
+        }
+        if !ok { fail Error.Decode }
+        let elapsed: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        if best < 0.0 || elapsed < best { best = elapsed }
+        i += 1
+    }
+    best
+}
+
+fn decode(out: str) needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    let manifest: str = fs_read_text(std.path.join(out, "manifest.txt"))?
+    let canvas: Vec<u8> = Vec.filled(W * H * CHANNELS, 0u8)
+    let scratch: sidetab.region_decode.DecodeScratch = sidetab.region_decode.DecodeScratch.new()
+    out_line("| payload set | frames | lz4 decode+apply ms p50/p95 | zstd decode+apply ms p50/p95 |")
+    out_line("|---|---|---|---|")
+    let seq_name: str = ""
+    let seq_lz4: Vec<f64> = Vec.new<f64>()
+    let seq_zstd: Vec<f64> = Vec.new<f64>()
+    let seq_count: u64 = 0
+    for raw_line in manifest.lines() {
+        let line: str = raw_line
+        let parts: Vec<str> = line.split(" ")
+        if parts.len() < 3 { continue }
+        let name: str = parts[0].clone()
+        if seq_count > 0 && name != seq_name {
+            out_line(decode_row(seq_name, seq_count, seq_lz4, seq_zstd))
+            seq_lz4.clear()
+            seq_zstd.clear()
+            seq_count = 0
+        }
+        seq_name = name.clone()
+        let frame: str = parts[1].clone()
+        let rects: Vec<Rect> = if parts.len() >= 5 { parse_rects(parts[4]) } else { Vec.new<Rect>() }
+        let dir: str = std.path.join(out, name)
+        let lz4: Vec<u8> = fs_read(std.path.join(dir, "${frame}.lz4"))?
+        let zst: Vec<u8> = fs_read(std.path.join(dir, "${frame}.zst"))?
+        seq_lz4.push(decode_frame(lz4, rects.view_of(), mut canvas, mut scratch)?)
+        seq_zstd.push(decode_frame(zst, rects.view_of(), mut canvas, mut scratch)?)
+        seq_count += 1
+    }
+    if seq_count > 0 {
+        out_line(decode_row(seq_name, seq_count, seq_lz4, seq_zstd))
+    }
+}
+
+fn decode_row(name: str, frames: u64, lz4: Vec<f64>, zstd: Vec<f64>) -> str {
+    "| ${name} | ${frames} | ${ms_span(lz4)} | ${ms_span(zstd)} |"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        let failed: bool = try {
+            if args.len() == 3 && args[0] == "encode" {
+                encode(args[1], args[2])?
+                false
+            } else if args.len() == 2 && args[0] == "decode" {
+                decode(args[1])?
+                false
+            } else {
+                err_line("usage: region_codec encode <corpus> <out> | decode <out>")
+                true
+            }
+        } catch {
+            Error.Io => { err_line("region_codec failed: I/O"); true },
+            Error.BadPng => { err_line("region_codec failed: bad PNG"); true },
+            Error.Inflate => { err_line("region_codec failed: PNG inflate"); true },
+            Error.Decode => { err_line("region_codec failed: decode"); true },
+        }
+        if failed { 1u8 } else { 0u8 }
+    }
+}

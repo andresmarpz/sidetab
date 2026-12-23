@@ -1,0 +1,159 @@
+name: Gate proof
+
+on:
+  push:
+    paths: [.github/workflows/proof.yml]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build current and slowed engines
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          ./scripts/install-blood.sh
+          ~/.blood/bin/blood pkg fetch
+          ./scripts/install-xwin.sh
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19 llvm-19
+      - name: Build all engines from one worktree
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
+          source scripts/windows-sdk.sh
+          mkdir -p dist
+          build() {
+            (cd engine && blood build engine.main --release --opt s --lto full --symbols --target x86_64-pc-windows-msvc -o "../dist/$1.exe")
+            git checkout -- engine/fake_source.blood engine/server.blood
+          }
+          build current
+          for v in frames:1000 frames:2000 connect:3 connect:26; do
+            python3 .github/workflows/proof_patch.py . "${v%:*}" "${v#*:}"
+            build "${v%:*}-${v#*:}"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proof-engines
+          path: dist/*.exe
+          if-no-files-found: error
+
+  build-legacy:
+    name: Build legacy engine
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git worktree add --detach legacy "$(python -c 'import json; print(json.load(open("tools/perf-baseline.json"))["legacy"])')"
+      - uses: dtolnay/rust-toolchain@stable
+      - run: CARGO_TARGET_DIR=legacy-target cargo build --release --manifest-path legacy/windows/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proof-legacy
+          path: legacy-target/release/sidetab-engine.exe
+          if-no-files-found: error
+
+  aa:
+    name: AA ${{ matrix.side }} ${{ matrix.scenario }} ${{ matrix.trial }}
+    needs: [build, build-legacy]
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [old-old, new-new]
+        scenario: [classic, hybrid, stills, tiled, regions]
+        trial: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        exclude:
+          - {side: old-old, scenario: regions}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: proof-engines, path: engines}
+      - uses: actions/download-artifact@v4
+        with: {name: proof-legacy, path: legacy}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: python -m pip install --upgrade pip cryptography pillow
+      - name: A/A gate
+        run: |
+          if [ "${{ matrix.side }}" = old-old ]; then
+            args=(--old legacy/sidetab-engine.exe --new legacy/sidetab-engine.exe --no-cursor)
+          else
+            args=(--old engines/current.exe --new engines/current.exe)
+          fi
+          if [ "${{ matrix.scenario }}" = regions ]; then export SIDETAB_REGIONS_WARP=1; fi
+          python tools/engine_compare.py "${args[@]}" --gate --baseline-name "${{ matrix.side }}" \
+            --seconds 2 --scenarios "${{ matrix.scenario }}" --out out/results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: aa-${{ matrix.side }}-${{ matrix.scenario }}-${{ matrix.trial }}
+          path: out/results.json
+
+  selftest:
+    name: Selftest ${{ matrix.trial }}
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - name: Build the self-test
+        run: |
+          mkdir -p build
+          cd engine/native/win
+          clang -O1 -Wall -Wextra -c ../queue.c -o queue.o
+          clang -O1 -Wall -Wextra -c ../net.c -o net.o
+          clang++ -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -g -gcodeview -O1 -Wall -Wextra *.cpp queue.o net.o -o ../../../build/selftest.exe \
+            -Wl,/IGNORE:4099 -ld3d11 -ldxgi -lmfplat -lmfuuid -lole32 -loleaut32 -luser32 -lgdi32 -ladvapi32 -lbcrypt -lncrypt -ldnsapi -liphlpapi -lws2_32 -lwinmm -lavrt -lshell32 -ldbghelp -lsynchronization
+      - run: python tools/engine_compare.py --selftest build/selftest.exe --selftest-only --out out/results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: selftest-${{ matrix.trial }}
+          path: out/results.json
+
+  slow:
+    name: Slow ${{ matrix.kind }} ${{ matrix.trial }}
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [frames-1000, frames-2000, connect-3, connect-26]
+        trial: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: proof-engines, path: engines}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: python -m pip install --upgrade pip cryptography pillow
+      - name: Gate must report slower (exit 1)
+        run: |
+          set +e
+          python tools/engine_compare.py --old engines/current.exe --new "engines/${{ matrix.kind }}.exe" \
+            --gate --baseline-name current --seconds 2 --scenarios classic --out out/results.json
+          code=$?
+          echo "gate exit=$code"
+          test "$code" = 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: slow-${{ matrix.kind }}-${{ matrix.trial }}
+          path: out/results.json

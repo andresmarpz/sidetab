@@ -9,6 +9,37 @@
 #include <string>
 #include <vector>
 
+// GPU cursor compositing: one quad and a pixel shader matching composite_cursor_bgra.
+class CursorGpu {
+public:
+    // Compiles the shaders once from System32's d3dcompiler_47.dll.
+    bool init_shaders(ID3D11Device *device, ID3D11DeviceContext *context, std::string &error);
+    // Creates the desktop shader view. Safe to call again after a mode change.
+    bool set_desktop(ID3D11Texture2D *desktop, std::string &error);
+    bool ready() const { return ready_; }
+
+    // Draws the cursor into `rtv` over `clip` (already clipped to the screen), reading the
+    // un-cursored pixels from the desktop texture.
+    bool draw(ID3D11RenderTargetView *rtv, const CursorShape &shape, int32_t x, int32_t y,
+              const StaleRect &clip, uint32_t screen_w, uint32_t screen_h, std::string &error);
+
+private:
+    bool upload_shape(const CursorShape &shape, std::string &error);
+
+    ComPtr<ID3D11Device> device_;
+    ComPtr<ID3D11DeviceContext> context_;
+    ComPtr<ID3D11VertexShader> vertex_shader_;
+    ComPtr<ID3D11PixelShader> pixel_shader_;
+    ComPtr<ID3D11Buffer> constants_;
+    ComPtr<ID3D11RasterizerState> rasterizer_;
+    ComPtr<ID3D11ShaderResourceView> desktop_srv_;
+    ComPtr<ID3D11Texture2D> shape_tex_;
+    ComPtr<ID3D11ShaderResourceView> shape_srv_;
+    CursorShape cached_shape_;
+    bool have_cached_shape_ = false;
+    bool ready_ = false;
+};
+
 struct ComposeSlot {
     ComPtr<ID3D11Texture2D> capture_tex;
     ComPtr<ID3D11RenderTargetView> rtv;
@@ -23,10 +54,10 @@ public:
     CaptureComposer();
     ~CaptureComposer();
 
-    // Stores the devices before the first frame.
+    // Stores the devices and compiles the cursor shader before the first frame.
     bool init(ID3D11Device *device, ID3D11DeviceContext *context, ID3D11Device *enc_device,
               ID3D11DeviceContext *enc_context, const std::shared_ptr<WinReleaseGate> &gate,
-              std::string &error);
+              bool use_cursor_shader, std::string &error);
     // Creates the desktop texture and clears the ring for a (possibly new) duplication mode.
     bool reset(uint32_t width, uint32_t height, std::string &error);
     void clear_slots();
@@ -47,6 +78,8 @@ public:
     CursorState &cursor() { return cursor_; }
     const CursorState &cursor() const { return cursor_; }
     bool has_desktop_frame() const { return has_desktop_frame_; }
+    bool cursor_shader_ready() const { return cursor_gpu_.ready(); }
+    void set_cursor_shader_enabled(bool enabled) { use_cursor_shader_ = enabled; }
 
     // Copies changed areas of `acquired` into desktop_bgra and marks them stale in every slot.
     // `unknown` or an unusable rect list does one full copy.
@@ -74,6 +107,7 @@ private:
     std::shared_ptr<WinReleaseGate> gate_;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
+    bool use_cursor_shader_ = true;
 
     ComPtr<ID3D11Texture2D> desktop_;
     ComposeSlot slots_[MAX_SLOTS];
@@ -84,6 +118,7 @@ private:
     uint32_t cursor_staging_width_ = 0;
     uint32_t cursor_staging_height_ = 0;
     CursorState cursor_;
+    CursorGpu cursor_gpu_;
     StaleRects desktop_plan_;
     std::vector<uint8_t> cursor_patch_;
     bool has_desktop_frame_ = false;

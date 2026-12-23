@@ -5,6 +5,7 @@
 #include "cursor.h"
 #include "stale_rects.h"
 
+#include <d3dcompiler.h>
 #include <dxgi1_2.h>
 #include <dxgi1_5.h>
 
@@ -118,6 +119,337 @@ static std::string make_error(const char *what, HRESULT hr) {
 
 }  // namespace
 
+typedef HRESULT(WINAPI *D3DCompileFn)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *,
+                                      LPCSTR, LPCSTR, UINT, UINT, ID3DBlob **, ID3DBlob **);
+
+static const char CURSOR_SHADER_SOURCE[] =
+    "cbuffer Params : register(b0) {\n"
+    "    float4 rect;\n"
+    "    float4 screen_cursor;\n"
+    "    uint4 info;\n"
+    "};\n"
+    "struct VSOut { float4 pos : SV_Position; };\n"
+    "VSOut VSMain(uint vid : SV_VertexID) {\n"
+    "    float2 corner = float2((float)(vid & 1u), (float)((vid >> 1) & 1u));\n"
+    "    float2 px = rect.xy + corner * rect.zw;\n"
+    "    VSOut o;\n"
+    "    o.pos = float4(px.x / screen_cursor.x * 2.0 - 1.0,\n"
+    "                   1.0 - px.y / screen_cursor.y * 2.0, 0.0, 1.0);\n"
+    "    return o;\n"
+    "}\n"
+    "Texture2D<float4> desktop_tex : register(t0);\n"
+    "Texture2D<uint4> shape_tex : register(t1);\n"
+    "uint to8(float v) { return (uint)(v * 255.0 + 0.5); }\n"
+    "float4 PSMain(VSOut input) : SV_Target {\n"
+    "    int2 p = int2((int)floor(input.pos.xy.x), (int)floor(input.pos.xy.y));\n"
+    "    int2 local = p - int2((int)screen_cursor.z, (int)screen_cursor.w);\n"
+    "    float4 d = desktop_tex.Load(int3(p.x, p.y, 0));\n"
+    "    uint4 s = shape_tex.Load(int3(local.x, local.y, 0));\n"
+    "    uint db = to8(d.b);\n"
+    "    uint dg = to8(d.g);\n"
+    "    uint dr = to8(d.r);\n"
+    "    uint da = to8(d.a);\n"
+    "    uint out_r = dr;\n"
+    "    uint out_g = dg;\n"
+    "    uint out_b = db;\n"
+    "    uint out_a = da;\n"
+    "    uint kind = info.x;\n"
+    "    if (kind == 0u) {\n"
+    "        if (s.z == 0u) return d;\n"
+    "        uint and_bit = s.x;\n"
+    "        uint xor_bit = s.y;\n"
+    "        if (and_bit == 0u && xor_bit == 0u) {\n"
+    "            out_r = 0u; out_g = 0u; out_b = 0u; out_a = 255u;\n"
+    "        } else if (and_bit == 0u && xor_bit != 0u) {\n"
+    "            out_r = 255u; out_g = 255u; out_b = 255u; out_a = 255u;\n"
+    "        } else if (and_bit != 0u && xor_bit == 0u) {\n"
+    "            return d;\n"
+    "        } else {\n"
+    "            out_r = 255u - dr; out_g = 255u - dg; out_b = 255u - db; out_a = 255u;\n"
+    "        }\n"
+    "    } else if (kind == 1u) {\n"
+    "        if ((s.w & 0x100u) == 0u) return d;\n"
+    "        uint sa = s.w & 0xFFu;\n"
+    "        if (sa == 0u) return d;\n"
+    "        if (sa == 255u) {\n"
+    "            out_r = s.x; out_g = s.y; out_b = s.z; out_a = 255u;\n"
+    "        } else {\n"
+    "            uint inv = 255u - sa;\n"
+    "            out_b = (s.z * sa + db * inv + 127u) / 255u;\n"
+    "            out_g = (s.y * sa + dg * inv + 127u) / 255u;\n"
+    "            out_r = (s.x * sa + dr * inv + 127u) / 255u;\n"
+    "            out_a = 255u;\n"
+    "        }\n"
+    "    } else {\n"
+    "        if ((s.w & 0x100u) == 0u) return d;\n"
+    "        uint mask = s.w & 0xFFu;\n"
+    "        if (mask == 0u) {\n"
+    "            out_r = s.x; out_g = s.y; out_b = s.z; out_a = 255u;\n"
+    "        } else {\n"
+    "            out_r = dr ^ s.x; out_g = dg ^ s.y; out_b = db ^ s.z; out_a = 255u;\n"
+    "        }\n"
+    "    }\n"
+    "    return float4((float)out_r, (float)out_g, (float)out_b, (float)out_a) / 255.0;\n"
+    "}\n";
+
+struct CursorConstants {
+    float rect[4];
+    float screen_cursor[4];
+    uint32_t info[4];
+};
+static_assert(sizeof(CursorConstants) == 48, "cursor constant buffer layout");
+
+static bool compile_cursor_shader(D3DCompileFn compile, const char *entry, const char *target,
+                                  ComPtr<ID3DBlob> &blob, std::string &error) {
+    ComPtr<ID3DBlob> errors;
+    HRESULT hr = compile(CURSOR_SHADER_SOURCE, sizeof(CURSOR_SHADER_SOURCE) - 1, "cursor", nullptr,
+                         nullptr, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+                         blob.GetAddressOf(), errors.GetAddressOf());
+    if (FAILED(hr) || !blob) {
+        error = make_error("D3DCompile failed", hr);
+        if (errors) {
+            const char *text = static_cast<const char *>(errors->GetBufferPointer());
+            size_t len = errors->GetBufferSize();
+            if (text && len) {
+                error += ": ";
+                error.append(text, len);
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+bool CursorGpu::init_shaders(ID3D11Device *device, ID3D11DeviceContext *context, std::string &error) {
+    device_ = device;
+    context_ = context;
+    ready_ = false;
+    if (!device_ || !context_) {
+        error = "cursor shader has no device";
+        return false;
+    }
+    HMODULE module = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module) {
+        error = make_error("LoadLibraryExW(d3dcompiler_47.dll) failed",
+                           HRESULT_FROM_WIN32(GetLastError()));
+        return false;
+    }
+    FARPROC symbol = GetProcAddress(module, "D3DCompile");
+    if (!symbol) {
+        FreeLibrary(module);
+        error = "D3DCompile symbol not found in d3dcompiler_47.dll";
+        return false;
+    }
+    D3DCompileFn compile = reinterpret_cast<D3DCompileFn>(symbol);
+    ComPtr<ID3DBlob> vs_blob;
+    ComPtr<ID3DBlob> ps_blob;
+    bool ok = compile_cursor_shader(compile, "VSMain", "vs_5_0", vs_blob, error) &&
+              compile_cursor_shader(compile, "PSMain", "ps_5_0", ps_blob, error);
+    FreeLibrary(module);
+    if (!ok) return false;
+    HRESULT hr = device_->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(),
+                                             nullptr, vertex_shader_.GetAddressOf());
+    if (FAILED(hr) || !vertex_shader_) {
+        error = make_error("CreateVertexShader(cursor) failed", hr);
+        return false;
+    }
+    hr = device_->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr,
+                                    pixel_shader_.GetAddressOf());
+    if (FAILED(hr) || !pixel_shader_) {
+        error = make_error("CreatePixelShader(cursor) failed", hr);
+        return false;
+    }
+    D3D11_BUFFER_DESC buffer_desc{};
+    buffer_desc.ByteWidth = sizeof(CursorConstants);
+    buffer_desc.Usage = D3D11_USAGE_DYNAMIC;
+    buffer_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    buffer_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    buffer_desc.MiscFlags = 0;
+    hr = device_->CreateBuffer(&buffer_desc, nullptr, constants_.GetAddressOf());
+    if (FAILED(hr) || !constants_) {
+        error = make_error("CreateBuffer(cursor constants) failed", hr);
+        return false;
+    }
+    D3D11_RASTERIZER_DESC raster_desc{};
+    raster_desc.FillMode = D3D11_FILL_SOLID;
+    raster_desc.CullMode = D3D11_CULL_NONE;
+    raster_desc.FrontCounterClockwise = FALSE;
+    raster_desc.DepthClipEnable = TRUE;
+    raster_desc.ScissorEnable = FALSE;
+    raster_desc.MultisampleEnable = FALSE;
+    raster_desc.AntialiasedLineEnable = FALSE;
+    hr = device_->CreateRasterizerState(&raster_desc, rasterizer_.GetAddressOf());
+    if (FAILED(hr) || !rasterizer_) {
+        error = make_error("CreateRasterizerState(cursor) failed", hr);
+        return false;
+    }
+    ready_ = true;
+    return true;
+}
+
+bool CursorGpu::set_desktop(ID3D11Texture2D *desktop, std::string &error) {
+    desktop_srv_.Reset();
+    if (!ready_ || !desktop) return true;
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+    srv_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srv_desc.Texture2D.MostDetailedMip = 0;
+    srv_desc.Texture2D.MipLevels = 1;
+    HRESULT hr = device_->CreateShaderResourceView(desktop, &srv_desc, desktop_srv_.GetAddressOf());
+    if (FAILED(hr) || !desktop_srv_) {
+        error = make_error("CreateShaderResourceView(desktop) failed", hr);
+        return false;
+    }
+    return true;
+}
+
+bool CursorGpu::upload_shape(const CursorShape &shape, std::string &error) {
+    uint32_t visible_h = shape.visible_height();
+    if (shape.width == 0 || visible_h == 0) {
+        error = "cursor shape is empty";
+        return false;
+    }
+    size_t pixels = static_cast<size_t>(shape.width) * visible_h;
+    if (pixels > SIZE_MAX / 8) {
+        error = "cursor shape is too large";
+        return false;
+    }
+    std::vector<uint16_t> texels(pixels * 4, 0);
+    for (uint32_t sy = 0; sy < visible_h; ++sy) {
+        for (uint32_t sx = 0; sx < shape.width; ++sx) {
+            size_t out = (static_cast<size_t>(sy) * shape.width + sx) * 4;
+            uint16_t *dst = &texels[out];
+            if (shape.kind == CursorShapeKind::Monochrome) {
+                size_t byte_col = static_cast<size_t>(sx) / 8;
+                uint8_t mask = static_cast<uint8_t>(0x80u >> (static_cast<size_t>(sx) & 7));
+                size_t and_off = static_cast<size_t>(sy) * shape.pitch + byte_col;
+                size_t xor_off = (static_cast<size_t>(sy) + visible_h) * shape.pitch + byte_col;
+                if (and_off < shape.data.size() && xor_off < shape.data.size()) {
+                    dst[0] = (shape.data[and_off] & mask) != 0 ? 1 : 0;
+                    dst[1] = (shape.data[xor_off] & mask) != 0 ? 1 : 0;
+                    dst[2] = 1;
+                    dst[3] = 0;
+                }
+            } else {
+                size_t src_idx = static_cast<size_t>(sy) * shape.pitch + static_cast<size_t>(sx) * 4;
+                if (src_idx + 4 <= shape.data.size()) {
+                    dst[0] = shape.data[src_idx + 2];
+                    dst[1] = shape.data[src_idx + 1];
+                    dst[2] = shape.data[src_idx];
+                    dst[3] = static_cast<uint16_t>(shape.data[src_idx + 3] | 0x100u);
+                }
+            }
+        }
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = shape.width;
+    desc.Height = visible_h;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R16G16B16A16_UINT;
+    desc.SampleDesc.Count = 1;
+    desc.SampleDesc.Quality = 0;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    desc.CPUAccessFlags = 0;
+    desc.MiscFlags = 0;
+    D3D11_SUBRESOURCE_DATA data{};
+    data.pSysMem = texels.data();
+    data.SysMemPitch = shape.width * 8;
+    data.SysMemSlicePitch = 0;
+    ComPtr<ID3D11Texture2D> texture;
+    HRESULT hr = device_->CreateTexture2D(&desc, &data, texture.GetAddressOf());
+    if (FAILED(hr) || !texture) {
+        error = make_error("CreateTexture2D(cursor shape) failed", hr);
+        return false;
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+    srv_desc.Format = DXGI_FORMAT_R16G16B16A16_UINT;
+    srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srv_desc.Texture2D.MostDetailedMip = 0;
+    srv_desc.Texture2D.MipLevels = 1;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    hr = device_->CreateShaderResourceView(texture.Get(), &srv_desc, srv.GetAddressOf());
+    if (FAILED(hr) || !srv) {
+        error = make_error("CreateShaderResourceView(cursor shape) failed", hr);
+        return false;
+    }
+    shape_tex_ = texture;
+    shape_srv_ = srv;
+    cached_shape_ = shape;
+    have_cached_shape_ = true;
+    return true;
+}
+
+bool CursorGpu::draw(ID3D11RenderTargetView *rtv, const CursorShape &shape, int32_t x, int32_t y,
+                     const StaleRect &clip, uint32_t screen_w, uint32_t screen_h, std::string &error) {
+    if (!ready_ || !desktop_srv_) {
+        error = "cursor shader is not ready";
+        return false;
+    }
+    if (!rtv) {
+        error = "cursor draw has no render target";
+        return false;
+    }
+    if (clip.width <= 0 || clip.height <= 0) return true;
+    if (!have_cached_shape_ || cached_shape_.kind != shape.kind ||
+        cached_shape_.width != shape.width || cached_shape_.height != shape.height ||
+        cached_shape_.pitch != shape.pitch || cached_shape_.data != shape.data) {
+        if (!upload_shape(shape, error)) return false;
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    HRESULT hr = context_->Map(constants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+    if (FAILED(hr) || !mapped.pData) {
+        error = make_error("Map(cursor constants) failed", hr);
+        return false;
+    }
+    CursorConstants constants{};
+    constants.rect[0] = static_cast<float>(clip.x);
+    constants.rect[1] = static_cast<float>(clip.y);
+    constants.rect[2] = static_cast<float>(clip.width);
+    constants.rect[3] = static_cast<float>(clip.height);
+    constants.screen_cursor[0] = static_cast<float>(screen_w);
+    constants.screen_cursor[1] = static_cast<float>(screen_h);
+    constants.screen_cursor[2] = static_cast<float>(x);
+    constants.screen_cursor[3] = static_cast<float>(y);
+    uint32_t kind = shape.kind == CursorShapeKind::Monochrome
+                        ? 0u
+                        : (shape.kind == CursorShapeKind::Color ? 1u : 2u);
+    constants.info[0] = kind;
+    constants.info[1] = shape.width;
+    constants.info[2] = shape.visible_height();
+    constants.info[3] = 0;
+    std::memcpy(mapped.pData, &constants, sizeof(constants));
+    context_->Unmap(constants_.Get(), 0);
+
+    D3D11_VIEWPORT viewport{};
+    viewport.TopLeftX = 0.0f;
+    viewport.TopLeftY = 0.0f;
+    viewport.Width = static_cast<float>(screen_w);
+    viewport.Height = static_cast<float>(screen_h);
+    viewport.MinDepth = 0.0f;
+    viewport.MaxDepth = 1.0f;
+    context_->RSSetViewports(1, &viewport);
+    context_->RSSetState(rasterizer_.Get());
+    context_->IASetInputLayout(nullptr);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    context_->VSSetShader(vertex_shader_.Get(), nullptr, 0);
+    context_->PSSetShader(pixel_shader_.Get(), nullptr, 0);
+    ID3D11Buffer *cb = constants_.Get();
+    context_->VSSetConstantBuffers(0, 1, &cb);
+    context_->PSSetConstantBuffers(0, 1, &cb);
+    ID3D11ShaderResourceView *srvs[2] = {desktop_srv_.Get(), shape_srv_.Get()};
+    context_->PSSetShaderResources(0, 2, srvs);
+    ID3D11RenderTargetView *targets[1] = {rtv};
+    context_->OMSetRenderTargets(1, targets, nullptr);
+    context_->Draw(4, 0);
+    ID3D11RenderTargetView *no_target = nullptr;
+    context_->OMSetRenderTargets(1, &no_target, nullptr);
+    ID3D11ShaderResourceView *no_srvs[2] = {nullptr, nullptr};
+    context_->PSSetShaderResources(0, 2, no_srvs);
+    return true;
+}
+
 static void copy_stale_rect(ID3D11DeviceContext *context, ID3D11Texture2D *dst, ID3D11Texture2D *src,
                             const StaleRect &rect) {
     D3D11_BOX box{};
@@ -136,7 +468,7 @@ CaptureComposer::~CaptureComposer() { clear_slots(); }
 
 bool CaptureComposer::init(ID3D11Device *device, ID3D11DeviceContext *context, ID3D11Device *enc_device,
                            ID3D11DeviceContext *enc_context, const std::shared_ptr<WinReleaseGate> &gate,
-                           std::string &error) {
+                           bool use_cursor_shader, std::string &error) {
     if (!device || !context) {
         error = "composer has no D3D11 device";
         return false;
@@ -146,6 +478,13 @@ bool CaptureComposer::init(ID3D11Device *device, ID3D11DeviceContext *context, I
     enc_device_ = enc_device;
     enc_context_ = enc_context;
     gate_ = gate;
+    use_cursor_shader_ = use_cursor_shader;
+    if (use_cursor_shader_) {
+        std::string shader_error;
+        if (!cursor_gpu_.init_shaders(device_.Get(), context_.Get(), shader_error)) {
+            win_log("[capture] cursor shader unavailable, using CPU cursor: %s", shader_error.c_str());
+        }
+    }
     return true;
 }
 
@@ -190,6 +529,14 @@ bool CaptureComposer::reset(uint32_t width, uint32_t height, std::string &error)
     if (FAILED(hr) || !desktop_) {
         error = make_error("CreateTexture2D(desktop) failed", hr);
         return false;
+    }
+    if (use_cursor_shader_ && cursor_gpu_.ready()) {
+        std::string view_error;
+        if (!cursor_gpu_.set_desktop(desktop_.Get(), view_error)) {
+            win_log("[capture] cursor shader desktop view failed, using CPU cursor: %s",
+                    view_error.c_str());
+            use_cursor_shader_ = false;
+        }
     }
     return true;
 }
@@ -408,7 +755,18 @@ bool CaptureComposer::compose_slot(int slot_index, std::string &error) {
     slot.stale.clear();
     StaleRect rect;
     if (cursor_.current_rect(width_, height_, rect)) {
-        if (!composite_cursor_cpu(slot_index, rect, error)) return false;
+        bool drawn = false;
+        if (use_cursor_shader_ && cursor_gpu_.ready()) {
+            std::string gpu_error;
+            if (cursor_gpu_.draw(slot.rtv.Get(), cursor_.shape, cursor_.x, cursor_.y, rect, width_,
+                                 height_, gpu_error)) {
+                drawn = true;
+            } else {
+                win_log("[capture] GPU cursor failed, using CPU cursor: %s", gpu_error.c_str());
+                use_cursor_shader_ = false;
+            }
+        }
+        if (!drawn && !composite_cursor_cpu(slot_index, rect, error)) return false;
         slot.stale.mark_rect(rect);
     }
     last_slot_ = slot_index;
@@ -624,7 +982,7 @@ struct Capture {
         }
         if (!win_create_d3d11_device(adapter.Get(), device, context)) return false;
         if (!win_create_d3d11_device(adapter.Get(), enc_device, enc_context)) return false;
-        if (!composer.init(device.Get(), context.Get(), enc_device.Get(), enc_context.Get(), gate,
+        if (!composer.init(device.Get(), context.Get(), enc_device.Get(), enc_context.Get(), gate, true,
                            error)) {
             win_log("[capture] %s", error.c_str());
             return false;

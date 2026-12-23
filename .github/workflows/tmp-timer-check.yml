@@ -1,0 +1,35 @@
+name: tmp timer check
+on:
+  push:
+    branches: [port/bench-ab]
+permissions:
+  contents: read
+jobs:
+  timer:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check timer resolution inheritance
+        run: |
+          python - <<'PY'
+import ctypes, subprocess, sys, time
+def measure():
+    times = []
+    for _ in range(20):
+        t0 = time.perf_counter()
+        time.sleep(0.002)
+        times.append((time.perf_counter() - t0) * 1000)
+    return times
+print("parent default sleep 2ms ms:", [round(x,2) for x in measure()[:8]])
+child_code = "import time\nprint([round((lambda t0: (time.sleep(0.002), (time.perf_counter()-t0)*1000)[1])(time.perf_counter()),2) for _ in range(8)])"
+print("child default:", subprocess.check_output([sys.executable, "-c", child_code], text=True).strip())
+winmm = ctypes.WinDLL("winmm")
+winmm.timeBeginPeriod(1)
+print("parent after begin 2ms ms:", [round(x,2) for x in measure()[:8]])
+print("child while parent high:", subprocess.check_output([sys.executable, "-c", child_code], text=True).strip())
+child_code2 = "import time,ctypes\nctypes.WinDLL('winmm').timeBeginPeriod(1)\nprint([round((lambda t0: (time.sleep(0.002), (time.perf_counter()-t0)*1000)[1])(time.perf_counter()),2) for _ in range(8)])"
+print("child self high:", subprocess.check_output([sys.executable, "-c", child_code2], text=True).strip())
+winmm.timeEndPeriod(1)
+PY

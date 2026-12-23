@@ -418,7 +418,10 @@ policy path is unused.
 
 1. Keep `lastBuffer`, `lastPTS`, `lastCapUs` and `lastScPtsUs` as today.
 2. If `tabletBehind(.region)`, `pendingSets.count >= 3` or `backlog().bytes > 1_500_000`: skip
-   (count it; telemetry `skip reason`), commit nothing, return.
+   (count it; telemetry `skip reason`), commit nothing, mark the capture as skipped, return.
+   The next free slot (ack, finished send, or the 25 ms settle tick) diffs the newest capture once
+   no newer one has come for 1.5 frame intervals, so a screen that then stays still is not left
+   stale, and a moving screen keeps the slot for its next capture.
 3. `D = needsRegionRefresh ? all : regionGPU.changedBlocks(surface)`. If D is empty, return.
 4. If `needsRegionRefresh`: build a refresh REGION of the whole canvas (§4.5.1). Then
    `regionPlanner.commit(lossless: all, video: ∅)`, `needsRegionRefresh = false`, return.
@@ -451,6 +454,9 @@ policy path is unused.
 
 **Current host path (Blood, 2026-12-23):**
 
+- A video frame the encoder or scaler drops: REGIONs queued behind it stay queued. Its blocks
+  are invalidated in the reference and the capture is marked as skipped. Its DIRTY is never
+  replayed, because it could cover blocks that a later REGION made exact.
 - Diff only compares. The reference is updated by `packAndCommit` for lossless rects, or by
   one `commit` for the video-owned blocks when lossless packing is skipped.
 - When the previous capture left sticky blocks, the scaled frame for the next changed frame

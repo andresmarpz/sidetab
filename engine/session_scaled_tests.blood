@@ -557,6 +557,40 @@ test "scale failure drops the set, unions dirty blocks and marks a keyframe debt
     }
 }
 
+test "a scaled frame skipped with the tablet behind is encoded on the next ack" {
+    provide { Os, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let (s, ch) = new_test_session(true)
+        // A stream with no native picture, after a capture size change: it must not be left
+        // waiting for a native keyframe, which nothing can send.
+        s.video.has_native = false
+        let resized = make_frame()
+        s.video.capture_width = 640u32
+        s.video.capture_height = 360u32
+        assert note_capture_frame_size(mut s, resized)
+        Os.frame_release(resized)
+
+        s.video.acks_seen = true
+        for i in 0..4u64 {
+            s.video.unacked_sets.push(UnackedSet {
+                pts: i, sent_at_us: now_us_i64(), kind: PendingKind.Scaled(0i64), unit: 0i64,
+                cls: 0i64, bytes: 1i64, encode_us: 0i64, clean: false,
+            })
+        }
+        let frame = make_frame()
+        assert !handle_scaled_frame(
+            mut s, frame, 2_000u64, 2_000u64, 600u64, make_dirty(), false,
+            0i64, 3i64, .None, .None, false
+        )
+        Os.frame_release(frame)
+        assert s.video.pending_sets.len() == 0u64
+
+        record_ack(mut s, 3u64, .None)
+        assert s.video.pending_sets.len() == 1u64
+        assert s.video.pending_sets[0u64].sc_pts_us == 2_000u64
+        cleanup_test_session(move s, move ch)
+    }
+}
+
 test "scale failure event restores the set and requests a keyframe" {
     provide { Os, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
         let (s, ch) = new_test_session(true)

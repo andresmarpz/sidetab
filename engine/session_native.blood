@@ -950,6 +950,24 @@ pub fn handle_untiled_drop(mut s: Session, pts_micros: u64) needs { Os } {
     }
 }
 
+/// The video for these blocks never reached the tablet. With regions, the next region pass
+/// decides again what they need: replaying their DIRTY later could cover blocks that a REGION
+/// has made exact since.
+pub fn lose_video_blocks(mut s: Session, move mask: sidetab.block_mask.BlockMask) {
+    if !s.regions.active {
+        union_pending_dirty(mut s, move mask)
+        return
+    }
+    match std.mem.take<Option<RegionGpu>>(mut s.regions.gpu) {
+        .Some(gpu) => {
+            gpu.invalidate(mask)
+            s.regions.gpu = .Some(move gpu)
+        }
+        .None => {}
+    }
+    s.regions.skipped = true
+}
+
 priv fn union_pending_dirty(mut s: Session, move mask: sidetab.block_mask.BlockMask) {
     let pending = std.mem.take<Option<sidetab.block_mask.BlockMask>>(mut s.stills.pending_dirty_blocks)
     match move pending {
@@ -972,54 +990,38 @@ pub fn discard_sets_from(mut s: Session, start_index: u64, reason: str) needs { 
     }
     let dropped_native = false
     let dropped_scaled = false
-    let dropped_copies = false
+    let dropped_count: u64 = 0u64
     let i = start
     while i < end {
         let kind = s.video.pending_sets[i].kind
-        let has_copies = match s.video.pending_sets[i].region_info {
-            .Some(info) => info.copies > 0i64,
-            .None => false,
+        // A REGION does not depend on the encoder chain and its pixels are already in the
+        // reference, so it stays queued.
+        if kind == PendingKind.Region {
+            i += 1u64
+            continue
         }
         let dirty = std.mem.take<Option<sidetab.block_mask.BlockMask>>(mut s.video.pending_sets[i].dirty_blocks)
         match move dirty {
-            .Some(mask) => union_pending_dirty(mut s, move mask),
+            .Some(mask) => lose_video_blocks(mut s, move mask),
             .None => {}
         }
         adjust_in_flight(mut s, kind, -1i64)
         match kind {
             .Scaled { .. } => dropped_scaled = true,
-            .Tiles => {
-                dropped_native = true
-                if has_copies { dropped_copies = true }
-            }
-            .Native => {
-                dropped_native = true
-                if has_copies { dropped_copies = true }
-            }
-            .Region => {
-                dropped_native = true
-                if has_copies { dropped_copies = true }
-            }
+            .Tiles => dropped_native = true,
+            .Native => dropped_native = true,
+            .Region => {}
         }
-        i += 1u64
-    }
-    let dropped_count = end - start
-    if telemetry_active(s) {
-        let now_us = Os.now_us()
-        let safe_reason = std.text.replace(reason, "\"", "'")
-        let j = start
-        while j < end {
+        if telemetry_active(s) {
+            let safe_reason = std.text.replace(reason, "\"", "'")
             emit_telemetry_line(
                 s,
-                "{\"t\":\"drop\",\"tsUs\":${now_us},\"pts\":${s.video.pending_sets[j].pts_micros},\"reason\":\"${safe_reason}\"}",
+                "{\"t\":\"drop\",\"tsUs\":${Os.now_us()},\"pts\":${s.video.pending_sets[i].pts_micros},\"reason\":\"${safe_reason}\"}",
             )
-            j += 1u64
         }
-    }
-    let removed: u64 = 0u64
-    while removed < dropped_count {
-        let _ = std.Vec.try_remove(mut s.video.pending_sets, start)
-        removed += 1u64
+        let _ = std.Vec.try_remove(mut s.video.pending_sets, i)
+        dropped_count += 1u64
+        end -= 1u64
     }
     if dropped_native {
         s.video.native_needs_key = true
@@ -1029,9 +1031,6 @@ pub fn discard_sets_from(mut s: Session, start_index: u64, reason: str) needs { 
     if dropped_scaled {
         s.video.scaled_needs_key = true
         s.video.scaled_key_reason = "drop"
-    }
-    if dropped_copies {
-        request_region_refresh(mut s)
     }
     log_message("dropped ${dropped_count.to_i64()} set(s) (${reason})")
     flush_ready_sets(mut s)

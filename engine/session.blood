@@ -342,6 +342,8 @@ pub struct RegionsState {
     pub needs_refresh: bool,
     pub rate_governor: Option<sidetab.rate_governor.RateGovernor>,
     pub deferred_region_frame: Option<(LatestFrame, i64)>,
+    /// The newest capture found no free slot, so the tablet still lacks what it changed.
+    pub skipped: bool,
     pub last_processed_cap_us: u64,
     pub decimated_frames: i64,
     pub refresh_requested_at: f64,
@@ -600,6 +602,7 @@ pub fn Session.new(
             needs_refresh: false
             rate_governor: .None
             deferred_region_frame: .None
+            skipped: false
             last_processed_cap_us: 0u64
             decimated_frames: 0i64
             refresh_requested_at: 0.0
@@ -950,6 +953,7 @@ pub fn handle_mail(mut s: Session, item: SessionMail) needs { Os, std.tasks.Task
         .Ack { pts_us, stats, received_us } => {
             emit_loop_wait(s, "ack", received_us, pts_us)
             record_ack(mut s, pts_us, stats)
+            send_skipped_region_frame(mut s)
         }
         .Presented { payload, received_us } => handle_presented(s, payload, received_us),
         .SendDone { token, cap_us, bytes, start_us, done_us, waited } => {
@@ -961,6 +965,7 @@ pub fn handle_mail(mut s: Session, item: SessionMail) needs { Os, std.tasks.Task
             }
             handle_send_done(mut s, bytes, start_us, done_us, waited)
             complete_send_report(mut s, token, bytes, start_us, done_us)
+            send_skipped_region_frame(mut s)
         }
         .Reconfigure { settings, rebuild } => reconfigure(mut s, settings, rebuild),
         .HostName { name } => update_host_name(mut s, name),

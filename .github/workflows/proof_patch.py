@@ -19,6 +19,10 @@ if kind == "frames":
 elif kind == "first":
     sub("fake_source.blood", "        next_emit_ns: now_ns\n",
         "        next_emit_ns: now_ns + %du64\n" % (amount * 1000000))
+elif kind == "config":
+    sub("session_pipeline.blood", "    ClientLink.send(s.client, sidetab.wire.CONFIG, move payload)\n",
+        "    let spin_until: u64 = Os.now_us() + %du64\n    while Os.now_us() < spin_until {}\n"
+        "    ClientLink.send(s.client, sidetab.wire.CONFIG, move payload)\n" % (amount * 1000))
 elif kind == "connect":
     sub("server.blood", "    ClientLink.set_server_wake(link, wake)\n",
         "    std.sys.Clock.sleep(std.time.millis(%di64))\n    ClientLink.set_server_wake(link, wake)\n" % amount)

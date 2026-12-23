@@ -1,5 +1,6 @@
 // BGRA frames: CPU pixels or a shared GPU texture, read back through a separate D3D11 device.
 #include "win.h"
+#include "color.h"
 
 #include <cstring>
 #include <memory>
@@ -14,13 +15,7 @@ bool pixel_bytes(uint32_t width, uint32_t height, size_t &bytes) {
         bytes = 0;
         return true;
     }
-    size_t w = static_cast<size_t>(width);
-    size_t h = static_cast<size_t>(height);
-    if (w > SIZE_MAX / h) return false;
-    size_t pixels = w * h;
-    if (pixels > SIZE_MAX / 4) return false;
-    bytes = pixels * 4;
-    return true;
+    return win_bgra_size(width, height, bytes);
 }
 
 bool cpu_pixels_valid(const WinFrame *frame) {

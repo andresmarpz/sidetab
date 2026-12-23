@@ -1,8 +1,10 @@
 // H.264 encoder worker: owns one backend on its own serial thread and posts one event per submit.
 #include "encoder.h"
+#include "color.h"
 
 #include <d3d11_4.h>
 
+#include <cstdarg>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -13,12 +15,6 @@
 #include <utility>
 
 namespace {
-
-int clamp_int(int value, int low, int high) {
-    if (value < low) return low;
-    if (value > high) return high;
-    return value;
-}
 
 void push_nal(std::vector<uint8_t> &out, const uint8_t *nal, size_t len) {
     static const uint8_t start_code[4] = {0, 0, 0, 1};
@@ -60,6 +56,15 @@ std::vector<NalRange> split_annex_b(const uint8_t *data, size_t len) {
 
 using Microsoft::WRL::ComPtr;
 
+std::string fmt(const char *format, ...) {
+    char buffer[512];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+    return std::string(buffer);
+}
+
 bool same_bytes(const std::vector<uint8_t> &a, const uint8_t *b, size_t len) {
     return a.size() == len && (len == 0 || std::memcmp(a.data(), b, len) == 0);
 }
@@ -93,7 +98,173 @@ struct Encoder {
 
     HANDLE thread = nullptr;
     H264Encoder *backend = nullptr;
+
+    bool has_adapter = false;
+    LUID adapter_luid{};
+    bool logged_other_adapter = false;
+    ComPtr<ID3D11Device> frame_adapter_device;
+    LUID frame_adapter_luid{};
+    bool frame_adapter_valid = false;
+    ComPtr<ID3D11Device> readback_device;
+    ComPtr<ID3D11Texture2D> readback_staging;
+    uint32_t readback_width = 0;
+    uint32_t readback_height = 0;
 };
+
+bool same_luid_value(LUID a, LUID b) {
+    return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+}
+
+bool adapter_luid_of(IDXGIAdapter1 *adapter, LUID &out) {
+    if (!adapter) return false;
+    DXGI_ADAPTER_DESC1 desc{};
+    if (FAILED(adapter->GetDesc1(&desc))) return false;
+    out = desc.AdapterLuid;
+    return true;
+}
+
+bool device_adapter_luid(ID3D11Device *device, LUID &out) {
+    if (!device) return false;
+    ComPtr<IDXGIDevice> dxgi_device;
+    if (FAILED(device->QueryInterface(__uuidof(IDXGIDevice),
+                                      reinterpret_cast<void **>(dxgi_device.GetAddressOf()))) ||
+        !dxgi_device) {
+        return false;
+    }
+    ComPtr<IDXGIAdapter> adapter;
+    if (FAILED(dxgi_device->GetAdapter(adapter.GetAddressOf())) || !adapter) return false;
+    ComPtr<IDXGIAdapter1> adapter1;
+    if (FAILED(adapter.As(&adapter1)) || !adapter1) return false;
+    return adapter_luid_of(adapter1.Get(), out);
+}
+
+ComPtr<IDXGIAdapter1> default_adapter() {
+    ComPtr<IDXGIFactory1> factory;
+    HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(factory.GetAddressOf()));
+    if (FAILED(hr) || !factory) {
+        win_log("[encoder] CreateDXGIFactory1 failed: 0x%08lX", static_cast<unsigned long>(hr));
+        return nullptr;
+    }
+    ComPtr<IDXGIAdapter1> adapter;
+    hr = factory->EnumAdapters1(0, adapter.GetAddressOf());
+    if (FAILED(hr) || !adapter) {
+        win_log("[encoder] EnumAdapters1(0) failed: 0x%08lX", static_cast<unsigned long>(hr));
+        return nullptr;
+    }
+    return adapter;
+}
+
+struct ParentDeviceEntry {
+    LUID luid{};
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+};
+
+std::mutex g_parent_cache_mutex;
+std::vector<ParentDeviceEntry> g_parent_cache;
+
+bool parent_device_for(const LUID &luid, IDXGIAdapter1 *adapter, ComPtr<ID3D11Device> &device,
+                       ComPtr<ID3D11DeviceContext> &context) {
+    std::lock_guard<std::mutex> lock(g_parent_cache_mutex);
+    for (size_t i = 0; i < g_parent_cache.size();) {
+        ParentDeviceEntry &entry = g_parent_cache[i];
+        HRESULT removed = entry.device ? entry.device->GetDeviceRemovedReason() : E_FAIL;
+        if (FAILED(removed) || !entry.device || !entry.context) {
+            win_log("[encoder] cached D3D11 device removed (0x%08lX); recreating",
+                    static_cast<unsigned long>(removed));
+            g_parent_cache.erase(g_parent_cache.begin() + static_cast<ptrdiff_t>(i));
+            continue;
+        }
+        if (same_luid_value(entry.luid, luid)) {
+            device = entry.device;
+            context = entry.context;
+            return true;
+        }
+        i++;
+    }
+    ComPtr<ID3D11Device> created;
+    ComPtr<ID3D11DeviceContext> created_context;
+    if (!win_create_d3d11_device(adapter, created, created_context)) return false;
+    ParentDeviceEntry entry;
+    entry.luid = luid;
+    entry.device = created;
+    entry.context = created_context;
+    g_parent_cache.push_back(entry);
+    device = created;
+    context = created_context;
+    return true;
+}
+
+bool frame_is_other_adapter(Encoder *encoder, const WinFrame *frame) {
+    if (!encoder->has_adapter || !frame->texture.Get() || !frame->device.Get()) return false;
+    LUID luid{};
+    if (encoder->frame_adapter_device.Get() == frame->device.Get() && encoder->frame_adapter_valid) {
+        luid = encoder->frame_adapter_luid;
+    } else {
+        encoder->frame_adapter_device = frame->device;
+        encoder->frame_adapter_valid = device_adapter_luid(frame->device.Get(), luid);
+        if (encoder->frame_adapter_valid) encoder->frame_adapter_luid = luid;
+    }
+    return encoder->frame_adapter_valid && !same_luid_value(luid, encoder->adapter_luid);
+}
+
+bool read_frame_to_cpu(Encoder *encoder, const WinFrame *frame, std::vector<uint8_t> &pixels, std::string &error) {
+    if (!frame->device || !frame->context || !frame->texture) {
+        error = "GPU frame has no device, context or texture";
+        return false;
+    }
+    size_t bytes = 0;
+    if (!win_bgra_size(frame->width, frame->height, bytes)) {
+        error = "GPU frame has an invalid size";
+        return false;
+    }
+    if (encoder->readback_device.Get() != frame->device.Get() || !encoder->readback_staging ||
+        encoder->readback_width != frame->width || encoder->readback_height != frame->height) {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = frame->width;
+        desc.Height = frame->height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.SampleDesc.Quality = 0;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        desc.MiscFlags = 0;
+        ComPtr<ID3D11Texture2D> staging;
+        HRESULT hr = frame->device->CreateTexture2D(&desc, nullptr, staging.GetAddressOf());
+        if (FAILED(hr) || !staging) {
+            error = fmt("CreateTexture2D(readback) failed: 0x%08lX", static_cast<unsigned long>(hr));
+            return false;
+        }
+        encoder->readback_device = frame->device;
+        encoder->readback_staging = staging;
+        encoder->readback_width = frame->width;
+        encoder->readback_height = frame->height;
+    }
+    frame->context->CopyResource(encoder->readback_staging.Get(), frame->texture.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    HRESULT hr = frame->context->Map(encoder->readback_staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(hr) || !mapped.pData) {
+        error = fmt("Map(readback) failed: 0x%08lX", static_cast<unsigned long>(hr));
+        return false;
+    }
+    size_t row_bytes = static_cast<size_t>(frame->width) * 4;
+    if (mapped.RowPitch < row_bytes) {
+        frame->context->Unmap(encoder->readback_staging.Get(), 0);
+        error = "readback row pitch is too small";
+        return false;
+    }
+    pixels.resize(bytes);
+    const uint8_t *src = static_cast<const uint8_t *>(mapped.pData);
+    for (uint32_t row = 0; row < frame->height; row++) {
+        memcpy(pixels.data() + static_cast<size_t>(row) * row_bytes,
+               src + static_cast<size_t>(row) * mapped.RowPitch, row_bytes);
+    }
+    frame->context->Unmap(encoder->readback_staging.Get(), 0);
+    return true;
+}
 
 bool push_job_locked(Encoder *encoder, const Job &job) {
     if (encoder->job_count == encoder->jobs.size()) {
@@ -151,8 +322,8 @@ bool validate_request(const Encoder *encoder, WinFrame *frame, EncodeRequest &re
     }
     bool gpu = frame->texture.Get() != nullptr;
     if (!gpu) {
-        uint64_t needed = (uint64_t)frame->width * (uint64_t)frame->height * 4u;
-        if (frame->pixels.size() < needed) {
+        size_t needed = 0;
+        if (!win_bgra_size(frame->width, frame->height, needed) || frame->pixels.size() < needed) {
             error = "CPU frame buffer is smaller than its dimensions";
             return false;
         }
@@ -202,14 +373,36 @@ void process_job(Encoder *encoder, const Job &job) {
             request.pts_us = job.pts_us;
             request.force_keyframe = (job.flags & ST_ENCODE_KEYFRAME) != 0;
             request.high_quality = (job.flags & ST_ENCODE_HIGH_BITRATE) != 0;
-            EncodeOutcome outcome;
-            if (!encoder->backend->encode(request, outcome, error)) {
-                win_log("[encoder %u] encode error: %s", encoder->config.id, error.c_str());
-                post_dropped(encoder, job.pts_us);
-            } else if (!outcome.has_sample) {
-                post_dropped(encoder, job.pts_us);
-            } else {
-                post_sample(encoder, job.pts_us, outcome.sample, outcome.scale_us);
+            WinFrame cpu_frame;
+            bool proceed = true;
+            if (frame_is_other_adapter(encoder, frame)) {
+                if (!encoder->logged_other_adapter) {
+                    encoder->logged_other_adapter = true;
+                    win_log("[encoder %u] frame texture is on another DXGI adapter; reading back to CPU",
+                            encoder->config.id);
+                }
+                std::vector<uint8_t> pixels;
+                if (!read_frame_to_cpu(encoder, frame, pixels, error)) {
+                    win_log("[encoder %u] readback failed: %s", encoder->config.id, error.c_str());
+                    post_dropped(encoder, job.pts_us);
+                    proceed = false;
+                } else {
+                    cpu_frame.width = frame->width;
+                    cpu_frame.height = frame->height;
+                    cpu_frame.pixels = std::move(pixels);
+                    request.frame = &cpu_frame;
+                }
+            }
+            if (proceed) {
+                EncodeOutcome outcome;
+                if (!encoder->backend->encode(request, outcome, error)) {
+                    win_log("[encoder %u] encode error: %s", encoder->config.id, error.c_str());
+                    post_dropped(encoder, job.pts_us);
+                } else if (!outcome.has_sample) {
+                    post_dropped(encoder, job.pts_us);
+                } else {
+                    post_sample(encoder, job.pts_us, outcome.sample, outcome.scale_us);
+                }
             }
         }
     } catch (const std::exception &e) {
@@ -224,40 +417,22 @@ void process_job(Encoder *encoder, const Job &job) {
 
 // ---- Backend creation ------------------------------------------------------------------------
 
-HRESULT create_default_d3d_device(ComPtr<ID3D11Device> &device, ComPtr<ID3D11DeviceContext> &context) {
-    static const D3D_FEATURE_LEVEL levels[2] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
-    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                                   D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, levels, 2,
-                                   D3D11_SDK_VERSION, device.GetAddressOf(), nullptr, context.GetAddressOf());
-    if (FAILED(hr)) {
-        device.Reset();
-        context.Reset();
-        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 2,
-                               D3D11_SDK_VERSION, device.GetAddressOf(), nullptr, context.GetAddressOf());
-    }
-    if (FAILED(hr)) return hr;
-    if (!device || !context) return E_FAIL;
-    ComPtr<ID3D11Multithread> multithread;
-    if (SUCCEEDED(device.As(&multithread))) multithread->SetMultithreadProtected(TRUE);
-    return S_OK;
-}
-
-std::once_flag g_parent_once;
-ComPtr<ID3D11Device> g_parent_device;
-ComPtr<ID3D11DeviceContext> g_parent_context;
-
-void init_parent_device() {
-    HRESULT hr = create_default_d3d_device(g_parent_device, g_parent_context);
-    if (FAILED(hr)) {
-        win_log("[encoder] D3D11CreateDevice (default adapter) failed (0x%08x); hardware encoders unchecked",
-                (unsigned)hr);
-    }
-}
-
-H264Encoder *create_backend(const StEncoderConfig &config, std::string &error) {
+H264Encoder *create_backend(const StEncoderConfig &config, LUID &adapter_luid_out, bool &has_adapter_out,
+                            std::string &error) {
+    has_adapter_out = false;
     if (config.software != 1) {
-        std::call_once(g_parent_once, init_parent_device);
-        ID3D11Device *device = g_parent_device.Get();
+        ComPtr<IDXGIAdapter1> adapter;
+        if (!win_display_adapter(adapter) || !adapter) adapter = default_adapter();
+        LUID luid{};
+        ComPtr<ID3D11Device> parent_device;
+        ComPtr<ID3D11DeviceContext> parent_context;
+        bool parent_ok = false;
+        if (adapter && adapter_luid_of(adapter.Get(), luid)) {
+            parent_ok = parent_device_for(luid, adapter.Get(), parent_device, parent_context);
+        } else if (adapter) {
+            win_log("[encoder] could not read the DXGI adapter LUID");
+        }
+        ID3D11Device *device = parent_ok ? parent_device.Get() : nullptr;
 
         std::string nv_error;
         H264Encoder *nv = nullptr;
@@ -268,7 +443,13 @@ H264Encoder *create_backend(const StEncoderConfig &config, std::string &error) {
         } catch (...) {
             nv_error = "unknown error";
         }
-        if (nv) return nv;
+        if (nv) {
+            if (parent_ok) {
+                adapter_luid_out = luid;
+                has_adapter_out = true;
+            }
+            return nv;
+        }
         win_log("[encoder] direct NVENC unavailable (%s); trying Media Foundation MFT", nv_error.c_str());
 
         std::string hw_error;
@@ -280,7 +461,13 @@ H264Encoder *create_backend(const StEncoderConfig &config, std::string &error) {
         } catch (...) {
             hw_error = "unknown error";
         }
-        if (hw) return hw;
+        if (hw) {
+            if (parent_ok) {
+                adapter_luid_out = luid;
+                has_adapter_out = true;
+            }
+            return hw;
+        }
         win_log("[encoder] hardware H.264 MFT unavailable (%s); falling back to software CMSH264EncoderMFT",
                 hw_error.c_str());
     }
@@ -306,13 +493,17 @@ unsigned __stdcall encoder_thread_main(void *parameter) {
     H264Encoder *backend = nullptr;
     {
         std::string create_error;
+        LUID adapter_luid{};
+        bool has_adapter = false;
         try {
-            backend = create_backend(encoder->config, create_error);
+            backend = create_backend(encoder->config, adapter_luid, has_adapter, create_error);
         } catch (const std::exception &e) {
             create_error = e.what();
         } catch (...) {
             create_error = "unknown error";
         }
+        encoder->adapter_luid = adapter_luid;
+        encoder->has_adapter = has_adapter;
         EnterCriticalSection(&encoder->lock);
         encoder->backend = backend;
         encoder->init_ok = backend != nullptr;
@@ -361,6 +552,9 @@ unsigned __stdcall encoder_thread_main(void *parameter) {
         win_log("[encoder %u] worker failed: unknown error", encoder->config.id);
     }
     delete backend;
+    encoder->readback_staging.Reset();
+    encoder->readback_device.Reset();
+    encoder->frame_adapter_device.Reset();
     encoder_thread_com_cleanup();
     return 0;
 }
@@ -468,149 +662,6 @@ bool AnnexBNormalizer::normalize(const uint8_t *raw, size_t raw_len, bool hinted
 
     for (const NalRange &range : other_nals) push_nal(out, raw + range.start, range.end - range.start);
     return true;
-}
-
-// ---- Color conversion ------------------------------------------------------------------------
-
-void bgra_to_nv12(const uint8_t *bgra, size_t stride, uint32_t width, uint32_t height, std::vector<uint8_t> &dst) {
-    size_t w = width;
-    size_t h = height;
-    if (w == 0 || h == 0) {
-        dst.clear();
-        return;
-    }
-    size_t y_len = w * h;
-    size_t uv_len = w * (h / 2);
-    dst.resize(y_len + uv_len, 0);
-    uint8_t *y_plane = dst.data();
-    uint8_t *uv_plane = dst.data() + y_len;
-
-    // BT.709 studio-range fixed-point coefficients (>> 8):
-    // Y  = (( 47*R + 157*G +  16*B + 128) >> 8) + 16
-    // Cb = ((-26*R -  87*G + 112*B + 128) >> 8) + 128
-    // Cr = ((112*R - 102*G -  10*B + 128) >> 8) + 128
-    for (size_t row = 0; row + 1 < h; row += 2) {
-        const uint8_t *row0 = bgra + row * stride;
-        const uint8_t *row1 = bgra + (row + 1) * stride;
-        uint8_t *y0_out = y_plane + row * w;
-        uint8_t *y1_out = y0_out + w;
-        uint8_t *uv_out = uv_plane + (row / 2) * w;
-        for (size_t col = 0; col + 1 < w; col += 2) {
-            size_t i0 = col * 4;
-            size_t i1 = i0 + 4;
-            int b00 = row0[i0], g00 = row0[i0 + 1], r00 = row0[i0 + 2];
-            int b01 = row0[i1], g01 = row0[i1 + 1], r01 = row0[i1 + 2];
-            int b10 = row1[i0], g10 = row1[i0 + 1], r10 = row1[i0 + 2];
-            int b11 = row1[i1], g11 = row1[i1 + 1], r11 = row1[i1 + 2];
-
-            y0_out[col] = (uint8_t)clamp_int(((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16, 16, 235);
-            y0_out[col + 1] = (uint8_t)clamp_int(((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16, 16, 235);
-            y1_out[col] = (uint8_t)clamp_int(((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16, 16, 235);
-            y1_out[col + 1] = (uint8_t)clamp_int(((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16, 16, 235);
-
-            int r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
-            int g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
-            int b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
-            int u = clamp_int(((-26 * r_avg - 87 * g_avg + 112 * b_avg + 128) >> 8) + 128, 16, 240);
-            int v = clamp_int(((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8) + 128, 16, 240);
-            uv_out[col] = (uint8_t)u;
-            uv_out[col + 1] = (uint8_t)v;
-        }
-    }
-}
-
-void bgra_region_to_nv12(const uint8_t *bgra, size_t stride, uint32_t x, uint32_t y, uint32_t tile_w,
-                         uint32_t tile_h, std::vector<uint8_t> &dst) {
-    size_t w = tile_w;
-    size_t h = tile_h;
-    if (w == 0 || h == 0) {
-        dst.clear();
-        return;
-    }
-    size_t ox = x;
-    size_t oy = y;
-    size_t y_len = w * h;
-    size_t uv_len = w * (h / 2);
-    dst.resize(y_len + uv_len, 0);
-    uint8_t *y_plane = dst.data();
-    uint8_t *uv_plane = dst.data() + y_len;
-
-    for (size_t row = 0; row + 1 < h; row += 2) {
-        const uint8_t *row0 = bgra + (oy + row) * stride + ox * 4;
-        const uint8_t *row1 = bgra + (oy + row + 1) * stride + ox * 4;
-        uint8_t *y0_out = y_plane + row * w;
-        uint8_t *y1_out = y0_out + w;
-        uint8_t *uv_out = uv_plane + (row / 2) * w;
-        for (size_t col = 0; col + 1 < w; col += 2) {
-            size_t i0 = col * 4;
-            size_t i1 = i0 + 4;
-            int b00 = row0[i0], g00 = row0[i0 + 1], r00 = row0[i0 + 2];
-            int b01 = row0[i1], g01 = row0[i1 + 1], r01 = row0[i1 + 2];
-            int b10 = row1[i0], g10 = row1[i0 + 1], r10 = row1[i0 + 2];
-            int b11 = row1[i1], g11 = row1[i1 + 1], r11 = row1[i1 + 2];
-
-            y0_out[col] = (uint8_t)clamp_int(((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16, 16, 235);
-            y0_out[col + 1] = (uint8_t)clamp_int(((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16, 16, 235);
-            y1_out[col] = (uint8_t)clamp_int(((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16, 16, 235);
-            y1_out[col + 1] = (uint8_t)clamp_int(((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16, 16, 235);
-
-            int r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
-            int g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
-            int b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
-            int u = clamp_int(((-26 * r_avg - 87 * g_avg + 112 * b_avg + 128) >> 8) + 128, 16, 240);
-            int v = clamp_int(((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8) + 128, 16, 240);
-            uv_out[col] = (uint8_t)u;
-            uv_out[col + 1] = (uint8_t)v;
-        }
-    }
-}
-
-void resize_bgra(const uint8_t *src, size_t src_stride, uint32_t src_w, uint32_t src_h, uint32_t dst_w,
-                 uint32_t dst_h, std::vector<uint8_t> &dst) {
-    if (src_w == dst_w && src_h == dst_h && src_stride == (size_t)src_w * 4) {
-        dst.assign(src, src + (size_t)src_w * src_h * 4);
-        return;
-    }
-    if (src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0) {
-        dst.clear();
-        return;
-    }
-    dst.assign((size_t)dst_w * dst_h * 4, 0);
-    size_t sw = src_w;
-    size_t sh = src_h;
-    size_t dw = dst_w;
-    size_t dh = dst_h;
-    for (size_t y = 0; y < dh; y++) {
-        double sy = ((double)y + 0.5) * (double)sh / (double)dh - 0.5;
-        if (sy < 0.0) sy = 0.0;
-        double max_sy = (double)(sh - 1);
-        if (sy > max_sy) sy = max_sy;
-        size_t y0 = (size_t)std::floor(sy);
-        size_t y1 = y0 + 1 < sh ? y0 + 1 : sh - 1;
-        double fy = sy - (double)y0;
-        for (size_t x = 0; x < dw; x++) {
-            double sx = ((double)x + 0.5) * (double)sw / (double)dw - 0.5;
-            if (sx < 0.0) sx = 0.0;
-            double max_sx = (double)(sw - 1);
-            if (sx > max_sx) sx = max_sx;
-            size_t x0 = (size_t)std::floor(sx);
-            size_t x1 = x0 + 1 < sw ? x0 + 1 : sw - 1;
-            double fx = sx - (double)x0;
-            size_t i00 = y0 * src_stride + x0 * 4;
-            size_t i10 = y0 * src_stride + x1 * 4;
-            size_t i01 = y1 * src_stride + x0 * 4;
-            size_t i11 = y1 * src_stride + x1 * 4;
-            size_t out = (y * dw + x) * 4;
-            for (size_t c = 0; c < 4; c++) {
-                double top = (double)src[i00 + c] * (1.0 - fx) + (double)src[i10 + c] * fx;
-                double bot = (double)src[i01 + c] * (1.0 - fx) + (double)src[i11 + c] * fx;
-                double value = std::round(top * (1.0 - fy) + bot * fy);
-                if (value < 0.0) value = 0.0;
-                if (value > 255.0) value = 255.0;
-                dst[out + c] = (uint8_t)value;
-            }
-        }
-    }
 }
 
 // ---- Platform API ----------------------------------------------------------------------------

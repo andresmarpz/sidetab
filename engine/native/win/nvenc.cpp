@@ -8,6 +8,7 @@
 // `NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY`. See `docs/windows-nvenc.md`.
 
 #include "encoder.h"
+#include "color.h"
 
 #include <d3d11_1.h>
 #include <d3d11_4.h>
@@ -691,7 +692,7 @@ public:
                         pixels + ((size_t)req.crop_y + row) * stride + (size_t)req.crop_x * 4;
                     std::memcpy(cropped.data() + row * cw * 4, src_row, cw * 4);
                 }
-                resize_bgra(cropped.data(), cw * 4, (uint32_t)cw, (uint32_t)ch, config.width, config.height, resized);
+                win_resize_bgra(cropped.data(), cw * 4, (uint32_t)cw, (uint32_t)ch, config.width, config.height, resized);
                 source = resized.data();
                 buffer_stride = out_w * 4;
                 source_w = out_w;
@@ -699,7 +700,7 @@ public:
                 source_size = resized.size();
             }
         } else if (fw != out_w || fh != out_h) {
-            resize_bgra(pixels, stride, frame->width, frame->height, config.width, config.height, resized);
+            win_resize_bgra(pixels, stride, frame->width, frame->height, config.width, config.height, resized);
             source = resized.data();
             buffer_stride = out_w * 4;
             source_w = out_w;

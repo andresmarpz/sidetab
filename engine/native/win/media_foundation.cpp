@@ -11,6 +11,7 @@
 //   quality floor (AVEncVideoMaxQP), and Annex-B SPS/PPS normalization on every keyframe.
 
 #include "encoder.h"
+#include "color.h"
 
 #include <d3d11_1.h>
 #include <d3d11_4.h>
@@ -65,8 +66,8 @@ const GUID CODECAPI_AV_ENC_MPV_GOP_SIZE = {0x95f31b26, 0x95a4, 0x41aa,
                                            {0x93, 0x03, 0x24, 0x6a, 0x7f, 0xc6, 0xee, 0xf1}};
 const GUID CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME = {0x398c1b98, 0x8353, 0x475a,
                                                     {0x9e, 0xf2, 0x8f, 0x26, 0x5d, 0x26, 0x03, 0x45}};
-const GUID CODECAPI_AV_ENC_VIDEO_MAX_QP = {0xaa50c3e2, 0xb207, 0x402b,
-                                           {0x95, 0x57, 0x74, 0xb9, 0x23, 0x23, 0x20, 0xd1}};
+const GUID CODECAPI_AV_ENC_VIDEO_MAX_QP = {0x3daf6f66, 0xa6a7, 0x45e0,
+                                           {0xa8, 0xe5, 0xf2, 0x74, 0x3f, 0x46, 0xa3, 0xa2}};
 const GUID CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED = {0x98332df8, 0x03cd, 0x476b,
                                                       {0x89, 0xfa, 0x3f, 0x9e, 0x44, 0x2d, 0xec, 0x9f}};
 const GUID CODECAPI_AV_ENC_H264_CABAC_ENABLE = {0xee6cad62, 0xd305, 0x4248,
@@ -109,6 +110,12 @@ HRESULT set_u32_value(ICodecAPI *api, const GUID &key, uint32_t value) {
     var.vt = VT_UI4;
     var.ulVal = value;
     return api->SetValue(&key, &var);
+}
+
+void set_mean_and_max_bitrate(ICodecAPI *api, uint32_t bitrate_bps) {
+    (void)set_u32_value(api, CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, bitrate_bps);
+    uint32_t max_bitrate = bitrate_bps > 0x7FFFFFFFu ? 0xFFFFFFFFu : bitrate_bps * 2u;
+    (void)set_u32_value(api, CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE, max_bitrate);
 }
 
 struct CachedInput {
@@ -192,10 +199,16 @@ struct GpuNv12Converter {
             // Output: RGB_Range=0, YCbCr_Matrix=1 (BT.709), Nominal_Range=1 (16..235)
             D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs{};
             D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_cs{};
-            uint32_t in_bits = (1u << 2) | (2u << 5);
-            uint32_t out_bits = (1u << 2) | (1u << 5);
-            std::memcpy(&in_cs, &in_bits, sizeof(in_cs));
-            std::memcpy(&out_cs, &out_bits, sizeof(out_cs));
+            in_cs.Usage = 0;
+            in_cs.RGB_Range = 0;
+            in_cs.YCbCr_Matrix = 1;
+            in_cs.YCbCr_xvYCC = 0;
+            in_cs.Nominal_Range = 2;
+            out_cs.Usage = 0;
+            out_cs.RGB_Range = 0;
+            out_cs.YCbCr_Matrix = 1;
+            out_cs.YCbCr_xvYCC = 0;
+            out_cs.Nominal_Range = 1;
             video_context->VideoProcessorSetStreamColorSpace(processor.Get(), 0, &in_cs);
             video_context->VideoProcessorSetOutputColorSpace(processor.Get(), &out_cs);
         }
@@ -682,7 +695,7 @@ public:
         std::vector<uint8_t> resized;
         if (req.has_crop) {
             if (req.crop_w == config.width && req.crop_h == config.height) {
-                bgra_region_to_nv12(pixels, stride, req.crop_x, req.crop_y, req.crop_w, req.crop_h, nv12_scratch);
+                win_bgra_region_to_nv12(pixels, stride, req.crop_x, req.crop_y, req.crop_w, req.crop_h, nv12_scratch);
             } else {
                 size_t cw = req.crop_w;
                 size_t ch = req.crop_h;
@@ -692,14 +705,14 @@ public:
                         pixels + ((size_t)req.crop_y + row) * stride + (size_t)req.crop_x * 4;
                     std::memcpy(cropped.data() + row * cw * 4, src_row, cw * 4);
                 }
-                resize_bgra(cropped.data(), cw * 4, (uint32_t)cw, (uint32_t)ch, config.width, config.height, resized);
-                bgra_to_nv12(resized.data(), out_w * 4, config.width, config.height, nv12_scratch);
+                win_resize_bgra(cropped.data(), cw * 4, (uint32_t)cw, (uint32_t)ch, config.width, config.height, resized);
+                win_bgra_to_nv12(resized.data(), out_w * 4, config.width, config.height, nv12_scratch);
             }
         } else if (fw == out_w && fh == out_h) {
-            bgra_to_nv12(pixels, stride, config.width, config.height, nv12_scratch);
+            win_bgra_to_nv12(pixels, stride, config.width, config.height, nv12_scratch);
         } else {
-            resize_bgra(pixels, stride, frame->width, frame->height, config.width, config.height, resized);
-            bgra_to_nv12(resized.data(), out_w * 4, config.width, config.height, nv12_scratch);
+            win_resize_bgra(pixels, stride, frame->width, frame->height, config.width, config.height, resized);
+            win_bgra_to_nv12(resized.data(), out_w * 4, config.width, config.height, nv12_scratch);
         }
         ComPtr<IMFMediaBuffer> mf_buf;
         if (!make_memory_buffer(nv12_scratch.data(), nv12_scratch.size(), mf_buf, error)) return false;
@@ -875,11 +888,11 @@ public:
     void apply_per_frame_codec_api(bool force_keyframe, bool high_quality) {
         if (!codec_api) return;
         if (bitrate_raised && !high_quality) {
-            (void)set_u32_value(codec_api.Get(), CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, normal_bitrate);
+            set_mean_and_max_bitrate(codec_api.Get(), normal_bitrate);
             bitrate_raised = false;
         }
         if (high_quality && !bitrate_raised) {
-            (void)set_u32_value(codec_api.Get(), CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, high_bitrate);
+            set_mean_and_max_bitrate(codec_api.Get(), high_bitrate);
             bitrate_raised = true;
         }
         if (force_keyframe) {
@@ -985,7 +998,7 @@ public:
         high_bitrate = high_normalized;
         if (codec_api) {
             uint32_t target = bitrate_raised ? high_bitrate : normal_bitrate;
-            (void)set_u32_value(codec_api.Get(), CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, target);
+            set_mean_and_max_bitrate(codec_api.Get(), target);
         }
     }
 

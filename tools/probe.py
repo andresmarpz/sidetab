@@ -140,6 +140,15 @@ MAX_COUNTER = 1 << 31
 MAX_HANDSHAKE = 65536
 
 # Monotonic timestamps for --timings (client-side connection and stream measurements).
+def shared_monotonic_ns():
+    if hasattr(time, "clock_gettime_ns"):
+        try:
+            return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+        except (AttributeError, OSError):
+            pass
+    return time.perf_counter_ns()
+
+
 _TIMING = {"tcp_connected": None}
 MAX_ENC_FRAME = 16 * 1024 * 1024 + 16
 HOST_CONFIRM_TIMEOUT = 5.0
@@ -543,8 +552,21 @@ def _parse_client_reply(host_hello_bytes, expect_host_id):
 
 def connect_and_handshake(host, port, store, client_name, allow_new_host=False,
                           expect_host_id=None, proto=PROTOCOL):
-    sock = socket.create_connection((host, port), timeout=5)
+    start_ns = _TIMING.get("start_ns")
+    if start_ns is None:
+        sock = socket.create_connection((host, port), timeout=5)
+    else:
+        deadline = time.perf_counter() + 15.0
+        while True:
+            try:
+                sock = socket.create_connection((host, port), timeout=5)
+                break
+            except OSError:
+                if time.perf_counter() >= deadline:
+                    raise
+                time.sleep(0.0005)
     _TIMING["tcp_connected"] = time.perf_counter()
+    _TIMING["connected_ns"] = shared_monotonic_ns()
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     sock.settimeout(10)
 
@@ -606,6 +628,7 @@ def connect_and_handshake(host, port, store, client_name, allow_new_host=False,
     if msg_type != HOST_HELLO:
         sock.close()
         reject_handshake("HOST_HELLO_REJECTED reason=unexpected type 0x%02x" % msg_type, 9)
+    _TIMING["protocol_reply_ns"] = shared_monotonic_ns()
 
     try:
         raw_protocol = json.loads(reply.decode("utf-8")).get("protocol") if reply else None
@@ -1718,6 +1741,10 @@ def main():
                     help="do not offer client-side cursor drawing in HELLO")
     ap.add_argument("--timings", default=None,
                     help="write client-side connection and frame timing JSON to this path")
+    ap.add_argument("--ready-file", default=None,
+                    help="write this file just before dialing, so the harness knows the probe is ready")
+    ap.add_argument("--start-file", default=None,
+                    help="wait for this file and read the engine start perf_counter before dialing")
     a = ap.parse_args()
     if a.copy:
         a.regions = True
@@ -1740,6 +1767,18 @@ def main():
     _TIMING["tcp_connected"] = None
     store = ClientIdentityStore(a.data_dir)
     target = resolve_target(a)
+    if a.ready_file:
+        with open(a.ready_file, "w", encoding="utf-8") as handle:
+            handle.write("ready\n")
+    if a.start_file:
+        wait_deadline = time.perf_counter() + 20.0
+        while not os.path.exists(a.start_file):
+            if time.perf_counter() >= wait_deadline:
+                print("ERROR: start file was not written", flush=True)
+                sys.exit(1)
+            time.sleep(0.0005)
+        with open(a.start_file, "r", encoding="utf-8") as handle:
+            _TIMING["start_ns"] = int(handle.read().strip())
     conn, locally_trusted, host, port = dial(a, store, a.name, target)
 
     ensure_paired(
@@ -2492,6 +2531,8 @@ def main():
     stream_end_mono = time.perf_counter()
     if a.timings:
         tcp_connected = _TIMING.get("tcp_connected")
+        start_ns = _TIMING.get("start_ns")
+        protocol_reply_ns = _TIMING.get("protocol_reply_ns")
         intervals = []
         for i in range(1, len(frame_times)):
             intervals.append(round((frame_times[i] - frame_times[i - 1]) * 1000.0, 4))
@@ -2501,6 +2542,10 @@ def main():
                 if tcp_connected is not None and first_frame_mono is not None else None,
             "first_still_ms": round((first_still_mono - tcp_connected) * 1000.0, 4)
                 if tcp_connected is not None and first_still_mono is not None else None,
+            "protocol_reply_ms": round((protocol_reply_ns - start_ns) / 1_000_000.0, 4)
+                if start_ns is not None and protocol_reply_ns is not None else None,
+            "listen_ms": round((_TIMING.get("connected_ns") - start_ns) / 1_000_000.0, 4)
+                if start_ns is not None and _TIMING.get("connected_ns") is not None else None,
             "stream_seconds": round(stream_seconds, 6),
             "frame_count": len(frame_times),
             "still_count": still_msgs,

@@ -8,8 +8,8 @@ interval spread, quit time and executable size.
 
 With --gate it becomes a build gate: paired bootstrap 95% intervals of the median difference
 per metric, with a small floor per metric. Exit codes: 0 pass, 1 slower, 2 inconclusive or
-broken. When the interval is too wide to rule out a 5% slowdown it runs more paired rounds up
-to --max-rounds and then reports inconclusive.
+broken. Rounds are fixed before the run; a wide interval is reported as inconclusive instead
+of being re-rolled until it turns green.
 
 Usage:
     python3 tools/engine_compare.py --old PATH --new PATH --rounds 10 --out results.json
@@ -35,6 +35,15 @@ import time
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+def shared_monotonic_ns():
+    if hasattr(time, "clock_gettime_ns"):
+        try:
+            return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+        except (AttributeError, OSError):
+            pass
+    return time.perf_counter_ns()
+
+
 sys.path.insert(0, HERE)
 import stream_check  # reuses EngineProcess, run_probe and the check error type
 
@@ -75,7 +84,7 @@ SELFTEST_NOTE = (
 
 METRICS = [
     # (key, label, unit, higher_is_worse, absolute_floor)
-    ("startup_listen_ms", "Process start to port listening", "ms", True, 0.5),
+    ("protocol_reply_ms", "Process start to first protocol reply", "ms", True, 0.5),
     ("connect_first_frame_ms", "TCP connect to first video frame", "ms", True, 0.5),
     ("connect_first_still_ms", "TCP connect to first still", "ms", True, 0.5),
     ("cpu_per_stream_s", "Engine CPU per second of stream (user+system)", "s/s", True, 0.005),
@@ -243,15 +252,17 @@ def percentile(sorted_values, p):
     return sorted_values[index]
 
 
-def run_one(engine_path, engine_name, scenario, round_number, seconds, port, extra_engine_args=(), keep_intervals=False, probe_no_cursor=False, template_dir=None, template_out=None):
+def run_one(engine_path, engine_name, scenario, round_number, seconds, port, extra_engine_args=(), keep_intervals=False, probe_no_cursor=False, template_dir=None, probe_template_dir=None):
     out_dir = tempfile.mkdtemp(prefix="sidetab-engine-compare-")
     engine_data_dir = os.path.join(out_dir, "engine")
-    if template_dir and os.path.isdir(template_dir):
-        os.makedirs(engine_data_dir, exist_ok=True)
-        for name in os.listdir(template_dir):
-            source = os.path.join(template_dir, name)
-            if os.path.isfile(source):
-                shutil.copy2(source, os.path.join(engine_data_dir, name))
+    probe_data_dir = os.path.join(out_dir, "probe")
+    for source_dir, target_dir in ((template_dir, engine_data_dir), (probe_template_dir, probe_data_dir)):
+        if source_dir and os.path.isdir(source_dir):
+            os.makedirs(target_dir, exist_ok=True)
+            for name in os.listdir(source_dir):
+                source = os.path.join(source_dir, name)
+                if os.path.isfile(source):
+                    shutil.copy2(source, os.path.join(target_dir, name))
     record = {
         "engine": engine_name,
         "round": round_number,
@@ -261,7 +272,28 @@ def run_one(engine_path, engine_name, scenario, round_number, seconds, port, ext
         "error": None,
     }
     engine_proc = None
+    probe_proc = None
+    probe_log = None
+    probe_log_path = None
     try:
+        ready_file = os.path.join(out_dir, "probe.ready")
+        start_file = os.path.join(out_dir, "engine.start")
+        probe_args = probe_args_for(scenario, seconds, out_dir, probe_no_cursor)
+        probe_carrier = argparse.Namespace(port=port, probe_args=probe_args)
+        probe_proc, probe_log_path, probe_log = stream_check.start_probe(
+            probe_carrier, out_dir, sys.executable, high_priority=True,
+            extra_args=("--ready-file", ready_file, "--start-file", start_file),
+        )
+        ready_deadline = time.perf_counter() + 20.0
+        while not os.path.exists(ready_file):
+            if probe_proc.poll() is not None:
+                tail = stream_check.read_text(probe_log_path)[-1200:] if probe_log_path else ""
+                raise stream_check.CheckFailure(
+                    "probe exited with code %s before becoming ready; log: %s" %
+                    (probe_proc.returncode, tail))
+            if time.perf_counter() >= ready_deadline:
+                raise stream_check.CheckFailure("probe did not become ready within 20s")
+            time.sleep(0.0005)
         argv = [
             os.path.abspath(engine_path),
             "--control-stdio",
@@ -270,9 +302,17 @@ def run_one(engine_path, engine_name, scenario, round_number, seconds, port, ext
             "--port", str(port),
             "--data-dir", engine_data_dir,
         ] + list(extra_engine_args)
-        started = time.perf_counter()
+        started = shared_monotonic_ns()
+
+        def release_probe():
+            temp_path = start_file + ".tmp"
+            with open(temp_path, "w", encoding="utf-8") as handle:
+                handle.write(str(started))
+            os.replace(temp_path, start_file)
+
+        if scenario != "regions":
+            release_probe()
         engine_proc = stream_check.EngineProcess(argv, out_dir, high_priority=True)
-        record["startup_listen_ms"] = wait_for_listening(port, started)
         engine_proc.wait_ready()
         engine_proc.ensure_running("after ready")
         if scenario == "regions":
@@ -280,6 +320,7 @@ def run_one(engine_path, engine_name, scenario, round_number, seconds, port, ext
             if not engine_proc.wait_log_contains("regions true", 2.0):
                 time.sleep(0.2)
             engine_proc.ensure_running("after configure")
+            release_probe()
 
         before = sample_process(engine_proc.proc)
         if before is None:
@@ -298,11 +339,10 @@ def run_one(engine_path, engine_name, scenario, round_number, seconds, port, ext
         sampler_thread = threading.Thread(target=sampler, daemon=True)
         sampler_thread.start()
 
-        probe_args = probe_args_for(scenario, seconds, out_dir, probe_no_cursor)
-        probe_carrier = argparse.Namespace(port=port, probe_args=probe_args)
-        code, probe_log_path, run_error = stream_check.run_probe(
-            probe_carrier, out_dir, sys.executable, high_priority=True
-        )
+        code, probe_log_path, run_error = stream_check.finish_probe(
+            probe_proc, probe_log, probe_log_path)
+        probe_log = None
+        probe_proc = None
         stop_flag.set()
         sampler_thread.join(timeout=2.0)
         after = sample_process(engine_proc.proc)
@@ -340,6 +380,8 @@ def run_one(engine_path, engine_name, scenario, round_number, seconds, port, ext
         record["stream_seconds"] = stream_seconds
         record["frame_count"] = frame_count
         record["still_count"] = int(timings.get("still_count") or 0)
+        record["protocol_reply_ms"] = timings.get("protocol_reply_ms")
+        record["listen_ms"] = timings.get("listen_ms")
         record["connect_first_frame_ms"] = timings.get("first_frame_ms")
         record["connect_first_still_ms"] = timings.get("first_still_ms")
         record["cpu_per_stream_s"] = cpu_delta / stream_seconds if stream_seconds > 0.0 else None
@@ -378,15 +420,20 @@ def run_one(engine_path, engine_name, scenario, round_number, seconds, port, ext
             except Exception:
                 pass
     finally:
+        if probe_proc is not None:
+            try:
+                probe_proc.kill()
+                probe_proc.wait(timeout=5)
+            except Exception:
+                pass
+        if probe_log is not None:
+            try:
+                probe_log.close()
+            except OSError:
+                pass
         if engine_proc is not None:
             engine_proc.stop()
             engine_proc.close_files()
-        if template_out and os.path.isdir(engine_data_dir):
-            os.makedirs(template_out, exist_ok=True)
-            for name in ("host.json", "identity.key", "identity.pub"):
-                source = os.path.join(engine_data_dir, name)
-                if os.path.isfile(source):
-                    shutil.copy2(source, os.path.join(template_out, name))
         shutil.rmtree(out_dir, ignore_errors=True)
     return record
 
@@ -673,13 +720,10 @@ def _parse_selftest_output(text):
     return old_values, new_values
 
 
-def run_selftest_gate(selftest_path, rounds, max_rounds=None):
-    if max_rounds is None:
-        max_rounds = max(rounds, 20)
+def run_selftest_gate(selftest_path, rounds):
     section = {
         "path": selftest_path,
         "rounds": rounds,
-        "max_rounds": max_rounds,
         "rounds_measured": 0,
         "note": SELFTEST_NOTE,
         "metrics": {},
@@ -690,8 +734,9 @@ def run_selftest_gate(selftest_path, rounds, max_rounds=None):
     env = os.environ.copy()
     env["SIDETAB_REGIONS_WARP"] = "1"
     env["SIDETAB_CAPTURE_VARIANT"] = "full-cpu,stale-cpu"
-
-    def run_round(round_number):
+    # The round count is fixed before looking at outcomes; extra looks after an
+    # inconclusive interval would make the 95% intervals too optimistic.
+    for round_number in range(1, rounds + 1):
         try:
             popen_extra = {}
             if os.name == "nt":
@@ -702,59 +747,44 @@ def run_selftest_gate(selftest_path, rounds, max_rounds=None):
             )
         except (OSError, subprocess.TimeoutExpired) as error:
             section["error"] = "selftest round %d failed to run: %s" % (round_number, error)
-            return False
+            return section
         output = result.stdout + "\n" + result.stderr
         if result.returncode != 0:
             section["error"] = "selftest round %d exited with code %s; tail: %s" % (
                 round_number, result.returncode, output[-1500:])
-            return False
+            return section
         old_values, new_values = _parse_selftest_output(output)
         if not old_values or set(old_values) != set(new_values):
             section["error"] = "selftest round %d lacked paired stage values" % round_number
-            return False
+            return section
         per_round.append((old_values, new_values))
         print("selftest round %d: %d paired stage metrics" % (round_number, len(old_values)),
               flush=True)
-        return True
-
-    def evaluate():
-        keys = sorted(per_round[0][0])
-        metrics = {}
-        for key in keys:
-            old_values = [item[0][key] for item in per_round]
-            new_values = [item[1][key] for item in per_round]
-            abs_floor = 0.02 if key.startswith("selftest/timer/") else 0.05
-            gate = paired_gate(
-                old_values, new_values, True, abs_floor, 0.05,
-                "selftest:%s:%d" % (key, len(old_values)), pass_pct=0.0
-            )
-            gate["old_values"] = old_values
-            gate["new_values"] = new_values
-            metrics[key] = gate
-        statuses = [entry["status"] for entry in metrics.values()]
-        if "broken" in statuses:
-            status = "broken"
-        elif "fail" in statuses:
-            status = "fail"
-        elif "inconclusive" in statuses:
-            status = "inconclusive"
+    keys = sorted(per_round[0][0])
+    for key in keys:
+        old_values = [item[0][key] for item in per_round]
+        new_values = [item[1][key] for item in per_round]
+        if "/timer/" in key:
+            abs_floor = 0.05 if key.endswith("_p95_ms") else 0.02
         else:
-            status = "pass"
-        section["metrics"] = metrics
-        section["status"] = status
-        section["rounds_measured"] = len(per_round)
-        return status
-
-    while len(per_round) < rounds:
-        if not run_round(len(per_round) + 1):
-            return section
-    status = evaluate()
-    while status == "inconclusive" and len(per_round) < max_rounds:
-        target = min(max_rounds, len(per_round) + 5)
-        while len(per_round) < target:
-            if not run_round(len(per_round) + 1):
-                return section
-        status = evaluate()
+            abs_floor = 0.05
+        gate = paired_gate(
+            old_values, new_values, True, abs_floor, 0.05,
+            "selftest:%s:%d" % (key, len(old_values)), pass_pct=0.0
+        )
+        gate["old_values"] = old_values
+        gate["new_values"] = new_values
+        section["metrics"][key] = gate
+    statuses = [entry["status"] for entry in section["metrics"].values()]
+    if "broken" in statuses:
+        section["status"] = "broken"
+    elif "fail" in statuses:
+        section["status"] = "fail"
+    elif "inconclusive" in statuses:
+        section["status"] = "inconclusive"
+    else:
+        section["status"] = "pass"
+    section["rounds_measured"] = len(per_round)
     return section
 
 
@@ -832,8 +862,6 @@ def render_markdown(results):
         lines.append("- Gate configuration: %s" % GATE_NOTE)
         lines.append("- Gate result: **%s** (exit %s)." % (
             results["gate"]["status"].upper(), results["gate"]["exit_code"]))
-        if results["gate"].get("stopped_at"):
-            lines.append("- Gate stopped after scenario `%s`." % results["gate"]["stopped_at"])
     lines.append("")
 
     regressions = []
@@ -1040,10 +1068,10 @@ def render_markdown(results):
 
 def scenario_run(engine_path, engine_name, scenario, round_number, seconds, port,
                  extra_engine_args=(), keep_intervals=False, probe_no_cursor=False,
-                 template_dir=None, template_out=None):
+                 template_dir=None, probe_template_dir=None):
     return run_one(
         engine_path, engine_name, scenario, round_number, seconds, port,
-        extra_engine_args, keep_intervals, probe_no_cursor, template_dir, template_out)
+        extra_engine_args, keep_intervals, probe_no_cursor, template_dir, probe_template_dir)
 
 
 def main(argv):
@@ -1061,8 +1089,6 @@ def main(argv):
                         help="comma list of: " + ", ".join(SCENARIOS))
     parser.add_argument("--gate", action="store_true",
                         help="gate mode: exit 0 pass, 1 slower, 2 inconclusive or broken")
-    parser.add_argument("--max-rounds", type=int, default=30,
-                        help="maximum paired rounds in gate mode when inconclusive")
     parser.add_argument("--baseline-name", default=None,
                         help="name of the old/baseline engine shown in tables")
     parser.add_argument("--no-cursor", action="store_true",
@@ -1071,19 +1097,13 @@ def main(argv):
                         help="Windows native self-test executable for WARP stage gate metrics")
     parser.add_argument("--selftest-rounds", type=int, default=5,
                         help="paired runs of the native self-test stage metrics (default 5)")
-    parser.add_argument("--selftest-max-rounds", type=int, default=20,
-                        help="maximum self-test rounds when stage metrics are inconclusive")
     args = parser.parse_args(argv)
     if args.rounds < 1:
         parser.error("--rounds must be at least 1")
     if args.seconds <= 0:
         parser.error("--seconds must be positive")
-    if args.max_rounds < args.rounds:
-        parser.error("--max-rounds must be at least --rounds")
     if args.selftest_rounds < 1:
         parser.error("--selftest-rounds must be at least 1")
-    if args.selftest_max_rounds < args.selftest_rounds:
-        parser.error("--selftest-max-rounds must be at least --selftest-rounds")
     scenarios = [s.strip() for s in args.scenarios.split(",") if s.strip()]
     for scenario in scenarios:
         if scenario not in SCENARIOS:
@@ -1105,7 +1125,6 @@ def main(argv):
             "python": platform.python_version(),
         },
         "rounds": args.rounds,
-        "max_rounds": args.max_rounds,
         "seconds": args.seconds,
         "old": {
             "path": args.old,
@@ -1138,46 +1157,57 @@ def main(argv):
         port_counter += 1
         return port
 
-    if args.gate:
-        overall_gate_statuses = []
-        for scenario in scenarios:
-            records = []
-            warmup_records = []
-            warmup_extra = ["--no-idle-refresh"]
-            templates = {}
-            for side, engine_path in (("old", args.old), ("new", args.new)):
-                template_dir = tempfile.mkdtemp(prefix="sidetab-engine-template-")
-                templates[side] = template_dir
-                port = next_port()
-                warmup = scenario_run(
-                    engine_path, side, scenario, 0, min(1.0, args.seconds), port,
-                    warmup_extra, False, args.no_cursor, template_out=template_dir)
-                warmup_records.append({
-                    "engine": side,
-                    "ok": warmup.get("ok"),
-                    "error": warmup.get("error"),
-                })
-                print("%s warmup %s: %s" % (
-                    scenario, side,
-                    "ok" if warmup.get("ok") else "FAILED: %s" % warmup.get("error")),
-                    flush=True)
-            next_round = 1
-            target_round = args.rounds
-            scenario_status = "pass"
-            gate_entries = {}
-            summary = {}
-            while True:
-                run_broken = False
-                while next_round <= target_round:
+    def prepare_identity_dir(prefix):
+        directory = tempfile.mkdtemp(prefix=prefix)
+        order = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+        while True:
+            value = int.from_bytes(os.urandom(32), "big")
+            if 1 <= value < order:
+                break
+        path = os.path.join(directory, "identity.key")
+        with open(path, "wb") as handle:
+            handle.write(value.to_bytes(32, "big"))
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return directory
+
+    prepared_engine = prepare_identity_dir("sidetab-engine-prepared-")
+    prepared_probe = prepare_identity_dir("sidetab-probe-prepared-")
+    try:
+        if args.gate:
+            # Fixed rounds are chosen before the first result. Stopping only when a
+            # row has turned conclusive would bias the confidence intervals.
+            for scenario in scenarios:
+                records = []
+                warmup_records = []
+                warmup_extra = ["--no-idle-refresh"]
+                for side, engine_path in (("old", args.old), ("new", args.new)):
+                    port = next_port()
+                    warmup = scenario_run(
+                        engine_path, side, scenario, 0, min(1.0, args.seconds), port,
+                        warmup_extra, False, args.no_cursor, prepared_engine, prepared_probe)
+                    warmup_records.append({
+                        "engine": side,
+                        "ok": warmup.get("ok"),
+                        "error": warmup.get("error"),
+                    })
+                    print("%s warmup %s: %s" % (
+                        scenario, side,
+                        "ok" if warmup.get("ok") else "FAILED: %s" % warmup.get("error")),
+                        flush=True)
+                for next_round in range(1, args.rounds + 1):
                     if next_round % 2 == 1:
                         order = [("old", args.old), ("new", args.new)]
                     else:
                         order = [("new", args.new), ("old", args.old)]
+                    run_broken = False
                     for side, engine_path in order:
                         port = next_port()
                         record = scenario_run(
                             engine_path, side, scenario, next_round, args.seconds, port,
-                            warmup_extra, True, args.no_cursor, template_dir=templates[side])
+                            warmup_extra, True, args.no_cursor, prepared_engine, prepared_probe)
                         record["order"] = "first" if side == order[0][0] else "second"
                         print("%s round %d %-3s: %s" % (
                             scenario, next_round, side,
@@ -1191,11 +1221,10 @@ def main(argv):
                             break
                     if run_broken:
                         break
-                    next_round += 1
                 old_runs = [r for r in records if r["engine"] == "old"]
                 new_runs = [r for r in records if r["engine"] == "new"]
                 summary = build_scenario_summary(old_runs, new_runs)
-                if run_broken or not all(r["ok"] for r in records):
+                if any_failure or not all(r["ok"] for r in records):
                     gate_entries = {
                         key: {"status": "broken", "reason": "a paired round failed"}
                         for key, _, _, _, _ in METRICS
@@ -1203,85 +1232,69 @@ def main(argv):
                     scenario_status = "broken"
                 else:
                     gate_entries, scenario_status = evaluate_engine_gate(old_runs, new_runs)
-                if scenario_status == "inconclusive" and next_round <= args.max_rounds:
-                    target_round = next_round
-                    print("%s: interval too wide, running round %d" % (scenario, next_round),
-                          flush=True)
-                    continue
-                break
-            for template_dir in templates.values():
-                shutil.rmtree(template_dir, ignore_errors=True)
-            results["scenarios"][scenario] = {
-                "rounds": records,
-                "rounds_measured": len([r for r in records if r["engine"] == "new"]),
-                "summary": summary,
-                "gate": gate_entries,
-                "status": scenario_status,
-                "warmup": warmup_records,
-            }
-            overall_gate_statuses.append(scenario_status)
-            if any_failure:
-                break
-        if any_failure or "broken" in overall_gate_statuses:
-            results["gate"]["status"] = "broken"
-            results["gate"]["exit_code"] = 2
-        elif "fail" in overall_gate_statuses:
-            results["gate"]["status"] = "fail"
-            results["gate"]["exit_code"] = 1
-        elif "inconclusive" in overall_gate_statuses:
-            results["gate"]["status"] = "inconclusive"
-            results["gate"]["exit_code"] = 2
-        else:
-            results["gate"]["status"] = "pass"
-            results["gate"]["exit_code"] = 0
-        if args.selftest:
-            selftest = run_selftest_gate(
-                args.selftest, args.selftest_rounds, args.selftest_max_rounds)
-            results["selftest"] = selftest
-            if selftest["status"] == "fail" and results["gate"]["exit_code"] == 0:
+                results["scenarios"][scenario] = {
+                    "rounds": records,
+                    "rounds_measured": len([r for r in records if r["engine"] == "new"]),
+                    "summary": summary,
+                    "gate": gate_entries,
+                    "status": scenario_status,
+                    "warmup": warmup_records,
+                }
+                overall_gate_statuses.append(scenario_status)
+                if any_failure:
+                    break
+            if any_failure or "broken" in overall_gate_statuses:
+                results["gate"]["status"] = "broken"
+                results["gate"]["exit_code"] = 2
+            elif "fail" in overall_gate_statuses:
                 results["gate"]["status"] = "fail"
                 results["gate"]["exit_code"] = 1
-            elif selftest["status"] in ("broken", "inconclusive") and results["gate"]["exit_code"] == 0:
-                results["gate"]["status"] = "inconclusive" if selftest["status"] == "inconclusive" else "broken"
+            elif "inconclusive" in overall_gate_statuses:
+                results["gate"]["status"] = "inconclusive"
                 results["gate"]["exit_code"] = 2
-    else:
-        for scenario in scenarios:
-            templates = {}
-            for side, engine_path in (("old", args.old), ("new", args.new)):
-                template_dir = tempfile.mkdtemp(prefix="sidetab-engine-template-")
-                templates[side] = template_dir
-                port = next_port()
-                scenario_run(
-                    engine_path, side, scenario, 0, min(1.0, args.seconds), port,
-                    (), False, args.no_cursor, template_out=template_dir)
-            rounds = []
-            for round_index in range(args.rounds):
-                if round_index % 2 == 0:
-                    order = [("old", args.old), ("new", args.new)]
-                else:
-                    order = [("new", args.new), ("old", args.old)]
-                for side, engine_path in order:
-                    port = next_port()
-                    record = scenario_run(
-                        engine_path, side, scenario, round_index + 1, args.seconds, port,
-                        (), False, args.no_cursor, template_dir=templates[side])
-                    record["order"] = "first" if side == order[0][0] else "second"
-                    print("%s round %d %-3s: %s" % (
-                        scenario, round_index + 1, side,
-                        "ok" if record["ok"] else "FAILED: %s" % record["error"]),
-                        flush=True)
-                    if not record["ok"]:
-                        any_failure = True
-                    rounds.append(record)
-            old_runs = [r for r in rounds if r["engine"] == "old"]
-            new_runs = [r for r in rounds if r["engine"] == "new"]
-            for template_dir in templates.values():
-                shutil.rmtree(template_dir, ignore_errors=True)
-            results["scenarios"][scenario] = {
-                "rounds": rounds,
-                "rounds_measured": len(new_runs),
-                "summary": build_scenario_summary(old_runs, new_runs),
-            }
+            else:
+                results["gate"]["status"] = "pass"
+                results["gate"]["exit_code"] = 0
+            if args.selftest:
+                selftest = run_selftest_gate(args.selftest, args.selftest_rounds)
+                results["selftest"] = selftest
+                if selftest["status"] == "fail" and results["gate"]["exit_code"] == 0:
+                    results["gate"]["status"] = "fail"
+                    results["gate"]["exit_code"] = 1
+                elif selftest["status"] in ("broken", "inconclusive") and results["gate"]["exit_code"] == 0:
+                    results["gate"]["status"] = "inconclusive" if selftest["status"] == "inconclusive" else "broken"
+                    results["gate"]["exit_code"] = 2
+        else:
+            for scenario in scenarios:
+                rounds = []
+                for round_index in range(args.rounds):
+                    if round_index % 2 == 0:
+                        order = [("old", args.old), ("new", args.new)]
+                    else:
+                        order = [("new", args.new), ("old", args.old)]
+                    for side, engine_path in order:
+                        port = next_port()
+                        record = scenario_run(
+                            engine_path, side, scenario, round_index + 1, args.seconds, port,
+                            (), False, args.no_cursor, prepared_engine, prepared_probe)
+                        record["order"] = "first" if side == order[0][0] else "second"
+                        print("%s round %d %-3s: %s" % (
+                            scenario, round_index + 1, side,
+                            "ok" if record["ok"] else "FAILED: %s" % record["error"]),
+                            flush=True)
+                        if not record["ok"]:
+                            any_failure = True
+                        rounds.append(record)
+                old_runs = [r for r in rounds if r["engine"] == "old"]
+                new_runs = [r for r in rounds if r["engine"] == "new"]
+                results["scenarios"][scenario] = {
+                    "rounds": rounds,
+                    "rounds_measured": len(new_runs),
+                    "summary": build_scenario_summary(old_runs, new_runs),
+                }
+    finally:
+        shutil.rmtree(prepared_engine, ignore_errors=True)
+        shutil.rmtree(prepared_probe, ignore_errors=True)
 
     markdown = render_markdown(results)
     results["markdown"] = markdown

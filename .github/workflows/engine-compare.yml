@@ -182,7 +182,7 @@ jobs:
     timeout-minutes: 35
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 5
       matrix:
         include:
           - {baseline: legacy, scenario: classic, selftest: true}
@@ -239,9 +239,8 @@ jobs:
             --new engines/new/sidetab-engine.exe
             --gate
             --baseline-name "${{ matrix.baseline }}"
-            --seconds 8
-            --rounds 10
-            --max-rounds 40
+            --seconds 5
+            --rounds 20
             --scenarios "${{ matrix.scenario }}"
             --out out/results.json
           )
@@ -252,7 +251,7 @@ jobs:
             export SIDETAB_REGIONS_WARP=1
           fi
           if [ "${{ matrix.selftest }}" = "true" ]; then
-            args+=(--selftest build/selftest.exe --selftest-rounds 10)
+            args+=(--selftest build/selftest.exe --selftest-rounds 20)
           fi
           python tools/engine_compare.py "${args[@]}"
       - name: Upload results.json
@@ -323,7 +322,7 @@ jobs:
             --old build/sidetab-engine-blood \
             --new build/sidetab-engine \
             --gate --baseline-name blood \
-            --seconds 8 --rounds 10 --max-rounds 40 \
+            --seconds 5 --rounds 10 \
             --scenarios classic,hybrid,stills,tiled,regions \
             --out out/results.json
       - name: Upload results.json

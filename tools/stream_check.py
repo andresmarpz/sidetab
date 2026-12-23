@@ -297,7 +297,7 @@ def read_text(path):
         return "<could not read %s: %s>" % (path, error)
 
 
-def run_probe(args, out_dir, python, high_priority=False):
+def start_probe(args, out_dir, python, high_priority=False, extra_args=()):
     log_path = os.path.join(out_dir, "probe.log")
     argv = [
         python, PROBE,
@@ -306,27 +306,42 @@ def run_probe(args, out_dir, python, high_priority=False):
         "--data-dir", os.path.join(out_dir, "probe"),
         "--pair", "auto",
         "--png", os.path.join(out_dir, "out.png"),
-    ] + args.probe_args
+    ] + list(extra_args) + args.probe_args
     popen_extra = {}
     if os.name == "nt" and high_priority:
         popen_extra["creationflags"] = subprocess.HIGH_PRIORITY_CLASS
-    with open(log_path, "w", encoding="utf-8") as log:
-        proc = subprocess.Popen(
-            argv,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            **popen_extra,
-        )
-        try:
-            code = proc.wait(timeout=PROBE_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
-            return None, log_path, "probe timed out after %.0fs" % PROBE_TIMEOUT
+    log = open(log_path, "w", encoding="utf-8")
+    proc = subprocess.Popen(
+        argv,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **popen_extra,
+    )
+    return proc, log_path, log
+
+
+def finish_probe(proc, log, log_path, timeout=PROBE_TIMEOUT):
+    try:
+        code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+        code = None
+    try:
+        log.close()
+    except OSError:
+        pass
+    if code is None:
+        return None, log_path, "probe timed out after %.0fs" % timeout
     return code, log_path, None
+
+
+def run_probe(args, out_dir, python, high_priority=False, extra_args=()):
+    proc, log_path, log = start_probe(args, out_dir, python, high_priority, extra_args)
+    return finish_probe(proc, log, log_path)
 
 
 def parse_args(argv):

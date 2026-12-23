@@ -1,0 +1,302 @@
+name: Gate proof
+
+on:
+  push:
+    paths: [.github/workflows/proof.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-current-and-slow:
+    name: Build current and deliberately slow throwaway engines
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install Blood
+        run: ./scripts/install-blood.sh
+      - name: Fetch Blood packages
+        run: ~/.blood/bin/blood pkg fetch
+      - name: Install xwin
+        run: ./scripts/install-xwin.sh
+      - name: Install LLVM and lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19 llvm-19
+      - name: Cache the Windows SDK
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/sidetab-xwin
+          key: ${{ runner.os }}-xwin-0.10.0-${{ hashFiles('scripts/install-xwin.sh', 'scripts/windows-sdk.sh') }}
+      - name: Build the current Windows engine
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
+          source scripts/windows-sdk.sh
+          mkdir -p dist
+          cd engine
+          blood build engine.main --release --opt s --lto full --symbols --target x86_64-pc-windows-msvc -o ../dist/current.exe
+      - name: Build a throwaway engine with 1 ms extra per frame
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
+          git worktree add --detach slow-frames HEAD
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("slow-frames/engine/fake_source.blood")
+          text = path.read_text()
+          old = "            .Some(step) => {\n                source.publish(capture.frame_index)"
+          new = "            .Some(step) => {\n                std.sys.Clock.sleep(std.time.nanos(1_000_000u64))\n                source.publish(capture.frame_index)"
+          if old not in text:
+              raise SystemExit("slow frames patch point not found")
+          path.write_text(text.replace(old, new, 1))
+          PY
+          source scripts/windows-sdk.sh
+          cd slow-frames/engine
+          blood build engine.main --release --opt s --lto full --symbols --target x86_64-pc-windows-msvc -o ../../dist/slow-frames.exe
+      - name: Build a throwaway engine with 20 ms extra before engine startup
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
+          git worktree add --detach slow-connect HEAD
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("slow-connect/engine/main.blood")
+          text = path.read_text()
+          old = "    if !std.os.windows() {\n        Os.streaming(0u32)\n    }\n    let now_start: i64 = Os.now_us().to_i64()"
+          new = "    if !std.os.windows() {\n        Os.streaming(0u32)\n    }\n    std.sys.Clock.sleep(std.time.millis(20i64))\n    let now_start: i64 = Os.now_us().to_i64()"
+          if old not in text:
+              raise SystemExit("slow connect patch point not found")
+          path.write_text(text.replace(old, new, 1))
+          PY
+          source scripts/windows-sdk.sh
+          cd slow-connect/engine
+          blood build engine.main --release --opt s --lto full --symbols --target x86_64-pc-windows-msvc -o ../../dist/slow-connect.exe
+      - name: Upload the current engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-windows-current
+          path: dist/current.exe
+          if-no-files-found: error
+      - name: Upload the slow frame engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-windows-slow-frames
+          path: dist/slow-frames.exe
+          if-no-files-found: error
+      - name: Upload the slow connect engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-windows-slow-connect
+          path: dist/slow-connect.exe
+          if-no-files-found: error
+
+  build-legacy:
+    name: Build legacy Windows engine for proof
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check out the legacy commit
+        run: |
+          LEGACY=$(python3 -c 'import json; print(json.load(open("tools/perf-baseline.json"))["legacy"])')
+          git worktree add --detach legacy "$LEGACY"
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            legacy-target
+          key: ${{ runner.os }}-cargo-legacy-proof
+          restore-keys: |
+            ${{ runner.os }}-cargo-legacy-
+      - name: Build the legacy Windows engine
+        env:
+          CARGO_TARGET_DIR: legacy-target
+        run: cargo build --release --manifest-path legacy/windows/Cargo.toml
+      - name: Upload the legacy engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-windows-legacy
+          path: legacy-target/release/sidetab-engine.exe
+          if-no-files-found: error
+
+  old-old:
+    name: Old against old trial ${{ matrix.trial }}
+    needs: build-legacy
+    runs-on: windows-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        trial: [1, 2, 3, 4, 5]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the legacy engine
+        uses: actions/download-artifact@v4
+        with:
+          name: proof-windows-legacy
+          path: engines/legacy
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install probe dependencies
+        run: python -m pip install --upgrade pip cryptography pillow
+      - name: Run the gate with the old engine on both sides
+        run: |
+          mkdir -p out
+          set +e
+          python tools/engine_compare.py \
+            --old engines/legacy/sidetab-engine.exe \
+            --new engines/legacy/sidetab-engine.exe \
+            --gate --baseline-name legacy --no-cursor \
+            --seconds 2 --rounds 20 \
+            --scenarios classic,hybrid,stills,tiled \
+            --out "out/oldold-${{ matrix.trial }}.json" \
+            > "out/oldold-${{ matrix.trial }}.log" 2>&1
+          code=$?
+          echo "old-old trial ${{ matrix.trial }} exit=$code"
+          tail -50 "out/oldold-${{ matrix.trial }}.log"
+          if [ "$code" -eq 1 ]; then
+            echo "FAIL: old-vs-old produced a slower verdict"
+            exit 1
+          fi
+          exit "$code"
+      - name: Upload trial results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-old-old-${{ matrix.trial }}
+          path: |
+            out/oldold-${{ matrix.trial }}.json
+            out/oldold-${{ matrix.trial }}.log
+          if-no-files-found: warn
+
+  slow-frames:
+    name: Slow frame build fails frame rows
+    needs: build-current-and-slow
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: proof-windows-current
+          path: engines/current
+      - uses: actions/download-artifact@v4
+        with:
+          name: proof-windows-slow-frames
+          path: engines/slow
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --upgrade pip cryptography pillow
+      - name: Run the gate against the slow-frame engine and require exit 1
+        run: |
+          mkdir -p out
+          set +e
+          python tools/engine_compare.py \
+            --old engines/current/current.exe \
+            --new engines/slow/slow-frames.exe \
+            --gate --baseline-name current \
+            --seconds 2 --rounds 10 \
+            --scenarios classic \
+            --out out/slow-frames.json > out/slow-frames.log 2>&1
+          code=$?
+          echo "slow-frame gate exit=$code"
+          tail -80 out/slow-frames.log
+          if [ "$code" -ne 1 ]; then
+            echo "FAIL: gate did not exit 1 for the slow-frame build"
+            exit 1
+          fi
+          python - <<'PY'
+          import json
+          d = json.load(open("out/slow-frames.json"))
+          failed = sorted(k for k, v in d["scenarios"]["classic"]["gate"].items() if v["status"] == "fail")
+          print("failed rows:", failed)
+          assert any(k in failed for k in ("fps", "frame_interval_p50_ms", "frame_interval_p95_ms")), failed
+          assert "protocol_reply_ms" not in failed, failed
+          PY
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-slow-frames-results
+          path: |
+            out/slow-frames.json
+            out/slow-frames.log
+          if-no-files-found: warn
+
+  slow-connect:
+    name: Slow connect build fails first-reply row
+    needs: build-current-and-slow
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: proof-windows-current
+          path: engines/current
+      - uses: actions/download-artifact@v4
+        with:
+          name: proof-windows-slow-connect
+          path: engines/slow
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --upgrade pip cryptography pillow
+      - name: Run the gate against the slow-connect engine and require exit 1
+        run: |
+          mkdir -p out
+          set +e
+          python tools/engine_compare.py \
+            --old engines/current/current.exe \
+            --new engines/slow/slow-connect.exe \
+            --gate --baseline-name current \
+            --seconds 2 --rounds 10 \
+            --scenarios classic \
+            --out out/slow-connect.json > out/slow-connect.log 2>&1
+          code=$?
+          echo "slow-connect gate exit=$code"
+          tail -80 out/slow-connect.log
+          if [ "$code" -ne 1 ]; then
+            echo "FAIL: gate did not exit 1 for the slow-connect build"
+            exit 1
+          fi
+          python - <<'PY'
+          import json
+          d = json.load(open("out/slow-connect.json"))
+          failed = sorted(k for k, v in d["scenarios"]["classic"]["gate"].items() if v["status"] == "fail")
+          print("failed rows:", failed)
+          assert "protocol_reply_ms" in failed, failed
+          PY
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-slow-connect-results
+          path: |
+            out/slow-connect.json
+            out/slow-connect.log
+          if-no-files-found: warn

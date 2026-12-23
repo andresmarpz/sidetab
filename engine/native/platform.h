@@ -274,6 +274,9 @@ int32_t st_p256_generate(uint8_t *private_key, size_t private_len, uint8_t *publ
 int32_t st_p256_public(const uint8_t *private_key, size_t private_len, uint8_t *public_key, size_t public_len);
 int32_t st_p256_shared(const uint8_t *private_key, size_t private_len, const uint8_t *peer_public, size_t peer_len,
                        uint8_t *secret, size_t secret_len);
+int32_t st_p256_shared_public(const uint8_t *private_key, size_t private_len, const uint8_t *own_public,
+                              size_t own_len, const uint8_t *peer_public, size_t peer_len,
+                              uint8_t *secret, size_t secret_len);
 // AES-256-GCM, 12-byte nonce, 16-byte tag. A cipher belongs to one direction and one thread.
 StHandle st_cipher_new(const uint8_t *key, size_t key_len);
 void st_cipher_free(StHandle cipher);

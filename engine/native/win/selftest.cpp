@@ -89,7 +89,7 @@ static int exercise_frames(void) {
     StHandle other = st_frame_from_bgra(pixels, sizeof(pixels), 4, 3, nullptr, 0);
     if (!other) return 11;
     if (!st_frame_rect_equal(frame, other, &rect)) return 12;
-    if (st_frame_info(other, &info) || info.dirty_count != 0) return 13;
+    if (!st_frame_info(other, &info) || info.dirty_count != 0) return 13;
     pixels[(1 * 4 + 1) * 4] ^= 0xff;
     StHandle changed = st_frame_from_bgra(pixels, sizeof(pixels), 4, 3, nullptr, 0);
     if (!changed) return 14;

@@ -947,10 +947,6 @@ priv fn release_last_buffers(mut s: Session) needs { Os } {
         Os.frame_release(s.video.last_buffer)
         s.video.last_buffer = 0u64
     }
-    if s.video.last_native_buffer != 0u64 {
-        Os.frame_release(s.video.last_native_buffer)
-        s.video.last_native_buffer = 0u64
-    }
 }
 
 priv fn clear_capture_state(mut s: Session) needs { Os } {

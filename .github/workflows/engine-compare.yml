@@ -1,16 +1,70 @@
 name: Engine compare
 
 on:
+  workflow_call:
+  pull_request:
+    branches: [main]
   push:
-    branches: [port/bench-ab]
+    branches: [main, blood-port, port/bench-ab]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  baselines:
+    name: Read performance baselines
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      legacy: ${{ steps.read.outputs.legacy }}
+      blood: ${{ steps.read.outputs.blood }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Validate baselines
+        id: read
+        shell: bash
+        run: |
+          LEGACY=$(python3 -c 'import json; print(json.load(open("tools/perf-baseline.json"))["legacy"])')
+          BLOOD=$(python3 -c 'import json; print(json.load(open("tools/perf-baseline.json"))["blood"])')
+          BASE="${{ github.event.pull_request.base.sha }}"
+          if [ -z "$BASE" ] && [ "${{ github.event_name }}" = "push" ]; then
+            BASE="${{ github.event.before }}"
+          fi
+          python3 - "$LEGACY" "$BLOOD" "$BASE" <<'PY'
+          import json
+          import subprocess
+          import sys
+
+          legacy, blood, base = sys.argv[1:4]
+          for name, value in (("legacy", legacy), ("blood", blood)):
+              if len(value) != 40 or any(c not in "0123456789abcdef" for c in value):
+                  raise SystemExit("%s baseline must be a full 40-character sha" % name)
+          if base and set(base) != {"0"}:
+              old = subprocess.run(
+                  ["git", "show", "%s:tools/perf-baseline.json" % base],
+                  capture_output=True, text=True)
+              if old.returncode == 0:
+                  old_data = json.loads(old.stdout)
+                  old_blood = old_data.get("blood", "")
+                  if old_blood and old_blood != blood:
+                      ancestor = subprocess.run(
+                          ["git", "merge-base", "--is-ancestor", blood, old_blood])
+                      if ancestor.returncode == 0:
+                          reason = json.load(open("tools/perf-baseline.json")).get("blood_reason", "")
+                          if not reason.strip():
+                              raise SystemExit(
+                                  "lowering the blood baseline requires a written blood_reason next to it")
+          PY
+          echo "legacy=$LEGACY" >> "$GITHUB_OUTPUT"
+          echo "blood=$BLOOD" >> "$GITHUB_OUTPUT"
+          echo "legacy=$LEGACY blood=$BLOOD"
+
   windows-new-build:
     name: Build new Windows engine
+    needs: baselines
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -36,27 +90,68 @@ jobs:
           source scripts/windows-sdk.sh
           mkdir -p build
           cd engine
-          blood build engine.main --release --symbols --target x86_64-pc-windows-msvc -o ../build/sidetab-engine.exe
-      - name: Upload the new engine
+          blood build engine.main --release --opt s --lto full --symbols --target x86_64-pc-windows-msvc -o ../build/sidetab-engine.exe
+      - name: Upload the new Windows engine
         uses: actions/upload-artifact@v4
         with:
           name: sidetab-engine-windows-new
           path: build/sidetab-engine.exe
           if-no-files-found: error
 
-  windows-old-build:
-    name: Build old Windows engine
-    runs-on: windows-latest
+  windows-blood-build:
+    name: Build baseline Blood Windows engine
+    needs: baselines
+    runs-on: ubuntu-latest
     timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check out the blood baseline commit
+        run: git worktree add --detach baseline "${{ needs.baselines.outputs.blood }}"
+      - name: Install Blood
+        run: ./scripts/install-blood.sh
+      - name: Fetch Blood packages
+        run: ~/.blood/bin/blood pkg fetch
+      - name: Install xwin
+        run: ./scripts/install-xwin.sh
+      - name: Install LLVM and lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19 llvm-19
+      - name: Cache the Windows SDK
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/sidetab-xwin
+          key: ${{ runner.os }}-xwin-0.10.0-${{ hashFiles('scripts/install-xwin.sh', 'scripts/windows-sdk.sh') }}
+      - name: Build the baseline Blood Windows engine
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
+          source scripts/windows-sdk.sh
+          mkdir -p build
+          cd baseline/engine
+          blood build engine.main --release --opt s --lto full --symbols --target x86_64-pc-windows-msvc -o ../../build/sidetab-engine.exe
+      - name: Upload the baseline Blood Windows engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: sidetab-engine-windows-blood
+          path: build/sidetab-engine.exe
+          if-no-files-found: error
+
+  windows-legacy-build:
+    name: Build legacy Windows engine
+    needs: baselines
+    runs-on: windows-latest
+    timeout-minutes: 25
     defaults:
       run:
         shell: bash
     steps:
-      - name: Check out the old commit
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          ref: dbfbb50e53e24724029d22b63567842caea78a0d
-          path: old
+          fetch-depth: 0
+      - name: Check out the legacy commit
+        run: git worktree add --detach legacy "${{ needs.baselines.outputs.legacy }}"
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
       - name: Cache Cargo
@@ -65,23 +160,24 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            old/windows/target
-          key: ${{ runner.os }}-cargo-old-windows-${{ hashFiles('old/windows/Cargo.lock', 'old/windows/Cargo.toml') }}
+            legacy-target
+          key: ${{ runner.os }}-cargo-legacy-${{ needs.baselines.outputs.legacy }}
           restore-keys: |
-            ${{ runner.os }}-cargo-old-windows-
-      - name: Build the old Windows engine
-        working-directory: old/windows
-        run: cargo build --release
-      - name: Upload the old engine
+            ${{ runner.os }}-cargo-legacy-
+      - name: Build the legacy Windows engine
+        env:
+          CARGO_TARGET_DIR: legacy-target
+        run: cargo build --release --manifest-path legacy/windows/Cargo.toml
+      - name: Upload the legacy Windows engine
         uses: actions/upload-artifact@v4
         with:
-          name: sidetab-engine-windows-old
-          path: old/windows/target/release/sidetab-engine.exe
+          name: sidetab-engine-windows-legacy
+          path: legacy-target/release/sidetab-engine.exe
           if-no-files-found: error
 
   windows-bench:
-    name: Compare Windows engines
-    needs: [windows-new-build, windows-old-build]
+    name: Gate Windows engines
+    needs: [baselines, windows-new-build, windows-blood-build, windows-legacy-build]
     runs-on: windows-latest
     timeout-minutes: 30
     defaults:
@@ -94,57 +190,83 @@ jobs:
         with:
           name: sidetab-engine-windows-new
           path: engines/new
-      - name: Download the old engine
+      - name: Download the baseline Blood engine
         uses: actions/download-artifact@v4
         with:
-          name: sidetab-engine-windows-old
-          path: engines/old
+          name: sidetab-engine-windows-blood
+          path: engines/blood
+      - name: Download the legacy engine
+        uses: actions/download-artifact@v4
+        with:
+          name: sidetab-engine-windows-legacy
+          path: engines/legacy
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - name: Install probe dependencies
         run: python -m pip install --upgrade pip cryptography pillow
-      - name: Run the engine comparison
+      - name: Build the Windows self-test for WARP stage gates
         run: |
+          mkdir -p build
+          cd engine/native/win
+          clang --version
+          clang -O1 -Wall -Wextra -c ../queue.c -o queue.o
+          clang -O1 -Wall -Wextra -c ../net.c -o net.o
+          clang++ -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -g -gcodeview -O1 -Wall -Wextra *.cpp queue.o net.o -o ../../../build/selftest.exe \
+            -Wl,/IGNORE:4099 -ld3d11 -ldxgi -lmfplat -lmfuuid -lole32 -loleaut32 -luser32 -lgdi32 -ladvapi32 -lbcrypt -lncrypt -ldnsapi -liphlpapi -lws2_32 -lwinmm -lavrt -lshell32 -ldbghelp
+      - name: Gate against the legacy and last accepted Blood engines
+        run: |
+          set +e
           python tools/engine_compare.py \
-            --old engines/old/sidetab-engine.exe \
+            --old engines/legacy/sidetab-engine.exe \
             --new engines/new/sidetab-engine.exe \
-            --rounds 10 --seconds 4 \
+            --gate --seconds 3 --rounds 10 --max-rounds 14 \
             --scenarios classic,hybrid,stills,tiled \
-            --out results.json
-      - name: Upload results.json
+            --selftest build/selftest.exe --selftest-rounds 5 \
+            --out out/legacy/results.json
+          legacy_code=$?
+          python tools/engine_compare.py \
+            --old engines/blood/sidetab-engine.exe \
+            --new engines/new/sidetab-engine.exe \
+            --gate --seconds 3 --rounds 10 --max-rounds 14 \
+            --scenarios classic,hybrid,stills,tiled,regions \
+            --out out/blood/results.json
+          blood_code=$?
+          echo "legacy gate exit=$legacy_code blood gate exit=$blood_code"
+          if [ "$legacy_code" -ne 0 ] || [ "$blood_code" -ne 0 ]; then
+            if [ "$legacy_code" -eq 0 ] || [ "$blood_code" -eq 0 ]; then
+              :
+            fi
+            if [ "$legacy_code" -eq 1 ] || [ "$blood_code" -eq 1 ]; then
+              exit 1
+            fi
+            exit 2
+          fi
+      - name: Upload legacy comparison results.json
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: engine-compare-windows-results
-          path: results.json
-          if-no-files-found: error
+          name: engine-compare-windows-legacy-results
+          path: out/legacy/results.json
+          if-no-files-found: warn
+      - name: Upload blood comparison results.json
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-compare-windows-blood-results
+          path: out/blood/results.json
+          if-no-files-found: warn
 
-  macos-compare:
-    name: Compare macOS engines
+  macos-new-build:
+    name: Build new macOS engine
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 20
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
-      - name: Check out the old commit
-        uses: actions/checkout@v4
-        with:
-          ref: dbfbb50e53e24724029d22b63567842caea78a0d
-          path: old
-      - name: Cache SwiftPM builds
-        uses: actions/cache@v4
-        with:
-          path: |
-            old/engine/.build
-            old/engine/.swiftpm
-            ~/Library/Caches/org.swift.swiftpm
-          key: ${{ runner.os }}-swiftpm-old-${{ hashFiles('old/engine/Package.swift') }}
-          restore-keys: |
-            ${{ runner.os }}-swiftpm-old-
       - name: Install Blood
         run: ./scripts/install-blood.sh
       - name: Fetch Blood packages
@@ -155,30 +277,113 @@ jobs:
           export MACOSX_DEPLOYMENT_TARGET=14.0
           mkdir -p build
           cd engine
-          blood build engine.main --release --symbols -o ../build/sidetab-engine
-      - name: Build the old Swift engine
+          blood build engine.main --release --opt s --lto full --symbols -o ../build/sidetab-engine
+      - name: Upload the new macOS engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: sidetab-engine-macos-new
+          path: build/sidetab-engine
+          if-no-files-found: error
+
+  macos-blood-build:
+    name: Build baseline Blood macOS engine
+    needs: baselines
+    runs-on: macos-15
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check out the blood baseline commit
+        run: git worktree add --detach baseline "${{ needs.baselines.outputs.blood }}"
+      - name: Install Blood
+        run: ./scripts/install-blood.sh
+      - name: Fetch Blood packages
+        run: ~/.blood/bin/blood pkg fetch
+      - name: Build the baseline Blood macOS engine
         run: |
-          cd old/engine
+          export PATH="$HOME/.blood/bin:$PATH"
+          export MACOSX_DEPLOYMENT_TARGET=14.0
+          mkdir -p build
+          cd baseline/engine
+          blood build engine.main --release --opt s --lto full --symbols -o ../../build/sidetab-engine
+      - name: Upload the baseline Blood macOS engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: sidetab-engine-macos-blood
+          path: build/sidetab-engine
+          if-no-files-found: error
+
+  macos-legacy-build:
+    name: Build legacy macOS Swift engine
+    needs: baselines
+    runs-on: macos-15
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check out the legacy commit
+        run: git worktree add --detach legacy "${{ needs.baselines.outputs.legacy }}"
+      - name: Cache SwiftPM builds
+        uses: actions/cache@v4
+        with:
+          path: |
+            legacy/engine/.build
+            legacy/engine/.swiftpm
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-swiftpm-legacy-${{ needs.baselines.outputs.legacy }}
+          restore-keys: |
+            ${{ runner.os }}-swiftpm-legacy-
+      - name: Build the legacy Swift engine
+        run: |
+          cd legacy/engine
           swift build -c release
-      - name: Compare when the old engine has a fake source
+
+  macos-bench:
+    name: Gate macOS engines
+    needs: [baselines, macos-new-build, macos-blood-build]
+    runs-on: macos-15
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the new macOS engine
+        uses: actions/download-artifact@v4
+        with:
+          name: sidetab-engine-macos-new
+          path: engines/new
+      - name: Download the baseline Blood macOS engine
+        uses: actions/download-artifact@v4
+        with:
+          name: sidetab-engine-macos-blood
+          path: engines/blood
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install probe dependencies
+        run: python -m pip install --upgrade pip cryptography pillow
+      - name: Gate against the last accepted Blood engine
         run: |
-          if grep -q -- '--fake-source' old/engine/Sources/sidetab-engine/main.swift; then
-            python3 -m venv .venv
-            .venv/bin/python -m pip install --upgrade pip cryptography pillow
-            .venv/bin/python tools/engine_compare.py \
-              --old old/engine/.build/release/sidetab-engine \
-              --new build/sidetab-engine \
-              --rounds 10 --seconds 4 \
-              --scenarios classic,hybrid,stills,tiled,regions \
-              --out results.json
-          else
-            printf '%s\n' '{"status":"not_run","platform":"macos","reason":"The old Swift engine at dbfbb50 has no --fake-source mode. It creates a real virtual display and ScreenCaptureKit stream, asks for screen recording permission and cannot be driven headlessly. The old/new macOS comparison is therefore not run."}' > results.json
-            echo "macOS comparison skipped: old Swift engine has no --fake-source mode"
-          fi
+          python tools/engine_compare.py \
+            --old engines/blood/sidetab-engine \
+            --new engines/new/sidetab-engine \
+            --gate --seconds 3 --rounds 10 --max-rounds 14 \
+            --scenarios classic,hybrid,stills,tiled,regions \
+            --out out/results.json
       - name: Upload results.json
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: engine-compare-macos-results
-          path: results.json
+          path: out/results.json
           if-no-files-found: warn

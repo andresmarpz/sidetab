@@ -479,10 +479,6 @@ pub fn submit_scaled(
     s.video.last_scaled_submit_rung = rung
     s.video.last_scaled_submit_us = Os.now_us().to_i64()
     s.video.last_frame_rep = PendingKind.Scaled(rung)
-    if !prime && s.video.last_native_buffer != 0u64 {
-        Os.frame_release(s.video.last_native_buffer)
-        s.video.last_native_buffer = 0u64
-    }
     if keyframe {
         s.video.scaled_needs_key = false
         s.video.scaled_last_key_at = now

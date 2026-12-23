@@ -302,25 +302,6 @@ priv fn replace_last_buffer(mut s: Session, buffer: u64) needs { Os } {
     s.video.last_buffer = buffer
 }
 
-priv fn store_last_native_buffer(mut s: Session, buffer: u64) needs { Os } {
-    if buffer != 0u64 {
-        Os.frame_retain(buffer)
-    }
-    let old = s.video.last_native_buffer
-    s.video.last_native_buffer = buffer
-    if old != 0u64 {
-        Os.frame_release(old)
-    }
-}
-
-priv fn clear_last_native_buffer(mut s: Session) needs { Os } {
-    let old = s.video.last_native_buffer
-    s.video.last_native_buffer = 0u64
-    if old != 0u64 {
-        Os.frame_release(old)
-    }
-}
-
 /// Next PTS above the last submitted one; a duplicate or older capture takes one microsecond step.
 pub fn advance_pts(last_submitted: u64, raw_pts_us: u64) -> u64 {
     if raw_pts_us <= last_submitted {
@@ -586,27 +567,6 @@ pub fn handle_tiled_frame(
     let required_mask = if force { full_mask } else { s.video.pending_dirty_mask | refresh_mask | stale_mask }
     let candidate_mask = if force { full_mask } else { dirty_mask | required_mask }
     let mask = candidate_mask
-    let previous = s.video.last_native_buffer
-    if previous != 0u64 && previous != buffer {
-        let tile_count = grid.tile_count()
-        let ti: u64 = 0u64
-        while ti < tile_count {
-            let bit = 1u8 << ti.to_u8()
-            if (mask & bit) != 0u8 && (required_mask & bit) == 0u8 {
-                let tile_rect = sidetab.tiles.TileGrid.tile_rect(grid, ti)
-                let rect = PixelRect {
-                    x: tile_rect.x.to_u32()
-                    y: tile_rect.y.to_u32()
-                    width: tile_rect.width.to_u32()
-                    height: tile_rect.height.to_u32()
-                }
-                if Os.frame_rect_equal(previous, buffer, rect) != 0i32 {
-                    mask = mask ^ bit
-                }
-            }
-            ti += 1u64
-        }
-    }
     if !tiles_encodable(s, grid, candidate_mask) {
         record_dirty_blocks(mut s, dirty.view_of(), unknown_dirty, now)
         s.video.native_needs_key = true
@@ -696,7 +656,6 @@ pub fn handle_tiled_frame(
         schedule_congestion_retry(mut s)
         return
     }
-    store_last_native_buffer(mut s, buffer)
     s.video.native_needs_key = false
     s.video.deferred_frame_pending = false
     s.video.pending_dirty_mask = 0u8
@@ -994,7 +953,6 @@ pub fn discard_sets_from(mut s: Session, start_index: u64, reason: str) needs { 
     if dropped_native {
         s.video.native_needs_key = true
         s.video.native_key_reason = "drop"
-        clear_last_native_buffer(mut s)
     }
     if dropped_scaled {
         s.video.scaled_needs_key = true
@@ -1470,8 +1428,7 @@ pub fn send_immediate_keyframe_if_possible(mut s: Session) needs { Os } {
         s.video.deferred_frame_pending = false
         s.video.pending_dirty_mask = 0u8
         s.video.last_frame_rep = PendingKind.Tiles
-        store_last_native_buffer(mut s, buffer)
-        if s.video.hybrid_plan is .Some(_) {
+            if s.video.hybrid_plan is .Some(_) {
             s.tiles.tile_stale_mask = 0u8
         }
         mark_full_keyframe(mut s, now_secs())
@@ -1746,8 +1703,7 @@ pub fn send_idle_refresh(mut s: Session) needs { Os } {
         s.video.deferred_frame_pending = false
         s.video.pending_dirty_mask = 0u8
         s.video.last_frame_rep = PendingKind.Tiles
-        store_last_native_buffer(mut s, buffer)
-        if s.video.hybrid_plan is .Some(_) {
+            if s.video.hybrid_plan is .Some(_) {
             s.tiles.tile_stale_mask = 0u8
         }
         mark_full_keyframe(mut s, now_secs())

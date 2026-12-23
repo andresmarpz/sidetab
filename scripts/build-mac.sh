@@ -31,7 +31,7 @@ rm -rf "$build"
 mkdir -p "$build"
 
 echo "==> Engine"
-(cd "$root/engine" && "$blood" build engine.main --release -o "$build/sidetab-engine")
+(cd "$root/engine" && "$blood" build engine.main --release --opt s --lto full -o "$build/sidetab-engine")
 engine="$build/sidetab-engine"
 if [ ! -f "$engine" ]; then
   echo "error: Blood build finished without $engine" >&2

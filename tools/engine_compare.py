@@ -4,12 +4,16 @@
 The engines are started one at a time on the same machine (old, new, new, old, ...), always
 with --fake-source, and driven by tools/probe.py through tools/stream_check.py. It measures
 startup, connect to first frame and first still, CPU, memory, received frame rate, frame
-interval spread, quit time and executable size. Per-frame pipeline telemetry is only included
-when both engines print the same fields with the same meaning; otherwise it is left out and
-named in the output.
+interval spread, quit time and executable size.
+
+With --gate it becomes a build gate: paired bootstrap 95% intervals of the median difference
+per metric, with a small floor per metric. Exit codes: 0 pass, 1 slower, 2 inconclusive or
+broken. When the interval is too wide to rule out a 5% slowdown it runs more paired rounds up
+to --max-rounds and then reports inconclusive.
 
 Usage:
     python3 tools/engine_compare.py --old PATH --new PATH --rounds 10 --out results.json
+    python3 tools/engine_compare.py --old PATH --new PATH --gate --out results.json
 """
 import argparse
 import ctypes
@@ -18,6 +22,8 @@ import json
 import math
 import os
 import platform
+import random
+import re
 import shutil
 import socket
 import statistics
@@ -26,6 +32,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -47,25 +54,34 @@ TELEMETRY_NOTE = (
     "summaries from its own encoder/send timers every second, while the new Blood engine "
     "prints JSONL sent/frame lines only through the flight recorder socket and does not "
     "run that socket on Windows; the fields and meanings are not shared, so they are not "
-    "comparable. On macOS the old Swift engine at the old commit has no --fake-source path, "
-    "so the old/new macOS stream comparison did not run."
+    "comparable. On macOS the old Swift engine at the legacy commit has no --fake-source "
+    "path, so the legacy macOS stream comparison did not run; the macOS gate uses the last "
+    "accepted Blood engine as its baseline."
+)
+
+SELFTEST_NOTE = (
+    "Native Windows self-test stage gate on software WARP only: capture variants compare "
+    "full-cpu (old path) with stale-cpu (production path on WARP), software encode compares "
+    "before with after, and timers compare the old wait with the production queue wait. A "
+    "real graphics card is not covered."
 )
 
 METRICS = [
-    # (key, label, unit, higher_is_worse)
-    ("startup_listen_ms", "Process start to port listening", "ms", True),
-    ("connect_first_frame_ms", "TCP connect to first video frame", "ms", True),
-    ("connect_first_still_ms", "TCP connect to first still", "ms", True),
-    ("cpu_per_stream_s", "Engine CPU per second of stream (user+system)", "s/s", True),
-    ("cpu_per_frame_ms", "Engine CPU per frame", "ms", True),
-    ("peak_mem_mb", "Peak memory", "MB", True),
-    ("steady_mem_mb", "Steady memory", "MB", True),
-    ("fps", "Frames per second received", "fps", False),
-    ("frame_interval_p50_ms", "Time between frames p50", "ms", True),
-    ("frame_interval_p95_ms", "Time between frames p95", "ms", True),
-    ("quit_ms", "Quit time", "ms", True),
-    ("exe_size_bytes", "Executable size", "bytes", True),
+    # (key, label, unit, higher_is_worse, absolute_floor)
+    ("startup_listen_ms", "Process start to port listening", "ms", True, 0.5),
+    ("connect_first_frame_ms", "TCP connect to first video frame", "ms", True, 0.5),
+    ("connect_first_still_ms", "TCP connect to first still", "ms", True, 0.5),
+    ("cpu_per_stream_s", "Engine CPU per second of stream (user+system)", "s/s", True, 0.005),
+    ("cpu_per_frame_ms", "Engine CPU per frame", "ms", True, 0.5),
+    ("peak_mem_mb", "Peak memory", "MB", True, 0.5),
+    ("steady_mem_mb", "Steady memory", "MB", True, 0.5),
+    ("fps", "Frames per second received", "fps", False, 0.5),
+    ("frame_interval_p50_ms", "Time between frames p50", "ms", True, 0.5),
+    ("frame_interval_p95_ms", "Time between frames p95", "ms", True, 0.5),
+    ("quit_ms", "Quit time", "ms", True, 0.5),
+    ("exe_size_bytes", "Executable size", "bytes", True, 0.0),
 ]
+METRIC_DEFS = {item[0]: item for item in METRICS}
 
 if os.name == "nt":
     from ctypes import wintypes
@@ -333,7 +349,6 @@ def run_one(engine_path, engine_name, scenario, round_number, seconds, port):
         record["frame_interval_p95_ms"] = percentile(intervals, 0.95)
         record["exe_size_bytes"] = os.path.getsize(engine_path)
 
-        quit_started = time.monotonic()
         quit_elapsed = engine_proc.quit()
         record["quit_ms"] = quit_elapsed * 1000.0
         record["ok"] = True
@@ -367,23 +382,99 @@ def summarize(values):
     }
 
 
-def format_value(value, key):
-    if value is None:
-        return "n/a"
-    if key == "exe_size_bytes":
-        return "%d" % round(value)
-    if key == "cpu_per_stream_s":
-        return "%.3f" % value
-    if key == "cpu_per_frame_ms":
-        return "%.3f" % value
-    if key in ("frame_interval_p50_ms", "frame_interval_p95_ms"):
-        return "%.2f" % value
-    return "%.2f" % value
+def bootstrap_median_ci(diffs, seed_key, iterations=4000):
+    if not diffs:
+        return None, None
+    rng = random.Random(zlib.crc32(seed_key.encode("utf-8")))
+    medians = []
+    n = len(diffs)
+    for _ in range(iterations):
+        sample = [diffs[rng.randrange(n)] for _ in range(n)]
+        medians.append(statistics.median(sample))
+    medians.sort()
+    return percentile(medians, 0.025), percentile(medians, 0.975)
+
+
+def paired_gate(old_values, new_values, higher_is_worse, abs_floor, pct_floor, seed_key):
+    """Gate one metric from paired values; positive difference means new is worse."""
+    if not old_values and not new_values:
+        return {"status": "not_applicable", "reason": "no values in this scenario"}
+    if len(old_values) != len(new_values) or not old_values:
+        return {"status": "broken", "reason": "paired values missing"}
+    diffs = []
+    for old_value, new_value in zip(old_values, new_values):
+        old_value = float(old_value)
+        new_value = float(new_value)
+        diffs.append((new_value - old_value) if higher_is_worse else (old_value - new_value))
+    old_median = statistics.median(float(v) for v in old_values)
+    new_median = statistics.median(float(v) for v in new_values)
+    ci_low, ci_high = bootstrap_median_ci(diffs, seed_key)
+    floor = max(abs_floor, abs(old_median) * pct_floor)
+    pass_limit = max(floor, abs(old_median) * 0.05)
+    if ci_low > floor:
+        status = "fail"
+    elif ci_high <= pass_limit:
+        status = "pass"
+    else:
+        status = "inconclusive"
+    return {
+        "status": status,
+        "n": len(diffs),
+        "old_median": old_median,
+        "new_median": new_median,
+        "paired_diff_median": statistics.median(diffs),
+        "ci_low": ci_low,
+        "ci_high": ci_high,
+        "floor": floor,
+        "pass_limit": pass_limit,
+    }
+
+
+def evaluate_engine_gate(old_runs, new_runs):
+    gate = {}
+    old_by_round = {r["round"]: r for r in old_runs}
+    new_by_round = {r["round"]: r for r in new_runs}
+    for key, label, unit, higher_is_worse, abs_floor in METRICS:
+        old_values = []
+        new_values = []
+        missing = False
+        for round_number in sorted(set(old_by_round) | set(new_by_round)):
+            old_record = old_by_round.get(round_number)
+            new_record = new_by_round.get(round_number)
+            if not old_record or not new_record or not old_record.get("ok") or not new_record.get("ok"):
+                missing = True
+                continue
+            old_value = old_record.get(key)
+            new_value = new_record.get(key)
+            if old_value is None and new_value is None:
+                continue
+            if old_value is None or new_value is None:
+                missing = True
+                continue
+            old_values.append(old_value)
+            new_values.append(new_value)
+        if missing:
+            gate[key] = {"status": "broken", "reason": "a paired round failed or missed this metric"}
+            continue
+        gate[key] = paired_gate(
+            old_values, new_values, higher_is_worse, abs_floor, 0.02,
+            "engine:%s:%s" % (key, len(old_values)),
+        )
+    statuses = [entry["status"] for entry in gate.values() if entry["status"] != "not_applicable"]
+    if "broken" in statuses:
+        overall = "broken"
+    elif "fail" in statuses:
+        overall = "fail"
+    elif "inconclusive" in statuses:
+        overall = "inconclusive"
+    else:
+        overall = "pass"
+    return gate, overall
 
 
 def build_scenario_summary(old_runs, new_runs):
     metrics = {}
-    for key, label, unit, higher_is_worse in METRICS:
+    for key, label, unit, higher_is_worse, _ in METRICS:
         old_stats = summarize([r.get(key) for r in old_runs if r.get("ok")])
         new_stats = summarize([r.get(key) for r in new_runs if r.get("ok")])
         entry = {
@@ -411,9 +502,187 @@ def build_scenario_summary(old_runs, new_runs):
     return metrics
 
 
+def _parse_selftest_output(text):
+    old_values = {}
+    new_values = {}
+    in_capture = False
+    scenario = None
+    for line in text.splitlines():
+        if line.startswith("capture_bench ("):
+            in_capture = True
+            scenario = None
+            continue
+        if in_capture:
+            if line and not line.startswith(" "):
+                in_capture = False
+            else:
+                match = re.match(r"^  ([^\s].*):\s*$", line)
+                if match:
+                    scenario = match.group(1).strip()
+                    continue
+                match = re.match(r"^\s{4}(full-cpu|stale-cpu)\s+total\s+([\d.]+)/([\d.]+)", line)
+                if match and scenario:
+                    side = "old" if match.group(1) == "full-cpu" else "new"
+                    target = old_values if side == "old" else new_values
+                    target["selftest/capture/%s/total_p50_ms" % scenario] = float(match.group(2))
+                    target["selftest/capture/%s/total_p95_ms" % scenario] = float(match.group(3))
+                    continue
+        match = re.match(
+            r"^(before|after)\s+(\d+)x(\d+)\s+\|\s*([\d.]+)\s*/\s*([\d.]+)\s*"
+            r"\|\s*([\d.]+)\s*/\s*([\d.]+)\s*\|\s*([\d.]+)\s*/\s*([\d.]+)\s*"
+            r"\|\s*([\d.]+)\s*/\s*([\d.]+)",
+            line,
+        )
+        if match:
+            side = "old" if match.group(1) == "before" else "new"
+            target = old_values if side == "old" else new_values
+            size = "%sx%s" % (match.group(2), match.group(3))
+            conv_p50, _conv_p95 = float(match.group(4)), float(match.group(5))
+            enc_p50, _enc_p95 = float(match.group(6)), float(match.group(7))
+            _copy_p50, _copy_p95 = float(match.group(8)), float(match.group(9))
+            total_p50, total_p95 = float(match.group(10)), float(match.group(11))
+            target["selftest/encode/%s/conversion_p50_ms" % size] = conv_p50
+            target["selftest/encode/%s/encode_p50_ms" % size] = enc_p50
+            target["selftest/encode/%s/total_p50_ms" % size] = total_p50
+            target["selftest/encode/%s/total_p95_ms" % size] = total_p95
+            continue
+        match = re.match(
+            r"^wait (\d+)us lateness: old p50 ([\d.-]+) p95 ([\d.-]+) max [\d.-]+ us; "
+            r".*?; new p50 ([\d.-]+) p95 ([\d.-]+) max [\d.-]+ us",
+            line,
+        )
+        if match:
+            target_us = match.group(1)
+            old_values["selftest/timer/wait_%sus_p50_ms" % target_us] = float(match.group(2)) / 1000.0
+            old_values["selftest/timer/wait_%sus_p95_ms" % target_us] = float(match.group(3)) / 1000.0
+            new_values["selftest/timer/wait_%sus_p50_ms" % target_us] = float(match.group(4)) / 1000.0
+            new_values["selftest/timer/wait_%sus_p95_ms" % target_us] = float(match.group(5)) / 1000.0
+            continue
+        match = re.match(
+            r"^post to wake: old p50 ([\d.-]+) p95 ([\d.-]+) max [\d.-]+ us; "
+            r"new p50 ([\d.-]+) p95 ([\d.-]+) max [\d.-]+ us",
+            line,
+        )
+        if match:
+            old_values["selftest/timer/post_to_wake_p50_ms"] = float(match.group(1)) / 1000.0
+            old_values["selftest/timer/post_to_wake_p95_ms"] = float(match.group(2)) / 1000.0
+            new_values["selftest/timer/post_to_wake_p50_ms"] = float(match.group(3)) / 1000.0
+            new_values["selftest/timer/post_to_wake_p95_ms"] = float(match.group(4)) / 1000.0
+    return old_values, new_values
+
+
+def run_selftest_gate(selftest_path, rounds):
+    section = {
+        "path": selftest_path,
+        "rounds": rounds,
+        "note": SELFTEST_NOTE,
+        "metrics": {},
+        "status": "broken",
+        "error": None,
+    }
+    per_round = []
+    env = os.environ.copy()
+    env["SIDETAB_REGIONS_WARP"] = "1"
+    env["SIDETAB_CAPTURE_VARIANT"] = "full-cpu,stale-cpu"
+    for round_number in range(1, rounds + 1):
+        try:
+            result = subprocess.run(
+                [selftest_path], capture_output=True, text=True, timeout=600, env=env
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            section["error"] = "selftest round %d failed to run: %s" % (round_number, error)
+            return section
+        output = result.stdout + "\n" + result.stderr
+        if result.returncode != 0:
+            section["error"] = "selftest round %d exited with code %s; tail: %s" % (
+                round_number, result.returncode, output[-1500:])
+            return section
+        old_values, new_values = _parse_selftest_output(output)
+        if not old_values or set(old_values) != set(new_values):
+            section["error"] = "selftest round %d lacked paired stage values" % round_number
+            return section
+        per_round.append((old_values, new_values))
+        print("selftest round %d: %d paired stage metrics" % (round_number, len(old_values)),
+              flush=True)
+    keys = sorted(per_round[0][0])
+    for key in keys:
+        old_values = [item[0][key] for item in per_round]
+        new_values = [item[1][key] for item in per_round]
+        abs_floor = 0.02 if key.startswith("selftest/timer/") else 0.5
+        gate = paired_gate(
+            old_values, new_values, True, abs_floor, 0.02, "selftest:%s:%d" % (key, len(old_values))
+        )
+        gate["old_values"] = old_values
+        gate["new_values"] = new_values
+        section["metrics"][key] = gate
+    statuses = [entry["status"] for entry in section["metrics"].values()]
+    if "broken" in statuses:
+        section["status"] = "broken"
+    elif "fail" in statuses:
+        section["status"] = "fail"
+    elif "inconclusive" in statuses:
+        section["status"] = "inconclusive"
+    else:
+        section["status"] = "pass"
+    return section
+
+
+def format_value(value, key):
+    if value is None:
+        return "n/a"
+    if key == "exe_size_bytes":
+        return "%d" % round(value)
+    if key == "cpu_per_stream_s":
+        return "%.3f" % value
+    if key in ("cpu_per_frame_ms", "frame_interval_p50_ms", "frame_interval_p95_ms"):
+        return "%.2f" % value
+    if key.startswith("selftest/timer/"):
+        return "%.3f" % value
+    return "%.2f" % value
+
+
+def _gate_table_row(key, label, unit, entry):
+    old_stats = entry.get("old")
+    new_stats = entry.get("new")
+    gate = entry.get("gate") or {}
+    status = gate.get("status", "noise")
+    if status == "not_applicable":
+        verdict = "n/a"
+    elif status == "pass":
+        verdict = "pass"
+    elif status == "fail":
+        verdict = "fail (new slower)"
+    elif status == "inconclusive":
+        verdict = "inconclusive"
+    elif status == "broken":
+        verdict = "broken"
+    else:
+        verdict = status
+    ci_text = "n/a"
+    if gate.get("ci_low") is not None:
+        ci_text = "%s .. %s" % (format_value(gate["ci_low"], key), format_value(gate["ci_high"], key))
+    return (
+        "| %s (%s) | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |"
+        % (
+            label, unit,
+            format_value(old_stats["median"], key) if old_stats else "n/a",
+            format_value(old_stats["p95"], key) if old_stats else "n/a",
+            format_value(old_stats["spread"], key) if old_stats else "n/a",
+            format_value(new_stats["median"], key) if new_stats else "n/a",
+            format_value(new_stats["p95"], key) if new_stats else "n/a",
+            format_value(new_stats["spread"], key) if new_stats else "n/a",
+            format_value(gate.get("paired_diff_median"), key) if gate.get("paired_diff_median") is not None else "n/a",
+            ci_text,
+            format_value(gate.get("floor"), key) if gate.get("floor") is not None else "n/a",
+            verdict,
+        )
+    )
+
+
 def render_markdown(results):
+    gate_mode = results.get("gate", {}).get("enabled", False)
     lines = ["# Engine comparison", ""]
-    lines.append("- Mode: `--fake-source` only in CPU memory.")
+    lines.append("- Mode: `--fake-source` only in CPU memory%s." % ("; gate mode" if gate_mode else ""))
     lines.append("- Rounds per engine and scenario: %d; stream seconds per run: %s." % (
         results["rounds"], results["seconds"]))
     lines.append("- Old: `%s` (%d bytes); New: `%s` (%d bytes)." % (
@@ -423,87 +692,185 @@ def render_markdown(results):
         results["host"]["platform"], results["host"]["machine"]))
     lines.append("- Scope: %s" % SCOPE_NOTE)
     lines.append("- Pipeline telemetry: %s" % TELEMETRY_NOTE)
+    if gate_mode:
+        lines.append("- Gate result: **%s** (exit %s)." % (
+            results["gate"]["status"].upper(), results["gate"]["exit_code"]))
+        if results["gate"].get("stopped_at"):
+            lines.append("- Gate stopped after scenario `%s`." % results["gate"]["stopped_at"])
     lines.append("")
+
     regressions = []
     improvements = []
+    gate_failures = []
     for scenario, data in results["scenarios"].items():
-        for key, entry in data["summary"].items():
+        for key, label, unit, higher_is_worse, _ in METRICS:
+            entry = data["summary"][key]
+            if gate_mode:
+                gate = data.get("gate", {}).get(key, {})
+                if gate.get("status") == "fail":
+                    gate_failures.append((scenario, key, entry, gate))
+                continue
             if entry.get("real") and entry.get("direction") == "new_slower":
                 regressions.append((scenario, key, entry))
             elif entry.get("real") and entry.get("direction") == "new_faster":
                 improvements.append((scenario, key, entry))
-    fmt = lambda value, key: format_value(value, key)
-    lines.append("## Real differences where the new engine is slower")
-    if regressions:
-        for scenario, key, entry in regressions:
-            lines.append("- `%s` / %s: old median %s %s (spread %s) vs new median %s %s (spread %s)." % (
-                scenario, entry["label"],
-                fmt(entry["old"]["median"], key), entry["unit"],
-                fmt(entry["old"]["spread"], key),
-                fmt(entry["new"]["median"], key), entry["unit"],
-                fmt(entry["new"]["spread"], key)))
+    if gate_mode:
+        lines.append("## Gate failures where the new engine is slower")
+        if gate_failures:
+            for scenario, key, entry, gate in gate_failures:
+                lines.append(
+                    "- `%s` / %s: old median %s %s vs new median %s %s; paired median %+g, "
+                    "95%% CI %s .. %s, floor %s." % (
+                        scenario, entry["label"],
+                        format_value(gate["old_median"], key), entry["unit"],
+                        format_value(gate["new_median"], key), entry["unit"],
+                        gate["paired_diff_median"], format_value(gate["ci_low"], key),
+                        format_value(gate["ci_high"], key), format_value(gate["floor"], key)))
+        else:
+            lines.append("- None.")
+        lines.append("")
     else:
-        lines.append("- None.")
-    lines.append("")
-    lines.append("## Real differences where the new engine is faster")
-    if improvements:
-        for scenario, key, entry in improvements:
-            lines.append("- `%s` / %s: old median %s %s (spread %s) vs new median %s %s (spread %s)." % (
-                scenario, entry["label"],
-                fmt(entry["old"]["median"], key), entry["unit"],
-                fmt(entry["old"]["spread"], key),
-                fmt(entry["new"]["median"], key), entry["unit"],
-                fmt(entry["new"]["spread"], key)))
-    else:
-        lines.append("- None.")
-    lines.append("")
+        lines.append("## Real differences where the new engine is slower")
+        if regressions:
+            for scenario, key, entry in regressions:
+                lines.append("- `%s` / %s: old median %s %s (spread %s) vs new median %s %s (spread %s)." % (
+                    scenario, entry["label"],
+                    format_value(entry["old"]["median"], key), entry["unit"],
+                    format_value(entry["old"]["spread"], key),
+                    format_value(entry["new"]["median"], key), entry["unit"],
+                    format_value(entry["new"]["spread"], key)))
+        else:
+            lines.append("- None.")
+        lines.append("")
+        lines.append("## Real differences where the new engine is faster")
+        if improvements:
+            for scenario, key, entry in improvements:
+                lines.append("- `%s` / %s: old median %s %s (spread %s) vs new median %s %s (spread %s)." % (
+                    scenario, entry["label"],
+                    format_value(entry["old"]["median"], key), entry["unit"],
+                    format_value(entry["old"]["spread"], key),
+                    format_value(entry["new"]["median"], key), entry["unit"],
+                    format_value(entry["new"]["spread"], key)))
+        else:
+            lines.append("- None.")
+        lines.append("")
+
     for scenario, data in results["scenarios"].items():
         lines.append("### %s" % scenario)
         lines.append("")
         old_failed = [r for r in data["rounds"] if r["engine"] == "old" and not r["ok"]]
         new_failed = [r for r in data["rounds"] if r["engine"] == "new" and not r["ok"]]
         lines.append("Rounds measured per engine: %d; failed old %d, new %d." % (
-            results["rounds"], len(old_failed), len(new_failed)))
+            data.get("rounds_measured", results["rounds"]), len(old_failed), len(new_failed)))
+        if data.get("status"):
+            lines.append("")
+            lines.append("Gate scenario status: **%s**." % data["status"].upper())
         if old_failed or new_failed:
             for record in old_failed + new_failed:
                 lines.append("- FAILED %s round %s: %s" % (
                     record["engine"], record["round"], record["error"]))
         lines.append("")
-        lines.append("| Metric | Old median | Old p95 | Old spread | New median | New p95 | New spread | New - Old | Verdict |")
+        if gate_mode:
+            lines.append("| Metric | Old median | Old p95 | Old spread | New median | New p95 | New spread | Paired delta median | 95% CI | Floor | Gate |")
+            lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+            order = sorted(
+                METRICS,
+                key=lambda m: (
+                    0 if data.get("gate", {}).get(m[0], {}).get("status") == "fail" else
+                    1 if data.get("gate", {}).get(m[0], {}).get("status") == "inconclusive" else
+                    2 if data.get("gate", {}).get(m[0], {}).get("status") == "broken" else
+                    3 if data.get("gate", {}).get(m[0], {}).get("status") == "pass" else 4,
+                    METRICS.index(m),
+                ),
+            )
+            for key, label, unit, _, _ in order:
+                entry = data["summary"][key].copy()
+                entry["gate"] = data.get("gate", {}).get(key, {})
+                lines.append(_gate_table_row(key, label, unit, entry))
+        else:
+            lines.append("| Metric | Old median | Old p95 | Old spread | New median | New p95 | New spread | New - Old | Verdict |")
+            lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---|")
+            order = sorted(
+                METRICS,
+                key=lambda m: (
+                    0 if data["summary"][m[0]].get("direction") == "new_slower" else
+                    1 if data["summary"][m[0]].get("direction") == "new_faster" else 2,
+                    METRICS.index(m),
+                ),
+            )
+            for key, label, unit, _, _ in order:
+                entry = data["summary"][key]
+                old_stats, new_stats = entry["old"], entry["new"]
+                if not old_stats and not new_stats:
+                    lines.append("| %s (%s) | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |" % (
+                        label, unit))
+                    continue
+                verdict = entry.get("direction", "noise")
+                if entry.get("real"):
+                    verdict = "real (new slower)" if entry.get("direction") == "new_slower" \
+                        else "real (new faster)"
+                elif verdict != "same":
+                    verdict = "noise"
+                lines.append("| %s (%s) | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+                    label, unit,
+                    format_value(old_stats["median"], key) if old_stats else "n/a",
+                    format_value(old_stats["p95"], key) if old_stats else "n/a",
+                    format_value(old_stats["spread"], key) if old_stats else "n/a",
+                    format_value(new_stats["median"], key) if new_stats else "n/a",
+                    format_value(new_stats["p95"], key) if new_stats else "n/a",
+                    format_value(new_stats["spread"], key) if new_stats else "n/a",
+                    format_value(entry["diff_median"], key) if entry.get("diff_median") is not None else "n/a",
+                    verdict))
+        lines.append("")
+
+    selftest = results.get("selftest")
+    if selftest:
+        lines.append("## Windows native self-test stage gate (software WARP)")
+        lines.append("")
+        lines.append(SELFTEST_NOTE)
+        lines.append("")
+        lines.append("Status: **%s**." % selftest.get("status", "broken").upper())
+        if selftest.get("error"):
+            lines.append("")
+            lines.append("Error: %s" % selftest["error"])
+        lines.append("")
+        lines.append("| Stage metric | Old median | Old spread | New median | New spread | Paired delta | 95% CI | Floor | Gate |")
         lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---|")
-        order = sorted(
-            METRICS,
-            key=lambda m: (
-                0 if data["summary"][m[0]].get("direction") == "new_slower" else
-                1 if data["summary"][m[0]].get("direction") == "new_faster" else 2,
-                METRICS.index(m),
+        keys = sorted(
+            selftest.get("metrics", {}).keys(),
+            key=lambda k: (
+                0 if selftest["metrics"][k].get("status") == "fail" else
+                1 if selftest["metrics"][k].get("status") == "inconclusive" else 2,
+                k,
             ),
         )
-        for key, label, unit, _ in order:
-            entry = data["summary"][key]
-            old_stats, new_stats = entry["old"], entry["new"]
-            if not old_stats and not new_stats:
-                lines.append("| %s (%s) | n/a | n/a | n/a | n/a | n/a | n/a | n/a | n/a |" % (
-                    label, unit))
-                continue
-            verdict = entry.get("direction", "noise")
-            if entry.get("real"):
-                verdict = "real (new slower)" if entry.get("direction") == "new_slower" \
-                    else "real (new faster)"
-            elif verdict != "same":
-                verdict = "noise"
-            lines.append("| %s (%s) | %s | %s | %s | %s | %s | %s | %s | %s |" % (
-                label, unit,
-                fmt(old_stats["median"], key) if old_stats else "n/a",
-                fmt(old_stats["p95"], key) if old_stats else "n/a",
-                fmt(old_stats["spread"], key) if old_stats else "n/a",
-                fmt(new_stats["median"], key) if new_stats else "n/a",
-                fmt(new_stats["p95"], key) if new_stats else "n/a",
-                fmt(new_stats["spread"], key) if new_stats else "n/a",
-                fmt(entry["diff_median"], key) if entry.get("diff_median") is not None else "n/a",
-                verdict))
+        for key in keys:
+            gate = selftest["metrics"][key]
+            old_vals = gate.get("old_values") or []
+            new_vals = gate.get("new_values") or []
+            old_spread = (max(old_vals) - min(old_vals)) if old_vals else None
+            new_spread = (max(new_vals) - min(new_vals)) if new_vals else None
+            status = gate.get("status", "broken")
+            verdict = {"fail": "fail (new slower)", "pass": "pass",
+                       "inconclusive": "inconclusive", "broken": "broken"}.get(status, status)
+            lines.append("| %s | %s | %s | %s | %s | %s | %s .. %s | %s | %s |" % (
+                key.replace("selftest/", ""),
+                format_value(gate.get("old_median"), key),
+                format_value(old_spread, key) if old_spread is not None else "n/a",
+                format_value(gate.get("new_median"), key),
+                format_value(new_spread, key) if new_spread is not None else "n/a",
+                format_value(gate.get("paired_diff_median"), key),
+                format_value(gate.get("ci_low"), key),
+                format_value(gate.get("ci_high"), key),
+                format_value(gate.get("floor"), key),
+                verdict,
+            ))
         lines.append("")
     return "\n".join(lines)
+
+
+def scenario_run(engine_path, engine_name, scenario, round_number, seconds, port):
+    return run_one(engine_path, engine_name, scenario, round_number, seconds, port)
 
 
 def main(argv):
@@ -519,11 +886,23 @@ def main(argv):
                         help="first port; ten ports from here are used (default 7960)")
     parser.add_argument("--scenarios", default="classic,hybrid,stills,tiled",
                         help="comma list of: " + ", ".join(SCENARIOS))
+    parser.add_argument("--gate", action="store_true",
+                        help="gate mode: exit 0 pass, 1 slower, 2 inconclusive or broken")
+    parser.add_argument("--max-rounds", type=int, default=20,
+                        help="maximum paired rounds in gate mode when inconclusive")
+    parser.add_argument("--selftest", default=None,
+                        help="Windows native self-test executable for WARP stage gate metrics")
+    parser.add_argument("--selftest-rounds", type=int, default=5,
+                        help="paired runs of the native self-test stage metrics (default 5)")
     args = parser.parse_args(argv)
     if args.rounds < 1:
         parser.error("--rounds must be at least 1")
     if args.seconds <= 0:
         parser.error("--seconds must be positive")
+    if args.max_rounds < args.rounds:
+        parser.error("--max-rounds must be at least --rounds")
+    if args.selftest_rounds < 1:
+        parser.error("--selftest-rounds must be at least 1")
     scenarios = [s.strip() for s in args.scenarios.split(",") if s.strip()]
     for scenario in scenarios:
         if scenario not in SCENARIOS:
@@ -531,6 +910,8 @@ def main(argv):
     for path in (args.old, args.new):
         if not os.path.isfile(path):
             parser.error("engine not found: %s" % path)
+    if args.selftest and not os.path.isfile(args.selftest):
+        parser.error("selftest not found: %s" % args.selftest)
 
     started_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     results = {
@@ -543,6 +924,7 @@ def main(argv):
             "python": platform.python_version(),
         },
         "rounds": args.rounds,
+        "max_rounds": args.max_rounds,
         "seconds": args.seconds,
         "old": {
             "path": args.old,
@@ -555,36 +937,133 @@ def main(argv):
         "scope": SCOPE_NOTE,
         "pipeline_telemetry": {"included": False, "reason": TELEMETRY_NOTE},
         "scenarios": {},
+        "gate": {"enabled": bool(args.gate), "status": "pass", "exit_code": 0},
     }
 
     port_counter = 0
     any_failure = False
-    for scenario in scenarios:
-        rounds = []
-        for round_index in range(args.rounds):
-            if round_index % 2 == 0:
-                order = [("old", args.old), ("new", args.new)]
-            else:
-                order = [("new", args.new), ("old", args.old)]
-            for side, engine_path in order:
-                port = args.port_base + (port_counter % 10)
-                port_counter += 1
-                record = run_one(
-                    engine_path, side, scenario, round_index + 1, args.seconds, port)
-                record["order"] = "first" if side == order[0][0] else "second"
-                print("%s round %d %-3s: %s" % (
-                    scenario, round_index + 1, side,
-                    "ok" if record["ok"] else "FAILED: %s" % record["error"]),
-                    flush=True)
-                if not record["ok"]:
-                    any_failure = True
-                rounds.append(record)
-        old_runs = [r for r in rounds if r["engine"] == "old"]
-        new_runs = [r for r in rounds if r["engine"] == "new"]
-        results["scenarios"][scenario] = {
-            "rounds": rounds,
-            "summary": build_scenario_summary(old_runs, new_runs),
-        }
+    overall_gate_statuses = []
+
+    def next_port():
+        nonlocal port_counter
+        port = args.port_base + (port_counter % 10)
+        port_counter += 1
+        return port
+
+    if args.gate:
+        stopped_at = None
+        for scenario in scenarios:
+            records = []
+            next_round = 1
+            target_round = args.rounds
+            scenario_status = "pass"
+            gate_entries = {}
+            while True:
+                run_broken = False
+                while next_round <= target_round:
+                    if next_round % 2 == 1:
+                        order = [("old", args.old), ("new", args.new)]
+                    else:
+                        order = [("new", args.new), ("old", args.old)]
+                    for side, engine_path in order:
+                        port = next_port()
+                        record = scenario_run(
+                            engine_path, side, scenario, next_round, args.seconds, port)
+                        record["order"] = "first" if side == order[0][0] else "second"
+                        print("%s round %d %-3s: %s" % (
+                            scenario, next_round, side,
+                            "ok" if record["ok"] else "FAILED: %s" % record["error"]),
+                            flush=True)
+                        if not record["ok"]:
+                            any_failure = True
+                            run_broken = True
+                        records.append(record)
+                        if run_broken:
+                            break
+                    if run_broken:
+                        break
+                    next_round += 1
+                old_runs = [r for r in records if r["engine"] == "old"]
+                new_runs = [r for r in records if r["engine"] == "new"]
+                summary = build_scenario_summary(old_runs, new_runs)
+                if run_broken or not all(r["ok"] for r in records):
+                    gate_entries = {
+                        key: {"status": "broken", "reason": "a paired round failed"}
+                        for key, _, _, _, _ in METRICS
+                    }
+                    scenario_status = "broken"
+                else:
+                    gate_entries, scenario_status = evaluate_engine_gate(old_runs, new_runs)
+                if scenario_status == "inconclusive" and next_round <= args.max_rounds:
+                    target_round = next_round
+                    print("%s: interval too wide, running round %d" % (scenario, next_round),
+                          flush=True)
+                    continue
+                break
+            results["scenarios"][scenario] = {
+                "rounds": records,
+                "rounds_measured": len([r for r in records if r["engine"] == "new"]),
+                "summary": summary,
+                "gate": gate_entries,
+                "status": scenario_status,
+            }
+            overall_gate_statuses.append(scenario_status)
+            if scenario_status != "pass":
+                stopped_at = scenario
+                break
+        if stopped_at is not None:
+            results["gate"]["stopped_at"] = stopped_at
+        if any_failure:
+            results["gate"]["status"] = "broken"
+            results["gate"]["exit_code"] = 2
+        elif "broken" in overall_gate_statuses:
+            results["gate"]["status"] = "broken"
+            results["gate"]["exit_code"] = 2
+        elif "fail" in overall_gate_statuses:
+            results["gate"]["status"] = "fail"
+            results["gate"]["exit_code"] = 1
+        elif "inconclusive" in overall_gate_statuses:
+            results["gate"]["status"] = "inconclusive"
+            results["gate"]["exit_code"] = 2
+        else:
+            results["gate"]["status"] = "pass"
+            results["gate"]["exit_code"] = 0
+        if args.selftest:
+            selftest = run_selftest_gate(args.selftest, args.selftest_rounds)
+            results["selftest"] = selftest
+            if selftest["status"] == "fail" and results["gate"]["exit_code"] == 0:
+                results["gate"]["status"] = "fail"
+                results["gate"]["exit_code"] = 1
+            elif selftest["status"] in ("broken", "inconclusive") and results["gate"]["exit_code"] == 0:
+                results["gate"]["status"] = "inconclusive" if selftest["status"] == "inconclusive" else "broken"
+                results["gate"]["exit_code"] = 2
+    else:
+        for scenario in scenarios:
+            rounds = []
+            for round_index in range(args.rounds):
+                if round_index % 2 == 0:
+                    order = [("old", args.old), ("new", args.new)]
+                else:
+                    order = [("new", args.new), ("old", args.old)]
+                for side, engine_path in order:
+                    port = next_port()
+                    record = scenario_run(
+                        engine_path, side, scenario, round_index + 1, args.seconds, port)
+                    record["order"] = "first" if side == order[0][0] else "second"
+                    print("%s round %d %-3s: %s" % (
+                        scenario, round_index + 1, side,
+                        "ok" if record["ok"] else "FAILED: %s" % record["error"]),
+                        flush=True)
+                    if not record["ok"]:
+                        any_failure = True
+                    rounds.append(record)
+            old_runs = [r for r in rounds if r["engine"] == "old"]
+            new_runs = [r for r in rounds if r["engine"] == "new"]
+            results["scenarios"][scenario] = {
+                "rounds": rounds,
+                "rounds_measured": len(new_runs),
+                "summary": build_scenario_summary(old_runs, new_runs),
+            }
 
     markdown = render_markdown(results)
     results["markdown"] = markdown
@@ -598,6 +1077,8 @@ def main(argv):
     print(markdown)
     print()
     print("wrote %s" % args.out)
+    if args.gate:
+        return results["gate"]["exit_code"]
     return 1 if any_failure else 0
 
 

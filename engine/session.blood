@@ -4,7 +4,7 @@
 /// Frame ownership: `Os` frame handles are owned references. A frame handle taken from a native
 /// queue event belongs to the session loop; it is released exactly once on every path. It is
 /// either released immediately, stored in one owning field (`LatestFrame.buffer`,
-/// `VideoState.last_buffer`, `VideoState.last_native_buffer`, or a deferred region frame), or
+/// `VideoState.last_buffer`, or a deferred region frame), or
 /// handed to `enqueue_latest_frame`, which takes ownership and must store or release it. Moving
 /// a handle between fields transfers ownership; a second owner needs `Os.frame_retain` and its
 /// own release. Replacing a stored frame releases the old handle first. Stills event frames stay
@@ -289,7 +289,6 @@ pub struct VideoState {
     pub encode_count: i64,
     pub untiled_in_flight: i64,
     pub last_buffer: u64,
-    pub last_native_buffer: u64,
     pub last_pts_us: u64,
     pub last_pts_valid: bool,
     pub last_cap_us: u64,
@@ -539,7 +538,6 @@ pub fn Session.new(
             encode_count: 0i64
             untiled_in_flight: 0i64
             last_buffer: 0u64
-            last_native_buffer: 0u64
             last_pts_us: 0u64
             last_pts_valid: false
             last_cap_us: 0u64
@@ -1152,7 +1150,6 @@ fn close_session(move s: Session) needs { Os } {
         .None => {}
     }
     if video.last_buffer != 0u64 { Os.frame_release(video.last_buffer) }
-    if video.last_native_buffer != 0u64 { Os.frame_release(video.last_native_buffer) }
     if video.encoder != 0u64 { Os.encoder_free(video.encoder) }
     for encoder in video.tile_encoders {
         if encoder != 0u64 { Os.encoder_free(encoder) }

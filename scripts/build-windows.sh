@@ -106,7 +106,7 @@ export SIDETAB_REAL_CLANG="$clang_bin"
 export BLOOD_CC="$wrapper"
 
 echo "==> Engine"
-(cd "$root/engine" && "$blood" build engine.main --release --target x86_64-pc-windows-msvc -o "$build/sidetab-engine.exe")
+(cd "$root/engine" && "$blood" build engine.main --release --opt s --lto full --target x86_64-pc-windows-msvc -o "$build/sidetab-engine.exe")
 engine="$build/sidetab-engine.exe"
 if [ ! -f "$engine" ]; then
   echo "error: Blood build finished without $engine" >&2

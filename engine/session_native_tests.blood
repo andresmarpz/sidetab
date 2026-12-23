@@ -255,7 +255,6 @@ test "tiled set waits for tiles, flushes, acknowledges and drops" {
         assert s.video.unacked_sets[0].unit == 2i64
         assert s.video.frames_sent == 1i64
         assert s.video.bytes_sent > 0i64
-        assert s.video.last_native_buffer == frame
         assert s.stills.has_sent_video_frame
 
         record_ack(mut s, 1_000u64, .None)
@@ -279,7 +278,6 @@ test "tiled set waits for tiles, flushes, acknowledges and drops" {
         assert s.video.frames_sent == 1i64
         assert s.video.native_needs_key
         assert s.video.native_key_reason == "drop"
-        assert s.video.last_native_buffer == 0u64
         assert s.video.deferred_frame_pending
         assert s.deadlines.retry_us != 0i64
 
@@ -486,28 +484,23 @@ test "stored frames are retained and released exactly once" {
         Os.frame_retain(f3)
         handle_tiled_frame(mut s3, f3, 1_000u64, 1_000u64, 500u64, [], true, 3i64)
         assert s3.video.last_buffer == f3
-        assert s3.video.last_native_buffer == f3
         Os.frame_release(f3)
         assert frame_alive(f3, 320u32, 240u32)
 
         std.Vec.clear(mut s3.video.pending_sets)
         s3.video.pending_sets.push(dummy_pending(now_secs()))
         discard_sets_from(mut s3, 0u64, "test")
-        assert s3.video.last_native_buffer == 0u64
         assert s3.video.last_buffer == f3
         assert frame_alive(f3, 320u32, 240u32)
         s3.video.deferred_frame_pending = false
         send_immediate_keyframe_if_possible(mut s3)
-        assert s3.video.last_native_buffer == f3
         assert frame_alive(f3, 320u32, 240u32)
 
         std.Vec.clear(mut s3.video.pending_sets)
         s3.video.pending_sets.push(dummy_pending(now_secs()))
         discard_sets_from(mut s3, 0u64, "test")
-        assert s3.video.last_native_buffer == 0u64
         s3.video.deferred_frame_pending = false
         send_idle_refresh(mut s3)
-        assert s3.video.last_native_buffer == f3
         assert frame_alive(f3, 320u32, 240u32)
 
         close_session(move s3)
@@ -525,7 +518,6 @@ test "stored frames are retained and released exactly once" {
         Os.frame_retain(f4)
         handle_tiled_frame(mut s4, f4, 1_000u64, 1_000u64, 500u64, [], true, 3i64)
         assert s4.video.last_buffer == f4
-        assert s4.video.last_native_buffer == 0u64
         assert s4.video.native_key_reason == "cutFailed"
         Os.frame_release(f4)
         assert frame_alive(f4, 320u32, 240u32)

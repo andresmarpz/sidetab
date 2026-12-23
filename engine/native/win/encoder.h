@@ -55,10 +55,3 @@ struct AnnexBNormalizer {
 private:
     void observe_param_set(const uint8_t *nal, size_t len);
 };
-
-// BGRA -> NV12 (BT.709 studio range) and CPU bilinear scaling shared by the backends.
-void bgra_to_nv12(const uint8_t *bgra, size_t stride, uint32_t width, uint32_t height, std::vector<uint8_t> &dst);
-void bgra_region_to_nv12(const uint8_t *bgra, size_t stride, uint32_t x, uint32_t y, uint32_t tile_w,
-                         uint32_t tile_h, std::vector<uint8_t> &dst);
-void resize_bgra(const uint8_t *src, size_t src_stride, uint32_t src_w, uint32_t src_h, uint32_t dst_w,
-                 uint32_t dst_h, std::vector<uint8_t> &dst);

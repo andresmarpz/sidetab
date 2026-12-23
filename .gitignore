@@ -6,7 +6,7 @@
 /dist/
 engine/.build/
 core/build/
-core/.blood/
+.blood/
 engine/.swiftpm/
 tools/bench/.build/
 tools/bench/.swiftpm/

@@ -431,6 +431,7 @@ class EncryptedConnection:
         self.host_nonce = host_nonce
         self.pair_code = pair_code_for(prk, client_nonce, host_nonce)
         self.closed = False
+        self._pending = bytearray()
 
     def fileno(self):
         return self.sock.fileno()
@@ -457,16 +458,26 @@ class EncryptedConnection:
         ct[-1] ^= 0x01
         self.sock.sendall(header + bytes(ct))
 
+    def _peek(self, count):
+        """The first `count` unread bytes. A timeout keeps them, so a stall cannot split a frame."""
+        while len(self._pending) < count:
+            chunk = self.sock.recv(count - len(self._pending))
+            if not chunk:
+                raise EOFError("connection closed")
+            self._pending += chunk
+        return bytes(self._pending[:count])
+
     def recv(self, timeout=None):
         if timeout is not None:
             self.sock.settimeout(timeout)
-        header = recv_exact(self.sock, 5)
+        header = self._peek(5)
         msg_type, length = struct.unpack(">BI", header)
         if length < 16:
             raise ValueError("encrypted frame length %d < 16" % length)
         if length > MAX_ENC_FRAME:
             raise ValueError("frame too long")
-        body = recv_exact(self.sock, length)
+        body = self._peek(5 + length)[5:]
+        del self._pending[:5 + length]
         if self.recv_counter >= MAX_COUNTER:
             raise RuntimeError("frame counter exhausted")
         counter = self.recv_counter

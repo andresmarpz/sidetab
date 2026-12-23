@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reference implementation of the Sidetab dynamic hybrid policy (spec section 5).
 
-This is the normative reference for the Swift and Rust ports: plain state fields, one
+This is the normative reference for `core/motion_policy.blood`: plain state fields, one
 constant table, no I/O and no side effects. Times are integer microseconds on the host
 monotonic clock. Predictions use float math; every comparison rounds to integer
 microseconds first with `rnd` (`floor(x + 0.5)`).

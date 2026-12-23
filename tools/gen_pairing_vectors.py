@@ -3,8 +3,8 @@
 
 Every number in docs/test-vectors/pairing-v3.json comes from this file, computed with the
 `cryptography` package (P-256 ECDH, AES-256-GCM) and the standard library (SHA-256, HMAC,
-HKDF per RFC 5869). Swift, Rust, Kotlin and Python tests read the JSON and must reproduce
-every value from the fixed inputs. docs/pairing.md is the normative description.
+HKDF per RFC 5869). The Blood and Kotlin tests read the JSON and must reproduce every value
+from the fixed inputs. docs/pairing.md is the normative description.
 
     python3 -m venv .venv && .venv/bin/pip install cryptography
     .venv/bin/python tools/gen_pairing_vectors.py            # rewrite the JSON

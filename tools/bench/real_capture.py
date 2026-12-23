@@ -22,7 +22,7 @@ import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-ENGINE = os.path.join(ROOT, "windows", "target", "release", "sidetab-engine.exe")
+ENGINE = os.path.join(ROOT, "dist", "build-windows", "sidetab-engine.exe")
 PROBE = os.path.join(ROOT, "tools", "probe.py")
 WORKLOAD = os.path.join(ROOT, "tools", "bench", "workload.ps1")
 

@@ -1,8 +1,9 @@
 """Reference implementation of the lossless-region planner (docs/specs/01-lossless-regions.md §4.4)
 and the adaptive-capture rate governor (docs/specs/03-virtual-display-120hz.md §3-4).
 
-The Swift engine (RegionPlanner.swift) and the later Windows port must reproduce every result
-this module produces for docs/test-vectors/regions-v1.json. Blocks are indexed row-major on the
+The Blood implementations in `core/region_planner.blood` and `core/rate_governor.blood` must
+reproduce every result this module produces for docs/test-vectors/regions-v1.json. Blocks are
+indexed row-major on the
 64 px grid: index = by * blocksX + bx. Masks are Python sets of indices; outputs are sorted lists.
 
 Semantics, exactly:

@@ -335,6 +335,7 @@ jobs:
           python-version: '3.12'
       - name: Install probe dependencies
         run: python -m pip install --upgrade pip cryptography pillow
+      # Hosted macOS VMs stop encoding after about 510 engine launches, so stop at 160 pairs.
       - name: Gate against the last accepted Blood engine
         run: |
           args=(
@@ -342,6 +343,7 @@ jobs:
             --new build/sidetab-engine
             --gate --baseline-name blood
             --seconds 2
+            --looks 20,40,80,160
             --scenarios "${{ matrix.scenario }}"
             --out out/results.json
           )

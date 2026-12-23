@@ -41,6 +41,7 @@ priv enum WriterItem {
     SendSet {
         messages: Vec<OutMessage>
         token: u64
+        cap_us: u64
         tracked_bytes: i64
         waited: bool
     }
@@ -200,7 +201,7 @@ pub fn ClientLink.send(c: ClientLink, kind: u8, move payload: std.bytes.Bytes) {
     }
 }
 
-pub fn ClientLink.send_set(c: ClientLink, move messages: Vec<OutMessage>, token: u64) {
+pub fn ClientLink.send_set(c: ClientLink, move messages: Vec<OutMessage>, token: u64, cap_us: u64) {
     if messages.len() == 0u64 { return }
     let open: bool = std.sync.Shared.with<ClientCore, bool>(c.core, |core: ClientCore| -> bool {
         core.closing.load(std.sync.Ordering.Acquire) == 0u8
@@ -211,6 +212,7 @@ pub fn ClientLink.send_set(c: ClientLink, move messages: Vec<OutMessage>, token:
     if !enqueue_writer(c, WriterItem.SendSet {
         messages: move messages
         token
+        cap_us
         tracked_bytes: total
         waited
     }) {
@@ -968,7 +970,7 @@ priv fn writer_run(core: ClientCore) needs { Os, std.tasks.Tasks } {
                     break
                 }
             },
-            .SendSet { messages, token, tracked_bytes, waited } => {
+            .SendSet { messages, token, cap_us, tracked_bytes, waited } => {
                 if core.closing.load(std.sync.Ordering.Acquire) == 2u8 || send_cipher == 0u64 {
                     sub_backlog(core, tracked_bytes, 1i64)
                     continue
@@ -985,6 +987,7 @@ priv fn writer_run(core: ClientCore) needs { Os, std.tasks.Tasks } {
                 let done_us: i64 = Os.now_us().to_i64()
                 send_session(core, SessionMail.SendDone {
                     token
+                    cap_us
                     bytes: tracked_bytes
                     start_us
                     done_us

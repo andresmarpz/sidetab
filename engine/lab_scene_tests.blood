@@ -1,0 +1,40 @@
+namespace engine;
+
+test "scripted scenarios have stable names, stops and reproducible content" {
+    assert scenario_id("typing") == SCENARIO_TYPING
+    assert scenario_id("caret_spinner") == SCENARIO_CARET_SPINNER
+    assert scenario_id("fullvideo") == SCENARIO_FULLVIDEO
+    assert scenario_id("mix") == SCENARIO_MIX
+    assert scenario_id("nope") == SCENARIO_NONE
+    assert scenario_name(SCENARIO_PAGE_SCROLL) == "page_scroll"
+    assert scenario_stop_tick(SCENARIO_APP_SWITCH) == 120u64
+    assert scenario_stop_tick(SCENARIO_LONG_STILL) == 0u64
+    assert scenario_stop_tick(SCENARIO_TYPING) == 144u64
+    let line = doc_line(7u64, 3u64, 40u64)
+    assert std.text.len(line) == 40u64
+    assert std.text.byte(line, 8u64) == 32u8
+    assert doc_line(7u64, 3u64, 40u64) == line
+    let (b1, g1, r1) = noise_color(4u64, 9u64, 2u64)
+    let (b2, g2, r2) = noise_color(4u64, 9u64, 2u64)
+    assert b1 == b2 && g1 == g2 && r1 == r2
+}
+
+test "scripted frame pixels and timestamp cells follow tick and creation time" {
+    let width: u32 = 2400u32
+    let height: u32 = 1600u32
+    let a: Vec<u8> = render_scene_frame(width, height, SCENARIO_TYPING, 1u64, 0u64, 1000u32)
+    let b: Vec<u8> = render_scene_frame(width, height, SCENARIO_TYPING, 1u64, 0u64, 1000u32)
+    assert std.slice.eq(a.view_of(), b.view_of())
+    // Cell 0 is the tick's low bit (0); cell 32 is creation bit 16 (0); cell 47 is bit 31 (1000 has 0).
+    let white_cell: [u8; 4] = [240u8, 240u8, 240u8, 255u8]
+    let dark_cell: [u8; 4] = [20u8, 20u8, 20u8, 255u8]
+    assert a[4u64] == dark_cell[0]
+    assert a[4u64 + 1u64] == dark_cell[1]
+    let c: Vec<u8> = render_scene_frame(width, height, SCENARIO_TYPING, 1u64, 1u64, 1000u32)
+    assert c[4u64] == white_cell[0]
+    assert c[4u64 + 1u64] == white_cell[1]
+    let d: Vec<u8> = render_scene_frame(width, height, SCENARIO_TYPING, 1u64, 0u64, 0xffff_ffffu32)
+    let off: u64 = ((32u64 * width.to_u64() + 32u64 * 24u64 + 12u64) * 4u64)
+    assert d[off] == white_cell[0]
+    assert a[off] == dark_cell[0]
+}

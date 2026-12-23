@@ -208,6 +208,8 @@ pub shareable extern service Os {
     fn bytes_free(bytes: u64) = "st_bytes_free";
     fn frame_from_bgra(pixels: [u8], width: u32, height: u32, dirty: [Rect]) -> u64 = "st_frame_from_bgra";
     fn frame_from_bgra_unbacked(pixels: [u8], width: u32, height: u32, dirty: [Rect]) -> u64 = "st_frame_from_bgra_unbacked";
+    fn frame_update_bgra(frame: u64, pixels: [u8], width: u32, height: u32, copy_rects: [Rect], dirty_rects: [Rect]) -> i32 = "st_frame_update_bgra";
+    fn frame_refs(frame: u64) -> u32 = "st_frame_refs";
     fn frame_resize_bgra(frame: u64, width: u32, height: u32) -> u64 = "st_frame_resize_bgra";
     fn frame_retain(frame: u64) = "st_frame_retain";
     fn frame_release(frame: u64) = "st_frame_release";

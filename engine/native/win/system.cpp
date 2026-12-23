@@ -79,6 +79,31 @@ void win_apply_gpu_scheduling(ID3D11Device *device) {
 
 // ---- CPU scheduling ----------------------------------------------------------------------
 
+struct AvrtApi {
+    HMODULE module = NULL;
+    HANDLE (WINAPI *set_characteristics)(LPCWSTR, LPDWORD) = NULL;
+    BOOL (WINAPI *set_priority)(HANDLE, int) = NULL;
+    BOOL (WINAPI *revert)(HANDLE) = NULL;
+};
+
+static AvrtApi &avrt_api() {
+    static AvrtApi api;
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, [](PINIT_ONCE, PVOID, PVOID *) -> BOOL {
+        api.module = LoadLibraryW(L"avrt.dll");
+        if (api.module) {
+            api.set_characteristics = reinterpret_cast<decltype(api.set_characteristics)>(
+                GetProcAddress(api.module, "AvSetMmThreadCharacteristicsW"));
+            api.set_priority = reinterpret_cast<decltype(api.set_priority)>(
+                GetProcAddress(api.module, "AvSetMmThreadPriority"));
+            api.revert = reinterpret_cast<decltype(api.revert)>(
+                GetProcAddress(api.module, "AvRevertMmThreadCharacteristics"));
+        }
+        return TRUE;
+    }, NULL, NULL);
+    return api;
+}
+
 static _Thread_local uint32_t thread_role_current = ST_THREAD_ROLE_NORMAL;
 static _Thread_local int thread_role_saved_priority = THREAD_PRIORITY_NORMAL;
 static _Thread_local int thread_role_priority_saved = 0;
@@ -90,7 +115,8 @@ uint32_t win_thread_role_current(void) {
 
 static void role_leave_mmcss(void) {
     if (thread_role_task) {
-        if (!AvRevertMmThreadCharacteristics(thread_role_task)) {
+        AvrtApi &avrt = avrt_api();
+        if (avrt.revert && !avrt.revert(thread_role_task)) {
             win_log("[role] AvRevertMmThreadCharacteristics failed (%lu)", (unsigned long)GetLastError());
         }
         thread_role_task = NULL;
@@ -123,13 +149,14 @@ void st_thread_role(uint32_t role) {
     }
     // "Capture" is MMCSS's background capture/encode task: Medium category,
     // Background Only, so it keeps its share without a window or foreground focus.
-    if (!thread_role_task && !thread_role_priority_saved) {
+    AvrtApi &avrt = avrt_api();
+    if (!thread_role_task && !thread_role_priority_saved && avrt.set_characteristics) {
         DWORD task_index = 0;
-        thread_role_task = AvSetMmThreadCharacteristicsW(L"Capture", &task_index);
+        thread_role_task = avrt.set_characteristics(L"Capture", &task_index);
     }
-    AVRT_PRIORITY priority = role == ST_THREAD_ROLE_STREAM ? AVRT_PRIORITY_CRITICAL : AVRT_PRIORITY_HIGH;
+    int priority = role == ST_THREAD_ROLE_STREAM ? (int)AVRT_PRIORITY_CRITICAL : (int)AVRT_PRIORITY_HIGH;
     if (thread_role_task) {
-        if (!AvSetMmThreadPriority(thread_role_task, priority)) {
+        if (avrt.set_priority && !avrt.set_priority(thread_role_task, priority)) {
             win_log("[role] AvSetMmThreadPriority failed (%lu)", (unsigned long)GetLastError());
         }
     } else {
@@ -237,9 +264,34 @@ static void adv_op_release(AdvOp *op) {
     }
 }
 
+struct DnsApi {
+    HMODULE module = NULL;
+    VOID (WINAPI *free_instance)(PDNS_SERVICE_INSTANCE) = NULL;
+    DWORD (WINAPI *service_register)(PDNS_SERVICE_REGISTER_REQUEST, PDNS_SERVICE_CANCEL) = NULL;
+    DWORD (WINAPI *service_deregister)(PDNS_SERVICE_REGISTER_REQUEST, PDNS_SERVICE_CANCEL) = NULL;
+};
+
+static DnsApi &dns_api() {
+    static DnsApi api;
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, [](PINIT_ONCE, PVOID, PVOID *) -> BOOL {
+        api.module = LoadLibraryW(L"dnsapi.dll");
+        if (api.module) {
+            api.free_instance = reinterpret_cast<decltype(api.free_instance)>(
+                GetProcAddress(api.module, "DnsServiceFreeInstance"));
+            api.service_register = reinterpret_cast<decltype(api.service_register)>(
+                GetProcAddress(api.module, "DnsServiceRegister"));
+            api.service_deregister = reinterpret_cast<decltype(api.service_deregister)>(
+                GetProcAddress(api.module, "DnsServiceDeRegister"));
+        }
+        return TRUE;
+    }, NULL, NULL);
+    return api;
+}
+
 static VOID WINAPI advertise_complete(DWORD status, PVOID context, PDNS_SERVICE_INSTANCE instance) {
     AdvOp *op = (AdvOp *)context;
-    if (instance) DnsServiceFreeInstance(instance);
+    if (instance) { DnsApi &dns = dns_api(); if (dns.free_instance) dns.free_instance(instance); }
     if (op) {
         op->status = status;
         if (op->event) SetEvent(op->event);
@@ -471,7 +523,14 @@ StHandle st_advertise(const uint8_t *name, size_t name_len, const uint8_t *type,
         return 0;
     }
     service->req.pQueryContext = op;
-    DWORD status = DnsServiceRegister(&service->req, NULL);
+    DnsApi &dns = dns_api();
+    if (!dns.service_register || !dns.free_instance) {
+        win_log("[mdns] dnsapi.dll is unavailable");
+        adv_op_release(op);
+        advertise_free(service);
+        return 0;
+    }
+    DWORD status = dns.service_register(&service->req, NULL);
     if (status != DNS_REQUEST_PENDING) {
         win_log("[mdns] DnsServiceRegister failed (%lu)", (unsigned long)status);
         // No completion callback will arrive on an immediate error.
@@ -486,7 +545,7 @@ StHandle st_advertise(const uint8_t *name, size_t name_len, const uint8_t *type,
         AdvOp *cancel_op = adv_op_new();
         if (cancel_op) {
             service->req.pQueryContext = cancel_op;
-            DWORD cancel_status = DnsServiceDeRegister(&service->req, NULL);
+            DWORD cancel_status = dns.service_deregister(&service->req, NULL);
             if (cancel_status == DNS_REQUEST_PENDING) {
                 WaitForSingleObject(cancel_op->event, 10000);
                 adv_op_release(cancel_op);
@@ -515,7 +574,10 @@ void st_advertise_stop(StHandle handle) {
     AdvOp *op = adv_op_new();
     if (op) {
         service->req.pQueryContext = op;
-        DWORD status = DnsServiceDeRegister(&service->req, NULL);
+        DnsApi &dns = dns_api();
+        DWORD status = dns.service_deregister
+            ? dns.service_deregister(&service->req, NULL)
+            : (DWORD)ERROR_PROC_NOT_FOUND;
         if (status != DNS_REQUEST_PENDING) {
             win_log("[mdns] DnsServiceDeRegister failed (%lu)", (unsigned long)status);
             adv_op_release(op);

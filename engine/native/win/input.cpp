@@ -8,6 +8,31 @@
 #include "win.h"
 #include "win_internal.h"
 
+struct GdiApi {
+    HMODULE module = NULL;
+    int (WINAPI *get_dibits)(HDC, HBITMAP, UINT, UINT, LPVOID, BITMAPINFO *, UINT) = NULL;
+    int (WINAPI *get_object_w)(HANDLE, int, LPVOID) = NULL;
+    BOOL (WINAPI *delete_object)(HGDIOBJ) = NULL;
+};
+
+static GdiApi &gdi_api() {
+    static GdiApi api;
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, [](PINIT_ONCE, PVOID, PVOID *) -> BOOL {
+        api.module = LoadLibraryW(L"gdi32.dll");
+        if (api.module) {
+            api.get_dibits = reinterpret_cast<decltype(api.get_dibits)>(
+                GetProcAddress(api.module, "GetDIBits"));
+            api.get_object_w = reinterpret_cast<decltype(api.get_object_w)>(
+                GetProcAddress(api.module, "GetObjectW"));
+            api.delete_object = reinterpret_cast<decltype(api.delete_object)>(
+                GetProcAddress(api.module, "DeleteObject"));
+        }
+        return TRUE;
+    }, NULL, NULL);
+    return api;
+}
+
 static bool virtual_desktop(RECT *desktop) {
     int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
     int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -181,7 +206,8 @@ static bool read_mask_bits(HBITMAP mask, uint32_t width, uint32_t height, MaskBi
         free(bits);
         return false;
     }
-    int lines = GetDIBits(hdc, mask, 0, height, bits, &bmi.info, DIB_RGB_COLORS);
+    GdiApi &gdi = gdi_api();
+    int lines = gdi.get_dibits ? gdi.get_dibits(hdc, mask, 0, height, bits, &bmi.info, DIB_RGB_COLORS) : 0;
     ReleaseDC(NULL, hdc);
     if (lines != (int)height) {
         free(bits);
@@ -213,7 +239,8 @@ static bool read_color_bits(HBITMAP bitmap, uint32_t width, uint32_t height, uin
         free(bits);
         return false;
     }
-    int lines = GetDIBits(hdc, bitmap, 0, height, bits, &bmi, DIB_RGB_COLORS);
+    GdiApi &gdi = gdi_api();
+    int lines = gdi.get_dibits ? gdi.get_dibits(hdc, bitmap, 0, height, bits, &bmi, DIB_RGB_COLORS) : 0;
     ReleaseDC(NULL, hdc);
     if (lines != (int)height) {
         free(bits);
@@ -274,14 +301,16 @@ size_t st_cursor_shape(double scale, StCursorShape *info, uint8_t *rgba, size_t 
     BITMAP bm;
     memset(&bm, 0, sizeof(bm));
     if (monochrome) {
-        if (!icon.hbmMask || GetObjectW(icon.hbmMask, sizeof(BITMAP), &bm) == 0 || bm.bmHeight < 2 || bm.bmWidth <= 0) {
+        GdiApi &gdi = gdi_api();
+        if (!icon.hbmMask || !gdi.get_object_w || gdi.get_object_w(icon.hbmMask, sizeof(BITMAP), &bm) == 0 || bm.bmHeight < 2 || bm.bmWidth <= 0) {
             win_log("[cursor] monochrome cursor has no usable mask (%lu)", (unsigned long)GetLastError());
             goto cleanup;
         }
         src_w = (uint32_t)bm.bmWidth;
         src_h = (uint32_t)(bm.bmHeight / 2);
     } else {
-        if (GetObjectW(icon.hbmColor, sizeof(BITMAP), &bm) == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0) {
+        GdiApi &gdi = gdi_api();
+        if (!gdi.get_object_w || gdi.get_object_w(icon.hbmColor, sizeof(BITMAP), &bm) == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0) {
             win_log("[cursor] color cursor bitmap is invalid (%lu)", (unsigned long)GetLastError());
             goto cleanup;
         }
@@ -413,7 +442,8 @@ cleanup:
     if (color) free(color);
     if (mask.bits) free(mask.bits);
     if (output) free(output);
-    if (icon.hbmMask) DeleteObject(icon.hbmMask);
-    if (icon.hbmColor) DeleteObject(icon.hbmColor);
+    GdiApi &gdi = gdi_api();
+    if (icon.hbmMask && gdi.delete_object) gdi.delete_object(icon.hbmMask);
+    if (icon.hbmColor && gdi.delete_object) gdi.delete_object(icon.hbmColor);
     return ok ? result : 0;
 }

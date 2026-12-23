@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef _WIN32
@@ -88,7 +89,152 @@ static int set_nonblocking(Sock sock, int on) {
 #endif
 }
 
+#ifdef _WIN32
+static Sock g_early_v4 = INVALID_SOCKET;
+static Sock g_early_v6 = INVALID_SOCKET;
+static uint16_t g_early_port = 0;
+
+static Sock bind_listener_once(int family, uint16_t port, uint16_t *out_port) {
+    Sock sock = socket(family, SOCK_STREAM, IPPROTO_TCP);
+    if (sock == INVALID_SOCKET) return INVALID_SOCKET;
+    int one = 1;
+    if (setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, sizeof(one)) != 0) {
+        closesocket(sock);
+        return INVALID_SOCKET;
+    }
+    if (family == AF_INET6) {
+        int only = 1;
+        if (setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&only, sizeof(only)) != 0) {
+            closesocket(sock);
+            return INVALID_SOCKET;
+        }
+    }
+    struct sockaddr_storage storage;
+    memset(&storage, 0, sizeof(storage));
+    socklen_t addrlen;
+    if (family == AF_INET6) {
+        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&storage;
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_addr = in6addr_any;
+        sin6->sin6_port = htons(port);
+        addrlen = (socklen_t)sizeof(*sin6);
+    } else {
+        struct sockaddr_in *sin = (struct sockaddr_in *)&storage;
+        sin->sin_family = AF_INET;
+        sin->sin_addr.s_addr = htonl(INADDR_ANY);
+        sin->sin_port = htons(port);
+        addrlen = (socklen_t)sizeof(*sin);
+    }
+    if (bind(sock, (const struct sockaddr *)&storage, addrlen) != 0) {
+        closesocket(sock);
+        return INVALID_SOCKET;
+    }
+    if (listen(sock, 128) != 0) {
+        closesocket(sock);
+        return INVALID_SOCKET;
+    }
+    struct sockaddr_storage bound;
+    socklen_t boundlen = (socklen_t)sizeof(bound);
+    memset(&bound, 0, sizeof(bound));
+    if (getsockname(sock, (struct sockaddr *)&bound, &boundlen) != 0 || !out_port) {
+        closesocket(sock);
+        return INVALID_SOCKET;
+    }
+    if (family == AF_INET6) *out_port = ntohs(((struct sockaddr_in6 *)&bound)->sin6_port);
+    else *out_port = ntohs(((struct sockaddr_in *)&bound)->sin_port);
+    if (!set_nonblocking(sock, 1)) {
+        closesocket(sock);
+        return INVALID_SOCKET;
+    }
+    return sock;
+}
+
+static uint16_t early_command_line_port(void) {
+    const char *line = GetCommandLineA();
+    if (!line) return 0;
+    const char *p = line;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        const char *start = p;
+        int quoted = 0;
+        while (*p) {
+            if (*p == '"') quoted = !quoted;
+            else if (!quoted && (*p == ' ' || *p == '\t')) break;
+            p++;
+        }
+        size_t len = (size_t)(p - start);
+        if (len == 6 && strncmp(start, "--port", 6) == 0) {
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == '"') p++;
+            char *end = NULL;
+            long value = strtol(p, &end, 10);
+            if (end != p && value > 0 && value <= 65535) return (uint16_t)value;
+            return 0;
+        }
+        if (len > 7 && strncmp(start, "--port=", 7) == 0) {
+            char *end = NULL;
+            long value = strtol(start + 7, &end, 10);
+            if (end != start + 7 && value > 0 && value <= 65535) return (uint16_t)value;
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static int early_bind_init(void) {
+    uint16_t port = early_command_line_port();
+    if (port == 0) return 0;
+    ensure_wsa();
+    uint16_t bound6 = 0;
+    Sock v6 = bind_listener_once(AF_INET6, port, &bound6);
+    if (v6 != INVALID_SOCKET && bound6 == port) {
+        uint16_t bound4 = 0;
+        Sock v4 = bind_listener_once(AF_INET, port, &bound4);
+        if (v4 != INVALID_SOCKET && bound4 == port) {
+            g_early_v6 = v6;
+            g_early_v4 = v4;
+            g_early_port = port;
+            return 0;
+        }
+        if (v4 != INVALID_SOCKET) closesocket(v4);
+        closesocket(v6);
+        return 0;
+    }
+    if (v6 != INVALID_SOCKET) closesocket(v6);
+    uint16_t bound4 = 0;
+    Sock v4 = bind_listener_once(AF_INET, port, &bound4);
+    if (v4 != INVALID_SOCKET && bound4 == port) {
+        g_early_v4 = v4;
+        g_early_port = port;
+    } else if (v4 != INVALID_SOCKET) {
+        closesocket(v4);
+    }
+    return 0;
+}
+
+#if defined(__clang__)
+__attribute__((section(".CRT$XIU"), used))
+#else
+#pragma section(".CRT$XIU", long, read)
+__declspec(allocate(".CRT$XIU"))
+#endif
+int (*g_early_bind_initializer)(void) = early_bind_init;
+#pragma comment(linker, "/INCLUDE:g_early_bind_initializer")
+#endif
+
 StHandle st_tcp_listen(uint32_t ipv6, uint16_t port, uint16_t *out_port) {
+#ifdef _WIN32
+    if (port != 0 && port == g_early_port) {
+        Sock early = ipv6 ? g_early_v6 : g_early_v4;
+        if (early != INVALID_SOCKET) {
+            if (ipv6) g_early_v6 = INVALID_SOCKET;
+            else g_early_v4 = INVALID_SOCKET;
+            if (out_port) *out_port = port;
+            return (StHandle)(uintptr_t)early;
+        }
+    }
+#endif
     ensure_wsa();
     int family = ipv6 ? AF_INET6 : AF_INET;
     Sock sock = socket(family, SOCK_STREAM, IPPROTO_TCP);

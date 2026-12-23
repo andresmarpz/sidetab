@@ -9,12 +9,13 @@ Package {
     ffi: Ffi {
         symbols: ["st_*"]
         macos: Link {
-            c_sources: ["native/queue.c"]
+            c_sources: ["native/queue.c", "native/net.c"]
             c_flags: ["-Wall", "-Wextra", "-fobjc-arc"]
         }
         windows: Link {
-            c_sources: ["native/queue.c"]
+            c_sources: ["native/queue.c", "native/net.c"]
             c_flags: ["-Wall", "-Wextra"]
+            libs: ["ws2_32"]
         }
     }
 }

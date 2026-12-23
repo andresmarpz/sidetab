@@ -181,6 +181,20 @@ pub fn main() -> u8 {
                 return 2u8
             },
         }
+        if options.help {
+            let text: str = sidetab.settings.help_text()
+            let bytes: Vec<u8> = std.bytes.of_str(text)
+            try {
+                std.sys.Stdio.write_out(bytes.view_of())?
+            } catch {
+                std.sys.IoError { .. } => {}
+            }
+            return 0u8
+        }
+        if options.remove_gpu_profile {
+            Os.remove_gpu_profile()
+            return 0u8
+        }
         if options.watchdog is .Some(watchdog) {
             let raw: str = "${watchdog.parent_pid.to_u64()} ${watchdog.adapter_luid_low.to_u64()} ${watchdog.adapter_luid_high.to_i64()} ${watchdog.target_id.to_u64()} ${watchdog.disarm_event}"
             let bytes: Vec<u8> = std.bytes.of_str(raw)

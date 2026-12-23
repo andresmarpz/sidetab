@@ -428,6 +428,8 @@ void st_thread_role(uint32_t role) {
     thread_role_current = role;
 }
 
+void st_remove_gpu_profile(void) {}
+
 uint32_t st_test_thread_qos(void) {
     qos_class_t qos = QOS_CLASS_UNSPECIFIED;
     int relpri = 0;

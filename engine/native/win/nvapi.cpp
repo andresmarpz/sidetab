@@ -98,6 +98,8 @@ constexpr NvU32 kNvDrsGetApplicationInfo = 0xed1f8c69u;
 constexpr NvU32 kNvDrsFindApplicationByName = 0xeee566b2u;
 constexpr NvU32 kNvDrsSetSetting = 0x577dd202u;
 constexpr NvU32 kNvDrsGetSetting = 0x73bf8338u;
+constexpr NvU32 kNvDrsDeleteProfile = 0x17093206u;
+constexpr NvU32 kNvDrsEnumApplications = 0x7fa2173au;
 
 constexpr NvU32 kPreferredPstateId = 0x1057eb71u;
 constexpr NvU32 kPreferredPstatePreferMax = 1u;
@@ -131,6 +133,9 @@ using NvAPI_DRS_FindApplicationByName_t = NvApiStatus(__cdecl *)(NvDRSSessionHan
 using NvAPI_DRS_SetSetting_t = NvApiStatus(__cdecl *)(NvDRSSessionHandle, NvDRSProfileHandle, NvDrsSetting *);
 using NvAPI_DRS_GetSetting_t = NvApiStatus(__cdecl *)(NvDRSSessionHandle, NvDRSProfileHandle, NvU32,
                                                        NvDrsSetting *);
+using NvAPI_DRS_DeleteProfile_t = NvApiStatus(__cdecl *)(NvDRSSessionHandle, NvDRSProfileHandle);
+using NvAPI_DRS_EnumApplications_t = NvApiStatus(__cdecl *)(NvDRSSessionHandle, NvDRSProfileHandle, NvU32,
+                                                              NvU32 *, NvDrsApplication *);
 
 struct NvApi {
     HMODULE module = nullptr;
@@ -148,6 +153,8 @@ struct NvApi {
     NvAPI_DRS_FindApplicationByName_t findApplicationByName = nullptr;
     NvAPI_DRS_SetSetting_t setSetting = nullptr;
     NvAPI_DRS_GetSetting_t getSetting = nullptr;
+    NvAPI_DRS_DeleteProfile_t deleteProfile = nullptr;
+    NvAPI_DRS_EnumApplications_t enumApplications = nullptr;
 
     template <typename T>
     bool resolve(NvU32 id, T &out) {
@@ -160,7 +167,7 @@ struct NvApi {
         if (!module) return false;
         query = reinterpret_cast<NvAPI_QueryInterface_t>(GetProcAddress(module, "nvapi_QueryInterface"));
         if (!query) return false;
-        return resolve(kNvApiInitialize, initialize) && resolve(kNvApiUnload, unload) &&
+        bool ok = resolve(kNvApiInitialize, initialize) && resolve(kNvApiUnload, unload) &&
             resolve(kNvDrsCreateSession, createSession) &&
             resolve(kNvDrsDestroySession, destroySession) &&
             resolve(kNvDrsLoadSettings, loadSettings) &&
@@ -172,6 +179,10 @@ struct NvApi {
             resolve(kNvDrsFindApplicationByName, findApplicationByName) &&
             resolve(kNvDrsSetSetting, setSetting) &&
             resolve(kNvDrsGetSetting, getSetting);
+        if (!ok) return false;
+        resolve(kNvDrsDeleteProfile, deleteProfile);
+        resolve(kNvDrsEnumApplications, enumApplications);
+        return true;
     }
 
     ~NvApi() {
@@ -190,6 +201,23 @@ void set_unicode(NvU16 *target, const wchar_t *text) {
         target[i] = static_cast<NvU16>(text[i]);
         i++;
     }
+}
+
+bool unicode_equals_wide(const NvU16 *unicode, const wchar_t *wide) {
+    size_t i = 0;
+    while (i < kMaxUnicodeChars && wide[i] != 0) {
+        if (unicode[i] != static_cast<NvU16>(wide[i])) return false;
+        i++;
+    }
+    return i < kMaxUnicodeChars && unicode[i] == 0 && wide[i] == 0;
+}
+
+void log_profile_created(const wchar_t *exe_name) {
+    uint8_t utf8[512];
+    size_t len = win_wide_to_utf8(exe_name, win_wide_len(exe_name, 512), utf8, sizeof(utf8));
+    if (len >= sizeof(utf8)) len = sizeof(utf8) - 1;
+    win_log("[nvapi] created DRS profile \"Sidetab Engine\" for %.*s (power management mode: Prefer Maximum Performance)",
+            static_cast<int>(len), reinterpret_cast<const char *>(utf8));
 }
 
 bool executable_name(wchar_t *name, size_t cap) {
@@ -289,6 +317,7 @@ void tune_profile(NvApi &api, NvDRSSessionHandle session, const wchar_t *exe_nam
     if (app_in_other_profile) return;
 
     bool changed = false;
+    bool profile_created = false;
     if (!profile_found) {
         auto createdProfile = std::make_unique<NvDrsProfile>();
         createdProfile->version = MakeVersion(sizeof(NvDrsProfile), 1);
@@ -300,6 +329,7 @@ void tune_profile(NvApi &api, NvDRSSessionHandle session, const wchar_t *exe_nam
         }
         profile_found = true;
         changed = true;
+        profile_created = true;
     }
 
     if (!app_in_profile) {
@@ -335,8 +365,49 @@ void tune_profile(NvApi &api, NvDRSSessionHandle session, const wchar_t *exe_nam
         status = api.saveSettings(session);
         if (status != kNvApiOk) {
             win_log("[nvapi] SaveSettings failed: %d", static_cast<int>(status));
+        } else if (profile_created) {
+            log_profile_created(exe_name);
         }
     }
+}
+
+void remove_our_profile(NvApi &api, NvDRSSessionHandle session, const wchar_t *exe_name,
+                        const wchar_t *profile_name) {
+    if (!api.deleteProfile || !api.enumApplications) return;
+    NvU16 profileName[kMaxUnicodeChars];
+    set_unicode(profileName, profile_name);
+    NvDRSProfileHandle profile = nullptr;
+    NvApiStatus status = api.findProfileByName(session, profileName, &profile);
+    if (status == kNvApiProfileNotFound) return;
+    if (status != kNvApiOk || !profile) {
+        win_log("[nvapi] FindProfileByName failed: %d", static_cast<int>(status));
+        return;
+    }
+    NvDrsSetting setting{};
+    setting.version = MakeVersion(sizeof(NvDrsSetting), 1);
+    status = api.getSetting(session, profile, kPreferredPstateId, &setting);
+    if (status != kNvApiOk || setting.settingType != kNvDrsDwordType ||
+        setting.current.u32CurrentValue != kPreferredPstatePreferMax) {
+        // The profile is not ours or the user changed its value: leave it untouched.
+        return;
+    }
+    std::unique_ptr<NvDrsApplication[]> apps(new NvDrsApplication[2]());
+    apps[0].version = MakeVersion(sizeof(NvDrsApplication), 4);
+    apps[1].version = MakeVersion(sizeof(NvDrsApplication), 4);
+    NvU32 count = 2;
+    status = api.enumApplications(session, profile, 0, &count, apps.get());
+    if (status != kNvApiOk || count != 1 || !unicode_equals_wide(apps[0].appName, exe_name)) return;
+    status = api.deleteProfile(session, profile);
+    if (status != kNvApiOk) {
+        win_log("[nvapi] DeleteProfile failed: %d", static_cast<int>(status));
+        return;
+    }
+    status = api.saveSettings(session);
+    if (status != kNvApiOk) {
+        win_log("[nvapi] SaveSettings after DeleteProfile failed: %d", static_cast<int>(status));
+        return;
+    }
+    win_log("[nvapi] removed DRS profile \"Sidetab Engine\"");
 }
 
 }  // namespace
@@ -366,6 +437,38 @@ void win_nvapi_drs_apply(void) {
     status = api.loadSettings(session);
     if (status == kNvApiOk) {
         tune_profile(api, session, exe_name, L"Sidetab Engine");
+    } else if (status != kNvApiNvidiaDeviceNotFound) {
+        win_log("[nvapi] LoadSettings failed: %d", static_cast<int>(status));
+    }
+    api.destroySession(session);
+    api.unload();
+}
+
+void st_remove_gpu_profile(void) {
+    wchar_t exe_name[512];
+    if (!executable_name(exe_name, sizeof(exe_name) / sizeof(exe_name[0]))) return;
+    NvApi api;
+    if (!api.load()) return;
+    NvApiStatus status = api.initialize();
+    if (status != kNvApiOk) {
+        if (status != kNvApiNvidiaDeviceNotFound && status != kNvApiLibraryNotFound) {
+            win_log("[nvapi] Initialize failed: %d", static_cast<int>(status));
+        }
+        return;
+    }
+    NvDRSSessionHandle session = nullptr;
+    status = api.createSession(&session);
+    if (status != kNvApiOk || !session) {
+        if (status != kNvApiNvidiaDeviceNotFound && status != kNvApiLibraryNotFound &&
+            status != kNvApiProfileNotFound) {
+            win_log("[nvapi] CreateSession failed: %d", static_cast<int>(status));
+        }
+        api.unload();
+        return;
+    }
+    status = api.loadSettings(session);
+    if (status == kNvApiOk) {
+        remove_our_profile(api, session, exe_name, L"Sidetab Engine");
     } else if (status != kNvApiNvidiaDeviceNotFound) {
         win_log("[nvapi] LoadSettings failed: %d", static_cast<int>(status));
     }

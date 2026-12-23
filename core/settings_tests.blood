@@ -22,6 +22,7 @@ test "defaults match both engines" {
     let opts = parse_options(args([]), true)?
     assert opts.port == 7878
     assert opts.serial == 1
+    assert !opts.help && !opts.remove_gpu_profile
     assert !opts.control_stdio && !opts.no_bonjour && !opts.treat_loopback_as_wifi
     assert opts.data_dir is .None
     assert opts.qr_ttl_seconds == 120
@@ -101,6 +102,15 @@ test "parses Windows-only flags" {
     assert broken.watchdog is .None
     let short = parse_options(args(["--watchdog-detach", "1", "2"]), true)?
     assert short.watchdog is .None
+}
+
+test "parses remove-gpu-profile and help" {
+    let remove = parse_options(args(["--remove-gpu-profile"]), true)?
+    assert remove.remove_gpu_profile && !remove.help
+    let help = parse_options(args(["--help"]), true)?
+    assert help.help && !help.remove_gpu_profile
+    assert parse_options(args(["-h"]), true)?.help
+    assert help_text().contains("--remove-gpu-profile")
 }
 
 test "qr ttl must be 1 to 600 and defaults to 120" {

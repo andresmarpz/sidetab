@@ -286,6 +286,7 @@ static bool exercise_gpu_scheduling(void) {
     }
     win_apply_gpu_scheduling(device.Get());
     win_apply_gpu_scheduling(device.Get());
+    st_remove_gpu_profile();
     return sys_check("gpu_scheduling_helper_runs", true);
 }
 

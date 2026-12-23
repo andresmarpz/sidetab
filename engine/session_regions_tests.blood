@@ -423,7 +423,7 @@ test "regions video-owned blocks settle back to lossless and later edits are sen
             sticky_min: .Some(16i64)
         }
         let s = new_region_session(move sender, W, H, false, config)
-        s.video.hybrid_plan = .Some(sidetab.hello.HybridPlan {
+        let plan = sidetab.hello.HybridPlan {
             canvas_width: W.to_i64()
             canvas_height: H.to_i64()
             native: .None
@@ -431,8 +431,10 @@ test "regions video-owned blocks settle back to lossless and later edits are sen
                 sidetab.hello.ScaledRung { width_px: 384i64, height_px: 384i64, max_fps: 60i64 },
             ]
             fps: 60i64
-        })
-        s.video.scaled_encoders.push(0u64)
+        }
+        s.queue = Os.queue_new()
+        s.video.hybrid_plan = .Some(plan.clone())
+        assert create_scaled_path(mut s, plan, 1u64)
         s.video.stream_fps = 60i64
         let model: Vec<u8> = Vec.new<u8>()
         model.resize_u8(W.to_u64() * H.to_u64() * 4u64, 0u8)
@@ -517,7 +519,9 @@ test "regions video-owned blocks settle back to lossless and later edits are sen
         assert s.regions.early_saved is .None
         assert !s.regions.early_video
 
+        let queue = s.queue
         close_session(move s)
+        if queue != 0u64 { Os.queue_free(queue) }
         Mailbox.close_with(move mail, |move item: EngineMail| -> () { drop_engine_mail(move item) })
     }
 }

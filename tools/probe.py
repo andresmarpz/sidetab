@@ -1759,6 +1759,8 @@ def main():
                     help="JSON scaled ladder offered in HELLO (implies --hybrid)")
     ap.add_argument("--allow-unprimed-scaled", action="store_true",
                     help="accept a first SCALED_FRAME keyframe without the prime bit (scaled-only switch measurement)")
+    ap.add_argument("--switch-measure", action="store_true",
+                    help="hybrid run that only measures rung switches without prime/keyframe checks")
     ap.add_argument("--out", default=os.path.join(default_tmp, "sidetab-probe.h264"))
     ap.add_argument("--png", default=os.path.join(default_tmp, "sidetab-probe.png"))
     ap.add_argument("--video-png", default=None, help="optional path to save un-composited video PNG")
@@ -1794,6 +1796,9 @@ def main():
         a.hybrid = True
     if a.size is None:
         a.size = "2400x1600" if a.hybrid else "1920x1200"
+    if a.switch_measure:
+        a.hybrid = True
+        a.allow_unprimed_scaled = True
 
     if a.self_test_vectors:
         sys.exit(run_self_test_vectors(a.self_test_vectors))
@@ -1814,13 +1819,19 @@ def main():
             handle.write("ready\n")
     if a.start_file:
         wait_deadline = time.perf_counter() + 20.0
-        while not os.path.exists(a.start_file):
+        while True:
+            try:
+                with open(a.start_file, "r", encoding="utf-8") as handle:
+                    text = handle.read().strip()
+                if text:
+                    _TIMING["start_ns"] = int(text)
+                    break
+            except (OSError, ValueError):
+                pass
             if time.perf_counter() >= wait_deadline:
-                print("ERROR: start file was not written", flush=True)
+                print("ERROR: start file was not readable", flush=True)
                 sys.exit(1)
-            time.sleep(0.0005)
-        with open(a.start_file, "r", encoding="utf-8") as handle:
-            _TIMING["start_ns"] = int(handle.read().strip())
+            time.sleep(0.002)
         lower_wait_priority()
     conn, locally_trusted, host, port = dial(a, store, a.name, target)
 
@@ -2524,19 +2535,23 @@ def main():
                 scaled_frames += 1
                 if tiles_seen or frames_seen:
                     fail("first SCALED_FRAME arrived after native video")
-                if not ((is_prime or a.allow_unprimed_scaled) and is_key):
-                    fail("first SCALED_FRAME must be keyframe|prime (flags=0x%02x)" % flags)
-                if rung != 0:
-                    fail("first SCALED_FRAME must use rung 0 (S0), got %d" % rung)
-                if pending_dirty is not None:
-                    fail("first SCALED_FRAME was preceded by DIRTY (pts=%d)" % pending_dirty[0])
-                    pending_dirty = None
-                types = nal_types(data)
-                if not (is_key and types[:2] == [7, 8] and data.startswith(b"\x00\x00\x00\x01")):
-                    fail("first SCALED_FRAME must be a keyframe starting with 00000001 SPS PPS")
+                if not a.switch_measure:
+                    if not ((is_prime or a.allow_unprimed_scaled) and is_key):
+                        fail("first SCALED_FRAME must be keyframe|prime (flags=0x%02x)" % flags)
+                    if rung != 0:
+                        fail("first SCALED_FRAME must use rung 0 (S0), got %d" % rung)
+                    if pending_dirty is not None:
+                        fail("first SCALED_FRAME was preceded by DIRTY (pts=%d)" % pending_dirty[0])
+                        pending_dirty = None
+                    types = nal_types(data)
+                    if not (is_key and types[:2] == [7, 8] and data.startswith(b"\x00\x00\x00\x01")):
+                        fail("first SCALED_FRAME must be a keyframe starting with 00000001 SPS PPS")
+                    else:
+                        print("prime SCALED_FRAME pts=%d rung=%d %dx%d nal_types=%s bytes=%d" % (
+                            pts, rung, rw, rh, types[:4], len(data)), flush=True)
                 else:
-                    print("prime SCALED_FRAME pts=%d rung=%d %dx%d nal_types=%s bytes=%d" % (
-                        pts, rung, rw, rh, types[:4], len(data)), flush=True)
+                    if pending_dirty is not None:
+                        pending_dirty = None
                 continue
             if is_prime:
                 fail("SCALED_FRAME pts=%d is prime after the first one" % pts)
@@ -2561,7 +2576,7 @@ def main():
                 else:
                     print("scaled KEYFRAME_REQUEST satisfied in %.1f ms" % (
                         (time.time() - kr_scaled_at) * 1000.0), flush=True)
-            if kr_scaled_at is None and nonprime_scaled == 1:
+            if kr_scaled_at is None and nonprime_scaled == 1 and not a.switch_measure:
                 conn.send(KEYFRAME_REQUEST, b"\x02")
                 kr_scaled_at = time.time()
                 print("sent KEYFRAME_REQUEST [0x02] at %.2fs" % (kr_scaled_at - start), flush=True)

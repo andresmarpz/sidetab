@@ -62,13 +62,18 @@ jobs:
           git worktree add --detach slow-connect HEAD
           python3 - <<'PY'
           from pathlib import Path
-          path = Path("slow-connect/engine/main.blood")
+          path = Path("slow-connect/engine/server.blood")
           text = path.read_text()
-          old = "    if !std.os.windows() {\n        Os.streaming(0u32)\n    }\n    let now_start: i64 = Os.now_us().to_i64()"
-          new = "    if !std.os.windows() {\n        Os.streaming(0u32)\n    }\n    std.sys.Clock.sleep(std.time.millis(20i64))\n    let now_start: i64 = Os.now_us().to_i64()"
+          old = "    ClientLink.set_server_wake(link, wake)\n    let queued: bool = send_opened(opened, ClientLink.share(link))"
+          new = "    std.sys.Clock.sleep(std.time.millis(20i64))\n    ClientLink.set_server_wake(link, wake)\n    let queued: bool = send_opened(opened, ClientLink.share(link))"
           if old not in text:
               raise SystemExit("slow connect patch point not found")
-          path.write_text(text.replace(old, new, 1))
+          text = text.replace(old, new, 1)
+          old_needs = "priv fn spawn_client(\n    desc_ch: std.sync.Channel<ClientDescriptor>,\n    config: ServerConfig,\n    to: Sender<EngineMail>,\n    opened: std.sync.Sink<ClientLink>,\n    wake: u64,\n) needs { Os, std.tasks.Tasks } {"
+          new_needs = "priv fn spawn_client(\n    desc_ch: std.sync.Channel<ClientDescriptor>,\n    config: ServerConfig,\n    to: Sender<EngineMail>,\n    opened: std.sync.Sink<ClientLink>,\n    wake: u64,\n) needs { Os, std.sys.Clock, std.tasks.Tasks } {"
+          if old_needs not in text:
+              raise SystemExit("slow connect needs point not found")
+          path.write_text(text.replace(old_needs, new_needs, 1))
           PY
           source scripts/windows-sdk.sh
           cd slow-connect/engine
@@ -274,7 +279,7 @@ jobs:
             --old engines/current/current.exe \
             --new engines/slow/slow-connect.exe \
             --gate --baseline-name current \
-            --seconds 2 --rounds 10 \
+            --seconds 2 --rounds 30 \
             --scenarios classic \
             --out out/slow-connect.json > out/slow-connect.log 2>&1
           code=$?
@@ -299,4 +304,93 @@ jobs:
           path: |
             out/slow-connect.json
             out/slow-connect.log
+          if-no-files-found: warn
+
+  switch-proof:
+    name: First scaled rung switch old against new
+    needs: [build-current-and-slow, build-legacy]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install probe dependencies
+        run: python -m pip install --upgrade pip cryptography pillow
+      - name: Download current and legacy engines
+        uses: actions/download-artifact@v4
+        with:
+          pattern: proof-windows-{current,legacy}
+          path: engines
+      - name: Measure the first rung switch in five paired trials
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          sizes = "2400x1600"
+          modes = '[{"widthPx":1920,"heightPx":1200,"maxFps":60,"tilesX":1,"tilesY":1}]'
+          ladder = '[{"widthPx":2392,"heightPx":1592,"maxFps":60},{"widthPx":1200,"heightPx":800,"maxFps":60}]'
+          engines = {
+              "old": os.path.abspath("engines/proof-windows-legacy/sidetab-engine.exe"),
+              "new": os.path.abspath("engines/proof-windows-current/current.exe"),
+          }
+          results = []
+          for trial in range(1, 6):
+              order = ("old", "new") if trial % 2 else ("new", "old")
+              for slot, side in enumerate(order):
+                  out_dir = "out/switch/trial-%d-%s" % (trial, side)
+                  timings = os.path.join(out_dir, "timings.json")
+                  os.makedirs(out_dir, exist_ok=True)
+                  port = 7960 + slot
+                  cmd = [
+                      sys.executable, "tools/stream_check.py",
+                      "--engine", engines[side], "--port", str(port),
+                      "--label", "%s-%d" % (side, trial), "--out-dir", out_dir,
+                      "--", "--switch-measure", "--seconds", "2", "--size", sizes,
+                      "--modes", modes, "--hybrid-scaled", ladder, "--timings", timings,
+                  ]
+                  done = subprocess.run(cmd)
+                  if done.returncode != 0:
+                      raise SystemExit("%s trial %d exited %d" % (side, trial, done.returncode))
+              pair = {}
+              for side in ("old", "new"):
+                  with open("out/switch/trial-%d-%s/timings.json" % (trial, side), encoding="utf-8") as handle:
+                      data = json.load(handle)
+                  changes = data.get("rung_changes") or []
+                  if not any(change.get("rung") == 1 for change in changes):
+                      raise SystemExit("%s trial %d did not switch to rung 1" % (side, trial))
+                  pair[side] = {
+                      "frames": data.get("frame_count"),
+                      "switch_max_ms": data.get("switch_max_frame_interval_ms"),
+                      "switch_window_ms": data.get("switch_frame_intervals_ms"),
+                      "changes": changes,
+                  }
+              positive = [x for x in (pair["new"]["switch_window_ms"] or []) if x > 0]
+              baseline = [x for x in (pair["old"]["switch_window_ms"] or []) if x > 0]
+              if not positive or not baseline:
+                  raise SystemExit("trial %d lacked switch intervals" % trial)
+              results.append((pair, positive, baseline))
+              print("trial %d: new switch max %.2f ms (frame 3-window max %.2f), old %.2f ms (window max %.2f), frames %d/%d" % (
+                  trial, pair["new"]["switch_max_ms"], max(positive), pair["old"]["switch_max_ms"],
+                  max(baseline), pair["new"]["frames"], pair["old"]["frames"]), flush=True)
+          deltas = sorted(pair["new"]["switch_max_ms"] - pair["old"]["switch_max_ms"] for pair, _, _ in results)
+          frame_deltas = [pair["new"]["frames"] - pair["old"]["frames"] for pair, _, _ in results]
+          median_delta = deltas[len(deltas) // 2]
+          print("SWITCH PROOF: paired switch max deltas=%s median=%.2f ms frame deltas=%s" % (
+              [round(x, 2) for x in deltas], median_delta, frame_deltas), flush=True)
+          assert min(frame_deltas) >= -1, "new dropped frames in a switch trial: %s" % frame_deltas
+          assert median_delta <= 2.0, "new first switch delayed frames by %.2f ms (old+2 ms limit)" % median_delta
+      - name: Upload switch proof results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-switch-results
+          path: out/switch
           if-no-files-found: warn

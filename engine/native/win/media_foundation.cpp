@@ -801,29 +801,20 @@ public:
             error = "CPU frame buffer is smaller than its dimensions";
             return false;
         }
-        std::vector<uint8_t> cropped;
-        std::vector<uint8_t> resized;
         uint64_t convert_start = st_now_us();
         if (req.has_crop) {
             if (req.crop_w == config.width && req.crop_h == config.height) {
                 win_bgra_region_to_nv12(pixels, stride, req.crop_x, req.crop_y, req.crop_w, req.crop_h, nv12_scratch);
             } else {
-                size_t cw = req.crop_w;
-                size_t ch = req.crop_h;
-                cropped.assign(cw * ch * 4, 0);
-                for (size_t row = 0; row < ch; row++) {
-                    const uint8_t *src_row =
-                        pixels + ((size_t)req.crop_y + row) * stride + (size_t)req.crop_x * 4;
-                    std::memcpy(cropped.data() + row * cw * 4, src_row, cw * 4);
-                }
-                win_resize_bgra(cropped.data(), cw * 4, (uint32_t)cw, (uint32_t)ch, config.width, config.height, resized);
-                win_bgra_to_nv12(resized.data(), out_w * 4, config.width, config.height, nv12_scratch);
+                win_resize_bgra_region_to_nv12(pixels, stride, frame->width, frame->height, req.crop_x,
+                                                req.crop_y, req.crop_w, req.crop_h, config.width, config.height,
+                                                nv12_scratch);
             }
         } else if (fw == out_w && fh == out_h) {
             win_bgra_to_nv12(pixels, stride, config.width, config.height, nv12_scratch);
         } else {
-            win_resize_bgra(pixels, stride, frame->width, frame->height, config.width, config.height, resized);
-            win_bgra_to_nv12(resized.data(), out_w * 4, config.width, config.height, nv12_scratch);
+            win_resize_bgra_region_to_nv12(pixels, stride, frame->width, frame->height, 0, 0, frame->width,
+                                            frame->height, config.width, config.height, nv12_scratch);
         }
         convert_us += st_now_us() - convert_start;
         uint64_t copy_start = st_now_us();

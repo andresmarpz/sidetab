@@ -831,6 +831,10 @@ class CanvasCompositor private constructor(
             // No window swap in the persistent-FBO replay mode.
         } else {
             if (!frontWanted) EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, swapStartNs)
+            // Switch after the picture is drawn, so the switch does not wait on an empty buffer.
+            if (frontPending && !FrontBuffer.apply(eglDisplay, eglSurface, true, autoRefresh = false)) {
+                fallBackToQueue("surface attributes failed")
+            }
             if (!EGL14.eglSwapBuffers(eglDisplay, eglSurface)) {
                 Log.w(TAG, "eglSwapBuffers failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
             }
@@ -979,15 +983,6 @@ class CanvasCompositor private constructor(
                 return
             }
             frontWanted = true
-            if (!FrontBuffer.apply(eglDisplay, eglSurface, true)) {
-                Log.w(TAG, "front requested but the surface attributes failed")
-                frontWanted = false
-                frontActive = false
-                frontRequested = false
-                FrontBuffer.apply(eglDisplay, eglSurface, false)
-                requestRedraw()
-                return
-            }
             beginFrontSwitch(true, reason)
             frontPending = true
             frontSmallStreak = 0
@@ -1036,6 +1031,11 @@ class CanvasCompositor private constructor(
         val renderBuffer = FrontBuffer.renderBuffer(eglDisplay, eglSurface)
         frontRenderBuffer = renderBuffer
         if (renderBuffer == EGL14.EGL_SINGLE_BUFFER) {
+            // Auto-refresh during the switching swap can show an older picture a buffer still holds.
+            if (!FrontBuffer.startAutoRefresh(eglDisplay, eglSurface)) {
+                fallBackToQueue("auto-refresh failed")
+                return
+            }
             if (!frontActive) {
                 frontActive = true
                 Log.i(

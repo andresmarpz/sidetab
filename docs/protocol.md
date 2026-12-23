@@ -392,7 +392,9 @@ presents; it only turns the mode on or off.
   same surface back to the queue before that frame is drawn; large and video updates stay in
   queue mode. After two consecutive small lossless updates the surface may switch back to front
   when no video is visible. Each switch does one full redraw, so a workload that alternates large
-  and small updates stays in queue until two small lossless frames occur. Teardown and the next
+  and small updates stays in queue until two small lossless frames occur. On the switch to front,
+  auto-refresh starts after the switching swap; started before, the display can show for one
+  refresh the older picture a buffer still holds. Teardown and the next
   setup reset the surface to the back render buffer with auto-refresh off. Tearing on the first
   large copy and during a switch is checked on hardware with a camera.
 - The session `hello` telemetry line carries `"present":"front"|"queue"`; flight uses it for the stream

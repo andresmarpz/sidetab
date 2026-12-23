@@ -114,7 +114,7 @@ object FrontBuffer {
      * Switches the current surface in place, on the render thread. A false result leaves the surface
      * as it was: the caller stays in queue mode.
      */
-    fun apply(display: EGLDisplay, surface: EGLSurface, on: Boolean): Boolean {
+    fun apply(display: EGLDisplay, surface: EGLSurface, on: Boolean, autoRefresh: Boolean = on): Boolean {
         if (display == EGL14.EGL_NO_DISPLAY || surface == EGL14.EGL_NO_SURFACE) return false
         // Drop any error an earlier call left, so the check below names this switch.
         EGL14.eglGetError()
@@ -128,7 +128,7 @@ object FrontBuffer {
             display,
             surface,
             FRONT_BUFFER_AUTO_REFRESH_ANDROID,
-            if (on) EGL14.EGL_TRUE else EGL14.EGL_FALSE,
+            if (autoRefresh) EGL14.EGL_TRUE else EGL14.EGL_FALSE,
         )
         val error = EGL14.eglGetError()
         if (!buffer || !refresh || (on && error != EGL14.EGL_SUCCESS)) {
@@ -137,6 +137,9 @@ object FrontBuffer {
         }
         return true
     }
+
+    fun startAutoRefresh(display: EGLDisplay, surface: EGLSurface): Boolean =
+        EGL14.eglSurfaceAttrib(display, surface, FRONT_BUFFER_AUTO_REFRESH_ANDROID, EGL14.EGL_TRUE)
 
     /** EGL_RENDER_BUFFER actually in use, queried after the swap that applies the switch. */
     fun renderBuffer(display: EGLDisplay, surface: EGLSurface): Int {

@@ -104,6 +104,20 @@ portrait). Mac: MacBook Pro M5.
 - Numbers: slow reader: our backlog read 319 bytes while the kernel still held 354 KB (2022) and 466 KB (2025), about 2.4 to 3 s at that rate; the largest unsent value was 763 KB beside a backlog of 869 KB. So the backlog counts only what has not reached `send`. Real capture: `cap.present` p50 0.07 ms, p95 15.5 ms (one refresh); no GPU give-up. Cost: `SIO_TCP_INFO` 1.6 to 2.0 us per call and four per second; 15 ns per perf sample.
 - Verdict: **KEPT** (measurements only; no policy change). Open: count the kernel's unsent bytes in the Windows backlog rule.
 
+### 2026-12-23: old picture on the switch to front present (tablet)
+- Hypothesis: an unfinished first copy causes it (wrong: `glFinish` before the switching swap
+  gave 41 of 72 against 38 of 72 before).
+- Method: `tools/present_switch_test.py --mode flip --idle-ms 1500`: new content before every
+  switch, screen recording judged frame by frame, 12 switches each way per run.
+- Numbers (old picture for one refresh, queue->front): before 38/72 (6 runs); picture drawn
+  before the switch 16/24; written again after the swap 14/24; two extra swaps first 0/24;
+  auto-refresh after the switching swap 0/24, then 0/72 on the final build (6 runs).
+  Front->queue: 0/72 before and after. Switch time, median: 6 ms to front, 4 ms back.
+- Verdict: **KEPT** (auto-refresh starts after the switching swap). Front stays off by default.
+  Lifecycle, rotation and the overlay layer design have no valid device result.
+- Commit/branch: `port/tablet-present`.
+- Why: screenshots passed while the recording showed the fault; judge switches by recording.
+
 ### 2026-12-23: queue mode damage composition 6-round paired tablet test (reverted for queue)
 - Hypothesis: damage-only canvas composition reduces tablet upload/composition time enough to win in
   queue mode as well as front mode.

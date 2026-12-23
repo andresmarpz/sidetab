@@ -619,9 +619,7 @@ pub fn start_capture(mut s: Session, display: u64) needs { Os, std.tasks.Tasks, 
     let capture_fps: u32 = encoder_fps(capture_fps_i)
     if s.fake_source {
         stop_fake_capture(mut s)
-        let canvas_w: u32 = sat_u32(s.hello.width_px)
-        let canvas_h: u32 = sat_u32(s.hello.height_px)
-        let source = FakeSource.new(canvas_w, canvas_h, stream_w, stream_h, capture_fps)
+        let source = FakeSource.new(stream_w, stream_h, stream_w, stream_h, capture_fps)
         let held = FakeSource.share(source)
         let old_source = std.mem.replace<Option<FakeSource>>(mut s.capture.fake_source, .Some(held))
         match old_source {

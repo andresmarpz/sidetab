@@ -47,7 +47,8 @@ static NSString *const kRegionShader = @"\
 using namespace metal;\n\
 \n\
 // One bit per (pixel row, 64 px block column), set when any pixel of the segment changed.\n\
-// One pixel per thread; warps vote so each changed warp does one atomic instead of every changed pixel.\n\
+// One pixel per thread. A SIMD group that shares one bit writes it once; any other group\n\
+// writes one bit per changed lane, so no layout of lanes over pixels loses a change.\n\
 kernel void regionSegmentDiff(texture2d<uint, access::read> current [[texture(0)]],\n\
                               texture2d<uint, access::read> reference [[texture(1)]],\n\
                               device atomic_uint *bits [[buffer(0)]],\n\
@@ -57,14 +58,18 @@ kernel void regionSegmentDiff(texture2d<uint, access::read> current [[texture(0)
     if (gid.x < current.get_width() && gid.y < current.get_height()) {\n\
         changed = current.read(gid).r != reference.read(gid).r;\n\
     }\n\
-    if (simd_any(changed) && (gid.x & 31u) == 0u) {\n\
-        uint index = gid.y * blocksX + (gid.x >> 6);\n\
+    if (!simd_any(changed)) { return; }\n\
+    uint index = gid.y * blocksX + (gid.x >> 6);\n\
+    if (simd_all(index == simd_broadcast_first(index))) {\n\
+        if (simd_is_first()) {\n\
+            atomic_fetch_or_explicit(&bits[index >> 5], 1u << (index & 31), memory_order_relaxed);\n\
+        }\n\
+    } else if (changed) {\n\
         atomic_fetch_or_explicit(&bits[index >> 5], 1u << (index & 31), memory_order_relaxed);\n\
     }\n\
 }\n\
 \n\
-// One pixel per thread. Reads both textures read-only; warps vote so each changed warp\n\
-// does one atomic instead of every changed pixel.\n\
+// The same vote, one bit per 64 px block.\n\
 kernel void regionBlockDiff(texture2d<uint, access::read> current [[texture(0)]],\n\
                             texture2d<uint, access::read> reference [[texture(1)]],\n\
                             device atomic_uint *bits [[buffer(0)]],\n\
@@ -74,8 +79,13 @@ kernel void regionBlockDiff(texture2d<uint, access::read> current [[texture(0)]]
     if (gid.x < current.get_width() && gid.y < current.get_height()) {\n\
         changed = current.read(gid).r != reference.read(gid).r;\n\
     }\n\
-    if (simd_any(changed) && (gid.x & 31u) == 0u) {\n\
-        uint block = (gid.y >> 6) * blocksX + (gid.x >> 6);\n\
+    if (!simd_any(changed)) { return; }\n\
+    uint block = (gid.y >> 6) * blocksX + (gid.x >> 6);\n\
+    if (simd_all(block == simd_broadcast_first(block))) {\n\
+        if (simd_is_first()) {\n\
+            atomic_fetch_or_explicit(&bits[block >> 5], 1u << (block & 31), memory_order_relaxed);\n\
+        }\n\
+    } else if (changed) {\n\
         atomic_fetch_or_explicit(&bits[block >> 5], 1u << (block & 31), memory_order_relaxed);\n\
     }\n\
 }\n\

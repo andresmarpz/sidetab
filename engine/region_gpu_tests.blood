@@ -251,3 +251,62 @@ test "region gpu diff, commit, pack and invalidate contract" {
         check_gpu_commit(200u32, 130u32)
     }
 }
+
+priv fn check_single_pixel_edges(width: u32, height: u32) needs { Os } {
+    let .Some(gpu) = RegionGpu.new(width, height) else { return }
+    let blocks_x: u64 = (width.to_u64() + 63u64) / 64u64
+    let pixels = gpu_pixels(width, height)
+    let dirty: [Rect] = []
+    let base = Os.frame_from_bgra(pixels.view_of(), width, height, dirty)
+    assert base != 0u64
+    let full_rect = PixelRect { x: 0u32, y: 0u32, width, height }
+    assert RegionGpu.commit(mut gpu, base, [full_rect])
+    let segments = sidetab.region_copy.SegmentMask.new(
+        blocks_x.to_i64(), height.to_i64(), .Some(width.to_i64())
+    )
+    let count: u64 = 0u64
+    let probe: u64 = 0u64
+    while probe < 64u64 {
+        // Every x of one 64 px block (and 32-lane boundary), at the top and bottom edge.
+        let x1: u32 = std.num.min(probe, width.to_u64() - 1u64).to_u32()
+        let y1: u32 = 5u32
+        let x2: u32 = x1
+        let y2: u32 = height - 1u32
+        // Every y along the right edge (a partial SIMD group when width is not a multiple of 32).
+        let x3: u32 = width - 1u32
+        let y3: u32 = std.num.min(probe, height.to_u64() - 1u64).to_u32()
+        let coords: [u32; 6] = [x1, y1, x2, y2, x3, y3]
+        let count_coords: u64 = 3u64
+        let ci: u64 = 0u64
+        while ci < count_coords {
+            let x = coords[ci * 2u64]
+            let y = coords[ci * 2u64 + 1u64]
+            let at: u64 = (y.to_u64() * width.to_u64() + x.to_u64()) * 4u64
+            pixels[at] = pixels[at] ^ 0x7fu8
+            let frame = Os.frame_from_bgra(pixels.view_of(), width, height, dirty)
+            assert frame != 0u64
+            RegionGpu.changed_segments(mut gpu, frame, mut segments)
+            assert segments.count() == 1u64
+            assert segments.contains(y.to_u64() * blocks_x + (x >> 6u32).to_u64())
+            let blocks = RegionGpu.changed_blocks(mut gpu, frame)
+            assert blocks.count() == 1u64
+            assert blocks.contains((y >> 6u32).to_u64() * blocks_x + (x >> 6u32).to_u64())
+            Os.frame_release(frame)
+            pixels[at] = pixels[at] ^ 0x7fu8
+            count += 1u64
+            ci += 1u64
+        }
+        probe += 1u64
+    }
+    assert count == 192u64
+    Os.frame_release(base)
+    RegionGpu.release(move gpu)
+}
+
+test "region gpu single pixel diff covers lanes and edges" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os } {
+        check_single_pixel_edges(300u32, 200u32)
+        check_single_pixel_edges(317u32, 203u32)
+    }
+}

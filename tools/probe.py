@@ -1717,6 +1717,8 @@ def main():
     ap.add_argument("--two-clients", action="store_true",
                     help="open two distinct clients (A active, B standby) and test handoff/re-activation")
     ap.add_argument("--seconds", type=float, default=5)
+    ap.add_argument("--first-frame-grace", type=float, default=0.0,
+                    help="max extra seconds to wait for a late first frame (a stalled host disk)")
     ap.add_argument("--size", default=None,
                     help="screen size in the HELLO (default 1920x1200, or 2400x1600 with --hybrid)")
     ap.add_argument("--hybrid", action="store_true",
@@ -2052,6 +2054,12 @@ def main():
     while True:
         now = time.time()
         elapsed = now - start
+        if a.first_frame_grace:
+            if first_frame_mono is None:
+                total_duration = a.seconds + a.first_frame_grace
+            else:
+                first_frame_s = first_frame_mono - stream_start_mono
+                total_duration = max(a.seconds, first_frame_s + min(a.seconds, 1.0))
         if elapsed >= total_duration:
             if (pending_dirty is None and set_pts is None) or elapsed >= total_duration + 0.25:
                 break

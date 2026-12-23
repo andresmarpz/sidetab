@@ -293,13 +293,15 @@ jobs:
           if-no-files-found: warn
 
   macos-bench:
-    name: Gate macOS engines
+    name: Gate macOS ${{ matrix.scenario }}
     needs: baselines
     if: ${{ !cancelled() }}
     runs-on: macos-15
-    timeout-minutes: 50
+    timeout-minutes: 40
     strategy:
       fail-fast: false
+      matrix:
+        scenario: [classic, hybrid, stills, tiled, regions]
     defaults:
       run:
         shell: bash
@@ -309,18 +311,6 @@ jobs:
           fetch-depth: 0
       - name: Check out the Blood baseline commit
         run: git worktree add --detach baseline "${{ needs.baselines.outputs.blood }}"
-      - name: Check out the legacy commit
-        run: git worktree add --detach legacy "${{ needs.baselines.outputs.legacy }}"
-      - name: Cache SwiftPM builds
-        uses: actions/cache@v4
-        with:
-          path: |
-            legacy/engine/.build
-            legacy/engine/.swiftpm
-            ~/Library/Caches/org.swift.swiftpm
-          key: ${{ runner.os }}-swiftpm-legacy-${{ needs.baselines.outputs.legacy }}
-          restore-keys: |
-            ${{ runner.os }}-swiftpm-legacy-
       - name: Install Blood
         run: ./scripts/install-blood.sh
       - name: Fetch Blood packages
@@ -339,10 +329,6 @@ jobs:
           mkdir -p build
           cd baseline/engine
           blood build engine.main --release --opt s --lto full --symbols -o ../../build/sidetab-engine-blood
-      - name: Build the legacy Swift engine
-        run: |
-          cd legacy/engine
-          swift build -c release
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -356,7 +342,7 @@ jobs:
             --new build/sidetab-engine
             --gate --baseline-name blood
             --seconds 2
-            --scenarios classic,hybrid,stills,tiled,regions
+            --scenarios "${{ matrix.scenario }}"
             --out out/results.json
           )
           if [ "${{ needs.baselines.outputs.blood_scripted }}" = "true" ]; then
@@ -367,6 +353,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: engine-compare-macos-results
+          name: engine-compare-macos-${{ matrix.scenario }}-results
           path: out/results.json
           if-no-files-found: warn

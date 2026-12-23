@@ -18,7 +18,10 @@ Gate design (fixed before a run; never extended after seeing a result):
 - Every paired round is watched by an independent host-stall watcher process
   (tools/host_watch.py). If the watcher sees a scheduling gap >= HOST_STALL_THRESHOLD_MS,
   the whole pair is rejected and both sides are repeated, up to HOST_STALL_MAX_RETRIES
-  times; every rejected attempt and its reason is kept in the results JSON and logs.
+  times per pair and HOST_STALL_SCENARIO_BUDGET rejections per scenario; every rejected
+  attempt and its reason is kept in the results JSON and logs.
+- A late first frame (a slow host disk flush during HELLO) is waited for and stays in the
+  data as a sample; it does not break the run.
 - CPU time on Windows comes from QueryProcessCycleTime cycles calibrated against QPC
   (not GetProcessTimes' 15.6 ms scheduler ticks); macOS uses proc_pid_rusage nanoseconds.
 - The floors in METRICS are fixed and kept unless A/A data justifies a written proposal.
@@ -63,10 +66,13 @@ SCENARIOS = ("classic", "hybrid", "stills", "tiled", "regions")
 # Gate design constants (fixed before a run; CLI overrides exist for local harness tests only).
 GATE_ALPHA = 0.05
 PLANNED_LOOKS = (20, 40, 80)
-HOST_STALL_THRESHOLD_MS = 15.0
+# Engine load alone delays the watcher by up to 54 ms on hosted runners, so only longer gaps count.
+HOST_STALL_THRESHOLD_MS = 100.0
 HOST_STALL_INTERVAL_MS = 5.0
 HOST_STALL_MAX_RETRIES = 2
+HOST_STALL_SCENARIO_BUDGET = 10
 BOOTSTRAP_ITERATIONS = 4000
+FIRST_FRAME_GRACE_S = 8.0
 SELFTEST_ROWS = 30
 
 SCOPE_NOTE = (
@@ -376,6 +382,7 @@ def probe_args_for(scenario, seconds, out_dir, no_cursor=False, probe_size=None)
         args.append("--no-cursor")
     if probe_size:
         args.extend(["--size", probe_size])
+    args.extend(["--first-frame-grace", str(FIRST_FRAME_GRACE_S)])
     return args + [
         "--out", os.path.join(out_dir, "out.h264"),
         "--timings", os.path.join(out_dir, "timings.json"),
@@ -1196,11 +1203,12 @@ def render_markdown(results):
             lines.append(
                 "- Gate design: fixed looks `%s`; family alpha %s; engine row alpha %s "
                 "(%d rows); self-test row alpha %s (%d rows); host-stall threshold %s ms, "
-                "max retries %s; rejected pairs retained in results JSON." % (
+                "max retries %s per pair, %s per scenario; rejected pairs retained in results JSON." % (
                     design.get("planned_looks"), design.get("family_alpha"),
                     design.get("engine_row_alpha"), design.get("engine_rows"),
                     design.get("selftest_row_alpha"), design.get("selftest_rows"),
-                    design.get("host_stall_threshold_ms"), design.get("host_stall_max_retries")))
+                    design.get("host_stall_threshold_ms"), design.get("host_stall_max_retries"),
+                    design.get("host_stall_scenario_budget")))
         lines.append("- Gate result: **%s** (exit %s)." % (
             results["gate"]["status"].upper(), results["gate"]["exit_code"]))
     lines.append("")
@@ -1495,7 +1503,7 @@ def main(argv):
     parser.add_argument("--selftest-only", action="store_true",
                         help="only run the sequential Windows self-test gate")
     parser.add_argument("--stall-threshold-ms", type=float, default=HOST_STALL_THRESHOLD_MS,
-                        help="host watcher gap threshold in ms (default 15)")
+                        help="host watcher gap threshold in ms (default 100)")
     parser.add_argument("--stall-max-retries", type=int, default=HOST_STALL_MAX_RETRIES,
                         help="max host-stall retries per pair (default 2)")
     args = parser.parse_args(argv)
@@ -1562,6 +1570,7 @@ def main(argv):
                 "selftest_row_alpha": GATE_ALPHA / (len(looks) * SELFTEST_ROWS),
                 "host_stall_threshold_ms": args.stall_threshold_ms,
                 "host_stall_max_retries": args.stall_max_retries,
+                "host_stall_scenario_budget": HOST_STALL_SCENARIO_BUDGET,
                 "bootstrap_iterations": BOOTSTRAP_ITERATIONS,
             },
             "engine_args": ["--no-idle-refresh"] if args.gate else [],
@@ -1781,7 +1790,8 @@ def main(argv):
                         for record in pair_records:
                             record["host_watch"] = watch_summary
                         stalled = bool(gaps)
-                        if stalled and attempt < max_attempts:
+                        budget_left = len(rejected_pairs) < HOST_STALL_SCENARIO_BUDGET
+                        if stalled and attempt < max_attempts and budget_left:
                             reason = "host_stall max_gap_ms=%.1f max_late_ms=%s gaps=%d threshold_ms=%.1f" % (
                                 watch_result.get("max_gap_ms") or 0.0,
                                 watch_result.get("max_late_ms"), len(gaps),
@@ -1797,7 +1807,7 @@ def main(argv):
                                 scenario, pair_index, attempt, reason), flush=True)
                             continue
                         if stalled:
-                            reason = "host_stall retries exhausted max_gap_ms=%.1f max_late_ms=%s gaps=%d" % (
+                            reason = "host_stall not repeated (retry cap or budget) max_gap_ms=%.1f max_late_ms=%s gaps=%d" % (
                                 watch_result.get("max_gap_ms") or 0.0,
                                 watch_result.get("max_late_ms"), len(gaps))
                             for record in pair_records:

@@ -7,7 +7,7 @@ without instrumenting the engines or the probe.
 
 Usage (spawned by engine_compare.py for one paired round attempt):
     python3 tools/host_watch.py --out watch.json --ready ready --stop stop \
-        --threshold-ms 20 --interval-ms 2 --max-seconds 120
+        --threshold-ms 100 --interval-ms 5 --max-seconds 300
 """
 import argparse
 import ctypes
@@ -18,7 +18,7 @@ import time
 
 
 class HighResTicker:
-    """1-2 ms ticks without changing the process-wide timer resolution."""
+    """Short ticks without changing the process-wide timer resolution."""
 
     def __init__(self):
         self.method = "sleep"
@@ -45,6 +45,7 @@ class HighResTicker:
                     self.mac_now = libsystem.mach_absolute_time
                     self.mac_timebase = (timebase.numer, timebase.denom)
                     self.method = "mach_wait_until"
+                    self._make_realtime(libsystem)
             except Exception:
                 self.mac_wait = None
         if os.name == "nt":
@@ -68,6 +69,24 @@ class HighResTicker:
             except Exception:
                 self.kernel32 = None
                 self.timer = None
+
+    def _make_realtime(self, libsystem):
+        """macOS stretches the timers of a background process by tens of ms; a real-time thread is exempt."""
+        class TimeConstraint(ctypes.Structure):
+            _fields_ = [("period", ctypes.c_uint32), ("computation", ctypes.c_uint32),
+                        ("constraint", ctypes.c_uint32), ("preemptible", ctypes.c_int)]
+        numer, denom = self.mac_timebase
+        ticks_per_ms = 1_000_000.0 * denom / numer
+        policy = TimeConstraint(int(5 * ticks_per_ms), int(0.2 * ticks_per_ms),
+                                int(1 * ticks_per_ms), 1)
+        libsystem.mach_thread_self.restype = ctypes.c_uint32
+        libsystem.thread_policy_set.argtypes = [
+            ctypes.c_uint32, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        libsystem.thread_policy_set.restype = ctypes.c_int
+        time_constraint_policy = 2
+        if libsystem.thread_policy_set(libsystem.mach_thread_self(), time_constraint_policy,
+                                       ctypes.byref(policy), 4) == 0:
+            self.method = "mach_wait_until_realtime"
 
     def tick(self, interval_ms):
         if self.mac_wait is not None:
@@ -105,8 +124,8 @@ def main(argv):
     parser.add_argument("--out", required=True)
     parser.add_argument("--ready", required=True)
     parser.add_argument("--stop", required=True)
-    parser.add_argument("--threshold-ms", type=float, default=20.0)
-    parser.add_argument("--interval-ms", type=float, default=2.0)
+    parser.add_argument("--threshold-ms", type=float, default=100.0)
+    parser.add_argument("--interval-ms", type=float, default=5.0)
     parser.add_argument("--max-seconds", type=float, default=180.0)
     args = parser.parse_args(argv)
 

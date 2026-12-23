@@ -66,6 +66,13 @@ static void print_symbol(uintptr_t address) {
         fprintf(stderr, " (%s+0x%llX)", buffer.info.Name,
                 static_cast<unsigned long long>(displacement));
     }
+    IMAGEHLP_LINE64 line;
+    memset(&line, 0, sizeof(line));
+    line.SizeOfStruct = sizeof(line);
+    DWORD line_displacement = 0;
+    if (SymGetLineFromAddr64(GetCurrentProcess(), static_cast<DWORD64>(address), &line_displacement, &line)) {
+        fprintf(stderr, " [%s:%lu]", line.FileName, static_cast<unsigned long>(line.LineNumber));
+    }
 }
 
 static LONG WINAPI crash_handler(EXCEPTION_POINTERS *info) {

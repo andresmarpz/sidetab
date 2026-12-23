@@ -243,6 +243,7 @@ pub shareable extern service Os {
     fn permissions(request: u32) -> u32 = "st_permissions";
     fn watch_system(queue: u64) = "st_watch_system";
     fn streaming(active: u32) = "st_streaming";
+    fn remove_gpu_profile() = "st_remove_gpu_profile";
     fn thread_role(role: u32) = "st_thread_role";
     fn log(text: [u8]) = "st_log";
 }

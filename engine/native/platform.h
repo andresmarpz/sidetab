@@ -292,6 +292,8 @@ void st_thread_role(uint32_t role);
 
 // Low-latency scheduling while a stream runs (App Nap off, 1 ms timers, no EcoQoS).
 void st_streaming(uint32_t active);
+// Removes Sidetab's per-app NVIDIA profile only while it still holds the value we wrote.
+void st_remove_gpu_profile(void);
 void st_log(const uint8_t *text, size_t len);  // one line to stderr with a wall-clock time
 
 #ifdef __cplusplus

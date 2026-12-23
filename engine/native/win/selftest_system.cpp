@@ -2,6 +2,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
+#include <mmsystem.h>
 #include <ws2tcpip.h>
 
 #include <algorithm>
@@ -91,11 +92,20 @@ static bool exercise_queue_timing(void) {
     }
     for (int64_t target_us : targets) {
         std::vector<double> old_late;
+        std::vector<double> old_1ms_late;
         std::vector<double> new_late;
         old_late.reserve(samples);
+        old_1ms_late.reserve(samples);
         new_late.reserve(samples);
         for (int i = 0; i < samples; ++i) {
             old_late.push_back(measure_legacy_wait_us(&legacy, target_us) - static_cast<double>(target_us));
+        }
+        if (timeBeginPeriod(1) != TIMERR_NOERROR) ok = false;
+        for (int i = 0; i < samples; ++i) {
+            old_1ms_late.push_back(measure_legacy_wait_us(&legacy, target_us) - static_cast<double>(target_us));
+        }
+        timeEndPeriod(1);
+        for (int i = 0; i < samples; ++i) {
             StEvent event;
             memset(&event, 0, sizeof(event));
             LARGE_INTEGER start = qpc_now();
@@ -105,9 +115,11 @@ static bool exercise_queue_timing(void) {
             new_late.push_back(qpc_ns_between(start, end) / 1000.0 - static_cast<double>(target_us));
         }
         TimingStats old_stats = timing_stats(old_late);
+        TimingStats old_1ms_stats = timing_stats(old_1ms_late);
         TimingStats new_stats = timing_stats(new_late);
-        printf("wait %lldus lateness: old p50 %.1f p95 %.1f max %.1f us; new p50 %.1f p95 %.1f max %.1f us\n",
+        printf("wait %lldus lateness: old p50 %.1f p95 %.1f max %.1f us; old+1ms p50 %.1f p95 %.1f max %.1f us; new p50 %.1f p95 %.1f max %.1f us\n",
                static_cast<long long>(target_us), old_stats.p50, old_stats.p95, old_stats.max,
+               old_1ms_stats.p50, old_1ms_stats.p95, old_1ms_stats.max,
                new_stats.p50, new_stats.p95, new_stats.max);
     }
     ok = sys_check("queue_wait_timeout", ok) && ok;
@@ -286,6 +298,7 @@ static bool exercise_gpu_scheduling(void) {
     }
     win_apply_gpu_scheduling(device.Get());
     win_apply_gpu_scheduling(device.Get());
+    st_remove_gpu_profile();
     return sys_check("gpu_scheduling_helper_runs", true);
 }
 

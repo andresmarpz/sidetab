@@ -1,8 +1,8 @@
 /// Lossless region wire format (docs/specs/01-lossless-regions.md, docs/specs/04-region-copy.md):
-/// shared wire types and the host encoder. Encoding packs BGRA rows into RGB24, splits the raw
-/// stream into chunks, compresses each chunk with raw, zstd-1 or an LZ4 block, and writes one
-/// message into a caller-owned buffer. One EncodeScratch belongs to one thread; there is no global
-/// state.
+/// shared wire types and the host encoder. Encoding takes the rects' tight RGB24 pixels in order,
+/// splits the stream into chunks, compresses each chunk with raw, zstd-1 or an LZ4 block, and
+/// writes one message into a caller-owned buffer. One EncodeScratch belongs to one thread; there
+/// is no global state.
 namespace sidetab.region_codec
 
 pub const BLOCK: u64 = 64
@@ -80,7 +80,6 @@ pub fn Rect.pixel_bytes(r: Rect) -> u64 {
 
 /// Reusable buffers for one encoder thread.
 pub struct EncodeScratch {
-    priv rgb: Vec<u8>
     priv comp: Vec<u8>
     priv chunks: Vec<Chunk>
     priv lz4_table: Vec<u32>
@@ -90,7 +89,6 @@ pub struct EncodeScratch {
 
 pub fn EncodeScratch.new() -> EncodeScratch {
     EncodeScratch {
-        rgb: Vec.new<u8>()
         comp: Vec.with_capacity<u8>(HOST_CHUNK_RAW)
         chunks: Vec.with_capacity<Chunk>(MAX_CHUNKS)
         lz4_table: Vec.with_capacity<u32>(4096)
@@ -113,64 +111,19 @@ pub fn EncodeScratch.chunks_view(s: EncodeScratch) -> [Chunk] from { s } {
     s.chunks.view_of()
 }
 
-/// Packs the rects of a BGRA source (little-endian BGRA, 4 bytes per pixel, `stride` bytes per
-/// row) into `rgb` as row-major RGB24 in rect order. `rgb` is left with 16 bytes of write slack
-/// so SIMD stores can overlap.
-pub fn pack_rgb_from_bgra(mut rgb: Vec<u8>, bgra: [u8], stride: u64, rects: [Rect]) -> u64 fails { Error } {
+/// Compresses one group of rects from their tight RGB24 pixels in order (no copy). Appends the
+/// group's chunks and compressed bytes to the scratch buffers and returns the raw byte count.
+pub fn EncodeScratch.append_group(
+    mut s: EncodeScratch, rgb: [u8], rects: [Rect], codec: Codec, chunk_raw_bytes: u64
+) -> u64 fails { Error } {
     let raw_bytes: u64 = 0
     for r in rects {
         if r.w == 0 || r.h == 0 { fail Error.BadInput }
-        raw_bytes += r.w.to_u64() * r.h.to_u64() * 3
+        raw_bytes += r.pixel_bytes()
     }
-    rgb.resize_u8(raw_bytes + 16, 0)
-    let dst: [u8] = rgb.view_of_mut()
-    let idx: simd<u8, 16> = std.simd.u8x16.from_array(
-        [2u8, 1u8, 0u8, 6u8, 5u8, 4u8, 10u8, 9u8, 8u8, 14u8, 13u8, 12u8, 0u8, 0u8, 0u8, 0u8]
-    )
-    let out_at: u64 = 0
-    if stride == 0 { fail Error.BadInput }
-    for r in rects {
-        let row_bytes: u64 = r.w.to_u64() * 4
-        if row_bytes > stride { fail Error.BadInput }
-        let last_row: u64 = r.y.to_u64() + r.h.to_u64() - 1
-        if last_row > bgra.len / stride { fail Error.BadInput }
-        let row_start: u64 = last_row * stride + (r.x.to_u64() + r.w.to_u64()) * 4
-        if row_start > bgra.len { fail Error.BadInput }
-        let w: u64 = r.w.to_u64()
-        let h: u64 = r.h.to_u64()
-        let x4: u64 = r.x.to_u64() * 4
-        for row in 0..h {
-            let src_at: u64 = (r.y.to_u64() + row) * stride + x4
-            let groups: u64 = w / 4
-            let i: u64 = 0
-            while i < groups {
-                let v: simd<u8, 16> = std.simd.u8x16.load(bgra, src_at + i * 16)
-                std.simd.u8x16.store(std.simd.u8x16.swizzle(v, idx), mut dst, out_at + i * 12)
-                i += 1
-            }
-            let col: u64 = groups * 4
-            while col < w {
-                let p: u64 = src_at + col * 4
-                let packed: u32 = bgra[p + 2].to_u32() | (bgra[p + 1].to_u32() << 8) | (bgra[p].to_u32() << 16)
-                std.bytes.store_u32_le_slice(mut dst, out_at + col * 3, packed)
-                col += 1
-            }
-            out_at += w * 3
-        }
-    }
-    rgb.truncate(raw_bytes)
-    raw_bytes
-}
-
-/// Compresses the RGB24 pixels of `rects` from `bgra` as one region group, appending its chunks to
-/// the scratch's chunk list and compressed bytes to its byte buffer. Returns the raw byte count.
-pub fn EncodeScratch.append_group(
-    mut s: EncodeScratch, bgra: [u8], stride: u64, rects: [Rect], codec: Codec, chunk_raw_bytes: u64
-) -> u64 fails { Error } {
-    let raw_bytes: u64 = pack_rgb_from_bgra(mut s.rgb, bgra, stride, rects)?
+    if rgb.len != raw_bytes { fail Error.BadInput }
     if raw_bytes == 0 { return 0 }
     let size: u64 = if chunk_raw_bytes == 0 { 1 } else if chunk_raw_bytes > MAX_CHUNK_RAW { MAX_CHUNK_RAW } else { chunk_raw_bytes }
-    let rgb: [u8] = s.rgb.view_of()
     let at: u64 = 0
     while at < raw_bytes {
         let end: u64 = if at + size > raw_bytes { raw_bytes } else { at + size }
@@ -231,15 +184,14 @@ pub fn build_message(
     out.len()
 }
 
-/// Convenience one-message encode: clears the scratch's group buffers, packs and compresses the
-/// rects, and writes the complete message into `out`. Returns the message byte length.
+/// Convenience one-message encode from tight RGB24 pixels: clears the scratch's group buffers,
+/// compresses the rects, and writes the complete message into `out`. Returns the message length.
 pub fn encode(
     pts_us: u64, flags: u8, codec: Codec, copies: [Copy], rects: [Rect],
-    bgra: [u8], stride: u64, chunk_raw_bytes: u64,
-    mut scratch: EncodeScratch, mut out: Vec<u8>
+    rgb: [u8], chunk_raw_bytes: u64, mut scratch: EncodeScratch, mut out: Vec<u8>
 ) -> u64 fails { Error } {
     scratch.clear_groups()
-    let _ = scratch.append_group(bgra, stride, rects, codec, chunk_raw_bytes)?
+    let _ = scratch.append_group(rgb, rects, codec, chunk_raw_bytes)?
     build_message(
         pts_us, flags, codec, copies, rects,
         scratch.chunks_view(), scratch.comp_view(), mut out

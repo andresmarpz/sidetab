@@ -1452,6 +1452,34 @@ def scenario_run(engine_path, engine_name, scenario, round_number, seconds, port
         engine_env=engine_env, probe_size=probe_size)
 
 
+class QuietLock:
+    """A shared measurement lock (flock, like lockf(1)), held for one pair at a time."""
+
+    def __init__(self, path):
+        self.path = path
+        self.handle = None
+        self.waited_s = 0.0
+        self.longest_hold_s = 0.0
+
+    def __enter__(self):
+        if self.path:
+            import fcntl
+            self.handle = open(self.path, "a")
+            started = time.monotonic()
+            fcntl.flock(self.handle, fcntl.LOCK_EX)
+            self.held_since = time.monotonic()
+            self.waited_s += self.held_since - started
+        return self
+
+    def __exit__(self, *_):
+        if self.handle:
+            self.longest_hold_s = max(self.longest_hold_s, time.monotonic() - self.held_since)
+            self.handle.close()
+            self.handle = None
+            time.sleep(1.0)  # let a waiting process take its turn
+        return False
+
+
 def _parse_looks(text):
     try:
         values = [int(part.strip()) for part in text.split(",") if part.strip()]
@@ -1510,6 +1538,8 @@ def main(argv):
                         help="host watcher gap threshold in ms (default 100)")
     parser.add_argument("--stall-max-retries", type=int, default=HOST_STALL_MAX_RETRIES,
                         help="max host-stall retries per pair (default 2)")
+    parser.add_argument("--quiet-lock", default=None,
+                        help="gate mode: take this shared lock file around each pair, not the whole run")
     args = parser.parse_args(argv)
     try:
         looks = _parse_looks(args.looks)
@@ -1618,6 +1648,7 @@ def main(argv):
 
     port_counter = 0
     any_failure = False
+    quiet = QuietLock(args.quiet_lock)
 
     def next_port():
         nonlocal port_counter
@@ -1693,10 +1724,11 @@ def main(argv):
                 warmup_extra = ["--no-idle-refresh"]
                 for side, engine_path in (("old", args.old), ("new", args.new)):
                     port = next_port()
-                    warmup = scenario_run(
-                        engine_path, side, scenario, 0, min(1.0, args.seconds), port,
-                        warmup_extra, False, args.no_cursor, prepared_engine, prepared_probe,
-                        engine_env=engine_env, probe_size=args.probe_size)
+                    with quiet:
+                        warmup = scenario_run(
+                            engine_path, side, scenario, 0, min(1.0, args.seconds), port,
+                            warmup_extra, False, args.no_cursor, prepared_engine, prepared_probe,
+                            engine_env=engine_env, probe_size=args.probe_size)
                     warmup_records.append({
                         "engine": side,
                         "ok": warmup.get("ok"),
@@ -1732,31 +1764,32 @@ def main(argv):
                         order = [("new", args.new), ("old", args.old)]
                     accepted_this_pair = None
                     for attempt in range(1, max_attempts + 1):
-                        watch_handle = start_host_watch(
-                            args.stall_threshold_ms, HOST_STALL_INTERVAL_MS)
-                        watch_result = None
-                        pair_records = []
-                        failed_here = False
-                        try:
-                            for side, engine_path in order:
-                                port = next_port()
-                                record = scenario_run(
-                                    engine_path, side, scenario, pair_index, args.seconds, port,
-                                    warmup_extra, True, args.no_cursor, prepared_engine,
-                                    prepared_probe, engine_env=engine_env, probe_size=args.probe_size)
-                                record["round"] = pair_index
-                                record["attempt"] = attempt
-                                record["order"] = "first" if side == order[0][0] else "second"
-                                pair_records.append(record)
-                                print("%s pair %d attempt %d %-3s: %s" % (
-                                    scenario, pair_index, attempt, side,
-                                    "ok" if record["ok"] else "FAILED: %s" % record["error"]),
-                                    flush=True)
-                                if not record["ok"]:
-                                    failed_here = True
-                                    break
-                        finally:
-                            watch_result = stop_host_watch(watch_handle)
+                        with quiet:
+                            watch_handle = start_host_watch(
+                                args.stall_threshold_ms, HOST_STALL_INTERVAL_MS)
+                            watch_result = None
+                            pair_records = []
+                            failed_here = False
+                            try:
+                                for side, engine_path in order:
+                                    port = next_port()
+                                    record = scenario_run(
+                                        engine_path, side, scenario, pair_index, args.seconds, port,
+                                        warmup_extra, True, args.no_cursor, prepared_engine,
+                                        prepared_probe, engine_env=engine_env, probe_size=args.probe_size)
+                                    record["round"] = pair_index
+                                    record["attempt"] = attempt
+                                    record["order"] = "first" if side == order[0][0] else "second"
+                                    pair_records.append(record)
+                                    print("%s pair %d attempt %d %-3s: %s" % (
+                                        scenario, pair_index, attempt, side,
+                                        "ok" if record["ok"] else "FAILED: %s" % record["error"]),
+                                        flush=True)
+                                    if not record["ok"]:
+                                        failed_here = True
+                                        break
+                            finally:
+                                watch_result = stop_host_watch(watch_handle)
                         if failed_here:
                             any_failure = True
                             pair_broken = True
@@ -1950,6 +1983,9 @@ def main(argv):
         if prepared_probe:
             shutil.rmtree(prepared_probe, ignore_errors=True)
 
+    if args.quiet_lock:
+        results["quiet_lock"] = {"path": args.quiet_lock, "waited_s": round(quiet.waited_s, 1),
+                                 "longest_hold_s": round(quiet.longest_hold_s, 1)}
     markdown = render_markdown(results)
     results["markdown"] = markdown
     out_dir = os.path.dirname(os.path.abspath(args.out))

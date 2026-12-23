@@ -1,0 +1,92 @@
+namespace sidetab.tests.color
+
+test "white and black BGRA convert to studio range NV12" {
+    let white: Vec<u8> = Vec.filled(4 * 4 * 4, 255u8)
+    let nv12: Vec<u8> = []
+    assert sidetab.color.bgra_to_nv12(white.view_of(), 16, 4, 4, mut nv12)
+    assert nv12.len() == 24
+    for i in 0..16 {
+        assert nv12[i] >= 234 && nv12[i] <= 236
+    }
+    for i in 16..24 {
+        assert nv12[i] >= 126 && nv12[i] <= 130
+    }
+
+    let black: Vec<u8> = Vec.filled(4 * 4 * 4, 0u8)
+    assert sidetab.color.bgra_to_nv12(black.view_of(), 16, 4, 4, mut nv12)
+    for i in 0..16 {
+        assert nv12[i] == 16
+    }
+    for i in 16..24 {
+        assert nv12[i] == 128
+    }
+}
+
+test "bgra to nv12 matches fixed point values for primaries" {
+    // 2x2 pixels: pure red, pure green, pure blue, mid grey; all alpha 0xff ignored.
+    let bgra: [u8] = [
+        0, 0, 255, 255, 0, 255, 0, 255,
+        255, 0, 0, 255, 128, 128, 128, 255,
+    ]
+    let nv12: Vec<u8> = []
+    assert sidetab.color.bgra_to_nv12(bgra, 8, 2, 2, mut nv12)
+    assert nv12.len() == 6
+    // Y: red 63, green 173, blue 32, grey 126; UV averaged across all four.
+    assert nv12[0] == 63
+    assert nv12[1] == 172
+    assert nv12[2] == 32
+    assert nv12[3] == 126
+    assert nv12[4] == 128
+    assert nv12[5] == 128
+}
+
+test "bgra region to nv12 crops from a padded frame" {
+    let stride: u64 = 16
+    let frame: Vec<u8> = Vec.filled(4 * stride, 0u8)
+    // Fill 4x4 with column-major-ish R/B pattern; region x=2,y=0 is 2x2.
+    for y in 0..4u64 {
+        for x in 0..4u64 {
+            let at = y * stride + x * 4
+            frame[at] = (x * 10u64).to_u8()
+            frame[at + 1] = (y * 10u64).to_u8()
+            frame[at + 2] = 200u8
+            frame[at + 3] = 7u8
+        }
+    }
+    let crop: Vec<u8> = []
+    assert sidetab.color.bgra_region_to_nv12(frame.view_of(), stride, 2, 0, 2, 2, mut crop)
+    let full: Vec<u8> = []
+    let tight: [u8] = [
+        frame[8], frame[9], frame[10], 7, frame[12], frame[13], frame[14], 7,
+        frame[24], frame[25], frame[26], 7, frame[28], frame[29], frame[30], 7,
+    ]
+    assert sidetab.color.bgra_to_nv12(tight, 8, 2, 2, mut full)
+    assert crop == full
+}
+
+test "bgra conversion rejects odd sizes and short or padded buffers" {
+    let dst: Vec<u8> = []
+    assert !sidetab.color.bgra_to_nv12([0u8; 12], 12, 3, 1, mut dst)
+    assert !sidetab.color.bgra_to_nv12([0u8; 15], 16, 2, 2, mut dst)
+    assert !sidetab.color.bgra_region_to_nv12([0u8; 16], 8, 1, 0, 2, 2, mut dst)
+    assert sidetab.color.bgra_to_nv12([], 0, 0, 0, mut dst)
+    assert dst.is_empty()
+}
+
+test "resize bgra keeps exact pixels for matching tightly packed dimensions" {
+    let src: [u8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    let .Some(out) = sidetab.color.resize_bgra(src, 8, 2, 1, 2, 1) else { assert false; return }
+    assert out == [1u8, 2, 3, 4, 5, 6, 7, 8]
+    assert sidetab.color.resize_bgra(src, 6, 2, 1, 2, 1) is .None
+    assert sidetab.color.resize_bgra(src, 8, 2, 1, 0, 1) is .None
+}
+
+test "resize bgra bilinear averages a 2x2 block to 1x1" {
+    let src: [u8] = [
+        0, 10, 20, 30, 100, 110, 120, 130,
+        200, 210, 220, 230, 40, 50, 60, 70,
+    ]
+    let .Some(out) = sidetab.color.resize_bgra(src, 8, 2, 2, 1, 1) else { assert false; return }
+    // Midpoint of four corners: each channel average with rounding.
+    assert out == [85u8, 95, 105, 115]
+}

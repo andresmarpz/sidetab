@@ -1,0 +1,216 @@
+/// Pure coordinate, scroll and pointer state maths for tablet input.
+namespace sidetab.input_math
+
+pub const WHEEL_DELTA: i32 = 120
+priv const PIXELS_PER_NOTCH: f64 = 48.0
+
+@repr(C) @derive(Copy, Eq)
+pub struct DisplayGeometry {
+    pub x: i32
+    pub y: i32
+    pub pixel_width: u32
+    pub pixel_height: u32
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct VirtualDesktop {
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+}
+
+pub fn VirtualDesktop.new(x: i32, y: i32, width: i32, height: i32) -> VirtualDesktop {
+    VirtualDesktop { x, y, width, height }
+}
+
+/// Display bounds in points, as `CGDisplayBounds` reports.
+@derive(Copy)
+pub struct DisplayBounds {
+    pub min_x: f64
+    pub min_y: f64
+    pub width: f64
+    pub height: f64
+}
+
+pub fn DisplayBounds.new(min_x: f64, min_y: f64, width: f64, height: f64) -> DisplayBounds {
+    DisplayBounds { min_x, min_y, width, height }
+}
+
+/// Maps normalized tablet coordinates onto Windows absolute virtual-desktop space (`0..=65535`).
+pub fn map_to_virtual_desktop(
+    mon: DisplayGeometry,
+    desk: VirtualDesktop,
+    x: f32,
+    y: f32,
+) -> Option<(i32, i32)> {
+    if !std.f32.is_finite(x)
+        || !std.f32.is_finite(y)
+        || mon.pixel_width == 0
+        || mon.pixel_height == 0
+        || desk.width <= 0
+        || desk.height <= 0
+    {
+        return .None
+    }
+    let nx = std.f32.clamp(x, 0.0, 1.0).to_f64()
+    let ny = std.f32.clamp(y, 0.0, 1.0).to_f64()
+    let max_px_x = mon.x.to_f64() + mon.pixel_width.saturating_sub(1).to_f64()
+    let max_px_y = mon.y.to_f64() + mon.pixel_height.saturating_sub(1).to_f64()
+    let px = std.f64.min(mon.x.to_f64() + nx * mon.pixel_width.to_f64(), max_px_x)
+    let py = std.f64.min(mon.y.to_f64() + ny * mon.pixel_height.to_f64(), max_px_y)
+    let abs_x = (((px - desk.x.to_f64() + 0.5) * 65536.0) / desk.width.to_f64())
+        .floor().clamp(0.0, 65535.0).to_i32()
+    let abs_y = (((py - desk.y.to_f64() + 0.5) * 65536.0) / desk.height.to_f64())
+        .floor().clamp(0.0, 65535.0).to_i32()
+    .Some((abs_x, abs_y))
+}
+
+@derive(Copy, Eq)
+pub struct ScrollPixels {
+    pub vertical: i32
+    pub horizontal: i32
+}
+
+/// Rounds per-pixel Mac scroll deltas to integer event units, clamped to +/-1,000,000.
+pub fn scroll_pixels(bounds: DisplayBounds, video_height: u32, dx: f32, dy: f32) -> Option<ScrollPixels> {
+    if !std.f32.is_finite(dx)
+        || !std.f32.is_finite(dy)
+        || bounds.width <= 0.0
+        || bounds.height <= 0.0
+        || video_height == 0
+    {
+        return .None
+    }
+    let factor = bounds.height / video_height.to_f64()
+    let vertical = clamp_to_i32(std.f64.round(dy.to_f64() * factor))
+    let horizontal = clamp_to_i32(std.f64.round(dx.to_f64() * factor))
+    .Some(ScrollPixels { vertical, horizontal })
+}
+
+/// Windows wheel accumulator: positive dy scrolls content down, positive dx scrolls content right.
+/// Returns `(hwheel_delta, wheel_delta)`.
+@derive(Copy)
+pub struct ScrollAccumulator {
+    rem_x: f64,
+    rem_y: f64,
+}
+
+pub fn ScrollAccumulator.new() -> ScrollAccumulator {
+    ScrollAccumulator { rem_x: 0.0, rem_y: 0.0 }
+}
+
+pub fn ScrollAccumulator.accumulate(
+    mut acc: ScrollAccumulator,
+    dx: f32,
+    dy: f32,
+    display_height: u32,
+    video_height: u32,
+) -> (i32, i32) {
+    if !std.f32.is_finite(dx)
+        || !std.f32.is_finite(dy)
+        || display_height == 0
+        || video_height == 0
+    {
+        return (0, 0)
+    }
+    let scale = display_height.to_f64() / video_height.to_f64()
+    let wheel_y = (dy.to_f64() * scale / PIXELS_PER_NOTCH) * WHEEL_DELTA.to_f64() + acc.rem_y
+    let wheel_x = (-dx.to_f64() * scale / PIXELS_PER_NOTCH) * WHEEL_DELTA.to_f64() + acc.rem_x
+    let iy = wheel_y.trunc().to_i32_sat()
+    let ix = wheel_x.trunc().to_i32_sat()
+    acc.rem_y = wheel_y - iy.to_f64()
+    acc.rem_x = wheel_x - ix.to_f64()
+    (ix, iy)
+}
+
+pub fn ScrollAccumulator.reset(mut acc: ScrollAccumulator) {
+    acc.rem_x = 0.0
+    acc.rem_y = 0.0
+}
+
+/// Clamps a rounded scroll delta to the Int32 range used by `CGEvent`.
+pub fn clamp_to_i32(value: f64) -> i32 {
+    if !std.f64.is_finite(value) {
+        return 0
+    }
+    std.f64.clamp(value, -1_000_000.0, 1_000_000.0).to_i32()
+}
+
+/// Normalized tablet coordinates mapped to a display's global point bounds, with the Mac
+/// engine's one-pixel edge clamp.
+pub fn global_point(bounds: DisplayBounds, x: f32, y: f32) -> Option<(f64, f64)> {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) {
+        return .None
+    }
+    if bounds.width <= 0.0 || bounds.height <= 0.0 {
+        return .None
+    }
+    let normalized_x = std.f32.clamp(x, 0.0, 1.0).to_f64()
+    let normalized_y = std.f32.clamp(y, 0.0, 1.0).to_f64()
+    let max_x = std.f64.max(bounds.min_x, bounds.min_x + bounds.width - 1.0)
+    let max_y = std.f64.max(bounds.min_y, bounds.min_y + bounds.height - 1.0)
+    let px = std.f64.min(bounds.min_x + normalized_x * bounds.width, max_x)
+    let py = std.f64.min(bounds.min_y + normalized_y * bounds.height, max_y)
+    .Some((px, py))
+}
+
+@derive(Copy, Eq)
+pub enum PointerEventKind { LeftMouseDown, LeftMouseDragged, MouseMoved, LeftMouseUp }
+
+@derive(Copy)
+pub struct PointerUpdate {
+    pub is_down: bool
+    pub last_point: Option<(f64, f64)>
+    pub event: Option<PointerEventKind>
+    /// Where a release must be posted when the sample point is invalid; None uses the OS cursor.
+    pub release_at: Option<(f64, f64)>
+}
+
+/// Pure part of `Input.pointer`: chooses the mouse event and next `(isDown, lastPoint)`.
+pub fn pointer_update(
+    bounds: DisplayBounds,
+    phase: u8,
+    x: f32,
+    y: f32,
+    is_down: bool,
+    last_point: Option<(f64, f64)>,
+) -> PointerUpdate {
+    match global_point(bounds, x, y) {
+        .None => {
+            if phase == 2 && is_down {
+                PointerUpdate {
+                    is_down: false,
+                    last_point,
+                    event: .Some(.LeftMouseUp),
+                    release_at: last_point,
+                }
+            } else {
+                PointerUpdate { is_down, last_point, event: .None, release_at: .None }
+            }
+        },
+        .Some(pt) => {
+            match phase {
+                0 => PointerUpdate {
+                    is_down: true,
+                    last_point: .Some(pt),
+                    event: .Some(.LeftMouseDown),
+                    release_at: .None,
+                },
+                1 => PointerUpdate {
+                    is_down,
+                    last_point: .Some(pt),
+                    event: .Some(if is_down { .LeftMouseDragged } else { .MouseMoved }),
+                    release_at: .None,
+                },
+                2 => PointerUpdate {
+                    is_down: false,
+                    last_point: .Some(pt),
+                    event: .Some(.LeftMouseUp),
+                    release_at: .None,
+                },
+                _ => PointerUpdate { is_down, last_point, event: .None, release_at: .None },
+            }
+        },
+    }
+}

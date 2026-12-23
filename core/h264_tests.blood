@@ -1,0 +1,104 @@
+namespace sidetab.tests.h264
+
+test "normalizes 3-byte codes strips AUD and reinjects cached SPS PPS" {
+    let norm = sidetab.h264.AnnexBNormalizer.new()
+    let first: [u8] = [
+        0, 0, 0, 1, 0x09, 0x10,
+        0, 0, 1, 0x67, 0x64, 0x00, 0x2a,
+        0, 0, 1, 0x68, 0xee, 0x3c, 0x80,
+        0, 0, 1, 0x65, 0x88, 0x84,
+    ]
+    let .Some((out1, key1)) = norm.normalize(first, true) else { assert false; return }
+    assert key1
+    assert out1[0..5].eq(b"\x00\x00\x00\x01\x67")
+    assert sidetab.h264.nal_types(out1.view_of()) == [7u8, 8u8, 5u8]
+
+    let second_idr: [u8] = [0, 0, 1, 0x65, 0xaa, 0xbb]
+    let .Some((out2, key2)) = norm.normalize(second_idr, false) else { assert false; return }
+    assert key2
+    assert sidetab.h264.nal_types(out2.view_of()) == [7u8, 8u8, 5u8]
+
+    let p_frame: [u8] = [0, 0, 1, 0x41, 0x9a, 0x01]
+    let .Some((out3, key3)) = norm.normalize(p_frame, false) else { assert false; return }
+    assert !key3
+    assert out3[0..5].eq(b"\x00\x00\x00\x01\x41")
+    assert sidetab.h264.nal_types(out3.view_of()) == [1u8]
+}
+
+test "splits Annex B streams and seeds parameter sets" {
+    let stream: [u8] = [
+        0, 0, 0, 1, 0x67, 0x11,
+        0, 0, 1, 0x68, 0x22,
+        0, 0, 0, 1, 0x65, 0x33, 0x44,
+        0, 0, 1,
+    ]
+    let nals = sidetab.h264.split_annex_b_nals(stream)
+    assert nals.len() == 3
+    assert nals[0] == [0x67u8, 0x11u8]
+    assert nals[1] == [0x68u8, 0x22u8]
+    assert nals[2] == [0x65u8, 0x33u8, 0x44u8]
+
+    let norm = sidetab.h264.AnnexBNormalizer.new()
+    norm.seed_parameter_sets(stream)
+    let idr: [u8] = [0, 0, 1, 0x65, 0x99]
+    let .Some((out, is_key)) = norm.normalize(idr, false) else { assert false; return }
+    assert is_key
+    assert sidetab.h264.nal_types(out.view_of()) == [7u8, 8u8, 5u8]
+    assert out == [
+        0u8, 0, 0, 1, 0x67, 0x11,
+        0, 0, 0, 1, 0x68, 0x22,
+        0, 0, 0, 1, 0x65, 0x99,
+    ]
+}
+
+test "normalize rejects empty or parameter-set-only input but still records parameter sets" {
+    let norm = sidetab.h264.AnnexBNormalizer.new()
+    assert norm.normalize([], false) is .None
+    let only_sps: [u8] = [0, 0, 0, 1, 0x67, 0x01]
+    assert norm.normalize(only_sps, false) is .None
+    let idr: [u8] = [0, 0, 1, 0x65, 0x02]
+    let .Some((out, key)) = norm.normalize(idr, false) else { assert false; return }
+    assert key
+    assert sidetab.h264.nal_types(out.view_of()) == [7u8, 5u8]
+}
+
+test "avcc to annex b prepends parameter sets on keyframes" {
+    let params: Vec<Vec<u8>> = Vec.with_capacity(2)
+    params.push(b"\x67\x64".to_vec())
+    params.push(b"\x68\xee".to_vec())
+    let avcc: [u8] = [
+        0, 0, 0, 3, 0x65, 0x88, 0x84,
+        0, 0, 0, 2, 0x41, 0x9a,
+    ]
+    let .Some(out) = sidetab.h264.avcc_to_annex_b(avcc, 4, true, params) else { assert false; return }
+    assert out == [
+        0u8, 0, 0, 1, 0x67, 0x64,
+        0, 0, 0, 1, 0x68, 0xee,
+        0, 0, 0, 1, 0x65, 0x88, 0x84,
+        0, 0, 0, 1, 0x41, 0x9a,
+    ]
+    let .Some(p_out) = sidetab.h264.avcc_to_annex_b(avcc, 4, false, params) else { assert false; return }
+    assert p_out == [
+        0u8, 0, 0, 1, 0x65, 0x88, 0x84,
+        0, 0, 0, 1, 0x41, 0x9a,
+    ]
+}
+
+test "avcc header length clamps to one through four bytes" {
+    let avcc2: [u8] = [0, 2, 0x67, 0x11]
+    let .Some(out2) = sidetab.h264.avcc_to_annex_b(avcc2, 2, false, []) else { assert false; return }
+    assert out2 == [0u8, 0, 0, 1, 0x67, 0x11]
+    let avcc1: [u8] = [1, 0x41]
+    let .Some(out1) = sidetab.h264.avcc_to_annex_b(avcc1, 0, false, []) else { assert false; return }
+    assert out1 == [0u8, 0, 0, 1, 0x41]
+    let .Some(out4) = sidetab.h264.avcc_to_annex_b([0u8, 0, 0, 1, 0x41], 99, false, []) else { assert false; return }
+    assert out4 == [0u8, 0, 0, 1, 0x41]
+}
+
+test "avcc rejects empty zero-length truncated and trailing fragments" {
+    assert sidetab.h264.avcc_to_annex_b([], 4, true, []) is .None
+    assert sidetab.h264.avcc_to_annex_b([0u8, 0, 0, 0], 4, false, []) is .None
+    assert sidetab.h264.avcc_to_annex_b([0u8, 0, 0, 9, 0x65], 4, false, []) is .None
+    let .Some(out) = sidetab.h264.avcc_to_annex_b([0u8, 0, 0, 2, 0x65, 0x11, 0, 0, 0, 9], 4, false, []) else { assert false; return }
+    assert out == [0u8, 0, 0, 1, 0x65, 0x11]
+}

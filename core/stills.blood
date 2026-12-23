@@ -1,0 +1,359 @@
+/// Still-image tiling, dirty-block tracking, send scheduling and lossless PNG encoding.
+namespace sidetab.stills
+
+pub const MAX_STILL_BLOCK_ROWS: u64 = 5
+pub const MAX_STILL_BLOCK_ROWS_WIFI: u64 = 3
+pub const STILL_INFLIGHT_USB_BYTES: u64 = 393_216
+pub const STILL_INFLIGHT_WIFI_BYTES: u64 = 131_072
+pub const USB_BYTES_PER_SECOND: f64 = 24_000_000.0
+pub const WIFI_BYTES_PER_SECOND: f64 = 8_000_000.0
+
+pub struct StillTracker {
+    pub width_px: u32,
+    pub height_px: u32,
+    pub cols: u64,
+    pub rows: u64,
+    settled: Vec<bool>,
+    settled_count: u64,
+    last_dirty_at: Vec<f64>,
+    last_dirty_epoch: Vec<u64>,
+    dirty_epoch: u64,
+    has_received_frame: bool,
+    bytes_per_second: f64,
+    burst_bytes: f64,
+    tokens: f64,
+    last_refill_at: f64,
+}
+
+pub fn StillTracker.new(width_px: u32, height_px: u32, is_loopback: bool, now: f64) -> StillTracker {
+    let cols = (width_px.to_u64() + sidetab.block_mask.BLOCK_SIZE - 1) / sidetab.block_mask.BLOCK_SIZE
+    let rows = (height_px.to_u64() + sidetab.block_mask.BLOCK_SIZE - 1) / sidetab.block_mask.BLOCK_SIZE
+    let count = cols * rows
+    let rate = if is_loopback { USB_BYTES_PER_SECOND } else { WIFI_BYTES_PER_SECOND }
+    let burst = rate * 0.2
+    StillTracker {
+        width_px,
+        height_px,
+        cols,
+        rows,
+        settled: Vec.filled(count, false),
+        settled_count: 0,
+        last_dirty_at: Vec.filled(count, now),
+        last_dirty_epoch: Vec.filled(count, 0u64),
+        dirty_epoch: 0,
+        has_received_frame: false,
+        bytes_per_second: rate,
+        burst_bytes: burst,
+        tokens: burst,
+        last_refill_at: now,
+    }
+}
+
+pub fn StillTracker.settled_count(t: StillTracker) -> u64 {
+    t.settled_count
+}
+
+pub fn StillTracker.empty_mask(t: StillTracker) -> sidetab.block_mask.BlockMask {
+    sidetab.block_mask.BlockMask.new(t.cols, t.rows, t.width_px, t.height_px)
+}
+
+pub fn StillTracker.full_mask(t: StillTracker) -> sidetab.block_mask.BlockMask {
+    let mask = t.empty_mask()
+    mask.set_all()
+    mask
+}
+
+pub fn StillTracker.settled_mask(t: StillTracker) -> sidetab.block_mask.BlockMask {
+    let mask = t.empty_mask()
+    for idx in 0..t.settled.len() {
+        if t.settled[idx] {
+            mask.set(idx)
+        }
+    }
+    mask
+}
+
+/// Dirty rects map to the shared 64 px block mask after standardizing and clipping to the frame.
+pub fn StillTracker.mask_for_dirty_rects(t: StillTracker, rects: [sidetab.block_mask.DirtyRect], unknown: bool) -> sidetab.block_mask.BlockMask {
+    sidetab.block_mask.mask_for_dirty_rects(t.cols, t.rows, t.width_px, t.height_px, rects, unknown)
+}
+
+pub fn StillTracker.mark_dirty(mut t: StillTracker, mask: sidetab.block_mask.BlockMask, now: f64) {
+    t.has_received_frame = true
+    if mask.is_empty() {
+        return
+    }
+    t.dirty_epoch = t.dirty_epoch.wrapping_add(1)
+    let epoch = t.dirty_epoch
+    mask.for_each_set_index(|idx| {
+        if idx < t.last_dirty_at.len() {
+            t.last_dirty_at[idx] = now
+            t.last_dirty_epoch[idx] = epoch
+        }
+    })
+}
+
+pub fn StillTracker.mark_all_dirty(mut t: StillTracker, now: f64) -> sidetab.block_mask.BlockMask {
+    let all = t.full_mask()
+    t.dirty_epoch = t.dirty_epoch.wrapping_add(1)
+    let epoch = t.dirty_epoch
+    for idx in 0..t.last_dirty_at.len() {
+        t.last_dirty_at[idx] = now
+        t.last_dirty_epoch[idx] = epoch
+    }
+    all
+}
+
+pub fn StillTracker.touch_all_quiet_start(mut t: StillTracker, now: f64) {
+    t.has_received_frame = true
+    t.dirty_epoch = t.dirty_epoch.wrapping_add(1)
+    let epoch = t.dirty_epoch
+    for idx in 0..t.last_dirty_at.len() {
+        t.last_dirty_at[idx] = now
+        t.last_dirty_epoch[idx] = epoch
+    }
+}
+
+pub fn StillTracker.consume_dirty_for_send(mut t: StillTracker, mask: sidetab.block_mask.BlockMask) -> Option<Vec<sidetab.block_mask.BlockRect>> {
+    if t.settled_count == 0 || mask.is_empty() {
+        return .None
+    }
+    mask.for_each_set_index(|idx| {
+        if idx < t.settled.len() && t.settled[idx] {
+            t.settled[idx] = false
+            t.settled_count -= 1
+        }
+    })
+    let rects = mask.merged_rects(.None)
+    if rects.is_empty() { .None } else { .Some(rects) }
+}
+
+pub fn StillTracker.ready_rects(
+    t: StillTracker,
+    now: f64,
+    quiet_seconds: f64,
+    max_block_rows: u64,
+) -> Option<(Vec<sidetab.block_mask.BlockRect>, u64)> {
+    if !t.has_received_frame {
+        return .None
+    }
+    let ready = t.empty_mask()
+    for idx in 0..t.settled.len() {
+        if !t.settled[idx] && (now - t.last_dirty_at[idx]) >= quiet_seconds {
+            ready.set(idx)
+        }
+    }
+    if ready.is_empty() {
+        return .None
+    }
+    let rects = ready.merged_rects(.Some(max_block_rows))
+    if rects.is_empty() {
+        .None
+    } else {
+        .Some((rects, t.dirty_epoch))
+    }
+}
+
+pub fn StillTracker.can_send_rect(t: StillTracker, rect: sidetab.block_mask.BlockRect, snapshot_epoch: u64) -> bool {
+    for row in rect.row_start..rect.row_end {
+        let row_off = row * t.cols
+        for col in rect.col_start..rect.col_end {
+            let idx = row_off + col
+            if idx >= t.settled.len() {
+                return false
+            }
+            if t.settled[idx] || t.last_dirty_epoch[idx] > snapshot_epoch {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn StillTracker.mark_settled(mut t: StillTracker, rect: sidetab.block_mask.BlockRect) {
+    for row in rect.row_start..rect.row_end {
+        let row_off = row * t.cols
+        for col in rect.col_start..rect.col_end {
+            let idx = row_off + col
+            if idx >= t.settled.len() {
+                continue
+            }
+            if !t.settled[idx] {
+                t.settled[idx] = true
+                t.settled_count += 1
+            }
+        }
+    }
+}
+
+pub fn StillTracker.refill_budget(mut t: StillTracker, now: f64) {
+    let elapsed = std.f64.max(0.0, std.f64.min(now - t.last_refill_at, 1.0))
+    t.tokens = std.f64.min(t.burst_bytes, t.tokens + elapsed * t.bytes_per_second)
+    t.last_refill_at = now
+}
+
+pub fn StillTracker.has_budget(mut t: StillTracker, now: f64) -> bool {
+    t.refill_budget(now)
+    t.tokens > 0.0
+}
+
+pub fn StillTracker.consume_budget(mut t: StillTracker, bytes: u64, now: f64) -> bool {
+    t.refill_budget(now)
+    let needed = bytes.to_f64()
+    if t.tokens >= needed || (t.tokens >= t.burst_bytes && needed > t.burst_bytes) {
+        t.tokens -= needed
+        true
+    } else {
+        false
+    }
+}
+
+priv fn png_chunk(mut out: Vec<u8>, name: [u8], data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let crc = std.hash.crc32_from(std.hash.crc32_from(0u32, name), data)
+    out.push_bytes(name)
+    out.push_bytes(data)
+    out.push_u32_be(crc)
+}
+
+priv fn encode_rgb_png(width: u32, height: u32, filtered: [u8]) -> Option<Vec<u8>> {
+    let ihdr: [u8; 13] = [0; 13]
+    std.bytes.store_u32_be_slice(mut ihdr, 0, width)
+    std.bytes.store_u32_be_slice(mut ihdr, 4, height)
+    ihdr[8] = 8
+    ihdr[9] = 2
+    let compressed = std.compress.deflate.deflate_zlib_level(filtered, 1u8)
+    let out: Vec<u8> = Vec.with_capacity_u8(57 + compressed.len())
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    png_chunk(mut out, b"IHDR", ihdr)
+    png_chunk(mut out, b"IDAT", compressed)
+    png_chunk(mut out, b"IEND", b"")
+    .Some(out)
+}
+
+/// Encodes `rect` from a BGRA image with `stride` bytes per row as an opaque 8-bit RGB PNG.
+pub fn crop_and_encode_png_bgra(
+    bgra: [u8],
+    stride: u64,
+    img_w: u32,
+    img_h: u32,
+    rect: sidetab.block_mask.BlockRect,
+) -> Option<Vec<u8>> {
+    if rect.width == 0 || rect.height == 0 {
+        return .None
+    }
+    let rw = rect.width.to_u64()
+    let rh = rect.height.to_u64()
+    let rx = rect.x.to_u64()
+    let ry = rect.y.to_u64()
+    if rx + rw > img_w.to_u64() || ry + rh > img_h.to_u64() {
+        return .None
+    }
+    let row_bytes = rx + rw
+    if row_bytes > std.u64.MAX / 4 {
+        return .None
+    }
+    let src_row_bytes = row_bytes * 4
+    if stride < src_row_bytes {
+        return .None
+    }
+    let last_row = ry + rh - 1
+    if last_row > (std.u64.MAX - src_row_bytes) / stride {
+        return .None
+    }
+    if bgra.len() < last_row * stride + src_row_bytes {
+        return .None
+    }
+    let filtered_row = rw * 3 + 1
+    if filtered_row > std.u64.MAX / rh {
+        return .None
+    }
+    let filtered: Vec<u8> = Vec.filled(filtered_row * rh, 0u8)
+    for row in 0..rh {
+        let src_row = (ry + row) * stride + rx * 4
+        let dst_row = row * filtered_row
+        filtered[dst_row] = 2u8
+        let prev_r: u8 = 0
+        let prev_g: u8 = 0
+        let prev_b: u8 = 0
+        for px in 0..rw {
+            let at = src_row + px * 4
+            let b = bgra[at]
+            let g = bgra[at + 1]
+            let r = bgra[at + 2]
+            let out = dst_row + 1 + px * 3
+            filtered[out] = std.u8.wrapping_sub(r, prev_r)
+            filtered[out + 1] = std.u8.wrapping_sub(g, prev_g)
+            filtered[out + 2] = std.u8.wrapping_sub(b, prev_b)
+            prev_r = r
+            prev_g = g
+            prev_b = b
+        }
+    }
+    encode_rgb_png(rect.width, rect.height, filtered.view_of())
+}
+
+pub fn encode_pngs_from_bgra(
+    bgra: [u8],
+    stride: u64,
+    width: u32,
+    height: u32,
+    rects: [sidetab.block_mask.BlockRect],
+) -> Vec<(sidetab.block_mask.BlockRect, Vec<u8>)> {
+    encode_pngs_from_bgra_offset(bgra, stride, width, height, 0, 0, rects)
+}
+
+/// Encodes rects of a sub-image whose top-left is `(origin_x, origin_y)`; returned rects keep
+/// their canvas coordinates.
+pub fn encode_pngs_from_bgra_offset(
+    bgra: [u8],
+    stride: u64,
+    width: u32,
+    height: u32,
+    origin_x: u32,
+    origin_y: u32,
+    rects: [sidetab.block_mask.BlockRect],
+) -> Vec<(sidetab.block_mask.BlockRect, Vec<u8>)> {
+    if rects.is_empty() {
+        return []
+    }
+    let result: Vec<(sidetab.block_mask.BlockRect, Vec<u8>)> = Vec.with_capacity(rects.len())
+    for rect in rects {
+        if rect.x < origin_x || rect.y < origin_y {
+            continue
+        }
+        let local = sidetab.block_mask.BlockRect {
+            x: rect.x - origin_x,
+            y: rect.y - origin_y,
+            ..rect
+        }
+        match crop_and_encode_png_bgra(bgra, stride, width, height, local) {
+            .Some(png) => result.push((rect, png)),
+            .None => {},
+        }
+    }
+    result
+}
+
+priv fn rect_focus_distance_sq(rect: sidetab.block_mask.BlockRect, focus_x: f64, focus_y: f64) -> f64 {
+    let cx = rect.x.to_f64() + rect.width.to_f64() / 2.0
+    let cy = rect.y.to_f64() + rect.height.to_f64() / 2.0
+    let dx = cx - focus_x
+    let dy = cy - focus_y
+    dx * dx + dy * dy
+}
+
+/// Stable sort of ready still rects by squared distance from `focus` to the rect centre.
+pub fn sort_rects_by_focus(mut rects: [sidetab.block_mask.BlockRect], focus_x: f64, focus_y: f64) {
+    rects.sort_by(|lhs: sidetab.block_mask.BlockRect, rhs: sidetab.block_mask.BlockRect| -> std.Ordering {
+        let dl = rect_focus_distance_sq(lhs, focus_x, focus_y)
+        let dr = rect_focus_distance_sq(rhs, focus_x, focus_y)
+        if dl < dr {
+            .Less
+        } else if dl > dr {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+}

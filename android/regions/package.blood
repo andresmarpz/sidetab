@@ -1,0 +1,17 @@
+/// The Android tablet's lossless REGION decoder: JNI entry into Blood, built as `libsidetab_regions.so`.
+Package {
+    name: "tablet"
+    deps: [
+        Dep { name: "sidetab", source: .Workspace }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: [
+            "Java_com_andresmarpz_sidetab_RegionCodec_nativeDecode",
+            "sidetab_decode_callback",
+            "sidetab_jni_dispatch",
+            "sidetab_scratch_get",
+            "sidetab_scratch_set"
+        ]
+        common: Link { c_sources: ["jni.c"] }
+    } }
+}

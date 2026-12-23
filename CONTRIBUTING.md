@@ -18,7 +18,7 @@
 | `engine/` | Swift package. The macOS display, capture, encode, network and input engine. |
 | `app/` | Rust crate. The desktop control panel, built with [Rune](https://github.com/anomalyco/rune). |
 | `windows/` | Experimental Windows engine. See [Windows testing](windows/TESTING.md). |
-| `android/` | Kotlin Android app. Decoder, tiling, stills, lossless regions, touch input. `android/regions-rs/` is its Rust REGION decoder. |
+| `android/` | Kotlin Android app. Decoder, tiling, stills, lossless regions, touch input. `android/regions/` is its Blood REGION decoder behind JNI. |
 | `docs/` | Architecture and protocol contracts. |
 | `scripts/` | Build and packaging scripts. |
 | `brand/` | Source artwork for the Mac and Windows icons. |
@@ -107,19 +107,18 @@ Use sample data for snapshots. Check for device names, addresses and pairing cod
 Requirements: JDK 17, Android SDK platform 35 and build-tools 35. The project uses the Gradle
 wrapper; do not install Gradle globally.
 
-The region decoder is a Rust crate, `android/regions-rs`, built as a JNI library for
-`arm64-v8a`, `armeabi-v7a` and `x86_64`. `scripts/build-android.sh` builds it before Gradle and
-copies the `.so` files into `android/app/src/main/jniLibs/` (not committed). One-time setup:
+The region decoder is the Blood package `android/regions` (`tablet`), built as a JNI library for
+`arm64-v8a` only. Blood's Android target supports neither 32-bit ARM nor x86-64; on other ABIs the
+library is absent, HELLO does not offer regions and the engine streams video. One-time setup:
 
 ```sh
-sdkmanager "ndk;27.2.12479018"
-rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
-cargo install cargo-ndk --version ^3
+./scripts/install-blood.sh
+sdkmanager "ndk;29.0.14206865"
 ```
 
-`cargo-ndk` finds the NDK at `ANDROID_NDK_HOME`; the script picks the newest one under
-`$ANDROID_HOME/ndk` when the variable is unset. Without the library the app still runs and
-simply does not offer lossless regions to the computer.
+`scripts/build-android.sh` requires NDK 29 (its clang 21 builds `std.compress.zstd`; NDK 27 fails),
+finds it at `ANDROID_NDK_HOME` or `$ANDROID_HOME/ndk/29.0.14206865`, removes stale ABIs, and builds
+`android/app/src/main/jniLibs/arm64-v8a/libsidetab_regions.so` (not committed) before Gradle.
 
 ```sh
 ./scripts/build-android.sh
@@ -188,8 +187,8 @@ options, including resizing and changing the tile grid mid-session.
 4. Run the checks for the components you touched:
    - engine: `swift build -c release` (macOS 14+)
    - app: `cargo build --release && cargo test && cargo clippy --all-targets`
-   - android: `cargo test` and `cargo clippy --all-targets -- -D warnings` in
-     `android/regions-rs`, then `./gradlew testDebugUnitTest assembleDebug`
+   - android: `~/.blood/bin/blood test android/regions/decoder_alloc_tests.blood --engine native --release`
+     (from the repository root), then `./gradlew testDebugUnitTest assembleDebug`
 5. If you change the wire protocol or the control protocol, update
    [docs/protocol.md](docs/protocol.md) and both sides of the connection in the same pull
    request. If you change the architecture, update

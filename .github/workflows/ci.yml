@@ -90,25 +90,21 @@ jobs:
       - name: Install the SDK packages
         run: |
           yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" > /dev/null
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;29.0.14206865" > /dev/null
 
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
-
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --version ^3
+      - name: Install Blood
+        run: ./scripts/install-blood.sh
 
       - name: Test the region decoder
-        working-directory: android/regions-rs
-        run: cargo test
+        run: ~/.blood/bin/blood test android/regions/decoder_alloc_tests.blood --engine native --release
 
       - name: Build the region decoder
-        working-directory: android/regions-rs
         run: |
-          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
-          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o ../app/src/main/jniLibs build --release
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
+          rm -rf android/app/src/main/jniLibs
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          ~/.blood/bin/blood build tablet --emit cdylib --target android-arm64 --opt 3 --lto thin \
+            -o android/app/src/main/jniLibs/arm64-v8a/libsidetab_regions.so
 
       - name: Run the JVM unit tests
         working-directory: android

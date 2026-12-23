@@ -1,0 +1,379 @@
+/// The JNI REGION decoder: decompress chunks and expand RGB24 to RGBA in the direct buffer.
+/// Negative return codes match the old Rust entry: -1 codec, -2 source/table, -3 decode, -4 dst, -5 large.
+namespace tablet;
+
+priv const MAX_CHUNK_RAW: u64 = 1_048_576u64
+/// Largest canvas the protocol allows (4096x4096) as RGB24.
+priv const MAX_RAW: u64 = 4096u64 * 4096u64 * 3u64
+/// Decompression is parallel above this many raw bytes.
+pub const PARALLEL_RAW: u64 = 524_288u64
+/// RGBA expansion is parallel above this many pixels.
+pub const PARALLEL_PIXELS: u64 = 524_288u64
+priv const MAX_THREADS: u64 = 4u64
+
+pub struct GroupScratch {
+    pub rgb: Vec<u8>,
+    pub decode: sidetab.region_decode.DecodeScratch,
+}
+
+/// Per-calling-thread scratch: the parsed chunk table and up to four group buffers.
+pub struct Scratch {
+    pub chunks: Vec<sidetab.region_codec.Chunk>,
+    pub groups: Vec<GroupScratch>,
+}
+
+pub fn Scratch.new() -> Scratch {
+    let chunks: Vec<sidetab.region_codec.Chunk> =
+        Vec.with_capacity<sidetab.region_codec.Chunk>(64u64)
+    let groups: Vec<GroupScratch> = Vec.with_capacity<GroupScratch>(MAX_THREADS)
+    let i: u64 = 0u64
+    while i < MAX_THREADS {
+        groups.push(GroupScratch {
+            rgb: Vec.new<u8>(),
+            decode: sidetab.region_decode.DecodeScratch.new(),
+        })
+        i += 1u64
+    }
+    Scratch { chunks, groups }
+}
+
+priv const SCRATCH_KEY: std.hot.BoxKey<Scratch> = std.hot.box_key<Scratch>();
+
+@derive(Copy)
+priv struct GroupDesc {
+    first: u64,
+    last: u64,
+    comp_start: u64,
+    comp_end: u64,
+    raw_start: u64,
+    raw_end: u64,
+}
+
+priv fn zero_desc() -> GroupDesc {
+    GroupDesc {
+        first: 0u64,
+        last: 0u64,
+        comp_start: 0u64,
+        comp_end: 0u64,
+        raw_start: 0u64,
+        raw_end: 0u64,
+    }
+}
+
+extern service JniBridge {
+    fn dispatch(
+        env: u64, codec: i32, src: u64, src_off: i32, src_len: i32,
+        chunks: u64, dst: u64,
+        cb: std.ffi.CFn<fn(i32, [u8], i32, i32, [i32], mut [u8]) -> i32>
+    ) -> i32 = "sidetab_jni_dispatch";
+}
+
+extern service ScratchSlot {
+    fn get() -> u64 = "sidetab_scratch_get";
+    fn set(handle: u64) = "sidetab_scratch_set";
+}
+
+extern service CallbackAddr {
+    @c_symbol("sidetab_decode_callback")
+    fn addr() -> std.ffi.CFn<fn(i32, [u8], i32, i32, [i32], mut [u8]) -> i32>;
+}
+
+@export("Java_com_andresmarpz_sidetab_RegionCodec_nativeDecode")
+pub fn native_decode(
+    env: u64, _this: u64, codec: i32, src: u64, src_off: i32, src_len: i32,
+    chunks: u64, dst: u64
+) -> i32 needs { JniBridge, CallbackAddr } {
+    let cb = CallbackAddr.addr()
+    JniBridge.dispatch(env, codec, src, src_off, src_len, chunks, dst, cb)
+}
+
+@c_fn("sidetab_decode_callback")
+fn decode_callback(
+    codec: i32, src: [u8], src_off: i32, src_len: i32, chunks: [i32], mut dst: [u8]
+) -> i32 {
+    provide { ScratchSlot, std.tasks.PoolTasks } {
+        with_scratch(codec, src, src_off, src_len, chunks, mut dst)
+    }
+}
+
+priv fn with_scratch(
+    codec: i32, src: [u8], src_off: i32, src_len: i32, chunks: [i32], mut dst: [u8]
+) -> i32 needs { ScratchSlot, std.tasks.Tasks } {
+    let handle: u64 = ScratchSlot.get()
+    let h: u64 = if handle != 0u64 { handle } else {
+        let created_scratch = Scratch.new()
+        let created: u64 = match std.hot.try_box_new_shared<Scratch>(move created_scratch) {
+            .Ok(value) => value,
+            .Err(_) => return -3,
+        }
+        ScratchSlot.set(created)
+        created
+    }
+    match std.hot.try_box_lease<Scratch>(h, SCRATCH_KEY) {
+        .Claimed(pair) => {
+            let (lease, scratch) = pair
+            let result = decode(mut scratch, codec, src, src_off, src_len, chunks, mut dst)
+            std.hot.box_restore<Scratch>(move lease, move scratch)
+            result
+        },
+        .Busy => -3,
+        .Invalid => -3,
+    }
+}
+
+priv fn decode_group(
+    codec: sidetab.region_codec.Codec, data: [u8], chunks: [sidetab.region_codec.Chunk],
+    mut g: GroupScratch
+) -> bool {
+    let ok = try {
+        sidetab.region_decode.decompress_chunks(codec, data, chunks, mut g.rgb, mut g.decode)?
+        true
+    } catch {
+        sidetab.region_codec.Error.BadCodec
+        | sidetab.region_codec.Error.BadChunk(_)
+        | sidetab.region_codec.Error.Length(_)
+        | sidetab.region_codec.Error.TooLarge
+        | sidetab.region_codec.Error.Truncated
+        | sidetab.region_codec.Error.BadCopy
+        | sidetab.region_codec.Error.BadInput
+        | sidetab.region_codec.Error.CompressFailed => false,
+    }
+    ok
+}
+
+priv fn fill_boundaries(
+    mut out: [u8], groups: [GroupScratch], descs: [GroupDesc; 4], gcount: u64
+) -> bool {
+    // A chunk boundary can split a pixel; fill those few pixels across group buffers.
+    let bounds: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let nb: u64 = 0u64
+    let g: u64 = 1u64
+    while g < gcount {
+        let b: u64 = descs[g].raw_start
+        if b % 3u64 != 0u64 {
+            let p: u64 = b / 3u64
+            let dup = false
+            let k: u64 = 0u64
+            while k < nb {
+                if bounds[k] == p { dup = true }
+                k += 1u64
+            }
+            if !dup {
+                bounds[nb] = p
+                nb += 1u64
+            }
+        }
+        g += 1u64
+    }
+    let bi: u64 = 0u64
+    while bi < nb {
+        let p: u64 = bounds[bi]
+        let d: u64 = 0u64
+        while d < 3u64 {
+            let off: u64 = p * 3u64 + d
+            let found = false
+            let gi: u64 = 0u64
+            while gi < gcount {
+                let desc: GroupDesc = descs[gi]
+                if off >= desc.raw_start && off < desc.raw_end {
+                    let rgb: [u8] = groups[gi].rgb.view_of()
+                    out[p * 4u64 + d] = rgb[off - desc.raw_start]
+                    found = true
+                }
+                gi += 1u64
+            }
+            if !found { return false }
+            d += 1u64
+        }
+        out[p * 4u64 + 3u64] = 255u8
+        bi += 1u64
+    }
+    true
+}
+
+priv fn decode(
+    mut s: Scratch, codec_id: i32, src: [u8], src_off: i32, src_len: i32,
+    chunks: [i32], mut dst: [u8]
+) -> i32 needs { std.tasks.Tasks } {
+    let codec: sidetab.region_codec.Codec = match codec_id {
+        0 => .Raw,
+        1 => .Zstd,
+        2 => .Lz4,
+        _ => return -1,
+    }
+    if src_off < 0 || src_len <= 0 { return -2 }
+    let off: u64 = src_off.to_u64()
+    let len: u64 = src_len.to_u64()
+    if off + len > src.len { return -2 }
+    if chunks.len == 0u64 || chunks.len % 2u64 != 0u64 { return -2 }
+
+    s.chunks.clear()
+    let raw_total: u64 = 0u64
+    let comp_total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < chunks.len {
+        let raw_i: i32 = chunks[i]
+        let comp_i: i32 = chunks[i + 1u64]
+        if raw_i <= 0 || comp_i < 0 { return -2 }
+        let raw: u64 = raw_i.to_u64()
+        let comp: u64 = comp_i.to_u64()
+        if raw > MAX_CHUNK_RAW { return -5 }
+        raw_total += raw
+        comp_total += comp
+        s.chunks.push(sidetab.region_codec.Chunk {
+            raw_len: raw.to_u32(),
+            comp_len: comp.to_u32(),
+        })
+        i += 2u64
+    }
+    if raw_total > MAX_RAW { return -5 }
+    if raw_total % 3u64 != 0u64 { return -2 }
+    if comp_total != len { return -2 }
+    let rgba_len: u64 = raw_total / 3u64 * 4u64
+    if dst.len < rgba_len { return -4 }
+
+    let comp_bytes: [u8] = src[off..off + len]
+    let descs: [GroupDesc; 4] = [zero_desc(), zero_desc(), zero_desc(), zero_desc()]
+    let gcount: u64 = 0u64
+
+    if raw_total > PARALLEL_RAW && s.chunks.len() > 1u64 {
+        let threads: u64 = if s.chunks.len() < MAX_THREADS { s.chunks.len() } else { MAX_THREADS }
+        let per: u64 = (s.chunks.len() + threads - 1u64) / threads
+        let g: u64 = 0u64
+        while g < threads {
+            let first: u64 = g * per
+            if first >= s.chunks.len() { break }
+            let last: u64 = if (g + 1u64) * per > s.chunks.len() {
+                s.chunks.len()
+            } else {
+                (g + 1u64) * per
+            }
+            let raw_start: u64 = 0u64
+            let comp_start: u64 = 0u64
+            let k: u64 = 0u64
+            while k < first {
+                let ch = s.chunks[k]
+                raw_start += ch.raw_len.to_u64()
+                comp_start += ch.comp_len.to_u64()
+                k += 1u64
+            }
+            let raw_end: u64 = raw_start
+            let comp_end: u64 = comp_start
+            k = first
+            while k < last {
+                let ch = s.chunks[k]
+                raw_end += ch.raw_len.to_u64()
+                comp_end += ch.comp_len.to_u64()
+                k += 1u64
+            }
+            descs[gcount] = GroupDesc {
+                first,
+                last,
+                comp_start,
+                comp_end,
+                raw_start,
+                raw_end,
+            }
+            gcount += 1u64
+            g += 1u64
+        }
+        let failed = std.sync.Atomic.new<u32>(0u32)
+        let chunk_view: [sidetab.region_codec.Chunk] = s.chunks.view_of()
+        let groups_all: [GroupScratch] = s.groups.view_of_mut()
+        std.tasks.par_for_chunks_mut<GroupScratch>(
+            mut groups_all[0..gcount], 1u64,
+            |idx: u64, mut part: [GroupScratch]| -> () {
+                let d: GroupDesc = descs[idx]
+                let ok = decode_group(
+                    codec,
+                    comp_bytes[d.comp_start..d.comp_end],
+                    chunk_view[d.first..d.last],
+                    mut part[0]
+                )
+                if !ok { failed.store(1u32, std.sync.Ordering.Release) }
+            }
+        )
+        if failed.load(std.sync.Ordering.Acquire) != 0u32 { return -3 }
+    } else {
+        descs[0] = GroupDesc {
+            first: 0u64,
+            last: s.chunks.len(),
+            comp_start: 0u64,
+            comp_end: len,
+            raw_start: 0u64,
+            raw_end: raw_total,
+        }
+        gcount = 1u64
+        let chunk_view: [sidetab.region_codec.Chunk] = s.chunks.view_of()
+        let groups_all: [GroupScratch] = s.groups.view_of_mut()
+        if !decode_group(codec, comp_bytes, chunk_view, mut groups_all[0]) { return -3 }
+    }
+
+    let gi: u64 = 0u64
+    while gi < gcount {
+        let rgb_len: u64 = s.groups[gi].rgb.len()
+        let want: u64 = descs[gi].raw_end - descs[gi].raw_start
+        if rgb_len != want { return -3 }
+        gi += 1u64
+    }
+
+    let pixels: u64 = raw_total / 3u64
+    let groups_view: [GroupScratch] = s.groups.view_of()
+    if !expand_groups(mut dst[0..rgba_len], groups_view, descs, gcount, pixels) { return -3 }
+    rgba_len.to_i32()
+}
+
+priv fn expand_groups(
+    mut out: [u8], groups: [GroupScratch], descs: [GroupDesc; 4], gcount: u64, pixels: u64
+) -> bool needs { std.tasks.Tasks } {
+    if pixels <= PARALLEL_PIXELS {
+        let g: u64 = 0u64
+        while g < gcount {
+            let d: GroupDesc = descs[g]
+            let complete_start: u64 = (d.raw_start + 2u64) / 3u64
+            let complete_end: u64 = d.raw_end / 3u64
+            if complete_start < complete_end {
+                let rgb: [u8] = groups[g].rgb.view_of()
+                let src_at: u64 = complete_start * 3u64 - d.raw_start
+                let src_end: u64 = complete_end * 3u64 - d.raw_start
+                let dst_at: u64 = complete_start * 4u64
+                let dst_end: u64 = complete_end * 4u64
+                let written: u64 =
+                    sidetab.region_decode.expand_rgba(rgb[src_at..src_end], mut out[dst_at..dst_end])
+                if written != complete_end - complete_start { return false }
+            }
+            g += 1u64
+        }
+    } else {
+        let per: u64 = (pixels + MAX_THREADS - 1u64) / MAX_THREADS
+        let chunk_bytes: u64 = per * 4u64
+        std.tasks.par_for_chunks_mut<u8>(
+            mut out, chunk_bytes,
+            |idx: u64, mut part: [u8]| -> () {
+                let p0: u64 = idx * per
+                let count: u64 = part.len / 4u64
+                let p1: u64 = p0 + count
+                let g: u64 = 0u64
+                while g < gcount {
+                    let d: GroupDesc = descs[g]
+                    let cs: u64 = (d.raw_start + 2u64) / 3u64
+                    let ce: u64 = d.raw_end / 3u64
+                    let a: u64 = if p0 > cs { p0 } else { cs }
+                    let b: u64 = if p1 < ce { p1 } else { ce }
+                    if a < b {
+                        let rgb: [u8] = groups[g].rgb.view_of()
+                        let src_at: u64 = a * 3u64 - d.raw_start
+                        let src_end: u64 = b * 3u64 - d.raw_start
+                        let dst_at: u64 = (a - p0) * 4u64
+                        let dst_end: u64 = (b - p0) * 4u64
+                        let _ = sidetab.region_decode.expand_rgba(
+                            rgb[src_at..src_end], mut part[dst_at..dst_end]
+                        )
+                    }
+                    g += 1u64
+                }
+            }
+        )
+    }
+    fill_boundaries(mut out, groups, descs, gcount)
+}

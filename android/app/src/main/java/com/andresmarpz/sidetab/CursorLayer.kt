@@ -38,7 +38,9 @@ class CursorLayer(
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val lock = Any()
+    private val txLock = Any()
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val retryRebuild = Runnable { if (!failed) rebuildLayer() }
 
     private var bitmap: Bitmap? = null
     private var hotX = 0
@@ -173,7 +175,8 @@ class CursorLayer(
 
     fun release() {
         videoLayer.removeOnLayoutChangeListener(layoutListener)
-        main.post { releaseLayer() }
+        main.removeCallbacks(retryRebuild)
+        if (Looper.myLooper() == Looper.getMainLooper()) releaseLayer() else main.post { releaseLayer() }
     }
 
     private fun refreshLayout() {
@@ -245,34 +248,21 @@ class CursorLayer(
     }
 
     private fun rebuildLayer() {
-        var oldControl: SurfaceControl? = null
-        var oldSurface: Surface? = null
+        if (failed) return
         var newBitmap: Bitmap? = null
         var w = 0
         var h = 0
         synchronized(lock) {
-            newBitmap = bitmap ?: return
+            newBitmap = bitmap
             w = displayW
             h = displayH
-            if (w <= 0 || h <= 0) return
-            oldControl = control
-            oldSurface = surface
-            control = null
-            surface = null
         }
         val image = newBitmap ?: return
-        if (oldControl != null) {
-            try {
-                val hide = SurfaceControl.Transaction()
-                hide.setVisibility(oldControl, false)
-                hide.apply()
-            } catch (_: Throwable) {
-            }
-        }
-        oldSurface?.release()
-        oldControl?.release()
+        if (w <= 0 || h <= 0) return
+        var built: SurfaceControl? = null
+        var newSurface: Surface? = null
         try {
-            val built = SurfaceControl.Builder()
+            built = SurfaceControl.Builder()
                 .setName("SidetabCursor")
                 .setBufferSize(w, h)
                 .setFormat(PixelFormat.TRANSLUCENT)
@@ -293,23 +283,72 @@ class CursorLayer(
             reparent.setBufferSize(built, w, h)
             reparent.setVisibility(built, false)
             reparent.apply()
-            val newSurface = Surface(built)
+            newSurface = Surface(built)
             if (!drawInto(newSurface, image, w, h)) {
                 newSurface.release()
                 built.release()
                 retryAttach("first draw failed")
                 return
             }
-            synchronized(lock) {
-                control = built
-                surface = newSurface
-            }
-            attachRetries = 0
-            applyVisibility()
         } catch (t: Throwable) {
+            newSurface?.release()
+            built?.release()
             Log.w(TAG, "cursor layer unavailable: ${t.message}")
             fail()
+            return
         }
+        val newControl = built ?: return
+        val newSurf = newSurface ?: return
+        var oldControl: SurfaceControl? = null
+        var oldSurface: Surface? = null
+        synchronized(txLock) {
+            synchronized(lock) {
+                oldControl = control
+                oldSurface = surface
+                control = newControl
+                surface = newSurf
+            }
+            var show = false
+            var x = 0f
+            var y = 0f
+            var ox = 0
+            var oy = 0
+            var pw = 0
+            var ph = 0
+            var hx = 0
+            var hy = 0
+            var scale = 1f
+            synchronized(lock) {
+                x = pendingX
+                y = pendingY
+                ox = originX
+                oy = originY
+                pw = pictureW
+                ph = pictureH
+                hx = hotX
+                hy = hotY
+                scale = scaleOf()
+                show = active && !obscured && hasPosition && pendingVisible
+            }
+            try {
+                val tx = SurfaceControl.Transaction()
+                if (show) {
+                    tx.setPosition(newControl, ox + x * pw - hx * scale, oy + y * ph - hy * scale)
+                    tx.setVisibility(newControl, true)
+                } else {
+                    tx.setVisibility(newControl, false)
+                }
+                if (oldControl != null && oldControl !== newControl) {
+                    tx.setVisibility(oldControl, false)
+                }
+                tx.apply()
+            } catch (t: Throwable) {
+                Log.w(TAG, "cursor layer swap failed: ${t.message}")
+            }
+        }
+        oldSurface?.release()
+        if (oldControl != null && oldControl !== newControl) oldControl.release()
+        attachRetries = 0
     }
 
     private fun drawCurrent() {
@@ -363,57 +402,81 @@ class CursorLayer(
     }
 
     private fun applyPosition(x: Float, y: Float, visible: Boolean, sampleUs: Long) {
-        var ctl: SurfaceControl? = null
-        var ox = 0
-        var oy = 0
-        var pw = 0
-        var ph = 0
-        var hx = 0
-        var hy = 0
-        var scale = 1f
-        var canShow = false
-        synchronized(lock) {
-            ctl = control
-            ox = originX
-            oy = originY
-            pw = pictureW
-            ph = pictureH
-            hx = hotX
-            hy = hotY
-            scale = scaleOf()
-            canShow = active && !obscured
-        }
-        if (ctl == null || !visible || !canShow) {
-            if (ctl != null && (!visible || !canShow)) applyVisibility()
-            return
-        }
-        val left = ox + x * pw - hx * scale
-        val top = oy + y * ph - hy * scale
-        try {
-            val applyNs = System.nanoTime()
-            val tx = SurfaceControl.Transaction()
-            tx.setPosition(ctl, left, top)
-            tx.setVisibility(ctl, true)
-            if (traceSf && Build.VERSION.SDK_INT >= 33) {
-                try {
-                    tx.addTransactionCommittedListener(sfExecutor, SurfaceControl.TransactionCommittedListener {
-                        Log.println(
-                            Log.DEBUG,
-                            TAG_SF,
-                            "m sample=$sampleUs apply=$applyNs commit=${System.nanoTime()}",
-                        )
-                    })
-                } catch (_: Throwable) {
-                }
+        var shown = false
+        synchronized(txLock) {
+            var ctl: SurfaceControl? = null
+            var ox = 0
+            var oy = 0
+            var pw = 0
+            var ph = 0
+            var hx = 0
+            var hy = 0
+            var scale = 1f
+            var canShow = false
+            synchronized(lock) {
+                ctl = control
+                ox = originX
+                oy = originY
+                pw = pictureW
+                ph = pictureH
+                hx = hotX
+                hy = hotY
+                scale = scaleOf()
+                canShow = active && !obscured
             }
-            tx.apply()
-            onShown(sampleUs, System.nanoTime() / 1000L)
-        } catch (t: Throwable) {
-            Log.w(TAG, "cursor layer move failed: ${t.message}")
+            val ctlNow = ctl
+            if (ctlNow == null || !visible || !canShow) {
+                if (ctlNow != null && (!visible || !canShow)) applyVisibilityLocked()
+                return
+            }
+            val left = ox + x * pw - hx * scale
+            val top = oy + y * ph - hy * scale
+            try {
+                val applyNs = System.nanoTime()
+                val tx = SurfaceControl.Transaction()
+                tx.setPosition(ctlNow, left, top)
+                tx.setVisibility(ctlNow, true)
+                if (traceSf && Build.VERSION.SDK_INT >= 35) {
+                    try {
+                        tx.addTransactionCompletedListener(sfExecutor, Consumer { stats ->
+                            var present = -1L
+                            var valid = false
+                            var signaled = false
+                            var error = ""
+                            try {
+                                val fence = stats.presentFence
+                                valid = fence.isValid
+                                signaled = if (valid) fence.await(Duration.ofMillis(60)) else false
+                                present = if (signaled) fence.signalTime else -1L
+                                fence.close()
+                            } catch (t: Throwable) {
+                                error = " err=${t.message}"
+                            }
+                            Log.println(
+                                Log.DEBUG,
+                                TAG_SF,
+                                "m sample=$sampleUs apply=$applyNs latch=${stats.latchTimeNanos} " +
+                                    "present=$present valid=$valid signaled=$signaled$error",
+                            )
+                        })
+                    } catch (_: Throwable) {
+                    }
+                }
+                tx.apply()
+                shown = true
+            } catch (t: Throwable) {
+                Log.w(TAG, "cursor layer move failed: ${t.message}")
+            }
         }
+        if (shown) onShown(sampleUs, System.nanoTime() / 1000L)
     }
 
     private fun applyVisibility() {
+        synchronized(txLock) { applyVisibilityLocked() }
+    }
+
+    /** Caller holds [txLock]. */
+    private fun applyVisibilityLocked() {
         var ctl: SurfaceControl? = null
         var show = false
         var x = 0f
@@ -458,7 +521,8 @@ class CursorLayer(
         attachRetries += 1
         if (attachRetries <= 30) {
             if (attachRetries == 1) Log.w(TAG, "cursor layer waiting for window ($what)")
-            main.postDelayed({ refreshLayout() }, 100)
+            main.removeCallbacks(retryRebuild)
+            main.postDelayed(retryRebuild, 100)
         } else {
             Log.w(TAG, "cursor layer unavailable: $what")
             fail()
@@ -479,23 +543,25 @@ class CursorLayer(
     private fun releaseLayer() {
         val oldControl: SurfaceControl?
         val oldSurface: Surface?
-        synchronized(lock) {
-            oldControl = control
-            oldSurface = surface
-            control = null
-            surface = null
-            bitmap = null
+        synchronized(txLock) {
+            synchronized(lock) {
+                oldControl = control
+                oldSurface = surface
+                control = null
+                surface = null
+                bitmap = null
+            }
+            if (oldControl != null) {
+                try {
+                    val hide = SurfaceControl.Transaction()
+                    hide.setVisibility(oldControl, false)
+                    hide.apply()
+                } catch (_: Throwable) {
+                }
+            }
         }
         oldSurface?.release()
-        if (oldControl != null) {
-            try {
-                val hide = SurfaceControl.Transaction()
-                hide.setVisibility(oldControl, false)
-                hide.apply()
-            } catch (_: Throwable) {
-            }
-            oldControl.release()
-        }
+        oldControl?.release()
     }
 
     private companion object {

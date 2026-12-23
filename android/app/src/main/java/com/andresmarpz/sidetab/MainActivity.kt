@@ -959,7 +959,11 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     }
 
     private fun updateCursorObscured() {
-        cursorLayer?.setObscured(hostListVisible)
+        val obscured = hostListVisible ||
+            switchOverlay.visibility == View.VISIBLE ||
+            statsText.visibility == View.VISIBLE ||
+            statusPanel.visibility == View.VISIBLE
+        cursorLayer?.setObscured(obscured)
     }
 
     private fun cursorPaintShown(sampleUs: Long, tabletUs: Long) {
@@ -1398,6 +1402,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         statusTitle.text = title
         statusDetail.text = subtitle
         statusDetail.visibility = if (subtitle.isEmpty()) View.GONE else View.VISIBLE
+        updateCursorObscured()
         if (fade) {
             ui.postDelayed({
                 if (generation != statusGeneration) return@postDelayed
@@ -1405,7 +1410,10 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                     .alpha(0f)
                     .setDuration(400)
                     .withEndAction {
-                        if (generation == statusGeneration) statusPanel.visibility = View.GONE
+                        if (generation == statusGeneration) {
+                            statusPanel.visibility = View.GONE
+                            updateCursorObscured()
+                        }
                     }
                     .start()
             }, 1200)
@@ -1457,6 +1465,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     private fun toggleStats() {
         statsVisible = !statsVisible
         statsText.visibility = if (statsVisible) View.VISIBLE else View.GONE
+        updateCursorObscured()
         refreshStats()
     }
 
@@ -1643,6 +1652,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         )
 
         switchOverlay = SwitchOverlay(this)
+        switchOverlay.onHidden = { updateCursorObscured() }
         root.addView(
             switchOverlay,
             FrameLayout.LayoutParams(

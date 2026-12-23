@@ -1,0 +1,170 @@
+namespace panel
+
+fn ob_window() -> ui.Scene<UiMsg> {
+    let w = ui.Scene.open<UiMsg>(2048u64, 520.0, 720.0)
+    w.prefer(.Instant)
+    w
+}
+
+fn ob_state(step: Step) -> State {
+    let s = State.sample()
+    s.settings = Settings {}
+    s.start_onboarding(step)
+    s.onboarding_entered = true
+    s
+}
+
+fn ob_step(mut w: ui.Scene<UiMsg>, move state: State) {
+    let app = test_app(move state)
+    test_step(mut w, app)
+}
+
+fn ob_texts(w: ui.Scene<UiMsg>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let decl = w.slab.v.decl
+    for i in 0..decl.len() {
+        if decl.kind[i] is ui.engine.Kind.Text {
+            let at = decl.text_at[i].to_u64()
+            let len = decl.text_len[i].to_u64()
+            if at + len <= decl.bytes.len() {
+                let raw = std.bytes.to_str(decl.bytes[at..at + len]) ?? ""
+                out.push(raw.clone())
+            }
+        }
+    }
+    out
+}
+
+fn ob_shows(w: ui.Scene<UiMsg>, wanted: str) -> bool {
+    for text in ob_texts(w) {
+        if text == wanted { return true }
+    }
+    false
+}
+
+fn ob_text_starting(w: ui.Scene<UiMsg>, prefix: str) -> Option<str> {
+    for text in ob_texts(w) {
+        if text.starts_with(prefix) { return Option.Some(text.clone()) }
+    }
+    Option.None
+}
+
+fn ob_root() -> ui.Id {
+    ui.key("root").child("window").child("onboarding")
+}
+
+test "headless scenes start on home and never open onboarding" {
+    let s = State.sample()
+    assert s.onboarding is Option.None
+    let scene = scene_state("", 0u64)
+    assert scene.onboarding is Option.None
+}
+
+test "every onboarding step draws its own screen and title" {
+    let cases: [(Step, str, str); 6] = [
+        (Step.Welcome, "onboarding-welcome", "Your tablet, as a second screen"),
+        (Step.Permissions, "onboarding-permissions", "Permissions"),
+        (Step.Driver, "onboarding-driver", "Add a virtual display"),
+        (Step.GetApp, "onboarding-get-app", "Get Sidetab on your tablet"),
+        (Step.Connect, "onboarding-connect", "Connect your tablet"),
+        (Step.Success, "onboarding-success", "You're all set"),
+    ]
+    for item in cases {
+        let (step, screen, title) = item
+        let s = ob_state(step)
+        let w = ob_window()
+        ob_step(mut w, move s)
+        let page = ob_root().child(screen)
+        assert has_node(w, page)
+        assert ob_shows(w, title.clone())
+        assert has_node(w, page.child("onboarding-footer").child("step-dots"))
+    }
+}
+
+test "the permissions card reports each permission" {
+    let s = ob_state(Step.Permissions)
+    s.permissions = Option.Some(Permissions { screen_recording: true, accessibility: false })
+    let w = ob_window()
+    ob_step(mut w, move s)
+    assert ob_shows(w, "Step 1 of 3".clone())
+    let card = ob_root().child("onboarding-permissions").child("permissions-body").child("permissions-card")
+    assert has_node(w, card.child("screen-recording").child("screen-recording-allowed"))
+    assert has_node(w, card.child("accessibility").child("accessibility-button"))
+}
+
+test "the get app step shows the download code and copy" {
+    let s = ob_state(Step.GetApp)
+    let w = ob_window()
+    ob_step(mut w, move s)
+    let card = ob_root().child("onboarding-get-app").child("get-app-body").child("get-app-card")
+    assert has_node(w, card.child("get-app-row").child("onboarding-qr-code"))
+    assert ob_shows(w, "Scan with the tablet's camera".clone())
+    assert ob_shows(w, "Open the downloaded APK to install Sidetab.".clone())
+}
+
+test "the connect step shows its code inline without the sheet" {
+    let uri = "sidetab://pair?v=1&id=ab12&a=192.168.1.20&p=7310&t=AAECAwQFBgcICQoLDA0ODw"
+    let s = ob_state(Step.Connect)
+    let qr = QrImage.encode(uri)?
+    let addrs: Vec<str> = Vec.new<str>()
+    addrs.push("192.168.1.20".clone())
+    s.onboarding_qr = PairQrState.Ready(PairQr {
+        uri: uri.clone()
+        addresses: addrs
+        port: 7310u16
+        expires_at: 292_000_000_000u64
+        image: move qr
+    })
+    let w = ob_window()
+    ob_step(mut w, move s)
+    let card = ob_root().child("onboarding-connect").child("connect-body").child("connect-card")
+    assert has_node(w, card.child("connect-row").child("onboarding-qr-code"))
+    assert !has_node(w, ui.key("root").child("qr-pair-dialog"))
+    match ob_text_starting(w, "192.168.1.20:7310 · expires in ") {
+        Option.Some(_) => (),
+        Option.None => assert false,
+    }
+}
+
+test "the welcome entrance waits one frame" {
+    let s = State.sample()
+    s.settings = Settings {}
+    s.start_onboarding(Step.Welcome)
+    assert !s.onboarding_entered
+    assert !s.poll(0u64)
+    assert !s.onboarding_entered
+    assert s.poll(0u64)
+    assert s.onboarding_entered
+}
+
+test "the launch frame is empty and the next one mounts the entrance" {
+    let s = ob_state(Step.Welcome)
+    s.onboarding_entered = false
+    let w = ob_window()
+    ob_step(mut w, move s)
+    assert !ob_shows(w, "Your tablet, as a second screen".clone())
+    assert has_node(w, ob_root().child("onboarding-welcome"))
+    // Once the entrance starts, the title mounts.
+    let s2 = ob_state(Step.Welcome)
+    s2.onboarding_entered = false
+    let _ = s2.poll(0u64)
+    let started = s2.poll(0u64)
+    assert started && s2.onboarding_entered
+    ob_step(mut w, move s2)
+    assert ob_shows(w, "Your tablet, as a second screen".clone())
+}
+
+test "connect later finishes onboarding" {
+    let s = ob_state(Step.Connect)
+    let w = ob_window()
+    let app = test_app(move s)
+    test_step(mut w, app)
+    let later = ob_root().child("onboarding-connect").child("onboarding-footer").child("onboarding-connect-later")
+    test_click(mut w, mut app, later)
+    assert app.state.onboarding is Option.None
+    assert app.state.settings.onboarded
+    test_step(mut w, app)
+    let home = ui.key("root").child("window").child("viewport").child("page-center").child("content")
+    assert has_node(w, home.child("status-card"))
+    assert !has_node(w, ob_root())
+}

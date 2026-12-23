@@ -280,6 +280,52 @@ pub fn apply_msg(mut s: State, move msg: UiMsg, now_ns: u64) -> bool {
     }
 }
 
+
+fn qr_pixels_nearest(image: QrImage, target: u64) -> Vec<u8> {
+    let src: u64 = image.texel_side().to_u64()
+    let out: Vec<u8> = Vec.filled(target * target * 4u64, 255u8)
+    for y in 0..target {
+        let sy = ((y * 2u64 + 1u64) * src) / (target * 2u64)
+        for x in 0..target {
+            let sx = ((x * 2u64 + 1u64) * src) / (target * 2u64)
+            let at = (sy * src + sx) * 4u64
+            let r = image.pixels[at]
+            let g = image.pixels[at + 1u64]
+            let b = image.pixels[at + 2u64]
+            let a = image.pixels[at + 3u64]
+            let dst = (y * target + x) * 4u64
+            out[dst] = r
+            out[dst + 1u64] = g
+            out[dst + 2u64] = b
+            out[dst + 3u64] = a
+        }
+    }
+    out
+}
+
+fn upload_snapshot_qr(s: State, mut sh: ui.Window) -> ui.ImageId needs { ui.WindowHost } {
+    if s.pair_qr is PairQrState.Ready(qr) {
+        let px = qr_pixels_nearest(qr.image, 400u64)
+        return sh.upload_image(px.view_of(), 400u64, 400u64)
+    }
+    if s.onboarding_qr is PairQrState.Ready(qr) {
+        let px = qr_pixels_nearest(qr.image, 288u64)
+        return sh.upload_image(px.view_of(), 288u64, 288u64)
+    }
+    if s.onboarding is Option.Some(Step.GetApp) {
+        let encoded: Option<QrImage> = try {
+            Option.Some(QrImage.encode(TABLET_APP_URL.clone())?)
+        } catch {
+            _ => Option.None,
+        }
+        if encoded is Option.Some(image) {
+            let px = qr_pixels_nearest(image, 288u64)
+            return sh.upload_image(px.view_of(), 288u64, 288u64)
+        }
+    }
+    ui.ImageId.none()
+}
+
 /// Render one headless scene to a PNG: `--snap OUT.png --scene NAME --theme light|dark`.
 pub fn main() -> u8 {
     provide { ui.WindowHost, std.sys.SystemEnv, std.sys.SystemStdio } {
@@ -312,7 +358,9 @@ pub fn main() -> u8 {
         let _ = install_fonts(mut sh)
         let w = ui.Scene.open<UiMsg>(512, 520.0, 720.0)
         w.prefer(.Instant)
+        let qr_id = upload_snapshot_qr(state, mut sh)
         let app = AppState.new(move state, dark, now_ns)
+        app.qr_image = qr_id
         let k = w.step_host_with(app, mut sh, |s: AppState, mut v: ui.View<UiMsg>| { draw_app(s, mut v) })
         let _ = sh.present_offscreen(mut w, k, true)
         if out.is_empty() { return 0u8 }

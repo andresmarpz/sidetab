@@ -1,9 +1,392 @@
-/// First-run onboarding steps.
+/// First-run onboarding: Welcome → Permissions (macOS) / Driver (Windows) → Get the app →
+/// Connect (Wi-Fi QR or USB) → Success.
 namespace panel
 
-pub fn onboarding_view(mut v: ui.View<UiMsg>, s: State, step: Step, t: Theme) {
-    let _ = s
-    let _ = step
+const CONTENT_WIDTH: f32 = 440.0;
+const QR_SIZE: f32 = 144.0;
+
+fn title_font(t: Theme) -> TypeStyle {
+    TypeStyle { size: 24.0, face: FACE_UI_MEDIUM, line: 30.0 }
+}
+
+fn row_font(t: Theme) -> TypeStyle {
+    TypeStyle { size: 15.0, face: FACE_UI_MEDIUM, line: 20.0 }
+}
+
+fn step_dots(mut v: ui.View<UiMsg>, active: u64, t: Theme) {
+    v.row("step-dots", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+        v.decorative()
+        let inactive = wash(t.c.bg_deep, t.c.text_base.with_alpha(0.22))
+        for i in 0..4u64 {
+            let on = i == active
+            let st = v.style(ui.Style { bg: .Some(if on { t.c.text_base } else { inactive }), radius: 3.0 })
+            v.rect("step-dot-${i}", ui.Box { w: .Fixed { pt: if on { 22.0 } else { 6.0 } }, h: .Fixed { pt: 6.0 }, style: st })
+            v.decorative()
+        }
+    })
+}
+
+fn page_open(mut v: ui.View<UiMsg>, t: Theme, key: str, top: f32) -> ui.Group {
     let _ = t
-    v.col("onboarding", ui.Box { w: .Fill, h: .Fill }, |mut v| { let _ = v })
+    let page_st = v.style(ui.Style { pad: insets(0.0, top, 0.0, 0.0) })
+    v.open_col(key, ui.Box { w: .Fill, h: .Fill, max_w: CONTENT_WIDTH, gap: 0.0, style: page_st })
+}
+
+fn footer_open(mut v: ui.View<UiMsg>) -> ui.Group {
+    v.col("spacer", ui.Box { w: .Fill, h: .Fill, min_h: 12.0 }, |mut _v| {})
+    v.open_col("onboarding-footer", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center })
+}
+
+fn page_finish_primary(mut v: ui.View<UiMsg>, t: Theme, move page: ui.Group, active: u64, label: str, move msg: UiMsg) {
+    let footer = footer_open(mut v)
+    button(mut v, "onboarding-primary", label, ButtonKind.Contrast, ButtonSize.ExtraLarge, t, move msg)
+    step_dots(mut v, active, t)
+    v.end(move footer)
+    v.end(move page)
+}
+
+fn page_finish_dots(mut v: ui.View<UiMsg>, t: Theme, move page: ui.Group, active: u64) {
+    let footer = footer_open(mut v)
+    step_dots(mut v, active, t)
+    v.end(move footer)
+    v.end(move page)
+}
+
+fn onboarding_heading(mut v: ui.View<UiMsg>, t: Theme, step: str, title: str) {
+    v.col("heading", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+        let sst = v.style(t.ty.ui_medium.style(t.c.text_accent))
+        v.text_box("onboarding-step-label", step, .Fill, .Fixed { pt: 20.0 }, sst)
+        let tst = v.style(title_font(t).style(t.c.text_base))
+        v.text_box("onboarding-title", title, .Fill, .Fixed { pt: 30.0 }, tst)
+    })
+}
+
+fn stage(mut v: ui.View<UiMsg>, t: Theme) {
+    v.row("onboarding-stage", ui.Box { w: .Fill, h: .Hug, gap: 30.0, align: .End, justify: .Center }, |mut v| {
+        laptop(mut v, "onboarding-laptop", t, 240.0)
+        let tw: f32 = 168.0
+        let th = tw * TABLET_ASPECT
+        v.stack("onboarding-tablet", ui.Box { w: .Fixed { pt: tw }, h: .Fixed { pt: th } }, |mut v| {
+            tablet(mut v, "tablet-lit", t, tw, Screen.Continues, Model.Ipad)
+        })
+    })
+}
+
+fn welcome_page(mut v: ui.View<UiMsg>, s: State, t: Theme) {
+    let page = page_open(mut v, t, "onboarding-welcome", 94.0)
+    if !s.onboarding_entered {
+        page_finish_dots(mut v, t, move page, Step.Welcome.dot())
+        return
+    }
+    v.col("welcome-body", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
+        stage(mut v, t)
+        v.col("welcome-title-gap", ui.Box { w: .Fill, h: .Hug, pad: insets(0.0, 44.0, 0.0, 0.0) }, |mut v| {
+            let st = v.style(ui.Style { font: title_font(t).font(.Center), color: .Some(t.c.text_base) })
+            v.text_box("onboarding-title", "Your tablet, as a second screen", .Fill, .Fixed { pt: 30.0 }, st)
+        })
+    })
+    let target = if std.os.target() is .Windows { Step.Driver } else { Step.Permissions }
+    page_finish_primary(mut v, t, move page, Step.Welcome.dot(), "Get started", UiMsg.OnboardingNext(target))
+}
+
+fn permission_row(mut v: ui.View<UiMsg>, t: Theme, key: str, label: str, detail: str, granted: bool, pane: str, glyph: str) {
+    let control_w: f32 = if granted {
+        90.0
+    } else {
+        v.measure_text("Open Settings…", t.ty.ui_medium.font(.Left)) + 28.0
+    }
+    let copy_w = CONTENT_WIDTH - 32.0 - 32.0 - 14.0 - 16.0 - control_w
+    v.row(key, ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: insets(16.0, 12.0, 16.0, 12.0)
+        gap: 16.0
+        align: .Center
+        justify: .SpaceBetween
+    }, |mut v| {
+        v.row("lead", ui.Box { w: .Fill, h: .Hug, gap: 14.0, align: .Center, min_w: 0.0 }, |mut v| {
+            let tile_st = v.style(ui.Style { bg: .Some(wash(t.c.bg_base, t.c.layer_02)), radius: 8.0 })
+            v.stack("tile", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, style: tile_st }, |mut v| {
+                v.decorative()
+                v.col("tile-pad", ui.Box { w: .Fill, h: .Fill, pad: insets(0.0, 7.0, 0.0, 7.0), align: .Center }, |mut v| {
+                    v.system_symbol("glyph", glyph, 18.0, 18.0, 1u8, ui.IconTint.Color { color: t.c.icon_base })
+                    v.decorative()
+                })
+            })
+            v.col("copy", ui.Box { w: .Fill, h: .Hug, min_w: 0.0, gap: 2.0 }, |mut v| {
+                text_block(mut v, "label", label, row_font(t), t.c.text_base, copy_w, .Left)
+                text_block(mut v, "detail", detail, t.ty.ui, t.c.text_muted, copy_w, .Left)
+            })
+        })
+        if granted {
+            v.row("${key}-allowed", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                v.system_symbol("check", "checkmark.circle", 16.0, 16.0, 1u8, ui.IconTint.Color { color: t.c.success.icon })
+                v.decorative()
+                let st = v.style(t.ty.ui.style(t.c.text_muted))
+                v.text_box("label", "Allowed", .Hug, .Fixed { pt: 20.0 }, st)
+            })
+        } else {
+            button(mut v, "${key}-button", "Open Settings…", ButtonKind.Neutral, ButtonSize.Large, t, UiMsg.OpenPrivacy(pane.clone()))
+        }
+    })
+}
+
+fn permissions_page(mut v: ui.View<UiMsg>, s: State, t: Theme) {
+    let screen = match s.permissions { Option.Some(p) => p.screen_recording, Option.None => false }
+    let access = match s.permissions { Option.Some(p) => p.accessibility, Option.None => false }
+    let page = page_open(mut v, t, "onboarding-permissions", 40.0)
+    v.col("permissions-body", ui.Box { w: .Fill, h: .Hug, gap: 20.0 }, |mut v| {
+        onboarding_heading(mut v, t, "Step 1 of 3", "Permissions")
+        let card_st = v.style(card_style(t))
+        v.col("permissions-card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }, |mut v| {
+            permission_row(mut v, t, "screen-recording", "Screen Recording", "Shows this Mac on the tablet", screen, SCREEN_RECORDING_PANE.clone(), "desktopcomputer")
+            hairline(mut v, "permissions-rule", t)
+            permission_row(mut v, t, "accessibility", "Accessibility", "Lets your pen move the pointer", access, ACCESSIBILITY_PANE.clone(), "cursorarrow.rays")
+        })
+    })
+    page_finish_primary(mut v, t, move page, Step.Permissions.dot(), "Continue", UiMsg.OnboardingNext(Step.GetApp))
+}
+
+fn driver_page(mut v: ui.View<UiMsg>, s: State, t: Theme) {
+    let installed = match s.driver { Option.Some(d) => d.installed, Option.None => false }
+    let url = match s.driver {
+        Option.Some(d) => match d.url { Option.Some(u) => u.clone(), Option.None => DRIVER_URL.clone() },
+        Option.None => DRIVER_URL.clone(),
+    }
+    let page = page_open(mut v, t, "onboarding-driver", 40.0)
+    v.col("driver-body", ui.Box { w: .Fill, h: .Hug, gap: 20.0 }, |mut v| {
+        onboarding_heading(mut v, t, "Step 1 of 3", "Add a virtual display")
+        let card_st = v.style(card_style(t))
+        v.col("driver-card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }, |mut v| {
+            v.row("driver-head", ui.Box { w: .Fill, h: .Hug, pad: insets(16.0, 12.0, 16.0, 12.0), gap: 16.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                v.col("copy", ui.Box { w: .Fill, h: .Hug, min_w: 0.0, gap: 2.0 }, |mut v| {
+                    let lbl = v.style(row_font(t).style(t.c.text_base))
+                    v.text_box("label", "Virtual Display Driver", .Fill, .Fixed { pt: 20.0 }, lbl)
+                    let st = v.style(t.ty.ui.style(t.c.text_muted))
+                    v.text_box("driver-status", if installed { "Installed" } else { "Not installed" }, .Fill, .Fixed { pt: 20.0 }, st)
+                })
+                if installed {
+                    v.row("driver-installed", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                        v.system_symbol("check", "checkmark.circle", 16.0, 16.0, 1u8, ui.IconTint.Color { color: t.c.success.icon })
+                        v.decorative()
+                        let st = v.style(t.ty.ui.style(t.c.text_muted))
+                        v.text_box("label", "Installed", .Hug, .Fixed { pt: 20.0 }, st)
+                    })
+                } else {
+                    button(mut v, "onboarding-get-driver", "Get driver", ButtonKind.Neutral, ButtonSize.Large, t, UiMsg.OnboardingGetDriver(url.clone()))
+                }
+            })
+            if !installed {
+                hairline(mut v, "driver-rule", t)
+                v.col("driver-wait", ui.Box { w: .Fill, h: .Hug, pad: insets(16.0, 14.0, 16.0, 14.0), gap: 10.0 }, |mut v| {
+                    let st = v.style(t.ty.ui.style(t.c.text_base))
+                    v.text_box("driver-waiting", "Waiting for the installer…", .Fill, .Fixed { pt: 20.0 }, st)
+                    let track_st = v.style(ui.Style { bg: .Some(t.c.layer_02), corners: .Capsule })
+                    v.stack("progress", ui.Box { w: .Fill, h: .Fixed { pt: 6.0 }, style: track_st }, |mut v| {
+                        v.spacer("progress-fill", .Fixed { pt: 140.0 }, .Fill)
+                    })
+                    v.describe(0u8, "Waiting for the installer")
+                })
+            }
+        })
+        let nst = v.style(ui.Style { color: .Some(t.c.text_muted), font: t.ty.ui.font(.Left), pad: insets(2.0, 0.0, 0.0, 0.0) })
+        v.text_box("driver-restart-note", "No restart needed.", .Fill, .Fixed { pt: 20.0 }, nst)
+    })
+    page_finish_primary(mut v, t, move page, Step.Driver.dot(), "Continue", UiMsg.OnboardingNext(Step.GetApp))
+}
+
+fn qr_slot_box(mut v: ui.View<UiMsg>, t: Theme, message: str, color: ui.Color) {
+    let slot_st = v.style(ui.Style {
+        bg: .Some(t.c.bg_deep)
+        radius: 12.0
+        border_w: 1.0
+        border: .Some(t.c.border_base)
+    })
+    v.col("onboarding-qr-slot", ui.Box {
+        w: .Fixed { pt: QR_SIZE }
+        h: .Fixed { pt: QR_SIZE }
+        pad: ui.Insets.all(12.0)
+        align: .Center
+        justify: .Center
+        style: slot_st
+    }, |mut v| {
+        wrapped_center(mut v, "label", message, t.ty.small_medium, color, QR_SIZE - 24.0)
+    })
+}
+
+fn onboarding_qr_box(mut v: ui.View<UiMsg>, image_id: ui.ImageId, label: str) {
+    let box_st = v.style(ui.Style { bg: .Some(rgb(0xffffff)), radius: 12.0, clip_children: true })
+    v.stack("onboarding-qr-code", ui.Box { w: .Fixed { pt: QR_SIZE }, h: .Fixed { pt: QR_SIZE }, style: box_st }, |mut v| {
+        v.describe(0u8, label)
+        if image_id.is_none() {
+            v.spacer("qr-none", .Fill, .Fill)
+        } else {
+            v.image("qr", ui.Size { w: QR_SIZE, h: QR_SIZE }, image_id)
+        }
+    })
+}
+
+fn get_app_page(mut v: ui.View<UiMsg>, t: Theme, image_id: ui.ImageId) {
+    let page = page_open(mut v, t, "onboarding-get-app", 40.0)
+    v.col("get-app-body", ui.Box { w: .Fill, h: .Hug, gap: 20.0 }, |mut v| {
+        onboarding_heading(mut v, t, "Step 2 of 3", "Get Sidetab on your tablet")
+        let card_st = v.style(card_style(t))
+        v.col("get-app-card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }, |mut v| {
+            v.row("get-app-row", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(20.0), gap: 24.0, align: .Center }, |mut v| {
+                onboarding_qr_box(mut v, image_id, "Android APK download QR code")
+                v.col("copy", ui.Box { w: .Fill, h: .Hug, min_w: 0.0, gap: 6.0 }, |mut v| {
+                    text_block(mut v, "get-app-scan", "Scan with the tablet's camera", row_font(t), t.c.text_base, 232.0, .Left)
+                    text_block(mut v, "get-app-install", "Open the downloaded APK to install Sidetab.", t.ty.ui, t.c.text_muted, 232.0, .Left)
+                })
+            })
+        })
+    })
+    page_finish_primary(mut v, t, move page, Step.GetApp.dot(), "Continue", UiMsg.OnboardingNext(Step.Connect))
+}
+
+fn wifi_card(mut v: ui.View<UiMsg>, s: State, t: Theme, now_ns: u64, image_id: ui.ImageId) {
+    let address: str = "".clone()
+    match s.onboarding_qr {
+        PairQrState.Ready(qr) => {
+            let secs = match s.onboarding_qr_remaining_secs(now_ns) { Option.Some(v) => v, Option.None => 0u64 }
+            let mins = secs / 60u64
+            let rem = secs % 60u64
+            let clock = if rem < 10u64 { "${mins}:0${rem}" } else { "${mins}:${rem}" }
+            let place = if qr.addresses.is_empty() { qr.uri.clone() } else { "${qr.addresses[0u64]}:${qr.port}" }
+            address = "${place} · expires in ${clock}"
+        },
+        PairQrState.Loading | PairQrState.Idle => { address = "Making a code…".clone() },
+        PairQrState.Expired { .. } => { address = "This code expired".clone() },
+        PairQrState.Error(_) => { address = "No code to show".clone() },
+    }
+    let card_st = v.style(card_style(t))
+    v.col("connect-card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }, |mut v| {
+        v.row("connect-row", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(20.0), gap: 24.0, align: .Center }, |mut v| {
+            match s.onboarding_qr {
+                PairQrState.Ready(_) => onboarding_qr_box(mut v, image_id, "Pairing QR code"),
+                PairQrState.Loading | PairQrState.Idle => qr_slot_box(mut v, t, "Making a code…", t.c.text_faint),
+                PairQrState.Expired { .. } => qr_slot_box(mut v, t, "This code expired.", t.c.text_muted),
+                PairQrState.Error(message) => qr_slot_box(mut v, t, message, t.c.danger.fg),
+            }
+            v.col("copy", ui.Box { w: .Fill, h: .Hug, min_w: 0.0, gap: 6.0 }, |mut v| {
+                text_block(mut v, "connect-scan", "Scan from Sidetab on the tablet", row_font(t), t.c.text_base, 232.0, .Left)
+                text_block(mut v, "connect-network", "Both need to be on the same network.", t.ty.text_xsmall, t.c.text_muted, 232.0, .Left)
+            })
+        })
+        hairline(mut v, "connect-rule", t)
+        let btn_w = v.measure_text("New code", t.ty.ui_medium.font(.Left)) + 28.0
+        let addr_w = CONTENT_WIDTH - 40.0 - btn_w - 12.0
+        v.row("connect-address-row", ui.Box { w: .Fill, h: .Hug, pad: insets(20.0, 10.0, 20.0, 10.0), gap: 12.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+            text_hug(mut v, "onboarding-connect-address", address, t.ty.ui, t.c.text_muted, addr_w, .Left)
+            button(mut v, "onboarding-new-code", "New code", ButtonKind.Ghost, ButtonSize.Large, t, UiMsg.OnboardingNewCode)
+        })
+    })
+}
+
+fn usb_card(mut v: ui.View<UiMsg>, s: State, t: Theme) {
+    let card_st = v.style(card_style(t))
+    v.col("usb-card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }, |mut v| {
+        v.col("usb-copy", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(20.0), gap: 4.0 }, |mut v| {
+            text_block(mut v, "title", "Plug the tablet into this Mac", row_font(t), t.c.text_base, 400.0, .Left)
+            text_block(mut v, "detail", "Open Sidetab on the tablet and allow this Mac.", t.ty.ui, t.c.text_muted, 400.0, .Left)
+        })
+        hairline(mut v, "usb-rule", t)
+        match s.usb_notice {
+            Option.Some(notice) => {
+                v.row("onboarding-usb-status", ui.Box { w: .Fill, h: .Hug, pad: insets(20.0, 14.0, 20.0, 14.0), gap: 10.0, align: .Start }, |mut v| {
+                    v.system_symbol("warn", "exclamationmark.triangle", 14.0, 14.0, 1u8, ui.IconTint.Color { color: t.c.warning.icon })
+                    v.decorative()
+                    text_block(mut v, "message", notice, t.ty.ui, t.c.warning.fg, 336.0, .Left)
+                })
+            },
+            Option.None => {
+                v.row("onboarding-usb-status", ui.Box { w: .Fill, h: .Hug, pad: insets(20.0, 14.0, 20.0, 14.0), gap: 10.0, align: .Center }, |mut v| {
+                    ui.kit.spinner(mut v, "spinner", 16.0, t.c.text_muted)
+                    let st = v.style(t.ty.ui.style(t.c.text_muted))
+                    v.text_box("label", "Looking for a tablet on USB…", .Hug, .Fixed { pt: 20.0 }, st)
+                })
+            }
+        }
+    })
+}
+
+fn connect_page(mut v: ui.View<UiMsg>, s: State, t: Theme, now_ns: u64, image_id: ui.ImageId) {
+    let page = page_open(mut v, t, "onboarding-connect", 40.0)
+    v.col("connect-body", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }, |mut v| {
+        onboarding_heading(mut v, t, "Step 3 of 3", "Connect your tablet")
+        let labels: [str; 2] = ["Wi-Fi", "USB"]
+        segmented(mut v, "connect-via-control", labels, s.connect_via.index(), .Fill, t, |i: u64| -> UiMsg { UiMsg.OnboardingSetVia(i) })
+        if s.connect_via is ConnectVia.Wifi {
+            wifi_card(mut v, s, t, now_ns, image_id)
+        } else {
+            usb_card(mut v, s, t)
+        }
+    })
+    let footer = footer_open(mut v)
+    button(mut v, "onboarding-connect-later", "Connect later", ButtonKind.GhostMuted, ButtonSize.Large, t, UiMsg.OnboardingFinish)
+    step_dots(mut v, Step.Connect.dot(), t)
+    v.end(move footer)
+    v.end(move page)
+}
+
+fn preference_row(mut v: ui.View<UiMsg>, t: Theme, key: str, label: str, switch_key: str, checked: bool, move msg: UiMsg) {
+    v.row(key, ui.Box {
+        w: .Fill
+        h: .Hug
+        min_h: 56.0
+        pad: insets(16.0, 8.0, 16.0, 8.0)
+        gap: 16.0
+        align: .Center
+        justify: .SpaceBetween
+    }, |mut v| {
+        let st = v.style(row_font(t).style(t.c.text_base))
+        v.text_box("label", label, .Hug, .Fixed { pt: 20.0 }, st)
+        switch(mut v, switch_key, label, checked, t, move msg)
+    })
+}
+
+fn success_page(mut v: ui.View<UiMsg>, s: State, t: Theme) {
+    let tablet = match s.client {
+        Option.Some(client) => client.device.clone(),
+        Option.None => if s.tablets.is_empty() { "Your tablet".clone() } else { s.tablets[0u64].name.clone() },
+    }
+    let side = if s.settings.position is Position.Left { "left" } else { "right" }
+    let detail = "${tablet} is to the ${side} of this Mac."
+    let login = match s.login_item {
+        Option.Some(status) => status.is_enabled(),
+        Option.None => false,
+    }
+    let page = page_open(mut v, t, "onboarding-success", 94.0)
+    v.col("success-body", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
+        stage(mut v, t)
+        v.col("success-copy", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: insets(0.0, 44.0, 0.0, 0.0) }, |mut v| {
+            let tst = v.style(ui.Style { font: title_font(t).font(.Center), color: .Some(t.c.text_base) })
+            v.text_box("onboarding-title", "You're all set", .Fill, .Fixed { pt: 30.0 }, tst)
+            let dst = v.style(ui.Style { font: t.ty.ui.font(.Center), color: .Some(t.c.text_muted) })
+            v.text_box("onboarding-success-detail", detail, .Fill, .Fixed { pt: 20.0 }, dst)
+        })
+        v.col("success-prefs-gap", ui.Box { w: .Fill, h: .Hug, pad: insets(0.0, 24.0, 0.0, 0.0) }, |mut v| {
+            let card_st = v.style(card_style(t))
+            v.col("success-card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }, |mut v| {
+                preference_row(mut v, t, "login-item-row", "Open at login", "login-item-switch", login, UiMsg.SetLoginItem(!login))
+                hairline(mut v, "success-rule", t)
+                preference_row(mut v, t, "menu-bar-row", "Show in menu bar", "menu-bar-switch", true, UiMsg.ToggleMenuBar)
+            })
+        })
+    })
+    page_finish_primary(mut v, t, move page, Step.Success.dot(), "Open Sidetab", UiMsg.OnboardingFinish)
+}
+
+pub fn onboarding_view(mut v: ui.View<UiMsg>, s: State, step: Step, t: Theme, now_ns: u64, image_id: ui.ImageId) {
+    let root_st = v.style(ui.Style { pad: insets(40.0, 0.0, 40.0, 40.0) })
+    v.col("onboarding", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 0.0, style: root_st }, |mut v| {
+        match step {
+            Step.Welcome => welcome_page(mut v, s, t),
+            Step.Permissions => permissions_page(mut v, s, t),
+            Step.Driver => driver_page(mut v, s, t),
+            Step.GetApp => get_app_page(mut v, t, image_id),
+            Step.Connect => connect_page(mut v, s, t, now_ns, image_id),
+            Step.Success => success_page(mut v, s, t),
+        }
+    })
 }

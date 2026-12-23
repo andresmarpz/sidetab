@@ -230,3 +230,48 @@ test "the computer name renames in place on settings" {
     test_step(mut w, app)
     assert has_node(w, row)
 }
+
+test "settings pairs over wifi with the qr sheet" {
+    let s = settings_state()
+    let w = settings_window()
+    let app = test_app(move s)
+    test_step(mut w, app)
+    let pair = page_content().child("connection-section").child("connection-card").child("pair-qr-row").child("pair-qr-button")
+    test_click(mut w, mut app, pair)
+    assert app.state.pair_qr is PairQrState.Loading
+    test_step(mut w, app)
+    assert has_node(w, ui.key("root").child("qr-pair-scrim").child("qr-pair-layer").child("qr-pair-dialog"))
+}
+
+test "the general section shows the login row only where the login item is known" {
+    let w = settings_window()
+    let card = page_content().child("general-section").child("general-card")
+    let app = test_app(move settings_state())
+    let hidden_cases: [Option<LoginItemStatus>; 3] = [Option.None, Option.Some(LoginItemStatus.NotFound), Option.Some(LoginItemStatus.Unsupported)]
+    for hidden in hidden_cases {
+        app.state.login_item = hidden
+        test_step(mut w, app)
+        assert has_node(w, page_content().child("general-section"))
+        assert !has_node(w, card.child("login-item-row"))
+    }
+    for shown in [LoginItemStatus.Enabled, LoginItemStatus.Disabled, LoginItemStatus.RequiresApproval] {
+        app.state.login_item = Option.Some(shown)
+        test_step(mut w, app)
+        assert has_node(w, card.child("login-item-row"))
+        assert has_node(w, card.child("login-item-row").child("login-item-switch"))
+    }
+}
+
+test "the login item approval link appears only while approval is pending" {
+    let w = settings_window()
+    let card = page_content().child("general-section").child("general-card")
+    let app = test_app(move settings_state())
+    app.state.login_item = Option.Some(LoginItemStatus.RequiresApproval)
+    test_step(mut w, app)
+    assert has_node(w, card.child("login-item-row").child("copy").child("login-item-approval-link"))
+    for settled in [LoginItemStatus.Enabled, LoginItemStatus.Disabled] {
+        app.state.login_item = Option.Some(settled)
+        test_step(mut w, app)
+        assert !has_node(w, card.child("login-item-row").child("copy").child("login-item-approval-link"))
+    }
+}

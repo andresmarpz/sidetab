@@ -14,6 +14,7 @@ pub const FACE_UI: u8 = ui.FACE_USER
 pub const FACE_UI_MEDIUM: u8 = ui.FACE_USER + 1u8
 pub const FACE_UI_SEMIBOLD: u8 = ui.FACE_USER + 2u8
 pub const FACE_UI_MEDIUM_TNUM: u8 = ui.FACE_USER + 3u8
+pub const FACE_UI_SEMIBOLD_TNUM: u8 = ui.FACE_USER + 4u8
 
 pub fn rgb(hex: u32) -> ui.Color {
     ui.Color.from_rgb(hex, 1.0)
@@ -429,7 +430,7 @@ pub fn heading<Msg>(mut v: ui.View<Msg>, key: str, title: str, t: Theme, w: ui.S
 }
 
 @derive(Copy, Eq)
-pub enum ButtonKind { Neutral, Danger, Contrast, Ghost }
+pub enum ButtonKind { Neutral, Danger, Contrast, Ghost, GhostMuted }
 
 @derive(Copy, Eq)
 pub enum ButtonSize { Small, Regular, Large, ExtraLarge }
@@ -461,12 +462,14 @@ pub fn button_fill(t: Theme, kind: ButtonKind) -> (ui.Color, ui.Color, ui.Color)
             (base, wash(base, t.c.contrast_hover), wash(base, t.c.contrast_pressed))
         }
         ButtonKind.Ghost => (ui.Color.clear(), t.c.hover, t.c.pressed),
+        ButtonKind.GhostMuted => (ui.Color.clear(), t.c.hover, t.c.pressed),
     }
 }
 
 pub fn button_ink(t: Theme, kind: ButtonKind) -> ui.Color {
     match kind {
         ButtonKind.Neutral | ButtonKind.Ghost => t.c.text_base,
+        ButtonKind.GhostMuted => t.c.text_muted,
         ButtonKind.Danger => t.c.danger.fg,
         ButtonKind.Contrast => t.c.text_contrast,
     }
@@ -734,5 +737,9 @@ pub fn install_fonts(mut sh: ui.Window) -> bool needs { ui.WindowHost } {
     if ok3 {
         let _ = sh.font_features(FACE_UI_MEDIUM_TNUM, "tnum=1")
     }
-    ok0 && ok1 && ok2
+    let ok4 = sh.font(FACE_UI_SEMIBOLD_TNUM, "app/fonts/Inter-SemiBold.ttf", 0u8)
+    if ok4 {
+        let _ = sh.font_features(FACE_UI_SEMIBOLD_TNUM, "tnum=1")
+    }
+    ok0 && ok1 && ok2 && ok4
 }

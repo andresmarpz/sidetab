@@ -1,16 +1,247 @@
 /// The pairing request dialog and the QR pairing sheet.
 namespace panel
 
-pub fn pairing_dialog(mut v: ui.View<UiMsg>, s: State, t: Theme, now_ns: u64) {
-    let _ = v
-    let _ = s
-    let _ = t
-    let _ = now_ns
+fn center_text<Msg>(mut v: ui.View<Msg>, key: str, text: str, ts: TypeStyle, color: ui.Color) {
+    let st = v.style(ts.style_c(color))
+    v.text_box(key, text, .Hug, .Fixed { pt: ts.line }, st)
 }
 
-pub fn qr_sheet(mut v: ui.View<UiMsg>, s: State, t: Theme, now_ns: u64) {
-    let _ = v
-    let _ = s
-    let _ = t
-    let _ = now_ns
+fn wrapped_center<Msg>(mut v: ui.View<Msg>, key: str, text: str, ts: TypeStyle, color: ui.Color, max_w: f32) {
+    let lines = wrap_lines(mut v, text, ts, max_w)
+    let n = lines.len()
+    let widest: f32 = 0.0
+    for line in lines {
+        let lw = v.measure_text(line, ts.font(.Left))
+        if lw > widest { widest = lw }
+    }
+    let h = n.to_f32() * ts.line
+    v.col("${key}-wrap", ui.Box { w: .Fixed { pt: widest }, h: .Fixed { pt: h }, gap: 0.0 }, |mut v| {
+        let font = ts.font(.Left)
+        for i in 0..n {
+            let _ = v.paint_text(lines[i], ui.PaintText {
+                at: ui.Rect.new(0.0, i.to_f32() * ts.line, widest, ts.line)
+                color
+                font
+            })
+        }
+        let clear = color.with_alpha(0.0)
+        let st = v.style(ts.style(clear))
+        v.text_box(key, text, .Fixed { pt: widest }, .Fixed { pt: h }, st)
+    })
+}
+
+fn tracked_code<Msg>(mut v: ui.View<Msg>, key: str, text: str, t: Theme) {
+    let font = ui.Font.aligned(30.0, FACE_UI_SEMIBOLD_TNUM, .Left)
+    let track: f32 = 4.0
+    let total: f32 = 0.0
+    for i in 0..text.len {
+        let ch = text[i..i + 1u64].clone()
+        total += v.measure_text(ch, font)
+    }
+    // Rune's tracking includes the advance after the last glyph in the text box width.
+    if text.len > 0u64 { total += track * text.len.to_f32() }
+    v.col("pairing-code-box", ui.Box { w: .Fixed { pt: total }, h: .Fixed { pt: 36.0 }, gap: 0.0 }, |mut v| {
+        let x: f32 = 0.0
+        for i in 0..text.len {
+            let ch = text[i..i + 1u64].clone()
+            let cw = v.measure_text(ch, font)
+            let _ = v.paint_text(ch, ui.PaintText {
+                at: ui.Rect.new(x, 0.0, cw, 36.0)
+                color: t.c.text_base
+                font
+            })
+            x += cw
+            if i + 1u64 < text.len { x += track }
+        }
+        let clear = t.c.text_base.with_alpha(0.0)
+        let st = v.style(ui.Style { font, color: .Some(clear) })
+        v.text_box(key, text, .Fixed { pt: total }, .Fixed { pt: 36.0 }, st)
+    })
+}
+
+fn dialog_panel_style<Msg>(mut v: ui.View<Msg>, t: Theme) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(t.c.layer_01)
+        radius: 6.0
+        border_w: 0.5
+        border: .Some(t.c.border_base)
+        shadow_blur: 16.0
+        shadow_dy: 8.0
+        shadow_alpha: if t.dark { 0.42 } else { 0.16 }
+    })
+}
+
+fn dialog_scrim_style<Msg>(mut v: ui.View<Msg>, t: Theme) -> ui.StyleId {
+    // Style backgrounds blend in linear light; these alphas match the old sRGB scrim.
+    let a: f32 = if t.dark { 0.35 } else { 0.552 }
+    v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.from_rgb(0x000000, a))
+    })
+}
+
+pub fn pairing_dialog(mut v: ui.View<UiMsg>, s: State, t: Theme, now_ns: u64, _qr_image: ui.ImageId) {
+    let request = match s.pair_request {
+        Option.Some(req) => req,
+        Option.None => return,
+    }
+    let usb = request.kind is PairKind.Usb
+    let title = "Pair with ${request.name}?"
+    let detail = if usb {
+        match request.adb_model {
+            Option.Some(model) => "Connected over USB · ${model}",
+            Option.None => "Connected over USB. No tablet is attached through adb — only pair if you just plugged one in.".clone(),
+        }
+    } else {
+        "${request.name} on your Wi-Fi. Check the code matches the tablet."
+    }
+    let scrim_st = dialog_scrim_style(mut v, t)
+    v.stack("pairing-scrim", ui.Box { w: .Fill, h: .Fill, style: scrim_st }, |mut v| {
+        v.key(.Escape, ui.Mods {}, UiMsg.PairReject)
+        let layer_st = v.style(ui.Style { pad: ui.Insets.all(16.0) })
+        v.col("pairing-layer", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: layer_st }, |mut v| {
+            let panel_st = dialog_panel_style(mut v, t)
+            v.col("pairing-dialog", ui.Box { w: .Fixed { pt: 400.0 }, h: .Hug, gap: 0.0, style: panel_st }, |mut v| {
+                v.describe_dialog()
+                v.col("body", ui.Box { w: .Fill, h: .Hug, min_h: 0.0, gap: 0.0 }, |mut v| {
+                    v.col("pairing-card", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(20.0), gap: 16.0 }, |mut v| {
+                        v.row("pairing-head", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start }, |mut v| {
+                            let copy_w: f32 = 360.0 - 12.0 - 24.0
+                            v.col("copy", ui.Box { w: .Fill, h: .Hug, min_w: 0.0, gap: 4.0 }, |mut v| {
+                                let title_ts = TypeStyle { size: 16.0, face: FACE_UI_MEDIUM, line: 22.0 }
+                                text_block(mut v, "pairing-title", title, title_ts, t.c.text_base, copy_w, .Left)
+                                text_block(mut v, "pairing-detail", detail, t.ty.ui, t.c.text_muted, copy_w, .Left)
+                            })
+                            icon_button(mut v, "pairing-close", "Don't pair", "xmark", 24.0, 6.0, 16.0, IconButtonKind.Ghost, t, UiMsg.PairReject)
+                        })
+                        if !usb {
+                            let well_st = v.style(ui.Style {
+                                bg: .Some(t.c.bg_base)
+                                radius: 10.0
+                                border_w: 1.0
+                                border: .Some(t.c.border_muted)
+                            })
+                            v.col("pairing-code-well", ui.Box {
+                                w: .Fill
+                                h: .Hug
+                                pad: insets(0.0, 20.0, 0.0, 20.0)
+                                align: .Center
+                                justify: .Center
+                                style: well_st
+                            }, |mut v| {
+                                tracked_code(mut v, "pairing-code", request.code, t)
+                            })
+                        }
+                        let secs = if request.expires_at > now_ns { (request.expires_at - now_ns) / 1_000_000_000u64 } else { 0u64 }
+                        let mins = secs / 60u64
+                        let rem = secs % 60u64
+                        let sec_text = if rem < 10u64 { "0${rem}" } else { "${rem}" }
+                        v.row("pairing-expiry-row", ui.Box { w: .Fill, h: .Hug, justify: .Center }, |mut v| {
+                            center_text(mut v, "pairing-expiry", "Expires in ${mins}:${sec_text}", t.ty.small, t.c.text_muted)
+                        })
+                        v.row("pairing-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+                            let reject = if usb { "Not now" } else { "Don't pair" }
+                            button(mut v, "pair-reject", reject, ButtonKind.Ghost, ButtonSize.Large, t, UiMsg.PairReject)
+                            button(mut v, "pair-accept", "Pair", ButtonKind.Neutral, ButtonSize.Large, t, UiMsg.PairAccept)
+                        })
+                    })
+                })
+            })
+        })
+    })
+}
+
+fn qr_code_box(mut v: ui.View<UiMsg>, image_id: ui.ImageId) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(rgb(0xffffff))
+        radius: 10.0
+        clip_children: true
+    })
+    v.stack("pair-qr-code", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 200.0 }, style: box_st }, |mut v| {
+        v.describe(0u8, "Pairing QR code")
+        if image_id.is_none() {
+            v.spacer("qr-none", .Fill, .Fill)
+        } else {
+            v.image("qr", ui.Size { w: 200.0, h: 200.0 }, image_id)
+        }
+    })
+}
+
+fn qr_pair_body(mut v: ui.View<UiMsg>, s: State, t: Theme, now_ns: u64, image_id: ui.ImageId) {
+    v.col("pair-qr-card", ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: insets(16.0, 0.0, 16.0, 16.0)
+        gap: 12.0
+        align: .Center
+    }, |mut v| {
+        let expired: bool = false
+        match s.pair_qr {
+            PairQrState.Ready(qr) => {
+                qr_code_box(mut v, image_id)
+                let secs = if qr.expires_at > now_ns { (qr.expires_at - now_ns) / 1_000_000_000u64 } else { 0u64 }
+                center_text(mut v, "pair-qr-countdown", "Expires in ${secs}s", t.ty.small, t.c.text_muted)
+            },
+            PairQrState.Loading | PairQrState.Idle => {
+                let slot_st = v.style(ui.Style {
+                    bg: .Some(t.c.bg_base)
+                    radius: 10.0
+                    border_w: 1.0
+                    border: .Some(t.c.border_base)
+                })
+                v.col("qr-pair-slot", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 200.0 }, align: .Center, justify: .Center, style: slot_st }, |mut v| {
+                    center_text(mut v, "label", "Making a code…", t.ty.small_medium, t.c.text_faint)
+                })
+            },
+            PairQrState.Expired { .. } => {
+                expired = true
+                wrapped_center(mut v, "pair-qr-status", "This code expired.", t.ty.small, t.c.text_base, 348.0)
+            },
+            PairQrState.Error(message) => {
+                wrapped_center(mut v, "pair-qr-status", message, t.ty.small, t.c.danger.fg, 348.0)
+            },
+        }
+        let is_error = s.pair_qr is PairQrState.Error(_)
+        if !expired && !is_error {
+            center_text(mut v, "hint", "Make sure your tablet is on the same Wi-Fi network.", t.ty.small, t.c.text_muted)
+        }
+        v.row("pair-qr-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
+            if expired {
+                button(mut v, "pair-qr-new-code", "New code", ButtonKind.Contrast, ButtonSize.Large, t, UiMsg.ShowQr)
+            } else {
+                button(mut v, "pair-qr-close", "Close", ButtonKind.Neutral, ButtonSize.Large, t, UiMsg.CloseQr)
+            }
+        })
+    })
+}
+
+pub fn qr_sheet(mut v: ui.View<UiMsg>, s: State, t: Theme, now_ns: u64, image_id: ui.ImageId) {
+    if s.pair_qr is PairQrState.Idle || s.pair_request is Option.Some(_) { return }
+    let scrim_st = dialog_scrim_style(mut v, t)
+    v.stack("qr-pair-scrim", ui.Box { w: .Fill, h: .Fill, style: scrim_st }, |mut v| {
+        v.key(.Escape, ui.Mods {}, UiMsg.CloseQr)
+        let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(UiMsg.CloseQr)
+        v.decorative()
+        let layer_st = v.style(ui.Style { pad: ui.Insets.all(16.0) })
+        v.col("qr-pair-layer", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: layer_st }, |mut v| {
+            let panel_st = dialog_panel_style(mut v, t)
+            v.col("qr-pair-dialog", ui.Box { w: .Fixed { pt: 380.0 }, h: .Hug, gap: 0.0, style: panel_st }, |mut v| {
+                v.describe_dialog()
+                v.row("header", ui.Box { w: .Fill, h: .Hug, pad: insets(16.0, 14.0, 14.0, 16.0), gap: 0.0, align: .Start }, |mut v| {
+                    let title_ts = TypeStyle { size: 15.0, face: FACE_UI_MEDIUM, line: 20.0 }
+                    v.col("title", ui.Box { w: .Fixed { pt: 330.0 }, h: .Hug, gap: 4.0, pad: insets(0.0, 2.0, 0.0, 0.0) }, |mut v| {
+                        text_block(mut v, "title", "Pair a tablet", title_ts, t.c.text_base, 330.0, .Left)
+                        txt_wrap(mut v, "description", "Open Sidetab on the tablet, tap Scan QR code and point it at this code.", t.ty.ui, t.c.text_muted, 330.0, .Left)
+                    })
+                    icon_button(mut v, "close", "Close", "xmark", 20.0, 5.0, 16.0, IconButtonKind.Ghost, t, UiMsg.CloseQr)
+                })
+                v.col("body", ui.Box { w: .Fill, h: .Hug, min_h: 0.0, gap: 0.0 }, |mut v| {
+                    qr_pair_body(mut v, s, t, now_ns, image_id)
+                })
+            })
+        })
+    })
 }

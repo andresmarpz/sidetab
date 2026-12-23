@@ -49,4 +49,8 @@ jobs:
           for n in $names; do
             python gate/tools/engine_compare.py --old engines/313f6807.exe --new "engines/$n.exe" --rounds 8 --seconds 2 --scenarios hybrid --out "out/$n.json" > "out/$n.log" 2>&1 || tail -20 "out/$n.log"
           done
-          python .github/tmp/bisect.py $names
+          python .github/tmp/table.py $names
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: out, path: out}
+# run 2

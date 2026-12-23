@@ -1,0 +1,204 @@
+/// Tablet touch input handled by the engine loop. Pure transition functions turn POINTER,
+/// SCROLL and RIGHT_CLICK payloads into OS injection actions; the loop applies them at once.
+namespace engine;
+
+pub fn InputTarget.none() -> InputTarget {
+    InputTarget {
+        display_id: 0u32
+        x: 0i32
+        y: 0i32
+        width: 0u32
+        height: 0u32
+        video_height: 0u32
+    }
+}
+
+pub fn InputTarget.is_active(t: InputTarget) -> bool {
+    t.display_id != 0u32 && t.width > 0u32 && t.height > 0u32
+}
+
+pub fn InputTarget.bounds(t: InputTarget) -> sidetab.input_math.DisplayBounds {
+    sidetab.input_math.DisplayBounds.new(
+        t.x.to_f64(),
+        t.y.to_f64(),
+        t.width.to_f64(),
+        t.height.to_f64(),
+    )
+}
+
+@derive(Copy, Eq)
+pub enum InputAction {
+    Mouse { action: u32, x: f64, y: f64 }
+    ReleasePointer { at: Option<(f64, f64)> }
+    Scroll { dx: i32, dy: i32, at_point: bool, x: f64, y: f64 }
+    /// Sample the cursor now; the session owns the cursor tracker.
+    CursorNudge
+}
+
+/// Input state from Session.swift's inputQueue: the active display target, whether the left
+/// button is held, the last injected point, and the Windows wheel remainder.
+pub struct InputState {
+    pub target: InputTarget
+    pub pointer_down: bool
+    pub last_point: Option<(f64, f64)>
+    scroll: sidetab.input_math.ScrollAccumulator
+}
+
+pub fn InputState.new() -> InputState {
+    InputState {
+        target: InputTarget.none()
+        pointer_down: false
+        last_point: .None
+        scroll: sidetab.input_math.ScrollAccumulator.new()
+    }
+}
+
+/// The session reports its display becoming ready or going away. Losing or replacing the
+/// display releases a held button first.
+pub fn InputState.set_target(mut s: InputState, target: InputTarget, mut out: Vec<InputAction>) {
+    if s.pointer_down && (!target.is_active() || target.display_id != s.target.display_id) {
+        out.push(InputAction.ReleasePointer { at: s.last_point })
+        s.pointer_down = false
+    }
+    if target.display_id != s.target.display_id
+        || target.width != s.target.width
+        || target.height != s.target.height
+        || target.video_height != s.target.video_height
+    {
+        s.scroll.reset()
+    }
+    s.target = target
+}
+
+/// Inject a tablet message. Returns false when the kind is not an input message.
+pub fn InputState.handle(
+    mut s: InputState,
+    kind: u8,
+    payload: [u8],
+    trusted: bool,
+    cursor: Option<(f64, f64)>,
+    mut out: Vec<InputAction>,
+) -> bool {
+    if kind == sidetab.wire.POINTER {
+        let pointer = match sidetab.wire.parse_pointer(payload) {
+            .Some(value) => value,
+            .None => return true,
+        };
+        if !s.target.is_active() { return true }
+        if trusted {
+            if sidetab.input_math.global_point(s.target.bounds(), pointer.x, pointer.y) is .None {
+                if pointer.phase == 2u8 && s.pointer_down {
+                    out.push(InputAction.ReleasePointer { at: s.last_point })
+                    s.pointer_down = false
+                }
+            } else {
+                let update = sidetab.input_math.pointer_update(
+                    s.target.bounds(),
+                    pointer.phase,
+                    pointer.x,
+                    pointer.y,
+                    s.pointer_down,
+                    s.last_point,
+                )
+                s.pointer_down = update.is_down
+                s.last_point = update.last_point
+                match update.event {
+                    .Some(.LeftMouseDown) => push_mouse(mut out, MOUSE_LEFT_DOWN, update),
+                    .Some(.LeftMouseDragged) => push_mouse(mut out, MOUSE_DRAG, update),
+                    .Some(.MouseMoved) => push_mouse(mut out, MOUSE_MOVE, update),
+                    .Some(.LeftMouseUp) => push_mouse(mut out, MOUSE_LEFT_UP, update),
+                    .None => {}
+                }
+            }
+        }
+        out.push(InputAction.CursorNudge)
+        return true
+    }
+    if kind == sidetab.wire.SCROLL {
+        let scroll = match sidetab.wire.parse_scroll(payload) {
+            .Some(value) => value,
+            .None => return true,
+        };
+        if !s.target.is_active() { return true }
+        if trusted {
+            if std.os.windows() {
+                let (hx, vy) = s.scroll.accumulate(
+                    scroll.dx,
+                    scroll.dy,
+                    s.target.height,
+                    s.target.video_height,
+                )
+                if hx != 0i32 || vy != 0i32 {
+                    let (at_point, x, y) = scroll_location(s.target, cursor)
+                    out.push(InputAction.Scroll { dx: hx, dy: vy, at_point, x, y })
+                }
+            } else {
+                match sidetab.input_math.scroll_pixels(s.target.bounds(), s.target.video_height, scroll.dx, scroll.dy) {
+                    .Some(pixels) => {
+                        let (at_point, x, y) = scroll_location(s.target, cursor)
+                        out.push(InputAction.Scroll {
+                            dx: pixels.horizontal
+                            dy: pixels.vertical
+                            at_point
+                            x
+                            y
+                        })
+                    },
+                    .None => {}
+                }
+            }
+        }
+        return true
+    }
+    if kind == sidetab.wire.RIGHT_CLICK {
+        let click = match sidetab.wire.parse_right_click(payload) {
+            .Some(value) => value,
+            .None => return true,
+        };
+        if !s.target.is_active() { return true }
+        if trusted {
+            match sidetab.input_math.global_point(s.target.bounds(), click.x, click.y) {
+                .Some((x, y)) => {
+                    out.push(InputAction.Mouse { action: MOUSE_RIGHT_DOWN, x, y })
+                    out.push(InputAction.Mouse { action: MOUSE_RIGHT_UP, x, y })
+                },
+                .None => {}
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// Release a held button when the session or client stops, and forget the target.
+pub fn InputState.stop(mut s: InputState, mut out: Vec<InputAction>) {
+    if s.pointer_down {
+        out.push(InputAction.ReleasePointer { at: s.last_point })
+        s.pointer_down = false
+    }
+    s.target = InputTarget.none()
+    s.scroll.reset()
+}
+
+priv fn push_mouse(mut out: Vec<InputAction>, action: u32, update: sidetab.input_math.PointerUpdate) {
+    let point = match update.last_point {
+        .Some(value) => value,
+        .None => return,
+    };
+    out.push(InputAction.Mouse { action, x: point.0, y: point.1 })
+}
+
+priv fn scroll_location(target: InputTarget, cursor: Option<(f64, f64)>) -> (bool, f64, f64) {
+    let mid_x = target.x.to_f64() + target.width.to_f64() / 2.0
+    let mid_y = target.y.to_f64() + target.height.to_f64() / 2.0
+    match cursor {
+        .Some((x, y)) => {
+            let inside = x >= target.x.to_f64()
+                && x < target.x.to_f64() + target.width.to_f64()
+                && y >= target.y.to_f64()
+                && y < target.y.to_f64() + target.height.to_f64()
+            if inside { (false, 0.0, 0.0) } else { (true, mid_x, mid_y) }
+        },
+        .None => (true, mid_x, mid_y),
+    }
+}

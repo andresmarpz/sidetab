@@ -307,7 +307,6 @@ class CanvasCompositor private constructor(
      */
     override fun submit(frames: IntArray, renderNs: Long, ptsUs: Long, onShown: (Long) -> Unit) {
         if (!nativePresent) return
-        VideoInFlight.started(renderNs)
         val tiles = BooleanArray(tileCount) { frames.getOrElse(it) { 0 } > 0 }
         handler.post {
             if (released) return@post
@@ -317,7 +316,6 @@ class CanvasCompositor private constructor(
 
     /** A buffer of the scaled stream was released with timestamp [renderNs]. */
     fun submitScaled(renderNs: Long, ptsUs: Long, width: Int, height: Int, onShown: (Long) -> Unit) {
-        VideoInFlight.started(renderNs)
         handler.post {
             if (released) return@post
             enqueue(Submission(null, renderNs, SystemClock.uptimeMillis() + FRAME_WAIT_MS, ptsUs, width, height, onShown))
@@ -576,7 +574,7 @@ class CanvasCompositor private constructor(
         if (deferDraw(folded)) return false
         val now = SystemClock.uptimeMillis()
         val drawStartNs = System.nanoTime()
-        if (folded == null) VideoInFlight.started(drawStartNs)
+        VideoInFlight.started(drawStartNs)
         if (folded != null && lastLatchNs in 1..drawStartNs) {
             StageStats.add(StageStats.WAIT, (drawStartNs - lastLatchNs) / 1000L)
         }
@@ -628,11 +626,10 @@ class CanvasCompositor private constructor(
         val swapReturnUs = System.nanoTime() / 1000L
         // Tell the pointer when this picture stops depending on the GPU. A front buffer never
         // waits for SurfaceFlinger to latch it, so it is done at once.
-        val drawnNs = folded?.maxOfOrNull { it.renderNs } ?: drawStartNs
         if (frontWanted) {
-            VideoInFlight.finished(drawnNs)
+            VideoInFlight.finished(drawStartNs)
         } else {
-            submitFence(swapStartNs, front = false) { VideoInFlight.finished(drawnNs) }
+            submitFence(swapStartNs, front = false) { VideoInFlight.finished(drawStartNs) }
         }
         if (folded != null) {
             StageStats.add(StageStats.DRAW, (swapStartNs - drawStartNs) / 1000L)

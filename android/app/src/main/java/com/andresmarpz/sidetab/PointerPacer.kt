@@ -10,7 +10,9 @@ import java.util.concurrent.locks.LockSupport
 
 /**
  * Applies the pointer at most once per panel refresh, [leadNs] before the frame deadline (about
- * when SurfaceFlinger wakes), and skips a refresh whose video picture is still on the GPU.
+ * when SurfaceFlinger wakes), and skips a refresh whose video picture is still on the GPU. Never
+ * two in a row: only the first wake after a picture is queued can latch it early, and a slow GPU
+ * would otherwise starve the pointer.
  *
  * Choreographer gives only the phase: Android may run its callbacks at half the panel rate, so
  * the slots step by the panel's own period.
@@ -31,7 +33,7 @@ class PointerPacer(
     private var deadlineNs = 0L
     private var lastSlotNs = 0L
     private var idleSlots = 0
-    private var heldSlots = 0
+    private var held = false
     private var phaseRequested = false
 
     private val onVsync: Choreographer.VsyncCallback = Choreographer.VsyncCallback { data ->
@@ -62,13 +64,12 @@ class PointerPacer(
                 LockSupport.parkNanos(left)
             }
             if (dirty) {
-                // Never hold for long: a picture that is not reported done must not freeze the pointer.
-                if (VideoInFlight.awaitClear(slot + leadNs) || heldSlots >= MAX_HELD_SLOTS) {
-                    heldSlots = 0
+                if (held || VideoInFlight.awaitClear(slot + leadNs)) {
+                    held = false
                     dirty = false
                     apply()
                 } else {
-                    heldSlots++
+                    held = true
                     Trace.beginSection("pointer-held")
                     Trace.endSection()
                 }
@@ -107,6 +108,5 @@ class PointerPacer(
 
     private companion object {
         const val IDLE_SLOTS = 24
-        const val MAX_HELD_SLOTS = 2
     }
 }

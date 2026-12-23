@@ -16,10 +16,10 @@ object VideoInFlight {
     private var startedNs = 0L
     private var finishedNs = 0L
 
-    /** A picture stamped [ns] (System.nanoTime) will be drawn. */
+    /** A draw started at [ns] (System.nanoTime). */
     fun started(ns: Long) = lock.withLock { if (ns > startedNs) startedNs = ns }
 
-    /** The GPU finished every picture stamped up to [ns]. */
+    /** The GPU finished every draw started up to [ns]. */
     fun finished(ns: Long) = lock.withLock {
         if (ns > finishedNs) finishedNs = ns
         changed.signalAll()

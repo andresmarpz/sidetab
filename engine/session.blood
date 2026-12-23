@@ -1064,6 +1064,9 @@ fn session_loop(mut s: Session, mail: Mailbox<SessionMail>) needs { Os, std.task
         if !s.stopped && s.capture.latest_frame is .Some(_) {
             drain_latest_frame(mut s)
         }
+        if !s.stopped {
+            flush_ready_sets(mut s)
+        }
     }
 }
 

@@ -776,7 +776,6 @@ priv fn send_region_refresh_inner(
     planner.commit(all, region_empty_mask(s))
     s.regions.needs_refresh = false
     s.regions.last_shift = .None
-    flush_ready_sets(mut s)
 }
 
 pub fn send_region_refresh(
@@ -1060,8 +1059,7 @@ priv fn process_region_frame_inner(
                 "capture",
             )
         }
-        flush_ready_sets(mut s)
-        let copied = !scratch.copies.is_empty()
+            let copied = !scratch.copies.is_empty()
         finish_region_frame(
             mut s, frame_us, frame.cap_us, copied, if copied { "copy" } else { "quiet" }
         )
@@ -1277,7 +1275,6 @@ priv fn process_region_frame_inner(
         region_empty_mask(s)
     }
     planner.commit(decision.lossless, video_owned)
-    flush_ready_sets(mut s)
     let copied = match detect_info {
         .Some(d) => d.copies > 0i64,
         .None => false,
@@ -1697,7 +1694,6 @@ priv fn region_settle_tick_inner(
     s.link.settle_blocks_since_line += picked.len().to_i64()
     update_region_estimate(mut s, comp_bytes, picked.len().to_i64())
     planner.commit(picked_mask, region_empty_mask(s))
-    flush_ready_sets(mut s)
 }
 
 pub fn region_settle_tick(mut s: Session) needs { Os , std.tasks.Tasks} {

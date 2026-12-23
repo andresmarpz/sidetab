@@ -1,0 +1,780 @@
+/// Spawns `sidetab-engine --control-stdio`, parses its events and sends it commands.
+namespace panel
+
+pub const LOG_LINES: u64 = 200u64
+/// Time the engine gets to exit after `quit` before it is killed.
+pub const QUIT_GRACE_NS: u64 = 2_000_000_000u64
+const CHILD_POLL_NS: u64 = 5_000_000u64
+const WAIT_SLICE_NS: u64 = 50_000_000u64
+/// Distinct from the runner's FD wake kind.
+pub const WAKE_EVENT_KIND: u32 = 0x4003u32
+
+/// The UI's cross-thread wake service. The live layer posts a custom event to the window.
+pub shareable service WakerHost {
+    fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64;
+}
+
+pub shareable extern service WakerSys {
+    fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event";
+}
+
+pub layer WakerHost.Live: WakerHost needs { WakerSys } {
+    fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 {
+        WakerSys.post_event(host, kind, mods, a, b)
+    }
+}
+
+pub layer WakerHost.Null: WakerHost {
+    fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 {
+        let _ = host
+        let _ = kind
+        let _ = mods
+        let _ = a
+        let _ = b
+        0u64
+    }
+}
+
+/// Wakes the panel window; does nothing when the state is headless.
+pub fn Waker.wake(w: Waker) -> bool needs { WakerHost } {
+    let host: u64 = w.host()
+    host != 0u64 && WakerHost.post_event(host, WAKE_EVENT_KIND.to_u64(), 0u64, 0i64, 0i64) == 1u64
+}
+
+/// Posts one UI wake event per coalesced message token until shutdown.
+pub fn wake_loop(
+    wake: std.sync.Channel<()>,
+    waker: Waker,
+    quitting: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { WakerHost } {
+    loop {
+        if load_bool(quitting) {
+            break
+        }
+        match wake.recv_timeout(100_000_000u64) {
+            std.Result.Ok(_) => {
+                let _ = waker.wake()
+            },
+            std.Result.Err(err) => match err {
+                std.sync.RecvTimeoutError.Closed => break,
+                _ => (),
+            },
+        }
+    }
+}
+
+/// At most `limit` starts inside `window_ns`; past that the supervisor waits the window out.
+@derive(Copy, Eq)
+pub struct Limits {
+    pub limit: u64
+    pub window_ns: u64
+    pub delay_ns: u64
+}
+
+pub const DEFAULT_LIMITS: Limits = Limits {
+    limit: 5u64
+    window_ns: 60_000_000_000u64
+    delay_ns: 1_000_000_000u64
+}
+
+/// Start times inside the restart window. Pure rules with time passed in so tests need no sleeps.
+pub struct Restarts {
+    priv starts: Vec<u64>,
+}
+
+pub fn Restarts.new() -> Restarts {
+    Restarts { starts: Vec.new<u64>() }
+}
+
+/// Records one start. `None` means it may start again after the delay; `Some(remaining)` means
+/// the window is full and supervision must wait that long before another attempt.
+pub fn Restarts.rate_limit(mut r: Restarts, now_ns: u64, limits: Limits) -> Option<u64> {
+    let kept: Vec<u64> = Vec.with_capacity(r.starts.len() + 1u64)
+    for at in r.starts {
+        if now_ns >= at && now_ns - at < limits.window_ns {
+            kept.push(at)
+        }
+    }
+    r.starts = kept
+    if r.starts.len() < limits.limit {
+        r.starts.push(now_ns)
+        return Option.None
+    }
+    let oldest: u64 = r.starts[0u64]
+    let elapsed: u64 = if now_ns >= oldest { now_ns - oldest } else { 0u64 }
+    Option.Some(if limits.window_ns > elapsed { limits.window_ns - elapsed } else { 0u64 })
+}
+
+/// One start attempt's restart window, cleared when supervision cools down.
+pub fn Restarts.clear(mut r: Restarts) {
+    r.starts.clear()
+}
+
+/// The engine handle the UI holds: every method only queues a protocol command.
+pub struct Engine {
+    priv commands: std.sync.Sink<sidetab.control.Command>,
+    priv quitting: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+pub struct EngineWorker {
+    priv commands: std.sync.Channel<sidetab.control.Command>,
+    priv epoch: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv pid: std.sync.Shared<std.sync.Atomic<u32>>,
+    priv quitting: std.sync.Shared<std.sync.Atomic<bool>>,
+    priv post: Poster,
+    priv path: Option<str>,
+    priv data_dir: Option<str>,
+    priv limits: Limits,
+}
+
+/// Creates an engine channel and handle. `path == None` resolves the engine on every retry.
+pub fn Engine.new(
+    move post: Poster,
+    move epoch: std.sync.Shared<std.sync.Atomic<u64>>,
+    move pid: std.sync.Shared<std.sync.Atomic<u32>>,
+    move quitting: std.sync.Shared<std.sync.Atomic<bool>>,
+    move path: Option<str>,
+    move data_dir: Option<str>,
+    limits: Limits,
+) -> (Engine, EngineWorker) {
+    let commands: std.sync.Channel<sidetab.control.Command> = std.sync.Channel.new<sidetab.control.Command>(0u64)
+    let sink: std.sync.Sink<sidetab.control.Command> = commands.sink()
+    let quitting_handle: std.sync.Shared<std.sync.Atomic<bool>> = quitting.share()
+    let engine: Engine = Engine { commands: sink, quitting: quitting_handle }
+    let worker: EngineWorker = EngineWorker {
+        commands
+        epoch
+        pid
+        quitting
+        post
+        path
+        data_dir
+        limits
+    }
+    (engine, worker)
+}
+
+/// Production limits and the engine's usual paths.
+pub fn Engine.start(
+    move post: Poster,
+    move epoch: std.sync.Shared<std.sync.Atomic<u64>>,
+    move pid: std.sync.Shared<std.sync.Atomic<u32>>,
+    move quitting: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> (Engine, EngineWorker) needs { std.sys.Env } {
+    let data: Option<str> = data_dir()
+    Engine.new(move post, move epoch, move pid, move quitting, Option.None, move data, DEFAULT_LIMITS)
+}
+
+/// Test entry point with fixed limits, path and data directory.
+pub fn Engine.start_with_limits(
+    move post: Poster,
+    move epoch: std.sync.Shared<std.sync.Atomic<u64>>,
+    move pid: std.sync.Shared<std.sync.Atomic<u32>>,
+    move quitting: std.sync.Shared<std.sync.Atomic<bool>>,
+    move path: Option<str>,
+    move data_dir: Option<str>,
+    limits: Limits,
+) -> (Engine, EngineWorker) {
+    Engine.new(move post, move epoch, move pid, move quitting, path, data_dir, limits)
+}
+
+pub fn Engine.send(engine: Engine, command: sidetab.control.Command) {
+    let copy: sidetab.control.Command = command.clone()
+    let sent: std.Result<(), std.sync.SendError<sidetab.control.Command>> = engine.commands.try_send(move copy)
+    match sent {
+        std.Result.Ok(_) => (),
+        std.Result.Err(_) => (),
+    }
+}
+
+pub fn Engine.configure(engine: Engine, settings: Settings) {
+    let cmd: sidetab.control.Command = sidetab.control.Command.Configure {
+        scale: Option.Some(settings.scale.to_f64())
+        fps: Option.Some(settings.fps.to_i64())
+        bitrate_mbps: Option.Some(settings.bitrate_mbps.to_f64())
+        position: Option.Some(settings.position.protocol())
+        prefer: Option.Some(settings.prefer.protocol())
+        idle_refresh: Option.Some(settings.idle_refresh)
+        lossless: Option.Some(settings.idle_refresh)
+        dynamic_resolution: Option.Some(settings.dynamic_resolution)
+        regions: Option.Some(settings.regions)
+        front_buffer: Option.Some(settings.front_buffer)
+        high_refresh: Option.Some(settings.high_refresh)
+    }
+    Engine.send(engine, cmd)
+}
+
+pub fn Engine.disconnect(engine: Engine) {
+    Engine.send(engine, sidetab.control.Command.disconnect(Option.None))
+}
+
+/// The user's or the tablet's answer to the open pairing request.
+pub fn Engine.pair(engine: Engine, id: str, accept: bool) {
+    Engine.send(engine, sidetab.control.Command.pair(id, accept))
+}
+
+/// Makes a fresh single-use QR token; the engine answers with a `pairQR` event.
+pub fn Engine.pair_qr(engine: Engine) {
+    Engine.send(engine, sidetab.control.Command.pair_qr())
+}
+
+/// Invalidates the QR token; the engine sends no event.
+pub fn Engine.cancel_pair_qr(engine: Engine) {
+    Engine.send(engine, sidetab.control.Command.cancel_pair_qr())
+}
+
+/// Removes a tablet from `trusted.json`; the engine says BYE to it if it is connected.
+pub fn Engine.forget(engine: Engine, id: str) {
+    Engine.send(engine, sidetab.control.Command.forget(id))
+}
+
+/// The computer's display name in HOST_HELLO and Bonjour.
+pub fn Engine.rename(engine: Engine, name: str) {
+    Engine.send(engine, sidetab.control.Command.rename(name))
+}
+
+/// Writes a marker line to the engine's flight recorder.
+pub fn Engine.mark(engine: Engine, text: str) {
+    Engine.send(engine, sidetab.control.Command.mark(text))
+}
+
+/// Sends `quit` and stops supervision; the worker waits briefly then kills a hung engine.
+pub fn Engine.shutdown(move engine: Engine) {
+    let Engine { commands, quitting } = move engine
+    set_bool(quitting, true)
+    let cmd: sidetab.control.Command = sidetab.control.Command.quit()
+    let sent: std.Result<(), std.sync.SendError<sidetab.control.Command>> = commands.try_send(move cmd)
+    match sent {
+        std.Result.Ok(_) => (),
+        std.Result.Err(_) => (),
+    }
+    std.sync.Sink.release<sidetab.control.Command>(move commands)
+    std.sync.Shared.release_atomic<bool>(move quitting)
+}
+
+/// Releases every handle the worker held. Call after the `EngineWorker.run` task has joined.
+pub fn EngineWorker.release(move worker: EngineWorker) {
+    let EngineWorker { commands, epoch, pid, quitting, post, .. } = move worker
+    std.sync.Channel.release<sidetab.control.Command>(move commands)
+    std.sync.Shared.release_atomic<u64>(move epoch)
+    std.sync.Shared.release_atomic<u32>(move pid)
+    std.sync.Shared.release_atomic<bool>(move quitting)
+    post.release()
+}
+
+priv fn set_bool(flag: std.sync.Shared<std.sync.Atomic<bool>>, value: bool) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(flag, |a: std.sync.Atomic<bool>| -> () {
+        std.sync.Atomic.store<bool>(a, value, std.sync.Ordering.SeqCst)
+    })
+}
+
+priv fn load_bool(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(flag, |a: std.sync.Atomic<bool>| -> bool {
+        std.sync.Atomic.load<bool>(a, std.sync.Ordering.SeqCst)
+    })
+}
+
+priv fn store_u32(cell: std.sync.Shared<std.sync.Atomic<u32>>, value: u32) {
+    std.sync.Shared.with<std.sync.Atomic<u32>, ()>(cell, |a: std.sync.Atomic<u32>| -> () {
+        std.sync.Atomic.store<u32>(a, value, std.sync.Ordering.Relaxed)
+    })
+}
+
+priv fn bump_u64(cell: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(cell, |a: std.sync.Atomic<u64>| -> u64 {
+        std.sync.Atomic.fetch_add<u64>(a, 1u64, std.sync.Ordering.Relaxed) + 1u64
+    })
+}
+
+priv fn sleep_unless_quitting(ns: u64, quitting: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < deadline {
+        if load_bool(quitting) {
+            return
+        }
+        let now: u64 = std.sys.Clock.now()
+        let left: u64 = if deadline > now { deadline - now } else { 0u64 }
+        let step: u64 = if left < WAIT_SLICE_NS { left } else { WAIT_SLICE_NS }
+        if step == 0u64 {
+            return
+        }
+        std.sys.Clock.sleep(std.time.nanos(if step > 1_000_000_000u64 { 1_000_000_000u64 } else { step }))
+    }
+}
+
+/// Posts a one-second countdown until the rate window clears.
+priv fn cool_down(
+    post: Poster,
+    reason: Option<str>,
+    remaining_in: u64,
+    quitting: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Clock } {
+    let remaining: u64 = remaining_in
+    while remaining > 0u64 {
+        if load_bool(quitting) {
+            return
+        }
+        let secs: u64 = remaining / 1_000_000_000u64
+        post.post(Msg.EngineCooling { retry_in: if secs > 0u64 { secs } else { 1u64 }, reason: reason.clone() })
+        let step: u64 = if remaining < 1_000_000_000u64 { remaining } else { 1_000_000_000u64 }
+        sleep_unless_quitting(step, quitting)
+        remaining = if remaining > step { remaining - step } else { 0u64 }
+    }
+}
+
+priv fn exit_code(exit: std.sys.Exit) -> Option<i32> {
+    match exit {
+        std.sys.Exit.Code { code } => Option.Some(code.to_i32()),
+        std.sys.Exit.Signal { .. } => Option.None,
+        std.sys.Exit.Unknown => Option.None,
+    }
+}
+
+priv struct Attempt {
+    exit_code: Option<i32>
+    last_log: Option<str>
+    quitting: bool
+}
+
+/// Runs the engine process until it exits or is stopped, feeding commands to it and reading its
+/// JSON lines and stderr tail.
+priv fn run_child(
+    move child: std.sys.IoChild,
+    commands: std.sync.Channel<sidetab.control.Command>,
+    post: Poster,
+    quitting: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Attempt needs { std.sys.Process, std.sys.Clock } {
+    let line_out: Vec<u8> = Vec.new<u8>()
+    let line_err: Vec<u8> = Vec.new<u8>()
+    let scratch_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let scratch_err: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out_dead: bool = false
+    let out_eof: bool = false
+    let err_eof: bool = false
+    let out_dead_flag: bool = out_dead
+    let out_eof_flag: bool = out_eof
+    let err_eof_flag: bool = err_eof
+    let last_log: Option<str> = Option.None
+    let exit_val: Option<i32> = Option.None
+    let quit_started: bool = false
+    let quit_deadline: u64 = 0u64
+    let exited: bool = false
+
+    loop {
+        if !quit_started && load_bool(quitting) {
+            let cmd: sidetab.control.Command = sidetab.control.Command.quit()
+            let _ = write_command(mut child, cmd)
+            std.sys.IoChild.close_stdin(mut child)
+            quit_started = true
+            quit_deadline = std.sys.Clock.now() + QUIT_GRACE_NS
+        }
+        // Drain queued commands without blocking the UI.
+        let reading_cmds: bool = true
+        while reading_cmds {
+            let next: std.Result<sidetab.control.Command, std.sync.TryRecvError> = commands.try_recv()
+            match next {
+                std.Result.Ok(cmd) => {
+                    let is_quit: bool = cmd is sidetab.control.Command.Quit
+                    if is_quit {
+                        if !quit_started {
+                            let _ = write_command(mut child, cmd)
+                            std.sys.IoChild.close_stdin(mut child)
+                            quit_started = true
+                            quit_deadline = std.sys.Clock.now() + QUIT_GRACE_NS
+                        }
+                    } else if !quit_started {
+                        let _ = write_command(mut child, cmd)
+                    }
+                },
+                std.Result.Err(err) => {
+                    reading_cmds = false
+                    if err is std.sync.TryRecvError.Closed && !quit_started {
+                        let cmd: sidetab.control.Command = sidetab.control.Command.quit()
+                        let _ = write_command(mut child, cmd)
+                        std.sys.IoChild.close_stdin(mut child)
+                        quit_started = true
+                        quit_deadline = std.sys.Clock.now() + QUIT_GRACE_NS
+                    }
+                },
+            }
+        }
+
+        // Read whatever output is ready without waiting.
+        if !out_eof_flag {
+            let out_progress: bool = true
+            while out_progress {
+                scratch_out.clear()
+                let got: std.Result<u64, std.sys.IoError> = try {
+                    std.Result.Ok(std.sys.IoChild.read_stdout_within(mut child, mut scratch_out, 0u64)?)
+                } catch {
+                    e => std.Result.Err(e),
+                }
+                match got {
+                    std.Result.Ok(n) => {
+                        if n == 0u64 {
+                            out_eof_flag = true
+                            out_progress = false
+                        } else {
+                            out_dead_flag = feed_stdout(scratch_out.view_of(), mut line_out, out_dead_flag, post)
+                        }
+                    },
+                    std.Result.Err(e) => {
+                        out_progress = false
+                        if !(e.kind is std.sys.IoKind.TimedOut) {
+                            out_eof_flag = true
+                        }
+                    },
+                }
+            }
+        }
+        if !err_eof_flag {
+            let err_progress: bool = true
+            while err_progress {
+                scratch_err.clear()
+                let got: std.Result<u64, std.sys.IoError> = try {
+                    std.Result.Ok(std.sys.IoChild.read_stderr_within(mut child, mut scratch_err, 0u64)?)
+                } catch {
+                    e => std.Result.Err(e),
+                }
+                match got {
+                    std.Result.Ok(n) => {
+                        if n == 0u64 {
+                            err_eof_flag = true
+                            err_progress = false
+                        } else {
+                            last_log = feed_stderr(scratch_err.view_of(), mut line_err, last_log)
+                        }
+                    },
+                    std.Result.Err(e) => {
+                        err_progress = false
+                        if !(e.kind is std.sys.IoKind.TimedOut) {
+                            err_eof_flag = true
+                        }
+                    },
+                }
+            }
+        }
+
+        if exited {
+            break
+        }
+        let wait_ns: u64 = if quit_started {
+            let now: u64 = std.sys.Clock.now()
+            if now >= quit_deadline {
+                std.sys.IoChild.abort(move child)
+                if !out_dead_flag { line_out.clear() }
+                return Attempt { exit_code: Option.None, last_log, quitting: true }
+            }
+            let left: u64 = quit_deadline - now
+            if left < CHILD_POLL_NS { left } else { CHILD_POLL_NS }
+        } else {
+            CHILD_POLL_NS
+        }
+        let waited: std.Result<std.Option<std.sys.Exit>, std.sys.IoError> = try {
+            std.Result.Ok(std.sys.IoChild.wait_within(mut child, wait_ns)?)
+        } catch {
+            e => std.Result.Err(e),
+        }
+        match waited {
+            std.Result.Ok(maybe_exit) => {
+                match maybe_exit {
+                    Option.Some(code) => {
+                        exit_val = exit_code(code)
+                        exited = true
+                    },
+                    Option.None => (),
+                }
+            },
+            std.Result.Err(_) => {
+                exited = true
+            },
+        }
+    }
+
+    // Drain what the exited child left in its pipes, giving the readers the same short finish
+    // window as the thread-based supervisor so the exit reason belongs to this run.
+    let drain_deadline: u64 = std.sys.Clock.now() + 200_000_000u64
+    while (!out_eof_flag || !err_eof_flag) && std.sys.Clock.now() < drain_deadline {
+        let moved: bool = false
+        if !out_eof_flag {
+            scratch_out.clear()
+            let got: std.Result<u64, std.sys.IoError> = try {
+                std.Result.Ok(std.sys.IoChild.read_stdout_within(mut child, mut scratch_out, 0u64)?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            match got {
+                std.Result.Ok(n) => {
+                    if n == 0u64 {
+                        out_eof_flag = true
+                    } else {
+                        moved = true
+                        out_dead_flag = feed_stdout(scratch_out.view_of(), mut line_out, out_dead_flag, post)
+                    }
+                },
+                std.Result.Err(_) => (),
+            }
+        }
+        if !err_eof_flag {
+            scratch_err.clear()
+            let got: std.Result<u64, std.sys.IoError> = try {
+                std.Result.Ok(std.sys.IoChild.read_stderr_within(mut child, mut scratch_err, 0u64)?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            match got {
+                std.Result.Ok(n) => {
+                    if n == 0u64 {
+                        err_eof_flag = true
+                    } else {
+                        moved = true
+                        last_log = feed_stderr(scratch_err.view_of(), mut line_err, last_log)
+                    }
+                },
+                std.Result.Err(_) => (),
+            }
+        }
+        if !moved && (!out_eof_flag || !err_eof_flag) {
+            std.sys.Clock.sleep(std.time.millis(1i64))
+        }
+    }
+    if !out_dead_flag && line_out.len() > 0u64 {
+        out_dead_flag = feed_stdout_line(line_out.view_of(), out_dead_flag, post)
+        line_out.clear()
+    }
+    if line_err.len() > 0u64 {
+        last_log = feed_stderr_line(line_err.view_of(), last_log)
+        line_err.clear()
+    }
+
+    let final_exit: std.Result<std.sys.Exit, std.sys.IoError> = try {
+        std.Result.Ok(std.sys.IoChild.close_exit(move child)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match final_exit {
+        std.Result.Ok(code) => {
+            exit_val = exit_code(code)
+        },
+        std.Result.Err(_) => (),
+    }
+    Attempt { exit_code: exit_val, last_log, quitting: quit_started }
+}
+
+priv fn write_command(mut child: std.sys.IoChild, command: sidetab.control.Command) -> bool {
+    let text: str = sidetab.control.Command.to_json(command)
+    let line: str = "${text}\n"
+    let bytes: [u8] = line
+    let res: std.Result<(), std.sys.IoError> = try {
+        std.sys.IoChild.write_all(mut child, bytes)?
+        std.Result.Ok(())
+    } catch {
+        e => std.Result.Err(e),
+    }
+    res is std.Result.Ok(_)
+}
+
+priv fn feed_stdout(chunk: [u8], mut line: Vec<u8>, dead: bool, post: Poster) -> bool {
+    let gone = dead
+    for b in chunk {
+        if b == 10u8 {
+            if !gone {
+                gone = feed_stdout_line(line.view_of(), gone, post)
+            }
+            line.clear()
+        } else if !gone {
+            line.push(b)
+        }
+    }
+    gone
+}
+
+priv fn feed_stdout_line(bytes: [u8], dead: bool, post: Poster) -> bool {
+    if dead { return true }
+    let len: u64 = bytes.len()
+    let usable: u64 = if len > 0u64 && bytes[len - 1u64] == 13u8 { len - 1u64 } else { len }
+    let res: std.Result<str, std.Malformed> = try {
+        std.Result.Ok(std.text.from_utf8_slice(bytes[0u64..usable])?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match res {
+        std.Result.Ok(text) => {
+            let trimmed: str = text.trim()
+            if !trimmed.is_empty() {
+                if sidetab.control.Event.parse(trimmed) is Option.Some(event) {
+                    post.post(Msg.Event(event))
+                }
+            }
+            false
+        },
+        std.Result.Err(_) => true,
+    }
+}
+
+priv fn feed_stderr(chunk: [u8], mut line: Vec<u8>, last: Option<str>) -> Option<str> {
+    let current: Option<str> = last.clone()
+    for b in chunk {
+        if b == 10u8 {
+            current = feed_stderr_line(line.view_of(), current)
+            line.clear()
+        } else {
+            line.push(b)
+        }
+    }
+    current
+}
+
+priv fn feed_stderr_line(bytes: [u8], last: Option<str>) -> Option<str> {
+    let len: u64 = bytes.len()
+    let usable: u64 = if len > 0u64 && bytes[len - 1u64] == 13u8 { len - 1u64 } else { len }
+    let res: std.Result<str, std.Malformed> = try {
+        std.Result.Ok(std.text.from_utf8_slice(bytes[0u64..usable])?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match res {
+        std.Result.Ok(text) => {
+            if text.trim().is_empty() {
+                last.clone()
+            } else {
+                Option.Some(text)
+            }
+        },
+        std.Result.Err(_) => last.clone(),
+    }
+}
+
+/// Runs the engine supervisor loop until `quitting` is set.
+pub fn EngineWorker.run(worker: EngineWorker) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let restarts: Restarts = Restarts.new()
+    let reported_missing: bool = false
+    let reported: bool = reported_missing
+    loop {
+        if load_bool(worker.quitting) {
+            break
+        }
+        let resolved: Option<str> = match worker.path {
+            Option.Some(fixed) => Option.Some(fixed.clone()),
+            Option.None => engine(),
+        }
+        let .Some(path) = resolved else {
+            if !reported {
+                worker.post.post(Msg.EngineMissing)
+                reported = true
+            }
+            sleep_unless_quitting(worker.limits.delay_ns, worker.quitting)
+            continue
+        }
+        reported = false
+        let cmd: std.sys.Command = std.sys.command(path)
+        std.sys.arg(mut cmd, "--control-stdio")
+        if worker.data_dir is Option.Some(dir) {
+            std.sys.arg(mut cmd, "--data-dir")
+            std.sys.arg(mut cmd, dir)
+        }
+        let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Pipe
+            stdout: std.sys.Stream.Capture
+            stderr: std.sys.Stream.Capture
+            own_group: true
+            reset_sigpipe: true
+        }
+        let spawned: std.Result<std.sys.IoChild, std.sys.IoError> = try {
+            std.Result.Ok(std.sys.spawn_io(cmd, opts)?)
+        } catch {
+            e => std.Result.Err(e),
+        }
+        let child: std.sys.IoChild = match spawned {
+            std.Result.Ok(c) => c,
+            std.Result.Err(error) => {
+                let reason: str = "Could not start ${path}: ${error.kind.message()}"
+                let now: u64 = std.sys.Clock.now()
+                match restarts.rate_limit(now, worker.limits) {
+                    Option.None => {
+                        worker.post.post(Msg.EngineFailed(reason))
+                        sleep_unless_quitting(worker.limits.delay_ns, worker.quitting)
+                    },
+                    Option.Some(remaining) => {
+                        cool_down(worker.post, Option.Some(reason), remaining, worker.quitting)
+                        restarts.clear()
+                    },
+                }
+                continue
+            },
+        }
+        let child_pid: u32 = std.sys.IoChild.pid(child)
+        store_u32(worker.pid, child_pid)
+        let _ = bump_u64(worker.epoch)
+        worker.post.post(Msg.EngineStarting)
+        let attempt: Attempt = run_child(move child, worker.commands, worker.post, worker.quitting)
+        store_u32(worker.pid, 0u32)
+        if attempt.quitting || load_bool(worker.quitting) {
+            break
+        }
+        worker.post.post(Msg.EngineExited { code: attempt.exit_code, log: attempt.last_log.clone() })
+        let now: u64 = std.sys.Clock.now()
+        match restarts.rate_limit(now, worker.limits) {
+            Option.None => sleep_unless_quitting(worker.limits.delay_ns, worker.quitting),
+            Option.Some(remaining) => {
+                cool_down(worker.post, attempt.last_log, remaining, worker.quitting)
+                restarts.clear()
+            },
+        }
+    }
+}
+
+/// Starts `cmd` without waiting, in its own session and with no pipes kept open.
+priv fn spawn_detached(cmd: std.sys.Command) needs { std.sys.Process } {
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit
+        stdout: std.sys.Stream.Inherit
+        stderr: std.sys.Stream.Inherit
+        own_group: false
+        reset_sigpipe: true
+        detached: true
+    }
+    let spawned: std.Result<std.sys.IoChild, std.sys.IoError> = try {
+        std.Result.Ok(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match spawned {
+        std.Result.Ok(child) => {
+            let released: std.Result<u32, std.sys.IoDetachError> = std.sys.IoChild.detach(move child)
+            match released {
+                std.Result.Ok(_) => (),
+                std.Result.Err(err) => {
+                    let detach_err: std.sys.IoDetachError = err
+                    std.sys.IoChild.abort(move detach_err.child)
+                },
+            }
+        },
+        std.Result.Err(_) => (),
+    }
+}
+
+/// Opens one of the System Settings privacy panes by URL.
+pub fn open_privacy_pane(pane: str) needs { std.sys.Process } {
+    if std.os.target() is .MacOs {
+        let cmd: std.sys.Command = std.sys.command("open")
+        std.sys.arg(mut cmd, pane)
+        spawn_detached(cmd)
+    }
+}
+
+/// Opens a link in the user's browser, the driver's download page on Windows among them.
+pub fn open_url(url: str) needs { std.sys.Process } {
+    if std.os.target() is .Windows {
+        let cmd: std.sys.Command = std.sys.command("cmd")
+        std.sys.arg(mut cmd, "/C")
+        std.sys.arg(mut cmd, "start")
+        std.sys.arg(mut cmd, "")
+        std.sys.arg(mut cmd, url)
+        spawn_detached(cmd)
+    } else {
+        let cmd: std.sys.Command = std.sys.command("open")
+        std.sys.arg(mut cmd, url)
+        spawn_detached(cmd)
+    }
+}

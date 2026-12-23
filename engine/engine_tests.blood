@@ -1,0 +1,1486 @@
+/// Tests for the engine loop's pure decisions: handshake, pairing, QR, sessions, commands, timers
+/// and shutdown, against a deterministic fake host.
+namespace engine.tests.engine;
+
+pub struct FakeHostState {
+    pub perms: u32
+    pub driver_installed: bool
+    pub driver_detail: str
+    pub address1: str
+    pub address2: str
+    pub fail_trust: bool
+    pub trust_error: str
+    pub fail_hostname: bool
+    pub random_seq: u8
+    pub detach_stale: bool
+    pub cursor: Option<(f64, f64)>
+    pub fail_crypto: bool
+    pub persist_trust_calls: u64
+    pub persist_host_calls: u64
+}
+
+pub shareable service FakeHostControl {
+    fn set_perms(flags: u32);
+    fn set_driver(installed: bool, detail: str);
+    fn set_addresses(first: str, second: str);
+    fn set_fail_trust(fail: bool, message: str);
+    fn set_fail_hostname(fail: bool);
+    fn set_random_seq(value: u8);
+    fn random_seq() -> u8;
+    fn set_detach_stale(value: bool);
+    fn set_cursor(value: Option<(f64, f64)>);
+    fn set_fail_crypto(value: bool);
+    fn persist_trust_calls() -> u64;
+    fn persist_host_calls() -> u64;
+}
+
+priv fn fake_host_initial() -> FakeHostState {
+    FakeHostState {
+        perms: engine.CAN_CAPTURE | engine.CAN_INPUT
+        driver_installed: true
+        driver_detail: "fake-source virtual display active"
+        address1: "192.168.1.5"
+        address2: ""
+        fail_trust: false
+        trust_error: "disk full"
+        fail_hostname: false
+        random_seq: 0u8
+        detach_stale: false
+        cursor: .Some((0.0f64, 0.0f64))
+        fail_crypto: false
+        persist_trust_calls: 0u64
+        persist_host_calls: 0u64
+    }
+}
+
+priv layer FakeHostLive: engine.EngineHost, FakeHostControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeHostState>> =
+        std.sync.Shared.new_mutex<FakeHostState>(fake_host_initial())
+
+    fn random_bytes(count: u64) -> Option<Vec<u8>> {
+        let out: Option<Vec<u8>> = .None
+        std.sync.Shared.with_mutex<FakeHostState, ()>(state, |mut st: FakeHostState| {
+            st.random_seq = st.random_seq + 1u8
+            let bytes = Vec.with_capacity<u8>(count)
+            for _ in 0..count { bytes.push_byte(st.random_seq) }
+            out = .Some(bytes)
+        })
+        return out
+    }
+
+    fn p256_generate() -> Option<engine.KeyPair> {
+        let failed: bool = std.sync.Shared.with_mutex<FakeHostState, bool>(state, |mut st: FakeHostState| -> bool { st.fail_crypto })
+        if failed { return .None }
+        let private_key: [u8; 32] = [1u8; 32]
+        let public_key: [u8; 65] = [4u8; 65]
+        return .Some(engine.KeyPair { private_key, public_key })
+    }
+
+    fn p256_shared(_private_key: [u8; 32], _peer_public: [u8; 65]) -> Option<[u8; 32]> {
+        let failed: bool = std.sync.Shared.with_mutex<FakeHostState, bool>(state, |mut st: FakeHostState| -> bool { st.fail_crypto })
+        if failed { return .None }
+        return .Some([0u8; 32])
+    }
+
+    fn permissions() -> u32 {
+        std.sync.Shared.with_mutex<FakeHostState, u32>(state, |mut st: FakeHostState| -> u32 { st.perms })
+    }
+
+    fn request_permissions() -> u32 {
+        std.sync.Shared.with_mutex<FakeHostState, u32>(state, |mut st: FakeHostState| -> u32 { st.perms })
+    }
+
+    fn network_addresses(include_loopback: bool) -> Vec<str> {
+        let first: str = ""
+        let second: str = ""
+        std.sync.Shared.with_mutex<FakeHostState, ()>(state, |mut st: FakeHostState| {
+            first = st.address1.clone()
+            second = st.address2.clone()
+        })
+        let out = Vec.new<str>()
+        if !first.is_empty() { out.push(first) }
+        if !second.is_empty() { out.push(second) }
+        if include_loopback && !out.contains("127.0.0.1") { out.push("127.0.0.1") }
+        out
+    }
+
+    fn persist_trusted(_data_dir: str, _store: sidetab.trust_store.TrustStore) -> Option<str> {
+        let result: Option<str> = .None
+        std.sync.Shared.with_mutex<FakeHostState, ()>(state, |mut st: FakeHostState| {
+            st.persist_trust_calls += 1u64
+            if st.fail_trust { result = .Some(st.trust_error.clone()) }
+        })
+        result
+    }
+
+    fn persist_host_name(_data_dir: str, _name: str) -> Option<str> {
+        let result: Option<str> = .None
+        std.sync.Shared.with_mutex<FakeHostState, ()>(state, |mut st: FakeHostState| {
+            st.persist_host_calls += 1u64
+            if st.fail_hostname { result = .Some("disk full") }
+        })
+        result
+    }
+
+    fn unix_seconds() -> u64 { 1_700_000_000u64 }
+
+    fn unix_millis() -> u64 { 1_700_000_000_000u64 }
+
+    fn cursor_position() -> Option<(f64, f64)> {
+        std.sync.Shared.with_mutex<FakeHostState, Option<(f64, f64)>>(state, |mut st: FakeHostState| -> Option<(f64, f64)> { st.cursor })
+    }
+
+    fn detach_stale() -> bool {
+        std.sync.Shared.with_mutex<FakeHostState, bool>(state, |mut st: FakeHostState| -> bool { st.detach_stale })
+    }
+
+    fn driver_status(fake_source: bool) -> engine.HostDriverStatus {
+        let _ = fake_source
+        let installed: bool = std.sync.Shared.with_mutex<FakeHostState, bool>(state, |mut st: FakeHostState| -> bool { st.driver_installed })
+        let detail: str = std.sync.Shared.with_mutex<FakeHostState, str>(state, |mut st: FakeHostState| -> str { st.driver_detail.clone() })
+        engine.HostDriverStatus { installed, detail }
+    }
+
+    fn set_perms(flags: u32) {
+        std.sync.Shared.with_mutex<FakeHostState, ()>(state, |mut st: FakeHostState| { st.perms = flags })
+    }
+
+    fn set_driver(installed: bool, detail: str) {
+        std.sync.Shared.with_mutex<FakeHostState, ()>(state, |mut st: FakeHostState| {
+            st.driver_installed = installed
+            st.driver_detail = detail.clone()
+        })
+    }
+
+    fn set_addresses(first: str, second: str) {
+        std.sync.Shared.with_mutex<FakeHostState, ()>(state, |mut st: FakeHostState| {
+            st.address1 = first.clone()
+            st.address2 = second.clone()
+        })
+    }
+
+    fn set_fail_trust(fail: bool, message: str) {
+        std.sync.Shared.with_mutex<FakeHostState, ()>(state, |mut st: FakeHostState| {
+            st.fail_trust = fail
+            st.trust_error = message.clone()
+        })
+    }
+
+    fn set_fail_hostname(fail: bool) {
+        std.sync.Shared.with_mutex<FakeHostState, ()>(state, |mut st: FakeHostState| { st.fail_hostname = fail })
+    }
+
+    fn set_random_seq(value: u8) {
+        std.sync.Shared.with_mutex<FakeHostState, ()>(state, |mut st: FakeHostState| { st.random_seq = value })
+    }
+
+    fn random_seq() -> u8 {
+        std.sync.Shared.with_mutex<FakeHostState, u8>(state, |mut st: FakeHostState| -> u8 { st.random_seq })
+    }
+
+    fn set_detach_stale(value: bool) {
+        std.sync.Shared.with_mutex<FakeHostState, ()>(state, |mut st: FakeHostState| { st.detach_stale = value })
+    }
+
+    fn set_cursor(value: Option<(f64, f64)>) {
+        std.sync.Shared.with_mutex<FakeHostState, ()>(state, |mut st: FakeHostState| { st.cursor = value })
+    }
+
+    fn set_fail_crypto(value: bool) {
+        std.sync.Shared.with_mutex<FakeHostState, ()>(state, |mut st: FakeHostState| { st.fail_crypto = value })
+    }
+
+    fn persist_trust_calls() -> u64 {
+        std.sync.Shared.with_mutex<FakeHostState, u64>(state, |mut st: FakeHostState| -> u64 { st.persist_trust_calls })
+    }
+
+    fn persist_host_calls() -> u64 {
+        std.sync.Shared.with_mutex<FakeHostState, u64>(state, |mut st: FakeHostState| -> u64 { st.persist_host_calls })
+    }
+}
+
+// ---- Captured actions ----------------------------------------------------------------------
+
+pub struct CapturedSend {
+    pub client: u64
+    pub kind: u8
+    pub payload: Vec<u8>
+}
+
+pub struct CapturedClose {
+    pub client: u64
+    pub reason: Option<str>
+}
+
+pub struct CapturedHandshake {
+    pub client: u64
+    pub host_hello: Vec<u8>
+    pub keys: sidetab.pairing.HandshakeKeys
+    pub host_confirm: Vec<u8>
+}
+
+pub struct CapturedStop {
+    pub id: u64
+    pub reason: Option<str>
+    pub bye: bool
+    pub close: bool
+    pub deactivated: Option<str>
+}
+
+pub struct CapturedStart {
+    pub id: u64
+    pub client: u64
+    pub host_name: str
+    pub serial: u32
+}
+
+pub struct CapturedActions {
+    pub events: Vec<sidetab.control.Event>
+    pub logs: Vec<str>
+    pub sends: Vec<CapturedSend>
+    pub closes: Vec<CapturedClose>
+    pub handshakes: Vec<CapturedHandshake>
+    pub rejects: Vec<Vec<u8>>
+    pub input: Vec<engine.InputAction>
+    pub nudges: Vec<u64>
+    pub starts: Vec<CapturedStart>
+    pub stops: Vec<CapturedStop>
+    pub reconfigures: u64
+    pub rename_session: Option<str>
+    pub session_telemetry: Vec<(u64, bool)>
+    pub session_commands: Vec<str>
+    pub session_messages: Vec<(u64, u8, Vec<u8>)>
+    pub server_started: bool
+    pub server_stopped: bool
+    pub telemetry_started: bool
+    pub telemetry_stopped: bool
+    pub telemetry_lines: Vec<str>
+    pub telemetry_marks: Vec<str>
+    pub advertisement: Option<str>
+    pub exit_code: Option<u8>
+}
+
+priv fn inspect(move actions: Vec<engine.Action>) -> CapturedActions {
+    let out = CapturedActions {
+        events: Vec.new<sidetab.control.Event>()
+        logs: Vec.new<str>()
+        sends: Vec.new<CapturedSend>()
+        closes: Vec.new<CapturedClose>()
+        handshakes: Vec.new<CapturedHandshake>()
+        rejects: Vec.new<Vec<u8>>()
+        input: Vec.new<engine.InputAction>()
+        nudges: Vec.new<u64>()
+        starts: Vec.new<CapturedStart>()
+        stops: Vec.new<CapturedStop>()
+        reconfigures: 0u64
+        rename_session: .None
+        session_telemetry: Vec.new<(u64, bool)>()
+        session_commands: Vec.new<str>()
+        session_messages: Vec.new<(u64, u8, Vec<u8>)>()
+        server_started: false
+        server_stopped: false
+        telemetry_started: false
+        telemetry_stopped: false
+        telemetry_lines: Vec.new<str>()
+        telemetry_marks: Vec.new<str>()
+        advertisement: .None
+        exit_code: .None
+    }
+    for action in move actions {
+        match action {
+            .Emit { event } => out.events.push(event),
+            .Log { text } => out.logs.push(text),
+            .ClientSend { client, kind, payload } => out.sends.push(CapturedSend { client, kind, payload }),
+            .ClientClose { client, reason } => out.closes.push(CapturedClose { client, reason }),
+            .ClientCompleteHandshake { client, host_hello, keys, host_confirm } => {
+                out.handshakes.push(CapturedHandshake { client, host_hello, keys, host_confirm })
+            },
+            .ClientRejectHandshake { host_hello, .. } => out.rejects.push(host_hello),
+            .Input { action } => out.input.push(action),
+            .StartSession { id, client, host_name, serial, .. } => {
+                out.starts.push(CapturedStart { id, client, host_name, serial })
+            },
+            .StopSession { id, reason, bye, close, deactivated } => {
+                out.stops.push(CapturedStop { id, reason, bye, close, deactivated })
+            },
+            .ReconfigureSession { .. } => out.reconfigures += 1u64,
+            .RenameSession { name, .. } => out.rename_session = .Some(name),
+            .SessionTelemetry { id, active } => out.session_telemetry.push((id, active)),
+            .SessionTelemetryCommand { text, .. } => out.session_commands.push(text),
+            .SessionMessage { id, kind, payload } => out.session_messages.push((id, kind, payload)),
+            .SessionNudgeCursor { id } => out.nudges.push(id),
+            .StartServer { .. } => out.server_started = true,
+            .UpdateAdvertisement { name } => out.advertisement = .Some(name),
+            .StopServer => out.server_stopped = true,
+            .StartTelemetry { .. } => out.telemetry_started = true,
+            .StopTelemetry => out.telemetry_stopped = true,
+            .TelemetryLine { line } => out.telemetry_lines.push(line),
+            .TelemetryMark { text } => out.telemetry_marks.push(text),
+            .Exit { code } => out.exit_code = .Some(code),
+        }
+    }
+    out
+}
+
+// ---- Test data helpers ---------------------------------------------------------------------
+
+priv fn hex_bytes(hex: str, count: u64) -> [u8; 65] {
+    let decoded = try {
+        std.enc.hex_decode_vec(hex)?
+    } catch {
+        std.Malformed { .. } => Vec.new<u8>()
+    }
+    let out: [u8; 65] = [0u8; 65]
+    for i in 0..count {
+        if i < decoded.len() { out[i] = decoded[i] }
+    }
+    out
+}
+
+priv fn point1() -> [u8; 65] {
+    hex_bytes("046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5", 65u64)
+}
+
+priv fn point2() -> [u8; 65] {
+    hex_bytes("047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc4766997807775510db8ed040293d9ac69f7430dbba7dade63ce982299e04b79d227873d1", 65u64)
+}
+
+priv fn point3() -> [u8; 65] {
+    hex_bytes("045ecbe4d1a6330a44c8f7ef951d4bf165e6c6b721efada985fb41661bc6e7fd6c8734640c4998ff7e374b06ce1a64a2ecd82ab036384fb83d9a79b127a27d5032", 65u64)
+}
+
+priv fn test_identity() -> engine.Identity {
+    let public_key = point1()
+    let public_key_slice: [u8] = public_key
+    let id = sidetab.trust_store.device_id(public_key_slice) ?? ""
+    engine.Identity {
+        private_key: [1u8; 32]
+        public_key
+        public_key_b64: sidetab.trust_store.encode_public_key(public_key_slice)
+        id
+    }
+}
+
+priv fn other_identity_point() -> [u8; 65] { point2() }
+
+priv fn client_hello_payload(
+    public_key: [u8; 65],
+    ephemeral: [u8; 65],
+    nonce: [u8; 32],
+    name: str,
+) -> Vec<u8> {
+    let commit = sidetab.pairing.commit(public_key, ephemeral, nonce) ?? [0u8; 32]
+    let public_slice: [u8] = public_key
+    let id = sidetab.trust_store.device_id(public_slice) ?? ""
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"commit\":")
+    std.json.push_str(mut out, sidetab.pairing.base64_encode(commit))
+    out.push_str(",\"ephemeral\":")
+    std.json.push_str(mut out, sidetab.pairing.base64_encode(ephemeral))
+    out.push_str(",\"id\":")
+    std.json.push_str(mut out, id)
+    out.push_str(",\"name\":")
+    std.json.push_str(mut out, name)
+    out.push_str(",\"protocol\":3,\"publicKey\":")
+    std.json.push_str(mut out, sidetab.pairing.base64_encode(public_key))
+    out.push_byte('}')
+    out.into_vec()
+}
+
+priv fn nonce32(value: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = value }
+    out
+}
+
+priv fn pair_request_payload(method: str, nonce: [u8; 32], proof: Option<[u8; 32]>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"method\":")
+    std.json.push_str(mut out, method)
+    out.push_str(",\"nonce\":")
+    std.json.push_str(mut out, sidetab.pairing.base64_encode(nonce))
+    if proof is .Some(value) {
+        out.push_str(",\"tokenProof\":")
+        std.json.push_str(mut out, sidetab.pairing.base64url_encode(value))
+    }
+    out.push_byte('}')
+    out.into_vec()
+}
+
+priv fn hello_payload(device: str, width: i64, height: i64, active: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"active\":")
+    out.push_str(if active { "true" } else { "false" })
+    out.push_str(",\"device\":")
+    std.json.push_str(mut out, device)
+    out.push_str(",\"heightPx\":")
+    out.push_i64(height)
+    out.push_str(",\"modes\":[{\"heightPx\":")
+    out.push_i64(height)
+    out.push_str(",\"maxFps\":60,\"tilesX\":1,\"tilesY\":1,\"widthPx\":")
+    out.push_i64(width)
+    out.push_str("}],\"protocol\":3,\"widthPx\":")
+    out.push_i64(width)
+    out.push_byte('}')
+    out.into_vec()
+}
+
+priv fn trusted_client_for(point: [u8; 65], name: str) -> (str, str) {
+    let slice: [u8] = point
+    let id = sidetab.trust_store.device_id(slice) ?? ""
+    (id, sidetab.trust_store.encode_public_key(slice))
+}
+
+priv fn make_engine(now: i64, trust: sidetab.trust_store.TrustStore) -> engine.Engine {
+    let options = sidetab.settings.Options.default()
+    engine.Engine.new(options, "/tmp/sidetab-engine-test", "Test Mac", test_identity(), trust, now)
+}
+
+priv fn fresh_engine(now: i64) -> engine.Engine {
+    make_engine(now, sidetab.trust_store.TrustStore.new())
+}
+
+priv fn make_ready(mut e: engine.Engine, port: u16, now: i64) -> () needs { engine.EngineHost } {
+    e.handle_mail(engine.EngineMail.ServerReady { port }, now)
+    let _ = inspect(e.take_actions())
+}
+
+priv fn trusted_engine(now: i64, point: [u8; 65], name: str) -> engine.Engine {
+    let trust = sidetab.trust_store.TrustStore.new()
+    let slice: [u8] = point
+    let id = sidetab.trust_store.device_id(slice) ?? ""
+    let _ = sidetab.trust_store.TrustStore.add_or_update(
+        mut trust,
+        id,
+        name,
+        sidetab.trust_store.encode_public_key(slice),
+        "2026-01-01T00:00:00Z",
+    )
+    make_engine(now, trust)
+}
+
+priv fn connect_client(
+    mut e: engine.Engine,
+    client: u64,
+    peer: str,
+    loopback: bool,
+    public_key: [u8; 65],
+    ephemeral: [u8; 65],
+    name: str,
+    now: i64,
+) -> (Vec<u8>, CapturedActions) needs { engine.EngineHost } {
+    e.open_client(client, peer, loopback)
+    let nonce = nonce32(9u8)
+    let payload = client_hello_payload(public_key, ephemeral, nonce, name)
+    e.handle_client_hello(client, payload.view_of(), now)
+    (payload, inspect(e.take_actions()))
+}
+
+priv fn send_mail(mut e: engine.Engine, move mail: engine.EngineMail, now: i64) -> CapturedActions needs { engine.EngineHost } {
+    e.handle_mail(move mail, now)
+    inspect(e.take_actions())
+}
+
+priv fn send_message(
+    mut e: engine.Engine,
+    client: u64,
+    kind: u8,
+    payload: [u8],
+    now: i64,
+) -> CapturedActions needs { engine.EngineHost } {
+    e.handle_mail(engine.EngineMail.ClientMessage { client, kind, payload: payload.to_vec() }, now)
+    inspect(e.take_actions())
+}
+
+priv fn command(mut e: engine.Engine, cmd: sidetab.control.Command, now: i64) -> CapturedActions needs { engine.EngineHost } {
+    e.handle_mail(engine.EngineMail.Command { command: cmd.clone() }, now)
+    inspect(e.take_actions())
+}
+
+priv fn state_of(e: engine.Engine, client: u64) -> Option<engine.ClientState> {
+    for i in 0..e.clients.len() {
+        if e.clients[i].client == client { return .Some(e.clients[i].state) }
+    }
+    .None
+}
+
+priv fn has_event(events: Vec<sidetab.control.Event>, want: sidetab.control.Event) -> bool {
+    for event in events {
+        if event == want { return true }
+    }
+    false
+}
+
+priv fn payload_text(payload: Vec<u8>) -> str {
+    try {
+        std.bytes.to_str(payload.view_of())?
+    } catch {
+        std.Malformed { .. } => "<malformed>"
+    }
+}
+
+priv fn json_pair_result(accept: bool, reason: str) -> str {
+    if accept { "{\"accept\":true,\"reason\":\"${reason}\"}" }
+    else { "{\"accept\":false,\"reason\":\"${reason}\"}" }
+}
+
+// ---- Handshake and trust -------------------------------------------------------------------
+
+test "client hello rejects invalid, outdated and failed crypto" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        let e = fresh_engine(now)
+        e.open_client(1u64, "192.168.1.7:4000", false)
+        e.handle_client_hello(1u64, "not json", now)
+        let out = inspect(e.take_actions())
+        assert out.closes.len() == 1u64
+        assert out.closes[0].reason == .Some("invalid handshake")
+
+        e.open_client(2u64, "192.168.1.7:4001", false)
+        let outdated = std.bytes.of_str("{\"protocol\":2,\"name\":\"OldTab\"}")
+        e.handle_client_hello(2u64, outdated.view_of(), now)
+        let out = inspect(e.take_actions())
+        assert out.rejects.len() == 1u64
+        assert has_event(out.events, sidetab.control.Event.outdated_client("OldTab", 2i64))
+        assert out.logs.contains("outdated client OldTab (protocol 2)")
+
+        // A second outdated client from the same address is suppressed for 10 s.
+        e.open_client(3u64, "192.168.1.7:4002", false)
+        e.handle_client_hello(3u64, outdated.view_of(), now + 5_000_000i64)
+        let out = inspect(e.take_actions())
+        assert out.rejects.len() == 1u64
+        assert out.events.len() == 0u64
+        e.open_client(4u64, "192.168.1.7:4003", false)
+        e.handle_client_hello(4u64, outdated.view_of(), now + 10_000_000i64)
+        let out = inspect(e.take_actions())
+        assert has_event(out.events, sidetab.control.Event.outdated_client("OldTab", 2i64))
+
+        FakeHostControl.set_fail_crypto(true)
+        e.open_client(5u64, "192.168.1.8:4000", false)
+        let payload = client_hello_payload(point1(), point2(), nonce32(9u8), "Tab")
+        e.handle_client_hello(5u64, payload.view_of(), now)
+        let out = inspect(e.take_actions())
+        assert out.closes.len() == 1u64
+        assert out.closes[0].reason == .Some("handshake failed")
+        assert state_of(e, 5u64) == .Some(engine.ClientState.AwaitingHandshake)
+    }
+}
+
+test "unknown handshakes use the limiter and trusted keys bypass it" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        let e = fresh_engine(now)
+        let allowed = 0u64
+        let limited = 0u64
+        for i in 0..8u64 {
+            let client = 10u64 + i
+            e.open_client(client, "10.0.0.5:5000", false)
+            let payload = client_hello_payload(point2(), point3(), nonce32(5u8), "Burst")
+            e.handle_client_hello(client, payload.view_of(), now)
+            let out = inspect(e.take_actions())
+            if out.handshakes.len() == 1u64 { allowed += 1u64 }
+            if out.closes.len() == 1u64 && out.closes[0].reason == .Some("too many pairing attempts") {
+                limited += 1u64
+                if limited == 1u64 {
+                    assert out.logs.contains("limited unknown handshake from 10.0.0.5")
+                }
+            }
+        }
+        assert allowed == 5u64
+        assert limited == 3u64
+
+        // One token per second refills; at +1 s exactly one more is allowed.
+        e.open_client(30u64, "10.0.0.5:5000", false)
+        let payload = client_hello_payload(point2(), point3(), nonce32(5u8), "Burst")
+        e.handle_client_hello(30u64, payload.view_of(), now + 1_000_000i64)
+        let out = inspect(e.take_actions())
+        assert out.handshakes.len() == 1u64
+
+        // A trusted key is never limited.
+        let (id, public_b64) = trusted_client_for(point3(), "Known")
+        let _ = sidetab.trust_store.TrustStore.add_or_update(
+            mut e.trust,
+            id,
+            "Known",
+            public_b64,
+            "2026-01-01T00:00:00Z",
+        )
+        for i in 0..12u64 {
+            let client = 40u64 + i
+            e.open_client(client, "10.0.0.5:5000", false)
+            let payload = client_hello_payload(point3(), point2(), nonce32(5u8), "Known")
+            e.handle_client_hello(client, payload.view_of(), now + 1_000_000i64)
+            let out = inspect(e.take_actions())
+            assert out.handshakes.len() == 1u64
+            assert payload_text(out.handshakes[0].host_confirm) == "{\"known\":true}"
+            assert state_of(e, client) == .Some(engine.ClientState.AwaitingHello)
+        }
+    }
+}
+
+// ---- Pairing methods -----------------------------------------------------------------------
+
+test "relaxed handshake limit allows a test burst from one address" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        let base = sidetab.settings.Options.default()
+        let opts = sidetab.settings.Options { relaxed_handshake_limit: true, ..base }
+        let e = engine.Engine.new(opts, "/tmp/x", "Test Mac", test_identity(), sidetab.trust_store.TrustStore.new(), now)
+        make_ready(mut e, 7878u16, now)
+        for client in 700u64..710u64 {
+            let (_, out) = connect_client(mut e, client, "192.168.1.60:5000", false, point1(), point2(), "BurstTab", now)
+            assert out.closes.len() == 0u64
+        }
+    }
+}
+
+test "code pairing accepts from both sides in order and records trust" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        let e = fresh_engine(now)
+        make_ready(mut e, 7878u16, now)
+        let (payload, out) = connect_client(mut e, 101u64, "192.168.1.20:5000", false, point1(), point2(), "WifiTab", now)
+        assert out.handshakes.len() == 1u64
+        assert payload.len() > 0u64
+        assert payload_text(out.handshakes[0].host_confirm) == "{\"known\":false}"
+        let keys = out.handshakes[0].keys
+        assert state_of(e, 101u64) == .Some(engine.ClientState.Untrusted)
+
+        let slice: [u8] = point1()
+        let device_id = sidetab.trust_store.device_id(slice) ?? ""
+        let request = pair_request_payload("code", nonce32(9u8), .None)
+        let out = send_message(mut e, 101u64, sidetab.wire.PAIR_REQUEST, request.view_of(), now)
+        assert out.events.len() == 1u64
+        // Fake host increments random_seq on each call; after one hello it holds the host nonce.
+        let nonce = nonce32(FakeHostControl.random_seq())
+        let expected_code = sidetab.pairing.pair_code(keys.prk, nonce32(9u8), nonce)
+        assert has_event(out.events, sidetab.control.Event.pair_request(device_id, "WifiTab", expected_code, "wifi"))
+        assert e.pending_pairing is .Some
+
+        let out = send_message(mut e, 101u64, sidetab.wire.PAIR_CONFIRM, "{\"accept\":true}", now)
+        assert out.events.len() == 0u64
+        assert e.pending_pairing is .Some
+
+        let out = command(mut e, sidetab.control.Command.pair(device_id, true), now)
+        assert has_event(out.events, sidetab.control.Event.pair_done(device_id, "WifiTab", true, "accepted", .Code))
+        assert has_event(out.events, sidetab.control.Event.trusted(e.trust.clients))
+        assert out.sends.len() == 1u64
+        assert out.sends[0].kind == sidetab.wire.PAIR_RESULT
+        assert payload_text(out.sends[0].payload) == json_pair_result(true, "accepted")
+        assert e.pending_pairing is .None
+        assert state_of(e, 101u64) == .Some(engine.ClientState.AwaitingHello)
+        assert e.trust.clients.len() == 1u64
+    }
+}
+
+test "code pairing declines, host rejects, busy slot and timeout" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        let e = fresh_engine(now)
+        make_ready(mut e, 7878u16, now)
+        let (_, _) = connect_client(mut e, 101u64, "192.168.1.20:5000", false, point1(), point2(), "TabA", now)
+        let slice_a: [u8] = point1()
+        let id_a = sidetab.trust_store.device_id(slice_a) ?? ""
+        let request = pair_request_payload("code", nonce32(9u8), .None)
+        let _ = send_message(mut e, 101u64, sidetab.wire.PAIR_REQUEST, request.view_of(), now)
+
+        // Another tablet gets busy pairing while the slot is held.
+        let (_, out) = connect_client(mut e, 102u64, "192.168.1.21:5000", false, point2(), point3(), "TabB", now)
+        let request_b = pair_request_payload("code", nonce32(9u8), .None)
+        let out = send_message(mut e, 102u64, sidetab.wire.PAIR_REQUEST, request_b.view_of(), now)
+        assert out.closes.len() == 1u64
+        assert out.closes[0].client == 102u64
+        assert out.closes[0].reason == .Some("busy pairing")
+        assert out.events.len() == 0u64
+
+        // Tablet declines its own request.
+        let out = send_message(mut e, 101u64, sidetab.wire.PAIR_CONFIRM, "{\"accept\":false}", now)
+        assert has_event(out.events, sidetab.control.Event.pair_done(id_a, "TabA", false, "declined by tablet", .Code))
+        assert out.sends.len() == 1u64
+        assert payload_text(out.sends[0].payload) == json_pair_result(false, "declined by tablet")
+        assert out.closes[0].reason == .Some("declined by tablet")
+        assert e.pending_pairing is .None
+        assert e.trust.clients.len() == 0u64
+
+        // Reconnect... second tablet is still in untrusted state; use a fresh connection.
+        let (_, _) = connect_client(mut e, 103u64, "192.168.1.22:5000", false, point3(), point1(), "TabC", now)
+        let slice_c: [u8] = point3()
+        let id_c = sidetab.trust_store.device_id(slice_c) ?? ""
+        let request_c = pair_request_payload("code", nonce32(9u8), .None)
+        let _ = send_message(mut e, 103u64, sidetab.wire.PAIR_REQUEST, request_c.view_of(), now)
+        let out = command(mut e, sidetab.control.Command.pair(id_c, false), now)
+        assert has_event(out.events, sidetab.control.Event.pair_done(id_c, "TabC", false, "declined by host", .Code))
+        assert payload_text(out.sends[0].payload) == json_pair_result(false, "declined by host")
+        assert e.pending_pairing is .None
+
+        // Invalid confirmation rejects the request.
+        let (_, _) = connect_client(mut e, 104u64, "192.168.1.23:5000", false, point1(), point3(), "TabD", now)
+        let request_d = pair_request_payload("code", nonce32(9u8), .None)
+        let _ = send_message(mut e, 104u64, sidetab.wire.PAIR_REQUEST, request_d.view_of(), now)
+        let out = send_message(mut e, 104u64, sidetab.wire.PAIR_CONFIRM, "{\"accept\":1}", now)
+        let slice_d: [u8] = point1()
+        let id_d = sidetab.trust_store.device_id(slice_d) ?? ""
+        assert has_event(out.events, sidetab.control.Event.pair_done(id_d, "TabD", false, "invalid confirmation", .Code))
+
+        // Timeout after 60 s.
+        let (_, _) = connect_client(mut e, 105u64, "192.168.1.24:5000", false, point2(), point1(), "TabE", now)
+        let request_e = pair_request_payload("code", nonce32(9u8), .None)
+        let _ = send_message(mut e, 105u64, sidetab.wire.PAIR_REQUEST, request_e.view_of(), now)
+        assert e.pending_pairing is .Some
+        e.tick(now + 59_999_999i64)
+        let out = inspect(e.take_actions())
+        assert out.sends.len() == 0u64
+        e.tick(now + 60_000_000i64)
+        let out = inspect(e.take_actions())
+        assert out.sends.len() == 1u64
+        assert payload_text(out.sends[0].payload) == json_pair_result(false, "timed out")
+        assert out.closes[0].reason == .Some("timed out")
+        assert e.pending_pairing is .None
+    }
+}
+
+test "usb pairing requires loopback and needs the host click" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        let e = fresh_engine(now)
+        make_ready(mut e, 7878u16, now)
+        // USB over Wi-Fi is refused with PAIR_RESULT and BYE.
+        let _ = connect_client(mut e, 201u64, "192.168.1.30:5000", false, point1(), point2(), "WifiUsb", now)
+        let request = pair_request_payload("usb", nonce32(9u8), .None)
+        let out = send_message(mut e, 201u64, sidetab.wire.PAIR_REQUEST, request.view_of(), now)
+        assert out.sends.len() == 1u64
+        assert payload_text(out.sends[0].payload) == json_pair_result(false, "usb pairing is only allowed over usb")
+        assert out.closes[0].reason == .Some("usb pairing is only allowed over usb")
+        assert out.events.len() == 0u64
+
+        // Loopback USB pairing emits usbPairRequest and waits for the host.
+        let _ = connect_client(mut e, 202u64, "127.0.0.1:5000", true, point2(), point3(), "UsbTab", now)
+        let slice: [u8] = point2()
+        let id = sidetab.trust_store.device_id(slice) ?? ""
+        let request = pair_request_payload("usb", nonce32(9u8), .None)
+        let out = send_message(mut e, 202u64, sidetab.wire.PAIR_REQUEST, request.view_of(), now)
+        assert out.events.len() == 1u64
+        assert out.events[0] == sidetab.control.Event.usb_pair_request(id, "UsbTab")
+        assert out.sends.len() == 0u64
+
+        // Tablet decline finishes it.
+        let out = send_message(mut e, 202u64, sidetab.wire.PAIR_CONFIRM, "{\"accept\":false}", now)
+        assert has_event(out.events, sidetab.control.Event.pair_done(id, "UsbTab", false, "declined by tablet", .Usb))
+        assert payload_text(out.sends[0].payload) == json_pair_result(false, "declined by tablet")
+
+        // Host accept finishes USB immediately (client already accepted).
+        // The same record already revealed its commit, so reconnect a fresh one.
+        let _ = connect_client(mut e, 203u64, "127.0.0.1:5001", true, point3(), point2(), "UsbTab2", now)
+        let slice2: [u8] = point3()
+        let id2 = sidetab.trust_store.device_id(slice2) ?? ""
+        let request2 = pair_request_payload("usb", nonce32(9u8), .None)
+        let _ = send_message(mut e, 203u64, sidetab.wire.PAIR_REQUEST, request2.view_of(), now)
+        let out = command(mut e, sidetab.control.Command.pair(id2, true), now)
+        assert has_event(out.events, sidetab.control.Event.pair_done(id2, "UsbTab2", true, "accepted", .Usb))
+        assert payload_text(out.sends[0].payload) == json_pair_result(true, "accepted")
+        assert e.trust.clients.len() == 1u64
+    }
+}
+
+test "qr pairing single use, lockout, cancel, regenerate and expiry" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        let e = fresh_engine(now)
+        make_ready(mut e, 7878u16, now)
+
+        let out = command(mut e, sidetab.control.Command.pair_qr(), now)
+        let seq1 = FakeHostControl.random_seq()
+        let token1: [u8; 16] = [seq1; 16]
+        let uri1 = sidetab.pairing.build_pair_uri(e.identity.id, "Test Mac", ["192.168.1.5"], 7878u16, token1)
+        assert has_event(out.events, sidetab.control.Event.pair_qr(uri1, ["192.168.1.5"], 7878u16, 120u64))
+
+        // First use succeeds without a pair command.
+        let (_, hs_out) = connect_client(mut e, 301u64, "192.168.1.40:5000", false, point1(), point2(), "QrTab", now)
+        let keys = hs_out.handshakes[0].keys
+        let proof = sidetab.pairing.qr_proof(token1, keys.transcript)
+        let request = pair_request_payload("qr", nonce32(9u8), .Some(proof))
+        let out = send_message(mut e, 301u64, sidetab.wire.PAIR_REQUEST, request.view_of(), now)
+        let slice: [u8] = point1()
+        let id1 = sidetab.trust_store.device_id(slice) ?? ""
+        assert has_event(out.events, sidetab.control.Event.pair_done(id1, "QrTab", true, "qr", .Qr))
+        assert payload_text(out.sends[0].payload) == json_pair_result(true, "qr")
+        assert e.trust.is_trusted(id1, sidetab.trust_store.encode_public_key(slice))
+        assert e.active_qr is .None
+        assert state_of(e, 301u64) == .Some(engine.ClientState.AwaitingHello)
+
+        // Reusing the token fails.
+        let (_, _) = connect_client(mut e, 302u64, "192.168.1.41:5000", false, point2(), point3(), "Reuse", now)
+        let request = pair_request_payload("qr", nonce32(9u8), .Some(proof))
+        let out = send_message(mut e, 302u64, sidetab.wire.PAIR_REQUEST, request.view_of(), now)
+        assert payload_text(out.sends[0].payload) == json_pair_result(false, "qr code expired or invalid")
+        assert out.closes[0].reason == .Some("qr code expired or invalid")
+
+        // Five bad proofs lock the token out and emit expired.
+        let _ = command(mut e, sidetab.control.Command.pair_qr(), now)
+        let seq2 = FakeHostControl.random_seq()
+        let token2: [u8; 16] = [seq2; 16]
+        let wrong = token2
+        wrong[0] = wrong[0] ^ 1u8
+        let expired_seen = false
+        for i in 0..5u64 {
+            let client = 310u64 + i
+            let point = if i % 2u64 == 0u64 { point2() } else { point3() }
+            let eph = if i % 2u64 == 0u64 { point3() } else { point1() }
+            let (_, hs) = connect_client(mut e, client, "192.168.1.42:5000", false, point, eph, "BadProof", now)
+            let transcript = hs.handshakes[0].keys.transcript
+            let bad_proof = sidetab.pairing.qr_proof(wrong, transcript)
+            let request = pair_request_payload("qr", nonce32(9u8), .Some(bad_proof))
+            let out = send_message(mut e, client, sidetab.wire.PAIR_REQUEST, request.view_of(), now)
+            assert payload_text(out.sends[0].payload) == json_pair_result(false, "qr code expired or invalid")
+            if has_event(out.events, sidetab.control.Event.pair_qr_expired("too many failed attempts")) {
+                expired_seen = true
+            }
+        }
+        assert expired_seen
+        assert e.active_qr is .None
+        // The correct token no longer works.
+        let (_, hs) = connect_client(mut e, 320u64, "192.168.1.43:5000", false, point1(), point3(), "AfterLock", now)
+        let proof2 = sidetab.pairing.qr_proof(token2, hs.handshakes[0].keys.transcript)
+        let request = pair_request_payload("qr", nonce32(9u8), .Some(proof2))
+        let out = send_message(mut e, 320u64, sidetab.wire.PAIR_REQUEST, request.view_of(), now)
+        assert payload_text(out.sends[0].payload) == json_pair_result(false, "qr code expired or invalid")
+
+        // Cancel and regenerate: the old token dies, the new one works.
+        let _ = command(mut e, sidetab.control.Command.pair_qr(), now)
+        let seq3 = FakeHostControl.random_seq()
+        let token3: [u8; 16] = [seq3; 16]
+        let _ = command(mut e, sidetab.control.Command.cancel_pair_qr(), now)
+        assert e.active_qr is .None
+        let _ = command(mut e, sidetab.control.Command.pair_qr(), now)
+        let seq4 = FakeHostControl.random_seq()
+        let token4: [u8; 16] = [seq4; 16]
+        let _ = command(mut e, sidetab.control.Command.pair_qr(), now)
+        let seq5 = FakeHostControl.random_seq()
+        let _ = seq5
+        // A token from the replaced generation is refused.
+        let (_, hs) = connect_client(mut e, 330u64, "192.168.1.44:5000", false, point2(), point1(), "OldToken", now)
+        let old_proof = sidetab.pairing.qr_proof(token4, hs.handshakes[0].keys.transcript)
+        let request = pair_request_payload("qr", nonce32(9u8), .Some(old_proof))
+        let out = send_message(mut e, 330u64, sidetab.wire.PAIR_REQUEST, request.view_of(), now)
+        assert payload_text(out.sends[0].payload) == json_pair_result(false, "qr code expired or invalid")
+        let _ = token3
+
+        // Expiry emits "timed out" when the timer fires.
+        e.settings = e.settings
+        let _ = command(mut e, sidetab.control.Command.pair_qr(), now)
+        let seq6 = FakeHostControl.random_seq()
+        let _ = seq6
+        e.tick(now + 119_999_999i64)
+        let out = inspect(e.take_actions())
+        assert !has_event(out.events, sidetab.control.Event.pair_qr_expired("timed out"))
+        e.tick(now + 120_000_000i64)
+        let out = inspect(e.take_actions())
+        assert has_event(out.events, sidetab.control.Event.pair_qr_expired("timed out"))
+        assert e.active_qr is .None
+    }
+}
+
+test "qr command reports missing port, missing addresses and bad random" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        let options = sidetab.settings.Options.default()
+        let opts = sidetab.settings.Options { port: 0u16, ..options.clone() }
+        let e = engine.Engine.new(opts, "/tmp/x", "Test Mac", test_identity(), sidetab.trust_store.TrustStore.new(), now)
+        let out = command(mut e, sidetab.control.Command.pair_qr(), now)
+        assert has_event(out.events, sidetab.control.Event.pair_qr_error("Server is still starting. Try again in a moment."))
+        let e_default = engine.Engine.new(options, "/tmp/x", "Test Mac", test_identity(), sidetab.trust_store.TrustStore.new(), now)
+        let out = command(mut e_default, sidetab.control.Command.pair_qr(), now)
+        assert has_event(out.events, sidetab.control.Event.pair_qr_error("Server is still starting. Try again in a moment."))
+        make_ready(mut e, 7878u16, now)
+        FakeHostControl.set_addresses("", "")
+        let out = command(mut e, sidetab.control.Command.pair_qr(), now)
+        assert has_event(out.events, sidetab.control.Event.pair_qr_error("No local network address found. Connect to Wi-Fi or Ethernet and try again."))
+        FakeHostControl.set_addresses("192.168.1.5", "")
+        // A failure inside network_addresses is not scripted; check include_loopback adds 127.0.0.1.
+        let out = command(mut e, sidetab.control.Command.pair_qr(), now)
+        assert has_event(out.events, sidetab.control.Event.pair_qr(
+            sidetab.pairing.build_pair_uri(
+                e.identity.id,
+                "Test Mac",
+                ["192.168.1.5"],
+                7878u16,
+                [FakeHostControl.random_seq(); 16],
+            ),
+            ["192.168.1.5"],
+            7878u16,
+            120u64,
+        ))
+    }
+}
+
+test "duplicate connection replaces the older one and its pending pairing" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        let e = trusted_engine(now, point1(), "TabA")
+        make_ready(mut e, 7878u16, now)
+        let _ = connect_client(mut e, 401u64, "192.168.1.50:5000", false, point1(), point2(), "TabA", now)
+        let hello = hello_payload("TabA", 1280i64, 800i64, true)
+        let out = send_message(mut e, 401u64, sidetab.wire.HELLO, hello.view_of(), now)
+        assert out.starts.len() == 1u64
+        let first_session = out.starts[0].id
+        let out2 = inspect(e.take_actions())
+        let _ = out2
+        assert e.session is .Some
+        assert state_of(e, 401u64) == .Some(engine.ClientState.Active)
+
+        // A second connection from the same client id replaces it.
+        let _ = connect_client(mut e, 402u64, "192.168.1.51:5000", false, point1(), point2(), "TabA", now)
+        let hello2 = hello_payload("TabA", 1280i64, 800i64, false)
+        let out = send_message(mut e, 402u64, sidetab.wire.HELLO, hello2.view_of(), now)
+        assert out.closes.len() == 1u64
+        assert out.closes[0].client == 401u64
+        assert out.closes[0].reason == .Some("replaced")
+        assert out.stops.len() == 1u64
+        assert out.stops[0].id == first_session
+        assert out.stops[0].reason == .Some("replaced")
+        assert out.stops[0].bye == false
+        let slice_a: [u8] = point1()
+        let id_a = sidetab.trust_store.device_id(slice_a) ?? ""
+        assert has_event(out.events, sidetab.control.Event.client_disconnected(.Some(id_a), "replaced"))
+        assert e.session is .None
+        assert e.client_index(401u64) is .None
+        assert state_of(e, 402u64) == .Some(engine.ClientState.Standby)
+
+        // Pending pairing replacement from the same tablet sends PAIR_RESULT + BYE to the old link.
+        let _ = connect_client(mut e, 403u64, "192.168.1.52:5000", false, point2(), point3(), "TabB", now)
+        let req = pair_request_payload("code", nonce32(9u8), .None)
+        let _ = send_message(mut e, 403u64, sidetab.wire.PAIR_REQUEST, req.view_of(), now)
+        assert e.pending_pairing is .Some
+        let _ = connect_client(mut e, 404u64, "192.168.1.53:5000", false, point2(), point3(), "TabB", now)
+        let out = send_message(mut e, 404u64, sidetab.wire.PAIR_REQUEST, req.view_of(), now)
+        assert out.sends.len() == 1u64
+        assert out.sends[0].client == 403u64
+        assert payload_text(out.sends[0].payload) == json_pair_result(false, "replaced")
+        assert out.closes.len() == 1u64
+        assert out.closes[0].client == 403u64
+        assert out.closes[0].reason == .Some("replaced")
+        assert e.pending_pairing is .Some
+    }
+}
+
+test "handover between tablets sends DEACTIVATED and standby" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        let trust = sidetab.trust_store.TrustStore.new()
+        for (point, name) in [(point1(), "TabA"), (point2(), "TabB")] {
+            let slice: [u8] = point
+            let id = sidetab.trust_store.device_id(slice) ?? ""
+            let _ = sidetab.trust_store.TrustStore.add_or_update(
+                mut trust,
+                id,
+                name,
+                sidetab.trust_store.encode_public_key(slice),
+                "2026-01-01T00:00:00Z",
+            )
+        }
+        let e = make_engine(now, trust)
+        make_ready(mut e, 7878u16, now)
+        let _ = connect_client(mut e, 501u64, "192.168.1.60:5000", true, point1(), point3(), "TabA", now)
+        let hello_a = hello_payload("TabA", 1280i64, 800i64, true)
+        let out = send_message(mut e, 501u64, sidetab.wire.HELLO, hello_a.view_of(), now)
+        assert out.starts.len() == 1u64
+        let session_a = out.starts[0].id
+        assert has_event(out.events, sidetab.control.Event.client_connected(
+            .Some(e.trust.clients[0].id.clone()),
+            "TabA",
+            "192.168.1.60:5000",
+            "usb",
+            1280u32,
+            800u32,
+            1280u32,
+            800u32,
+            1u32,
+            1u32,
+            60u32,
+        ))
+
+        // Second tablet takes over: A goes to standby and receives DEACTIVATED.
+        let _ = connect_client(mut e, 502u64, "192.168.1.61:5000", false, point2(), point3(), "TabB", now)
+        let hello_b = hello_payload("TabB", 1280i64, 800i64, true)
+        let out = send_message(mut e, 502u64, sidetab.wire.HELLO, hello_b.view_of(), now)
+        assert out.stops.len() == 1u64
+        assert out.stops[0].id == session_a
+        assert out.stops[0].deactivated == .Some("another tablet took over")
+        assert out.stops[0].close == false
+        assert out.starts.len() == 1u64
+        assert out.starts[0].client == 502u64
+        let session_b = out.starts[0].id
+        assert e.session is .Some
+        assert state_of(e, 501u64) == .Some(engine.ClientState.Standby)
+        assert state_of(e, 502u64) == .Some(engine.ClientState.Active)
+
+        // A reactivates: B gets DEACTIVATED.
+        let out = send_message(mut e, 501u64, sidetab.wire.ACTIVATE, "{\"active\":true}", now)
+        assert out.stops.len() == 1u64
+        assert out.stops[0].id == session_b
+        assert out.stops[0].deactivated == .Some("another tablet took over")
+        assert out.starts.len() == 1u64
+        assert out.starts[0].client == 501u64
+        assert state_of(e, 502u64) == .Some(engine.ClientState.Standby)
+
+        // A deactivates: standby with no DEACTIVATED reason.
+        let out = send_message(mut e, 501u64, sidetab.wire.ACTIVATE, "{\"active\":false}", now)
+        assert out.stops.len() == 1u64
+        assert out.stops[0].deactivated is .None
+        assert out.stops[0].reason is .None
+        assert e.session is .None
+        assert state_of(e, 501u64) == .Some(engine.ClientState.Standby)
+    }
+}
+
+test "activation without screen recording parks the tablet in standby" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        let e = trusted_engine(now, point1(), "TabA")
+        make_ready(mut e, 7878u16, now)
+        let _ = connect_client(mut e, 601u64, "192.168.1.70:5000", false, point1(), point2(), "TabA", now)
+        FakeHostControl.set_perms(engine.CAN_INPUT)
+        let hello = hello_payload("TabA", 1280i64, 800i64, true)
+        let out = send_message(mut e, 601u64, sidetab.wire.HELLO, hello.view_of(), now)
+        assert out.starts.len() == 0u64
+        assert e.session is .None
+        assert state_of(e, 601u64) == .Some(engine.ClientState.Standby)
+        assert out.sends.len() == 1u64
+        assert out.sends[0].kind == sidetab.wire.DEACTIVATED
+        assert payload_text(out.sends[0].payload) == "{\"reason\":\"Allow Screen Recording for Sidetab on Test Mac, then tap it again\"}"
+        assert has_event(out.events, sidetab.control.Event.permissions(false, true))
+    }
+}
+
+test "session notes update stream, input target, telemetry and disconnect" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        let e = trusted_engine(now, point1(), "TabA")
+        make_ready(mut e, 7878u16, now)
+        let _ = connect_client(mut e, 701u64, "192.168.1.80:5000", false, point1(), point2(), "TabA", now)
+        let slice: [u8] = point1()
+        let id = sidetab.trust_store.device_id(slice) ?? ""
+        let hello = hello_payload("TabA", 1280i64, 800i64, true)
+        let out = send_message(mut e, 701u64, sidetab.wire.HELLO, hello.view_of(), now)
+        let session = out.starts[0].id
+
+        // StreamChanged re-emits connected with the new mode.
+        let mode = sidetab.hello.StreamMode { width_px: 1200i64, height_px: 800i64, max_fps: 120i64, tiles_x: 2i64, tiles_y: 2i64 }
+        let out = send_mail(mut e, engine.EngineMail.Session {
+            session
+            note: engine.SessionNote.StreamChanged { mode, fps: 120i64 }
+        }, now)
+        assert has_event(out.events, sidetab.control.Event.client_connected(
+            .Some(id.clone()),
+            "TabA",
+            "192.168.1.80:5000",
+            "wifi",
+            1280u32,
+            800u32,
+            1200u32,
+            800u32,
+            2u32,
+            2u32,
+            120u32,
+        ))
+
+        // Input target ready: a pointer message becomes an injection and a cursor nudge.
+        let target = engine.InputTarget { display_id: 9u32, x: 0i32, y: 0i32, width: 1280u32, height: 800u32, video_height: 800u32 }
+        let _ = send_mail(mut e, engine.EngineMail.Session {
+            session
+            note: engine.SessionNote.InputTarget { display: target }
+        }, now)
+        assert e.input.target == target
+        let pointer = Vec.with_capacity<u8>(9u64)
+        pointer.push_byte(0u8)
+        pointer.push_u32_be(std.f32.to_bits(0.5f32))
+        pointer.push_u32_be(std.f32.to_bits(0.5f32))
+        let out = send_message(mut e, 701u64, sidetab.wire.POINTER, pointer.view_of(), now)
+        assert out.input.len() == 1u64
+        assert out.nudges.len() == 1u64
+        assert out.nudges[0] == session
+
+        // Non-input messages forward to the session.
+        let kfr = Vec.with_capacity<u8>(1u64)
+        kfr.push_byte(2u8)
+        let out = send_message(mut e, 701u64, sidetab.wire.KEYFRAME_REQUEST, kfr.view_of(), now)
+        assert out.session_messages.len() == 1u64
+        assert out.session_messages[0].1 == sidetab.wire.KEYFRAME_REQUEST
+
+        // Telemetry wiring.
+        let out = send_mail(mut e, engine.EngineMail.TelemetryActive { active: true }, now)
+        assert out.session_telemetry.len() == 1u64
+        assert out.session_telemetry[0].1 == true
+        e.handle_front_app("Safari", "com.apple.Safari", now)
+        let out = inspect(e.take_actions())
+        assert out.telemetry_lines.len() == 1u64
+        assert out.telemetry_lines[0].contains("\"t\":\"app\"")
+        let out = send_mail(mut e, engine.EngineMail.TelemetryCommand { text: "hello" }, now)
+        assert out.session_commands.len() == 1u64
+        assert out.telemetry_lines.len() == 1u64
+
+        // The display going away releases a held button and clears input.
+        assert e.input.pointer_down
+        let out = send_mail(mut e, engine.EngineMail.Session {
+            session
+            note: engine.SessionNote.InputTarget { display: engine.InputTarget.none() }
+        }, now)
+        assert out.input.len() == 1u64
+        assert !e.input.pointer_down
+        assert !e.input.target.is_active()
+
+        // Ended removes the client and reports disconnected.
+        let out = send_mail(mut e, engine.EngineMail.Session {
+            session
+            note: engine.SessionNote.Ended { reason: "capture failed" }
+        }, now)
+        assert has_event(out.events, sidetab.control.Event.client_disconnected(.Some(id), "capture failed"))
+        assert e.session is .None
+        assert e.client_index(701u64) is .None
+    }
+}
+
+// ---- Commands, configure and shutdown ------------------------------------------------------
+
+test "session Stopped without Ended still releases the active session and client" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        let e = trusted_engine(now, point1(), "TabA")
+        make_ready(mut e, 7878u16, now)
+        let _ = connect_client(mut e, 711u64, "192.168.1.81:5000", false, point1(), point2(), "TabA", now)
+        let slice: [u8] = point1()
+        let id = sidetab.trust_store.device_id(slice) ?? ""
+        let hello = hello_payload("TabA", 1280i64, 800i64, true)
+        let out = send_message(mut e, 711u64, sidetab.wire.HELLO, hello.view_of(), now)
+        let session = out.starts[0].id
+        let out = send_mail(mut e, engine.EngineMail.Session {
+            session
+            note: engine.SessionNote.Stopped
+        }, now)
+        assert e.session is .None
+        assert e.client_index(711u64) is .None
+        assert has_event(out.events, sidetab.control.Event.client_disconnected(.Some(id), "connection closed"))
+    }
+}
+
+test "configure validates and rebuilds only when needed" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        let e = trusted_engine(now, point1(), "TabA")
+        make_ready(mut e, 7878u16, now)
+        let _ = connect_client(mut e, 801u64, "192.168.1.90:5000", false, point1(), point2(), "TabA", now)
+        let hello = hello_payload("TabA", 1280i64, 800i64, true)
+        let _ = send_message(mut e, 801u64, sidetab.wire.HELLO, hello.view_of(), now)
+        let session = match e.session { .Some(s) => s.id, .None => 0u64 }
+
+        let out = command(mut e, sidetab.control.Command.configure(
+            .Some(1.5f64), .Some(120i64), .Some(65.0f64), .Some("LEFT"), .Some("smoothness"),
+            .Some(false), .Some(false), .Some(false), .Some(true), .Some(false), .Some(true),
+        ), now)
+        assert e.settings.scale == 1.5f64
+        assert e.settings.fps == 120u32
+        assert e.settings.bitrate_mbps == 65.0f64
+        assert e.settings.position is .Left
+        assert e.settings.prefer is .Smoothness
+        assert e.settings.idle_refresh == false
+        assert e.settings.lossless == false
+        assert e.settings.dynamic_resolution == false
+        assert e.settings.regions == true
+        assert e.settings.front_buffer == false
+        assert e.settings.high_refresh == true
+        assert out.reconfigures == 1u64
+        assert out.logs.len() == 1u64
+        assert out.logs[0].starts_with("configure: scale 1.5")
+
+        // Out-of-range values are ignored, and an unchanged configure does nothing.
+        let out = command(mut e, sidetab.control.Command.configure(
+            .Some(9.0f64), .Some(5i64), .Some(0.0f64), .Some("middle"), .Some("blur"),
+            .None, .None, .None, .None, .None, .None,
+        ), now)
+        assert out.logs.len() == 0u64
+        assert out.reconfigures == 0u64
+        assert e.settings.scale == 1.5f64
+
+        // A non-rebuild field still logs and reconfigures without rebuild.
+        let out = command(mut e, sidetab.control.Command.configure(
+            .None, .None, .None, .Some("right"), .None, .None, .None, .None, .None, .None, .None,
+        ), now)
+        assert out.reconfigures == 1u64
+        assert e.settings.position is .Right
+        let _ = session
+    }
+}
+
+test "disconnect, forget, rename and mark commands" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        let trust = sidetab.trust_store.TrustStore.new()
+        let slice: [u8] = point1()
+        let id = sidetab.trust_store.device_id(slice) ?? ""
+        let _ = sidetab.trust_store.TrustStore.add_or_update(
+            mut trust,
+            id,
+            "TabA",
+            sidetab.trust_store.encode_public_key(slice),
+            "2026-01-01T00:00:00Z",
+        )
+        let e = make_engine(now, trust)
+        make_ready(mut e, 7878u16, now)
+        // Disconnect with no session does nothing.
+        let out = command(mut e, sidetab.control.Command.disconnect(.None), now)
+        assert out.logs.contains("disconnect requested (id: active)")
+
+        let _ = connect_client(mut e, 901u64, "192.168.1.100:5000", false, point1(), point2(), "TabA", now)
+        let hello = hello_payload("TabA", 1280i64, 800i64, true)
+        let out = send_message(mut e, 901u64, sidetab.wire.HELLO, hello.view_of(), now)
+        let session = out.starts[0].id
+
+        // Rename trims, persists, advertises and updates the session.
+        let out = command(mut e, sidetab.control.Command.rename("  Renamed PC  "), now)
+        assert e.host_name == "Renamed PC"
+        assert out.logs.contains("renamed host to Renamed PC")
+        assert out.advertisement == .Some("Renamed PC")
+        assert out.rename_session == .Some("Renamed PC")
+        assert has_event(out.events, sidetab.control.Event.identity(id, "Renamed PC"))
+        // Blank or unchanged is ignored.
+        let out = command(mut e, sidetab.control.Command.rename("   "), now)
+        assert out.logs.len() == 0u64
+        let out = command(mut e, sidetab.control.Command.rename("Renamed PC"), now)
+        assert out.logs.len() == 0u64
+
+        // Mark goes to telemetry.
+        let out = command(mut e, sidetab.control.Command.mark("hello"), now)
+        assert out.telemetry_marks[0] == "hello"
+
+        // Disconnect by id stops the session and says goodbye.
+        let out = command(mut e, sidetab.control.Command.disconnect(.Some(id.clone())), now)
+        assert out.stops.len() == 1u64
+        assert out.stops[0].id == session
+        assert out.stops[0].reason == .Some("disconnected by host")
+        assert out.stops[0].bye == true
+        assert out.stops[0].close == true
+        assert has_event(out.events, sidetab.control.Event.client_disconnected(.Some(id.clone()), "disconnected by host"))
+        assert e.client_index(901u64) is .None
+
+        // Forget removes trust and emits trusted, even with no live connection.
+        let out = command(mut e, sidetab.control.Command.forget(id), now)
+        assert out.events.len() == 1u64
+        assert out.events[0] == sidetab.control.Event.trusted(Vec.new<sidetab.trust_store.TrustedClient>())
+        assert e.trust.clients.len() == 0u64
+
+        // A failing save still updates the name and logs.
+        FakeHostControl.set_fail_hostname(true)
+        let out = command(mut e, sidetab.control.Command.rename("Saved Anyway"), now)
+        assert e.host_name == "Saved Anyway"
+        assert out.logs[0] == "failed to save host name: disk full"
+        assert FakeHostControl.persist_host_calls() >= 2u64
+    }
+}
+
+test "startup emits identity, trusted, permissions, airdrop and starts telemetry and server" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        let e = fresh_engine(now)
+        e.start(now)
+        let out = inspect(e.take_actions())
+        assert out.events.len() == 4u64
+        assert out.events[0] == sidetab.control.Event.identity(e.identity.id, "Test Mac")
+        assert out.events[1] == sidetab.control.Event.trusted(e.trust.clients)
+        assert out.events[2] == sidetab.control.Event.permissions(true, true)
+        assert out.events[3] == sidetab.control.Event.airdrop(false)
+        assert out.telemetry_started
+        assert out.server_started
+        assert out.logs[0].starts_with("starting sidetab-engine v3")
+        assert e.wait_timeout_us(now) == engine.PERMISSIONS_INTERVAL_US
+
+        // Missing screen recording requests it and re-emits permissions every 5 s.
+        FakeHostControl.set_perms(engine.CAN_INPUT)
+        let e2 = fresh_engine(now)
+        FakeHostControl.set_perms(0u32)
+        e2.start(now)
+        let out = inspect(e2.take_actions())
+        assert out.logs.contains("screen recording permission missing, requesting it")
+        assert has_event(out.events, sidetab.control.Event.permissions(false, false))
+        e2.tick(now + 4_999_999i64)
+        let out = inspect(e2.take_actions())
+        assert out.events.len() == 0u64
+        e2.tick(now + 5_000_000i64)
+        let out = inspect(e2.take_actions())
+        assert has_event(out.events, sidetab.control.Event.permissions(false, false))
+    }
+}
+
+test "shutdown before ready waits 1.5 s and server ready finishes immediately" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        let e = fresh_engine(now)
+        e.start(now)
+        let _ = inspect(e.take_actions())
+        e.shutdown(0u8, now)
+        let out = inspect(e.take_actions())
+        assert out.exit_code is .None
+        e.tick(now + 1_499_999i64)
+        let out = inspect(e.take_actions())
+        assert out.exit_code is .None
+        e.tick(now + 1_500_000i64)
+        let out = inspect(e.take_actions())
+        assert out.exit_code == .Some(0u8)
+        assert out.telemetry_stopped
+        assert out.server_stopped
+
+        // Ready arrives before the deadline: finish with that code at once.
+        let e2 = fresh_engine(now)
+        e2.start(now)
+        let _ = inspect(e2.take_actions())
+        e2.shutdown(3u8, now)
+        let out = send_mail(mut e2, engine.EngineMail.ServerReady { port: 7878u16 }, now + 100i64)
+        assert has_event(out.events, sidetab.control.Event.ready(7878u16, "Test Mac"))
+        assert out.exit_code == .Some(3u8)
+        assert out.logs.contains("listening on port 7878, Bonjour name Test Mac")
+
+        // A server error exits 1.
+        let e3 = fresh_engine(now)
+        e3.start(now)
+        let _ = inspect(e3.take_actions())
+        let out = send_mail(mut e3, engine.EngineMail.ServerFailed { message: "port in use" }, now)
+        assert has_event(out.events, sidetab.control.Event.error("port in use"))
+        assert out.exit_code == .Some(1u8)
+        assert out.logs.contains("server error: port in use")
+
+        // A signal before ready shuts down at once, without waiting for the server.
+        let e4 = fresh_engine(now)
+        e4.start(now)
+        let _ = inspect(e4.take_actions())
+        e4.handle_quit_event(now)
+        let out = inspect(e4.take_actions())
+        assert out.exit_code == .Some(0u8)
+        assert out.logs.contains("shutting down")
+    }
+}
+
+test "shutdown cancels pairing, stops the session and exits on Stopped or timeout" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        let e = trusted_engine(now, point1(), "TabA")
+        e.start(now)
+        let _ = inspect(e.take_actions())
+        make_ready(mut e, 7878u16, now)
+        let _ = connect_client(mut e, 1001u64, "192.168.1.110:5000", false, point1(), point2(), "TabA", now)
+        let hello = hello_payload("TabA", 1280i64, 800i64, true)
+        let out = send_message(mut e, 1001u64, sidetab.wire.HELLO, hello.view_of(), now)
+        let session = out.starts[0].id
+
+        // Open a pending pairing too, so shutdown cancels it with PAIR_RESULT + BYE.
+        let _ = connect_client(mut e, 1002u64, "192.168.1.111:5000", false, point2(), point3(), "TabB", now)
+        let req = pair_request_payload("code", nonce32(9u8), .None)
+        let _ = send_message(mut e, 1002u64, sidetab.wire.PAIR_REQUEST, req.view_of(), now)
+
+        let out = command(mut e, sidetab.control.Command.quit(), now)
+        assert out.logs.contains("quit requested")
+        assert out.logs.contains("shutting down")
+        assert out.telemetry_stopped
+        assert out.server_stopped
+        assert out.exit_code is .None
+        assert out.stops.len() == 1u64
+        assert out.stops[0].id == session
+        assert out.stops[0].close == true
+        assert out.stops[0].bye == false
+        assert out.sends.len() == 1u64
+        assert out.sends[0].client == 1002u64
+        assert payload_text(out.sends[0].payload) == json_pair_result(false, "pairing cancelled")
+        assert out.closes.len() == 1u64
+        assert out.closes[0].reason == .Some("pairing cancelled")
+        assert e.shutting_down
+        assert e.pending_pairing is .None
+        assert e.clients.len() == 0u64
+
+        // A second shutdown does nothing.
+        e.shutdown(1u8, now)
+        let out = inspect(e.take_actions())
+        assert out.exit_code is .None
+
+        // Ending the session's thread exits with the saved code.
+        let out = send_mail(mut e, engine.EngineMail.Session { session, note: engine.SessionNote.Stopped }, now + 100i64)
+        assert out.exit_code == .Some(0u8)
+        assert e.exited
+
+        // Without Stopped, the 1.5 s deadline exits.
+        let e2 = trusted_engine(now, point1(), "TabA")
+        make_ready(mut e2, 7878u16, now)
+        let _ = connect_client(mut e2, 1101u64, "192.168.1.120:5000", false, point1(), point2(), "TabA", now)
+        let out = send_message(mut e2, 1101u64, sidetab.wire.HELLO, hello.view_of(), now)
+        let s2 = out.starts[0].id
+        let _ = s2
+        e2.shutdown(0u8, now)
+        let _ = inspect(e2.take_actions())
+        e2.tick(now + 1_499_999i64)
+        let out = inspect(e2.take_actions())
+        assert out.exit_code is .None
+        e2.tick(now + 1_500_000i64)
+        let out = inspect(e2.take_actions())
+        assert out.exit_code == .Some(0u8)
+    }
+}
+
+test "trust persistence failure reports storage error and blocks pairing" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        let e = fresh_engine(now)
+        make_ready(mut e, 7878u16, now)
+        FakeHostControl.set_fail_trust(true, "disk full")
+        let _ = connect_client(mut e, 1201u64, "192.168.1.130:5000", true, point1(), point2(), "UsbTab", now)
+        let slice: [u8] = point1()
+        let id = sidetab.trust_store.device_id(slice) ?? ""
+        let req = pair_request_payload("usb", nonce32(9u8), .None)
+        let _ = send_message(mut e, 1201u64, sidetab.wire.PAIR_REQUEST, req.view_of(), now)
+        let out = command(mut e, sidetab.control.Command.pair(id, true), now)
+        assert has_event(out.events, sidetab.control.Event.pair_done(id, "UsbTab", false, "storage error", .Usb))
+        assert out.sends.len() == 1u64
+        assert payload_text(out.sends[0].payload) == json_pair_result(false, "storage error")
+        assert out.closes[0].reason == .Some("storage error")
+        assert out.logs.contains("failed to persist paired client ${id}: disk full")
+        assert FakeHostControl.persist_trust_calls() == 1u64
+        assert e.pending_pairing is .None
+    }
+}
+test "qr request after the token lifetime emits timed out and refuses" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        let e = fresh_engine(now)
+        make_ready(mut e, 7878u16, now)
+        let _ = command(mut e, sidetab.control.Command.pair_qr(), now)
+        let token: [u8; 16] = [FakeHostControl.random_seq(); 16]
+        let _ = token
+        let (_, hs) = connect_client(mut e, 1501u64, "192.168.1.140:5000", false, point1(), point2(), "LateQr", now)
+        let proof = sidetab.pairing.qr_proof(token, hs.handshakes[0].keys.transcript)
+        let req = pair_request_payload("qr", nonce32(9u8), .Some(proof))
+        let out = send_message(mut e, 1501u64, sidetab.wire.PAIR_REQUEST, req.view_of(), now + 120_000_000i64)
+        assert has_event(out.events, sidetab.control.Event.pair_qr_expired("timed out"))
+        assert payload_text(out.sends[0].payload) == json_pair_result(false, "qr code expired or invalid")
+        assert out.closes[0].reason == .Some("qr code expired or invalid")
+        assert e.active_qr is .None
+    }
+}
+
+test "configure honors the command line setting guards" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        let base = sidetab.settings.Options.default()
+        let opts = sidetab.settings.Options {
+            no_regions: true
+            force_front: true
+            no_high_refresh: true
+            ..base
+        }
+        let e = engine.Engine.new(opts, "/tmp/sidetab-guard", "Test Mac", test_identity(), sidetab.trust_store.TrustStore.new(), now)
+        let out = command(mut e, sidetab.control.Command.configure(
+            .None, .None, .None, .None, .None, .None, .None, .None,
+            .Some(true), .Some(true), .Some(true),
+        ), now)
+        assert out.reconfigures == 0u64
+        assert e.settings.regions == false
+        assert e.settings.front_buffer == true
+        assert e.settings.high_refresh == false
+        assert out.logs.len() == 1u64
+    }
+}

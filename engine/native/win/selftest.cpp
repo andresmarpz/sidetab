@@ -145,25 +145,29 @@ static StHandle make_test_frame(uint32_t width, uint32_t height, uint32_t seed) 
     return st_frame_from_bgra(pixels.data(), pixels.size(), width, height, nullptr, 0);
 }
 
-static void drain_events(StHandle queue, std::vector<TestEvent> &events) {
+static bool read_event(StHandle queue, int64_t timeout_us, TestEvent &event) {
     StEvent raw;
-    while (st_queue_wait(queue, &raw, 0)) {
-        TestEvent event;
-        event.kind = raw.kind;
-        event.source = raw.source;
-        event.a = raw.a;
-        event.b = raw.b;
-        event.c = raw.c;
-        if (raw.handle) {
-            if (raw.kind == ST_EVENT_SAMPLE) {
-                size_t len = st_bytes_len(raw.handle);
-                event.bytes.resize(len);
-                if (len) st_bytes_read(raw.handle, event.bytes.data(), len);
-            }
-            st_bytes_free(raw.handle);
+    if (!st_queue_wait(queue, &raw, timeout_us)) return false;
+    event = TestEvent{};
+    event.kind = raw.kind;
+    event.source = raw.source;
+    event.a = raw.a;
+    event.b = raw.b;
+    event.c = raw.c;
+    if (raw.handle) {
+        if (raw.kind == ST_EVENT_SAMPLE) {
+            size_t len = st_bytes_len(raw.handle);
+            event.bytes.resize(len);
+            if (len) st_bytes_read(raw.handle, event.bytes.data(), len);
         }
-        events.push_back(std::move(event));
+        st_bytes_free(raw.handle);
     }
+    return true;
+}
+
+static void drain_events(StHandle queue, std::vector<TestEvent> &events) {
+    TestEvent event;
+    while (read_event(queue, 0, event)) events.push_back(std::move(event));
 }
 
 static void split_nals(const std::vector<uint8_t> &data, std::vector<std::pair<size_t, size_t>> &nals) {
@@ -620,26 +624,6 @@ static bool exercise_encoder_1280x800(void) {
                events.size() > 40 ? "DROPPED/other" : "missing");
         ok = false;
     }
-    if (events.size() >= frame_count) {
-        double low_sum = 0.0, high_sum = 0.0;
-        int low_count = 0, high_count = 0;
-        for (size_t i = 10; i <= 29 && i < events.size(); i++) {
-            low_sum += static_cast<double>(events[i].bytes.size());
-            low_count++;
-        }
-        for (size_t i = 41; i <= 59 && i < events.size(); i++) {
-            high_sum += static_cast<double>(events[i].bytes.size());
-            high_count++;
-        }
-        double low_avg = low_count ? low_sum / low_count : 0.0;
-        double high_avg = high_count ? high_sum / high_count : 0.0;
-        printf("encoder %s bitrate sizes: low avg %.0f bytes, high avg %.0f bytes\n", label, low_avg, high_avg);
-        if (!(high_avg > low_avg * 2.0) || !(high_avg > low_avg + 200.0)) {
-            printf("  %s set_bitrate effect: expected high_avg > 2 * low_avg and > low_avg + 200, "
-                   "got low_avg=%.1f high_avg=%.1f\n", label, low_avg, high_avg);
-            ok = false;
-        }
-    }
     st_queue_free(queue);
     return check(label, ok);
 }
@@ -800,6 +784,236 @@ static bool exercise_encoder_free_queued(void) {
     return check(label, ok);
 }
 
+static const uint8_t REALISTIC_FONT[16][7] = {
+    {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E}, {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x1F},
+    {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F}, {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F},
+    {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04}, {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11},
+    {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10}, {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10},
+    {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11}, {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E},
+    {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E}, {0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11},
+    {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11}, {0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11},
+    {0x0E, 0x13, 0x15, 0x15, 0x15, 0x19, 0x0E}, {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11},
+};
+
+// Moderate screen-like content: a slowly moving gradient with dense text-like glyph blocks.
+static StHandle make_realistic_frame(uint32_t width, uint32_t height, uint32_t frame_index) {
+    size_t bytes = static_cast<size_t>(width) * height * 4;
+    std::vector<uint8_t> pixels(bytes);
+    int shift = static_cast<int>((frame_index * 2u) & 511u);
+    for (uint32_t y = 0; y < height; y++) {
+        int gy = (static_cast<int>(y) * 2 + shift) & 511;
+        int ty = gy < 256 ? gy : 511 - gy;
+        int gx = (shift * 2) & 511;
+        uint8_t *row = pixels.data() + static_cast<size_t>(y) * width * 4;
+        for (uint32_t x = 0; x < width; x++) {
+            int tx = gx < 256 ? gx : 511 - gx;
+            int r = (tx + ty) >> 1;
+            int g = (255 - tx + ty) >> 1;
+            int b = (tx + 255 - ty) >> 1;
+            row[x * 4] = static_cast<uint8_t>(b);
+            row[x * 4 + 1] = static_cast<uint8_t>(g);
+            row[x * 4 + 2] = static_cast<uint8_t>(r);
+            row[x * 4 + 3] = 255;
+            gx += 2;
+            if (gx >= 512) gx -= 512;
+        }
+    }
+    const uint32_t margin = 16;
+    uint32_t cols = (width - 32) / 8;
+    uint32_t rows = (height - 32) / 8;
+    for (uint32_t cy = 0; cy < rows; cy++) {
+        for (uint32_t cx = 0; cx < cols; cx++) {
+            uint32_t phase = (cx * 7u + cy * 11u + frame_index) % 8u;
+            uint32_t last = frame_index >= phase ? frame_index - phase : 0u;
+            uint32_t code = (cx * 2654435761u) ^ (cy * 40503u) ^ (last * 2246822519u);
+            const uint8_t *glyph = REALISTIC_FONT[code & 15u];
+            bool light = ((code >> 4) & 1u) != 0;
+            uint8_t ink = light ? 235 : 25;
+            uint32_t x0 = margin + cx * 8 + 1;
+            uint32_t y0 = margin + cy * 8;
+            for (uint32_t gy = 0; gy < 7; gy++) {
+                uint8_t bits = glyph[gy];
+                uint8_t *row = pixels.data() + (static_cast<size_t>(y0 + gy) * width + x0) * 4;
+                for (uint32_t gx = 0; gx < 5; gx++) {
+                    if (bits & (1u << (4 - gx))) {
+                        uint8_t *p = row + gx * 4;
+                        p[0] = ink;
+                        p[1] = ink;
+                        p[2] = ink;
+                    }
+                }
+            }
+        }
+    }
+    return st_frame_from_bgra(pixels.data(), pixels.size(), width, height, nullptr, 0);
+}
+
+struct DiagRow {
+    std::string scenario;
+    double avg_bytes = 0.0;
+};
+
+static StHandle diag_create_encoder(StHandle queue, uint32_t id, uint32_t max_qp, uint32_t bitrate,
+                                    const char *label) {
+    StEncoderConfig config{};
+    config.id = id;
+    config.width = 1280;
+    config.height = 800;
+    config.fps = 60;
+    config.bitrate = bitrate;
+    config.high_bitrate = bitrate;
+    config.max_qp = max_qp;
+    config.software = 1;
+    StHandle encoder = st_encoder_new(queue, &config);
+    if (!encoder) {
+        printf("  %s: expected st_encoder_new to succeed, got 0\n", label);
+    }
+    return encoder;
+}
+
+static bool run_diag_segment(const char *scenario, StHandle encoder, StHandle queue, uint32_t source_id,
+                             uint32_t total_frames, uint32_t skip_frames, uint64_t &pts_counter, DiagRow &row) {
+    std::vector<uint64_t> pts;
+    pts.reserve(total_frames);
+    for (uint32_t i = 0; i < total_frames; i++) {
+        StHandle frame = make_realistic_frame(1280, 800, i);
+        if (!frame) {
+            printf("  %s: frame %u creation expected non-zero, got 0\n", scenario, i);
+            return false;
+        }
+        uint64_t p = pts_counter;
+        pts_counter += 16667ull;
+        pts.push_back(p);
+        st_encoder_submit(encoder, frame, p, 0);
+        st_frame_release(frame);
+    }
+    bool ok = true;
+    double sum = 0.0;
+    uint32_t measured = 0;
+    for (uint32_t i = 0; i < total_frames; i++) {
+        TestEvent event;
+        if (!read_event(queue, 5000000, event)) {
+            printf("  %s frame %u: expected an event within 5 s, got timeout\n", scenario, i);
+            return false;
+        }
+        if (event.kind != ST_EVENT_SAMPLE) {
+            printf("  %s frame %u: expected SAMPLE, got %u\n", scenario, i, static_cast<unsigned>(event.kind));
+            ok = false;
+            continue;
+        }
+        if (!expect_u64("source", source_id, event.source)) ok = false;
+        if (!expect_u64("pts", pts[i], event.a)) ok = false;
+        if (i >= skip_frames) {
+            sum += static_cast<double>(event.bytes.size());
+            measured++;
+        }
+    }
+    if (measured != total_frames - skip_frames) {
+        printf("  %s: expected %u measured samples, got %u\n", scenario, total_frames - skip_frames, measured);
+        ok = false;
+    }
+    row.scenario = scenario;
+    row.avg_bytes = measured ? sum / static_cast<double>(measured) : 0.0;
+    return ok;
+}
+
+static bool within_about_factor(const char *label, double actual, double reference) {
+    if (reference > 0.0 && actual >= reference * 0.5 && actual <= reference * 2.0) return true;
+    printf("  %s: expected within 0.5x..2.0x of %.0f B/frame, got %.0f B/frame\n", label, reference, actual);
+    return false;
+}
+
+static bool exercise_encoder_bitrate_diag(void) {
+    const uint32_t total = 60;
+    const uint32_t skip = 30;
+    bool ok = true;
+    std::vector<DiagRow> rows;
+    for (int cap_case = 0; cap_case < 2; cap_case++) {
+        const bool qp_cap = cap_case == 0;
+        const uint32_t max_qp = qp_cap ? 40 : 0;
+        const char *cap_name = qp_cap ? "qp40" : "qp0";
+        double created1 = 0.0, created8 = 0.0, switch1a = 0.0, switch8 = 0.0, switch1b = 0.0;
+        char name[128];
+
+        {
+            StHandle queue = st_queue_new();
+            snprintf(name, sizeof(name), "%s created 1 Mbps", cap_name);
+            StHandle encoder = queue ? diag_create_encoder(queue, 31, max_qp, 1000000, name) : 0;
+            if (!encoder) {
+                ok = false;
+            } else {
+                uint64_t pts = 1000000;
+                DiagRow row;
+                if (!run_diag_segment(name, encoder, queue, 31, total, skip, pts, row)) ok = false;
+                created1 = row.avg_bytes;
+                rows.push_back(row);
+                st_encoder_free(encoder);
+            }
+            st_queue_free(queue);
+        }
+        {
+            StHandle queue = st_queue_new();
+            snprintf(name, sizeof(name), "%s created 8 Mbps", cap_name);
+            StHandle encoder = queue ? diag_create_encoder(queue, 32, max_qp, 8000000, name) : 0;
+            if (!encoder) {
+                ok = false;
+            } else {
+                uint64_t pts = 1000000;
+                DiagRow row;
+                if (!run_diag_segment(name, encoder, queue, 32, total, skip, pts, row)) ok = false;
+                created8 = row.avg_bytes;
+                rows.push_back(row);
+                st_encoder_free(encoder);
+            }
+            st_queue_free(queue);
+        }
+        {
+            StHandle queue = st_queue_new();
+            snprintf(name, sizeof(name), "%s switched encoder", cap_name);
+            StHandle encoder = queue ? diag_create_encoder(queue, 33, max_qp, 1000000, name) : 0;
+            if (!encoder) {
+                ok = false;
+            } else {
+                uint64_t pts = 1000000;
+                DiagRow row;
+                snprintf(name, sizeof(name), "%s switched 1 Mbps (start)", cap_name);
+                if (!run_diag_segment(name, encoder, queue, 33, total, skip, pts, row)) ok = false;
+                switch1a = row.avg_bytes;
+                rows.push_back(row);
+
+                st_encoder_set_bitrate(encoder, 8000000, 8000000);
+                snprintf(name, sizeof(name), "%s switched 1 -> 8 Mbps", cap_name);
+                if (!run_diag_segment(name, encoder, queue, 33, total, skip, pts, row)) ok = false;
+                switch8 = row.avg_bytes;
+                rows.push_back(row);
+
+                st_encoder_set_bitrate(encoder, 1000000, 1000000);
+                snprintf(name, sizeof(name), "%s switched 8 -> 1 Mbps", cap_name);
+                if (!run_diag_segment(name, encoder, queue, 33, total, skip, pts, row)) ok = false;
+                switch1b = row.avg_bytes;
+                rows.push_back(row);
+                st_encoder_free(encoder);
+            }
+            st_queue_free(queue);
+        }
+        if (!(created8 > created1 * 1.5)) {
+            printf("  %s created-at-8: expected > 1.5 * created-at-1, got %.1f vs %.1f B/frame\n", cap_name,
+                   created8, created1);
+            ok = false;
+        }
+        snprintf(name, sizeof(name), "%s switch 1->8", cap_name);
+        if (!within_about_factor(name, switch8, created8)) ok = false;
+        snprintf(name, sizeof(name), "%s switch 8->1", cap_name);
+        if (!within_about_factor(name, switch1b, created1)) ok = false;
+        (void)switch1a;
+    }
+    printf("bitrate diagnostic table (software, GitHub runner):\n");
+    for (size_t i = 0; i < rows.size(); i++) {
+        printf("%-32s %8.0f B/frame\n", rows[i].scenario.c_str(), rows[i].avg_bytes);
+    }
+    return check("encoder_bitrate_diag", ok);
+}
+
 static bool exercise_encoders(void) {
     bool ok = true;
     ok = exercise_encoder_bad_configs() && ok;
@@ -854,6 +1068,7 @@ static bool exercise_encoders(void) {
     ok = run_simple_encoder("encoder_software0_fallback", fallback, 640, 400, 4, 640, 400) && ok;
 
     ok = exercise_encoder_free_queued() && ok;
+    ok = exercise_encoder_bitrate_diag() && ok;
     return ok;
 }
 

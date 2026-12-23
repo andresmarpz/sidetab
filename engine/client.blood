@@ -327,7 +327,7 @@ pub fn ClientLink.is_done(c: ClientLink) -> bool {
 pub fn client_connection_task(move link: ClientLink, move to: Sender<EngineMail>) needs { Os, std.tasks.Tasks } {
     scope {
         let writer_task = fork { writer_loop(link) }
-        let session_task = fork { session_loop(link) }
+        let session_task = fork { connection_mail_loop(link) }
         reader_loop(link, to)
         std.tasks.Task.join_ok<()>(move writer_task)
         let _ = enqueue_session(link, SessionRoute.Stop)
@@ -775,7 +775,7 @@ priv fn wait_for_cipher(core: ClientCore) -> u64 needs { Os } {
     0u64
 }
 
-priv fn session_loop(link: ClientLink) needs { Os } {
+priv fn connection_mail_loop(link: ClientLink) needs { Os } {
     let own: ClientLink = ClientLink.share(link)
     std.sync.Shared.with<ClientCore, ()>(own.core, |core: ClientCore| -> () {
         session_run(core)

@@ -1,0 +1,111 @@
+namespace bench
+
+test "defaults match the Swift tool" {
+    let out = parse_options([], "/Users/example", .None)
+    let opts = match out {
+        .Options { options } => options,
+        .Help => Options {},
+    }
+    assert opts.workload == "drag"
+    assert opts.duration == 15.0
+    assert !opts.duration_explicit
+    assert opts.serial == ""
+    assert opts.socket_path == "/Users/example/Library/Application Support/Sidetab/telemetry.sock"
+    assert opts.screencap_dir is .None
+    assert opts.save_trace_path is .None
+    assert !opts.crispness_check
+    assert opts.warmup_sec == 0.6
+    assert opts.settle_sec == 1.5
+    assert opts.surface_flinger
+}
+
+test "serial comes from ANDROID_SERIAL and --serial wins" {
+    let env = parse_options([], "/tmp/home", .Some("abc123"))
+    let a = match env {
+        .Options { options } => options,
+        .Help => Options {},
+    }
+    assert a.serial == "abc123"
+    let flag = parse_options(["--serial", "xyz"], "/tmp/home", .Some("abc123"))
+    let b = match flag {
+        .Options { options } => options,
+        .Help => Options {},
+    }
+    assert b.serial == "xyz"
+}
+
+test "workload and duration flags parse like Swift Double" {
+    let p = parse_options(
+        ["-w", "scroll", "-d", "12.5", "--socket", "/s", "--screencap-dir", "/caps", "--save-trace", "/t", "--warmup", "0.25", "--no-sf", "--crispness"],
+        "/h",
+        .None,
+    )
+    let o = match p {
+        .Options { options } => options,
+        .Help => Options {},
+    }
+    assert o.workload == "scroll"
+    assert o.duration == 12.5 && o.duration_explicit
+    assert o.socket_path == "/s"
+    assert o.screencap_dir is .Some("/caps")
+    assert o.save_trace_path is .Some("/t")
+    assert o.warmup_sec == 0.25
+    assert !o.surface_flinger
+    assert o.crispness_check
+}
+
+test "invalid duration does not set explicit or change the value" {
+    let p = parse_options(["--duration", "nope", "--warmup", "x"], "/h", .None)
+    let o = match p {
+        .Options { options } => options,
+        .Help => Options {},
+    }
+    assert o.duration == 15.0 && !o.duration_explicit
+    assert o.warmup_sec == 0.6
+    let missing = parse_options(["--workload"], "/h", .None)
+    let m = match missing {
+        .Options { options } => options,
+        .Help => Options {},
+    }
+    assert m.workload == "drag"
+    let bad_w = parse_options(["-w"], "/h", .None)
+    let bw = match bad_w {
+        .Options { options } => options,
+        .Help => Options {},
+    }
+    assert bw.workload == "drag"
+}
+
+test "fullvideo gets 300s only when duration was not explicit" {
+    let a = match parse_options(["-w", "fullvideo"], "/h", .None) {
+        .Options { options } => options,
+        .Help => Options {},
+    }
+    assert a.duration == 300.0 && !a.duration_explicit
+    let b = match parse_options(["-w", "fullvideo", "--duration", "40"], "/h", .None) {
+        .Options { options } => options,
+        .Help => Options {},
+    }
+    assert b.duration == 40.0 && b.duration_explicit
+    let c = match parse_options(["--duration", "bad", "-w", "fullvideo"], "/h", .None) {
+        .Options { options } => options,
+        .Help => Options {},
+    }
+    assert c.duration == 300.0 && !c.duration_explicit
+}
+
+test "unknown flags are ignored and help stops parsing" {
+    let out = match parse_options(["--bogus", "value", "-w", "cursor"], "/h", .None) {
+        .Options { options } => options,
+        .Help => Options {},
+    }
+    assert out.workload == "cursor"
+    let h = parse_options(["-w", "cursor", "-h", "--workload", "scroll"], "/h", .None)
+    assert h is .Help
+}
+
+test "socket path joins home like NSString appendingPathComponent" {
+    assert default_socket_path("/") == "/Library/Application Support/Sidetab/telemetry.sock"
+    assert default_socket_path("") == "Library/Application Support/Sidetab/telemetry.sock"
+    assert default_socket_path("/Users/a") == "/Users/a/Library/Application Support/Sidetab/telemetry.sock"
+}

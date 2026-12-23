@@ -1,0 +1,345 @@
+namespace bench
+
+fn sorted_reason_string(items: Vec<(str, i64)>) -> str {
+    let sorted: Vec<(str, i64)> = []
+    for it in items {
+        sorted.push((it.0.clone(), it.1))
+    }
+    sorted.sort_by(|a: (str, i64), b: (str, i64)| -> std.Ordering { std.text.cmp(a.0, b.0) })
+    let out: str = ""
+    for i in 0..sorted.len() {
+        if i > 0u64 { std.text.push(mut out, ", ") }
+        std.text.push(mut out, sorted[i].0)
+        std.text.push(mut out, "=")
+        std.text.push(mut out, fmt_i64(sorted[i].1))
+    }
+    out
+}
+
+pub fn BenchSummary.format_report(s: BenchSummary, workload: str, duration_sec: f64) -> str {
+    let lines: Vec<str> = []
+    lines.push("=== Sidetab Benchmark: ${workload} (${fmt_f64(duration_sec, 1u64)}s) ===")
+    match s.hello {
+        .Some(h) => {
+            lines.push("Stream: ${std.text.ascii_upper_str(h.transport)} (${h.peer}) | ${h.width_px}x${h.height_px} ${h.tiles_x}x${h.tiles_y} @ ${h.fps}fps | ${fmt_f64(h.bitrate_mbps, 0u64)} Mbps | lossless=${fmt_bool(h.lossless)} idleRefresh=${fmt_bool(h.idle_refresh)}")
+        },
+        .None => (),
+    }
+    lines.push("ClockSync: ${s.sync_samples} samples | minRTT=${fmt_f64(s.min_rtt_ms, 2u64)} ms | offset=${fmt_f64(s.clock_offset_ms, 2u64)} ms")
+    lines.push("Captures: ${s.captured_frames} (${fmt_f64(s.capture_fps, 1u64)} fps) | sent ${s.sent_captures} captures (${fmt_f64(s.sent_fps, 1u64)} fps) | presented ${s.presented_captures} captures (${fmt_f64(s.delivered_fps, 1u64)} fps)")
+    lines.push("Throughput: sent=${s.sent_frames} (${fmt_f64(s.sent_fps, 1u64)} fps, ${fmt_f64(s.video_mbps, 1u64)} Mbps) | presented=${s.presented_frames} messages, ${s.presented_captures} captures (${fmt_f64(s.delivered_fps, 1u64)} fps) | unpresented=${s.unpresented_frames}")
+    lines.push("E2E (clock-mapped): p50=${fmt_f64_w(s.e2e.p50, 1u64, 5u64)}  p95=${fmt_f64_w(s.e2e.p95, 1u64, 5u64)}  p99=${fmt_f64_w(s.e2e.p99, 1u64, 5u64)}  max=${fmt_f64_w(s.e2e.max, 1u64, 6u64)} ms  | >50ms:${s.over50}  >80ms:${s.over80}  >100ms:${s.over100}  >150ms:${s.over150}")
+    lines.push("E2E (ack - rtt/2) : p50=${fmt_f64_w(s.e2e_ack.p50, 1u64, 5u64)}  p95=${fmt_f64_w(s.e2e_ack.p95, 1u64, 5u64)}  p99=${fmt_f64_w(s.e2e_ack.p99, 1u64, 5u64)}  max=${fmt_f64_w(s.e2e_ack.max, 1u64, 6u64)} ms")
+    if s.glass.count > 0i64 {
+        let front: bool = s.front_frames > 0i64
+        let star: str = if front { "*" } else { "" }
+        lines.push("Glass${star} (disp->scan): p50=${fmt_f64_w(s.glass.p50, 1u64, 5u64)}  p95=${fmt_f64_w(s.glass.p95, 1u64, 5u64)}  p99=${fmt_f64_w(s.glass.p99, 1u64, 5u64)}  max=${fmt_f64_w(s.glass.max, 1u64, 6u64)} ms  (n=${s.glass.count}, display time -> present fence)")
+        if front {
+            lines.push("note: front-mode glass is estimated (GPU fence + half a refresh) until run C films it; ${s.front_frames} of ${s.glass.count} samples")
+        }
+    }
+    lines.push("Present interval  : p50=${fmt_f64_w(s.present_interval.p50, 1u64, 5u64)}  p95=${fmt_f64_w(s.present_interval.p95, 1u64, 5u64)}  p99=${fmt_f64_w(s.present_interval.p99, 1u64, 5u64)}  max=${fmt_f64_w(s.present_interval.max, 1u64, 6u64)} ms  stddev=${fmt_f64(s.present_interval.stddev, 1u64)} ms")
+    lines.push("Stage breakdown (ms):        p50     p95     p99     max")
+    if s.disp_to_cb.count > 0i64 {
+        lines.push(report_row("display -> capCb", s.disp_to_cb.p50, s.disp_to_cb.p95, s.disp_to_cb.p99, s.disp_to_cb.max))
+    }
+    lines.push(report_row("scPts -> capCb", s.sc_to_cap.p50, s.sc_to_cap.p95, s.sc_to_cap.p99, s.sc_to_cap.max))
+    lines.push(report_row("cap -> encStart", s.cap_to_enc_start.p50, s.cap_to_enc_start.p95, s.cap_to_enc_start.p99, s.cap_to_enc_start.max))
+    lines.push(report_row("tile cut", s.cut.p50, s.cut.p95, s.cut.p99, s.cut.max))
+    lines.push(report_row("VideoToolbox encode", s.encode.p50, s.encode.p95, s.encode.p99, s.encode.max))
+    lines.push(report_row("enc -> socket write", s.enc_to_send_done.p50, s.enc_to_send_done.p95, s.enc_to_send_done.p99, s.enc_to_send_done.max))
+    lines.push(report_row("wire transit (one-way)", s.wire.p50, s.wire.p95, s.wire.p99, s.wire.max))
+    lines.push(report_row("tile recv span", s.recv_span.p50, s.recv_span.p95, s.recv_span.p99, s.recv_span.max))
+    lines.push(report_row("decoder input wait", s.input_wait.p50, s.input_wait.p95, s.input_wait.p99, s.input_wait.max))
+    lines.push(report_row("MediaCodec decode", s.decode.p50, s.decode.p95, s.decode.p99, s.decode.max))
+    lines.push(report_row("TilePresenter hold", s.present_hold.p50, s.present_hold.p95, s.present_hold.p99, s.present_hold.max))
+    if s.release_to_scanout.count > 0i64 {
+        lines.push(report_row("release -> scan-out (SF)", s.release_to_scanout.p50, s.release_to_scanout.p95, s.release_to_scanout.p99, s.release_to_scanout.max))
+    }
+    lines.push("Frame size: p50=${fmt_f64(s.frame_bytes.p50 / 1024.0, 0u64)} KB p95=${fmt_f64(s.frame_bytes.p95 / 1024.0, 0u64)} KB max=${fmt_f64(s.frame_bytes.max / 1024.0, 0u64)} KB | Backlog: p95=${fmt_f64(s.bl_frames.p95, 0u64)} fr/${fmt_f64(s.bl_bytes.p95 / 1024.0, 0u64)} KB max=${fmt_f64(s.bl_frames.max, 0u64)} fr/${fmt_f64(s.bl_bytes.max / 1024.0, 0u64)} KB | Dec inFlight: p95=${fmt_f64(s.in_flight.p95, 0u64)} max=${fmt_f64(s.in_flight.max, 0u64)}")
+    lines.push("RTT: min=${fmt_f64(s.rtt.min, 1u64)} p50=${fmt_f64(s.rtt.p50, 1u64)} p95=${fmt_f64(s.rtt.p95, 1u64)} max=${fmt_f64(s.rtt.max, 1u64)} ms")
+    let skips_str: str = sorted_reason_string(s.skip_by_reason)
+    let kf_str: str = sorted_reason_string(s.keyframes_by_reason)
+    lines.push("Skips: ${s.skip_total} (${if skips_str.is_empty() { "none" } else { skips_str }}) | Drops: host=${s.host_drops} tabDelta=${s.tablet_drop_delta} late=${s.late_drops}")
+    lines.push("Incomplete sets: inWindow=${s.incomplete_presented} tabDelta=${s.tablet_inc_delta} | Keyframes: ${s.keyframes_total} (${if kf_str.is_empty() { "none" } else { kf_str }})")
+    lines.push("Stills during motion: ${s.still_batches} batches, ${s.still_rects} rects, ${fmt_f64(s.still_bytes.to_f64() / 1024.0, 1u64)} KB (${fmt_f64(s.still_wire_bytes.to_f64() / 1_000_000.0, 2u64)} MB wire)")
+
+    if s.regions.messages > 0i64 {
+        let per_second: f64 = if duration_sec > 0.0 { s.regions.copies.to_f64() / duration_sec } else { 0.0 }
+        let mut_text: str = "REGIONs: ${s.regions.messages} messages (${s.regions.copy_messages} with copies, ${fmt_f64(per_second, 1u64)} copies/s, ${s.regions.copies} copies) | copyPx p50=${fmt_f64(s.regions.copy_pixels.p50, 0u64)} | compBytes p50=${fmt_f64(s.regions.comp_bytes.p50, 0u64)} p95=${fmt_f64(s.regions.comp_bytes.p95, 0u64)}"
+        if s.regions.copy_messages == 0i64 {
+            let text2 = mut_text
+            mut_text = "${text2} | no copies: detection did not fire"
+        }
+        lines.push(mut_text)
+    }
+
+    if s.reps.len() > 0u64 {
+        let total_rep_frames: i64 = 0i64
+        for r in s.reps { total_rep_frames += r.frames }
+        if s.all_classic {
+            lines.push("reps: n=100%")
+        } else {
+            let distribution: str = ""
+            for i in 0..s.reps.len() {
+                if i > 0u64 { std.text.push(mut distribution, " ") }
+                let r = s.reps[i]
+                std.text.push(mut distribution, r.rep)
+                std.text.push(mut distribution, "=")
+                let pct: f64 = if total_rep_frames > 0i64 {
+                    r.frames.to_f64() / total_rep_frames.to_f64() * 100.0
+                } else {
+                    0.0
+                }
+                std.text.push(mut distribution, fmt_f64(pct, 1u64))
+                std.text.push(mut distribution, "%")
+            }
+            lines.push("reps: ${distribution}")
+            lines.push("Per-rep stages (p50/p95 ms):")
+            for i in 0..s.reps.len() {
+                let r = s.reps[i]
+                let head: str = "  rep ${r.rep} (${r.frames} fr)"
+                if s.any_scale {
+                    let scale_txt = fmt_f64(r.scale.p50, 0u64)
+                    let scale_txt2 = fmt_f64(r.scale.p95, 0u64)
+                    std.text.push(mut head, " scaleUs ${scale_txt}/${scale_txt2}")
+                }
+                let tail = ": e2e ${fmt_f64(r.e2e.p50, 1u64)}/${fmt_f64(r.e2e.p95, 1u64)}  glass ${fmt_f64(r.glass.p50, 1u64)}/${fmt_f64(r.glass.p95, 1u64)}  sc->cap ${fmt_f64(r.sc_to_cap.p50, 1u64)}/${fmt_f64(r.sc_to_cap.p95, 1u64)}  cap->enc ${fmt_f64(r.cap_to_enc_start.p50, 1u64)}/${fmt_f64(r.cap_to_enc_start.p95, 1u64)}  cut ${fmt_f64(r.cut.p50, 1u64)}/${fmt_f64(r.cut.p95, 1u64)}"
+                std.text.push(mut head, tail)
+                lines.push(head)
+                lines.push("      encode ${fmt_f64(r.encode.p50, 1u64)}/${fmt_f64(r.encode.p95, 1u64)}  enc->send ${fmt_f64(r.enc_to_send_done.p50, 1u64)}/${fmt_f64(r.enc_to_send_done.p95, 1u64)}  wire ${fmt_f64(r.wire.p50, 1u64)}/${fmt_f64(r.wire.p95, 1u64)}  recvSpan ${fmt_f64(r.recv_span.p50, 1u64)}/${fmt_f64(r.recv_span.p95, 1u64)}  inputWait ${fmt_f64(r.input_wait.p50, 1u64)}/${fmt_f64(r.input_wait.p95, 1u64)}  decode ${fmt_f64(r.decode.p50, 1u64)}/${fmt_f64(r.decode.p95, 1u64)}  hold ${fmt_f64(r.hold.p50, 1u64)}/${fmt_f64(r.hold.p95, 1u64)}")
+            }
+        }
+    }
+
+    if s.switches.len() > 0u64 {
+        let switch_reasons: Vec<(str, i64)> = []
+        let switch_pairs: Vec<(str, i64)> = []
+        for i in 0..s.switches.len() {
+            let sw = s.switches[i]
+            let reason: str = if sw.reason.is_empty() { "unknown" } else { sw.reason.clone() }
+            add_count(mut switch_reasons, reason, 1i64)
+            add_count(mut switch_pairs, "${sw.from}->${sw.to}", 1i64)
+        }
+        let reasons: str = sorted_reason_string(switch_reasons)
+        let pairs: str = sorted_reason_string(switch_pairs)
+        lines.push("Switches: ${s.switches.len()} | reasons: ${reasons} | transitions: ${pairs}")
+    }
+    if workload == "fullvideo" {
+        let count_f: f64 = s.switches.len().to_f64()
+        let per10: f64 = if duration_sec > 0.0 { count_f / (duration_sec / 10.0) } else { 0.0 }
+        lines.push("Rung changes: ${s.switches.len()} (${fmt_f64(per10, 1u64)} per 10 s) | oscillations (direction reversals within 3 s): ${s.oscillations}")
+    }
+    if workload == "typing" {
+        let n_idx: Option<u64> = .None
+        for i in 0..s.reps.len() {
+            if s.reps[i].rep == "n" {
+                n_idx = .Some(i)
+                break
+            }
+        }
+        if n_idx is .Some(idx) {
+            let n_frames: i64 = s.reps[idx].frames
+            let total: i64 = 0i64
+            for i in 0..s.reps.len() { total += s.reps[i].frames }
+            let pct: f64 = if total > 0i64 { n_frames.to_f64() / total.to_f64() * 100.0 } else { 0.0 }
+            lines.push("Frames on N: ${fmt_f64(pct, 1u64)}% (${n_frames} of ${total})")
+        }
+    }
+    if s.input_glass.count > 0i64 {
+        lines.push("Input glass (event->scan): p50=${fmt_f64_w(s.input_glass.p50, 1u64, 5u64)} p95=${fmt_f64_w(s.input_glass.p95, 1u64, 5u64)} p99=${fmt_f64_w(s.input_glass.p99, 1u64, 5u64)} max=${fmt_f64_w(s.input_glass.max, 1u64, 6u64)} ms (n=${s.input_glass.count})")
+    }
+    if workload == "onset" {
+        if s.onset_e2e.count > 0i64 {
+            lines.push("Onset frames: e2e p50=${fmt_f64_w(s.onset_e2e.p50, 1u64, 5u64)} p95=${fmt_f64_w(s.onset_e2e.p95, 1u64, 5u64)} | glass p50=${fmt_f64_w(s.onset_glass.p50, 1u64, 5u64)} p95=${fmt_f64_w(s.onset_glass.p95, 1u64, 5u64)} ms (n=${s.onset_e2e.count}, first frame after each onset)")
+        } else {
+            lines.push("Onset frames: no samples")
+        }
+        if s.time_to_exact.count > 0i64 {
+            lines.push("Time-to-exact: p50=${fmt_f64_w(s.time_to_exact.p50, 1u64, 5u64)} p95=${fmt_f64_w(s.time_to_exact.p95, 1u64, 5u64)} max=${fmt_f64_w(s.time_to_exact.max, 1u64, 6u64)} ms | within 250 ms: ${s.settled_within250}/${s.time_to_exact.count} | ${s.time_to_exact_no_still} stops without a still (excluded)")
+            lines.push("  (time-to-exact = stop -> last still line before the next onset; telemetry has no exact block tracking)")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+// ---- Cursor report ---------------------------------------------------------------------
+
+@derive(Copy)
+struct CursorFrame {
+    pts_us: u64,
+    disp_us: u64,
+}
+
+fn first_row_at_least(rows: [Row], value: i64) -> u64 {
+    let l: u64 = loop (l: u64 = 0u64, h: u64 = rows.len()) {
+        if l >= h { break l }
+        let m: u64 = (l + h) / 2u64
+        if rows[m].desired_ns < value { continue(m + 1u64, h) }
+        else { continue(l, m) }
+    }
+    l
+}
+
+fn first_draw_at_least(draws: [CursorDraw], value: u64) -> u64 {
+    let l: u64 = loop (l: u64 = 0u64, h: u64 = draws.len()) {
+        if l >= h { break l }
+        let m: u64 = (l + h) / 2u64
+        if draws[m].sample_us < value { continue(m + 1u64, h) }
+        else { continue(l, m) }
+    }
+    l
+}
+
+fn first_frame_at_least(frames: [CursorFrame], value: u64) -> u64 {
+    let l: u64 = loop (l: u64 = 0u64, h: u64 = frames.len()) {
+        if l >= h { break l }
+        let m: u64 = (l + h) / 2u64
+        if frames[m].disp_us < value { continue(m + 1u64, h) }
+        else { continue(l, m) }
+    }
+    l
+}
+
+fn cursor_fence(rows: [Row], tablet_us: u64, within: i64) -> Option<f64> {
+    let start: i64 = tablet_us.to_i64() * 1000i64
+    let i: u64 = first_row_at_least(rows, start)
+    if i >= rows.len() || rows[i].desired_ns - start > within { return .None }
+    .Some(rows[i].actual_ns.to_f64() / 1000.0)
+}
+
+fn cursor_line(name: str, mut values: Vec<f64>) -> str {
+    if values.len() == 0u64 { return "  ${name}: no samples" }
+    values.sort()
+    let v: [f64] = values.view_of()
+    let n: i64 = values.len().to_i64()
+    let q50: f64 = v[cursor_q_idx(n, 0.5)]
+    let q95: f64 = v[cursor_q_idx(n, 0.95)]
+    let q99: f64 = v[cursor_q_idx(n, 0.99)]
+    let mx: f64 = v[(n - 1i64).to_u64()]
+    "  ${name} p50=${fmt_f64_w(q50, 1u64, 5u64)} p95=${fmt_f64_w(q95, 1u64, 5u64)} p99=${fmt_f64_w(q99, 1u64, 5u64)} max=${fmt_f64_w(mx, 1u64, 5u64)} ms (n=${n})"
+}
+
+fn cursor_q_idx(count: i64, p: f64) -> u64 {
+    let last: i64 = count - 1i64
+    let raw: i64 = (last.to_f64() * p).trunc().to_i64()
+    std.num.min(last, std.num.max(0i64, raw)).to_u64()
+}
+
+pub fn cursor_report(
+    d: TelemetryData,
+    events_us: [u64],
+    video_sf: [Row],
+    window_sf: [Row],
+) -> str {
+    let valid: Vec<SyncSample> = []
+    for s in d.syncs {
+        if s.rtt_us > 0u64 && s.rtt_us < 500_000u64 {
+            valid.push(s)
+        }
+    }
+    valid.sort_by(|a: SyncSample, b: SyncSample| -> std.Ordering { std.Ord.cmp(a.rtt_us, b.rtt_us) })
+    let best: Vec<SyncSample> = []
+    let take: u64 = std.num.max(1u64, std.num.min(6u64, valid.len()))
+    for i in 0..std.num.min(take, valid.len()) {
+        best.push(valid[i])
+    }
+    if best.len() == 0u64 || events_us.len() == 0u64 {
+        return "Cursor latency: no data"
+    }
+    let offsets: Vec<f64> = []
+    for s in best {
+        offsets.push(s.offset_us())
+    }
+    offsets.sort()
+    let offset_us: f64 = offsets[offsets.len() / 2u64]
+    let out: Vec<str> = []
+    out.push("Cursor latency (mouse move posted -> shown on the tablet):")
+    if d.cursor_draws.len() > 0u64 {
+        let draws: Vec<CursorDraw> = []
+        for dr in d.cursor_draws {
+            draws.push(dr)
+        }
+        draws.sort_by(|a: CursorDraw, b: CursorDraw| -> std.Ordering { std.Ord.cmp(a.sample_us, b.sample_us) })
+        let window_rows: Vec<Row> = []
+        for r in window_sf { window_rows.push(r) }
+        window_rows.sort_by(|a: Row, b: Row| -> std.Ordering { std.Ord.cmp(a.desired_ns, b.desired_ns) })
+        let to_draw: Vec<f64> = []
+        let to_scan: Vec<f64> = []
+        for ei in 0..events_us.len() {
+            let ev: u64 = events_us[ei]
+            let i: u64 = first_draw_at_least(draws.view_of(), ev)
+            if i >= draws.len() { continue }
+            let dr = draws[i]
+            if dr.sample_us - ev >= 200_000u64 { continue }
+            let host_draw: f64 = dr.tab_draw_us.to_f64() - offset_us
+            to_draw.push((host_draw - ev.to_f64()) / 1000.0)
+            match cursor_fence(window_rows.view_of(), dr.tab_draw_us, 60_000_000i64) {
+                .Some(f) => to_scan.push((f - offset_us - ev.to_f64()) / 1000.0),
+                .None => (),
+            }
+        }
+        out.push("  mode: client-side cursor (${d.cursor_draws.len()} draws reported)")
+        out.push(cursor_line("move -> tablet draw  ", mut to_draw))
+        out.push(cursor_line("move -> scan-out (SF)", mut to_scan))
+    } else {
+        let presented_at: Map<u64, u64> = Map.new()
+        for i in 0..d.presents.len() {
+            let p = d.presents[i]
+            if !p.late && !presented_at.contains(p.pts) {
+                presented_at.insert(p.pts, p.tab_present_us)
+            }
+        }
+        let frames: Vec<CursorFrame> = []
+        for key in d.caps.keys_view() {
+            match d.caps.get_view(key) {
+                .Some(cap) => {
+                    if cap.disp_us > 0u64 && presented_at.contains(cap.pts_us) {
+                        frames.push(CursorFrame { pts_us: cap.pts_us, disp_us: cap.disp_us })
+                    }
+                },
+                .None => (),
+            }
+        }
+        frames.sort_by(|a: CursorFrame, b: CursorFrame| -> std.Ordering { std.Ord.cmp(a.disp_us, b.disp_us) })
+        let video_rows: Vec<Row> = []
+        for r in video_sf { video_rows.push(r) }
+        video_rows.sort_by(|a: Row, b: Row| -> std.Ordering { std.Ord.cmp(a.desired_ns, b.desired_ns) })
+        let to_present: Vec<f64> = []
+        let to_scan: Vec<f64> = []
+        for ei in 0..events_us.len() {
+            let ev: u64 = events_us[ei]
+            let i: u64 = first_frame_at_least(frames.view_of(), ev)
+            if i >= frames.len() { continue }
+            let fr = frames[i]
+            if fr.disp_us - ev >= 200_000u64 { continue }
+            let release_opt: Option<u64> = presented_at.lookup(fr.pts_us)
+            let release: u64 = match release_opt {
+                .Some(v) => v,
+                .None => continue,
+            }
+            let host_release: f64 = release.to_f64() - offset_us
+            to_present.push((host_release - ev.to_f64()) / 1000.0)
+            let lo: i64 = release.to_i64() * 1000i64 - 8_000_000i64
+            let j: u64 = first_row_at_least(video_rows.view_of(), lo)
+            let bound: i64 = release.to_i64() * 1000i64 + 200_000i64
+            let match_val: Option<i64> = .None
+            let jj: u64 = j
+            while jj < video_rows.len() && video_rows[jj].desired_ns <= bound {
+                match_val = .Some(video_rows[jj].actual_ns)
+                jj += 1u64
+            }
+            match match_val {
+                .Some(f) => {
+                    let host_f: f64 = f.to_f64() / 1000.0 - offset_us
+                    to_scan.push((host_f - ev.to_f64()) / 1000.0)
+                },
+                .None => (),
+            }
+        }
+        out.push("  mode: cursor in the video")
+        out.push(cursor_line("move -> tablet present", mut to_present))
+        out.push(cursor_line("move -> scan-out (SF) ", mut to_scan))
+    }
+    std.text.join(out, "\n")
+}

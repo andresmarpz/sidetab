@@ -322,7 +322,7 @@ def video_layers():
     for line in names:
         m = re.search(r"RequestedLayerState\{(.*?) parentId=", line)
         name = m.group(1) if m else line.strip()
-        if name.startswith("SurfaceView[com.andresmarpz.sidetab") and "(BLAST)" in name:
+        if "SurfaceView[com.andresmarpz.sidetab" in name and "(BLAST)" in name:
             out.append(name)
     return out
 
@@ -351,11 +351,15 @@ def launch_app(flags, clear_logcat=True):
 
 def pointer_run(args, rate, load, label, force_kind="auto"):
     env = {"SIDETAB_FAKE_CURSOR_HZ": str(rate)}
+    engine_args = args.engine_arg + ["--no-regions", "--no-dynamic-resolution"]
     if load == "idle":
         env["SIDETAB_FAKE_STATIC"] = "1"
-    else:
+    elif load == "motion":
         env["SIDETAB_FAKE_FULL_MOTION"] = "1"
-    engine_args = args.engine_arg + ["--no-regions", "--no-dynamic-resolution"]
+    else:
+        # A 60 fps video through the default path; full_motion only reaches about 23 fps.
+        env["SIDETAB_FAKE_SCENARIO"] = "endlessvideo"
+        engine_args = args.engine_arg
     engine = EngineProc(args.engine, label, env, engine_args, auto_pair=True)
     tele = None
     try:
@@ -413,7 +417,7 @@ def pointer_run(args, rate, load, label, force_kind="auto"):
         host_cpu0 = host_cpu_seconds(engine.proc.pid)
         deadline = time.monotonic() + args.seconds
         while time.monotonic() < deadline:
-            if layer and kind == "view":
+            if layer and kind == "view" and not args.pacing_only:
                 for d, a in sample_latency(layer):
                     rows[d] = a
             if time.monotonic() >= next_video:
@@ -423,7 +427,7 @@ def pointer_run(args, rate, load, label, force_kind="auto"):
             if remaining <= 0:
                 break
             time.sleep(min(0.25, remaining))
-        if layer and kind == "view":
+        if layer and kind == "view" and not args.pacing_only:
             for d, a in sample_latency(layer):
                 rows[d] = a
         end_us = host_uptime_us()
@@ -634,10 +638,12 @@ def main():
     ap.add_argument("--rates", default=None)
     ap.add_argument("--kind", choices=["auto", "layer", "view", "both"], default="auto")
     ap.add_argument("--rounds", type=int, default=1)
-    ap.add_argument("--load", choices=["idle", "motion"], default="idle")
+    ap.add_argument("--load", choices=["idle", "motion", "video"], default="idle")
     ap.add_argument("--seconds", type=float, default=3.0)
     ap.add_argument("--label", default="ctl")
     ap.add_argument("--engine-arg", action="append", default=[])
+    ap.add_argument("--pacing-only", action="store_true",
+                    help="do not poll the View window, so View and layer cost the tablet alike")
     ap.add_argument("--install-apk", default=None)
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--raw", default=None, help="write raw latency samples as JSON")

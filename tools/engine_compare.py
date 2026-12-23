@@ -548,6 +548,16 @@ def run_one(engine_path, engine_name, scenario, round_number, seconds, port, ext
         if keep_intervals:
             record["frame_intervals_ms"] = intervals
         record["exe_size_bytes"] = os.path.getsize(engine_path)
+        config_gap = None
+        if (record.get("config_received_ms") is not None
+                and record.get("client_hello_ms") is not None):
+            config_gap = record["config_received_ms"] - record["client_hello_ms"]
+        if ((record.get("connect_first_frame_ms") or 0.0) > 120.0
+                or (config_gap is not None and config_gap > 80.0)):
+            try:
+                record["engine_log_tail"] = engine_proc.log_text()[-3000:]
+            except Exception:
+                pass
 
         quit_elapsed = engine_proc.quit()
         record["quit_ms"] = quit_elapsed * 1000.0

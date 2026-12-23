@@ -682,6 +682,64 @@ test "regions early video frame stays in the reference chain" {
     }
 }
 
+/// A video change plus a small edit elsewhere, then a static screen: the edit and the video
+/// window must both become exact from settle alone.
+priv fn check_mixed_frame_settles(
+    mut s: Session,
+    submit_fails: bool,
+) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
+    let source = pattern_bgra(W, H, 91u32)
+    let model: Vec<u8> = Vec.new<u8>()
+    model.resize_u8(W.to_u64() * H.to_u64() * 4u64, 0u8)
+    let dec = sidetab.region_decode.DecodeScratch.new()
+    drive_video_ownership(mut s, mut source, mut model, mut dec)
+
+    if submit_fails {
+        // The rate gate rejects every video submit from here on.
+        s.display.display_hz = 120i64
+        s.video.last_scaled_submit_us = now_us_i64() + 60_000_000i64
+    }
+    paint_rect(mut source, W, H, 64i64, 64i64, 320i64, 320i64, 500u32)
+    paint_rect(mut source, W, H, 400i64, 400i64, 430i64, 430i64, 501u32)
+    send_test_frame(mut s, source, W, H, 30_000u64, 30_000u64, 0u64)
+    let queued_video = s.video.pending_sets.len()
+    assert queued_video == (if submit_fails { 0u64 } else { 1u64 })
+    complete_scaled_sets(mut s)
+
+    for _ in 0..4u32 {
+        region_settle_tick(mut s)
+    }
+    let settled = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), false, mut dec)
+    assert settled.ok && !settled.refresh
+    assert model_matches(model, source, W.to_u64() * H.to_u64())
+}
+
+test "regions mixed video and lossless frame becomes exact without a new capture" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let s = new_region_session(move mail.sender(), W, H, false, VIDEO_WINDOW_CONFIG)
+        check_mixed_frame_settles(mut s, false)
+        let queue = s.queue
+        close_session(move s)
+        if queue != 0u64 { Os.queue_free(queue) }
+        Mailbox.close_with(move mail, |move item: EngineMail| -> () { drop_engine_mail(move item) })
+    }
+}
+
+test "regions mixed frame whose video submit fails becomes exact without a new capture" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let s = new_region_session(move mail.sender(), W, H, false, VIDEO_WINDOW_CONFIG)
+        check_mixed_frame_settles(mut s, true)
+        let queue = s.queue
+        close_session(move s)
+        if queue != 0u64 { Os.queue_free(queue) }
+        Mailbox.close_with(move mail, |move item: EngineMail| -> () { drop_engine_mail(move item) })
+    }
+}
+
 test "regions link overflow moves the capture to video then settles" {
     if std.os.target() is .Windows { return }
     provide { std.sys.Host, Os, std.tasks.PoolTasks } {

@@ -1412,14 +1412,8 @@ priv fn process_region_frame_inner(
     if copies_to_video && !video_submitted {
         s.regions.last_shift = .None
     }
-    let video_owned: sidetab.block_mask.BlockMask = if video_submitted {
-        decision.video.clone()
-    } else if copy_active && !decision.video.is_empty() {
-        decision.video.clone()
-    } else {
-        region_empty_mask(s)
-    }
-    planner.commit(decision.lossless, video_owned)
+    // Owned by video even when the submit failed: settle then sends the blocks if no capture follows.
+    planner.commit(decision.lossless, decision.video)
     flush_ready_sets(mut s)
     let copied = match detect_info {
         .Some(d) => d.copies > 0i64,

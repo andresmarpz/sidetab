@@ -287,6 +287,134 @@ static bool exercise_gpu_scheduling(void) {
     return sys_check("gpu_scheduling_helper_runs", true);
 }
 
+struct SocketBurstResult {
+    bool ok;
+    double ms;
+    double blocked_ms;
+    size_t bytes;
+};
+
+static SocketBurstResult run_socket_burst(bool fixed_sndbuf) {
+    const size_t total = 1024 * 1024;
+    const size_t chunk = 16 * 1024;
+    SocketBurstResult result{false, 0.0, 0.0, 0};
+    uint16_t port = 0;
+    StHandle listener = st_tcp_listen(0u, 0u, &port);
+    if (!listener) return result;
+    SOCKET proxy = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (proxy == INVALID_SOCKET) {
+        st_tcp_close(listener);
+        return result;
+    }
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(port);
+    if (connect(proxy, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) != 0) {
+        closesocket(proxy);
+        st_tcp_close(listener);
+        return result;
+    }
+    StHandle sock = 0;
+    for (int i = 0; i < 1000 && sock == 0; ++i) {
+        sock = st_tcp_accept(listener);
+        if (!sock) Sleep(1);
+    }
+    st_tcp_close(listener);
+    if (!sock) {
+        closesocket(proxy);
+        return result;
+    }
+    if (fixed_sndbuf) {
+        int sndbuf = 64 * 1024;
+        setsockopt(static_cast<SOCKET>(sock), SOL_SOCKET, SO_SNDBUF,
+                   reinterpret_cast<const char *>(&sndbuf), sizeof(sndbuf));
+    }
+    u_long nonblocking = 1;
+    ioctlsocket(proxy, FIONBIO, &nonblocking);
+
+    std::atomic<size_t> received{0};
+    std::atomic<int> sender_ok{0};
+    std::atomic<long long> sender_ns{0};
+    std::atomic<long long> blocked_ns{0};
+    std::atomic<int> proxy_ok{0};
+
+    std::thread proxy_thread([&]() {
+        size_t got = 0;
+        bool good = true;
+        ULONGLONG deadline = GetTickCount64() + 5000;
+        while (got < total && GetTickCount64() < deadline) {
+            Sleep(10);
+            char buffer[8192];
+            for (;;) {
+                int n = recv(proxy, buffer, sizeof(buffer), 0);
+                if (n > 0) {
+                    got += static_cast<size_t>(n);
+                    if (got >= total) break;
+                } else if (n == 0) {
+                    break;
+                } else {
+                    int err = WSAGetLastError();
+                    if (err == WSAEWOULDBLOCK) break;
+                    good = false;
+                    break;
+                }
+            }
+            if (!good) break;
+        }
+        received.store(got);
+        proxy_ok.store(good ? 1 : 0);
+    });
+
+    std::vector<uint8_t> payload(chunk, 0x5a);
+    std::thread sender_thread([&]() {
+        size_t sent = 0;
+        long long blocked = 0;
+        bool good = true;
+        LARGE_INTEGER started = qpc_now();
+        while (sent < total) {
+            size_t take = total - sent < chunk ? total - sent : chunk;
+            LARGE_INTEGER before = qpc_now();
+            int32_t ok = st_tcp_send(sock, payload.data(), take);
+            LARGE_INTEGER after = qpc_now();
+            if (ok != 1) {
+                good = false;
+                break;
+            }
+            double call_ns = qpc_ns_between(before, after);
+            if (call_ns > 200000.0) blocked += static_cast<long long>(call_ns);
+            sent += take;
+        }
+        LARGE_INTEGER ended = qpc_now();
+        sender_ns.store(static_cast<long long>(qpc_ns_between(started, ended)));
+        blocked_ns.store(blocked);
+        sender_ok.store(good ? 1 : 0);
+    });
+    sender_thread.join();
+    proxy_thread.join();
+    result.ok = sender_ok.load() && proxy_ok.load() && received.load() == total;
+    result.ms = static_cast<double>(sender_ns.load()) / 1e6;
+    result.blocked_ms = static_cast<double>(blocked_ns.load()) / 1e6;
+    result.bytes = received.load();
+    st_tcp_close(sock);
+    closesocket(proxy);
+    return result;
+}
+
+static bool exercise_sockets(void) {
+    SocketBurstResult fixed = run_socket_burst(true);
+    SocketBurstResult automatic = run_socket_burst(false);
+    printf("socket burst 1 MiB, proxy holds data back: fixed64k ok=%d %.1f ms blocked %.1f ms (%.2f MB/s); auto ok=%d %.1f ms blocked %.1f ms (%.2f MB/s)\n",
+           fixed.ok ? 1 : 0, fixed.ms, fixed.blocked_ms,
+           fixed.ms > 0.0 ? 1.0 / (fixed.ms / 1000.0) : 0.0,
+           automatic.ok ? 1 : 0, automatic.ms, automatic.blocked_ms,
+           automatic.ms > 0.0 ? 1.0 / (automatic.ms / 1000.0) : 0.0);
+    bool ok = fixed.ok && automatic.ok;
+    ok = sys_check("socket_burst_integrity", ok) && ok;
+    ok = sys_check("socket_burst_backpressure_visible", automatic.blocked_ms > 0.0) && ok;
+    return ok;
+}
+
 bool exercise_system(void) {
     bool ok = true;
     ok = exercise_thread_roles() && ok;
@@ -294,5 +422,6 @@ bool exercise_system(void) {
     ok = exercise_gpu_scheduling() && ok;
     ok = exercise_queue_events() && ok;
     ok = exercise_queue_timing() && ok;
+    ok = exercise_sockets() && ok;
     return ok;
 }

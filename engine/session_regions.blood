@@ -982,6 +982,12 @@ pub fn send_skipped_region_frame(mut s: Session) needs { Os, std.tasks.Tasks, st
         || s.regions.deferred_region_frame is .Some(_) {
         return
     }
+    // While captures keep coming, the next one carries these changes, and sending this one would
+    // take its slot. The settle tick sends it once the screen stops.
+    let interval_us: u64 = 1_000_000u64 / std.num.max(s.video.stream_fps, 1i64).to_u64()
+    if Os.now_us().saturating_sub(s.video.last_cap_us) < interval_us * 3u64 / 2u64 {
+        return
+    }
     let backlog = ClientLink.backlog(s.client)
     if region_skip_reason(mut s, backlog) is .Some(_) {
         return
@@ -1899,7 +1905,7 @@ pub fn region_settle_tick(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.C
         || s.regions.planner is .None {
         return
     }
-    // The deadline for a skipped capture that no ack or finished send will free.
+    // The deadline for a skipped capture that no ack or finished send sent.
     send_skipped_region_frame(mut s)
     if s.video.last_buffer == 0u64 {
         return

@@ -1007,6 +1007,34 @@ test "regions capture skipped behind pending sets is sent at the deadline" {
     }
 }
 
+test "regions skipped capture leaves the free slot to the next capture while they keep coming" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let s = new_region_session(mail.sender(), W, H, false, VIDEO_WINDOW_CONFIG)
+        let source = pattern_bgra(W, H, 3u32)
+        let model: Vec<u8> = Vec.new<u8>()
+        model.resize_u8(W.to_u64() * H.to_u64() * 4u64, 0u8)
+        let dec = sidetab.region_decode.DecodeScratch.new()
+        send_test_frame(mut s, source, W, H, 1_000u64, 1_000u64, 0u64)
+        let first = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), false, mut dec)
+
+        let _ = backlog_add(s.client.core, 8_000_000i64, 1i64)
+        paint_rect(mut source, W, H, 100i64, 100i64, 130i64, 130i64, 9u32)
+        let now = Os.now_us()
+        send_test_frame(mut s, source, W, H, now, now, 0u64)
+        let _ = backlog_sub(s.client.core, 8_000_000i64, 1i64)
+        handle_mail(mut s, SessionMail.SendDone {
+            token: 0u64, cap_us: 0u64, bytes: 1i64, start_us: 0i64, done_us: 0i64, waited: false,
+        })
+        let at_once = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), false, mut dec)
+
+        close_session(move s)
+        Mailbox.close_with(move mail, |move item: EngineMail| -> () { drop_engine_mail(move item) })
+        assert first.ok && at_once.messages == 0u64
+    }
+}
+
 test "regions encoder drop keeps the lossless updates queued behind the video frame" {
     if std.os.target() is .Windows { return }
     provide { std.sys.Host, Os, std.tasks.PoolTasks } {

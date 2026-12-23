@@ -14,6 +14,8 @@ pub const SCENARIO_FULLVIDEO: u32 = 7u32;
 pub const SCENARIO_APP_SWITCH: u32 = 8u32;
 pub const SCENARIO_LONG_STILL: u32 = 9u32;
 pub const SCENARIO_MIX: u32 = 10u32;
+/// `fullvideo` that never stops, for device runs longer than the lab's scenes.
+pub const SCENARIO_ENDLESS_VIDEO: u32 = 11u32;
 
 pub const BAR_H: i32 = 64i32;
 pub const BAR_CELL: i32 = 24i32;
@@ -33,6 +35,7 @@ pub fn scenario_id(name: str) -> u32 {
     else if name == "app_switch" || name == "appswitch" { SCENARIO_APP_SWITCH }
     else if name == "long_still" || name == "still" { SCENARIO_LONG_STILL }
     else if name == "mix" { SCENARIO_MIX }
+    else if name == "endlessvideo" { SCENARIO_ENDLESS_VIDEO }
     else { SCENARIO_NONE }
 }
 
@@ -47,6 +50,7 @@ pub fn scenario_name(id: u32) -> str {
     else if id == SCENARIO_APP_SWITCH { "app_switch" }
     else if id == SCENARIO_LONG_STILL { "long_still" }
     else if id == SCENARIO_MIX { "mix" }
+    else if id == SCENARIO_ENDLESS_VIDEO { "endlessvideo" }
     else { "none" }
 }
 
@@ -54,6 +58,7 @@ pub fn scenario_name(id: u32) -> str {
 pub fn scenario_stop_tick(id: u32) -> u64 {
     if id == SCENARIO_APP_SWITCH { 120u64 }
     else if id == SCENARIO_LONG_STILL { 0u64 }
+    else if id == SCENARIO_ENDLESS_VIDEO { std.u64.MAX }
     else { 144u64 }
 }
 
@@ -809,6 +814,8 @@ pub fn LabScene.step(mut s: LabScene, tick: u64, mut dirty: Vec<LabRect>) -> boo
         SCENARIO_WINDOW_DRAG => step_window_drag(mut s, tick, mut dirty),
         SCENARIO_VIDEO_WINDOW => step_video_window(mut s, tick, mut dirty),
         SCENARIO_FULLVIDEO => step_fullvideo(mut s, tick, mut dirty),
+        // Tick 0 builds the noise tile; later ticks repeat the scroll without rebuilding it.
+        SCENARIO_ENDLESS_VIDEO => step_fullvideo(mut s, if tick == 0u64 { 0u64 } else { (tick - 1u64) % 144u64 + 1u64 }, mut dirty),
         SCENARIO_APP_SWITCH => step_app_switch(mut s, tick, mut dirty),
         SCENARIO_LONG_STILL => step_long_still(mut s, tick, mut dirty),
         SCENARIO_MIX => step_mix(mut s, tick, mut dirty),

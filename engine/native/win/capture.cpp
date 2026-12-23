@@ -1430,7 +1430,7 @@ struct Capture {
             win_log("[capture] ReleaseFrame failed: 0x%08lX", static_cast<unsigned long>(release_hr));
         }
 
-        if (!composer.has_desktop_frame() || (!had_image && cursor_dirty.empty())) return 0;
+        if (!capture_should_emit(composer.has_desktop_frame(), had_image, cursor_dirty.size())) return 0;
         st_perf_record(ST_PERF_CAP_COPY, 0, st_now_us() - copy_start);
         // Decided before the cursor rects join, or a failed read would look like a cursor-only change.
         bool unknown_dirty = first_frame || (had_image && raw_dirty.empty());

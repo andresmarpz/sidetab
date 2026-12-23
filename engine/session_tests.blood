@@ -439,7 +439,7 @@ test "cursor sampler worker sleeps idle and exits when the session ends" {
         let client = ClientLink.open(3u64, 0u64, "test", true, HANDSHAKE_TIMEOUT_US)
         let telemetry: Option<TelemetryHandle> = .None
         scope {
-            let task = fork { cursor_worker(channel, points, client, telemetry) }
+            let task = fork { cursor_worker(channel, points, client, telemetry, 0u32) }
             sampler.close_control()
             let _ = std.tasks.Task.join_ok<()>(move task)
         }

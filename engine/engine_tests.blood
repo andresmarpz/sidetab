@@ -247,7 +247,10 @@ pub struct CapturedActions {
     pub closes: Vec<CapturedClose>
     pub handshakes: Vec<CapturedHandshake>
     pub rejects: Vec<Vec<u8>>
-    pub input: Vec<engine.InputAction>
+    pub input_starts: Vec<(u64, bool)>
+    pub input_trusts: Vec<(u64, bool)>
+    pub input_targets: Vec<(u64, engine.InputTarget)>
+    pub input_stops: Vec<u64>
     pub nudges: Vec<u64>
     pub nudge_points: Vec<Option<(f64, f64)>>
     pub starts: Vec<CapturedStart>
@@ -275,7 +278,10 @@ priv fn inspect(move actions: Vec<engine.Action>) -> CapturedActions {
         closes: Vec.new<CapturedClose>()
         handshakes: Vec.new<CapturedHandshake>()
         rejects: Vec.new<Vec<u8>>()
-        input: Vec.new<engine.InputAction>()
+        input_starts: Vec.new<(u64, bool)>()
+        input_trusts: Vec.new<(u64, bool)>()
+        input_targets: Vec.new<(u64, engine.InputTarget)>()
+        input_stops: Vec.new<u64>()
         nudges: Vec.new<u64>()
         nudge_points: Vec.new<Option<(f64, f64)>>()
         starts: Vec.new<CapturedStart>()
@@ -304,7 +310,10 @@ priv fn inspect(move actions: Vec<engine.Action>) -> CapturedActions {
                 out.handshakes.push(CapturedHandshake { client, host_hello, keys, host_confirm })
             },
             .ClientRejectHandshake { host_hello, .. } => out.rejects.push(host_hello),
-            .Input { action } => out.input.push(action),
+            .ClientInputStart { client, trusted } => out.input_starts.push((client, trusted)),
+            .ClientInputTrust { client, trusted } => out.input_trusts.push((client, trusted)),
+            .ClientInputTarget { client, target } => out.input_targets.push((client, target)),
+            .ClientInputStop { client } => out.input_stops.push(client),
             .StartSession { id, client, host_name, serial, .. } => {
                 out.starts.push(CapturedStart { id, client, host_name, serial })
             },
@@ -1075,6 +1084,37 @@ test "activation without screen recording parks the tablet in standby" {
     }
 }
 
+test "granting input permission during a session updates trust without reconnect" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        FakeHostControl.set_perms(engine.CAN_CAPTURE)
+        let e = trusted_engine(now, point1(), "TabA")
+        e.start(now)
+        let _ = inspect(e.take_actions())
+        make_ready(mut e, 7878u16, now)
+        let _ = connect_client(mut e, 601u64, "192.168.1.70:5000", false, point1(), point2(), "TabA", now)
+        let hello = hello_payload("TabA", 1280i64, 800i64, true)
+        let out = send_message(mut e, 601u64, sidetab.wire.HELLO, hello.view_of(), now)
+        assert out.starts.len() == 1u64
+        assert out.input_starts.len() == 1u64
+        assert out.input_starts[0].0 == 601u64
+        assert !out.input_starts[0].1
+
+        // Accessibility is granted mid-session; the same session gets the new trust flag.
+        FakeHostControl.set_perms(engine.CAN_CAPTURE | engine.CAN_INPUT)
+        e.tick(now + engine.PERMISSIONS_INTERVAL_US)
+        let out = inspect(e.take_actions())
+        assert has_event(out.events, sidetab.control.Event.permissions(true, true))
+        assert out.input_trusts.len() == 1u64
+        assert out.input_trusts[0].0 == 601u64
+        assert out.input_trusts[0].1
+        assert out.input_stops.len() == 0u64
+        assert out.starts.len() == 0u64
+        assert out.stops.len() == 0u64
+        assert e.session is .Some
+    }
+}
+
 test "session notes update stream, input target, telemetry and disconnect" {
     provide { FakeHostLive } {
         let now = 1_000_000i64
@@ -1086,6 +1126,8 @@ test "session notes update stream, input target, telemetry and disconnect" {
         let hello = hello_payload("TabA", 1280i64, 800i64, true)
         let out = send_message(mut e, 701u64, sidetab.wire.HELLO, hello.view_of(), now)
         let session = out.starts[0].id
+        assert out.input_starts.len() == 1u64
+        assert out.input_starts[0].0 == 701u64
 
         // StreamChanged re-emits connected with the new mode.
         let mode = sidetab.hello.StreamMode { width_px: 1200i64, height_px: 800i64, max_fps: 120i64, tiles_x: 2i64, tiles_y: 2i64 }
@@ -1109,20 +1151,21 @@ test "session notes update stream, input target, telemetry and disconnect" {
 
         // Input target ready: a pointer message becomes an injection and a cursor nudge.
         let target = engine.InputTarget { display_id: 9u32, x: 0i32, y: 0i32, width: 1280u32, height: 800u32, video_height: 800u32 }
-        let _ = send_mail(mut e, engine.EngineMail.Session {
+        let out = send_mail(mut e, engine.EngineMail.Session {
             session
             note: engine.SessionNote.InputTarget { display: target }
         }, now)
-        assert e.input.target == target
+        assert out.input_targets.len() == 1u64
+        assert out.input_targets[0].0 == 701u64
+        assert out.input_targets[0].1 == target
         let pointer = Vec.with_capacity<u8>(9u64)
         pointer.push_byte(0u8)
         pointer.push_u32_be(std.f32.to_bits(0.5f32))
         pointer.push_u32_be(std.f32.to_bits(0.5f32))
+        // Input is handled on the connection reader thread, not by the engine loop.
         let out = send_message(mut e, 701u64, sidetab.wire.POINTER, pointer.view_of(), now)
-        assert out.input.len() == 1u64
-        assert out.nudges.len() == 1u64
-        assert out.nudges[0] == session
-        assert out.nudge_points[0] == .Some((0.5f64, 0.5f64))
+        assert out.input_starts.len() == 0u64
+        assert out.session_messages.len() == 0u64
 
         // Non-input messages forward to the session.
         let kfr = Vec.with_capacity<u8>(1u64)
@@ -1143,15 +1186,13 @@ test "session notes update stream, input target, telemetry and disconnect" {
         assert out.session_commands.len() == 1u64
         assert out.telemetry_lines.len() == 1u64
 
-        // The display going away releases a held button and clears input.
-        assert e.input.pointer_down
+        // The display going away clears the input target.
         let out = send_mail(mut e, engine.EngineMail.Session {
             session
             note: engine.SessionNote.InputTarget { display: engine.InputTarget.none() }
         }, now)
-        assert out.input.len() == 1u64
-        assert !e.input.pointer_down
-        assert !e.input.target.is_active()
+        assert out.input_targets.len() == 1u64
+        assert !out.input_targets[0].1.is_active()
 
         // Ended removes the client and reports disconnected.
         let out = send_mail(mut e, engine.EngineMail.Session {

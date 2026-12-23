@@ -244,7 +244,7 @@ priv fn push_cursor_position(
     let now_us: u64 = Os.now_us()
     let payload_vec: Vec<u8> = sidetab.cursor.position_payload(pos, now_us)
     let payload: std.bytes.Bytes = std.bytes.Bytes.from_vec(move payload_vec)
-    ClientLink.send(client, sidetab.wire.CURSOR_POS, move payload)
+    ClientLink.send_urgent(client, sidetab.wire.CURSOR_POS, move payload)
     let active: bool = telemetry_active_of(telemetry)
     if active {
         let phase: str = if pos.visible { "move" } else { "away" }
@@ -273,7 +273,16 @@ priv fn sample_cursor_position(
 ) needs { Os } {
     let gx: f64 = 0.0f64
     let gy: f64 = 0.0f64
-    if Os.cursor_position(mut gx, mut gy) != 1i32 {
+    if ClientLink.is_input_fake(client) {
+        let point: Option<(f64, f64)> = ClientLink.fake_cursor_position(client)
+        match point {
+            .Some(value) => {
+                gx = value.0
+                gy = value.1
+            },
+            .None => return,
+        }
+    } else if Os.cursor_position(mut gx, mut gy) != 1i32 {
         return
     }
     match sidetab.cursor.position_sample(bounds, gx, gy, state.last_pos) {
@@ -326,19 +335,46 @@ priv fn sample_cursor_shape(
                 png.view_of(),
             )
             let payload: std.bytes.Bytes = std.bytes.Bytes.from_vec(move payload_vec)
-            ClientLink.send(client, sidetab.wire.CURSOR_SHAPE, move payload)
+            ClientLink.send_urgent(client, sidetab.wire.CURSOR_SHAPE, move payload)
         }
         .None => {}
     }
 }
 
+priv fn sample_scripted_cursor(
+    mut state: CursorWorkerState,
+    bounds: sidetab.input_math.DisplayBounds,
+    points: std.sync.Shared<std.sync.Mutex<CursorPointState>>,
+    client: ClientLink,
+    telemetry: Option<TelemetryHandle>,
+    index: u64,
+    rate: u32,
+) needs { Os } {
+    let period: u64 = rate.to_u64()
+    let phase: f64 = (index % period).to_f64() / period.to_f64()
+    let nx: f64 = 0.05f64 + 0.9f64 * phase
+    let ny: f64 = 0.5f64 + 0.2f64 * ((index % period).to_f64() / period.to_f64() - 0.5f64)
+    let gx: f64 = bounds.min_x + nx * bounds.width
+    let gy: f64 = bounds.min_y + ny * bounds.height
+    match sidetab.cursor.position_sample(bounds, gx, gy, state.last_pos) {
+        .Some(pos) => {
+            state.last_pos = .Some(pos)
+            cursor_point_store(points, pos)
+            push_cursor_position(client, telemetry, mut state.bucket, pos)
+        },
+        .None => {}
+    }
+}
+
 /// Runs the cursor sampling fork for the whole session: idle on the command channel until started,
-/// then polls position every 4 ms and shape every 50 ms.
+/// then polls position every 4 ms and shape every 50 ms. Faster polling costs tablet CPU and
+/// draws the pointer no sooner (research log).
 pub fn cursor_worker(
     commands: std.sync.Channel<CursorCommand>,
     points: std.sync.Shared<std.sync.Mutex<CursorPointState>>,
     client: ClientLink,
     telemetry: Option<TelemetryHandle>,
+    script_hz: u32,
 ) needs { Os, std.sys.Clock } {
     let closing: bool = false
     while !closing {
@@ -362,11 +398,29 @@ pub fn cursor_worker(
                     let rgba: Vec<u8> = Vec.zeroed_u8(MAX_CURSOR_BYTES)
                     cursor_point_clear(points)
                     let active: bool = true
+                    let script_interval_ns: u64 = if script_hz > 0u32 { 1_000_000_000u64 / script_hz.to_u64() } else { 0u64 }
+                    let script_index: u64 = 0u64
                     let next_pos_ns: u64 = std.sys.Clock.now()
+                    let next_script_ns: u64 = next_pos_ns
                     let next_shape_ns: u64 = next_pos_ns
                     while active && !closing {
                         let now_ns: u64 = std.sys.Clock.now()
-                        if now_ns >= next_pos_ns {
+                        if script_hz > 0u32 {
+                            if now_ns >= next_script_ns {
+                                sample_scripted_cursor(
+                                    mut state,
+                                    cfg_bounds,
+                                    points,
+                                    client,
+                                    telemetry,
+                                    script_index,
+                                    script_hz,
+                                )
+                                script_index += 1u64
+                                next_script_ns += script_interval_ns
+                                if next_script_ns <= now_ns { next_script_ns = now_ns + script_interval_ns }
+                            }
+                        } else if now_ns >= next_pos_ns {
                             sample_cursor_position(
                                 mut state,
                                 cfg_bounds,
@@ -385,7 +439,8 @@ pub fn cursor_worker(
                             )
                             next_shape_ns = now_ns + SHAPE_INTERVAL_NS
                         }
-                        let due_ns: u64 = if next_pos_ns < next_shape_ns { next_pos_ns } else { next_shape_ns }
+                        let position_due_ns: u64 = if script_hz > 0u32 { next_script_ns } else { next_pos_ns }
+                        let due_ns: u64 = if position_due_ns < next_shape_ns { position_due_ns } else { next_shape_ns }
                         let after_ns: u64 = std.sys.Clock.now()
                         let wait_ns: u64 = if due_ns > after_ns { due_ns - after_ns } else { 0u64 }
                         match commands.recv_timeout(wait_ns) {
@@ -417,8 +472,10 @@ pub fn cursor_worker(
                                         bucket: sidetab.telemetry.ActivityBucket.new("cur", 100_000u64)
                                     }
                                     cursor_point_clear(points)
+                                    script_index = 0u64
                                     let now2: u64 = std.sys.Clock.now()
                                     next_pos_ns = now2
+                                    next_script_ns = now2
                                     next_shape_ns = now2
                                 }
                             },

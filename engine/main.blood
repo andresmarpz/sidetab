@@ -537,6 +537,13 @@ priv fn rt_telemetry_line(state: TelemetryState, line: str) {
     }
 }
 
+priv fn rt_telemetry_active(state: TelemetryState) -> bool {
+    match state {
+        .On { handle, .. } => TelemetryHandle.is_active(handle),
+        .Off => false,
+    }
+}
+
 priv fn rt_telemetry_mark(state: TelemetryState, text: str) needs { Os, std.sys.Clock } {
     match state {
         .On { handle, .. } => { let _ = TelemetryHandle.emit_mark(handle, text) },
@@ -726,31 +733,6 @@ priv fn warm_encoder_service(queue: u64, software_encoder: bool) needs { Os } {
     }
 }
 
-priv fn rt_input_action(action: InputAction) needs { Os } {
-    match action {
-        .Mouse { action: mouse_action, x, y } => {
-            let _ = Os.input_mouse(mouse_action, x, y)
-        },
-        .ReleasePointer { at } => {
-            let x: f64 = 0.0f64
-            let y: f64 = 0.0f64
-            match at {
-                .Some(point) => {
-                    x = point.0
-                    y = point.1
-                },
-                .None => {
-                    let _ = Os.cursor_position(mut x, mut y)
-                },
-            }
-            let _ = Os.input_mouse(MOUSE_LEFT_UP, x, y)
-        },
-        .Scroll { dx, dy, at_point, x, y } => {
-            let _ = Os.input_scroll(dx, dy, if at_point { 1u32 } else { 0u32 }, x, y)
-        },
-    }
-}
-
 priv fn engine_entry(
     options: sidetab.settings.Options,
     host_store: HostStore,
@@ -822,10 +804,13 @@ priv fn engine_entry(
     rt_start_server(server_config, to_engine)
 
     let out: EventOut = EventOut.new(options.control_stdio)
+    let input_trace: bool = match std.sys.Env.var_non_empty("SIDETAB_INPUT_TRACE") {
+        .Some(value) => value == "1",
+        .None => false,
+    }
 
     let links: Vec<LinkEntry> = Vec.new_linear<LinkEntry>()
     let session_entries: Vec<SessionEntry> = Vec.new_linear<SessionEntry>()
-    let fake_input: FakeInput = FakeInput.new()
     let exit_code: Option<u8> = .None
 
     while exit_code is .None {
@@ -877,11 +862,28 @@ priv fn engine_entry(
                             .None => {}
                         }
                     },
-                    .Input { action } => {
-                        if options.fake_source {
-                            FakeInput.apply(mut fake_input, action)
-                        } else {
-                            rt_input_action(action)
+                    .ClientInputStart { client, trusted } => {
+                        match rt_link_index(links, client) {
+                            .Some(i) => ClientLink.start_input(links.view_linear()[i].link, trusted),
+                            .None => {}
+                        }
+                    },
+                    .ClientInputTrust { client, trusted } => {
+                        match rt_link_index(links, client) {
+                            .Some(i) => ClientLink.set_input_trusted(links.view_linear()[i].link, trusted),
+                            .None => {}
+                        }
+                    },
+                    .ClientInputTarget { client, target } => {
+                        match rt_link_index(links, client) {
+                            .Some(i) => ClientLink.set_input_target(links.view_linear()[i].link, target),
+                            .None => {}
+                        }
+                    },
+                    .ClientInputStop { client } => {
+                        match rt_link_index(links, client) {
+                            .Some(i) => ClientLink.stop_input(links.view_linear()[i].link),
+                            .None => {}
                         }
                     },
                     .StartSession {
@@ -1039,8 +1041,20 @@ priv fn engine_entry(
                         let client_id: u64 = link.id()
                         let peer: str = link.peer()
                         let loopback: bool = link.is_loopback()
+                        ClientLink.set_input_mode(link, options.fake_source, input_trace)
+                        ClientLink.set_input_telemetry(link, rt_telemetry_active(telemetry_state))
                         links.push_linear(LinkEntry { id: client_id, link })
                         engine.open_client(client_id, peer, loopback)
+                    },
+                    .InputTrace { line } => {
+                        rt_telemetry_line(telemetry_state, line)
+                    },
+                    .TelemetryActive { active } => {
+                        let count: u64 = links.len_linear()
+                        for index in 0..count {
+                            ClientLink.set_input_telemetry(links.view_linear()[index].link, active)
+                        }
+                        engine.handle_mail(EngineMail.TelemetryActive { active }, now_us)
                     },
                     .ClientClosed { client, peer, reason } => {
                         engine.handle_mail(EngineMail.ClientClosed { client, peer, reason }, now_us)

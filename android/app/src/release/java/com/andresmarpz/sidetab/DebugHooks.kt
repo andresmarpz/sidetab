@@ -9,6 +9,8 @@ import android.content.Intent
  */
 object DebugHooks {
 
+    fun traceFlags(context: Context, intent: Intent?): String? = null
+
     fun handleIntent(context: Context, intent: Intent?, initial: Boolean, actions: DebugActions) = Unit
 
     fun tilingOverride(context: Context, intent: Intent?): Boolean? = null

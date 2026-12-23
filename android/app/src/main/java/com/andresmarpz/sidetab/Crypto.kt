@@ -241,6 +241,7 @@ object Crypto {
         private val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         private val key = SecretKeySpec(keyBytes, "AES")
         private val nonce = ByteArray(NONCE_SIZE)
+        private val headerBuf = ByteArray(HEADER_SIZE)
         private var counter = 0L
 
         init {
@@ -261,15 +262,26 @@ object Crypto {
         }
 
         fun seal(type: Int, payload: ByteArray): ByteArray {
-            val length = payload.size + TAG_SIZE
-            val header = Crypto.header(type, length)
+            val out = ByteArray(HEADER_SIZE + payload.size + TAG_SIZE)
+            sealInto(type, payload, 0, payload.size, out)
+            return out
+        }
+
+        /** Seals a payload into [out] without allocating; returns the wire length (header + tag). */
+        fun sealInto(type: Int, payload: ByteArray, offset: Int, length: Int, out: ByteArray): Int {
+            val wire = length + TAG_SIZE
+            val header = headerBuf
+            header[0] = type.toByte()
+            header[1] = (wire ushr 24).toByte()
+            header[2] = (wire ushr 16).toByte()
+            header[3] = (wire ushr 8).toByte()
+            header[4] = wire.toByte()
             init(Cipher.ENCRYPT_MODE)
             cipher.updateAAD(header)
-            val out = ByteArray(HEADER_SIZE + length)
             System.arraycopy(header, 0, out, 0, HEADER_SIZE)
-            val written = cipher.doFinal(payload, 0, payload.size, out, HEADER_SIZE)
-            check(written == length) { "GCM wrote $written of $length" }
-            return out
+            val written = cipher.doFinal(payload, offset, length, out, HEADER_SIZE)
+            check(written == wire) { "GCM wrote $written of $wire" }
+            return HEADER_SIZE + wire
         }
 
         /** Decrypts into [plain] and returns the payload length. Authentication failure throws. */
@@ -291,6 +303,9 @@ object Crypto {
         private val incoming = AesGcmBox(hostToClient)
 
         fun seal(type: Int, payload: ByteArray): ByteArray = outgoing.seal(type, payload)
+
+        fun sealInto(type: Int, payload: ByteArray, offset: Int, length: Int, out: ByteArray): Int =
+            outgoing.sealInto(type, payload, offset, length, out)
 
         fun openInto(
             type: Int,

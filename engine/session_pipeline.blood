@@ -670,6 +670,14 @@ pub fn start_capture(mut s: Session, display: u64) needs { Os, std.sys.Env } {
             desktop_w, desktop_h, stream_w, stream_h, capture_fps,
             frame_w, frame_h, change_at_ns, change_w, change_h
         )
+        source.static_capture = match std.sys.Env.var_non_empty("SIDETAB_FAKE_STATIC") {
+            .Some(text) => text == "1",
+            .None => false,
+        }
+        source.full_motion = match std.sys.Env.var_non_empty("SIDETAB_FAKE_FULL_MOTION") {
+            .Some(text) => text == "1",
+            .None => false,
+        }
         match std.sys.Env.var_non_empty("SIDETAB_FAKE_SCENARIO") {
             .Some(name) => {
                 let scene_id: u32 = scenario_id(std.text.trim(name))

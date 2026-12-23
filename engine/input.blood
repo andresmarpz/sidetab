@@ -41,6 +41,7 @@ pub struct InputState {
     pub last_point: Option<(f64, f64)>
     pub last_injected: Option<(f64, f64)>
     scroll: sidetab.input_math.ScrollAccumulator
+    pixel_scroll: sidetab.input_math.PixelScrollAccumulator
 }
 
 pub fn InputState.new() -> InputState {
@@ -50,6 +51,7 @@ pub fn InputState.new() -> InputState {
         last_point: .None
         last_injected: .None
         scroll: sidetab.input_math.ScrollAccumulator.new()
+        pixel_scroll: sidetab.input_math.PixelScrollAccumulator.new()
     }
 }
 
@@ -66,6 +68,7 @@ pub fn InputState.set_target(mut s: InputState, target: InputTarget, mut out: Ve
         || target.video_height != s.target.video_height
     {
         s.scroll.reset()
+        s.pixel_scroll.reset()
     }
     if !target.is_active() || target.display_id != s.target.display_id {
         s.last_injected = .None
@@ -143,16 +146,24 @@ pub fn InputState.handle(
                     out.push(InputAction.Scroll { dx: hx, dy: vy, at_point, x, y })
                 }
             } else {
-                match sidetab.input_math.scroll_pixels(s.target.bounds(), s.target.video_height, scroll.dx, scroll.dy) {
+                match sidetab.input_math.PixelScrollAccumulator.accumulate(
+                    mut s.pixel_scroll,
+                    s.target.bounds(),
+                    s.target.video_height,
+                    scroll.dx,
+                    scroll.dy,
+                ) {
                     .Some(pixels) => {
-                        let (at_point, x, y) = scroll_location(s.target, cursor)
-                        out.push(InputAction.Scroll {
-                            dx: pixels.horizontal
-                            dy: pixels.vertical
-                            at_point
-                            x
-                            y
-                        })
+                        if pixels.horizontal != 0i32 || pixels.vertical != 0i32 {
+                            let (at_point, x, y) = scroll_location(s.target, cursor)
+                            out.push(InputAction.Scroll {
+                                dx: pixels.horizontal
+                                dy: pixels.vertical
+                                at_point
+                                x
+                                y
+                            })
+                        }
                     },
                     .None => {}
                 }
@@ -197,6 +208,7 @@ pub fn InputState.stop(mut s: InputState, mut out: Vec<InputAction>) {
     s.target = InputTarget.none()
     s.last_injected = .None
     s.scroll.reset()
+    s.pixel_scroll.reset()
 }
 
 priv fn push_mouse(mut out: Vec<InputAction>, action: u32, update: sidetab.input_math.PointerUpdate) {

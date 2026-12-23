@@ -261,6 +261,7 @@ priv fn drain_sent_regions(
             .CompleteHandshake { host_hello: _, keys: _, host_confirm: _ } => {}
             .RejectHandshake { host_hello: _ } => {}
             .Pong { payload: _ } => {}
+            .Wake => {}
             .Close { reason: _ } => {}
         }
     }

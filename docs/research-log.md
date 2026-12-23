@@ -873,3 +873,153 @@ portrait). Mac: MacBook Pro M5.
   - Typing input glass improved only 3.1 ms; the target was 5.
   - Control (gate 0 = R2 code alone, at 120 Hz): drag 36.3/52.4 vs 37.6/49.7 at 60 Hz, video 59.6 uFPS, so 120 Hz is closer to breaking even than round 2 suggested.
   - `high_refresh` stays default off. Log: 283dff9 on the branch.
+
+### 2026-12-23: control path: reader-thread input, adaptive cursor, SurfaceControl pointer
+- Hypothesis: Handling tablet input on the connection reader thread, sending urgent writer
+  messages ahead of video, polling the cursor faster after movement, and moving the cursor on a
+  SurfaceControl layer removes the engine-loop hop and the window redraw from the pointer path.
+- Method: `engine/client.blood` reader-direct input with shared trust/target/fake/trace state
+  and stop-on-disconnect release; `engine/session_cursor.blood` 1 ms poll for 150 ms after a
+  move and `send_urgent` for cursor position/shape; `android/.../CursorLayer.kt` API 31+ layer
+  with View fallback; `tools/control_bench.py` local before/after; `tools/device_control_bench.py`
+  interleaved View vs layer on the tablet.
+- Numbers: Local 120 Hz pointer rx->ap p95 1.167 -> 0.005 ms, scroll p95 0.024 -> 0.006 ms;
+  all 240/240 applied, no missing/duplicate/out-of-order. Tablet 120 Hz idle pointer
+  sample->apply p50 1.89 -> 1.09 ms, p95 8.92 -> 1.73 ms. Interleaved five-round tables for
+  60/120/240 Hz idle and full-motion video are in `benchmarks.md`; all conditions improved
+  `sample->apply` p50/p95 and tablet CPU fell 5-12 points. View at 240 Hz coalesced about 40%
+  of positions; layer applied all.
+- Corrected: the earlier 29.8 -> 4.4 ms SF number compared a View present fence with a layer
+  transaction commit time and is withdrawn. The API 35 `TransactionStats.getPresentFence()`
+  callback returns an invalid fence (`latch=-1`, `isValid=false`) for position-only layer
+  transactions on this Android 16 tablet; no layer scan-out number is claimed.
+- Verdict: KEPT (engine reader input, adaptive cursor, urgent writer, Android layer). OPEN:
+  tablet touch sender (first run disconnected on UI-thread socket writes; fixed and measured in
+  the 2026-12-23 touch entry below), optional prediction (default-off, unmeasured), layer SF
+  scan-out time (present fence invalid for position-only transactions).
+- Commit/branch: `5a2d042`, `0b74a64`, `4f7aa4a`, merge `68d5046` on `port/control-path`.
+- Why: removes the engine-loop hop and window redraw on the measured pointer path with no loss
+  of input samples and lower tablet CPU; the View fallback stays for older Android and failures.
+
+### 2026-12-23: Mac pixel scroll accumulator and zero-scroll skip
+- Hypothesis: Rounding each accumulated Mac scroll message loses fractions and emits zero
+  actions that still cost a call; keeping the fractional remainder and skipping zero deltas
+  smooths small scrolls.
+- Method: `core/input_math.blood` `PixelScrollAccumulator`; `engine/input.blood` uses it on Mac
+  only, Windows `ScrollAccumulator` unchanged. Checked against the old Swift engine
+  (`git show a7f1934:engine/Sources/sidetab-engine/Input.swift`), which sent
+  `CGEventCreateScrollWheelEvent(nil, .pixel, 2, vertical, horizontal)` after rounding each
+  message separately.
+- Swift comparison: a local AppKit probe (`CGEventCreateScrollWheelEvent` -> `NSEvent`) showed
+  that pixel-unit events already report `kCGScrollWheelEventIsContinuous=1`,
+  `hasPreciseScrollingDeltas=true`, `scrollingDeltaY=wheel1` and `deltaY=wheel1/10`; setting
+  the continuous field explicitly changed nothing, so that line was removed. Apps therefore
+  receive precise pixel deltas (no line snapping) exactly as with the Swift engine. The
+  accumulator fixes an old rounding edge: at factor 0.5, repeated 1 px messages round 0.5 up
+  every time (10 messages -> 10 px with the Swift per-message rounding); keeping the
+  remainder sends 1/0 alternating (10 messages -> 5 px exact). A unit test now asserts that
+  ten 1 px messages at factor 0.5 total 5 px and never exceed 1 px each.
+- Numbers: Unit tests cover 0.8 increments (0 then 1), negative/clamped deltas, NaN, zero video
+  height and the 10x1px total. Local scroll rx->ap p95 0.024 -> 0.006 ms at 120 Hz; zero
+  scroll actions are skipped.
+- Verdict: KEPT (accumulator); explicit `kCGScrollWheelEventIsContinuous` line removed as
+  redundant.
+- Commit/branch: `5a2d042`, `port/control-path`.
+- Why: keeps fractional pixels across samples, removes empty calls and avoids the old 2x
+  round-half-up error without changing event class or line behavior; no Windows behavior
+  change.
+
+### 2026-12-23: Windows tablet-drawn pointer tests and capture rule
+- Hypothesis: The Windows engine's cursor shape and pointer-excluded capture paths need
+  regression tests; a pointer-only move must not encode a frame when the tablet draws the
+  pointer.
+- Method: Extracted `cursor_shape_from_icon` and test hooks in `engine/native/win/input.cpp`;
+  added `exercise_cursor_shapes` and hidden/mono/color/mask/animated checks; extracted
+  `capture_should_emit` in `capture_compose.h`; added `tools/cursor_check.py` to the Windows
+  end-to-end CI job.
+- Numbers: Native self-test compile verified for the four changed files with the Windows SDK
+  headers (clang-cl); runtime self-test is left to the Windows CI job. `cursor_check.py` passed
+  locally against the fake-source engine (3 cursor positions, 1 56x80 cursor shape).
+- Verdict: KEPT; runtime Windows native self-test not run on this machine.
+- Commit/branch: `4f7aa4a`, `port/control-path`.
+- Why: covers cursor shape variants and makes pointer-only captures a pure decision unit test.
+
+
+### 2026-12-23: tablet touch input sender thread, device touch test and latency
+- Hypothesis: Writing input directly on the UI thread caused `NetworkOnMainThreadException`
+  (socket closed, tablet disconnected). A dedicated urgent-display sender thread with a small
+  merge/order queue keeps the UI responsive, preserves every down/up/right click/scroll sum in
+  order, merges only adjacent moves when the sender is behind and adjacent scroll totals, and
+  keeps the cipher counter order by sealing and writing under the same lock. Input is woken by a
+  condition, not polling, and reuses payload/frame buffers. See the prior entry for pointer/work
+  context; this entry records the touch proof.
+- Method: `android/.../InputQueue.kt` (primitive ring queue), sender thread in
+  `ConnectionManager.kt`, `TouchInput` passes event times and sends UP on cancel,
+  `tools/device_touch_test.py` device test (no disconnect, no NetworkOnMainThread/FATAL, every
+  down has an up, no stuck button, positions within 1 px, counts match, two-finger scroll,
+  long press, fast taps, full-motion video, 3 s engine SIGSTOP then SIGCONT),
+  `InputQueueTest.kt` unit tests, and `tools/device_control_bench.py --action touch` for
+  interleaved old/new latency with the instrumented old app.
+- Numbers: `blood check`, Windows-target `blood check` and `blood test --release` passed (497
+  tests). Android `testDebugUnitTest` passed (including InputQueue tests) and the signed release
+  APK built. Real tablet, both locks, TCL TAB A1 Plus, fake-source engine: 10 idle and 10
+  full-motion rounds passed; per round 1 connection, 0 disconnects, 0 FATAL/NetworkOnMainThread;
+  every down matched an up and no button stayed down; positions within 1 px; action counts
+  matched; during SIGSTOP the tablet logged touch handling and the host received the complete
+  sequence after SIGCONT. Touch latency old vs new (2 interleaved runs per load, 1,032 matched
+  samples per app/load): idle event->recorder p50 3.080 -> 3.012 ms, p95 3.761 -> 3.648; motion
+  p50 3.113 -> 3.159 ms (95% CI of median diff -0.009 to +0.089), p95 4.234 -> 4.352. Event->
+  socket write unchanged (idle p50 2.056 -> 2.062; motion 2.195 -> 2.172). Tablet app CPU fell
+  from 41.2% to 27.7% idle and 59.8% to 48.0% motion.
+- Verdict: KEPT for correctness and CPU (fixes the touch disconnect, zero lost/reordered events,
+  latency-neutral); not claimed as a latency speed win. Open: pointer SF end points (present
+  fence invalid for position-only layer transactions), optional prediction, cursor polling CPU.
+- Commit/branch: touch sender commit and device test commit on `port/control-path`.
+- Why: UI thread must never write to the socket; queue + thread make the input path reliable
+  under video load and network stalls without measurable latency cost.
+
+### 2026-12-23: control path review fixes and pointer polling rate
+- Hypothesis: review of the control path found test hooks open to any app, a pointer hidden by the
+  stats overlay, merged drag samples, a release injected outside the input lock, a slow
+  Accessibility grant and a 1 ms poll with no measured benefit.
+- Method: `DebugHooks` split plus a `bench` build type (release code, test hooks); layer hidden
+  only behind the computer list and switch overlay; `InputQueue` merges moves only when 32 events
+  wait; releases injected under the input lock; the reader asks the OS again while untrusted.
+  `tools/device_cursor_visual.py`, `tools/device_touch_test.py --release-apk`,
+  `tools/device_control_bench.py --load video`.
+- Numbers: Pointer rate and View/layer tables in `benchmarks.md`. Screenshots: position, size and
+  single pointer correct at four corners, over stats, after overlays, rotation, resume and at half
+  stream size; none behind the computer list, switch overlay, home screen or after disconnect.
+  An Accessibility grant now applies on the first event after it (before: up to 5 s). A revoke
+  reaches the engine flag within 5 s; the macOS input call refuses it at once. Both were tested
+  with a scripted probe, not by changing the real permission. Windows always reports input as
+  permitted. The new test for the release under the lock fails without the fix.
+- Verdict: KEPT; 1 ms polling DEAD (150% tablet CPU at 1000 messages a second, later apply).
+  OPEN: a moving pointer raises late video frames from about 1% to 5-11%, with the View pointer
+  too. No scan-out time for the layer.
+- Commit/branch: `port/control-path`.
+- Why: every pointer move is one more composition on the tablet; above the panel rate it only
+  adds CPU.
+
+
+### 2026-12-23: how much could a second connection for small messages win?
+- Hypothesis: cursor messages pass video in our own queue but not video already in the shared TCP
+  connection, so a second small connection (cursor, acks, ping, key frame requests) could cut
+  their delay. Measure the upper limit before building anything.
+- Method: `tools/cursor_link_delay.py`: latency-lab client and link model (one FIFO link), this
+  branch's engine, 250 scripted cursor positions a second, engine send time -> modeled arrival,
+  `endlessvideo` against a static picture, 5 seeds of 8 s per link, about 8,600 samples per cell.
+- Numbers (ms, p50 / p95 / p99):
+
+  | Link | With video | No video | Difference | Video Mbps |
+  |---|---|---|---|---|
+  | usb | 1.27 / 3.92 / 8.92 | 1.25 / 1.71 / 6.61 | 0.01 / 2.22 / 2.31 | 50.5 |
+  | wifi | 6.85 / 15.88 / 32.62 | 4.66 / 10.09 / 29.73 | 2.20 / 5.80 / 2.89 | 48.7 |
+  | badwifi | 20.38 / 54.03 / 78.04 | 10.58 / 47.65 / 72.51 | 9.80 / 6.37 / 5.53 | 33.7 |
+
+  p95 difference per seed: usb 2.1-2.3, wifi 3.4-9.0, badwifi 2.7-11.4.
+- Verdict: OPEN, not dead. The p95 difference is above 2 ms on wifi (5.8) and just above on usb
+  (2.2). badwifi: 6.4 ms p95, 9.8 ms p50. Nothing built.
+- Why: these are upper limits from a model, not a tablet. The model counts all queued video
+  ahead of a cursor message and has no socket backpressure. A second connection would still
+  share the same cable or radio, so the real gain should be smaller.

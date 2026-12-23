@@ -26,6 +26,7 @@ pub enum EngineMail {
     Session { session: u64, note: SessionNote }
     TelemetryCommand { text: str }
     TelemetryActive { active: bool }
+    InputTrace { line: str }
 }
 
 pub enum SessionNote {
@@ -65,6 +66,7 @@ pub fn drop_engine_mail(move mail: EngineMail) {
         .Session { session: _, note } => { let _ = note },
         .TelemetryCommand { text } => { let _ = text },
         .TelemetryActive { active: _ } => (),
+        .InputTrace { line } => { let _ = line },
     }
 }
 

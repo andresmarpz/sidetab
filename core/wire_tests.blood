@@ -1,0 +1,459 @@
+namespace sidetab.wire;
+
+priv const HYBRID_HELLO: str = "{\n        \"protocol\": 3,\n        \"device\": \"TCL TAB A1 Plus\",\n        \"widthPx\": 2400,\n        \"heightPx\": 1600,\n        \"densityDpi\": 240,\n        \"maxFps\": 120,\n        \"stills\": [\"png\"],\n        \"modes\": [{\"widthPx\":2400,\"heightPx\":1600,\"maxFps\":30,\"tilesX\":2,\"tilesY\":2}],\n        \"hybrid\": {\"scaled\": [\n            {\"widthPx\":1632,\"heightPx\":1088,\"maxFps\":60},\n            {\"widthPx\":1440,\"heightPx\":960,\"maxFps\":60},\n            {\"widthPx\":1200,\"heightPx\":800,\"maxFps\":60}\n        ], \"adaptive\": true}\n    }"
+
+priv fn doc_str(node: std.json.DocNode, key: str) -> str {
+    match node.get(key) {
+        .Some(child) => child.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn parse_hello_text(s: str) -> Option<sidetab.hello.Hello> {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    sidetab.hello.Hello.parse(raw.view_of())
+}
+
+priv fn hex_of(bytes: [u8]) -> str {
+    std.enc.hex_str(bytes)
+}
+
+test "config advertises acks and has no cursor or hybrid" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let plan: Option<view sidetab.hello.HybridPlan> = .None
+    append_config_payload(mut out, 2400i64, 1600i64, 60i64, "pc", 2i64, 2i64, plan, .None, false, .Queue)
+    let text: str = out.to_str() ?? ""
+    assert text == "{\"acks\":true,\"codec\":\"h264\",\"fps\":60,\"heightPx\":1600,\"host\":\"pc\",\"protocol\":3,\"tilesX\":2,\"tilesY\":2,\"widthPx\":2400}"
+}
+
+test "config advertises hybrid only when planned" {
+    let hello = match parse_hello_text(HYBRID_HELLO) { .Some(h) => h, .None => { assert false; return } }
+    let plan = match hello.hybrid_plan(60i64, true) { .Some(p) => p, .None => { assert false; return } }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let plan_ref: Option<view sidetab.hello.HybridPlan> = .Some(plan)
+    append_config_payload(mut out, 2400i64, 1600i64, 60i64, "pc", 2i64, 2i64, plan_ref, .None, false, .Queue)
+    let text: str = out.to_str() ?? ""
+    let want: str = "{\"acks\":true,\"codec\":\"h264\",\"fps\":60,\"heightPx\":1600,\"host\":\"pc\",\"hybrid\":{\"native\":true,\"scaled\":[{\"heightPx\":1088,\"widthPx\":1632},{\"heightPx\":960,\"widthPx\":1440},{\"heightPx\":800,\"widthPx\":1200}]},\"protocol\":3,\"tilesX\":2,\"tilesY\":2,\"widthPx\":2400}"
+    assert text == want
+    let out2: std.bytes.Bytes = std.bytes.Bytes.new()
+    let none: Option<view sidetab.hello.HybridPlan> = .None
+    append_config_payload(mut out2, 1920i64, 1200i64, 60i64, "pc", 1i64, 1i64, none, .None, false, .Queue)
+    let text2: str = out2.to_str() ?? ""
+    assert !text2.contains("\"hybrid\"")
+}
+
+test "config carries regions and front present in sorted keys" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let none: Option<view sidetab.hello.HybridPlan> = .None
+    append_config_payload(mut out, 2400i64, 1600i64, 60i64, "pc", 1i64, 1i64, none, .Some("zstd"), true, .Front)
+    let text: str = out.to_str() ?? ""
+    assert text == "{\"acks\":true,\"codec\":\"h264\",\"fps\":60,\"heightPx\":1600,\"host\":\"pc\",\"present\":\"front\",\"protocol\":3,\"regions\":{\"codec\":\"zstd\",\"copy\":true},\"tilesX\":1,\"tilesY\":1,\"widthPx\":2400}"
+}
+
+test "encodes scaled frame header big endian" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let annex: [u8] = [0x00u8, 0x00u8, 0x01u8, 0x65u8]
+    append_scaled_frame_payload(mut out, 0x0102030405060708u64, ScaledFrameFlags { keyframe: true, prime: true }, 2u8, 1632u16, 1088u16, annex)
+    let p: [u8] = out.view_of()
+    assert p.len == 18u64
+    assert std.bytes.load_u64_be(p, 0u64) == 0x0102030405060708u64
+    assert p[8] == 0x03u8
+    assert p[9] == 2u8
+    assert std.bytes.load_u16_be(p, 10u64) == 1632u16
+    assert std.bytes.load_u16_be(p, 12u64) == 1088u16
+    assert p[14] == 0x00u8 && p[15] == 0x00u8 && p[16] == 0x01u8 && p[17] == 0x65u8
+    let plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    let empty: [u8] = []
+    append_scaled_frame_payload(mut plain, 0u64, ScaledFrameFlags {}, 0u8, 1200u16, 800u16, empty)
+    let pp: [u8] = plain.view_of()
+    assert pp.len == 14u64
+    assert pp[8] == 0x00u8
+}
+
+test "parses eight and sixteen byte acks" {
+    let pts: u64 = 0x0102030405060708u64
+    let short: std.bytes.Bytes = std.bytes.Bytes.new()
+    short.push_u64_be(pts)
+    let a = match parse_presented_ack(short.view_of()) { .Some(v) => v, .None => { assert false; return } }
+    assert a.pts_micros == pts
+    assert a.stats.is_none()
+    let long: std.bytes.Bytes = std.bytes.Bytes.new()
+    long.push_u64_be(pts)
+    long.push_u32_be(1500u32)
+    long.push_u32_be(2500u32)
+    let full = match parse_presented_ack(long.view_of()) { .Some(v) => v, .None => { assert false; return } }
+    assert full.pts_micros == pts
+    let stats = match full.stats { .Some(s) => s, .None => { assert false; return } }
+    assert stats.tablet_us == 1500u32
+    assert stats.decode_us == 2500u32
+    let twelve = match parse_presented_ack(long.view_of()[0u64..12u64]) { .Some(v) => v, .None => { assert false; return } }
+    assert twelve.stats.is_none()
+    let tiny: [u8] = [1u8, 2u8, 3u8]
+    assert parse_presented_ack(tiny).is_none()
+}
+
+test "parses the three pair request methods" {
+    let nonce: str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+    let code_raw: str = "{\"method\":\"code\",\"nonce\":\"${nonce}\"}"
+    let code_bytes: Vec<u8> = std.bytes.of_str(code_raw)
+    let parsed = match parse_pair_request_full(code_bytes.view_of()) { .Some(v) => v, .None => { assert false; return } }
+    assert parsed.method is PairMethod.Code
+    assert parsed.nonce[0] == 0u8
+    assert parsed.nonce[31] == 0x1fu8
+    assert parsed.token_proof.is_none()
+    let usb_raw: str = "{\"method\":\"usb\",\"nonce\":\"${nonce}\"}"
+    let usb_bytes: Vec<u8> = std.bytes.of_str(usb_raw)
+    let usb = match parse_pair_request_full(usb_bytes.view_of()) { .Some(v) => v, .None => { assert false; return } }
+    assert usb.method is PairMethod.Usb
+    let qr_raw: str = "{\"method\":\"qr\",\"nonce\":\"${nonce}\",\"tokenProof\":\"syE6eSgtpVVkEwpbFT8m_0re38FO1QfjTn2jOT5-As0\"}"
+    let qr_bytes: Vec<u8> = std.bytes.of_str(qr_raw)
+    let qr = match parse_pair_request_full(qr_bytes.view_of()) { .Some(v) => v, .None => { assert false; return } }
+    assert qr.method is PairMethod.Qr
+    assert qr.token_proof.is_some()
+    let type_only = parse_pair_request(code_bytes.view_of())
+    assert type_only is .Some(PairMethod.Code)
+}
+
+test "rejects malformed pair requests" {
+    let empty: [u8] = []
+    assert parse_pair_request_full(empty).is_none()
+    let obj: Vec<u8> = std.bytes.of_str("{}")
+    assert parse_pair_request_full(obj.view_of()).is_none()
+    let no_nonce: Vec<u8> = std.bytes.of_str("{\"method\":\"code\"}")
+    assert parse_pair_request_full(no_nonce.view_of()).is_none()
+    let other: Vec<u8> = std.bytes.of_str("{\"method\":\"other\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"}")
+    assert parse_pair_request_full(other.view_of()).is_none()
+    let short_nonce: Vec<u8> = std.bytes.of_str("{\"method\":\"code\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODw==\"}")
+    assert parse_pair_request_full(short_nonce.view_of()).is_none()
+    let qr_no_proof: Vec<u8> = std.bytes.of_str("{\"method\":\"qr\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"}")
+    assert parse_pair_request_full(qr_no_proof.view_of()).is_none()
+    let qr_std: Vec<u8> = std.bytes.of_str("{\"method\":\"qr\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"tokenProof\":\"syE6eSgtpVVkEwpbFT8m/0re38FO1QfjTn2jOT5+As0=\"}")
+    assert parse_pair_request_full(qr_std.view_of()).is_none()
+    let qr_short: Vec<u8> = std.bytes.of_str("{\"method\":\"qr\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"tokenProof\":\"short\"}")
+    assert parse_pair_request_full(qr_short.view_of()).is_none()
+}
+
+test "builds host confirm and cleartext bye payloads" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    append_host_confirm_payload(mut out, true)
+    assert (out.to_str() ?? "") == "{\"known\":true}"
+    let out2: std.bytes.Bytes = std.bytes.Bytes.new()
+    append_host_confirm_payload(mut out2, false)
+    assert (out2.to_str() ?? "") == "{\"known\":false}"
+    let out3: std.bytes.Bytes = std.bytes.Bytes.new()
+    append_cleartext_bye_payload(mut out3, "invalid handshake")
+    assert (out3.to_str() ?? "") == "{\"protocol\":3,\"reason\":\"invalid handshake\"}"
+}
+
+test "json builders match pairing vectors and escape like foundation" {
+    provide { std.sys.Host } {
+        let text: str = std.sys.Fs.read_text("docs/test-vectors/pairing-v3.json")?
+        let doc: std.json.Doc = std.json.Doc.parse(text)?
+        let root = doc.root()
+        let plaintexts = root.get("plaintexts") ?? return
+        let m = root.get("messages") ?? return
+        let keys = root.get("keys") ?? return
+        let inputs = root.get("inputs") ?? return
+        let derived = root.get("derived") ?? return
+        let hc_false = doc_str(plaintexts, "hostConfirmKnownFalse")
+        let hc_true = doc_str(plaintexts, "hostConfirmKnownTrue")
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        append_host_confirm_payload(mut out, false)
+        assert (out.to_str() ?? "") == hc_false
+        let out2: std.bytes.Bytes = std.bytes.Bytes.new()
+        append_host_confirm_payload(mut out2, true)
+        assert (out2.to_str() ?? "") == hc_true
+        let pr = doc_str(plaintexts, "pairResultAccepted")
+        let out3: std.bytes.Bytes = std.bytes.Bytes.new()
+        append_pair_result_payload(mut out3, true, "accepted")
+        assert (out3.to_str() ?? "") == pr
+        let ch_hex = doc_str(m, "clientHelloHex")
+        let ch_bytes: Vec<u8> = std.enc.hex_decode_vec(ch_hex)?
+        let parsed = parse_client_hello(ch_bytes.view_of())
+        let client = match parsed { .Ok(c) => c, _ => { assert false; return } }
+        let client_id = doc_str(keys, "clientId")
+        let client_name = doc_str(inputs, "clientName")
+        assert client.id == client_id
+        assert client.name == client_name
+        let pk_slice: [u8] = client.public_key
+        let eph_slice: [u8] = client.ephemeral
+        let commit_slice: [u8] = client.commit
+        let pk_hex = doc_str(keys, "clientStaticPublicHex")
+        let eph_hex = doc_str(keys, "clientEphemeralPublicHex")
+        let commit_hex = doc_str(derived, "commitHex")
+        assert hex_of(pk_slice) == pk_hex
+        assert hex_of(eph_slice) == eph_hex
+        assert hex_of(commit_slice) == commit_hex
+        let pk_b64 = doc_str(keys, "clientStaticPublicB64")
+        assert client.public_key_base64 == pk_b64
+        let eph_b64 = doc_str(keys, "clientEphemeralPublicB64")
+        let commit_b64 = doc_str(derived, "commitB64")
+        let bad_pub: [u8; 65] = [0u8; 65]
+        bad_pub[0] = 0x04u8
+        bad_pub[64] = 0x01u8
+        let bad_slice: [u8] = bad_pub
+        let bad_pub_b64: str = std.enc.base64_str(bad_slice, std.enc.Base64.Standard)
+        let bad_digest: [u8; 32] = std.crypto.sha256(bad_slice)
+        let bad_digest_bytes: [u8] = bad_digest
+        let bad_hex: str = std.enc.hex_str(bad_digest_bytes)
+        let bad_id: view str = bad_hex[0u64..32u64]
+        let bad_json: str = "{\"protocol\":3,\"id\":\"${bad_id}\",\"name\":\"t\",\"publicKey\":\"${bad_pub_b64}\",\"ephemeral\":\"${eph_b64}\",\"commit\":\"${commit_b64}\"}"
+        let bad_bytes: Vec<u8> = std.bytes.of_str(bad_json)
+        match parse_client_hello(bad_bytes.view_of()) {
+            .Invalid => {},
+            _ => assert false,
+        }
+        let outdated_raw: Vec<u8> = std.bytes.of_str("{\"protocol\":2}")
+        let outdated = parse_client_hello(outdated_raw.view_of())
+        match outdated {
+            .Outdated { protocol, name } => {
+                assert protocol == 2i64
+                assert name == "a tablet"
+            }
+            _ => assert false,
+        }
+        let code_p = doc_str(plaintexts, "pairRequestCode")
+        let code_b: Vec<u8> = std.bytes.of_str(code_p)
+        let req = match parse_pair_request_full(code_b.view_of()) { .Some(r) => r, .None => { assert false; return } }
+        assert req.method is PairMethod.Code
+        let nonce_hex = doc_str(inputs, "clientNonceHex")
+        let nonce_bytes: Vec<u8> = std.enc.hex_decode_vec(nonce_hex)?
+        assert req.nonce[0] == nonce_bytes[0]
+        assert req.nonce[31] == nonce_bytes[31]
+    }
+}
+
+test "builders encode every host payload" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    append_frame_payload(mut out, 9u64, true, [0x00u8, 0x00u8, 0x00u8, 0x01u8])
+    let p: [u8] = out.view_of()
+    assert p.len == 13u64
+    assert std.bytes.load_u64_be(p, 0u64) == 9u64
+    assert p[8] == 1u8
+    assert p[9] == 0u8
+
+    let tile: std.bytes.Bytes = std.bytes.Bytes.new()
+    append_tile_payload(mut tile, 7u64, false, 3u8, 0x0Fu8, [0xAAu8, 0xBBu8])
+    let tp: [u8] = tile.view_of()
+    assert tp.len == 13u64
+    assert tp[8] == 0u8 && tp[9] == 3u8 && tp[10] == 0x0Fu8 && tp[11] == 0xAAu8
+
+    let still: std.bytes.Bytes = std.bytes.Bytes.new()
+    append_still_payload(mut still, 5u64, 64u16, 128u16, 64u16, 64u16, [0x89u8, 0x50u8])
+    let sp: [u8] = still.view_of()
+    assert sp.len == 19u64
+    assert std.bytes.load_u64_be(sp, 0u64) == 5u64
+    assert std.bytes.load_u16_be(sp, 8u64) == 64u16
+    assert std.bytes.load_u16_be(sp, 10u64) == 128u16
+    assert sp[16] == STILL_FORMAT_PNG
+    assert sp[17] == 0x89u8
+
+    let dirty: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rects: [Rect] = [Rect { x: 0u16, y: 64u16, w: 128u16, h: 64u16 }]
+    append_dirty_payload(mut dirty, 6u64, rects)
+    let dp: [u8] = dirty.view_of()
+    assert dp.len == 18u64
+    assert std.bytes.load_u16_be(dp, 8u64) == 1u16
+    assert std.bytes.load_u16_be(dp, 10u64) == 0u16
+    assert std.bytes.load_u16_be(dp, 12u64) == 64u16
+
+    let rpayload: std.bytes.Bytes = std.bytes.Bytes.new()
+    let copies: [CopyOp] = [CopyOp { sx: 0u16, sy: 64u16, dx: 0u16, dy: 0u16, w: 64u16, h: 64u16 }]
+    let rrects: [Rect] = [Rect { x: 64u16, y: 0u16, w: 64u16, h: 64u16 }]
+    let chunks: [RegionChunk] = [RegionChunk { raw_len: 4u32, comp_len: 2u32 }]
+    append_region_payload(mut rpayload, 8u64, REGION_FLAG_COPIES, REGION_CODEC_ZSTD, copies, rrects, chunks, [0x11u8, 0x22u8])
+    let rp: [u8] = rpayload.view_of()
+    assert rp.len == 12u64 + 2u64 + 12u64 + 8u64 + 2u64 + 8u64 + 2u64
+    assert rp[8] == REGION_FLAG_COPIES
+    assert rp[9] == REGION_CODEC_ZSTD
+    assert std.bytes.load_u16_be(rp, 10u64) == 1u16
+    assert std.bytes.load_u16_be(rp, 24u64) == 1u16
+    assert std.bytes.load_u16_be(rp, 34u64) == 1u16
+    assert std.bytes.load_u32_be(rp, 36u64) == 4u32
+    assert std.bytes.load_u32_be(rp, 40u64) == 2u32
+    assert rp[44] == 0x11u8 && rp[45] == 0x22u8
+
+    let tele: std.bytes.Bytes = std.bytes.Bytes.new()
+    append_telemetry_payload(mut tele, 2u8, .Some(0x0102030405060708u64))
+    assert tele.len() == 9u64
+    assert tele.byte(0u64) == 2u8
+    assert std.bytes.load_u64_be(tele.view_of(), 1u64) == 0x0102030405060708u64
+    let tele2: std.bytes.Bytes = std.bytes.Bytes.new()
+    append_telemetry_payload(mut tele2, 1u8, .None)
+    assert tele2.len() == 1u64
+
+    let shape: std.bytes.Bytes = std.bytes.Bytes.new()
+    append_cursor_shape_payload(mut shape, 3u16, 4u16, [0x89u8, 0x50u8])
+    let shp: [u8] = shape.view_of()
+    assert shp.len == 6u64
+    assert std.bytes.load_u16_be(shp, 0u64) == 3u16
+    assert std.bytes.load_u16_be(shp, 2u64) == 4u16
+
+    let pos: std.bytes.Bytes = std.bytes.Bytes.new()
+    append_cursor_position_payload(mut pos, true, 0.5f32, 0.25f32, 42u64)
+    let pp: [u8] = pos.view_of()
+    assert pp.len == 17u64
+    assert pp[0] == 1u8
+    assert std.f32.from_bits(std.bytes.load_u32_be(pp, 1u64)) == 0.5f32
+    assert std.f32.from_bits(std.bytes.load_u32_be(pp, 5u64)) == 0.25f32
+    assert std.bytes.load_u64_be(pp, 9u64) == 42u64
+
+    let ping: std.bytes.Bytes = std.bytes.Bytes.new()
+    append_host_ping_payload(mut ping, 99u64)
+    assert ping.len() == 8u64
+    assert parse_ping(ping.view_of()) == .Some(99u64)
+    assert parse_pong(ping.view_of()) == .Some(99u64)
+    let pong: std.bytes.Bytes = std.bytes.Bytes.new()
+    append_host_pong_payload(mut pong, ping.view_of())
+    assert pong.len() == 8u64
+    assert pong.view_of()[7] == 99u8
+}
+
+test "parsers accept tablet payloads and reject short ones" {
+    let ptr: std.bytes.Bytes = std.bytes.Bytes.new()
+    ptr.push_byte(1u8)
+    ptr.push_u32_be(std.f32.to_bits(0.75f32))
+    ptr.push_u32_be(std.f32.to_bits(0.25f32))
+    let p = match parse_pointer(ptr.view_of()) { .Some(v) => v, .None => { assert false; return } }
+    assert p.phase == 1u8
+    assert p.x == 0.75f32
+    assert p.y == 0.25f32
+    assert parse_pointer(ptr.view_of()[0u64..8u64]).is_none()
+
+    let scr: std.bytes.Bytes = std.bytes.Bytes.new()
+    scr.push_u32_be(std.f32.to_bits(-2.0f32))
+    scr.push_u32_be(std.f32.to_bits(3.5f32))
+    let s = match parse_scroll(scr.view_of()) { .Some(v) => v, .None => { assert false; return } }
+    assert s.dx == -2.0f32
+    assert s.dy == 3.5f32
+    assert parse_scroll(scr.view_of()[0u64..7u64]).is_none()
+
+    let rc: std.bytes.Bytes = std.bytes.Bytes.new()
+    rc.push_u32_be(std.f32.to_bits(0.5f32))
+    rc.push_u32_be(std.f32.to_bits(0.5f32))
+    let r = match parse_right_click(rc.view_of()) { .Some(v) => v, .None => { assert false; return } }
+    assert r.x == 0.5f32
+    assert parse_right_click(rc.view_of()[0u64..7u64]).is_none()
+
+    let empty: [u8] = []
+    assert parse_keyframe_request(empty) == 0x03u8
+    assert parse_keyframe_request([0x04u8, 0x99u8]) == 0x04u8
+
+    let tiny_time: [u8] = [1u8, 2u8, 3u8]
+    assert parse_ping(tiny_time).is_none()
+    assert parse_pong(tiny_time).is_none()
+
+    let pres: std.bytes.Bytes = std.bytes.Bytes.new()
+    pres.push_u64_be(1u64)
+    pres.push_u64_be(2u64)
+    pres.push_u64_be(3u64)
+    for _ in 0u64..6u64 { pres.push_u32_be(4u32) }
+    pres.push_byte(PRESENTED_FLAG_KEYFRAME)
+    pres.push_byte(2u8)
+    pres.push_byte(4u8)
+    pres.push_byte(1u8)
+    assert pres.len() == 52u64
+    let report = match parse_presented(pres.view_of()) { .Some(v) => v, .None => { assert false; return } }
+    assert report.pts_micros == 1u64
+    assert report.tablet_present_us == 2u64
+    assert report.tablet_recv_first_us == 3u64
+    assert report.recv_span_us == 4u32
+    assert report.flags == PRESENTED_FLAG_KEYFRAME
+    assert report.is_keyframe()
+    assert !report.is_incomplete()
+    assert report.tiles_presented == 2u8
+    assert report.tiles_expected == 4u8
+    assert report.in_flight == 1u8
+    assert parse_presented(pres.view_of()[0u64..51u64]).is_none()
+}
+
+test "json parsers use strict booleans" {
+    let yes: Vec<u8> = std.bytes.of_str("{\"active\":true}")
+    assert parse_activate(yes.view_of()) == .Some(true)
+    let no: Vec<u8> = std.bytes.of_str("{\"active\":false}")
+    assert parse_activate(no.view_of()) == .Some(false)
+    let num: Vec<u8> = std.bytes.of_str("{\"active\":1}")
+    assert parse_activate(num.view_of()).is_none()
+    let missing: Vec<u8> = std.bytes.of_str("{}")
+    assert parse_activate(missing.view_of()).is_none()
+    assert parse_activate(missing.view_of()[0u64..1u64]).is_none()
+    let acc: Vec<u8> = std.bytes.of_str("{\"accept\":true}")
+    assert parse_pair_confirm(acc.view_of()) == .Some(true)
+    let acc_str: Vec<u8> = std.bytes.of_str("{\"accept\":\"true\"}")
+    assert parse_pair_confirm(acc_str.view_of()).is_none()
+}
+
+test "frame reader parses incremental frames and rejects oversized ones" {
+    let reader = FrameReader.new()
+    let partial: [u8] = [FRAME, 0u8, 0u8, 0u8, 3u8, 1u8, 2u8]
+    assert reader.push(partial)
+    assert reader.status() is FrameStatus.NeedMore
+    assert reader.buffered() == 7u64
+    assert reader.peek().is_none()
+    assert reader.push([3u8])
+    assert reader.status() is FrameStatus.Frame
+    let header = match reader.header() { .Some(h) => h, .None => { assert false; return } }
+    assert header.kind == FRAME
+    assert header.length == 3u64
+    let frame = match reader.peek() { .Some(f) => f, .None => { assert false; return } }
+    assert frame.kind == FRAME
+    assert frame.payload.len == 3u64
+    assert frame.payload[0] == 1u8 && frame.payload[2] == 3u8
+    assert reader.advance()
+    assert reader.buffered() == 0u64
+    assert reader.status() is FrameStatus.NeedMore
+    assert reader.header().is_none()
+    assert !reader.advance()
+
+    let two: std.bytes.Bytes = std.bytes.Bytes.new()
+    let f1: [u8] = [1u8]
+    assert append_frame(mut two, PING, [1u8, 2u8])
+    assert append_frame(mut two, POINTER, f1)
+    assert two.len() == 5u64 + 2u64 + 5u64 + 1u64
+    assert reader.push(two.view_of())
+    let first = match reader.peek() { .Some(f) => f, .None => { assert false; return } }
+    assert first.kind == PING && first.payload.len == 2u64
+    assert reader.advance()
+    let second = match reader.peek() { .Some(f) => f, .None => { assert false; return } }
+    assert second.kind == POINTER && second.payload[0] == 1u8
+    assert reader.advance()
+    assert reader.buffered() == 0u64
+
+    let bad = FrameReader.with_limit(4u64)
+    let over: [u8] = [FRAME, 0u8, 0u8, 0u8, 5u8]
+    assert !bad.push(over)
+    assert bad.is_bad()
+    assert bad.status() is FrameStatus.Invalid
+    assert bad.peek().is_none()
+    assert !bad.push([1u8])
+    assert !bad.advance()
+    bad.clear()
+    assert !bad.is_bad()
+    assert bad.status() is FrameStatus.NeedMore
+
+    assert handshake_length_valid(1u64)
+    assert handshake_length_valid(MAX_HANDSHAKE_PAYLOAD)
+    assert !handshake_length_valid(0u64)
+    assert !handshake_length_valid(MAX_HANDSHAKE_PAYLOAD + 1u64)
+    assert valid_handshake_header(CLIENT_HELLO, 10u64)
+    assert !valid_handshake_header(HELLO, 10u64)
+    assert valid_encrypted_length(16u64)
+    assert valid_encrypted_length(MAX_PAYLOAD + 16u64)
+    assert !valid_encrypted_length(15u64)
+    assert !valid_encrypted_length(MAX_PAYLOAD + 17u64)
+}
+
+test "host hello and bye payloads match foundation json" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    append_host_hello_payload(mut out, HostHello { id: "abc", name: "Ada's MacBook Pro", os: "macos", public_key: "PK", ephemeral: "EPH", nonce: "NONCE" })
+    let text: str = out.to_str() ?? ""
+    assert text == "{\"ephemeral\":\"EPH\",\"id\":\"abc\",\"name\":\"Ada's MacBook Pro\",\"nonce\":\"NONCE\",\"os\":\"macos\",\"protocol\":3,\"publicKey\":\"PK\"}"
+    let out2: std.bytes.Bytes = std.bytes.Bytes.new()
+    let reason: str = "a/b\"c\n\u{1}"
+    append_bye_payload(mut out2, reason)
+    let text2: str = out2.to_str() ?? ""
+    assert text2 == "{\"reason\":\"a/b\\\"c\\n\\u0001\"}"
+    let out3: std.bytes.Bytes = std.bytes.Bytes.new()
+    append_deactivated_payload(mut out3, "another tablet took over")
+    assert (out3.to_str() ?? "") == "{\"reason\":\"another tablet took over\"}"
+}

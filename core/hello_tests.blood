@@ -1,0 +1,187 @@
+namespace sidetab.hello_tests
+
+priv fn parse_hello_text(s: str) -> Option<sidetab.hello.Hello> {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    sidetab.hello.Hello.parse(raw.view_of())
+}
+
+priv const HYBRID_HELLO: str = "{\n        \"protocol\": 3,\n        \"device\": \"TCL TAB A1 Plus\",\n        \"widthPx\": 2400,\n        \"heightPx\": 1600,\n        \"densityDpi\": 240,\n        \"maxFps\": 120,\n        \"stills\": [\"png\"],\n        \"modes\": [{\"widthPx\":2400,\"heightPx\":1600,\"maxFps\":30,\"tilesX\":2,\"tilesY\":2}],\n        \"hybrid\": {\"scaled\": [\n            {\"widthPx\":1632,\"heightPx\":1088,\"maxFps\":60},\n            {\"widthPx\":1440,\"heightPx\":960,\"maxFps\":60},\n            {\"widthPx\":1200,\"heightPx\":800,\"maxFps\":60}\n        ], \"adaptive\": true}\n    }"
+
+test "hello with client cursor still parses" {
+    let raw: str = "{\"protocol\":3,\"device\":\"tab\",\"widthPx\":2400,\"heightPx\":1600,\n            \"densityDpi\":240,\"maxFps\":120,\"stills\":[\"png\"],\"cursor\":[\"png\"],\"active\":true}"
+    let hello = match parse_hello_text(raw) { .Some(h) => h, .None => { assert false; return } }
+    assert hello.supports_cursor
+    assert hello.supports_png_stills
+    assert hello.active
+}
+
+test "parses v3 hello and selects modes" {
+    let raw: str = "{\n            \"protocol\": 3,\n            \"device\": \"TCL TAB A1 Plus\",\n            \"widthPx\": 2400,\n            \"heightPx\": 1600,\n            \"densityDpi\": 240,\n            \"maxFps\": 120,\n            \"stills\": [\"png\"],\n            \"active\": false,\n            \"modes\": [\n                {\"widthPx\":2400,\"heightPx\":1600,\"maxFps\":60,\"tilesX\":2,\"tilesY\":2},\n                {\"widthPx\":2400,\"heightPx\":1600,\"maxFps\":30},\n                {\"widthPx\":1920,\"heightPx\":1280,\"maxFps\":60},\n                {\"widthPx\":1600,\"heightPx\":1066,\"maxFps\":120}\n            ]\n        }"
+    let hello = match parse_hello_text(raw) { .Some(h) => h, .None => { assert false; return } }
+    assert hello.supports_png_stills
+    assert !hello.active
+    let sharp = hello.select_mode(60i64, "sharpness")
+    assert sharp.0.width_px == 2400i64
+    assert sharp.0.height_px == 1600i64
+    assert sharp.0.tiles_x == 2i64
+    assert sharp.0.tiles_y == 2i64
+    assert sharp.1 == 60i64
+    let smooth = hello.select_mode(120i64, "smoothness")
+    assert smooth.0.width_px == 1600i64
+    assert smooth.0.height_px == 1066i64
+    assert smooth.1 == 120i64
+}
+
+test "rejects v1 hello" {
+    let raw: str = "{\"protocol\":1,\"device\":\"old\",\"widthPx\":1920,\"heightPx\":1200}"
+    assert parse_hello_text(raw).is_none()
+}
+
+test "parses hybrid caps largest first" {
+    let hello = match parse_hello_text(HYBRID_HELLO) { .Some(h) => h, .None => { assert false; return } }
+    let hybrid = match hello.hybrid { .Some(h) => h, .None => { assert false; return } }
+    assert hybrid.adaptive
+    assert hybrid.scaled.len() == 3u64
+    assert hybrid.scaled[0].width_px == 1632i64
+    assert hybrid.scaled[0].height_px == 1088i64
+    assert hybrid.scaled[1].width_px == 1440i64
+    assert hybrid.scaled[2].width_px == 1200i64
+    let mp: f64 = hybrid.scaled[0].megapixels()
+    assert std.f64.abs(mp - 1.775616) < 0.000000001
+}
+
+test "drops hybrid rungs that fail validation" {
+    let raw: str = "{\n            \"protocol\": 3, \"device\": \"tab\", \"widthPx\": 2400, \"heightPx\": 1600, \"stills\": [\"png\"],\n            \"hybrid\": {\"scaled\": [\n                {\"widthPx\":1632,\"heightPx\":1088,\"maxFps\":60},\n                {\"widthPx\":1441,\"heightPx\":960,\"maxFps\":60},\n                {\"widthPx\":1600,\"heightPx\":1088,\"maxFps\":60},\n                {\"widthPx\":2400,\"heightPx\":1600,\"maxFps\":60},\n                {\"widthPx\":8000,\"heightPx\":5332,\"maxFps\":60},\n                {\"widthPx\":1200,\"heightPx\":800,\"maxFps\":29}\n            ]}\n        }"
+    let hello = match parse_hello_text(raw) { .Some(h) => h, .None => { assert false; return } }
+    let hybrid = match hello.hybrid { .Some(h) => h, .None => { assert false; return } }
+    assert hybrid.scaled.len() == 1u64
+    assert hybrid.scaled[0].width_px == 1632i64
+    assert hybrid.scaled[0].height_px == 1088i64
+}
+
+test "keeps the four largest hybrid rungs" {
+    let raw: str = "{\n            \"protocol\": 3, \"device\": \"tab\", \"widthPx\": 2400, \"heightPx\": 1600, \"stills\": [\"png\"],\n            \"hybrid\": {\"scaled\": [\n                {\"widthPx\":1440,\"heightPx\":960,\"maxFps\":60},\n                {\"widthPx\":2160,\"heightPx\":1440,\"maxFps\":60},\n                {\"widthPx\":1200,\"heightPx\":800,\"maxFps\":60},\n                {\"widthPx\":1920,\"heightPx\":1280,\"maxFps\":60},\n                {\"widthPx\":1680,\"heightPx\":1120,\"maxFps\":60},\n                {\"widthPx\":1632,\"heightPx\":1088,\"maxFps\":60}\n            ]}\n        }"
+    let hello = match parse_hello_text(raw) { .Some(h) => h, .None => { assert false; return } }
+    let hybrid = match hello.hybrid { .Some(h) => h, .None => { assert false; return } }
+    assert !hybrid.adaptive
+    assert hybrid.scaled.len() == 4u64
+    assert hybrid.scaled[0].width_px == 2160i64
+    assert hybrid.scaled[1].width_px == 1920i64
+    assert hybrid.scaled[2].width_px == 1680i64
+    assert hybrid.scaled[3].width_px == 1632i64
+}
+
+test "ignores hybrid without png stills or as object" {
+    let no_stills: str = "{\n            \"protocol\": 3, \"device\": \"tab\", \"widthPx\": 2400, \"heightPx\": 1600,\n            \"hybrid\": {\"scaled\": [{\"widthPx\":1632,\"heightPx\":1088,\"maxFps\":60}]}\n        }"
+    let hello = match parse_hello_text(no_stills) { .Some(h) => h, .None => { assert false; return } }
+    assert hello.hybrid.is_none()
+    let not_object: str = "{\n            \"protocol\": 3, \"device\": \"tab\", \"widthPx\": 2400, \"heightPx\": 1600,\n            \"stills\": [\"png\"], \"hybrid\": true\n        }"
+    let hello2 = match parse_hello_text(not_object) { .Some(h) => h, .None => { assert false; return } }
+    assert hello2.hybrid.is_none()
+}
+
+test "hybrid plan uses the native mode" {
+    let hello = match parse_hello_text(HYBRID_HELLO) { .Some(h) => h, .None => { assert false; return } }
+    let plan = match hello.hybrid_plan(120i64, true) { .Some(p) => p, .None => { assert false; return } }
+    assert plan.canvas_width == 2400i64
+    assert plan.canvas_height == 1600i64
+    let native = match plan.native { .Some(m) => m, .None => { assert false; return } }
+    assert native.width_px == 2400i64
+    assert native.height_px == 1600i64
+    assert native.tiles_x == 2i64
+    assert native.tiles_y == 2i64
+    assert plan.fps == 30i64
+    assert plan.rungs.len() == 3u64
+}
+
+test "hybrid plan without native mode uses the top rung" {
+    let raw: str = "{\n            \"protocol\": 3, \"device\": \"tab\", \"widthPx\": 2400, \"heightPx\": 1600, \"stills\": [\"png\"],\n            \"modes\": [{\"widthPx\":1920,\"heightPx\":1280,\"maxFps\":60}],\n            \"hybrid\": {\"scaled\": [{\"widthPx\":1632,\"heightPx\":1088,\"maxFps\":60}]}\n        }"
+    let hello = match parse_hello_text(raw) { .Some(h) => h, .None => { assert false; return } }
+    let plan = match hello.hybrid_plan(120i64, true) { .Some(p) => p, .None => { assert false; return } }
+    assert plan.native.is_none()
+    assert plan.fps == 60i64
+}
+
+test "hybrid plan needs dynamic resolution and a rung" {
+    let hello = match parse_hello_text(HYBRID_HELLO) { .Some(h) => h, .None => { assert false; return } }
+    assert hello.hybrid_plan(60i64, false).is_none()
+    let unadaptive = match parse_hello_text(HYBRID_HELLO) { .Some(h) => h, .None => { assert false; return } }
+    let caps = match unadaptive.hybrid { .Some(c) => c, .None => { assert false; return } }
+    caps.adaptive = false
+    unadaptive.hybrid = .Some(caps)
+    let plan = match unadaptive.hybrid_plan(60i64, true) { .Some(p) => p, .None => { assert false; return } }
+    assert plan.rungs.len() == 1u64
+    assert plan.rungs[0].width_px == 1632i64
+    let slow_raw: str = "{\n            \"protocol\": 3, \"device\": \"tab\", \"widthPx\": 2400, \"heightPx\": 1600, \"stills\": [\"png\"],\n            \"hybrid\": {\"scaled\": [{\"widthPx\":1632,\"heightPx\":1088,\"maxFps\":48}]}\n        }"
+    let slow = match parse_hello_text(slow_raw) { .Some(h) => h, .None => { assert false; return } }
+    assert slow.hybrid_plan(60i64, true).is_none()
+    assert slow.hybrid_plan(30i64, true).is_some()
+}
+
+test "front present hello parses" {
+    let hello = match parse_hello_text("{\"protocol\":3,\"device\":\"t\",\"widthPx\":2400,\"heightPx\":1600,\"stills\":[\"png\"],\"present\":[\"front\"]}") { .Some(h) => h, .None => { assert false; return } }
+    assert hello.present.len() == 1u64
+    assert hello.present[0] == "front"
+    let empty = match parse_hello_text("{\"protocol\":3,\"device\":\"t\",\"widthPx\":2400,\"heightPx\":1600,\"stills\":[\"png\"]}") { .Some(h) => h, .None => { assert false; return } }
+    assert empty.present.is_empty()
+}
+
+test "regions caps parse and clamp" {
+    let raw: str = "{\"protocol\":3,\"device\":\"t\",\"widthPx\":2400,\"heightPx\":1600,\"stills\":[\"png\"],\"regions\":{\"codecs\":[\"raw\",\"bogus\",\"zstd\"],\"maxRawBytes\":999999999,\"copy\":300}}"
+    let hello = match parse_hello_text(raw) { .Some(h) => h, .None => { assert false; return } }
+    let caps = match hello.regions { .Some(r) => r, .None => { assert false; return } }
+    assert caps.codecs.len() == 2u64
+    assert caps.codecs[0] == "raw"
+    assert caps.codecs[1] == "zstd"
+    assert caps.max_raw_bytes == 2400i64 * 1600i64 * 3i64
+    assert caps.copy == 255i64
+    let bad: str = "{\"protocol\":3,\"device\":\"t\",\"widthPx\":2400,\"heightPx\":1600,\"stills\":[\"png\"],\"regions\":{\"codecs\":[\"bogus\"]}}"
+    let hello2 = match parse_hello_text(bad) { .Some(h) => h, .None => { assert false; return } }
+    assert hello2.regions.is_none()
+}
+
+test "hello types and huge numbers default or refuse like swift" {
+    assert parse_hello_text("{\"protocol\":3,\"device\":\"t\",\"widthPx\":2400,\"heightPx\":1600}").is_some()
+    assert parse_hello_text("{\"protocol\":3.0,\"device\":\"t\",\"widthPx\":2400,\"heightPx\":1600}").is_some()
+    assert parse_hello_text("{\"protocol\":3.5,\"device\":\"t\",\"widthPx\":2400,\"heightPx\":1600}").is_none()
+    assert parse_hello_text("{\"protocol\":true,\"device\":\"t\",\"widthPx\":2400,\"heightPx\":1600}").is_none()
+    assert parse_hello_text("{\"protocol\":\"3\",\"device\":\"t\",\"widthPx\":2400,\"heightPx\":1600}").is_none()
+    assert parse_hello_text("{\"protocol\":3,\"device\":\"t\",\"widthPx\":2400,\"heightPx\":1600,\"active\":\"true\"}").is_none()
+    assert parse_hello_text("{\"protocol\":3,\"device\":\"t\",\"widthPx\":2400,\"heightPx\":1600,\"active\":1}").is_none()
+    assert parse_hello_text("{\"protocol\":3,\"device\":\"t\",\"widthPx\":2400,\"heightPx\":1600,\"densityDpi\":1e400}").is_none()
+    let weird = match parse_hello_text("{\"protocol\":3,\"device\":7,\"widthPx\":2400,\"heightPx\":1600,\"densityDpi\":\"x\",\"maxFps\":1e100,\"decoder\":5,\"modes\":[1,{\"widthPx\":2400,\"heightPx\":1600}],\"stills\":[\"png\",3],\"cursor\":[true],\"present\":[\"front\",3]}") { .Some(h) => h, .None => { assert false; return } }
+    assert weird.device == "tablet"
+    assert weird.density_dpi == 240.0
+    assert weird.max_fps == 240i64
+    assert weird.decoder.is_none()
+    assert weird.modes.len() == 1u64
+    assert weird.modes[0].width_px == 2400i64
+    assert !weird.supports_png_stills
+    assert !weird.supports_cursor
+    assert weird.present.is_empty()
+    let huge_width = parse_hello_text("{\"protocol\":3,\"device\":\"t\",\"widthPx\":999999999999999999999,\"heightPx\":1600}")
+    assert huge_width.is_none()
+    let huge_fps = match parse_hello_text("{\"protocol\":3,\"device\":\"t\",\"widthPx\":2400,\"heightPx\":1600,\"maxFps\":999999999999999999999999999999}") { .Some(h) => h, .None => { assert false; return } }
+    assert huge_fps.max_fps == 240i64
+    let wrapped_fps = match parse_hello_text("{\"protocol\":3,\"device\":\"t\",\"widthPx\":2400,\"heightPx\":1600,\"maxFps\":18446744073709551615}") { .Some(h) => h, .None => { assert false; return } }
+    assert wrapped_fps.max_fps == 1i64
+    let bool_width = parse_hello_text("{\"protocol\":3,\"device\":\"t\",\"widthPx\":true,\"heightPx\":1600}")
+    assert bool_width.is_none()
+}
+
+test "hybrid config object matches sorted json" {
+    let hello = match parse_hello_text(HYBRID_HELLO) { .Some(h) => h, .None => { assert false; return } }
+    let plan = match hello.hybrid_plan(60i64, true) { .Some(p) => p, .None => { assert false; return } }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    sidetab.hello.append_hybrid_config_object(mut out, plan)
+    let text: str = out.to_str() ?? ""
+    assert text == "{\"native\":true,\"scaled\":[{\"heightPx\":1088,\"widthPx\":1632},{\"heightPx\":960,\"widthPx\":1440},{\"heightPx\":800,\"widthPx\":1200}]}"
+}
+
+test "smoothness falls back to the highest offered frame rate" {
+    let raw: str = "{\"protocol\":3,\"device\":\"t\",\"widthPx\":2400,\"heightPx\":1600,\"modes\":[{\"widthPx\":2400,\"heightPx\":1600,\"maxFps\":30},{\"widthPx\":1920,\"heightPx\":1280,\"maxFps\":48}]}"
+    let hello = match parse_hello_text(raw) { .Some(h) => h, .None => { assert false; return } }
+    let picked = hello.select_mode(120i64, "smoothness")
+    assert picked.0.width_px == 1920i64
+    assert picked.1 == 48i64
+}

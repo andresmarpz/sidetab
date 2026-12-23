@@ -72,11 +72,14 @@ const GUID CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED = {0x98332df8, 0x03cd, 0x476b
                                                       {0x89, 0xfa, 0x3f, 0x9e, 0x44, 0x2d, 0xec, 0x9f}};
 const GUID CODECAPI_AV_ENC_H264_CABAC_ENABLE = {0xee6cad62, 0xd305, 0x4248,
                                                 {0xa5, 0x0e, 0xe1, 0xb2, 0x55, 0xf7, 0xca, 0xf8}};
+const GUID CODECAPI_AV_ENC_COMMON_BUFFER_SIZE = {0x0db96574, 0xb6a4, 0x4c8b,
+                                                 {0x81, 0x06, 0x37, 0x73, 0xde, 0x03, 0x10, 0xcd}};
 
 static_assert(sizeof(D3D11_VIDEO_PROCESSOR_COLOR_SPACE) == 4, "color space bitfield size");
 
 std::atomic<bool> g_logged_max_qp_unsupported{false};
 std::atomic<bool> g_logged_codec_api{false};
+std::atomic<bool> g_logged_hw_codec_api{false};
 
 thread_local int tls_com_refs = 0;
 
@@ -112,10 +115,28 @@ HRESULT set_u32_value(ICodecAPI *api, const GUID &key, uint32_t value) {
     return api->SetValue(&key, &var);
 }
 
-void set_mean_and_max_bitrate(ICodecAPI *api, uint32_t bitrate_bps) {
-    (void)set_u32_value(api, CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, bitrate_bps);
+void set_mean_and_max_bitrate(ICodecAPI *api, uint32_t bitrate_bps, long *mean_hr, long *max_hr) {
+    HRESULT set_mean = set_u32_value(api, CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, bitrate_bps);
     uint32_t max_bitrate = bitrate_bps > 0x7FFFFFFFu ? 0xFFFFFFFFu : bitrate_bps * 2u;
-    (void)set_u32_value(api, CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE, max_bitrate);
+    HRESULT set_max = set_u32_value(api, CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE, max_bitrate);
+    if (mean_hr) *mean_hr = static_cast<long>(set_mean);
+    if (max_hr) *max_hr = static_cast<long>(set_max);
+}
+
+void read_u32_property(ICodecAPI *api, const GUID &key, long &hr_out, uint32_t &value_out) {
+    value_out = 0;
+    VARIANT var;
+    VariantInit(&var);
+    HRESULT hr = api->GetValue(&key, &var);
+    hr_out = static_cast<long>(hr);
+    if (SUCCEEDED(hr)) {
+        if (var.vt == VT_UI4) value_out = var.ulVal;
+        else if (var.vt == VT_I4) value_out = static_cast<uint32_t>(var.lVal);
+        else if (var.vt == VT_BOOL) value_out = var.boolVal ? 1u : 0u;
+        else if (var.vt == VT_UI2) value_out = var.uiVal;
+        else if (var.vt == VT_I2) value_out = static_cast<uint32_t>(static_cast<int32_t>(var.iVal));
+    }
+    VariantClear(&var);
 }
 
 struct CachedInput {
@@ -473,22 +494,55 @@ bool make_nv12_input_type(uint32_t width, uint32_t height, uint32_t fps, ComPtr<
     return true;
 }
 
-void set_codec_api_pre(ICodecAPI *api, const StEncoderConfig &config, uint32_t bitrate_bps) {
+void set_codec_api_pre(ICodecAPI *api, const StEncoderConfig &config, uint32_t bitrate_bps, bool hardware,
+                       long &set_rc_hr, long &set_mean_hr, long &set_max_hr, long &set_buffer_hr) {
     (void)set_bool_value(api, CODECAPI_AV_LOW_LATENCY_MODE, true);
     HRESULT bframes = set_u32_value(api, CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, 0);
-    HRESULT rc = set_u32_value(api, CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
-                               (uint32_t)eAVEncCommonRateControlMode_CBR);
-    if (FAILED(rc)) {
+    HRESULT rc = E_FAIL;
+    bool low_delay = false;
+    uint32_t buffer_bytes = 0;
+    set_buffer_hr = static_cast<long>(S_OK);
+    if (hardware) {
+        // Hardware MFTs are faster with peak-constrained LowDelayVBR (6.90 -> 5.75 ms on the
+        // reference PC). Keep a one-frame VBV so frame size still tracks the session budget.
         rc = set_u32_value(api, CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
                            (uint32_t)eAVEncCommonRateControlMode_LowDelayVBR);
+        if (SUCCEEDED(rc)) {
+            uint32_t fps = config.fps > 0 ? config.fps : 1;
+            uint64_t one_frame_bytes = static_cast<uint64_t>(bitrate_bps) / (8ull * static_cast<uint64_t>(fps));
+            if (one_frame_bytes < 1) one_frame_bytes = 1;
+            if (one_frame_bytes > 0xFFFFFFFFull) one_frame_bytes = 0xFFFFFFFFull;
+            buffer_bytes = static_cast<uint32_t>(one_frame_bytes);
+            HRESULT buffer_res = set_u32_value(api, CODECAPI_AV_ENC_COMMON_BUFFER_SIZE, buffer_bytes);
+            set_buffer_hr = static_cast<long>(buffer_res);
+            if (SUCCEEDED(buffer_res)) low_delay = true;
+        }
     }
-    (void)set_u32_value(api, CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, bitrate_bps);
-    uint32_t max_bitrate = bitrate_bps > 0x7FFFFFFFu ? 0xFFFFFFFFu : bitrate_bps * 2u;
-    (void)set_u32_value(api, CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE, max_bitrate);
+    if (!low_delay) {
+        rc = set_u32_value(api, CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
+                           (uint32_t)eAVEncCommonRateControlMode_CBR);
+        if (FAILED(rc)) {
+            rc = set_u32_value(api, CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
+                               (uint32_t)eAVEncCommonRateControlMode_LowDelayVBR);
+        }
+    }
+    set_rc_hr = static_cast<long>(rc);
+    set_mean_and_max_bitrate(api, bitrate_bps, &set_mean_hr, &set_max_hr);
     uint32_t fps = config.fps > 0 ? config.fps : 1;
     uint32_t gop = fps > (0xFFFFFFFFu / 30u) ? 0xFFFFFFFFu : fps * 30u;
     (void)set_u32_value(api, CODECAPI_AV_ENC_MPV_GOP_SIZE, gop);
-    (void)set_bool_value(api, CODECAPI_AV_ENC_H264_CABAC_ENABLE, true);
+    bool cabac_off = false;
+    HRESULT cabac_res;
+    if (hardware) {
+        cabac_res = set_bool_value(api, CODECAPI_AV_ENC_H264_CABAC_ENABLE, false);
+        if (SUCCEEDED(cabac_res)) {
+            cabac_off = true;
+        } else {
+            cabac_res = set_bool_value(api, CODECAPI_AV_ENC_H264_CABAC_ENABLE, true);
+        }
+    } else {
+        cabac_res = set_bool_value(api, CODECAPI_AV_ENC_H264_CABAC_ENABLE, true);
+    }
     // 0 = fastest preset. NVENC's default preset needed ~60% of the engine for four
     // 1200x800 tiles at ~45 fps on real desktop content; the fastest preset roughly halves
     // per-tile encode time (scroll set.encode 16 -> 9 ms p50) at the same bitrate.
@@ -499,17 +553,34 @@ void set_codec_api_pre(ICodecAPI *api, const StEncoderConfig &config, uint32_t b
         win_log("[encoder] codec api: lowLatency=%s qualityVsSpeed=0 %s cbr=%s bframes=0 %s",
                 ok_str(low_latency).c_str(), ok_str(qvs).c_str(), ok_str(rc).c_str(), ok_str(bframes).c_str());
     }
+    if (hardware) {
+        bool log_expected = false;
+        if (g_logged_hw_codec_api.compare_exchange_strong(log_expected, true)) {
+            win_log("[encoder] hardware codec api: rateControl=%s (hr=0x%08lx, one-frame buffer=%u bytes hr=0x%08lx) "
+                    "cabac=%s",
+                    low_delay ? "LowDelayVBR" : "fallback", static_cast<unsigned long>(set_rc_hr), buffer_bytes,
+                    static_cast<unsigned long>(set_buffer_hr), cabac_off ? "off" : "on");
+        }
+    }
 }
 
-void set_codec_api_post(ICodecAPI *api, const StEncoderConfig &config, uint32_t bitrate_bps) {
+void set_codec_api_post(ICodecAPI *api, const StEncoderConfig &config, uint32_t bitrate_bps,
+                        long &set_mean_hr, long &set_max_qp_hr, int &max_qp_set) {
     (void)set_bool_value(api, CODECAPI_AV_LOW_LATENCY_MODE, true);
     (void)set_u32_value(api, CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, 0);
-    (void)set_u32_value(api, CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, bitrate_bps);
-    HRESULT qp_res = set_u32_value(api, CODECAPI_AV_ENC_VIDEO_MAX_QP, config.max_qp);
-    if (FAILED(qp_res)) {
-        bool expected = false;
-        if (g_logged_max_qp_unsupported.compare_exchange_strong(expected, true)) {
-            win_log("[encoder] CODECAPI_AVEncVideoMaxQP not supported (0x%08x)", (unsigned)qp_res);
+    HRESULT mean_res = set_u32_value(api, CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, bitrate_bps);
+    set_mean_hr = static_cast<long>(mean_res);
+    max_qp_set = 0;
+    set_max_qp_hr = static_cast<long>(S_OK);
+    if (config.max_qp != 0) {
+        HRESULT qp_res = set_u32_value(api, CODECAPI_AV_ENC_VIDEO_MAX_QP, config.max_qp);
+        set_max_qp_hr = static_cast<long>(qp_res);
+        max_qp_set = 1;
+        if (FAILED(qp_res)) {
+            bool expected = false;
+            if (g_logged_max_qp_unsupported.compare_exchange_strong(expected, true)) {
+                win_log("[encoder] CODECAPI_AVEncVideoMaxQP not supported (0x%08x)", (unsigned)qp_res);
+            }
         }
     }
 }
@@ -641,6 +712,11 @@ public:
     uint32_t normal_bitrate = 0;
     uint32_t high_bitrate = 0;
     bool bitrate_raised = false;
+    long last_set_mean_hr = 0;
+    long last_set_max_hr = 0;
+    long last_set_rc_hr = 0;
+    long last_set_max_qp_hr = 0;
+    int max_qp_set = 0;
     AnnexBNormalizer normalizer;
     std::vector<uint8_t> nv12_scratch;
     std::unique_ptr<GpuNv12Converter> gpu_converter;
@@ -888,11 +964,11 @@ public:
     void apply_per_frame_codec_api(bool force_keyframe, bool high_quality) {
         if (!codec_api) return;
         if (bitrate_raised && !high_quality) {
-            set_mean_and_max_bitrate(codec_api.Get(), normal_bitrate);
+            set_mean_and_max_bitrate(codec_api.Get(), normal_bitrate, &last_set_mean_hr, &last_set_max_hr);
             bitrate_raised = false;
         }
         if (high_quality && !bitrate_raised) {
-            set_mean_and_max_bitrate(codec_api.Get(), high_bitrate);
+            set_mean_and_max_bitrate(codec_api.Get(), high_bitrate, &last_set_mean_hr, &last_set_max_hr);
             bitrate_raised = true;
         }
         if (force_keyframe) {
@@ -998,7 +1074,39 @@ public:
         high_bitrate = high_normalized;
         if (codec_api) {
             uint32_t target = bitrate_raised ? high_bitrate : normal_bitrate;
-            set_mean_and_max_bitrate(codec_api.Get(), target);
+            set_mean_and_max_bitrate(codec_api.Get(), target, &last_set_mean_hr, &last_set_max_hr);
+        }
+    }
+
+    void bitrate_diag(WinEncoderBitrateDiag &out) override {
+        out = WinEncoderBitrateDiag{};
+        out.has_codec_api = codec_api ? 1 : 0;
+        out.normal_bitrate = normal_bitrate;
+        out.high_bitrate = high_bitrate;
+        out.bitrate_raised = bitrate_raised ? 1 : 0;
+        out.max_qp_set = max_qp_set;
+        out.set_mean_hr = last_set_mean_hr;
+        out.set_max_hr = last_set_max_hr;
+        out.set_rc_hr = last_set_rc_hr;
+        out.set_max_qp_hr = last_set_max_qp_hr;
+        if (codec_api) {
+            read_u32_property(codec_api.Get(), CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, out.get_mean_hr,
+                              out.mean_bitrate);
+            read_u32_property(codec_api.Get(), CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE, out.get_max_hr,
+                              out.max_bitrate);
+            read_u32_property(codec_api.Get(), CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, out.get_rc_hr,
+                              out.rate_control_mode);
+            read_u32_property(codec_api.Get(), CODECAPI_AV_ENC_VIDEO_MAX_QP, out.get_max_qp_hr, out.max_qp);
+        }
+        ComPtr<IMFMediaType> current;
+        HRESULT hr = transform->GetOutputCurrentType(output_stream_id, &current);
+        if (SUCCEEDED(hr) && current) {
+            UINT32 value = 0;
+            hr = current->GetUINT32(MF_MT_AVG_BITRATE, &value);
+            out.get_output_avg_hr = static_cast<long>(hr);
+            if (SUCCEEDED(hr)) out.output_avg_bitrate = value;
+        } else {
+            out.get_output_avg_hr = static_cast<long>(hr);
         }
     }
 
@@ -1008,7 +1116,8 @@ public:
 namespace {
 
 MfH264Encoder *init_mf_transform(ComPtr<IMFTransform> transform, const std::string &backend_label,
-                                 const StEncoderConfig &config, ID3D11Device *d3d_device, std::string &error) {
+                                 const StEncoderConfig &config, ID3D11Device *d3d_device, bool hardware,
+                                 std::string &error) {
     bool is_async = false;
     bool d3d11_aware = false;
     ComPtr<IMFAttributes> attrs;
@@ -1071,9 +1180,18 @@ MfH264Encoder *init_mf_transform(ComPtr<IMFTransform> transform, const std::stri
     uint32_t normal_bitrate = config.bitrate < 100000 ? 100000 : config.bitrate;
     uint32_t high_bitrate = config.high_bitrate < normal_bitrate ? normal_bitrate : config.high_bitrate;
 
+    long set_mean_hr = static_cast<long>(S_OK);
+    long set_max_hr = static_cast<long>(S_OK);
+    long set_rc_hr = static_cast<long>(S_OK);
+    long set_max_qp_hr = static_cast<long>(S_OK);
+    long set_buffer_hr = static_cast<long>(S_OK);
+    int max_qp_set = 0;
     ComPtr<ICodecAPI> codec_api;
     (void)transform.As(&codec_api);
-    if (codec_api) set_codec_api_pre(codec_api.Get(), config, normal_bitrate);
+    if (codec_api) {
+        set_codec_api_pre(codec_api.Get(), config, normal_bitrate, hardware, set_rc_hr, set_mean_hr, set_max_hr,
+                          set_buffer_hr);
+    }
 
     // Output type: H.264 High profile.
     ComPtr<IMFMediaType> out_type;
@@ -1094,7 +1212,9 @@ MfH264Encoder *init_mf_transform(ComPtr<IMFTransform> transform, const std::stri
         return nullptr;
     }
 
-    if (codec_api) set_codec_api_post(codec_api.Get(), config, normal_bitrate);
+    if (codec_api) {
+        set_codec_api_post(codec_api.Get(), config, normal_bitrate, set_mean_hr, set_max_qp_hr, max_qp_set);
+    }
 
     AnnexBNormalizer normalizer;
     ComPtr<IMFMediaType> actual_out;
@@ -1152,6 +1272,11 @@ MfH264Encoder *init_mf_transform(ComPtr<IMFTransform> transform, const std::stri
     enc->normal_bitrate = normal_bitrate;
     enc->high_bitrate = high_bitrate;
     enc->bitrate_raised = false;
+    enc->last_set_mean_hr = set_mean_hr;
+    enc->last_set_max_hr = set_max_hr;
+    enc->last_set_rc_hr = set_rc_hr;
+    enc->last_set_max_qp_hr = set_max_qp_hr;
+    enc->max_qp_set = max_qp_set;
     enc->normalizer = std::move(normalizer);
     enc->pending_need_input = 0;
     return enc.release();
@@ -1185,7 +1310,7 @@ MfH264Encoder *try_hardware_mft(const StEncoderConfig &config, ID3D11Device *d3d
         hr = act->ActivateObject(IID_PPV_ARGS(&transform));
         if (SUCCEEDED(hr) && transform) {
             std::string init_error;
-            MfH264Encoder *enc = init_mf_transform(transform, friendly, config, d3d_device, init_error);
+            MfH264Encoder *enc = init_mf_transform(transform, friendly, config, d3d_device, true, init_error);
             if (enc) {
                 created = enc;
                 break;
@@ -1210,7 +1335,7 @@ MfH264Encoder *try_software_mft(const StEncoderConfig &config, std::string &erro
         error = fmt("CoCreateInstance(CLSID_MSH264EncoderMFT) failed: 0x%08x", (unsigned)hr);
         return nullptr;
     }
-    return init_mf_transform(transform, "CMSH264EncoderMFT", config, nullptr, error);
+    return init_mf_transform(transform, "CMSH264EncoderMFT", config, nullptr, false, error);
 }
 
 }  // namespace

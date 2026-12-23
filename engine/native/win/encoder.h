@@ -36,6 +36,7 @@ public:
     // Returns false with a reason on error; true with has_sample false means dropped.
     virtual bool encode(const EncodeRequest &request, EncodeOutcome &outcome, std::string &error) = 0;
     virtual void set_bitrate(uint32_t bitrate, uint32_t high_bitrate) = 0;
+    virtual void bitrate_diag(WinEncoderBitrateDiag &out) { (void)out; }
     virtual const char *backend_name() const = 0;
 };
 

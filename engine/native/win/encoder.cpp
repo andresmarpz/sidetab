@@ -71,7 +71,7 @@ bool same_bytes(const std::vector<uint8_t> &a, const uint8_t *b, size_t len) {
 
 // ---- Jobs and encoder object -----------------------------------------------------------------
 
-enum JobKind : uint32_t { JOB_SUBMIT = 1, JOB_SET_BITRATE = 2 };
+enum JobKind : uint32_t { JOB_SUBMIT = 1, JOB_SET_BITRATE = 2, JOB_BITRATE_DIAG = 3 };
 
 struct Job {
     uint32_t kind = 0;
@@ -80,6 +80,8 @@ struct Job {
     uint32_t flags = 0;
     uint32_t bitrate = 0;
     uint32_t high_bitrate = 0;
+    void *diag = nullptr;
+    HANDLE done = nullptr;
 };
 
 struct Encoder {
@@ -359,6 +361,19 @@ void process_job(Encoder *encoder, const Job &job) {
         } catch (...) {
             win_log("[encoder %u] set_bitrate failed: unknown error", encoder->config.id);
         }
+        return;
+    }
+    if (job.kind == JOB_BITRATE_DIAG) {
+        try {
+            if (job.diag) {
+                encoder->backend->bitrate_diag(*static_cast<WinEncoderBitrateDiag *>(job.diag));
+            }
+        } catch (const std::exception &e) {
+            win_log("[encoder %u] bitrate diagnostic failed: %s", encoder->config.id, e.what());
+        } catch (...) {
+            win_log("[encoder %u] bitrate diagnostic failed: unknown error", encoder->config.id);
+        }
+        if (job.done) SetEvent(job.done);
         return;
     }
 
@@ -800,3 +815,36 @@ void st_encoder_free(StHandle handle) {
 }
 
 }  // extern "C"
+
+bool win_encoder_bitrate_diag(StHandle handle, WinEncoderBitrateDiag *out) {
+    if (!out) return false;
+    *out = WinEncoderBitrateDiag{};
+    Encoder *encoder = (Encoder *)(uintptr_t)handle;
+    if (!encoder) return false;
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!done) {
+        win_log("[encoder %u] CreateEventW failed (%lu)", encoder->config.id, static_cast<unsigned long>(GetLastError()));
+        return false;
+    }
+    Job job;
+    job.kind = JOB_BITRATE_DIAG;
+    job.diag = out;
+    job.done = done;
+    bool pushed = false;
+    EnterCriticalSection(&encoder->lock);
+    try {
+        pushed = push_job_locked(encoder, job);
+    } catch (...) {
+        pushed = false;
+    }
+    if (pushed) WakeConditionVariable(&encoder->ready);
+    LeaveCriticalSection(&encoder->lock);
+    if (!pushed) {
+        CloseHandle(done);
+        win_log("[encoder %u] bitrate diagnostic queue allocation failed", encoder->config.id);
+        return false;
+    }
+    WaitForSingleObject(done, INFINITE);
+    CloseHandle(done);
+    return true;
+}

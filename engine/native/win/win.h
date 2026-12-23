@@ -202,6 +202,31 @@ bool win_display_device_name(StHandle display, wchar_t out[32]);
 // The DXGI adapter owning the active virtual display output; false when there is no display.
 bool win_display_adapter(ComPtr<IDXGIAdapter1> &out);
 
+// Diagnostic snapshot of the encoder's Media Foundation bitrate properties, for the self-test.
+struct WinEncoderBitrateDiag {
+    int has_codec_api;
+    uint32_t normal_bitrate;
+    uint32_t high_bitrate;
+    int bitrate_raised;
+    int max_qp_set;
+    long set_mean_hr;
+    long get_mean_hr;
+    uint32_t mean_bitrate;
+    long set_max_hr;
+    long get_max_hr;
+    uint32_t max_bitrate;
+    long set_rc_hr;
+    long get_rc_hr;
+    uint32_t rate_control_mode;
+    long get_output_avg_hr;
+    uint32_t output_avg_bitrate;
+    long set_max_qp_hr;
+    long get_max_qp_hr;
+    uint32_t max_qp;
+};
+
+bool win_encoder_bitrate_diag(StHandle encoder, WinEncoderBitrateDiag *out);
+
 // Creates a D3D11 device on `adapter`, with the video flag when supported.
 inline bool win_create_d3d11_device(IDXGIAdapter *adapter, ComPtr<ID3D11Device> &device,
                                     ComPtr<ID3D11DeviceContext> &context) {

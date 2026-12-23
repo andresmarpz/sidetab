@@ -60,6 +60,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 
@@ -584,21 +585,45 @@ def connect_once_refused(address, timeout=5.0):
     return sock
 
 
+def connect_when_listening(address, limit_s=15.0):
+    """Connects as soon as the port opens.
+
+    On Windows a refused connect can take a timer tick (about 11 ms) to fail, which charged that
+    wait to any engine that opens its port late. So a new attempt starts every millisecond.
+    """
+    won, lock = [], threading.Lock()
+
+    def attempt():
+        try:
+            sock = connect_once_refused(address)
+        except OSError:
+            return
+        with lock:
+            if won:
+                sock.close()
+            else:
+                won.append(sock)
+
+    deadline = time.perf_counter() + limit_s
+    while not won:
+        if time.perf_counter() >= deadline:
+            raise OSError("port %d did not open" % address[1])
+        if os.name == "nt":
+            threading.Thread(target=attempt, daemon=True).start()
+            time.sleep(0.001)
+        else:
+            attempt()
+            time.sleep(0.0005)
+    return won[0]
+
+
 def connect_and_handshake(host, port, store, client_name, allow_new_host=False,
                           expect_host_id=None, proto=PROTOCOL):
     start_ns = _TIMING.get("start_ns")
     if start_ns is None:
         sock = socket.create_connection((host, port), timeout=5)
     else:
-        deadline = time.perf_counter() + 15.0
-        while True:
-            try:
-                sock = connect_once_refused((host, port))
-                break
-            except OSError:
-                if time.perf_counter() >= deadline:
-                    raise
-                time.sleep(0.0005)
+        sock = connect_when_listening((host, port))
     _TIMING["tcp_connected"] = time.perf_counter()
     _TIMING["connected_ns"] = shared_monotonic_ns()
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)

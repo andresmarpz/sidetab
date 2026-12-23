@@ -609,6 +609,22 @@ priv fn mode_from_state(s: Session) -> DisplayMode {
     }
 }
 
+priv fn parse_fake_size(text: str) -> Option<(u32, u32)> {
+    let parts = try { std.text.split_once(std.text.trim(text), "x")? } catch {
+        std.NotFound { .. } => return .None,
+    }
+    let w: i64 = try { std.num.parse_i64(std.text.trim(parts.before))? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    let h: i64 = try { std.num.parse_i64(std.text.trim(parts.after))? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if w < 2i64 || h < 2i64 || w > 16384i64 || h > 16384i64 {
+        return .None
+    }
+    .Some((w.to_u32(), h.to_u32()))
+}
+
 pub fn start_capture(mut s: Session, display: u64) needs { Os, std.sys.Env } {
     let stream_w: u32 = sat_u32(s.video.stream_mode.width_px)
     let stream_h: u32 = sat_u32(s.video.stream_mode.height_px)
@@ -621,7 +637,39 @@ pub fn start_capture(mut s: Session, display: u64) needs { Os, std.sys.Env } {
         stop_fake_capture(mut s)
         let desktop_w: u32 = sat_u32(s.hello.width_px)
         let desktop_h: u32 = sat_u32(s.hello.height_px)
-        let source = FakeSource.new(desktop_w, desktop_h, stream_w, stream_h, capture_fps)
+        let frame_w: u32 = desktop_w
+        let frame_h: u32 = desktop_h
+        let change_at_ns: u64 = 0u64
+        let change_w: u32 = 0u32
+        let change_h: u32 = 0u32
+        match std.sys.Env.var_non_empty("SIDETAB_FAKE_FRAME_SIZE") {
+            .Some(text) => match parse_fake_size(text) {
+                .Some(size) => { frame_w = size.0; frame_h = size.1 }
+                .None => {}
+            }
+            .None => {}
+        }
+        match std.sys.Env.var_non_empty("SIDETAB_FAKE_CHANGE_AFTER_MS") {
+            .Some(text) => {
+                let ms = try { std.num.parse_i64(std.text.trim(text))? } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => 0i64,
+                }
+                if ms > 0i64 {
+                    match std.sys.Env.var_non_empty("SIDETAB_FAKE_CHANGE_SIZE") {
+                        .Some(size_text) => match parse_fake_size(size_text) {
+                            .Some(size) => { change_w = size.0; change_h = size.1; change_at_ns = ms.to_u64().saturating_mul(1_000_000u64) }
+                            .None => {}
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+        let source = FakeSource.new_with_layout(
+            desktop_w, desktop_h, stream_w, stream_h, capture_fps,
+            frame_w, frame_h, change_at_ns, change_w, change_h
+        )
         let held = FakeSource.share(source)
         let old_source = std.mem.replace<Option<FakeSource>>(mut s.capture.fake_source, .Some(held))
         match old_source {
@@ -802,7 +850,43 @@ pub fn clear_latest_frame(mut s: Session) needs { Os } {
     s.capture.coalesced_skipped = 0i64
 }
 
+/// Windows frame pacing: a token bucket at 1.02x the stream fps, burst of 2.
+pub fn pace_admit(mut s: Session, now_us: i64) -> Option<i64> {
+    let fps: i64 = if s.video.stream_fps < 1i64 { 1i64 } else { s.video.stream_fps }
+    let rate: f64 = fps.to_f64() * 1.02f64
+    if s.pace_refilled_us == 0i64 {
+        s.pace_refilled_us = now_us
+    }
+    let elapsed: f64 = if now_us > s.pace_refilled_us {
+        (now_us - s.pace_refilled_us).to_f64() / 1_000_000.0f64
+    } else {
+        0.0f64
+    }
+    let refilled = s.pace_tokens + elapsed * rate
+    s.pace_tokens = if refilled < 2.0f64 { refilled } else { 2.0f64 }
+    s.pace_refilled_us = now_us
+    if s.pace_tokens >= 1.0f64 {
+        s.pace_tokens -= 1.0f64
+        return .None
+    }
+    let wait_us = ((1.0f64 - s.pace_tokens) * 1_000_000.0f64 / rate).round().to_i64()
+    .Some(now_us + if wait_us < 1i64 { 1i64 } else { wait_us })
+}
+
 pub fn drain_latest_frame(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
+    if s.capture.latest_frame is .None { return }
+    if std.os.windows() {
+        let now_us: i64 = now_us_i64()
+        match pace_admit(mut s, now_us) {
+            .Some(token_at) => {
+                let fps: i64 = if s.video.stream_fps < 1i64 { 1i64 } else { s.video.stream_fps }
+                let grace_us: i64 = (500_000i64 + fps - 1i64) / fps
+                s.deadlines.pace_us = token_at + grace_us
+                return
+            }
+            .None => { s.deadlines.pace_us = 0i64 }
+        }
+    }
     let frame_opt = std.mem.take<Option<LatestFrame>>(mut s.capture.latest_frame)
     let dropped: i64 = s.capture.coalesced_skipped
     s.capture.coalesced_skipped = 0i64
@@ -810,6 +894,12 @@ pub fn drain_latest_frame(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.C
     match move frame_opt {
         .None => return,
         .Some(frame) => {
+            if s.perf_enabled && frame.cap_us != 0u64 {
+                let now_us: u64 = Os.now_us()
+                if now_us >= frame.cap_us {
+                    perf_record_ms(mut s, "slot", (now_us - frame.cap_us).to_f64() / 1000.0)
+                }
+            }
             s.video.skipped_frames += dropped
             note_capture_rate(mut s)
             if dropped > 0i64 {
@@ -831,6 +921,11 @@ pub fn drain_latest_frame(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.C
                 }
             }
             if s.stopped || s.capture.capture != frame.capture {
+                if frame.buffer != 0u64 { Os.frame_release(frame.buffer) }
+                return
+            }
+            let _ = note_capture_frame_size(mut s, frame.buffer)
+            if s.stopped {
                 if frame.buffer != 0u64 { Os.frame_release(frame.buffer) }
                 return
             }
@@ -997,6 +1092,7 @@ priv fn cancel_local_timers(mut s: Session) needs { Os } {
     s.deadlines.region_settle_us = 0i64
     s.deadlines.deferred_region_us = 0i64
     s.deadlines.clock_us = 0i64
+    s.deadlines.pace_us = 0i64
     s.link.clock_sync_left = 0i64
     s.link.clock_sync_next_us = 0i64
     s.link.clock_sync_generation = 0u64
@@ -1089,6 +1185,7 @@ pub fn restart_capture(mut s: Session) needs { Os, std.sys.Env } {
     s.deadlines.settle_us = 0i64
     s.deadlines.settle_token = 0u64
     s.deadlines.retry_us = 0i64
+    s.deadlines.pace_us = 0i64
     clear_latest_frame(mut s)
     stop_capture(mut s)
     s.cursor.stop()
@@ -1521,6 +1618,99 @@ pub fn capture_frame_size(s: Session) -> (u32, u32) {
     (sat_u32(s.hello.width_px), sat_u32(s.hello.height_px))
 }
 
+priv fn free_tile_encoders(mut s: Session) needs { Os } {
+    for encoder in s.video.tile_encoders {
+        if encoder != 0u64 { Os.encoder_free(encoder) }
+    }
+    s.video.tile_encoders.clear()
+    let kept: Vec<EncoderSlot> = Vec.with_capacity<EncoderSlot>(s.video.encoder_slots.len())
+    for slot in s.video.encoder_slots {
+        if slot.kind != EncoderKind.Tiles {
+            kept.push(slot)
+        }
+    }
+    s.video.encoder_slots = kept
+}
+
+/// Resizes a BGRA frame to `dst_w` x `dst_h` and returns a new owned frame handle.
+pub fn resize_frame_bgra(source: u64, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> u64 needs { Os } {
+    if source == 0u64 || src_w == 0u32 || src_h == 0u32 || dst_w == 0u32 || dst_h == 0u32 {
+        return 0u64
+    }
+    Os.frame_resize_bgra(source, dst_w, dst_h)
+}
+
+/// Uses the frame's real pixel size as truth. A size change rebuilds crops and encoders
+/// once, logs one line, clears stale sets and forces a keyframe.
+pub fn note_capture_frame_size(mut s: Session, buffer: u64) -> bool needs { Os } {
+    if buffer == 0u64 { return false }
+    let info = FrameInfo { width: 0u32, height: 0u32, format: 0u32, dirty_count: 0u32 }
+    if Os.frame_info(buffer, mut info) == 0i32 { return false }
+    if info.width == 0u32 || info.height == 0u32 { return false }
+    if s.video.capture_width == 0u32 || s.video.capture_height == 0u32 {
+        s.video.capture_width = info.width
+        s.video.capture_height = info.height
+        return false
+    }
+    if info.width == s.video.capture_width && info.height == s.video.capture_height {
+        return false
+    }
+    let old_w: u32 = s.video.capture_width
+    let old_h: u32 = s.video.capture_height
+    s.video.capture_width = info.width
+    s.video.capture_height = info.height
+    log_message("capture frame size changed from ${old_w}x${old_h} to ${info.width}x${info.height}; rebuilding")
+    s.video.pending_sets.clear()
+    s.video.unacked_sets.clear()
+    s.video.untiled_in_flight = 0i64
+    s.video.scaled_in_flight = 0i64
+    s.video.deferred_frame_pending = false
+    s.video.pending_dirty_mask = 0u8
+    s.video.still_sent = false
+    s.video.idle_retries = 0i64
+    cancel_congestion_retry(mut s)
+    if s.video.last_native_buffer != 0u64 {
+        Os.frame_release(s.video.last_native_buffer)
+        s.video.last_native_buffer = 0u64
+    }
+    if is_tiled(s) && !s.regions.active {
+        match s.tiles.grid {
+            .Some(grid) => {
+                free_tile_encoders(mut s)
+                if !create_tile_encoders(mut s, grid) {
+                    engine.fail(mut s, "the tile encoders could not be rebuilt")
+                    return true
+                }
+            }
+            .None => {}
+        }
+    }
+    s.video.native_needs_key = true
+    s.video.native_key_reason = "captureSize"
+    s.video.scaled_needs_key = true
+    s.video.scaled_key_reason = "captureSize"
+    if s.regions.active {
+        request_region_refresh(mut s)
+    }
+    let tracker_opt = std.mem.take<Option<sidetab.stills.StillTracker>>(mut s.stills.tracker)
+    match move tracker_opt {
+        .Some(tracker) => {
+            let all = tracker.mark_all_dirty(now_secs())
+            let pending_opt = std.mem.take<Option<sidetab.block_mask.BlockMask>>(mut s.stills.pending_dirty_blocks)
+            match pending_opt {
+                .Some(pending) => {
+                    pending.form_union(all)
+                    s.stills.pending_dirty_blocks = .Some(pending)
+                }
+                .None => s.stills.pending_dirty_blocks = .Some(all),
+            }
+            s.stills.tracker = .Some(tracker)
+        }
+        .None => {}
+    }
+    true
+}
+
 priv fn create_tile_encoders(mut s: Session, grid: sidetab.tiles.TileGrid) -> bool needs { Os } {
     let count: u64 = grid.tile_count()
     let count_f: f64 = count.to_f64()
@@ -1530,7 +1720,11 @@ priv fn create_tile_encoders(mut s: Session, grid: sidetab.tiles.TileGrid) -> bo
     let tile_high_mbps: f64 = if tile_high_floor < 50.0 { tile_high_floor } else { 50.0 }
     let handles: Vec<u64> = Vec.with_capacity<u64>(count)
     let slots: Vec<EncoderSlot> = Vec.with_capacity<EncoderSlot>(count)
-    let (frame_w, frame_h) = capture_frame_size(s)
+    let (frame_w, frame_h) = if s.video.capture_width > 0u32 && s.video.capture_height > 0u32 {
+        (s.video.capture_width, s.video.capture_height)
+    } else {
+        capture_frame_size(s)
+    }
     let index: u64 = 0u64
     while index < count {
         let rect = match sidetab.tiles.TileGrid.frame_rect(grid, index, frame_w, frame_h) {
@@ -1848,6 +2042,9 @@ pub fn start_pipeline(mut s: Session) needs { Os, std.sys.Clock, std.sys.Env } {
         }
         .None => {}
     }
+    let (initial_capture_w, initial_capture_h) = capture_frame_size(s)
+    s.video.capture_width = initial_capture_w
+    s.video.capture_height = initial_capture_h
     if s.video.hybrid_plan is .Some(_) && !s.video.has_native {
         // scaled-only hybrid stream: encoders were created by create_scaled_path
     } else if is_tiled(s) {

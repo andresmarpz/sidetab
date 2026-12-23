@@ -686,7 +686,8 @@ static VTPixelTransferSessionRef enc_make_transfer_session(void) {
         uint64_t started = enc_now_us();
         input = [self scaleSource:buffer];
         if (!input) {
-            [self failSubmit:pts reason:@"scale failed"];
+            enc_log("encoder: scale failed");
+            [self postEventKind:ST_EVENT_SCALE_FAILED handle:0 a:pts b:0 c:0];
             return;
         }
         scaleUs = enc_now_us() - started;

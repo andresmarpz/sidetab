@@ -190,6 +190,20 @@ pub fn FakeCapture.new_at(
     }
 }
 
+/// Rebuilds the pattern at a new frame size; the next frame reports unknown dirty.
+pub fn FakeCapture.resize(mut c: FakeCapture, width: u32, height: u32, stream_width: u32, stream_height: u32) {
+    let size: u64 = width.to_u64() * height.to_u64() * 4u64
+    let buffer: Vec<u8> = Vec.filled<u8>(size, 0u8)
+    draw_static_background(mut buffer, width, height)
+    c.width = width
+    c.height = height
+    c.stream_width = stream_width
+    c.stream_height = stream_height
+    c.buffer = buffer
+    c.last_box = .None
+    c.frame_index = 0u64
+}
+
 pub fn FakeCapture.pixels(c: FakeCapture) -> [u8] from { c } {
     c.buffer.view_of()
 }
@@ -286,17 +300,48 @@ pub struct FakeSource {
     pub stream_width: u32
     pub stream_height: u32
     pub fps: u32
+    pub frame_width: u32
+    pub frame_height: u32
+    pub change_at_ns: u64
+    pub change_width: u32
+    pub change_height: u32
     index: std.sync.Shared<std.sync.Atomic<u64>>
+    live_size: std.sync.Shared<std.sync.Atomic<u64>>
 }
 
 pub fn FakeSource.new(width: u32, height: u32, stream_width: u32, stream_height: u32, fps: u32) -> FakeSource {
+    FakeSource.new_with_layout(
+        width, height, stream_width, stream_height, fps,
+        width, height, 0u64, 0u32, 0u32
+    )
+}
+
+pub fn FakeSource.new_with_layout(
+    width: u32,
+    height: u32,
+    stream_width: u32,
+    stream_height: u32,
+    fps: u32,
+    frame_width: u32,
+    frame_height: u32,
+    change_at_ns: u64,
+    change_width: u32,
+    change_height: u32,
+) -> FakeSource {
+    let packed: u64 = (frame_width.to_u64() << 32u64) | frame_height.to_u64()
     FakeSource {
         width
         height
         stream_width
         stream_height
         fps: effective_fps(fps)
+        frame_width
+        frame_height
+        change_at_ns
+        change_width
+        change_height
         index: std.sync.Shared.new_atomic<u64>(0u64)
+        live_size: std.sync.Shared.new_atomic<u64>(packed)
     }
 }
 
@@ -307,12 +352,19 @@ pub fn FakeSource.share(s: FakeSource) -> FakeSource {
         stream_width: s.stream_width
         stream_height: s.stream_height
         fps: s.fps
+        frame_width: s.frame_width
+        frame_height: s.frame_height
+        change_at_ns: s.change_at_ns
+        change_width: s.change_width
+        change_height: s.change_height
         index: std.sync.Shared.share(s.index)
+        live_size: std.sync.Shared.share(s.live_size)
     }
 }
 
 pub fn FakeSource.release(move s: FakeSource) {
-    std.sync.Shared.release(move s.index)
+    std.sync.Shared.release_atomic<u64>(move s.live_size)
+    std.sync.Shared.release_atomic<u64>(move s.index)
 }
 
 pub fn FakeSource.frame_index(s: FakeSource) -> u64 {
@@ -327,8 +379,23 @@ pub fn FakeSource.publish(s: FakeSource, index: u64) {
     })
 }
 
+pub fn FakeSource.set_live_size(s: FakeSource, width: u32, height: u32) {
+    let packed: u64 = (width.to_u64() << 32u64) | height.to_u64()
+    let _: () = std.sync.Shared.with(s.live_size, |a: std.sync.Atomic<u64>| -> () {
+        std.sync.Atomic.store(a, packed, std.sync.Ordering.Release)
+    })
+}
+
+pub fn FakeSource.current_size(s: FakeSource) -> (u32, u32) {
+    let packed: u64 = std.sync.Shared.with(s.live_size, |a: std.sync.Atomic<u64>| -> u64 {
+        std.sync.Atomic.load(a, std.sync.Ordering.Acquire)
+    })
+    ((packed >> 32u64).to_u32(), (packed & 0xffff_ffffu64).to_u32())
+}
+
 pub fn FakeSource.still_frame(s: FakeSource) -> u64 needs { Os } {
-    still_frame_for(s.width, s.height, s.stream_width, s.stream_height, s.frame_index())
+    let (w, h) = s.current_size()
+    still_frame_for(w, h, s.stream_width, s.stream_height, s.frame_index())
 }
 
 /// Runs the capture generator in a fork: posts EVENT_FRAME events until `stop` cancels or goes away.
@@ -336,16 +403,26 @@ pub fn run_fake_capture(queue: u64, move source: FakeSource, stop: std.tasks.Can
     needs { Os, std.sys.Clock, std.tasks.Tasks } {
     defer FakeSource.release(move source)
     let start: u64 = std.sys.Clock.now()
+    let initial_w: u32 = source.frame_width
+    let initial_h: u32 = source.frame_height
+    source.set_live_size(initial_w, initial_h)
     let capture: FakeCapture = FakeCapture.new_at(
-        source.width,
-        source.height,
+        initial_w,
+        initial_h,
         source.stream_width,
         source.stream_height,
         source.fps,
         start,
     )
+    let resized: bool = false
     while !stop.is_cancelled() {
         let now: u64 = std.sys.Clock.now()
+        if !resized && source.change_at_ns > 0u64 && source.change_width > 1u32
+            && source.change_height > 1u32 && now >= start + source.change_at_ns {
+            capture.resize(source.change_width, source.change_height, source.stream_width, source.stream_height)
+            source.set_live_size(source.change_width, source.change_height)
+            resized = true
+        }
         if now < capture.next_emit_ns {
             let remaining: u64 = capture.next_emit_ns - now
             let slice: u64 = if remaining > 10_000_000u64 { 10_000_000u64 } else { remaining }

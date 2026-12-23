@@ -302,6 +302,42 @@ test "tiled set waits for tiles, flushes, acknowledges and drops" {
     }
 }
 
+test "a retry that drops a stalled keyframe sends a full keyframe next" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let .Some(hello) = native_parse_hello(TILED_HELLO) else { assert false; return }
+        let mailbox: Mailbox<EngineMail> = Mailbox.new()
+        let s = native_test_session(move hello, sidetab.settings.Settings.default(), mailbox.sender())
+        let queue: u64 = Os.queue_new()
+        let enc0 = make_test_encoder(queue, 2u32, 160u32, 240u32, PixelRect { x: 0u32, y: 0u32, width: 160u32, height: 240u32 })
+        let enc1 = make_test_encoder(queue, 3u32, 160u32, 240u32, PixelRect { x: 160u32, y: 0u32, width: 160u32, height: 240u32 })
+        assert enc0 != 0u64 && enc1 != 0u64
+        s.video.tile_encoders.push(enc0)
+        s.video.tile_encoders.push(enc1)
+        let .Some(grid) = sidetab.tiles.TileGrid.new(320u32, 240u32, 2u32, 1u32) else { assert false; return }
+        s.tiles.grid = .Some(grid)
+        let frame = make_test_frame(320u32, 240u32, 0x30u8)
+        handle_tiled_frame(mut s, frame, 1_000u64, 1_000u64, 500u64, [], true, 3i64)
+        Os.frame_release(frame)
+        assert s.video.pending_sets.len() == 1u64 && s.video.pending_sets[0].keyframe
+
+        // The slow encoder never answers, and one tile changed meanwhile.
+        s.video.pending_sets[0].started -= 1.0f64
+        s.video.pending_dirty_mask = 1u8
+        s.video.deferred_frame_pending = true
+        run_congestion_retry(mut s)
+        assert s.video.pending_sets.len() == 1u64
+        assert s.video.pending_sets[0].keyframe
+        assert s.video.pending_sets[0].mask == 3u8
+
+        Os.encoder_free(enc0)
+        Os.encoder_free(enc1)
+        s.video.tile_encoders = Vec.new<u64>()
+        close_session(move s)
+        Os.queue_free(queue)
+        Mailbox.close_with(move mailbox, |move mail: EngineMail| -> () { drop_engine_mail(move mail) })
+    }
+}
+
 test "dirty blocks track and transfer without copies" {
     provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
         let .Some(hello) = native_parse_hello(STILLS_HELLO) else { assert false; return }
@@ -548,6 +584,58 @@ priv fn push_unacked(mut s: Session, kind: PendingKind, sent_at_us: i64) {
         encode_us: 10i64
         clean: true
     })
+}
+
+test "capture frame size change rebuilds tile encoders once and forces a keyframe" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let .Some(hello) = native_parse_hello(TILED_HELLO) else { assert false; return }
+        let mailbox: Mailbox<EngineMail> = Mailbox.new()
+        let s = native_test_session(move hello, sidetab.settings.Settings.default(), mailbox.sender())
+        s.fake_source = true
+        let queue: u64 = Os.queue_new()
+        s.queue = queue
+        start_pipeline(mut s)
+        assert s.started
+        assert s.video.capture_width == 320u32 && s.video.capture_height == 240u32
+        assert s.video.tile_encoders.len() == 2u64
+        let first_id = s.video.tile_encoders[0]
+        assert first_id != 0u64
+
+        let f1 = make_test_frame(160u32, 120u32, 0x31u8)
+        let d1: Vec<sidetab.block_mask.DirtyRect> = Vec.new<sidetab.block_mask.DirtyRect>()
+        enqueue_latest_frame(mut s, s.capture.capture, f1, 1_000u64, 1_000u64, 0u64, move d1)
+        drain_latest_frame(mut s)
+        assert s.video.capture_width == 160u32 && s.video.capture_height == 120u32
+        assert s.video.tile_encoders.len() == 2u64
+        assert s.video.tile_encoders[0] != first_id
+        assert s.video.pending_sets.len() == 1u64
+        assert s.video.pending_sets[0].keyframe
+        assert s.video.pending_sets[0].mask == 3u8
+        assert s.video.native_key_reason == "captureSize"
+        let resized_id = s.video.tile_encoders[0]
+
+        let f2 = make_test_frame(160u32, 120u32, 0x32u8)
+        let d2: Vec<sidetab.block_mask.DirtyRect> = Vec.new<sidetab.block_mask.DirtyRect>()
+        enqueue_latest_frame(mut s, s.capture.capture, f2, 2_000u64, 2_000u64, 0u64, move d2)
+        drain_latest_frame(mut s)
+        assert s.video.capture_width == 160u32 && s.video.capture_height == 120u32
+        assert s.video.tile_encoders[0] == resized_id
+
+        let f3 = make_test_frame(200u32, 150u32, 0x33u8)
+        let d3: Vec<sidetab.block_mask.DirtyRect> = Vec.new<sidetab.block_mask.DirtyRect>()
+        enqueue_latest_frame(mut s, s.capture.capture, f3, 3_000u64, 3_000u64, 0u64, move d3)
+        drain_latest_frame(mut s)
+        assert s.video.capture_width == 200u32 && s.video.capture_height == 150u32
+        assert s.video.tile_encoders.len() == 2u64
+        assert s.video.tile_encoders[0] != resized_id
+        assert s.video.pending_sets.len() == 1u64
+        assert s.video.pending_sets[0].keyframe
+
+        teardown_pipeline(mut s)
+        close_session(move s)
+        Os.queue_free(queue)
+        Mailbox.close_with(move mailbox, |move mail: EngineMail| -> () { drop_engine_mail(move mail) })
+    }
 }
 
 test "tablet behind starts after acks, honors kind limits and expires old entries" {

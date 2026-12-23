@@ -175,7 +175,9 @@ priv fn rebuild_without_regions(mut s: Session) needs { Os, std.sys.Clock, std.s
     if !s.regions.unavailable || !s.regions.active || s.stopped || s.cancelling {
         return
     }
-    log_message("regions off: the GPU failed ${REGION_FAILURE_LIMIT} updates in a row, using video")
+    if s.regions.fail_streak >= REGION_FAILURE_LIMIT {
+        log_message("regions off: the GPU failed ${REGION_FAILURE_LIMIT} updates in a row, using video")
+    }
     s.regions.needs_refresh = false
     teardown_pipeline(mut s)
     start_pipeline(mut s)
@@ -186,6 +188,19 @@ pub fn region_canvas_size(s: Session) -> (i64, i64) {
         .Some(plan) => (plan.canvas_width, plan.canvas_height),
         .None => (s.hello.width_px, s.hello.height_px),
     }
+}
+
+/// A capture frame the region GPU can read at the current canvas size.
+pub fn region_frame_usable(s: Session, buffer: u64) -> bool needs { Os } {
+    if buffer == 0u64 { return false }
+    let (canvas_w, canvas_h) = region_canvas_size(s)
+    if canvas_w <= 0i64 || canvas_h <= 0i64 { return false }
+    let info = FrameInfo { width: 0u32, height: 0u32, format: 0u32, dirty_count: 0u32 }
+    if Os.frame_info(buffer, mut info) == 0i32 { return false }
+    info.format == FORMAT_BGRA
+        && info.width == canvas_w.to_u32()
+        && info.height == canvas_h.to_u32()
+        && Os.frame_surface(buffer) == 1i32
 }
 
 pub fn current_region_rate(s: Session) -> i64 {
@@ -809,6 +824,21 @@ pub fn handle_region_frame(mut s: Session, move frame: LatestFrame) needs { Os, 
         }
         return
     }
+    let (canvas_w_i, canvas_h_i) = region_canvas_size(s)
+    if frame.buffer != 0u64 && canvas_w_i > 0i64 && canvas_h_i > 0i64 {
+        let info = FrameInfo { width: 0u32, height: 0u32, format: 0u32, dirty_count: 0u32 }
+        if Os.frame_info(frame.buffer, mut info) == 1i32
+            && info.width > 0u32 && info.height > 0u32
+            && (info.width != canvas_w_i.to_u32() || info.height != canvas_h_i.to_u32()) {
+            let resized = resize_frame_bgra(
+                frame.buffer, info.width, info.height, canvas_w_i.to_u32(), canvas_h_i.to_u32()
+            )
+            if resized != 0u64 {
+                Os.frame_release(frame.buffer)
+                frame.buffer = resized
+            }
+        }
+    }
     let buffer = frame.buffer
     if buffer != 0u64 {
         Os.frame_retain(buffer)
@@ -921,6 +951,14 @@ priv fn process_region_frame_inner(
         if telemetry_active(s) {
             let line = "{\"t\":\"skip\",\"tsUs\":${enc_start_us},\"reason\":\"${reason}\",\"count\":1,\"blFrames\":${backlog.frames},\"blBytes\":${backlog.bytes},\"pendingSets\":${s.video.pending_sets.len()}}"
             emit_telemetry_line(s, line)
+        }
+        return
+    }
+    if frame.buffer != 0u64 && !region_frame_usable(s, frame.buffer) {
+        if !s.regions.unavailable {
+            s.regions.unavailable = true
+            s.regions.needs_refresh = false
+            log_message("regions off: the capture buffer is not IOSurface-backed")
         }
         return
     }

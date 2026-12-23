@@ -30,9 +30,12 @@ struct EncodeOutcome {
     uint64_t scale_us = 0;
     uint64_t convert_us = 0;
     uint64_t copy_us = 0;
+    uint64_t wait_in_us = 0;
+    uint64_t mft_us = 0;
     uint64_t process_input_us = 0;
     uint64_t process_output_us = 0;
     uint64_t total_us = 0;
+    bool has_wait_in = false;
 };
 
 class H264Encoder {

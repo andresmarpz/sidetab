@@ -339,7 +339,8 @@ pub fn client_connection_task(move link: ClientLink, move to: Sender<EngineMail>
         let reason: str = closed_reason(core)
         core.done.store(1u8, std.sync.Ordering.Release)
         let id: u64 = core.id
-        let _ = send_engine(to, EngineMail.ClientClosed { client: id, reason })
+        let peer: str = core.peer.clone()
+        let _ = send_engine(to, EngineMail.ClientClosed { client: id, peer, reason })
     })
     ClientLink.release(move link)
     Sender.close(move to)

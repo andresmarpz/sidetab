@@ -612,6 +612,9 @@ pub fn flush_scaled(mut s: Session, move set: PendingSet, rung: i64) needs { Os 
     messages.push(OutMessage.new(sidetab.wire.SCALED_FRAME, move payload))
     ClientLink.send_set(s.client, move messages, token)
     record_video_sent(mut s, (frame_bytes + dirty_bytes).to_i64())
+    if s.perf_enabled {
+        perf_record_flush(mut s, set.cap_us, encode_us, key)
+    }
     s.video.tablet_scaled_rung = rung
     if key {
         mark_scaled_keyframe(mut s, now_secs())
@@ -870,25 +873,49 @@ fn policy_starts_native(s: Session, now_us: i64) -> bool {
     }
 }
 
+/// Reads the probe grid from a frame as luma, in grid order. The frame may be BGRA, or have another
+/// size than the stream; the grid is then mapped onto it.
 pub fn probe_frame_samples(probe: sidetab.content_probe.ContentProbe, buffer: u64) -> Option<Vec<u8>> needs { Os } {
-    let width = probe.width
-    let height = probe.height
-    if buffer == 0u64 {
+    if buffer == 0u64 || probe.width == 0u32 || probe.height == 0u32 {
         return .None
     }
     let info = FrameInfo { width: 0u32, height: 0u32, format: 0u32, dirty_count: 0u32 }
-    if Os.frame_info(buffer, mut info) == 0i32 {
+    if Os.frame_info(buffer, mut info) == 0i32 || info.width == 0u32 || info.height == 0u32 {
         return .None
     }
-    if info.width != width || info.height != height || info.format != FORMAT_NV12 {
+    if info.format != FORMAT_NV12 && info.format != FORMAT_BGRA {
         return .None
     }
-    let xs = probe.xs_view()
-    let ys = probe.ys_view()
-    let count = xs.len() * ys.len()
-    let raw: Vec<u8> = Vec.zeroed_u8(count)
-    let view: [u8] = raw.slice_mut(0u64, count)
-    if Os.frame_sample(buffer, xs, ys, mut view) != 1i32 {
+    let raw: Vec<u8> = if info.width == probe.width && info.height == probe.height {
+        sample_frame(buffer, probe.xs_view(), probe.ys_view(), info.format)?
+    } else {
+        let xs = map_axis(probe.xs_view(), probe.width, info.width)
+        let ys = map_axis(probe.ys_view(), probe.height, info.height)
+        sample_frame(buffer, xs.view_of(), ys.view_of(), info.format)?
+    }
+    if info.format == FORMAT_NV12 { return .Some(raw) }
+    let count = raw.len() / 4u64
+    let luma: Vec<u8> = Vec.zeroed_u8(count)
+    for i in 0..count {
+        let at = i * 4u64
+        luma[i] = sidetab.color.bgra_luma(raw[at], raw[at + 1u64], raw[at + 2u64])
+    }
+    .Some(luma)
+}
+
+priv fn map_axis(points: [u32], from: u32, to: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(points.len)
+    let last = to.to_u64() - 1u64
+    for i in 0..points.len {
+        out.push(std.num.min(points[i].to_u64() * to.to_u64() / from.to_u64(), last).to_u32())
+    }
+    out
+}
+
+priv fn sample_frame(buffer: u64, xs: [u32], ys: [u32], format: u32) -> Option<Vec<u8>> needs { Os } {
+    let bytes = xs.len * ys.len * if format == FORMAT_BGRA { 4u64 } else { 1u64 }
+    let raw: Vec<u8> = Vec.zeroed_u8(bytes)
+    if Os.frame_sample(buffer, xs, ys, mut raw.slice_mut(0u64, bytes)) != 1i32 {
         return .None
     }
     .Some(raw)

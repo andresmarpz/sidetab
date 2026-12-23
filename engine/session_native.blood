@@ -588,7 +588,8 @@ pub fn handle_tiled_frame(
     let mask = candidate_mask
     let previous = s.video.last_native_buffer
     if previous != 0u64 && previous != buffer {
-        let (frame_w, frame_h) = capture_frame_size(s)
+        let frame_w = if s.video.capture_width > 0u32 { s.video.capture_width } else { capture_frame_size(s).0 }
+        let frame_h = if s.video.capture_height > 0u32 { s.video.capture_height } else { capture_frame_size(s).1 }
         let tile_count = grid.tile_count()
         let candidate_rects: Vec<PixelRect> = Vec.with_capacity<PixelRect>(tile_count)
         let candidate_tiles: Vec<u64> = Vec.with_capacity<u64>(tile_count)
@@ -1130,6 +1131,9 @@ pub fn flush_set(mut s: Session, move set: PendingSet) needs { Os } {
     for tile in tiles {
         if tile.keyframe { any_key = true }
     }
+    if s.perf_enabled {
+        perf_record_flush(mut s, cap_us, encode_us, any_key)
+    }
     let unit = std.u8.popcount(mask).to_i64()
     let clean = clean_sample(mut s, Rep.Native, any_key, sent_at_us)
     s.video.unacked_sets.push(UnackedSet {
@@ -1222,6 +1226,9 @@ pub fn flush_native(mut s: Session, move set: PendingSet) needs { Os } {
     messages.push(OutMessage.new(sidetab.wire.FRAME, move payload))
     ClientLink.send_set(s.client, move messages, token)
     record_video_sent(mut s, frame_bytes + dirty_bytes)
+    if s.perf_enabled {
+        perf_record_flush(mut s, cap_us, encode_us, tile.keyframe)
+    }
     let sent_at_us = now_us_i64()
     let clean = clean_sample(mut s, Rep.Native, tile.keyframe, sent_at_us)
     s.video.unacked_sets.push(UnackedSet {
@@ -1322,6 +1329,8 @@ pub fn run_congestion_retry(mut s: Session) needs { Os } {
         || !s.video.last_pts_valid {
         return
     }
+    // Before the key check: a dropped set means that the tablet needs a full keyframe next.
+    if is_tiled(s) { drop_stalled_sets(mut s) }
     if s.video.native_needs_key {
         send_immediate_keyframe_if_possible(mut s)
         return
@@ -1342,7 +1351,6 @@ pub fn run_congestion_retry(mut s: Session) needs { Os } {
     }
     let buffer = s.video.last_buffer
     if is_tiled(s) {
-        drop_stalled_sets(mut s)
         if s.video.pending_sets.len() >= 2u64
             || tablet_behind(mut s, PendingKind.Tiles)
             || s.tiles.grid is .None {

@@ -140,7 +140,7 @@ priv fn tv_expect_client_closed(mail: Mailbox<EngineMail>, timeout_us: u64) -> s
             .None => return "",
         }
         match move msg {
-            .ClientClosed { client: _, reason } => return reason,
+            .ClientClosed { client: _, peer: _, reason } => return reason,
             .ClientOpened { link } => ClientLink.release(move link),
             other => drop_engine_mail(move other),
         }

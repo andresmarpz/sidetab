@@ -1,0 +1,427 @@
+/// Link-aware budget for the lossless region path (`docs/specs/05-link-budget.md` §3–§5).
+/// Pure and deterministic: all time comes in as integer microseconds and nothing allocates
+/// while measuring steady traffic beyond growing the bounded history rings.
+namespace sidetab.link_budget
+
+pub const REGION_MIN_RATE_BPS: f64 = 500_000.0
+pub const VIDEO_MIN_TARGET_BPS: f64 = 6_000_000.0
+pub const BACKLOG_MIN_BYTES: i64 = 64 * 1024
+pub const BACKLOG_SECONDS: f64 = 0.040
+pub const SETTLE_MAX_BLOCKS_WIFI: i64 = 256
+pub const SETTLE_USB_MESSAGE_BYTES: i64 = 1_048_576
+pub const BUCKET_DEPTH_WIFI: i64 = 128 * 1024
+pub const MAX_MESSAGE_WIFI: i64 = 128 * 1024
+pub const SETTLE_RESERVE: i64 = 32 * 1024
+pub const MIN_SETTLE_BYTES: i64 = 8 * 1024
+pub const INITIAL_EST_BYTES_PER_BLOCK: f64 = 6.0 * 1024.0
+pub const EST_ALPHA: f64 = 0.25
+
+priv const RTT_HISTORY_US: i64 = 10_000_000
+priv const RTT_MEDIAN_US: i64 = 1_000_000
+priv const IDLE_START_US: i64 = 2_000_000
+priv const BLOAT_INTERVAL_US: i64 = 500_000
+priv const GOODPUT_SPAN_WINDOWS: u64 = 4
+priv const NEVER: i64 = std.i64.MIN
+
+pub struct LinkMeterConfig {
+    pub initial_bps: f64 = 5_000_000.0
+    pub floor_bps: f64 = 1_000_000.0
+    pub ceiling_bps: f64 = 18_750_000.0
+    pub window_us: i64 = 250_000
+    pub min_busy_us: i64 = 20_000
+    pub alpha: f64 = 0.3
+    pub idle_growth_per_sec: f64 = 0.10
+    pub goodput_gain: f64 = 1.5
+    pub goodput_windows: i64 = 40
+    pub bloat_rtt_ms: f64 = 40.0
+    pub bloat_factor: f64 = 0.85
+}
+
+@derive(Copy)
+priv struct RttSample { us: i64, ms: f64 }
+
+/// Estimates the link rate from send completions that waited behind app backlog, ping RTT
+/// and the goodput the stream actually delivered.
+pub struct LinkMeter {
+    config: LinkMeterConfig
+    bps: f64
+    sample_bps: Option<f64>
+    min_rtt_ms: Option<f64>
+    goodput_bps: f64
+    cap_bps: f64
+    window_start_us: i64
+    window_bytes: i64
+    window_busy_us: i64
+    window_all_bytes: i64
+    goodput_ring: Vec<i64>
+    prev_done_us: Option<i64>
+    last_sample_us: i64
+    last_tick_us: i64
+    last_bloat_us: Option<i64>
+    rtts: Vec<RttSample>
+}
+
+/// `now_us` is the clock at creation: windows, the idle timer and the first tick's dt start there.
+pub fn LinkMeter.new(config: LinkMeterConfig = LinkMeterConfig {}, now_us: i64 = 0) -> LinkMeter {
+    LinkMeter {
+        config: config.clone(),
+        bps: config.initial_bps,
+        sample_bps: .None,
+        min_rtt_ms: .None,
+        goodput_bps: 0.0,
+        cap_bps: config.initial_bps,
+        window_start_us: now_us,
+        window_bytes: 0,
+        window_busy_us: 0,
+        window_all_bytes: 0,
+        goodput_ring: Vec.with_capacity<i64>(if config.goodput_windows > 0 { config.goodput_windows.to_u64() } else { 0u64 }),
+        prev_done_us: .None,
+        last_sample_us: now_us,
+        last_tick_us: now_us,
+        last_bloat_us: .None,
+        rtts: Vec.with_capacity<RttSample>(64),
+    }
+}
+
+pub fn LinkMeter.bps(m: LinkMeter) -> f64 { m.bps }
+pub fn LinkMeter.sample_bps(m: LinkMeter) -> Option<f64> { m.sample_bps }
+pub fn LinkMeter.min_rtt_ms(m: LinkMeter) -> Option<f64> { m.min_rtt_ms }
+pub fn LinkMeter.goodput_bps(m: LinkMeter) -> f64 { m.goodput_bps }
+pub fn LinkMeter.cap_bps(m: LinkMeter) -> f64 { m.cap_bps }
+pub fn LinkMeter.config(m: LinkMeter) -> LinkMeterConfig { m.config.clone() }
+
+/// A send completed. `waited` is true when the message queued behind app backlog.
+pub fn LinkMeter.on_send_done(mut m: LinkMeter, bytes: i64, start_us: i64, done_us: i64, waited: bool) {
+    let start: i64 = match m.prev_done_us {
+        .None => start_us,
+        .Some(prev) => if prev > start_us { prev } else { start_us },
+    }
+    let busy: i64 = done_us - start
+    m.prev_done_us = .Some(done_us)
+    m.window_all_bytes += bytes
+    if waited {
+        m.window_bytes += bytes
+        if busy > 0 { m.window_busy_us += busy }
+    }
+}
+
+pub fn LinkMeter.on_rtt(mut m: LinkMeter, ms: f64, now_us: i64) {
+    m.rtts.push(RttSample { us: now_us, ms })
+    m.rtts.retain(|s: RttSample| -> bool { now_us - s.us <= RTT_HISTORY_US })
+    if m.rtts.is_empty() {
+        m.min_rtt_ms = .None
+        return
+    }
+    let recent: Vec<f64> = Vec.new()
+    for s in m.rtts {
+        if now_us - s.us <= RTT_MEDIAN_US { recent.push(s.ms) }
+    }
+    if recent.is_empty() { return }
+    recent.sort()
+    let count: u64 = recent.len()
+    let median: f64 = if count % 2 == 1 {
+        recent[count / 2]
+    } else {
+        (recent[count / 2 - 1] + recent[count / 2]) / 2.0
+    }
+    let minimum: f64 = m.rtts[0].ms
+    for s in m.rtts {
+        if s.ms < minimum { minimum = s.ms }
+    }
+    m.min_rtt_ms = .Some(minimum)
+    if median - minimum <= m.config.bloat_rtt_ms { return }
+    if m.last_bloat_us is .Some(l) {
+        if now_us - l < BLOAT_INTERVAL_US { return }
+    }
+    m.last_bloat_us = .Some(now_us)
+    m.bps *= m.config.bloat_factor
+    m.clamp()
+}
+
+pub fn LinkMeter.tick(mut m: LinkMeter, now_us: i64) {
+    if now_us - m.window_start_us >= m.config.window_us {
+        let gave_sample: bool = m.window_busy_us >= m.config.min_busy_us
+        if gave_sample {
+            let sample: f64 = m.window_bytes.to_f64() * 1_000_000.0 / m.window_busy_us.to_f64()
+            m.bps = m.config.alpha * sample + (1.0 - m.config.alpha) * m.bps
+            m.sample_bps = .Some(sample)
+            m.last_sample_us = now_us
+            m.clamp()
+        }
+        m.push_goodput(m.window_all_bytes)
+        m.window_all_bytes = 0
+        if !gave_sample {
+            if m.bps > m.cap_bps {
+                m.bps = m.cap_bps
+            } else if now_us - m.last_sample_us >= IDLE_START_US {
+                let dt: i64 = now_us - m.last_tick_us
+                if dt > 0 {
+                    let grown: f64 = m.bps * (1.0 + m.config.idle_growth_per_sec * dt.to_f64() / 1_000_000.0)
+                    m.bps = if grown < m.cap_bps { grown } else { m.cap_bps }
+                }
+            }
+            m.clamp()
+        }
+        m.window_bytes = 0
+        m.window_busy_us = 0
+        m.window_start_us = now_us
+    }
+    m.last_tick_us = now_us
+}
+
+priv fn LinkMeter.clamp(mut m: LinkMeter) {
+    let lo: f64 = m.config.floor_bps
+    let hi: f64 = m.config.ceiling_bps
+    if m.bps < lo { m.bps = lo } else if m.bps > hi { m.bps = hi }
+}
+
+priv fn LinkMeter.push_goodput(mut m: LinkMeter, bytes: i64) {
+    m.goodput_ring.push(bytes)
+    let keep: u64 = if m.config.goodput_windows > 0 { m.config.goodput_windows.to_u64() } else { 0u64 }
+    if m.goodput_ring.len() > keep {
+        let excess: u64 = m.goodput_ring.len() - keep
+        m.goodput_ring.drop_front(excess)
+    }
+    m.goodput_bps = m.goodput1s()
+    let peak: f64 = m.peak_goodput()
+    let floor_cap: f64 = m.config.initial_bps
+    let gained: f64 = m.config.goodput_gain * peak
+    m.cap_bps = if gained > floor_cap { gained } else { floor_cap }
+}
+
+priv fn LinkMeter.goodput1s(m: LinkMeter) -> f64 {
+    let len: u64 = m.goodput_ring.len()
+    if len == 0 { return 0.0 }
+    let n: u64 = if GOODPUT_SPAN_WINDOWS < len { GOODPUT_SPAN_WINDOWS } else { len }
+    let total: i64 = 0
+    for i in len - n..len { total += m.goodput_ring[i] }
+    total.to_f64() * 1_000_000.0 / (n.to_f64() * m.config.window_us.to_f64())
+}
+
+priv fn LinkMeter.peak_goodput(m: LinkMeter) -> f64 {
+    let len: u64 = m.goodput_ring.len()
+    let peak: f64 = 0.0
+    for i in 0..len {
+        let lo: u64 = if i + 1 > GOODPUT_SPAN_WINDOWS { i + 1 - GOODPUT_SPAN_WINDOWS } else { 0 }
+        let n: u64 = i - lo + 1
+        let total: i64 = 0
+        for j in lo..=i { total += m.goodput_ring[j] }
+        let span: f64 = total.to_f64() * 1_000_000.0 / (n.to_f64() * m.config.window_us.to_f64())
+        if span > peak { peak = span }
+    }
+    peak
+}
+
+@derive(Copy)
+pub struct RegionBucket {
+    depth: i64
+    tokens: f64
+    last_refill_us: i64
+}
+
+pub fn RegionBucket.new(depth: i64, now_us: i64 = 0) -> RegionBucket {
+    RegionBucket { depth, tokens: depth.to_f64(), last_refill_us: now_us }
+}
+
+pub fn RegionBucket.tokens(b: RegionBucket) -> f64 { b.tokens }
+pub fn RegionBucket.depth(b: RegionBucket) -> i64 { b.depth }
+
+pub fn RegionBucket.refill(mut b: RegionBucket, now_us: i64, rate_bps: f64) {
+    let dt: i64 = now_us - b.last_refill_us
+    if dt <= 0 { return }
+    let cap: f64 = b.depth.to_f64()
+    let next: f64 = b.tokens + rate_bps * dt.to_f64() / 1_000_000.0
+    b.tokens = if next > cap { cap } else { next }
+    b.last_refill_us = now_us
+}
+
+pub fn RegionBucket.can_afford(b: RegionBucket, bytes: i64) -> bool {
+    b.tokens >= bytes.to_f64()
+}
+
+pub fn RegionBucket.spend(mut b: RegionBucket, bytes: i64) {
+    b.tokens -= bytes.to_f64()
+}
+
+@derive(Copy, Eq)
+pub enum LinkTransport { Usb, Wifi }
+
+pub fn region_rate(link_bps: f64, video1s_bps: f64) -> f64 {
+    let raw: f64 = 0.85 * link_bps - video1s_bps
+    if raw > REGION_MIN_RATE_BPS { raw } else { REGION_MIN_RATE_BPS }
+}
+
+pub fn video_target_bps(link_bps: f64, settings_bps: i64) -> f64 {
+    let half: f64 = 0.5 * link_bps * 8.0
+    let floor: f64 = if half > VIDEO_MIN_TARGET_BPS { half } else { VIDEO_MIN_TARGET_BPS }
+    let setting: f64 = settings_bps.to_f64()
+    if setting < floor { setting } else { floor }
+}
+
+pub fn backlog_limit(link_bps: f64) -> i64 {
+    let scaled: f64 = link_bps * BACKLOG_SECONDS
+    let value: f64 = if scaled > BACKLOG_MIN_BYTES.to_f64() { scaled } else { BACKLOG_MIN_BYTES.to_f64() }
+    value.to_i64()
+}
+
+pub fn settle_count(
+    tokens: f64,
+    reserve: i64,
+    est_bytes_per_block: f64,
+    transport: LinkTransport,
+    max_settle_blocks: i64 = SETTLE_MAX_BLOCKS_WIFI,
+) -> i64 {
+    let raw_est: f64 = est_bytes_per_block
+    let est: f64 = if raw_est > 1.0 { raw_est } else { 1.0 }
+    match transport {
+        .Usb => {
+            let n: i64 = (SETTLE_USB_MESSAGE_BYTES.to_f64() / est).to_i64()
+            if n < 1 { 1 } else { n }
+        }
+        .Wifi => {
+            let n: i64 = std.f64.floor((tokens - reserve.to_f64()) / est).to_i64()
+            let capped: i64 = if n < max_settle_blocks { n } else { max_settle_blocks }
+            if capped < 1 { 1 } else { capped }
+        }
+    }
+}
+
+pub fn settle_pick(due: [i64], n: i64) -> Vec<i64> {
+    let picked: Vec<i64> = Vec.new()
+    if n <= 0 { return picked }
+    for x in due { picked.push(x) }
+    picked.sort()
+    picked.dedup()
+    let max_n: u64 = n.to_u64()
+    if picked.len() > max_n { picked.truncate(max_n) }
+    picked
+}
+
+@derive(Copy)
+pub struct RungGovernorConfig {
+    pub rung0_bps: f64 = 20_000_000.0
+    pub rung1_bps: f64 = 12_000_000.0
+    pub skip_max: i64 = 10
+    pub skip_window_us: i64 = 500_000
+    pub backlog_window_us: i64 = 500_000
+    pub up_dwell_us: i64 = 3_000_000
+}
+
+/// Wi-Fi video rung ladder: rung 0 is the largest picture, a down step raises the index.
+pub struct RungGovernor {
+    config: RungGovernorConfig
+    rung_count: i64
+    rung: i64
+    skip_us: Vec<i64>
+    above_since_us: Option<i64>
+    up_since_us: Option<i64>
+}
+
+pub struct RungChange {
+    pub rung: i64,
+    pub why: Option<str>,
+}
+
+pub fn RungGovernor.new(rung_count: i64, config: RungGovernorConfig = RungGovernorConfig {}) -> RungGovernor {
+    RungGovernor {
+        config,
+        rung_count: if rung_count > 1 { rung_count } else { 1 },
+        rung: 0,
+        skip_us: Vec.with_capacity<i64>(32),
+        above_since_us: .None,
+        up_since_us: .None,
+    }
+}
+
+pub fn RungGovernor.config(g: RungGovernor) -> RungGovernorConfig { g.config }
+pub fn RungGovernor.rung_count(g: RungGovernor) -> i64 { g.rung_count }
+pub fn RungGovernor.rung(g: RungGovernor) -> i64 { g.rung }
+
+pub fn RungGovernor.set_rung_count(mut g: RungGovernor, count: i64) {
+    g.rung_count = if count > 1 { count } else { 1 }
+    if g.rung >= g.rung_count { g.rung = g.rung_count - 1 }
+}
+
+pub fn RungGovernor.target_rung(g: RungGovernor, target_bps: f64) -> i64 {
+    if target_bps >= g.config.rung0_bps { return 0 }
+    if target_bps >= g.config.rung1_bps {
+        let one: i64 = if g.rung_count - 1 < 1 { g.rung_count - 1 } else { 1 }
+        return one
+    }
+    g.rung_count - 1
+}
+
+pub fn RungGovernor.on_skip(mut g: RungGovernor, now_us: i64) {
+    g.skip_us.retain(|t: i64| -> bool { now_us - t <= g.config.skip_window_us })
+    g.skip_us.push(now_us)
+}
+
+pub fn RungGovernor.tick(
+    mut g: RungGovernor,
+    now_us: i64,
+    target_bps: f64,
+    bl_bytes: i64,
+    backlog_limit: i64,
+) -> RungChange {
+    g.skip_us.retain(|t: i64| -> bool { now_us - t <= g.config.skip_window_us })
+    if bl_bytes > backlog_limit {
+        if g.above_since_us is .None { g.above_since_us = .Some(now_us) }
+    } else {
+        g.above_since_us = .None
+    }
+    let backlog_down: bool = match g.above_since_us {
+        .Some(since) => now_us - since >= g.config.backlog_window_us,
+        .None => false,
+    }
+    let target: i64 = g.target_rung(target_bps)
+    if target > g.rung {
+        g.rung = target
+        g.reset()
+        return RungChange { rung: g.rung, why: .Some("link") }
+    }
+    if g.skip_us.len().to_i64() > g.config.skip_max {
+        if g.rung < g.rung_count - 1 {
+            g.rung += 1
+            g.reset()
+            return RungChange { rung: g.rung, why: .Some("skips") }
+        }
+        g.reset()
+        return RungChange { rung: g.rung, why: .None }
+    }
+    if backlog_down {
+        if g.rung < g.rung_count - 1 {
+            g.rung += 1
+            g.reset()
+            return RungChange { rung: g.rung, why: .Some("backlog") }
+        }
+        g.reset()
+        return RungChange { rung: g.rung, why: .None }
+    }
+    if target < g.rung && g.skip_us.is_empty() && g.above_since_us is .None {
+        let since: i64 = match g.up_since_us {
+            .Some(v) => v,
+            .None => now_us,
+        }
+        g.up_since_us = .Some(since)
+        if now_us - since >= g.config.up_dwell_us {
+            g.rung = if g.rung > 0 { g.rung - 1 } else { 0 }
+            g.up_since_us = .None
+            return RungChange { rung: g.rung, why: .Some("up") }
+        }
+    } else {
+        g.up_since_us = .None
+    }
+    RungChange { rung: g.rung, why: .None }
+}
+
+priv fn RungGovernor.reset(mut g: RungGovernor) {
+    g.skip_us.clear()
+    g.above_since_us = .None
+    g.up_since_us = .None
+}
+
+pub fn skip_feeds(reason: str, oldest_unacked_age_us: i64, behind_age_us: i64 = 100_000) -> bool {
+    if reason == "backlog" { return true }
+    if reason == "tabletBehind" { return oldest_unacked_age_us >= behind_age_us }
+    false
+}

@@ -1,7 +1,11 @@
 // DXGI Desktop Duplication capture with cursor compositing and lossless stills.
 #include "win.h"
 #include "color.h"
+#include "capture_compose.h"
+#include "cursor.h"
+#include "stale_rects.h"
 
+#include <d3dcompiler.h>
 #include <dxgi1_2.h>
 #include <dxgi1_5.h>
 
@@ -21,8 +25,8 @@
 
 namespace {
 
-constexpr int MAX_RING_SLOTS = 8;
-constexpr UINT ACQUIRE_TIMEOUT_MS = 20;
+constexpr UINT ACQUIRE_TIMEOUT_MS = 4;  // Short so still requests do not wait behind a full timeout.
+constexpr UINT RETRY_TIMEOUT_MS = 20;
 
 static int32_t sat_i32(int64_t value) {
     if (value > INT32_MAX) return INT32_MAX;
@@ -36,14 +40,7 @@ static int32_t clamp_i32(double value) {
     return static_cast<int32_t>(value);
 }
 
-struct DirtyRect {
-    int32_t x = 0;
-    int32_t y = 0;
-    int32_t width = 0;
-    int32_t height = 0;
-};
-
-static bool dirty_clip(const DirtyRect &rect, uint32_t max_w, uint32_t max_h, DirtyRect &out) {
+static bool dirty_clip(const StaleRect &rect, uint32_t max_w, uint32_t max_h, StaleRect &out) {
     int64_t x0 = rect.x > 0 ? rect.x : 0;
     int64_t y0 = rect.y > 0 ? rect.y : 0;
     int64_t x1 = static_cast<int64_t>(rect.x) + rect.width;
@@ -60,8 +57,8 @@ static bool dirty_clip(const DirtyRect &rect, uint32_t max_w, uint32_t max_h, Di
     return false;
 }
 
-static DirtyRect dirty_from_rect(const RECT &r) {
-    DirtyRect out;
+static StaleRect dirty_from_rect(const RECT &r) {
+    StaleRect out;
     out.x = sat_i32(r.left);
     out.y = sat_i32(r.top);
     out.width = sat_i32(static_cast<int64_t>(r.right) - r.left);
@@ -69,8 +66,8 @@ static DirtyRect dirty_from_rect(const RECT &r) {
     return out;
 }
 
-static bool dirty_scale(const DirtyRect &r, uint32_t src_w, uint32_t src_h, uint32_t dst_w, uint32_t dst_h,
-                        DirtyRect &out) {
+static bool dirty_scale(const StaleRect &r, uint32_t src_w, uint32_t src_h, uint32_t dst_w,
+                        uint32_t dst_h, StaleRect &out) {
     if (src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || r.width <= 0 || r.height <= 0) {
         return false;
     }
@@ -81,159 +78,12 @@ static bool dirty_scale(const DirtyRect &r, uint32_t src_w, uint32_t src_h, uint
     int32_t y0 = clamp_i32(std::floor(static_cast<double>(r.y) * sy));
     int32_t x1 = clamp_i32(std::ceil(static_cast<double>(static_cast<int64_t>(r.x) + r.width) * sx));
     int32_t y1 = clamp_i32(std::ceil(static_cast<double>(static_cast<int64_t>(r.y) + r.height) * sy));
-    DirtyRect scaled;
+    StaleRect scaled;
     scaled.x = x0;
     scaled.y = y0;
     scaled.width = sat_i32(static_cast<int64_t>(x1) - x0);
     scaled.height = sat_i32(static_cast<int64_t>(y1) - y0);
     return dirty_clip(scaled, dst_w, dst_h, out);
-}
-
-enum class CursorShapeKind { Monochrome, Color, MaskedColor };
-
-struct CursorShape {
-    CursorShapeKind kind = CursorShapeKind::Color;
-    uint32_t width = 0;
-    uint32_t height = 0;
-    uint32_t pitch = 0;
-    std::vector<uint8_t> data;
-
-    uint32_t visible_height() const {
-        return kind == CursorShapeKind::Monochrome ? height / 2 : height;
-    }
-};
-
-struct CursorState {
-    bool has_shape = false;
-    CursorShape shape;
-    bool visible = false;
-    int32_t x = 0;
-    int32_t y = 0;
-    bool has_last = false;
-    DirtyRect last_drawn;
-
-    bool current_rect(uint32_t frame_w, uint32_t frame_h, DirtyRect &out) const {
-        if (!visible || !has_shape) return false;
-        uint32_t h = shape.visible_height();
-        if (shape.width == 0 || h == 0) return false;
-        DirtyRect rect;
-        rect.x = x;
-        rect.y = y;
-        rect.width = sat_i32(shape.width);
-        rect.height = sat_i32(h);
-        return dirty_clip(rect, frame_w, frame_h, out);
-    }
-
-    void take_dirty_rects(uint32_t frame_w, uint32_t frame_h, bool shape_changed, std::vector<DirtyRect> &out) {
-        DirtyRect now;
-        bool has_now = current_rect(frame_w, frame_h, now);
-        bool same = has_now == has_last &&
-                    (!has_now || (now.x == last_drawn.x && now.y == last_drawn.y && now.width == last_drawn.width &&
-                                  now.height == last_drawn.height));
-        if (shape_changed || !same) {
-            if (has_last) out.push_back(last_drawn);
-            if (has_now) out.push_back(now);
-            has_last = has_now;
-            if (has_now) last_drawn = now;
-        }
-    }
-};
-
-// Software cursor compositing: monochrome, color and masked-color pointer shapes.
-static void composite_cursor_bgra(std::vector<uint8_t> &dst, size_t dst_stride, int32_t buf_origin_x,
-                                  int32_t buf_origin_y, uint32_t buf_w, uint32_t buf_h, const CursorShape &shape,
-                                  int32_t pos_x, int32_t pos_y) {
-    uint32_t vis_h = shape.visible_height();
-    if (shape.width == 0 || vis_h == 0 || buf_w == 0 || buf_h == 0) return;
-    size_t pitch = shape.pitch;
-
-    for (uint32_t sy = 0; sy < vis_h; ++sy) {
-        int64_t fy = static_cast<int64_t>(pos_y) + sy;
-        int64_t dy = fy - buf_origin_y;
-        if (dy < 0 || dy >= static_cast<int64_t>(buf_h)) continue;
-        for (uint32_t sx = 0; sx < shape.width; ++sx) {
-            int64_t fx = static_cast<int64_t>(pos_x) + sx;
-            int64_t dx = fx - buf_origin_x;
-            if (dx < 0 || dx >= static_cast<int64_t>(buf_w)) continue;
-            size_t dst_idx = static_cast<size_t>(dy) * dst_stride + static_cast<size_t>(dx) * 4;
-            if (dst_idx + 4 > dst.size()) continue;
-
-            switch (shape.kind) {
-                case CursorShapeKind::Monochrome: {
-                    size_t byte_col = static_cast<size_t>(sx) / 8;
-                    uint8_t mask = static_cast<uint8_t>(0x80u >> (static_cast<size_t>(sx) & 7));
-                    size_t and_off = static_cast<size_t>(sy) * pitch + byte_col;
-                    size_t xor_off = (static_cast<size_t>(sy) + vis_h) * pitch + byte_col;
-                    if (and_off >= shape.data.size() || xor_off >= shape.data.size()) continue;
-                    bool and_bit = (shape.data[and_off] & mask) != 0;
-                    bool xor_bit = (shape.data[xor_off] & mask) != 0;
-                    if (!and_bit && !xor_bit) {
-                        dst[dst_idx] = 0;
-                        dst[dst_idx + 1] = 0;
-                        dst[dst_idx + 2] = 0;
-                        dst[dst_idx + 3] = 255;
-                    } else if (!and_bit && xor_bit) {
-                        dst[dst_idx] = 255;
-                        dst[dst_idx + 1] = 255;
-                        dst[dst_idx + 2] = 255;
-                        dst[dst_idx + 3] = 255;
-                    } else if (and_bit && !xor_bit) {
-                        // Transparent.
-                    } else {
-                        dst[dst_idx] = static_cast<uint8_t>(255 - dst[dst_idx]);
-                        dst[dst_idx + 1] = static_cast<uint8_t>(255 - dst[dst_idx + 1]);
-                        dst[dst_idx + 2] = static_cast<uint8_t>(255 - dst[dst_idx + 2]);
-                        dst[dst_idx + 3] = 255;
-                    }
-                    break;
-                }
-                case CursorShapeKind::Color: {
-                    size_t src_idx = static_cast<size_t>(sy) * pitch + static_cast<size_t>(sx) * 4;
-                    if (src_idx + 4 > shape.data.size()) continue;
-                    uint32_t sb = shape.data[src_idx];
-                    uint32_t sg = shape.data[src_idx + 1];
-                    uint32_t sr = shape.data[src_idx + 2];
-                    uint32_t sa = shape.data[src_idx + 3];
-                    if (sa == 0) continue;
-                    if (sa == 255) {
-                        dst[dst_idx] = static_cast<uint8_t>(sb);
-                        dst[dst_idx + 1] = static_cast<uint8_t>(sg);
-                        dst[dst_idx + 2] = static_cast<uint8_t>(sr);
-                        dst[dst_idx + 3] = 255;
-                    } else {
-                        uint32_t inv = 255 - sa;
-                        dst[dst_idx] = static_cast<uint8_t>((sb * sa + dst[dst_idx] * inv + 127) / 255);
-                        dst[dst_idx + 1] =
-                            static_cast<uint8_t>((sg * sa + dst[dst_idx + 1] * inv + 127) / 255);
-                        dst[dst_idx + 2] =
-                            static_cast<uint8_t>((sr * sa + dst[dst_idx + 2] * inv + 127) / 255);
-                        dst[dst_idx + 3] = 255;
-                    }
-                    break;
-                }
-                case CursorShapeKind::MaskedColor: {
-                    size_t src_idx = static_cast<size_t>(sy) * pitch + static_cast<size_t>(sx) * 4;
-                    if (src_idx + 4 > shape.data.size()) continue;
-                    uint8_t sb = shape.data[src_idx];
-                    uint8_t sg = shape.data[src_idx + 1];
-                    uint8_t sr = shape.data[src_idx + 2];
-                    uint8_t mask = shape.data[src_idx + 3];
-                    if (mask == 0) {
-                        dst[dst_idx] = sb;
-                        dst[dst_idx + 1] = sg;
-                        dst[dst_idx + 2] = sr;
-                        dst[dst_idx + 3] = 255;
-                    } else {
-                        dst[dst_idx] ^= sb;
-                        dst[dst_idx + 1] ^= sg;
-                        dst[dst_idx + 2] ^= sr;
-                        dst[dst_idx + 3] = 255;
-                    }
-                    break;
-                }
-            }
-        }
-    }
 }
 
 static std::string narrow_wstring(const wchar_t *text) {
@@ -267,6 +117,695 @@ static std::string make_error(const char *what, HRESULT hr) {
     std::snprintf(buffer, sizeof(buffer), "%s: 0x%08lX", what, static_cast<unsigned long>(hr));
     return std::string(buffer);
 }
+
+}  // namespace
+
+typedef HRESULT(WINAPI *D3DCompileFn)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *,
+                                      LPCSTR, LPCSTR, UINT, UINT, ID3DBlob **, ID3DBlob **);
+
+static const char CURSOR_SHADER_SOURCE[] =
+    "cbuffer Params : register(b0) {\n"
+    "    float4 rect;\n"
+    "    float4 screen_cursor;\n"
+    "    uint4 info;\n"
+    "};\n"
+    "struct VSOut { float4 pos : SV_Position; };\n"
+    "VSOut VSMain(uint vid : SV_VertexID) {\n"
+    "    float2 corner = float2((float)(vid & 1u), (float)((vid >> 1) & 1u));\n"
+    "    float2 px = rect.xy + corner * rect.zw;\n"
+    "    VSOut o;\n"
+    "    o.pos = float4(px.x / screen_cursor.x * 2.0 - 1.0,\n"
+    "                   1.0 - px.y / screen_cursor.y * 2.0, 0.0, 1.0);\n"
+    "    return o;\n"
+    "}\n"
+    "Texture2D<float4> desktop_tex : register(t0);\n"
+    "Texture2D<uint4> shape_tex : register(t1);\n"
+    "uint to8(float v) { return (uint)(v * 255.0 + 0.5); }\n"
+    "float4 PSMain(VSOut input) : SV_Target {\n"
+    "    int2 p = int2((int)floor(input.pos.xy.x), (int)floor(input.pos.xy.y));\n"
+    "    int2 local = p - int2((int)screen_cursor.z, (int)screen_cursor.w);\n"
+    "    float4 d = desktop_tex.Load(int3(p.x, p.y, 0));\n"
+    "    uint4 s = shape_tex.Load(int3(local.x, local.y, 0));\n"
+    "    uint db = to8(d.b);\n"
+    "    uint dg = to8(d.g);\n"
+    "    uint dr = to8(d.r);\n"
+    "    uint da = to8(d.a);\n"
+    "    uint out_r = dr;\n"
+    "    uint out_g = dg;\n"
+    "    uint out_b = db;\n"
+    "    uint out_a = da;\n"
+    "    uint kind = info.x;\n"
+    "    if (kind == 0u) {\n"
+    "        if (s.z == 0u) return d;\n"
+    "        uint and_bit = s.x;\n"
+    "        uint xor_bit = s.y;\n"
+    "        if (and_bit == 0u && xor_bit == 0u) {\n"
+    "            out_r = 0u; out_g = 0u; out_b = 0u; out_a = 255u;\n"
+    "        } else if (and_bit == 0u && xor_bit != 0u) {\n"
+    "            out_r = 255u; out_g = 255u; out_b = 255u; out_a = 255u;\n"
+    "        } else if (and_bit != 0u && xor_bit == 0u) {\n"
+    "            return d;\n"
+    "        } else {\n"
+    "            out_r = 255u - dr; out_g = 255u - dg; out_b = 255u - db; out_a = 255u;\n"
+    "        }\n"
+    "    } else if (kind == 1u) {\n"
+    "        if ((s.w & 0x100u) == 0u) return d;\n"
+    "        uint sa = s.w & 0xFFu;\n"
+    "        if (sa == 0u) return d;\n"
+    "        if (sa == 255u) {\n"
+    "            out_r = s.x; out_g = s.y; out_b = s.z; out_a = 255u;\n"
+    "        } else {\n"
+    "            uint inv = 255u - sa;\n"
+    "            out_b = (s.z * sa + db * inv + 127u) / 255u;\n"
+    "            out_g = (s.y * sa + dg * inv + 127u) / 255u;\n"
+    "            out_r = (s.x * sa + dr * inv + 127u) / 255u;\n"
+    "            out_a = 255u;\n"
+    "        }\n"
+    "    } else {\n"
+    "        if ((s.w & 0x100u) == 0u) return d;\n"
+    "        uint mask = s.w & 0xFFu;\n"
+    "        if (mask == 0u) {\n"
+    "            out_r = s.x; out_g = s.y; out_b = s.z; out_a = 255u;\n"
+    "        } else {\n"
+    "            out_r = dr ^ s.x; out_g = dg ^ s.y; out_b = db ^ s.z; out_a = 255u;\n"
+    "        }\n"
+    "    }\n"
+    "    return float4((float)out_r, (float)out_g, (float)out_b, (float)out_a) / 255.0;\n"
+    "}\n";
+
+struct CursorConstants {
+    float rect[4];
+    float screen_cursor[4];
+    uint32_t info[4];
+};
+static_assert(sizeof(CursorConstants) == 48, "cursor constant buffer layout");
+
+static bool compile_cursor_shader(D3DCompileFn compile, const char *entry, const char *target,
+                                  ComPtr<ID3DBlob> &blob, std::string &error) {
+    ComPtr<ID3DBlob> errors;
+    HRESULT hr = compile(CURSOR_SHADER_SOURCE, sizeof(CURSOR_SHADER_SOURCE) - 1, "cursor", nullptr,
+                         nullptr, entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+                         blob.GetAddressOf(), errors.GetAddressOf());
+    if (FAILED(hr) || !blob) {
+        error = make_error("D3DCompile failed", hr);
+        if (errors) {
+            const char *text = static_cast<const char *>(errors->GetBufferPointer());
+            size_t len = errors->GetBufferSize();
+            if (text && len) {
+                error += ": ";
+                error.append(text, len);
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+bool CursorGpu::init_shaders(ID3D11Device *device, ID3D11DeviceContext *context, std::string &error) {
+    device_ = device;
+    context_ = context;
+    ready_ = false;
+    if (!device_ || !context_) {
+        error = "cursor shader has no device";
+        return false;
+    }
+    HMODULE module = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module) {
+        error = make_error("LoadLibraryExW(d3dcompiler_47.dll) failed",
+                           HRESULT_FROM_WIN32(GetLastError()));
+        return false;
+    }
+    FARPROC symbol = GetProcAddress(module, "D3DCompile");
+    if (!symbol) {
+        FreeLibrary(module);
+        error = "D3DCompile symbol not found in d3dcompiler_47.dll";
+        return false;
+    }
+    D3DCompileFn compile = reinterpret_cast<D3DCompileFn>(symbol);
+    ComPtr<ID3DBlob> vs_blob;
+    ComPtr<ID3DBlob> ps_blob;
+    bool ok = compile_cursor_shader(compile, "VSMain", "vs_5_0", vs_blob, error) &&
+              compile_cursor_shader(compile, "PSMain", "ps_5_0", ps_blob, error);
+    FreeLibrary(module);
+    if (!ok) return false;
+    HRESULT hr = device_->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(),
+                                             nullptr, vertex_shader_.GetAddressOf());
+    if (FAILED(hr) || !vertex_shader_) {
+        error = make_error("CreateVertexShader(cursor) failed", hr);
+        return false;
+    }
+    hr = device_->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr,
+                                    pixel_shader_.GetAddressOf());
+    if (FAILED(hr) || !pixel_shader_) {
+        error = make_error("CreatePixelShader(cursor) failed", hr);
+        return false;
+    }
+    D3D11_BUFFER_DESC buffer_desc{};
+    buffer_desc.ByteWidth = sizeof(CursorConstants);
+    buffer_desc.Usage = D3D11_USAGE_DYNAMIC;
+    buffer_desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    buffer_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    buffer_desc.MiscFlags = 0;
+    hr = device_->CreateBuffer(&buffer_desc, nullptr, constants_.GetAddressOf());
+    if (FAILED(hr) || !constants_) {
+        error = make_error("CreateBuffer(cursor constants) failed", hr);
+        return false;
+    }
+    D3D11_RASTERIZER_DESC raster_desc{};
+    raster_desc.FillMode = D3D11_FILL_SOLID;
+    raster_desc.CullMode = D3D11_CULL_NONE;
+    raster_desc.FrontCounterClockwise = FALSE;
+    raster_desc.DepthClipEnable = TRUE;
+    raster_desc.ScissorEnable = FALSE;
+    raster_desc.MultisampleEnable = FALSE;
+    raster_desc.AntialiasedLineEnable = FALSE;
+    hr = device_->CreateRasterizerState(&raster_desc, rasterizer_.GetAddressOf());
+    if (FAILED(hr) || !rasterizer_) {
+        error = make_error("CreateRasterizerState(cursor) failed", hr);
+        return false;
+    }
+    ready_ = true;
+    return true;
+}
+
+bool CursorGpu::set_desktop(ID3D11Texture2D *desktop, std::string &error) {
+    desktop_srv_.Reset();
+    if (!ready_ || !desktop) return true;
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+    srv_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srv_desc.Texture2D.MostDetailedMip = 0;
+    srv_desc.Texture2D.MipLevels = 1;
+    HRESULT hr = device_->CreateShaderResourceView(desktop, &srv_desc, desktop_srv_.GetAddressOf());
+    if (FAILED(hr) || !desktop_srv_) {
+        error = make_error("CreateShaderResourceView(desktop) failed", hr);
+        return false;
+    }
+    return true;
+}
+
+bool CursorGpu::upload_shape(const CursorShape &shape, std::string &error) {
+    uint32_t visible_h = shape.visible_height();
+    if (shape.width == 0 || visible_h == 0) {
+        error = "cursor shape is empty";
+        return false;
+    }
+    size_t pixels = static_cast<size_t>(shape.width) * visible_h;
+    if (pixels > SIZE_MAX / 8) {
+        error = "cursor shape is too large";
+        return false;
+    }
+    std::vector<uint16_t> texels(pixels * 4, 0);
+    for (uint32_t sy = 0; sy < visible_h; ++sy) {
+        for (uint32_t sx = 0; sx < shape.width; ++sx) {
+            size_t out = (static_cast<size_t>(sy) * shape.width + sx) * 4;
+            uint16_t *dst = &texels[out];
+            if (shape.kind == CursorShapeKind::Monochrome) {
+                size_t byte_col = static_cast<size_t>(sx) / 8;
+                uint8_t mask = static_cast<uint8_t>(0x80u >> (static_cast<size_t>(sx) & 7));
+                size_t and_off = static_cast<size_t>(sy) * shape.pitch + byte_col;
+                size_t xor_off = (static_cast<size_t>(sy) + visible_h) * shape.pitch + byte_col;
+                if (and_off < shape.data.size() && xor_off < shape.data.size()) {
+                    dst[0] = (shape.data[and_off] & mask) != 0 ? 1 : 0;
+                    dst[1] = (shape.data[xor_off] & mask) != 0 ? 1 : 0;
+                    dst[2] = 1;
+                    dst[3] = 0;
+                }
+            } else {
+                size_t src_idx = static_cast<size_t>(sy) * shape.pitch + static_cast<size_t>(sx) * 4;
+                if (src_idx + 4 <= shape.data.size()) {
+                    dst[0] = shape.data[src_idx + 2];
+                    dst[1] = shape.data[src_idx + 1];
+                    dst[2] = shape.data[src_idx];
+                    dst[3] = static_cast<uint16_t>(shape.data[src_idx + 3] | 0x100u);
+                }
+            }
+        }
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = shape.width;
+    desc.Height = visible_h;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R16G16B16A16_UINT;
+    desc.SampleDesc.Count = 1;
+    desc.SampleDesc.Quality = 0;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    desc.CPUAccessFlags = 0;
+    desc.MiscFlags = 0;
+    D3D11_SUBRESOURCE_DATA data{};
+    data.pSysMem = texels.data();
+    data.SysMemPitch = shape.width * 8;
+    data.SysMemSlicePitch = 0;
+    ComPtr<ID3D11Texture2D> texture;
+    HRESULT hr = device_->CreateTexture2D(&desc, &data, texture.GetAddressOf());
+    if (FAILED(hr) || !texture) {
+        error = make_error("CreateTexture2D(cursor shape) failed", hr);
+        return false;
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc{};
+    srv_desc.Format = DXGI_FORMAT_R16G16B16A16_UINT;
+    srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srv_desc.Texture2D.MostDetailedMip = 0;
+    srv_desc.Texture2D.MipLevels = 1;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    hr = device_->CreateShaderResourceView(texture.Get(), &srv_desc, srv.GetAddressOf());
+    if (FAILED(hr) || !srv) {
+        error = make_error("CreateShaderResourceView(cursor shape) failed", hr);
+        return false;
+    }
+    shape_tex_ = texture;
+    shape_srv_ = srv;
+    cached_shape_ = shape;
+    have_cached_shape_ = true;
+    return true;
+}
+
+bool CursorGpu::draw(ID3D11RenderTargetView *rtv, const CursorShape &shape, int32_t x, int32_t y,
+                     const StaleRect &clip, uint32_t screen_w, uint32_t screen_h, std::string &error) {
+    if (!ready_ || !desktop_srv_) {
+        error = "cursor shader is not ready";
+        return false;
+    }
+    if (!rtv) {
+        error = "cursor draw has no render target";
+        return false;
+    }
+    if (clip.width <= 0 || clip.height <= 0) return true;
+    if (!have_cached_shape_ || cached_shape_.kind != shape.kind ||
+        cached_shape_.width != shape.width || cached_shape_.height != shape.height ||
+        cached_shape_.pitch != shape.pitch || cached_shape_.data != shape.data) {
+        if (!upload_shape(shape, error)) return false;
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    HRESULT hr = context_->Map(constants_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+    if (FAILED(hr) || !mapped.pData) {
+        error = make_error("Map(cursor constants) failed", hr);
+        return false;
+    }
+    CursorConstants constants{};
+    constants.rect[0] = static_cast<float>(clip.x);
+    constants.rect[1] = static_cast<float>(clip.y);
+    constants.rect[2] = static_cast<float>(clip.width);
+    constants.rect[3] = static_cast<float>(clip.height);
+    constants.screen_cursor[0] = static_cast<float>(screen_w);
+    constants.screen_cursor[1] = static_cast<float>(screen_h);
+    constants.screen_cursor[2] = static_cast<float>(x);
+    constants.screen_cursor[3] = static_cast<float>(y);
+    uint32_t kind = shape.kind == CursorShapeKind::Monochrome
+                        ? 0u
+                        : (shape.kind == CursorShapeKind::Color ? 1u : 2u);
+    constants.info[0] = kind;
+    constants.info[1] = shape.width;
+    constants.info[2] = shape.visible_height();
+    constants.info[3] = 0;
+    std::memcpy(mapped.pData, &constants, sizeof(constants));
+    context_->Unmap(constants_.Get(), 0);
+
+    D3D11_VIEWPORT viewport{};
+    viewport.TopLeftX = 0.0f;
+    viewport.TopLeftY = 0.0f;
+    viewport.Width = static_cast<float>(screen_w);
+    viewport.Height = static_cast<float>(screen_h);
+    viewport.MinDepth = 0.0f;
+    viewport.MaxDepth = 1.0f;
+    context_->RSSetViewports(1, &viewport);
+    context_->RSSetState(rasterizer_.Get());
+    context_->IASetInputLayout(nullptr);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    context_->VSSetShader(vertex_shader_.Get(), nullptr, 0);
+    context_->PSSetShader(pixel_shader_.Get(), nullptr, 0);
+    ID3D11Buffer *cb = constants_.Get();
+    context_->VSSetConstantBuffers(0, 1, &cb);
+    context_->PSSetConstantBuffers(0, 1, &cb);
+    ID3D11ShaderResourceView *srvs[2] = {desktop_srv_.Get(), shape_srv_.Get()};
+    context_->PSSetShaderResources(0, 2, srvs);
+    ID3D11RenderTargetView *targets[1] = {rtv};
+    context_->OMSetRenderTargets(1, targets, nullptr);
+    context_->Draw(4, 0);
+    ID3D11RenderTargetView *no_target = nullptr;
+    context_->OMSetRenderTargets(1, &no_target, nullptr);
+    ID3D11ShaderResourceView *no_srvs[2] = {nullptr, nullptr};
+    context_->PSSetShaderResources(0, 2, no_srvs);
+    return true;
+}
+
+static void copy_stale_rect(ID3D11DeviceContext *context, ID3D11Texture2D *dst, ID3D11Texture2D *src,
+                            const StaleRect &rect) {
+    D3D11_BOX box{};
+    box.left = static_cast<UINT>(rect.x);
+    box.top = static_cast<UINT>(rect.y);
+    box.front = 0;
+    box.right = static_cast<UINT>(static_cast<int64_t>(rect.x) + rect.width);
+    box.bottom = static_cast<UINT>(static_cast<int64_t>(rect.y) + rect.height);
+    box.back = 1;
+    context->CopySubresourceRegion(dst, 0, box.left, box.top, 0, src, 0, &box);
+}
+
+CaptureComposer::CaptureComposer() {}
+
+CaptureComposer::~CaptureComposer() { clear_slots(); }
+
+bool CaptureComposer::init(ID3D11Device *device, ID3D11DeviceContext *context, ID3D11Device *enc_device,
+                           ID3D11DeviceContext *enc_context, const std::shared_ptr<WinReleaseGate> &gate,
+                           bool use_cursor_shader, std::string &error) {
+    if (!device || !context) {
+        error = "composer has no D3D11 device";
+        return false;
+    }
+    device_ = device;
+    context_ = context;
+    enc_device_ = enc_device;
+    enc_context_ = enc_context;
+    gate_ = gate;
+    use_cursor_shader_ = use_cursor_shader;
+    if (use_cursor_shader_) {
+        std::string shader_error;
+        if (!cursor_gpu_.init_shaders(device_.Get(), context_.Get(), shader_error)) {
+            win_log("[capture] cursor shader unavailable, using CPU cursor: %s", shader_error.c_str());
+        }
+    }
+    return true;
+}
+
+void CaptureComposer::clear_slots() {
+    for (int i = 0; i < slot_count_; ++i) {
+        if (slots_[i].frame) {
+            st_frame_release(win_frame_handle(slots_[i].frame));
+            slots_[i].frame = nullptr;
+        }
+        slots_[i].capture_tex.Reset();
+        slots_[i].rtv.Reset();
+        slots_[i].stale.clear();
+    }
+    slot_count_ = 0;
+    last_slot_ = -1;
+}
+
+bool CaptureComposer::reset(uint32_t width, uint32_t height, std::string &error) {
+    clear_slots();
+    desktop_.Reset();
+    width_ = width;
+    height_ = height;
+    has_desktop_frame_ = false;
+    desktop_plan_.set_bounds(static_cast<int32_t>(width_), static_cast<int32_t>(height_));
+    if (width_ == 0 || height_ == 0) {
+        error = "desktop texture has zero size";
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width_;
+    desc.Height = height_;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.SampleDesc.Quality = 0;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    desc.CPUAccessFlags = 0;
+    desc.MiscFlags = 0;
+    HRESULT hr = device_->CreateTexture2D(&desc, nullptr, desktop_.GetAddressOf());
+    if (FAILED(hr) || !desktop_) {
+        error = make_error("CreateTexture2D(desktop) failed", hr);
+        return false;
+    }
+    if (use_cursor_shader_ && cursor_gpu_.ready()) {
+        std::string view_error;
+        if (!cursor_gpu_.set_desktop(desktop_.Get(), view_error)) {
+            win_log("[capture] cursor shader desktop view failed, using CPU cursor: %s",
+                    view_error.c_str());
+            use_cursor_shader_ = false;
+        }
+    }
+    return true;
+}
+
+bool CaptureComposer::update_desktop(ID3D11Texture2D *acquired, const StaleRect *rects, size_t rect_count,
+                                     bool unknown, std::string &error) {
+    if (!desktop_ || !acquired) {
+        error = "desktop copy has no texture";
+        return false;
+    }
+    bool full = unknown || rect_count == 0 || !rects;
+    if (!full) {
+        desktop_plan_.clear();
+        for (size_t i = 0; i < rect_count; ++i) desktop_plan_.mark_rect(rects[i]);
+        if (desktop_plan_.is_full() || desktop_plan_.empty()) full = true;
+    }
+    if (full) {
+        context_->CopyResource(desktop_.Get(), acquired);
+        for (int i = 0; i < slot_count_; ++i) slots_[i].stale.mark_all();
+    } else {
+        for (size_t i = 0; i < desktop_plan_.count(); ++i) {
+            const StaleRect &rect = desktop_plan_.at(i);
+            copy_stale_rect(context_.Get(), desktop_.Get(), acquired, rect);
+            for (int slot = 0; slot < slot_count_; ++slot) slots_[slot].stale.mark_rect(rect);
+        }
+    }
+    has_desktop_frame_ = true;
+    return true;
+}
+
+bool CaptureComposer::take_cursor_dirty_rects(bool shape_changed, std::vector<StaleRect> &out) {
+    bool had_old = cursor_.has_last;
+    StaleRect old_rect = cursor_.last_drawn;
+    bool changed = cursor_.take_dirty_rects(width_, height_, shape_changed, out);
+    if (changed && had_old) {
+        for (int i = 0; i < slot_count_; ++i) slots_[i].stale.mark_rect(old_rect);
+    }
+    return changed;
+}
+
+CaptureComposer::SlotPick CaptureComposer::pick_slot(int &slot_index, std::string &error) {
+    for (int i = 0; i < slot_count_; ++i) {
+        if (i == last_slot_) continue;
+        WinFrame *frame = slots_[i].frame;
+        if (!frame || frame->refs.load(std::memory_order_acquire) == 1) {
+            slot_index = i;
+            return SlotPick::Ok;
+        }
+    }
+    if (slot_count_ < MAX_SLOTS) {
+        if (!create_slot(slot_index, error)) return SlotPick::Failed;
+        return SlotPick::Ok;
+    }
+    return SlotPick::Wait;
+}
+
+bool CaptureComposer::create_slot(int &slot_index, std::string &error) {
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width_;
+    desc.Height = height_;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.SampleDesc.Quality = 0;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    desc.CPUAccessFlags = 0;
+    desc.MiscFlags = enc_device_ ? D3D11_RESOURCE_MISC_SHARED : 0;
+    ComPtr<ID3D11Texture2D> capture_tex;
+    HRESULT hr = device_->CreateTexture2D(&desc, nullptr, capture_tex.GetAddressOf());
+    if (FAILED(hr) || !capture_tex) {
+        error = make_error("CreateTexture2D(shared frame) failed", hr);
+        return false;
+    }
+    ComPtr<ID3D11RenderTargetView> rtv;
+    hr = device_->CreateRenderTargetView(capture_tex.Get(), nullptr, rtv.GetAddressOf());
+    if (FAILED(hr) || !rtv) {
+        error = make_error("CreateRenderTargetView(frame) failed", hr);
+        return false;
+    }
+    std::unique_ptr<WinFrame> frame(new (std::nothrow) WinFrame());
+    if (!frame) {
+        error = "out of memory allocating frame";
+        return false;
+    }
+    frame->width = width_;
+    frame->height = height_;
+    frame->gate = gate_;
+    if (enc_device_) {
+        ComPtr<IDXGIResource> resource;
+        hr = capture_tex.As(&resource);
+        if (FAILED(hr) || !resource) {
+            error = make_error("QI IDXGIResource failed", hr);
+            return false;
+        }
+        HANDLE handle = nullptr;
+        hr = resource->GetSharedHandle(&handle);
+        if (FAILED(hr)) {
+            error = make_error("GetSharedHandle failed", hr);
+            return false;
+        }
+        if (!handle) {
+            error = "GetSharedHandle returned null";
+            return false;
+        }
+        ComPtr<ID3D11Texture2D> opened;
+        hr = enc_device_->OpenSharedResource(handle, __uuidof(ID3D11Texture2D),
+                                             reinterpret_cast<void **>(opened.GetAddressOf()));
+        if (FAILED(hr) || !opened) {
+            error = make_error("OpenSharedResource(frame) failed", hr);
+            return false;
+        }
+        frame->device = enc_device_;
+        frame->context = enc_context_;
+        frame->texture = opened;
+        frame->shared_handle = handle;
+    }
+    ComposeSlot &slot = slots_[slot_count_];
+    slot.capture_tex = capture_tex;
+    slot.rtv = rtv;
+    slot.frame = frame.release();
+    slot.stale.set_bounds(static_cast<int32_t>(width_), static_cast<int32_t>(height_));
+    slot.stale.mark_all();
+    slot_index = slot_count_;
+    slot_count_ += 1;
+    return true;
+}
+
+bool CaptureComposer::ensure_cursor_staging(uint32_t width, uint32_t height, std::string &error) {
+    if (cursor_staging_ && cursor_staging_width_ >= width && cursor_staging_height_ >= height) {
+        return true;
+    }
+    uint32_t staging_width = width > 64 ? width : 64;
+    uint32_t staging_height = height > 64 ? height : 64;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = staging_width;
+    desc.Height = staging_height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.SampleDesc.Quality = 0;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.MiscFlags = 0;
+    ComPtr<ID3D11Texture2D> staging;
+    HRESULT hr = device_->CreateTexture2D(&desc, nullptr, staging.GetAddressOf());
+    if (FAILED(hr) || !staging) {
+        error = make_error("CreateTexture2D(cursor staging) failed", hr);
+        return false;
+    }
+    cursor_staging_ = staging;
+    cursor_staging_width_ = staging_width;
+    cursor_staging_height_ = staging_height;
+    return true;
+}
+
+bool CaptureComposer::composite_cursor_cpu(int slot_index, const StaleRect &rect, std::string &error) {
+    uint32_t rw = static_cast<uint32_t>(rect.width);
+    uint32_t rh = static_cast<uint32_t>(rect.height);
+    if (!ensure_cursor_staging(rw, rh, error)) return false;
+    D3D11_BOX src_box{};
+    src_box.left = static_cast<UINT>(rect.x);
+    src_box.top = static_cast<UINT>(rect.y);
+    src_box.front = 0;
+    src_box.right = static_cast<UINT>(static_cast<int64_t>(rect.x) + rw);
+    src_box.bottom = static_cast<UINT>(static_cast<int64_t>(rect.y) + rh);
+    src_box.back = 1;
+    size_t patch_stride = static_cast<size_t>(rw) * 4;
+    if (patch_stride > UINT_MAX || (rh && patch_stride > SIZE_MAX / rh)) {
+        error = "cursor patch is too large";
+        return false;
+    }
+    size_t patch_size = patch_stride * rh;
+    cursor_patch_.resize(patch_size);
+    context_->CopySubresourceRegion(cursor_staging_.Get(), 0, 0, 0, 0, desktop_.Get(), 0, &src_box);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    HRESULT hr = context_->Map(cursor_staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(hr) || !mapped.pData) {
+        error = make_error("Map(cursor staging) failed", hr);
+        return false;
+    }
+    if (mapped.RowPitch < patch_stride) {
+        context_->Unmap(cursor_staging_.Get(), 0);
+        error = "cursor staging pitch too small";
+        return false;
+    }
+    const uint8_t *src = static_cast<const uint8_t *>(mapped.pData);
+    for (uint32_t row = 0; row < rh; ++row) {
+        std::memcpy(cursor_patch_.data() + static_cast<size_t>(row) * patch_stride,
+                    src + static_cast<size_t>(row) * mapped.RowPitch, patch_stride);
+    }
+    context_->Unmap(cursor_staging_.Get(), 0);
+    composite_cursor_bgra(cursor_patch_, patch_stride, rect.x, rect.y, rw, rh, cursor_.shape,
+                          cursor_.x, cursor_.y);
+    context_->UpdateSubresource(slots_[slot_index].capture_tex.Get(), 0, &src_box,
+                                cursor_patch_.data(), static_cast<UINT>(patch_stride), 0);
+    return true;
+}
+
+bool CaptureComposer::compose_slot(int slot_index, std::string &error) {
+    if (slot_index < 0 || slot_index >= slot_count_) {
+        error = "compose slot index is out of range";
+        return false;
+    }
+    ComposeSlot &slot = slots_[slot_index];
+    if (slot.stale.is_full()) {
+        context_->CopyResource(slot.capture_tex.Get(), desktop_.Get());
+    } else {
+        for (size_t i = 0; i < slot.stale.count(); ++i) {
+            copy_stale_rect(context_.Get(), slot.capture_tex.Get(), desktop_.Get(), slot.stale.at(i));
+        }
+    }
+    slot.stale.clear();
+    StaleRect rect;
+    if (cursor_.current_rect(width_, height_, rect)) {
+        bool drawn = false;
+        if (use_cursor_shader_ && cursor_gpu_.ready()) {
+            std::string gpu_error;
+            if (cursor_gpu_.draw(slot.rtv.Get(), cursor_.shape, cursor_.x, cursor_.y, rect, width_,
+                                 height_, gpu_error)) {
+                drawn = true;
+            } else {
+                win_log("[capture] GPU cursor failed, using CPU cursor: %s", gpu_error.c_str());
+                use_cursor_shader_ = false;
+            }
+        }
+        if (!drawn && !composite_cursor_cpu(slot_index, rect, error)) return false;
+        slot.stale.mark_rect(rect);
+    }
+    last_slot_ = slot_index;
+    return true;
+}
+
+bool CaptureComposer::wait_for_capture_gpu() {
+    if (!event_query_) {
+        D3D11_QUERY_DESC desc{};
+        desc.Query = D3D11_QUERY_EVENT;
+        desc.MiscFlags = 0;
+        ComPtr<ID3D11Query> query;
+        HRESULT hr = device_->CreateQuery(&desc, query.GetAddressOf());
+        if (FAILED(hr) || !query) {
+            win_log("[capture] CreateQuery(event) failed: 0x%08lX", static_cast<unsigned long>(hr));
+            context_->Flush();
+            return true;
+        }
+        event_query_ = query;
+    }
+    context_->End(event_query_.Get());
+    context_->Flush();
+    auto start = std::chrono::steady_clock::now();
+    for (;;) {
+        BOOL done = FALSE;
+        HRESULT hr = context_->GetData(event_query_.Get(), &done, sizeof(BOOL), 0);
+        if (FAILED(hr)) {
+            win_log("[capture] GetData(event query) failed: 0x%08lX", static_cast<unsigned long>(hr));
+            break;
+        }
+        if (done) break;
+        if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(100)) break;
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+namespace {
 
 static bool find_output_by_name(const std::wstring &device_name, ComPtr<IDXGIAdapter1> &out_adapter,
                                 ComPtr<IDXGIOutput1> &out_output, std::string &adapter_name, std::string &error) {
@@ -310,11 +849,6 @@ static bool find_output_by_name(const std::wstring &device_name, ComPtr<IDXGIAda
     return false;
 }
 
-struct RingSlot {
-    ComPtr<ID3D11Texture2D> capture_tex;
-    WinFrame *frame = nullptr;
-};
-
 struct Capture {
     StHandle queue = 0;
     uint32_t stream_width = 0;
@@ -326,6 +860,12 @@ struct Capture {
     std::atomic<bool> stop{false};
     std::mutex still_mutex;
     std::vector<uint32_t> still_requests;
+    std::vector<uint32_t> still_scratch;
+    std::vector<uint8_t> pointer_shape_buffer;
+    std::vector<DXGI_OUTDUPL_MOVE_RECT> move_rects;
+    std::vector<RECT> dirty_rects;
+    std::vector<StaleRect> raw_dirty;
+    std::vector<StaleRect> cursor_dirty;
     std::thread thread;
     std::mutex init_mutex;
     std::condition_variable init_cv;
@@ -339,19 +879,10 @@ struct Capture {
     ComPtr<IDXGIOutputDuplication> duplication;
     uint32_t capture_width = 0;
     uint32_t capture_height = 0;
-    ComPtr<ID3D11Texture2D> desktop_bgra;
-    RingSlot ring[MAX_RING_SLOTS];
-    int ring_count = 0;
-    int last_slot = -1;
-    ComPtr<ID3D11Query> event_query;
-    ComPtr<ID3D11Texture2D> cursor_staging;
-    uint32_t cursor_staging_width = 0;
-    uint32_t cursor_staging_height = 0;
+    CaptureComposer composer;
     ComPtr<ID3D11Texture2D> still_staging;
     uint32_t still_staging_width = 0;
     uint32_t still_staging_height = 0;
-    CursorState cursor;
-    bool has_desktop_frame = false;
     bool logged_access_lost = false;
 
     Capture(StHandle q, const StCaptureConfig &config, std::wstring name)
@@ -362,20 +893,6 @@ struct Capture {
           shows_cursor(config.shows_cursor != 0),
           device_name(std::move(name)),
           gate(std::make_shared<WinReleaseGate>()) {}
-
-    ~Capture() { clear_ring(); }
-
-    void clear_ring() {
-        for (int i = 0; i < ring_count; ++i) {
-            if (ring[i].frame) {
-                st_frame_release(win_frame_handle(ring[i].frame));
-                ring[i].frame = nullptr;
-            }
-            ring[i].capture_tex.Reset();
-        }
-        ring_count = 0;
-        last_slot = -1;
-    }
 
     void wait_interruptible(uint32_t milliseconds) const {
         if (gate && gate->event) {
@@ -401,14 +918,9 @@ struct Capture {
 
     bool recreate_duplication(std::string &error) {
         duplication.Reset();
-        desktop_bgra.Reset();
-        // Frames still held by the session stay alive through their refcount; new frames use a
-        // fresh ring sized for the (possibly new) mode.
-        clear_ring();
         still_staging.Reset();
         still_staging_width = 0;
         still_staging_height = 0;
-        has_desktop_frame = false;
 
         try_attach_input_desktop();
 
@@ -446,28 +958,11 @@ struct Capture {
             error = "duplication mode has zero size";
             return false;
         }
-
-        D3D11_TEXTURE2D_DESC tex_desc{};
-        tex_desc.Width = width;
-        tex_desc.Height = height;
-        tex_desc.MipLevels = 1;
-        tex_desc.ArraySize = 1;
-        tex_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        tex_desc.SampleDesc.Count = 1;
-        tex_desc.SampleDesc.Quality = 0;
-        tex_desc.Usage = D3D11_USAGE_DEFAULT;
-        tex_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        tex_desc.CPUAccessFlags = 0;
-        tex_desc.MiscFlags = 0;
-        ComPtr<ID3D11Texture2D> desktop;
-        hr = device->CreateTexture2D(&tex_desc, nullptr, desktop.GetAddressOf());
-        if (FAILED(hr) || !desktop) {
-            error = make_error("CreateTexture2D(desktop) failed", hr);
-            return false;
-        }
+        // Frames still held by the session stay alive through their refcount; new frames use a
+        // fresh ring sized for the (possibly new) mode.
+        if (!composer.reset(width, height, error)) return false;
 
         duplication = duplicate;
-        desktop_bgra = desktop;
         capture_width = width;
         capture_height = height;
         logged_access_lost = false;
@@ -494,97 +989,15 @@ struct Capture {
         }
         if (!win_create_d3d11_device(adapter.Get(), device, context)) return false;
         if (!win_create_d3d11_device(adapter.Get(), enc_device, enc_context)) return false;
+        if (!composer.init(device.Get(), context.Get(), enc_device.Get(), enc_context.Get(), gate, true,
+                           error)) {
+            win_log("[capture] %s", error.c_str());
+            return false;
+        }
         if (!recreate_duplication(error)) {
             win_log("[capture] %s", error.c_str());
             return false;
         }
-        return true;
-    }
-
-    bool ensure_cursor_staging(uint32_t width, uint32_t height, std::string &error) {
-        if (cursor_staging && cursor_staging_width >= width && cursor_staging_height >= height) return true;
-        uint32_t staging_width = width > 64 ? width : 64;
-        uint32_t staging_height = height > 64 ? height : 64;
-        D3D11_TEXTURE2D_DESC desc{};
-        desc.Width = staging_width;
-        desc.Height = staging_height;
-        desc.MipLevels = 1;
-        desc.ArraySize = 1;
-        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        desc.SampleDesc.Count = 1;
-        desc.SampleDesc.Quality = 0;
-        desc.Usage = D3D11_USAGE_STAGING;
-        desc.BindFlags = 0;
-        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        desc.MiscFlags = 0;
-        ComPtr<ID3D11Texture2D> staging;
-        HRESULT hr = device->CreateTexture2D(&desc, nullptr, staging.GetAddressOf());
-        if (FAILED(hr) || !staging) {
-            error = make_error("CreateTexture2D(cursor staging) failed", hr);
-            return false;
-        }
-        cursor_staging = staging;
-        cursor_staging_width = staging_width;
-        cursor_staging_height = staging_height;
-        return true;
-    }
-
-    bool create_ring_slot(RingSlot &slot, std::string &error) {
-        D3D11_TEXTURE2D_DESC desc{};
-        desc.Width = capture_width;
-        desc.Height = capture_height;
-        desc.MipLevels = 1;
-        desc.ArraySize = 1;
-        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        desc.SampleDesc.Count = 1;
-        desc.SampleDesc.Quality = 0;
-        desc.Usage = D3D11_USAGE_DEFAULT;
-        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        desc.CPUAccessFlags = 0;
-        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-        ComPtr<ID3D11Texture2D> capture_tex;
-        HRESULT hr = device->CreateTexture2D(&desc, nullptr, capture_tex.GetAddressOf());
-        if (FAILED(hr) || !capture_tex) {
-            error = make_error("CreateTexture2D(shared frame) failed", hr);
-            return false;
-        }
-        ComPtr<IDXGIResource> resource;
-        hr = capture_tex.As(&resource);
-        if (FAILED(hr) || !resource) {
-            error = make_error("QI IDXGIResource failed", hr);
-            return false;
-        }
-        HANDLE handle = nullptr;
-        hr = resource->GetSharedHandle(&handle);
-        if (FAILED(hr)) {
-            error = make_error("GetSharedHandle failed", hr);
-            return false;
-        }
-        if (!handle) {
-            error = "GetSharedHandle returned null";
-            return false;
-        }
-        ComPtr<ID3D11Texture2D> opened;
-        hr = enc_device->OpenSharedResource(handle, __uuidof(ID3D11Texture2D),
-                                            reinterpret_cast<void **>(opened.GetAddressOf()));
-        if (FAILED(hr) || !opened) {
-            error = make_error("OpenSharedResource(frame) failed", hr);
-            return false;
-        }
-        std::unique_ptr<WinFrame> frame(new (std::nothrow) WinFrame());
-        if (!frame) {
-            error = "out of memory allocating frame";
-            return false;
-        }
-        frame->width = capture_width;
-        frame->height = capture_height;
-        frame->device = enc_device;
-        frame->context = enc_context;
-        frame->texture = opened;
-        frame->shared_handle = handle;
-        frame->gate = gate;
-        slot.capture_tex = capture_tex;
-        slot.frame = frame.release();
         return true;
     }
 
@@ -593,24 +1006,9 @@ struct Capture {
     SlotStatus acquire_ring_slot(int &slot_index, std::string &error) {
         for (;;) {
             if (stop.load()) return SlotStatus::Stopped;
-            for (int i = 0; i < ring_count; ++i) {
-                if (i == last_slot) continue;
-                WinFrame *frame = ring[i].frame;
-                if (frame && frame->refs.load(std::memory_order_acquire) == 1) {
-                    slot_index = i;
-                    return SlotStatus::Ok;
-                }
-            }
-            if (ring_count < MAX_RING_SLOTS) {
-                RingSlot slot;
-                if (!create_ring_slot(slot, error)) return SlotStatus::Failed;
-                ring[ring_count].capture_tex = std::move(slot.capture_tex);
-                ring[ring_count].frame = slot.frame;
-                slot.frame = nullptr;
-                slot_index = ring_count;
-                ring_count += 1;
-                return SlotStatus::Ok;
-            }
+            CaptureComposer::SlotPick pick = composer.pick_slot(slot_index, error);
+            if (pick == CaptureComposer::SlotPick::Ok) return SlotStatus::Ok;
+            if (pick == CaptureComposer::SlotPick::Failed) return SlotStatus::Failed;
             // Hold the frame until a released ring slot is available; do not drop its dirty data.
             wait_interruptible(ACQUIRE_TIMEOUT_MS);
             if (stop.load()) return SlotStatus::Stopped;
@@ -618,99 +1016,20 @@ struct Capture {
         }
     }
 
-    void wait_for_capture_gpu() {
-        if (!event_query) {
-            D3D11_QUERY_DESC desc{};
-            desc.Query = D3D11_QUERY_EVENT;
-            desc.MiscFlags = 0;
-            ComPtr<ID3D11Query> query;
-            HRESULT hr = device->CreateQuery(&desc, query.GetAddressOf());
-            if (FAILED(hr) || !query) {
-                win_log("[capture] CreateQuery(event) failed: 0x%08lX", static_cast<unsigned long>(hr));
-                context->Flush();
-                return;
-            }
-            event_query = query;
-        }
-        context->End(event_query.Get());
-        context->Flush();
-        auto start = std::chrono::steady_clock::now();
-        for (;;) {
-            BOOL done = FALSE;
-            HRESULT hr = context->GetData(event_query.Get(), &done, sizeof(BOOL), 0);
-            if (FAILED(hr)) {
-                win_log("[capture] GetData(event query) failed: 0x%08lX", static_cast<unsigned long>(hr));
-                break;
-            }
-            if (done) break;
-            if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(100)) break;
-            std::this_thread::yield();
-        }
-    }
-
-    bool composite_cursor_onto_gpu(ID3D11Texture2D *composited, std::string &error) {
-        if (!desktop_bgra) return true;
-        context->CopyResource(composited, desktop_bgra.Get());
-        DirtyRect rect;
-        if (!cursor.current_rect(capture_width, capture_height, rect)) return true;
-        if (!cursor.has_shape) return true;
-        uint32_t rw = static_cast<uint32_t>(rect.width);
-        uint32_t rh = static_cast<uint32_t>(rect.height);
-        if (!ensure_cursor_staging(rw, rh, error)) return false;
-        ID3D11Texture2D *desktop = desktop_bgra.Get();
-
-        D3D11_BOX src_box{};
-        src_box.left = static_cast<UINT>(rect.x);
-        src_box.top = static_cast<UINT>(rect.y);
-        src_box.front = 0;
-        src_box.right = static_cast<UINT>(static_cast<int64_t>(rect.x) + rw);
-        src_box.bottom = static_cast<UINT>(static_cast<int64_t>(rect.y) + rh);
-        src_box.back = 1;
-
-        size_t patch_stride = static_cast<size_t>(rw) * 4;
-        if (patch_stride > UINT_MAX || (rh && patch_stride > SIZE_MAX / rh)) {
-            error = "cursor patch is too large";
-            return false;
-        }
-        size_t patch_size = patch_stride * rh;
-        std::vector<uint8_t> patch(patch_size, 0);
-        context->CopySubresourceRegion(cursor_staging.Get(), 0, 0, 0, 0, desktop, 0, &src_box);
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        HRESULT hr = context->Map(cursor_staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
-        if (FAILED(hr) || !mapped.pData) {
-            error = make_error("Map(cursor staging) failed", hr);
-            return false;
-        }
-        if (mapped.RowPitch < patch_stride) {
-            context->Unmap(cursor_staging.Get(), 0);
-            error = "cursor staging pitch too small";
-            return false;
-        }
-        const uint8_t *src = static_cast<const uint8_t *>(mapped.pData);
-        for (uint32_t row = 0; row < rh; ++row) {
-            std::memcpy(patch.data() + static_cast<size_t>(row) * patch_stride,
-                        src + static_cast<size_t>(row) * mapped.RowPitch, patch_stride);
-        }
-        context->Unmap(cursor_staging.Get(), 0);
-
-        composite_cursor_bgra(patch, patch_stride, rect.x, rect.y, rw, rh, cursor.shape, cursor.x, cursor.y);
-        context->UpdateSubresource(composited, 0, &src_box, patch.data(), static_cast<UINT>(patch_stride), 0);
-        return true;
-    }
-
     bool update_pointer(IDXGIOutputDuplication *dupl, const DXGI_OUTDUPL_FRAME_INFO &info) {
         bool shape_changed = false;
+        CursorState &cursor = composer.cursor();
         if (info.LastMouseUpdateTime.QuadPart != 0) {
             cursor.visible = info.PointerPosition.Visible != FALSE;
             cursor.x = info.PointerPosition.Position.x;
             cursor.y = info.PointerPosition.Position.y;
         }
         if (info.PointerShapeBufferSize > 0) {
-            std::vector<uint8_t> buffer(info.PointerShapeBufferSize, 0);
+            pointer_shape_buffer.resize(info.PointerShapeBufferSize);
             UINT required = 0;
             DXGI_OUTDUPL_POINTER_SHAPE_INFO shape_info{};
-            HRESULT hr = dupl->GetFramePointerShape(info.PointerShapeBufferSize, buffer.data(), &required,
-                                                    &shape_info);
+            HRESULT hr = dupl->GetFramePointerShape(info.PointerShapeBufferSize, pointer_shape_buffer.data(),
+                                                    &required, &shape_info);
             if (SUCCEEDED(hr)) {
                 bool known = true;
                 CursorShapeKind kind = CursorShapeKind::Color;
@@ -729,7 +1048,7 @@ struct Capture {
                     cursor.shape.width = shape_info.Width;
                     cursor.shape.height = shape_info.Height;
                     cursor.shape.pitch = shape_info.Pitch;
-                    cursor.shape.data = std::move(buffer);
+                    cursor.shape.data.assign(pointer_shape_buffer.begin(), pointer_shape_buffer.end());
                     shape_changed = true;
                 }
             } else {
@@ -742,7 +1061,7 @@ struct Capture {
     // Buffers are sized from TotalMetadataBufferSize, like Microsoft's DesktopDuplication sample.
     // Probing with a null buffer fails without returning the required size.
     bool read_dirty_and_move_rects(IDXGIOutputDuplication *dupl, UINT metadata_bytes,
-                                   std::vector<DirtyRect> &out) {
+                                   std::vector<StaleRect> &out) {
         out.clear();
         if (metadata_bytes == 0) return true;
         size_t move_capacity =
@@ -753,9 +1072,9 @@ struct Capture {
             win_log("[capture] move rect metadata %u is too large", metadata_bytes);
             return false;
         }
-        std::vector<DXGI_OUTDUPL_MOVE_RECT> moves(move_capacity);
+        move_rects.resize(move_capacity);
         UINT got = 0;
-        HRESULT hr = dupl->GetFrameMoveRects(static_cast<UINT>(move_bytes), moves.data(), &got);
+        HRESULT hr = dupl->GetFrameMoveRects(static_cast<UINT>(move_bytes), move_rects.data(), &got);
         if (FAILED(hr)) {
             win_log("[capture] GetFrameMoveRects failed: 0x%08lX", static_cast<unsigned long>(hr));
             return false;
@@ -763,7 +1082,7 @@ struct Capture {
         size_t move_count = static_cast<size_t>(got) / sizeof(DXGI_OUTDUPL_MOVE_RECT);
         if (move_count > move_capacity) move_count = move_capacity;
         for (size_t i = 0; i < move_count; ++i) {
-            const RECT &r = moves[i].DestinationRect;
+            const RECT &r = move_rects[i].DestinationRect;
             out.push_back(dirty_from_rect(r));
         }
 
@@ -773,16 +1092,16 @@ struct Capture {
             win_log("[capture] dirty rect metadata %u is too large", metadata_bytes);
             return false;
         }
-        std::vector<RECT> rects(rect_capacity);
+        dirty_rects.resize(rect_capacity);
         got = 0;
-        hr = dupl->GetFrameDirtyRects(static_cast<UINT>(rect_bytes), rects.data(), &got);
+        hr = dupl->GetFrameDirtyRects(static_cast<UINT>(rect_bytes), dirty_rects.data(), &got);
         if (FAILED(hr)) {
             win_log("[capture] GetFrameDirtyRects failed: 0x%08lX", static_cast<unsigned long>(hr));
             return false;
         }
         size_t rect_count = static_cast<size_t>(got) / sizeof(RECT);
         if (rect_count > rect_capacity) rect_count = rect_capacity;
-        for (size_t i = 0; i < rect_count; ++i) out.push_back(dirty_from_rect(rects[i]));
+        for (size_t i = 0; i < rect_count; ++i) out.push_back(dirty_from_rect(dirty_rects[i]));
         return true;
     }
 
@@ -806,14 +1125,15 @@ struct Capture {
 
     void handle_still(uint32_t request_id) {
         try {
-            if (!has_desktop_frame) {
+            if (!composer.has_desktop_frame()) {
                 win_log("[capture] still %u requested before first frame", request_id);
                 post_still_failed(request_id);
                 return;
             }
             ID3D11Texture2D *composited = nullptr;
-            if (last_slot >= 0 && last_slot < ring_count) {
-                composited = ring[last_slot].capture_tex.Get();
+            int last_slot = composer.last_slot();
+            if (last_slot >= 0 && last_slot < composer.slot_count()) {
+                composited = composer.slot_texture(last_slot);
             }
             if (!composited) {
                 win_log("[capture] no captured frame available for still %u", request_id);
@@ -910,15 +1230,16 @@ struct Capture {
     }
 
     void process_pending_stills() {
-        std::vector<uint32_t> requests;
         {
             std::lock_guard<std::mutex> lock(still_mutex);
-            requests.swap(still_requests);
+            still_scratch.swap(still_requests);
+            still_requests.clear();
         }
-        for (uint32_t request_id : requests) {
+        for (uint32_t request_id : still_scratch) {
             if (stop.load()) break;
             handle_still(request_id);
         }
+        still_scratch.clear();
     }
 
     // 0: keep looping, -1: exit the capture thread.
@@ -931,7 +1252,7 @@ struct Capture {
                     win_log("[capture] waiting to reacquire desktop duplication: %s", error.c_str());
                     logged_access_lost = true;
                 }
-                wait_interruptible(ACQUIRE_TIMEOUT_MS);
+                wait_interruptible(RETRY_TIMEOUT_MS);
                 return 0;
             }
         }
@@ -959,30 +1280,37 @@ struct Capture {
             return -1;
         }
 
+        raw_dirty.clear();
+        cursor_dirty.clear();
         bool shape_changed = false;
         if (shows_cursor) shape_changed = update_pointer(dupl.Get(), frame_info);
-        std::vector<DirtyRect> cursor_dirty;
-        if (shows_cursor) cursor.take_dirty_rects(capture_width, capture_height, shape_changed, cursor_dirty);
+        if (shows_cursor) composer.take_cursor_dirty_rects(shape_changed, cursor_dirty);
 
         bool had_image = frame_info.LastPresentTime.QuadPart != 0;
-        bool first_frame = !has_desktop_frame;
-        std::vector<DirtyRect> raw_dirty;
+        bool first_frame = !composer.has_desktop_frame();
+        bool image_copied = false;
         if (had_image) {
-            std::vector<DirtyRect> rects;
-            if (read_dirty_and_move_rects(dupl.Get(), frame_info.TotalMetadataBufferSize, rects)) {
-                raw_dirty = std::move(rects);
+            if (!read_dirty_and_move_rects(dupl.Get(), frame_info.TotalMetadataBufferSize, raw_dirty)) {
+                raw_dirty.clear();
             }
-            if (resource && desktop_bgra) {
+            if (resource && composer.desktop()) {
                 ComPtr<ID3D11Texture2D> texture;
                 HRESULT hr = resource.As(&texture);
                 if (SUCCEEDED(hr) && texture) {
-                    context->CopyResource(desktop_bgra.Get(), texture.Get());
-                    has_desktop_frame = true;
+                    bool unknown_image = first_frame || raw_dirty.empty();
+                    std::string copy_error;
+                    if (composer.update_desktop(texture.Get(), raw_dirty.data(), raw_dirty.size(),
+                                                unknown_image, copy_error)) {
+                        image_copied = true;
+                    } else {
+                        win_log("[capture] %s", copy_error.c_str());
+                    }
                 } else {
                     win_log("[capture] resource cast to ID3D11Texture2D failed: 0x%08lX",
                             static_cast<unsigned long>(hr));
                 }
             }
+            if (!image_copied) raw_dirty.clear();
         }
         resource.Reset();
         HRESULT release_hr = dupl->ReleaseFrame();
@@ -990,7 +1318,7 @@ struct Capture {
             win_log("[capture] ReleaseFrame failed: 0x%08lX", static_cast<unsigned long>(release_hr));
         }
 
-        if (!has_desktop_frame || (!had_image && cursor_dirty.empty())) return 0;
+        if (!composer.has_desktop_frame() || (!had_image && cursor_dirty.empty())) return 0;
         // Decided before the cursor rects join, or a failed read would look like a cursor-only change.
         bool unknown_dirty = first_frame || (had_image && raw_dirty.empty());
         raw_dirty.insert(raw_dirty.end(), cursor_dirty.begin(), cursor_dirty.end());
@@ -1006,19 +1334,23 @@ struct Capture {
             return -1;
         }
 
-        if (!composite_cursor_onto_gpu(ring[slot_index].capture_tex.Get(), error)) {
+        if (!composer.compose_slot(slot_index, error)) {
             win_log("[capture] %s", error.c_str());
             post_capture_failed(error);
             return -1;
         }
-        wait_for_capture_gpu();
-        last_slot = slot_index;
+        composer.wait_for_capture_gpu();
 
-        WinFrame *frame = ring[slot_index].frame;
+        WinFrame *frame = composer.slot_frame(slot_index);
+        if (!frame) {
+            win_log("[capture] missing frame for ring slot %d", slot_index);
+            post_capture_failed("missing ring frame");
+            return -1;
+        }
         frame->dirty.clear();
         if (!unknown_dirty) {
-            for (const DirtyRect &r : raw_dirty) {
-                DirtyRect scaled;
+            for (const StaleRect &r : raw_dirty) {
+                StaleRect scaled;
                 if (!dirty_scale(r, capture_width, capture_height, stream_width, stream_height, scaled)) continue;
                 StRect out{};
                 out.x = scaled.x;

@@ -1072,7 +1072,11 @@ static bool exercise_encoders(void) {
     return ok;
 }
 
-int main(void) {
+bool exercise_capture(void);
+int capture_bench_main(void);
+
+int main(int argc, char **argv) {
+    if (argc > 1 && std::strcmp(argv[1], "bench-capture") == 0) return capture_bench_main();
     bool ok = true;
     uint8_t host[256];
     size_t host_len = st_host_name(host, sizeof(host));
@@ -1099,6 +1103,7 @@ int main(void) {
     int frames = exercise_frames();
     if (frames) printf("frame step %d failed\n", frames);
     ok = check("frames", frames == 0) && ok;
+    ok = exercise_capture() && ok;
     ok = exercise_encoders() && ok;
     st_streaming(1);
     st_streaming(0);

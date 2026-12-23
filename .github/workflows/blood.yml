@@ -27,3 +27,86 @@ jobs:
           clang++ -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -g -gcodeview -O1 -Wall -Wextra *.cpp queue.o net.o -o selftest.exe \
             -Wl,/IGNORE:4099 -ld3d11 -ldxgi -lmfplat -lmfuuid -lole32 -loleaut32 -luser32 -lgdi32 -ladvapi32 -lbcrypt -lncrypt -ldnsapi -liphlpapi -lws2_32 -lwinmm -lavrt -lshell32 -ldbghelp
           SIDETAB_REGIONS_WARP=1 ./selftest.exe
+
+  windows-engine-build:
+    name: Build Windows engine
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: ./scripts/install-blood.sh
+      - name: Fetch Blood packages
+        run: ~/.blood/bin/blood pkg fetch
+      - name: Install xwin
+        run: ./scripts/install-xwin.sh
+      - name: Install LLVM and lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19 llvm-19
+      - name: Cache the Windows SDK
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/sidetab-xwin
+          key: ${{ runner.os }}-xwin-0.10.0-${{ hashFiles('scripts/install-xwin.sh', 'scripts/windows-sdk.sh') }}
+      - name: Build the engine for Windows
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
+          source scripts/windows-sdk.sh
+          mkdir -p build
+          cd engine
+          blood build engine.main --release --symbols --target x86_64-pc-windows-msvc -o ../build/sidetab-engine.exe
+      - name: Upload the engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: sidetab-engine-windows
+          path: build/sidetab-engine.exe
+          if-no-files-found: error
+
+  windows-e2e:
+    name: Windows engine end to end
+    needs: windows-engine-build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the engine
+        uses: actions/download-artifact@v4
+        with:
+          name: sidetab-engine-windows
+          path: build
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install probe dependencies
+        run: |
+          python -m venv .venv
+          .venv/Scripts/python.exe -m pip install --upgrade pip
+          .venv/Scripts/python.exe -m pip install cryptography zstandard lz4 av pillow
+      - name: Run stream checks
+        run: |
+          PY=.venv/Scripts/python.exe
+          ENGINE=build/sidetab-engine.exe
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7940 --label classic -- --seconds 5
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7941 --label hybrid -- --hybrid --seconds 5
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7942 --label stills -- --stills --seconds 5
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7943 --label tiled -- --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60,"tilesX":2,"tilesY":2}]' --seconds 5
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7944 --label keyframe -- --seconds 5 --keyframe-request-at 2
+      - name: Run stream check with regions
+        run: |
+          PY=.venv/Scripts/python.exe
+          ENGINE=build/sidetab-engine.exe
+          SIDETAB_REGIONS_WARP=1 $PY tools/stream_check.py --engine "$ENGINE" --port 7946 --label regions --enable-regions -- --hybrid --regions --seconds 5
+          SIDETAB_REGIONS_WARP=1 SIDETAB_REGION_COPY=1 $PY tools/stream_check.py --engine "$ENGINE" --port 7947 --label regions-copy --enable-regions -- --regions --copy --seconds 5
+      - name: Run hybrid stream check with two cores
+        run: |
+          .venv/Scripts/python.exe tools/stream_check.py --engine build/sidetab-engine.exe \
+            --port 7945 --label two-cores --affinity 3 -- --hybrid --seconds 5
+      - name: Run pairing interop
+        run: |
+          .venv/Scripts/python.exe tools/interop_v3.py --engine build/sidetab-engine.exe \
+            --windows --python .venv/Scripts/python.exe

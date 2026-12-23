@@ -1020,6 +1020,46 @@ void copy_rect_to_reference(Regions *r, ID3D11Texture2D *source, const StPixelRe
     r->context->CopySubresourceRegion(r->reference.Get(), 0, rect->x, rect->y, 0, source, 0, &box);
 }
 
+// CPU frames are already tightly packed BGRA; packing and committing them directly avoids
+// emulating the compute shader on WARP, which takes about 200 ms at 2400x1600.
+bool pack_cpu_frame(Regions *r, const WinFrame *frame, const StPixelRect *rects, size_t count,
+                    const StPixelRect *also_commit, size_t also_count, uint8_t *out, size_t copyLength) {
+    const size_t row_bytes = static_cast<size_t>(r->width) * 4u;
+    const uint8_t *pixels = frame->pixels.data();
+    size_t at = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const StPixelRect &rect = rects[i];
+        for (uint32_t row = 0; row < rect.height; ++row) {
+            const uint8_t *src = pixels + static_cast<size_t>(rect.y + row) * row_bytes +
+                                 static_cast<size_t>(rect.x) * 4u;
+            const size_t bytes = static_cast<size_t>(rect.width) * 3u;
+            if (out && copyLength > at) {
+                const size_t room = copyLength - at;
+                const size_t take = bytes < room ? bytes : room;
+                uint8_t *dst = out + at;
+                for (size_t col = 0; col < static_cast<size_t>(rect.width); ++col) {
+                    const size_t request = col * 3u;
+                    if (request >= take) break;
+                    if (request < take) dst[request] = src[col * 4u + 2u];
+                    if (request + 1u < take) dst[request + 1u] = src[col * 4u + 1u];
+                    if (request + 2u < take) dst[request + 2u] = src[col * 4u];
+                }
+            }
+            at += bytes;
+        }
+    }
+    FrameResult upload = FrameResult::Unusable;
+    if (!upload_canvas(r, pixels, row_bytes, upload)) return false;
+    for (size_t i = 0; i < count; ++i) copy_rect_to_reference(r, r->upload.Get(), &rects[i]);
+    for (size_t i = 0; i < also_count; ++i) copy_rect_to_reference(r, r->upload.Get(), &also_commit[i]);
+    GpuWait waited = wait_gpu(r);
+    if (waited != GpuWait::Ok) {
+        if (!r->dead) reg_log("[regions] pack commit failed");
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 extern "C" {
@@ -1678,6 +1718,19 @@ size_t st_regions_pack(StHandle handle, StHandle frame, const StPixelRect *rects
             }
         }
         if (!check_alive(r)) return 0;
+        WinFrame *source_frame = win_frame(frame);
+        if (source_frame && !source_frame->texture &&
+            source_frame->width == r->width && source_frame->height == r->height &&
+            source_frame->pixels.size() >= static_cast<size_t>(r->width) * r->height * 4u) {
+            size_t copyLength = 0;
+            if (packedBytes > 0 && out && cap > 0) {
+                copyLength = static_cast<size_t>(packedBytes < cap ? packedBytes : cap);
+            }
+            if (!pack_cpu_frame(r, source_frame, rects, count, also_commit, also_count, out, copyLength)) {
+                return 0;
+            }
+            return static_cast<size_t>(packedBytes);
+        }
         ID3D11ShaderResourceView *sourceSrv = nullptr;
         ID3D11Texture2D *sourceTex = nullptr;
         FrameResult resolved = resolve_source(r, frame, &sourceSrv, &sourceTex);

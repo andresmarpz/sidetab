@@ -44,7 +44,7 @@ jobs:
               out = tempfile.mkdtemp()
               argv = [os.path.abspath(engine), "--control-stdio", "--fake-source", "--no-idle-refresh",
                       "--no-bonjour", "--port", "7965", "--data-dir", os.path.join(out, "e")]
-              proc = stream_check.EngineProcess(argv, out, high_priority=True)
+              proc = stream_check.EngineProcess(argv, out)
               deadline = time.time() + 10
               while time.time() < deadline:
                   s = socket.socket(); s.settimeout(0.05); r = s.connect_ex(("127.0.0.1", 7965)); s.close()
@@ -61,7 +61,7 @@ jobs:
               args = ["--seconds", "3", "--out", os.path.join(out, "out.h264")]
               if scenario == "hybrid": args = ["--hybrid"] + args
               carrier = argparse.Namespace(port=7965, probe_args=args)
-              code, log, err = stream_check.run_probe(carrier, out, sys.executable, high_priority=True)
+              code, log, err = stream_check.run_probe(carrier, out, sys.executable)
               stop.set(); t.join(2)
               proc.quit(); proc.stop(); proc.close_files()
               shutil.rmtree(out, ignore_errors=True)

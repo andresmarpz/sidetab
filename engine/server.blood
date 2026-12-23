@@ -61,6 +61,11 @@ priv struct Listeners {
     port: u16
 }
 
+@derive(Copy)
+pub struct ServerBinding {
+    listener: Listeners
+}
+
 priv enum AdvertiseCmd {
     Rename { name: str }
     Stop
@@ -77,12 +82,30 @@ struct ClientDescriptor {
 
 const ACCEPT_POLL_NANOS: u64 = 10_000_000u64
 
+/// Opens the listening sockets synchronously so the port is ready before the caller starts forks.
+pub fn bind_server(config: ServerConfig) -> Option<ServerBinding> needs { Os } {
+    match open_listeners(config.port) {
+        .Some(listeners) => .Some(ServerBinding { listener: listeners }),
+        .None => .None,
+    }
+}
+
 /// Runs the listener until `stop` is set. Call it in a fork.
 pub fn run_server(config: ServerConfig, move to: Sender<EngineMail>, stop: std.sync.Atomic<bool>)
     needs { Os, std.tasks.Tasks, std.sys.Clock } {
-    let opened: Option<Listeners> = open_listeners(config.port)
-    let listeners: Listeners = match opened {
-        .Some(value) => value,
+    let binding: Option<ServerBinding> = bind_server(config)
+    run_server_bound(config, binding, move to, stop)
+}
+
+/// Runs the listener on sockets opened earlier by `bind_server`.
+pub fn run_server_bound(
+    config: ServerConfig,
+    binding: Option<ServerBinding>,
+    move to: Sender<EngineMail>,
+    stop: std.sync.Atomic<bool>,
+) needs { Os, std.tasks.Tasks, std.sys.Clock } {
+    let listeners: Listeners = match binding {
+        .Some(value) => value.listener,
         .None => {
             let message: str = "could not bind TCP port ${config.port.to_u64()}"
             let _ = send_engine(to, EngineMail.ServerFailed { message })

@@ -293,10 +293,11 @@ priv enum TelemetryState {
 
 priv fn rt_server_entry(
     config: ServerConfig,
+    binding: Option<ServerBinding>,
     to_engine: Sender<EngineMail>,
     stop: std.sync.Atomic<bool>,
 ) needs { Os, std.tasks.Tasks, std.sys.Clock } {
-    run_server(config, to_engine.share(), stop)
+    run_server_bound(config, binding, to_engine.share(), stop)
 }
 
 priv fn rt_control_reader_entry(state: ControlState) needs { std.sys.Stdio, Os } {
@@ -458,6 +459,7 @@ priv fn rt_control_release(move state: ControlState) needs { Os } {
 }
 
 priv fn rt_open_telemetry(data_dir: str, record_dir: str) -> TelemetryState needs { std.sys.Poll, Os } {
+    if std.os.windows() { return TelemetryState.Off }
     let notice_box: Mailbox<TelemetryNotice> = Mailbox.new()
     let notice_sender: Sender<TelemetryNotice> = notice_box.sender()
     let opened: Result<(TelemetryHandle, TelemetryWorker), std.sys.IoError> = try {
@@ -677,6 +679,7 @@ priv fn engine_entry(
         !options.no_bonjour,
         options.treat_loopback_as_wifi,
     )
+    let server_binding: Option<ServerBinding> = bind_server(server_config)
     let server_stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
     let telemetry_stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
     let control_stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
@@ -690,6 +693,9 @@ priv fn engine_entry(
 
     scope {
         let out: EventOut = EventOut.new(options.control_stdio)
+        let server_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            rt_server_entry(server_config, server_binding, to_engine, server_stop)
+        }
         let session_task: std.tasks.Task<(), std.tasks.NoError> = fork {
             rt_session_supervisor(session_start, to_engine)
         }
@@ -701,9 +707,6 @@ priv fn engine_entry(
         }
         let control_forward_task: std.tasks.Task<(), std.tasks.NoError> = fork {
             rt_control_forward(control_state, to_engine, control_stop)
-        }
-        let server_task: std.tasks.Task<(), std.tasks.NoError> = fork {
-            rt_server_entry(server_config, to_engine, server_stop)
         }
         let telemetry_task: std.tasks.Task<(), std.tasks.NoError> = fork {
             rt_telemetry_entry(telemetry_state)

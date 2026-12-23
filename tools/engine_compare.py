@@ -59,6 +59,13 @@ TELEMETRY_NOTE = (
     "accepted Blood engine as its baseline."
 )
 
+GATE_NOTE = (
+    "Gate streams run with --no-idle-refresh on both engines. The fake source pauses trigger "
+    "idle-refresh frames whose OS timer jitter dominates the p95 frame gap; with idle refresh "
+    "off the pauses are about 3% of intervals and p95 measures steady frame gaps. Idle refresh "
+    "itself is covered by the end-to-end stream checks, not by this gate."
+)
+
 SELFTEST_NOTE = (
     "Native Windows self-test stage gate on software WARP only: capture variants compare "
     "full-cpu (old path) with stale-cpu (production path on WARP), software encode compares "
@@ -234,7 +241,7 @@ def percentile(sorted_values, p):
     return sorted_values[index]
 
 
-def run_one(engine_path, engine_name, scenario, round_number, seconds, port):
+def run_one(engine_path, engine_name, scenario, round_number, seconds, port, extra_engine_args=()):
     out_dir = tempfile.mkdtemp(prefix="sidetab-engine-compare-")
     record = {
         "engine": engine_name,
@@ -253,7 +260,7 @@ def run_one(engine_path, engine_name, scenario, round_number, seconds, port):
             "--no-bonjour",
             "--port", str(port),
             "--data-dir", os.path.join(out_dir, "engine"),
-        ]
+        ] + list(extra_engine_args)
         started = time.perf_counter()
         engine_proc = stream_check.EngineProcess(argv, out_dir)
         record["startup_listen_ms"] = wait_for_listening(port, started)
@@ -693,6 +700,7 @@ def render_markdown(results):
     lines.append("- Scope: %s" % SCOPE_NOTE)
     lines.append("- Pipeline telemetry: %s" % TELEMETRY_NOTE)
     if gate_mode:
+        lines.append("- Gate configuration: %s" % GATE_NOTE)
         lines.append("- Gate result: **%s** (exit %s)." % (
             results["gate"]["status"].upper(), results["gate"]["exit_code"]))
         if results["gate"].get("stopped_at"):
@@ -869,8 +877,10 @@ def render_markdown(results):
     return "\n".join(lines)
 
 
-def scenario_run(engine_path, engine_name, scenario, round_number, seconds, port):
-    return run_one(engine_path, engine_name, scenario, round_number, seconds, port)
+def scenario_run(engine_path, engine_name, scenario, round_number, seconds, port,
+                 extra_engine_args=()):
+    return run_one(
+        engine_path, engine_name, scenario, round_number, seconds, port, extra_engine_args)
 
 
 def main(argv):
@@ -937,7 +947,12 @@ def main(argv):
         "scope": SCOPE_NOTE,
         "pipeline_telemetry": {"included": False, "reason": TELEMETRY_NOTE},
         "scenarios": {},
-        "gate": {"enabled": bool(args.gate), "status": "pass", "exit_code": 0},
+        "gate": {
+            "enabled": bool(args.gate),
+            "status": "pass",
+            "exit_code": 0,
+            "engine_args": ["--no-idle-refresh"] if args.gate else [],
+        },
     }
 
     port_counter = 0
@@ -968,7 +983,8 @@ def main(argv):
                     for side, engine_path in order:
                         port = next_port()
                         record = scenario_run(
-                            engine_path, side, scenario, next_round, args.seconds, port)
+                            engine_path, side, scenario, next_round, args.seconds, port,
+                            ["--no-idle-refresh"])
                         record["order"] = "first" if side == order[0][0] else "second"
                         print("%s round %d %-3s: %s" % (
                             scenario, next_round, side,

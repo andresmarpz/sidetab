@@ -1,0 +1,67 @@
+namespace bench
+
+pub struct SessionResult {
+    pub outcome: RunOutcome
+    pub window_end_us: u64
+    pub sf: SamplerState
+    pub win: SamplerState
+}
+
+pub fn run_session(
+    opts: Options,
+    display: BenchDisplay,
+    mut tele: TelemetryConn,
+    mut events: RunEvents,
+) -> SessionResult needs {
+    BenchMac, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio,
+    std.sys.Clock, std.tasks.Tasks,
+} {
+    let do_sf: bool = opts.surface_flinger
+    let do_window: bool = opts.surface_flinger && opts.workload == "cursor"
+    if do_window {
+        let stop: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let serial1: str = opts.serial.clone()
+        let serial2: str = opts.serial.clone()
+        let bundle = scope {
+            let t1 = fork { sampler_entry(serial1.clone(), LayerKind.Video, std.sync.Shared.share(stop)) }
+            let t2 = fork { sampler_entry(serial2.clone(), LayerKind.Window, std.sync.Shared.share(stop)) }
+            let outcome: RunOutcome = run_workload(opts, display, mut tele, mut events)
+            let end_us: u64 = now_uptime_us()
+            std.sync.Shared.with(stop, |a: std.sync.Atomic<u64>| -> () {
+                a.store(1u64, std.sync.Ordering.Release)
+            })
+            let sf: SamplerState = std.tasks.Task.join_ok(move t1)
+            let win: SamplerState = std.tasks.Task.join_ok(move t2)
+            (outcome, end_us, sf, win)
+        }
+        std.sync.Shared.release_atomic(move stop)
+        let (outcome, end_us, sf, win) = bundle
+        let mut_sf: SamplerState = sf
+        let mut_win: SamplerState = win
+        sampler_finalize(mut mut_sf, opts.serial, LayerKind.Video)
+        sampler_finalize(mut mut_win, opts.serial, LayerKind.Window)
+        SessionResult { outcome, window_end_us: end_us, sf: mut_sf, win: mut_win }
+    } else if do_sf {
+        let stop: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let serial1: str = opts.serial.clone()
+        let bundle = scope {
+            let t1 = fork { sampler_entry(serial1.clone(), LayerKind.Video, std.sync.Shared.share(stop)) }
+            let outcome: RunOutcome = run_workload(opts, display, mut tele, mut events)
+            let end_us: u64 = now_uptime_us()
+            std.sync.Shared.with(stop, |a: std.sync.Atomic<u64>| -> () {
+                a.store(1u64, std.sync.Ordering.Release)
+            })
+            let sf: SamplerState = std.tasks.Task.join_ok(move t1)
+            (outcome, end_us, sf)
+        }
+        std.sync.Shared.release_atomic(move stop)
+        let (outcome, end_us, sf) = bundle
+        let mut_sf: SamplerState = sf
+        sampler_finalize(mut mut_sf, opts.serial, LayerKind.Video)
+        SessionResult { outcome, window_end_us: end_us, sf: mut_sf, win: SamplerState.new() }
+    } else {
+        let outcome: RunOutcome = run_workload(opts, display, mut tele, mut events)
+        let end_us: u64 = now_uptime_us()
+        SessionResult { outcome, window_end_us: end_us, sf: SamplerState.new(), win: SamplerState.new() }
+    }
+}

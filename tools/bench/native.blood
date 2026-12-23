@@ -1,0 +1,193 @@
+namespace bench
+
+pub const COLOR_SPACE_RGB: i32 = 0i32
+pub const COLOR_SPACE_WHITE: i32 = 1i32
+pub const COLOR_SPACE_SYSTEM: i32 = 2i32
+pub const COLOR_SPACE_HSB: i32 = 3i32
+
+pub const SYS_WHITE: i32 = 0i32
+pub const SYS_BLACK: i32 = 1i32
+pub const SYS_GRAY: i32 = 2i32
+pub const SYS_RED: i32 = 3i32
+pub const SYS_ORANGE: i32 = 4i32
+pub const SYS_GREEN: i32 = 5i32
+pub const SYS_BLUE: i32 = 6i32
+pub const SYS_PURPLE: i32 = 7i32
+pub const SYS_PINK: i32 = 8i32
+pub const SYS_YELLOW: i32 = 9i32
+pub const SYS_CYAN: i32 = 10i32
+
+pub const PRIM_FILL_RECT: u32 = 0u32
+pub const PRIM_GRADIENT_RECT: u32 = 1u32
+pub const PRIM_ROUNDED_RECT: u32 = 2u32
+pub const PRIM_STROKE_RECT: u32 = 3u32
+pub const PRIM_LINE: u32 = 4u32
+pub const PRIM_TEXT: u32 = 5u32
+pub const PRIM_IMAGE: u32 = 6u32
+pub const PRIM_OVAL_FILL: u32 = 7u32
+pub const PRIM_ARC_STROKE: u32 = 8u32
+
+pub const FONT_SYSTEM: u32 = 0u32
+pub const FONT_MONO: u32 = 1u32
+pub const FONT_MENLO_BOLD: u32 = 2u32
+pub const FONT_SYSTEM_BOLD: u32 = 3u32
+
+pub const WEIGHT_REGULAR: u32 = 0u32
+pub const WEIGHT_SEMIBOLD: u32 = 1u32
+pub const WEIGHT_BOLD: u32 = 2u32
+
+@repr(C)
+pub struct BenchDisplay {
+    pub display_id: u32
+    pub capture_index: u32
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+    pub cg_x: f64
+    pub cg_y: f64
+    pub cg_width: f64
+    pub cg_height: f64
+    pub primary_height: f64
+}
+
+pub fn BenchDisplay.zero() -> BenchDisplay {
+    BenchDisplay {
+        display_id: 0u32,
+        capture_index: 0u32,
+        x: 0.0,
+        y: 0.0,
+        width: 0.0,
+        height: 0.0,
+        cg_x: 0.0,
+        cg_y: 0.0,
+        cg_width: 0.0,
+        cg_height: 0.0,
+        primary_height: 0.0,
+    }
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BenchRect {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+pub fn BenchRect.new(x: f64, y: f64, width: f64, height: f64) -> BenchRect {
+    BenchRect { x, y, width, height }
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BenchColor {
+    pub space: i32
+    pub system_code: i32
+    pub r: f64
+    pub g: f64
+    pub b: f64
+    pub a: f64
+}
+
+pub fn BenchColor.zero() -> BenchColor {
+    BenchColor { space: 0i32, system_code: 0i32, r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+}
+
+pub fn BenchColor.rgb(r: f64, g: f64, b: f64, a: f64) -> BenchColor {
+    BenchColor { space: COLOR_SPACE_RGB, system_code: 0i32, r, g, b, a }
+}
+
+pub fn BenchColor.white_rgb(white: f64, a: f64) -> BenchColor {
+    BenchColor { space: COLOR_SPACE_WHITE, system_code: 0i32, r: white, g: white, b: white, a }
+}
+
+pub fn BenchColor.system(code: i32) -> BenchColor {
+    BenchColor { space: COLOR_SPACE_SYSTEM, system_code: code, r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+}
+
+pub fn BenchColor.white() -> BenchColor { BenchColor.system(SYS_WHITE) }
+pub fn BenchColor.black() -> BenchColor { BenchColor.system(SYS_BLACK) }
+pub fn BenchColor.gray() -> BenchColor { BenchColor.system(SYS_GRAY) }
+pub fn BenchColor.system_red() -> BenchColor { BenchColor.system(SYS_RED) }
+pub fn BenchColor.system_orange() -> BenchColor { BenchColor.system(SYS_ORANGE) }
+pub fn BenchColor.system_green() -> BenchColor { BenchColor.system(SYS_GREEN) }
+pub fn BenchColor.system_blue() -> BenchColor { BenchColor.system(SYS_BLUE) }
+pub fn BenchColor.system_purple() -> BenchColor { BenchColor.system(SYS_PURPLE) }
+pub fn BenchColor.system_pink() -> BenchColor { BenchColor.system(SYS_PINK) }
+pub fn BenchColor.system_yellow() -> BenchColor { BenchColor.system(SYS_YELLOW) }
+pub fn BenchColor.system_cyan() -> BenchColor { BenchColor.system(SYS_CYAN) }
+
+pub fn BenchColor.hsb(hue: f64, saturation: f64, brightness: f64, a: f64) -> BenchColor {
+    BenchColor { space: COLOR_SPACE_HSB, system_code: 0i32, r: hue, g: saturation, b: brightness, a }
+}
+
+@repr(C)
+pub struct BenchPrim {
+    pub kind: u32
+    pub flags: u32
+    pub rect: BenchRect
+    pub colors: [BenchColor; 4]
+    pub radius: f64
+    pub line_width: f64
+    pub p0: f64
+    pub p1: f64
+    pub text_offset: u32
+    pub text_len: u32
+    pub font_kind: u32
+    pub font_weight: u32
+    pub font_size: f64
+    pub image_handle: u64,
+}
+
+pub fn BenchPrim.blank() -> BenchPrim {
+    let c: BenchColor = BenchColor.zero()
+    BenchPrim {
+        kind: 0u32,
+        flags: 0u32,
+        rect: BenchRect.new(0.0, 0.0, 0.0, 0.0),
+        colors: [c, c, c, c],
+        radius: 0.0,
+        line_width: 0.0,
+        p0: 0.0,
+        p1: 0.0,
+        text_offset: 0u32,
+        text_len: 0u32,
+        font_kind: 0u32,
+        font_weight: 0u32,
+        font_size: 0.0,
+        image_handle: 0u64,
+    }
+}
+
+pub extern service BenchMac {
+    fn bench_init() -> i32 = "bench_init";
+    fn bench_find_sidetab_display(mut out: BenchDisplay) -> i32 = "bench_find_sidetab_display";
+    fn bench_panel_create(x: f64, y: f64, width: f64, height: f64, style: u32, level: u32, has_shadow: u32) -> u64 = "bench_panel_create";
+    fn bench_panel_show(panel: u64) = "bench_panel_show";
+    fn bench_panel_set_origin(panel: u64, x: f64, y: f64) = "bench_panel_set_origin";
+    fn bench_panel_set_title(panel: u64, title: [u8]) = "bench_panel_set_title";
+    fn bench_panel_frame(panel: u64, mut out: BenchRect) -> i32 = "bench_panel_frame";
+    fn bench_panel_draw(panel: u64, prims: [BenchPrim], text: [u8]) = "bench_panel_draw";
+    fn bench_panel_close(panel: u64) = "bench_panel_close";
+    fn bench_cleanup() = "bench_cleanup";
+    fn bench_timer_start(display_id: u32) -> i32 = "bench_timer_start";
+    fn bench_timer_stop() = "bench_timer_stop";
+    fn bench_wait_tick() -> i32 = "bench_wait_tick";
+    fn bench_wait_ms(millis: u32) = "bench_wait_ms";
+    fn bench_mouse_snapshot() = "bench_mouse_snapshot";
+    fn bench_drag_begin(x: f64, y: f64) = "bench_drag_begin";
+    fn bench_drag_move(x: f64, y: f64) = "bench_drag_move";
+    fn bench_mouse_move(x: f64, y: f64) = "bench_mouse_move";
+    fn bench_mouse_release(x: f64, y: f64) = "bench_mouse_release";
+    fn bench_mouse_cleanup() = "bench_mouse_cleanup";
+    fn bench_image_open(path: [u8]) -> u64 = "bench_image_open";
+    fn bench_image_width(image: u64) -> u32 = "bench_image_width";
+    fn bench_image_height(image: u64) -> u32 = "bench_image_height";
+    fn bench_image_copy_pixels(image: u64, mut out: [u8]) -> i32 = "bench_image_copy_pixels";
+    fn bench_image_close(image: u64) = "bench_image_close";
+    fn bench_capture_display_png(display_index: u32, path: [u8]) -> i32 = "bench_capture_display_png";
+    fn bench_measure_text(text: [u8], font_kind: u32, font_weight: u32, font_size: f64) -> f64 = "bench_measure_text";
+    fn bench_render_png(width_pt: u32, height_pt: u32, scale: f64, prims: [BenchPrim], text: [u8], path: [u8]) -> i32 = "bench_render_png";
+}

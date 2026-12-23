@@ -1,9 +1,259 @@
 /// Session lossless stills: timer, PNG encode worker, drain queue and focus ordering.
 namespace engine;
 
-/// Placeholder handle for the stills encode fork; the stills worker fills its state.
+/// Frame and geometry state of the one still capture in flight. A capture event carries only
+/// its request id, so the rest waits here until the event comes back.
+pub struct StillPending {
+    pub next_request_id: u32,
+    pub request_id: u32,
+    pub generation: u64,
+    pub still_generation: u64,
+    pub pts_micros: u64,
+    pub snapshot_epoch: u64,
+    pub capture_start_us: u64,
+    pub rects: Vec<sidetab.block_mask.BlockRect>,
+}
+
+pub fn StillPending.new() -> StillPending {
+    StillPending {
+        next_request_id: 0u32
+        request_id: 0u32
+        generation: 0u64
+        still_generation: 0u64
+        pts_micros: 0u64
+        snapshot_epoch: 0u64
+        capture_start_us: 0u64
+        rects: Vec.new<sidetab.block_mask.BlockRect>()
+    }
+}
+
+/// One retained frame and the rectangles to crop from it. The worker owns `frame` and releases
+/// it exactly once.
+pub struct StillRequest {
+    pub frame: u64,
+    pub rects: Vec<sidetab.block_mask.BlockRect>,
+    pub pts_micros: u64,
+    pub snapshot_epoch: u64,
+    pub generation: u64,
+    pub still_generation: u64,
+    pub capture_us: u64,
+    pub epoch: u64,
+}
+
+pub struct StillResult {
+    pub encoded: Vec<(sidetab.block_mask.BlockRect, Vec<u8>)>,
+    pub pts_micros: u64,
+    pub snapshot_epoch: u64,
+    pub generation: u64,
+    pub still_generation: u64,
+    pub capture_us: u64,
+    pub encode_us: u64,
+}
+
+/// Session-side handles of the stills encode fork. The fork itself belongs to the session's
+/// scope; `requests` feeds it, `results` holds finished batches until the session drains them.
 pub struct StillsWorker {
     pub running: bool,
+    requests: std.sync.Sink<StillRequest>,
+    results: std.sync.Channel<StillResult>,
+    epoch: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+fn release_worker_only(move w: StillsWorker) {
+    let StillsWorker { requests, results, epoch, .. } = move w
+    std.sync.Sink.release(move requests)
+    std.sync.Channel.release(move results)
+    std.sync.Shared.release_atomic(move epoch)
+}
+
+pub fn attach_stills_worker(
+    mut s: Session,
+    move requests: std.sync.Sink<StillRequest>,
+    move results: std.sync.Channel<StillResult>,
+    move epoch: std.sync.Shared<std.sync.Atomic<u64>>,
+) {
+    let previous = std.mem.replace<Option<StillsWorker>>(mut s.stills.worker, .Some(StillsWorker {
+        running: false
+        requests
+        results
+        epoch
+    }))
+    match previous {
+        .Some(old) => release_worker_only(move old),
+        .None => {}
+    }
+}
+
+pub fn release_still_request(move request: StillRequest) needs { Os } {
+    if request.frame != 0u64 {
+        Os.frame_release(request.frame)
+    }
+}
+
+/// Releases the worker's channels after the session has joined its fork.
+pub fn release_stills_state(move st: StillsState) {
+    let StillsState { worker, .. } = move st
+    match worker {
+        .Some(w) => release_worker_only(move w),
+        .None => {}
+    }
+}
+
+fn epoch_now(epoch: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(epoch, |a: std.sync.Atomic<u64>| -> u64 {
+        std.sync.Atomic.load(a, std.sync.Ordering.Acquire)
+    })
+}
+
+fn bump_stills_epoch(s: Session) {
+    match s.stills.worker {
+        .Some(worker) => {
+            let _: u64 = std.sync.Shared.with(worker.epoch, |a: std.sync.Atomic<u64>| -> u64 {
+                std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.AcqRel)
+            })
+        }
+        .None => {}
+    }
+}
+
+fn set_worker_running(mut s: Session, running: bool) {
+    let held = std.mem.replace<Option<StillsWorker>>(mut s.stills.worker, .None)
+    match held {
+        .Some(worker) => {
+            let updated = worker
+            updated.running = running
+            let old = std.mem.replace<Option<StillsWorker>>(mut s.stills.worker, .Some(updated))
+            match old {
+                .Some(previous) => release_worker_only(move previous),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Closes the request channel and abandons any encode in progress before the session joins it.
+pub fn shutdown_stills_worker(mut s: Session) {
+    bump_stills_epoch(s)
+    s.stills.pending.request_id = 0u32
+    s.stills.pending.rects.clear()
+    match s.stills.worker {
+        .Some(worker) => std.sync.Sink.close(worker.requests),
+        .None => {}
+    }
+}
+
+/// Runs the encode fork: takes retained frames and rectangles, crops each rectangle from the
+/// frame with a reusable buffer, encodes it and posts the batch back. Stops when the request
+/// channel closes or a request's epoch was cancelled.
+pub fn run_stills_worker(
+    requests: std.sync.Channel<StillRequest>,
+    results: std.sync.Sink<StillResult>,
+    mail: Sender<SessionMail>,
+    epoch: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { Os } {
+    let read_buf: Vec<u8> = Vec.new<u8>()
+    loop {
+        let received: Result<StillRequest, std.sync.ChannelClosed> = try {
+            .Ok(std.sync.Channel.recv(requests)?)
+        } catch {
+            error => .Err(error)
+        }
+        let request: StillRequest = match received {
+            .Ok(value) => value,
+            .Err(_) => break,
+        }
+        if epoch_now(epoch) != request.epoch {
+            release_still_request(move request)
+            continue
+        }
+        let result = encode_still_request(move request, mut read_buf, epoch)
+        match result {
+            .Some(batch) => {
+                let generation = batch.generation
+                match std.sync.Sink.try_send(results, move batch) {
+                    .Ok(_) => {
+                        let _ = Sender.send(mail, SessionMail.StillsReady { generation })
+                    }
+                    .Err(_) => {}
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+fn encode_still_request(
+    move request: StillRequest,
+    mut read_buf: Vec<u8>,
+    epoch: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> Option<StillResult> needs { Os } {
+    let started_us: u64 = Os.now_us()
+    let encoded: Vec<(sidetab.block_mask.BlockRect, Vec<u8>)> =
+        Vec.with_capacity(request.rects.len())
+    let cancelled: bool = false
+    let index: u64 = 0u64
+    while index < request.rects.len() {
+        if epoch_now(epoch) != request.epoch {
+            cancelled = true
+            break
+        }
+        let rect = request.rects[index]
+        index += 1u64
+        if rect.width == 0u32 || rect.height == 0u32 {
+            continue
+        }
+        let w = rect.width.to_u64()
+        let h = rect.height.to_u64()
+        if h != 0u64 && w > (std.u64.MAX / 4u64) / h {
+            continue
+        }
+        let bytes = w * h * 4u64
+        read_buf.resize_u8(bytes, 0u8)
+        let read_ok: bool = {
+            let view: [u8] = read_buf.slice_mut(0u64, bytes)
+            let pixel_rect = PixelRect {
+                x: rect.x
+                y: rect.y
+                width: rect.width
+                height: rect.height
+            }
+            Os.frame_read(request.frame, 0u32, pixel_rect, mut view) == 1i32
+        }
+        if !read_ok {
+            continue
+        }
+        let local = sidetab.block_mask.BlockRect {
+            x: 0u32
+            y: 0u32
+            width: rect.width
+            height: rect.height
+            ..rect
+        }
+        match sidetab.stills.crop_and_encode_png_bgra(
+            read_buf.view_of(), w * 4u64, rect.width, rect.height, local,
+        ) {
+            .Some(png) => encoded.push((rect, png)),
+            .None => {}
+        }
+    }
+    if request.frame != 0u64 {
+        Os.frame_release(request.frame)
+    }
+    if cancelled || epoch_now(epoch) != request.epoch {
+        return .None
+    }
+    let done_us: u64 = Os.now_us()
+    let encode_us: u64 = if done_us >= started_us { done_us - started_us } else { 0u64 }
+    .Some(StillResult {
+        encoded
+        pts_micros: request.pts_micros
+        snapshot_epoch: request.snapshot_epoch
+        generation: request.generation
+        still_generation: request.still_generation
+        capture_us: request.capture_us
+        encode_us
+    })
 }
 
 pub fn still_max_block_rows(s: Session) -> u64 {
@@ -22,12 +272,28 @@ pub fn still_inflight_bytes(s: Session) -> u64 {
     }
 }
 
+/// Wire backlog a still may join: at most one frame in flight, and the new bytes keep the
+/// backlog inside `limit` unless the wire is idle.
+pub fn still_backlog_fits(backlog: Backlog, wire_bytes: i64, limit: i64) -> bool {
+    backlog.frames <= 1i64 && (backlog.bytes == 0i64 || backlog.bytes + wire_bytes <= limit)
+}
+
 pub fn start_still_timer(mut s: Session) needs { Os } {
-    let _ = s
+    // Regions replace stills and their timers (spec §7).
+    if s.regions.active { return }
+    stop_still_timer(mut s)
+    if !s.hello.supports_png_stills || !s.settings.lossless { return }
+    let now = now_us_i64()
+    s.deadlines.still_us = now + 50_000i64
+    set_worker_running(mut s, true)
 }
 
 pub fn stop_still_timer(mut s: Session) {
-    let _ = s
+    s.deadlines.still_us = 0i64
+    set_worker_running(mut s, false)
+    bump_stills_epoch(s)
+    s.stills.pending.request_id = 0u32
+    s.stills.pending.rects.clear()
 }
 
 pub fn has_pending_latest_frame(s: Session) -> bool {
@@ -35,63 +301,450 @@ pub fn has_pending_latest_frame(s: Session) -> bool {
 }
 
 pub fn still_tick(mut s: Session) needs { Os, std.tasks.Tasks } {
-    let _ = s
+    if s.stopped || !s.hello.supports_png_stills || !s.settings.lossless {
+        return
+    }
+    if s.stills.in_flight || !s.stills.has_sent_video_frame || !s.stills.queue.is_empty() {
+        return
+    }
+    if s.capture.capture == 0u64 || s.stills.tracker is .None || s.stills.worker is .None {
+        return
+    }
+    let hybrid = s.video.hybrid_plan is .Some
+    if !hybrid && s.video.deferred_frame_pending {
+        return
+    }
+    let (canvas_width, canvas_height) = match s.video.hybrid_plan {
+        .Some(plan) => (plan.canvas_width, plan.canvas_height),
+        .None => (s.video.stream_mode.width_px, s.video.stream_mode.height_px),
+    }
+    if s.display.active_pixel_width > 0u32 && s.display.active_pixel_height > 0u32
+        && (s.display.active_pixel_width.to_i64() < canvas_width
+            || s.display.active_pixel_height.to_i64() < canvas_height) {
+        return
+    }
+    if has_pending_latest_frame(s) {
+        drain_latest_frame(mut s)
+        if s.stopped || (!hybrid && s.video.deferred_frame_pending) {
+            return
+        }
+    }
+    let backlog = ClientLink.backlog(s.client)
+    let max_start_backlog: i64 = if ClientLink.is_loopback(s.client) {
+        512_000i64
+    } else {
+        256_000i64
+    }
+    if backlog.frames > 1i64 || backlog.bytes > max_start_backlog {
+        return
+    }
+    let now = now_secs()
+    let quiet: f64 = if hybrid { 0.15 } else { 0.2 }
+    let max_rows: u64 = if hybrid {
+        still_max_block_rows(s)
+    } else {
+        sidetab.stills.MAX_STILL_BLOCK_ROWS
+    }
+    let held = std.mem.replace<Option<sidetab.stills.StillTracker>>(mut s.stills.tracker, .None)
+    let tracker = match held {
+        .Some(value) => value,
+        .None => return,
+    }
+    let has_budget = tracker.has_budget(now)
+    let batch: Option<(Vec<sidetab.block_mask.BlockRect>, u64)> = if has_budget {
+        tracker.ready_rects(now, quiet, max_rows)
+    } else {
+        .None
+    }
+    s.stills.tracker = .Some(tracker)
+    if !has_budget {
+        return
+    }
+    let ready = match batch {
+        .Some(value) => value,
+        .None => return,
+    }
+    let rects = ready.0
+    let snapshot_epoch = ready.1
+    if hybrid {
+        rects = order_by_focus(mut s, move rects)
+    }
+    let host_now = Os.now_us()
+    let next_pts = s.video.last_submitted_pts_micros + 1u64
+    let still_pts = std.num.max(host_now, next_pts)
+    let generation = s.pipeline_generation
+    let still_generation = s.stills.generation
+    let capture_start_us = Os.now_us()
+    let request_id = {
+        let next = s.stills.pending.next_request_id.wrapping_add(1u32)
+        if next == 0u32 { 1u32 } else { next }
+    }
+    s.stills.pending.next_request_id = request_id
+    s.stills.pending.request_id = request_id
+    s.stills.pending.generation = generation
+    s.stills.pending.still_generation = still_generation
+    s.stills.pending.pts_micros = still_pts
+    s.stills.pending.snapshot_epoch = snapshot_epoch
+    s.stills.pending.capture_start_us = capture_start_us
+    s.stills.pending.rects = move rects
+    s.stills.in_flight = true
+    Os.capture_still(s.capture.capture, request_id)
 }
 
 pub fn handle_still_event(mut s: Session, request_id: u32, frame: u64) needs { Os } {
-    let _ = s
-    let _ = request_id
-    let _ = frame
+    if request_id == 0u32 || s.stills.pending.request_id != request_id {
+        return
+    }
+    let generation = s.stills.pending.generation
+    let still_generation = s.stills.pending.still_generation
+    let current = !s.stopped && s.pipeline_generation == generation
+        && s.stills.generation == still_generation
+    if frame == 0u64 {
+        s.stills.pending.request_id = 0u32
+        s.stills.pending.rects.clear()
+        if current {
+            s.stills.in_flight = false
+            if !s.stills.logged_capture_error {
+                s.stills.logged_capture_error = true
+                log_message("still capture failed")
+            }
+        }
+        return
+    }
+    let info = FrameInfo { width: 0u32, height: 0u32, format: 0u32, dirty_count: 0u32 }
+    if Os.frame_info(frame, mut info) == 0i32 || info.format != FORMAT_BGRA {
+        s.stills.pending.request_id = 0u32
+        s.stills.pending.rects.clear()
+        if current {
+            s.stills.in_flight = false
+            if !s.stills.logged_capture_error {
+                s.stills.logged_capture_error = true
+                log_message("still capture failed")
+            }
+        }
+        return
+    }
+    let target_width = s.video.stream_mode.width_px
+    let target_height = s.video.stream_mode.height_px
+    if info.width.to_i64() != target_width || info.height.to_i64() != target_height {
+        s.stills.pending.request_id = 0u32
+        s.stills.pending.rects.clear()
+        if current {
+            s.stills.in_flight = false
+            if !s.stills.logged_capture_error {
+                s.stills.logged_capture_error = true
+                log_message("still capture size ${info.width}x${info.height} != stream ${target_width}x${target_height}")
+            }
+        }
+        return
+    }
+    if !current {
+        s.stills.pending.request_id = 0u32
+        s.stills.pending.rects.clear()
+        return
+    }
+    let now = Os.now_us()
+    let start = s.stills.pending.capture_start_us
+    let capture_us = if now >= start { now - start } else { 0u64 }
+    let request_epoch: u64 = match s.stills.worker {
+        .Some(worker) => epoch_now(worker.epoch),
+        .None => {
+            s.stills.pending.request_id = 0u32
+            s.stills.pending.rects.clear()
+            s.stills.in_flight = false
+            return
+        }
+    }
+    let rects = std.mem.replace<Vec<sidetab.block_mask.BlockRect>>(
+        mut s.stills.pending.rects, Vec.new<sidetab.block_mask.BlockRect>()
+    )
+    let request = StillRequest {
+        frame
+        rects
+        pts_micros: s.stills.pending.pts_micros
+        snapshot_epoch: s.stills.pending.snapshot_epoch
+        generation
+        still_generation
+        capture_us
+        epoch: request_epoch
+    }
+    s.stills.pending.request_id = 0u32
+    Os.frame_retain(frame)
+    let sent = match s.stills.worker {
+        .Some(worker) => match std.sync.Sink.try_send(worker.requests, move request) {
+            .Ok(_) => true,
+            .Err(error) => {
+                match error {
+                    .Full { item } => {
+                        release_still_request(move item)
+                        false
+                    }
+                    .Closed { item } => {
+                        release_still_request(move item)
+                        false
+                    }
+                }
+            }
+        },
+        .None => {
+            release_still_request(move request)
+            false
+        }
+    }
+    if !sent {
+        s.stills.in_flight = false
+    }
 }
 
-pub fn handle_stills_ready(mut s: Session, generation: u64) needs { Os } {
-    let _ = s
+pub fn handle_stills_ready(
+    mut s: Session,
+    generation: u64,
+) needs { Os, std.tasks.Tasks } {
     let _ = generation
+    loop {
+        let next: Option<StillResult> = match s.stills.worker {
+            .Some(worker) => match std.sync.Channel.try_recv(worker.results) {
+                .Ok(result) => .Some(result),
+                .Err(_) => .None,
+            },
+            .None => .None,
+        }
+        let result = match next {
+            .Some(value) => value,
+            .None => break,
+        }
+        let StillResult {
+            encoded,
+            pts_micros,
+            snapshot_epoch,
+            generation: batch_generation,
+            still_generation,
+            capture_us,
+            encode_us,
+        } = result
+        handle_still_encoded(
+            mut s, move encoded, pts_micros, snapshot_epoch, batch_generation, still_generation,
+            capture_us, encode_us,
+        )
+    }
+}
+
+fn tracker_can_send(s: Session, rect: sidetab.block_mask.BlockRect, snapshot_epoch: u64) -> bool {
+    match s.stills.tracker {
+        .Some(tracker) => tracker.can_send_rect(rect, snapshot_epoch),
+        .None => false,
+    }
+}
+
+fn tracker_consume_budget(mut s: Session, bytes: u64, now: f64) -> bool {
+    let held = std.mem.replace<Option<sidetab.stills.StillTracker>>(mut s.stills.tracker, .None)
+    let tracker = match held {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let allowed = tracker.consume_budget(bytes, now)
+    s.stills.tracker = .Some(tracker)
+    allowed
+}
+
+fn tracker_mark_settled(mut s: Session, rect: sidetab.block_mask.BlockRect) {
+    let held = std.mem.replace<Option<sidetab.stills.StillTracker>>(mut s.stills.tracker, .None)
+    let tracker = match held {
+        .Some(value) => value,
+        .None => return,
+    }
+    tracker.mark_settled(rect)
+    s.stills.tracker = .Some(tracker)
 }
 
 pub fn handle_still_encoded(
     mut s: Session,
-    encoded: Vec<(sidetab.block_mask.BlockRect, Vec<u8>)>,
+    move encoded: Vec<(sidetab.block_mask.BlockRect, Vec<u8>)>,
     pts_micros: u64,
     snapshot_epoch: u64,
     generation: u64,
     still_generation: u64,
     capture_us: u64,
     encode_us: u64,
-) needs { Os } {
-    let _ = s
-    let _ = encoded
-    let _ = pts_micros
-    let _ = snapshot_epoch
-    let _ = generation
-    let _ = still_generation
-    let _ = capture_us
-    let _ = encode_us
+) needs { Os, std.tasks.Tasks } {
+    if s.stopped || s.pipeline_generation != generation
+        || s.stills.generation != still_generation {
+        return
+    }
+    s.stills.in_flight = false
+    if !s.hello.supports_png_stills || !s.settings.lossless || s.stills.tracker is .None {
+        return
+    }
+    if has_pending_latest_frame(s) {
+        drain_latest_frame(mut s)
+        if s.stopped || s.pipeline_generation != generation
+            || s.stills.generation != still_generation {
+            return
+        }
+    }
+    if s.video.hybrid_plan is .Some {
+        for item in move encoded {
+            let (rect, png) = item
+            s.stills.queue.push(StillItem {
+                rect
+                png
+                pts_micros
+                snapshot_epoch
+                capture_us
+                encode_us
+            })
+        }
+        start_still_drain_timer(mut s)
+        return
+    }
+    let max_burst_backlog: i64 = if ClientLink.is_loopback(s.client) {
+        2_000_000i64
+    } else {
+        512_000i64
+    }
+    let sent_rects: i64 = 0i64
+    let sent_bytes: i64 = 0i64
+    let sent_wire_bytes: i64 = 0i64
+    for item in move encoded {
+        let (rect, png) = item
+        if !tracker_can_send(s, rect, snapshot_epoch) {
+            continue
+        }
+        let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+        sidetab.wire.append_still_payload(
+            mut payload, pts_micros, rect.x.to_u16(), rect.y.to_u16(),
+            rect.width.to_u16(), rect.height.to_u16(), png.view_of(),
+        )
+        let payload_bytes = payload.len().to_i64()
+        let wire_bytes = payload_bytes
+            + (sidetab.wire.FRAME_HEADER_LEN + sidetab.wire.CIPHER_TAG_LEN).to_i64()
+        let backlog = ClientLink.backlog(s.client)
+        if !still_backlog_fits(backlog, wire_bytes, max_burst_backlog) {
+            break
+        }
+        if !tracker_consume_budget(mut s, wire_bytes.to_u64(), now_secs()) {
+            break
+        }
+        ClientLink.send(s.client, sidetab.wire.STILL, move payload)
+        if pts_micros > s.video.last_submitted_pts_micros {
+            s.video.last_submitted_pts_micros = pts_micros
+        }
+        tracker_mark_settled(mut s, rect)
+        s.video.bytes_sent += payload_bytes
+        sent_rects += 1i64
+        sent_bytes += payload_bytes
+        sent_wire_bytes += wire_bytes
+    }
+    if sent_rects > 0i64 && telemetry_active(s) {
+        let bl = ClientLink.backlog(s.client)
+        let ts = Os.now_us()
+        let line = "{\"t\":\"still\",\"tsUs\":${ts},\"pts\":${pts_micros},\"rects\":${sent_rects},\"bytes\":${sent_bytes},\"wireBytes\":${sent_wire_bytes},\"captureUs\":${capture_us},\"encodeUs\":${encode_us},\"blFrames\":${bl.frames},\"blBytes\":${bl.bytes}}"
+        emit_telemetry_line(s, line)
+    }
 }
 
 pub fn start_still_drain_timer(mut s: Session) needs { Os } {
-    let _ = s
+    if s.regions.active { return }
+    if s.deadlines.still_drain_us != 0i64 || s.stills.queue.is_empty() || s.stopped {
+        return
+    }
+    s.deadlines.still_drain_us = now_us_i64() + 4_000i64
 }
 
 pub fn stop_still_drain_timer(mut s: Session) {
-    let _ = s
+    s.deadlines.still_drain_us = 0i64
 }
 
 pub fn clear_still_queue(mut s: Session) {
-    let _ = s
+    s.stills.queue.clear()
+    stop_still_drain_timer(mut s)
 }
 
 pub fn drain_still_queue(mut s: Session, generation: u64) needs { Os } {
-    let _ = s
-    let _ = generation
+    if s.stopped || s.pipeline_generation != generation
+        || s.video.hybrid_plan is .None || s.stills.tracker is .None {
+        clear_still_queue(mut s)
+        return
+    }
+    let limit = still_inflight_bytes(s).to_i64()
+    let sent_rects: i64 = 0i64
+    let sent_bytes: i64 = 0i64
+    let sent_wire_bytes: i64 = 0i64
+    let sent_pts: u64 = 0u64
+    let capture_us: u64 = 0u64
+    let encode_us: u64 = 0u64
+    let head: u64 = 0u64
+    while head < s.stills.queue.len() {
+        let rect = s.stills.queue[head].rect
+        let snapshot_epoch = s.stills.queue[head].snapshot_epoch
+        if !tracker_can_send(s, rect, snapshot_epoch) {
+            head += 1u64
+            continue
+        }
+        let pts_micros = s.stills.queue[head].pts_micros
+        let item_capture_us = s.stills.queue[head].capture_us
+        let item_encode_us = s.stills.queue[head].encode_us
+        let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+        let png: [u8] = s.stills.queue[head].png.view_of()
+        sidetab.wire.append_still_payload(
+            mut payload, pts_micros, rect.x.to_u16(), rect.y.to_u16(),
+            rect.width.to_u16(), rect.height.to_u16(), png,
+        )
+        let payload_bytes = payload.len().to_i64()
+        let wire_bytes = payload_bytes
+            + (sidetab.wire.FRAME_HEADER_LEN + sidetab.wire.CIPHER_TAG_LEN).to_i64()
+        let backlog = ClientLink.backlog(s.client)
+        if !still_backlog_fits(backlog, wire_bytes, limit) {
+            break
+        }
+        if !tracker_consume_budget(mut s, wire_bytes.to_u64(), now_secs()) {
+            break
+        }
+        ClientLink.send(s.client, sidetab.wire.STILL, move payload)
+        if pts_micros > s.video.last_submitted_pts_micros {
+            s.video.last_submitted_pts_micros = pts_micros
+        }
+        tracker_mark_settled(mut s, rect)
+        head += 1u64
+        sent_rects += 1i64
+        sent_bytes += payload_bytes
+        sent_wire_bytes += wire_bytes
+        sent_pts = pts_micros
+        capture_us = item_capture_us
+        encode_us = item_encode_us
+    }
+    if head > 0u64 {
+        s.stills.queue.drop_front(head)
+    }
+    if sent_rects > 0i64 && telemetry_active(s) {
+        let bl = ClientLink.backlog(s.client)
+        let ts = Os.now_us()
+        let line = "{\"t\":\"still\",\"tsUs\":${ts},\"pts\":${sent_pts},\"rects\":${sent_rects},\"bytes\":${sent_bytes},\"wireBytes\":${sent_wire_bytes},\"captureUs\":${capture_us},\"encodeUs\":${encode_us},\"blFrames\":${bl.frames},\"blBytes\":${bl.bytes}}"
+        emit_telemetry_line(s, line)
+    }
+    if s.stills.queue.is_empty() {
+        stop_still_drain_timer(mut s)
+    }
 }
 
 pub fn order_by_focus(
     mut s: Session,
     move rects: Vec<sidetab.block_mask.BlockRect>,
 ) -> Vec<sidetab.block_mask.BlockRect> {
-    let _ = s
-    rects
+    let (focus_x, focus_y) = focus_point(mut s)
+    let ordered = move rects
+    ordered.sort_by(|lhs: sidetab.block_mask.BlockRect, rhs: sidetab.block_mask.BlockRect| -> std.Ordering {
+        let left = squared_distance(lhs, focus_x, focus_y)
+        let right = squared_distance(rhs, focus_x, focus_y)
+        if left < right {
+            .Less
+        } else if left > right {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+    ordered
 }
 
 pub fn squared_distance(rect: sidetab.block_mask.BlockRect, point_x: f64, point_y: f64) -> f64 {

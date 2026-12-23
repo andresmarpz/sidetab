@@ -1,0 +1,909 @@
+namespace bench
+
+@derive(Copy)
+pub struct DistStats {
+    pub count: i64
+    pub min: f64
+    pub p50: f64
+    pub p95: f64
+    pub p99: f64
+    pub max: f64
+    pub mean: f64
+    pub stddev: f64
+}
+
+pub fn DistStats.zero() -> DistStats {
+    DistStats {
+        count: 0i64,
+        min: 0.0,
+        p50: 0.0,
+        p95: 0.0,
+        p99: 0.0,
+        max: 0.0,
+        mean: 0.0,
+        stddev: 0.0,
+    }
+}
+
+fn dist_pct(sorted: [f64], p: f64) -> f64 {
+    let n: i64 = sorted.len().to_i64()
+    let raw: i64 = (n.to_f64() * p / 100.0).floor().to_i64()
+    let idx: i64 = std.num.min(n - 1i64, std.num.max(0i64, raw))
+    sorted[idx.to_u64()]
+}
+
+/// Sort `values` and compute Swift's `DistStats`.
+pub fn DistStats.from_values(mut values: Vec<f64>) -> DistStats {
+    let count: i64 = values.len().to_i64()
+    if count == 0i64 { return DistStats.zero() }
+    values.sort()
+    let s: [f64] = values.view_of()
+    let mean: f64 = values.fold(0.0, |acc: f64, v: f64| -> f64 { acc + v }) / count.to_f64()
+    let variance: f64 = values.fold(0.0, |acc: f64, v: f64| -> f64 {
+        let d: f64 = v - mean
+        acc + d * d
+    }) / count.to_f64()
+    DistStats {
+        count,
+        min: s[0],
+        p50: dist_pct(s, 50.0),
+        p95: dist_pct(s, 95.0),
+        p99: dist_pct(s, 99.0),
+        max: s[count.to_u64() - 1u64],
+        mean,
+        stddev: std.f64.sqrt(variance),
+    }
+}
+
+pub struct RepStats {
+    pub rep: str
+    pub frames: i64
+    pub scale: DistStats
+    pub e2e: DistStats
+    pub glass: DistStats
+    pub sc_to_cap: DistStats
+    pub cap_to_enc_start: DistStats
+    pub cut: DistStats
+    pub encode: DistStats
+    pub enc_to_send_done: DistStats
+    pub wire: DistStats
+    pub recv_span: DistStats
+    pub input_wait: DistStats
+    pub decode: DistStats
+    pub hold: DistStats
+}
+
+pub struct RegionStats {
+    pub messages: i64,
+    pub copy_messages: i64,
+    pub copies: i64,
+    pub copy_pixels: DistStats,
+    pub comp_bytes: DistStats,
+}
+
+pub struct BenchSummary {
+    pub hello: Option<TelemetryHello>
+    pub sync_samples: i64
+    pub min_rtt_ms: f64
+    pub clock_offset_ms: f64
+    pub sent_frames: i64
+    pub presented_frames: i64
+    pub presented_captures: i64
+    pub unpresented_frames: i64
+    pub captured_frames: i64
+    pub capture_fps: f64
+    pub sent_captures: i64
+    pub sent_fps: f64
+    pub delivered_fps: f64
+    pub video_mbps: f64
+    pub e2e: DistStats
+    pub e2e_ack: DistStats
+    pub over50: i64
+    pub over80: i64
+    pub over100: i64
+    pub over150: i64
+    pub present_interval: DistStats
+    pub sc_to_cap: DistStats
+    pub cap_to_enc_start: DistStats
+    pub cut: DistStats
+    pub encode: DistStats
+    pub enc_to_send_done: DistStats
+    pub wire: DistStats
+    pub recv_span: DistStats
+    pub input_wait: DistStats
+    pub decode: DistStats
+    pub present_hold: DistStats
+    pub bl_frames: DistStats
+    pub bl_bytes: DistStats
+    pub frame_bytes: DistStats
+    pub in_flight: DistStats
+    pub rtt: DistStats
+    pub skip_total: i64
+    pub skip_by_reason: Vec<(str, i64)>
+    pub host_drops: i64
+    pub tablet_drop_delta: i64
+    pub late_drops: i64
+    pub incomplete_presented: i64
+    pub tablet_inc_delta: i64
+    pub keyframes_total: i64
+    pub keyframes_by_reason: Vec<(str, i64)>
+    pub regions: RegionStats
+    pub still_batches: i64
+    pub still_rects: i64
+    pub still_bytes: i64
+    pub still_wire_bytes: i64
+    pub disp_to_cb: DistStats
+    pub release_to_scanout: DistStats
+    pub glass: DistStats
+    pub front_frames: i64
+    pub reps: Vec<RepStats>
+    pub any_scale: bool
+    pub all_classic: bool
+    pub switches: Vec<SwitchEvent>
+    pub oscillations: i64
+    pub onset_e2e: DistStats
+    pub onset_glass: DistStats
+    pub input_glass: DistStats
+    pub time_to_exact: DistStats
+    pub time_to_exact_no_still: i64
+    pub settled_within250: i64
+}
+
+priv fn rep_rank(rep: str) -> i64 {
+    if rep == "n" { 0i64 }
+    else if rep == "s0" { 1i64 }
+    else if rep == "s1" { 2i64 }
+    else if rep == "s2" { 3i64 }
+    else if rep == "s3" { 4i64 }
+    else { 5i64 }
+}
+
+priv fn rep_rank_ordering(a: str, b: str) -> std.Ordering {
+    let ra: i64 = rep_rank(a)
+    let rb: i64 = rep_rank(b)
+    if ra < rb { std.Ordering.Less }
+    else if ra > rb { std.Ordering.Greater }
+    else { std.Ordering.Equal }
+}
+
+priv fn add_count(mut items: Vec<(str, i64)>, key: str, delta: i64) {
+    for i in 0..items.len() {
+        if items[i].0 == key {
+            items[i].1 += delta
+            return
+        }
+    }
+    items.push((key.clone(), delta))
+}
+
+priv fn count_of(items: Vec<(str, i64)>, key: str) -> Option<i64> {
+    for i in 0..items.len() {
+        if items[i].0 == key { return .Some(items[i].1) }
+    }
+    .None
+}
+
+struct RepAccum {
+    rep: str,
+    frames: i64,
+    scale: Vec<f64>,
+    e2e: Vec<f64>,
+    glass: Vec<f64>,
+    sc_to_cap: Vec<f64>,
+    cap_to_enc_start: Vec<f64>,
+    cut: Vec<f64>,
+    encode: Vec<f64>,
+    enc_to_send_done: Vec<f64>,
+    wire: Vec<f64>,
+    recv_span: Vec<f64>,
+    input_wait: Vec<f64>,
+    decode: Vec<f64>,
+    hold: Vec<f64>,
+}
+
+fn new_rep_accum(rep: str) -> RepAccum {
+    RepAccum {
+        rep: rep.clone(),
+        frames: 0i64,
+        scale: Vec.new(),
+        e2e: Vec.new(),
+        glass: Vec.new(),
+        sc_to_cap: Vec.new(),
+        cap_to_enc_start: Vec.new(),
+        cut: Vec.new(),
+        encode: Vec.new(),
+        enc_to_send_done: Vec.new(),
+        wire: Vec.new(),
+        recv_span: Vec.new(),
+        input_wait: Vec.new(),
+        decode: Vec.new(),
+        hold: Vec.new(),
+    }
+}
+
+fn rep_accum_index(mut accs: Vec<RepAccum>, rep: str) -> u64 {
+    for i in 0..accs.len() {
+        if accs[i].rep == rep { return i }
+    }
+    accs.push(new_rep_accum(rep))
+    accs.len() - 1u64
+}
+
+@derive(Copy)
+struct Matched {
+    s_idx: u64,
+    p_idx: u64,
+    tab_present: u64,
+    cap_us: u64,
+}
+
+priv fn scanout_us(
+    pts: u64,
+    release_us: u64,
+    exact: Map<i64, i64>,
+    sorted: [Row],
+) -> Option<f64> {
+    if pts <= std.i64.MAX.to_u64() {
+        let key: i64 = pts.to_i64() * 1000i64
+        match exact.lookup(key) {
+            .Some(m) => return .Some(m.to_f64() / 1000.0),
+            .None => (),
+        }
+    }
+    if sorted.len() == 0u64 { return .None }
+    let lo: i64 = release_us.to_i64() * 1000i64 - 8_000_000i64
+    let hi: i64 = release_us.to_i64() * 1000i64 + 200_000i64
+    let l: u64 = loop (l: u64 = 0u64, h: u64 = sorted.len()) {
+        if l >= h { break l }
+        let mid: u64 = (l + h) / 2u64
+        if sorted[mid].desired_ns < lo { continue(mid + 1u64, h) }
+        else { continue(l, mid) }
+    }
+    let best: Option<i64> = .None
+    let i: u64 = l
+    while i < sorted.len() && sorted[i].desired_ns <= hi {
+        let a: i64 = sorted[i].actual_ns
+        best = match best {
+            .None => .Some(a),
+            .Some(b) => .Some(std.num.max(b, a)),
+        }
+        i += 1u64
+    }
+    match best {
+        .Some(v) => .Some(v.to_f64() / 1000.0),
+        .None => .None,
+    }
+}
+
+pub fn summarize(
+    d: TelemetryData,
+    window_start_us: u64,
+    window_end_us: u64,
+    motion_seconds: f64,
+    sf_rows: [Row],
+    onset_onsets_us: [u64],
+    onset_stops_us: [u64],
+    input_events_us: [u64],
+) -> BenchSummary {
+    // SurfaceFlinger rows: exact desired time, and sorted by desired time.
+    let sf_by_desired: Map<i64, i64> = Map.new()
+    for r in sf_rows {
+        let cur: Option<i64> = sf_by_desired.lookup(r.desired_ns)
+        let m: i64 = match cur {
+            .Some(v) => std.num.max(v, r.actual_ns),
+            .None => r.actual_ns,
+        }
+        sf_by_desired.insert(r.desired_ns, m)
+    }
+    let sf_sorted: Vec<Row> = []
+    for r in sf_rows {
+        sf_sorted.push(r)
+    }
+    sf_sorted.sort_by(|a: Row, b: Row| -> std.Ordering { std.Ord.cmp(a.desired_ns, b.desired_ns) })
+
+    // Clock sync: lowest RTT samples, at least one, up to six.
+    let valid_syncs: Vec<SyncSample> = []
+    for s in d.syncs {
+        if s.rtt_us > 0u64 && s.rtt_us < 500_000u64 {
+            valid_syncs.push(s)
+        }
+    }
+    let sorted_by_rtt: Vec<SyncSample> = []
+    for s in valid_syncs {
+        sorted_by_rtt.push(s)
+    }
+    sorted_by_rtt.sort_by(|a: SyncSample, b: SyncSample| -> std.Ordering { std.Ord.cmp(a.rtt_us, b.rtt_us) })
+    let min_rtt_us: u64 = if sorted_by_rtt.len() > 0u64 { sorted_by_rtt[0].rtt_us } else { 0u64 }
+    let prefix_n: u64 = std.num.max(1u64, std.num.min(6u64, sorted_by_rtt.len()))
+    let best_syncs: Vec<SyncSample> = []
+    for i in 0..std.num.min(prefix_n, sorted_by_rtt.len()) {
+        best_syncs.push(sorted_by_rtt[i])
+    }
+    let clock_offset_us: f64 = if best_syncs.len() == 0u64 {
+        0.0
+    } else {
+        let offsets: Vec<f64> = []
+        for s in best_syncs {
+            offsets.push(s.offset_us())
+        }
+        offsets.sort()
+        offsets[offsets.len() / 2u64]
+    }
+
+    // Window sent frames.
+    let window_sents: Vec<u64> = []
+    let sent_by_pts: Map<u64, u64> = Map.new()
+    for i in 0..d.sents.len() {
+        let s = d.sents[i]
+        if s.cap_us >= window_start_us && s.cap_us <= window_end_us {
+            window_sents.push(i)
+            sent_by_pts.insert(s.pts, i)
+        }
+    }
+
+    // Representation buckets for all window-sent frames.
+    let rep_accums: Vec<RepAccum> = []
+    for wi in 0..window_sents.len() {
+        let s = d.sents[window_sents[wi]]
+        let ri: u64 = rep_accum_index(mut rep_accums, s.rep)
+        rep_accums[ri].frames += 1i64
+        if s.scale_us > 0u64 {
+            rep_accums[ri].scale.push(s.scale_us.to_f64())
+        }
+    }
+
+    // Join presents with sent frames.
+    let matched: Vec<Matched> = []
+    let late_drops: i64 = 0i64
+    let inc_count: i64 = 0i64
+    let min_tab_drop: Option<u64> = .None
+    let max_tab_drop: Option<u64> = .None
+    let min_tab_inc: Option<u64> = .None
+    let max_tab_inc: Option<u64> = .None
+    for pi in 0..d.presents.len() {
+        let p = d.presents[pi]
+        if p.late {
+            if sent_by_pts.contains(p.pts) { late_drops += 1i64 }
+            continue
+        }
+        match sent_by_pts.lookup(p.pts) {
+            .None => continue,
+            .Some(si) => {
+                let s = d.sents[si]
+                matched.push(Matched { s_idx: si, p_idx: pi, tab_present: p.tab_present_us, cap_us: s.cap_us })
+                if p.inc { inc_count += 1i64 }
+                min_tab_drop = match min_tab_drop {
+                    .None => .Some(p.tab_drop),
+                    .Some(v) => .Some(v),
+                }
+                max_tab_drop = match max_tab_drop {
+                    .None => .Some(p.tab_drop),
+                    .Some(v) => .Some(std.num.max(v, p.tab_drop)),
+                }
+                min_tab_inc = match min_tab_inc {
+                    .None => .Some(p.tab_inc),
+                    .Some(v) => .Some(v),
+                }
+                max_tab_inc = match max_tab_inc {
+                    .None => .Some(p.tab_inc),
+                    .Some(v) => .Some(std.num.max(v, p.tab_inc)),
+                }
+            },
+        }
+    }
+    let present_frames: i64 = matched.len().to_i64()
+    let sorted_matched: Vec<Matched> = matched.clone()
+    sorted_matched.sort_by(|a: Matched, b: Matched| -> std.Ordering { std.Ord.cmp(a.tab_present, b.tab_present) })
+    let matched_by_cap: Vec<Matched> = matched.clone()
+    matched_by_cap.sort_by(|a: Matched, b: Matched| -> std.Ordering { std.Ord.cmp(a.cap_us, b.cap_us) })
+
+    let e2e_ms: Vec<f64> = []
+    let e2e_ack_ms: Vec<f64> = []
+    let sc_to_cap_ms: Vec<f64> = []
+    let cap_to_enc_start_ms: Vec<f64> = []
+    let cut_ms: Vec<f64> = []
+    let encode_ms: Vec<f64> = []
+    let enc_to_send_done_ms: Vec<f64> = []
+    let wire_ms: Vec<f64> = []
+    let recv_span_ms: Vec<f64> = []
+    let input_wait_ms: Vec<f64> = []
+    let decode_ms: Vec<f64> = []
+    let present_hold_ms: Vec<f64> = []
+    let present_intervals_ms: Vec<f64> = []
+    let bl_frames_arr: Vec<f64> = []
+    let bl_bytes_arr: Vec<f64> = []
+    let frame_bytes_arr: Vec<f64> = []
+    let in_flight_arr: Vec<f64> = []
+    let disp_to_cb_ms: Vec<f64> = []
+    let release_to_scanout_ms: Vec<f64> = []
+    let glass_ms: Vec<f64> = []
+
+    let prev_present: Option<u64> = .None
+    let over100: i64 = 0i64
+    let over150: i64 = 0i64
+    let over50: i64 = 0i64
+    let over80: i64 = 0i64
+    let front_frames: i64 = 0i64
+    let display_hz: i64 = match d.hello {
+        .Some(h) => h.display_hz,
+        .None => 60i64,
+    }
+    let half_refresh_ms: f64 = 500.0 / std.num.max(1i64, display_hz).to_f64()
+
+    for mi in 0..sorted_matched.len() {
+        let m = sorted_matched[mi]
+        let s = d.sents[m.s_idx]
+        let p = d.presents[m.p_idx]
+        let mapped_present_us: f64 = p.tab_present_us.to_f64() - clock_offset_us
+        let e2e: f64 = (mapped_present_us - s.cap_us.to_f64()) / 1000.0
+        let ack_diff: f64 = (p.ack_recv_us.to_i64() - s.cap_us.to_i64()).to_f64()
+        let ack_e2e: f64 = (ack_diff - min_rtt_us.to_f64() * 0.5) / 1000.0
+        e2e_ms.push(e2e)
+        let ri: u64 = rep_accum_index(mut rep_accums, s.rep)
+        rep_accums[ri].e2e.push(e2e)
+        e2e_ack_ms.push(ack_e2e)
+        if e2e > 50.0 { over50 += 1i64 }
+        if e2e > 80.0 { over80 += 1i64 }
+        if e2e > 100.0 { over100 += 1i64 }
+        if e2e > 150.0 { over150 += 1i64 }
+
+        let cap_opt: Option<CapEvent> = d.caps.lookup(s.sc_pts_us)
+        match cap_opt {
+            .Some(cap) => {
+                if cap.disp_us > 0u64 && cap.cb_us >= cap.disp_us && cap.cb_us - cap.disp_us < 500_000u64 {
+                    disp_to_cb_ms.push((cap.cb_us - cap.disp_us).to_f64() / 1000.0)
+                }
+            },
+            .None => (),
+        }
+        let cap_disp: u64 = match cap_opt {
+            .Some(cap) => cap.disp_us,
+            .None => 0u64,
+        }
+        let start_us: f64 = if cap_disp > 0u64 { cap_disp.to_f64() } else { s.cap_us.to_f64() }
+        if p.front() {
+            front_frames += 1i64
+            let glass: f64 = (mapped_present_us - start_us) / 1000.0 + half_refresh_ms
+            glass_ms.push(glass)
+            rep_accums[ri].glass.push(glass)
+        } else {
+            match scanout_us(p.pts, p.tab_present_us, sf_by_desired, sf_sorted.view_of()) {
+                .Some(scan) => {
+                    if scan >= p.tab_present_us.to_f64() {
+                        release_to_scanout_ms.push((scan - p.tab_present_us.to_f64()) / 1000.0)
+                        let glass: f64 = (scan - clock_offset_us - start_us) / 1000.0
+                        glass_ms.push(glass)
+                        rep_accums[ri].glass.push(glass)
+                    }
+                },
+                .None => (),
+            }
+        }
+        if s.cap_us >= s.sc_pts_us && s.cap_us - s.sc_pts_us < 500_000u64 {
+            let v: f64 = (s.cap_us - s.sc_pts_us).to_f64() / 1000.0
+            sc_to_cap_ms.push(v)
+            rep_accums[ri].sc_to_cap.push(v)
+        }
+        if s.enc_start_us >= s.cap_us {
+            let v: f64 = (s.enc_start_us - s.cap_us).to_f64() / 1000.0
+            cap_to_enc_start_ms.push(v)
+            rep_accums[ri].cap_to_enc_start.push(v)
+        }
+        if s.cut_done_us >= s.enc_start_us {
+            let v: f64 = (s.cut_done_us - s.enc_start_us).to_f64() / 1000.0
+            cut_ms.push(v)
+            rep_accums[ri].cut.push(v)
+        }
+        if s.enc_done_us >= s.cut_done_us {
+            let v: f64 = (s.enc_done_us - s.cut_done_us).to_f64() / 1000.0
+            encode_ms.push(v)
+            rep_accums[ri].encode.push(v)
+        }
+        if s.send_done_us >= s.enc_done_us {
+            let v: f64 = (s.send_done_us - s.enc_done_us).to_f64() / 1000.0
+            enc_to_send_done_ms.push(v)
+            rep_accums[ri].enc_to_send_done.push(v)
+        }
+        if p.tab_recv_first_us > 0u64 {
+            let mapped_recv: f64 = p.tab_recv_first_us.to_f64() - clock_offset_us
+            let v: f64 = (mapped_recv - s.send_start_us.to_f64()) / 1000.0
+            wire_ms.push(v)
+            rep_accums[ri].wire.push(v)
+        }
+        recv_span_ms.push(p.recv_span_us.to_f64() / 1000.0)
+        input_wait_ms.push(p.input_wait_us.to_f64() / 1000.0)
+        decode_ms.push(p.decode_us.to_f64() / 1000.0)
+        present_hold_ms.push(p.present_hold_us.to_f64() / 1000.0)
+        rep_accums[ri].recv_span.push(p.recv_span_us.to_f64() / 1000.0)
+        rep_accums[ri].input_wait.push(p.input_wait_us.to_f64() / 1000.0)
+        rep_accums[ri].decode.push(p.decode_us.to_f64() / 1000.0)
+        rep_accums[ri].hold.push(p.present_hold_us.to_f64() / 1000.0)
+        bl_frames_arr.push(s.bl_frames.to_f64())
+        bl_bytes_arr.push(s.bl_bytes.to_f64())
+        frame_bytes_arr.push(s.bytes.to_f64())
+        in_flight_arr.push(p.in_flight.to_f64())
+
+        match prev_present {
+            .Some(prev) => {
+                if p.tab_present_us > prev {
+                    present_intervals_ms.push((p.tab_present_us - prev).to_f64() / 1000.0)
+                }
+            },
+            .None => (),
+        }
+        prev_present = .Some(p.tab_present_us)
+    }
+
+    // Window stills.
+    let still_timestamps: Vec<u64> = []
+    let still_bytes: i64 = 0i64
+    let still_wire_bytes: i64 = 0i64
+    let still_rects: i64 = 0i64
+    let still_batches: i64 = 0i64
+    for i in 0..d.stills.len() {
+        let st = d.stills[i]
+        if st.ts_us >= window_start_us && st.ts_us <= window_end_us {
+            still_batches += 1i64
+            still_bytes += st.bytes
+            still_wire_bytes += st.wire_bytes
+            still_rects += st.rects
+            still_timestamps.push(st.ts_us)
+        }
+    }
+    still_timestamps.sort()
+
+    // Window skips, keyframes, drops, pings.
+    let skip_by_reason: Vec<(str, i64)> = []
+    let skip_total: i64 = 0i64
+    for i in 0..d.skips.len() {
+        let sk = d.skips[i]
+        if sk.ts_us >= window_start_us && sk.ts_us <= window_end_us {
+            skip_total += sk.count
+            add_count(mut skip_by_reason, sk.reason, sk.count)
+        }
+    }
+    let keyframes_by_reason: Vec<(str, i64)> = []
+    let keyframes_total: i64 = 0i64
+    for i in 0..d.keyframes.len() {
+        let kf = d.keyframes[i]
+        if kf.ts_us >= window_start_us && kf.ts_us <= window_end_us {
+            keyframes_total += 1i64
+            add_count(mut keyframes_by_reason, kf.reason, 1i64)
+        }
+    }
+    let host_drops: i64 = 0i64
+    for i in 0..d.drops.len() {
+        let dr = d.drops[i]
+        if dr.ts_us >= window_start_us && dr.ts_us <= window_end_us {
+            host_drops += 1i64
+        }
+    }
+    let all_rtts: Vec<f64> = []
+    for i in 0..d.pings.len() {
+        let pg = d.pings[i]
+        if pg.ts_us >= window_start_us && pg.ts_us <= window_end_us && pg.rtt_ms > 0.0 {
+            all_rtts.push(pg.rtt_ms)
+        }
+    }
+    for s in valid_syncs {
+        all_rtts.push(s.rtt_us.to_f64() / 1000.0)
+    }
+
+    let tab_drop_delta: i64 = if (max_tab_drop ?? 0u64) >= (min_tab_drop ?? 0u64) {
+        ((max_tab_drop ?? 0u64) - (min_tab_drop ?? 0u64)).to_i64()
+    } else {
+        0i64
+    }
+    let tab_inc_delta: i64 = if (max_tab_inc ?? 0u64) >= (min_tab_inc ?? 0u64) {
+        ((max_tab_inc ?? 0u64) - (min_tab_inc ?? 0u64)).to_i64()
+    } else {
+        0i64
+    }
+
+    // Unpresented frames and capture/sent/presented rates.
+    let presented_pts: Map<u64, u64> = Map.new()
+    for m in matched {
+        presented_pts.insert(d.sents[m.s_idx].pts, 1u64)
+    }
+    let tail_cutoff: u64 = if window_end_us > 250_000u64 { window_end_us - 250_000u64 } else { window_end_us }
+    let unpresented: i64 = 0i64
+    let unique_sent_set: Map<u64, u64> = Map.new()
+    let video_wire_sum: i64 = 0i64
+    for wi in 0..window_sents.len() {
+        let s = d.sents[window_sents[wi]]
+        if s.cap_us <= tail_cutoff && !presented_pts.contains(s.pts) {
+            unpresented += 1i64
+        }
+        unique_sent_set.insert(s.cap_us, 1u64)
+        video_wire_sum += s.wire_bytes
+    }
+    let unique_presented_set: Map<u64, u64> = Map.new()
+    for m in matched_by_cap {
+        unique_presented_set.insert(d.sents[m.s_idx].cap_us, 1u64)
+    }
+    let unique_presented: i64 = unique_presented_set.len().to_i64()
+    let unique_sent: i64 = unique_sent_set.len().to_i64()
+    let delivered_fps: f64 = if motion_seconds > 0.0 { unique_presented.to_f64() / motion_seconds } else { 0.0 }
+    let sent_fps: f64 = if motion_seconds > 0.0 { unique_sent.to_f64() / motion_seconds } else { 0.0 }
+    let captured_frames_i: i64 = 0i64
+    for key in d.caps.keys_view() {
+        match d.caps.get_view(key) {
+            .Some(cap) => {
+                if cap.cb_us >= window_start_us && cap.cb_us <= window_end_us {
+                    captured_frames_i += 1i64
+                }
+            },
+            .None => (),
+        }
+    }
+    let capture_fps: f64 = if motion_seconds > 0.0 { captured_frames_i.to_f64() / motion_seconds } else { 0.0 }
+    let video_mbps: f64 = if motion_seconds > 0.0 {
+        video_wire_sum.to_f64() * 8.0 / motion_seconds / 1_000_000.0
+    } else {
+        0.0
+    }
+
+    // Representation switches and oscillations.
+    let switches: Vec<SwitchEvent> = []
+    for i in 0..d.switches.len() {
+        let sw = d.switches[i]
+        if sw.ts_us >= window_start_us && sw.ts_us <= window_end_us {
+            switches.push(SwitchEvent {
+                ts_us: sw.ts_us,
+                from: sw.from.clone(),
+                to: sw.to.clone(),
+                reason: sw.reason.clone(),
+            })
+        }
+    }
+    switches.sort_by(|a: SwitchEvent, b: SwitchEvent| -> std.Ordering { std.Ord.cmp(a.ts_us, b.ts_us) })
+    let oscillations: i64 = 0i64
+    if switches.len() >= 2u64 {
+        for i in 1..switches.len() {
+            let a = switches[i - 1u64]
+            let b = switches[i]
+            let dir_a: i64 = rep_rank(a.to) - rep_rank(a.from)
+            let dir_b: i64 = rep_rank(b.to) - rep_rank(b.from)
+            if dir_a != 0i64 && dir_b != 0i64 && ((dir_a > 0i64) != (dir_b > 0i64)) && b.ts_us - a.ts_us <= 3_000_000u64 {
+                oscillations += 1i64
+            }
+        }
+    }
+
+    // Onset frames.
+    let onsets: Vec<u64> = []
+    for v in onset_onsets_us {
+        onsets.push(v)
+    }
+    onsets.sort()
+    let onset_e2e_ms: Vec<f64> = []
+    let onset_glass_ms: Vec<f64> = []
+    for oi in 0..onsets.len() {
+        let onset: u64 = onsets[oi]
+        if onset < window_start_us || onset > window_end_us { continue }
+        let hit_i: Option<u64> = .None
+        for mi in 0..matched_by_cap.len() {
+            let m = matched_by_cap[mi]
+            if m.cap_us >= onset && m.cap_us - onset <= 250_000u64 {
+                hit_i = .Some(mi)
+                break
+            }
+        }
+        match hit_i {
+            .None => continue,
+            .Some(mi) => {
+                let m = matched_by_cap[mi]
+                let s = d.sents[m.s_idx]
+                let p = d.presents[m.p_idx]
+                let mapped_present_us: f64 = p.tab_present_us.to_f64() - clock_offset_us
+                onset_e2e_ms.push((mapped_present_us - s.cap_us.to_f64()) / 1000.0)
+                match scanout_us(p.pts, p.tab_present_us, sf_by_desired, sf_sorted.view_of()) {
+                    .Some(scan) => {
+                        if scan >= p.tab_present_us.to_f64() {
+                            let cap_opt: Option<CapEvent> = d.caps.lookup(s.sc_pts_us)
+                            let cap_disp: u64 = match cap_opt {
+                                .Some(cap) => cap.disp_us,
+                                .None => 0u64,
+                            }
+                            let start_us: f64 = if cap_disp > 0u64 { cap_disp.to_f64() } else { s.cap_us.to_f64() }
+                            onset_glass_ms.push((scan - clock_offset_us - start_us) / 1000.0)
+                        }
+                    },
+                    .None => (),
+                }
+            },
+        }
+    }
+
+    // Input -> glass.
+    let input_glass_ms: Vec<f64> = []
+    let by_disp: Vec<(u64, f64)> = []
+    for mi in 0..matched_by_cap.len() {
+        let m = matched_by_cap[mi]
+        let s = d.sents[m.s_idx]
+        let p = d.presents[m.p_idx]
+        match d.caps.lookup(s.sc_pts_us) {
+            .Some(cap) => {
+                if cap.disp_us > 0u64 {
+                    match scanout_us(p.pts, p.tab_present_us, sf_by_desired, sf_sorted.view_of()) {
+                        .Some(scan) => {
+                            if scan >= p.tab_present_us.to_f64() {
+                                by_disp.push((cap.disp_us, scan - clock_offset_us))
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    by_disp.sort_by(|a: (u64, f64), b: (u64, f64)| -> std.Ordering { std.Ord.cmp(a.0, b.0) })
+    for ei in 0..input_events_us.len() {
+        let event: u64 = input_events_us[ei]
+        if event < window_start_us || event > window_end_us { continue }
+        for bi in 0..by_disp.len() {
+            let hit = by_disp[bi]
+            if hit.0 >= event && hit.0 - event <= 250_000u64 {
+                input_glass_ms.push((hit.1 - event.to_f64()) / 1000.0)
+                break
+            }
+        }
+    }
+
+    // Time to exact: stop -> last still before the next onset.
+    let time_to_exact_ms: Vec<f64> = []
+    let time_to_exact_no_still: i64 = 0i64
+    let stops: Vec<u64> = []
+    for v in onset_stops_us {
+        stops.push(v)
+    }
+    stops.sort()
+    for si in 0..stops.len() {
+        let stop: u64 = stops[si]
+        if stop < window_start_us || stop > window_end_us { continue }
+        let next_onset: u64 = std.u64.MAX
+        for oi in 0..onsets.len() {
+            if onsets[oi] > stop {
+                next_onset = onsets[oi]
+                break
+            }
+        }
+        let last_still: Option<u64> = .None
+        let k: u64 = still_timestamps.len()
+        while k > 0u64 {
+            let ts: u64 = still_timestamps[k - 1u64]
+            if ts <= next_onset && ts > stop {
+                last_still = .Some(ts)
+                break
+            }
+            k -= 1u64
+        }
+        match last_still {
+            .Some(ts) => time_to_exact_ms.push((ts - stop).to_f64() / 1000.0),
+            .None => time_to_exact_no_still += 1i64,
+        }
+    }
+    let settled_within250: i64 = time_to_exact_ms.filter { v => v <= 250.0 }.len().to_i64()
+
+    // REGION events.
+    let region_messages: i64 = 0i64
+    let region_copy_messages: i64 = 0i64
+    let region_copies: i64 = 0i64
+    let region_copy_pixels: Vec<f64> = []
+    let region_comp_bytes: Vec<f64> = []
+    for i in 0..d.regions.len() {
+        let reg = d.regions[i]
+        if reg.pts >= window_start_us && reg.pts <= window_end_us {
+            region_messages += 1i64
+            if reg.detected && reg.copies > 0i64 {
+                region_copy_messages += 1i64
+            }
+            region_copies += reg.copies
+            if reg.detected {
+                region_copy_pixels.push(reg.copy_pixels.to_f64())
+            }
+            region_comp_bytes.push(reg.comp_bytes.to_f64())
+        }
+    }
+
+    // Build per-rep stats.
+    rep_accums.sort_by(|a: RepAccum, b: RepAccum| -> std.Ordering { rep_rank_ordering(a.rep, b.rep) })
+    let reps: Vec<RepStats> = []
+    let any_scale: bool = false
+    let all_classic: bool = rep_accums.len() == 1u64 && rep_accums[0].rep == "n"
+    for ra in move rep_accums {
+        if ra.scale.len() > 0u64 { any_scale = true }
+        reps.push(RepStats {
+            rep: ra.rep,
+            frames: ra.frames,
+            scale: DistStats.from_values(mut ra.scale),
+            e2e: DistStats.from_values(mut ra.e2e),
+            glass: DistStats.from_values(mut ra.glass),
+            sc_to_cap: DistStats.from_values(mut ra.sc_to_cap),
+            cap_to_enc_start: DistStats.from_values(mut ra.cap_to_enc_start),
+            cut: DistStats.from_values(mut ra.cut),
+            encode: DistStats.from_values(mut ra.encode),
+            enc_to_send_done: DistStats.from_values(mut ra.enc_to_send_done),
+            wire: DistStats.from_values(mut ra.wire),
+            recv_span: DistStats.from_values(mut ra.recv_span),
+            input_wait: DistStats.from_values(mut ra.input_wait),
+            decode: DistStats.from_values(mut ra.decode),
+            hold: DistStats.from_values(mut ra.hold),
+        })
+    }
+
+    BenchSummary {
+        hello: d.hello.clone(),
+        sync_samples: valid_syncs.len().to_i64(),
+        min_rtt_ms: min_rtt_us.to_f64() / 1000.0,
+        clock_offset_ms: clock_offset_us / 1000.0,
+        sent_frames: window_sents.len().to_i64(),
+        presented_frames: present_frames,
+        presented_captures: unique_presented,
+        unpresented_frames: unpresented,
+        captured_frames: captured_frames_i,
+        capture_fps,
+        sent_captures: unique_sent,
+        sent_fps,
+        delivered_fps,
+        video_mbps,
+        e2e: DistStats.from_values(mut e2e_ms),
+        e2e_ack: DistStats.from_values(mut e2e_ack_ms),
+        over50,
+        over80,
+        over100,
+        over150,
+        present_interval: DistStats.from_values(mut present_intervals_ms),
+        sc_to_cap: DistStats.from_values(mut sc_to_cap_ms),
+        cap_to_enc_start: DistStats.from_values(mut cap_to_enc_start_ms),
+        cut: DistStats.from_values(mut cut_ms),
+        encode: DistStats.from_values(mut encode_ms),
+        enc_to_send_done: DistStats.from_values(mut enc_to_send_done_ms),
+        wire: DistStats.from_values(mut wire_ms),
+        recv_span: DistStats.from_values(mut recv_span_ms),
+        input_wait: DistStats.from_values(mut input_wait_ms),
+        decode: DistStats.from_values(mut decode_ms),
+        present_hold: DistStats.from_values(mut present_hold_ms),
+        bl_frames: DistStats.from_values(mut bl_frames_arr),
+        bl_bytes: DistStats.from_values(mut bl_bytes_arr),
+        frame_bytes: DistStats.from_values(mut frame_bytes_arr),
+        in_flight: DistStats.from_values(mut in_flight_arr),
+        rtt: DistStats.from_values(mut all_rtts),
+        skip_total,
+        skip_by_reason: move skip_by_reason,
+        host_drops,
+        tablet_drop_delta: tab_drop_delta,
+        late_drops,
+        incomplete_presented: inc_count,
+        tablet_inc_delta: tab_inc_delta,
+        keyframes_total,
+        keyframes_by_reason: move keyframes_by_reason,
+        regions: RegionStats {
+            messages: region_messages,
+            copy_messages: region_copy_messages,
+            copies: region_copies,
+            copy_pixels: DistStats.from_values(mut region_copy_pixels),
+            comp_bytes: DistStats.from_values(mut region_comp_bytes),
+        },
+        still_batches,
+        still_rects,
+        still_bytes,
+        still_wire_bytes,
+        disp_to_cb: DistStats.from_values(mut disp_to_cb_ms),
+        release_to_scanout: DistStats.from_values(mut release_to_scanout_ms),
+        glass: DistStats.from_values(mut glass_ms),
+        front_frames,
+        reps: move reps,
+        any_scale,
+        all_classic,
+        switches: move switches,
+        oscillations,
+        onset_e2e: DistStats.from_values(mut onset_e2e_ms),
+        onset_glass: DistStats.from_values(mut onset_glass_ms),
+        input_glass: DistStats.from_values(mut input_glass_ms),
+        time_to_exact: DistStats.from_values(mut time_to_exact_ms),
+        time_to_exact_no_still,
+        settled_within250,
+    }
+}

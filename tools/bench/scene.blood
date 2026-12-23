@@ -1,0 +1,153 @@
+namespace bench
+
+/// A frame's draw list plus its shared UTF-8 text blob. Coordinates are AppKit points with a
+/// bottom-left origin, matching the Swift views.
+pub struct Scene {
+    pub prims: Vec<BenchPrim>
+    pub text: Vec<u8>
+}
+
+pub fn Scene.new() -> Scene {
+    Scene { prims: Vec.with_capacity<BenchPrim>(256u64), text: Vec.new() }
+}
+
+pub fn Scene.fill_rect(mut s: Scene, x: f64, y: f64, w: f64, h: f64, color: BenchColor) {
+    let p: BenchPrim = BenchPrim.blank()
+    p.kind = PRIM_FILL_RECT
+    p.rect = BenchRect.new(x, y, w, h)
+    p.colors[0] = color
+    s.prims.push(p)
+}
+
+pub fn Scene.stroke_rect(mut s: Scene, x: f64, y: f64, w: f64, h: f64, color: BenchColor, line_width: f64) {
+    let p: BenchPrim = BenchPrim.blank()
+    p.kind = PRIM_STROKE_RECT
+    p.rect = BenchRect.new(x, y, w, h)
+    p.colors[0] = color
+    p.line_width = line_width
+    s.prims.push(p)
+}
+
+pub fn Scene.oval_fill(mut s: Scene, x: f64, y: f64, w: f64, h: f64, color: BenchColor) {
+    let p: BenchPrim = BenchPrim.blank()
+    p.kind = PRIM_OVAL_FILL
+    p.rect = BenchRect.new(x, y, w, h)
+    p.colors[0] = color
+    s.prims.push(p)
+}
+
+pub fn Scene.rounded_rect(
+    mut s: Scene,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    radius: f64,
+    fill: Option<BenchColor>,
+    stroke: Option<BenchColor>,
+    line_width: f64,
+) {
+    let p: BenchPrim = BenchPrim.blank()
+    p.kind = PRIM_ROUNDED_RECT
+    p.rect = BenchRect.new(x, y, w, h)
+    p.radius = radius
+    p.line_width = line_width
+    let flags: u32 = 0u32
+    if fill is .Some(c) {
+        p.colors[0] = c
+        flags |= 1u32
+    }
+    if stroke is .Some(c) {
+        p.colors[1] = c
+        flags |= 2u32
+    }
+    p.flags = flags
+    s.prims.push(p)
+}
+
+pub fn Scene.gradient_rect(
+    mut s: Scene,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    colors: [BenchColor; 4],
+    angle: f64,
+) {
+    let p: BenchPrim = BenchPrim.blank()
+    p.kind = PRIM_GRADIENT_RECT
+    p.rect = BenchRect.new(x, y, w, h)
+    p.colors = colors
+    p.p0 = angle
+    s.prims.push(p)
+}
+
+pub fn Scene.line(mut s: Scene, x1: f64, y1: f64, x2: f64, y2: f64, color: BenchColor, line_width: f64) {
+    let p: BenchPrim = BenchPrim.blank()
+    p.kind = PRIM_LINE
+    p.rect = BenchRect.new(x1, y1, x2, y2)
+    p.colors[0] = color
+    p.line_width = line_width
+    s.prims.push(p)
+}
+
+pub fn Scene.arc_stroke(
+    mut s: Scene,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    start_deg: f64,
+    end_deg: f64,
+    color: BenchColor,
+    line_width: f64,
+    round_cap: bool,
+) {
+    let p: BenchPrim = BenchPrim.blank()
+    p.kind = PRIM_ARC_STROKE
+    p.rect = BenchRect.new(cx, cy, radius, 0.0)
+    p.colors[0] = color
+    p.line_width = line_width
+    p.p0 = start_deg
+    p.p1 = end_deg
+    p.flags = if round_cap { 1u32 } else { 0u32 }
+    s.prims.push(p)
+}
+
+pub fn Scene.image(mut s: Scene, x: f64, y: f64, w: f64, h: f64, handle: u64) {
+    let p: BenchPrim = BenchPrim.blank()
+    p.kind = PRIM_IMAGE
+    p.rect = BenchRect.new(x, y, w, h)
+    p.image_handle = handle
+    s.prims.push(p)
+}
+
+pub fn Scene.text(
+    mut s: Scene,
+    text: str,
+    x: f64,
+    y: f64,
+    font_kind: u32,
+    font_weight: u32,
+    font_size: f64,
+    color: BenchColor,
+) {
+    let bytes: [u8] = text
+    let off: u32 = s.text.len().to_u32()
+    let len: u32 = bytes.len().to_u32()
+    s.text.push_bytes(bytes)
+    let p: BenchPrim = BenchPrim.blank()
+    p.kind = PRIM_TEXT
+    p.rect = BenchRect.new(x, y, 0.0, 0.0)
+    p.colors[0] = color
+    p.text_offset = off
+    p.text_len = len
+    p.font_kind = font_kind
+    p.font_weight = font_weight
+    p.font_size = font_size
+    s.prims.push(p)
+}
+
+pub fn measure_text(text: str, font_kind: u32, font_weight: u32, font_size: f64) -> f64 needs { BenchMac } {
+    let b: [u8] = text
+    BenchMac.bench_measure_text(b, font_kind, font_weight, font_size)
+}

@@ -1,0 +1,357 @@
+namespace bench
+
+fn code_kw(row: i64) -> str {
+    match row % 8i64 {
+        0i64 => "func ",
+        1i64 => "    let ",
+        2i64 => "    guard ",
+        3i64 => "    for ",
+        4i64 => "        // ",
+        5i64 => "        tileEncoders[tile]",
+        6i64 => "    }",
+        _ => "    return ",
+    }
+}
+
+fn code_kw_color(row: i64) -> BenchColor {
+    match row % 8i64 {
+        0i64 => BenchColor.system_pink(),
+        1i64 => BenchColor.system_cyan(),
+        2i64 => BenchColor.system_orange(),
+        3i64 => BenchColor.system_pink(),
+        4i64 => BenchColor.system_green(),
+        5i64 => BenchColor.system_yellow(),
+        6i64 => BenchColor.system_pink(),
+        _ => BenchColor.system_cyan(),
+    }
+}
+
+fn code_rest(row: i64) -> str {
+    match row % 8i64 {
+        0i64 => "encodeFrame(_ buffer: CVPixelBuffer, pts: CMTime) -> Bool {",
+        1i64 => "dirty = cutter.mask(forDirtyRects: rects)",
+        2i64 => "backlog.frames <= 2 && backlog.bytes < 1_500_000 else { return false }",
+        3i64 => "tile in 0..<tileCount where (mask & (1 << tile)) != 0 {",
+        4i64 => "Sharp colored text stresses 4:2:0 chroma & PNG stills",
+        5i64 => ".encode(copy, pts: pts, forceKeyframe: key)",
+        6i64 => " // tile boundary alignment check 0x83 0x84 0x85",
+        _ => "true // p95 <= 50ms, p99 <= 80ms, max <= 120ms",
+    }
+}
+
+fn card_title(idx: i64) -> str {
+    match idx {
+        0i64 => "Tile 0 · Code Editor",
+        1i64 => "Tile 1 · Light Document",
+        2i64 => "Tile 2 · Metrics & Chroma",
+        _ => "Tile 3 · Inspector",
+    }
+}
+
+/// Rich stationary backdrop with crisp colored text, 1px lines and cards.
+pub fn draw_backdrop(mut s: Scene, width: f64, height: f64) needs { BenchMac } {
+    s.fill_rect(0.0, 0.0, width, height, BenchColor.rgb(0.09, 0.10, 0.13, 1.0))
+
+    let grid_color: BenchColor = BenchColor.rgb(0.16, 0.18, 0.22, 1.0)
+    let x: f64 = 0.0
+    while x <= width {
+        s.line(x + 0.5, 0.0, x + 0.5, height, grid_color, 1.0)
+        x += 40.0
+    }
+    let y: f64 = 0.0
+    while y <= height {
+        s.line(0.0, y + 0.5, width, y + 0.5, grid_color, 1.0)
+        y += 40.0
+    }
+    let cross_color: BenchColor = BenchColor.rgb(0.28, 0.34, 0.45, 1.0)
+    s.line(width * 0.5 + 0.5, 0.0, width * 0.5 + 0.5, height, cross_color, 1.0)
+    s.line(0.0, height * 0.5 + 0.5, width, height * 0.5 + 0.5, cross_color, 1.0)
+
+    let margin: f64 = 28.0
+    let cw: f64 = (width - margin * 3.0) / 2.0
+    let ch: f64 = (height - margin * 3.0) / 2.0
+    let mono_size: f64 = 11.5
+    let title_size: f64 = 13.0
+    for idx in 0i64..4i64 {
+        let rx: f64 = if idx == 1i64 || idx == 3i64 { margin * 2.0 + cw } else { margin }
+        let ry: f64 = if idx < 2i64 { margin + ch + margin } else { margin }
+        let bg: BenchColor = match idx {
+            0i64 => BenchColor.rgb(0.12, 0.13, 0.17, 1.0),
+            1i64 => BenchColor.rgb(0.96, 0.97, 0.99, 1.0),
+            2i64 => BenchColor.rgb(0.10, 0.12, 0.15, 1.0),
+            _ => BenchColor.rgb(0.14, 0.12, 0.16, 1.0),
+        }
+        let stroke: BenchColor = if idx == 1i64 {
+            BenchColor.white_rgb(0.80, 1.0)
+        } else {
+            BenchColor.white_rgb(0.28, 1.0)
+        }
+        s.rounded_rect(rx, ry, cw, ch, 10.0, .Some(bg), .Some(stroke), 1.0)
+        let is_light: bool = idx == 1i64
+        let fg: BenchColor = if is_light { BenchColor.black() } else { BenchColor.white_rgb(0.90, 1.0) }
+        s.text(card_title(idx), rx + 16.0, ry + ch - 30.0, FONT_SYSTEM, WEIGHT_SEMIBOLD, title_size, fg)
+        let pill_colors: [BenchColor; 5] = [
+            BenchColor.system_red(),
+            BenchColor.system_orange(),
+            BenchColor.system_green(),
+            BenchColor.system_blue(),
+            BenchColor.system_purple(),
+        ]
+        for pidx in 0i64..5i64 {
+            let px: f64 = rx + 16.0 + pidx.to_f64() * 84.0
+            let py: f64 = ry + ch - 58.0
+            s.rounded_rect(px, py, 74.0, 18.0, 4.0, .Some(pill_colors[pidx.to_u64()]), .None, 0.0)
+            s.text("TAG-${idx}${pidx}", px + 14.0, py + 2.0, FONT_MONO, WEIGHT_BOLD, 10.0, BenchColor.white())
+        }
+        let line_y_start: f64 = ry + ch - 84.0
+        let limit: f64 = ry + 14.0
+        let line_y: f64 = line_y_start
+        let row: i64 = 0i64
+        while line_y > limit {
+            let kw: str = code_kw(row)
+            let kw_color: BenchColor = if is_light { BenchColor.system_blue() } else { code_kw_color(row) }
+            let rest: str = code_rest(row)
+            s.text("${format_two_digits(row + 1i64)} ", rx + 14.0, line_y, FONT_MONO, WEIGHT_REGULAR, mono_size, BenchColor.gray())
+            let kw_size: f64 = measure_text(kw, FONT_MONO, WEIGHT_REGULAR, mono_size)
+            s.text(kw, rx + 42.0, line_y, FONT_MONO, WEIGHT_REGULAR, mono_size, kw_color)
+            s.text(rest, rx + 42.0 + kw_size, line_y, FONT_MONO, WEIGHT_REGULAR, mono_size, fg)
+            line_y -= 18.0
+            row += 1i64
+        }
+    }
+}
+
+/// Foreground draggable window with realistic UI chrome, text, and frame ticker.
+pub fn draw_drag_card(mut s: Scene, width: f64, height: f64, frame_number: i64) {
+    s.fill_rect(0.0, 0.0, width, height, BenchColor.rgb(0.16, 0.17, 0.21, 1.0))
+    s.fill_rect(0.0, height - 32.0, width, 32.0, BenchColor.rgb(0.22, 0.24, 0.29, 1.0))
+    let dots: [BenchColor; 3] = [BenchColor.system_red(), BenchColor.system_yellow(), BenchColor.system_green()]
+    for i in 0i64..3i64 {
+        s.oval_fill(12.0 + i.to_f64() * 18.0, height - 22.0, 12.0, 12.0, dots[i.to_u64()])
+    }
+    s.text("Sidetab Benchmark Window · Frame #${frame_number}", 78.0, height - 24.0, FONT_SYSTEM, WEIGHT_SEMIBOLD, 12.0, BenchColor.white())
+    let cols: [BenchColor; 4] = [
+        BenchColor.white(),
+        BenchColor.system_cyan(),
+        BenchColor.system_yellow(),
+        BenchColor.system_green(),
+    ]
+    for i in 0i64..14i64 {
+        let y: f64 = height - 56.0 - i.to_f64() * 20.0
+        if y < 12.0 { break }
+        s.text(drag_card_text(frame_number, i), 14.0, y, FONT_MONO, WEIGHT_REGULAR, 11.5, cols[(i % 4i64).to_u64()])
+    }
+    let bar_w: f64 = 80.0
+    let denom: i64 = std.num.max(1i64, (width - bar_w - 28.0).trunc().to_i64())
+    let bar_x: f64 = ((frame_number * 11i64) % denom).to_f64() + 14.0
+    s.rounded_rect(bar_x, 12.0, bar_w, 10.0, 3.0, .Some(BenchColor.system_orange()), .None, 0.0)
+    s.stroke_rect(0.5, 0.5, width - 1.0, height - 1.0, BenchColor.white_rgb(0.45, 1.0), 1.0)
+}
+
+/// Continuously scrolling sharp text covering the whole tile area.
+pub fn draw_scrolling(mut s: Scene, width: f64, height: f64, scroll_offset: f64) {
+    s.fill_rect(0.0, 0.0, width, height, BenchColor.rgb(0.08, 0.09, 0.11, 1.0))
+    let row_h: f64 = 22.0
+    let first_line: i64 = (scroll_offset / row_h).floor().to_i64()
+    let frac: f64 = scroll_offset - first_line.to_f64() * row_h
+    let visible_rows: i64 = (height / row_h).ceil().to_i64() + 2i64
+    let colors: [BenchColor; 5] = [
+        BenchColor.white(),
+        BenchColor.rgb(0.45, 0.85, 1.0, 1.0),
+        BenchColor.rgb(0.65, 0.95, 0.55, 1.0),
+        BenchColor.rgb(1.0, 0.78, 0.40, 1.0),
+        BenchColor.rgb(1.0, 0.55, 0.65, 1.0),
+    ]
+    for i in 0i64..visible_rows {
+        let line_idx: i64 = first_line + i
+        let y: f64 = height - i.to_f64() * row_h + frac
+        if line_idx % 2i64 == 0i64 {
+            s.fill_rect(0.0, y - 3.0, width, row_h, BenchColor.white_rgb(1.0, 0.03))
+        }
+        let badge: BenchColor = colors[(line_idx % 5i64).to_u64()]
+        s.fill_rect(16.0, y + 1.0, 8.0, 12.0, badge)
+        s.text(scroll_line_text(line_idx), 34.0, y, FONT_MONO, WEIGHT_REGULAR, 13.0, badge)
+    }
+}
+
+/// Long code lines moving sideways for the horizontal-copy workload.
+pub fn draw_hscroll(mut s: Scene, width: f64, height: f64, scroll_offset: f64) {
+    s.fill_rect(0.0, 0.0, width, height, BenchColor.rgb(0.08, 0.09, 0.11, 1.0))
+    let row_h: f64 = 22.0
+    let rows: i64 = (height / row_h).ceil().to_i64() + 1i64
+    let colors: [BenchColor; 4] = [
+        BenchColor.white(),
+        BenchColor.rgb(0.45, 0.85, 1.0, 1.0),
+        BenchColor.rgb(0.65, 0.95, 0.55, 1.0),
+        BenchColor.rgb(1.0, 0.78, 0.40, 1.0),
+    ]
+    for row in 0i64..rows {
+        let y: f64 = height - row.to_f64() * row_h + 3.0
+        if row % 2i64 == 0i64 {
+            s.fill_rect(0.0, y - 3.0, width, row_h, BenchColor.white_rgb(1.0, 0.03))
+        }
+        let color: BenchColor = colors[(row % 4i64).to_u64()]
+        s.text(hscroll_line(row), 16.0 - scroll_offset, y, FONT_MONO, WEIGHT_REGULAR, 13.0, color)
+    }
+    let track_x: f64 = 16.0
+    let track_y: f64 = 8.0
+    let track_w: f64 = width - 32.0
+    let track_h: f64 = 8.0
+    s.rounded_rect(track_x, track_y, track_w, track_h, 4.0, .Some(BenchColor.white_rgb(0.25, 1.0)), .None, 0.0)
+    let span: f64 = 9000.0
+    let thumb_w: f64 = std.f64.max(120.0, track_w * track_w / span)
+    let travel: f64 = track_w - thumb_w
+    let fraction: f64 = std.f64.min(1.0, scroll_offset / std.f64.max(1.0, span - track_w))
+    s.rounded_rect(track_x + travel * fraction, track_y, thumb_w, track_h, 4.0, .Some(BenchColor.white_rgb(0.60, 1.0)), .None, 0.0)
+}
+
+/// Animated high-frequency stripes and moving blocks across the full display.
+pub fn draw_full_anim(mut s: Scene, width: f64, height: f64, phase: f64, frame_number: i64) {
+    let stripe_count: i64 = 24i64
+    let stripe_w: f64 = width / stripe_count.to_f64()
+    let shift: f64 = (phase * 140.0) % (stripe_w * 2.0)
+    let i: i64 = -2i64
+    while i < stripe_count + 2i64 {
+        let raw_hue: f64 = (i.to_f64() / stripe_count.to_f64() + phase * 0.12) % 1.0
+        let hue: f64 = if raw_hue < 0.0 { raw_hue + 1.0 } else { raw_hue }
+        let brightness: f64 = if (i & 1i64) == 0i64 { 0.28 } else { 0.18 }
+        s.fill_rect(
+            i.to_f64() * stripe_w + shift,
+            0.0,
+            stripe_w + 1.0,
+            height,
+            BenchColor.hsb(hue, 0.55, brightness, 1.0),
+        )
+        i += 1i64
+    }
+    for q in 0i64..4i64 {
+        let qf: f64 = q.to_f64()
+        let cx: f64 = (if q % 2i64 == 0i64 { width * 0.25 } else { width * 0.75 }) + std.f64.sin(phase * 2.3 + qf) * 180.0
+        let cy: f64 = (if q < 2i64 { height * 0.75 } else { height * 0.25 }) + std.f64.cos(phase * 1.9 + qf * 1.4) * 130.0
+        let color: BenchColor = BenchColor.hsb(qf * 0.25, 0.85, 0.90, 1.0)
+        s.rounded_rect(cx - 120.0, cy - 50.0, 240.0, 100.0, 12.0, .Some(color), .None, 0.0)
+        s.text("FULL ANIM Q${q} #${frame_number}", cx - 95.0, cy - 10.0, FONT_MENLO_BOLD, WEIGHT_REGULAR, 16.0, BenchColor.black())
+    }
+    let line_x: f64 = (phase * 620.0) % width
+    s.fill_rect(line_x, 0.0, 6.0, height, BenchColor.white())
+}
+
+/// Animated 800x450 gradient panel with a moving highlight band and text ticker.
+pub fn draw_video_panel(mut s: Scene, width: f64, height: f64, phase: f64) needs { BenchMac } {
+    let base: f64 = (phase * 0.07) % 1.0
+    let colors: [BenchColor; 4] = [
+        BenchColor.hsb((base + 0.0 * 0.11) % 1.0, 0.62, 0.52, 1.0),
+        BenchColor.hsb((base + 1.0 * 0.11) % 1.0, 0.62, 0.28, 1.0),
+        BenchColor.hsb((base + 2.0 * 0.11) % 1.0, 0.62, 0.52, 1.0),
+        BenchColor.hsb((base + 3.0 * 0.11) % 1.0, 0.62, 0.28, 1.0),
+    ]
+    s.gradient_rect(0.0, 0.0, width, height, colors, (phase * 23.0) % 360.0)
+    let band_w: f64 = width * 0.3
+    let band_x: f64 = (phase * 260.0) % (width + band_w) - band_w
+    s.fill_rect(band_x, 0.0, band_w, height, BenchColor.white_rgb(1.0, 0.14))
+    s.stroke_rect(0.5, 0.5, width - 1.0, height - 1.0, BenchColor.white_rgb(1.0, 0.5), 1.0)
+    let ticker: str = video_ticker_text(phase)
+    let ticker_w: f64 = measure_text(ticker, FONT_MONO, WEIGHT_BOLD, 18.0)
+    let x: f64 = width + 20.0 - ((phase * 140.0) % (ticker_w + width + 40.0))
+    s.text(ticker, x, height * 0.5 - 10.0, FONT_MONO, WEIGHT_BOLD, 18.0, BenchColor.white())
+}
+
+/// 300 pt chat column that appends one line every 1.2 s.
+pub fn draw_chat(mut s: Scene, width: f64, height: f64, lines: [str]) {
+    s.fill_rect(0.0, 0.0, width, height, BenchColor.rgb(0.12, 0.13, 0.17, 1.0))
+    s.fill_rect(0.0, height - 36.0, width, 36.0, BenchColor.rgb(0.20, 0.22, 0.28, 1.0))
+    s.text("Chat · online", 14.0, height - 25.0, FONT_SYSTEM, WEIGHT_SEMIBOLD, 13.0, BenchColor.white())
+    let y: f64 = height - 62.0
+    let count: u64 = lines.len()
+    for i in 0..count {
+        let line: str = lines[count - 1u64 - i]
+        let color: BenchColor = if i % 2u64 == 0u64 {
+            BenchColor.white_rgb(0.88, 1.0)
+        } else {
+            BenchColor.rgb(0.55, 0.80, 1.0, 1.0)
+        }
+        s.text(line, 14.0, y, FONT_MONO, WEIGHT_REGULAR, 11.5, color)
+        y -= 20.0
+        if y < 10.0 { break }
+    }
+}
+
+/// Text view that appends one character every 120 ms strictly inside the top-left tile.
+pub fn draw_typing(
+    mut s: Scene,
+    width: f64,
+    height: f64,
+    text: str,
+    spinner_phase: Option<f64>,
+    latch_flash_phase: i64,
+) needs { BenchMac } {
+    if latch_flash_phase > 0i64 {
+        let step: f64 = 12.0
+        let seed: u64 = latch_flash_phase.to_u64().wrapping_mul(0x9E37_79B9_7F4A_7C15u64)
+        let y: f64 = 0.0
+        while y < height {
+            let x: f64 = 0.0
+            while x < width {
+                seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+                let r: f64 = ((seed >> 16u64) & 0xFFu64).to_f64() / 255.0
+                let g: f64 = ((seed >> 24u64) & 0xFFu64).to_f64() / 255.0
+                let b: f64 = ((seed >> 32u64) & 0xFFu64).to_f64() / 255.0
+                s.fill_rect(x, y, step, step, BenchColor.rgb(r, g, b, 1.0))
+                x += step
+            }
+            y += step
+        }
+        return
+    }
+    s.fill_rect(0.0, 0.0, width, height, BenchColor.white_rgb(0.97, 1.0))
+    let char_w: f64 = std.f64.max(1.0, measure_text("M", FONT_MONO, WEIGHT_REGULAR, 22.0))
+    let left: f64 = 40.0
+    let right_limit: f64 = std.f64.max(left + char_w * 4.0, width * 0.5 - 40.0)
+    let top_y: f64 = height - 64.0
+    let bottom_limit: f64 = height * 0.5 + 48.0
+    let line_h: f64 = 30.0
+    let cols: i64 = std.num.max(1i64, ((right_limit - left) / char_w).trunc().to_i64())
+    let rows: i64 = std.num.max(1i64, ((top_y - bottom_limit) / line_h).trunc().to_i64() + 1i64)
+    let page_cap: i64 = cols * rows
+    let text_len: i64 = text.len().to_i64()
+    let offset: i64 = if text_len == 0i64 {
+        0i64
+    } else {
+        ((text_len - 1i64) / page_cap) * page_cap
+    }
+    let page: str = if offset == 0i64 && text_len == 0i64 {
+        ""
+    } else if offset.to_u64() >= text.len() {
+        ""
+    } else {
+        let offu: u64 = offset.to_u64()
+        let piece: str = text[offu..text.len()]
+        piece
+    }
+    let idx: i64 = 0i64
+    let row: i64 = 0i64
+    let caret_x: f64 = left
+    let caret_y: f64 = top_y
+    let cols_u: u64 = cols.to_u64()
+    while idx < page.len().to_i64() && row < rows {
+        let start: u64 = idx.to_u64()
+        let end: u64 = std.num.min(start + cols_u, page.len())
+        let line: str = page[start..end]
+        let y: f64 = top_y - row.to_f64() * line_h
+        s.text(line, left, y, FONT_MONO, WEIGHT_REGULAR, 22.0, BenchColor.black())
+        caret_x = left + line.len().to_f64() * char_w
+        caret_y = y
+        idx = end.to_i64()
+        row += 1i64
+    }
+    s.fill_rect(caret_x, caret_y - 2.0, 2.0, 26.0, BenchColor.system_blue())
+    match spinner_phase {
+        .Some(phase) => {
+            let cx: f64 = width - 96.0
+            let cy: f64 = 96.0
+            let start_deg: f64 = phase * 360.0
+            s.arc_stroke(cx, cy, 11.0, start_deg, start_deg + 250.0, BenchColor.system_blue(), 3.0, true)
+        },
+        .None => (),
+    }
+}

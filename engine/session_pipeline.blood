@@ -97,7 +97,7 @@ priv fn round_places(value: f64, places: f64) -> f64 {
 
 priv fn round1(value: f64) -> f64 { round_places(value, 10.0) }
 priv fn round2(value: f64) -> f64 { round_places(value, 100.0) }
-priv fn round4(value: f64) -> f64 { round_places(value, 10_000.0) }
+fn round4(value: f64) -> f64 { round_places(value, 10_000.0) }
 
 priv fn debug_rate(name: str) -> Option<i64> needs { std.sys.Env } {
     let raw: Option<str> = std.sys.Env.var_non_empty(name)

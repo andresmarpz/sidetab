@@ -828,9 +828,6 @@ pub fn policy_area(
     (p, a)
 }
 
-fn round4(value: f64) -> f64 {
-    (value * 10_000.0).round() / 10_000.0
-}
 
 fn push_round4(mut out: str, value: f64) {
     out.push_f64_shortest(round4(value))

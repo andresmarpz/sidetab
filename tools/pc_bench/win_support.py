@@ -576,7 +576,7 @@ def registry_changes(before_tree, after_tree):
     related = []
     unrelated = []
     if before_tree.get("exists") != after_tree.get("exists"):
-        related.append("(key presence changed)")
+        unrelated.append("(key presence changed)")
     for label in sorted(set(before) | set(after)):
         if before.get(label) == after.get(label):
             continue

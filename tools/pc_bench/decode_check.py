@@ -46,9 +46,14 @@ def verify_encoder_file(h264_path, ref_path, ref_w, ref_h, expected_frames=None)
         def score(candidate, reference):
             diff = ImageChops.difference(candidate, reference)
             stat = ImageStat.Stat(diff)
-            mae_value = sum(stat.mean) / 3.0
+            mae_value = sum(stat.mean) / len(stat.mean)
             extrema = diff.getextrema()
-            max_abs = max(item[1] for item in extrema) if extrema else 0
+            if extrema and isinstance(extrema[0], (tuple, list)):
+                max_abs = max(item[1] for item in extrema)
+            elif extrema:
+                max_abs = extrema[1]
+            else:
+                max_abs = 0
             return float(mae_value), int(max_abs)
 
         def luma(image, wr, wg, wb):

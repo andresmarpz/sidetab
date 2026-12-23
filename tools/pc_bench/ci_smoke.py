@@ -108,7 +108,9 @@ def check_result_zip(package_dir, expected_error_part=None, fast=False):
         assert part in result.get("parts", {}), "part %s missing" % part
     assert result.get("status") == "complete", "status not complete"
     clean = result["parts"]["cleanliness"]
-    assert clean.get("ok") is True, "cleanliness check failed: %s" % clean.get("error")
+    assert clean.get("ok") is True, "cleanliness check failed: %s (%s other HKCU Run changes, diffs %s)" % (
+        clean.get("error"), (clean.get("data") or {}).get("other_hkcu_run_changes"),
+        (clean.get("data") or {}).get("outside_differences"))
     if expected_error_part:
         part = result["parts"][expected_error_part]
         assert part.get("ok") is False, "forced part %s did not report failure" % expected_error_part
@@ -193,9 +195,9 @@ def mode_force_fail(args):
     if proc.returncode != 0:
         print(proc.stderr[-2500:], file=sys.stderr)
         raise AssertionError("forced-fail entry exited with code %s" % proc.returncode)
+    snapshot_compare(package_dir, before)
     result, _ = check_result_zip(package_dir, expected_error_part=args.part, fast=args.fast)
     print("forced failure recorded after %.1fs; other parts still present" % elapsed)
-    snapshot_compare(package_dir, before)
 
 
 def close_console_window(console_pid):

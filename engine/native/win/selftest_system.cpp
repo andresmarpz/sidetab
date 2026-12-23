@@ -545,6 +545,72 @@ static bool exercise_sockets(void) {
     return ok;
 }
 
+// A peer that does not read, so the send queue fills. Loopback does not lose packets.
+static bool exercise_tcp_stats(void) {
+    uint16_t port = 0;
+    StHandle listener = st_tcp_listen(0u, 0u, &port);
+    SOCKET peer = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = htons(port);
+    // A small receive window: without it loopback moves the unread data to the peer's buffer.
+    int window = 8 * 1024;
+    setsockopt(peer, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char *>(&window), sizeof(window));
+    bool connected = listener && peer != INVALID_SOCKET &&
+        connect(peer, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0;
+    StHandle sock = 0;
+    for (int i = 0; connected && i < 1000 && sock == 0; ++i) {
+        sock = st_tcp_accept(listener);
+        if (!sock) Sleep(1);
+    }
+    if (listener) st_tcp_close(listener);
+    if (!sock) {
+        if (peer != INVALID_SOCKET) closesocket(peer);
+        return sys_check("tcp_stats_connect", false);
+    }
+
+    const size_t total = 8 * 1024 * 1024;
+    const size_t chunk = 64 * 1024;
+    std::vector<uint8_t> payload(chunk, 0x5a);
+    std::atomic<uint64_t> written{0};
+    std::thread sender([&]() {
+        while (written.load() < total && st_tcp_send(sock, payload.data(), chunk) == 1) written += chunk;
+    });
+    Sleep(500);
+    uint64_t blocked[5] = {};
+    uint64_t blocked_written = written.load();
+    bool got_blocked = st_tcp_stats(sock, blocked, 5) == 1;
+
+    std::vector<char> buffer(chunk);
+    for (size_t got = 0; got < total;) {
+        int n = recv(peer, buffer.data(), static_cast<int>(buffer.size()), 0);
+        if (n <= 0) break;
+        got += static_cast<size_t>(n);
+    }
+    sender.join();
+    uint64_t drained[5] = {};
+    bool got_drained = st_tcp_stats(sock, drained, 5) == 1;
+
+    uint64_t start = st_now_us();
+    uint64_t scratch[5];
+    for (int i = 0; i < 1000; ++i) st_tcp_stats(sock, scratch, 5);
+    double call_us = static_cast<double>(st_now_us() - start) / 1000.0;
+
+    long long unsent = static_cast<long long>(blocked_written) -
+        static_cast<long long>(blocked[0] - blocked[1]);
+    printf("tcp_stats peer not reading: written=%llu bytes_out=%llu unsent=%lld inflight=%llu; "
+           "after drain: bytes_out=%llu retrans=%llu; %.2f us per call\n",
+           (unsigned long long)blocked_written, (unsigned long long)blocked[0], unsent,
+           (unsigned long long)blocked[2], (unsigned long long)drained[0], (unsigned long long)drained[1], call_us);
+    bool ok = sys_check("tcp_stats_available", got_blocked && got_drained);
+    ok = sys_check("tcp_stats_counts_unsent_data", unsent > 0 && unsent < static_cast<long long>(total)) && ok;
+    ok = sys_check("tcp_stats_bytes_out_matches_sent", drained[0] - drained[1] == total) && ok;
+    closesocket(peer);
+    st_tcp_close(sock);
+    return ok;
+}
+
 static bool exercise_wait(void) {
     bool ok = true;
     StHandle wait = st_wait_new();
@@ -603,6 +669,7 @@ bool exercise_system(void) {
     ok = exercise_queue_events() && ok;
     ok = exercise_queue_timing() && ok;
     ok = exercise_sockets() && ok;
+    ok = exercise_tcp_stats() && ok;
     ok = exercise_wait() && ok;
     return ok;
 }

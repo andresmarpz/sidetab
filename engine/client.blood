@@ -88,6 +88,8 @@ priv struct ClientCore {
     rtt_bits: std.sync.Atomic<u64>
     backlog_frames: std.sync.Atomic<i64>
     backlog_bytes: std.sync.Atomic<i64>
+    written_bytes: std.sync.Atomic<u64>
+    queue_log_us: std.sync.Atomic<u64>
     sock: std.sync.Mutex<u64>
     writer_ch: std.sync.Channel<WriterItem>
     session_ch: std.sync.Channel<SessionRoute>
@@ -133,6 +135,8 @@ pub fn ClientLink.open(
         rtt_bits: std.sync.Atomic.new<u64>(0u64)
         backlog_frames: std.sync.Atomic.new<i64>(0i64)
         backlog_bytes: std.sync.Atomic.new<i64>(0i64)
+        written_bytes: std.sync.Atomic.new<u64>(0u64)
+        queue_log_us: std.sync.Atomic.new<u64>(0u64)
         sock: std.sync.Mutex.new<u64>(sock)
         writer_ch
         session_ch
@@ -504,6 +508,8 @@ priv fn core_destroy(move core: ClientCore) {
         rtt_bits: _
         backlog_frames: _
         backlog_bytes: _
+        written_bytes: _
+        queue_log_us: _
         sock
         writer_ch
         session_ch
@@ -569,7 +575,26 @@ priv fn close_socket(core: ClientCore) needs { Os } {
 priv fn send_raw(core: ClientCore, data: [u8]) -> bool needs { Os } {
     let h: u64 = socket_handle(core)
     if h == 0u64 { return false }
-    Os.tcp_send(h, data) == 1i32
+    let sent: bool = Os.tcp_send(h, data) == 1i32
+    if sent { let _ = core.written_bytes.fetch_add(data.len(), std.sync.Ordering.AcqRel) }
+    sent
+}
+
+/// Windows only: `send` returns while data still waits in the kernel, which the backlog does not
+/// count. Logs both sides of that, a few times per second.
+priv fn log_send_queue(core: ClientCore) needs { Os } {
+    let now_us: u64 = Os.now_us()
+    if now_us - core.queue_log_us.load(std.sync.Ordering.Acquire) < 250_000u64 { return }
+    core.queue_log_us.store(now_us, std.sync.Ordering.Release)
+    let h: u64 = socket_handle(core)
+    if h == 0u64 { return }
+    let stats: Vec<u64> = Vec.filled(5u64, 0u64)
+    let view: [u64] = stats.slice_mut(0u64, 5u64)
+    if Os.tcp_stats(h, mut view) != 1i32 { return }
+    let written: u64 = core.written_bytes.load(std.sync.Ordering.Acquire)
+    let left: u64 = stats[0u64].saturating_sub(stats[1u64])
+    let line: str = "[net] client ${core.id} backlog=${core.backlog_bytes.load(std.sync.Ordering.Acquire)} unsent=${written.saturating_sub(left)} inflight=${stats[2u64]} retrans=${stats[1u64]} rttUs=${stats[3u64]} cwnd=${stats[4u64]}"
+    log(line)
 }
 
 priv fn wake_reader_stop(core: ClientCore) {
@@ -969,6 +994,7 @@ priv fn writer_run(core: ClientCore) needs { Os, std.tasks.Tasks } {
                     fail_send(core, if sealed { "send failed" } else { "encryption failed" })
                     break
                 }
+                if std.os.windows() { log_send_queue(core) }
             },
             .SendSet { messages, token, cap_us, tracked_bytes, waited } => {
                 if core.closing.load(std.sync.Ordering.Acquire) == 2u8 || send_cipher == 0u64 {
@@ -993,6 +1019,7 @@ priv fn writer_run(core: ClientCore) needs { Os, std.tasks.Tasks } {
                     done_us
                     waited
                 })
+                if std.os.windows() { log_send_queue(core) }
             },
             .Pong { payload } => {
                 let tracked: i64 = payload.len().to_i64() + 21i64

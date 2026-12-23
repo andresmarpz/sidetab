@@ -227,7 +227,12 @@ uint64_t st_now_us(void) {
         win_log("[system] QueryPerformanceCounter failed (%lu)", (unsigned long)GetLastError());
         return 0;
     }
-    uint64_t ticks = (uint64_t)counter.QuadPart;
+    return win_qpc_to_us((uint64_t)counter.QuadPart);
+}
+
+uint64_t win_qpc_to_us(uint64_t ticks) {
+    uint64_t frequency = qpc_frequency();
+    if (frequency == 0) return 0;
     uint64_t seconds = ticks / frequency;
     uint64_t remainder = ticks % frequency;
     // Whole seconds apart from the rest, so the multiplication cannot overflow.

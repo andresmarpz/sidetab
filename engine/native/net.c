@@ -2,7 +2,11 @@
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
 #endif
-#define _WIN32_WINNT 0x0600
+#ifdef _WIN32
+// SIO_TCP_INFO is declared from Windows 10 1703; older systems refuse the call.
+#define _WIN32_WINNT 0x0A00
+#define NTDDI_VERSION 0x0A000003
+#endif
 #include "platform.h"
 
 #include <errno.h>
@@ -15,6 +19,7 @@
 #include <windows.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <mstcpip.h>
 typedef SOCKET Sock;
 #define SOCK_BAD INVALID_SOCKET
 #else
@@ -658,6 +663,29 @@ int32_t st_tcp_send(StHandle handle, const uint8_t *data, size_t len) {
 #endif
     }
     return 1;
+}
+
+int32_t st_tcp_stats(StHandle handle, uint64_t *out, size_t cap) {
+#ifdef _WIN32
+    Sock sock = (Sock)(uintptr_t)handle;
+    if (sock == SOCK_BAD || !out || cap < 5) return 0;
+    DWORD version = 0, returned = 0;
+    TCP_INFO_v0 info;
+    if (WSAIoctl(sock, SIO_TCP_INFO, &version, sizeof(version), &info, sizeof(info), &returned, NULL, NULL) != 0) {
+        return 0;
+    }
+    out[0] = info.BytesOut;
+    out[1] = info.BytesRetrans;
+    out[2] = info.BytesInFlight;
+    out[3] = info.RttUs;
+    out[4] = info.Cwnd;
+    return 1;
+#else
+    (void)handle;
+    (void)out;
+    (void)cap;
+    return 0;
+#endif
 }
 
 void st_tcp_shutdown(StHandle handle) {

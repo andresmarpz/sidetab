@@ -327,6 +327,8 @@ pub fn perf_apply_native(mut s: Session, sample: PerfSample) {
         PERF_CAP_CURSOR => s.perf.record_ms("cap.cursor", us),
         PERF_CAP_SYNC => s.perf.record_ms("cap.sync", us),
         PERF_CAP_STILL => s.perf.record_ms("cap.still", us),
+        PERF_CAP_PRESENT => s.perf.record_ms("cap.present", us),
+        PERF_CAP_INTERVAL => s.perf.record_ms("cap.interval", us),
         PERF_VP => {
             let tile = perf_tile_index(s, sample.encoder_id)
             s.perf.record_tile_ms(tile, "vp", us)

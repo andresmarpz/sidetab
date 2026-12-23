@@ -19,6 +19,8 @@ void win_nvapi_drs_apply(void);
 // Sets per-monitor-v2 DPI awareness once per process, before coordinates are read.
 void win_ensure_dpi_awareness(void);
 
+// A QueryPerformanceCounter value in the microseconds of st_now_us.
+uint64_t win_qpc_to_us(uint64_t ticks);
 // The scheduling role currently set by st_thread_role on the calling thread.
 uint32_t win_thread_role_current(void);
 // The MMCSS task handle of the calling thread, or NULL.

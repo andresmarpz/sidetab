@@ -198,7 +198,7 @@ jobs:
           - {baseline: blood, scenario: classic, fake_scenario: typing, capture_fps: 60}
           - {baseline: blood, scenario: hybrid, fake_scenario: window_drag, capture_fps: 60}
           - {baseline: blood, scenario: stills, fake_scenario: typing, capture_fps: 120}
-          - {baseline: blood, scenario: tiled, fake_scenario: page_scroll, capture_fps: 60}
+          - {baseline: blood, scenario: tiled, fake_scenario: typing, capture_fps: 60}
           - {baseline: blood, scenario: regions, fake_scenario: typing, capture_fps: 60}
     defaults:
       run:

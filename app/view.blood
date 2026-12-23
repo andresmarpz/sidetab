@@ -36,6 +36,8 @@ pub enum UiMsg {
     OpenUrl(str),
     OpenPrivacy(str),
     ToggleTabletMenu(str),
+    ToggleTabletMenuAt(str, ui.Rect),
+    TabletMenuFocus,
     CloseTabletMenu,
     AskForget(str),
     CancelForget,

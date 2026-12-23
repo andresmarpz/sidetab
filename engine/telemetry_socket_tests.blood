@@ -1,0 +1,294 @@
+namespace engine;
+
+test "telemetry line builders and quote match the Swift hub" {
+    assert quote("hi") == "\"hi\""
+    assert quote("a\"b") == "\"a\\\"b\""
+    assert quote("a\\b") == "\"a\\\\b\""
+    assert quote("a/b") == "\"a\\/b\""
+    assert quote("a\nb\tc\r\u{8}\u{c}") == "\"a\\nb\\tc\\r\\b\\f\""
+    assert quote("x\u{0}y") == "\"x\\u0000y\""
+    assert quote("hé😀") == "\"hé😀\""
+    assert clock_line(1000u64, 1_700_000_000_000i64) == "{\"t\":\"clock\",\"tsUs\":1000,\"wallMs\":1700000000000}"
+    assert mark_line(2000u64, 1_700_000_000_123i64, "a/b\n") == "{\"t\":\"mark\",\"tsUs\":2000,\"wallMs\":1700000000123,\"text\":\"a\\/b\\n\"}"
+    assert rec_off_line(3000u64) == "{\"t\":\"rec\",\"tsUs\":3000,\"event\":\"off\"}"
+    assert rec_open_line(4000u64, 4321i64) == "{\"t\":\"rec\",\"tsUs\":4000,\"event\":\"open\",\"pid\":4321}"
+    assert status_line(true, "/tmp/a\"b", 99i64) == "{\"t\":\"status\",\"recording\":true,\"file\":\"\\/tmp\\/a\\\"b\",\"bytes\":99}"
+    assert status_line(false, "", 0i64) == "{\"t\":\"status\",\"recording\":false,\"file\":\"\",\"bytes\":0}"
+    let bytes = line_bytes("x")
+    assert bytes.len() == 2u64
+    assert std.text.from_utf8_slice(bytes.view_of())? == "x\n"
+    let already = line_bytes("x\n")
+    assert already.len() == 2u64
+}
+
+test "telemetry socket commands parse and trim like the hub" {
+    assert parse_socket_command(" \t\n") is .None
+    assert parse_socket_command("record on") is .Some(TelemetrySocketCommand.RecordOn)
+    assert parse_socket_command("  record off \n") is .Some(TelemetrySocketCommand.RecordOff)
+    assert parse_socket_command("record status") is .Some(TelemetrySocketCommand.RecordStatus)
+    match parse_socket_command("mark   hello world  ") {
+        .Some(TelemetrySocketCommand.Mark { text }) => assert text == "hello world",
+        _ => assert false,
+    }
+    match parse_socket_command("markfoo bar ") {
+        .Some(TelemetrySocketCommand.Mark { text }) => assert text == "foo bar",
+        _ => assert false,
+    }
+    match parse_socket_command(" sync ") {
+        .Some(TelemetrySocketCommand.Other { text }) => assert text == "sync",
+        _ => assert false,
+    }
+}
+
+test "flight retention deletes oldest files until folder plus reserve fits" {
+    let files: Vec<FlightFile> = Vec.new<FlightFile>()
+    files.push(FlightFile { path: "a", size: 10i64, modified_ns: 3i64 })
+    files.push(FlightFile { path: "b", size: 20i64, modified_ns: 1i64 })
+    files.push(FlightFile { path: "c", size: 30i64, modified_ns: 2i64 })
+    let removed = retention_prune(mut files, 20i64, 70i64)
+    assert removed.len() == 1u64
+    assert removed[0] == "b"
+    let files2: Vec<FlightFile> = Vec.new<FlightFile>()
+    files2.push(FlightFile { path: "x", size: 40i64, modified_ns: 1i64 })
+    files2.push(FlightFile { path: "y", size: 40i64, modified_ns: 2i64 })
+    let removed2 = retention_prune(mut files2, 20i64, 50i64)
+    assert removed2.len() == 2u64
+    assert removed2[0] == "x" && removed2[1] == "y"
+    let files3: Vec<FlightFile> = Vec.new<FlightFile>()
+    files3.push(FlightFile { path: "keep", size: 100i64, modified_ns: 1i64 })
+    let removed3 = retention_prune(mut files3, 20i64, 200i64)
+    assert removed3.len() == 0u64
+}
+
+priv fn serve_worker_from_handoff(handoff: std.sync.Channel<TelemetryWorker>)
+    needs { std.sys.Poll, std.sys.Fs, std.sys.Clock, std.os.Libc, Os, TelemetryChmod } {
+    let worker: TelemetryWorker = loop {
+        match std.sync.Channel.try_recv(handoff) {
+            .Ok(value) => break value,
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(1i64)),
+        }
+    }
+    TelemetryWorker.serve(move worker)
+}
+
+priv struct TestClient {
+    fd: i32
+    pending: str
+}
+
+priv fn connect_client(path: str, timeout_ms: u64) -> TestClient needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let connected: Result<std.os.Fd, std.os.Errno> = try {
+            .Ok(std.os.unix_connect(path)?)
+        } catch {
+            e => .Err(e)
+        }
+        match connected {
+            .Ok(fd) => {
+                let raw: i32 = std.os.into_raw(move fd)
+                try { std.os.fcntl_nonblocking(raw, true)? }
+                return TestClient { fd: raw, pending: "" }
+            }
+            .Err(_) => {
+                if std.sys.Clock.now() >= deadline { fail std.os.Errno { code: std.os.ETIMEDOUT } }
+                std.sys.Clock.sleep(std.time.millis(5i64))
+            }
+        }
+    }
+}
+
+priv fn TestClient.send(c: TestClient, text: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let bytes: [u8] = text
+    let offset: u64 = 0u64
+    while offset < bytes.len {
+        let n: i64 = std.os.Libc.write(c.fd, bytes[offset..bytes.len])?
+        if n <= 0i64 { fail std.os.Errno { code: std.os.EPIPE } }
+        offset += n.to_u64()
+    }
+}
+
+priv fn TestClient.next_line(mut c: TestClient, timeout_ms: u64) -> Option<str> needs { std.os.Libc, std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let buf: [u8; 1024] = [0u8; 1024]
+    loop {
+        let found: Result<u64, std.NotFound> = try {
+            .Ok(c.pending.find("\n")?)
+        } catch {
+            std.NotFound {} => .Err(std.NotFound {})
+        }
+        match found {
+            .Ok(index) => {
+                let line: str = c.pending[0..index].clone()
+                c.pending = c.pending[(index + 1u64)..c.pending.len].clone()
+                return .Some(line)
+            }
+            .Err(_) => {}
+        }
+        let got: Result<i64, std.os.Errno> = try {
+            .Ok(std.os.Libc.read(c.fd, mut buf)?)
+        } catch {
+            e => .Err(e)
+        }
+        match got {
+            .Ok(0) => return .None,
+            .Ok(n) => {
+                if n < 0i64 { return .None }
+                let chunk: str = std.text.from_utf8_lossy(buf[0..n.to_u64()])
+                c.pending.push(chunk)
+            }
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                if e.code != std.os.EAGAIN {
+                    if std.sys.Clock.now() >= deadline { return .None }
+                    std.sys.Clock.sleep(std.time.millis(2i64))
+                    continue
+                }
+                if std.sys.Clock.now() >= deadline { return .None }
+                std.sys.Clock.sleep(std.time.millis(2i64))
+            }
+        }
+    }
+}
+
+priv fn TestClient.wait_for(mut c: TestClient, needle: str, timeout_ms: u64) -> str needs { std.os.Libc, std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let line: str = match c.next_line(timeout_ms) {
+            .Some(value) => value,
+            .None => "",
+        }
+        if line.len > 0 && line.contains(needle) { return line }
+        if std.sys.Clock.now() >= deadline { return "" }
+    }
+}
+
+test "telemetry socket records, fans out to several clients and stops" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, Os, TelemetryChmod, std.tasks.PoolTasks, std.mem.Arena } {
+        let root = std.r#test.TempDir.new_in("/tmp", "st")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let base: str = std.r#test.TempDir.path(root)
+        let data_dir: str = std.path.join(base, "data")
+        let record_dir: str = std.path.join(base, "flight")
+        std.sys.Fs.create_dir_mode(data_dir, 448u32)?
+
+        let mail: Mailbox<TelemetryNotice> = Mailbox.new()
+        defer mail.close()
+        let sender = mail.sender()
+        let opened = open_in(data_dir, record_dir, sender)?
+        let handle = opened.0
+        defer handle.release()
+        let worker = opened.1
+        let handoff: std.sync.Channel<TelemetryWorker> = std.sync.Channel.new<TelemetryWorker>(1u64)
+        defer std.sync.Channel.close_drain(move handoff) { move item => TelemetryWorker.close(move item) }
+        match handoff.try_send(move worker) {
+            .Ok(_) => {},
+            .Err(error) => {
+                match error {
+                    .Closed { item } => TelemetryWorker.close(move item),
+                    .Full { item } => TelemetryWorker.close(move item),
+                }
+            }
+        }
+        let sock: str = std.path.join(data_dir, "telemetry.sock")
+        assert !handle.is_active()
+
+        let done: bool = false
+        scope {
+            let task = fork { serve_worker_from_handoff(handoff) }
+            let body_ok: bool = try {
+            let client = connect_client(sock, 2_000u64)?
+            let stats: std.sys.Stat = std.sys.Fs.stat(sock)?
+            assert (stats.mode & 511u16) == 384u16
+
+            try { client.send("record status\n")? }
+            let reply = client.wait_for("\"t\":\"status\"", 2_000u64)
+            assert reply.contains("\"recording\":false")
+            assert reply.contains("\"file\":\"\"")
+            assert handle.is_active()
+
+            try { client.send("record on\n")? }
+            let on = client.wait_for("\"t\":\"status\"", 2_000u64)
+            assert on.contains("\"recording\":true")
+            assert on.contains("flight-")
+            assert handle.is_active()
+
+            assert handle.emit_line("{\"t\":\"test\",\"n\":1}")
+            let line = client.wait_for("\"t\":\"test\"", 2_000u64)
+            assert line == "{\"t\":\"test\",\"n\":1}"
+
+            let client2 = connect_client(sock, 2_000u64)?
+            try { client2.send("record status\n")? }
+            let reply2 = client2.wait_for("\"t\":\"status\"", 2_000u64)
+            assert reply2.contains("\"recording\":true")
+            assert handle.emit_line("{\"t\":\"test2\"}")
+            let l1 = client.wait_for("\"t\":\"test2\"", 2_000u64)
+            let l2 = client2.wait_for("\"t\":\"test2\"", 2_000u64)
+            assert l1 == "{\"t\":\"test2\"}" && l2 == "{\"t\":\"test2\"}"
+
+            assert handle.emit_mark("hello mark")
+            let m1 = client.wait_for("\"t\":\"mark\"", 2_000u64)
+            assert m1.contains("\"text\":\"hello mark\"")
+
+            try { client2.send("mark socket mark\n")? }
+            let m2 = client.wait_for("socket mark", 2_000u64)
+            assert m2.contains("\"t\":\"mark\"")
+
+            try { client.send("record off\n")? }
+            let off = client.wait_for("\"t\":\"status\"", 2_000u64)
+            assert off.contains("\"recording\":false")
+            assert handle.is_active()
+
+            let got_active: bool = false
+            let got_hello: bool = false
+            while mail.wait(0i64) is .Some(_) {
+                while mail.take() is .Some(notice) {
+                    match notice {
+                        .Active { active } => if active { got_active = true },
+                        .Command { text } => if text == "hello" { got_hello = true },
+                    }
+                }
+            }
+            assert got_active && got_hello
+
+            std.os.close_quiet(std.os.from_raw(client.fd))
+            std.os.close_quiet(std.os.from_raw(client2.fd))
+            handle.stop()
+            true
+            } catch {
+                std.sys.IoError { .. } => false,
+                std.os.Errno { .. } => false,
+            }
+            handle.stop()
+            std.tasks.Task.join_ok(move task)
+            done = body_ok
+            assert done
+            assert !std.sys.Fs.exists(sock)?
+            assert std.sys.Fs.exists(std.path.join(data_dir, "flight.json"))?
+            let state: str = std.sys.Fs.read_text(std.path.join(data_dir, "flight.json"))?
+            assert state.contains("\"recording\":false")
+
+            let recordings = std.sys.Fs.list(record_dir)?
+            let found_file: str = ""
+            for i in 0..recordings.len() {
+                let name = recordings[i].name
+                if name.starts_with("flight-") && name.ends_with(".jsonl") {
+                    found_file = std.path.join(record_dir, name)
+                }
+            }
+            assert found_file.len > 0
+            let fst: std.sys.Stat = std.sys.Fs.stat(found_file)?
+            assert (fst.mode & 511u16) == 384u16
+            assert !handle.is_active()
+            let content: str = std.sys.Fs.read_text(found_file)?
+            assert content.contains("\"event\":\"open\"")
+            assert content.contains("\"t\":\"clock\"")
+            assert content.contains("\"t\":\"test2\"")
+            assert content.contains("socket mark")
+            assert content.contains("\"event\":\"off\"")
+
+        }
+        assert done
+    }
+}

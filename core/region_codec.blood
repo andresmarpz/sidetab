@@ -1,0 +1,320 @@
+/// Lossless region wire format (docs/specs/01-lossless-regions.md, docs/specs/04-region-copy.md):
+/// shared wire types and the host encoder. Encoding packs BGRA rows into RGB24, splits the raw
+/// stream into chunks, compresses each chunk with raw, zstd-1 or an LZ4 block, and writes one
+/// message into a caller-owned buffer. One EncodeScratch belongs to one thread; there is no global
+/// state.
+namespace sidetab.region_codec
+
+pub const BLOCK: u64 = 64
+pub const HOST_CHUNK_RAW: u64 = 262_144
+pub const MAX_CHUNK_RAW: u64 = 1_048_576
+pub const MAX_RECTS: u64 = 2048
+pub const MAX_COPIES: u64 = 64
+pub const MAX_CHUNKS: u64 = 64
+pub const FLAG_REFRESH: u8 = 1
+pub const FLAG_COPIES: u8 = 2
+pub const COPY_VERSION: u32 = 1
+
+@derive(Copy, Eq) pub enum Codec { Raw, Zstd, Lz4 }
+
+pub fn Codec.id(c: Codec) -> u8 {
+    match c {
+        Codec.Raw => 0
+        Codec.Zstd => 1
+        Codec.Lz4 => 2
+    }
+}
+
+pub fn Codec.from_id(id: u8) -> Option<Codec> {
+    match id {
+        0 => .Some(Codec.Raw)
+        1 => .Some(Codec.Zstd)
+        2 => .Some(Codec.Lz4)
+        _ => .None
+    }
+}
+
+pub fn Codec.name(c: Codec) -> str {
+    match c {
+        Codec.Raw => "raw"
+        Codec.Zstd => "zstd"
+        Codec.Lz4 => "lz4"
+    }
+}
+
+pub fn Codec.named(name: str) -> Option<Codec> {
+    match name {
+        "raw" => .Some(Codec.Raw)
+        "zstd" => .Some(Codec.Zstd)
+        "lz4" => .Some(Codec.Lz4)
+        _ => .None
+    }
+}
+
+/// The first offered name the host implements.
+pub fn Codec.choose(names: [str]) -> Option<Codec> {
+    for name in names {
+        if Codec.named(name) is .Some(c) { return .Some(c) }
+    }
+    .None
+}
+
+@derive(Copy, Eq) pub struct Rect { pub x: u32, pub y: u32, pub w: u32, pub h: u32 }
+@derive(Copy, Eq) pub struct Copy { pub sx: u32, pub sy: u32, pub dx: u32, pub dy: u32, pub w: u32, pub h: u32 }
+@derive(Copy, Eq) pub struct Chunk { pub raw_len: u32, pub comp_len: u32 }
+
+pub fn Rect.pixel_bytes(r: Rect) -> u64 {
+    r.w.to_u64() * r.h.to_u64() * 3
+}
+
+@derive(Copy, Eq, Show) pub enum Error {
+    BadCodec
+    BadChunk(u64)
+    Length(u64)
+    TooLarge
+    Truncated
+    BadCopy
+    BadInput
+    CompressFailed
+}
+
+/// Reusable buffers for one encoder thread.
+pub struct EncodeScratch {
+    priv rgb: Vec<u8>
+    priv comp: Vec<u8>
+    priv chunks: Vec<Chunk>
+    priv lz4_table: Vec<u32>
+    priv lz4_out: Vec<u8>
+    priv zstd: std.compress.zstd.CompressScratch
+}
+
+pub fn EncodeScratch.new() -> EncodeScratch {
+    EncodeScratch {
+        rgb: Vec.new<u8>()
+        comp: Vec.with_capacity<u8>(HOST_CHUNK_RAW)
+        chunks: Vec.with_capacity<Chunk>(MAX_CHUNKS)
+        lz4_table: Vec.with_capacity<u32>(4096)
+        lz4_out: Vec.with_capacity<u8>(HOST_CHUNK_RAW)
+        zstd: std.compress.zstd.CompressScratch.new()
+    }
+}
+
+/// Drops the previous message's chunks and compressed bytes while keeping capacity.
+pub fn EncodeScratch.clear_groups(mut s: EncodeScratch) {
+    s.comp.clear()
+    s.chunks.clear()
+}
+
+pub fn EncodeScratch.comp_view(s: EncodeScratch) -> [u8] from { s } {
+    s.comp.view_of()
+}
+
+pub fn EncodeScratch.chunks_view(s: EncodeScratch) -> [Chunk] from { s } {
+    s.chunks.view_of()
+}
+
+/// Packs the rects of a BGRA source (little-endian BGRA, 4 bytes per pixel, `stride` bytes per
+/// row) into `rgb` as row-major RGB24 in rect order. `rgb` is left with 16 bytes of write slack
+/// so SIMD stores can overlap.
+pub fn pack_rgb_from_bgra(mut rgb: Vec<u8>, bgra: [u8], stride: u64, rects: [Rect]) -> u64 fails { Error } {
+    let raw_bytes: u64 = 0
+    for r in rects {
+        if r.w == 0 || r.h == 0 { fail Error.BadInput }
+        raw_bytes += r.w.to_u64() * r.h.to_u64() * 3
+    }
+    rgb.resize_u8(raw_bytes + 16, 0)
+    let dst: [u8] = rgb.view_of_mut()
+    let idx: simd<u8, 16> = std.simd.u8x16.from_array(
+        [2u8, 1u8, 0u8, 6u8, 5u8, 4u8, 10u8, 9u8, 8u8, 14u8, 13u8, 12u8, 0u8, 0u8, 0u8, 0u8]
+    )
+    let out_at: u64 = 0
+    if stride == 0 { fail Error.BadInput }
+    for r in rects {
+        let row_bytes: u64 = r.w.to_u64() * 4
+        if row_bytes > stride { fail Error.BadInput }
+        let last_row: u64 = r.y.to_u64() + r.h.to_u64() - 1
+        if last_row > bgra.len / stride { fail Error.BadInput }
+        let row_start: u64 = last_row * stride + (r.x.to_u64() + r.w.to_u64()) * 4
+        if row_start > bgra.len { fail Error.BadInput }
+        let w: u64 = r.w.to_u64()
+        let h: u64 = r.h.to_u64()
+        let x4: u64 = r.x.to_u64() * 4
+        for row in 0..h {
+            let src_at: u64 = (r.y.to_u64() + row) * stride + x4
+            let groups: u64 = w / 4
+            let i: u64 = 0
+            while i < groups {
+                let v: simd<u8, 16> = std.simd.u8x16.load(bgra, src_at + i * 16)
+                std.simd.u8x16.store(std.simd.u8x16.swizzle(v, idx), mut dst, out_at + i * 12)
+                i += 1
+            }
+            let col: u64 = groups * 4
+            while col < w {
+                let p: u64 = src_at + col * 4
+                let packed: u32 = bgra[p + 2].to_u32() | (bgra[p + 1].to_u32() << 8) | (bgra[p].to_u32() << 16)
+                std.bytes.store_u32_le_slice(mut dst, out_at + col * 3, packed)
+                col += 1
+            }
+            out_at += w * 3
+        }
+    }
+    rgb.truncate(raw_bytes)
+    raw_bytes
+}
+
+/// Compresses the RGB24 pixels of `rects` from `bgra` as one region group, appending its chunks to
+/// the scratch's chunk list and compressed bytes to its byte buffer. Returns the raw byte count.
+pub fn EncodeScratch.append_group(
+    mut s: EncodeScratch, bgra: [u8], stride: u64, rects: [Rect], codec: Codec, chunk_raw_bytes: u64
+) -> u64 fails { Error } {
+    let raw_bytes: u64 = pack_rgb_from_bgra(mut s.rgb, bgra, stride, rects)?
+    if raw_bytes == 0 { return 0 }
+    let size: u64 = if chunk_raw_bytes == 0 { 1 } else if chunk_raw_bytes > MAX_CHUNK_RAW { MAX_CHUNK_RAW } else { chunk_raw_bytes }
+    let rgb: [u8] = s.rgb.view_of()
+    let at: u64 = 0
+    while at < raw_bytes {
+        let end: u64 = if at + size > raw_bytes { raw_bytes } else { at + size }
+        let part: [u8] = rgb[at..end]
+        let before: u64 = s.comp.len()
+        match codec {
+            Codec.Raw => s.comp.push_bytes(part)
+            Codec.Zstd => {
+                let written: u64 = std.compress.zstd.compress_with_scratch_into(part, mut s.zstd, mut s.comp)
+                if written == 0 { fail Error.CompressFailed }
+            }
+            Codec.Lz4 => {
+                lz4_compress_block(part, mut s.lz4_table, mut s.lz4_out)
+                s.comp.push_bytes(s.lz4_out.view_of())
+            }
+        }
+        let written: u64 = s.comp.len() - before
+        s.chunks.push(Chunk { raw_len: (end - at).to_u32(), comp_len: written.to_u32() })
+        at = end
+    }
+    raw_bytes
+}
+
+/// Writes one REGION message into `out`, replacing its contents. The caller supplies the chunk
+/// table and compressed bytes (possibly assembled from several groups).
+pub fn build_message(
+    pts_us: u64, flags: u8, codec: Codec, copies: [Copy], rects: [Rect],
+    chunks: [Chunk], comp: [u8], mut out: Vec<u8>
+) -> u64 {
+    out.clear()
+    out.push_u64_be(pts_us)
+    out.push_byte(flags)
+    out.push_byte(codec.id())
+    if flags & FLAG_COPIES != 0 {
+        out.push_u16_be(copies.len.to_u16())
+        for c in copies {
+            out.push_u16_be(c.sx.to_u16())
+            out.push_u16_be(c.sy.to_u16())
+            out.push_u16_be(c.dx.to_u16())
+            out.push_u16_be(c.dy.to_u16())
+            out.push_u16_be(c.w.to_u16())
+            out.push_u16_be(c.h.to_u16())
+        }
+    }
+    out.push_u16_be(rects.len.to_u16())
+    for r in rects {
+        out.push_u16_be(r.x.to_u16())
+        out.push_u16_be(r.y.to_u16())
+        out.push_u16_be(r.w.to_u16())
+        out.push_u16_be(r.h.to_u16())
+    }
+    out.push_u16_be(chunks.len.to_u16())
+    for ch in chunks {
+        out.push_u32_be(ch.raw_len)
+        out.push_u32_be(ch.comp_len)
+    }
+    out.push_bytes(comp)
+    out.len()
+}
+
+/// Convenience one-message encode: clears the scratch's group buffers, packs and compresses the
+/// rects, and writes the complete message into `out`. Returns the message byte length.
+pub fn encode(
+    pts_us: u64, flags: u8, codec: Codec, copies: [Copy], rects: [Rect],
+    bgra: [u8], stride: u64, chunk_raw_bytes: u64,
+    mut scratch: EncodeScratch, mut out: Vec<u8>
+) -> u64 fails { Error } {
+    scratch.clear_groups()
+    let _ = scratch.append_group(bgra, stride, rects, codec, chunk_raw_bytes)?
+    build_message(
+        pts_us, flags, codec, copies, rects,
+        scratch.chunks_view(), scratch.comp_view(), mut out
+    )
+}
+
+// LZ4 block compressor. Matches the standard block format: literal/match sequences, 16-bit
+// little-endian offsets, and the last 5 bytes always literal. Table is 4096 entries of pos + 1.
+
+@overflow(wrap)
+priv fn lz4_hash(seq: u32) -> u64 {
+    ((seq * 2654435761u32) >> 20u32).to_u64()
+}
+
+priv fn lz4_push_len(mut out: Vec<u8>, extra_in: u64) {
+    let extra: u64 = extra_in
+    while extra >= 255 {
+        out.push_byte(255)
+        extra -= 255
+    }
+    out.push_byte(extra.to_u8())
+}
+
+@overflow(wrap)
+priv fn lz4_compress_block(src: [u8], mut table: Vec<u32>, mut out: Vec<u8>) {
+    out.clear()
+    let n: u64 = src.len
+    if n == 0 {
+        out.push_byte(0)
+        return
+    }
+    table.clear()
+    let i: u64 = 0
+    while i < 4096 {
+        table.push(0u32)
+        i += 1
+    }
+    let anchor: u64 = 0
+    if n >= 13 {
+        let mflimit: u64 = n - 12
+        let match_limit: u64 = n - 5
+        let at: u64 = 0
+        while at <= mflimit {
+            let seq: u32 = std.bytes.load_u32_le(src, at)
+            let h: u64 = lz4_hash(seq)
+            let slot: u32 = table[h]
+            table[h] = (at + 1).to_u32()
+            if slot != 0 {
+                let cand: u64 = slot.to_u64() - 1
+                if at - cand <= 65535 && std.bytes.load_u32_le(src, cand) == seq {
+                    let mlen: u64 = 4
+                    while at + mlen < match_limit && src[cand + mlen] == src[at + mlen] {
+                        mlen += 1
+                    }
+                    let lit_len: u64 = at - anchor
+                    let token_lit: u8 = if lit_len < 15 { (lit_len << 4).to_u8() } else { 0xf0 }
+                    let match_code: u64 = mlen - 4
+                    let token_match: u8 = if match_code < 15 { match_code.to_u8() } else { 15u8 }
+                    out.push_byte(token_lit | token_match)
+                    if lit_len >= 15 { lz4_push_len(mut out, lit_len - 15) }
+                    if lit_len > 0 { out.push_bytes(src[anchor..at]) }
+                    let offset: u32 = (at - cand).to_u32()
+                    out.push_u16_le(offset.to_u16())
+                    if match_code >= 15 { lz4_push_len(mut out, match_code - 15) }
+                    at += mlen
+                    anchor = at
+                    if at > mflimit { break }
+                }
+            }
+            at += 1
+        }
+    }
+    let lit_len: u64 = n - anchor
+    let token_lit: u8 = if lit_len < 15 { (lit_len << 4).to_u8() } else { 0xf0 }
+    out.push_byte(token_lit)
+    if lit_len >= 15 { lz4_push_len(mut out, lit_len - 15) }
+    if lit_len > 0 { out.push_bytes(src[anchor..n]) }
+}

@@ -1,0 +1,452 @@
+namespace sidetab.region_decode_tests
+
+priv fn load() -> std.json.Value needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("docs/test-vectors/regions-v1.json") ?? ""
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn str_of(v: std.json.Value, k: str) -> str {
+    let .Some(x) = v.get_view(k) else { return "" }
+    x.as_str() ?? ""
+}
+
+priv fn n(v: std.json.Value, k: str) -> u64 {
+    let .Some(x) = v.get_view(k) else { return 0 }
+    x.as_u64() ?? 0
+}
+
+priv fn bool_of(v: std.json.Value, k: str) -> bool {
+    let .Some(x) = v.get_view(k) else { return false }
+    x.as_bool() ?? false
+}
+
+priv fn unhex(t: str) -> Vec<u8> { std.enc.hex_decode_vec(t) ?? [] }
+
+priv fn rects_of(v: std.json.Value) -> Vec<sidetab.region_codec.Rect> {
+    let out: Vec<sidetab.region_codec.Rect> = []
+    let .Some(list) = v.get_view("rects") else { return out }
+    for i in 0..list.len() {
+        let .Some(row) = list.at_view(i) else { continue }
+        let .Some(x) = row.at_view(0) else { continue }
+        let .Some(y) = row.at_view(1) else { continue }
+        let .Some(w) = row.at_view(2) else { continue }
+        let .Some(h) = row.at_view(3) else { continue }
+        out.push(sidetab.region_codec.Rect {
+            x: (x.as_u64() ?? 0).to_u32(), y: (y.as_u64() ?? 0).to_u32(),
+            w: (w.as_u64() ?? 0).to_u32(), h: (h.as_u64() ?? 0).to_u32(),
+        })
+    }
+    out
+}
+
+priv fn copies_of(v: std.json.Value) -> Vec<sidetab.region_codec.Copy> {
+    let out: Vec<sidetab.region_codec.Copy> = []
+    let .Some(list) = v.get_view("copies") else { return out }
+    for i in 0..list.len() {
+        let .Some(row) = list.at_view(i) else { continue }
+        let .Some(sx) = row.at_view(0) else { continue }
+        let .Some(sy) = row.at_view(1) else { continue }
+        let .Some(dx) = row.at_view(2) else { continue }
+        let .Some(dy) = row.at_view(3) else { continue }
+        let .Some(w) = row.at_view(4) else { continue }
+        let .Some(h) = row.at_view(5) else { continue }
+        out.push(sidetab.region_codec.Copy {
+            sx: (sx.as_u64() ?? 0).to_u32(), sy: (sy.as_u64() ?? 0).to_u32(),
+            dx: (dx.as_u64() ?? 0).to_u32(), dy: (dy.as_u64() ?? 0).to_u32(),
+            w: (w.as_u64() ?? 0).to_u32(), h: (h.as_u64() ?? 0).to_u32(),
+        })
+    }
+    out
+}
+
+priv fn sha256_rgba(rgb: [u8]) -> str {
+    let rgba: Vec<u8> = Vec.with_capacity(rgb.len / 3 * 4)
+    let i: u64 = 0
+    while i + 2 < rgb.len {
+        rgba.push_byte(rgb[i])
+        rgba.push_byte(rgb[i + 1])
+        rgba.push_byte(rgb[i + 2])
+        rgba.push_byte(255)
+        i += 3
+    }
+    let sha = std.crypto.Sha256.new()
+    sha.update(rgba)
+    std.enc.hex_32(sha.finish())
+}
+
+priv fn sha256_bytes(bytes: [u8]) -> str {
+    let sha = std.crypto.Sha256.new()
+    sha.update(bytes)
+    std.enc.hex_32(sha.finish())
+}
+
+priv fn pattern_canvas_rgba(w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            out.push_byte(((7 * x + 3 * y) & 255).to_u8())
+            out.push_byte(((x ^ y) & 255).to_u8())
+            out.push_byte(((x * y + 11) & 255).to_u8())
+            out.push_byte(255)
+        }
+    }
+    out
+}
+
+test "every region message decodes to its expected rgba" {
+    provide { std.sys.Host } {
+        let root = load()
+        let scratch = sidetab.region_decode.DecodeScratch.new()
+        let seen: u64 = 0
+        for key in ["messages", "zstdMessages", "lz4Messages"] {
+            let .Some(list) = root.get_view(key) else { continue }
+            for i in 0..list.len() {
+                let .Some(m) = list.at_view(i) else { continue }
+                let data = unhex(str_of(m, "payloadHex"))
+                let cw = n(m, "canvasW")
+                let ch = n(m, "canvasH")
+                let header = sidetab.region_decode.parse(data, cw, ch, cw * ch * 3, false)?
+                assert header.pts_us == n(m, "ptsUs")
+                assert header.flags == n(m, "flags").to_u8()
+                assert header.codec.id() == n(m, "codec").to_u8()
+                assert header.raw_bytes == n(m, "rawBytes")
+                assert header.refresh() == (n(m, "flags") & 1 != 0)
+                let expected_rects = rects_of(m)
+                assert header.rects.len() == expected_rects.len()
+                for j in 0..expected_rects.len() {
+                    assert header.rects[j] == expected_rects[j]
+                }
+                assert header.copies.len() == 0
+                let rgb: Vec<u8> = []
+                sidetab.region_decode.decompress(header, data, mut rgb, mut scratch)?
+                assert rgb.len() == n(m, "rawBytes")
+                assert sha256_rgba(rgb) == str_of(m, "rgbaSha256")
+                seen += 1
+            }
+        }
+        assert seen == 13
+    }
+}
+
+test "every invalid region payload is rejected" {
+    provide { std.sys.Host } {
+        let root = load()
+        let scratch = sidetab.region_decode.DecodeScratch.new()
+        let .Some(list) = root.get_view("invalid") else { assert false; return }
+        let refused: u64 = 0
+        for i in 0..list.len() {
+            let .Some(m) = list.at_view(i) else { continue }
+            let data = unhex(str_of(m, "payloadHex"))
+            let stage = str_of(m, "stage")
+            let cw = n(m, "canvasW")
+            let ch = n(m, "canvasH")
+            let max_raw = n(m, "maxRawBytes")
+            let ok = try {
+                let header = sidetab.region_decode.parse(data, cw, ch, max_raw, false)?
+                if stage == "decode" {
+                    let rgb: Vec<u8> = []
+                    sidetab.region_decode.decompress(header, data, mut rgb, mut scratch)?
+                }
+                true
+            } catch {
+                sidetab.region_codec.Error.BadCodec
+                | sidetab.region_codec.Error.BadChunk(_)
+                | sidetab.region_codec.Error.Length(_)
+                | sidetab.region_codec.Error.TooLarge
+                | sidetab.region_codec.Error.Truncated
+                | sidetab.region_codec.Error.BadCopy
+                | sidetab.region_codec.Error.BadInput
+                | sidetab.region_codec.Error.CompressFailed => false,
+            }
+            assert !ok
+            refused += 1
+        }
+        assert refused == 26
+    }
+}
+
+test "copy messages decode and apply to the expected canvas" {
+    provide { std.sys.Host } {
+        let root = load()
+        let scratch = sidetab.region_decode.DecodeScratch.new()
+        let .Some(list) = root.get_view("copyMessages") else { assert false; return }
+        let seen: u64 = 0
+        for i in 0..list.len() {
+            let .Some(m) = list.at_view(i) else { continue }
+            let data = unhex(str_of(m, "payloadHex"))
+            let cw = n(m, "canvasW")
+            let ch = n(m, "canvasH")
+            let header = sidetab.region_decode.parse(data, cw, ch, cw * ch * 3, true)?
+            assert header.has_copies()
+            assert header.refresh() == false
+            let expected_copies = copies_of(m)
+            let expected_rects = rects_of(m)
+            assert header.copies.len() == expected_copies.len()
+            for j in 0..expected_copies.len() {
+                assert header.copies[j] == expected_copies[j]
+            }
+            assert header.rects.len() == expected_rects.len()
+            for j in 0..expected_rects.len() {
+                assert header.rects[j] == expected_rects[j]
+            }
+            let rgb: Vec<u8> = []
+            sidetab.region_decode.decompress(header, data, mut rgb, mut scratch)?
+            assert sha256_rgba(rgb) == str_of(m, "rgbaSha256")
+
+            let canvas = pattern_canvas_rgba(cw, ch)
+            let bytes: u64 = cw * ch * 4
+            let ctx = sidetab.region_decode.DecodeScratch.new()
+            sidetab.region_decode.decode_into(data, cw, ch, cw * ch * 3, true, mut canvas, mut ctx)?
+            assert sha256_bytes(canvas) == str_of(m, "canvasRgbaSha256")
+            let again = sidetab.region_decode.decode_canvas(data, cw, ch, cw * ch * 3, true)?
+            assert again.len() == bytes
+            seen += 1
+        }
+        assert seen == 4
+    }
+}
+
+test "every copy invalid payload is rejected" {
+    provide { std.sys.Host } {
+        let root = load()
+        let .Some(list) = root.get_view("copyInvalid") else { assert false; return }
+        let refused: u64 = 0
+        for i in 0..list.len() {
+            let .Some(m) = list.at_view(i) else { continue }
+            let data = unhex(str_of(m, "payloadHex"))
+            let ok = try {
+                let _ = sidetab.region_decode.parse(
+                    data, n(m, "canvasW"), n(m, "canvasH"), n(m, "maxRawBytes"),
+                    bool_of(m, "copyEnabled")
+                )?
+                true
+            } catch {
+                sidetab.region_codec.Error.BadCodec
+                | sidetab.region_codec.Error.BadChunk(_)
+                | sidetab.region_codec.Error.Length(_)
+                | sidetab.region_codec.Error.TooLarge
+                | sidetab.region_codec.Error.Truncated
+                | sidetab.region_codec.Error.BadCopy
+                | sidetab.region_codec.Error.BadInput
+                | sidetab.region_codec.Error.CompressFailed => false,
+            }
+            assert !ok
+            refused += 1
+        }
+        assert refused == 17
+    }
+}
+
+test "block-aligned messages parse with copy negotiated" {
+    provide { std.sys.Host } {
+        let root = load()
+        let seen: u64 = 0
+        for key in ["messages", "zstdMessages", "lz4Messages"] {
+            let .Some(list) = root.get_view(key) else { continue }
+            for i in 0..list.len() {
+                let .Some(m) = list.at_view(i) else { continue }
+                let data = unhex(str_of(m, "payloadHex"))
+                let header = sidetab.region_decode.parse(
+                    data, n(m, "canvasW"), n(m, "canvasH"), n(m, "canvasW") * n(m, "canvasH") * 3, true
+                )?
+                assert header.copies.len() == 0
+                assert header.rects.len() == rects_of(m).len()
+                seen += 1
+            }
+        }
+        assert seen == 13
+    }
+}
+
+test "a copy message is rejected before copy is negotiated" {
+    provide { std.sys.Host } {
+        let root = load()
+        let .Some(list) = root.get_view("copyMessages") else { assert false; return }
+        let .Some(m) = list.at_view(0) else { assert false; return }
+        let data = unhex(str_of(m, "payloadHex"))
+        let ok = try {
+            let _ = sidetab.region_decode.parse(data, n(m, "canvasW"), n(m, "canvasH"), n(m, "canvasW") * n(m, "canvasH") * 3, false)?
+            true
+        } catch {
+            sidetab.region_codec.Error.BadCodec
+        | sidetab.region_codec.Error.BadChunk(_)
+        | sidetab.region_codec.Error.Length(_)
+        | sidetab.region_codec.Error.TooLarge
+        | sidetab.region_codec.Error.Truncated
+        | sidetab.region_codec.Error.BadCopy
+        | sidetab.region_codec.Error.BadInput
+        | sidetab.region_codec.Error.CompressFailed => false,
+        }
+        assert !ok
+    }
+}
+
+test "parse rejects short headers, empty tables and unconfigured canvas" {
+    let short_ok = try {
+        let _ = sidetab.region_decode.parse([0u8; 11], 64, 64, 4096, false)?
+        true
+    } catch {
+        sidetab.region_codec.Error.Truncated => false,
+        sidetab.region_codec.Error.BadCodec | sidetab.region_codec.Error.BadChunk(_)
+        | sidetab.region_codec.Error.Length(_) | sidetab.region_codec.Error.TooLarge
+        | sidetab.region_codec.Error.BadCopy | sidetab.region_codec.Error.BadInput
+        | sidetab.region_codec.Error.CompressFailed => true,
+    }
+    assert !short_ok
+
+    let zero_rects: Vec<u8> = std.Vec.zeroed_u8(12)
+    zero_rects[10] = 0
+    zero_rects[11] = 0
+    let ok = try {
+        let _ = sidetab.region_decode.parse(zero_rects, 64, 64, 4096, false)?
+        true
+    } catch {
+        sidetab.region_codec.Error.Length(_) => false,
+        sidetab.region_codec.Error.BadCodec | sidetab.region_codec.Error.BadChunk(_)
+        | sidetab.region_codec.Error.TooLarge | sidetab.region_codec.Error.Truncated
+        | sidetab.region_codec.Error.BadCopy | sidetab.region_codec.Error.BadInput
+        | sidetab.region_codec.Error.CompressFailed => true,
+    }
+    assert !ok
+
+    let zero_chunks: Vec<u8> = []
+    for b in [0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] { zero_chunks.push_byte(b) }
+    for b in [0u8, 0, 0, 0, 0, 64, 0, 64] { zero_chunks.push_byte(b) }
+    zero_chunks.push_byte(0)
+    zero_chunks.push_byte(0)
+    let ok2 = try {
+        let _ = sidetab.region_decode.parse(zero_chunks, 64, 64, 4096, false)?
+        true
+    } catch {
+        sidetab.region_codec.Error.BadChunk(0) => false,
+        sidetab.region_codec.Error.BadCodec | sidetab.region_codec.Error.BadChunk(_)
+        | sidetab.region_codec.Error.Length(_) | sidetab.region_codec.Error.TooLarge
+        | sidetab.region_codec.Error.Truncated | sidetab.region_codec.Error.BadCopy
+        | sidetab.region_codec.Error.BadInput | sidetab.region_codec.Error.CompressFailed => true,
+    }
+    assert !ok2
+
+    let no_bytes: Vec<u8> = []
+    let ok3 = try {
+        let _ = sidetab.region_decode.parse(no_bytes, 0, 0, 0, false)?
+        true
+    } catch {
+        sidetab.region_codec.Error.BadCodec
+        | sidetab.region_codec.Error.BadChunk(_)
+        | sidetab.region_codec.Error.Length(_)
+        | sidetab.region_codec.Error.TooLarge
+        | sidetab.region_codec.Error.Truncated
+        | sidetab.region_codec.Error.BadCopy
+        | sidetab.region_codec.Error.BadInput
+        | sidetab.region_codec.Error.CompressFailed => false,
+    }
+    assert !ok3
+}
+
+test "direct chunk decompression checks lengths and expands" {
+    let scratch = sidetab.region_decode.DecodeScratch.new()
+    let rgb: Vec<u8> = []
+    let empty: Vec<sidetab.region_codec.Chunk> = []
+    let ok0 = try {
+        sidetab.region_decode.decompress_chunks(sidetab.region_codec.Codec.Raw, [], empty, mut rgb, mut scratch)?
+        true
+    } catch {
+        sidetab.region_codec.Error.BadChunk(0) => false,
+        sidetab.region_codec.Error.BadCodec | sidetab.region_codec.Error.BadChunk(_)
+        | sidetab.region_codec.Error.Length(_) | sidetab.region_codec.Error.TooLarge
+        | sidetab.region_codec.Error.Truncated | sidetab.region_codec.Error.BadCopy
+        | sidetab.region_codec.Error.BadInput | sidetab.region_codec.Error.CompressFailed => true,
+    }
+    assert !ok0
+
+    let truncated: [sidetab.region_codec.Chunk; 1] = [sidetab.region_codec.Chunk { raw_len: 12, comp_len: 6 }]
+    let ok1 = try {
+        let out: Vec<u8> = []
+        sidetab.region_decode.decompress_chunks(sidetab.region_codec.Codec.Raw, [1u8, 2, 3], truncated, mut out, mut scratch)?
+        true
+    } catch {
+        sidetab.region_codec.Error.BadChunk(0) => false,
+        sidetab.region_codec.Error.BadCodec | sidetab.region_codec.Error.BadChunk(_)
+        | sidetab.region_codec.Error.Length(_) | sidetab.region_codec.Error.TooLarge
+        | sidetab.region_codec.Error.Truncated | sidetab.region_codec.Error.BadCopy
+        | sidetab.region_codec.Error.BadInput | sidetab.region_codec.Error.CompressFailed => true,
+    }
+    assert !ok1
+
+    let mismatch: [sidetab.region_codec.Chunk; 1] = [sidetab.region_codec.Chunk { raw_len: 11, comp_len: 11 }]
+    let ok2 = try {
+        let out: Vec<u8> = []
+        let data: [u8; 12] = [0u8; 12]
+        sidetab.region_decode.decompress_chunks(sidetab.region_codec.Codec.Raw, data, mismatch, mut out, mut scratch)?
+        true
+    } catch {
+        sidetab.region_codec.Error.Length(11) => false,
+        sidetab.region_codec.Error.BadCodec | sidetab.region_codec.Error.BadChunk(_)
+        | sidetab.region_codec.Error.Length(_) | sidetab.region_codec.Error.TooLarge
+        | sidetab.region_codec.Error.Truncated | sidetab.region_codec.Error.BadCopy
+        | sidetab.region_codec.Error.BadInput | sidetab.region_codec.Error.CompressFailed => true,
+    }
+    assert !ok2
+
+    let huge: [sidetab.region_codec.Chunk; 1] = [
+        sidetab.region_codec.Chunk { raw_len: 1_048_577, comp_len: 8 }
+    ]
+    let ok3 = try {
+        let out: Vec<u8> = []
+        sidetab.region_decode.decompress_chunks(sidetab.region_codec.Codec.Raw, [0u8; 8], huge, mut out, mut scratch)?
+        true
+    } catch {
+        sidetab.region_codec.Error.TooLarge => false,
+        sidetab.region_codec.Error.BadCodec | sidetab.region_codec.Error.BadChunk(_)
+        | sidetab.region_codec.Error.Length(_) | sidetab.region_codec.Error.Truncated
+        | sidetab.region_codec.Error.BadCopy | sidetab.region_codec.Error.BadInput
+        | sidetab.region_codec.Error.CompressFailed => true,
+    }
+    assert !ok3
+
+    let raw: Vec<u8> = []
+    for i in 0..300u64 { raw.push_byte((i % 251).to_u8()) }
+    let chunks: [sidetab.region_codec.Chunk; 1] = [
+        sidetab.region_codec.Chunk { raw_len: 300, comp_len: 300 }
+    ]
+    let out: Vec<u8> = []
+    sidetab.region_decode.decompress_chunks(sidetab.region_codec.Codec.Raw, raw, chunks, mut out, mut scratch)?
+    assert out == raw
+    let rgba: Vec<u8> = []
+    rgba.resize_u8(400, 0)
+    assert sidetab.region_decode.expand_rgba(out, mut rgba) == 100
+    assert rgba[0] == raw[0] && rgba[1] == raw[1] && rgba[2] == raw[2] && rgba[3] == 255
+    assert rgba[396] == raw[297] && rgba[397] == raw[298] && rgba[398] == raw[299] && rgba[399] == 255
+
+    let total: u64 = 600_000
+    let big: Vec<u8> = []
+    for i in 0..total { big.push_byte((i % 253).to_u8()) }
+    let split: [sidetab.region_codec.Chunk; 2] = [
+        sidetab.region_codec.Chunk { raw_len: 300_000, comp_len: 300_000 },
+        sidetab.region_codec.Chunk { raw_len: 300_000, comp_len: 300_000 },
+    ]
+    let decoded: Vec<u8> = []
+    sidetab.region_decode.decompress_chunks(sidetab.region_codec.Codec.Raw, big, split, mut decoded, mut scratch)?
+    assert decoded == big
+
+    let small: [u8; 6] = [1u8, 2, 3, 4, 5, 6]
+    let fits: Vec<u8> = []
+    fits.resize_u8(4, 0)
+    assert sidetab.region_decode.expand_rgba(small, mut fits) == 1
+    assert fits[0] == 1 && fits[1] == 2 && fits[2] == 3 && fits[3] == 255
+    let none: Vec<u8> = []
+    assert sidetab.region_decode.expand_rgba(small, mut none) == 0
+
+    let pixels: u64 = 600_000
+    let big_rgb: Vec<u8> = []
+    for i in 0..pixels * 3 { big_rgb.push_byte((i % 249).to_u8()) }
+    let big_rgba: Vec<u8> = []
+    big_rgba.resize_u8(pixels * 4, 0)
+    assert sidetab.region_decode.expand_rgba(big_rgb, mut big_rgba) == pixels
+    for index in [0u64, 1, 299_999, 300_001, pixels - 1] {
+        assert big_rgba[index * 4] == big_rgb[index * 3]
+        assert big_rgba[index * 4 + 1] == big_rgb[index * 3 + 1]
+        assert big_rgba[index * 4 + 2] == big_rgb[index * 3 + 2]
+        assert big_rgba[index * 4 + 3] == 255
+    }
+}

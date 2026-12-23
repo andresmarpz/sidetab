@@ -107,6 +107,9 @@ static LONG WINAPI crash_handler(EXCEPTION_POINTERS *info) {
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
+// Defined in selftest_regions.cpp. Returns -1 for normal mode, or the bench exit code.
+int selftest_regions(int argc, char **argv, bool *ok);
+
 static bool check(const char *name, bool ok) {
     printf("%s: %s\n", name, ok ? "ok" : "FAIL");
     return ok;
@@ -1190,6 +1193,9 @@ int main(int argc, char **argv) {
     SetUnhandledExceptionFilter(crash_handler);
     if (argc > 1 && std::strcmp(argv[1], "bench-capture") == 0) return capture_bench_main();
     bool ok = true;
+    begin_test("regions");
+    int regions_exit = selftest_regions(argc, argv, &ok);
+    if (regions_exit >= 0) return regions_exit;
     begin_test("host_name");
     uint8_t host[256];
     size_t host_len = st_host_name(host, sizeof(host));

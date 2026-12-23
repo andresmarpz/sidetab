@@ -1050,7 +1050,6 @@ priv fn release_pipeline(mut s: Session) -> bool needs { Os } {
     s.video.has_native = false
     s.video.pending_sets.clear()
     s.video.unacked_sets.clear()
-    s.video.scaled_send_reports.clear()
     s.video.untiled_in_flight = 0i64
     s.video.scaled_in_flight = 0i64
     s.tiles.tile_stale_mask = 0u8

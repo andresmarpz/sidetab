@@ -625,7 +625,7 @@ static VTPixelTransferSessionRef enc_make_transfer_session(void) {
 }
 
 - (void)setBitrate:(uint32_t)bitrate high:(uint32_t)high {
-    dispatch_sync(_workQueue, ^{
+    dispatch_async(_workQueue, ^{
         self->_normalBitrate = enc_clamp_bps(bitrate);
         if (high == 0) {
             double scaled = (double)self->_normalBitrate * self->_highRatio;

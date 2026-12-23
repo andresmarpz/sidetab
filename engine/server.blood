@@ -349,7 +349,7 @@ pub fn is_loopback_host(host: str) -> bool {
     let lower: str = std.text.ascii_lower_str(bare)
     bare == "127.0.0.1"
         || bare == "::1"
-        || lower == "localhost"
+        || bare == "localhost"
         || bare.starts_with("127.")
         || lower.starts_with("::ffff:127.")
 }

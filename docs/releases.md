@@ -4,9 +4,9 @@ The default release is built on an Apple silicon Mac. Pushing a tag alone does n
 upload files. The optional [GitHub workflow](../.github/workflows/release.yml) runs
 only when `SIDETAB_CI_RELEASE` is `true` and requires the same signing key.
 
-1. Update the changelog, desktop and Windows crate versions and lockfiles, Windows
-   version resource and installer fallback, Mac bundle version and Android version.
-   Increase `CFBundleVersion` and `versionCode` for each release.
+1. Update the changelog, desktop app version, Windows version resource and installer
+   fallback, Mac bundle version and Android version. Increase `CFBundleVersion` and
+   `versionCode` for each release.
 2. Start from a clean `main` with passing checks. Follow the [build setup](../CONTRIBUTING.md).
    Confirm the original signing key is in `~/.config/sidetab/` before building.
    A new key cannot update installed copies.

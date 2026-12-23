@@ -1,0 +1,19 @@
+namespace engine;
+
+test "explicit data dir is used verbatim" {
+    provide { std.sys.Host, Os } {
+        let base = sidetab.settings.Options.default()
+        let spaced = sidetab.settings.Options {
+            data_dir: .Some("  ")
+            control_stdio: true
+            ..base.clone()
+        }
+        assert resolve_data_dir(spaced) == "  "
+        let empty = sidetab.settings.Options {
+            data_dir: .Some("")
+            control_stdio: true
+            ..base
+        }
+        assert resolve_data_dir(empty) == ""
+    }
+}

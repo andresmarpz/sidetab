@@ -9,7 +9,7 @@ bindings to OS APIs, everything else in Blood, with the same behaviour and speed
 |---|---|---|
 | `core/` | `sidetab` | Pure logic: wire format, crypto, policies, codecs. No OS calls, no `ffi` imports. |
 | `engine/*.blood` | `engine` | The host engine for macOS **and** Windows: server, session, control protocol. |
-| `engine/mac/*.m`, `engine/win/*.c` | | Thin bindings behind `engine/platform.h`. No decisions in them. |
+| `engine/native/mac/*.m`, `engine/native/win/*.cpp` | | Thin bindings behind `engine/native/platform.h`. No decisions in them. |
 | `app/*.blood` | `panel` | The desktop control panel, built with Blood's `ui`. |
 | `android/` | `tablet` | Blood library behind JNI. Kotlin only where Android has no C API. |
 

@@ -15,21 +15,21 @@ See the [research log](../research-log.md) for the measurements behind each deci
 
 ### Root cause (confirmed)
 
-- `startRegionSettleTimer` (`Session.swift:2722-2735`) fires `regionSettleTick` every 25 ms on the session queue,
+- `startRegionSettleTimer` (`engine/session_regions.blood` `start_region_settle_timer`) fires `regionSettleTick` every 25 ms on the session queue,
   with no condition on whether video is playing.
-- `regionSettleTick` (`Session.swift:2748-2847`) sends a REGION whenever `planner.settleDue(now)` is
+- `regionSettleTick` (`engine/session_regions.blood` `region_settle_tick`) sends a REGION whenever `planner.settleDue(now)` is
   non-empty and the pipe is not full (`tabletBehind(.region) || pendingSets.count >= 3`, line 2783).
-- `RegionPlanner.settleDue` (`RegionPlanner.swift:145-151`) returns every video-owned block unchanged for
-  `settleUs`. That is 100 ms on USB and 200 ms on Wi-Fi (`Session.swift:1248`). In `fullvideo`
-  (`FullAreaAnimView`, `tools/bench/Sources/sidetab-bench/Workloads.swift:322`), the dark stripes'
+- `RegionPlanner.settleDue` (`core/region_planner.blood` `settle_due`) returns every video-owned block unchanged for
+  `settleUs`. That is 100 ms on USB and 200 ms on Wi-Fi (`engine/session_regions.blood` (`settle_us`)). In `fullvideo`
+  (`FullAreaAnimView`, `tools/bench/workloads.blood`), the dark stripes'
   hue drifts by less than 1 RGB step per frame. Many 64 px blocks are therefore bit-identical for 100 ms or more, go
   due, get settled (p50 26 blocks, **81 B**), and change again a moment later. youtube does the same
   with dark and letterboxed areas (p50 2 blocks). The trace recorded 534 settles in 19.4 s (27/s) and 386 in 29.4 s.
-- Each settle REGION is appended to `unackedSets` in `flushRegion` (`Session.swift:2890-2899`, kind
-  `.region`) and occupies one of `maxUnackedSingle = 3` slots (`Session.swift:462`, `tabletBehind`
+- Each settle REGION is appended to `unackedSets` in `flush_region` (`engine/session_regions.blood`, kind
+  `.region`) and occupies one of `maxUnackedSingle = 3` slots (`engine/session.blood`, `tablet_behind`
   at 3465-3472). On the tablet, `submitRegion` (`CanvasCompositor.kt:372`) leads to a separate
   `drawAndSwap`, so a settle costs a real present and its ack arrives a full present later. The next 60 Hz
-  capture finds 3 unacked sets and is skipped (`Session.swift:2332`): 234 / 207 `tabletBehind`
+  capture finds 3 unacked sets and is skipped (`engine/session_regions.blood`): 234 / 207 `tabletBehind`
   skips, which caps output at 52.1 / 51.3 uFPS against 59 with regions off. That is about 0.44 lost captures per settle.
 - This is not checkerboard. `exclusive` already keeps each capture on one path (0 dual-emit captures), and
   settled blocks are static by definition.
@@ -42,18 +42,18 @@ Settle exists to make video-owned pixels crisp once they **stop**. While video i
 settle every 25 ms buys almost nothing (the blocks churn back to video) and costs a capture each time.
 Batch them instead:
 
-- `Session.swift`: add `private var lastRegionVideoUs: Int64 = 0` and `private var lastSettleSentUs: Int64 = 0`.
+- `engine/session*.blood`: add `private var lastRegionVideoUs: Int64 = 0` and `private var lastSettleSentUs: Int64 = 0`.
   Reset both in the same place `regionPlanner` is (re)built (`~1240`) and in `stopRegionSettleTimer`'s
   callers' teardown.
-- In `processRegionFrame`, right after `videoSubmitted = handleScaledFrame(...)` (`Session.swift:2614`):
+- In `processRegionFrame`, right after `videoSubmitted = handleScaledFrame(...)` (`engine/session_regions.blood`):
   `if videoSubmitted { lastRegionVideoUs = Int64(encStartUs) }`.
-- New pure helper in `LinkBudget.swift`, under `enum LinkBudget`:
+- New pure helper in `core/link_budget.blood`, under `enum LinkBudget`:
 
 ```swift
     static let videoActiveUs: Int64 = 100_000
     static let midVideoSettleIntervalUs: Int64 = 250_000
 
-    /// Whether a settle may go now (`docs/specs/06-night-fixes.md` R5). While region video went out in
+    /// Whether a settle may go now (spec 06 R5). While region video went out in
     /// the last `videoActiveUs`, settles are batched to one per `intervalUs`: each one costs the tablet a
     /// present and one of the three pacing slots, so a settle every 25 ms skips a capture each time.
     static func settleAllowed(nowUs: Int64, lastVideoUs: Int64, lastSettleUs: Int64,
@@ -92,7 +92,7 @@ Considered and rejected:
 
 ### Tests
 
-Swift-only check in `RegionVectorCheck.swift` (`checkSettlePacing`, called in `run`):
+Blood test in `core/rate_governor_tests.blood`:
 
 ```swift
         let cases: [(Int64, Int64, Int64, Bool)] = [   // now, lastVideo, lastSettle, expect
@@ -107,8 +107,7 @@ Swift-only check in `RegionVectorCheck.swift` (`checkSettlePacing`, called in `r
 Commands, from the repo root:
 
 ```
-cd engine && swift build -c release && cd ..
-engine/.build/release/sidetab-engine --check-region-vectors docs/test-vectors/regions-v1.json
+blood test --release
 python3 tools/gen_region_vectors.py --check
 ```
 
@@ -128,16 +127,16 @@ python3 tools/gen_region_vectors.py --check
 ### (a) Root causes, ranked by ms contribution
 
 #### A1. Detection runs on captures whose changed blocks are video-owned (the whole latency cost on scroll/hscroll/video). CONFIRMED.
-- `Session.swift:2401` calls `RegionCopyDetect.detect` whenever `changed >= 16` blocks. Nothing
+- `engine/session_regions.blood` calls `core/region_copy_detect.blood` `detect` whenever `changed >= 16` blocks. Nothing
   checks ownership first. The ownership filter runs only *inside* each verification
-  (`RegionCopyDetect.swift:63`, `regionOwned` at `:223-253`), after the GPU work is done.
+  (`core/region_copy_detect.blood`, `region_owned`), after the GPU work is done.
 - Once a scroll has gone video (`99.7% s0`), every changed block is sticky video-owned
-  (`RegionPlanner.observe`, `RegionPlanner.swift:74-80`; `stickyMin: 16`, `Session.swift:1257`),
+  (`core/region_planner.blood` `observe`; `stickyMin: 16`, `engine/session_regions.blood`),
   and blocks only become region-owned again after a settle (100 ms quiet). So for the rest
   of the gesture every frame pays:
-  - `probeHashes`: one synchronous command buffer (`RegionGPU.swift` `probeHashes`, `waitUntilCompleted`);
+  - `probeHashes`: one synchronous command buffer (`engine/region_gpu.blood` `probe_hashes` (native `waitUntilCompleted`));
   - `referenceMatches` over the bbox of the changed blocks (a full-canvas dispatch on a scroll);
-  - up to 3 `shiftMismatch` full-bbox dispatches, each with its own `waitUntilCompleted` (`maxVerifies = 3`, `RegionCopyDetect.swift:9`).
+  - up to 3 `shiftMismatch` full-bbox dispatches, each with its own `waitUntilCompleted` (`maxVerifies = 3`, `core/region_copy_detect.blood`).
   Then `regionOwned` drops every segment and the frame goes video anyway.
 - This matches the numbers:
   - scroll `cap->enc` 3.4 → 8.9 ms p50 (+5.5);
@@ -145,10 +144,10 @@ python3 tools/gen_region_vectors.py --check
   - fullvideo/youtube `cap->encStart` 8.8–8.9 ms.
   The glass deltas (+3.9/+11.8, +3.4/+11.4) follow from this cost plus the extra skips (17 → 54).
 - The diff itself is NOT the cost: `changedBlocks` is literally `changedSegments(surface).blocks(...)`
-  (`RegionGPU.swift:233-235`), the same kernel and the same sync wait.
+  (`engine/region_gpu.blood`), the same kernel and the same sync wait.
 
 #### A2. `lastWasStrong` skips probing after the previous shift fails (kills COPY after one speed change). CONFIRMED.
-- Where: `RegionCopyDetect.swift:84-109`.
+- Where: `core/region_copy_detect.blood`.
   - If `previous.ratio >= 0.8` and `verify(previous.shift)` fails, no probes run, and the frame
     has no copy.
   - With no copy, a full-page change goes video (over budget or over `hotBlocksMax`).
@@ -160,23 +159,23 @@ python3 tools/gen_region_vectors.py --check
   coalesced capture (and 54 skips happened) doubles the per-capture shift, which fails this gate.
 
 #### A3. Matched set has holes at unchanged rows → `copyRects` > 64 → nil (why drag/winmove never copy). CONFIRMED.
-- `RegionCopyDetect.swift:62`: `matched = segments.subtracting(mismatched)` uses only *changed*
+- `core/region_copy_detect.blood`: `matched = segments.subtracting(mismatched)` uses only *changed*
   segments.
   - On flat-background text, the blank rows between lines (and blank columns) are unchanged
     after a shift, so they are not in `segments`.
   - Every text line becomes its own run in every block column.
-  - `copyRects` (`RegionCopy.swift:197-215`) bridges no gaps (`gapRows: 0`) and returns nil
+  - `copyRects` (`core/region_copy.blood`) bridges no gaps (`gapRows: 0`) and returns nil
     above `RegionWire.maxCopies` (64).
   - the drag: 601 of 908 detects verified a probe candidate (`verifies=1`), and then
     `copyRects` refused it.
-- Why the self-check passes: `RegionCopyCheck.pageBackground` (`RegionCopyCheck.swift:236-245`)
+- Why the self-check passes: the end-to-end COPY test background (`core/region_copy_detect_tests.blood`)
   is `base | ((x/8 + y) % 5)`. Every background row differs from its neighbours, so every row
   changes on a shift and the matched set has no holes. Real pages are flat.
 - Cost: drag p50 +6.6 ms. Detection costs `detectUs` 1.73/4.19 ms on 908 frames, plus
   fine-rect packing (`packUs`) on frames that still send ~118 KB.
 
 #### A4. Bench `scroll`/`hscroll` scroll by fractional pixels (a bench artifact, not a product bug). CONFIRMED.
-- `tools/bench/Sources/sidetab-bench/Workloads.swift:635` sets `view.scrollOffset = CGFloat(t * 360.0)`,
+- `tools/bench/workloads.blood` sets `view.scrollOffset = CGFloat(t * 360.0)`,
   and `:670` sets `CGFloat(t * 140.0)`.
 - Both are fractional points, so the glyph anti-aliasing changes every frame and no exact
   per-pixel shift exists.
@@ -184,7 +183,7 @@ python3 tools/gen_region_vectors.py --check
   bench can never show a copy on scroll/hscroll, even with A1–A3 fixed.
 
 #### Other observations
-- `Session.swift:2636-2640`: with copy negotiated, video blocks stay video-owned even when the
+- `engine/session_regions.blood`: with copy negotiated, video blocks stay video-owned even when the
   video submit fails. This is correct per §4.5 but lengthens sticky ownership. It is noise
   next to A1.
 - Fine rects (`RegionCopyDetect.rects`, `:120-149`) cut `compBytes` 125 → 118 KB on drag. They
@@ -199,20 +198,20 @@ python3 tools/gen_region_vectors.py --check
 
 #### R2-A. Typing goes `slow` (the diagnosis confirmed, with one correction)
 
-- `RegionPlanner.observe` (`engine/Sources/sidetab-engine/RegionPlanner.swift:58-91`) shifts an
+- `core/region_planner.blood` `observe` (`core/region_planner.blood`) shifts an
   8-bit per-block history once per call. A block is hot when it changed in `>= hotMin` (5) of
-  the last 8 calls (`RegionPlanner.swift:80`).
+  the last 8 calls (`core/region_planner.blood`).
 - `observe` is called only for **non-empty** captures. `processRegionFrame`
-  (`Session.swift:2368-2371`) returns early on an empty diff, before `planner.observe`
-  (`Session.swift:2433`). So the window is "the last 8 captures that changed anything",
+  (`engine/session_regions.blood`) returns early on an empty diff, before `planner.observe`
+  (`engine/session_regions.blood` (`handle_region_frame`)). So the window is "the last 8 captures that changed anything",
   not the last 8 captures. In a typing run the only thing that changes is the text line, so
   the caret/glyph block changes in nearly every non-empty capture. About 5 keystrokes in the same
   64 px block (≈4–5 characters at 2×) make it hot, whatever the rate.
-- `regionMotion` (`Session.swift:2658-2671`, hot test at 2664) returns `(true, "hot")` for **any** non-empty
+- `region_motion` (`engine/session_regions.blood`) returns `(true, "hot")` for **any** non-empty
   `hotNew`, even one block that then goes lossless. `finishRegionFrame` → `RateGovernor.didProcess`
-  (`Session.swift:2673-2680`, `RateGovernor.swift:78-93`) enters slow immediately. Typing keeps
+  (`engine/session_regions.blood`, `core/rate_governor.blood`) enters slow immediately. Typing keeps
   it slow for the burst, because each keystroke is "hot" again within the 250 ms `exitUs`.
-- At 60 Hz this classification is harmless: `rateGovernor` is nil (`Session.swift:1100-1108`),
+- At 60 Hz this classification is harmless: `rateGovernor` is nil (`engine/session_regions.blood`),
   and hot blocks that compress well stay lossless. Only the governor turns it into a cost.
 - Spec 03 §4 (`docs/specs/03-virtual-display-120hz.md:87-94`) says "typing (2–26 cold blocks)
   is not motion". That assumed typing blocks stay cold, which the per-non-empty-capture history
@@ -220,11 +219,11 @@ python3 tools/gen_region_vectors.py --check
 
 #### R2-B. Drag/video: slow mode never decimates. It delays every capture by ~6.3 ms (corrects the "GPU contention" as the main cause)
 
-- `RateGovernor.admit` (`RateGovernor.swift:70-74`) defers a capture that comes sooner than
+- `RateGovernor.admit` (`core/rate_governor.blood`) defers a capture that comes sooner than
   `spacing = 1e6/60 − 2000 = 14,667 µs` after `lastProcessedUs`, to `lastProcessedUs + spacing`.
 - `didProcess` sets `lastProcessedUs = frameUs`, the **capture's display time**
-  (`RateGovernor.swift:79`). The deferred frame is processed by the timer with its own
-  `frameUs` (`Session.swift:2708-2713` `fireDeferredRegionFrame` → `processRegionFrame(pending.frame, frameUs: pending.frameUs)`).
+  (`core/rate_governor.blood`). The deferred frame is processed by the timer with its own
+  `frameUs` (`engine/session_regions.blood` `fire_deferred_region_frame` → `process_region_frame`).
 - On a steady 120 Hz capture grid (8,333 µs), the next capture always arrives **after** the
   deferral deadline (16,667 > 14,667). So the stored frame is never replaced; the timer always
   fires and processes it, and `lastProcessedUs` moves only one capture interval. Result:
@@ -235,9 +234,9 @@ python3 tools/gen_region_vectors.py --check
 - Matches the flight data: `cap->enc` p95 0.09 → 8.30 ms (the deferral); uFPS 44 → 59 (more
   frames reach the tablet than at 60 Hz, where SCK hands over ~44 distinct drag frames/s); the
   tablet cannot absorb that, so `unackedSets` sits at `maxUnackedSingle` = 3
-  (`Session.swift:462`, `tabletBehind` at `Session.swift:3465-3472`) → 188 `tabletBehind`
+  (`engine/session.blood`, `tablet_behind` in `engine/session_native.blood`) → 188 `tabletBehind`
   skips, a 3-deep queue and +5.4/+12.5 ms glass. The video pacer (`RateGovernor.shouldSubmitVideo`,
-  12.5 ms, `Session.swift:1832-1836`) only thins H.264 to ≈60/s and then picks frames that were
+  12.5 ms, `engine/session_policy.blood`) only thins H.264 to ≈60/s and then picks frames that were
   already deferred, so `video` regresses the same way.
 - The vectors missed it: `rate_vectors` "drag … admits 14 ms apart"
   (`tools/gen_region_vectors.py:947-978`) calls `admit` but never simulates the timer firing,
@@ -255,25 +254,25 @@ python3 tools/gen_region_vectors.py --check
 
 ### R4(a): DONE (`a10d9cc`)
 
-Root cause: the skip branch in `processRegionFrame` (`Session.swift:2332-2340` at `c2b4559`) returned before `skipScaled`, which was the only caller of `RungGovernor.onSkip` (`Session.swift:3048`).
+Root cause: the skip branch in `processRegionFrame` (`engine/session_regions.blood` at `c2b4559`) returned before `skipScaled`, which was the only caller of `RungGovernor.onSkip` (`engine/session_policy.blood`).
 
 ### R4(b): LinkMeter climbs to the 300 Mb/s ceiling on Wi-Fi
 
 #### Root cause (confirmed)
 
-`LinkMeter` (`LinkBudget.swift:19-105`) has three evidence paths. On a healthy Wi-Fi stream all three are silent,
+`LinkMeter` (`core/link_budget.blood`) has three evidence paths. On a healthy Wi-Fi stream all three are silent,
 so only the idle growth acts:
 
-1. **Samples need `waited == true`** (`LinkBudget.swift:51-58`). `Server.send/sendFrame/sendTiles`
-   (`Server.swift:190, 230, 276`) set `waited = _pendingBytes > 0` before `addBacklog`. `NWConnection`'s
+1. **Samples need `waited == true`** `core/link_budget.blood`. `Server.send/sendFrame/sendTiles`
+   (`engine/client.blood` and `engine/server.blood`) set `waited = _pendingBytes > 0` before `addBacklog`. `NWConnection`'s
    `.contentProcessed` fires when the **kernel** accepts the bytes. The macOS TCP send buffer
    autotunes to hundreds of KB or more, and the session paces itself first (`tabletBehind` with
-   `maxUnackedSingle = 3`, `Session.swift:462`), so the app backlog is almost always 0 when a send starts.
+   `maxUnackedSingle = 3`, `engine/session.blood`), so the app backlog is almost always 0 when a send starts.
    No waited completions means no window gets `minBusyUs` of busy time, and `sampleBps` stays nil.
    The trace showed `sampleMbps: null` all run.
-2. **Bloat needs median − min RTT > 40 ms** (`LinkBudget.swift:61-82`). Because the stream is
+2. **Bloat needs median − min RTT > 40 ms** `core/link_budget.blood`. Because the stream is
    app-limited, the kernel queue never fills: RTT is about 4 ms over the minimum, so there is never a cut.
-3. **Idle growth treats "no sample" as "idle"** (`LinkBudget.swift:97-103`). Two seconds after the last sample
+3. **Idle growth treats "no sample" as "idle"** `core/link_budget.blood`. Two seconds after the last sample
    (here, two seconds after `init`), every 25 ms tick multiplies `bps` by `1 + 0.10·dt`. From 5 MB/s
    (40 Mb/s) to the 37.5 MB/s ceiling is `ln(7.5)/ln(1.1)` ≈ 21 s, which matches the "~20 s". The stream is
    **app-limited, not idle**: we send 3.8 Mb/s because the tablet paces us, not because the link is free.
@@ -304,7 +303,7 @@ Keep the waited-sample EWMA and the bloat cut. Replace idle growth with growth b
 - `ceilingBps`: 37_500_000 → **18_750_000** (150 Mb/s). The raw 5 GHz probe measured 89 Mb/s
   (research log), so 300 was never reachable.
 - Telemetry: add `"goodputMbps"` (the last `goodput1s`) and `"capMbps"` to the `link` line
-  (`emitLinkLine`, `Session.swift:2037-2047`), and document them in `tools/flight/SPEC.md`.
+  (`emitLinkLine`, `engine/session_link.blood` `emit_link_line`), and document them in `tools/flight/SPEC.md`.
 
 With 3.8 Mb/s of demand this holds L at 40 Mb/s (the initial). That gives `backlogLimit` = 200 KB (was 1.46 MB),
 `R` ≈ 30 Mb/s and `videoTarget` = min(settings, 20 Mb/s). Those are sane budgets. On a saturating workload the
@@ -334,15 +333,14 @@ kernel buffer fills, waited samples appear, and they set L from the link.
     app-limited window close.
   - Add "the ceiling is 150 Mb/s".
   - Keep the instant/busy/short/bloat/floor cases. Their numbers must not change.
-- Swift: `LinkBudget.swift` `LinkMeterConfig` gets `goodputGain = 1.5` and `goodputWindows = 40`;
-  `RegionVectorCheck.checkLinkMeter` reads them (optional keys, defaulting to those values).
+- Blood: `core/link_budget.blood` `LinkMeterConfig` gets `goodput_gain = 1.5` and `goodput_windows = 40`;
+  `core/link_budget_tests.blood` reads the vector sections.
 - Commands, from the repo root:
 
 ```
 python3 tools/gen_region_vectors.py            # regenerate docs/test-vectors/regions-v1.json
 python3 tools/gen_region_vectors.py --check
-cd engine && swift build -c release && cd ..
-engine/.build/release/sidetab-engine --check-region-vectors docs/test-vectors/regions-v1.json
+blood test --release
 cd android && ./gradlew testDebugUnitTest   # the JSON is shared; must stay green
 ```
 

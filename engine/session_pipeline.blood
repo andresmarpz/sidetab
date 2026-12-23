@@ -230,7 +230,7 @@ priv fn display_request_for(s: Session, fps: i64) -> (DisplayRequest, Vec<PointS
         max_pixel_width: max_w
         max_pixel_height: max_h
         refresh_hz: refresh
-        max_refresh_hz: refresh
+        max_refresh_hz: if s.hello.max_fps > 0i64 { sat_u32(s.hello.max_fps) } else { refresh }
         serial: s.serial
         reserved: 0u32
         millimeters_wide: pixel_w.to_f64() / dpi * 25.4
@@ -619,7 +619,9 @@ pub fn start_capture(mut s: Session, display: u64) needs { Os, std.sys.Env } {
     let capture_fps: u32 = encoder_fps(capture_fps_i)
     if s.fake_source {
         stop_fake_capture(mut s)
-        let source = FakeSource.new(stream_w, stream_h, stream_w, stream_h, capture_fps)
+        let desktop_w: u32 = sat_u32(s.hello.width_px)
+        let desktop_h: u32 = sat_u32(s.hello.height_px)
+        let source = FakeSource.new(desktop_w, desktop_h, stream_w, stream_h, capture_fps)
         let held = FakeSource.share(source)
         let old_source = std.mem.replace<Option<FakeSource>>(mut s.capture.fake_source, .Some(held))
         match old_source {
@@ -1500,6 +1502,21 @@ priv fn create_native_encoder(mut s: Session) -> bool needs { Os } {
     true
 }
 
+/// Pixel size of the capture frames this platform delivers in this session.
+/// Windows duplicates the display mode and the fake source draws the HELLO canvas;
+/// ScreenCaptureKit is configured to emit the stream size.
+pub fn capture_frame_size(s: Session) -> (u32, u32) {
+    let stream_w: u32 = sat_u32(s.video.stream_mode.width_px)
+    let stream_h: u32 = sat_u32(s.video.stream_mode.height_px)
+    if !std.os.windows() && !s.fake_source {
+        return (stream_w, stream_h)
+    }
+    if s.display.pixel_width > 0u32 && s.display.pixel_height > 0u32 {
+        return (s.display.pixel_width, s.display.pixel_height)
+    }
+    (sat_u32(s.hello.width_px), sat_u32(s.hello.height_px))
+}
+
 priv fn create_tile_encoders(mut s: Session, grid: sidetab.tiles.TileGrid) -> bool needs { Os } {
     let count: u64 = grid.tile_count()
     let count_f: f64 = count.to_f64()
@@ -1509,9 +1526,19 @@ priv fn create_tile_encoders(mut s: Session, grid: sidetab.tiles.TileGrid) -> bo
     let tile_high_mbps: f64 = if tile_high_floor < 50.0 { tile_high_floor } else { 50.0 }
     let handles: Vec<u64> = Vec.with_capacity<u64>(count)
     let slots: Vec<EncoderSlot> = Vec.with_capacity<EncoderSlot>(count)
+    let (frame_w, frame_h) = capture_frame_size(s)
     let index: u64 = 0u64
     while index < count {
-        let rect = sidetab.tiles.TileGrid.tile_rect(grid, index)
+        let rect = match sidetab.tiles.TileGrid.frame_rect(grid, index, frame_w, frame_h) {
+            .Some(value) => value,
+            .None => {
+                for encoder in handles {
+                    if encoder != 0u64 { Os.encoder_free(encoder) }
+                }
+                engine.fail(mut s, "the tile buffers could not be created")
+                return false
+            },
+        }
         let x_valid = rect.x >= 0i32
         let y_valid = rect.y >= 0i32
         let w_valid = rect.width > 0i32
@@ -1747,15 +1774,19 @@ pub fn start_pipeline(mut s: Session) needs { Os, std.sys.Clock, std.sys.Env } {
     set_rung_governor_count(mut s, governor_count)
     let stream_width: u32 = sat_u32(s.video.stream_mode.width_px)
     let stream_height: u32 = sat_u32(s.video.stream_mode.height_px)
-    let env_copy: bool = match std.sys.Env.var_non_empty("SIDETAB_REGION_COPY") {
-        .Some(text) => text == "1",
-        .None => false,
+    if !s.regions.copy_env_checked {
+        let env_copy: bool = match std.sys.Env.var_non_empty("SIDETAB_REGION_COPY") {
+            .Some(text) => text == "1",
+            .None => false,
+        }
+        s.regions.copy_allowed = s.regions.copy_allowed && env_copy
+        s.regions.copy_env_checked = true
     }
     let copy_offered: bool = match s.hello.regions {
         .Some(caps) => caps.copy >= 1i64,
         .None => false,
     }
-    s.regions.copy_negotiated = s.regions.active && s.regions.copy_allowed && env_copy && copy_offered
+    s.regions.copy_negotiated = s.regions.active && s.regions.copy_allowed && copy_offered
     s.regions.last_shift = .None
     let capture_override: Option<i64> = debug_rate("SIDETAB_CAPTURE_FPS")
     let display_override: Option<i64> = match debug_rate("SIDETAB_FORCE_DISPLAY_HZ") {

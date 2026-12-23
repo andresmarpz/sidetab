@@ -1,5 +1,8 @@
 # Sidetab Latency Benchmarks
 
+> Historical record. Old source paths named in the entries below (Swift, Rust and
+> `windows/`) exist at commit `a7f1934`; read them with `git show a7f1934:<path>`.
+
 Hardware: MacBook Pro M5 ↔ TCL TAB A1 Plus (Android 16, Qualcomm SM4450, 2400×1600, 2×2 1200×800 H.264 tiles @ 60 fps, 50 Mbps, lossless PNG stills enabled).
 
 ## Targets

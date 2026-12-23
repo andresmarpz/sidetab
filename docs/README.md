@@ -18,7 +18,7 @@ technical contracts here.
   and the control protocol between the desktop app and the engine.
 - [pairing.md](pairing.md) — wire protocol v3: pairing, AES-GCM encryption and multiple
   computers per tablet.
-- [windows.md](windows.md) — the Windows host design. **In progress.**
-- [Windows testing](../windows/TESTING.md) — build and test the experimental Windows host.
+- [windows.md](windows.md) — the Windows host: virtual display driver, capture, encode, input
+  and hardware testing.
 - [Publishing a release](releases.md) — signing, packaging and download checks.
 - [Benchmarks](benchmarks.md) — workloads, measurements and tradeoffs.

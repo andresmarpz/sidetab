@@ -1,0 +1,35 @@
+/// Unicode text helpers for host, client and file names.
+namespace sidetab.text
+
+/// Trims Unicode whitespace and newlines from both ends, like Swift's
+/// `trimmingCharacters(in: .whitespacesAndNewlines)`.
+pub fn trim_unicode(s: str) -> str {
+    let start: u64 = s.len
+    let end: u64 = 0u64
+    let at: u64 = 0u64
+    while at < s.len {
+        let d = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(d.c) {
+            if start == s.len { start = at }
+            end = at + d.len
+        }
+        at += d.len
+    }
+    if start >= end { return "" }
+    if start == 0u64 && end == s.len { return s.clone() }
+    let part: view str = s[start..end]
+    part.to_owned()
+}
+
+/// Prefix of at most `max` extended grapheme clusters, like Swift's `String.prefix(max)`.
+pub fn prefix_graphemes(s: str, max: u64) -> str {
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    while at < s.len && count < max {
+        at = std.text.next_grapheme(s, at)
+        count += 1u64
+    }
+    if at >= s.len { return s.clone() }
+    let part: view str = s[0u64..at]
+    part.to_owned()
+}

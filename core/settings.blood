@@ -132,8 +132,8 @@ pub struct ConfigureChange {
     pub rebuild: bool
 }
 
-/// Applies the Swift engine's validation and clamps. `rebuild` is true when a cheap
-/// reconfigure is not enough and the session pipeline must restart.
+/// Applies the engine's validation and clamps. `rebuild` is true when a cheap reconfigure is
+/// not enough and the session pipeline must restart.
 pub fn apply_configure(
     mut settings: Settings,
     update: ConfigureUpdate,
@@ -257,8 +257,8 @@ pub fn parse_options(args: [str], link_budget_default: bool) -> Options fails { 
         } else if arg == "--name" {
             i += 1
             if i < args.len() {
-                let trimmed = args[i].trim()
-                if !trimmed.is_empty() { opts.host_name = .Some(trimmed.clone()) }
+                let trimmed = sidetab.text.trim_unicode(args[i])
+                if !trimmed.is_empty() { opts.host_name = .Some(trimmed) }
             }
         } else if arg == "--port" {
             i += 1

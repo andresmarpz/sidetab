@@ -1,4 +1,4 @@
-/// Cursor sampler (Cursor.swift): position every 4 ms and shape every 50 ms in its own fork.
+/// Cursor sampler: position every 4 ms and shape every 50 ms in its own fork.
 namespace engine;
 
 const POSITION_INTERVAL_NS: u64 = 4_000_000u64

@@ -28,19 +28,21 @@ because:
    exposes `NV_ENC_PRESET_P1_GUID` + `NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY`, `zeroReorderDelay`,
    single-frame VBV, `repeatSPSPPS`, and `maxQP`.
 
-## Proposed Architecture
+## Implementation
 
-Add `windows/src/win/nvenc.rs` implementing `VideoEncoder` via direct runtime loading of
-`nvEncodeAPI64.dll` (shipped in `System32` with all NVIDIA display drivers):
+`engine/native/win/nvenc.cpp` implements the direct NVENC encoder via runtime loading of
+`nvEncodeAPI64.dll` (shipped in `System32` with all NVIDIA display drivers). The encoder
+wrapper in `engine/native/win/encoder.cpp` tries the paths in order:
 
 - **Zero build/packaging dependencies**: Loaded dynamically from System32 with `LoadLibraryExW("nvEncodeAPI64.dll", LOAD_LIBRARY_SEARCH_SYSTEM32)`
   and `GetProcAddress("NvEncodeAPICreateInstance")`. Struct layouts follow NVENC API v11.1 / v12.x
-  (supported by driver 520+, verified on `610.88`). Cross-compiles with `cargo xwin` unchanged.
+  (supported by driver 520+, verified on `610.88`). Cross-compiles with `scripts/windows-sdk.sh`
+  unchanged.
 - **Fallback chain**:
-  1. Direct NVENC (`NvEncH264Encoder`) when `d3d_device` is an NVIDIA adapter (`VendorId == 0x10DE`),
-     `nvEncodeAPI64.dll` loads, and session initialization succeeds.
-  2. Hardware Media Foundation MFT (`MfH264Encoder`, for AMD/Intel GPUs or if NVENC session limit
-     is hit).
+  1. Direct NVENC (`engine/native/win/nvenc.cpp`) when the D3D11 device is an NVIDIA adapter
+     (`VendorId == 0x10DE`), `nvEncodeAPI64.dll` loads, and session initialization succeeds.
+  2. Hardware Media Foundation MFT (`engine/native/win/media_foundation.cpp`, for AMD/Intel GPUs
+     or if the NVENC session limit is hit).
   3. Software `CMSH264EncoderMFT`.
 - **Direct GPU input path (zero VideoProcessor)**:
   - Each tile encoder keeps its own private `ID3D11Device` + `ID3D11DeviceContext` on the NVIDIA
@@ -81,8 +83,8 @@ Add `windows/src/win/nvenc.rs` implementing `VideoEncoder` via direct runtime lo
   `NvEncodeAPIGetMaxSupportedVersion`: an older driver fails `NvEncodeAPICreateInstance` or the session
   open, and Sidetab falls back to the MFT.
 - **Hand-written struct layouts**: No SDK headers are vendored. Struct sizes, field offsets and the
-  function-list offsets in `nvenc.rs` are transcribed from `nvEncodeAPI.h` v11.1 (x86_64), so a change
-  of `NVENCAPI_VERSION` means re-checking every offset.
+  function-list offsets in `engine/native/win/nvenc.cpp` are transcribed from `nvEncodeAPI.h`
+  v11.1 (x86_64), so a change of `NVENCAPI_VERSION` means re-checking every offset.
 - **DLL loading**: `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`, never the exe directory.
 - **Color accuracy on `NV_ENC_BUFFER_FORMAT_ARGB`**: Verify with `ffmpeg` decode + pixel delta
   check against lossless stills (max RGB delta ≤ 3/255, matching VideoProcessor BT.709 output).

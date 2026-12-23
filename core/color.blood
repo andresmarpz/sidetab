@@ -108,7 +108,7 @@ pub fn bgra_region_to_nv12(
     if stride < row_bytes {
         return false
     }
-    if !bgra_row_fits(bgra.len(), h, stride, row_bytes) {
+    if !bgra_row_fits(bgra.len(), std.u64.saturating_add(oy, h), stride, row_bytes) {
         return false
     }
     let y_len = w * h

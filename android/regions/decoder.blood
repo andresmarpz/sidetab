@@ -1,5 +1,5 @@
 /// The JNI REGION decoder: decompress chunks and expand RGB24 to RGBA in the direct buffer.
-/// Negative return codes match the old Rust entry: -1 codec, -2 source/table, -3 decode, -4 dst, -5 large.
+/// Negative return codes: -1 codec, -2 source/table, -3 decode, -4 dst, -5 large.
 namespace tablet;
 
 priv const MAX_CHUNK_RAW: u64 = 1_048_576u64

@@ -44,6 +44,6 @@ On the tablet, tap to click, press and hold to right-click, or scroll with two f
 
 ## Build from source
 
-See [Contributing](CONTRIBUTING.md#development-setup) for Mac and Android builds. The [experimental Windows host](windows/TESTING.md) is available as source only.
+See [Contributing](CONTRIBUTING.md#development-setup) for Mac, Windows and Android builds, and [docs/windows.md](docs/windows.md) for the Windows host.
 
 [How it works](docs/architecture.md) · [Release notes](https://github.com/andresmarpz/sidetab/releases/latest) · [Security](SECURITY.md) · [MIT license](LICENSE)

@@ -4,7 +4,7 @@
 
 - Read [docs/architecture.md](docs/architecture.md) for how the pieces fit together.
 - Read [docs/protocol.md](docs/protocol.md) before touching anything on the wire. It is a
-  contract between the host engines and the Android app.
+  contract between the host engine and the Android app.
 - For a bug, open an issue with the host OS, tablet model, Android version, transport (USB or
   Wi-Fi) and the steps that reproduce it.
 - For a large change, open an issue or a draft pull request first. Small pull requests are much
@@ -14,122 +14,143 @@
 
 | Path | What it is |
 | --- | --- |
-| `core/` | Blood package. Logic every host shares, linked into the engine as a static library. |
-| `engine/` | Swift package. The macOS display, capture, encode, network and input engine. |
-| `app/` | Rust crate. The desktop control panel, built with [Rune](https://github.com/anomalyco/rune). |
-| `windows/` | Experimental Windows engine. See [Windows testing](windows/TESTING.md). |
-| `android/` | Kotlin Android app. Decoder, tiling, stills, lossless regions, touch input. `android/regions/` is its Blood REGION decoder behind JNI. |
-| `docs/` | Architecture and protocol contracts. |
+| `core/` | Blood package `sidetab`: pure logic shared by the engine, panel, tablet decoder and tests. |
+| `engine/` | Blood package `engine`: the macOS and Windows host engine. Native bindings are in `engine/native/`. |
+| `app/` | Blood package `panel`: the desktop control panel, built with Blood's `ui`. Windows resources are in `app/windows/`. |
+| `android/` | Kotlin Android app. `android/regions/` is its Blood REGION decoder behind JNI. |
+| `docs/` | Architecture, protocols, design specs and test vectors. |
 | `scripts/` | Build and packaging scripts. |
 | `brand/` | Source artwork for the Mac and Windows icons. |
-| `tools/` | Protocol probe, fake host, benchmarks and telemetry tools. |
+| `tools/` | Protocol probe, fake host, stream checks, benchmarks and vector generators. |
 | `research/` | Display and codec experiments with [measured results](research/results/). |
 | `dist/` | Build output. Not committed. |
 
 ## Development setup
 
+### Blood
+
+Blood is pre-alpha and breaks between releases, so `core/.blood-version` pins one. Install it
+once:
+
+```sh
+./scripts/install-blood.sh
+```
+
+The binary is `~/.blood/bin/blood`; add `~/.blood/bin` to `PATH` or call it directly. Fetch
+the pinned packages when needed:
+
+```sh
+blood pkg fetch
+```
+
+From the repository root, check and test everything:
+
+```sh
+blood check
+blood lint
+blood test --release
+```
+
+Check the Windows target as well:
+
+```sh
+source scripts/windows-sdk.sh
+BLOOD_TARGET=x86_64-pc-windows-msvc blood check
+```
+
+The shared test vectors in `docs/test-vectors/` are read by `blood test`; keep them in sync
+with `tools/gen_*_vectors.py --check` when you change a policy or codec.
+
 ### Build the Mac app
 
-Install Xcode Command Line Tools, Rust via rustup, `librsvg` (`brew install librsvg`) and
-[Blood](#shared-core-blood).
-To include the tablet installer, build the Android app first. From the repository root:
+Requirements: macOS 15+ on Apple silicon to build, `librsvg` (`brew install librsvg`), Xcode
+Command Line Tools and Blood. The app runs on macOS 14+. To include the tablet installer,
+build Android first.
 
 ```sh
 ./scripts/build-mac.sh --no-install
 ```
 
-Open `dist/Sidetab.app`. Omit `--no-install` to install it in `~/Applications`.
+The bundle is `dist/Sidetab.app`. Omit `--no-install` to install it in `~/Applications`.
 
-### Shared core (Blood)
-
-`core/` holds the dynamic motion policy, written in [Blood](https://github.com/anomalyco/blood).
-Blood is pre-alpha and breaks between releases, so `core/.blood-version` pins one. Building it
-needs macOS 15+ on Apple silicon; the library itself runs on macOS 14.
+The script builds `engine.main` and `panel.main` with Blood, assembles the bundle and signs it
+with the local signing identity. To build and run the engine directly:
 
 ```sh
-./scripts/install-blood.sh   # once
-./scripts/build-core.sh      # after every change in core/
+mkdir -p dist/build-mac
+(cd engine && blood build engine.main --release -o ../dist/build-mac/sidetab-engine)
+dist/build-mac/sidetab-engine --control-stdio --port 7878 --data-dir "$HOME/Library/Application Support/Sidetab"
 ```
 
-After changing the policy, check it against the shared vectors. To compare two builds, run the
-benchmark on both: the same digest means they made the same decisions and predictions.
+The engine logs to stderr and serves the wire protocol on TCP 7878. The terminal running it
+needs Screen Recording permission, because the engine captures the display. For a run without
+a real display or tablet, pass `--fake-source`. Use `tools/probe.py` or
+`tools/stream_check.py` instead of a live desktop when testing protocol changes.
+
+### Build the Windows app
+
+From macOS or Linux, install `xwin` (`./scripts/install-xwin.sh`), LLVM and lld, then build:
 
 ```sh
-engine/.build/release/sidetab-engine --check-policy-vectors docs/test-vectors/hybrid-policy.json
-engine/.build/release/sidetab-engine --bench-policy 300
+./scripts/build-windows.sh
 ```
 
-### macOS engine (Swift)
-
-Requirements: macOS 14+, Xcode Command Line Tools and the built [shared core](#shared-core-blood).
-No Xcode project is needed.
+The script cross-builds `engine.main` and `panel.main` for `x86_64-pc-windows-msvc`, fetches
+the Visual C++ runtime, and writes `dist/Sidetab-windows-x64.zip`. On Windows,
+`scripts/build-windows.ps1` runs the same script with Git Bash or WSL. The engine can be built
+alone from `engine/`:
 
 ```sh
-swift build -c release --package-path engine
+source scripts/windows-sdk.sh
+mkdir -p dist/build-windows
+(cd engine && blood build engine.main --release --target x86_64-pc-windows-msvc -o ../dist/build-windows/sidetab-engine.exe)
 ```
 
-The executable is `engine/.build/release/sidetab-engine`. To run it without the Rust app:
+See [docs/windows.md](docs/windows.md) for the display driver, hardware checklist and known
+risks.
 
-```sh
-engine/.build/release/sidetab-engine --port 7878 --scale 2.0 --fps 60 --bitrate 50
-```
+### Desktop control panel
 
-It logs to stderr and serves the wire protocol on TCP 7878. The terminal running it needs
-Screen Recording permission, because the engine captures the display.
-
-There is no Swift test target yet. Verify the engine with `tools/probe.py` (below), and with a
-real tablet when you can.
-
-### macOS control panel (Rust)
-
-Requirements: Rust 1.99.1, pinned by `app/rust-toolchain.toml`. The crate is its own Cargo
-workspace and uses a pinned Rune revision.
-
-```sh
-cd app
-cargo build --release
-cargo test
-cargo clippy --all-targets
-cargo fmt --check
-```
-
-Render the window headlessly, without launching the GUI or needing a tablet:
-
-```sh
-cargo run -- --snap /tmp/sidetab.png --scene connected-usb --size 520x720
-cargo run -- --list-scenes
-```
-
-Use sample data for snapshots. Check for device names, addresses and pairing codes before sharing.
+The panel is the Blood package `panel` in `app/` (`package.blood`, `app/*.blood` and
+`app/native/`). `./scripts/build-mac.sh` and `./scripts/build-windows.sh` build it with the
+engine. Tests for state, settings, paths, adb, QR, login and supervision run under
+`blood test --release`.
 
 ### Android app (Kotlin)
 
-Requirements: JDK 17, Android SDK platform 35 and build-tools 35. The project uses the Gradle
-wrapper; do not install Gradle globally.
+Requirements: JDK 17, Android SDK platform 35, build-tools 35 and NDK 29. The project uses
+the Gradle wrapper; do not install Gradle globally.
 
-The region decoder is the Blood package `android/regions` (`tablet`), built as a JNI library for
-`arm64-v8a` only. Blood's Android target supports neither 32-bit ARM nor x86-64; on other ABIs the
-library is absent, HELLO does not offer regions and the engine streams video. One-time setup:
+The region decoder is the Blood package `android/regions` (`tablet`), built as a JNI library
+for `arm64-v8a` only. Blood's Android target supports neither 32-bit ARM nor x86-64; on other
+ABIs the library is absent, HELLO does not offer regions and the engine streams video.
+One-time setup:
 
 ```sh
-./scripts/install-blood.sh
 sdkmanager "ndk;29.0.14206865"
 ```
 
-`scripts/build-android.sh` requires NDK 29 (its clang 21 builds `std.compress.zstd`; NDK 27 fails),
-finds it at `ANDROID_NDK_HOME` or `$ANDROID_HOME/ndk/29.0.14206865`, removes stale ABIs, and builds
-`android/app/src/main/jniLibs/arm64-v8a/libsidetab_regions.so` (not committed) before Gradle.
+`scripts/build-android.sh` requires NDK 29 (its clang 21 builds `std.compress.zstd`; NDK 27
+fails), finds it at `ANDROID_NDK_HOME` or `$ANDROID_HOME/ndk/29.0.14206865`, removes stale
+ABIs, and builds `android/app/src/main/jniLibs/arm64-v8a/libsidetab_regions.so` (not
+committed) before Gradle.
 
 ```sh
 ./scripts/build-android.sh
 ```
 
-The script builds and signs a release APK at `dist/sidetab.apk`. It creates a local
-signing key under `~/.config/sidetab/` on first use. Keep it private and back it up.
-A local build cannot update an APK signed with a different key.
+The script builds and signs a release APK at `dist/sidetab.apk`. It creates a local signing
+key under `~/.config/sidetab/` on first use. Keep it private and back it up. A local build
+cannot update an APK signed with a different key.
 
-JVM unit tests cover logic that does not need Android classes; the REGION
-vectors in `docs/test-vectors/regions-v1.json` are read from the repository root:
+The region decoder allocation test runs with Blood:
+
+```sh
+blood test android/regions/decoder_alloc_tests.blood --engine native --release
+```
+
+JVM unit tests cover logic that does not need Android classes; the REGION vectors in
+`docs/test-vectors/regions-v1.json` are read from the repository root:
 
 ```sh
 cd android
@@ -140,32 +161,38 @@ Test the rest on a device with the fake host below.
 
 ### Test tools
 
-Both tools are plain Python 3. The probe needs the `cryptography` package for the v3 handshake:
+The tools are plain Python 3. Install the packages for the probe and stream checks:
 
 ```sh
 python3 -m venv .venv
-.venv/bin/pip install cryptography
+.venv/bin/pip install cryptography zstandard lz4 av pillow
 ```
 
-`ffmpeg` is optional but enables the probe's decoded-PNG output and the fake host's generated
-test pattern. Pillow is optional for the probe's still compositing.
+`ffmpeg` is optional for the probe's decoded-PNG output and required for the fake host's test
+pattern. Pillow is optional for the probe's still compositing.
 
-#### Probe the engine without a tablet
+#### Run the protocol checks without a tablet
 
-Start the desktop app and approve the probe's pairing request when it appears:
+Start an engine with a fake display and capture source, then run the probe or stream check:
 
 ```sh
-.venv/bin/python tools/probe.py \
-  --host 127.0.0.1 --port 7878 --data-dir /tmp/sidetab-probe \
-  --size 2400x1600 \
-  --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60,"tilesX":2,"tilesY":2}]' \
-  --stills
+mkdir -p dist/build-mac
+(cd engine && blood build engine.main --release -o ../dist/build-mac/sidetab-engine)
+.venv/bin/python tools/stream_check.py --engine dist/build-mac/sidetab-engine \
+  --port 7950 --label classic -- --seconds 5
+.venv/bin/python tools/stream_check.py --engine dist/build-mac/sidetab-engine \
+  --port 7951 --label hybrid -- --hybrid --seconds 5
+.venv/bin/python tools/stream_check.py --engine dist/build-mac/sidetab-engine \
+  --port 7952 --label stills -- --stills --seconds 5
+.venv/bin/python tools/stream_check.py --engine dist/build-mac/sidetab-engine \
+  --port 7953 --label regions -- --hybrid --regions --seconds 5
 ```
 
-The probe performs the v3 handshake, checks
-CONFIG/FRAME/TILE/STILL/DIRTY against the protocol, answers PINGs, logs touch input, and exits
-non-zero if the stream breaks the contract. `--help` lists pairing, standby, ACTIVATE and
-tamper-test options. Use `--out` and `--png` to keep the captured H.264 and a decoded frame.
+`tools/stream_check.py` starts the engine with `--fake-source`, runs `tools/probe.py` and exits
+non-zero on a protocol failure or a hung engine. `tools/probe.py` checks the v3 handshake,
+CONFIG, frames, tiles, keyframes, stills, dirty rectangles, ACTIVATE/standby, PING/PONG and
+touch messages; `--help` lists pairing, standby and tamper options. `tools/interop_v3.py`
+tests pairing against a fake host and a real engine.
 
 #### Test the tablet app without a Mac
 
@@ -175,8 +202,8 @@ adb reverse tcp:7878 tcp:7880
 ```
 
 Then open Sidetab on the tablet. The fake host sends a test pattern, logs taps, drags, long
-presses and scrolls, and reports the tablet's real frame rate and RTT. `--help` lists the
-options, including resizing and changing the tile grid mid-session.
+presses and scrolls, and reports the tablet's frame rate and RTT. `--help` lists the options,
+including resizing and changing the tile grid mid-session.
 
 ## Pull requests
 
@@ -185,10 +212,12 @@ options, including resizing and changing the tile grid mid-session.
 3. Add or update tests where behavior is testable. A test must fail when the behavior it names
    breaks; do not add tests that only mirror the implementation.
 4. Run the checks for the components you touched:
-   - engine: `swift build -c release` (macOS 14+)
-   - app: `cargo build --release && cargo test && cargo clippy --all-targets`
-   - android: `~/.blood/bin/blood test android/regions/decoder_alloc_tests.blood --engine native --release`
-     (from the repository root), then `./gradlew testDebugUnitTest assembleDebug`
+   - shared code, engine or panel: `blood check && blood lint && blood test --release`
+   - Windows target: `source scripts/windows-sdk.sh && BLOOD_TARGET=x86_64-pc-windows-msvc blood check`
+   - Mac app: `./scripts/build-mac.sh --no-install`
+   - Windows app: `./scripts/build-windows.sh`
+   - Android: `blood test android/regions/decoder_alloc_tests.blood --engine native --release`
+     (from the repository root), then `cd android && ./gradlew testDebugUnitTest assembleDebug`
 5. If you change the wire protocol or the control protocol, update
    [docs/protocol.md](docs/protocol.md) and both sides of the connection in the same pull
    request. If you change the architecture, update

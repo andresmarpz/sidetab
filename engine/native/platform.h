@@ -154,7 +154,7 @@ void st_capture_stop(StHandle capture);  // waits, then frees; no event follows
 typedef struct StEncoderConfig {
     uint32_t id;  // comes back as the event source
     uint32_t width, height, fps;
-    StPixelRect crop;  // the part of the frame to encode; width 0: all of it, scaled to fit
+    StPixelRect crop;  // part of the frame to encode in frame pixels; width 0: all of it; scaled to width x height
     uint32_t bitrate, high_bitrate;  // bits per second
     uint32_t max_qp;  // 0: no limit
     uint32_t software;  // 1: never use hardware

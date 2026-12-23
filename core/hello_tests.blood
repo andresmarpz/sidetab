@@ -140,7 +140,7 @@ test "regions caps parse and clamp" {
     assert hello2.regions.is_none()
 }
 
-test "hello types and huge numbers default or refuse like swift" {
+test "hello types and huge numbers default or refuse" {
     assert parse_hello_text("{\"protocol\":3,\"device\":\"t\",\"widthPx\":2400,\"heightPx\":1600}").is_some()
     assert parse_hello_text("{\"protocol\":3.0,\"device\":\"t\",\"widthPx\":2400,\"heightPx\":1600}").is_some()
     assert parse_hello_text("{\"protocol\":3.5,\"device\":\"t\",\"widthPx\":2400,\"heightPx\":1600}").is_none()

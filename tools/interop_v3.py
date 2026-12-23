@@ -1055,7 +1055,7 @@ def main():
         epilog=(
             "Examples:\n"
             "  python3 tools/interop_v3.py --fakehost --python PYTHON\n"
-            "  python3 tools/interop_v3.py --engine engine/.build/release/sidetab-engine --python PYTHON\n"
+            "  python3 tools/interop_v3.py --engine dist/build-mac/sidetab-engine --python PYTHON\n"
         ),
     )
     parser.add_argument("--engine", metavar="PATH", help="engine binary (drives its control stdio)")

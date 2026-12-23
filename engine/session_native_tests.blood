@@ -528,3 +528,41 @@ test "stored frames are retained and released exactly once" {
     }
 }
 
+
+priv fn push_unacked(mut s: Session, kind: PendingKind, sent_at_us: i64) {
+    s.video.unacked_sets.push(UnackedSet {
+        pts: 1u64
+        sent_at_us
+        kind
+        unit: 1i64
+        cls: 3i64
+        bytes: 100i64
+        encode_us: 10i64
+        clean: true
+    })
+}
+
+test "tablet behind starts after acks, honors kind limits and expires old entries" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let .Some(hello) = native_parse_hello(UNTILED_HELLO) else { assert false; return }
+        let mailbox: Mailbox<EngineMail> = Mailbox.new()
+        let s = native_test_session(move hello, sidetab.settings.Settings.default(), mailbox.sender())
+        let now_us = Os.now_us().to_i64()
+        assert !tablet_behind(mut s, PendingKind.Native)
+        s.video.acks_seen = true
+        push_unacked(mut s, PendingKind.Region, now_us)
+        push_unacked(mut s, PendingKind.Region, now_us)
+        push_unacked(mut s, PendingKind.Region, now_us)
+        assert tablet_behind(mut s, PendingKind.Region)
+        assert !tablet_behind(mut s, PendingKind.Tiles)
+        push_unacked(mut s, PendingKind.Tiles, now_us)
+        assert tablet_behind(mut s, PendingKind.Tiles)
+        for i in 0..s.video.unacked_sets.len() {
+            s.video.unacked_sets[i].sent_at_us = now_us - 600_000i64
+        }
+        assert !tablet_behind(mut s, PendingKind.Tiles)
+        assert s.video.unacked_sets.len() == 0u64
+        close_session(move s)
+        Mailbox.close_with(move mailbox, |move mail: EngineMail| -> () { drop_engine_mail(move mail) })
+    }
+}

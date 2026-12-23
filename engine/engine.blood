@@ -242,7 +242,7 @@ pub fn Engine.new(
         exit_deadline_us: 0i64
         next_periodic_us: now_us + PERMISSIONS_INTERVAL_US
         last_standby_ping_us: now_us
-        server_port: 0u16
+        server_port: options.port
         telemetry_active: false
         last_front_app: .None
         last_driver_installed: .None
@@ -274,8 +274,8 @@ pub fn Engine.start(mut e: Engine, now_us: i64) -> () needs { EngineHost } {
     emit_trusted(mut e)
 
     if std.os.windows() {
-        if !e.options.fake_source && EngineHost.detach_stale() {
-            record_log(mut e, "[vdd] detached stale virtual display")
+        if !e.options.fake_source {
+            let _ = EngineHost.detach_stale()
         }
         emit_driver_status(mut e, true, now_us)
     } else {
@@ -1734,7 +1734,7 @@ priv fn handle_forget(mut e: Engine, id: str, now_us: i64) -> () needs { EngineH
 }
 
 priv fn handle_rename(mut e: Engine, name: str, _now_us: i64) -> () needs { EngineHost } {
-    let trimmed = name.trim()
+    let trimmed = sidetab.text.trim_unicode(name)
     if trimmed.is_empty() || trimmed == e.host_name { return }
     e.host_name = trimmed.clone()
     match EngineHost.persist_host_name(e.data_dir, trimmed) {

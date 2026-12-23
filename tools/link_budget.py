@@ -1,8 +1,8 @@
 """Reference implementation of the link-aware region budget (docs/specs/05-link-budget.md §3–§5).
 
 Pure and deterministic: all time is passed in as integers in microseconds, and nothing here
-touches a socket, a clock or a file. The Swift engine (LinkBudget.swift) must reproduce every
-result this module produces for docs/test-vectors/regions-v1.json.
+touches a socket, a clock or a file. `core/link_budget.blood` must reproduce every result this
+module produces for docs/test-vectors/regions-v1.json.
 
 LinkMeter semantics, exactly:
   on_send_done(bytes, start, done, waited):

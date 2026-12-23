@@ -2,8 +2,9 @@
 """Generates the cross-language test vectors for the hybrid motion policy (spec section 5).
 
 Every number in docs/test-vectors/hybrid-policy.json comes from running
-`tools/hybrid_policy.MotionPolicy`, the reference implementation. Swift and Rust tests read
-the JSON, replay each case through their port and must reproduce every decide result.
+`tools/hybrid_policy.MotionPolicy`, the reference implementation. The Blood tests read the
+JSON, replay each case through `core/motion_policy.blood` and must reproduce every decide
+result.
 
     python3 tools/gen_policy_vectors.py > docs/test-vectors/hybrid-policy.json
     python3 tools/gen_policy_vectors.py --check    # exit 1 if the JSON is stale

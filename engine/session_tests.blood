@@ -466,3 +466,56 @@ test "SessionMail NudgeCursor reaches the cursor worker" {
         pipe_test_cleanup(move s, move mailbox)
     }
 }
+
+test "encoder bitrate targets match the clamp and ratio rules" {
+    assert target_pair(20_000_000i64, 4.0) == (20_000_000u32, 80_000_000u32)
+    assert target_pair(0i64, 4.0) == (1u32, 4u32)
+    assert target_pair(500_000_000i64, 4.0) == (200_000_000u32, 200_000_000u32)
+    assert target_pair(20_000_000i64, 0.5) == (20_000_000u32, 10_000_000u32)
+}
+
+test "display request keeps the tablet max refresh for windows modes" {
+    provide { Os } {
+        let (s, mailbox) = pipe_test_session(320i64, 240i64, false, false, false)
+        s.hello.max_fps = 120i64
+        let (request, _) = display_request_for(s, 60i64)
+        assert request.refresh_hz == 60u32
+        assert request.max_refresh_hz == 120u32
+        pipe_test_cleanup(move s, move mailbox)
+    }
+}
+
+test "fake capture uses the desktop size and separate stream size" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let (s, mailbox) = pipe_test_session(320i64, 240i64, true, false, false)
+        s.video.stream_mode = sidetab.hello.StreamMode {
+            width_px: 128i64
+            height_px: 64i64
+            max_fps: 60i64
+            tiles_x: 1i64
+            tiles_y: 1i64
+        }
+        let channel: std.sync.Channel<FakeCaptureCommand> = std.sync.Channel.unbounded<FakeCaptureCommand>()
+        let old_tx = std.mem.replace<Option<std.sync.Sink<FakeCaptureCommand>>>(
+            mut s.fake_capture_tx,
+            .Some(channel.sink()),
+        )
+        match old_tx {
+            .Some(tx) => std.sync.Sink.release<FakeCaptureCommand>(move tx),
+            .None => {}
+        }
+        start_capture(mut s, 0u64)
+        let sizes_ok: bool = match s.capture.fake_source {
+            .Some(source) => source.width == 320u32 && source.height == 240u32
+                && source.stream_width == 128u32 && source.stream_height == 64u32,
+            .None => false,
+        }
+        stop_fake_capture(mut s)
+        close_fake_capture_control(mut s)
+        std.sync.Channel.close_drain<FakeCaptureCommand>(move channel, |move cmd: FakeCaptureCommand| -> () {
+            release_fake_capture_command(move cmd)
+        })
+        pipe_test_cleanup(move s, move mailbox)
+        assert sizes_ok
+    }
+}

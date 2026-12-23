@@ -41,6 +41,8 @@ chunking (§5.2, with a 1 MB cap) and nothing else changes there.
 
 ## 3. LinkMeter (pure; Python reference + vectors)
 
+The current module is `core/link_budget.blood`; the snippet below is the original design sketch.
+
 ```swift
 struct LinkMeterConfig {
     var initialBps: Double = 5_000_000      // 40 Mb/s until measured
@@ -92,9 +94,10 @@ Semantics:
   streaming, raise them to 4/s on Wi-Fi.
 - Clamp to `[floorBps, ceilingBps]` after every change.
 
-`Server.swift`: the send path reports `(bytes, startUs, doneUs, waited)` for every message
-(including video and control), where `waited = pendingBytesBefore > 0` measured in `send`
-before `addBacklog`. The session owns the meter and calls `tick` from the settle timer (25 ms).
+`engine/client.blood`: the send path reports `(bytes, startUs, doneUs, waited)` for every
+message (including video and control), where `waited = pendingBytesBefore > 0` measured before
+`addBacklog`. `engine/session_link.blood` owns the meter and calls `tick` from the settle
+timer (25 ms).
 
 ## 4. Budgets derived from L
 
@@ -204,7 +207,7 @@ with `MotionPolicy` off. On Wi-Fi that pins video at s0 whatever the link does (
   those kinds.
 - A rung change is one IDR (~35 ms, no decoder reconfigure; hybrid B2 note 4). Log
   `{"t":"rung","tsUs":…,"rung":r,"why":"link"|"skips"|"backlog"|"up"}`.
-- Pure `RungGovernor` (Python reference + `rung[]` vectors, Swift), same pattern as §3.
+- Pure `RungGovernor` (`core/link_budget.blood`, Python reference + `rung[]` vectors, Blood), same pattern as §3.
 
 ### 5.6 Settings and kill switch
 
@@ -252,7 +255,7 @@ with `MotionPolicy` off. On Wi-Fi that pins video at s0 whatever the link does (
   → picked indices.
 - `budget[]`: `region_rate`, `video_target_bps`, `backlog_limit` rows.
 
-Swift `LinkBudget.swift` implements the same; `--check-region-vectors` runs the new sections.
+`core/link_budget.blood` implements the same; `core/link_budget_tests.blood` runs the new sections.
 
 ## 9. Acceptance (bench after the tablet is handed back)
 
@@ -273,9 +276,9 @@ USB, back to back with and without: every workload within ±1 ms glass p50 and �
 
 ## 10. Tests
 
-- Vectors as §8; `swift build -c release`; `--check-region-vectors`.
-- `gen_region_vectors.py --check`.
-- Unit (Swift, inside the vector check or a small table): `Encoder.setTargetBitrate` clamps.
+- Vectors as §8; `blood test core/link_budget_tests.blood --release`.
+- `python3 tools/gen_region_vectors.py --check`.
+- Encoder target tests in `engine/session_tests.blood` (`target_pair` clamps and high ratio).
 
 ## 11. Open questions
 

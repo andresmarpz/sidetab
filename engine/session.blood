@@ -323,6 +323,7 @@ pub struct RegionsState {
     pub active: bool,
     pub unavailable: bool,
     pub copy_allowed: bool,
+    pub copy_env_checked: bool,
     pub copy_negotiated: bool,
     pub last_shift: Option<sidetab.region_copy_detect.Previous>,
     pub codec: sidetab.region_codec.Codec,
@@ -570,6 +571,7 @@ pub fn Session.new(
             active: false
             unavailable: false
             copy_allowed: region_copy_allowed
+            copy_env_checked: false
             copy_negotiated: false
             last_shift: .None
             codec: sidetab.region_codec.Codec.Raw
@@ -844,6 +846,11 @@ fn handle_native_event(
             if s.stopped || s.capture.capture == 0u64 {
                 Os.frame_release(event.handle)
                 return 1i64
+            }
+            if telemetry_active(s) {
+                let cb_us = if event.c != 0u64 { event.c } else { Os.now_us() }
+                let line: str = "{\"t\":\"cap\",\"ptsUs\":${event.b},\"dispUs\":${event.a},\"cbUs\":${cb_us}}"
+                emit_telemetry_line(s, line)
             }
             let dirty = read_frame_dirty(event.handle)
             let cap_us = if event.c != 0u64 { event.c } else { Os.now_us() }

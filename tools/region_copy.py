@@ -1,7 +1,8 @@
 """Reference implementation of the region COPY helpers (docs/specs/04-region-copy.md §4, §5.3).
 
-The Swift engine (RegionCopy.swift, RegionCodec.swift) and the tablet parser must reproduce
-every result this module produces for the copy sections of docs/test-vectors/regions-v1.json.
+The Blood helpers in `core/region_copy.blood` and `core/region_codec.blood` and the tablet
+parser must reproduce every result this module produces for the copy sections of
+docs/test-vectors/regions-v1.json.
 
 Segments: one pixel row of one 64 px block column. Index = y * blocksX + c. Masks are Python
 sets of indices. Rects are (x, y, w, h) tuples. Copies are (sx, sy, dx, dy, w, h) tuples, where
@@ -24,7 +25,7 @@ def segments_to_blocks(segs, blocks_x):
 
 
 def merged_rects(blocks, blocks_x, blocks_y, canvas_w, canvas_h):
-    """Exactly Swift BlockMask.mergedRects() (Stills.swift): horizontal block runs per block row,
+    """BlockMask.mergedRects() in `core/block_mask.blood`: horizontal block runs per block row,
     extended downwards while the next row has a run with the same column span. Output order is
     the order runs finish: a run finishes when a row does not continue it (finished runs of a
     row are appended in their active order), and runs still active after the last row last."""

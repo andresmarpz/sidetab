@@ -18,6 +18,12 @@ pub const REFRESH_POLL_TICKS: u32 = 2u32
 pub const TRANSIENT_TOLERANCE: u32 = 2u32
 pub const PROBE_ATTEMPTS: u32 = 3u32
 pub const REVERSE_ATTEMPTS: u32 = 3u32
+/// How often a running adb command checks whether quit was requested.
+priv const QUIT_POLL_NS: u64 = 20_000_000u64
+/// How long the watcher nap waits between quit checks.
+priv const QUIT_NAP_SLICE_MS: u64 = 20u64
+/// Total time spent restoring refresh rates after quit, leaving room under the 1.5 s quit limit.
+priv const QUIT_RESTORE_BUDGET_NS: u64 = 1_200_000_000u64
 
 pub enum Request {
     Devices,
@@ -1249,23 +1255,7 @@ fn first_stderr_line(stderr: str) -> std.Option<str> {
     std.Option.None
 }
 
-/// One adb call with a bound on how long it may take. A hung adb never stalls the caller past
-/// its budget: the child is killed and the call reports a timeout.
-pub fn run_for(program: str, args: [str], timeout_ns: u64) -> std.Result<str, RunError> needs { std.sys.Process } {
-    let cmd: std.sys.Command = std.sys.command(program)
-    for a in args {
-        std.sys.arg(mut cmd, a.clone())
-    }
-    std.sys.timeout(mut cmd, timeout_ns)
-    let result: std.Result<std.sys.Output, std.sys.IoError> = try {
-        std.Result.Ok(std.sys.Process.run_status(cmd)?)
-    } catch {
-        e => std.Result.Err(e),
-    }
-    let output: std.sys.Output = match result {
-        std.Result.Ok(value) => value,
-        std.Result.Err(error) => return std.Result.Err(io_error_to_run_error(error)),
-    }
+priv fn classify_output(output: std.sys.Output) -> std.Result<str, RunError> {
     let stdout: str = output.stdout.trim().clone()
     let stderr: str = output.stderr.clone()
     let success: bool = output.status is std.sys.Exit.Code { code: 0u8 }
@@ -1295,6 +1285,110 @@ pub fn run_for(program: str, args: [str], timeout_ns: u64) -> std.Result<str, Ru
     std.Result.Ok(stdout)
 }
 
+/// One adb call with a bound on how long it may take. A hung adb never stalls the caller past
+/// its budget: the child is killed and the call reports a timeout.
+pub fn run_for(program: str, args: [str], timeout_ns: u64) -> std.Result<str, RunError> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    std.sys.timeout(mut cmd, timeout_ns)
+    let result: std.Result<std.sys.Output, std.sys.IoError> = try {
+        std.Result.Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    let output: std.sys.Output = match result {
+        std.Result.Ok(value) => value,
+        std.Result.Err(error) => return std.Result.Err(io_error_to_run_error(error)),
+    }
+    classify_output(output)
+}
+
+priv enum CommandOutcome {
+    Finished { result: std.Result<str, RunError> },
+    Cancelled,
+}
+
+/// One adb call that also watches a shared quit flag. While it runs, it polls in short slices;
+/// when quit is requested the child process is terminated and reaped before returning Cancelled.
+priv fn run_for_until(
+    program: str,
+    args: [str],
+    timeout_ns: u64,
+    quit: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> CommandOutcome needs { std.sys.Process } {
+    if shared_bool(quit) {
+        return CommandOutcome.Cancelled
+    }
+    let cmd: std.sys.Command = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    std.sys.timeout(mut cmd, timeout_ns)
+    let options: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let spawned: std.Result<std.sys.IoChild, std.sys.IoError> = try {
+        std.Result.Ok(std.sys.spawn_io(cmd, options)?)
+    } catch {
+        error => std.Result.Err(error),
+    }
+    let child: std.sys.IoChild = match spawned {
+        std.Result.Ok(value) => value,
+        std.Result.Err(error) => return CommandOutcome.Finished { result: std.Result.Err(io_error_to_run_error(error)) },
+    }
+    let wait_error: std.Option<std.sys.IoError> = std.Option.None
+    let cancelled: bool = false
+    loop {
+        if shared_bool(quit) {
+            cancelled = true
+            break
+        }
+        let waited: std.Result<std.Option<std.sys.Exit>, std.sys.IoError> = try {
+            std.Result.Ok(child.wait_within(QUIT_POLL_NS)?)
+        } catch {
+            error => std.Result.Err(error),
+        }
+        match waited {
+            std.Result.Ok(value) => {
+                match value {
+                    std.Option.Some(_) => break,
+                    std.Option.None => (),
+                }
+            },
+            std.Result.Err(error) => {
+                wait_error = std.Option.Some(error)
+                break
+            },
+        }
+    }
+    if cancelled {
+        child.abort()
+        return CommandOutcome.Cancelled
+    }
+    match wait_error {
+        std.Option.Some(error) => {
+            child.abort()
+            return CommandOutcome.Finished { result: std.Result.Err(io_error_to_run_error(error)) }
+        },
+        std.Option.None => (),
+    }
+    let closed: std.Result<std.sys.Output, std.sys.IoError> = try {
+        std.Result.Ok(child.close()?)
+    } catch {
+        error => std.Result.Err(error),
+    }
+    match closed {
+        std.Result.Ok(output) => CommandOutcome.Finished { result: classify_output(output) },
+        std.Result.Err(error) => CommandOutcome.Finished { result: std.Result.Err(io_error_to_run_error(error)) },
+    }
+}
+
 fn run_adb(adb: str, args: [str]) -> std.Result<str, RunError> needs { std.sys.Process } {
     run_for(adb, args, PROBE_TIMEOUT_NS)
 }
@@ -1322,10 +1416,14 @@ pub enum AdbCommand {
 
 pub struct AdbHandle {
     priv commands: std.sync.Sink<AdbCommand>,
+    priv quit: std.sync.Shared<std.sync.Atomic<bool>>,
 }
 
 pub fn AdbHandle.share(handle: AdbHandle) -> AdbHandle {
-    AdbHandle { commands: std.sync.Sink.share<AdbCommand>(handle.commands) }
+    AdbHandle {
+        commands: std.sync.Sink.share<AdbCommand>(handle.commands),
+        quit: std.sync.Shared.share<std.sync.Atomic<bool>>(handle.quit),
+    }
 }
 
 pub fn AdbHandle.install(handle: AdbHandle) {
@@ -1345,6 +1443,7 @@ pub fn AdbHandle.launch(handle: AdbHandle) {
 }
 
 pub fn AdbHandle.quit(handle: AdbHandle) {
+    request_quit(handle.quit)
     let sent: std.Result<(), std.sync.SendError<AdbCommand>> = handle.commands.try_send(AdbCommand.Quit)
     match sent {
         std.Result.Ok(_) => (),
@@ -1353,7 +1452,9 @@ pub fn AdbHandle.quit(handle: AdbHandle) {
 }
 
 pub fn AdbHandle.close(move handle: AdbHandle) {
-    std.sync.Sink.release<AdbCommand>(move handle.commands)
+    let AdbHandle { commands, quit } = move handle
+    std.sync.Sink.release<AdbCommand>(move commands)
+    std.sync.Shared.release_atomic<bool>(move quit)
 }
 
 struct InstallState {
@@ -1369,6 +1470,7 @@ pub struct Adb {
     priv engine_epoch: std.sync.Shared<std.sync.Atomic<u64>>,
     priv client_connected: std.sync.Shared<std.sync.Atomic<bool>>,
     priv installs: std.sync.Shared<std.sync.Mutex<InstallState>>,
+    priv quit: std.sync.Shared<std.sync.Atomic<bool>>,
 }
 
 pub fn Adb.new(
@@ -1377,25 +1479,30 @@ pub fn Adb.new(
     move client_connected: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> (AdbHandle, Adb) {
     let commands: std.sync.Channel<AdbCommand> = std.sync.Channel.new<AdbCommand>(16u64)
-    let handle: AdbHandle = AdbHandle { commands: commands.sink() }
+    let quit: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+    let handle: AdbHandle = AdbHandle {
+        commands: commands.sink(),
+        quit: std.sync.Shared.share<std.sync.Atomic<bool>>(quit),
+    }
     let installs: std.sync.Shared<std.sync.Mutex<InstallState>> = std.sync.Shared.new_mutex<InstallState>(InstallState {
         installing: std.Option.None,
         outcome: std.Option.None,
         recheck: false,
     })
     let watcher: std.sync.Shared<std.sync.Mutex<Watcher>> = std.sync.Shared.new_mutex<Watcher>(Watcher.new(std.Option.None, std.Option.None))
-    (handle, Adb { watcher, commands, post, engine_epoch, client_connected, installs })
+    (handle, Adb { watcher, commands, post, engine_epoch, client_connected, installs, quit })
 }
 
 /// Releases every handle the worker held. Call after the `Adb.run` task has joined.
 pub fn Adb.release(move adb: Adb) {
-    let Adb { watcher, commands, post, engine_epoch, client_connected, installs } = move adb
+    let Adb { watcher, commands, post, engine_epoch, client_connected, installs, quit } = move adb
     std.sync.Shared.release_mutex<Watcher>(move watcher)
     std.sync.Channel.release<AdbCommand>(move commands)
     post.release()
     std.sync.Shared.release_mutex<InstallState>(move installs)
     std.sync.Shared.release_atomic<u64>(move engine_epoch)
     std.sync.Shared.release_atomic<bool>(move client_connected)
+    std.sync.Shared.release_atomic<bool>(move quit)
 }
 
 priv fn shared_u64(value: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
@@ -1406,7 +1513,13 @@ priv fn shared_u64(value: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
 
 priv fn shared_bool(value: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
     std.sync.Shared.with<std.sync.Atomic<bool>, bool>(value, |a: std.sync.Atomic<bool>| -> bool {
-        a.load(std.sync.Ordering.Relaxed)
+        a.load(std.sync.Ordering.Acquire)
+    })
+}
+
+priv fn request_quit(value: std.sync.Shared<std.sync.Atomic<bool>>) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(value, |a: std.sync.Atomic<bool>| -> () {
+        a.store(true, std.sync.Ordering.Release)
     })
 }
 
@@ -1450,43 +1563,92 @@ struct InstallJob {
     priv apk_path: str,
 }
 
-priv fn run_install_job(job: InstallJob, post: Poster, state: std.sync.Shared<std.sync.Mutex<InstallState>>)
-    needs { std.sys.Process } {
+priv fn run_install_job(
+    job: InstallJob,
+    post: Poster,
+    state: std.sync.Shared<std.sync.Mutex<InstallState>>,
+    quit: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Process } {
     let args: Vec<str> = install_args(job.serial.clone(), job.apk_path.clone())
-    let result: std.Result<str, RunError> = run_for(job.adb_path.clone(), args.view_of(), INSTALL_TIMEOUT_NS)
-    let ok: bool = match result {
-        std.Result.Ok(_) => true,
-        std.Result.Err(error) => {
-            post.post(Msg.Note(install_failure_note(error)))
-            false
+    match run_for_until(job.adb_path.clone(), args.view_of(), INSTALL_TIMEOUT_NS, quit) {
+        CommandOutcome.Cancelled => {
+            std.sync.Shared.with_mutex<InstallState, ()>(state, |mut st: InstallState| -> () {
+                st.installing = std.Option.None
+            })
+        },
+        CommandOutcome.Finished { result } => {
+            let ok: bool = match result {
+                std.Result.Ok(_) => true,
+                std.Result.Err(error) => {
+                    post.post(Msg.Note(install_failure_note(error)))
+                    false
+                },
+            }
+            let installed: std.Option<bool> = if ok { std.Option.Some(true) } else { std.Option.None }
+            std.sync.Shared.with_mutex<InstallState, ()>(state, |mut st: InstallState| -> () {
+                st.outcome = std.Option.Some(Outcome { serial: job.serial.clone(), installed })
+                st.installing = std.Option.None
+                st.recheck = true
+            })
         },
     }
-    let installed: std.Option<bool> = if ok { std.Option.Some(true) } else { std.Option.None }
-    std.sync.Shared.with_mutex<InstallState, ()>(state, |mut st: InstallState| -> () {
-        st.outcome = std.Option.Some(Outcome { serial: job.serial.clone(), installed })
-        st.installing = std.Option.None
-        st.recheck = true
-    })
 }
 
-priv fn run_install_worker(jobs: std.sync.Channel<InstallJob>, post: Poster, installs: std.sync.Shared<std.sync.Mutex<InstallState>>)
-    needs { std.sys.Process } {
+priv fn run_install_worker(
+    jobs: std.sync.Channel<InstallJob>,
+    post: Poster,
+    installs: std.sync.Shared<std.sync.Mutex<InstallState>>,
+    quit: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Process } {
     loop {
+        if shared_bool(quit) { break }
         let next: std.Option<InstallJob> = try {
             std.Option.Some(jobs.recv()?)
         } catch {
             std.sync.ChannelClosed { .. } => std.Option.None,
         }
         let .Some(job) = next else { break }
-        run_install_job(job, post, installs)
+        if shared_bool(quit) { break }
+        run_install_job(job, post, installs, quit)
     }
 }
 
-priv fn run_manual_launch(adb_path: str, serial: str, post: Poster) needs { std.sys.Process } {
+struct LaunchJob {
+    priv adb_path: str,
+    priv serial: str,
+}
+
+priv fn run_manual_launch(
+    adb_path: str,
+    serial: str,
+    post: Poster,
+    quit: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Process } {
     let args: Vec<str> = Request.args(Request.AppStart { serial: serial.clone() })
-    match run_for(adb_path, args.view_of(), PROBE_TIMEOUT_NS) {
-        std.Result.Ok(_) => (),
-        std.Result.Err(error) => post.post(Msg.Note("Could not open the tablet app: ${error.message()}")),
+    match run_for_until(adb_path, args.view_of(), PROBE_TIMEOUT_NS, quit) {
+        CommandOutcome.Cancelled => (),
+        CommandOutcome.Finished { result } => match result {
+            std.Result.Ok(_) => (),
+            std.Result.Err(error) => post.post(Msg.Note("Could not open the tablet app: ${error.message()}")),
+        },
+    }
+}
+
+priv fn run_launch_worker(
+    jobs: std.sync.Channel<LaunchJob>,
+    post: Poster,
+    quit: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Process } {
+    loop {
+        if shared_bool(quit) { break }
+        let next: std.Option<LaunchJob> = try {
+            std.Option.Some(jobs.recv()?)
+        } catch {
+            std.sync.ChannelClosed { .. } => std.Option.None,
+        }
+        let .Some(job) = next else { break }
+        if shared_bool(quit) { break }
+        run_manual_launch(job.adb_path, job.serial, post, quit)
     }
 }
 
@@ -1579,14 +1741,21 @@ priv fn resume_restore(watcher: std.sync.Shared<std.sync.Mutex<Watcher>>, reply:
     })
 }
 
-priv fn restore_worker_refresh(watcher: std.sync.Shared<std.sync.Mutex<Watcher>>) needs { std.sys.Process } {
+priv fn restore_worker_refresh(
+    watcher: std.sync.Shared<std.sync.Mutex<Watcher>>,
+    deadline_ns: u64,
+) needs { std.sys.Process, std.sys.Clock } {
     let adb_path: std.Option<str> = watcher_adb(watcher)
     let .Some(adb_cur) = adb_path else { return }
     let next: std.Option<Request> = start_restore(watcher)
     loop {
         let .Some(request) = next else { break }
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline_ns { break }
+        let remaining: u64 = deadline_ns - now
+        let timeout_ns: u64 = if remaining < RESTORE_TIMEOUT_NS { remaining } else { RESTORE_TIMEOUT_NS }
         let args: Vec<str> = Request.args(request)
-        let reply: std.Result<str, RunError> = run_for(adb_cur, args.view_of(), RESTORE_TIMEOUT_NS)
+        let reply: std.Result<str, RunError> = run_for(adb_cur, args.view_of(), timeout_ns)
         next = resume_restore(watcher, reply)
     }
 }
@@ -1597,14 +1766,19 @@ priv fn restore_worker_refresh(watcher: std.sync.Shared<std.sync.Mutex<Watcher>>
 pub fn Adb.run(adb: Adb) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
     let jobs_ch: std.sync.Channel<InstallJob> = std.sync.Channel.new<InstallJob>(0u64)
     let jobs_tx: std.sync.Sink<InstallJob> = jobs_ch.sink()
+    let launch_ch: std.sync.Channel<LaunchJob> = std.sync.Channel.new<LaunchJob>(0u64)
+    let launch_tx: std.sync.Sink<LaunchJob> = launch_ch.sink()
     let reported: std.Option<Tablet> = std.Option.None
     let quit: bool = false
     let waited_ms: u64 = SCAN_INTERVAL_MS
     scope {
-        let worker_task: std.tasks.Task<(), std.tasks.NoError> = fork {
-            run_install_worker(jobs_ch, adb.post, adb.installs)
+        let install_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            run_install_worker(jobs_ch, adb.post, adb.installs, adb.quit)
         }
-        while !quit {
+        let launch_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            run_launch_worker(launch_ch, adb.post, adb.quit)
+        }
+        while !quit && !shared_bool(adb.quit) {
             if std.tasks.scope_cancelled() { break }
             let draining: bool = true
             while draining {
@@ -1634,7 +1808,12 @@ pub fn Adb.run(adb: Adb) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std
                             },
                             AdbCommand.Launch => {
                                 match watcher_target(adb.watcher) {
-                                    std.Option.Some(target) => run_manual_launch(target.adb, target.serial, adb.post),
+                                    std.Option.Some(target) => {
+                                        let _ = launch_tx.try_send(LaunchJob {
+                                            adb_path: target.adb.clone(),
+                                            serial: target.serial.clone(),
+                                        })
+                                    },
                                     std.Option.None => (),
                                 }
                             },
@@ -1647,21 +1826,34 @@ pub fn Adb.run(adb: Adb) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std
                     std.Result.Err(_) => draining = false,
                 }
             }
-            if quit { break }
+            if quit || shared_bool(adb.quit) { break }
             if waited_ms >= SCAN_INTERVAL_MS {
                 waited_ms = 0u64
                 watcher_fill_paths(adb.watcher)
+                if shared_bool(adb.quit) { break }
                 let env: TickEnv = watcher_env(adb.client_connected, adb.engine_epoch, adb.installs)
                 let step: AdbStep = watcher_begin(adb.watcher, adb.installs, env)
+                let aborted: bool = false
                 loop {
                     drain_messages(adb.watcher, adb.post)
+                    if shared_bool(adb.quit) {
+                        aborted = true
+                        break
+                    }
                     match step {
                         AdbStep.Run { request } => {
                             let adb_cur: str = watcher_adb(adb.watcher) ?? ""
                             let args: Vec<str> = Request.args(request)
-                            let reply: std.Result<str, RunError> = run_for(adb_cur, args.view_of(), Request.timeout_ns(request))
-                            let env2: TickEnv = watcher_env(adb.client_connected, adb.engine_epoch, adb.installs)
-                            step = watcher_resume(adb.watcher, env2, reply)
+                            match run_for_until(adb_cur, args.view_of(), Request.timeout_ns(request), adb.quit) {
+                                CommandOutcome.Cancelled => {
+                                    aborted = true
+                                    break
+                                },
+                                CommandOutcome.Finished { result } => {
+                                    let env2: TickEnv = watcher_env(adb.client_connected, adb.engine_epoch, adb.installs)
+                                    step = watcher_resume(adb.watcher, env2, result)
+                                },
+                            }
                         },
                         AdbStep.StartInstall { serial, apk: apk_path } => {
                             let spawned: bool = false
@@ -1694,17 +1886,25 @@ pub fn Adb.run(adb: Adb) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std
                     }
                 }
                 drain_messages(adb.watcher, adb.post)
+                if aborted { break }
             }
             let nap: u64 = if waited_ms + 100u64 <= SCAN_INTERVAL_MS { 100u64 } else { SCAN_INTERVAL_MS - waited_ms }
-            if nap > 0u64 {
-                std.sys.Clock.sleep(std.time.millis(nap.to_i64()))
-                waited_ms += nap
+            let slept: u64 = 0u64
+            while slept < nap && !shared_bool(adb.quit) {
+                let left: u64 = nap - slept
+                let slice: u64 = if left < QUIT_NAP_SLICE_MS { left } else { QUIT_NAP_SLICE_MS }
+                std.sys.Clock.sleep(std.time.millis(slice.to_i64()))
+                slept += slice
             }
+            waited_ms += slept
         }
-        restore_worker_refresh(adb.watcher)
+        restore_worker_refresh(adb.watcher, std.sys.Clock.now() + QUIT_RESTORE_BUDGET_NS)
         drain_messages(adb.watcher, adb.post)
         std.sync.Sink.release<InstallJob>(move jobs_tx)
-        std.tasks.Task.join_ok<()>(move worker_task)
+        std.sync.Sink.release<LaunchJob>(move launch_tx)
+        std.tasks.Task.join_ok<()>(move install_task)
+        std.tasks.Task.join_ok<()>(move launch_task)
     }
     std.sync.Channel.release<InstallJob>(move jobs_ch)
+    std.sync.Channel.release<LaunchJob>(move launch_ch)
 }

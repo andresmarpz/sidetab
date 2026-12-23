@@ -8,6 +8,7 @@ printf '%s\n' "$*" >> "$dir/calls.log"
 if [ "$1" = "devices" ]; then
   if [ -f "$dir/slow-devices" ]; then
     sleep 5
+    touch "$dir/slow-devices-done"
   fi
   if [ -f "$dir/fail-devices" ]; then
     echo "error: cannot connect to daemon" >&2
@@ -56,6 +57,9 @@ if [ "$1" = "-s" ]; then
           if [ "$2" = "size" ]; then cat "$dir/size-$serial"; else cat "$dir/density-$serial"; fi
           ;;
         am)
+          delay=0
+          [ -f "$dir/launch-delay" ] && delay=$(cat "$dir/launch-delay")
+          sleep "$delay"
           touch "$dir/launched-$serial"
           echo "Starting: Intent { cmp=com.andresmarpz.sidetab/.MainActivity }"
           ;;
@@ -593,6 +597,165 @@ test "the worker task reports through the channel and stops on quit" {
             assert got_tablet
             handle.quit()
             std.tasks.Task.join_ok<()>(move task)
+        }
+        handle.close()
+        worker.release()
+        mailbox.close()
+    }
+}
+
+test "quitting cancels a running install and restores refresh within the old limit" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (td, fake) = make_fake("adb-quit-install", TABLET)?
+        defer std.r#test.TempDir.close_quiet(move td)
+        fake_set(fake, "characteristics-R58M12345", "tablet")?
+        fake_set(fake, "refresh-R58M12345", "60.0")?
+        fake_set(fake, "install-delay", "5")?
+        let apk_path: str = panel.join_host(fake.dir, "sidetab.apk")
+        let _ = std.sys.Fs.write(apk_path.clone(), std.bytes.of_str("apk"))?
+        let (mailbox, poster) = panel.Mailbox.open()
+        let epoch: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let connected: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(true)
+        let (handle, worker) = panel.Adb.new(move poster, move epoch, move connected)
+        std.sync.Shared.with_mutex<panel.Watcher, ()>(worker.watcher, |mut w: panel.Watcher| -> () {
+            w.adb = std.Option.Some(fake.adb.clone())
+            w.apk = std.Option.Some(apk_path.clone())
+        })
+        scope {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { panel.Adb.run(worker) }
+            let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
+            let started: bool = false
+            let holding: bool = false
+            while !(started && holding) && std.sys.Clock.now() < deadline {
+                if fake_count(fake, "install -r") > 0u64 { started = true }
+                let refresh: str = std.sys.Fs.read_text(panel.join_host(fake.dir, "refresh-R58M12345")) ?? ""
+                if refresh.trim() == "120.0" { holding = true }
+                if !(started && holding) { std.sys.Clock.sleep(std.time.millis(20i64)) }
+            }
+            assert started && holding
+            let quit_at: u64 = std.sys.Clock.now()
+            handle.quit()
+            std.tasks.Task.join_ok<()>(move task)
+            assert std.sys.Clock.now() - quit_at < 1_500_000_000u64
+            assert !fake_has(fake, "installed-R58M12345")
+            let restored: str = std.sys.Fs.read_text(panel.join_host(fake.dir, "refresh-R58M12345")) ?? ""
+            assert restored.trim() == "60.0"
+        }
+        handle.close()
+        worker.release()
+        mailbox.close()
+    }
+}
+
+test "quitting terminates a running adb command within the old limit" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (td, fake) = make_fake("adb-quit-command", TABLET)?
+        defer std.r#test.TempDir.close_quiet(move td)
+        fake_touch(fake, "slow-devices")?
+        let (mailbox, poster) = panel.Mailbox.open()
+        let epoch: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let connected: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+        let (handle, worker) = panel.Adb.new(move poster, move epoch, move connected)
+        std.sync.Shared.with_mutex<panel.Watcher, ()>(worker.watcher, |mut w: panel.Watcher| -> () {
+            w.adb = std.Option.Some(fake.adb.clone())
+        })
+        scope {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { panel.Adb.run(worker) }
+            let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
+            let running: bool = false
+            while !running && std.sys.Clock.now() < deadline {
+                if fake_count(fake, "devices -l") > 0u64 {
+                    running = true
+                } else {
+                    std.sys.Clock.sleep(std.time.millis(20i64))
+                }
+            }
+            assert running
+            let quit_at: u64 = std.sys.Clock.now()
+            handle.quit()
+            std.tasks.Task.join_ok<()>(move task)
+            assert std.sys.Clock.now() - quit_at < 1_500_000_000u64
+            assert !fake_has(fake, "slow-devices-done")
+        }
+        handle.close()
+        worker.release()
+        mailbox.close()
+    }
+}
+
+test "launch runs off the watcher and quit cancels it within the old limit" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (td, fake) = make_fake("adb-launch-quit", TABLET)?
+        defer std.r#test.TempDir.close_quiet(move td)
+        fake_set(fake, "characteristics-R58M12345", "tablet")?
+        fake_touch(fake, "installed-R58M12345")?
+        fake_set(fake, "refresh-R58M12345", "60.0")?
+        let (mailbox, poster) = panel.Mailbox.open()
+        let epoch: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let connected: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(true)
+        let (handle, worker) = panel.Adb.new(move poster, move epoch, move connected)
+        std.sync.Shared.with_mutex<panel.Watcher, ()>(worker.watcher, |mut w: panel.Watcher| -> () {
+            w.adb = std.Option.Some(fake.adb.clone())
+        })
+        scope {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { panel.Adb.run(worker) }
+            let waiting: bool = true
+            let got_tablet: bool = false
+            let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
+            while waiting {
+                for message in move mailbox.drain() {
+                    match message {
+                        panel.Msg.Tablet(tablet) => match tablet {
+                            panel.Tablet.Found { installed: true, .. } => {
+                                got_tablet = true
+                                waiting = false
+                            },
+                            _ => (),
+                        },
+                        _ => (),
+                    }
+                }
+                if std.sys.Clock.now() >= deadline { waiting = false }
+                if waiting { std.sys.Clock.sleep(std.time.millis(20i64)) }
+            }
+            assert got_tablet
+            assert !fake_has(fake, "launched-R58M12345")
+            let _ = try {
+                fake_set(fake, "launch-delay", "5")?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            let starts_before: u64 = fake_count(fake, "am start")
+            let devices_before: u64 = fake_count(fake, "devices -l")
+            handle.launch()
+            let launch_deadline: u64 = std.sys.Clock.now() + 2_000_000_000u64
+            let launch_started: bool = false
+            while !launch_started && std.sys.Clock.now() < launch_deadline {
+                if fake_count(fake, "am start") > starts_before {
+                    launch_started = true
+                } else {
+                    std.sys.Clock.sleep(std.time.millis(20i64))
+                }
+            }
+            assert launch_started
+            assert !fake_has(fake, "launched-R58M12345")
+            let tick_deadline: u64 = std.sys.Clock.now() + 3_000_000_000u64
+            let ticked: bool = false
+            while !ticked && std.sys.Clock.now() < tick_deadline {
+                if fake_count(fake, "devices -l") > devices_before {
+                    ticked = true
+                } else {
+                    std.sys.Clock.sleep(std.time.millis(20i64))
+                }
+            }
+            assert ticked
+            assert !fake_has(fake, "launched-R58M12345")
+            let quit_at: u64 = std.sys.Clock.now()
+            handle.quit()
+            std.tasks.Task.join_ok<()>(move task)
+            assert std.sys.Clock.now() - quit_at < 1_500_000_000u64
+            assert !fake_has(fake, "launched-R58M12345")
         }
         handle.close()
         worker.release()

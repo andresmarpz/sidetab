@@ -1037,3 +1037,17 @@ portrait). Mac: MacBook Pro M5.
 - Why: these are upper limits from a model, not a tablet. The model counts all queued video
   ahead of a cursor message and has no socket backpressure. A second connection would still
   share the same cable or radio, so the real gain should be smaller.
+
+
+### 2026-12-23: count what the Windows kernel still holds in the Wi-Fi backlog
+- Numbers (p95 capture to arrival, old -> new): 1.2 Mbit/s page scroll 4512 -> 3225 ms, full video
+  7028 -> 3429; but 5 Mbit/s page scroll 277 -> 647 and full video 495 -> 718, fps 28.5 -> 4.9.
+- Verdict: DEAD as built (`port/win-backlog` `dbe06b5`). The queue itself is real: 250-450 KB at 1.2 Mbit/s.
+- Next: the link meter cannot go below 8 Mbit/s nor the video target below 6, both above such a link.
+
+### 2026-12-23: the speed gate is gone
+- Identical engines passed a full gate run on hosted machines in only 4 or 5 of 10 tries, and hosted Macs never did.
+- `./dev bench` runs old and new side by side on this Mac instead. One pair at a time: the same engine twice
+  gave 1 false difference in 32 rows. Five runs at once gave 6. The Wi-Fi tail limit was raised after that.
+- The "slower start" of the Windows engine was the probe: a refused connect takes about 11 ms on Windows.
+  With a new connect every 1 ms the new engine answers in 31.1 ms and the old one in 37.2.

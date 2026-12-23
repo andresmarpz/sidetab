@@ -54,8 +54,12 @@ STREAMS = [
 ]
 
 
-def shell(command, cwd=REPO, env=None):
-    result = subprocess.run(["bash", "-c", command], cwd=cwd, env={**os.environ, **(env or {})},
+def shell(command, source=REPO, folder=""):
+    """Runs in `source` with the Blood version that source asks for."""
+    version = open(os.path.join(source, "core", ".blood-version")).read().strip()
+    blood = os.path.expanduser("~/.blood/toolchains/v" + version)
+    result = subprocess.run(["bash", "-c", command], cwd=os.path.join(source, folder),
+                            env={**os.environ, "PATH": blood + os.pathsep + os.environ["PATH"]},
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     return result.returncode, result.stdout
 
@@ -69,7 +73,7 @@ def free_port():
 def build_engine(source, out):
     os.makedirs(os.path.dirname(out), exist_ok=True)
     code, text = shell("blood build engine.main --release --opt s --lto full -o '%s'" % out,
-                       cwd=os.path.join(source, "engine"))
+                       source, "engine")
     if code:
         sys.exit("engine build failed:\n" + text[-3000:])
 
@@ -105,16 +109,18 @@ def streams(engine, parallel):
         return all(list(pool.map(lambda s: stream(*s, engine, pictures), STREAMS)))
 
 
-def check():
+def check(everything):
     started = time.time()
-    good = step("mac", "blood check")
-    good &= step("windows", "source scripts/windows-sdk.sh && BLOOD_TARGET=x86_64-pc-windows-msvc blood check")
-    if good:
-        with futures.ThreadPoolExecutor(1) as pool:
-            tests = pool.submit(step, "tests", "blood test --release")
-            build_engine(REPO, ENGINE)
-            good = streams(ENGINE, 4)
-            good &= tests.result()
+    packages = "" if everything else "core engine"
+    with futures.ThreadPoolExecutor(2) as pool:
+        # A cross build, because `blood check` does not read the Windows C++.
+        windows = pool.submit(step, "windows build",
+                              "source scripts/windows-sdk.sh && mkdir -p build && cd engine && blood build engine.main"
+                              " --release --target x86_64-pc-windows-msvc -o ../build/sidetab-engine.exe")
+        tests = pool.submit(step, "tests", "blood check && blood test %s --release" % packages)
+        build_engine(REPO, ENGINE)
+        good = streams(ENGINE, 4)
+        good &= windows.result() & tests.result()
     print("\n%s in %.0f s" % ("all good" if good else "FAILED", time.time() - started))
     return not good
 
@@ -125,7 +131,8 @@ def baseline_engine():
     if not os.path.exists(engine):
         print("building baseline %s ..." % commit, flush=True)
         source = tempfile.mkdtemp(prefix="sidetab-baseline-")
-        code, text = shell("git archive %s | tar -x -C '%s' && cd '%s' && blood pkg fetch" % (commit, source, source))
+        subprocess.run("git archive %s | tar -x -C '%s'" % (commit, source), shell=True, cwd=REPO, check=True)
+        code, text = shell("scripts/install-blood.sh && blood pkg fetch", source)
         if code:
             sys.exit(text)
         build_engine(source, engine)
@@ -214,7 +221,8 @@ def bench(args):
 def main():
     parser = argparse.ArgumentParser(prog="./dev")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("check", help="does it still work?")
+    c = commands.add_parser("check", help="does it still work?")
+    c.add_argument("--all", action="store_true", help="also the tests of the panel and the tools")
     st = commands.add_parser("streams", help="every stream mode against one engine build")
     st.add_argument("--engine", default=ENGINE)
     st.add_argument("--parallel", type=int, default=4)
@@ -227,7 +235,7 @@ def main():
     b.add_argument("--json")
     args = parser.parse_args()
     if args.command == "check":
-        return check()
+        return check(args.all)
     if args.command == "streams":
         return not streams(os.path.abspath(args.engine), args.parallel)
     if args.accept:

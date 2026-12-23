@@ -6,6 +6,9 @@ score per workload and transport, short enough to run on every change.
 
 ## Run
 
+`./dev bench` is the quick way: it compares the current source with the baseline commit. For one
+engine or a special case, use the lab directly:
+
 ```sh
 python tools/latency_lab.py --engine build/sidetab-engine                  # all workloads x 3 links
 python tools/latency_lab.py --engine build/sidetab-engine --scenario typing --links usb

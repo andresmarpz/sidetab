@@ -112,13 +112,13 @@ def streams(engine, parallel):
 def check(everything):
     started = time.time()
     packages = "" if everything else "core engine"
+    build_engine(REPO, ENGINE)  # first and alone: Blood refuses two builds of one program at a time
     with futures.ThreadPoolExecutor(2) as pool:
         # A cross build, because `blood check` does not read the Windows C++.
         windows = pool.submit(step, "windows build",
                               "source scripts/windows-sdk.sh && mkdir -p build && cd engine && blood build engine.main"
                               " --release --target x86_64-pc-windows-msvc -o ../build/sidetab-engine.exe")
         tests = pool.submit(step, "tests", "blood check && blood test %s --release" % packages)
-        build_engine(REPO, ENGINE)
         good = streams(ENGINE, 4)
         good &= windows.result() & tests.result()
     print("\n%s in %.0f s" % ("all good" if good else "FAILED", time.time() - started))

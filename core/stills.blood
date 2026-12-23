@@ -128,6 +128,22 @@ pub fn StillTracker.consume_dirty_for_send(mut t: StillTracker, mask: sidetab.bl
     if rects.is_empty() { .None } else { .Some(rects) }
 }
 
+/// Earliest time an unsettled block becomes ready, or None when nothing is waiting.
+pub fn StillTracker.next_ready_at(t: StillTracker, now: f64, quiet_seconds: f64) -> Option<f64> {
+    let found: bool = false
+    let earliest: f64 = 0.0
+    for idx in 0..t.settled.len() {
+        if !t.settled[idx] {
+            let due = t.last_dirty_at[idx] + quiet_seconds
+            if due > now + 0.0005 && (!found || due < earliest) {
+                earliest = due
+                found = true
+            }
+        }
+    }
+    if found { .Some(earliest) } else { .None }
+}
+
 pub fn StillTracker.ready_rects(
     t: StillTracker,
     now: f64,
@@ -216,17 +232,30 @@ priv fn png_chunk(mut out: Vec<u8>, name: [u8], data: [u8]) {
     out.push_u32_be(crc)
 }
 
-priv fn encode_rgb_png(width: u32, height: u32, filtered: [u8]) -> Option<Vec<u8>> {
+pub fn encode_filtered_rgb_png(width: u32, height: u32, filtered: [u8]) -> Option<Vec<u8>> {
     let ihdr: [u8; 13] = [0; 13]
     std.bytes.store_u32_be_slice(mut ihdr, 0, width)
     std.bytes.store_u32_be_slice(mut ihdr, 4, height)
     ihdr[8] = 8
     ihdr[9] = 2
-    let compressed = std.compress.deflate.deflate_zlib_level(filtered, 3u8)
-    let out: Vec<u8> = Vec.with_capacity_u8(57 + compressed.len())
+    let out: Vec<u8> = Vec.with_capacity_u8(57 + filtered.len())
     out.push_bytes(b"\x89PNG\r\n\x1a\n")
     png_chunk(mut out, b"IHDR", ihdr)
-    png_chunk(mut out, b"IDAT", compressed)
+    let length_at = out.len()
+    out.push_u32_be(0u32)
+    out.push_bytes(b"IDAT")
+    let data_at = out.len()
+    let compressed_len = std.compress.deflate.deflate_zlib_level_into(filtered, 3u8, mut out)
+    let length_bytes: [u8; 4] = [0; 4]
+    std.bytes.store_u32_be_slice(mut length_bytes, 0u64, compressed_len.to_u32())
+    for index in 0..4u64 {
+        out[length_at + index] = length_bytes[index]
+    }
+    let crc = std.hash.crc32_from(
+        std.hash.crc32_from(0u32, b"IDAT"),
+        out.view_range(data_at, data_at + compressed_len),
+    )
+    out.push_u32_be(crc)
     png_chunk(mut out, b"IEND", b"")
     .Some(out)
 }
@@ -290,7 +319,7 @@ pub fn crop_and_encode_png_bgra(
             prev_b = b
         }
     }
-    encode_rgb_png(rect.width, rect.height, filtered.view_of())
+    encode_filtered_rgb_png(rect.width, rect.height, filtered.view_of())
 }
 
 pub fn encode_pngs_from_bgra(

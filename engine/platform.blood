@@ -208,6 +208,8 @@ pub shareable extern service Os {
     fn bytes_free(bytes: u64) = "st_bytes_free";
     fn frame_from_bgra(pixels: [u8], width: u32, height: u32, dirty: [Rect]) -> u64 = "st_frame_from_bgra";
     fn frame_from_bgra_unbacked(pixels: [u8], width: u32, height: u32, dirty: [Rect]) -> u64 = "st_frame_from_bgra_unbacked";
+    fn frame_update_bgra(frame: u64, pixels: [u8], width: u32, height: u32, copy_rects: [Rect], dirty_rects: [Rect]) -> i32 = "st_frame_update_bgra";
+    fn frame_refs(frame: u64) -> u32 = "st_frame_refs";
     fn frame_resize_bgra(frame: u64, width: u32, height: u32) -> u64 = "st_frame_resize_bgra";
     fn frame_retain(frame: u64) = "st_frame_retain";
     fn frame_release(frame: u64) = "st_frame_release";
@@ -255,6 +257,7 @@ pub shareable extern service Os {
     fn p256_generate(mut private_key: [u8], mut public_key: [u8]) -> i32 = "st_p256_generate";
     fn p256_public(private_key: [u8], mut public_key: [u8]) -> i32 = "st_p256_public";
     fn p256_shared(private_key: [u8], peer_public: [u8], mut secret: [u8]) -> i32 = "st_p256_shared";
+    fn p256_shared_public(private_key: [u8], own_public: [u8], peer_public: [u8], mut secret: [u8]) -> i32 = "st_p256_shared_public";
     fn cipher_new(key: [u8]) -> u64 = "st_cipher_new";
     fn cipher_free(cipher: u64) = "st_cipher_free";
     fn cipher_seal(cipher: u64, nonce: [u8], aad: [u8], plain: [u8], mut out: [u8]) -> i32 = "st_cipher_seal";

@@ -36,7 +36,7 @@ jobs:
           export PATH="$HOME/.blood/bin:$PATH"
           mkdir -p build
           cd engine
-          blood build engine.main --release --symbols -o ../build/sidetab-engine
+          blood build engine.main --release --opt s --lto full --symbols -o ../build/sidetab-engine
       - name: Run stream checks
         run: |
           PY=.venv/bin/python

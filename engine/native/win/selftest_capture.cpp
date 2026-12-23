@@ -884,18 +884,18 @@ static bool run_capture_benchmark(ID3D11Device *device, ID3D11DeviceContext *con
     scenarios[3].cursor_moves = true;
 
     BenchVariant variants[4];
-    variants[0].name = "stale-gpu";
-    variants[0].full_copies = false;
-    variants[0].gpu_cursor = true;
+    variants[0].name = "full-cpu";
+    variants[0].full_copies = true;
+    variants[0].gpu_cursor = false;
     variants[1].name = "stale-cpu";
     variants[1].full_copies = false;
     variants[1].gpu_cursor = false;
     variants[2].name = "full-gpu";
     variants[2].full_copies = true;
     variants[2].gpu_cursor = true;
-    variants[3].name = "full-cpu";
-    variants[3].full_copies = true;
-    variants[3].gpu_cursor = false;
+    variants[3].name = "stale-gpu";
+    variants[3].full_copies = false;
+    variants[3].gpu_cursor = true;
 
     std::string variant_env = bench_variant_env();
     bool any_variant = false;

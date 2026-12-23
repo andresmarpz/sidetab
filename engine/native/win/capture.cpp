@@ -583,6 +583,14 @@ bool CaptureComposer::update_desktop(ID3D11Texture2D *acquired, const StaleRect 
         return false;
     }
     bool full = full_copies_ || unknown || rect_count == 0 || !rects;
+    if (!full && rect_count == 1) {
+        StaleRect clipped = rects[0];
+        if (clip_stale_rect(clipped, static_cast<int32_t>(width_), static_cast<int32_t>(height_)) &&
+            clipped.x == 0 && clipped.y == 0 && clipped.width == static_cast<int32_t>(width_) &&
+            clipped.height == static_cast<int32_t>(height_)) {
+            full = true;
+        }
+    }
     if (!full) {
         desktop_plan_.clear();
         for (size_t i = 0; i < rect_count; ++i) desktop_plan_.mark_rect(rects[i]);

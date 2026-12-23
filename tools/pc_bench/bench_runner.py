@@ -436,7 +436,7 @@ def run_engine_once(run_dir, engine_path, engine_name, scenario, round_number, p
             raise CheckFailure("could not read engine CPU/memory")
         sampler = SamplerThread(engine_proc.proc)
         sampler.start()
-        gpu_thread = win_support.GpuSamplerThread()
+        gpu_thread = win_support.GpuSamplerThread(pid=engine_proc.proc.pid)
         gpu_thread.start()
         code, probe_error = finish_probe(probe_proc, probe_log)
         probe_proc = None
@@ -489,11 +489,11 @@ def run_engine_once(run_dir, engine_path, engine_name, scenario, round_number, p
         record["frame_interval_p99_ms"] = percentile(intervals, 0.99)
         record["frame_intervals_ms"] = intervals
         record["exe_size_bytes"] = os.path.getsize(engine_path)
-        gpu_sample = gpu_thread.stop(engine_proc.proc.pid)
+        gpu_sample = gpu_thread.stop()
         if gpu_sample is None:
             record["gpu"] = {"error": gpu_thread.error() or "no GPU counter samples"}
         else:
-            if gpu_thread.error() and "error" not in gpu_sample:
+            if gpu_thread.error() and not gpu_sample.get("note"):
                 gpu_sample["note"] = gpu_thread.error()
             record["gpu"] = gpu_sample
         perf, perf_lines = parse_perf(engine_proc.log_text())

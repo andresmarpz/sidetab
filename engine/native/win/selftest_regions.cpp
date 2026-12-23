@@ -1512,6 +1512,106 @@ int run_bench(void) {
     return ok ? 0 : 1;
 }
 
+void test_shared_texture() {
+    const uint32_t W = 321;
+    const uint32_t H = 217;
+    ComPtr<IDXGIAdapter1> adapter;
+    bool have_adapter = pick_hardware_adapter(adapter);
+    char env[8] = {};
+    DWORD env_len = GetEnvironmentVariableA("SIDETAB_REGIONS_WARP", env, sizeof(env));
+    bool allow_warp = env_len == 1 && env[0] == '1';
+    if (!have_adapter && !allow_warp) {
+        printf("[regions] shared texture test skipped: no hardware adapter and SIDETAB_REGIONS_WARP is not 1\n");
+        return;
+    }
+    static const D3D_FEATURE_LEVEL levels[1] = {D3D_FEATURE_LEVEL_11_0};
+    D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    HRESULT hr;
+    if (have_adapter) {
+        hr = D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, levels, 1,
+                               D3D11_SDK_VERSION, device.GetAddressOf(), &got, context.GetAddressOf());
+    } else {
+        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, levels, 1,
+                               D3D11_SDK_VERSION, device.GetAddressOf(), &got, context.GetAddressOf());
+    }
+    if (FAILED(hr) || !device || !context) {
+        printf("[regions] shared texture test skipped: D3D11CreateDevice failed 0x%08lX\n",
+               static_cast<unsigned long>(hr));
+        return;
+    }
+    Canvas source(W, H);
+    Rng rng(0x51f15e11u);
+    for (size_t i = 0; i < source.px.size(); ++i) source.px[i] = value_from_rng(rng);
+    std::vector<uint8_t> bytes = bgra_bytes(source);
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = W;
+    desc.Height = H;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+    ComPtr<ID3D11Texture2D> texture;
+    hr = device->CreateTexture2D(&desc, nullptr, texture.GetAddressOf());
+    if (FAILED(hr) || !texture) {
+        printf("[regions] shared texture test skipped: CreateTexture2D(shared) failed 0x%08lX\n",
+               static_cast<unsigned long>(hr));
+        return;
+    }
+    context->UpdateSubresource(texture.Get(), 0, nullptr, bytes.data(), W * 4, 0);
+    ComPtr<IDXGIResource> resource;
+    hr = texture.As(&resource);
+    HANDLE shared = nullptr;
+    if (FAILED(hr) || !resource) {
+        printf("[regions] shared texture test skipped: IDXGIResource cast failed 0x%08lX\n",
+               static_cast<unsigned long>(hr));
+        return;
+    }
+    hr = resource->GetSharedHandle(&shared);
+    if (FAILED(hr) || !shared) {
+        printf("[regions] shared texture test skipped: GetSharedHandle failed 0x%08lX\n",
+               static_cast<unsigned long>(hr));
+        return;
+    }
+    WinFrame *frame = new (std::nothrow) WinFrame();
+    if (!frame) {
+        failf("shared texture test: out of memory for WinFrame");
+        return;
+    }
+    frame->width = W;
+    frame->height = H;
+    frame->device = device;
+    frame->context = context;
+    frame->texture = texture;
+    frame->shared_handle = shared;
+    StHandle regions = st_regions_new(W, H);
+    if (!regions) {
+        failf("shared texture test: st_regions_new expected non-zero, got 0");
+        st_frame_release(win_frame_handle(frame));
+        return;
+    }
+    Canvas black(W, H);
+    std::vector<uint32_t> expected = cpu_changed(black, source);
+    std::vector<uint32_t> actual(expected.size(), 0);
+    uint64_t t0 = st_now_us();
+    int32_t rc = st_regions_changed(regions, win_frame_handle(frame), actual.data(), actual.size());
+    uint64_t elapsed = st_now_us() - t0;
+    printf("[regions] shared texture changed %ux%u: %llu us\n", W, H,
+           static_cast<unsigned long long>(elapsed));
+    expect_i64("shared texture changed", static_cast<int64_t>(expected.size()), rc);
+    compare_bits("shared texture changed bits", expected, actual);
+    st_regions_free(regions);
+    st_frame_release(win_frame_handle(frame));
+    // Keep the texture and shared handle alive until the WinFrame is gone.
+    (void)shared;
+    (void)texture;
+}
+
 }  // namespace
 
 // Called from main. Runs the correctness tests unless argv[1] is "bench-regions", in which case it
@@ -1524,6 +1624,7 @@ int selftest_regions(int argc, char **argv, bool *ok) {
     test_canvas(2400, 1600, "2400x1600");
     test_canvas(1280, 800, "1280x800");
     test_canvas(321, 217, "321x217");
+    test_shared_texture();
     {
         // Bad sizes for st_regions_new.
         const uint32_t bad_w[4] = {0, 1, 100, 1};

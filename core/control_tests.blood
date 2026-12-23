@@ -1,0 +1,411 @@
+/// Tests for the control protocol: commands, events and their JSON text.
+namespace sidetab.control
+
+test "command parser accepts Swift and legacy configure payloads" {
+    let v1 = "{\"cmd\":\"configure\",\"scale\":1.5,\"fps\":120,\"bitrateMbps\":40,\"position\":\"left\",\"prefer\":\"smoothness\",\"idleRefresh\":false,\"lossless\":true,\"dynamicResolution\":false}"
+    assert Command.parse(v1) == .Some(Command.Configure {
+        scale: .Some(1.5)
+        fps: .Some(120)
+        bitrate_mbps: .Some(40.0)
+        position: .Some("left")
+        prefer: .Some("smoothness")
+        idle_refresh: .Some(false)
+        lossless: .Some(true)
+        dynamic_resolution: .Some(false)
+        regions: .None
+        front_buffer: .None
+        high_refresh: .None
+    })
+    let v2 = "{\"cmd\":\"configure\",\"regions\":false,\"frontBuffer\":true,\"highRefresh\":true,\"fps\":60.0}"
+    assert Command.parse(v2) == .Some(Command.Configure {
+        scale: .None
+        fps: .Some(60)
+        bitrate_mbps: .None
+        position: .None
+        prefer: .None
+        idle_refresh: .None
+        lossless: .None
+        dynamic_resolution: .None
+        regions: .Some(false)
+        front_buffer: .Some(true)
+        high_refresh: .Some(true)
+    })
+    let lenient = "{\"cmd\":\"configure\",\"scale\":\"x\",\"fps\":true,\"bitrateMbps\":false,\"position\":5,\"prefer\":null,\"idleRefresh\":1,\"lossless\":0,\"dynamicResolution\":\"true\",\"regions\":[],\"frontBuffer\":{},\"highRefresh\":null}"
+    assert Command.parse(lenient) == .Some(Command.Configure {
+        scale: .None
+        fps: .None
+        bitrate_mbps: .None
+        position: .None
+        prefer: .None
+        idle_refresh: .None
+        lossless: .None
+        dynamic_resolution: .None
+        regions: .None
+        front_buffer: .None
+        high_refresh: .None
+    })
+    let fractional = "{\"cmd\":\"configure\",\"fps\":60.5}"
+    match Command.parse(fractional) {
+        .Some(.Configure { fps, .. }) => assert fps is .None,
+        _ => assert false,
+    }
+    let exponent = "{\"cmd\":\"configure\",\"fps\":6e1}"
+    match Command.parse(exponent) {
+        .Some(.Configure { fps, .. }) => assert fps == .Some(60),
+        _ => assert false,
+    }
+}
+
+test "command parser covers every command and its validation" {
+    assert Command.parse("{\"cmd\":\"pair\",\"id\":\"abc\",\"accept\":true}") == .Some(Command.Pair { id: "abc", accept: true })
+    assert Command.parse("{\"cmd\":\"pair\",\"id\":\"\",\"accept\":true}") is .None
+    assert Command.parse("{\"cmd\":\"pair\",\"id\":\"abc\",\"accept\":1}") is .None
+    assert Command.parse("{\"cmd\":\"pair\",\"id\":\"abc\"}") is .None
+    assert Command.parse("{\"cmd\":\"forget\",\"id\":\"abc\"}") == .Some(Command.Forget { id: "abc" })
+    assert Command.parse("{\"cmd\":\"forget\",\"id\":\"\"}") is .None
+    assert Command.parse("{\"cmd\":\"forget\"}") is .None
+    assert Command.parse("{\"cmd\":\"rename\",\"name\":\"Work PC\"}") == .Some(Command.Rename { name: "Work PC" })
+    // The Swift engine accepts any string and trims later; the Rust parser rejected blank names.
+    assert Command.parse("{\"cmd\":\"rename\",\"name\":\"  \"}") == .Some(Command.Rename { name: "  " })
+    assert Command.parse("{\"cmd\":\"rename\",\"name\":\"\"}") == .Some(Command.Rename { name: "" })
+    assert Command.parse("{\"cmd\":\"rename\"}") is .None
+    assert Command.parse("{\"cmd\":\"rename\",\"name\":4}") is .None
+    assert Command.parse("{\"cmd\":\"mark\",\"text\":\"hello\"}") == .Some(Command.Mark { text: "hello" })
+    assert Command.parse("{\"cmd\":\"mark\",\"text\":\"\"}") == .Some(Command.Mark { text: "" })
+    assert Command.parse("{\"cmd\":\"mark\"}") is .None
+    assert Command.parse("{\"cmd\":\"disconnect\"}") == .Some(Command.Disconnect { id: .None })
+    assert Command.parse("{\"cmd\":\"disconnect\",\"id\":\"abc\"}") == .Some(Command.Disconnect { id: .Some("abc") })
+    assert Command.parse("{\"cmd\":\"disconnect\",\"id\":7}") == .Some(Command.Disconnect { id: .None })
+    assert Command.parse("{\"cmd\":\"quit\"}") == .Some(Command.Quit)
+    assert Command.parse("{\"cmd\":\"pairQR\"}") == .Some(Command.PairQR)
+    assert Command.parse("{\"cmd\":\"cancelPairQR\"}") == .Some(Command.CancelPairQR)
+    assert Command.parse("{\"cmd\":\"pairQR\",\"ignored\":true}") == .Some(Command.PairQR)
+    assert Command.parse("  {\n \"cmd\" : \"quit\" }  ") == .Some(Command.Quit)
+}
+
+test "command parser rejects malformed and unknown input without trapping" {
+    assert Command.parse("") is .None
+    assert Command.parse("{") is .None
+    assert Command.parse("[]") is .None
+    assert Command.parse("null") is .None
+    assert Command.parse("{\"cmd\":4}") is .None
+    assert Command.parse("{\"cmd\":\"nope\"}") is .None
+    assert Command.parse("{\"cmd\":\"quit\"} trailing") is .None
+    assert Command.parse("{\"cmd\":\"quit\"}{\"cmd\":\"quit\"}") is .None
+    assert Command.parse("{\"cmd\":\"pairQR\",\"cmd\":\"quit\"}") == .Some(Command.Quit)
+}
+
+test "command builders emit sorted JSON and parse back" {
+    let full = Command.configure_from_settings(sidetab.settings.Settings {
+        scale: 1.5
+        fps: 120
+        bitrate_mbps: 65.0
+        position: .Left
+        prefer: .Smoothness
+        idle_refresh: false
+        lossless: true
+        dynamic_resolution: false
+        regions: true
+        front_buffer: true
+        high_refresh: false
+    })
+    let json = Command.to_json(full)
+    assert json == "{\"bitrateMbps\":65.0,\"cmd\":\"configure\",\"dynamicResolution\":false,\"fps\":120,\"frontBuffer\":true,\"highRefresh\":false,\"idleRefresh\":false,\"lossless\":true,\"position\":\"left\",\"prefer\":\"smoothness\",\"regions\":true,\"scale\":1.5}"
+    assert Command.parse(json) == .Some(Command.Configure {
+        scale: .Some(1.5)
+        fps: .Some(120)
+        bitrate_mbps: .Some(65.0)
+        position: .Some("left")
+        prefer: .Some("smoothness")
+        idle_refresh: .Some(false)
+        lossless: .Some(true)
+        dynamic_resolution: .Some(false)
+        regions: .Some(true)
+        front_buffer: .Some(true)
+        high_refresh: .Some(false)
+    })
+
+    let partial = Command.configure(.Some(2.0), .None, .None, .None, .None, .None, .None, .None, .None, .None, .None)
+    assert Command.to_json(partial) == "{\"cmd\":\"configure\",\"scale\":2.0}"
+
+    assert Command.to_json(Command.disconnect(.None)) == "{\"cmd\":\"disconnect\"}"
+    assert Command.to_json(Command.disconnect(.Some("ab12"))) == "{\"cmd\":\"disconnect\",\"id\":\"ab12\"}"
+    assert Command.to_json(Command.pair("ab12", true)) == "{\"accept\":true,\"cmd\":\"pair\",\"id\":\"ab12\"}"
+    assert Command.to_json(Command.pair_qr()) == "{\"cmd\":\"pairQR\"}"
+    assert Command.to_json(Command.cancel_pair_qr()) == "{\"cmd\":\"cancelPairQR\"}"
+    assert Command.to_json(Command.forget("ab12")) == "{\"cmd\":\"forget\",\"id\":\"ab12\"}"
+    assert Command.to_json(Command.rename("Ada's Mac")) == "{\"cmd\":\"rename\",\"name\":\"Ada's Mac\"}"
+    assert Command.to_json(Command.mark("hi")) == "{\"cmd\":\"mark\",\"text\":\"hi\"}"
+    assert Command.to_json(Command.quit()) == "{\"cmd\":\"quit\"}"
+
+    assert Command.parse(Command.to_json(Command.disconnect(.Some("ab12")))) == .Some(Command.Disconnect { id: .Some("ab12") })
+    assert Command.parse(Command.to_json(Command.pair("ab12", false))) == .Some(Command.Pair { id: "ab12", accept: false })
+    assert Command.parse(Command.to_json(Command.forget("ab12"))) == .Some(Command.Forget { id: "ab12" })
+    assert Command.parse(Command.to_json(Command.rename("Work PC"))) == .Some(Command.Rename { name: "Work PC" })
+    assert Command.parse(Command.to_json(Command.mark("hi"))) == .Some(Command.Mark { text: "hi" })
+}
+
+test "every event in the control protocol parses with its fields" {
+    assert Event.parse("{\"event\":\"permissions\",\"screenRecording\":true,\"accessibility\":false}") == .Some(Event.Permissions { screen_recording: true, accessibility: false })
+
+    let old_client = Event.parse("{\"event\":\"client\",\"state\":\"connected\",\"device\":\"Old Tablet\",\"widthPx\":1920,\"heightPx\":1200}")
+    match old_client {
+        .Some(.Client { state, device, transport, width_px, height_px, stream_width_px, stream_height_px, fps, .. }) => {
+            assert state == "connected"
+            assert device == .Some("Old Tablet")
+            assert transport is .None
+            assert width_px == .Some(1920u32) && height_px == .Some(1200u32)
+            assert stream_width_px is .None && stream_height_px is .None && fps is .None
+        }
+        _ => assert false,
+    }
+
+    assert Event.parse("{\"event\":\"display\",\"displayId\":4,\"widthPt\":1280,\"heightPt\":800,\"x\":-1280,\"y\":0}") == .Some(Event.Display {
+        display_id: 4
+        width_pt: 1280.0
+        height_pt: 800.0
+        x: -1280.0
+        y: 0.0
+    })
+    assert Event.parse("{\"event\":\"identity\",\"id\":\"ab12\",\"name\":\"Ada's MacBook Pro\"}") == .Some(Event.Identity {
+        id: "ab12"
+        name: "Ada's MacBook Pro"
+    })
+    assert Event.parse("{\"event\":\"pairRequest\",\"id\":\"ab12\",\"name\":\"TCL TAB A1 Plus\",\"code\":\"042 917\",\"transport\":\"wifi\"}") == .Some(Event.PairRequest {
+        id: "ab12"
+        name: "TCL TAB A1 Plus"
+        code: "042 917"
+        transport: .Some("wifi")
+    })
+    // Older engines sent an ignored auto field.
+    assert Event.parse("{\"event\":\"pairRequest\",\"id\":\"ab12\",\"name\":\"TCL TAB A1 Plus\",\"code\":\"042 917\",\"transport\":\"usb\",\"auto\":true}") == .Some(Event.PairRequest {
+        id: "ab12"
+        name: "TCL TAB A1 Plus"
+        code: "042 917"
+        transport: .Some("usb")
+    })
+    assert Event.parse("{\"event\":\"usbPairRequest\",\"id\":\"ab12\",\"name\":\"TCL TAB A1 Plus\"}") == .Some(Event.UsbPairRequest {
+        id: "ab12"
+        name: "TCL TAB A1 Plus"
+    })
+    assert Event.parse("{\"event\":\"pairDone\",\"id\":\"ab12\",\"name\":\"TCL TAB A1 Plus\",\"accept\":true,\"reason\":\"accepted\",\"method\":\"usb\"}") == .Some(Event.PairDone {
+        id: "ab12"
+        name: "TCL TAB A1 Plus"
+        accept: true
+        reason: .Some("accepted")
+        method: .Some("usb")
+    })
+    assert Event.parse("{\"event\":\"pairDone\",\"id\":\"ab12\",\"name\":\"TCL TAB A1 Plus\",\"accept\":false,\"reason\":\"timed out\"}") == .Some(Event.PairDone {
+        id: "ab12"
+        name: "TCL TAB A1 Plus"
+        accept: false
+        reason: .Some("timed out")
+        method: .None
+    })
+    assert Event.parse("{\"event\":\"pairQR\",\"uri\":\"sidetab://pair?v=1&id=ab12&a=192.168.1.42&p=7878&t=AAECAwQFBgcICQoLDA0ODw\",\"addresses\":[\"192.168.1.42\"],\"port\":7878,\"ttlSec\":120}") == .Some(Event.PairQr {
+        uri: .Some("sidetab://pair?v=1&id=ab12&a=192.168.1.42&p=7878&t=AAECAwQFBgcICQoLDA0ODw")
+        addresses: {
+            let v = Vec.new<str>()
+            v.push("192.168.1.42")
+            v
+        }
+        port: .Some(7878)
+        ttl_sec: .Some(120)
+        expired: false
+        reason: .None
+        error: .None
+    })
+    assert Event.parse("{\"event\":\"pairQR\",\"error\":\"No local network address found. Connect to Wi-Fi or Ethernet and try again.\"}") == .Some(Event.PairQr {
+        uri: .None
+        addresses: Vec.new<str>()
+        port: .None
+        ttl_sec: .None
+        expired: false
+        reason: .None
+        error: .Some("No local network address found. Connect to Wi-Fi or Ethernet and try again.")
+    })
+    assert Event.parse("{\"event\":\"pairQR\",\"expired\":true,\"reason\":\"too many failed attempts\"}") == .Some(Event.PairQr {
+        uri: .None
+        addresses: Vec.new<str>()
+        port: .None
+        ttl_sec: .None
+        expired: true
+        reason: .Some("too many failed attempts")
+        error: .None
+    })
+    assert Event.parse("{\"event\":\"outdatedClient\",\"name\":\"Old Tablet\",\"protocol\":2}") == .Some(Event.OutdatedClient {
+        name: "Old Tablet"
+        protocol: 2
+    })
+    assert Event.parse("{\"event\":\"trusted\",\"clients\":[{\"id\":\"ab12\",\"name\":\"TCL TAB A1 Plus\",\"pairedAt\":\"2026-12-05T18:00:00Z\",\"lastSeen\":\"2026-12-05T18:20:00Z\"}]}") == .Some(Event.Trusted {
+        clients: {
+            let v = Vec.new<TrustedEntry>()
+            v.push(TrustedEntry {
+                id: "ab12"
+                name: "TCL TAB A1 Plus"
+                paired_at: .Some("2026-12-05T18:00:00Z")
+                last_seen: .Some("2026-12-05T18:20:00Z")
+            })
+            v
+        }
+    })
+    assert Event.parse("{\"event\":\"driver\",\"installed\":false,\"url\":\"https://example.com/driver\"}") == .Some(Event.Driver {
+        installed: false
+        url: .Some("https://example.com/driver")
+    })
+    assert Event.parse("{\"event\":\"airdrop\",\"everyone\":true}") == .Some(Event.AirDrop { everyone: true })
+    assert Event.parse("{\"event\":\"client\",\"id\":\"ab12\",\"state\":\"standby\",\"device\":\"TCL TAB A1 Plus\"}") == .Some(Event.Client {
+        id: .Some("ab12")
+        state: "standby"
+        device: .Some("TCL TAB A1 Plus")
+        peer: .None
+        transport: .None
+        width_px: .None
+        height_px: .None
+        stream_width_px: .None
+        stream_height_px: .None
+        tiles_x: .None
+        tiles_y: .None
+        fps: .None
+        reason: .None
+    })
+    assert Event.parse("{\"event\":\"stats\",\"fps\":59.7,\"mbps\":11.2,\"encodeMs\":2.1,\"rttMs\":3.8,\"skipped\":0}") == .Some(Event.Stats {
+        fps: 59.7
+        mbps: 11.2
+        encode_ms: 2.1
+        rtt_ms: 3.8
+        skipped: 0
+    })
+    assert Event.parse("{\"event\":\"scale\",\"scale\":1.5}") == .Some(Event.Scale { scale: 1.5 })
+    assert Event.parse("{\"event\":\"ready\",\"port\":7878,\"service\":\"Ada's MacBook Pro\"}") == .Some(Event.Ready {
+        port: 7878
+        service: "Ada's MacBook Pro"
+    })
+    assert Event.parse("{\"event\":\"client\",\"state\":\"disconnected\",\"reason\":\"connection closed\"}") == .Some(Event.Client {
+        id: .None
+        state: "disconnected"
+        device: .None
+        peer: .None
+        transport: .None
+        width_px: .None
+        height_px: .None
+        stream_width_px: .None
+        stream_height_px: .None
+        tiles_x: .None
+        tiles_y: .None
+        fps: .None
+        reason: .Some("connection closed")
+    })
+    assert Event.parse("{\"event\":\"error\",\"message\":\"boom\"}") == .Some(Event.Error { message: "boom" })
+    assert Event.parse("{\"event\":\"futureEvent\",\"x\":1}") == .Some(Event.Unknown)
+    assert Event.parse("{\"event\":\"client\",\"state\":\"connected\",\"widthPx\":1920,\"fps\":60,\"tilesX\":2,\"tilesY\":1}") == .Some(Event.Client {
+        id: .None
+        state: "connected"
+        device: .None
+        peer: .None
+        transport: .None
+        width_px: .Some(1920)
+        height_px: .None
+        stream_width_px: .None
+        stream_height_px: .None
+        tiles_x: .Some(2)
+        tiles_y: .Some(1)
+        fps: .Some(60)
+        reason: .None
+    })
+}
+
+test "event parser rejects malformed lines and wrong field types" {
+    assert Event.parse("") is .None
+    assert Event.parse("{") is .None
+    assert Event.parse("[]") is .None
+    assert Event.parse("{}") is .None
+    assert Event.parse("{\"event\":4}") is .None
+    assert Event.parse("{\"event\":\"stats\"} trailing") is .None
+    assert Event.parse("{\"event\":\"permissions\",\"screenRecording\":1}") is .None
+    assert Event.parse("{\"event\":\"client\",\"widthPx\":-1}") is .None
+    assert Event.parse("{\"event\":\"client\",\"widthPx\":4294967296}") is .None
+    assert Event.parse("{\"event\":\"client\",\"device\":null}") is .Some(Event.Client {
+        id: .None
+        state: ""
+        device: .None
+        peer: .None
+        transport: .None
+        width_px: .None
+        height_px: .None
+        stream_width_px: .None
+        stream_height_px: .None
+        tiles_x: .None
+        tiles_y: .None
+        fps: .None
+        reason: .None
+    })
+    assert Event.parse("{\"event\":\"client\",\"state\":null}") is .None
+    assert Event.parse("{\"event\":\"pairQR\",\"addresses\":[1]}") is .None
+    assert Event.parse("{\"event\":\"trusted\",\"clients\":[{\"id\":7}]}") is .None
+    assert Event.parse("{\"event\":\"display\",\"widthPt\":\"wide\"}") is .None
+    assert Event.parse("{\"event\":\"outdatedClient\",\"protocol\":2.5}") is .None
+}
+
+test "event builders emit key-for-key compatible sorted JSON" {
+    assert Event.to_json(Event.ready(7878, "Ada's MacBook Pro")) == "{\"event\":\"ready\",\"port\":7878,\"service\":\"Ada's MacBook Pro\"}"
+    assert Event.to_json(Event.permissions(true, false)) == "{\"accessibility\":false,\"event\":\"permissions\",\"screenRecording\":true}"
+    assert Event.to_json(Event.airdrop(true)) == "{\"event\":\"airdrop\",\"everyone\":true}"
+    assert Event.to_json(Event.identity("ab12", "Ada's MacBook Pro")) == "{\"event\":\"identity\",\"id\":\"ab12\",\"name\":\"Ada's MacBook Pro\"}"
+    assert Event.to_json(Event.error("boom")) == "{\"event\":\"error\",\"message\":\"boom\"}"
+    assert Event.to_json(Event.outdated_client("Old Tablet", 2)) == "{\"event\":\"outdatedClient\",\"name\":\"Old Tablet\",\"protocol\":2}"
+    assert Event.to_json(Event.driver(false, "https://example.com/driver")) == "{\"event\":\"driver\",\"installed\":false,\"url\":\"https://example.com/driver\"}"
+    assert Event.to_json(Event.pair_request("ab12", "TCL TAB A1 Plus", "042 917", "wifi")) == "{\"code\":\"042 917\",\"event\":\"pairRequest\",\"id\":\"ab12\",\"name\":\"TCL TAB A1 Plus\",\"transport\":\"wifi\"}"
+    assert Event.to_json(Event.usb_pair_request("ab12", "TCL TAB A1 Plus")) == "{\"event\":\"usbPairRequest\",\"id\":\"ab12\",\"name\":\"TCL TAB A1 Plus\"}"
+    assert Event.to_json(Event.pair_done("ab12", "TCL TAB A1 Plus", true, "accepted", .Usb)) == "{\"accept\":true,\"event\":\"pairDone\",\"id\":\"ab12\",\"method\":\"usb\",\"name\":\"TCL TAB A1 Plus\",\"reason\":\"accepted\"}"
+
+    let addresses = Vec.new<str>()
+    addresses.push("192.168.1.42")
+    let qr = Event.to_json(Event.pair_qr("sidetab://pair?v=1&id=ab12&a=192.168.1.42&p=7878&t=AAECAwQFBgcICQoLDA0ODw", addresses, 7878, 120))
+    assert qr == "{\"addresses\":[\"192.168.1.42\"],\"event\":\"pairQR\",\"port\":7878,\"ttlSec\":120,\"uri\":\"sidetab://pair?v=1&id=ab12&a=192.168.1.42&p=7878&t=AAECAwQFBgcICQoLDA0ODw\"}"
+    assert Event.to_json(Event.pair_qr_error("No local network address found. Connect to Wi-Fi or Ethernet and try again.")) == "{\"error\":\"No local network address found. Connect to Wi-Fi or Ethernet and try again.\",\"event\":\"pairQR\"}"
+    assert Event.to_json(Event.pair_qr_expired("timed out")) == "{\"event\":\"pairQR\",\"expired\":true,\"reason\":\"timed out\"}"
+
+    let clients = Vec.new<sidetab.trust_store.TrustedClient>()
+    clients.push(sidetab.trust_store.TrustedClient {
+        id: "ab12"
+        name: "TCL TAB A1 Plus"
+        public_key: "key"
+        paired_at: "2026-12-05T18:00:00Z"
+        last_seen: "2026-12-05T18:20:00Z"
+    })
+    assert Event.to_json(Event.trusted(clients)) == "{\"clients\":[{\"id\":\"ab12\",\"lastSeen\":\"2026-12-05T18:20:00Z\",\"name\":\"TCL TAB A1 Plus\",\"pairedAt\":\"2026-12-05T18:00:00Z\"}],\"event\":\"trusted\"}"
+
+    assert Event.to_json(Event.scale(1.5)) == "{\"event\":\"scale\",\"scale\":1.5}"
+    assert Event.to_json(Event.display(4, 1280.0, 800.0, -1280.0, 0.0)) == "{\"displayId\":4,\"event\":\"display\",\"heightPt\":800.0,\"widthPt\":1280.0,\"x\":-1280.0,\"y\":0.0}"
+    assert Event.to_json(Event.stats(59.7, 11.2, 2.1, 3.8, 0)) == "{\"encodeMs\":2.1,\"event\":\"stats\",\"fps\":59.7,\"mbps\":11.2,\"rttMs\":3.8,\"skipped\":0}"
+
+    let connected = Event.to_json(Event.client_connected(.None, "TCL TAB A1 Plus", "127.0.0.1:53211", "usb", 2400, 1600, 1920, 1280, 2, 1, 60))
+    assert connected == "{\"device\":\"TCL TAB A1 Plus\",\"event\":\"client\",\"fps\":60,\"heightPx\":1600,\"peer\":\"127.0.0.1:53211\",\"state\":\"connected\",\"streamHeightPx\":1280,\"streamWidthPx\":1920,\"tilesX\":2,\"tilesY\":1,\"transport\":\"usb\",\"widthPx\":2400}"
+    let connected_id = Event.to_json(Event.client_connected(.Some("ab12"), "TCL TAB A1 Plus", "127.0.0.1:53211", "usb", 2400, 1600, 1920, 1280, 2, 1, 60))
+    assert connected_id == "{\"device\":\"TCL TAB A1 Plus\",\"event\":\"client\",\"fps\":60,\"heightPx\":1600,\"id\":\"ab12\",\"peer\":\"127.0.0.1:53211\",\"state\":\"connected\",\"streamHeightPx\":1280,\"streamWidthPx\":1920,\"tilesX\":2,\"tilesY\":1,\"transport\":\"usb\",\"widthPx\":2400}"
+    let standby = Event.to_json(Event.client_standby(.Some("ab12"), "TCL TAB A1 Plus", "p", "wifi", .Some(1920), .Some(1200)))
+    assert standby == "{\"device\":\"TCL TAB A1 Plus\",\"event\":\"client\",\"heightPx\":1200,\"id\":\"ab12\",\"peer\":\"p\",\"state\":\"standby\",\"transport\":\"wifi\",\"widthPx\":1920}"
+    let standby_min = Event.to_json(Event.client_standby(.None, "TCL TAB A1 Plus", "p", "usb", .None, .None))
+    assert standby_min == "{\"device\":\"TCL TAB A1 Plus\",\"event\":\"client\",\"peer\":\"p\",\"state\":\"standby\",\"transport\":\"usb\"}"
+    let disconnected = Event.to_json(Event.client_disconnected(.Some("ab12"), "connection closed"))
+    assert disconnected == "{\"event\":\"client\",\"id\":\"ab12\",\"reason\":\"connection closed\",\"state\":\"disconnected\"}"
+    let disconnected_min = Event.to_json(Event.client_disconnected(.None, "connection closed"))
+    assert disconnected_min == "{\"event\":\"client\",\"reason\":\"connection closed\",\"state\":\"disconnected\"}"
+
+    assert Event.parse(connected) == .Some(Event.client_connected(.None, "TCL TAB A1 Plus", "127.0.0.1:53211", "usb", 2400, 1600, 1920, 1280, 2, 1, 60))
+    assert Event.parse(standby) == .Some(Event.client_standby(.Some("ab12"), "TCL TAB A1 Plus", "p", "wifi", .Some(1920), .Some(1200)))
+    assert Event.parse(disconnected) == .Some(Event.client_disconnected(.Some("ab12"), "connection closed"))
+    assert Event.parse(qr) == .Some(Event.pair_qr("sidetab://pair?v=1&id=ab12&a=192.168.1.42&p=7878&t=AAECAwQFBgcICQoLDA0ODw", {
+        let v = Vec.new<str>()
+        v.push("192.168.1.42")
+        v
+    }, 7878, 120))
+}
+
+test "event JSON escapes strings without escaping slashes" {
+    let event = Event.error("a\"b\\c\nd/é")
+    let json = Event.to_json(event)
+    assert json == "{\"event\":\"error\",\"message\":\"a\\\"b\\\\c\\nd/é\"}"
+    assert Event.parse(json) == .Some(Event.Error { message: "a\"b\\c\nd/é" })
+}

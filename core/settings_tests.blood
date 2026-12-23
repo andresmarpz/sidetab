@@ -1,0 +1,205 @@
+/// Tests for engine settings validation and command-line option parsing.
+namespace sidetab.settings
+
+priv fn args(items: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("sidetab-engine")
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    out
+}
+
+priv fn ttl_error(items: [str]) -> bool {
+    let argv = args(items)
+    try {
+        let _ = parse_options(argv, true)?
+        false
+    } catch {
+        OptionsError.QrTtlRange => true
+    }
+}
+
+test "defaults match both engines" {
+    let opts = parse_options(args([]), true)?
+    assert opts.port == 7878
+    assert opts.serial == 1
+    assert !opts.control_stdio && !opts.no_bonjour && !opts.treat_loopback_as_wifi
+    assert opts.data_dir is .None
+    assert opts.qr_ttl_seconds == 120
+    assert opts.link_budget
+    assert !opts.no_regions && !opts.no_region_copy && !opts.force_front && !opts.no_high_refresh
+    assert !opts.fake_source && !opts.software_encoder && !opts.relaxed_handshake_limit
+    assert opts.host_name is .None && opts.watchdog is .None
+    let s = opts.settings
+    assert s.scale == 2.0 && s.fps == 60 && s.bitrate_mbps == 50.0
+    assert s.position == .Auto && s.prefer == .Sharpness
+    assert s.idle_refresh && s.lossless && s.dynamic_resolution && s.regions
+    assert !s.front_buffer && !s.high_refresh
+    assert s == Settings.default()
+}
+
+test "parses every Swift engine flag and ignored bad values" {
+    let argv = args([
+        "--control-stdio", "--no-bonjour", "--port", "7879", "--data-dir", "/tmp/sd",
+        "--treat-loopback-as-wifi", "--qr-ttl-seconds", "2",
+        "--scale", "1.5", "--fps", "120", "--bitrate", "65",
+        "--position", "LEFT", "--prefer", "smoothness",
+        "--no-idle-refresh", "--no-lossless", "--no-dynamic-resolution",
+        "--no-regions", "--no-region-copy", "--front-buffer", "--no-link-budget",
+        "--high-refresh", "--no-high-refresh",
+    ])
+    let opts = parse_options(argv, true)?
+    assert opts.control_stdio && opts.no_bonjour && opts.treat_loopback_as_wifi
+    assert opts.port == 7879
+    assert opts.data_dir == .Some("/tmp/sd")
+    assert opts.qr_ttl_seconds == 2
+    assert opts.settings.scale == 1.5
+    assert opts.settings.fps == 120
+    assert opts.settings.bitrate_mbps == 65.0
+    assert opts.settings.position == .Left
+    assert opts.settings.prefer == .Smoothness
+    assert !opts.settings.idle_refresh && !opts.settings.lossless && !opts.settings.dynamic_resolution
+    assert opts.no_regions && !opts.settings.regions
+    assert opts.no_region_copy
+    assert opts.force_front && opts.settings.front_buffer
+    assert !opts.link_budget
+    assert opts.no_high_refresh && !opts.settings.high_refresh
+
+    let invalid = args([
+        "--port", "70000", "--serial", "-1", "--scale", "0.5", "--fps", "9",
+        "--bitrate", "201", "--position", "middle", "--prefer", "cheap",
+        "--unknown-flag", "x", "--scale", "nan",
+    ])
+    let ignored = parse_options(invalid, true)?
+    assert ignored.port == 7878
+    assert ignored.serial == 1
+    assert ignored.settings == Settings.default()
+}
+
+test "parses Windows-only flags" {
+    let argv = args([
+        "--fake-source", "--software-encoder", "--name", "  Work PC  ",
+        "--watchdog-detach", "123", "456", "-7", "89", "--event-name",
+    ])
+    let opts = parse_options(argv, false)?
+    assert opts.fake_source && opts.software_encoder
+    assert opts.host_name == .Some("Work PC")
+    assert !opts.link_budget
+    match opts.watchdog {
+        .Some(w) => {
+            assert w.parent_pid == 123
+            assert w.adapter_luid_low == 456
+            assert w.adapter_luid_high == -7
+            assert w.target_id == 89
+            assert w.disarm_event == "--event-name"
+        }
+        .None => assert false,
+    }
+
+    let blank = parse_options(args(["--name", "   "]), true)?
+    assert blank.host_name is .None
+    let broken = parse_options(args(["--watchdog-detach", "1", "x", "3", "4", "ev"]), true)?
+    assert broken.watchdog is .None
+    let short = parse_options(args(["--watchdog-detach", "1", "2"]), true)?
+    assert short.watchdog is .None
+}
+
+test "qr ttl must be 1 to 600 and defaults to 120" {
+    assert ttl_error(["--qr-ttl-seconds", "0"])
+    assert ttl_error(["--qr-ttl-seconds", "601"])
+    assert ttl_error(["--qr-ttl-seconds", "-1"])
+    assert ttl_error(["--qr-ttl-seconds", "abc"])
+    assert ttl_error(["--qr-ttl-seconds"])
+    assert parse_options(args(["--qr-ttl-seconds", "1"]), true)?.qr_ttl_seconds == 1
+    assert parse_options(args(["--qr-ttl-seconds", "600"]), true)?.qr_ttl_seconds == 600
+    assert OptionsError.message(.QrTtlRange) == "--qr-ttl-seconds must be between 1 and 600"
+}
+
+test "closest preset maps at the documented rounding points" {
+    assert closest_preset(1.0) == 1.0
+    assert closest_preset(1.2) == 1.25
+    assert closest_preset(1.6) == 1.5
+    assert closest_preset(1.9) == 2.0
+    assert closest_preset(2.5) == 2.0
+    assert closest_preset(0.1) == 1.0
+    assert closest_preset(9.0) == 2.0
+}
+
+test "qp ceiling follows bitrate" {
+    let s = Settings {}
+    assert Settings.max_allowed_frame_qp(s) == 36
+    let mid = Settings { bitrate_mbps: 39.99 }
+    assert Settings.max_allowed_frame_qp(mid) == 38
+    let forty = Settings { bitrate_mbps: 40.0 }
+    assert Settings.max_allowed_frame_qp(forty) == 36
+    let twenty = Settings { bitrate_mbps: 20.0 }
+    assert Settings.max_allowed_frame_qp(twenty) == 38
+    let low = Settings { bitrate_mbps: 19.99 }
+    assert Settings.max_allowed_frame_qp(low) == 40
+}
+
+test "display geometry point sizes round like the Windows engine" {
+    assert width_points(1920, 1.0) == 1920
+    assert height_points(1200, 1.0) == 1200
+    assert width_points(2400, 1.5) == 1600
+    assert height_points(1600, 1.5) == 1067
+    assert width_points(100, 0.5) == 100
+    assert width_points(100, 2.0) == 50
+    assert width_points(3, 2.0) == 2
+}
+
+test "configure validates ranges and reports rebuild versus live-only changes" {
+    let guards = SettingsGuards {}
+    let s = Settings {}
+
+    let live = ConfigureUpdate {
+        position: .Some("RIGHT")
+        idle_refresh: .Some(false)
+        lossless: .Some(false)
+    }
+    let live_change = apply_configure(mut s, live, guards)
+    assert live_change.changed && !live_change.rebuild
+    assert s.position == .Right
+    assert !s.idle_refresh && !s.lossless
+
+    let same = apply_configure(mut s, ConfigureUpdate { position: .Some("right") }, guards)
+    assert !same.changed && !same.rebuild
+
+    let out_of_range = ConfigureUpdate {
+        scale: .Some(4.5)
+        fps: .Some(9)
+        bitrate_mbps: .Some(0.5)
+        position: .Some("middle")
+        prefer: .Some("cheap")
+    }
+    let rejected = apply_configure(mut s, out_of_range, guards)
+    assert !rejected.changed && !rejected.rebuild
+    assert s.scale == 2.0 && s.fps == 60 && s.bitrate_mbps == 50.0
+
+    let heavy = ConfigureUpdate {
+        scale: .Some(1.5)
+        fps: .Some(120)
+        bitrate_mbps: .Some(80.0)
+        position: .Some("left")
+        prefer: .Some("SMOOTHNESS")
+        dynamic_resolution: .Some(false)
+        regions: .Some(true)
+        front_buffer: .Some(false)
+        high_refresh: .Some(true)
+    }
+    let heavy_change = apply_configure(mut s, heavy, guards)
+    assert heavy_change.changed && heavy_change.rebuild
+    assert s.scale == 1.5 && s.fps == 120 && s.bitrate_mbps == 80.0
+    assert s.position == .Left && s.prefer == .Smoothness
+    assert !s.dynamic_resolution && s.regions && !s.front_buffer && s.high_refresh
+
+    let capped = SettingsGuards { no_regions: true, force_front: true, no_high_refresh: true }
+    let caps = ConfigureUpdate { regions: .Some(true), front_buffer: .Some(false), high_refresh: .Some(true) }
+    let cap_change = apply_configure(mut s, caps, capped)
+    assert cap_change.changed && cap_change.rebuild
+    assert !s.regions && s.front_buffer && !s.high_refresh
+    assert s.max_allowed_frame_qp() == 36
+
+    let opts = parse_options(args(["--no-regions", "--front-buffer", "--no-high-refresh", "--scale", "1.25", "--high-refresh"]), true)?
+    assert opts.guards() == capped
+    assert opts.settings.scale == 1.25
+}

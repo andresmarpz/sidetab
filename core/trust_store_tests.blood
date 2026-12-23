@@ -1,0 +1,216 @@
+/// Tests for the pure trust store and identity helpers.
+namespace sidetab.trust_store
+
+priv fn test_str(root: std.json.Value, key: str) -> str {
+    let .Some(field) = std.json.Value.get_view(root, key) else { return "" }
+    std.json.Value.as_str(field) ?? ""
+}
+
+test "trusted.json round trips in both engine formats" {
+    let store = TrustStore.new()
+    let a = TrustedClient {
+        id: "ab12"
+        name: "TCL TAB A1 Plus"
+        public_key: "BAIX5hf+/w=="
+        paired_at: "2026-12-05T18:00:00Z"
+        last_seen: "2026-12-05T18:20:00Z"
+    }
+    store.clients.push(a)
+    let swift = TrustStore.encode(store, .Swift)
+    assert swift == std.bytes.of_str("{\"clients\":[{\"id\":\"ab12\",\"lastSeen\":\"2026-12-05T18:20:00Z\",\"name\":\"TCL TAB A1 Plus\",\"pairedAt\":\"2026-12-05T18:00:00Z\",\"publicKey\":\"BAIX5hf+/w==\"}]}")
+    let windows = TrustStore.encode(store, .Windows)
+    let windows_text = std.text.from_utf8_slice(windows.view_of())?
+    assert windows_text == "{\n  \"clients\": [\n    {\n      \"id\": \"ab12\",\n      \"name\": \"TCL TAB A1 Plus\",\n      \"publicKey\": \"BAIX5hf+/w==\",\n      \"pairedAt\": \"2026-12-05T18:00:00Z\",\n      \"lastSeen\": \"2026-12-05T18:20:00Z\"\n    }\n  ]\n}"
+
+    let parsed_swift = TrustStore.parse(swift.view_of())?
+    assert parsed_swift.clients.len() == 1
+    assert parsed_swift.clients[0].id == "ab12"
+    assert parsed_swift.clients[0].public_key == "BAIX5hf+/w=="
+    let parsed_windows = TrustStore.parse(windows.view_of())?
+    assert parsed_windows.clients.len() == 1
+    assert parsed_windows.clients[0].name == "TCL TAB A1 Plus"
+    assert parsed_windows.clients[0].last_seen == "2026-12-05T18:20:00Z"
+}
+
+test "empty trusted.json matches each writer" {
+    let store = TrustStore.new()
+    assert std.text.from_utf8_slice(TrustStore.encode(store, .Swift).view_of())? == "{\"clients\":[]}"
+    assert std.text.from_utf8_slice(TrustStore.encode(store, .Windows).view_of())? == "{\n  \"clients\": []\n}"
+    let parsed = TrustStore.parse(std.bytes.of_str("{\"clients\":[]}").view_of())?
+    assert parsed.clients.len() == 0
+}
+
+test "trusted.json parse ignores unknowns and takes the last duplicate field" {
+    let text = "{\"extra\":1,\"clients\":[{\"id\":\"a\",\"name\":\"old\",\"name\":\"new\",\"publicKey\":\"key\",\"pairedAt\":\"t1\",\"lastSeen\":\"t2\",\"ignored\":true}]}"
+    let store = TrustStore.parse(std.bytes.of_str(text).view_of())?
+    assert store.clients.len() == 1
+    assert store.clients[0].name == "new"
+    assert store.clients[0].public_key == "key"
+}
+
+priv fn trust_parse_error(text: str) -> Option<TrustError> {
+    try {
+        let _ = TrustStore.parse(std.bytes.of_str(text).view_of())?
+        .None
+    } catch {
+        TrustError.BadJson => .Some(.BadJson)
+        TrustError.NotObject => .Some(.NotObject)
+        TrustError.MissingClients => .Some(.MissingClients)
+        TrustError.BadClients => .Some(.BadClients)
+        TrustError.BadClient => .Some(.BadClient)
+        TrustError.MissingField => .Some(.MissingField)
+        TrustError.BadField => .Some(.BadField)
+    }
+}
+
+test "trusted.json rejects malformed and incomplete files without trapping" {
+    assert trust_parse_error("{") == .Some(TrustError.BadJson)
+    assert trust_parse_error("[]") == .Some(TrustError.NotObject)
+    assert trust_parse_error("{}") == .Some(TrustError.MissingClients)
+    assert trust_parse_error("{\"clients\":{}}") == .Some(TrustError.BadClients)
+    assert trust_parse_error("{\"clients\":[1]}") == .Some(TrustError.BadClient)
+    assert trust_parse_error("{\"clients\":[{\"id\":\"a\"}]}") == .Some(TrustError.MissingField)
+    assert trust_parse_error("{\"clients\":[{\"id\":\"a\",\"name\":\"n\",\"publicKey\":\"k\",\"pairedAt\":\"p\",\"lastSeen\":4}]}") == .Some(TrustError.BadField)
+    assert trust_parse_error("{\"clients\":[]} x") == .Some(TrustError.BadJson)
+    assert trust_parse_error("{\"clients\":[]}") is .None
+}
+
+test "store add, update, touch and remove follow the Swift engine" {
+    let store = TrustStore.new()
+    let key1 = "key-one"
+    let key2 = "key-two"
+
+    let created = TrustStore.add_or_update(mut store, "id1", "", key1, "2026-01-01T00:00:00Z")
+    assert created.name == "tablet"
+    assert created.paired_at == "2026-01-01T00:00:00Z"
+    assert TrustStore.is_trusted(store, "id1", key1)
+    assert !TrustStore.is_trusted(store, "id1", key2)
+
+    assert TrustStore.touch(mut store, "id1", .None, "2026-01-01T00:01:00Z")
+    assert store.clients[0].last_seen == "2026-01-01T00:01:00Z"
+    assert store.clients[0].name == "tablet"
+
+    assert TrustStore.touch(mut store, "id1", .Some(""), "2026-01-01T00:02:00Z")
+    assert store.clients[0].name == "tablet"
+
+    assert TrustStore.touch(mut store, "id1", .Some("Named"), "2026-01-01T00:03:00Z")
+    assert store.clients[0].name == "Named"
+    assert !TrustStore.touch(mut store, "missing", .Some("X"), "2026-01-01T00:04:00Z")
+
+    let same_key = TrustStore.add_or_update(mut store, "id1", "", key1, "2026-01-01T00:05:00Z")
+    assert same_key.name == "Named"
+    assert same_key.paired_at == "2026-01-01T00:00:00Z"
+    assert same_key.last_seen == "2026-01-01T00:05:00Z"
+
+    let new_key = TrustStore.add_or_update(mut store, "id1", "Renamed", key2, "2026-01-01T00:06:00Z")
+    assert new_key.name == "Renamed"
+    assert new_key.paired_at == "2026-01-01T00:06:00Z"
+    assert new_key.public_key == key2
+    assert store.clients.len() == 1
+
+    let second = TrustStore.add_or_update(mut store, "id2", "Tablet Two", "key-three", "2026-01-01T00:07:00Z")
+    assert second.name == "Tablet Two"
+    assert TrustStore.find(store, "id2") is .Some
+    assert TrustStore.find_index(store, "id2") == .Some(1u64)
+    assert TrustStore.find(store, "nope") is .None
+
+    assert TrustStore.remove(mut store, "id1")
+    assert !TrustStore.remove(mut store, "id1")
+    assert store.clients.len() == 1
+    assert store.clients[0].id == "id2"
+}
+
+test "remove drops every duplicate id and find returns the first" {
+    let text = "{\"clients\":[{\"id\":\"a\",\"name\":\"one\",\"publicKey\":\"k1\",\"pairedAt\":\"t1\",\"lastSeen\":\"t2\"},{\"id\":\"a\",\"name\":\"two\",\"publicKey\":\"k2\",\"pairedAt\":\"t3\",\"lastSeen\":\"t4\"},{\"id\":\"b\",\"name\":\"three\",\"publicKey\":\"k3\",\"pairedAt\":\"t5\",\"lastSeen\":\"t6\"}]}"
+    let store = TrustStore.parse(std.bytes.of_str(text).view_of())?
+    let found = TrustStore.find(store, "a")
+    match found {
+        .Some(c) => assert c.name == "one",
+        .None => assert false,
+    }
+    assert TrustStore.remove(mut store, "a")
+    assert store.clients.len() == 1
+    assert store.clients[0].id == "b"
+}
+
+test "host.json encoding, parsing and trimming" {
+    let swift = encode_host_name("Ada's MacBook Pro", .Swift)
+    assert std.text.from_utf8_slice(swift.view_of())? == "{\"name\":\"Ada's MacBook Pro\"}"
+    let windows = encode_host_name("Ada's MacBook Pro", .Windows)
+    assert std.text.from_utf8_slice(windows.view_of())? == "{\n  \"name\": \"Ada's MacBook Pro\"\n}"
+    assert parse_host_name(swift.view_of()) == .Some("Ada's MacBook Pro")
+    assert parse_host_name(windows.view_of()) == .Some("Ada's MacBook Pro")
+    assert parse_host_name(std.bytes.of_str("{\"name\":\"  Ada \\n\"}").view_of()) == .Some("Ada")
+    assert parse_host_name(std.bytes.of_str("{\"name\":\"   \"}").view_of()) is .None
+    assert parse_host_name(std.bytes.of_str("{\"name\":4}").view_of()) is .None
+    assert parse_host_name(std.bytes.of_str("not json").view_of()) is .None
+}
+
+test "rfc3339 dates match known epochs" {
+    assert format_unix_rfc3339(0u64) == "1970-01-01T00:00:00Z"
+    assert format_unix_rfc3339(1709164800u64) == "2024-02-29T00:00:00Z"
+    assert format_unix_rfc3339(1796493600u64) == "2026-12-05T18:00:00Z"
+    assert format_unix_rfc3339(1796493600u64 + 86399u64) == "2026-12-06T17:59:59Z"
+    let far = format_unix_rfc3339(std.u64.MAX)
+    assert far.ends_with("Z")
+}
+
+test "identity helpers match the shared pairing vectors" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("docs/test-vectors/pairing-v3.json")?
+        let root = std.json.Value.parse(text)?
+        let keys = std.json.Value.get(root, "keys")?
+        let inputs = std.json.Value.get(root, "inputs")?
+        let host_hex = test_str(keys, "hostStaticPublicHex")
+        let host_b64 = test_str(keys, "hostStaticPublicB64")
+        let host_id = test_str(keys, "hostId")
+        let client_hex = test_str(keys, "clientStaticPublicHex")
+        let client_b64 = test_str(keys, "clientStaticPublicB64")
+        let client_id = test_str(keys, "clientId")
+
+        let host = std.enc.hex_decode_vec(host_hex)?
+        let client = std.enc.hex_decode_vec(client_hex)?
+        assert host.len() == 65
+        assert device_id(host) == .Some(host_id.clone())
+        assert device_id(client) == .Some(client_id.clone())
+        assert encode_public_key(host) == host_b64.clone()
+        assert encode_public_key(client) == client_b64.clone()
+        let parsed_host = parse_sec1_shape(host_b64)
+        match parsed_host {
+            .Some(h) => {
+                assert h[0] == 4u8
+                assert device_id(h[0..65]) == .Some(host_id.clone())
+            }
+            .None => assert false,
+        }
+        assert parse_sec1_shape(" ${host_b64} ") is .Some
+        assert parse_sec1_shape("not-base64") is .None
+        assert parse_sec1_shape("BAIX") is .None
+
+        let host_scalar = std.enc.hex_decode_vec(test_str(inputs, "hostStaticScalarHex"))?
+        let client_scalar = std.enc.hex_decode_vec(test_str(inputs, "clientStaticScalarHex"))?
+        assert identity_scalar_valid(host_scalar)
+        assert identity_scalar_valid(client_scalar)
+        let order = [0xffu8, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51]
+        assert !identity_scalar_valid(order[0..32])
+        let order_minus_one = [0xffu8, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x50]
+        assert identity_scalar_valid(order_minus_one[0..32])
+        let zero = [0u8; 32]
+        assert !identity_scalar_valid(zero[0..32])
+        let one = [0u8; 32]
+        one[31] = 1u8
+        assert identity_scalar_valid(one[0..32])
+        assert !identity_scalar_valid(host_scalar[0..31])
+        assert identity_scalar_valid(host_scalar)
+        let parsed_scalar = parse_identity_scalar(host_scalar)
+        match parsed_scalar {
+            .Some(scalar) => assert scalar[31] == host_scalar[31],
+            .None => assert false,
+        }
+        let long_scalar = host_scalar.clone()
+        long_scalar.push(0u8)
+        assert !identity_scalar_valid(long_scalar)
+        let too_big = [0xffu8, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x52]
+        assert !identity_scalar_valid(too_big[0..32])
+    }
+}

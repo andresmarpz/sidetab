@@ -51,6 +51,8 @@ void st_queue_post(StHandle queue, const StEvent *event);
 void st_queue_wake(StHandle queue);  // any number of wakes before a wait count as one
 // 1: got one, 0: timed out. timeout_us < 0 waits until woken or an event arrives.
 int32_t st_queue_wait(StHandle queue, StEvent *out, int64_t timeout_us);
+// When the event st_queue_wait last returned was posted. Read it on the waiting thread.
+uint64_t st_queue_posted_us(StHandle queue);
 
 // Runs the OS main loop on the main thread until st_main_quit.
 void st_main_run(void);

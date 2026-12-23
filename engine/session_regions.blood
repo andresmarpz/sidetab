@@ -138,6 +138,13 @@ priv fn queue_early_scaled_last(mut s: Session, pts: u64) {
     }
 }
 
+/// Counts early frames that went out unseen.
+priv fn emit_early_unseen(s: Session, pts: u64) needs { Os } {
+    if !telemetry_active(s) { return }
+    let line: str = "{\"t\":\"earlyUnseen\",\"ptsUs\":${pts},\"tsUs\":${Os.now_us()}}"
+    emit_telemetry_line(s, line)
+}
+
 priv fn region_bool_text(value: bool) -> str {
     if value { "true" } else { "false" }
 }
@@ -1055,6 +1062,7 @@ priv fn process_region_frame_inner(
         diff_us = Os.now_us().saturating_sub(diff_start)
     }
     if scratch.changed.is_empty() {
+        if early_pending { emit_early_unseen(s, early_pts) }
         s.regions.early_video = false
         region_note_success(mut s)
         finish_region_frame(mut s, frame_us, frame.cap_us, false, "quiet")
@@ -1399,6 +1407,7 @@ priv fn process_region_frame_inner(
             }
         }
     } else if early_pending {
+        emit_early_unseen(s, early_pts)
         queue_early_scaled_last(mut s, early_pts)
     }
     if skip_pack && !copy_active && video_submitted {

@@ -39,7 +39,7 @@ pub enum SessionNote {
 
 pub enum SessionMail {
     Message { kind: u8, payload: Vec<u8> }
-    Ack { pts_us: u64, stats: Option<sidetab.wire.AckStats> }
+    Ack { pts_us: u64, stats: Option<sidetab.wire.AckStats>, received_us: u64 }
     Presented { payload: Vec<u8>, received_us: u64 }
     SendDone { token: u64, bytes: i64, start_us: i64, done_us: i64, waited: bool }
     Reconfigure { settings: sidetab.settings.Settings, rebuild: bool }

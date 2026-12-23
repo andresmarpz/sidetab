@@ -734,6 +734,13 @@ pub fn emit_telemetry_line(s: Session, line: str) {
     }
 }
 
+/// How long an encoder output or ack waited for the session loop.
+fn emit_loop_wait(s: Session, source: str, posted_us: u64, pts_us: u64) needs { Os } {
+    if !telemetry_active(s) { return }
+    let line: str = "{\"t\":\"loopWait\",\"src\":\"${source}\",\"ptsUs\":${pts_us},\"postUs\":${posted_us},\"tsUs\":${Os.now_us()}}"
+    emit_telemetry_line(s, line)
+}
+
 pub fn take_bytes_handle(handle: u64) -> Vec<u8> needs { Os } {
     if handle == 0u64 { return [] }
     let len = Os.bytes_len(handle)
@@ -912,6 +919,7 @@ fn handle_native_event(
             if event.handle != 0u64 { Os.frame_release(event.handle) }
         }
         EVENT_SAMPLE => {
+            emit_loop_wait(s, "sample", Os.queue_posted_us(s.queue), event.a)
             let data = take_bytes_handle(event.handle)
             dispatch_sample(mut s, event.source, move data, event.a, event.b != 0u64, event.c)
         }
@@ -936,7 +944,10 @@ fn handle_native_event(
 pub fn handle_mail(mut s: Session, item: SessionMail) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
     match item {
         .Message { kind, payload } => handle(mut s, kind, payload),
-        .Ack { pts_us, stats } => record_ack(mut s, pts_us, stats),
+        .Ack { pts_us, stats, received_us } => {
+            emit_loop_wait(s, "ack", received_us, pts_us)
+            record_ack(mut s, pts_us, stats)
+        }
         .Presented { payload, received_us } => handle_presented(s, payload, received_us),
         .SendDone { token, bytes, start_us, done_us, waited } => {
             if s.perf_enabled && done_us >= start_us {

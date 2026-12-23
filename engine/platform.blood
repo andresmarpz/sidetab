@@ -198,6 +198,7 @@ pub shareable extern service Os {
     fn queue_post(queue: u64, event: Event) = "st_queue_post";
     fn queue_wake(queue: u64) = "st_queue_wake";
     fn queue_wait(queue: u64, mut out: Event, timeout_us: i64) -> i32 = "st_queue_wait";
+    fn queue_posted_us(queue: u64) -> u64 = "st_queue_posted_us";
     fn thread_start(cb: std.ffi.CFn<fn(u64) -> ()>, arg: u64) -> i32 = "st_thread_start";
     fn main_run() = "st_main_run";
     fn main_quit() = "st_main_quit";

@@ -25,7 +25,8 @@
 
 namespace {
 
-constexpr UINT ACQUIRE_TIMEOUT_MS = 20;
+constexpr UINT ACQUIRE_TIMEOUT_MS = 4;  // Short so still requests do not wait behind a full timeout.
+constexpr UINT RETRY_TIMEOUT_MS = 20;
 
 static int32_t sat_i32(int64_t value) {
     if (value > INT32_MAX) return INT32_MAX;
@@ -859,6 +860,12 @@ struct Capture {
     std::atomic<bool> stop{false};
     std::mutex still_mutex;
     std::vector<uint32_t> still_requests;
+    std::vector<uint32_t> still_scratch;
+    std::vector<uint8_t> pointer_shape_buffer;
+    std::vector<DXGI_OUTDUPL_MOVE_RECT> move_rects;
+    std::vector<RECT> dirty_rects;
+    std::vector<StaleRect> raw_dirty;
+    std::vector<StaleRect> cursor_dirty;
     std::thread thread;
     std::mutex init_mutex;
     std::condition_variable init_cv;
@@ -1018,11 +1025,11 @@ struct Capture {
             cursor.y = info.PointerPosition.Position.y;
         }
         if (info.PointerShapeBufferSize > 0) {
-            std::vector<uint8_t> buffer(info.PointerShapeBufferSize, 0);
+            pointer_shape_buffer.resize(info.PointerShapeBufferSize);
             UINT required = 0;
             DXGI_OUTDUPL_POINTER_SHAPE_INFO shape_info{};
-            HRESULT hr = dupl->GetFramePointerShape(info.PointerShapeBufferSize, buffer.data(), &required,
-                                                    &shape_info);
+            HRESULT hr = dupl->GetFramePointerShape(info.PointerShapeBufferSize, pointer_shape_buffer.data(),
+                                                    &required, &shape_info);
             if (SUCCEEDED(hr)) {
                 bool known = true;
                 CursorShapeKind kind = CursorShapeKind::Color;
@@ -1041,7 +1048,7 @@ struct Capture {
                     cursor.shape.width = shape_info.Width;
                     cursor.shape.height = shape_info.Height;
                     cursor.shape.pitch = shape_info.Pitch;
-                    cursor.shape.data = std::move(buffer);
+                    cursor.shape.data.assign(pointer_shape_buffer.begin(), pointer_shape_buffer.end());
                     shape_changed = true;
                 }
             } else {
@@ -1065,9 +1072,9 @@ struct Capture {
             win_log("[capture] move rect metadata %u is too large", metadata_bytes);
             return false;
         }
-        std::vector<DXGI_OUTDUPL_MOVE_RECT> moves(move_capacity);
+        move_rects.resize(move_capacity);
         UINT got = 0;
-        HRESULT hr = dupl->GetFrameMoveRects(static_cast<UINT>(move_bytes), moves.data(), &got);
+        HRESULT hr = dupl->GetFrameMoveRects(static_cast<UINT>(move_bytes), move_rects.data(), &got);
         if (FAILED(hr)) {
             win_log("[capture] GetFrameMoveRects failed: 0x%08lX", static_cast<unsigned long>(hr));
             return false;
@@ -1075,7 +1082,7 @@ struct Capture {
         size_t move_count = static_cast<size_t>(got) / sizeof(DXGI_OUTDUPL_MOVE_RECT);
         if (move_count > move_capacity) move_count = move_capacity;
         for (size_t i = 0; i < move_count; ++i) {
-            const RECT &r = moves[i].DestinationRect;
+            const RECT &r = move_rects[i].DestinationRect;
             out.push_back(dirty_from_rect(r));
         }
 
@@ -1085,16 +1092,16 @@ struct Capture {
             win_log("[capture] dirty rect metadata %u is too large", metadata_bytes);
             return false;
         }
-        std::vector<RECT> rects(rect_capacity);
+        dirty_rects.resize(rect_capacity);
         got = 0;
-        hr = dupl->GetFrameDirtyRects(static_cast<UINT>(rect_bytes), rects.data(), &got);
+        hr = dupl->GetFrameDirtyRects(static_cast<UINT>(rect_bytes), dirty_rects.data(), &got);
         if (FAILED(hr)) {
             win_log("[capture] GetFrameDirtyRects failed: 0x%08lX", static_cast<unsigned long>(hr));
             return false;
         }
         size_t rect_count = static_cast<size_t>(got) / sizeof(RECT);
         if (rect_count > rect_capacity) rect_count = rect_capacity;
-        for (size_t i = 0; i < rect_count; ++i) out.push_back(dirty_from_rect(rects[i]));
+        for (size_t i = 0; i < rect_count; ++i) out.push_back(dirty_from_rect(dirty_rects[i]));
         return true;
     }
 
@@ -1223,15 +1230,16 @@ struct Capture {
     }
 
     void process_pending_stills() {
-        std::vector<uint32_t> requests;
         {
             std::lock_guard<std::mutex> lock(still_mutex);
-            requests.swap(still_requests);
+            still_scratch.swap(still_requests);
+            still_requests.clear();
         }
-        for (uint32_t request_id : requests) {
+        for (uint32_t request_id : still_scratch) {
             if (stop.load()) break;
             handle_still(request_id);
         }
+        still_scratch.clear();
     }
 
     // 0: keep looping, -1: exit the capture thread.
@@ -1244,7 +1252,7 @@ struct Capture {
                     win_log("[capture] waiting to reacquire desktop duplication: %s", error.c_str());
                     logged_access_lost = true;
                 }
-                wait_interruptible(ACQUIRE_TIMEOUT_MS);
+                wait_interruptible(RETRY_TIMEOUT_MS);
                 return 0;
             }
         }
@@ -1272,19 +1280,18 @@ struct Capture {
             return -1;
         }
 
+        raw_dirty.clear();
+        cursor_dirty.clear();
         bool shape_changed = false;
         if (shows_cursor) shape_changed = update_pointer(dupl.Get(), frame_info);
-        std::vector<StaleRect> cursor_dirty;
         if (shows_cursor) composer.take_cursor_dirty_rects(shape_changed, cursor_dirty);
 
         bool had_image = frame_info.LastPresentTime.QuadPart != 0;
         bool first_frame = !composer.has_desktop_frame();
-        std::vector<StaleRect> raw_dirty;
         bool image_copied = false;
         if (had_image) {
-            std::vector<StaleRect> rects;
-            if (read_dirty_and_move_rects(dupl.Get(), frame_info.TotalMetadataBufferSize, rects)) {
-                raw_dirty = std::move(rects);
+            if (!read_dirty_and_move_rects(dupl.Get(), frame_info.TotalMetadataBufferSize, raw_dirty)) {
+                raw_dirty.clear();
             }
             if (resource && composer.desktop()) {
                 ComPtr<ID3D11Texture2D> texture;

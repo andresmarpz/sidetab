@@ -5,13 +5,16 @@ The engines are started one at a time on the same host (alternating old/new orde
 always with --fake-source, and driven by tools/probe.py through tools/stream_check.py.
 
 Gate design (fixed before a run; never extended after seeing a result):
-- Planned paired-round looks are 20, 40 and 80 accepted pairs.
+- Planned paired-round looks are 20, 40, 80, 160 and 320 accepted pairs (the Windows
+  self-test stops at 80: one of its rounds takes about 25 s).
 - A row is tested only while undecided. Its two-sided confidence interval uses
   alpha = 0.05 / (number of looks * number of rows) (Bonferroni over planned looks and
   rows), so family-wise error over all looks and rows is at most 5%. A row stops at the
   first look whose interval decides it: pass, worse-within-tolerance (ci_low > 0 and
-  ci_low <= floor), or fail (ci_low > floor). Rows still undecided after look 80 are
+  ci_low <= floor), or fail (ci_low > floor). Rows still undecided after the last look are
   inconclusive, and any inconclusive row makes the gate exit 2 (blocked).
+- Paired rows use the exact distribution-free interval for the median difference (the
+  order statistics of the sign test).
 - Tail frame-interval rows pool every raw interval from each side's accepted rounds and
   bootstrap whole paired rounds (paired cluster bootstrap of the pooled p50/p95 change),
   instead of taking a median of per-round p95 values.
@@ -65,13 +68,14 @@ SCENARIOS = ("classic", "hybrid", "stills", "tiled", "regions")
 
 # Gate design constants (fixed before a run; CLI overrides exist for local harness tests only).
 GATE_ALPHA = 0.05
-PLANNED_LOOKS = (20, 40, 80)
+PLANNED_LOOKS = (20, 40, 80, 160, 320)
+SELFTEST_MAX_LOOK = 80
 # Engine load alone delays the watcher by up to 54 ms on hosted runners, so only longer gaps count.
 HOST_STALL_THRESHOLD_MS = 100.0
 HOST_STALL_INTERVAL_MS = 5.0
 HOST_STALL_MAX_RETRIES = 2
 HOST_STALL_SCENARIO_BUDGET = 10
-BOOTSTRAP_ITERATIONS = 4000
+BOOTSTRAP_ITERATIONS = 8000
 FIRST_FRAME_GRACE_S = 8.0
 SELFTEST_ROWS = 30
 
@@ -712,17 +716,21 @@ def stop_host_watch(handle):
     return result
 
 
-def bootstrap_median_ci(diffs, seed_key, alpha=GATE_ALPHA, iterations=BOOTSTRAP_ITERATIONS):
-    if not diffs:
-        return None, None
-    rng = random.Random(zlib.crc32(seed_key.encode("utf-8")))
-    medians = []
-    n = len(diffs)
-    for _ in range(iterations):
-        sample = [diffs[rng.randrange(n)] for _ in range(n)]
-        medians.append(statistics.median(sample))
-    medians.sort()
-    return percentile(medians, alpha / 2.0), percentile(medians, 1.0 - alpha / 2.0)
+def median_ci(diffs, alpha=GATE_ALPHA):
+    """Exact two-sided interval for the median: [d(k), d(n-k+1)] with P(Bin(n, 1/2) < k) <= alpha/2."""
+    ordered = sorted(diffs)
+    n = len(ordered)
+    total = 2 ** n
+    below = 0
+    k = 0
+    while k < n // 2:
+        below += math.comb(n, k)
+        if below > total * alpha / 2.0:
+            break
+        k += 1
+    if k == 0:
+        return -math.inf, math.inf
+    return ordered[k - 1], ordered[n - k]
 
 
 def classify_gate(old_median, new_median, paired_diff_median, ci_low, ci_high, floor, pass_pct=0.05):
@@ -753,7 +761,7 @@ def classify_gate(old_median, new_median, paired_diff_median, ci_low, ci_high, f
     }
 
 
-def paired_gate(old_values, new_values, higher_is_worse, abs_floor, pct_floor, seed_key,
+def paired_gate(old_values, new_values, higher_is_worse, abs_floor, pct_floor,
                 pass_pct=0.05, alpha=GATE_ALPHA):
     """Gate one metric from paired values; positive difference means new is worse."""
     if not old_values and not new_values:
@@ -768,7 +776,7 @@ def paired_gate(old_values, new_values, higher_is_worse, abs_floor, pct_floor, s
         diffs.append((new_value - old_value) if higher_is_worse else (old_value - new_value))
     old_median = statistics.median(float(v) for v in old_values)
     new_median = statistics.median(float(v) for v in new_values)
-    ci_low, ci_high = bootstrap_median_ci(diffs, seed_key, alpha)
+    ci_low, ci_high = median_ci(diffs, alpha)
     floor = max(abs_floor, abs(old_median) * pct_floor)
     result = classify_gate(
         old_median, new_median, statistics.median(diffs), ci_low, ci_high, floor, pass_pct
@@ -899,8 +907,7 @@ def evaluate_engine_gate(old_runs, new_runs, alpha, decided=None, look=None, act
                          "alpha": alpha}
             else:
                 entry = paired_gate(
-                    old_values, new_values, higher_is_worse, abs_floor, 0.02,
-                    "engine:look:%s:%d:%d" % (key, look, len(old_values)), alpha=alpha)
+                    old_values, new_values, higher_is_worse, abs_floor, 0.02, alpha=alpha)
         if entry["status"] not in ("inconclusive", "not_applicable", "broken"):
             entry["decided_at_look"] = look
             decided[key] = dict(entry)
@@ -1084,9 +1091,7 @@ def run_selftest_gate(selftest_path, looks):
             else:
                 abs_floor = 0.05
             gate = paired_gate(
-                old_vals, new_vals, True, abs_floor, 0.05,
-                "selftest:look:%d:%s:%d" % (round_number, key, len(old_vals)),
-                pass_pct=0.0, alpha=alpha,
+                old_vals, new_vals, True, abs_floor, 0.05, pass_pct=0.0, alpha=alpha,
             )
             gate["old_values"] = old_vals
             gate["new_values"] = new_vals
@@ -1477,7 +1482,7 @@ def main(argv):
     parser.add_argument("--rounds", type=int, default=10,
                         help="measured paired rounds in non-gate comparison mode")
     parser.add_argument("--looks", default=",".join(str(x) for x in PLANNED_LOOKS),
-                        help="fixed planned accepted-pair looks for gate mode (default 20,40,80)")
+                        help="fixed planned accepted-pair looks for gate mode (default 20,40,80,160,320)")
     parser.add_argument("--out", required=True, help="path to write results JSON")
     parser.add_argument("--seconds", type=float, default=4.0,
                         help="stream seconds per probe run (default 4)")
@@ -1567,7 +1572,8 @@ def main(argv):
                 "engine_rows": len(METRICS),
                 "engine_row_alpha": engine_alpha,
                 "selftest_rows": SELFTEST_ROWS,
-                "selftest_row_alpha": GATE_ALPHA / (len(looks) * SELFTEST_ROWS),
+                "selftest_row_alpha": GATE_ALPHA / (
+                    len([x for x in looks if x <= SELFTEST_MAX_LOOK]) * SELFTEST_ROWS),
                 "host_stall_threshold_ms": args.stall_threshold_ms,
                 "host_stall_max_retries": args.stall_max_retries,
                 "host_stall_scenario_budget": HOST_STALL_SCENARIO_BUDGET,
@@ -1921,7 +1927,7 @@ def main(argv):
                     "summary": build_scenario_summary(old_runs, new_runs),
                 }
         if args.selftest and (args.gate or args.selftest_only):
-            selftest = run_selftest_gate(args.selftest, looks)
+            selftest = run_selftest_gate(args.selftest, [x for x in looks if x <= SELFTEST_MAX_LOOK])
             results["selftest"] = selftest
             if args.selftest_only:
                 if selftest["status"] == "fail":

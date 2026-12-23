@@ -552,6 +552,38 @@ def _parse_client_reply(host_hello_bytes, expect_host_id):
     return host_hello, host_id, host_pub_bytes, host_eph_bytes, host_eph_pub, host_nonce, os_name, name or "computer"
 
 
+def connect_once_refused(address, timeout=5.0):
+    """Windows retries a refused connect for 500 ms; without retries it shows when the port opens."""
+    if os.name != "nt":
+        return socket.create_connection(address, timeout=timeout)
+    import ctypes
+    from ctypes import wintypes
+
+    class InitialRto(ctypes.Structure):
+        _fields_ = [("Rtt", ctypes.c_ushort), ("MaxSynRetransmissions", ctypes.c_ubyte)]
+
+    family, kind, proto, _, target = socket.getaddrinfo(address[0], address[1], 0, socket.SOCK_STREAM)[0]
+    sock = socket.socket(family, kind, proto)
+    params = InitialRto(0xFFFF, 0xFE)  # default RTT, no SYN retransmissions
+    returned = wintypes.DWORD(0)
+    sio_tcp_initial_rto = 0x98000011
+    ws2 = ctypes.WinDLL("ws2_32", use_last_error=True)
+    ws2.WSAIoctl.argtypes = [
+        ctypes.c_size_t, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p, ctypes.c_void_p]
+    if ws2.WSAIoctl(sock.fileno(), sio_tcp_initial_rto, ctypes.byref(params), ctypes.sizeof(params),
+                    None, 0, ctypes.byref(returned), None, None) != 0:
+        sock.close()
+        raise RuntimeError("SIO_TCP_INITIAL_RTO failed: %d" % ctypes.get_last_error())
+    sock.settimeout(timeout)
+    try:
+        sock.connect(target)
+    except OSError:
+        sock.close()
+        raise
+    return sock
+
+
 def connect_and_handshake(host, port, store, client_name, allow_new_host=False,
                           expect_host_id=None, proto=PROTOCOL):
     start_ns = _TIMING.get("start_ns")
@@ -561,7 +593,7 @@ def connect_and_handshake(host, port, store, client_name, allow_new_host=False,
         deadline = time.perf_counter() + 15.0
         while True:
             try:
-                sock = socket.create_connection((host, port), timeout=5)
+                sock = connect_once_refused((host, port))
                 break
             except OSError:
                 if time.perf_counter() >= deadline:

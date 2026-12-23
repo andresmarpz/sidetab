@@ -185,7 +185,7 @@ jobs:
     name: Gate Windows ${{ matrix.baseline }} ${{ matrix.scenario }}
     needs: [baselines, windows-new-build, windows-blood-build, windows-legacy-build]
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       max-parallel: 10
@@ -261,7 +261,7 @@ jobs:
     name: Gate Windows native self-test
     needs: baselines
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash

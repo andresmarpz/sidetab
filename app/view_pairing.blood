@@ -1,0 +1,16 @@
+/// The pairing request dialog and the QR pairing sheet.
+namespace panel
+
+pub fn pairing_dialog(mut v: ui.View<UiMsg>, s: State, t: Theme, now_ns: u64) {
+    let _ = v
+    let _ = s
+    let _ = t
+    let _ = now_ns
+}
+
+pub fn qr_sheet(mut v: ui.View<UiMsg>, s: State, t: Theme, now_ns: u64) {
+    let _ = v
+    let _ = s
+    let _ = t
+    let _ = now_ns
+}

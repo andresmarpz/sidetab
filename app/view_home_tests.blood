@@ -1,0 +1,364 @@
+namespace panel
+
+fn frame(mut w: ui.Scene<UiMsg>, move state: State) -> ui.engine.FrameKind {
+    w.invalidate()
+    let app = AppState.new(move state, false, 0u64)
+    let sh = ui.FakeShell {}
+    w.step_with(app, mut sh, ui.OutlineText {}, |s: AppState, mut v: ui.View<UiMsg>| { draw_app(s, mut v) })
+}
+
+fn open_window(vw: f32, vh: f32) -> ui.Scene<UiMsg> {
+    let w = ui.Scene.open<UiMsg>(2048u64, vw, vh)
+    w.prefer(.Instant)
+    w
+}
+
+fn content_id() -> ui.Id {
+    ui.key("root").child("window").child("viewport").child("page-center").child("content")
+}
+
+fn find_node(w: ui.Scene<UiMsg>, id: ui.Id) -> Option<u64> {
+    match w.slab.v.decl.find(id) {
+        Option.Some(ix) => Option.Some(ix.to_u64()),
+        Option.None => Option.None,
+    }
+}
+
+fn has(w: ui.Scene<UiMsg>, id: ui.Id) -> bool {
+    match find_node(w, id) {
+        Option.Some(_) => true,
+        Option.None => false,
+    }
+}
+
+fn node_text(w: ui.Scene<UiMsg>, id: ui.Id) -> Option<str> {
+    let ix = match find_node(w, id) {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    }
+    let decl = w.slab.v.decl
+    let at = decl.text_at[ix].to_u64()
+    let len = decl.text_len[ix].to_u64()
+    if at + len > decl.bytes.len() { return Option.None }
+    let raw = std.bytes.to_str(decl.bytes[at..at + len]) ?? ""
+    Option.Some(raw.clone())
+}
+
+fn text_is(w: ui.Scene<UiMsg>, id: ui.Id, want: str) -> bool {
+    match node_text(w, id) {
+        Option.Some(got) => got == want,
+        Option.None => false,
+    }
+}
+
+fn all_texts(w: ui.Scene<UiMsg>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let decl = w.slab.v.decl
+    for i in 0..decl.len() {
+        if decl.kind[i] is ui.engine.Kind.Text {
+            let at = decl.text_at[i].to_u64()
+            let len = decl.text_len[i].to_u64()
+            if at + len <= decl.bytes.len() {
+                let raw = std.bytes.to_str(decl.bytes[at..at + len]) ?? ""
+                out.push(raw.clone())
+            }
+        }
+    }
+    out
+}
+
+fn button_labels(w: ui.Scene<UiMsg>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let decl = w.slab.v.decl
+    for i in 0..decl.len() {
+        if decl.kind[i] is ui.engine.Kind.Button {
+            let at = decl.text_at[i].to_u64()
+            let len = decl.text_len[i].to_u64()
+            if at + len <= decl.bytes.len() {
+                let raw = std.bytes.to_str(decl.bytes[at..at + len]) ?? ""
+                out.push(raw.clone())
+            }
+        }
+    }
+    out
+}
+
+fn contains_label(labels: Vec<str>, want: str) -> bool {
+    for label in labels {
+        if label == want { return true }
+    }
+    false
+}
+
+fn client(width_px: u32, height_px: u32, transport: Transport) -> Client {
+    Client {
+        id: Option.Some("8a41d0".clone())
+        device: "TCL TAB A1 Plus".clone()
+        transport
+        width_px
+        height_px
+        stream_width_px: width_px
+        stream_height_px: height_px
+        fps: 60u32
+    }
+}
+
+fn paired(id: str, name: str, last_seen: Option<str>) -> PairedTablet {
+    PairedTablet { id: id.clone(), name: name.clone(), last_seen: last_seen.clone() }
+}
+
+test "an error still shows under a higher priority notice" {
+    let s = State.sample()
+    s.client = Option.None
+    s.tablet = Tablet.Found { model: "TCL TAB A1 Plus".clone(), installed: false, installing: false }
+    s.apk = Option.Some("dist/sidetab.apk".clone())
+    s.last_error = Option.Some("Could not install the tablet app".clone())
+    let w = open_window(560.0, 1300.0)
+    let _ = frame(mut w, move s)
+    let status = content_id().child("status-card")
+    assert has(w, status.child("notice").child("notice-install"))
+    assert has(w, status.child("last-error"))
+    let labels = button_labels(w)
+    assert contains_label(labels, "Install".clone())
+
+    let s2 = State.sample()
+    s2.client = Option.None
+    s2.tablet = Tablet.Found { model: "TCL TAB A1 Plus".clone(), installed: false, installing: false }
+    s2.apk = Option.Some("dist/sidetab.apk".clone())
+    s2.engine = EngineState.Failed("Engine stopped (exit 1)".clone())
+    s2.last_error = Option.Some("Engine stopped (exit 1)".clone())
+    let _ = frame(mut w, move s2)
+    assert !has(w, status.child("last-error"))
+    assert !has(w, status.child("last-error-2"))
+
+    let s3 = State.sample()
+    s3.client = Option.Some(client(2400u32, 1600u32, Transport.Usb))
+    s3.engine = EngineState.Failed("Engine stopped (exit 1)".clone())
+    let _ = frame(mut w, move s3)
+    assert has(w, status.child("status-meta").child("disconnect-button"))
+    assert !has(w, status.child("status-stats"))
+}
+
+test "the column stays centred and home keeps its display card" {
+    for width in [380.0f32, 460.0, 1000.0] {
+        let s = State.sample()
+        s.tablets.clear()
+        s.client = Option.Some(client(2400u32, 1600u32, Transport.Usb))
+        let w = open_window(width, 700.0)
+        let _ = frame(mut w, move s)
+        let content = content_id()
+        let display = content.child("display-section").child("display-card")
+        let tablets = content.child("tablets-card")
+        match w.rect_of(display) {
+            Option.Some(r) => assert (r.x + r.w * 0.5 - width * 0.5).abs() < 1.0,
+            Option.None => assert false,
+        }
+        match w.rect_of(tablets) {
+            Option.Some(r) => assert (r.x + r.w * 0.5 - width * 0.5).abs() < 1.0,
+            Option.None => assert false,
+        }
+        assert !has(w, content.child("advanced-body"))
+        assert !has(w, content.child("streaming-card"))
+        assert !has(w, content.child("display-section").child("display-card").child("size-row").child("dynamic-resolution-row-switch"))
+    }
+}
+
+test "a signature mismatch install failure shows under the install notice" {
+    let note = SIGNATURE_MISMATCH_NOTE.clone()
+    let s = State.sample()
+    s.client = Option.None
+    s.tablet = Tablet.Found { model: "TCL TAB A1 Plus".clone(), installed: false, installing: false }
+    s.apk = Option.Some("dist/sidetab.apk".clone())
+    s.last_error = Option.Some(note.clone())
+    let w = open_window(560.0, 1300.0)
+    let _ = frame(mut w, move s)
+    let texts = all_texts(w)
+    let shown = false
+    for text in texts {
+        if text == note { shown = true }
+    }
+    assert shown
+    assert has(w, content_id().child("status-card").child("notice").child("notice-install"))
+}
+
+test "the airdrop hint shows only for a wifi tablet" {
+    let s = State.sample()
+    s.tablets.clear()
+    s.airdrop_everyone = true
+    s.client = Option.Some(client(2400u32, 1600u32, Transport.Usb))
+    let w = open_window(560.0, 1300.0)
+    let _ = frame(mut w, move s)
+    assert !has(w, content_id().child("status-card").child("airdrop-hint"))
+
+    let s2 = State.sample()
+    s2.tablets.clear()
+    s2.airdrop_everyone = true
+    s2.client = Option.Some(client(2400u32, 1600u32, Transport.Wifi))
+    let _ = frame(mut w, move s2)
+    assert has(w, content_id().child("status-card").child("airdrop-hint"))
+
+    let s3 = State.sample()
+    s3.tablets.clear()
+    s3.airdrop_everyone = false
+    s3.client = Option.Some(client(2400u32, 1600u32, Transport.Wifi))
+    let _ = frame(mut w, move s3)
+    assert !has(w, content_id().child("status-card").child("airdrop-hint"))
+}
+
+test "the tablets section lists each paired tablet" {
+    let s = State.sample()
+    s.tablets.clear()
+    s.tablets.push(paired("8a41d0", "TCL TAB A1 Plus", Option.Some("2026-12-05T18:20:00Z".clone())))
+    s.tablets.push(paired("b7e210", "Pixel Tablet", Option.Some("2026-11-28T09:12:00Z".clone())))
+    s.set_presence("8a41d0", Presence.Active)
+    s.tablets[0u64].last_seen = Option.Some("2026-12-05T18:20:00Z".clone())
+    s.clear_presence()
+    s.set_presence("8a41d0", Presence.Active)
+    let w = open_window(460.0, 700.0)
+    let _ = frame(mut w, move s)
+    let grid = content_id().child("tablets-card").child("tablets-grid")
+    let first = w.rect_of(grid.child("tablet-8a41d0"))
+    let second = w.rect_of(grid.child("tablet-b7e210"))
+    match (first, second) {
+        (Option.Some(a), Option.Some(b)) => assert a.x <= b.x && a.y <= b.y,
+        _ => assert false,
+    }
+    assert has(w, content_id().child("tablets-card").child("tablets-header").child("pair-qr-button"))
+
+    let s2 = State.sample()
+    s2.tablets.clear()
+    let _ = frame(mut w, move s2)
+    assert has(w, content_id().child("tablets-card").child("tablets-empty"))
+}
+
+test "forgetting a tablet asks in place first" {
+    let s = State.sample()
+    s.tablets.clear()
+    s.tablets.push(paired("8a41d0", "TCL TAB A1 Plus", Option.None))
+    s.ask_to_forget("8a41d0")
+    let w = open_window(460.0, 700.0)
+    let _ = frame(mut w, move s)
+    let grid = content_id().child("tablets-card").child("tablets-grid")
+    assert has(w, grid.child("forget-confirm"))
+    assert has(w, grid.child("forget-confirm").child("forget-actions").child("forget-cancel"))
+    assert has(w, grid.child("forget-confirm").child("forget-actions").child("forget-confirm-button"))
+
+    let s2 = State.sample()
+    s2.tablets.clear()
+    s2.tablets.push(paired("8a41d0", "TCL TAB A1 Plus", Option.None))
+    let _ = frame(mut w, move s2)
+    assert !has(w, grid.child("forget-confirm"))
+    assert has(w, grid.child("tablet-8a41d0"))
+}
+
+test "the driver notice shows only while the driver is missing" {
+    let s = State.sample()
+    s.tablets.clear()
+    s.client = Option.None
+    s.tablet = Tablet.NoDevice
+    s.driver = Option.Some(Driver { installed: false, url: Option.Some("https://example.com".clone()) })
+    let w = open_window(460.0, 700.0)
+    let _ = frame(mut w, move s)
+    assert has(w, content_id().child("driver-notice"))
+
+    let s2 = State.sample()
+    s2.tablets.clear()
+    s2.client = Option.None
+    s2.tablet = Tablet.NoDevice
+    s2.driver = Option.Some(Driver { installed: true, url: Option.None })
+    let _ = frame(mut w, move s2)
+    assert !has(w, content_id().child("driver-notice"))
+}
+
+test "the size caption divides the screen by the scale" {
+    let s = State.sample()
+    s.settings = Settings {}
+    s.client = Option.Some(client(0u32, 0u32, Transport.Usb))
+    assert display_caption(s) is Option.None
+    s.client = Option.Some(client(2400u32, 1600u32, Transport.Usb))
+    match display_caption(s) {
+        Option.Some(caption) => assert caption == "Looks like 1200 × 800",
+        Option.None => assert false,
+    }
+    s.settings.scale = 1.0f32
+    match display_caption(s) {
+        Option.Some(caption) => assert caption == "Looks like 2400 × 1600",
+        Option.None => assert false,
+    }
+    s.client = Option.Some(client(0u32, 0u32, Transport.Usb))
+    assert display_caption(s) is Option.None
+}
+
+test "home shows size and frame rate without quality" {
+    let s = State.sample()
+    let w = open_window(560.0, 700.0)
+    let _ = frame(mut w, move s)
+    let display = content_id().child("display-section").child("display-card")
+    assert has(w, display.child("size-row").child("scale-control"))
+    assert has(w, display.child("fps-row").child("fps-control"))
+    assert !has(w, display.child("quality-row").child("quality-control"))
+}
+
+test "the more menu mounts only for the tablet it belongs to" {
+    let s = State.sample()
+    s.tablets.clear()
+    s.tablets.push(paired("ab12", "TCL TAB A1 Plus", Option.None))
+    s.tablets.push(paired("cd34", "Pixel Tablet", Option.None))
+    let w = open_window(560.0, 700.0)
+    let _ = frame(mut w, move s)
+    assert !has(w, ui.key("root").child("tablet-menu-ab12-menu"))
+    assert !has(w, ui.key("root").child("tablet-menu-cd34-menu"))
+
+    let s2 = State.sample()
+    s2.tablets.clear()
+    s2.tablets.push(paired("ab12", "TCL TAB A1 Plus", Option.None))
+    s2.tablets.push(paired("cd34", "Pixel Tablet", Option.None))
+    toggle_tablet_menu(mut s2, "ab12")
+    let _ = frame(mut w, move s2)
+    assert has(w, ui.key("root").child("tablet-menu-ab12-menu"))
+    assert !has(w, ui.key("root").child("tablet-menu-cd34-menu"))
+    assert has(w, ui.key("root").child("tablet-menu-ab12-menu").child("frame").child("panel").child("forget-item"))
+
+    let s3 = State.sample()
+    s3.tablets.clear()
+    s3.tablets.push(paired("ab12", "TCL TAB A1 Plus", Option.None))
+    s3.tablets.push(paired("cd34", "Pixel Tablet", Option.None))
+    toggle_tablet_menu(mut s3, "ab12")
+    toggle_tablet_menu(mut s3, "cd34")
+    let _ = frame(mut w, move s3)
+    assert !has(w, ui.key("root").child("tablet-menu-ab12-menu"))
+    assert has(w, ui.key("root").child("tablet-menu-cd34-menu"))
+
+    let s4 = State.sample()
+    s4.tablets.clear()
+    s4.tablets.push(paired("ab12", "TCL TAB A1 Plus", Option.None))
+    s4.tablets.push(paired("cd34", "Pixel Tablet", Option.None))
+    s4.tablet_menu = Option.Some("cd34".clone())
+    let _ = frame(mut w, move s4)
+    assert has(w, ui.key("root").child("tablet-menu-cd34-menu"))
+    assert !has(w, ui.key("root").child("tablet-menu-ab12-menu"))
+}
+
+test "home exposes names, roles and selected states to assistive technology" {
+    let s = State.sample()
+    let w = open_window(520.0, 720.0)
+    let _ = frame(mut w, move s)
+    let win = ui.key("root").child("window")
+    let gear = win.child("titlebar").child("header").child("header-trailing").child("trail-inner").child("open-settings-wrap").child("open-settings")
+    assert w.a11y.speak(gear).contains("Settings")
+    assert w.a11y.speak(gear).contains("button")
+    let content = content_id()
+    let disconnect = content.child("status-card").child("status-stats").child("disconnect-button")
+    assert w.a11y.speak(disconnect).contains("Disconnect, button")
+    let pair = content.child("tablets-card").child("tablets-header").child("pair-qr-button")
+    assert w.a11y.speak(pair).contains("Pair tablet")
+    let trigger = content.child("tablets-card").child("tablets-grid").child("tablet-8a41d0").child("tablet-footer").child("tablet-menu-8a41d0-trigger")
+    let more = w.a11y.speak(trigger.child("tablet-8a41d0-more"))
+    assert more.contains("More for TCL TAB A1 Plus") && more.contains("button")
+    assert w.a11y.speak(content.child("status-card").child("status-stats").child("stat-resolution").child("value")).contains("2400")
+    let segment3 = content.child("display-section").child("display-card").child("size-row").child("scale-control").child("segment3")
+    let spoken = w.a11y.speak(segment3)
+    assert spoken.contains("Largest") && spoken.contains("selected")
+    let title = content.child("status-card").child("status-head").child("hero-copy").child("status-title")
+    assert w.a11y.speak(title).contains("TCL TAB A1 Plus")
+}

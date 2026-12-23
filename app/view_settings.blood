@@ -1,0 +1,51 @@
+/// Settings: Display, Connection, General, Advanced and About, pushed from the gear.
+namespace panel
+
+pub fn display_section(mut v: ui.View<UiMsg>, s: State, t: Theme, content_w: f32, with_quality: bool, _now: u64) {
+    v.col("display-section", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, |mut v| {
+        heading(mut v, "display-header", "Display", t, .Fill)
+        let card_st = v.style(card_style(t))
+        v.col("display-card", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: card_st }, |mut v| {
+            v.col("size-row", ui.Box { w: .Fill, h: .Hug, pad: insets(16.0, 12.0, 16.0, 12.0), gap: 10.0 }, |mut v| {
+                v.row("size-head", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }, |mut v| {
+                    let lbl = v.style(t.ty.body_medium.style(t.c.text_base))
+                    v.text_box("size-label", "Size", .Hug, .Fixed { pt: 21.0 }, lbl)
+                    if display_caption(s) is Option.Some(caption) {
+                        let cap = v.style(t.ty.text_xsmall.style(t.c.text_muted))
+                        v.text_box("size-caption", caption, .Hug, .Fixed { pt: 18.0 }, cap)
+                    }
+                })
+                let labels: [str; 4] = ["More space", "Balanced", "Larger text", "Largest"]
+                segmented(mut v, "scale-control", labels, s.settings.scale_index(), .Fill, t, |i: u64| -> UiMsg { UiMsg.SetScale(i) })
+            })
+            hairline(mut v, "display-rule", t)
+            let copy_w = if content_w - 32.0 - 16.0 - 200.0 > 0.0 { content_w - 32.0 - 16.0 - 200.0 } else { 0.0 }
+            v.row("fps-row", ui.Box { w: .Fill, h: .Hug, min_h: 52.0, pad: insets(16.0, 8.0, 16.0, 8.0), gap: 16.0, align: .Center, justify: .SpaceBetween }, |mut v| {
+                v.col("fps-copy", ui.Box { w: .Fill, h: .Hug, min_w: 0.0, gap: 2.0 }, |mut v| {
+                    let lbl = v.style(t.ty.body_medium.style(t.c.text_base))
+                    v.text_box("fps-label", "Frame rate", .Fill, .Fixed { pt: 21.0 }, lbl)
+                    let desc = v.style(t.ty.small.style(t.c.text_muted))
+                    v.text_box("fps-note", "120 Hz needs USB", .Fill, .Fixed { pt: 12.0 }, desc)
+                })
+                let labels: [str; 3] = ["30", "60", "120"]
+                segmented(mut v, "fps-control", labels, s.settings.fps_index(), .Fixed { pt: 200.0 }, t, |i: u64| -> UiMsg { UiMsg.SetFps(i) })
+            })
+        })
+    })
+}
+
+pub fn settings_sections(mut v: ui.View<UiMsg>, s: State, t: Theme, content_w: f32, now_ns: u64) {
+    let _ = v
+    let _ = s
+    let _ = t
+    let _ = content_w
+    let _ = now_ns
+}
+
+pub fn display_caption(s: State) -> Option<str> {
+    let client = match s.client { Option.Some(c) => c, Option.None => return Option.None }
+    if client.width_px == 0u32 || client.height_px == 0u32 { return Option.None }
+    let width = std.f32.round(client.width_px.to_f32() / s.settings.scale).to_u32()
+    let height = std.f32.round(client.height_px.to_f32() / s.settings.scale).to_u32()
+    Option.Some("Looks like ${width} × ${height}")
+}

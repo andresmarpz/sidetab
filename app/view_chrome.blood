@@ -1,0 +1,46 @@
+/// The fixed titlebar band above the scrolling page.
+namespace panel
+
+pub const LEADING_INSET: f32 = 76.0
+
+pub fn titlebar(mut v: ui.View<UiMsg>, s: State, t: Theme) {
+    v.col("titlebar", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
+        let head_st = v.style(ui.Style { bg: .Some(t.c.bg_deep) })
+        if s.onboarding is Option.Some(_) {
+            let pad_st = v.style(ui.Style { bg: .Some(t.c.bg_deep), pad: insets(LEADING_INSET + 14.0, 0.0, 16.0, 0.0) })
+            let _ = head_st
+            v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: HEADER_HEIGHT }, gap: 6.0, align: .Center, style: pad_st }, |mut v| {
+                v.row("header-tabs", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center }, |mut v| {
+                    let _ = v
+                })
+            })
+        } else {
+            let home = s.page is Page.Home
+            v.row("header", ui.Box { w: .Fill, h: .Fixed { pt: HEADER_HEIGHT }, gap: 6.0, align: .Center, style: head_st }, |mut v| {
+                let pad_left: f32 = if home { LEADING_INSET + 14.0 } else { LEADING_INSET + 4.0 }
+                v.row("header-leading", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start }, |mut v| {
+                    let lead_st = v.style(ui.Style { pad: insets(pad_left, 0.0, 0.0, 0.0) })
+                    v.row("lead-inner", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center, style: lead_st }, |mut v| {
+                        if !home {
+                            icon_button(mut v, "close-settings", "Back", "chevron.left", 24.0, 6.0, 16.0, IconButtonKind.GhostMuted, t, UiMsg.CloseSettings)
+                        }
+                    })
+                })
+                v.row("header-center", ui.Box { w: .Hug, h: .Fill, gap: 0.0, align: .Center, justify: .Center }, |mut v| {
+                    let title = if home { "Sidetab" } else { "Settings" }
+                    let st = v.style(t.ty.ui_medium.style(t.c.text_base))
+                    v.text_box("header-title", title, .Hug, .Fixed { pt: 20.0 }, st)
+                })
+                v.row("header-trailing", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End }, |mut v| {
+                    let trail_st = v.style(ui.Style { pad: insets(0.0, 0.0, 16.0, 0.0) })
+                    v.row("trail-inner", ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center, style: trail_st }, |mut v| {
+                        if home {
+                            icon_button(mut v, "open-settings", "Settings", "gearshape", 24.0, 6.0, 16.0, IconButtonKind.GhostMuted, t, UiMsg.OpenSettings)
+                        }
+                    })
+                })
+            })
+        }
+        hairline(mut v, "header-rule", t)
+    })
+}

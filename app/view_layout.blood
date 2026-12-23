@@ -9,6 +9,12 @@ pub const SCROLL_FADE: f32 = 20.0
 pub const HEADER_HEIGHT: f32 = 44.0
 pub const HEADER_BAND: f32 = 45.0
 
+/// App-registered Inter faces (Rune's default UI font) and its tabular-figure variant.
+pub const FACE_UI: u8 = ui.FACE_USER
+pub const FACE_UI_MEDIUM: u8 = ui.FACE_USER + 1u8
+pub const FACE_UI_SEMIBOLD: u8 = ui.FACE_USER + 2u8
+pub const FACE_UI_MEDIUM_TNUM: u8 = ui.FACE_USER + 3u8
+
 pub fn rgb(hex: u32) -> ui.Color {
     ui.Color.from_rgb(hex, 1.0)
 }
@@ -83,7 +89,7 @@ pub struct TypeStyle {
 }
 
 pub fn TypeStyle.body() -> TypeStyle {
-    TypeStyle { size: 13.0, face: ui.FACE_REGULAR, line: 20.0 }
+    TypeStyle { size: 13.0, face: FACE_UI, line: 20.0 }
 }
 
 pub fn TypeStyle.lh(t: TypeStyle, line: f32) -> TypeStyle {
@@ -142,22 +148,22 @@ pub struct Theme {
 pub fn neutral(dark: bool) -> Theme {
     let white = rgb(0xffffff)
     let black = rgb(0x000000)
-    let ui_text = TypeStyle { size: 13.0, face: ui.FACE_REGULAR, line: 20.0 }
-    let ui_medium = TypeStyle { face: ui.FACE_MEDIUM, ..ui_text }
-    let small = TypeStyle { size: 11.0, face: ui.FACE_REGULAR, line: 12.0 }
-    let body = TypeStyle { size: 14.0, face: ui.FACE_REGULAR, line: 21.0 }
+    let ui_text = TypeStyle { size: 13.0, face: FACE_UI, line: 20.0 }
+    let ui_medium = TypeStyle { face: FACE_UI_MEDIUM, ..ui_text }
+    let small = TypeStyle { size: 11.0, face: FACE_UI, line: 12.0 }
+    let body = TypeStyle { size: 14.0, face: FACE_UI, line: 21.0 }
     let ts = TypeScale {
         ui: ui_text
         ui_medium
         ui_compact: TypeStyle { line: 16.0, ..ui_text }
         small
-        small_medium: TypeStyle { face: ui.FACE_MEDIUM, ..small }
+        small_medium: TypeStyle { face: FACE_UI_MEDIUM, ..small }
         body
-        body_medium: TypeStyle { face: ui.FACE_MEDIUM, ..body }
-        text_small: TypeStyle { size: 13.0, face: ui.FACE_REGULAR, line: 19.5 }
-        text_small_medium: TypeStyle { size: 13.0, face: ui.FACE_MEDIUM, line: 19.5 }
-        text_xsmall: TypeStyle { size: 12.0, face: ui.FACE_REGULAR, line: 18.0 }
-        text_xsmall_medium: TypeStyle { size: 12.0, face: ui.FACE_MEDIUM, line: 18.0 }
+        body_medium: TypeStyle { face: FACE_UI_MEDIUM, ..body }
+        text_small: TypeStyle { size: 13.0, face: FACE_UI, line: 19.5 }
+        text_small_medium: TypeStyle { size: 13.0, face: FACE_UI_MEDIUM, line: 19.5 }
+        text_xsmall: TypeStyle { size: 12.0, face: FACE_UI, line: 18.0 }
+        text_xsmall_medium: TypeStyle { size: 12.0, face: FACE_UI_MEDIUM, line: 18.0 }
         mono: TypeStyle { size: 12.0, face: ui.FACE_MONO, line: 18.0 }
     }
     let radius = Radius { xs: 2.0, sm: 4.0, md: 6.0, lg: 8.0, xl: 10.0 }
@@ -392,7 +398,7 @@ pub fn txt_wrap<Msg>(mut v: ui.View<Msg>, key: str, text: str, ts: TypeStyle, co
     let lines = wrap_lines(mut v, text, ts, width)
     let n = lines.len()
     let h = n.to_f32() * ts.line
-    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: h }, gap: 0.0 }, |mut v| {
+    v.col("${key}-wrap", ui.Box { w: .Fill, h: .Fixed { pt: h }, gap: 0.0 }, |mut v| {
         let font = ts.font(align)
         for i in 0..n {
             let _ = v.paint_text(lines[i], ui.PaintText {
@@ -407,13 +413,13 @@ pub fn txt_wrap<Msg>(mut v: ui.View<Msg>, key: str, text: str, ts: TypeStyle, co
             .Right => v.style(ui.Style { font: ts.font(.Right), color: .Some(clear) }),
             .Left => v.style(ts.style(clear)),
         }
-        v.text_box("text", text, .Fill, .Fill, st)
+        v.text_box(key, text, .Fill, .Fixed { pt: h }, st)
     })
 }
 
 /// A section heading in the kit's muted medium 15 pt.
 pub fn heading_style(t: Theme) -> TypeStyle {
-    TypeStyle { size: 15.0, face: ui.FACE_MEDIUM, line: 20.0 }
+    TypeStyle { size: 15.0, face: FACE_UI_MEDIUM, line: 20.0 }
 }
 
 pub fn heading<Msg>(mut v: ui.View<Msg>, key: str, title: str, t: Theme, w: ui.Sizing) {
@@ -524,7 +530,7 @@ pub fn icon_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, symbol: str, 
         IconButtonKind.Ghost => (ui.Color.clear(), t.c.hover, t.c.pressed, t.c.icon_base),
         IconButtonKind.GhostMuted => (ui.Color.clear(), t.c.hover, t.c.pressed, t.c.icon_muted),
     }
-    v.stack(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side } }, |mut v| {
+    v.stack("${key}-wrap", ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side } }, |mut v| {
         let st = ui.Style {
             bg: .Some(base)
             hover_bg: .Some(hover)
@@ -545,7 +551,7 @@ pub fn icon_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, symbol: str, 
             }
         }
         let action_st = v.style(st)
-        v.button_box("action", label, .Fill, .Fill, action_st, move msg)
+        v.button_box(key, label, .Fill, .Fill, action_st, move msg)
         let inset = (side - glyph) * 0.5
         let overlay_st = v.style(ui.Style { pad: ui.Insets.all(inset) })
         v.col("overlay", ui.Box { style: overlay_st, h: .Fill, w: .Fill }, |mut v| {
@@ -564,7 +570,7 @@ pub fn segmented<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], selected: u6
         border_w: 0.5
         border: .Some(t.c.border_base)
     })
-    let ts = TypeStyle { size: 13.0, face: ui.FACE_REGULAR, line: 13.0 }
+    let ts = TypeStyle { size: 13.0, face: FACE_UI, line: 13.0 }
     v.row(key, ui.Box { w, h: .Fixed { pt: 28.0 }, gap: 0.0, style: root }, |mut v| {
         for i in 0..labels.len() {
             let on = i == selected
@@ -675,4 +681,58 @@ pub fn notice_band<Msg>(
         }
         if has_action { action(mut v) }
     })
+}
+
+/// Single-line text sized to its content (hugging width) or wrapped at `width`.
+pub fn text_hug<Msg>(mut v: ui.View<Msg>, key: str, text: str, ts: TypeStyle, color: ui.Color, width: f32, align: ui.TextAlign) {
+    let lines = wrap_lines(mut v, text, ts, width)
+    if lines.len() == 1u64 {
+        let st = match align {
+            .Center => v.style(ts.style_c(color)),
+            .Right => v.style(ui.Style { font: ts.font(.Right), color: .Some(color) }),
+            .Left => v.style(ts.style(color)),
+        }
+        v.text_box(key, text, .Hug, .Fixed { pt: ts.line }, st)
+    } else {
+        txt_wrap(mut v, key, text, ts, color, width, align)
+    }
+}
+
+/// Text that fills its column's width (wrapping when needed).
+pub fn text_block<Msg>(mut v: ui.View<Msg>, key: str, text: str, ts: TypeStyle, color: ui.Color, width: f32, align: ui.TextAlign) {
+    let lines = wrap_lines(mut v, text, ts, width)
+    if lines.len() == 1u64 {
+        let st = match align {
+            .Center => v.style(ts.style_c(color)),
+            .Right => v.style(ui.Style { font: ts.font(.Right), color: .Some(color) }),
+            .Left => v.style(ts.style(color)),
+        }
+        v.text_box(key, text, .Fill, .Fixed { pt: ts.line }, st)
+    } else {
+        txt_wrap(mut v, key, text, ts, color, width, align)
+    }
+}
+
+/// A row of copied text: medium label and optional small muted note.
+pub fn copy_block<Msg>(mut v: ui.View<Msg>, t: Theme, label: str, description: str, has_desc: bool, width: f32) {
+    v.col("copy", ui.Box { w: .Fill, h: .Hug, gap: 2.0, min_w: 0.0 }, |mut v| {
+        txt(mut v, "label", label, t.ty.body_medium, t.c.text_base, .Fill)
+        if has_desc && !description.is_empty() {
+            let w = if width > 0.0 { width } else { 0.1 }
+            txt_wrap(mut v, "detail", description, t.ty.small, t.c.text_muted, w, .Left)
+        }
+    })
+}
+
+/// Registers the bundled Inter faces on a native window. Returns false when the files are absent
+/// (tests and headless shells keep the system fallback).
+pub fn install_fonts(mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let ok0 = sh.font(FACE_UI, "app/fonts/Inter-Regular.ttf", 0u8)
+    let ok1 = sh.font(FACE_UI_MEDIUM, "app/fonts/Inter-Medium.ttf", 0u8)
+    let ok2 = sh.font(FACE_UI_SEMIBOLD, "app/fonts/Inter-SemiBold.ttf", 0u8)
+    let ok3 = sh.font(FACE_UI_MEDIUM_TNUM, "app/fonts/Inter-Medium.ttf", 0u8)
+    if ok3 {
+        let _ = sh.font_features(FACE_UI_MEDIUM_TNUM, "tnum=1")
+    }
+    ok0 && ok1 && ok2
 }

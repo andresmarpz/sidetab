@@ -1,0 +1,11 @@
+/// Home: the connection hero, the tablet cards and the quick Display settings.
+namespace panel
+
+pub fn home_sections(mut v: ui.View<UiMsg>, s: State, t: Theme, content_w: f32) {
+    status_card(mut v, s, t, content_w)
+    if std.os.target() is .MacOs {
+        if permissions_warning(mut v, s, t, content_w) { () }
+    }
+    tablets_section(mut v, s, t, content_w)
+    display_section(mut v, s, t, content_w, false, 0u64)
+}

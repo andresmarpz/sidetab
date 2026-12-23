@@ -1,0 +1,94 @@
+/// The window: one scrolling column of status, settings and permissions, plus overlays.
+namespace panel
+
+pub const TABLET_APP_URL: str = "https://github.com/andresmarpz/sidetab/releases/latest/download/Sidetab-android.apk"
+
+/// Everything the views can ask the app to do.
+pub enum UiMsg {
+    OpenSettings,
+    CloseSettings,
+    Disconnect,
+    ShowQr,
+    CloseQr,
+    PairAccept,
+    PairReject,
+    SetScale(u64),
+    SetFps(u64),
+    SetBitrate(u64),
+    ToggleMenuBar,
+    ToggleDockIcon,
+    SetLoginItem(bool),
+    OpenLoginSettings,
+    BeginRename,
+    CancelRename,
+    SaveRename,
+    RenameChange(ui.FieldChange),
+    ToggleDynamicResolution,
+    ToggleRegions,
+    ToggleFrontBuffer,
+    ToggleHighRefresh,
+    InstallTabletApp,
+    OpenOnTablet,
+    GetDriver,
+    CopyError(str),
+    OpenUrl(str),
+    OpenPrivacy(str),
+    ToggleTabletMenu(str),
+    CloseTabletMenu,
+    AskForget(str),
+    CancelForget,
+    Forget(str),
+    OnboardingNext(Step),
+    OnboardingFinish,
+    OnboardingSetVia(u64),
+    OnboardingNewCode,
+    OnboardingOpenPrivacy(str),
+    OnboardingGetDriver(str),
+    TrayFps(u64),
+    TrayPair,
+    TrayOpen,
+    TraySettings,
+    TrayQuit,
+    TrayDisconnect,
+}
+
+/// The application state the UI draws from, with the appearance and the frame time.
+pub struct AppState {
+    pub state: State,
+    pub dark: bool,
+    pub now_ns: u64,
+}
+
+pub fn AppState.new(move state: State, dark: bool, now_ns: u64) -> AppState {
+    AppState { state, dark, now_ns }
+}
+
+/// Draw the whole main window for one frame.
+pub fn draw_app(s: AppState, mut v: ui.View<UiMsg>) {
+    let t = neutral(s.dark)
+    let inner_w = page_inner_width(mut v)
+    let root_st = v.style(ui.Style { bg: .Some(t.c.bg_deep) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }, |mut v| {
+        v.col("window", ui.Box { w: .Fill, h: .Fill, style: root_st }, |mut v| {
+            titlebar(mut v, s.state, t)
+            if s.state.onboarding is Option.Some(step) {
+                onboarding_view(mut v, s.state, step, t)
+            } else {
+                v.scroll("viewport", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                    v.col("page-center", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {
+                        let content_st = v.style(ui.Style { pad: insets(PAGE_GUTTER, 16.0, PAGE_GUTTER, 24.0) })
+                        v.col("content", ui.Box { w: .Fill, h: .Hug, max_w: PAGE_MAX_WIDTH, gap: 16.0, style: content_st }, |mut v| {
+                            match s.state.page {
+                                Page.Home => home_sections(mut v, s.state, t, inner_w),
+                                Page.Settings => settings_sections(mut v, s.state, t, inner_w, s.now_ns),
+                            }
+                        })
+                    })
+                })
+            }
+        })
+        tablet_menu_overlay(mut v, s.state, t, inner_w)
+        pairing_dialog(mut v, s.state, t, s.now_ns)
+        qr_sheet(mut v, s.state, t, s.now_ns)
+    })
+}

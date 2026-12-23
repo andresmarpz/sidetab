@@ -1,0 +1,9 @@
+/// First-run onboarding steps.
+namespace panel
+
+pub fn onboarding_view(mut v: ui.View<UiMsg>, s: State, step: Step, t: Theme) {
+    let _ = s
+    let _ = step
+    let _ = t
+    v.col("onboarding", ui.Box { w: .Fill, h: .Fill }, |mut v| { let _ = v })
+}

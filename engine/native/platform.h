@@ -108,6 +108,13 @@ StHandle st_frame_from_bgra(const uint8_t *pixels, size_t len, uint32_t width, u
 // Tests only: a frame without an OS GPU surface (macOS) so region fallback can be exercised.
 StHandle st_frame_from_bgra_unbacked(const uint8_t *pixels, size_t len, uint32_t width, uint32_t height,
                                      const StRect *dirty, size_t dirty_count);
+// Writes copy rects from a full-size BGRA picture into an existing frame and replaces its dirty
+// rects. The caller must own the only reference. 1 on success.
+int32_t st_frame_update_bgra(StHandle frame, const uint8_t *pixels, size_t len, uint32_t width,
+                             uint32_t height, const StRect *copy_rects, size_t copy_count,
+                             const StRect *dirty_rects, size_t dirty_count);
+// References currently held to a frame.
+uint32_t st_frame_refs(StHandle frame);
 // A BGRA frame scaled to width x height, or 0. Returns a new owned handle.
 StHandle st_frame_resize_bgra(StHandle frame, uint32_t width, uint32_t height);
 void st_frame_retain(StHandle frame);

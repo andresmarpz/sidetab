@@ -178,6 +178,85 @@ StHandle st_frame_from_bgra_unbacked(const uint8_t *pixels, size_t len, uint32_t
     return frame_from_bgra_impl(pixels, len, width, height, dirty, dirty_count, NO);
 }
 
+uint32_t st_frame_refs(StHandle handle) {
+    StFrame *frame = frame_from_handle(handle);
+    if (!frame) return 0;
+    return (uint32_t)atomic_load(&frame->refs);
+}
+
+int32_t st_frame_update_bgra(StHandle handle, const uint8_t *pixels, size_t len, uint32_t width,
+                             uint32_t height, const StRect *copy_rects, size_t copy_count,
+                             const StRect *dirty_rects, size_t dirty_count) {
+    StFrame *frame = frame_from_handle(handle);
+    if (!frame || !pixels || width == 0 || height == 0 || len < (size_t)width * height * 4) {
+        st_mac_log("frame_update_bgra: invalid arguments");
+        return 0;
+    }
+    if (copy_count > 0 && !copy_rects) {
+        st_mac_log("frame_update_bgra: copy rects without a pointer");
+        return 0;
+    }
+    if (dirty_count > 0 && !dirty_rects) {
+        st_mac_log("frame_update_bgra: dirty rects without a pointer");
+        return 0;
+    }
+    if (atomic_load(&frame->refs) != 1) {
+        st_mac_log("frame_update_bgra: frame is still referenced");
+        return 0;
+    }
+    CVPixelBufferRef buffer = frame->buffer;
+    if (!buffer || frame_format(buffer) != ST_FORMAT_BGRA) {
+        st_mac_log("frame_update_bgra: frame is not BGRA");
+        return 0;
+    }
+    size_t image_w = CVPixelBufferGetWidth(buffer);
+    size_t image_h = CVPixelBufferGetHeight(buffer);
+    if (image_w != width || image_h != height) {
+        st_mac_log("frame_update_bgra: size mismatch");
+        return 0;
+    }
+    if (CVPixelBufferLockBaseAddress(buffer, 0) != kCVReturnSuccess) {
+        st_mac_log("frame_update_bgra: lock failed");
+        return 0;
+    }
+    uint8_t *base = (uint8_t *)CVPixelBufferGetBaseAddress(buffer);
+    size_t stride = CVPixelBufferGetBytesPerRow(buffer);
+    size_t src_stride = (size_t)width * 4;
+    if (!base || stride < src_stride) {
+        CVPixelBufferUnlockBaseAddress(buffer, 0);
+        st_mac_log("frame_update_bgra: no writable base");
+        return 0;
+    }
+    for (size_t i = 0; i < copy_count; i++) {
+        double x0d = copy_rects[i].x, y0d = copy_rects[i].y;
+        double x1d = x0d + copy_rects[i].width, y1d = y0d + copy_rects[i].height;
+        if (!(x1d > 0 && y1d > 0 && x0d < (double)width && y0d < (double)height)) continue;
+        if (x0d < 0) x0d = 0;
+        if (y0d < 0) y0d = 0;
+        if (x1d > (double)width) x1d = (double)width;
+        if (y1d > (double)height) y1d = (double)height;
+        size_t x0 = (size_t)x0d, y0 = (size_t)y0d;
+        size_t x1 = (size_t)x1d, y1 = (size_t)y1d;
+        if (x1 <= x0 || y1 <= y0) continue;
+        size_t row_bytes = (x1 - x0) * 4;
+        for (size_t y = y0; y < y1; y++) {
+            memcpy(base + y * stride + x0 * 4, pixels + y * src_stride + x0 * 4, row_bytes);
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(buffer, 0);
+    if (dirty_count > SIZE_MAX / sizeof(StRect)) return 0;
+    free(frame->dirty);
+    frame->dirty = NULL;
+    frame->dirty_count = 0;
+    if (dirty_count > 0) {
+        frame->dirty = malloc(dirty_count * sizeof(StRect));
+        if (!frame->dirty) return 0;
+        memcpy(frame->dirty, dirty_rects, dirty_count * sizeof(StRect));
+        frame->dirty_count = dirty_count;
+    }
+    return 1;
+}
+
 StHandle st_frame_resize_bgra(StHandle handle, uint32_t width, uint32_t height) {
     if (!handle || width == 0 || height == 0) return 0;
     StFrame *frame = frame_from_handle(handle);

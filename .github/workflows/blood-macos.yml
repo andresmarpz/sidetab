@@ -1,0 +1,58 @@
+name: Blood macOS
+
+on:
+  push:
+    branches: [blood-port, "port/win-*", "port/perf-sched"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-e2e:
+    name: macOS engine end to end
+    runs-on: macos-15
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: ./scripts/install-blood.sh
+      - name: Fetch Blood packages
+        run: ~/.blood/bin/blood pkg fetch
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install probe dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install cryptography zstandard lz4 av pillow
+      - name: Build the engine
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          mkdir -p build
+          cd engine
+          blood build engine.main --release --symbols -o ../build/sidetab-engine
+      - name: Run stream checks
+        run: |
+          PY=.venv/bin/python
+          ENGINE=build/sidetab-engine
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7940 --label classic -- --seconds 5
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7941 --label hybrid -- --hybrid --seconds 5
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7942 --label stills -- --stills --seconds 5
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7943 --label tiled -- --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60,"tilesX":2,"tilesY":2}]' --seconds 5
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7944 --label keyframe -- --seconds 5 --keyframe-request-at 2
+      - name: Run stream checks with regions
+        run: |
+          PY=.venv/bin/python
+          ENGINE=build/sidetab-engine
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7946 --label regions -- --hybrid --regions --seconds 5
+          SIDETAB_REGION_COPY=1 $PY tools/stream_check.py --engine "$ENGINE" --port 7947 --label regions-copy -- --regions --copy --seconds 5
+      - name: Run pairing interop
+        run: |
+          .venv/bin/python tools/interop_v3.py --engine build/sidetab-engine --windows \
+            --python .venv/bin/python

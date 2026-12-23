@@ -14,6 +14,16 @@ jobs:
     if: vars.SIDETAB_CI_RELEASE == 'true'
     uses: ./.github/workflows/engine-compare.yml
 
+  mac-gate-result:
+    name: Mac speed result
+    if: vars.SIDETAB_CI_RELEASE == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the committed Mac gate result
+        run: python3 tools/mac_gate.py check
+
   release-windows-build:
     name: Build Windows engine for release checks
     if: vars.SIDETAB_CI_RELEASE == 'true'
@@ -172,8 +182,8 @@ jobs:
 
   release:
     # Local releases keep the signing key off GitHub. Opt in after configuring signing secrets.
-    needs: [engine-compare, release-windows-checks, release-macos-checks]
-    if: ${{ !cancelled() && vars.SIDETAB_CI_RELEASE == 'true' && needs.engine-compare.result == 'success' && needs.release-windows-checks.result == 'success' && needs.release-macos-checks.result == 'success' }}
+    needs: [engine-compare, mac-gate-result, release-windows-checks, release-macos-checks]
+    if: ${{ !cancelled() && vars.SIDETAB_CI_RELEASE == 'true' && needs.engine-compare.result == 'success' && needs.mac-gate-result.result == 'success' && needs.release-windows-checks.result == 'success' && needs.release-macos-checks.result == 'success' }}
     name: Build and publish
     runs-on: macos-latest
     timeout-minutes: 60

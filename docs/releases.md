@@ -10,7 +10,10 @@ only when `SIDETAB_CI_RELEASE` is `true` and requires the same signing key.
 2. Start from a clean `main` with passing checks. Follow the [build setup](../CONTRIBUTING.md).
    Confirm the original signing key is in `~/.config/sidetab/` before building.
    A new key cannot update installed copies.
-3. Build Android first so the Mac bundle includes the matching APK:
+3. Check the Mac speed result: `python3 tools/mac_gate.py check`. If it fails, run
+   `python3 tools/mac_gate.py run` on an idle Apple silicon Mac (it can take hours),
+   then commit `tools/mac-gate-result.json`. Do not release without a pass.
+4. Build Android first so the Mac bundle includes the matching APK:
 
 ```sh
 ./scripts/build-android.sh

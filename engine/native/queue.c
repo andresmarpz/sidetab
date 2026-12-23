@@ -184,7 +184,7 @@ static void queue_spin_wait(Queue *queue, int64_t timeout_us) {
 }
 
 static void queue_wait_timeout(Queue *queue, int64_t timeout_us) {
-    if (timeout_us <= 1500) {
+    if (timeout_us <= 9000) {
         queue_spin_wait(queue, timeout_us);
         return;
     }

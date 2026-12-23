@@ -201,41 +201,56 @@ def engine_table(result):
             r["mode"], r["metric"], r["unit"], fmt(r["old"]), fmt(r["new"]), r["diff"], r["verdict"]))
     lines.append("")
     # GPU load summary if the Windows GPU Engine performance counters were readable.
+    # Process and whole-machine values are separate measurements and never substituted for each other.
     gpu_rows = []
     for mode in modes_present:
         row = {"mode": mode}
-        have = False
+        any_data = False
         for side in ("old", "new"):
             entries = [r.get("gpu") for r in runs
                        if r.get("scenario") == mode and r.get("engine") == side
                        and r.get("ok") and isinstance(r.get("gpu"), dict)]
-            avgs = []
-            maxes = []
-            source = None
+            process_avgs, process_maxes = [], []
+            total_avgs, total_maxes = [], []
+            process_missing = False
             for gpu in entries:
-                if gpu.get("error"):
-                    continue
-                if "process_util_avg_pct" in gpu:
-                    avgs.append(float(gpu["process_util_avg_pct"]))
-                    maxes.append(float(gpu.get("process_util_max_pct") or 0.0))
-                    source = gpu.get("source") or source
-                elif "total_util_avg_pct" in gpu:
-                    avgs.append(float(gpu["total_util_avg_pct"]))
-                    maxes.append(float(gpu.get("total_util_max_pct") or 0.0))
-                    source = (gpu.get("source") or "pdh") + " total"
-            if avgs:
-                row[side] = "%.1f / %.1f" % (statistics.median(avgs), max(maxes))
-                row[side + "_src"] = source
-                have = True
+                proc_avg = gpu.get("process_util_avg_pct")
+                if proc_avg is not None:
+                    process_avgs.append(float(proc_avg))
+                    process_maxes.append(float(gpu.get("process_util_max_pct") or 0.0))
+                elif gpu.get("process_visible") is False:
+                    process_missing = True
+                total_avg = gpu.get("total_util_avg_pct")
+                if total_avg is not None:
+                    total_avgs.append(float(total_avg))
+                    total_maxes.append(float(gpu.get("total_util_max_pct") or 0.0))
+            if process_avgs:
+                row[side + "_process"] = "%.1f / %.1f" % (
+                    statistics.median(process_avgs), max(process_maxes))
+                any_data = True
+            elif process_missing:
+                row[side + "_process"] = "n/a (process not visible to the counter)"
+                any_data = True
             else:
-                row[side] = "n/a"
-        if have:
+                row[side + "_process"] = "n/a"
+            if total_avgs:
+                row[side + "_total"] = "%.1f / %.1f" % (
+                    statistics.median(total_avgs), max(total_maxes))
+                any_data = True
+            else:
+                row[side + "_total"] = "n/a"
+        if any_data:
             gpu_rows.append(row)
     if gpu_rows:
         lines.append("GPU load during engine runs (avg / max percent, GPU Engine counters, no admin):")
+        lines.append("Process = engine PID plus its children. Whole machine = sum of all GPU Engine instances. They are different measurements.")
+        lines.append("")
+        lines.append("| Mode | Old process | New process | Old whole machine | New whole machine |")
+        lines.append("|---|---|---:|---:|---:|")
         for row in gpu_rows:
-            lines.append("- %s: old %s, new %s (%s)" % (
-                row["mode"], row["old"], row["new"], row.get("new_src") or row.get("old_src") or "pdh"))
+            lines.append("| %s | %s | %s | %s | %s |" % (
+                row["mode"], row["old_process"], row["new_process"],
+                row["old_total"], row["new_total"]))
         lines.append("")
     errs = data.get("errors") or []
     if errs:

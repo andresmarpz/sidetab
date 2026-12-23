@@ -249,7 +249,7 @@ limit and stops it cleanly on quit. Headless snapshots and layout tests run unde
 ## Testing
 
 - `blood check`, `blood lint` and `blood test --release` at the repository root cover the
-  pure core, engine state, panel, tools and native bindings tests. Windows target:
+  pure core, engine state, panel, tools and tests that call the native bindings. Windows target:
   `source scripts/windows-sdk.sh; BLOOD_TARGET=x86_64-pc-windows-msvc blood check`.
 - `tools/stream_check.py` starts an engine with `--fake-source`, runs `tools/probe.py` and
   checks protocol v3 handshake, CONFIG, frames, tiles, keyframes, stills, regions and clean

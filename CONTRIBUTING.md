@@ -77,6 +77,7 @@ The script builds `engine.main` and `panel.main` with Blood, assembles the bundl
 with the local signing identity. To build and run the engine directly:
 
 ```sh
+mkdir -p dist/build-mac
 (cd engine && blood build engine.main --release -o ../dist/build-mac/sidetab-engine)
 dist/build-mac/sidetab-engine --control-stdio --port 7878 --data-dir "$HOME/Library/Application Support/Sidetab"
 ```
@@ -101,7 +102,8 @@ alone from `engine/`:
 
 ```sh
 source scripts/windows-sdk.sh
-blood build engine.main --release --target x86_64-pc-windows-msvc -o ../dist/build-windows/sidetab-engine.exe
+mkdir -p dist/build-windows
+(cd engine && blood build engine.main --release --target x86_64-pc-windows-msvc -o ../dist/build-windows/sidetab-engine.exe)
 ```
 
 See [docs/windows.md](docs/windows.md) for the display driver, hardware checklist and known
@@ -174,6 +176,7 @@ pattern. Pillow is optional for the probe's still compositing.
 Start an engine with a fake display and capture source, then run the probe or stream check:
 
 ```sh
+mkdir -p dist/build-mac
 (cd engine && blood build engine.main --release -o ../dist/build-mac/sidetab-engine)
 .venv/bin/python tools/stream_check.py --engine dist/build-mac/sidetab-engine \
   --port 7950 --label classic -- --seconds 5

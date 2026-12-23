@@ -1990,7 +1990,7 @@ priv fn rfc3339_now() -> str needs { EngineHost } {
     sidetab.trust_store.format_unix_rfc3339(EngineHost.unix_seconds())
 }
 
-priv fn bool_text(v: bool) -> str {
+fn bool_text(v: bool) -> str {
     if v { "true" } else { "false" }
 }
 

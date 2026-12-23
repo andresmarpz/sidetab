@@ -85,7 +85,7 @@ priv fn stop_fake_capture(mut s: Session) {
     }
 }
 
-priv fn fmt_f64(value: f64) -> str {
+priv fn shortest_f64(value: f64) -> str {
     let text: str = ""
     std.text.push_f64_shortest(mut text, value)
     text
@@ -479,7 +479,7 @@ pub fn open_display(mut s: Session, stream_fps: i64) -> Option<u64>
                     let diff = granted - asked_hz.to_f64()
                     let abs_diff = if diff < 0.0 { -diff } else { diff }
                     if abs_diff > 1.0 {
-                        log_message("virtual display refused ${asked_hz} Hz (got ${fmt_f64(round1(granted))})")
+                        log_message("virtual display refused ${asked_hz} Hz (got ${shortest_f64(round1(granted))})")
                         s.display.high_refresh_refused = true
                         fallback_tried = true
                         asked_hz = stream_fps
@@ -909,7 +909,7 @@ pub fn poll_display_mode(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.En
     s.display.active_scale = preset
     remember_mode(mut s, info)
     s.settings.scale = preset
-    log_message("display mode changed: ${info.point_width}x${info.point_height} points, scale ${fmt_f64(round2(info.scale))} -> ${fmt_f64(preset)}, capture ${s.video.stream_mode.width_px}x${s.video.stream_mode.height_px}")
+    log_message("display mode changed: ${info.point_width}x${info.point_height} points, scale ${shortest_f64(round2(info.scale))} -> ${shortest_f64(preset)}, capture ${s.video.stream_mode.width_px}x${s.video.stream_mode.height_px}")
     if !same_preset {
         emit_note(s, SessionNote.ScaleChanged { scale: preset })
         emit_event(s, sidetab.control.Event.scale(preset))
@@ -922,7 +922,7 @@ pub fn poll_display_mode(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.En
 pub fn select_display_scale(mut s: Session, scale: f64) needs { Os, std.tasks.Tasks, std.sys.Env, std.sys.Clock } {
     if s.stopped { return }
     if !s.fake_source && s.display.display == 0u64 { return }
-    log_message("selecting display mode for scale ${fmt_f64(scale)}")
+    log_message("selecting display mode for scale ${shortest_f64(scale)}")
     select_scale_raw(mut s, scale)
     match current_display_mode(s) {
         .Some(info) => {
@@ -933,7 +933,7 @@ pub fn select_display_scale(mut s: Session, scale: f64) needs { Os, std.tasks.Ta
             let diff = info.scale - scale
             let abs_diff = if diff < 0.0 { -diff } else { diff }
             if abs_diff > 0.01 {
-                log_message("display kept scale ${fmt_f64(round2(info.scale))} instead of ${fmt_f64(scale)}")
+                log_message("display kept scale ${shortest_f64(round2(info.scale))} instead of ${shortest_f64(scale)}")
                 emit_note(s, SessionNote.ScaleChanged { scale: preset })
             }
             emit_display(s, info)
@@ -1219,7 +1219,7 @@ pub fn reconfigure(
     }
     let position_changed: bool = old_settings.position != new_settings.position
     if heavy {
-        log_message("reconfiguring: scale ${fmt_f64(new_settings.scale)}, ${new_settings.fps} fps, ${fmt_f64(new_settings.bitrate_mbps)} Mbps, prefer ${sidetab.settings.Prefer.wire(new_settings.prefer)}")
+        log_message("reconfiguring: scale ${shortest_f64(new_settings.scale)}, ${new_settings.fps} fps, ${shortest_f64(new_settings.bitrate_mbps)} Mbps, prefer ${sidetab.settings.Prefer.wire(new_settings.prefer)}")
         teardown_pipeline(mut s)
         start_pipeline(mut s)
         if !s.stopped && s.started {
@@ -1771,7 +1771,7 @@ pub fn start_pipeline(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Clock
             if abs_diff > 0.01 {
                 let requested: f64 = s.settings.scale
                 s.settings.scale = s.display.active_scale
-                log_message("display came up at ${info.point_width}x${info.point_height} points instead of scale ${fmt_f64(requested)}")
+                log_message("display came up at ${info.point_width}x${info.point_height} points instead of scale ${shortest_f64(requested)}")
                 emit_note(s, SessionNote.ScaleChanged { scale: s.display.active_scale })
                 emit_event(s, sidetab.control.Event.scale(s.display.active_scale))
             }
@@ -1860,9 +1860,9 @@ pub fn start_pipeline(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Clock
     if is_tiled(s) {
         let tile_w: u32 = match s.tiles.grid { .Some(grid) => grid.tile_width, .None => 0u32 }
         let tile_h: u32 = match s.tiles.grid { .Some(grid) => grid.tile_height, .None => 0u32 }
-        log_message("streaming ${stream_width}x${stream_height} at ${s.video.stream_fps} fps in ${s.video.stream_mode.tiles_x}x${s.video.stream_mode.tiles_y} tiles of ${tile_w}x${tile_h} (${s.settings.fps} requested, ${prefer_text}), scale ${fmt_f64(s.settings.scale)}, ${fmt_f64(s.settings.bitrate_mbps)} Mbps, display ${s.hello.width_px}x${s.hello.height_px}")
+        log_message("streaming ${stream_width}x${stream_height} at ${s.video.stream_fps} fps in ${s.video.stream_mode.tiles_x}x${s.video.stream_mode.tiles_y} tiles of ${tile_w}x${tile_h} (${s.settings.fps} requested, ${prefer_text}), scale ${shortest_f64(s.settings.scale)}, ${shortest_f64(s.settings.bitrate_mbps)} Mbps, display ${s.hello.width_px}x${s.hello.height_px}")
     } else {
-        log_message("streaming ${stream_width}x${stream_height} at ${s.video.stream_fps} fps (${s.settings.fps} requested, ${prefer_text}), scale ${fmt_f64(s.settings.scale)}, ${fmt_f64(s.settings.bitrate_mbps)} Mbps, display ${s.hello.width_px}x${s.hello.height_px}")
+        log_message("streaming ${stream_width}x${stream_height} at ${s.video.stream_fps} fps (${s.settings.fps} requested, ${prefer_text}), scale ${shortest_f64(s.settings.scale)}, ${shortest_f64(s.settings.bitrate_mbps)} Mbps, display ${s.hello.width_px}x${s.hello.height_px}")
     }
     if s.video.hybrid_plan is .Some(_) {
         let plan_opt = std.mem.take<Option<sidetab.hello.HybridPlan>>(mut s.video.hybrid_plan)

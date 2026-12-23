@@ -13,10 +13,6 @@ pub fn send_telemetry_control(s: Session, mode: u8, host_time_us: Option<u64>) n
     ClientLink.send(s.client, sidetab.wire.TELEMETRY, move payload)
 }
 
-priv fn bool_text(value: bool) -> str {
-    if value { "true" } else { "false" }
-}
-
 priv fn link_meter_bps(s: Session) -> Option<f64> {
     match s.link.meter {
         .Some(meter) => .Some(meter.bps()),
@@ -278,7 +274,7 @@ pub fn emit_link_line(mut s: Session, now_us: i64) {
     }
     let tokens_i: i64 = std.f64.round(tokens).to_i64()
     let rtt: f64 = ClientLink.latest_rtt_ms(s.client)
-    let line: str = "{\"t\":\"link\",\"tsUs\":${now_us},\"linkMbps\":${fmt_f64(round2(bps * 8.0 / 1_000_000.0))},\"sampleMbps\":${sample_mbps},\"goodputMbps\":${fmt_f64(round2(goodput_mbps))},\"capMbps\":${fmt_f64(round2(cap_mbps))},\"rttMs\":${fmt_f64(round2(rtt))},\"minRttMs\":${min_rtt_text},\"videoMbps\":${fmt_f64(round2(video_mbps))},\"regionMbps\":${fmt_f64(round2(region_mbps))},\"rateMbps\":${fmt_f64(round2(s.link.region_rate_bps * 8.0 / 1_000_000.0))},\"tokens\":${tokens_i},\"encMbps\":${fmt_f64(round1(s.link.video_target_bps.to_f64() / 1_000_000.0))},\"backlogLimit\":${backlog_limit_bytes(s)},\"overflow\":${s.link.overflow_count},\"overflowBytes\":${s.link.overflow_bytes},\"settleBlocks\":${s.link.settle_blocks_since_line}}"
+    let line: str = "{\"t\":\"link\",\"tsUs\":${now_us},\"linkMbps\":${shortest_f64(round2(bps * 8.0 / 1_000_000.0))},\"sampleMbps\":${sample_mbps},\"goodputMbps\":${shortest_f64(round2(goodput_mbps))},\"capMbps\":${shortest_f64(round2(cap_mbps))},\"rttMs\":${shortest_f64(round2(rtt))},\"minRttMs\":${min_rtt_text},\"videoMbps\":${shortest_f64(round2(video_mbps))},\"regionMbps\":${shortest_f64(round2(region_mbps))},\"rateMbps\":${shortest_f64(round2(s.link.region_rate_bps * 8.0 / 1_000_000.0))},\"tokens\":${tokens_i},\"encMbps\":${shortest_f64(round1(s.link.video_target_bps.to_f64() / 1_000_000.0))},\"backlogLimit\":${backlog_limit_bytes(s)},\"overflow\":${s.link.overflow_count},\"overflowBytes\":${s.link.overflow_bytes},\"settleBlocks\":${s.link.settle_blocks_since_line}}"
     emit_telemetry_line(s, line)
 }
 
@@ -298,7 +294,7 @@ pub fn tick(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Env, std.sys.Cl
     }
     if telemetry_active(s) {
         let rtt: f64 = ClientLink.latest_rtt_ms(s.client)
-        let line: str = "{\"t\":\"ping\",\"tsUs\":${now_us},\"rttMs\":${fmt_f64(round2(rtt))}}"
+        let line: str = "{\"t\":\"ping\",\"tsUs\":${now_us},\"rttMs\":${shortest_f64(round2(rtt))}}"
         emit_telemetry_line(s, line)
         send_telemetry_control(s, 2u8, .Some(Os.now_us()))
     }
@@ -363,7 +359,7 @@ pub fn emit_telemetry_hello(s: Session) needs { Os } {
     let present: str = if front_presented(s) { "front" } else { "queue" }
     let prefer: str = sidetab.settings.Prefer.wire(s.settings.prefer)
     let ts_us: u64 = Os.now_us()
-    let line: str = "{\"t\":\"hello\",\"transport\":\"${transport}\",\"peer\":\"${peer_escaped}\",\"widthPx\":${s.video.stream_mode.width_px},\"heightPx\":${s.video.stream_mode.height_px},\"tilesX\":${s.video.stream_mode.tiles_x},\"tilesY\":${s.video.stream_mode.tiles_y},\"fps\":${s.video.stream_fps},\"displayHz\":${s.display.display_hz},\"adaptive\":${bool_text(adaptive)},\"bitrateMbps\":${fmt_f64(s.settings.bitrate_mbps)},\"lossless\":${bool_text(s.settings.lossless)},\"idleRefresh\":${bool_text(s.settings.idle_refresh)},\"tsUs\":${ts_us},\"scale\":${fmt_f64(s.settings.scale)},\"prefer\":\"${prefer}\",\"dynamic\":${bool_text(s.settings.dynamic_resolution)},\"hybrid\":${bool_text(s.video.hybrid_plan is .Some(_))},\"rungs\":[${rungs_text}],\"present\":\"${present}\"${budgets}}"
+    let line: str = "{\"t\":\"hello\",\"transport\":\"${transport}\",\"peer\":\"${peer_escaped}\",\"widthPx\":${s.video.stream_mode.width_px},\"heightPx\":${s.video.stream_mode.height_px},\"tilesX\":${s.video.stream_mode.tiles_x},\"tilesY\":${s.video.stream_mode.tiles_y},\"fps\":${s.video.stream_fps},\"displayHz\":${s.display.display_hz},\"adaptive\":${bool_text(adaptive)},\"bitrateMbps\":${shortest_f64(s.settings.bitrate_mbps)},\"lossless\":${bool_text(s.settings.lossless)},\"idleRefresh\":${bool_text(s.settings.idle_refresh)},\"tsUs\":${ts_us},\"scale\":${shortest_f64(s.settings.scale)},\"prefer\":\"${prefer}\",\"dynamic\":${bool_text(s.settings.dynamic_resolution)},\"hybrid\":${bool_text(s.video.hybrid_plan is .Some(_))},\"rungs\":[${rungs_text}],\"present\":\"${present}\"${budgets}}"
     emit_telemetry_line(s, line)
 }
 

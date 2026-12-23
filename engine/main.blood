@@ -206,7 +206,9 @@ pub fn main() -> u8 {
         let exit_code: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(u64.MAX)
         let tasks = scope {
             let loop_task = fork {
-                engine_entry(options, host_store, data_dir, host_name, record_dir, exit_code.share())
+                provide { std.sys.Env.Snapshot } {
+                    engine_entry(options, host_store, data_dir, host_name, record_dir, exit_code.share())
+                }
             }
             Os.main_run()
             // The engine loop sets the exit code before asking the main loop to quit.
@@ -488,7 +490,7 @@ priv fn rt_open_telemetry(data_dir: str, record_dir: str) -> TelemetryState need
 priv fn rt_session_supervisor(
     start: std.sync.Channel<SessionStartup>,
     to_engine: Sender<EngineMail>,
-) needs { Os, std.tasks.Tasks, std.sys.Clock } {
+) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
     let running: bool = true
     while running {
         let next: Option<SessionStartup> = try {
@@ -612,6 +614,7 @@ priv fn engine_entry(
     std.sys.Fs,
     std.sys.Stdio,
     std.sys.Clock,
+    std.sys.Env,
     std.sys.Poll,
     std.sys.Process,
     std.tasks.Tasks,

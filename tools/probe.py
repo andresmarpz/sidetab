@@ -167,7 +167,7 @@ def utc_now_iso():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def atomic_write(path, data, mode=0o600):
+def atomic_write(path, data, mode=0o600, durable=True):
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, mode=0o700, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix=".tmp-", dir=directory)
@@ -177,7 +177,8 @@ def atomic_write(path, data, mode=0o600):
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
-            os.fsync(handle.fileno())
+            if durable:
+                os.fsync(handle.fileno())
         os.replace(tmp_path, path)
     except Exception:
         try:
@@ -343,9 +344,9 @@ class ClientIdentityStore:
             obj = json.load(handle)
         return list(obj.get("hosts", []))
 
-    def _save_hosts(self):
+    def _save_hosts(self, durable=True):
         data = json.dumps({"hosts": self.hosts}, sort_keys=True, indent=2).encode("utf-8")
-        atomic_write(self.hosts_path, data, 0o600)
+        atomic_write(self.hosts_path, data, 0o600, durable=durable)
 
     def find_by_id(self, host_id):
         for entry in self.hosts:
@@ -388,7 +389,8 @@ class ClientIdentityStore:
                 entry["lastAddress"] = address
                 entry["lastPort"] = port
                 entry["lastSeen"] = utc_now_iso()
-                self._save_hosts()
+                # Reconnect bookkeeping is not crash-critical; keep it off the fsync path.
+                self._save_hosts(durable=False)
                 return
 
 

@@ -64,7 +64,7 @@ SCENARIOS = ("classic", "hybrid", "stills", "tiled", "regions")
 GATE_ALPHA = 0.05
 PLANNED_LOOKS = (20, 40, 80)
 HOST_STALL_THRESHOLD_MS = 15.0
-HOST_STALL_INTERVAL_MS = 2.0
+HOST_STALL_INTERVAL_MS = 5.0
 HOST_STALL_MAX_RETRIES = 2
 BOOTSTRAP_ITERATIONS = 4000
 SELFTEST_ROWS = 30
@@ -610,9 +610,14 @@ def start_host_watch(threshold_ms=HOST_STALL_THRESHOLD_MS, interval_ms=HOST_STAL
         "--max-seconds", "300",
     ]
     try:
+        popen_extra = {}
+        if os.name == "nt":
+            # The watcher uses <0.1% CPU; high priority keeps it from being starved by
+            # the engines while still freezing when the host/VM itself stalls.
+            popen_extra["creationflags"] = subprocess.HIGH_PRIORITY_CLASS
         proc = subprocess.Popen(
             argv, stdout=log, stderr=subprocess.STDOUT, text=True,
-            encoding="utf-8", errors="replace")
+            encoding="utf-8", errors="replace", **popen_extra)
     except OSError as error:
         log.close()
         shutil.rmtree(directory, ignore_errors=True)
@@ -1086,10 +1091,10 @@ def run_selftest_gate(selftest_path, looks):
     statuses = [entry["status"] for entry in last_gate.values()]
     if "broken" in statuses:
         section["status"] = "broken"
-    elif "inconclusive" in statuses:
-        section["status"] = "inconclusive"
     elif "fail" in statuses:
         section["status"] = "fail"
+    elif "inconclusive" in statuses:
+        section["status"] = "inconclusive"
     else:
         section["status"] = "pass"
     return section
@@ -1437,10 +1442,10 @@ def _look_status(gate_entries):
     statuses = [entry.get("status") for entry in gate_entries.values()]
     if "broken" in statuses:
         return "broken"
-    if "inconclusive" in statuses:
-        return "inconclusive"
     if "fail" in statuses:
         return "fail"
+    if "inconclusive" in statuses:
+        return "inconclusive"
     return "pass"
 
 
@@ -1848,12 +1853,12 @@ def main(argv):
                                   for sc in results["scenarios"].values()):
                 results["gate"]["status"] = "broken"
                 results["gate"]["exit_code"] = 2
-            elif any(sc.get("status") == "inconclusive" for sc in results["scenarios"].values()):
-                results["gate"]["status"] = "inconclusive"
-                results["gate"]["exit_code"] = 2
             elif any(sc.get("status") == "fail" for sc in results["scenarios"].values()):
                 results["gate"]["status"] = "fail"
                 results["gate"]["exit_code"] = 1
+            elif any(sc.get("status") == "inconclusive" for sc in results["scenarios"].values()):
+                results["gate"]["status"] = "inconclusive"
+                results["gate"]["exit_code"] = 2
             else:
                 results["gate"]["status"] = "pass"
                 results["gate"]["exit_code"] = 0
@@ -1899,12 +1904,12 @@ def main(argv):
                 else:
                     results["gate"]["status"] = "pass"
                     results["gate"]["exit_code"] = 0
-            elif selftest["status"] in ("broken", "inconclusive"):
-                results["gate"]["status"] = "inconclusive" if selftest["status"] == "inconclusive" else "broken"
-                results["gate"]["exit_code"] = 2
             elif selftest["status"] == "fail" and results["gate"]["exit_code"] == 0:
                 results["gate"]["status"] = "fail"
                 results["gate"]["exit_code"] = 1
+            elif selftest["status"] in ("broken", "inconclusive") and results["gate"]["exit_code"] == 0:
+                results["gate"]["status"] = "inconclusive" if selftest["status"] == "inconclusive" else "broken"
+                results["gate"]["exit_code"] = 2
     finally:
         if prepared_engine:
             shutil.rmtree(prepared_engine, ignore_errors=True)

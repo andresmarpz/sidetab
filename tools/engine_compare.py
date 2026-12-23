@@ -243,8 +243,15 @@ def percentile(sorted_values, p):
     return sorted_values[index]
 
 
-def run_one(engine_path, engine_name, scenario, round_number, seconds, port, extra_engine_args=(), keep_intervals=False, probe_no_cursor=False):
+def run_one(engine_path, engine_name, scenario, round_number, seconds, port, extra_engine_args=(), keep_intervals=False, probe_no_cursor=False, template_dir=None, template_out=None):
     out_dir = tempfile.mkdtemp(prefix="sidetab-engine-compare-")
+    engine_data_dir = os.path.join(out_dir, "engine")
+    if template_dir and os.path.isdir(template_dir):
+        os.makedirs(engine_data_dir, exist_ok=True)
+        for name in os.listdir(template_dir):
+            source = os.path.join(template_dir, name)
+            if os.path.isfile(source):
+                shutil.copy2(source, os.path.join(engine_data_dir, name))
     record = {
         "engine": engine_name,
         "round": round_number,
@@ -261,7 +268,7 @@ def run_one(engine_path, engine_name, scenario, round_number, seconds, port, ext
             "--fake-source",
             "--no-bonjour",
             "--port", str(port),
-            "--data-dir", os.path.join(out_dir, "engine"),
+            "--data-dir", engine_data_dir,
         ] + list(extra_engine_args)
         started = time.perf_counter()
         engine_proc = stream_check.EngineProcess(argv, out_dir, high_priority=True)
@@ -374,6 +381,12 @@ def run_one(engine_path, engine_name, scenario, round_number, seconds, port, ext
         if engine_proc is not None:
             engine_proc.stop()
             engine_proc.close_files()
+        if template_out and os.path.isdir(engine_data_dir):
+            os.makedirs(template_out, exist_ok=True)
+            for name in ("host.json", "identity.key"):
+                source = os.path.join(engine_data_dir, name)
+                if os.path.isfile(source):
+                    shutil.copy2(source, os.path.join(template_out, name))
         shutil.rmtree(out_dir, ignore_errors=True)
     return record
 
@@ -1002,10 +1015,11 @@ def render_markdown(results):
 
 
 def scenario_run(engine_path, engine_name, scenario, round_number, seconds, port,
-                 extra_engine_args=(), keep_intervals=False, probe_no_cursor=False):
+                 extra_engine_args=(), keep_intervals=False, probe_no_cursor=False,
+                 template_dir=None, template_out=None):
     return run_one(
         engine_path, engine_name, scenario, round_number, seconds, port,
-        extra_engine_args, keep_intervals, probe_no_cursor)
+        extra_engine_args, keep_intervals, probe_no_cursor, template_dir, template_out)
 
 
 def main(argv):
@@ -1102,11 +1116,14 @@ def main(argv):
             records = []
             warmup_records = []
             warmup_extra = ["--no-idle-refresh"]
+            templates = {}
             for side, engine_path in (("old", args.old), ("new", args.new)):
+                template_dir = tempfile.mkdtemp(prefix="sidetab-engine-template-")
+                templates[side] = template_dir
                 port = next_port()
                 warmup = scenario_run(
                     engine_path, side, scenario, 0, min(1.0, args.seconds), port,
-                    warmup_extra, False, args.no_cursor)
+                    warmup_extra, False, args.no_cursor, template_out=template_dir)
                 warmup_records.append({
                     "engine": side,
                     "ok": warmup.get("ok"),
@@ -1132,7 +1149,7 @@ def main(argv):
                         port = next_port()
                         record = scenario_run(
                             engine_path, side, scenario, next_round, args.seconds, port,
-                            warmup_extra, True, args.no_cursor)
+                            warmup_extra, True, args.no_cursor, template_dir=templates[side])
                         record["order"] = "first" if side == order[0][0] else "second"
                         print("%s round %d %-3s: %s" % (
                             scenario, next_round, side,
@@ -1164,6 +1181,8 @@ def main(argv):
                           flush=True)
                     continue
                 break
+            for template_dir in templates.values():
+                shutil.rmtree(template_dir, ignore_errors=True)
             results["scenarios"][scenario] = {
                 "rounds": records,
                 "rounds_measured": len([r for r in records if r["engine"] == "new"]),
@@ -1198,6 +1217,14 @@ def main(argv):
                 results["gate"]["exit_code"] = 2
     else:
         for scenario in scenarios:
+            templates = {}
+            for side, engine_path in (("old", args.old), ("new", args.new)):
+                template_dir = tempfile.mkdtemp(prefix="sidetab-engine-template-")
+                templates[side] = template_dir
+                port = next_port()
+                scenario_run(
+                    engine_path, side, scenario, 0, min(1.0, args.seconds), port,
+                    (), False, args.no_cursor, template_out=template_dir)
             rounds = []
             for round_index in range(args.rounds):
                 if round_index % 2 == 0:
@@ -1208,7 +1235,7 @@ def main(argv):
                     port = next_port()
                     record = scenario_run(
                         engine_path, side, scenario, round_index + 1, args.seconds, port,
-                        (), False, args.no_cursor)
+                        (), False, args.no_cursor, template_dir=templates[side])
                     record["order"] = "first" if side == order[0][0] else "second"
                     print("%s round %d %-3s: %s" % (
                         scenario, round_index + 1, side,
@@ -1219,6 +1246,8 @@ def main(argv):
                     rounds.append(record)
             old_runs = [r for r in rounds if r["engine"] == "old"]
             new_runs = [r for r in rounds if r["engine"] == "new"]
+            for template_dir in templates.values():
+                shutil.rmtree(template_dir, ignore_errors=True)
             results["scenarios"][scenario] = {
                 "rounds": rounds,
                 "rounds_measured": len(new_runs),

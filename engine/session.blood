@@ -39,6 +39,7 @@ pub struct Deadlines {
     pub region_settle_us: i64,
     pub link_us: i64,
     pub clock_us: i64,
+    pub pace_us: i64,
 }
 
 pub fn Deadlines.new() -> Deadlines {
@@ -55,6 +56,7 @@ pub fn Deadlines.new() -> Deadlines {
         region_settle_us: 0i64
         link_us: 0i64
         clock_us: 0i64
+        pace_us: 0i64
     }
 }
 
@@ -72,6 +74,7 @@ pub fn Deadlines.nearest_wait_us(d: Deadlines, now_us: i64) -> i64 {
     if d.region_settle_us != 0i64 && (!found || d.region_settle_us < nearest) { nearest = d.region_settle_us; found = true }
     if d.link_us != 0i64 && (!found || d.link_us < nearest) { nearest = d.link_us; found = true }
     if d.clock_us != 0i64 && (!found || d.clock_us < nearest) { nearest = d.clock_us; found = true }
+    if d.pace_us != 0i64 && (!found || d.pace_us < nearest) { nearest = d.pace_us; found = true }
     if !found {
         return 1_000_000i64
     }
@@ -195,6 +198,8 @@ pub struct StillItem {
     pub snapshot_epoch: u64,
     pub capture_us: u64,
     pub encode_us: u64,
+    pub read_us: u64,
+    pub png_us: u64,
 }
 
 @derive(Copy)
@@ -258,6 +263,8 @@ pub struct CaptureState {
 pub struct VideoState {
     pub stream_mode: sidetab.hello.StreamMode,
     pub stream_fps: i64,
+    pub capture_width: u32,
+    pub capture_height: u32,
     pub hybrid_plan: Option<sidetab.hello.HybridPlan>,
     pub has_native: bool,
     pub encoder: u64,
@@ -403,6 +410,12 @@ pub struct Session {
     pub stills: StillsState,
     pub link: LinkState,
     pub cursor: CursorSampler,
+    pub focus_injected: Option<(f64, f64)>,
+    pub pace_tokens: f64,
+    pub pace_refilled_us: i64,
+    pub perf: sidetab.telemetry.StageTracker,
+    pub perf_enabled: bool,
+    perf_native_buf: Vec<PerfSample>,
     pub deadlines: Deadlines,
     pub fake_capture_tx: Option<std.sync.Sink<FakeCaptureCommand>>,
     pub started: bool,
@@ -509,6 +522,8 @@ pub fn Session.new(
         video: VideoState {
             stream_mode: mode
             stream_fps: fps
+            capture_width: 0u32
+            capture_height: 0u32
             hybrid_plan: plan
             has_native
             encoder: 0u64
@@ -628,6 +643,16 @@ pub fn Session.new(
             clock_sync_generation: 0u64
         }
         cursor: CursorSampler.new()
+        focus_injected: .None
+        pace_tokens: 2.0f64
+        pace_refilled_us: 0i64
+        perf: sidetab.telemetry.StageTracker.new()
+        perf_enabled: std.os.windows()
+        perf_native_buf: if std.os.windows() {
+            Vec.filled(4096u64, PerfSample { stage: 0u32, encoder_id: 0u32, us: 0u64 })
+        } else {
+            Vec.new<PerfSample>()
+        }
         deadlines: Deadlines.new()
         fake_capture_tx: .None
         started: false
@@ -807,6 +832,21 @@ fn dispatch_sample(
     }
 }
 
+pub fn dispatch_scale_failed(
+    mut s: Session,
+    source: u32,
+    pts_us: u64,
+) needs { Os, std.tasks.Tasks, std.sys.Clock } {
+    match find_encoder(s, source) {
+        .Some(slot) => match slot.kind {
+            .Native => handle_untiled_drop(mut s, pts_us),
+            .Tiles => handle_tile_drop(mut s, slot.index, pts_us),
+            .Scaled => handle_scaled_scale_failure(mut s, pts_us),
+        },
+        .None => {}
+    }
+}
+
 fn dispatch_dropped(
     mut s: Session,
     source: u32,
@@ -873,6 +913,7 @@ fn handle_native_event(
             dispatch_sample(mut s, event.source, move data, event.a, event.b != 0u64, event.c)
         }
         EVENT_SAMPLE_DROPPED => dispatch_dropped(mut s, event.source, event.a),
+        EVENT_SCALE_FAILED => dispatch_scale_failed(mut s, event.source, event.a),
         EVENT_ENCODER_FAILED => {
             let message = take_str_handle(event.handle)
             handle_encoder_error(s, event.source, message)
@@ -895,6 +936,9 @@ pub fn handle_mail(mut s: Session, item: SessionMail) needs { Os, std.tasks.Task
         .Ack { pts_us, stats } => record_ack(mut s, pts_us, stats),
         .Presented { payload, received_us } => handle_presented(s, payload, received_us),
         .SendDone { token, bytes, start_us, done_us, waited } => {
+            if s.perf_enabled && done_us >= start_us {
+                perf_record_ms(mut s, "send.write", (done_us - start_us).to_f64() / 1000.0)
+            }
             handle_send_done(mut s, bytes, start_us, done_us, waited)
             complete_send_report(mut s, token, bytes, start_us, done_us)
         }
@@ -903,7 +947,10 @@ pub fn handle_mail(mut s: Session, item: SessionMail) needs { Os, std.tasks.Task
         .Telemetry { active } => set_telemetry_enabled(mut s, active),
         .TelemetryCommand { text } => handle_telemetry_command(mut s, text),
         .StillsReady { generation } => handle_stills_ready(mut s, generation),
-        .NudgeCursor => cursor_nudge(s),
+        .NudgeCursor { point } => {
+            s.focus_injected = point
+            cursor_nudge(s)
+        },
         .Stop { reason, bye, close, deactivated } => {
             stop_locked(mut s, reason, bye, close, deactivated)
         }
@@ -950,6 +997,12 @@ fn fire_deadlines(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Clock, st
         if token == s.video.frame_sequence {
             send_settle_set(mut s)
         }
+    }
+    if !s.stopped && s.deadlines.pace_us != 0i64 && now >= s.deadlines.pace_us {
+        let target_us = s.deadlines.pace_us
+        s.deadlines.pace_us = 0i64
+        perf_record_ms(mut s, "pace.late", (now - target_us).to_f64() / 1000.0)
+        drain_latest_frame(mut s)
     }
     if s.deadlines.clock_us != 0i64 && now >= s.deadlines.clock_us {
         fire_clock_sync(mut s)
@@ -1113,6 +1166,12 @@ fn close_session(move s: Session) needs { Os } {
         stills
         link: _
         cursor
+        focus_injected: _
+        pace_tokens: _
+        pace_refilled_us: _
+        perf: _
+        perf_enabled: _
+        perf_native_buf: _
         deadlines: _
         fake_capture_tx
         started: _

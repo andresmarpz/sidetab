@@ -203,3 +203,45 @@ test "right click posts down and up at the mapped point" {
     let _ = state.handle(sidetab.wire.RIGHT_CLICK, "abc", true, .None, mut short)
     assert short.len() == 0u64
 }
+
+test "last injected pointer tracks trusted in-range input and clears on stop" {
+    let state = engine.InputState.new()
+    let ignored = Vec.new<engine.InputAction>()
+    state.set_target(target(), mut ignored)
+    assert state.last_injected is .None
+    let down = Vec.new<engine.InputAction>()
+    let _ = state.handle(sidetab.wire.POINTER, pointer_payload(0u8, 0.25f32, 0.75f32).view_of(), true, .None, mut down)
+    assert state.last_injected == .Some((0.25f64, 0.75f64))
+    let untrusted = Vec.new<engine.InputAction>()
+    let _ = state.handle(sidetab.wire.POINTER, pointer_payload(1u8, 0.9f32, 0.1f32).view_of(), false, .None, mut untrusted)
+    assert state.last_injected == .Some((0.25f64, 0.75f64))
+    let outside = Vec.new<engine.InputAction>()
+    let _ = state.handle(sidetab.wire.POINTER, pointer_payload(1u8, 2.0f32, -1.0f32).view_of(), true, .None, mut outside)
+    assert state.last_injected == .Some((1.0f64, 0.0f64))
+    let nan = Vec.new<engine.InputAction>()
+    let _ = state.handle(sidetab.wire.POINTER, pointer_payload(1u8, std.f32.NAN, 0.5f32).view_of(), true, .None, mut nan)
+    assert state.last_injected == .Some((1.0f64, 0.0f64))
+    let down_more = Vec.new<engine.InputAction>()
+    let _ = state.handle(sidetab.wire.POINTER, pointer_payload(0u8, 0.5f32, 0.5f32).view_of(), true, .None, mut down_more)
+    assert state.last_injected == .Some((0.5f64, 0.5f64))
+    let bad_up = Vec.new<engine.InputAction>()
+    let _ = state.handle(sidetab.wire.POINTER, pointer_payload(2u8, std.f32.NAN, 0.5f32).view_of(), true, .None, mut bad_up)
+    assert state.last_injected == .Some((0.5f64, 0.5f64))
+    let stopped = Vec.new<engine.InputAction>()
+    state.stop(mut stopped)
+    assert state.last_injected is .None
+}
+
+test "fake input records actions and tracks the button without touching the OS" {
+    let fake = engine.FakeInput.new()
+    assert fake.events_received == 0u64 && !fake.pointer_down
+    engine.FakeInput.apply(mut fake, engine.InputAction.Mouse { action: engine.MOUSE_LEFT_DOWN, x: 1.0, y: 2.0 })
+    assert fake.events_received == 1u64 && fake.pointer_down
+    engine.FakeInput.apply(mut fake, engine.InputAction.Scroll { dx: 1i32, dy: 2i32, at_point: false, x: 0.0, y: 0.0 })
+    assert fake.events_received == 2u64 && fake.pointer_down
+    engine.FakeInput.apply(mut fake, engine.InputAction.ReleasePointer { at: .Some((1.0, 2.0)) })
+    assert fake.events_received == 2u64 && !fake.pointer_down
+    engine.FakeInput.apply(mut fake, engine.InputAction.Mouse { action: engine.MOUSE_RIGHT_DOWN, x: 1.0, y: 2.0 })
+    engine.FakeInput.apply(mut fake, engine.InputAction.Mouse { action: engine.MOUSE_RIGHT_UP, x: 1.0, y: 2.0 })
+    assert fake.events_received == 3u64 && !fake.pointer_down
+}

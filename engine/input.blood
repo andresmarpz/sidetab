@@ -39,6 +39,7 @@ pub struct InputState {
     pub target: InputTarget
     pub pointer_down: bool
     pub last_point: Option<(f64, f64)>
+    pub last_injected: Option<(f64, f64)>
     scroll: sidetab.input_math.ScrollAccumulator
 }
 
@@ -47,6 +48,7 @@ pub fn InputState.new() -> InputState {
         target: InputTarget.none()
         pointer_down: false
         last_point: .None
+        last_injected: .None
         scroll: sidetab.input_math.ScrollAccumulator.new()
     }
 }
@@ -64,6 +66,9 @@ pub fn InputState.set_target(mut s: InputState, target: InputTarget, mut out: Ve
         || target.video_height != s.target.video_height
     {
         s.scroll.reset()
+    }
+    if !target.is_active() || target.display_id != s.target.display_id {
+        s.last_injected = .None
     }
     s.target = target
 }
@@ -100,6 +105,14 @@ pub fn InputState.handle(
                 )
                 s.pointer_down = update.is_down
                 s.last_point = update.last_point
+                if update.event is .Some(_)
+                    && std.f32.is_finite(pointer.x)
+                    && std.f32.is_finite(pointer.y) {
+                    s.last_injected = .Some((
+                        std.f32.clamp(pointer.x, 0.0, 1.0).to_f64(),
+                        std.f32.clamp(pointer.y, 0.0, 1.0).to_f64(),
+                    ))
+                }
                 match update.event {
                     .Some(.LeftMouseDown) => push_mouse(mut out, MOUSE_LEFT_DOWN, update),
                     .Some(.LeftMouseDragged) => push_mouse(mut out, MOUSE_DRAG, update),
@@ -182,6 +195,7 @@ pub fn InputState.stop(mut s: InputState, mut out: Vec<InputAction>) {
         s.pointer_down = false
     }
     s.target = InputTarget.none()
+    s.last_injected = .None
     s.scroll.reset()
 }
 
@@ -205,5 +219,35 @@ priv fn scroll_location(target: InputTarget, cursor: Option<(f64, f64)>) -> (boo
             if inside { (false, 0.0, 0.0) } else { (true, mid_x, mid_y) }
         },
         .None => (true, mid_x, mid_y),
+    }
+}
+
+/// Fake input sink for --fake-source: records what would be injected and never touches the OS.
+pub struct FakeInput {
+    pub pointer_down: bool
+    pub events_received: u64
+}
+
+pub fn FakeInput.new() -> FakeInput {
+    FakeInput { pointer_down: false, events_received: 0u64 }
+}
+
+pub fn FakeInput.apply(mut f: FakeInput, action: InputAction) {
+    match action {
+        .Mouse { action: mouse_action, x: _, y: _ } => {
+            if mouse_action == MOUSE_RIGHT_UP { return }
+            f.events_received += 1u64
+            if mouse_action == MOUSE_LEFT_DOWN {
+                f.pointer_down = true
+            } else if mouse_action == MOUSE_LEFT_UP {
+                f.pointer_down = false
+            }
+        }
+        .ReleasePointer { at: _ } => {
+            f.pointer_down = false
+        }
+        .Scroll { dx: _, dy: _, at_point: _, x: _, y: _ } => {
+            f.events_received += 1u64
+        }
     }
 }

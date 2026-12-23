@@ -7,6 +7,11 @@ priv fn luma(r: i32, g: i32, b: i32) -> u8 {
     std.num.clamp(raw, 16, 235).to_u8()
 }
 
+/// Luma of one BGRA pixel, same formula as the color converter.
+pub fn bgra_luma(b: u8, g: u8, r: u8) -> u8 {
+    luma(r.to_i32(), g.to_i32(), b.to_i32())
+}
+
 @inline
 priv fn chroma_u(r: i32, g: i32, b: i32) -> u8 {
     let raw = ((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128

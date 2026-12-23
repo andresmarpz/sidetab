@@ -519,28 +519,45 @@ void st_watch_system(StHandle queue) {
     });
 }
 
+void st_perf_record(uint32_t stage, uint32_t encoder_id, uint64_t us) {
+    (void)stage;
+    (void)encoder_id;
+    (void)us;
+}
+
+size_t st_perf_drain(StPerfSample *out, size_t cap) {
+    (void)out;
+    (void)cap;
+    return 0;
+}
+
 void st_streaming(uint32_t active) {
     @autoreleasepool {
         static NSLock *lock = nil;
         static id<NSObject> activity = nil;
+        static NSInteger references = 0;
         static dispatch_once_t once;
         dispatch_once(&once, ^{
             lock = [[NSLock alloc] init];
         });
         [lock lock];
+        id<NSObject> ending = nil;
         if (active) {
+            references += 1;
             if (!activity) {
                 activity = [[NSProcessInfo processInfo]
                     beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical)
                                       reason:@"Sidetab real-time display streaming"];
                 if (!activity) st_logf("st_streaming: beginActivityWithOptions returned nil");
             }
-            [lock unlock];
         } else {
-            id<NSObject> token = activity;
-            activity = nil;
-            [lock unlock];
-            if (token) [[NSProcessInfo processInfo] endActivity:token];
+            if (references > 0) references -= 1;
+            if (references == 0 && activity) {
+                ending = activity;
+                activity = nil;
+            }
         }
+        [lock unlock];
+        if (ending) [[NSProcessInfo processInfo] endActivity:ending];
     }
 }

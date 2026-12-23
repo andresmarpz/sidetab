@@ -183,6 +183,7 @@ test "stop_locked tears down deadlines, display and notes in order" {
             region_settle_us: 18i64
             link_us: 19i64
             clock_us: 20i64
+            pace_us: 21i64
         }
         s.link.clock_sync_left = 5i64
         s.display.fake_display = .Some(FakeDisplay.new())
@@ -195,7 +196,7 @@ test "stop_locked tears down deadlines, display and notes in order" {
         assert s.deadlines.settle_us == 0i64 && s.deadlines.retry_us == 0i64
         assert s.deadlines.still_us == 0i64 && s.deadlines.still_drain_us == 0i64
         assert s.deadlines.deferred_region_us == 0i64 && s.deadlines.region_settle_us == 0i64
-        assert s.deadlines.link_us == 0i64 && s.deadlines.clock_us == 0i64
+        assert s.deadlines.link_us == 0i64 && s.deadlines.clock_us == 0i64 && s.deadlines.pace_us == 0i64
         assert s.link.clock_sync_left == 0i64
         assert s.display.fake_display is .None && s.display.display == 0u64
         assert s.display.display_id == 0u32
@@ -243,7 +244,7 @@ test "teardown_pipeline clears session state and deadlines" {
         assert !s.started
         assert s.pipeline_generation == 10u64
         assert s.deadlines.tick_us == 0i64 && s.deadlines.idle_us == 0i64
-        assert s.deadlines.link_us == 0i64 && s.deadlines.clock_us == 0i64
+        assert s.deadlines.link_us == 0i64 && s.deadlines.clock_us == 0i64 && s.deadlines.pace_us == 0i64
         assert s.deadlines.still_us == 0i64 && s.deadlines.still_drain_us == 0i64
         assert s.deadlines.region_settle_us == 0i64
         assert s.display.fake_display is .None && s.display.display == 0u64
@@ -453,16 +454,61 @@ test "cursor sampler worker sleeps idle and exits when the session ends" {
     }
 }
 
-test "SessionMail NudgeCursor reaches the cursor worker" {
+test "pace token bucket bursts two frames and waits for the next token" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let (s, mailbox) = pipe_test_session(128i64, 64i64, true, false, true)
+        s.video.stream_fps = 60i64
+        s.pace_tokens = 2.0f64
+        s.pace_refilled_us = 1_000_000i64
+        assert pace_admit(mut s, 1_000_000i64) is .None
+        assert pace_admit(mut s, 1_000_000i64) is .None
+        match pace_admit(mut s, 1_000_000i64) {
+            .Some(token_at) => assert token_at >= 1_016_000i64 && token_at <= 1_016_500i64,
+            .None => assert false,
+        }
+        assert pace_admit(mut s, 3_000_000i64) is .None
+        assert pace_admit(mut s, 3_000_000i64) is .None
+        assert pace_admit(mut s, 3_000_000i64) is .Some(_)
+        s.deadlines.pace_us = 5_000_000i64
+        assert s.deadlines.nearest_wait_us(4_000_000i64) == 1_000_000i64
+        pipe_test_cleanup(move s, move mailbox)
+    }
+}
+
+test "SessionMail NudgeCursor reaches the cursor worker and stores the focus point" {
     provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
         let (s, mailbox) = pipe_test_session(128i64, 64i64, true, false, true)
         let channel: std.sync.Channel<CursorCommand> = s.cursor.worker_channel()
-        handle_mail(mut s, SessionMail.NudgeCursor)
+        handle_mail(mut s, SessionMail.NudgeCursor { point: .Some((0.25, 0.75)) })
+        assert s.focus_injected == .Some((0.25f64, 0.75f64))
         match channel.recv_timeout(100_000_000u64) {
             .Ok(cmd) => assert cmd is CursorCommand.Nudge,
             .Err(_) => assert false,
         }
         std.sync.Channel.release<CursorCommand>(move channel)
+        pipe_test_cleanup(move s, move mailbox)
+    }
+}
+
+test "perf stages map native samples and drain one line in the old format" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let (s, mailbox) = pipe_test_session(128i64, 64i64, true, false, true)
+        s.perf_enabled = true
+        s.perf.record_ms("slot", 3.0)
+        s.perf.record_ms("set.encode", 2.0)
+        perf_apply_native(mut s, PerfSample { stage: PERF_CAP_ACQUIRE, encoder_id: 0u32, us: 500u64 })
+        s.video.encoder_slots.push(EncoderSlot { id: 7u32, kind: EncoderKind.Tiles, rung: -1i64, index: 2i64 })
+        s.video.encoder_slots.push(EncoderSlot { id: 8u32, kind: EncoderKind.Scaled, rung: 1i64, index: 1i64 })
+        perf_apply_native(mut s, PerfSample { stage: PERF_VP, encoder_id: 7u32, us: 1_500u64 })
+        perf_apply_native(mut s, PerfSample { stage: PERF_WAIT_IN, encoder_id: 8u32, us: 2_000u64 })
+        perf_apply_native(mut s, PerfSample { stage: PERF_MFT, encoder_id: 8u32, us: 3_000u64 })
+        perf_apply_native(mut s, PerfSample { stage: PERF_TOTAL, encoder_id: 7u32, us: 4_000u64 })
+        let line = match perf_take_line(mut s) {
+            .Some(value) => value,
+            .None => "",
+        }
+        assert line == "[perf] fps=0 skipped=0 inflight=0 cap.acquire=0.5/0.5/0.5(n1) set.encode=2.0/2.0/2.0(n1) slot=3.0/3.0/3.0(n1) t101.mft=3.0/3.0/3.0(n1) t101.wait_in=2.0/2.0/2.0(n1) t2.total=4.0/4.0/4.0(n1) t2.vp=1.5/1.5/1.5(n1)"
+        assert perf_take_line(mut s) is .None
         pipe_test_cleanup(move s, move mailbox)
     }
 }

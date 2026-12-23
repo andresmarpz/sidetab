@@ -48,6 +48,8 @@ pub struct StillResult {
     pub still_generation: u64,
     pub capture_us: u64,
     pub encode_us: u64,
+    pub read_us: u64,
+    pub png_us: u64,
 }
 
 /// Session-side handles of the stills encode fork. The fork itself belongs to the session's
@@ -189,6 +191,9 @@ fn encode_still_request(
     epoch: std.sync.Shared<std.sync.Atomic<u64>>,
 ) -> Option<StillResult> needs { Os } {
     let started_us: u64 = Os.now_us()
+    let measure_perf: bool = std.os.windows()
+    let read_us: u64 = 0u64
+    let png_us: u64 = 0u64
     let encoded: Vec<(sidetab.block_mask.BlockRect, Vec<u8>)> =
         Vec.with_capacity(request.rects.len())
     let cancelled: bool = false
@@ -210,6 +215,7 @@ fn encode_still_request(
         }
         let bytes = w * h * 4u64
         read_buf.resize_u8(bytes, 0u8)
+        let read_start: u64 = if measure_perf { Os.now_us() } else { 0u64 }
         let read_ok: bool = {
             let view: [u8] = read_buf.slice_mut(0u64, bytes)
             let pixel_rect = PixelRect {
@@ -219,6 +225,12 @@ fn encode_still_request(
                 height: rect.height
             }
             Os.frame_read(request.frame, 0u32, pixel_rect, mut view) == 1i32
+        }
+        if measure_perf {
+            let read_end: u64 = Os.now_us()
+            if read_end >= read_start {
+                read_us += read_end - read_start
+            }
         }
         if !read_ok {
             continue
@@ -230,9 +242,17 @@ fn encode_still_request(
             height: rect.height
             ..rect
         }
-        match sidetab.stills.crop_and_encode_png_bgra(
+        let png_start: u64 = if measure_perf { Os.now_us() } else { 0u64 }
+        let png_result = sidetab.stills.crop_and_encode_png_bgra(
             read_buf.view_of(), w * 4u64, rect.width, rect.height, local,
-        ) {
+        )
+        if measure_perf {
+            let png_end: u64 = Os.now_us()
+            if png_end >= png_start {
+                png_us += png_end - png_start
+            }
+        }
+        match png_result {
             .Some(png) => encoded.push((rect, png)),
             .None => {}
         }
@@ -253,6 +273,8 @@ fn encode_still_request(
         still_generation: request.still_generation
         capture_us: request.capture_us
         encode_us
+        read_us
+        png_us
     })
 }
 
@@ -411,6 +433,16 @@ pub fn handle_still_event(mut s: Session, request_id: u32, frame: u64) needs { O
     let still_generation = s.stills.pending.still_generation
     let current = !s.stopped && s.pipeline_generation == generation
         && s.stills.generation == still_generation
+    if current && s.fake_source && s.perf_enabled && s.stills.pending.capture_start_us != 0u64 {
+        let now_us: u64 = Os.now_us()
+        if now_us >= s.stills.pending.capture_start_us {
+            perf_record_ms(
+                mut s,
+                "cap.still",
+                (now_us - s.stills.pending.capture_start_us).to_f64() / 1000.0,
+            )
+        }
+    }
     if frame == 0u64 {
         s.stills.pending.request_id = 0u32
         s.stills.pending.rects.clear()
@@ -533,10 +565,16 @@ pub fn handle_stills_ready(
             still_generation,
             capture_us,
             encode_us,
+            read_us,
+            png_us,
         } = result
+        if s.perf_enabled {
+            perf_record_us(mut s, "still.read", read_us)
+            perf_record_us(mut s, "still.png", png_us)
+        }
         handle_still_encoded(
             mut s, move encoded, pts_micros, snapshot_epoch, batch_generation, still_generation,
-            capture_us, encode_us,
+            capture_us, encode_us, read_us, png_us,
         )
     }
 }
@@ -578,6 +616,8 @@ pub fn handle_still_encoded(
     still_generation: u64,
     capture_us: u64,
     encode_us: u64,
+    read_us: u64,
+    png_us: u64,
 ) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
     if s.stopped || s.pipeline_generation != generation
         || s.stills.generation != still_generation {
@@ -604,6 +644,8 @@ pub fn handle_still_encoded(
                 snapshot_epoch
                 capture_us
                 encode_us
+                read_us
+                png_us
             })
         }
         start_still_drain_timer(mut s)
@@ -769,6 +811,17 @@ pub fn focus_point(mut s: Session) -> (f64, f64) {
     let (width, height) = match s.video.hybrid_plan {
         .Some(plan) => (plan.canvas_width.to_f64(), plan.canvas_height.to_f64()),
         .None => (s.video.stream_mode.width_px.to_f64(), s.video.stream_mode.height_px.to_f64()),
+    }
+    match s.focus_injected {
+        .Some(point) => {
+            if std.f64.is_finite(point.0) && std.f64.is_finite(point.1) {
+                return (
+                    point.0.clamp(0.0, 1.0) * width,
+                    point.1.clamp(0.0, 1.0) * height,
+                )
+            }
+        }
+        .None => {}
     }
     match cursor_last_point(s) {
         .Some(point) => (point.0.to_f64() * width, point.1.to_f64() * height),

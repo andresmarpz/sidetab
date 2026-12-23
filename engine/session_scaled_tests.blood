@@ -232,7 +232,7 @@ test "scaled wire payloads match the protocol bytes" {
     }
 }
 
-test "content probe compares sampled grids and ignores BGRA" {
+test "content probe compares sampled grids for BGRA and mapped frame sizes" {
     provide { Os } {
     let probe = sidetab.content_probe.ContentProbe.new(128u32, 64u32)
     let first: Vec<u8> = Vec.filled(probe.sample_count(), 10u8)
@@ -257,11 +257,69 @@ test "content probe compares sampled grids and ignores BGRA" {
         .Some(rects) => assert rects.len() == 0u64,
         .None => assert false,
     }
+
     let (s, ch) = new_test_session(false)
     s.video.content_probe = .Some(sidetab.content_probe.ContentProbe.new(128u32, 64u32))
-    let frame = make_frame()
-    assert content_probe_changed(mut s, frame) is .None
-    Os.frame_release(frame)
+    let pixels: Vec<u8> = Vec.filled(128u64 * 64u64 * 4u64, 0u8)
+    let black = Os.frame_from_bgra(pixels.view_of(), 128u32, 64u32, [])
+    assert content_probe_changed(mut s, black) is .None
+    match content_probe_changed(mut s, black) {
+        .Some(rects) => assert rects.len() == 0u64,
+        .None => assert false,
+    }
+    let changed_pixels: Vec<u8> = pixels.clone()
+    for y in 0..64u64 {
+        for x in 0..64u64 {
+            let at = (y * 128u64 + x) * 4u64
+            changed_pixels[at] = 220u8
+            changed_pixels[at + 1u64] = 220u8
+            changed_pixels[at + 2u64] = 220u8
+        }
+    }
+    let one_block = Os.frame_from_bgra(changed_pixels.view_of(), 128u32, 64u32, [])
+    match content_probe_changed(mut s, one_block) {
+        .Some(rects) => {
+            assert rects.len() == 1u64
+            assert rects[0] == sidetab.block_mask.DirtyRect.new(0, 0, 64, 64)
+        }
+        .None => assert false,
+    }
+    refresh_content_probe(mut s, one_block)
+    match content_probe_changed(mut s, one_block) {
+        .Some(rects) => assert rects.len() == 0u64,
+        .None => assert false,
+    }
+    Os.frame_release(one_block)
+
+    // The probe is sized in stream pixels; a capture frame of another size maps onto its grid.
+    let small_pixels: Vec<u8> = Vec.filled(64u64 * 32u64 * 4u64, 0u8)
+    let small = Os.frame_from_bgra(small_pixels.view_of(), 64u32, 32u32, [])
+    s.video.content_probe = .Some(sidetab.content_probe.ContentProbe.new(128u32, 64u32))
+    assert content_probe_changed(mut s, small) is .None
+    match content_probe_changed(mut s, small) {
+        .Some(rects) => assert rects.len() == 0u64,
+        .None => assert false,
+    }
+    let small_changed: Vec<u8> = small_pixels.clone()
+    for y in 0..32u64 {
+        for x in 0..32u64 {
+            let at = (y * 64u64 + x) * 4u64
+            small_changed[at] = 220u8
+            small_changed[at + 1u64] = 220u8
+            small_changed[at + 2u64] = 220u8
+        }
+    }
+    let small_half = Os.frame_from_bgra(small_changed.view_of(), 64u32, 32u32, [])
+    match content_probe_changed(mut s, small_half) {
+        .Some(rects) => {
+            assert rects.len() == 1u64
+            assert rects[0].x == 0i32 && rects[0].width == 64i32
+        }
+        .None => assert false,
+    }
+    Os.frame_release(small_half)
+    Os.frame_release(small)
+    Os.frame_release(black)
     cleanup_test_session(move s, move ch)
     }
 }
@@ -499,6 +557,38 @@ test "scale failure drops the set, unions dirty blocks and marks a keyframe debt
     }
 }
 
+test "scale failure event restores the set and requests a keyframe" {
+    provide { Os, std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let (s, ch) = new_test_session(true)
+        s.video.capture_width = 640u32
+        s.video.capture_height = 360u32
+        let target = sidetab.block_mask.BlockMask.new(2u64, 1u64, 128u32, 64u32)
+        target.set(0u64)
+        s.stills.pending_dirty_blocks = .Some(target)
+        let dropped = sidetab.block_mask.BlockMask.new(2u64, 1u64, 128u32, 64u32)
+        dropped.set(1u64)
+        let frame = make_frame()
+        assert handle_scaled_frame(
+            mut s, frame, 40u64, 40u64, 40u64, make_dirty(), false,
+            0i64, 2i64, .Some(dropped), .Some(40u64), true
+        )
+        Os.frame_release(frame)
+        assert s.video.pending_sets.len() == 1u64 && s.video.scaled_in_flight == 1i64
+        let scaled_id = s.video.encoder_slots[0].id
+        dispatch_scale_failed(mut s, scaled_id, 40u64)
+        assert s.video.pending_sets.len() == 0u64
+        assert s.video.scaled_in_flight == 0i64
+        assert s.video.scaled_needs_key && s.video.scaled_key_reason == "scaleFailed"
+        assert s.video.deferred_frame_pending
+        assert s.video.deferred_rep == PendingKind.Scaled(0i64)
+        match s.stills.pending_dirty_blocks {
+            .Some(mask) => assert mask.contains(0u64) && mask.contains(1u64),
+            .None => assert false,
+        }
+        cleanup_test_session(move s, move ch)
+    }
+}
+
 test "idle rung uses the tablet rung when valid" {
     provide { Os } {
     let (s, ch) = new_test_session(true)
@@ -592,6 +682,27 @@ test "frameless and stopped paths do not take the frame handle" {
     Os.frame_release(frame2)
     assert s.video.pending_sets.len() == 0u64 && s.video.last_buffer == 0u64
     cleanup_test_session(move s, move ch)
+    }
+}
+
+test "capture frame size change keeps hybrid encoders and sets keyframes" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let (s, ch) = new_test_session(true)
+        s.video.capture_width = 640u32
+        s.video.capture_height = 360u32
+        s.video.scaled_needs_key = false
+        s.video.native_needs_key = false
+        let pixels: Vec<u8> = Vec.zeroed_u8(320u64 * 240u64 * 4u64)
+        let dirty: [Rect] = []
+        let frame = Os.frame_from_bgra(pixels.view_of(), 320u32, 240u32, dirty)
+        assert frame != 0u64
+        assert note_capture_frame_size(mut s, frame)
+        assert s.video.capture_width == 320u32 && s.video.capture_height == 240u32
+        assert s.video.scaled_needs_key && s.video.scaled_key_reason == "captureSize"
+        assert s.video.native_needs_key && s.video.native_key_reason == "captureSize"
+        assert !note_capture_frame_size(mut s, frame)
+        Os.frame_release(frame)
+        cleanup_test_session(move s, move ch)
     }
 }
 

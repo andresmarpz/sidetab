@@ -612,6 +612,9 @@ pub fn flush_scaled(mut s: Session, move set: PendingSet, rung: i64) needs { Os 
     messages.push(OutMessage.new(sidetab.wire.SCALED_FRAME, move payload))
     ClientLink.send_set(s.client, move messages, token)
     record_video_sent(mut s, (frame_bytes + dirty_bytes).to_i64())
+    if s.perf_enabled {
+        perf_record_flush(mut s, set.cap_us, encode_us, key)
+    }
     s.video.tablet_scaled_rung = rung
     if key {
         mark_scaled_keyframe(mut s, now_secs())
@@ -870,51 +873,62 @@ fn policy_starts_native(s: Session, now_us: i64) -> bool {
     }
 }
 
-priv fn content_probe_changed(mut s: Session, buffer: u64) -> Option<Vec<sidetab.block_mask.DirtyRect>> needs { Os } {
-    let width: u32 = 0u32
-    let height: u32 = 0u32
-    match s.video.content_probe {
-        .Some(probe) => {
-            width = probe.width
-            height = probe.height
-        }
+pub fn content_probe_samples(s: Session, buffer: u64) -> Option<Vec<u8>> needs { Os } {
+    let probe = match s.video.content_probe {
+        .Some(value) => value,
         .None => return .None,
     }
-    if buffer == 0u64 {
+    if buffer == 0u64 || probe.width == 0u32 || probe.height == 0u32 {
         return .None
     }
     let info = FrameInfo { width: 0u32, height: 0u32, format: 0u32, dirty_count: 0u32 }
     if Os.frame_info(buffer, mut info) == 0i32 {
         return .None
     }
-    if info.width != width || info.height != height || info.format != FORMAT_NV12 {
+    if info.width == 0u32 || info.height == 0u32 {
         return .None
     }
+    if info.format != FORMAT_NV12 && info.format != FORMAT_BGRA {
+        return .None
+    }
+    let bpp: u64 = if info.format == FORMAT_BGRA { 4u64 } else { 1u64 }
     let block = sidetab.content_probe.BLOCK_SIZE
     let grid = sidetab.content_probe.GRID
     let step = block / grid
-    let cols = (width.to_u64() + block - 1u64) / block
-    let rows = (height.to_u64() + block - 1u64) / block
+    let cols = (probe.width.to_u64() + block - 1u64) / block
+    let rows = (probe.height.to_u64() + block - 1u64) / block
     let xs: Vec<u32> = Vec.with_capacity<u32>(cols * grid)
     let ys: Vec<u32> = Vec.with_capacity<u32>(rows * grid)
-    let max_x = width - 1u32
-    let max_y = height - 1u32
+    let stream_max_x = probe.width.to_u64() - 1u64
+    let stream_max_y = probe.height.to_u64() - 1u64
+    let frame_max_x = info.width.to_u64() - 1u64
+    let frame_max_y = info.height.to_u64() - 1u64
+    let probe_w = probe.width.to_u64()
+    let probe_h = probe.height.to_u64()
+    let frame_w = info.width.to_u64()
+    let frame_h = info.height.to_u64()
     for bx in 0..cols {
         for sx in 0..grid {
-            let x = std.num.min(bx * block + sx * step + step / 2u64, max_x.to_u64())
-            xs.push(x.to_u32())
+            let sx_stream = std.num.min(bx * block + sx * step + step / 2u64, stream_max_x)
+            let sx_frame = std.num.min(std.u64.saturating_mul(sx_stream, frame_w) / probe_w, frame_max_x)
+            xs.push(sx_frame.to_u32())
         }
     }
     for by in 0..rows {
         for sy in 0..grid {
-            let y = std.num.min(by * block + sy * step + step / 2u64, max_y.to_u64())
-            ys.push(y.to_u32())
+            let sy_stream = std.num.min(by * block + sy * step + step / 2u64, stream_max_y)
+            let sy_frame = std.num.min(std.u64.saturating_mul(sy_stream, frame_h) / probe_h, frame_max_y)
+            ys.push(sy_frame.to_u32())
         }
     }
     let grid_x = cols * grid
     let count = xs.len() * ys.len()
-    let raw: Vec<u8> = Vec.zeroed_u8(count)
-    if Os.frame_sample(buffer, xs.view_of(), ys.view_of(), mut raw.slice_mut(0u64, count)) != 1i32 {
+    if count == 0u64 || count > 4_194_304u64 {
+        return .None
+    }
+    let raw_bytes = std.u64.saturating_mul(count, bpp)
+    let raw: Vec<u8> = Vec.zeroed_u8(raw_bytes)
+    if Os.frame_sample(buffer, xs.view_of(), ys.view_of(), mut raw.slice_mut(0u64, raw_bytes)) != 1i32 {
         return .None
     }
     let ordered: Vec<u8> = Vec.zeroed_u8(count)
@@ -925,11 +939,24 @@ priv fn content_probe_changed(mut s: Session, buffer: u64) -> Option<Vec<sidetab
                 let gy = by * grid + sy
                 for sx in 0..grid {
                     let gx = bx * grid + sx
-                    ordered[dst] = raw[gy * grid_x + gx]
+                    let at = (gy * grid_x + gx) * bpp
+                    if bpp == 4u64 {
+                        ordered[dst] = sidetab.color.bgra_luma(raw[at], raw[at + 1u64], raw[at + 2u64])
+                    } else {
+                        ordered[dst] = raw[at]
+                    }
                     dst += 1u64
                 }
             }
         }
+    }
+    .Some(ordered)
+}
+
+priv fn content_probe_changed(mut s: Session, buffer: u64) -> Option<Vec<sidetab.block_mask.DirtyRect>> needs { Os } {
+    let ordered = match content_probe_samples(s, buffer) {
+        .Some(value) => value,
+        .None => return .None,
     }
     match move s.video.content_probe {
         .Some(probe) => {

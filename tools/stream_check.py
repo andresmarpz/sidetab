@@ -269,6 +269,8 @@ def parse_args(argv):
                         help="send configure regions=true over the control channel before the probe")
     parser.add_argument("--engine-arg", action="append", default=[],
                         help="extra argument passed to the engine (repeatable)")
+    parser.add_argument("--require-perf", action="store_true",
+                        help="fail when the engine log has no [perf] line")
     parser.add_argument("probe_args", nargs=argparse.REMAINDER,
                         help="arguments for tools/probe.py, after --")
     args = parser.parse_args(argv)
@@ -328,6 +330,8 @@ def main(argv):
         if engine_proc.affinity is not None:
             affinity_text = ", affinity=0x%x" % engine_proc.affinity
         exit_time = engine_proc.quit()
+        if args.require_perf and "[perf] fps=" not in engine_proc.log_text():
+            raise CheckFailure("engine log has no [perf] line")
     except CheckFailure as error:
         failure = str(error)
     except Exception as error:

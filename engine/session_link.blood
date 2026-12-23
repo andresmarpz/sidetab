@@ -282,6 +282,103 @@ pub fn start_timer(mut s: Session) needs { Os } {
     s.deadlines.tick_us = now_us_i64() + 1_000_000i64
 }
 
+pub fn perf_record_ms(mut s: Session, stage: str, ms: f64) {
+    if !s.perf_enabled { return }
+    s.perf.record_ms(stage, ms)
+}
+
+pub fn perf_record_us(mut s: Session, stage: str, us: u64) {
+    if !s.perf_enabled { return }
+    s.perf.record_ms(stage, us.to_f64() / 1000.0)
+}
+
+pub fn perf_record_flush(mut s: Session, cap_us: u64, encode_us: i64, key: bool) needs { Os } {
+    if !s.perf_enabled { return }
+    let encode_ms: f64 = if encode_us > 0i64 { encode_us.to_f64() / 1000.0 } else { 0.0f64 }
+    s.perf.record_ms("set.encode", encode_ms)
+    if key {
+        s.perf.record_ms("set.key", encode_ms)
+    }
+    if cap_us != 0u64 {
+        let now_us: u64 = Os.now_us()
+        if now_us >= cap_us {
+            s.perf.record_ms("set.e2e", (now_us - cap_us).to_f64() / 1000.0)
+        }
+    }
+}
+
+priv fn perf_tile_index(s: Session, encoder_id: u32) -> Option<u64> {
+    match find_encoder(s, encoder_id) {
+        .Some(slot) => match slot.kind {
+            .Tiles => .Some(slot.index.to_u64()),
+            .Native => .Some(0u64),
+            .Scaled => .Some((100i64 + slot.rung).to_u64()),
+        },
+        .None => .None,
+    }
+}
+
+pub fn perf_apply_native(mut s: Session, sample: PerfSample) {
+    if !s.perf_enabled { return }
+    let us: f64 = sample.us.to_f64() / 1000.0
+    match sample.stage {
+        PERF_CAP_ACQUIRE => s.perf.record_ms("cap.acquire", us),
+        PERF_CAP_COPY => s.perf.record_ms("cap.copy", us),
+        PERF_CAP_CURSOR => s.perf.record_ms("cap.cursor", us),
+        PERF_CAP_SYNC => s.perf.record_ms("cap.sync", us),
+        PERF_CAP_STILL => s.perf.record_ms("cap.still", us),
+        PERF_VP => {
+            let tile = perf_tile_index(s, sample.encoder_id)
+            s.perf.record_tile_ms(tile, "vp", us)
+        },
+        PERF_WAIT_IN => {
+            let tile = perf_tile_index(s, sample.encoder_id)
+            s.perf.record_tile_ms(tile, "wait_in", us)
+        },
+        PERF_MFT => {
+            let tile = perf_tile_index(s, sample.encoder_id)
+            s.perf.record_tile_ms(tile, "mft", us)
+        },
+        PERF_MFT_NOOUT => {
+            let tile = perf_tile_index(s, sample.encoder_id)
+            s.perf.record_tile_ms(tile, "mft_noout", us)
+        },
+        PERF_TOTAL => {
+            let tile = perf_tile_index(s, sample.encoder_id)
+            s.perf.record_tile_ms(tile, "total", us)
+        },
+        _ => {}
+    }
+}
+
+priv fn perf_drain_native(mut s: Session) needs { Os } {
+    if !s.perf_enabled { return }
+    let cap: u64 = s.perf_native_buf.len()
+    if cap == 0u64 { return }
+    let slice: [PerfSample] = s.perf_native_buf.slice_mut(0u64, cap)
+    let count: u64 = Os.perf_drain(mut slice)
+    let n: u64 = if count > cap { cap } else { count }
+    let i: u64 = 0u64
+    while i < n {
+        let sample = s.perf_native_buf[i]
+        perf_apply_native(mut s, sample)
+        i += 1u64
+    }
+}
+
+pub fn perf_take_line(mut s: Session) -> Option<str> needs { Os } {
+    if !s.perf_enabled { return .None }
+    perf_drain_native(mut s)
+    let stages: str = match s.perf.drain_line() {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let fps: i64 = s.video.frames_sent
+    let skipped: i64 = if s.video.skipped_frames < 0i64 { 0i64 } else { s.video.skipped_frames }
+    let inflight: u64 = s.video.pending_sets.len()
+    .Some("[perf] fps=${fps} skipped=${skipped} inflight=${inflight} ${stages}")
+}
+
 pub fn tick(mut s: Session) needs { Os, std.sys.Env } {
     if s.stopped { return }
     poll_display_mode(mut s)
@@ -319,6 +416,10 @@ pub fn tick(mut s: Session) needs { Os, std.sys.Env } {
         round1(rtt).to_f32(),
         skipped,
     ))
+    match perf_take_line(mut s) {
+        .Some(line) => Os.log(std.bytes.of_str(line).view_of()),
+        .None => {}
+    }
     s.video.frames_sent = 0i64
     s.video.bytes_sent = 0i64
     s.video.skipped_frames = 0i64

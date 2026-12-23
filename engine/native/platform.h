@@ -30,6 +30,7 @@ enum {
     ST_EVENT_DISPLAY_CHANGED = 8,  // the virtual display has a new mode
     ST_EVENT_QUIT = 9,             // SIGTERM, SIGINT, Ctrl+C, logoff
     ST_EVENT_FRONT_APP = 10,       // handle: bytes, "name\nbundle id"
+    ST_EVENT_SCALE_FAILED = 11,    // source: encoder id; a: pts us
 };
 
 typedef struct StEvent {
@@ -75,11 +76,41 @@ typedef struct StFrameInfo {
     uint32_t width, height, format, dirty_count;
 } StFrameInfo;
 
+// Per-frame latency stages: native capture and encoder samples, drained once a second.
+enum {
+    ST_PERF_VP = 1,
+    ST_PERF_WAIT_IN = 2,
+    ST_PERF_MFT = 3,
+    ST_PERF_MFT_NOOUT = 4,
+    ST_PERF_TOTAL = 5,
+    ST_PERF_CAP_ACQUIRE = 6,
+    ST_PERF_CAP_COPY = 7,
+    ST_PERF_CAP_CURSOR = 8,
+    ST_PERF_CAP_SYNC = 9,
+    ST_PERF_CAP_STILL = 10,
+};
+
+typedef struct StPerfSample {
+    uint32_t stage;
+    uint32_t encoder_id;
+    uint64_t us;
+} StPerfSample;
+
+void st_perf_record(uint32_t stage, uint32_t encoder_id, uint64_t us);
+size_t st_perf_drain(StPerfSample *out, size_t cap);
+
 StHandle st_frame_from_bgra(const uint8_t *pixels, size_t len, uint32_t width, uint32_t height,
                             const StRect *dirty, size_t dirty_count);
+// Tests only: a frame without an OS GPU surface (macOS) so region fallback can be exercised.
+StHandle st_frame_from_bgra_unbacked(const uint8_t *pixels, size_t len, uint32_t width, uint32_t height,
+                                     const StRect *dirty, size_t dirty_count);
+// A BGRA frame scaled to width x height, or 0. Returns a new owned handle.
+StHandle st_frame_resize_bgra(StHandle frame, uint32_t width, uint32_t height);
 void st_frame_retain(StHandle frame);
 void st_frame_release(StHandle frame);
 int32_t st_frame_info(StHandle frame, StFrameInfo *out);
+// 1 when the region GPU can read this frame directly (IOSurface on macOS, CPU/shared GPU on Windows).
+int32_t st_frame_surface(StHandle frame);
 // Regions that changed, in stream pixels. No rects means "unknown": treat all of it as changed.
 size_t st_frame_dirty(StHandle frame, StRect *out, size_t cap);
 // Copies a rect of one plane, tightly packed. NV12 plane 1 counts two-byte CbCr pairs.

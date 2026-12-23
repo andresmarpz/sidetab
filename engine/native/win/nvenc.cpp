@@ -729,12 +729,14 @@ public:
 
     bool encode(const EncodeRequest &request, EncodeOutcome &outcome, std::string &error) override {
         outcome = {};
-        uint64_t vp_start = st_now_us();
+        uint64_t total_start = st_now_us();
+        uint64_t vp_start = total_start;
         size_t slot = slot_idx;
         slot_idx ^= 1;
         if (!populate_slot(request, slot, error)) return false;
         update_bitrate_if_needed(request.high_quality);
         outcome.scale_us = st_now_us() - vp_start;
+        uint64_t mft_start = st_now_us();
 
         RawBuf<SZ_MAP_RES> map;
         map.write_u32(0, NV_ENC_MAP_INPUT_RESOURCE_VER);
@@ -800,6 +802,8 @@ public:
         api->unlock_bitstream(encoder, bitstream);
         api->unmap_input_resource(encoder, mapped_res);
 
+        outcome.mft_us = st_now_us() - mft_start;
+        outcome.total_us = st_now_us() - total_start;
         if (!normalized) return true;
         if (!event_bytes) {
             error = "st_bytes_new failed";

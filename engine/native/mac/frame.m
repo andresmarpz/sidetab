@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <CoreVideo/CoreVideo.h>
+#import <Accelerate/Accelerate.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -99,8 +100,8 @@ void st_frame_release(StHandle handle) {
     }
 }
 
-StHandle st_frame_from_bgra(const uint8_t *pixels, size_t len, uint32_t width, uint32_t height,
-                            const StRect *dirty, size_t dirty_count) {
+static StHandle frame_from_bgra_impl(const uint8_t *pixels, size_t len, uint32_t width, uint32_t height,
+                                     const StRect *dirty, size_t dirty_count, BOOL backed) {
     if (!pixels || width == 0 || height == 0) {
         st_mac_log("frame_from_bgra: invalid arguments (%ux%u, %zu bytes)", width, height, len);
         return 0;
@@ -124,12 +125,16 @@ StHandle st_frame_from_bgra(const uint8_t *pixels, size_t len, uint32_t width, u
         return 0;
     }
 
-    NSDictionary *attributes = @{
+    NSDictionary *attributes = backed ? @{
         (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
         (__bridge NSString *)kCVPixelBufferWidthKey: @(width),
         (__bridge NSString *)kCVPixelBufferHeightKey: @(height),
         (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
         (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
+    } : @{
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (__bridge NSString *)kCVPixelBufferWidthKey: @(width),
+        (__bridge NSString *)kCVPixelBufferHeightKey: @(height),
     };
     CVPixelBufferRef buffer = NULL;
     CVReturn status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
@@ -161,6 +166,83 @@ StHandle st_frame_from_bgra(const uint8_t *pixels, size_t len, uint32_t width, u
     StHandle frame = st_mac_frame_new(buffer, dirty, dirty_count);
     CVPixelBufferRelease(buffer);
     return frame;
+}
+
+StHandle st_frame_from_bgra(const uint8_t *pixels, size_t len, uint32_t width, uint32_t height,
+                            const StRect *dirty, size_t dirty_count) {
+    return frame_from_bgra_impl(pixels, len, width, height, dirty, dirty_count, YES);
+}
+
+StHandle st_frame_from_bgra_unbacked(const uint8_t *pixels, size_t len, uint32_t width, uint32_t height,
+                                     const StRect *dirty, size_t dirty_count) {
+    return frame_from_bgra_impl(pixels, len, width, height, dirty, dirty_count, NO);
+}
+
+StHandle st_frame_resize_bgra(StHandle handle, uint32_t width, uint32_t height) {
+    if (!handle || width == 0 || height == 0) return 0;
+    StFrame *frame = frame_from_handle(handle);
+    CVPixelBufferRef source = frame->buffer;
+    if (!source || frame_format(source) != ST_FORMAT_BGRA) return 0;
+    size_t src_w = CVPixelBufferGetWidth(source);
+    size_t src_h = CVPixelBufferGetHeight(source);
+    if (src_w == width && src_h == height) {
+        st_frame_retain(handle);
+        return handle;
+    }
+    NSDictionary *attributes = @{
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+        (__bridge NSString *)kCVPixelBufferWidthKey: @(width),
+        (__bridge NSString *)kCVPixelBufferHeightKey: @(height),
+        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
+    };
+    CVPixelBufferRef output = NULL;
+    CVReturn status = CVPixelBufferCreate(kCFAllocatorDefault, width, height,
+                                          kCVPixelFormatType_32BGRA,
+                                          (__bridge CFDictionaryRef)attributes, &output);
+    if (status != kCVReturnSuccess || !output) {
+        st_mac_log("frame_resize_bgra: could not create %ux%u frame (%d)", width, height, (int)status);
+        return 0;
+    }
+    if (CVPixelBufferLockBaseAddress(source, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        CVPixelBufferRelease(output);
+        return 0;
+    }
+    if (CVPixelBufferLockBaseAddress(output, 0) != kCVReturnSuccess) {
+        CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
+        CVPixelBufferRelease(output);
+        return 0;
+    }
+    vImage_Buffer src = {
+        CVPixelBufferGetBaseAddress(source),
+        CVPixelBufferGetHeight(source),
+        CVPixelBufferGetWidth(source),
+        CVPixelBufferGetBytesPerRow(source),
+    };
+    vImage_Buffer dst = {
+        CVPixelBufferGetBaseAddress(output),
+        height,
+        width,
+        CVPixelBufferGetBytesPerRow(output),
+    };
+    vImage_Error scale = vImageScale_ARGB8888(&src, &dst, NULL, kvImageNoFlags);
+    CVPixelBufferUnlockBaseAddress(output, 0);
+    CVPixelBufferUnlockBaseAddress(source, kCVPixelBufferLock_ReadOnly);
+    if (scale != kvImageNoError) {
+        st_mac_log("frame_resize_bgra: vImageScale failed (%ld)", (long)scale);
+        CVPixelBufferRelease(output);
+        return 0;
+    }
+    StHandle resized = st_mac_frame_new(output, NULL, 0);
+    CVPixelBufferRelease(output);
+    return resized;
+}
+
+int32_t st_frame_surface(StHandle handle) {
+    if (!handle) return 0;
+    StFrame *frame = frame_from_handle(handle);
+    if (!frame->buffer) return 0;
+    return CVPixelBufferGetIOSurface(frame->buffer) != NULL ? 1 : 0;
 }
 
 int32_t st_frame_info(StHandle handle, StFrameInfo *out) {

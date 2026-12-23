@@ -243,6 +243,7 @@ pub struct CapturedActions {
     pub rejects: Vec<Vec<u8>>
     pub input: Vec<engine.InputAction>
     pub nudges: Vec<u64>
+    pub nudge_points: Vec<Option<(f64, f64)>>
     pub starts: Vec<CapturedStart>
     pub stops: Vec<CapturedStop>
     pub reconfigures: u64
@@ -270,6 +271,7 @@ priv fn inspect(move actions: Vec<engine.Action>) -> CapturedActions {
         rejects: Vec.new<Vec<u8>>()
         input: Vec.new<engine.InputAction>()
         nudges: Vec.new<u64>()
+        nudge_points: Vec.new<Option<(f64, f64)>>()
         starts: Vec.new<CapturedStart>()
         stops: Vec.new<CapturedStop>()
         reconfigures: 0u64
@@ -308,7 +310,10 @@ priv fn inspect(move actions: Vec<engine.Action>) -> CapturedActions {
             .SessionTelemetry { id, active } => out.session_telemetry.push((id, active)),
             .SessionTelemetryCommand { text, .. } => out.session_commands.push(text),
             .SessionMessage { id, kind, payload } => out.session_messages.push((id, kind, payload)),
-            .SessionNudgeCursor { id } => out.nudges.push(id),
+            .SessionNudgeCursor { id, point } => {
+                out.nudges.push(id)
+                out.nudge_points.push(point)
+            },
             .StartServer { .. } => out.server_started = true,
             .UpdateAdvertisement { name } => out.advertisement = .Some(name),
             .StopServer => out.server_stopped = true,
@@ -1111,6 +1116,7 @@ test "session notes update stream, input target, telemetry and disconnect" {
         assert out.input.len() == 1u64
         assert out.nudges.len() == 1u64
         assert out.nudges[0] == session
+        assert out.nudge_points[0] == .Some((0.5f64, 0.5f64))
 
         // Non-input messages forward to the session.
         let kfr = Vec.with_capacity<u8>(1u64)
@@ -1319,6 +1325,35 @@ test "startup emits identity, trusted, permissions, airdrop and starts telemetry
         e2.tick(now + 5_000_000i64)
         let out = inspect(e2.take_actions())
         assert has_event(out.events, sidetab.control.Event.permissions(false, false))
+    }
+}
+
+test "fake source reports input permission without asking the host" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        FakeHostControl.set_perms(0u32)
+        let base = sidetab.settings.Options.default()
+        let opts = sidetab.settings.Options { fake_source: true, ..base }
+        let e = engine.Engine.new(opts, "/tmp/x", "Fake Mac", test_identity(), sidetab.trust_store.TrustStore.new(), now)
+        e.start(now)
+        let out = inspect(e.take_actions())
+        assert has_event(out.events, sidetab.control.Event.permissions(true, true))
+        assert !out.logs.contains("screen recording permission missing, requesting it")
+    }
+}
+
+test "client closed logs the peer even when the record is already gone" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        let e = fresh_engine(now)
+        e.handle_mail(engine.EngineMail.ClientClosed {
+            client: 99u64
+            peer: "10.0.0.8:5000"
+            reason: "connection closed"
+        }, now)
+        let out = inspect(e.take_actions())
+        assert out.logs.contains("client 10.0.0.8:5000 closed: connection closed")
+        assert !out.logs.contains("client unknown closed: connection closed")
     }
 }
 

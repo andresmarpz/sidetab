@@ -721,6 +721,10 @@ priv fn engine_entry(
     EngineHost,
     TelemetryChmod,
 } {
+    if !std.os.windows() {
+        // Swift held the latency activity for the whole process, not only while streaming.
+        Os.streaming(1u32)
+    }
     let now_start: i64 = Os.now_us().to_i64()
     let engine: Engine = Engine.new(
         options,
@@ -779,6 +783,7 @@ priv fn engine_entry(
 
         let links: Vec<LinkEntry> = Vec.new_linear<LinkEntry>()
         let session_entries: Vec<SessionEntry> = Vec.new_linear<SessionEntry>()
+        let fake_input: FakeInput = FakeInput.new()
         let exit_code: Option<u8> = .None
 
         while exit_code is .None {
@@ -830,7 +835,13 @@ priv fn engine_entry(
                                 .None => {}
                             }
                         },
-                        .Input { action } => rt_input_action(action),
+                        .Input { action } => {
+                            if options.fake_source {
+                                FakeInput.apply(mut fake_input, action)
+                            } else {
+                                rt_input_action(action)
+                            }
+                        },
                         .StartSession {
                             id
                             client
@@ -949,12 +960,12 @@ priv fn engine_entry(
                                 .None => {}
                             }
                         },
-                        .SessionNudgeCursor { id } => {
+                        .SessionNudgeCursor { id, point } => {
                             match rt_session_index(session_entries, id) {
                                 .Some(i) => {
                                     let _ = Sender.send(
                                         session_entries.view_linear()[i].sender,
-                                        SessionMail.NudgeCursor,
+                                        SessionMail.NudgeCursor { point },
                                     )
                                 }
                                 .None => {}
@@ -990,8 +1001,8 @@ priv fn engine_entry(
                             links.push_linear(LinkEntry { id: client_id, link })
                             engine.open_client(client_id, peer, loopback)
                         },
-                        .ClientClosed { client, reason } => {
-                            engine.handle_mail(EngineMail.ClientClosed { client, reason }, now_us)
+                        .ClientClosed { client, peer, reason } => {
+                            engine.handle_mail(EngineMail.ClientClosed { client, peer, reason }, now_us)
                             rt_remove_link(mut links, client)
                         },
                         .Session { session, note } => {

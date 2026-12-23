@@ -38,6 +38,7 @@ pub struct Deadlines {
     pub deferred_region_us: i64,
     pub region_settle_us: i64,
     pub link_us: i64,
+    pub clock_us: i64,
 }
 
 pub fn Deadlines.new() -> Deadlines {
@@ -53,6 +54,7 @@ pub fn Deadlines.new() -> Deadlines {
         deferred_region_us: 0i64
         region_settle_us: 0i64
         link_us: 0i64
+        clock_us: 0i64
     }
 }
 
@@ -69,6 +71,7 @@ pub fn Deadlines.nearest_wait_us(d: Deadlines, now_us: i64) -> i64 {
     if d.deferred_region_us != 0i64 && (!found || d.deferred_region_us < nearest) { nearest = d.deferred_region_us; found = true }
     if d.region_settle_us != 0i64 && (!found || d.region_settle_us < nearest) { nearest = d.region_settle_us; found = true }
     if d.link_us != 0i64 && (!found || d.link_us < nearest) { nearest = d.link_us; found = true }
+    if d.clock_us != 0i64 && (!found || d.clock_us < nearest) { nearest = d.clock_us; found = true }
     if !found {
         return 1_000_000i64
     }
@@ -83,6 +86,7 @@ pub struct PolicyDecision {
     pub rep: Rep,
     pub rung: Option<i64>,
     pub reason: str,
+    pub cls: i64 = 3i64,
 }
 
 @derive(Copy, Eq)
@@ -233,6 +237,7 @@ pub struct DisplayState {
     pub region_refresh_requested_at: f64,
     pub last_region_refresh_at: f64,
     pub logged_region_native_ignored: bool,
+    pub fake_display: Option<FakeDisplay>,
 }
 
 pub struct CaptureState {
@@ -244,6 +249,8 @@ pub struct CaptureState {
     pub capture_rate_last_us: i64,
     pub capture_rate_frames: i64,
     pub logged_capture_rate_warning: bool,
+    pub fake_source: Option<FakeSource>,
+    pub fake_cancel: Option<std.tasks.CancelSource>,
 }
 
 pub struct VideoState {
@@ -362,10 +369,14 @@ pub struct LinkState {
     pub settle_blocks_since_line: i64,
     pub region_est_bytes_per_block: f64,
     pub last_bitrate_change_us: i64,
+    pub clock_sync_left: i64,
+    pub clock_sync_next_us: i64,
+    pub clock_sync_generation: u64,
 }
 
 pub struct Session {
     pub id: u64,
+    pub queue: u64,
     pub client: ClientLink,
     pub to_engine: Sender<EngineMail>,
     pub hello: sidetab.hello.Hello,
@@ -386,6 +397,7 @@ pub struct Session {
     pub link: LinkState,
     pub cursor: CursorSampler,
     pub deadlines: Deadlines,
+    pub fake_capture_tx: Option<std.sync.Sink<FakeCaptureCommand>>,
     pub started: bool,
     pub stopped: bool,
     pub cancelling: bool,
@@ -442,6 +454,7 @@ pub fn Session.new(
     let active_scale = settings.scale
     Session {
         id
+        queue: 0u64
         client: link
         to_engine
         hello
@@ -472,6 +485,7 @@ pub fn Session.new(
             region_refresh_requested_at: 0.0
             last_region_refresh_at: 0.0
             logged_region_native_ignored: false
+            fake_display: .None
         }
         capture: CaptureState {
             capture: 0u64
@@ -482,6 +496,8 @@ pub fn Session.new(
             capture_rate_last_us: 0i64
             capture_rate_frames: 0i64
             logged_capture_rate_warning: false
+            fake_source: .None
+            fake_cancel: .None
         }
         video: VideoState {
             stream_mode: mode
@@ -595,9 +611,13 @@ pub fn Session.new(
             settle_blocks_since_line: 0i64
             region_est_bytes_per_block: sidetab.link_budget.INITIAL_EST_BYTES_PER_BLOCK
             last_bitrate_change_us: 0i64
+            clock_sync_left: 0i64
+            clock_sync_next_us: 0i64
+            clock_sync_generation: 0u64
         }
         cursor: CursorSampler.new()
         deadlines: Deadlines.new()
+        fake_capture_tx: .None
         started: false
         stopped: false
         cancelling: false
@@ -734,14 +754,24 @@ pub fn read_frame_dirty(frame: u64) -> Vec<sidetab.block_mask.DirtyRect> needs {
     out
 }
 
-fn drain_mailbox(mut s: Session, mail: Mailbox<SessionMail>) needs { Os, std.tasks.Tasks, std.sys.Clock } {
-    loop {
+fn drain_mailbox_limited(mut s: Session, mail: Mailbox<SessionMail>, limit: i64) -> i64
+    needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
+    if limit <= 0i64 { return 0i64 }
+    let count: i64 = 0i64
+    while count < limit {
         match Mailbox.take(mail) {
-            .Some(item) => handle_mail(mut s, item),
+            .Some(item) => {
+                handle_mail(mut s, item)
+                count += 1i64
+                if s.stopped { break }
+            }
             .None => break,
         }
-        if s.stopped { break }
     }
+    if count >= limit && !s.stopped {
+        Os.queue_wake(s.queue)
+    }
+    count
 }
 
 fn dispatch_sample(
@@ -795,14 +825,17 @@ fn handle_native_event(
     mut s: Session,
     event: Event,
     mail: Mailbox<SessionMail>,
-) needs { Os, std.tasks.Tasks, std.sys.Clock } {
+    budget: i64,
+) -> i64 needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
+    if event.kind == EVENT_WAKE {
+        return drain_mailbox_limited(mut s, mail, budget)
+    }
     match event.kind {
-        EVENT_WAKE => drain_mailbox(mut s, mail),
         EVENT_FRAME => {
-            if event.handle == 0u64 { return }
+            if event.handle == 0u64 { return 1i64 }
             if s.stopped || s.capture.capture == 0u64 {
                 Os.frame_release(event.handle)
-                return
+                return 1i64
             }
             let dirty = read_frame_dirty(event.handle)
             let cap_us = if event.c != 0u64 { event.c } else { Os.now_us() }
@@ -836,9 +869,10 @@ fn handle_native_event(
             let _ = event
         }
     }
+    1i64
 }
 
-pub fn handle_mail(mut s: Session, item: SessionMail) needs { Os, std.tasks.Tasks, std.sys.Clock } {
+pub fn handle_mail(mut s: Session, item: SessionMail) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
     match item {
         .Message { kind, payload } => handle(mut s, kind, payload),
         .Ack { pts_us, stats } => record_ack(mut s, pts_us, stats),
@@ -857,7 +891,7 @@ pub fn handle_mail(mut s: Session, item: SessionMail) needs { Os, std.tasks.Task
     }
 }
 
-fn fire_deadlines(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Clock } {
+fn fire_deadlines(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
     let now = now_us_i64()
     if s.deadlines.deferred_region_us != 0i64 && now >= s.deadlines.deferred_region_us {
         s.deadlines.deferred_region_us = 0i64
@@ -898,6 +932,9 @@ fn fire_deadlines(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Clock } {
             send_settle_set(mut s)
         }
     }
+    if s.deadlines.clock_us != 0i64 && now >= s.deadlines.clock_us {
+        fire_clock_sync(mut s)
+    }
     if !s.stopped && s.deadlines.tick_us != 0i64 && now >= s.deadlines.tick_us {
         s.deadlines.tick_us = now + 1_000_000i64
         tick(mut s)
@@ -909,8 +946,9 @@ pub fn run_session(
     move link: ClientLink,
     move mail: Mailbox<SessionMail>,
     move to_engine: Sender<EngineMail>,
-) needs { Os, std.tasks.Tasks, std.sys.Clock } {
+) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
     let session = Session.new(move config, move link, move to_engine)
+    session.queue = mail.queue
     let sender = mail.sender()
     ClientLink.attach(session.client, move sender)
     let still_requests: std.sync.Channel<StillRequest> = std.sync.Channel.new<StillRequest>(1u64)
@@ -924,41 +962,55 @@ pub fn run_session(
     attach_stills_worker(
         mut session, still_requests.sink(), move still_results, move stills_epoch
     )
+    let cursor_channel: std.sync.Channel<CursorCommand> = session.cursor.worker_channel()
+    let cursor_points: std.sync.Shared<std.sync.Mutex<CursorPointState>> = session.cursor.share_points()
+    let cursor_client: ClientLink = ClientLink.share(session.client)
+    let cursor_telemetry: Option<TelemetryHandle> = match session.telemetry {
+        .Some(handle) => .Some(TelemetryHandle.share(handle)),
+        .None => .None,
+    }
+    let fake_channel: std.sync.Channel<FakeCaptureCommand> = std.sync.Channel.unbounded<FakeCaptureCommand>()
+    let old_fake_tx = std.mem.replace<Option<std.sync.Sink<FakeCaptureCommand>>>(
+        mut session.fake_capture_tx,
+        .Some(fake_channel.sink()),
+    )
+    match old_fake_tx {
+        .Some(tx) => std.sync.Sink.release<FakeCaptureCommand>(move tx),
+        .None => {}
+    }
+    let queue: u64 = session.queue
     scope {
+        let cursor_task = fork {
+            cursor_worker(cursor_channel, cursor_points, cursor_client, cursor_telemetry)
+        }
+        let fake_task = fork {
+            fake_capture_worker(queue, fake_channel)
+        }
         let still_task = fork {
             run_stills_worker(still_requests, still_results_tx, stills_mail, stills_epoch_worker)
         }
         start_pipeline(mut session)
-        while !session.stopped {
-            let now = now_us_i64()
-            let wait_us = session.deadlines.nearest_wait_us(now)
-            match Mailbox.wait(mail, wait_us) {
-                .Some(event) => handle_native_event(mut session, event, mail),
-                .None => {}
-            }
-            let drained: i64 = 0i64
-            while !session.stopped && drained < 256i64 {
-                match Mailbox.wait(mail, 0i64) {
-                    .Some(event) => {
-                        handle_native_event(mut session, event, mail)
-                        drained += 1i64
-                    }
-                    .None => break,
-                }
-            }
-            if !session.stopped {
-                fire_deadlines(mut session)
-            }
-            if !session.stopped && session.capture.latest_frame is .Some(_) {
-                drain_latest_frame(mut session)
-            }
-        }
+        session_loop(mut session, mail)
         if session.started {
             teardown_pipeline(mut session)
         }
+        CursorSampler.close_control(session.cursor)
+        close_fake_capture_control(mut session)
         shutdown_stills_worker(mut session)
         let _ = std.tasks.Task.join(move still_task)
+        let _ = std.tasks.Task.join_ok<()>(move fake_task)
+        let _ = std.tasks.Task.join_ok<()>(move cursor_task)
     }
+    std.sync.Channel.release<CursorCommand>(move cursor_channel)
+    std.sync.Shared.release_mutex<CursorPointState>(move cursor_points)
+    ClientLink.release(move cursor_client)
+    match move cursor_telemetry {
+        .Some(handle) => TelemetryHandle.release(move handle),
+        .None => {}
+    }
+    std.sync.Channel.close_drain<FakeCaptureCommand>(move fake_channel, |move cmd: FakeCaptureCommand| -> () {
+        release_fake_capture_command(move cmd)
+    })
     Sender.close(move stills_mail)
     std.sync.Sink.release(move still_results_tx)
     std.sync.Channel.close_drain(move still_requests) { move request => release_still_request(move request) }
@@ -968,29 +1020,110 @@ pub fn run_session(
         session: session.id,
         note: SessionNote.Stopped,
     })
+    drain_native_events(session.queue)
     close_session(move session)
     Mailbox.close(move mail)
 }
 
+fn session_loop(mut s: Session, mail: Mailbox<SessionMail>) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
+    while !s.stopped {
+        let now = now_us_i64()
+        let wait_us = s.deadlines.nearest_wait_us(now)
+        let processed: i64 = 0i64
+        match Mailbox.wait(mail, wait_us) {
+            .Some(event) => {
+                processed += handle_native_event(mut s, event, mail, 256i64 - processed)
+            }
+            .None => {}
+        }
+        while !s.stopped && processed < 256i64 {
+            match Mailbox.wait(mail, 0i64) {
+                .Some(event) => {
+                    processed += handle_native_event(mut s, event, mail, 256i64 - processed)
+                }
+                .None => break,
+            }
+        }
+        if !s.stopped {
+            fire_deadlines(mut s)
+        }
+        if !s.stopped && s.capture.latest_frame is .Some(_) {
+            drain_latest_frame(mut s)
+        }
+    }
+}
+
+fn drain_native_events(queue: u64) needs { Os } {
+    loop {
+        let event = Event { kind: 0u32, source: 0u32, handle: 0u64, a: 0u64, b: 0u64, c: 0u64 }
+        if Os.queue_wait(queue, mut event, 0i64) == 0i32 { break }
+        if event.handle != 0u64 {
+            if event.kind == EVENT_FRAME || event.kind == EVENT_STILL {
+                Os.frame_release(event.handle)
+            } else {
+                Os.bytes_free(event.handle)
+            }
+        }
+    }
+}
+
 fn close_session(move s: Session) needs { Os } {
     let Session {
-        client,
-        to_engine,
-        telemetry,
-        display,
-        capture,
-        video,
-        regions,
-        stills,
-        ..
+        id: _
+        queue: _
+        client
+        to_engine
+        hello: _
+        settings: _
+        host_name: _
+        serial: _
+        region_copy_allowed: _
+        link_budget_enabled: _
+        software_encoder: _
+        fake_source
+        telemetry
+        display
+        capture
+        video
+        tiles: _
+        regions
+        stills
+        link: _
+        cursor
+        deadlines: _
+        fake_capture_tx
+        started: _
+        stopped: _
+        cancelling: _
+        pipeline_generation: _
     } = move s
-    if display.display != 0u64 {
-        Os.display_destroy(display.display)
+    if !fake_source {
+        if display.display != 0u64 {
+            Os.display_destroy(display.display)
+        }
     }
-    if capture.capture != 0u64 {
-        Os.capture_stop(capture.capture)
+    let CaptureState { capture: capture_handle, latest_frame, frame_drain_scheduled: _, coalesced_skipped: _, capture_rate_window_start_us: _, capture_rate_last_us: _, capture_rate_frames: _, logged_capture_rate_warning: _, fake_source: fake_src_opt, fake_cancel: fake_cancel_opt } = move capture
+    if !fake_source {
+        if capture_handle != 0u64 {
+            Os.capture_stop(capture_handle)
+        }
     }
-    match capture.latest_frame {
+    match move fake_cancel_opt {
+        .Some(cancel) => {
+            std.tasks.CancelSource.cancel(cancel)
+            std.tasks.CancelSource.close(move cancel)
+        }
+        .None => {}
+    }
+    match move fake_src_opt {
+        .Some(source) => FakeSource.release(move source),
+        .None => {}
+    }
+    match fake_capture_tx {
+        .Some(tx) => std.sync.Sink.release<FakeCaptureCommand>(move tx),
+        .None => {}
+    }
+    match latest_frame {
         .Some(frame) => {
             if frame.buffer != 0u64 { Os.frame_release(frame.buffer) }
         }
@@ -1016,6 +1149,7 @@ fn close_session(move s: Session) needs { Os } {
         .None => {}
     }
     release_stills_state(move stills)
+    CursorSampler.release(move cursor)
     match telemetry {
         .Some(handle) => TelemetryHandle.release(move handle),
         .None => {}

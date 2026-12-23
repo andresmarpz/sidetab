@@ -68,6 +68,19 @@ pub fn ContentProbe.refresh(mut p: ContentProbe, luma: [u8], row_bytes: u64) -> 
 /// the new sample the reference. A first call with no reference returns None after storing it.
 pub fn ContentProbe.changed_rects(mut p: ContentProbe, luma: [u8], row_bytes: u64) -> Option<Vec<sidetab.block_mask.DirtyRect>> {
     let .Some(current) = p.sample(luma, row_bytes) else { return .None }
+    p.changed_samples(current)
+}
+
+/// Number of samples `changed_samples` expects.
+pub fn ContentProbe.sample_count(p: ContentProbe) -> u64 {
+    p.cols * p.rows * GRID * GRID
+}
+
+/// Same as `changed_rects` for samples already taken in block, y, x order.
+pub fn ContentProbe.changed_samples(mut p: ContentProbe, move current: Vec<u8>) -> Option<Vec<sidetab.block_mask.DirtyRect>> {
+    if current.len() != p.sample_count() {
+        return .None
+    }
     let previous = std.mem.take<Option<Vec<u8>>>(mut p.reference)
     match previous {
         .None => {
@@ -107,4 +120,13 @@ pub fn ContentProbe.changed_rects(mut p: ContentProbe, luma: [u8], row_bytes: u6
             .Some(rects)
         },
     }
+}
+
+/// Records samples already taken in block, y, x order as the new reference.
+pub fn ContentProbe.refresh_samples(mut p: ContentProbe, move current: Vec<u8>) -> bool {
+    if current.len() != p.sample_count() {
+        return false
+    }
+    p.reference = .Some(current)
+    true
 }

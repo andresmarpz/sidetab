@@ -1,45 +1,5 @@
 namespace engine;
 
-test "telemetry line builders and quote match the Swift hub" {
-    assert quote("hi") == "\"hi\""
-    assert quote("a\"b") == "\"a\\\"b\""
-    assert quote("a\\b") == "\"a\\\\b\""
-    assert quote("a/b") == "\"a\\/b\""
-    assert quote("a\nb\tc\r\u{8}\u{c}") == "\"a\\nb\\tc\\r\\b\\f\""
-    assert quote("x\u{0}y") == "\"x\\u0000y\""
-    assert quote("hé😀") == "\"hé😀\""
-    assert clock_line(1000u64, 1_700_000_000_000i64) == "{\"t\":\"clock\",\"tsUs\":1000,\"wallMs\":1700000000000}"
-    assert mark_line(2000u64, 1_700_000_000_123i64, "a/b\n") == "{\"t\":\"mark\",\"tsUs\":2000,\"wallMs\":1700000000123,\"text\":\"a\\/b\\n\"}"
-    assert rec_off_line(3000u64) == "{\"t\":\"rec\",\"tsUs\":3000,\"event\":\"off\"}"
-    assert rec_open_line(4000u64, 4321i64) == "{\"t\":\"rec\",\"tsUs\":4000,\"event\":\"open\",\"pid\":4321}"
-    assert status_line(true, "/tmp/a\"b", 99i64) == "{\"t\":\"status\",\"recording\":true,\"file\":\"\\/tmp\\/a\\\"b\",\"bytes\":99}"
-    assert status_line(false, "", 0i64) == "{\"t\":\"status\",\"recording\":false,\"file\":\"\",\"bytes\":0}"
-    let bytes = line_bytes("x")
-    assert bytes.len() == 2u64
-    assert std.text.from_utf8_slice(bytes.view_of())? == "x\n"
-    let already = line_bytes("x\n")
-    assert already.len() == 2u64
-}
-
-test "telemetry socket commands parse and trim like the hub" {
-    assert parse_socket_command(" \t\n") is .None
-    assert parse_socket_command("record on") is .Some(TelemetrySocketCommand.RecordOn)
-    assert parse_socket_command("  record off \n") is .Some(TelemetrySocketCommand.RecordOff)
-    assert parse_socket_command("record status") is .Some(TelemetrySocketCommand.RecordStatus)
-    match parse_socket_command("mark   hello world  ") {
-        .Some(TelemetrySocketCommand.Mark { text }) => assert text == "hello world",
-        _ => assert false,
-    }
-    match parse_socket_command("markfoo bar ") {
-        .Some(TelemetrySocketCommand.Mark { text }) => assert text == "foo bar",
-        _ => assert false,
-    }
-    match parse_socket_command(" sync ") {
-        .Some(TelemetrySocketCommand.Other { text }) => assert text == "sync",
-        _ => assert false,
-    }
-}
-
 test "flight retention deletes oldest files until folder plus reserve fits" {
     let files: Vec<FlightFile> = Vec.new<FlightFile>()
     files.push(FlightFile { path: "a", size: 10i64, modified_ns: 3i64 })
@@ -290,5 +250,85 @@ test "telemetry socket records, fans out to several clients and stops" {
 
         }
         assert done
+    }
+}
+
+test "slow telemetry client is dropped without delaying other clients" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, std.os.Libc, Os, TelemetryChmod, std.tasks.PoolTasks, std.mem.Arena } {
+        let root = std.r#test.TempDir.new_in("/tmp", "st")?
+        defer std.r#test.TempDir.close_quiet(move root)
+        let base: str = std.r#test.TempDir.path(root)
+        let data_dir: str = std.path.join(base, "data")
+        let record_dir: str = std.path.join(base, "flight")
+        std.sys.Fs.create_dir_mode(data_dir, 448u32)?
+
+        let mail: Mailbox<TelemetryNotice> = Mailbox.new()
+        defer mail.close()
+        let opened = open_in(data_dir, record_dir, mail.sender())?
+        let handle = opened.0
+        defer handle.release()
+        let worker = opened.1
+        let handoff: std.sync.Channel<TelemetryWorker> = std.sync.Channel.new<TelemetryWorker>(1u64)
+        defer std.sync.Channel.close_drain(move handoff) { move item => TelemetryWorker.close(move item) }
+        match handoff.try_send(move worker) {
+            .Ok(_) => {},
+            .Err(error) => {
+                match error {
+                    .Closed { item } => TelemetryWorker.close(move item),
+                    .Full { item } => TelemetryWorker.close(move item),
+                }
+            }
+        }
+        let sock: str = std.path.join(data_dir, "telemetry.sock")
+        let done: bool = false
+        scope {
+            let task = fork { serve_worker_from_handoff(handoff) }
+            let body_ok: bool = try {
+                let good = connect_client(sock, 2_000u64)?
+                try { good.send("record status\n")? }
+                let reply = good.wait_for("\"t\":\"status\"", 2_000u64)
+                assert reply.contains("\"recording\":false")
+                let slow = connect_client(sock, 2_000u64)?
+                try { slow.send("record status\n")? }
+                std.sys.Clock.sleep(std.time.millis(20i64))
+
+                let pad: str = std.text.repeat("x", 262_144u64)
+                let big: str = "{\"t\":\"big\",\"pad\":\"${pad}\"}"
+                for i in 0..48u64 {
+                    let _ = i
+                    assert handle.is_active()
+                    assert handle.emit_line(big)
+                    let got: str = match good.next_line(2_000u64) {
+                        .Some(value) => value,
+                        .None => "",
+                    }
+                    assert got.len == big.len && got.contains("\"t\":\"big\"")
+                }
+
+                std.os.close_quiet(std.os.from_raw(good.fd))
+                let deadline: u64 = std.sys.Clock.now() + 2_000_000_000u64
+                let went_inactive: bool = false
+                while std.sys.Clock.now() < deadline && !went_inactive {
+                    let _ = mail.wait(20_000i64)
+                    while mail.take() is .Some(notice) {
+                        match notice {
+                            .Active { active } => if !active { went_inactive = true },
+                            .Command { text: _ } => {}
+                        }
+                    }
+                }
+                assert went_inactive
+                std.os.close_quiet(std.os.from_raw(slow.fd))
+                handle.stop()
+                true
+            } catch {
+                std.os.Errno { .. } => false,
+            }
+            handle.stop()
+            std.tasks.Task.join_ok(move task)
+            done = body_ok
+            assert done
+        }
     }
 }

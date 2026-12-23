@@ -1,0 +1,15 @@
+namespace engine;
+
+test "wall clock helpers format UTC RFC 3339 and milliseconds" {
+    provide { std.sys.Clock.Fixed } {
+        assert unix_secs() == 0u64
+        assert now_rfc3339() == "1970-01-01T00:00:00Z"
+        assert wall_ms() == 0i64
+    }
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_709_164_800_123_000_000u64))
+        assert unix_secs() == 1_709_164_800u64
+        assert now_rfc3339() == "2024-02-29T00:00:00Z"
+        assert wall_ms() == 1_709_164_800_123i64
+    }
+}

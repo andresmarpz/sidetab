@@ -1,0 +1,592 @@
+/// Deterministic fake display and capture source for CI and tests (`--fake-source`).
+namespace engine;
+
+pub const PROBE_A_X: u32 = 200u32
+pub const PROBE_A_Y: u32 = 200u32
+pub const PROBE_A_RGB: [u8; 3] = [0x12u8, 0xaBu8, 0x56u8]
+pub const PROBE_B_X: u32 = 600u32
+pub const PROBE_B_Y: u32 = 400u32
+pub const PROBE_B_RGB: [u8; 3] = [0xe4u8, 0x33u8, 0x99u8]
+pub const PROBE_SIZE: u32 = 64u32
+
+pub const FAKE_DISPLAY_ID: u32 = 99u32
+pub const FAKE_DEVICE_NAME: str = "\\\\.\\FAKE_SIDETAB"
+pub const FAKE_DRIVER_INSTALLED: bool = true
+pub const FAKE_DRIVER_DETAIL: str = "fake-source virtual display active"
+pub const FAKE_DRIVER_URL: str = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest"
+
+@derive(Eq, Copy, Show)
+pub struct DirtyRect {
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+}
+
+pub fn DirtyRect.new(x: i32, y: i32, width: i32, height: i32) -> DirtyRect {
+    DirtyRect { x, y, width, height }
+}
+
+pub fn DirtyRect.is_empty(r: DirtyRect) -> bool {
+    r.width <= 0 || r.height <= 0
+}
+
+pub fn DirtyRect.clip(r: DirtyRect, max_w: i32, max_h: i32) -> Option<DirtyRect> {
+    let x0: i64 = std.num.max(r.x.to_i64(), 0i64)
+    let y0: i64 = std.num.max(r.y.to_i64(), 0i64)
+    let x1: i64 = std.num.min(r.x.to_i64() + r.width.to_i64(), max_w.to_i64())
+    let y1: i64 = std.num.min(r.y.to_i64() + r.height.to_i64(), max_h.to_i64())
+    if x1 > x0 && y1 > y0 {
+        return .Some(DirtyRect.new(x0.to_i32(), y0.to_i32(), (x1 - x0).to_i32(), (y1 - y0).to_i32()))
+    }
+    .None
+}
+
+pub fn DirtyRect.scale_to(r: DirtyRect, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Option<DirtyRect> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || DirtyRect.is_empty(r) { return .None }
+    if src_w == dst_w && src_h == dst_h {
+        return DirtyRect.clip(r, dst_w.to_i32(), dst_h.to_i32())
+    }
+    let sx: f64 = dst_w.to_f64() / src_w.to_f64()
+    let sy: f64 = dst_h.to_f64() / src_h.to_f64()
+    let x0: i32 = std.f64.floor(r.x.to_f64() * sx).to_i32()
+    let y0: i32 = std.f64.floor(r.y.to_f64() * sy).to_i32()
+    let x1: i32 = std.f64.ceil((r.x + r.width).to_f64() * sx).to_i32()
+    let y1: i32 = std.f64.ceil((r.y + r.height).to_f64() * sy).to_i32()
+    DirtyRect.clip(DirtyRect.new(x0, y0, x1 - x0, y1 - y0), dst_w.to_i32(), dst_h.to_i32())
+}
+
+pub struct FakeDriverStatus {
+    pub installed: bool
+    pub url: str
+    pub detail: str
+}
+
+@derive(Eq, Show)
+pub struct FakeGeometry {
+    pub display_id: u32
+    pub device_name: str
+    pub x: i32
+    pub y: i32
+    pub pixel_width: u32
+    pub pixel_height: u32
+    pub scale: f64
+}
+
+pub fn FakeGeometry.width_pt(g: FakeGeometry) -> u32 {
+    let scale: f64 = if g.scale < 1.0 { 1.0 } else { g.scale }
+    std.f64.round(g.pixel_width.to_f64() / scale).to_u32()
+}
+
+pub fn FakeGeometry.height_pt(g: FakeGeometry) -> u32 {
+    let scale: f64 = if g.scale < 1.0 { 1.0 } else { g.scale }
+    std.f64.round(g.pixel_height.to_f64() / scale).to_u32()
+}
+
+/// The geometry as the platform display mode the engine sees.
+pub fn FakeGeometry.as_mode(g: FakeGeometry, refresh_hz: f64) -> DisplayMode {
+    DisplayMode {
+        display_id: g.display_id
+        active: 1u32
+        x: g.x
+        y: g.y
+        point_width: g.width_pt()
+        point_height: g.height_pt()
+        pixel_width: g.pixel_width
+        pixel_height: g.pixel_height
+        refresh_hz
+        scale: g.scale
+    }
+}
+
+@derive(Eq, Copy, Show)
+pub enum FakeDisplayError {
+    NoActiveDisplay,
+}
+
+pub struct FakeDisplay {
+    active: Option<FakeGeometry>
+}
+
+pub fn FakeDisplay.new() -> FakeDisplay {
+    FakeDisplay { active: .None }
+}
+
+pub fn FakeDisplay.check_driver(d: FakeDisplay) -> FakeDriverStatus {
+    let _ = d
+    FakeDriverStatus {
+        installed: FAKE_DRIVER_INSTALLED
+        url: FAKE_DRIVER_URL.clone()
+        detail: FAKE_DRIVER_DETAIL.clone()
+    }
+}
+
+pub fn FakeDisplay.activate(
+    mut d: FakeDisplay,
+    pixel_width: u32,
+    pixel_height: u32,
+    scale: f64,
+    position: str,
+) -> FakeGeometry {
+    let width_i32: i32 = if pixel_width > 2147483647u32 { 2147483647i32 } else { pixel_width.to_i32() }
+    let x: i32 = if position == "left" { -width_i32 } else { 1920i32 }
+    let geom: FakeGeometry = FakeGeometry {
+        display_id: FAKE_DISPLAY_ID
+        device_name: FAKE_DEVICE_NAME.clone()
+        x
+        y: 0i32
+        pixel_width
+        pixel_height
+        scale
+    }
+    d.active = .Some(geom.clone())
+    geom
+}
+
+pub fn FakeDisplay.set_scale(mut d: FakeDisplay, scale: f64) -> FakeGeometry fails { FakeDisplayError } {
+    let .Some(existing) = d.active else { fail FakeDisplayError.NoActiveDisplay }
+    let updated: FakeGeometry = FakeGeometry { scale, ..existing.clone() }
+    d.active = .Some(updated.clone())
+    updated
+}
+
+pub fn FakeDisplay.set_position(mut d: FakeDisplay, position: str) -> FakeGeometry fails { FakeDisplayError } {
+    let .Some(existing) = d.active else { fail FakeDisplayError.NoActiveDisplay }
+    let width_i32: i32 = if existing.pixel_width > 2147483647u32 { 2147483647i32 } else { existing.pixel_width.to_i32() }
+    let x: i32 = if position == "left" {
+        -width_i32
+    } else if position == "right" {
+        1920i32
+    } else {
+        existing.x
+    }
+    let updated: FakeGeometry = FakeGeometry { x, ..existing.clone() }
+    d.active = .Some(updated.clone())
+    updated
+}
+
+pub fn FakeDisplay.poll_geometry(d: FakeDisplay) -> Option<FakeGeometry> {
+    match d.active {
+        .Some(geom) => .Some(geom.clone()),
+        .None => .None,
+    }
+}
+
+pub fn FakeDisplay.deactivate(mut d: FakeDisplay) {
+    d.active = .None
+}
+
+pub struct FakeStep {
+    pub pts_us: u64
+    pub dirty: Vec<DirtyRect>
+    pub unknown_dirty: bool
+}
+
+/// The deterministic animated BGRA picture and its dirty rectangles.
+pub struct FakeCapture {
+    pub width: u32
+    pub height: u32
+    pub stream_width: u32
+    pub stream_height: u32
+    pub frame_interval_ns: u64
+    pub started_ns: u64
+    pub next_emit_ns: u64
+    pub frame_index: u64
+    pub buffer: Vec<u8>
+    pub last_box: Option<DirtyRect>
+}
+
+pub fn effective_fps(fps: u32) -> u32 {
+    std.num.clamp(fps, 10u32, 30u32)
+}
+
+pub fn FakeCapture.new(width: u32, height: u32, stream_width: u32, stream_height: u32, fps: u32) -> FakeCapture needs { std.sys.Clock } {
+    FakeCapture.new_at(width, height, stream_width, stream_height, fps, std.sys.Clock.now())
+}
+
+pub fn FakeCapture.new_at(
+    width: u32,
+    height: u32,
+    stream_width: u32,
+    stream_height: u32,
+    fps: u32,
+    now_ns: u64,
+) -> FakeCapture {
+    let eff: u32 = effective_fps(fps)
+    let interval: u64 = std.f64.round(1_000_000_000.0 / eff.to_f64()).to_u64()
+    let size: u64 = width.to_u64() * height.to_u64() * 4u64
+    let buffer: Vec<u8> = Vec.filled<u8>(size, 0u8)
+    draw_static_background(mut buffer, width, height)
+    FakeCapture {
+        width
+        height
+        stream_width
+        stream_height
+        frame_interval_ns: interval
+        started_ns: now_ns
+        next_emit_ns: now_ns
+        frame_index: 0u64
+        buffer
+        last_box: .None
+    }
+}
+
+pub fn FakeCapture.pixels(c: FakeCapture) -> [u8] from { c } {
+    c.buffer.view_of()
+}
+
+pub fn FakeCapture.pixel(c: FakeCapture, x: u32, y: u32) -> [u8; 4] {
+    let out: [u8; 4] = [0u8; 4]
+    if x >= c.width || y >= c.height { return out }
+    let offset: u64 = (y.to_u64() * c.width.to_u64() + x.to_u64()) * 4u64
+    for i in 0..4u64 { out[i] = c.buffer[offset + i] }
+    out
+}
+
+/// Advances one due frame step: restores the old square, moves it and reports stream-pixel dirties.
+pub fn FakeCapture.advance(mut c: FakeCapture, now_ns: u64) -> Option<FakeStep> {
+    let phase: u64 = c.frame_index % 40u64
+    if phase >= 20u64 && phase <= 26u64 {
+        c.frame_index += 1u64
+        c.next_emit_ns = now_ns + c.frame_interval_ns
+        return .None
+    }
+    let unknown: bool = c.frame_index == 0u64
+    let dirty: Vec<DirtyRect> = Vec.new<DirtyRect>()
+    match c.last_box {
+        .Some(prev) => {
+            restore_static_region(mut c.buffer, c.width, c.height, prev)
+            match DirtyRect.scale_to(prev, c.width, c.height, c.stream_width, c.stream_height) {
+                .Some(rect) => dirty.push(rect),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let next_box: DirtyRect = current_box(c.width, c.height, c.frame_index)
+    let color: [u8; 4] = moving_color(c.frame_index)
+    fill_rect_bgra(mut c.buffer, c.width, c.height, next_box, color)
+    match DirtyRect.scale_to(next_box, c.width, c.height, c.stream_width, c.stream_height) {
+        .Some(rect) => dirty.push(rect),
+        .None => {}
+    }
+    c.last_box = .Some(next_box)
+    let pts_us: u64 = if now_ns > c.started_ns { (now_ns - c.started_ns) / 1000u64 } else { 0u64 }
+    c.frame_index += 1u64
+    c.next_emit_ns = now_ns + c.frame_interval_ns
+    if unknown {
+        .Some(FakeStep { pts_us, dirty: Vec.new<DirtyRect>(), unknown_dirty: true })
+    } else {
+        .Some(FakeStep { pts_us, dirty, unknown_dirty: false })
+    }
+}
+
+/// The still picture, resized like the Rust `capture_still` when stream and display sizes differ.
+pub fn FakeCapture.still_bgra(c: FakeCapture, stream_width: u32, stream_height: u32) -> Vec<u8> {
+    if stream_width == c.width && stream_height == c.height {
+        return c.buffer.clone()
+    }
+    resize_bgra(c.buffer.view_of(), c.width.to_u64() * 4u64, c.width, c.height, stream_width, stream_height)
+}
+
+/// The still picture for a capture frame index without a live capture object.
+pub fn still_bgra_for(width: u32, height: u32, stream_width: u32, stream_height: u32, frame_index: u64) -> Vec<u8> {
+    let size: u64 = width.to_u64() * height.to_u64() * 4u64
+    let buffer: Vec<u8> = Vec.filled<u8>(size, 0u8)
+    draw_static_background(mut buffer, width, height)
+    match last_drawn_index(frame_index) {
+        .Some(index) => {
+            fill_rect_bgra(mut buffer, width, height, current_box(width, height, index), moving_color(index))
+        }
+        .None => {}
+    }
+    if stream_width == width && stream_height == height {
+        return buffer
+    }
+    resize_bgra(buffer.view_of(), width.to_u64() * 4u64, width, height, stream_width, stream_height)
+}
+
+/// The still picture as a native frame handle for a frame index.
+pub fn still_frame_for(width: u32, height: u32, stream_width: u32, stream_height: u32, frame_index: u64) -> u64 needs { Os } {
+    if stream_width == 0 || stream_height == 0 { return 0u64 }
+    let pixels: Vec<u8> = still_bgra_for(width, height, stream_width, stream_height, frame_index)
+    let dirty: Vec<Rect> = Vec.new<Rect>()
+    Os.frame_from_bgra(pixels.view_of(), stream_width, stream_height, dirty.view_of())
+}
+
+/// A shareable live fake source handle: the loop updates the frame index and stills render from it.
+pub struct FakeSource {
+    pub width: u32
+    pub height: u32
+    pub stream_width: u32
+    pub stream_height: u32
+    pub fps: u32
+    index: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub fn FakeSource.new(width: u32, height: u32, stream_width: u32, stream_height: u32, fps: u32) -> FakeSource {
+    FakeSource {
+        width
+        height
+        stream_width
+        stream_height
+        fps: effective_fps(fps)
+        index: std.sync.Shared.new_atomic<u64>(0u64)
+    }
+}
+
+pub fn FakeSource.share(s: FakeSource) -> FakeSource {
+    FakeSource {
+        width: s.width
+        height: s.height
+        stream_width: s.stream_width
+        stream_height: s.stream_height
+        fps: s.fps
+        index: std.sync.Shared.share(s.index)
+    }
+}
+
+pub fn FakeSource.release(move s: FakeSource) {
+    std.sync.Shared.release(move s.index)
+}
+
+pub fn FakeSource.frame_index(s: FakeSource) -> u64 {
+    std.sync.Shared.with(s.index, |a: std.sync.Atomic<u64>| -> u64 {
+        std.sync.Atomic.load(a, std.sync.Ordering.Acquire)
+    })
+}
+
+pub fn FakeSource.publish(s: FakeSource, index: u64) {
+    let _: () = std.sync.Shared.with(s.index, |a: std.sync.Atomic<u64>| -> () {
+        std.sync.Atomic.store(a, index, std.sync.Ordering.Release)
+    })
+}
+
+pub fn FakeSource.still_frame(s: FakeSource) -> u64 needs { Os } {
+    still_frame_for(s.width, s.height, s.stream_width, s.stream_height, s.frame_index())
+}
+
+/// Runs the capture generator in a fork: posts EVENT_FRAME events until `stop` cancels or goes away.
+pub fn run_fake_capture(queue: u64, move source: FakeSource, stop: std.tasks.CancelToken)
+    needs { Os, std.sys.Clock, std.tasks.Tasks } {
+    defer FakeSource.release(move source)
+    let start: u64 = std.sys.Clock.now()
+    let capture: FakeCapture = FakeCapture.new_at(
+        source.width,
+        source.height,
+        source.stream_width,
+        source.stream_height,
+        source.fps,
+        start,
+    )
+    while !stop.is_cancelled() {
+        let now: u64 = std.sys.Clock.now()
+        if now < capture.next_emit_ns {
+            let remaining: u64 = capture.next_emit_ns - now
+            let slice: u64 = if remaining > 10_000_000u64 { 10_000_000u64 } else { remaining }
+            std.sys.Clock.sleep(std.time.nanos(slice))
+            continue
+        }
+        match capture.advance(now) {
+            .None => {
+                source.publish(capture.frame_index)
+            }
+            .Some(step) => {
+                source.publish(capture.frame_index)
+                let rects: Vec<Rect> = Vec.with_capacity<Rect>(step.dirty.len())
+                for item in step.dirty {
+                    rects.push(Rect {
+                        x: item.x.to_f64()
+                        y: item.y.to_f64()
+                        width: item.width.to_f64()
+                        height: item.height.to_f64()
+                    })
+                }
+                let frame: u64 = Os.frame_from_bgra(capture.buffer.view_of(), capture.width, capture.height, rects.view_of())
+                if frame != 0u64 {
+                    let arrival: u64 = Os.now_us()
+                    Os.queue_post(queue, Event {
+                        kind: EVENT_FRAME
+                        source: 0u32
+                        handle: frame
+                        a: 0u64
+                        b: step.pts_us
+                        c: arrival
+                    })
+                }
+            }
+        }
+    }
+}
+
+pub fn static_pixel_bgra(x: u32, y: u32, width: u32, height: u32) -> [u8; 4] {
+    if x >= PROBE_A_X && x < PROBE_A_X + PROBE_SIZE && y >= PROBE_A_Y && y < PROBE_A_Y + PROBE_SIZE {
+        return [PROBE_A_RGB[2], PROBE_A_RGB[1], PROBE_A_RGB[0], 255u8]
+    }
+    if x >= PROBE_B_X && x < PROBE_B_X + PROBE_SIZE && y >= PROBE_B_Y && y < PROBE_B_Y + PROBE_SIZE {
+        return [PROBE_B_RGB[2], PROBE_B_RGB[1], PROBE_B_RGB[0], 255u8]
+    }
+    if x % 64u32 == 0u32 || y % 64u32 == 0u32 {
+        return [0x38u8, 0x38u8, 0x38u8, 255u8]
+    }
+    let half: u32 = width / 2u32
+    if x >= half {
+        let denom: u64 = if half == 0u32 { 1u64 } else { half.to_u64() }
+        let band_raw: u64 = ((x - half).to_u64() * 6u64) / denom
+        let band: u64 = if band_raw > 5u64 { 5u64 } else { band_raw }
+        if band == 0u64 { return [52u8, 64u8, 235u8, 255u8] }
+        if band == 1u64 { return [48u8, 196u8, 245u8, 255u8] }
+        if band == 2u64 { return [89u8, 199u8, 52u8, 255u8] }
+        if band == 3u64 { return [199u8, 176u8, 48u8, 255u8] }
+        if band == 4u64 { return [214u8, 86u8, 88u8, 255u8] }
+        return [245u8, 240u8, 240u8, 255u8]
+    }
+    let wden: u64 = if width == 0u32 { 1u64 } else { width.to_u64() }
+    let hden: u64 = if height == 0u32 { 1u64 } else { height.to_u64() }
+    let r: u8 = ((x.to_u64() * 220u64) / wden).to_u8()
+    let g: u8 = ((y.to_u64() * 220u64) / hden).to_u8()
+    [40u8, g, r, 255u8]
+}
+
+priv fn moving_color(index: u64) -> [u8; 4] {
+    let r: u8 = ((index.wrapping_mul(29u64).wrapping_add(64u64)) % 256u64).to_u8()
+    let g: u8 = ((index.wrapping_mul(53u64).wrapping_add(128u64)) % 256u64).to_u8()
+    let b: u8 = ((index.wrapping_mul(97u64).wrapping_add(32u64)) % 256u64).to_u8()
+    [b, g, r, 255u8]
+}
+
+priv fn current_box(width: u32, height: u32, index: u64) -> DirtyRect {
+    let max_x: u32 = std.num.max(std.num.min(saturating_sub_u32(width, 128u32), 384u32), 16u32)
+    let max_y: u32 = std.num.max(std.num.min(saturating_sub_u32(height, 128u32), 256u32), 16u32)
+    let phase: u64 = index % 40u64
+    let x: u32 = if phase == 28u64 || phase == 29u64 {
+        std.num.min(320u32, max_x)
+    } else {
+        let step: u32 = (phase % 20u64).to_u32()
+        let mod_x: u32 = std.num.max(std.num.min(max_x, 240u32), 1u32)
+        16u32 + ((step * 14u32) % mod_x)
+    }
+    let y: u32 = if phase == 28u64 || phase == 29u64 {
+        std.num.min(64u32, max_y)
+    } else {
+        let step: u32 = (phase % 20u64).to_u32()
+        let mod_y: u32 = std.num.max(std.num.min(max_y, 120u32), 1u32)
+        16u32 + ((step * 5u32) % mod_y)
+    }
+    let box_w: i32 = std.num.min(96u32, width).to_i32()
+    let box_h: i32 = std.num.min(96u32, height).to_i32()
+    DirtyRect.new(x.to_i32(), y.to_i32(), box_w, box_h)
+}
+
+priv fn saturating_sub_u32(value: u32, sub: u32) -> u32 {
+    if value > sub { value - sub } else { 0u32 }
+}
+
+priv fn draw_static_background(mut buf: Vec<u8>, width: u32, height: u32) {
+    let y: u32 = 0u32
+    while y < height {
+        let x: u32 = 0u32
+        while x < width {
+            let px: [u8; 4] = static_pixel_bgra(x, y, width, height)
+            let offset: u64 = (y.to_u64() * width.to_u64() + x.to_u64()) * 4u64
+            for i in 0..4u64 { buf[offset + i] = px[i] }
+            x += 1u32
+        }
+        y += 1u32
+    }
+}
+
+priv fn restore_static_region(mut buf: Vec<u8>, width: u32, height: u32, rect: DirtyRect) {
+    let .Some(clipped) = DirtyRect.clip(rect, width.to_i32(), height.to_i32()) else { return }
+    let y: i32 = clipped.y
+    while y < clipped.y + clipped.height {
+        let x: i32 = clipped.x
+        while x < clipped.x + clipped.width {
+            let px: [u8; 4] = static_pixel_bgra(x.to_u32(), y.to_u32(), width, height)
+            let offset: u64 = (y.to_u64() * width.to_u64() + x.to_u64()) * 4u64
+            for i in 0..4u64 { buf[offset + i] = px[i] }
+            x += 1i32
+        }
+        y += 1i32
+    }
+}
+
+priv fn fill_rect_bgra(mut buf: Vec<u8>, width: u32, height: u32, rect: DirtyRect, bgra: [u8; 4]) {
+    let .Some(clipped) = DirtyRect.clip(rect, width.to_i32(), height.to_i32()) else { return }
+    let y: i32 = clipped.y
+    while y < clipped.y + clipped.height {
+        let x: i32 = clipped.x
+        while x < clipped.x + clipped.width {
+            let offset: u64 = (y.to_u64() * width.to_u64() + x.to_u64()) * 4u64
+            for i in 0..4u64 { buf[offset + i] = bgra[i] }
+            x += 1i32
+        }
+        y += 1i32
+    }
+}
+
+priv fn last_drawn_index(frame_index: u64) -> Option<u64> {
+    if frame_index == 0u64 { return .None }
+    let index: u64 = frame_index - 1u64
+    let phase: u64 = index % 40u64
+    if phase >= 20u64 && phase <= 26u64 {
+        return last_drawn_index(index)
+    }
+    .Some(index)
+}
+
+/// Bilinear BGRA resize, identical to `windows/src/color.rs` `resize_bgra`.
+pub fn resize_bgra(
+    src: [u8],
+    src_stride: u64,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    if src_w == dst_w && src_h == dst_h && src_stride == src_w.to_u64() * 4u64 {
+        return src[0..(src_w.to_u64() * src_h.to_u64() * 4u64)].to_vec()
+    }
+    let dst: Vec<u8> = Vec.filled<u8>(dst_w.to_u64() * dst_h.to_u64() * 4u64, 0u8)
+    if src_w == 0u32 || src_h == 0u32 { return dst }
+    let sw: u64 = src_w.to_u64()
+    let sh: u64 = src_h.to_u64()
+    let dw: u64 = dst_w.to_u64()
+    let dh: u64 = dst_h.to_u64()
+    for y in 0..dh {
+        let sy: f64 = clamp_f64(
+            (y.to_f64() + 0.5) * sh.to_f64() / dh.to_f64() - 0.5,
+            0.0,
+            (sh - 1u64).to_f64(),
+        )
+        let y0: u64 = std.f64.floor(sy).to_u64()
+        let y1: u64 = std.num.min(y0 + 1u64, sh - 1u64)
+        let fy: f64 = sy - y0.to_f64()
+        for x in 0..dw {
+            let sx: f64 = clamp_f64(
+                (x.to_f64() + 0.5) * sw.to_f64() / dw.to_f64() - 0.5,
+                0.0,
+                (sw - 1u64).to_f64(),
+            )
+            let x0: u64 = std.f64.floor(sx).to_u64()
+            let x1: u64 = std.num.min(x0 + 1u64, sw - 1u64)
+            let fx: f64 = sx - x0.to_f64()
+            let i00: u64 = y0 * src_stride + x0 * 4u64
+            let i10: u64 = y0 * src_stride + x1 * 4u64
+            let i01: u64 = y1 * src_stride + x0 * 4u64
+            let i11: u64 = y1 * src_stride + x1 * 4u64
+            let out: u64 = (y * dw + x) * 4u64
+            for c in 0..4u64 {
+                let top: f64 = src[i00 + c].to_f64() * (1.0 - fx) + src[i10 + c].to_f64() * fx
+                let bot: f64 = src[i01 + c].to_f64() * (1.0 - fx) + src[i11 + c].to_f64() * fx
+                let value: f64 = clamp_f64(std.f64.round(top * (1.0 - fy) + bot * fy), 0.0, 255.0)
+                dst[out + c] = value.to_u8()
+            }
+        }
+    }
+    dst
+}
+
+priv fn clamp_f64(value: f64, lo: f64, hi: f64) -> f64 {
+    if value < lo { lo } else if value > hi { hi } else { value }
+}

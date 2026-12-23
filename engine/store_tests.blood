@@ -1,0 +1,147 @@
+namespace engine;
+
+test "trusted.json and host.json round trip through the data directory" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("sidetab-store")?
+        let base: str = std.r#test.TempDir.path(dir)
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let store = sidetab.trust_store.TrustStore.new()
+        let peer_key = "BAIX5hf+/w=="
+        let added = sidetab.trust_store.TrustStore.add_or_update(
+            mut store,
+            "ab12",
+            "TCL TAB A1 Plus",
+            peer_key,
+            "2026-12-05T18:00:00Z",
+        )
+        assert added.id == "ab12"
+        save_trust(base, store)?
+        let loaded = load_trust(base)?
+        assert loaded.clients.len() == 1
+        assert loaded.clients[0].id == "ab12"
+        assert loaded.clients[0].name == "TCL TAB A1 Plus"
+        assert loaded.clients[0].public_key == peer_key
+        assert sidetab.trust_store.TrustStore.is_trusted(loaded, "ab12", peer_key)
+        assert !sidetab.trust_store.TrustStore.is_trusted(loaded, "ab12", "other")
+
+        let trusted_path = std.path.join(base, "trusted.json")
+        if !(std.os.target() is .Windows) {
+            let st: std.sys.Stat = std.sys.Fs.stat(trusted_path)?
+            assert (st.mode & 511u16) == 384u16
+        }
+
+        assert load_host_name(base) is .None
+        save_host_name(base, "Studio Mac")?
+        assert load_host_name(base) == .Some("Studio Mac")
+        assert !std.bytes.eq(std.sys.Fs.read(std.path.join(base, "host.json"))?.view_of(), std.bytes.of_str("{}").view_of())
+    }
+}
+
+test "ensure_directory creates a 0700 directory and rejects a file" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("sidetab-dir")?
+        let base: str = std.r#test.TempDir.path(dir)
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let nested = std.path.join(base, "a/b/c")
+        ensure_directory(nested)?
+        let st: std.sys.Stat = std.sys.Fs.stat(nested)?
+        assert st.kind is std.sys.FileKind.Dir
+        if !(std.os.target() is .Windows) {
+            assert (st.mode & 511u16) == 448u16
+            let mid: std.sys.Stat = std.sys.Fs.stat(std.path.join(base, "a"))?
+            assert (mid.mode & 511u16) == 448u16
+        }
+        ensure_directory(nested)?
+
+        let file = std.path.join(base, "not-a-dir")
+        std.sys.write_text(file, "x")?
+        let rejected: bool = try {
+            ensure_directory(file)?
+            false
+        } catch {
+            StoreError.NotDirectory { .. } => true
+            StoreError.Io { .. } => false,
+            StoreError.InvalidIdentity => false,
+            StoreError.InvalidTrust { .. } => false,
+        }
+        assert rejected
+    }
+}
+
+test "damaged identity.key and trusted.json fail and are never replaced" {
+    provide { std.sys.Host, std.os.Libc, Os } {
+        let dir = std.r#test.TempDir.with_prefix("sidetab-damaged")?
+        let base: str = std.r#test.TempDir.path(dir)
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let key_path = std.path.join(base, "identity.key")
+        std.sys.write_text(key_path, "bad")?
+        let identity_failed: bool = try {
+            let _ = load_or_create_identity(base)?
+            false
+        } catch {
+            StoreError.InvalidIdentity => true
+            StoreError.Io { .. } => false,
+            StoreError.NotDirectory { .. } => false,
+            StoreError.InvalidTrust { .. } => false,
+        }
+        assert identity_failed
+        assert std.sys.Fs.read_text(key_path)? == "bad"
+
+        let trusted_path = std.path.join(base, "trusted.json")
+        std.sys.write_text(trusted_path, "{broken")?
+        let trust_failed: bool = try {
+            let _ = load_trust(base)?
+            false
+        } catch {
+            StoreError.InvalidTrust { .. } => true
+            StoreError.Io { .. } => false,
+            StoreError.NotDirectory { .. } => false,
+            StoreError.InvalidIdentity => false,
+        }
+        assert trust_failed
+        assert std.sys.Fs.read_text(trusted_path)? == "{broken"
+    }
+}
+
+test "default data directory follows the platform environment" {
+    let mac_env: std.sys.EnvMap = std.sys.EnvMap.from_in(.Exact, [("HOME", "/Users/ada")])?
+    provide { std.sys.Env.Fixed(move mac_env) } {
+        if !(std.os.target() is .Windows) {
+            assert default_data_dir() == "/Users/ada/Library/Application Support/Sidetab"
+        }
+    }
+    let win_env: std.sys.EnvMap = std.sys.EnvMap.from([("APPDATA", "C:\\Users\\ada\\AppData\\Roaming")])?
+    provide { std.sys.Env.Fixed(move win_env) } {
+        if std.os.target() is .Windows {
+            assert default_data_dir() == "C:\\Users\\ada\\AppData\\Roaming\\Sidetab"
+        }
+    }
+}
+
+test "identity.key is created 0600 and reloaded unchanged" {
+    provide { std.sys.Host, std.os.Libc, Os } {
+        let dir = std.r#test.TempDir.with_prefix("sidetab-identity")?
+        let base: str = std.r#test.TempDir.path(dir)
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let first = load_or_create_identity(base)?
+        assert first.id.len == 32u64
+        assert first.public_key[0] == 4u8
+        assert first.public_key_b64.len > 0u64
+        let key_path = std.path.join(base, "identity.key")
+        let raw: Vec<u8> = std.sys.Fs.read(key_path)?
+        assert raw.len() == 32u64
+        let st: std.sys.Stat = std.sys.Fs.stat(key_path)?
+        if !(std.os.target() is .Windows) {
+            assert (st.mode & 511u16) == 384u16
+        }
+        let second = load_or_create_identity(base)?
+        assert second.id == first.id
+        assert second.public_key_b64 == first.public_key_b64
+        let raw2: Vec<u8> = std.sys.Fs.read(std.path.join(base, "identity.key"))?
+        assert std.bytes.eq(raw.view_of(), raw2.view_of())
+    }
+}

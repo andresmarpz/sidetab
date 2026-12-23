@@ -829,6 +829,7 @@ bool CaptureComposer::submit_capture_gpu() {
 bool CaptureComposer::wait_capture_gpu_query() {
     if (!event_query_) return true;
     auto start = std::chrono::steady_clock::now();
+    uint32_t spins = 0;
     for (;;) {
         BOOL done = FALSE;
         HRESULT hr = context_->GetData(event_query_.Get(), &done, sizeof(BOOL), 0);
@@ -837,8 +838,12 @@ bool CaptureComposer::wait_capture_gpu_query() {
             break;
         }
         if (done) break;
-        if (std::chrono::steady_clock::now() - start > std::chrono::milliseconds(100)) break;
-        std::this_thread::yield();
+        spins += 1;
+        if ((spins & 255u) == 0 &&
+            std::chrono::steady_clock::now() - start > std::chrono::milliseconds(100)) {
+            break;
+        }
+        YieldProcessor();
     }
     return true;
 }

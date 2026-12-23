@@ -21,11 +21,12 @@ pub enum EngineMail {
     ServerFailed { message: str }
     ClientOpened { link: ClientLink }
     ClientHello { client: u64, payload: Vec<u8> }
-    ClientMessage { client: u64, kind: u8, payload: Vec<u8> }
+    ClientMessage { client: u64, kind: u8, payload: Vec<u8>, received_us: u64 }
     ClientClosed { client: u64, peer: str, reason: str }
     Session { session: u64, note: SessionNote }
     TelemetryCommand { text: str }
     TelemetryActive { active: bool }
+    InputTrace { line: str }
 }
 
 pub enum SessionNote {
@@ -60,11 +61,12 @@ pub fn drop_engine_mail(move mail: EngineMail) {
         .ServerReady { port: _ } => (),
         .ServerFailed { message } => { let _ = message },
         .ClientHello { client: _, payload } => { let _ = payload },
-        .ClientMessage { client: _, kind: _, payload } => { let _ = payload },
+        .ClientMessage { client: _, kind: _, payload, received_us: _ } => { let _ = payload },
         .ClientClosed { client: _, peer, reason } => { let _ = peer; let _ = reason },
         .Session { session: _, note } => { let _ = note },
         .TelemetryCommand { text } => { let _ = text },
         .TelemetryActive { active: _ } => (),
+        .InputTrace { line } => { let _ = line },
     }
 }
 

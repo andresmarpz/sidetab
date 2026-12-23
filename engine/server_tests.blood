@@ -437,7 +437,7 @@ priv fn tv_expect_client_message(mail: Mailbox<EngineMail>, timeout_us: u64) -> 
             .None => return (false, 0u8, Vec.new<u8>()),
         }
         match move msg {
-            .ClientMessage { client: _, kind, payload } => return (true, kind, payload),
+            .ClientMessage { client: _, kind, payload, received_us: _ } => return (true, kind, payload),
             .ClientOpened { link } => ClientLink.release(move link),
             other => drop_engine_mail(move other),
         }

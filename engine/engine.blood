@@ -117,7 +117,10 @@ pub enum Action {
     ClientRejectHandshake { client: u64, host_hello: Vec<u8> }
     ClientSend { client: u64, kind: u8, payload: Vec<u8> }
     ClientClose { client: u64, reason: Option<str> }
-    Input { action: InputAction }
+    ClientInputStart { client: u64, trusted: bool }
+    ClientInputTrust { client: u64, trusted: bool }
+    ClientInputTarget { client: u64, target: InputTarget }
+    ClientInputStop { client: u64 }
     StartSession {
         id: u64
         client: u64
@@ -191,9 +194,6 @@ pub struct Engine {
     pub last_driver_installed: Option<bool>
     pub last_driver_check_us: i64
     last_standby_ping_us: i64
-    pub input: InputState
-    pub touch_log: sidetab.telemetry.ActivityBucket
-    pub scroll_log: sidetab.telemetry.ActivityBucket
     pub actions: Vec<Action>
 }
 
@@ -247,9 +247,6 @@ pub fn Engine.new(
         last_front_app: .None
         last_driver_installed: .None
         last_driver_check_us: now_us
-        input: InputState.new()
-        touch_log: sidetab.telemetry.ActivityBucket.new("touch", 100_000u64)
-        scroll_log: sidetab.telemetry.ActivityBucket.new("touch", 100_000u64)
         actions: Vec.with_capacity<Action>(16u64)
     }
 }
@@ -316,13 +313,14 @@ pub fn Engine.handle_mail(mut e: Engine, move mail: EngineMail, now_us: i64) -> 
             open_client(mut e, client, peer, loopback)
         },
         .ClientHello { client, payload } => e.handle_client_hello(client, payload.view_of(), now_us),
-        .ClientMessage { client, kind, payload } => {
-            handle_client_message(mut e, client, kind, payload.view_of(), now_us)
+        .ClientMessage { client, kind, payload, received_us } => {
+            handle_client_message(mut e, client, kind, payload.view_of(), now_us, received_us)
         },
         .ClientClosed { client, peer, reason } => handle_client_closed(mut e, client, peer, reason),
         .Session { session, note } => handle_session_note(mut e, session, note, now_us),
         .TelemetryCommand { text } => process_telemetry_command(mut e, text, now_us),
         .TelemetryActive { active } => handle_telemetry_active(mut e, active),
+        .InputTrace { line: _ } => {},
     }
 }
 
@@ -684,7 +682,7 @@ priv fn prune_timed(mut items: Vec<TimedKey>, now_us: i64, interval: i64) {
 
 // ---- Client messages -----------------------------------------------------------------------
 
-priv fn handle_client_message(mut e: Engine, client: u64, kind: u8, payload: [u8], now_us: i64) -> () needs { EngineHost } {
+priv fn handle_client_message(mut e: Engine, client: u64, kind: u8, payload: [u8], now_us: i64, received_us: u64) -> () needs { EngineHost } {
     let index = match e.client_index(client) {
         .Some(i) => i,
         .None => return,
@@ -759,9 +757,9 @@ priv fn handle_client_message(mut e: Engine, client: u64, kind: u8, payload: [u8
             } else if kind == sidetab.wire.HELLO {
                 handle_hello(mut e, client, payload, now_us)
             } else if session_client(e) == .Some(client) {
-                if kind == sidetab.wire.POINTER || kind == sidetab.wire.SCROLL || kind == sidetab.wire.RIGHT_CLICK {
-                    e.handle_input(kind, payload, now_us)
-                } else if e.session is .Some(s) {
+                let is_input: bool = kind == sidetab.wire.POINTER || kind == sidetab.wire.SCROLL || kind == sidetab.wire.RIGHT_CLICK
+                if !is_input && e.session is .Some(s) {
+                    let _ = received_us
                     let session_id = s.id
                     e.actions.push(Action.SessionMessage {
                         id: session_id
@@ -774,92 +772,7 @@ priv fn handle_client_message(mut e: Engine, client: u64, kind: u8, payload: [u8
     }
 }
 
-priv fn input_trusted(mut e: Engine) -> bool needs { EngineHost } {
-    match e.last_permissions {
-        .Some(last) if last.ax => true,
-        _ => {
-            let flags: u32 = permissions(e)
-            let ax: bool = (flags & CAN_INPUT) != 0u32
-            if ax {
-                match e.last_permissions {
-                    .Some(last) => {
-                        e.last_permissions = .Some(PermState { screen: last.screen, ax: true })
-                    },
-                    .None => {}
-                }
-            }
-            ax
-        },
-    }
-}
 
-pub fn Engine.handle_input(mut e: Engine, kind: u8, payload: [u8], now_us: i64) -> () needs { EngineHost } {
-    log_input_telemetry(mut e, kind, payload, now_us)
-    let trusted = input_trusted(mut e)
-    let cursor: Option<(f64, f64)> = match EngineHost.cursor_position() {
-        .Some(value) => .Some(value),
-        .None => .None,
-    }
-    let out = Vec.with_capacity<InputAction>(4u64)
-    let _ = e.input.handle(kind, payload, trusted, cursor, mut out)
-    let nudge: bool = e.input.should_nudge(kind, payload)
-    let focus_point: Option<(f64, f64)> = e.input.last_injected
-    let session_id: Option<u64> = match e.session {
-        .Some(s) => .Some(s.id),
-        .None => .None,
-    }
-    for action in out {
-        e.actions.push(Action.Input { action })
-    }
-    if nudge {
-        match session_id {
-            .Some(id) => e.actions.push(Action.SessionNudgeCursor { id, point: focus_point }),
-            .None => {},
-        }
-    }
-}
-
-priv fn log_input_telemetry(mut e: Engine, kind: u8, payload: [u8], now_us: i64) {
-    if kind == sidetab.wire.POINTER {
-        let pointer = match sidetab.wire.parse_pointer(payload) {
-            .Some(value) => value,
-            .None => return,
-        };
-        if !e.telemetry_active { return }
-        if pointer.phase == 1u8 {
-            match e.touch_log.hit(now_us.to_u64(), true, pointer.x, pointer.y, "move") {
-                .Some(line) => e.actions.push(Action.TelemetryLine { line }),
-                .None => {},
-            }
-        } else {
-            let name: str = if pointer.phase == 0u8 { "down" } else if pointer.phase == 2u8 { "up" } else { "p${pointer.phase.to_u64()}" }
-            let line: str = "{\"t\":\"touch\",\"tsUs\":${now_us.to_u64()},\"ph\":\"${name}\",\"n\":1,\"x\":${fmt_f32(pointer.x)},\"y\":${fmt_f32(pointer.y)}}"
-            e.actions.push(Action.TelemetryLine { line })
-        }
-        return
-    }
-    if kind == sidetab.wire.SCROLL {
-        let scroll = match sidetab.wire.parse_scroll(payload) {
-            .Some(value) => value,
-            .None => return,
-        };
-        if !e.telemetry_active { return }
-        match e.scroll_log.hit(now_us.to_u64(), true, scroll.dx, scroll.dy, "scroll") {
-            .Some(line) => e.actions.push(Action.TelemetryLine { line }),
-            .None => {},
-        }
-        return
-    }
-    if kind == sidetab.wire.RIGHT_CLICK {
-        let click = match sidetab.wire.parse_right_click(payload) {
-            .Some(value) => value,
-            .None => return,
-        };
-        if !e.telemetry_active { return }
-        let line: str = "{\"t\":\"touch\",\"tsUs\":${now_us.to_u64()},\"ph\":\"right\",\"n\":1,\"x\":${fmt_f32(click.x)},\"y\":${fmt_f32(click.y)}}"
-        e.actions.push(Action.TelemetryLine { line })
-    }
-}
 
 // ---- Pairing -------------------------------------------------------------------------------
 
@@ -1359,7 +1272,9 @@ priv fn activate_client(mut e: Engine, client: u64, now_us: i64) -> () needs { E
     let name = e.clients[index].name.clone()
     let id_text: str = match e.clients[index].id.clone() { .Some(v) => v, .None => "?" }
     let _ = id_text
-    if (permissions(e) & CAN_CAPTURE) == 0u32 {
+    let flags: u32 = permissions(e)
+    let input_ok: bool = (flags & CAN_INPUT) != 0u32
+    if (flags & CAN_CAPTURE) == 0u32 {
         record_log(mut e, "not activating ${name}: screen recording permission missing")
         if session_client(e) == .Some(client) {
             deactivate_active_client(mut e, .None, now_us)
@@ -1405,6 +1320,7 @@ priv fn activate_client(mut e: Engine, client: u64, now_us: i64) -> () needs { E
         software_encoder: e.options.software_encoder
         fake_source: e.options.fake_source
     })
+    e.actions.push(Action.ClientInputStart { client, trusted: input_ok })
 }
 
 priv fn deactivate_active_client(mut e: Engine, reason: Option<str>, _now_us: i64) {
@@ -1413,7 +1329,7 @@ priv fn deactivate_active_client(mut e: Engine, reason: Option<str>, _now_us: i6
         .None => return,
     }
     e.session = .None
-    stop_input(mut e)
+    stop_input(mut e, current.client)
     if e.client_index(current.client) is .Some(i) {
         e.clients[i].state = .Standby
     }
@@ -1439,7 +1355,7 @@ priv fn stop_active_session(
         .None => return,
     }
     e.session = .None
-    stop_input(mut e)
+    stop_input(mut e, current.client)
     e.actions.push(Action.StopSession {
         id: current.id
         reason: reason.clone()
@@ -1449,12 +1365,8 @@ priv fn stop_active_session(
     })
 }
 
-priv fn stop_input(mut e: Engine) {
-    let out = Vec.with_capacity<InputAction>(2u64)
-    e.input.stop(mut out)
-    for action in out {
-        e.actions.push(Action.Input { action })
-    }
+priv fn stop_input(mut e: Engine, client: u64) {
+    e.actions.push(Action.ClientInputStop { client })
 }
 
 priv fn replace_duplicate_connections(mut e: Engine, keeping: u64) {
@@ -1518,11 +1430,7 @@ priv fn handle_session_note(
         },
         .InputTarget { display } => {
             if e.session is .Some(s) && s.id == session_id {
-                let out = Vec.with_capacity<InputAction>(2u64)
-                e.input.set_target(display, mut out)
-                for action in out {
-                    e.actions.push(Action.Input { action })
-                }
+                e.actions.push(Action.ClientInputTarget { client: s.client, target: display })
             }
         },
         .Ended { reason } => {
@@ -1545,7 +1453,7 @@ priv fn session_ended(mut e: Engine, session_id: u64, reason: str) {
         _ => return,
     }
     e.session = .None
-    stop_input(mut e)
+    stop_input(mut e, current.client)
     if drop_client(mut e, current.client) is .Some(record) {
         emit_client_disconnected_if_needed(mut e, record, reason)
     }
@@ -1821,6 +1729,9 @@ priv fn emit_permissions(mut e: Engine, force: bool) -> () needs { EngineHost } 
         emit(mut e, sidetab.control.Event.permissions(screen, ax))
     }
     e.last_permissions = .Some(PermState { screen, ax })
+    if e.session is .Some(s) {
+        e.actions.push(Action.ClientInputTrust { client: s.client, trusted: ax })
+    }
 }
 
 priv fn emit_airdrop(mut e: Engine) -> () needs { EngineHost } {
@@ -1963,7 +1874,7 @@ priv fn finish_shutdown(mut e: Engine, code: u8, now_us: i64) {
     e.actions.push(Action.StopServer)
     if e.session is .Some(session) {
         e.session = .None
-        stop_input(mut e)
+        stop_input(mut e, session.client)
         e.actions.push(Action.StopSession {
             id: session.id
             reason: .None

@@ -86,6 +86,8 @@ int32_t st_input_scroll(int32_t dx, int32_t dy, uint32_t at_point, double x, dou
         input_role_leave(previous_role);
         return 0;
     }
+    // Trackpad-style pixel scrolling: apps apply smooth scrolling and their own momentum rules.
+    CGEventSetIntegerValueField(event, kCGScrollWheelEventIsContinuous, 1);
     if (at_point) CGEventSetLocation(event, CGPointMake(x, y));
     CGEventPost(kCGHIDEventTap, event);
     CFRelease(event);

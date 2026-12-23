@@ -1,0 +1,27 @@
+/// OS injection for one tablet input action; called on the connection reader thread.
+namespace engine;
+
+pub fn apply_input_action(action: InputAction) needs { Os } {
+    match action {
+        .Mouse { action: mouse_action, x, y } => {
+            let _ = Os.input_mouse(mouse_action, x, y)
+        },
+        .ReleasePointer { at } => {
+            let x: f64 = 0.0f64
+            let y: f64 = 0.0f64
+            match at {
+                .Some(point) => {
+                    x = point.0
+                    y = point.1
+                },
+                .None => {
+                    let _ = Os.cursor_position(mut x, mut y)
+                },
+            }
+            let _ = Os.input_mouse(MOUSE_LEFT_UP, x, y)
+        },
+        .Scroll { dx, dy, at_point, x, y } => {
+            let _ = Os.input_scroll(dx, dy, if at_point { 1u32 } else { 0u32 }, x, y)
+        },
+    }
+}

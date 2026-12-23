@@ -727,7 +727,6 @@ pub fn start_capture(mut s: Session, display: u64) needs { Os, std.sys.Env } {
     s.capture.capture_rate_frames = 0i64
     if s.regions.active {
         s.regions.early_video = false
-        s.regions.early_saved = .None
         let gpu_opt = std.mem.take<Option<RegionGpu>>(mut s.regions.gpu)
         match move gpu_opt {
             .Some(gpu) => {
@@ -1224,7 +1223,6 @@ pub fn restart_capture(mut s: Session) needs { Os, std.sys.Env } {
     s.video.needs_prime = s.video.has_native || s.regions.active
     if s.regions.active {
         s.regions.early_video = false
-        s.regions.early_saved = .None
         let gpu_opt = std.mem.take<Option<RegionGpu>>(mut s.regions.gpu)
         match move gpu_opt {
             .Some(gpu) => {

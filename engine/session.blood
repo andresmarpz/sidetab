@@ -326,20 +326,6 @@ pub struct TilesState {
     pub last_tile_refresh_at: f64,
 }
 
-pub struct EarlyVideoSaved {
-    pub needs_key: bool,
-    pub key_reason: str,
-    pub key_at: f64,
-    pub submit_us: i64,
-    pub submit_rung: i64,
-    pub deferred_pending: bool,
-    pub deferred_rep: PendingKind,
-    pub last_frame_rep: PendingKind,
-    pub frame_sequence: u64,
-    pub still_sent: bool,
-    pub idle_retries: i64,
-}
-
 pub struct RegionsState {
     pub gpu: Option<RegionGpu>,
     pub planner: Option<sidetab.region_planner.Planner>,
@@ -365,7 +351,6 @@ pub struct RegionsState {
     pub scratch: RegionScratch,
     pub fail_streak: i64,
     pub early_video: bool,
-    pub early_saved: Option<EarlyVideoSaved>,
 }
 
 pub struct StillsState {
@@ -624,7 +609,6 @@ pub fn Session.new(
             scratch: RegionScratch.new()
             fail_streak: 0i64
             early_video: false
-            early_saved: .None
         }
         stills: StillsState {
             tracker: .None

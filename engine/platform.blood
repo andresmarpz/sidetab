@@ -187,6 +187,7 @@ pub shareable extern service Os {
     fn frame_read(frame: u64, plane: u32, rect: PixelRect, mut out: [u8]) -> i32 = "st_frame_read";
     fn frame_sample(frame: u64, xs: [u32], ys: [u32], mut out: [u8]) -> i32 = "st_frame_sample";
     fn frame_rect_equal(a: u64, b: u64, rect: PixelRect) -> i32 = "st_frame_rect_equal";
+    fn frame_rects_differ(a: u64, b: u64, rects: [PixelRect]) -> i64 = "st_frame_rects_differ";
     fn display_create(queue: u64, request: DisplayRequest, modes: [PointSize]) -> u64 = "st_display_create";
     fn display_destroy(display: u64) = "st_display_destroy";
     fn display_reapply(display: u64) -> i32 = "st_display_reapply";

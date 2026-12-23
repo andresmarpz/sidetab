@@ -10,13 +10,40 @@ pub struct ContentProbe {
     pub height: u32
     cols: u64
     rows: u64
-    reference: Option<Vec<u8>>,
+    xs: Vec<u32>
+    ys: Vec<u32>
+    reference: Option<Vec<u8>>
 }
 
 pub fn ContentProbe.new(width: u32, height: u32) -> ContentProbe {
     let cols = (width.to_u64() + BLOCK_SIZE - 1) / BLOCK_SIZE
     let rows = (height.to_u64() + BLOCK_SIZE - 1) / BLOCK_SIZE
-    ContentProbe { width, height, cols, rows, reference: .None }
+    let step = BLOCK_SIZE / GRID
+    let xs: Vec<u32> = Vec.with_capacity<u32>(cols * GRID)
+    let ys: Vec<u32> = Vec.with_capacity<u32>(rows * GRID)
+    let max_x = width.to_u64().saturating_sub(1u64)
+    let max_y = height.to_u64().saturating_sub(1u64)
+    for bx in 0..cols {
+        for sx in 0..GRID {
+            let x = std.num.min(bx * BLOCK_SIZE + sx * step + step / 2u64, max_x)
+            xs.push(x.to_u32())
+        }
+    }
+    for by in 0..rows {
+        for sy in 0..GRID {
+            let y = std.num.min(by * BLOCK_SIZE + sy * step + step / 2u64, max_y)
+            ys.push(y.to_u32())
+        }
+    }
+    ContentProbe { width, height, cols, rows, xs, ys, reference: .None }
+}
+
+pub fn ContentProbe.xs_view(p: ContentProbe) -> [u32] from { p } {
+    p.xs.view_of()
+}
+
+pub fn ContentProbe.ys_view(p: ContentProbe) -> [u32] from { p } {
+    p.ys.view_of()
 }
 
 pub fn ContentProbe.reset(mut p: ContentProbe) {
@@ -124,6 +151,71 @@ pub fn ContentProbe.changed_samples(mut p: ContentProbe, move current: Vec<u8>) 
 
 /// Records samples already taken in block, y, x order as the new reference.
 pub fn ContentProbe.refresh_samples(mut p: ContentProbe, move current: Vec<u8>) -> bool {
+    if current.len() != p.sample_count() {
+        return false
+    }
+    p.reference = .Some(current)
+    true
+}
+
+/// Compares samples in the grid order `frame_sample` returns (rows of grid y, then grid x).
+/// A block is the 4x4 grid window at (bx, by); its samples live at
+/// `(by * GRID + sy) * (cols * GRID) + (bx * GRID + sx)`.
+pub fn ContentProbe.changed_grid_samples(mut p: ContentProbe, move current: Vec<u8>) -> Option<Vec<sidetab.block_mask.DirtyRect>> {
+    if current.len() != p.sample_count() {
+        return .None
+    }
+    let previous = std.mem.take<Option<Vec<u8>>>(mut p.reference)
+    match previous {
+        .None => {
+            p.reference = .Some(current)
+            .None
+        },
+        .Some(prev) => {
+            if prev.len() != current.len() {
+                p.reference = .Some(current)
+                return .None
+            }
+            let grid_x = p.cols * GRID
+            let rects: Vec<sidetab.block_mask.DirtyRect> = []
+            for block in 0..(p.cols * p.rows) {
+                let bx = block % p.cols
+                let by = block / p.cols
+                let base_row = by * GRID
+                let base_col = bx * GRID
+                let changed: bool = false
+                let sy: u64 = 0u64
+                while sy < GRID && !changed {
+                    let sx: u64 = 0u64
+                    while sx < GRID {
+                        let at = (base_row + sy) * grid_x + base_col + sx
+                        let now = current[at].to_i32()
+                        let before = prev[at].to_i32()
+                        let diff = if now >= before { now - before } else { before - now }
+                        if diff > TOLERANCE {
+                            changed = true
+                            break
+                        }
+                        sx += 1u64
+                    }
+                    sy += 1u64
+                }
+                if changed {
+                    let x = bx * BLOCK_SIZE
+                    let y = by * BLOCK_SIZE
+                    let w = std.num.min(BLOCK_SIZE, p.width.to_u64() - x)
+                    let h = std.num.min(BLOCK_SIZE, p.height.to_u64() - y)
+                    rects.push(sidetab.block_mask.DirtyRect { x: x.to_i32(), y: y.to_i32(), width: w.to_i32(), height: h.to_i32() })
+                }
+            }
+            p.reference = .Some(current)
+            .Some(rects)
+        },
+    }
+}
+
+/// Records grid-order samples as the new reference.
+pub fn ContentProbe.refresh_grid_samples(mut p: ContentProbe, move current: Vec<u8>) -> bool {
     if current.len() != p.sample_count() {
         return false
     }

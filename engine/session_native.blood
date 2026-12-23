@@ -589,22 +589,35 @@ pub fn handle_tiled_frame(
     let previous = s.video.last_native_buffer
     if previous != 0u64 && previous != buffer {
         let tile_count = grid.tile_count()
+        let candidate_rects: Vec<PixelRect> = Vec.with_capacity<PixelRect>(tile_count)
+        let candidate_tiles: Vec<u64> = Vec.with_capacity<u64>(tile_count)
         let ti: u64 = 0u64
         while ti < tile_count {
             let bit = 1u8 << ti.to_u8()
             if (mask & bit) != 0u8 && (required_mask & bit) == 0u8 {
                 let tile_rect = sidetab.tiles.TileGrid.tile_rect(grid, ti)
-                let rect = PixelRect {
+                candidate_rects.push(PixelRect {
                     x: tile_rect.x.to_u32()
                     y: tile_rect.y.to_u32()
                     width: tile_rect.width.to_u32()
                     height: tile_rect.height.to_u32()
-                }
-                if Os.frame_rect_equal(previous, buffer, rect) != 0i32 {
-                    mask = mask ^ bit
-                }
+                })
+                candidate_tiles.push(ti)
             }
             ti += 1u64
+        }
+        if candidate_rects.len() > 0u64 {
+            let differ = Os.frame_rects_differ(previous, buffer, candidate_rects.view_of())
+            if differ >= 0i64 {
+                let ci: u64 = 0u64
+                while ci < candidate_tiles.len() {
+                    let bit = 1u8 << candidate_tiles[ci].to_u8()
+                    if (differ & (1i64 << ci.to_i64())) == 0i64 {
+                        mask = mask ^ bit
+                    }
+                    ci += 1u64
+                }
+            }
         }
     }
     if !tiles_encodable(s, grid, candidate_mask) {
@@ -1637,37 +1650,16 @@ pub fn schedule_settle(mut s: Session) needs { Os } {
 }
 
 priv fn refresh_content_probe(mut s: Session, buffer: u64) needs { Os } {
-    let dims = match s.video.content_probe {
-        .Some(probe) => (probe.width, probe.height),
-        .None => return,
-    }
-    let info = FrameInfo { width: 0u32, height: 0u32, format: 0u32, dirty_count: 0u32 }
-    if Os.frame_info(buffer, mut info) == 0i32 {
-        return
-    }
-    if info.format != FORMAT_NV12 || info.width != dims.0 || info.height != dims.1 {
-        return
-    }
-    let width = info.width.to_u64()
-    let height = info.height.to_u64()
-    if width == 0u64 || height == 0u64 || width > 65536u64 || height > 65536u64 {
-        return
-    }
-    let len = width * height
-    if len > 268_435_456u64 {
-        return
-    }
-    let luma: Vec<u8> = Vec.zeroed_u8(len)
-    let rect = PixelRect { x: 0u32, y: 0u32, width: info.width, height: info.height }
-    let view: [u8] = luma.slice_mut(0u64, len)
-    if Os.frame_read(buffer, 0u32, rect, mut view) == 0i32 {
-        return
-    }
     let probe_opt = std.mem.take<Option<sidetab.content_probe.ContentProbe>>(mut s.video.content_probe)
     match move probe_opt {
         .Some(probe) => {
-            let _ = sidetab.content_probe.ContentProbe.refresh(mut probe, luma.view_of(), width)
-            s.video.content_probe = .Some(move probe)
+            match probe_frame_samples(probe, buffer) {
+                .Some(raw) => {
+                    let _ = probe.refresh_grid_samples(raw)
+                }
+                .None => {}
+            }
+            s.video.content_probe = .Some(probe)
         }
         .None => {}
     }

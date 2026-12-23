@@ -21,10 +21,23 @@ pub fn Mailbox.sender<T: ?Discard + std.Portable>(m: Mailbox<T>) -> Sender<T> {
     Sender { queue: m.queue, items: m.items.sink() }
 }
 
+/// Time to pass to a blocking wait for a deadline `timeout_us` away. macOS wakes relative
+/// condition waits a few milliseconds after the requested time; waking early and re-waiting
+/// lands the loop closer to the deadline without firing it early.
+pub fn wake_wait_us(timeout_us: i64) -> i64 {
+    if timeout_us > 20_000i64 {
+        timeout_us - 10_000i64
+    } else if timeout_us > 4_000i64 {
+        timeout_us - timeout_us / 4i64
+    } else {
+        timeout_us
+    }
+}
+
 /// The next OS event, or none after `timeout_us`. On [[EVENT_WAKE]], call [[Mailbox.take]] until it is empty.
 pub fn Mailbox.wait<T: ?Discard + std.Portable>(m: Mailbox<T>, timeout_us: i64) -> Option<Event> needs { Os } {
     let event = Event { kind: 0, source: 0, handle: 0, a: 0, b: 0, c: 0 }
-    if Os.queue_wait(m.queue, mut event, timeout_us) == 0 { return .None }
+    if Os.queue_wait(m.queue, mut event, wake_wait_us(timeout_us)) == 0 { return .None }
     .Some(event)
 }
 

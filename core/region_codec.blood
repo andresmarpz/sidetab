@@ -91,7 +91,7 @@ pub fn EncodeScratch.new() -> EncodeScratch {
     EncodeScratch {
         comp: Vec.with_capacity<u8>(HOST_CHUNK_RAW)
         chunks: Vec.with_capacity<Chunk>(MAX_CHUNKS)
-        lz4_table: Vec.with_capacity<u32>(4096)
+        lz4_table: Vec.filled<u32>(4096u64, 0u32)
         lz4_out: Vec.with_capacity<u8>(HOST_CHUNK_RAW)
         zstd: std.compress.zstd.CompressScratch.new()
     }
@@ -223,27 +223,35 @@ priv fn lz4_compress_block(src: [u8], mut table: Vec<u32>, mut out: Vec<u8>) {
         out.push_byte(0)
         return
     }
-    table.clear()
-    let i: u64 = 0
-    while i < 4096 {
-        table.push(0u32)
-        i += 1
-    }
+    let table_slice: [u32] = table.slice_mut(0u64, 4096u64)
+    std.slice.fill(mut table_slice, 0u32)
     let anchor: u64 = 0
     if n >= 13 {
         let mflimit: u64 = n - 12
         let match_limit: u64 = n - 5
         let at: u64 = 0
-        while at <= mflimit {
+        while at + 12u64 <= n {
             let seq: u32 = std.bytes.load_u32_le(src, at)
-            let h: u64 = lz4_hash(seq)
-            let slot: u32 = table[h]
-            table[h] = (at + 1).to_u32()
+            let h: u64 = lz4_hash(seq) & 4095u64
+            let slot: u32 = table_slice[h]
+            table_slice[h] = (at + 1).to_u32()
             if slot != 0 {
                 let cand: u64 = slot.to_u64() - 1
-                if at - cand <= 65535 && std.bytes.load_u32_le(src, cand) == seq {
+                if at - cand <= 65535 && cand + 4u64 <= n && std.bytes.load_u32_le(src, cand) == seq {
+                    let max_mlen: u64 = match_limit - at
+                    let at_slice: [u8] = src[at..match_limit]
+                    let cand_slice: [u8] = src[cand..cand + max_mlen]
                     let mlen: u64 = 4
-                    while at + mlen < match_limit && src[cand + mlen] == src[at + mlen] {
+                    while mlen + 8u64 <= max_mlen {
+                        let diff: u64 = std.bytes.load_u64_le(cand_slice, mlen)
+                            ^ std.bytes.load_u64_le(at_slice, mlen)
+                        if diff != 0u64 {
+                            mlen += std.u64.trailing_zeros(diff) / 8u64
+                            break
+                        }
+                        mlen += 8u64
+                    }
+                    while mlen < max_mlen && cand_slice[mlen] == at_slice[mlen] {
                         mlen += 1
                     }
                     let lit_len: u64 = at - anchor
@@ -269,4 +277,13 @@ priv fn lz4_compress_block(src: [u8], mut table: Vec<u32>, mut out: Vec<u8>) {
     out.push_byte(token_lit)
     if lit_len >= 15 { lz4_push_len(mut out, lit_len - 15) }
     if lit_len > 0 { out.push_bytes(src[anchor..n]) }
+}
+
+
+/// Compresses one LZ4 block into `out` using the caller's reusable table and temporary buffer.
+pub fn compress_lz4_append(src: [u8], mut table: Vec<u32>, mut tmp: Vec<u8>, mut out: Vec<u8>) -> u64 {
+    lz4_compress_block(src, mut table, mut tmp)
+    let before = out.len()
+    out.push_bytes(tmp.view_of())
+    out.len() - before
 }

@@ -870,16 +870,9 @@ fn policy_starts_native(s: Session, now_us: i64) -> bool {
     }
 }
 
-priv fn content_probe_changed(mut s: Session, buffer: u64) -> Option<Vec<sidetab.block_mask.DirtyRect>> needs { Os } {
-    let width: u32 = 0u32
-    let height: u32 = 0u32
-    match s.video.content_probe {
-        .Some(probe) => {
-            width = probe.width
-            height = probe.height
-        }
-        .None => return .None,
-    }
+pub fn probe_frame_samples(probe: sidetab.content_probe.ContentProbe, buffer: u64) -> Option<Vec<u8>> needs { Os } {
+    let width = probe.width
+    let height = probe.height
     if buffer == 0u64 {
         return .None
     }
@@ -890,52 +883,26 @@ priv fn content_probe_changed(mut s: Session, buffer: u64) -> Option<Vec<sidetab
     if info.width != width || info.height != height || info.format != FORMAT_NV12 {
         return .None
     }
-    let block = sidetab.content_probe.BLOCK_SIZE
-    let grid = sidetab.content_probe.GRID
-    let step = block / grid
-    let cols = (width.to_u64() + block - 1u64) / block
-    let rows = (height.to_u64() + block - 1u64) / block
-    let xs: Vec<u32> = Vec.with_capacity<u32>(cols * grid)
-    let ys: Vec<u32> = Vec.with_capacity<u32>(rows * grid)
-    let max_x = width - 1u32
-    let max_y = height - 1u32
-    for bx in 0..cols {
-        for sx in 0..grid {
-            let x = std.num.min(bx * block + sx * step + step / 2u64, max_x.to_u64())
-            xs.push(x.to_u32())
-        }
-    }
-    for by in 0..rows {
-        for sy in 0..grid {
-            let y = std.num.min(by * block + sy * step + step / 2u64, max_y.to_u64())
-            ys.push(y.to_u32())
-        }
-    }
-    let grid_x = cols * grid
+    let xs = probe.xs_view()
+    let ys = probe.ys_view()
     let count = xs.len() * ys.len()
     let raw: Vec<u8> = Vec.zeroed_u8(count)
-    if Os.frame_sample(buffer, xs.view_of(), ys.view_of(), mut raw.slice_mut(0u64, count)) != 1i32 {
+    let view: [u8] = raw.slice_mut(0u64, count)
+    if Os.frame_sample(buffer, xs, ys, mut view) != 1i32 {
         return .None
     }
-    let ordered: Vec<u8> = Vec.zeroed_u8(count)
-    let dst: u64 = 0u64
-    for by in 0..rows {
-        for bx in 0..cols {
-            for sy in 0..grid {
-                let gy = by * grid + sy
-                for sx in 0..grid {
-                    let gx = bx * grid + sx
-                    ordered[dst] = raw[gy * grid_x + gx]
-                    dst += 1u64
-                }
-            }
-        }
-    }
+    .Some(raw)
+}
+
+priv fn content_probe_changed(mut s: Session, buffer: u64) -> Option<Vec<sidetab.block_mask.DirtyRect>> needs { Os } {
     match move s.video.content_probe {
         .Some(probe) => {
-            let value = probe
-            let changed = value.changed_samples(ordered)
-            s.video.content_probe = .Some(value)
+            let samples = probe_frame_samples(probe, buffer)
+            let changed = match samples {
+                .Some(raw) => probe.changed_grid_samples(raw),
+                .None => .None,
+            }
+            s.video.content_probe = .Some(probe)
             changed
         }
         .None => { s.video.content_probe = .None; .None }

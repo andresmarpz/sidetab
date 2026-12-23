@@ -189,11 +189,10 @@ pub fn TileGrid.cut_bgra_tile(g: TileGrid, src: [u8], src_stride: u64, index: u6
         return false
     }
     dst.clear()
-    dst.resize_u8(row_bytes * th, 0u8)
+    dst.reserve(row_bytes * th)
     for row in 0..th {
         let src_start = (y + row) * src_stride + x_off
-        let dst_start = row * row_bytes
-        let _ = std.slice.copy_bytes(mut dst.slice_mut(dst_start, dst_start + row_bytes), src[src_start..src_start + row_bytes])
+        dst.push_bytes(src[src_start..src_start + row_bytes])
     }
     true
 }
@@ -221,18 +220,15 @@ pub fn TileGrid.cut_nv12_tile(g: TileGrid, src: [u8], index: u64, mut dst: Vec<u
     let y_size = tw * th
     let uv_size = tw * (th / 2u64)
     dst.clear()
-    dst.resize_u8(y_size + uv_size, 0u8)
+    dst.reserve(y_size + uv_size)
     for row in 0..th {
         let s = (y + row) * fw + x
-        let d = row * tw
-        let _ = std.slice.copy_bytes(mut dst.slice_mut(d, d + tw), src[s..s + tw])
+        dst.push_bytes(src[s..s + tw])
     }
     let src_uv_base = frame_y
-    let dst_uv_base = y_size
     for row in 0..(th / 2u64) {
         let s = src_uv_base + (y / 2u64 + row) * fw + x
-        let d = dst_uv_base + row * tw
-        let _ = std.slice.copy_bytes(mut dst.slice_mut(d, d + tw), src[s..s + tw])
+        dst.push_bytes(src[s..s + tw])
     }
     true
 }

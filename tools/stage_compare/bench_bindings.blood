@@ -1,0 +1,18 @@
+namespace stage_compare;
+
+/// Benchmark-only helpers in native/bench.m and native/pattern.c.
+pub shareable extern service Bench {
+    fn fill_bgra(mut out: [u8], stride: u64, width: u32, height: u32, variant: u32, shift: u32, seed: u32) = "sc_fill_bgra";
+    fn fill_rgb24(mut out: [u8], stride: u64, width: u32, height: u32, variant: u32, seed: u32) = "sc_fill_rgb24";
+    fn fill_nv12(mut y: [u8], y_stride: u64, mut uv: [u8], uv_stride: u64, width: u32, height: u32, variant: u32, shift: u32, seed: u32) = "sc_fill_nv12";
+    fn fill_bytes(mut out: [u8], seed: u32) = "sc_fill_bytes";
+    fn main_display_bounds(mut x: f64, mut y: f64, mut w: f64, mut h: f64) -> i32 = "sc_main_display_bounds";
+    fn thread_qos() -> u32 = "sc_thread_qos";
+    fn frame_nv12(y: [u8], uv: [u8], width: u32, height: u32) -> u64 = "sc_frame_nv12";
+    fn tcp_connect(port: u16) -> u64 = "sc_tcp_connect";
+    fn tcp_drain_start(sock: u64) = "sc_tcp_drain_start";
+    fn tcp_drain_stop() = "sc_tcp_drain_stop";
+    fn vt_encoder_properties(encoder: u64, mut out: [u8]) -> u64 = "sc_vt_encoder_properties";
+    fn queue_wake_bench(count: u32, mut out: [u64]) -> u64 = "sc_queue_wake_bench";
+    fn queue_timer_bench(count: u32, interval_ms: u32, mut out: [u64]) -> u64 = "sc_queue_timer_bench";
+}

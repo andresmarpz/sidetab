@@ -746,21 +746,32 @@ bool test_canvas(uint32_t width, uint32_t height, const char *label) {
         add_timing(timing.matches_us, timing.matches_calls, st_now_us() - t0);
         expect_i64("reference_matches many total", many_expected.total, many_total);
         if (many_total > 5) {
-            std::vector<StMatch> expected_set = many_expected.stored;
-            sort_matches(expected_set);
+            MatchList all_expected =
+                cpu_reference_matches(uniform_ref, one, small_area, static_cast<size_t>(many_expected.total));
             for (size_t i = 0; i < many_out.size(); ++i) {
                 bool found = false;
-                for (size_t j = 0; j < expected_set.size(); ++j) {
-                    if (many_out[i].x == expected_set[j].x && many_out[i].y == expected_set[j].y &&
-                        many_out[i].probe == expected_set[j].probe) {
+                for (size_t j = 0; j < all_expected.stored.size(); ++j) {
+                    if (many_out[i].x == all_expected.stored[j].x &&
+                        many_out[i].y == all_expected.stored[j].y &&
+                        many_out[i].probe == all_expected.stored[j].probe) {
                         found = true;
                         break;
                     }
                 }
                 if (!found) {
-                    failf("reference_matches truncated entry %zu (%d,%d,%d) is not in the expected first %zu set",
-                          i, many_out[i].x, many_out[i].y, many_out[i].probe, expected_set.size());
+                    failf("reference_matches truncated entry %zu (%d,%d,%d) is not in the full expected match set (%lld entries)",
+                          i, many_out[i].x, many_out[i].y, many_out[i].probe,
+                          static_cast<long long>(all_expected.total));
                     break;
+                }
+            }
+            for (size_t i = 0; i < many_out.size(); ++i) {
+                for (size_t j = i + 1; j < many_out.size(); ++j) {
+                    if (many_out[i].x == many_out[j].x && many_out[i].y == many_out[j].y &&
+                        many_out[i].probe == many_out[j].probe) {
+                        failf("reference_matches truncated entries %zu and %zu duplicate (%d,%d,%d)", i, j,
+                              many_out[i].x, many_out[i].y, many_out[i].probe);
+                    }
                 }
             }
         } else {

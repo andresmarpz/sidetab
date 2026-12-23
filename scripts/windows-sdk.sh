@@ -17,14 +17,12 @@ for tool in lld llvm; do
     export PATH="/opt/homebrew/opt/$tool/bin:$PATH"
   fi
 done
-if ! command -v llvm-rc >/dev/null 2>&1; then
-  for dir in $(printf '%s\n' /usr/lib/llvm-*/bin | sort -V -r); do
-    if [ -x "$dir/llvm-rc" ]; then
-      export PATH="$dir:$PATH"
-      break
-    fi
-  done
-fi
+for dir in $(printf '%s\n' /usr/lib/llvm-*/bin | sort -V -r); do
+  if [ -x "$dir/clang" ] && [ -x "$dir/llvm-rc" ]; then
+    export PATH="$dir:$PATH"
+    break
+  fi
+done
 if ! command -v lld-link >/dev/null 2>&1; then
   for dir in $(printf '%s\n' /usr/lib/llvm-*/bin | sort -V -r); do
     if [ -x "$dir/lld-link" ]; then

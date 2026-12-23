@@ -30,6 +30,7 @@ jobs:
       - name: Check and test Blood
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
+          blood pkg fetch
           blood check
           BLOOD_NATIVE_TARGET=x86_64-pc-windows-msvc blood check
           blood test --release
@@ -64,7 +65,7 @@ jobs:
       - name: Install LLVM and lld
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld llvm
+          sudo apt-get install -y clang-19 lld-19 llvm-19
 
       - name: Cache the Windows SDK and VC runtime
         uses: actions/cache@v4
@@ -77,6 +78,7 @@ jobs:
       - name: Check the Windows target
         run: |
           export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
+          blood pkg fetch
           blood check
           BLOOD_NATIVE_TARGET=x86_64-pc-windows-msvc blood check
 

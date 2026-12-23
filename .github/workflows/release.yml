@@ -47,6 +47,9 @@ jobs:
       - name: Install Blood
         run: ./scripts/install-blood.sh
 
+      - name: Fetch Blood packages
+        run: ~/.blood/bin/blood pkg fetch
+
       # Release signing secrets: SIDETAB_KEYSTORE_BASE64 (the release.keystore file),
       # SIDETAB_KEYSTORE_PASSWORD, SIDETAB_KEY_ALIAS (defaults to sidetab) and
       # SIDETAB_KEY_PASSWORD (defaults to the store password). Make the base64 with:

@@ -1,0 +1,158 @@
+name: Gate proof startup
+# resolution limit proof
+
+on:
+  push:
+    paths: [.github/workflows/proof_start.yml]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build current and slowed engines
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          ./scripts/install-blood.sh
+          ~/.blood/bin/blood pkg fetch
+          ./scripts/install-xwin.sh
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19 llvm-19
+      - name: Build all engines from one worktree
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
+          source scripts/windows-sdk.sh
+          mkdir -p dist
+          build() {
+            (cd engine && blood build engine.main --release --opt s --lto full --symbols --target x86_64-pc-windows-msvc -o "../dist/$1.exe")
+            git checkout -- engine/fake_source.blood engine/server.blood
+          }
+          build current
+          for v in connect:26; do
+            python3 .github/workflows/proof_patch.py . "${v%:*}" "${v#*:}"
+            build "${v%:*}-${v#*:}"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proof-engines
+          path: dist/*.exe
+          if-no-files-found: error
+
+  build-legacy:
+    name: Build legacy engine
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git worktree add --detach legacy "$(python -c 'import json; print(json.load(open("tools/perf-baseline.json"))["legacy"])')"
+      - uses: dtolnay/rust-toolchain@stable
+      - run: CARGO_TARGET_DIR=legacy-target cargo build --release --manifest-path legacy/windows/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proof-legacy
+          path: legacy-target/release/sidetab-engine.exe
+          if-no-files-found: error
+
+  aast:
+    name: AA startup ${{ matrix.side }} ${{ matrix.trial }}
+    needs: [build, build-legacy]
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [old-old, new-new]
+        trial: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: proof-engines, path: engines}
+      - uses: actions/download-artifact@v4
+        with: {name: proof-legacy, path: legacy}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: python -m pip install --upgrade pip cryptography pillow
+      - name: Run
+        run: |
+          if [ "${{ matrix.side }}" = old-old ]; then
+            args=(--old legacy/sidetab-engine.exe --new legacy/sidetab-engine.exe --no-cursor)
+          else
+            args=(--old engines/current.exe --new engines/current.exe)
+          fi
+          python tools/engine_compare.py "${args[@]}" --gate --baseline-name "${{ matrix.side }}" \
+            --seconds 2 --scenarios startup --out out/results.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: aast-${{ strategy.job-index }}
+          path: out/results.json
+  slowst:
+    name: Slow connect-26 startup ${{ matrix.trial }}
+    needs: [build, build-legacy]
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: proof-engines, path: engines}
+      - uses: actions/download-artifact@v4
+        with: {name: proof-legacy, path: legacy}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: python -m pip install --upgrade pip cryptography pillow
+      - name: Run
+        run: |
+          set +e
+          python tools/engine_compare.py --old engines/current.exe --new engines/connect-26.exe \
+            --gate --baseline-name current --seconds 2 --scenarios startup --out out/results.json
+          test $? = 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: slowst-${{ strategy.job-index }}
+          path: out/results.json
+  cmp:
+    name: Old vs new ${{ matrix.scenario }} ${{ matrix.trial }}
+    needs: [build, build-legacy]
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [startup, classic, stills]
+        trial: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: proof-engines, path: engines}
+      - uses: actions/download-artifact@v4
+        with: {name: proof-legacy, path: legacy}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: python -m pip install --upgrade pip cryptography pillow
+      - name: Run
+        run: |
+          looks=()
+          if [ "${{ matrix.scenario }}" != startup ]; then looks=(--looks 160); fi
+          python tools/engine_compare.py --old legacy/sidetab-engine.exe --new engines/current.exe \
+            --no-cursor --gate --baseline-name legacy --seconds 2 --scenarios "${{ matrix.scenario }}" \
+            "${looks[@]}" --out out/results.json || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cmp-${{ strategy.job-index }}
+          path: out/results.json

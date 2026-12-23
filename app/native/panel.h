@@ -31,10 +31,11 @@ typedef struct SpRect {
 // is a template image. `label` is the tooltip and the accessibility label.
 int32_t sp_tray_show(uint32_t icon, const uint8_t *label, size_t label_len);  // creates or updates
 void sp_tray_hide(void);
-// Lines separated by '\n'; "-" is a separator. A right click opens the menu.
+// Lines separated by '\n'; "-" is a separator; a leading '!' marks a disabled item.
 void sp_tray_menu(const uint8_t *lines, size_t len);
 void sp_tray_highlight(uint32_t on);
 int32_t sp_tray_rect(SpRect *icon, SpRect *screen);  // the icon and the work area of its screen
+double sp_tray_scale(void);  // DPI scale of the icon's screen; 1.0 on macOS
 
 int32_t sp_next_event(SpEvent *out);  // 1 while there are events
 int32_t sp_wake_fd(void);             // readable when an event waits; -1 when the caller must poll
@@ -47,6 +48,15 @@ void sp_login_settings(void);             // opens the OS page where the user ap
 void sp_set_app_id(void);    // Windows AppUserModelID "com.andresmarpz.sidetab"; nothing on macOS
 void sp_focus_app(void);     // brings the panel's main window to the front
 void sp_minimize_app(void);  // for a launch from the login item
+int32_t sp_set_max_size(double width, double height);  // content maximum in points; 1 ok, 0 unsupported
+int32_t sp_system_dark(void);       // 1 when the system appearance is dark
+double sp_primary_height(void);     // primary display height in points (macOS top-left coordinate base)
+// CPU time consumed by the calling thread, in nanoseconds (for performance measurements).
+uint64_t sp_thread_cpu_ns(void);
+// Accumulated wall time spent drawing views, for the headless benchmark harness.
+void sp_bench_add_draw(uint64_t ns);
+uint64_t sp_bench_draw_ns(void);
+uint64_t sp_bench_draw_count(void);
 
 #ifdef __cplusplus
 }

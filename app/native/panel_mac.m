@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "panel.h"
@@ -198,6 +199,7 @@ static void sp_schedule_highlight_reapply(void) {
 }
 
 - (void)pickMenuItem:(NSMenuItem *)sender {
+    if (!sender.enabled) return;
     NSInteger tag = sender.tag;
     if (tag >= 0) {
         if ((uint64_t)tag > UINT32_MAX) {
@@ -382,8 +384,14 @@ void sp_tray_menu(const uint8_t *lines, size_t len) {
                     sp_logf("panel: sp_tray_menu: too many lines");
                     break;
                 } else {
-                    NSString *title = [[NSString alloc] initWithBytes:lines + start
-                                                               length:end - start
+                    size_t title_start = start;
+                    BOOL enabled = YES;
+                    if (end - start > 1 && lines[start] == '!') {
+                        title_start = start + 1;
+                        enabled = NO;
+                    }
+                    NSString *title = [[NSString alloc] initWithBytes:lines + title_start
+                                                               length:end - title_start
                                                              encoding:NSUTF8StringEncoding];
                     if (!title) {
                         sp_logf("panel: sp_tray_menu: line %zu is not valid UTF-8", index);
@@ -393,7 +401,7 @@ void sp_tray_menu(const uint8_t *lines, size_t len) {
                                                                keyEquivalent:@""];
                         item.target = gTarget;
                         item.tag = (NSInteger)index;
-                        item.enabled = YES;
+                        item.enabled = enabled;
                         [menu addItem:item];
                     }
                 }
@@ -411,6 +419,10 @@ void sp_tray_highlight(uint32_t on) {
         gHighlighted = on != 0;
         sp_reapply_highlight();
     }
+}
+
+double sp_tray_scale(void) {
+    return 1.0;
 }
 
 int32_t sp_tray_rect(SpRect *icon, SpRect *screen) {
@@ -615,4 +627,74 @@ void sp_minimize_app(void) {
         }
         if (![window isMiniaturized]) [window miniaturize:nil];
     }
+}
+
+
+int32_t sp_set_max_size(double width, double height) {
+    if (!isfinite(width) || !isfinite(height) || width <= 0.0 || height <= 0.0) return 0;
+    @autoreleasepool {
+        NSWindow *window = sp_main_window();
+        if (!window) {
+            sp_logf("panel: sp_set_max_size: no main window");
+            return 0;
+        }
+        [window setContentMaxSize:NSMakeSize((CGFloat)width, (CGFloat)height)];
+        NSRect content = [window contentRectForFrameRect:window.frame];
+        if (content.size.width > (CGFloat)width || content.size.height > (CGFloat)height) {
+            NSRect next_content = NSMakeRect(content.origin.x, content.origin.y,
+                                             content.size.width > (CGFloat)width ? (CGFloat)width : content.size.width,
+                                             content.size.height > (CGFloat)height ? (CGFloat)height : content.size.height);
+            NSRect next_frame = [window frameRectForContentRect:next_content];
+            next_frame.origin.x = window.frame.origin.x;
+            next_frame.origin.y = (window.frame.origin.y + window.frame.size.height) - next_frame.size.height;
+            [window setFrame:next_frame display:YES];
+        }
+        return 1;
+    }
+}
+
+int32_t sp_system_dark(void) {
+    @autoreleasepool {
+        if (@available(macOS 10.14, *)) {
+            NSAppearance *appearance = NSApp ? NSApp.effectiveAppearance : nil;
+            if (appearance) {
+                NSAppearanceName name = [appearance
+                    bestMatchFromAppearancesWithNames:@[NSAppearanceNameDarkAqua, NSAppearanceNameAqua]];
+                return [name isEqualToString:NSAppearanceNameDarkAqua] ? 1 : 0;
+            }
+            NSString *style = [[NSUserDefaults standardUserDefaults] stringForKey:@"AppleInterfaceStyle"];
+            return [style isEqualToString:@"Dark"] ? 1 : 0;
+        }
+        return 0;
+    }
+}
+
+double sp_primary_height(void) {
+    @autoreleasepool {
+        NSArray<NSScreen *> *screens = [NSScreen screens];
+        if (screens.count == 0) return 0.0;
+        return (double)screens[0].frame.size.height;
+    }
+}
+
+uint64_t sp_thread_cpu_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return 0uLL;
+    return (uint64_t)ts.tv_sec * 1000000000uLL + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t g_bench_draw_ns = 0uLL;
+static uint64_t g_bench_draw_count = 0uLL;
+
+void sp_bench_add_draw(uint64_t ns) {
+    g_bench_draw_ns += ns;
+    g_bench_draw_count += 1uLL;
+}
+
+uint64_t sp_bench_draw_ns(void) {
+    return g_bench_draw_ns;
+}
+
+uint64_t sp_bench_draw_count(void) {
+    return g_bench_draw_count;
 }

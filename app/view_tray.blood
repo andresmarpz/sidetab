@@ -1,0 +1,382 @@
+/// The menu bar icon and its popover: status hero, frame-rate control and menu.
+namespace panel
+
+/// The popover's width in points.
+pub const POPOVER_WIDTH: f32 = 340.0
+/// The height the popover is placed by, before its content settles.
+pub const POPOVER_HEIGHT: f32 = 337.0
+/// The height of the popover without the optional stream meta line.
+pub const POPOVER_HEIGHT_NO_META: f32 = 318.0
+const POPOVER_RADIUS: f32 = 14.0
+const ICON_SAMPLES: u32 = 4u32
+
+/// The three menu bar glyphs.
+@derive(Copy, Eq, Show)
+pub enum IconState {
+    Idle,
+    Streaming,
+    Attention,
+}
+
+pub fn IconState.code(icon: IconState) -> u8 {
+    match icon {
+        IconState.Idle => 0u8,
+        IconState.Streaming => 1u8,
+        IconState.Attention => 2u8,
+    }
+}
+
+pub fn IconState.accessibility(icon: IconState) -> str {
+    match icon {
+        IconState.Idle => "Sidetab: idle",
+        IconState.Streaming => "Sidetab: streaming",
+        IconState.Attention => "Sidetab: needs attention",
+    }
+}
+
+/// The icon state the stream and pairing requests call for.
+pub fn icon_state(s: State) -> IconState {
+    if s.pair_request is Option.Some(_) || s.engine is EngineState.Failed(_) | EngineState.Missing {
+        IconState.Attention
+    } else if s.client is Option.Some(_) {
+        IconState.Streaming
+    } else {
+        IconState.Idle
+    }
+}
+
+/// Straight RGBA pixels: the alpha mask is the glyph, the colour is its fallback tint.
+pub fn icon_rgba(state: IconState, size: u32) -> Vec<u8> {
+    let px_size: u64 = size.to_u64()
+    let pixels: Vec<u8> = Vec.filled(px_size * px_size * 4u64, 0u8)
+    let scale: f32 = size.to_f32() / 22.0f32
+    for y in 0..size {
+        for x in 0..size {
+            let mut_inside: u32 = 0u32
+            for sy in 0..ICON_SAMPLES {
+                for sx in 0..ICON_SAMPLES {
+                    let px: f32 = (x.to_f32() + (sx.to_f32() + 0.5f32) / 4.0f32) / scale
+                    let py: f32 = (y.to_f32() + (sy.to_f32() + 0.5f32) / 4.0f32) / scale
+                    if icon_ink(state, px, py) {
+                        mut_inside += 1u32
+                    }
+                }
+            }
+            let alpha: u8 = (mut_inside * 255u32 / 16u32).to_u8()
+            let index: u64 = (y.to_u64() * px_size + x.to_u64()) * 4u64
+            pixels[index] = 0u8
+            pixels[index + 1u64] = 0u8
+            pixels[index + 2u64] = 0u8
+            pixels[index + 3u64] = alpha
+        }
+    }
+    pixels
+}
+
+priv fn icon_ink(state: IconState, x: f32, y: f32) -> bool {
+    if state is IconState.Attention && icon_circle(x, y, 17.0, 5.6, 3.3) <= 0.0f32 {
+        return icon_circle(x, y, 17.0, 5.6, 2.3) <= 0.0f32
+    }
+    // Mirror the upper display through the centre to form the lower half of the S.
+    let scale: f32 = if state is IconState.Streaming { 0.32f32 } else { 0.27f32 }
+    let sx: f32 = (x - 11.0f32) / scale + 32.0f32
+    let sy: f32 = (y - 11.0f32) / scale + 32.0f32
+    icon_display(sx, sy) || icon_display(64.0f32 - sx, 64.0f32 - sy)
+}
+
+priv fn icon_display(x: f32, y: f32) -> bool {
+    if !(y >= 10.0f32 && y < 41.0f32) || x < 4.0f32 {
+        return false
+    }
+    let cy: f32 = if y < 18.0f32 { 18.0f32 } else if y > 33.0f32 { 33.0f32 } else { y }
+    if x < 12.0f32 && icon_circle(x, y, 12.0f32, cy, 8.0f32) > 0.0f32 {
+        return false
+    }
+    // Follow the two quadratic curves on the inside edge of brand/app-icon.svg.
+    let edge: f32 = if y < 18.0f32 {
+        42.0f32
+    } else if y < 26.0f32 {
+        let t: f32 = 1.0f32 - std.f32.sqrt((y - 18.0f32) / 8.0f32)
+        16.0f32 + 11.0f32 * t * t
+    } else {
+        let t: f32 = (y - 26.0f32) / 15.0f32
+        16.0f32 + 16.0f32 * t * t
+    }
+    x <= edge
+}
+
+priv fn icon_circle(x: f32, y: f32, cx: f32, cy: f32, radius: f32) -> f32 {
+    let dx: f32 = x - cx
+    let dy: f32 = y - cy
+    std.f32.sqrt(dx * dx + dy * dy) - radius
+}
+
+/// Where the panel's top-left goes, in physical desktop pixels: centred under the icon, or
+/// above it when the icon sits along the bottom edge (a Windows notification area).
+pub fn popover_origin(rect: [i32; 4], scale: f32, work_area: ((i32, i32), (u32, u32))) -> (i32, i32) {
+    let ((wx, wy), (ww, wh)) = work_area
+    let width: i32 = std.f32.round(POPOVER_WIDTH * scale).to_i32()
+    let height: i32 = std.f32.round(POPOVER_HEIGHT * scale).to_i32()
+    let gap: i32 = std.f32.round(6.0f32 * scale).to_i32()
+    let cx: i32 = rect[0u64] + rect[2u64] / 2i32
+    let x: i32 = cx - width / 2i32
+    let right: i32 = wx + ww.to_i32()
+    let bottom: i32 = wy + wh.to_i32()
+    if x + width > right {
+        x = right - width
+    }
+    if x < wx {
+        x = wx
+    }
+    let below: i32 = rect[1u64] + rect[3u64] + gap
+    let y: i32 = if below + height <= bottom {
+        below
+    } else {
+        let above: i32 = rect[1u64] - gap - height
+        if above > wy { above } else { wy }
+    }
+    (x, y)
+}
+
+/// The icon state the popover hero shows as its label.
+pub fn tray_state_label(s: State) -> str {
+    if s.client is Option.Some(client) {
+        return match client.transport {
+            Transport.Usb => "Streaming over USB-C",
+            Transport.Wifi => "Streaming over Wi-Fi",
+        }
+    }
+    match s.engine {
+        EngineState.Failed(_) | EngineState.Missing => "Couldn't start",
+        EngineState.Starting | EngineState.Cooling { .. } => "Connecting…",
+        EngineState.Ready => "Not connected",
+    }
+}
+
+pub fn tray_hero_name(s: State) -> str {
+    match s.client {
+        Option.Some(client) => client.device.clone(),
+        Option.None => "No tablet",
+    }
+}
+
+pub fn tray_meta(s: State) -> Option<str> {
+    let client = match s.client {
+        Option.Some(value) => value,
+        Option.None => return Option.None,
+    }
+    let fps: f32 = match s.stats {
+        Option.Some(stats) => stats.fps,
+        Option.None => client.fps.to_f32(),
+    }
+    let mut_text: str = "${client.stream_width_px} × ${client.stream_height_px} · ${std.text.fmt_f32_fixed_ties_even(fps, 0u64)} fps"
+    if s.stats is Option.Some(stats) {
+        mut_text.push(" · ")
+        mut_text.push(std.text.fmt_f32_fixed_ties_even(stats.rtt_ms, 1u64))
+        mut_text.push(" ms")
+    }
+    Option.Some(mut_text)
+}
+
+/// The popover's content height at width 340, including the 6 pt shadow margin.
+pub fn popover_height(s: State) -> f32 {
+    if tray_meta(s) is Option.Some(_) { POPOVER_HEIGHT } else { POPOVER_HEIGHT_NO_META }
+}
+
+fn tray_hero(mut v: ui.View<UiMsg>, s: State, t: Theme) {
+    let art_st = v.style(ui.Style {
+        bg: .Some(t.c.bg_deep)
+        radius: 6.0
+        border_w: 1.0
+        border: .Some(linear_alpha(t.c.border_base, t.c.bg_deep))
+    })
+    let inner_st = v.style(ui.Style {
+        bg: .Some(t.c.bg_deep)
+        radius: 4.0
+    })
+    let lit: bool = s.client is Option.Some(_)
+    let screen_st = v.style(ui.Style {
+        bg: .Some(if lit { t.c.bg_accent } else { t.c.layer_03 })
+        radius: 3.0
+    })
+    v.row("tray-hero", ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: insets(16.0, 14.0, 16.0, 12.0)
+        gap: 12.0
+        align: .Center
+    }, |mut v| {
+        v.col("tray-hero-art", ui.Box {
+            w: .Fixed { pt: 58.0 }
+            h: .Fixed { pt: 40.0 }
+            align: .Center
+            justify: .Center
+            style: art_st
+        }, |mut v| {
+            v.decorative()
+            v.col("inner", ui.Box {
+                w: .Fixed { pt: 48.0 }
+                h: .Fixed { pt: 30.0 }
+                align: .Center
+                justify: .Center
+                style: inner_st
+            }, |mut v| {
+                v.decorative()
+                v.rect("screen", ui.Box { w: .Fill, h: .Fill, style: screen_st })
+                v.decorative()
+            })
+        })
+        v.col("copy", ui.Box { w: .Fill, h: .Hug, min_w: 0.0, gap: 3.0 }, |mut v| {
+            txt(mut v, "tray-state-label", tray_state_label(s), t.ty.body, t.c.text_muted, .Fill)
+            txt(mut v, "tray-name", tray_hero_name(s), t.ty.body_medium, t.c.text_base, .Fill)
+            if tray_meta(s) is Option.Some(meta) {
+                txt(mut v, "tray-meta", meta, t.ty.caption(), t.c.text_muted, .Fill)
+            }
+        })
+    })
+}
+
+fn tray_divider(mut v: ui.View<UiMsg>, key: str, t: Theme) {
+    let st = v.style(ui.Style { bg: .Some(linear_alpha(t.c.border_muted, t.c.layer_01)) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+    v.decorative()
+}
+
+fn tray_frame_rate_row(mut v: ui.View<UiMsg>, s: State, t: Theme) {
+    v.row("tray-fps-row", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: 52.0 }
+        pad: insets(16.0, 0.0, 16.0, 0.0)
+        align: .Center
+        justify: .SpaceBetween
+    }, |mut v| {
+        txt(mut v, "label", "Frame rate", t.ty.body_medium, t.c.text_base, .Hug)
+        tray_segmented(mut v, "tray-fps", ["30", "60", "120"], s.settings.fps_index(), t)
+    })
+}
+
+/// The tray's 52 × 30 segmented control.
+fn tray_segmented(mut v: ui.View<UiMsg>, key: str, labels: [str], selected: u64, t: Theme) {
+    let root = v.style(ui.Style {
+        bg: .Some(t.c.layer_01)
+        radius: 6.0
+        border_w: 0.5
+        border: .Some(linear_alpha(t.c.border_base, t.c.layer_01))
+    })
+    let ts = TypeStyle { size: 13.0, face: FACE_UI, line: 13.0 }
+    v.row(key, ui.Box { w: .Fixed { pt: 156.0 }, h: .Fixed { pt: 30.0 }, gap: 0.0, style: root }, |mut v| {
+        for i in 0..labels.len() {
+            let on = i == selected
+            let base = if on { t.c.bg_base } else { ui.Color.clear() }
+            let hover = if on { hover_bg(t, t.c.bg_base) } else { wash(t.c.layer_01, t.c.hover) }
+            let pressed = if on { pressed_bg(t, t.c.bg_base) } else { wash(t.c.layer_01, t.c.pressed) }
+            let ink = if on { t.c.text_base } else { t.c.text_muted }
+            let st = ui.Style {
+                bg: .Some(base)
+                hover_bg: .Some(hover)
+                pressed_bg: .Some(pressed)
+                color: .Some(ink)
+                font: ts.font(.Center)
+                radius: 6.0
+                pad: ui.Insets.zero()
+            }
+            if on {
+                st = ui.Style {
+                    border_w: 0.5
+                    border: .Some(linear_alpha(t.c.border_muted, t.c.layer_01))
+                    ..st
+                }
+            }
+            let seg_st = v.style(st)
+            v.button_box("segment${i}", labels[i], .Fill, .Fill, seg_st, UiMsg.TrayFps(i))
+            v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        }
+    })
+}
+
+fn tray_menu_item(mut v: ui.View<UiMsg>, key: str, label: str, enabled: bool, t: Theme, move msg: UiMsg) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(t.c.hover)
+        pressed_bg: .Some(t.c.pressed)
+        color: .Some(t.c.text_base)
+        font: t.ty.body.font(.Left)
+        radius: 0.0
+        pad: insets(16.0, 0.0, 16.0, 0.0)
+        opacity: if enabled { 1.0f32 } else { 0.4f32 }
+    })
+    v.button_box(key, label, .Fill, .Fixed { pt: 32.0 }, st, move msg)
+    if !enabled {
+        v.describe(ui.DISABLED, "")
+    }
+}
+
+fn tray_menu(mut v: ui.View<UiMsg>, s: State, t: Theme) {
+    let can_disconnect: bool = s.client is Option.Some(_)
+    v.col("tray-menu", ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: insets(0.0, 4.0, 0.0, 6.0)
+        gap: 0.0
+    }, |mut v| {
+        tray_menu_item(mut v, "tray-disconnect", "Disconnect", can_disconnect, t, UiMsg.TrayDisconnect)
+        tray_menu_item(mut v, "tray-pair", "Pair tablet…", true, t, UiMsg.TrayPair)
+        v.row("separator", ui.Box {
+            w: .Fill
+            h: .Hug
+            pad: insets(16.0, 5.0, 16.0, 5.0)
+        }, |mut v| {
+            tray_divider(mut v, "line", t)
+        })
+        tray_menu_item(mut v, "tray-open", "Open Sidetab", true, t, UiMsg.TrayOpen)
+        tray_menu_item(mut v, "tray-settings", "Settings…", true, t, UiMsg.TraySettings)
+        tray_menu_item(mut v, "tray-quit", "Quit Sidetab", true, t, UiMsg.TrayQuit)
+    })
+}
+
+/// The popover, drawn in its own borderless panel without motion.
+pub fn popover_view(mut v: ui.View<UiMsg>, s: State, dark: bool, now_ns: u64) {
+    popover_view_with(mut v, s, dark, now_ns, false, false)
+}
+
+/// The popover with entrance motion: the first frame paints at alpha 0, 4 pt above rest;
+/// the settled frame springs to rest.
+pub fn popover_view_with(mut v: ui.View<UiMsg>, s: State, dark: bool, now_ns: u64, motion: bool, entrance: bool) {
+    let _ = now_ns
+    let t = neutral(dark)
+    v.key(.Escape, ui.Mods {}, UiMsg.TrayEscape)
+    let pending: bool = motion && entrance
+    let root_st = v.style(ui.Style {
+        pad: if pending { insets(6.0, 2.0, 6.0, 10.0) } else { insets(6.0, 6.0, 6.0, 6.0) }
+    })
+    v.col("tray-window", ui.Box { w: .Fill, h: .Hug, style: root_st }, |mut v| {
+        let surface_st = v.style(ui.Style {
+            bg: .Some(t.c.layer_01)
+            radius: POPOVER_RADIUS
+            border_w: 1.0
+            border: .Some(linear_alpha(t.c.border_base, t.c.layer_01))
+            clip_children: true
+            opacity: if pending { 0.0f32 } else { 1.0f32 }
+            animate: motion && !pending
+            transition: if pending {
+                ui.Transition.Snap
+            } else if motion {
+                ui.Transition.Curve(ui.motion.Spring { duration: 0.14f32, bounce: 0.0f32 })
+            } else {
+                ui.Transition.Inherit
+            }
+        })
+        v.col("tray-popover", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: surface_st }, |mut v| {
+            tray_hero(mut v, s, t)
+            tray_divider(mut v, "divider-1", t)
+            tray_frame_rate_row(mut v, s, t)
+            tray_divider(mut v, "divider-2", t)
+            tray_menu(mut v, s, t)
+        })
+    })
+}
+
+/// Draw the popover window from the shared application state.
+pub fn draw_tray(app: AppState, entrance: bool, mut v: ui.View<UiMsg>) {
+    popover_view_with(mut v, app.state, app.dark, app.now_ns, app.motion, entrance)
+}

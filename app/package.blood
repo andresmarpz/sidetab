@@ -1,9 +1,12 @@
 /// The desktop control panel: engine supervision, adb, settings and the window on top.
 Package {
     name: "panel"
+    entry: "panel.main"
     deps: [
         Dep { name: "sidetab" }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
     ]
     ffi: Ffi {
         symbols: ["sp_*", "blood_ui_post_event"]

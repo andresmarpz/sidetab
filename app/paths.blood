@@ -104,13 +104,13 @@ pub fn executable(at: str) -> std.Option<str> needs { std.sys.Fs } {
     if is_file(at) { std.Option.Some(at.clone()) } else { std.Option.None }
 }
 
-/// The folder holding `engine/Package.swift`, walking up from the executable.
+/// The folder holding `workspace.blood`, walking up from the executable.
 pub fn repo_root() -> std.Option<str> needs { std.sys.Fs, std.sys.Process } {
     let start: std.Option<str> = exe_dir()
     let .Some(start_dir) = start else { return std.Option.None }
     let at: str = start_dir
     loop {
-        if is_file(join_host(join_host(at, "engine"), "Package.swift")) {
+        if is_file(join_host(at, "workspace.blood")) {
             break std.Option.Some(at)
         }
         let .Some(parent) = parent_path(at) else { break std.Option.None }
@@ -154,11 +154,11 @@ pub fn engine_candidates(os: Os, env: std.Option<str>, beside_exe: std.Option<st
     }
     match repo {
         std.Option.Some(repo_dir) => {
-            let built: str = match os {
-                Os.Mac => join_for(os, join_for(os, join_for(os, join_for(os, repo_dir, "engine"), ".build"), "release"), name),
-                Os.Windows => join_for(os, join_for(os, join_for(os, join_for(os, repo_dir, "windows"), "target"), "release"), name),
+            let folder: str = match os {
+                Os.Mac => "build-mac",
+                Os.Windows => "build-windows",
             }
-            candidates.push(built)
+            candidates.push(join_for(os, join_for(os, join_for(os, repo_dir, "dist"), folder), name))
         },
         std.Option.None => (),
     }

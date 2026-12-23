@@ -1,0 +1,254 @@
+namespace panel
+
+const MAIN_TEST_QR_URI: str = "sidetab://pair?v=1&id=0123456789abcdef0123456789abcdef&n=Ada%27s%20MacBook%20Pro&a=192.168.1.42&p=7878&t=AAECAwQFBgcICQoLDA0ODw"
+
+fn main_test_window() -> ui.Scene<UiMsg> {
+    let w = ui.Scene.open<UiMsg>(2048u64, 460.0, 900.0)
+    w.prefer(.Instant)
+    w
+}
+
+fn main_test_frame(mut w: ui.Scene<UiMsg>, move state: State) {
+    let app = test_app(move state)
+    test_step(mut w, app)
+}
+
+fn main_test_request(code: str, transport: Transport, kind: PairKind, adb_model: Option<str>) -> PairRequest {
+    PairRequest {
+        id: "8a41d0"
+        name: "TCL TAB A1 Plus"
+        code: code.clone()
+        transport
+        kind
+        adb_model: adb_model.clone()
+        expires_at: 50_000_000_000u64
+    }
+}
+
+fn main_test_ready_qr(mut state: State) -> bool {
+    let image: QrImage = try {
+        QrImage.encode(MAIN_TEST_QR_URI.clone())?
+    } catch {
+        sidetab.qr.EncodeError.TooLong => return false,
+    }
+    let addrs: Vec<str> = Vec.new<str>()
+    addrs.push("192.168.1.42")
+    state.pair_qr = PairQrState.Ready(PairQr {
+        uri: MAIN_TEST_QR_URI.clone()
+        addresses: addrs
+        port: 7878u16
+        expires_at: 118_000_000_000u64
+        image: move image
+    })
+    true
+}
+
+test "the_code_card_shows_the_code_and_its_own_buttons" {
+    let state = State.sample()
+    state.pair_request = Option.Some(main_test_request("042 917", Transport.Wifi, PairKind.Code, Option.None))
+    let w = main_test_window()
+    main_test_frame(mut w, move state)
+    let copy = pr_card().child("pairing-head").child("copy")
+    assert node_text(w, copy.child("pairing-title")) == Option.Some("Pair with TCL TAB A1 Plus?")
+    assert node_text(w, copy.child("pairing-detail-wrap").child("pairing-detail")) == Option.Some("TCL TAB A1 Plus on your Wi-Fi. Check the code matches the tablet.")
+    assert node_text(w, pr_card().child("pairing-code-well").child("pairing-code-box").child("pairing-code")) == Option.Some("042 917")
+    let buttons = button_labels(w)
+    assert contains_label(buttons.clone(), "Don't pair")
+    assert contains_label(buttons, "Pair")
+}
+
+test "the_usb_card_names_the_adb_model_and_has_no_code" {
+    let state = State.sample()
+    state.tablet = Tablet.Found { model: "TCL TAB A1 Plus", installed: true, installing: false }
+    state.pair_request = Option.Some(main_test_request("", Transport.Usb, PairKind.Usb, Option.Some("TCL TAB A1 Plus")))
+    let w = main_test_window()
+    main_test_frame(mut w, move state)
+    let copy = pr_card().child("pairing-head").child("copy")
+    assert node_text(w, copy.child("pairing-detail")) == Option.Some("Connected over USB · TCL TAB A1 Plus")
+    assert !has_node(w, pr_card().child("pairing-code-well"))
+    let buttons = button_labels(w)
+    assert contains_label(buttons.clone(), "Not now")
+    assert contains_label(buttons, "Pair")
+}
+
+test "the_usb_card_warns_when_no_tablet_is_attached" {
+    let state = State.sample()
+    state.tablet = Tablet.NoDevice
+    state.pair_request = Option.Some(main_test_request("", Transport.Usb, PairKind.Usb, Option.None))
+    let w = main_test_window()
+    main_test_frame(mut w, move state)
+    let copy = pr_card().child("pairing-head").child("copy")
+    assert node_text(w, copy.child("pairing-detail-wrap").child("pairing-detail")) == Option.Some("Connected over USB. No tablet is attached through adb — only pair if you just plugged one in.")
+    assert !has_node(w, pr_card().child("pairing-code-well"))
+}
+
+test "the_qr_sheet_shows_the_code_and_a_countdown" {
+    let state = State.sample()
+    assert main_test_ready_qr(mut state)
+    let w = main_test_window()
+    main_test_frame(mut w, move state)
+    assert has_node(w, pr_qr_card())
+    assert has_node(w, pr_qr_card().child("pair-qr-code"))
+    let countdown = match node_text(w, pr_qr_card().child("pair-qr-countdown")) {
+        Option.Some(value) => value,
+        Option.None => "",
+    }
+    assert countdown.starts_with("Expires in ")
+    let content = ui.key("root").child("window").child("scroll-wrap").child("viewport").child("page-center").child("content")
+    assert has_node(w, content.child("tablets-card").child("tablets-header").child("pair-qr-button"))
+    assert contains_label(button_labels(w), "Close")
+}
+
+test "the_expired_qr_sheet_offers_a_new_code" {
+    let state = State.sample()
+    state.pair_qr = PairQrState.Expired { reason: "timed out" }
+    let w = main_test_window()
+    main_test_frame(mut w, move state)
+    assert !has_node(w, pr_qr_card().child("pair-qr-code"))
+    assert node_text(w, pr_qr_card().child("pair-qr-status-wrap").child("pair-qr-status")) == Option.Some("This code expired.")
+    assert contains_label(button_labels(w), "New code")
+}
+
+test "the_qr_sheet_repeats_the_engine_error_and_offers_close" {
+    let state = State.sample()
+    state.pair_qr = PairQrState.Error("No local network address found. Connect to Wi-Fi or Ethernet and try again.")
+    let w = main_test_window()
+    main_test_frame(mut w, move state)
+    assert !has_node(w, pr_qr_card().child("pair-qr-code"))
+    assert node_text(w, pr_qr_card().child("pair-qr-status-wrap").child("pair-qr-status")) == Option.Some("No local network address found. Connect to Wi-Fi or Ethernet and try again.")
+    assert contains_label(button_labels(w), "Close")
+}
+
+test "a_login_launch_is_recognised_among_other_arguments" {
+    assert launched_at_login(["--login"])
+    assert !launched_at_login(["--snap", "out.png"])
+    assert launched_at_login(["--snap", "out.png", "--login"])
+    assert !launched_at_login(["--login=1"])
+    assert !launched_at_login(["login"])
+}
+
+test "app messages queue host side effects and apply state" {
+    let rt = AppRuntime.new(State.sample(), true, 0u64)
+    let cmds = ui.Cmds.new<UiMsg>()
+    app_update(mut rt, UiMsg.OpenUrl("https://example.com"), mut cmds)
+    assert rt.pending_open_url == Option.Some("https://example.com")
+    app_update(mut rt, UiMsg.OpenPrivacy("x-apple.systempreferences:com.apple.preference.security"), mut cmds)
+    assert rt.pending_open_privacy == Option.Some("x-apple.systempreferences:com.apple.preference.security")
+    app_update(mut rt, UiMsg.OnboardingGetDriver("https://driver.example"), mut cmds)
+    assert rt.pending_open_url == Option.Some("https://driver.example")
+    rt.pending_open_url = Option.None
+    app_update(mut rt, UiMsg.GetDriver, mut cmds)
+    assert rt.pending_open_url == Option.Some(DRIVER_URL)
+    app_update(mut rt, UiMsg.CopyError("Engine stopped"), mut cmds)
+    assert rt.pending_copy == Option.Some("Engine stopped")
+    app_update(mut rt, UiMsg.OpenLoginSettings, mut cmds)
+    app_update(mut rt, UiMsg.SetLoginItem(true), mut cmds)
+    assert rt.app.state.login_item == Option.Some(LoginItemStatus.Enabled)
+}
+
+test "tray messages close the popover and route actions" {
+    let rt = AppRuntime.new(State.sample(), true, 0u64)
+    let cmds = ui.Cmds.new<UiMsg>()
+    rt.tray.shown = true
+    rt.tray.highlighted = true
+    app_update(mut rt, UiMsg.TrayEscape, mut cmds)
+    assert !rt.tray.shown && !rt.tray.highlighted
+    assert rt.tray.has_closed_at
+    rt.tray.shown = true
+    app_update(mut rt, UiMsg.TrayFocus(false), mut cmds)
+    assert !rt.tray.shown
+    rt.tray.shown = true
+    app_update(mut rt, UiMsg.TrayOpen, mut cmds)
+    assert !rt.tray.shown && rt.pending_focus
+    rt.pending_focus = false
+    app_update(mut rt, UiMsg.TraySettings, mut cmds)
+    assert rt.app.state.page == Page.Settings && rt.pending_focus
+    rt.app.state.page = Page.Home
+    app_update(mut rt, UiMsg.TrayPair, mut cmds)
+    assert rt.app.state.pair_qr is PairQrState.Loading && rt.pending_focus
+    assert rt.tray.visible
+    app_update(mut rt, UiMsg.ToggleMenuBar, mut cmds)
+    assert !rt.tray.visible && !rt.app.state.menu_bar
+    app_update(mut rt, UiMsg.ToggleMenuBar, mut cmds)
+    assert rt.tray.visible && rt.app.state.menu_bar
+}
+
+test "app poll advances the onboarding welcome entrance" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let state = State.sample()
+        state.onboarding = Option.Some(Step.Welcome)
+        state.onboarding_entered = false
+        state.onboarding_frames = 0u8
+        assert !state.poll(0u64)
+        assert !state.onboarding_entered
+        assert state.poll(0u64)
+        assert state.onboarding_entered
+    }
+}
+
+test "the runner opens the main window and a hidden tray popover" {
+    provide { ui.WindowHost } {
+        let rt = AppRuntime.new(State.sample(), true, 0u64)
+        rt.ready = true
+        let r = ui.app.Runner.open_headless<WinId, UiMsg>(.Scale1x)
+        defer r.close()
+        r.sh.clear()
+        app_shell(rt, mut r.sh)
+        r.reconcile_windows()
+        assert r.is_open(WinId.Main)
+        assert r.is_open(WinId.Popover)
+        match r.window(WIN_MAIN) {
+            Option.Some(info) => {
+                assert info.w == 520.0f32
+                assert info.h == 720.0f32
+            },
+            Option.None => assert false,
+        }
+        match r.window(WIN_POPOVER) {
+            Option.Some(info) => {
+                assert info.w == POPOVER_WIDTH
+                assert info.h == POPOVER_HEIGHT
+            },
+            Option.None => assert false,
+        }
+        rt.tray.shown = true
+        rt.tray.has_origin = true
+        rt.tray.origin_x = 40.0f32
+        rt.tray.origin_y = 80.0f32
+        r.sh.clear()
+        app_shell(rt, mut r.sh)
+        r.reconcile_windows()
+        match r.window(WIN_POPOVER) {
+            Option.Some(info) => {
+                assert info.w == POPOVER_WIDTH
+                assert info.h == POPOVER_HEIGHT
+            },
+            Option.None => assert false,
+        }
+    }
+}
+
+test "closing the main window stops the app runner" {
+    provide { ui.WindowHost } {
+        let rt = AppRuntime.new(State.sample(), true, 0u64)
+        let r = ui.app.Runner.open_headless<WinId, UiMsg>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(1u64)
+        r.set_quit_policy(ui.app.QuitPolicy.Explicit)
+        let turns: u64 = 0u64
+        let running: bool = true
+        while running {
+            running = r.next(mut rt, app_shell, app_draw, app_update)
+            if !running { break }
+            turns += 1u64
+            if turns == 1u64 {
+                let _ = r.with_window(WIN_MAIN, |mut sh| {
+                    let _ = ui.Window.post_event(sh, ui.engine.EV_QUIT, 0u32, 0i32, 0i32)
+                })
+            }
+            if turns > 8u64 { break }
+        }
+        assert !running
+        assert turns <= 4u64
+    }
+}

@@ -121,6 +121,14 @@ if [ ! -f "$binary" ]; then
   exit 1
 fi
 
+echo "==> Panel check"
+(cd "$root/tools/panel_check" && "$blood" build panel_check.main --release --target x86_64-pc-windows-msvc -o "$build/panel_check.exe")
+panel_check="$build/panel_check.exe"
+if [ ! -f "$panel_check" ]; then
+  echo "error: Blood build finished without $panel_check" >&2
+  exit 1
+fi
+
 echo "==> Visual C++ runtime"
 python3 "$root/scripts/fetch-vcredist.py" "$build"
 
@@ -129,6 +137,8 @@ rm -rf "$stage" "$zip"
 mkdir -p "$stage"
 cp "$binary" "$engine" "$stage/"
 cp "$build/msvcp140.dll" "$build/vcruntime140.dll" "$build/vcruntime140_1.dll" "$stage/"
+mkdir -p "$stage/fonts"
+cp "$root/app/fonts/Inter-Regular.ttf" "$root/app/fonts/Inter-Medium.ttf" "$root/app/fonts/Inter-SemiBold.ttf" "$root/app/fonts/Inter-LICENSE.txt" "$stage/fonts/"
 cp "$root/scripts/install-windows.ps1" "$root/scripts/uninstall-windows.ps1" "$stage/"
 cp "$root/LICENSE" "$stage/LICENSE.txt"
 cp "$root/licenses/Zstandard.txt" "$stage/Zstandard.txt"
@@ -152,6 +162,7 @@ Contents
 - vcruntime140_1.dll  Microsoft Visual C++ runtime (included)
 - msvcp140.dll        Microsoft Visual C++ runtime (included)
 - sidetab.apk         Android tablet app (install via adb install sidetab.apk)
+- fonts\              Bundled Inter UI fonts
 - install-windows.ps1 Installs Sidetab for this user (Start menu, Settings > Apps)
 
 0. Install (no administrator rights)

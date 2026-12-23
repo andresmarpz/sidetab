@@ -546,18 +546,25 @@ View pointer (before this branch) against the layer:
 Late frames differ by less than the spread between rounds (View 250 Hz 3.4-9.4%, layer 250 Hz
 6.8-9.6%). The View drew at most once per refresh and applied about half the 250 Hz positions.
 
-## 2026-12-23: original app (v0.2.0, Swift and Rust) against Blood `c0c820b`, real tablet over USB
+## 2026-12-23: original app (v0.2.0, Swift and Rust) against Blood, real tablet over USB
 
-Real screen capture, 6 s per workload, 3 interleaved runs per version, median of runs. Latency is from screen
-change to light on the tablet, in ms.
+Real screen capture, 6 s per workload, all interleaved runs of the evening pooled (median of runs). The Blood runs are
+`c0c820b` and `fb80b40`, which adds the lost update fix. Latency is from screen change to light on the tablet, in ms. The
+range is the 95% bootstrap interval of the difference.
 
-| Workload | Typical | Slowest 5% | Frames per second | Engine CPU, s |
+| Measure | Runs each | Original -> Blood | Difference | Verdict |
 |---|---|---|---|---|
-| window drag | 33.0 -> 28.0 | 38.6 -> 31.3 | 58.7 -> 58.4 | 1.8 -> **2.4** |
-| typing | 18.7 -> 19.0 | 18.9 -> 19.2 | 8.3 -> 8.3 | 0.5 -> 0.4 |
-| scroll | 40.5 -> 38.9 | 42.5 -> 42.9 | 59.8 -> 59.9 | 1.7 -> 1.3 |
-| full video | 37.2 -> 33.9 | 45.6 -> 35.1 | 59.7 -> 59.8 | 1.8 -> 1.2 |
+| window drag, typical | 11 | 32.5 -> 28.2 | -7.2 to +0.9 | not settled |
+| window drag, slowest 5% | 11 | 37.9 -> 35.1 | -5.8 to +0.3 | not settled |
+| typing, typical | 11 | 20.9 -> 17.1 | -6.0 to +0.5 | not settled |
+| typing, slowest 5% | 11 | 21.1 -> 20.3 | -3.7 to +5.7 | not settled |
+| scroll, typical | 8 | 44.4 -> 40.3 | -6.1 to +1.2 | not settled |
+| scroll, slowest 5% | 8 | 45.0 -> 41.8 | -5.6 to +2.6 | not settled |
+| full video, typical | 8 | 36.8 -> 32.9 | -6.8 to +1.2 | not settled |
+| full video, slowest 5% | 8 | 38.0 -> 39.2 | -7.0 to +3.9 | not settled |
+| CPU s, drag | 8 | 1.75 -> 2.36 | +0.4 to +0.7 | worse |
+| CPU s, typing | 8 | 0.54 -> 0.40 | -0.2 to -0.1 | better |
+| CPU s, scroll | 8 | 1.67 -> 1.25 | -0.6 to -0.2 | better |
+| CPU s, full video | 8 | 1.75 -> 1.25 | -0.6 to -0.3 | better |
 
-- Loss: window drag uses about a third more engine CPU, in all 3 runs.
-- Latency of one version moves by up to a refresh or two between runs (full video typical 25 to 40 for the original), so
-  differences under about 8 ms need more runs. The CPU numbers do not overlap.
+Frame rates are the same: 58 to 60 in motion, 8.3 while typing.

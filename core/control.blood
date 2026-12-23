@@ -1,0 +1,1022 @@
+/// The stdin/stdout control protocol between the desktop panel and the engine.
+///
+/// Engine side: `Command.parse` and `Event.*` builders plus `Event.to_json`.
+/// Panel side: `Event.parse` and `Command.*` builders plus `Command.to_json`.
+/// JSON keys and field names match `app/src/engine.rs` and both engines.
+namespace sidetab.control
+
+@derive(Eq, Copy, Show)
+pub enum PairMethod { Code, Usb, Qr }
+
+pub fn PairMethod.wire(m: PairMethod) -> str {
+    match m {
+        .Code => "code",
+        .Usb => "usb",
+        .Qr => "qr",
+    }
+}
+
+/// One entry of a `trusted` event, with the optional fields the panel's parser accepts.
+@derive(Eq)
+pub struct TrustedEntry {
+    pub id: str
+    pub name: str
+    pub paired_at: Option<str>
+    pub last_seen: Option<str>
+}
+
+@derive(Eq)
+pub enum Command {
+    Configure {
+        scale: Option<f64>,
+        fps: Option<i64>,
+        bitrate_mbps: Option<f64>,
+        position: Option<str>,
+        prefer: Option<str>,
+        idle_refresh: Option<bool>,
+        lossless: Option<bool>,
+        dynamic_resolution: Option<bool>,
+        regions: Option<bool>,
+        front_buffer: Option<bool>,
+        high_refresh: Option<bool>,
+    }
+    Disconnect { id: Option<str> }
+    Pair { id: str, accept: bool }
+    PairQR
+    CancelPairQR
+    Forget { id: str }
+    Rename { name: str }
+    Mark { text: str }
+    Quit
+}
+
+@derive(Eq)
+pub enum Event {
+    Ready { port: u16, service: str }
+    Permissions { screen_recording: bool, accessibility: bool }
+    Client {
+        id: Option<str>,
+        state: str,
+        device: Option<str>,
+        peer: Option<str>,
+        transport: Option<str>,
+        width_px: Option<u32>,
+        height_px: Option<u32>,
+        stream_width_px: Option<u32>,
+        stream_height_px: Option<u32>,
+        tiles_x: Option<u32>,
+        tiles_y: Option<u32>,
+        fps: Option<u32>,
+        reason: Option<str>,
+    }
+    Identity { id: str, name: str }
+    PairRequest { id: str, name: str, code: str, transport: Option<str> }
+    UsbPairRequest { id: str, name: str }
+    PairDone { id: str, name: str, accept: bool, reason: Option<str>, method: Option<str> }
+    PairQr {
+        uri: Option<str>,
+        addresses: Vec<str>,
+        port: Option<u16>,
+        ttl_sec: Option<u64>,
+        expired: bool,
+        reason: Option<str>,
+        error: Option<str>,
+    }
+    OutdatedClient { name: str, protocol: i64 }
+    Trusted { clients: Vec<TrustedEntry> }
+    AirDrop { everyone: bool }
+    Driver { installed: bool, url: Option<str> }
+    Display { display_id: u32, width_pt: f32, height_pt: f32, x: f32, y: f32 }
+    Stats { fps: f32, mbps: f32, encode_ms: f32, rtt_ms: f32, skipped: u32 }
+    Error { message: str }
+    Scale { scale: f64 }
+    Unknown
+}
+
+// Command parsing (engine side)
+
+/// Parses one control line. Unknown commands, malformed JSON and invalid required fields
+/// return none, like the Swift engine's `Command.parse`.
+pub fn Command.parse(line: str) -> Option<Command> {
+    let root = try { std.json.Value.parse(line)? } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !std.json.Value.is_object(root) { return .None }
+    let .Some(cmd_value) = std.json.Value.get_view(root, "cmd") else { return .None }
+    let .Some(name) = std.json.Value.as_str(cmd_value) else { return .None }
+
+    if name == "configure" {
+        return .Some(Command.Configure {
+            scale: lenient_f64(root, "scale")
+            fps: lenient_strict_int(root, "fps")
+            bitrate_mbps: lenient_f64(root, "bitrateMbps")
+            position: lenient_str(root, "position")
+            prefer: lenient_str(root, "prefer")
+            idle_refresh: lenient_bool(root, "idleRefresh")
+            lossless: lenient_bool(root, "lossless")
+            dynamic_resolution: lenient_bool(root, "dynamicResolution")
+            regions: lenient_bool(root, "regions")
+            front_buffer: lenient_bool(root, "frontBuffer")
+            high_refresh: lenient_bool(root, "highRefresh")
+        })
+    }
+    if name == "disconnect" {
+        return .Some(Command.Disconnect { id: lenient_str(root, "id") })
+    }
+    if name == "pair" {
+        let .Some(id) = lenient_str(root, "id") else { return .None }
+        if id.is_empty() { return .None }
+        let .Some(accept) = lenient_bool(root, "accept") else { return .None }
+        return .Some(Command.Pair { id, accept })
+    }
+    if name == "pairQR" { return .Some(Command.PairQR) }
+    if name == "cancelPairQR" { return .Some(Command.CancelPairQR) }
+    if name == "forget" {
+        let .Some(id) = lenient_str(root, "id") else { return .None }
+        if id.is_empty() { return .None }
+        return .Some(Command.Forget { id })
+    }
+    if name == "rename" {
+        let .Some(new_name) = lenient_str(root, "name") else { return .None }
+        return .Some(Command.Rename { name: new_name })
+    }
+    if name == "mark" {
+        let .Some(text) = lenient_str(root, "text") else { return .None }
+        return .Some(Command.Mark { text })
+    }
+    if name == "quit" { return .Some(Command.Quit) }
+    .None
+}
+
+priv fn lenient_str(root: std.json.Value, key: str) -> Option<str> {
+    let .Some(field) = std.json.Value.get_view(root, key) else { return .None }
+    std.json.Value.as_str(field)
+}
+
+priv fn lenient_bool(root: std.json.Value, key: str) -> Option<bool> {
+    let .Some(field) = std.json.Value.get_view(root, key) else { return .None }
+    std.json.Value.as_bool(field)
+}
+
+priv fn lenient_f64(root: std.json.Value, key: str) -> Option<f64> {
+    let .Some(field) = std.json.Value.get_view(root, key) else { return .None }
+    std.json.Value.as_f64(field)
+}
+
+/// The Swift `parseStrictInt`: any finite JSON number with no fractional part.
+priv fn lenient_strict_int(root: std.json.Value, key: str) -> Option<i64> {
+    let .Some(field) = std.json.Value.get_view(root, key) else { return .None }
+    let .Some(value) = std.json.Value.as_f64(field) else { return .None }
+    if !std.f64.is_finite(value) || std.f64.floor(value) != value { return .None }
+    if value < -9000000000000000000.0 || value > 9000000000000000000.0 { return .None }
+    .Some(value.to_i64())
+}
+
+// Command builders and encoding (panel side)
+
+pub fn Command.configure(
+    scale: Option<f64>,
+    fps: Option<i64>,
+    bitrate_mbps: Option<f64>,
+    position: Option<str>,
+    prefer: Option<str>,
+    idle_refresh: Option<bool>,
+    lossless: Option<bool>,
+    dynamic_resolution: Option<bool>,
+    regions: Option<bool>,
+    front_buffer: Option<bool>,
+    high_refresh: Option<bool>,
+) -> Command {
+    Command.Configure {
+        scale
+        fps
+        bitrate_mbps
+        position: position.clone()
+        prefer: prefer.clone()
+        idle_refresh
+        lossless
+        dynamic_resolution
+        regions
+        front_buffer
+        high_refresh
+    }
+}
+
+/// All fields set, as the panel sends on configure.
+pub fn Command.configure_from_settings(s: sidetab.settings.Settings) -> Command {
+    Command.Configure {
+        scale: .Some(s.scale)
+        fps: .Some(s.fps.to_i64())
+        bitrate_mbps: .Some(s.bitrate_mbps)
+        position: .Some(s.position.wire())
+        prefer: .Some(s.prefer.wire())
+        idle_refresh: .Some(s.idle_refresh)
+        lossless: .Some(s.lossless)
+        dynamic_resolution: .Some(s.dynamic_resolution)
+        regions: .Some(s.regions)
+        front_buffer: .Some(s.front_buffer)
+        high_refresh: .Some(s.high_refresh)
+    }
+}
+
+pub fn Command.disconnect(id: Option<str>) -> Command {
+    Command.Disconnect { id: id.clone() }
+}
+
+pub fn Command.pair(id: str, accept: bool) -> Command {
+    Command.Pair { id: id.clone(), accept }
+}
+
+pub fn Command.pair_qr() -> Command { Command.PairQR }
+pub fn Command.cancel_pair_qr() -> Command { Command.CancelPairQR }
+
+pub fn Command.forget(id: str) -> Command {
+    Command.Forget { id: id.clone() }
+}
+
+pub fn Command.rename(name: str) -> Command {
+    Command.Rename { name: name.clone() }
+}
+
+pub fn Command.mark(text: str) -> Command {
+    Command.Mark { text: text.clone() }
+}
+
+pub fn Command.quit() -> Command { Command.Quit }
+
+pub fn Command.to_json(cmd: Command) -> str {
+    let out = std.bytes.Bytes.new()
+    match cmd {
+        .Configure { scale, fps, bitrate_mbps, position, prefer, idle_refresh, lossless, dynamic_resolution, regions, front_buffer, high_refresh } => {
+            out.push_byte('{')
+            let wrote = false
+            if bitrate_mbps is .Some(value) {
+                begin_field(mut out, mut wrote, "bitrateMbps")
+                push_f64(mut out, value)
+            }
+            begin_field(mut out, mut wrote, "cmd")
+            std.json.push_str(mut out, "configure")
+            if dynamic_resolution is .Some(value) {
+                begin_field(mut out, mut wrote, "dynamicResolution")
+                push_bool(mut out, value)
+            }
+            if fps is .Some(value) {
+                begin_field(mut out, mut wrote, "fps")
+                out.push_i64(value)
+            }
+            if front_buffer is .Some(value) {
+                begin_field(mut out, mut wrote, "frontBuffer")
+                push_bool(mut out, value)
+            }
+            if high_refresh is .Some(value) {
+                begin_field(mut out, mut wrote, "highRefresh")
+                push_bool(mut out, value)
+            }
+            if idle_refresh is .Some(value) {
+                begin_field(mut out, mut wrote, "idleRefresh")
+                push_bool(mut out, value)
+            }
+            if lossless is .Some(value) {
+                begin_field(mut out, mut wrote, "lossless")
+                push_bool(mut out, value)
+            }
+            if position is .Some(value) {
+                begin_field(mut out, mut wrote, "position")
+                std.json.push_str(mut out, value)
+            }
+            if prefer is .Some(value) {
+                begin_field(mut out, mut wrote, "prefer")
+                std.json.push_str(mut out, value)
+            }
+            if regions is .Some(value) {
+                begin_field(mut out, mut wrote, "regions")
+                push_bool(mut out, value)
+            }
+            if scale is .Some(value) {
+                begin_field(mut out, mut wrote, "scale")
+                push_f64(mut out, value)
+            }
+            out.push_byte('}')
+        }
+        .Disconnect { id } => {
+            out.push_str("{\"cmd\":\"disconnect\"")
+            if id is .Some(value) {
+                out.push_str(",\"id\":")
+                std.json.push_str(mut out, value)
+            }
+            out.push_byte('}')
+        }
+        .Pair { id, accept } => {
+            out.push_str("{\"accept\":")
+            push_bool(mut out, accept)
+            out.push_str(",\"cmd\":\"pair\",\"id\":")
+            std.json.push_str(mut out, id)
+            out.push_byte('}')
+        }
+        .PairQR => out.push_str("{\"cmd\":\"pairQR\"}"),
+        .CancelPairQR => out.push_str("{\"cmd\":\"cancelPairQR\"}"),
+        .Forget { id } => {
+            out.push_str("{\"cmd\":\"forget\",\"id\":")
+            std.json.push_str(mut out, id)
+            out.push_byte('}')
+        }
+        .Rename { name } => {
+            out.push_str("{\"cmd\":\"rename\",\"name\":")
+            std.json.push_str(mut out, name)
+            out.push_byte('}')
+        }
+        .Mark { text } => {
+            out.push_str("{\"cmd\":\"mark\",\"text\":")
+            std.json.push_str(mut out, text)
+            out.push_byte('}')
+        }
+        .Quit => out.push_str("{\"cmd\":\"quit\"}"),
+    }
+    out.to_str() ?? "{}"
+}
+
+// Event builders (engine side)
+
+pub fn Event.ready(port: u16, service: str) -> Event {
+    Event.Ready { port, service: service.clone() }
+}
+
+pub fn Event.permissions(screen_recording: bool, accessibility: bool) -> Event {
+    Event.Permissions { screen_recording, accessibility }
+}
+
+pub fn Event.airdrop(everyone: bool) -> Event {
+    Event.AirDrop { everyone }
+}
+
+pub fn Event.identity(id: str, name: str) -> Event {
+    Event.Identity { id: id.clone(), name: name.clone() }
+}
+
+pub fn Event.trusted(clients: Vec<sidetab.trust_store.TrustedClient>) -> Event {
+    let entries = Vec.new<TrustedEntry>()
+    for i in 0..clients.len() {
+        let c = clients[i]
+        entries.push(TrustedEntry {
+            id: c.id.clone()
+            name: c.name.clone()
+            paired_at: .Some(c.paired_at.clone())
+            last_seen: .Some(c.last_seen.clone())
+        })
+    }
+    Event.Trusted { clients: entries }
+}
+
+pub fn Event.pair_request(id: str, name: str, code: str, transport: str) -> Event {
+    Event.PairRequest {
+        id: id.clone()
+        name: name.clone()
+        code: code.clone()
+        transport: .Some(transport.clone())
+    }
+}
+
+pub fn Event.usb_pair_request(id: str, name: str) -> Event {
+    Event.UsbPairRequest { id: id.clone(), name: name.clone() }
+}
+
+pub fn Event.pair_done(id: str, name: str, accept: bool, reason: str, method: PairMethod) -> Event {
+    Event.PairDone {
+        id: id.clone()
+        name: name.clone()
+        accept
+        reason: .Some(reason.clone())
+        method: .Some(method.wire())
+    }
+}
+
+pub fn Event.pair_qr(uri: str, addresses: Vec<str>, port: u16, ttl_sec: u64) -> Event {
+    Event.PairQr {
+        uri: .Some(uri.clone())
+        addresses: addresses.clone()
+        port: .Some(port)
+        ttl_sec: .Some(ttl_sec)
+        expired: false
+        reason: .None
+        error: .None
+    }
+}
+
+pub fn Event.pair_qr_error(message: str) -> Event {
+    Event.PairQr {
+        uri: .None
+        addresses: Vec.new<str>()
+        port: .None
+        ttl_sec: .None
+        expired: false
+        reason: .None
+        error: .Some(message.clone())
+    }
+}
+
+pub fn Event.pair_qr_expired(reason: str) -> Event {
+    Event.PairQr {
+        uri: .None
+        addresses: Vec.new<str>()
+        port: .None
+        ttl_sec: .None
+        expired: true
+        reason: .Some(reason.clone())
+        error: .None
+    }
+}
+
+pub fn Event.outdated_client(name: str, protocol: i64) -> Event {
+    Event.OutdatedClient { name: name.clone(), protocol }
+}
+
+pub fn Event.driver(installed: bool, url: str) -> Event {
+    Event.Driver { installed, url: .Some(url.clone()) }
+}
+
+pub fn Event.error(message: str) -> Event {
+    Event.Error { message: message.clone() }
+}
+
+pub fn Event.scale(scale: f64) -> Event {
+    Event.Scale { scale }
+}
+
+pub fn Event.display(display_id: u32, width_pt: f32, height_pt: f32, x: f32, y: f32) -> Event {
+    Event.Display { display_id, width_pt, height_pt, x, y }
+}
+
+pub fn Event.stats(fps: f32, mbps: f32, encode_ms: f32, rtt_ms: f32, skipped: u32) -> Event {
+    Event.Stats { fps, mbps, encode_ms, rtt_ms, skipped }
+}
+
+pub fn Event.client_connected(
+    id: Option<str>,
+    device: str,
+    peer: str,
+    transport: str,
+    width_px: u32,
+    height_px: u32,
+    stream_width_px: u32,
+    stream_height_px: u32,
+    tiles_x: u32,
+    tiles_y: u32,
+    fps: u32,
+) -> Event {
+    Event.Client {
+        id: id.clone()
+        state: "connected"
+        device: .Some(device.clone())
+        peer: .Some(peer.clone())
+        transport: .Some(transport.clone())
+        width_px: .Some(width_px)
+        height_px: .Some(height_px)
+        stream_width_px: .Some(stream_width_px)
+        stream_height_px: .Some(stream_height_px)
+        tiles_x: .Some(tiles_x)
+        tiles_y: .Some(tiles_y)
+        fps: .Some(fps)
+        reason: .None
+    }
+}
+
+pub fn Event.client_standby(
+    id: Option<str>,
+    device: str,
+    peer: str,
+    transport: str,
+    width_px: Option<u32>,
+    height_px: Option<u32>,
+) -> Event {
+    Event.Client {
+        id: id.clone()
+        state: "standby"
+        device: .Some(device.clone())
+        peer: .Some(peer.clone())
+        transport: .Some(transport.clone())
+        width_px
+        height_px
+        stream_width_px: .None
+        stream_height_px: .None
+        tiles_x: .None
+        tiles_y: .None
+        fps: .None
+        reason: .None
+    }
+}
+
+pub fn Event.client_disconnected(id: Option<str>, reason: str) -> Event {
+    Event.Client {
+        id: id.clone()
+        state: "disconnected"
+        device: .None
+        peer: .None
+        transport: .None
+        width_px: .None
+        height_px: .None
+        stream_width_px: .None
+        stream_height_px: .None
+        tiles_x: .None
+        tiles_y: .None
+        fps: .None
+        reason: .Some(reason.clone())
+    }
+}
+
+// Event encoding (engine side)
+
+pub fn Event.to_json(event: Event) -> str {
+    let out = std.bytes.Bytes.new()
+    match event {
+        .Ready { port, service } => {
+            out.push_str("{\"event\":\"ready\",\"port\":")
+            out.push_u64(port.to_u64())
+            out.push_str(",\"service\":")
+            std.json.push_str(mut out, service)
+            out.push_byte('}')
+        }
+        .Permissions { screen_recording, accessibility } => {
+            out.push_str("{\"accessibility\":")
+            push_bool(mut out, accessibility)
+            out.push_str(",\"event\":\"permissions\",\"screenRecording\":")
+            push_bool(mut out, screen_recording)
+            out.push_byte('}')
+        }
+        .Client { id, state, device, peer, transport, width_px, height_px, stream_width_px, stream_height_px, tiles_x, tiles_y, fps, reason } => {
+            out.push_byte('{')
+            let wrote = false
+            if device is .Some(value) {
+                begin_field(mut out, mut wrote, "device")
+                std.json.push_str(mut out, value)
+            }
+            begin_field(mut out, mut wrote, "event")
+            std.json.push_str(mut out, "client")
+            if fps is .Some(value) {
+                begin_field(mut out, mut wrote, "fps")
+                out.push_u64(value.to_u64())
+            }
+            if height_px is .Some(value) {
+                begin_field(mut out, mut wrote, "heightPx")
+                out.push_u64(value.to_u64())
+            }
+            if id is .Some(value) {
+                begin_field(mut out, mut wrote, "id")
+                std.json.push_str(mut out, value)
+            }
+            if peer is .Some(value) {
+                begin_field(mut out, mut wrote, "peer")
+                std.json.push_str(mut out, value)
+            }
+            if reason is .Some(value) {
+                begin_field(mut out, mut wrote, "reason")
+                std.json.push_str(mut out, value)
+            }
+            begin_field(mut out, mut wrote, "state")
+            std.json.push_str(mut out, state)
+            if stream_height_px is .Some(value) {
+                begin_field(mut out, mut wrote, "streamHeightPx")
+                out.push_u64(value.to_u64())
+            }
+            if stream_width_px is .Some(value) {
+                begin_field(mut out, mut wrote, "streamWidthPx")
+                out.push_u64(value.to_u64())
+            }
+            if tiles_x is .Some(value) {
+                begin_field(mut out, mut wrote, "tilesX")
+                out.push_u64(value.to_u64())
+            }
+            if tiles_y is .Some(value) {
+                begin_field(mut out, mut wrote, "tilesY")
+                out.push_u64(value.to_u64())
+            }
+            if transport is .Some(value) {
+                begin_field(mut out, mut wrote, "transport")
+                std.json.push_str(mut out, value)
+            }
+            if width_px is .Some(value) {
+                begin_field(mut out, mut wrote, "widthPx")
+                out.push_u64(value.to_u64())
+            }
+            out.push_byte('}')
+        }
+        .Identity { id, name } => {
+            out.push_str("{\"event\":\"identity\",\"id\":")
+            std.json.push_str(mut out, id)
+            out.push_str(",\"name\":")
+            std.json.push_str(mut out, name)
+            out.push_byte('}')
+        }
+        .PairRequest { id, name, code, transport } => {
+            out.push_byte('{')
+            let wrote = false
+            begin_field(mut out, mut wrote, "code")
+            std.json.push_str(mut out, code)
+            begin_field(mut out, mut wrote, "event")
+            std.json.push_str(mut out, "pairRequest")
+            begin_field(mut out, mut wrote, "id")
+            std.json.push_str(mut out, id)
+            begin_field(mut out, mut wrote, "name")
+            std.json.push_str(mut out, name)
+            if transport is .Some(value) {
+                begin_field(mut out, mut wrote, "transport")
+                std.json.push_str(mut out, value)
+            }
+            out.push_byte('}')
+        }
+        .UsbPairRequest { id, name } => {
+            out.push_str("{\"event\":\"usbPairRequest\",\"id\":")
+            std.json.push_str(mut out, id)
+            out.push_str(",\"name\":")
+            std.json.push_str(mut out, name)
+            out.push_byte('}')
+        }
+        .PairDone { id, name, accept, reason, method } => {
+            out.push_byte('{')
+            let wrote = false
+            begin_field(mut out, mut wrote, "accept")
+            push_bool(mut out, accept)
+            begin_field(mut out, mut wrote, "event")
+            std.json.push_str(mut out, "pairDone")
+            begin_field(mut out, mut wrote, "id")
+            std.json.push_str(mut out, id)
+            if method is .Some(value) {
+                begin_field(mut out, mut wrote, "method")
+                std.json.push_str(mut out, value)
+            }
+            begin_field(mut out, mut wrote, "name")
+            std.json.push_str(mut out, name)
+            if reason is .Some(value) {
+                begin_field(mut out, mut wrote, "reason")
+                std.json.push_str(mut out, value)
+            }
+            out.push_byte('}')
+        }
+        .PairQr { uri, addresses, port, ttl_sec, expired, reason, error } => {
+            out.push_byte('{')
+            let wrote = false
+            if uri.is_some() || !addresses.is_empty() {
+                begin_field(mut out, mut wrote, "addresses")
+                out.push_byte('[')
+                for i in 0..addresses.len() {
+                    if i > 0 { out.push_byte(',') }
+                    std.json.push_str(mut out, addresses[i])
+                }
+                out.push_byte(']')
+            }
+            if error is .Some(value) {
+                begin_field(mut out, mut wrote, "error")
+                std.json.push_str(mut out, value)
+            }
+            begin_field(mut out, mut wrote, "event")
+            std.json.push_str(mut out, "pairQR")
+            if expired {
+                begin_field(mut out, mut wrote, "expired")
+                out.push_str("true")
+            }
+            if port is .Some(value) {
+                begin_field(mut out, mut wrote, "port")
+                out.push_u64(value.to_u64())
+            }
+            if reason is .Some(value) {
+                begin_field(mut out, mut wrote, "reason")
+                std.json.push_str(mut out, value)
+            }
+            if ttl_sec is .Some(value) {
+                begin_field(mut out, mut wrote, "ttlSec")
+                out.push_u64(value)
+            }
+            if uri is .Some(value) {
+                begin_field(mut out, mut wrote, "uri")
+                std.json.push_str(mut out, value)
+            }
+            out.push_byte('}')
+        }
+        .OutdatedClient { name, protocol } => {
+            out.push_str("{\"event\":\"outdatedClient\",\"name\":")
+            std.json.push_str(mut out, name)
+            out.push_str(",\"protocol\":")
+            out.push_i64(protocol)
+            out.push_byte('}')
+        }
+        .Trusted { clients } => {
+            out.push_str("{\"clients\":[")
+            for i in 0..clients.len() {
+                if i > 0 { out.push_byte(',') }
+                let c = clients[i]
+                out.push_str("{\"id\":")
+                std.json.push_str(mut out, c.id)
+                out.push_str(",\"lastSeen\":")
+                push_opt_str(mut out, c.last_seen)
+                out.push_str(",\"name\":")
+                std.json.push_str(mut out, c.name)
+                out.push_str(",\"pairedAt\":")
+                push_opt_str(mut out, c.paired_at)
+                out.push_byte('}')
+            }
+            out.push_str("],\"event\":\"trusted\"}")
+        }
+        .AirDrop { everyone } => {
+            out.push_str("{\"event\":\"airdrop\",\"everyone\":")
+            push_bool(mut out, everyone)
+            out.push_byte('}')
+        }
+        .Driver { installed, url } => {
+            out.push_str("{\"event\":\"driver\",\"installed\":")
+            push_bool(mut out, installed)
+            out.push_str(",\"url\":")
+            push_opt_str(mut out, url)
+            out.push_byte('}')
+        }
+        .Display { display_id, width_pt, height_pt, x, y } => {
+            out.push_str("{\"displayId\":")
+            out.push_u64(display_id.to_u64())
+            out.push_str(",\"event\":\"display\",\"heightPt\":")
+            push_f32(mut out, height_pt)
+            out.push_str(",\"widthPt\":")
+            push_f32(mut out, width_pt)
+            out.push_str(",\"x\":")
+            push_f32(mut out, x)
+            out.push_str(",\"y\":")
+            push_f32(mut out, y)
+            out.push_byte('}')
+        }
+        .Stats { fps, mbps, encode_ms, rtt_ms, skipped } => {
+            out.push_str("{\"encodeMs\":")
+            push_f32(mut out, encode_ms)
+            out.push_str(",\"event\":\"stats\",\"fps\":")
+            push_f32(mut out, fps)
+            out.push_str(",\"mbps\":")
+            push_f32(mut out, mbps)
+            out.push_str(",\"rttMs\":")
+            push_f32(mut out, rtt_ms)
+            out.push_str(",\"skipped\":")
+            out.push_u64(skipped.to_u64())
+            out.push_byte('}')
+        }
+        .Error { message } => {
+            out.push_str("{\"event\":\"error\",\"message\":")
+            std.json.push_str(mut out, message)
+            out.push_byte('}')
+        }
+        .Scale { scale } => {
+            out.push_str("{\"event\":\"scale\",\"scale\":")
+            push_f64(mut out, scale)
+            out.push_byte('}')
+        }
+        .Unknown => out.push_str("{\"event\":\"unknown\"}"),
+    }
+    out.to_str() ?? "{}"
+}
+
+priv fn begin_field(mut out: std.bytes.Bytes, mut wrote: bool, key: str) {
+    if wrote { out.push_byte(',') }
+    wrote = true
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, value: bool) {
+    if value { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn push_opt_str(mut out: std.bytes.Bytes, value: Option<str>) {
+    if value is .Some(text) { std.json.push_str(mut out, text) } else { out.push_str("null") }
+}
+
+priv fn push_f64(mut out: std.bytes.Bytes, value: f64) {
+    let text = ""
+    text.push_f64_shortest(value)
+    out.push_str(text)
+}
+
+priv fn push_f32(mut out: std.bytes.Bytes, value: f32) {
+    let text = ""
+    text.push_f32_shortest(value)
+    out.push_str(text)
+}
+
+// Event parsing (panel side)
+
+@derive(Copy)
+priv enum BadInput { Bad }
+
+/// Parses one engine event line the way `app/src/engine.rs` deserializes it. Unknown event
+/// names become `Unknown`; malformed lines and wrong field types return none.
+pub fn Event.parse(line: str) -> Option<Event> {
+    try { .Some(parse_event(line)?) } catch {
+        BadInput.Bad => .None
+    }
+}
+
+priv fn parse_event(line: str) -> Event fails { BadInput } {
+    let root = try { std.json.Value.parse(line)? } catch {
+        std.json.Bad { .. } => fail .Bad
+    }
+    if !std.json.Value.is_object(root) { fail .Bad }
+    let .Some(tag_value) = std.json.Value.get_view(root, "event") else { fail .Bad }
+    let .Some(tag) = std.json.Value.as_str(tag_value) else { fail .Bad }
+
+    if tag == "ready" {
+        return Event.Ready { port: default_u16(root, "port")?, service: default_str(root, "service")? }
+    }
+    if tag == "permissions" {
+        return Event.Permissions {
+            screen_recording: default_bool(root, "screenRecording")?
+            accessibility: default_bool(root, "accessibility")?
+        }
+    }
+    if tag == "client" {
+        return Event.Client {
+            id: opt_str(root, "id")?
+            state: default_str(root, "state")?
+            device: opt_str(root, "device")?
+            peer: opt_str(root, "peer")?
+            transport: opt_str(root, "transport")?
+            width_px: opt_u32(root, "widthPx")?
+            height_px: opt_u32(root, "heightPx")?
+            stream_width_px: opt_u32(root, "streamWidthPx")?
+            stream_height_px: opt_u32(root, "streamHeightPx")?
+            tiles_x: opt_u32(root, "tilesX")?
+            tiles_y: opt_u32(root, "tilesY")?
+            fps: opt_u32(root, "fps")?
+            reason: opt_str(root, "reason")?
+        }
+    }
+    if tag == "identity" {
+        return Event.Identity { id: default_str(root, "id")?, name: default_str(root, "name")? }
+    }
+    if tag == "pairRequest" {
+        return Event.PairRequest {
+            id: default_str(root, "id")?
+            name: default_str(root, "name")?
+            code: default_str(root, "code")?
+            transport: opt_str(root, "transport")?
+        }
+    }
+    if tag == "usbPairRequest" {
+        return Event.UsbPairRequest { id: default_str(root, "id")?, name: default_str(root, "name")? }
+    }
+    if tag == "pairDone" {
+        return Event.PairDone {
+            id: default_str(root, "id")?
+            name: default_str(root, "name")?
+            accept: default_bool(root, "accept")?
+            reason: opt_str(root, "reason")?
+            method: opt_str(root, "method")?
+        }
+    }
+    if tag == "pairQR" {
+        return Event.PairQr {
+            uri: opt_str(root, "uri")?
+            addresses: str_array(root, "addresses")?
+            port: opt_u16(root, "port")?
+            ttl_sec: opt_u64(root, "ttlSec")?
+            expired: default_bool(root, "expired")?
+            reason: opt_str(root, "reason")?
+            error: opt_str(root, "error")?
+        }
+    }
+    if tag == "outdatedClient" {
+        return Event.OutdatedClient { name: default_str(root, "name")?, protocol: default_i64(root, "protocol")? }
+    }
+    if tag == "trusted" {
+        return Event.Trusted { clients: parse_trusted(root)? }
+    }
+    if tag == "airdrop" {
+        return Event.AirDrop { everyone: default_bool(root, "everyone")? }
+    }
+    if tag == "driver" {
+        return Event.Driver { installed: default_bool(root, "installed")?, url: opt_str(root, "url")? }
+    }
+    if tag == "display" {
+        return Event.Display {
+            display_id: default_u32(root, "displayId")?
+            width_pt: default_f32(root, "widthPt")?
+            height_pt: default_f32(root, "heightPt")?
+            x: default_f32(root, "x")?
+            y: default_f32(root, "y")?
+        }
+    }
+    if tag == "stats" {
+        return Event.Stats {
+            fps: default_f32(root, "fps")?
+            mbps: default_f32(root, "mbps")?
+            encode_ms: default_f32(root, "encodeMs")?
+            rtt_ms: default_f32(root, "rttMs")?
+            skipped: default_u32(root, "skipped")?
+        }
+    }
+    if tag == "error" {
+        return Event.Error { message: default_str(root, "message")? }
+    }
+    if tag == "scale" {
+        return Event.Scale { scale: default_f64(root, "scale")? }
+    }
+    Event.Unknown
+}
+
+priv fn parse_trusted(root: std.json.Value) -> Vec<TrustedEntry> fails { BadInput } {
+    let result = Vec.new<TrustedEntry>()
+    let .Some(field) = std.json.Value.get_view(root, "clients") else { return result }
+    if !std.json.Value.is_array(field) { fail .Bad }
+    let count = std.json.Value.len(field)
+    for i in 0..count {
+        let .Some(item) = std.json.Value.at_view(field, i) else { fail .Bad }
+        if !std.json.Value.is_object(item) { fail .Bad }
+        result.push(TrustedEntry {
+            id: default_str(item, "id")?
+            name: default_str(item, "name")?
+            paired_at: opt_str(item, "pairedAt")?
+            last_seen: opt_str(item, "lastSeen")?
+        })
+    }
+    result
+}
+
+priv fn default_str(root: std.json.Value, key: str) -> str fails { BadInput } {
+    let .Some(field) = std.json.Value.get_view(root, key) else { return "" }
+    let .Some(text) = std.json.Value.as_str(field) else { fail .Bad }
+    text
+}
+
+priv fn default_bool(root: std.json.Value, key: str) -> bool fails { BadInput } {
+    let .Some(field) = std.json.Value.get_view(root, key) else { return false }
+    let .Some(value) = std.json.Value.as_bool(field) else { fail .Bad }
+    value
+}
+
+priv fn default_i64(root: std.json.Value, key: str) -> i64 fails { BadInput } {
+    let .Some(field) = std.json.Value.get_view(root, key) else { return 0i64 }
+    let .Some(value) = std.json.Value.as_i64(field) else { fail .Bad }
+    value
+}
+
+priv fn default_u32(root: std.json.Value, key: str) -> u32 fails { BadInput } {
+    let .Some(field) = std.json.Value.get_view(root, key) else { return 0u32 }
+    let .Some(value) = std.json.Value.as_u64(field) else { fail .Bad }
+    if value > 4294967295u64 { fail .Bad }
+    value.to_u32()
+}
+
+priv fn default_u16(root: std.json.Value, key: str) -> u16 fails { BadInput } {
+    let .Some(field) = std.json.Value.get_view(root, key) else { return 0u16 }
+    let .Some(value) = std.json.Value.as_u64(field) else { fail .Bad }
+    if value > 65535u64 { fail .Bad }
+    value.to_u16()
+}
+
+priv fn default_f32(root: std.json.Value, key: str) -> f32 fails { BadInput } {
+    let .Some(field) = std.json.Value.get_view(root, key) else { return 0.0f32 }
+    let .Some(value) = std.json.Value.as_f64(field) else { fail .Bad }
+    value.to_f32()
+}
+
+priv fn default_f64(root: std.json.Value, key: str) -> f64 fails { BadInput } {
+    let .Some(field) = std.json.Value.get_view(root, key) else { return 0.0f64 }
+    let .Some(value) = std.json.Value.as_f64(field) else { fail .Bad }
+    value
+}
+
+priv fn opt_str(root: std.json.Value, key: str) -> Option<str> fails { BadInput } {
+    let .Some(field) = std.json.Value.get_view(root, key) else { return .None }
+    if std.json.Value.is_null(field) { return .None }
+    let .Some(text) = std.json.Value.as_str(field) else { fail .Bad }
+    .Some(text)
+}
+
+priv fn opt_u64(root: std.json.Value, key: str) -> Option<u64> fails { BadInput } {
+    let .Some(field) = std.json.Value.get_view(root, key) else { return .None }
+    if std.json.Value.is_null(field) { return .None }
+    let .Some(value) = std.json.Value.as_u64(field) else { fail .Bad }
+    .Some(value)
+}
+
+priv fn opt_u32(root: std.json.Value, key: str) -> Option<u32> fails { BadInput } {
+    let .Some(field) = std.json.Value.get_view(root, key) else { return .None }
+    if std.json.Value.is_null(field) { return .None }
+    let .Some(value) = std.json.Value.as_u64(field) else { fail .Bad }
+    if value > 4294967295u64 { fail .Bad }
+    .Some(value.to_u32())
+}
+
+priv fn opt_u16(root: std.json.Value, key: str) -> Option<u16> fails { BadInput } {
+    let .Some(field) = std.json.Value.get_view(root, key) else { return .None }
+    if std.json.Value.is_null(field) { return .None }
+    let .Some(value) = std.json.Value.as_u64(field) else { fail .Bad }
+    if value > 65535u64 { fail .Bad }
+    .Some(value.to_u16())
+}
+
+priv fn str_array(root: std.json.Value, key: str) -> Vec<str> fails { BadInput } {
+    let result = Vec.new<str>()
+    let .Some(field) = std.json.Value.get_view(root, key) else { return result }
+    if std.json.Value.is_null(field) { fail .Bad }
+    if !std.json.Value.is_array(field) { fail .Bad }
+    let count = std.json.Value.len(field)
+    for i in 0..count {
+        let .Some(item) = std.json.Value.at_view(field, i) else { fail .Bad }
+        let .Some(text) = std.json.Value.as_str(item) else { fail .Bad }
+        result.push(text)
+    }
+    result
+}

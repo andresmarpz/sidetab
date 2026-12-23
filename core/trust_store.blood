@@ -1,0 +1,339 @@
+/// Trusted tablets (`trusted.json`), host name (`host.json`) and host identity helpers.
+///
+/// Pure data layer: the caller reads and writes files, restricts permissions, generates the
+/// P-256 identity key and supplies time. Two on-disk JSON layouts exist; pick one with
+/// `FileFormat` when encoding. Both are accepted when decoding.
+namespace sidetab.trust_store
+
+/// `Swift` is compact JSON with sorted keys, written by the macOS engine.
+/// `Windows` is two-space pretty JSON in struct field order, written by the Rust engine.
+@derive(Eq, Copy, Show)
+pub enum FileFormat { Swift, Windows }
+
+@derive(Eq, Copy, Show)
+pub enum TrustError {
+    BadJson,
+    NotObject,
+    MissingClients,
+    BadClients,
+    BadClient,
+    MissingField,
+    BadField,
+}
+
+@derive(Eq)
+pub struct TrustedClient {
+    pub id: str
+    pub name: str
+    pub public_key: str
+    pub paired_at: str
+    pub last_seen: str
+}
+
+pub struct TrustStore {
+    pub clients: Vec<TrustedClient>
+}
+
+pub fn TrustStore.new() -> TrustStore {
+    TrustStore { clients: Vec.new<TrustedClient>() }
+}
+
+/// Decodes either engine's `trusted.json`. Unknown keys are ignored, duplicate keys take the
+/// last value and every required field must be a string.
+pub fn TrustStore.parse(bytes: [u8]) -> TrustStore fails { TrustError } {
+    let root = try { std.json.Value.parse_bytes(bytes)? } catch {
+        std.json.Bad { .. } => fail .BadJson
+    }
+    if !std.json.Value.is_object(root) { fail .NotObject }
+    let .Some(clients_value) = std.json.Value.get_view(root, "clients") else { fail .MissingClients }
+    if !std.json.Value.is_array(clients_value) { fail .BadClients }
+    let clients = Vec.new<TrustedClient>()
+    let count = std.json.Value.len(clients_value)
+    for i in 0..count {
+        let .Some(item) = std.json.Value.at_view(clients_value, i) else { fail .BadClient }
+        clients.push(parse_client(item)?)
+    }
+    TrustStore { clients }
+}
+
+priv fn parse_client(value: std.json.Value) -> TrustedClient fails { TrustError } {
+    if !std.json.Value.is_object(value) { fail .BadClient }
+    TrustedClient {
+        id: required_str(value, "id")?
+        name: required_str(value, "name")?
+        public_key: required_str(value, "publicKey")?
+        paired_at: required_str(value, "pairedAt")?
+        last_seen: required_str(value, "lastSeen")?
+    }
+}
+
+priv fn required_str(obj: std.json.Value, key: str) -> str fails { TrustError } {
+    let .Some(field) = std.json.Value.get_view(obj, key) else { fail .MissingField }
+    let .Some(text) = std.json.Value.as_str(field) else { fail .BadField }
+    text
+}
+
+/// Encodes `trusted.json` in the format the target engine reads and writes.
+pub fn TrustStore.encode(store: TrustStore, format: FileFormat) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    match format {
+        .Swift => {
+            out.push_str("{\"clients\":[")
+            for i in 0..store.clients.len() {
+                if i > 0 { out.push_byte(',') }
+                let c = store.clients[i]
+                out.push_str("{\"id\":")
+                std.json.push_str(mut out, c.id)
+                out.push_str(",\"lastSeen\":")
+                std.json.push_str(mut out, c.last_seen)
+                out.push_str(",\"name\":")
+                std.json.push_str(mut out, c.name)
+                out.push_str(",\"pairedAt\":")
+                std.json.push_str(mut out, c.paired_at)
+                out.push_str(",\"publicKey\":")
+                std.json.push_str(mut out, c.public_key)
+                out.push_byte('}')
+            }
+            out.push_str("]}")
+        }
+        .Windows => {
+            if store.clients.len() == 0 {
+                out.push_str("{\n  \"clients\": []\n}")
+            } else {
+                out.push_str("{\n  \"clients\": [\n")
+                for i in 0..store.clients.len() {
+                    let c = store.clients[i]
+                    out.push_str("    {\n      \"id\": ")
+                    std.json.push_str(mut out, c.id)
+                    out.push_str(",\n      \"name\": ")
+                    std.json.push_str(mut out, c.name)
+                    out.push_str(",\n      \"publicKey\": ")
+                    std.json.push_str(mut out, c.public_key)
+                    out.push_str(",\n      \"pairedAt\": ")
+                    std.json.push_str(mut out, c.paired_at)
+                    out.push_str(",\n      \"lastSeen\": ")
+                    std.json.push_str(mut out, c.last_seen)
+                    out.push_str("\n    }")
+                    if i + 1 < store.clients.len() { out.push_byte(',') }
+                    out.push_byte('\n')
+                }
+                out.push_str("  ]\n}")
+            }
+        }
+    }
+    out.into_vec()
+}
+
+pub fn TrustStore.find_index(store: TrustStore, id: str) -> Option<u64> {
+    for i in 0..store.clients.len() {
+        if store.clients[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn TrustStore.find(store: TrustStore, id: str) -> Option<TrustedClient> {
+    match TrustStore.find_index(store, id) {
+        .Some(i) => .Some(store.clients[i].clone()),
+        .None => .None,
+    }
+}
+
+pub fn TrustStore.is_trusted(store: TrustStore, id: str, public_key: str) -> bool {
+    for i in 0..store.clients.len() {
+        let c = store.clients[i]
+        if c.id == id && c.public_key == public_key { return true }
+    }
+    false
+}
+
+/// Upserts like the Swift engine: an empty name keeps an existing name, re-pairing the same key
+/// keeps `pairedAt`, and a new client without a name is called `tablet`.
+pub fn TrustStore.add_or_update(
+    mut store: TrustStore,
+    id: str,
+    name: str,
+    public_key: str,
+    now: str,
+) -> TrustedClient {
+    match TrustStore.find_index(store, id) {
+        .Some(index) => {
+            let existing = store.clients[index]
+            let updated = TrustedClient {
+                id: id.clone()
+                name: if name.is_empty() { existing.name.clone() } else { name.clone() }
+                public_key: public_key.clone()
+                paired_at: if existing.public_key == public_key { existing.paired_at.clone() } else { now.clone() }
+                last_seen: now.clone()
+            }
+            store.clients[index] = updated.clone()
+            updated
+        }
+        .None => {
+            let created = TrustedClient {
+                id: id.clone()
+                name: if name.is_empty() { "tablet" } else { name.clone() }
+                public_key: public_key.clone()
+                paired_at: now.clone()
+                last_seen: now.clone()
+            }
+            store.clients.push(created.clone())
+            created
+        }
+    }
+}
+
+/// Updates `lastSeen` and, when a non-empty name is given, the name. False when `id` is absent.
+pub fn TrustStore.touch(mut store: TrustStore, id: str, name: Option<str>, now: str) -> bool {
+    let .Some(index) = TrustStore.find_index(store, id) else { return false }
+    store.clients[index].last_seen = now.clone()
+    if name is .Some(value) {
+        if !value.is_empty() {
+            store.clients[index].name = value.clone()
+        }
+    }
+    true
+}
+
+/// Removes every record with `id`. True when at least one record was removed.
+pub fn TrustStore.remove(mut store: TrustStore, id: str) -> bool {
+    let before = store.clients.len()
+    let kept = Vec.new<TrustedClient>()
+    for i in 0..store.clients.len() {
+        let c = store.clients[i]
+        if c.id != id { kept.push(c.clone()) }
+    }
+    store.clients = kept
+    store.clients.len() != before
+}
+
+/// Parses `host.json` and returns the trimmed name, or none when unreadable or blank.
+pub fn parse_host_name(bytes: [u8]) -> Option<str> {
+    let parsed = try { std.json.Value.parse_bytes(bytes)? } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !std.json.Value.is_object(parsed) { return .None }
+    let .Some(field) = std.json.Value.get_view(parsed, "name") else { return .None }
+    let .Some(text) = std.json.Value.as_str(field) else { return .None }
+    let trimmed = text.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed.clone()) }
+}
+
+/// Encodes `host.json` in the format the target engine writes.
+pub fn encode_host_name(name: str, format: FileFormat) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    match format {
+        .Swift => {
+            out.push_str("{\"name\":")
+            std.json.push_str(mut out, name)
+            out.push_byte('}')
+        }
+        .Windows => {
+            out.push_str("{\n  \"name\": ")
+            std.json.push_str(mut out, name)
+            out.push_str("\n}")
+        }
+    }
+    out.into_vec()
+}
+
+/// First 16 bytes of SHA-256 of a 65-byte uncompressed SEC1 point, as 32 lowercase hex chars.
+pub fn device_id(sec1: [u8]) -> Option<str> {
+    if sec1.len() != 65 { return .None }
+    let digest = std.crypto.sha256(sec1)
+    .Some(std.enc.hex_str(digest[0..16]))
+}
+
+/// Standard padded base64 of an uncompressed SEC1 public key.
+pub fn encode_public_key(sec1: [u8]) -> str {
+    std.enc.base64_str(sec1, std.enc.Base64.Standard)
+}
+
+/// Checks the 65-byte uncompressed SEC1 shape. Curve membership is the crypto binding's job.
+pub fn parse_sec1_shape(base64_text: str) -> Option<[u8; 65]> {
+    let raw = try {
+        std.enc.base64_decode_vec(base64_text.trim(), std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    if raw.len() != 65 || raw[0] != 4u8 { return .None }
+    let out = [0u8; 65]
+    for i in 0..65 { out[i] = raw[i] }
+    .Some(out)
+}
+
+priv const P256_ORDER: [u8; 32] = [
+    0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84,
+    0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+]
+
+/// A P-256 private scalar is 32 big-endian bytes in `1..order`.
+pub fn identity_scalar_valid(bytes: [u8]) -> bool {
+    if bytes.len() != 32 { return false }
+    let nonzero = false
+    for i in 0..32 {
+        if bytes[i] != 0u8 { nonzero = true }
+    }
+    if !nonzero { return false }
+    for i in 0..32 {
+        if bytes[i] < P256_ORDER[i] { return true }
+        if bytes[i] > P256_ORDER[i] { return false }
+    }
+    false
+}
+
+/// Parses the 32-byte raw `identity.key` scalar after validating its range.
+pub fn parse_identity_scalar(bytes: [u8]) -> Option<[u8; 32]> {
+    if !identity_scalar_valid(bytes) { return .None }
+    let out = [0u8; 32]
+    for i in 0..32 { out[i] = bytes[i] }
+    .Some(out)
+}
+
+/// Unix seconds as `YYYY-MM-DDTHH:MM:SSZ` (Howard Hinnant's civil-from-days algorithm).
+pub fn format_unix_rfc3339(unix_secs: u64) -> str {
+    let days = (unix_secs / 86400).to_i64()
+    let rem = unix_secs % 86400
+    let hour = rem / 3600
+    let minute = (rem % 3600) / 60
+    let second = rem % 60
+
+    let z = days + 719468
+    let era = if z >= 0i64 { z } else { z - 146096 } / 146097
+    let doe = (z - era * 146097).to_u64()
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe.to_i64() + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = y + if m <= 2 { 1i64 } else { 0i64 }
+
+    let out = ""
+    push_pad4(mut out, year.to_u64())
+    out.push("-")
+    push_pad2(mut out, m)
+    out.push("-")
+    push_pad2(mut out, d)
+    out.push("T")
+    push_pad2(mut out, hour)
+    out.push(":")
+    push_pad2(mut out, minute)
+    out.push(":")
+    push_pad2(mut out, second)
+    out.push("Z")
+    out
+}
+
+priv fn push_pad2(mut out: str, value: u64) {
+    if value < 10 { out.push("0") }
+    out.push_u64(value)
+}
+
+priv fn push_pad4(mut out: str, value: u64) {
+    if value < 1000 { out.push("0") }
+    if value < 100 { out.push("0") }
+    if value < 10 { out.push("0") }
+    out.push_u64(value)
+}

@@ -1,0 +1,379 @@
+/// Engine settings, their validation from `configure`, and engine command-line options.
+///
+/// Pure: the caller supplies whether `SIDETAB_LINK_BUDGET` is enabled and handles process exit
+/// for `--qr-ttl-seconds` errors.
+namespace sidetab.settings
+
+pub const PRESET_SCALES: [f64; 4] = [1.0, 1.25, 1.5, 2.0]
+
+@derive(Eq, Copy, Show)
+pub enum Position { Auto, Left, Right }
+
+@derive(Eq, Copy, Show)
+pub enum Prefer { Sharpness, Smoothness }
+
+pub fn Position.wire(p: Position) -> str {
+    match p {
+        .Auto => "auto",
+        .Left => "left",
+        .Right => "right",
+    }
+}
+
+pub fn Position.parse(text: str) -> Option<Position> {
+    let lower = std.text.ascii_lower_str(text)
+    if lower == "auto" { return .Some(.Auto) }
+    if lower == "left" { return .Some(.Left) }
+    if lower == "right" { return .Some(.Right) }
+    .None
+}
+
+pub fn Prefer.wire(p: Prefer) -> str {
+    match p {
+        .Sharpness => "sharpness",
+        .Smoothness => "smoothness",
+    }
+}
+
+pub fn Prefer.parse(text: str) -> Option<Prefer> {
+    let lower = std.text.ascii_lower_str(text)
+    if lower == "sharpness" { return .Some(.Sharpness) }
+    if lower == "smoothness" { return .Some(.Smoothness) }
+    .None
+}
+
+@derive(Copy, Eq)
+pub struct Settings {
+    pub scale: f64 = 2.0
+    pub fps: u32 = 60
+    pub bitrate_mbps: f64 = 50.0
+    pub position: Position = .Auto
+    pub prefer: Prefer = .Sharpness
+    pub idle_refresh: bool = true
+    pub lossless: bool = true
+    pub dynamic_resolution: bool = true
+    pub regions: bool = true
+    pub front_buffer: bool = false
+    pub high_refresh: bool = false
+}
+
+pub fn Settings.default() -> Settings {
+    Settings {}
+}
+
+/// QP ceiling: higher bitrates allow finer detail.
+pub fn Settings.max_allowed_frame_qp(s: Settings) -> u32 {
+    if s.bitrate_mbps >= 40.0 { 36 } else if s.bitrate_mbps >= 20.0 { 38 } else { 40 }
+}
+
+/// The nearest preset scale; ties keep the earlier preset.
+pub fn closest_preset(scale: f64) -> f64 {
+    let best = PRESET_SCALES[0]
+    let best_distance = (best - scale).abs()
+    for i in 1..4 {
+        let candidate = PRESET_SCALES[i]
+        let distance = (candidate - scale).abs()
+        if distance < best_distance {
+            best = candidate
+            best_distance = distance
+        }
+    }
+    best
+}
+
+/// `DisplayGeometry.width_pt` and `height_pt`: pixels divided by scale clamped to at least 1.
+pub fn width_points(pixel_width: u32, scale: f64) -> u32 {
+    let divisor = if std.f64.is_nan(scale) || scale < 1.0 { 1.0 } else { scale }
+    round_points(pixel_width.to_f64() / divisor)
+}
+
+pub fn height_points(pixel_height: u32, scale: f64) -> u32 {
+    let divisor = if std.f64.is_nan(scale) || scale < 1.0 { 1.0 } else { scale }
+    round_points(pixel_height.to_f64() / divisor)
+}
+
+priv fn round_points(value: f64) -> u32 {
+    let rounded = std.f64.round(value)
+    if rounded <= 0.0 { return 0u32 }
+    if rounded >= std.u32.MAX.to_f64() { return std.u32.MAX }
+    rounded.to_u32()
+}
+
+/// One `configure` command's optional fields, straight from the control protocol.
+pub struct ConfigureUpdate {
+    pub scale: Option<f64> = .None
+    pub fps: Option<i64> = .None
+    pub bitrate_mbps: Option<f64> = .None
+    pub position: Option<str> = .None
+    pub prefer: Option<str> = .None
+    pub idle_refresh: Option<bool> = .None
+    pub lossless: Option<bool> = .None
+    pub dynamic_resolution: Option<bool> = .None
+    pub regions: Option<bool> = .None
+    pub front_buffer: Option<bool> = .None
+    pub high_refresh: Option<bool> = .None
+}
+
+/// CLI switches that cap settings from `configure`.
+@derive(Copy, Eq)
+pub struct SettingsGuards {
+    pub no_regions: bool = false
+    pub force_front: bool = false
+    pub no_high_refresh: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct ConfigureChange {
+    pub changed: bool
+    pub rebuild: bool
+}
+
+/// Applies the Swift engine's validation and clamps. `rebuild` is true when a cheap
+/// reconfigure is not enough and the session pipeline must restart.
+pub fn apply_configure(
+    mut settings: Settings,
+    update: ConfigureUpdate,
+    guards: SettingsGuards,
+) -> ConfigureChange {
+    let old = settings
+    if update.scale is .Some(value) {
+        if value >= 1.0 && value <= 4.0 { settings.scale = value }
+    }
+    if update.fps is .Some(value) {
+        if value >= 10i64 && value <= 120i64 { settings.fps = value.to_u32() }
+    }
+    if update.bitrate_mbps is .Some(value) {
+        if value >= 1.0 && value <= 200.0 { settings.bitrate_mbps = value }
+    }
+    if update.position is .Some(text) {
+        if Position.parse(text) is .Some(value) { settings.position = value }
+    }
+    if update.prefer is .Some(text) {
+        if Prefer.parse(text) is .Some(value) { settings.prefer = value }
+    }
+    if update.idle_refresh is .Some(value) { settings.idle_refresh = value }
+    if update.lossless is .Some(value) { settings.lossless = value }
+    if update.dynamic_resolution is .Some(value) { settings.dynamic_resolution = value }
+    if update.regions is .Some(value) { settings.regions = if guards.no_regions { false } else { value } }
+    if update.front_buffer is .Some(value) { settings.front_buffer = guards.force_front || value }
+    if update.high_refresh is .Some(value) { settings.high_refresh = if guards.no_high_refresh { false } else { value } }
+
+    let changed = settings != old
+    let rebuild = settings.scale != old.scale
+        || settings.fps != old.fps
+        || settings.bitrate_mbps != old.bitrate_mbps
+        || settings.prefer != old.prefer
+        || settings.dynamic_resolution != old.dynamic_resolution
+        || settings.regions != old.regions
+        || settings.front_buffer != old.front_buffer
+        || settings.high_refresh != old.high_refresh
+    ConfigureChange { changed, rebuild }
+}
+
+@derive(Eq, Copy, Show)
+pub enum OptionsError { QrTtlRange }
+
+pub fn OptionsError.message(e: OptionsError) -> str {
+    match e {
+        .QrTtlRange => "--qr-ttl-seconds must be between 1 and 600",
+    }
+}
+
+pub struct WatchdogArgs {
+    pub parent_pid: u32
+    pub adapter_luid_low: u32
+    pub adapter_luid_high: i32
+    pub target_id: u32
+    pub disarm_event: str
+}
+
+pub struct Options {
+    pub control_stdio: bool = false
+    pub port: u16 = 7878
+    pub no_bonjour: bool = false
+    pub serial: u32 = 1
+    pub data_dir: Option<str> = .None
+    pub treat_loopback_as_wifi: bool = false
+    pub qr_ttl_seconds: u64 = 120
+    pub no_regions: bool = false
+    pub no_region_copy: bool = false
+    pub force_front: bool = false
+    pub link_budget: bool = true
+    pub no_high_refresh: bool = false
+    pub settings: Settings = Settings {}
+    pub fake_source: bool = false
+    pub software_encoder: bool = false
+    pub host_name: Option<str> = .None
+    pub relaxed_handshake_limit: bool = false
+    pub watchdog: Option<WatchdogArgs> = .None
+}
+
+pub fn Options.default() -> Options {
+    Options {}
+}
+
+pub fn Options.guards(o: Options) -> SettingsGuards {
+    SettingsGuards {
+        no_regions: o.no_regions
+        force_front: o.force_front
+        no_high_refresh: o.no_high_refresh
+    }
+}
+
+/// Parses engine arguments (including argv[0]). `link_budget_default` comes from
+/// `SIDETAB_LINK_BUDGET != "0"`. Unknown flags are ignored, as before.
+pub fn parse_options(args: [str], link_budget_default: bool) -> Options fails { OptionsError } {
+    let opts = Options { link_budget: link_budget_default }
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--control-stdio" {
+            opts.control_stdio = true
+        } else if arg == "--no-bonjour" {
+            opts.no_bonjour = true
+        } else if arg == "--fake-source" {
+            opts.fake_source = true
+        } else if arg == "--software-encoder" {
+            opts.software_encoder = true
+        } else if arg == "--treat-loopback-as-wifi" {
+            opts.treat_loopback_as_wifi = true
+        } else if arg == "--data-dir" {
+            i += 1
+            if i < args.len() { opts.data_dir = .Some(args[i].clone()) }
+        } else if arg == "--name" {
+            i += 1
+            if i < args.len() {
+                let trimmed = args[i].trim()
+                if !trimmed.is_empty() { opts.host_name = .Some(trimmed.clone()) }
+            }
+        } else if arg == "--port" {
+            i += 1
+            if i < args.len() {
+                if parse_u16(args[i]) is .Some(value) { opts.port = value }
+            }
+        } else if arg == "--serial" {
+            i += 1
+            if i < args.len() {
+                if parse_u32(args[i]) is .Some(value) { opts.serial = value }
+            }
+        } else if arg == "--qr-ttl-seconds" {
+            i += 1
+            if i >= args.len() { fail .QrTtlRange }
+            let parsed = try { std.num.parse_i64(args[i])? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail .QrTtlRange
+            }
+            if parsed < 1i64 || parsed > 600i64 { fail .QrTtlRange }
+            opts.qr_ttl_seconds = parsed.to_u64()
+        } else if arg == "--scale" {
+            i += 1
+            if i < args.len() {
+                if parse_f64(args[i]) is .Some(value) {
+                    if value >= 1.0 && value <= 4.0 { opts.settings.scale = value }
+                }
+            }
+        } else if arg == "--fps" {
+            i += 1
+            if i < args.len() {
+                if parse_i64(args[i]) is .Some(value) {
+                    if value >= 10i64 && value <= 120i64 { opts.settings.fps = value.to_u32() }
+                }
+            }
+        } else if arg == "--bitrate" {
+            i += 1
+            if i < args.len() {
+                if parse_f64(args[i]) is .Some(value) {
+                    if value >= 1.0 && value <= 200.0 { opts.settings.bitrate_mbps = value }
+                }
+            }
+        } else if arg == "--position" {
+            i += 1
+            if i < args.len() {
+                if Position.parse(args[i]) is .Some(value) { opts.settings.position = value }
+            }
+        } else if arg == "--prefer" {
+            i += 1
+            if i < args.len() {
+                if Prefer.parse(args[i]) is .Some(value) { opts.settings.prefer = value }
+            }
+        } else if arg == "--no-idle-refresh" {
+            opts.settings.idle_refresh = false
+        } else if arg == "--no-lossless" {
+            opts.settings.lossless = false
+        } else if arg == "--no-dynamic-resolution" {
+            opts.settings.dynamic_resolution = false
+        } else if arg == "--no-regions" {
+            opts.no_regions = true
+            opts.settings.regions = false
+        } else if arg == "--no-region-copy" {
+            opts.no_region_copy = true
+        } else if arg == "--front-buffer" {
+            opts.force_front = true
+            opts.settings.front_buffer = true
+        } else if arg == "--no-link-budget" {
+            opts.link_budget = false
+        } else if arg == "--high-refresh" {
+            opts.settings.high_refresh = true
+        } else if arg == "--no-high-refresh" {
+            opts.no_high_refresh = true
+            opts.settings.high_refresh = false
+        } else if arg == "--watchdog-detach" {
+            i += 1
+            let parent_pid: Option<u32> = if i < args.len() { parse_u32(args[i]) } else { .None }
+            i += 1
+            let luid_low: Option<u32> = if i < args.len() { parse_u32(args[i]) } else { .None }
+            i += 1
+            let luid_high: Option<i32> = if i < args.len() { parse_i32(args[i]) } else { .None }
+            i += 1
+            let target_id: Option<u32> = if i < args.len() { parse_u32(args[i]) } else { .None }
+            i += 1
+            let disarm: Option<str> = if i < args.len() { .Some(args[i].clone()) } else { .None }
+            match (parent_pid, luid_low, luid_high, target_id, disarm) {
+                (.Some(parent_pid), .Some(adapter_luid_low), .Some(adapter_luid_high), .Some(target_id), .Some(disarm_event)) => {
+                    opts.watchdog = .Some(WatchdogArgs {
+                        parent_pid
+                        adapter_luid_low
+                        adapter_luid_high
+                        target_id
+                        disarm_event
+                    })
+                }
+                _ => {}
+            }
+        }
+        i += 1
+    }
+    opts
+}
+
+priv fn parse_u16(text: str) -> Option<u16> {
+    let value = try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if value <= 65535u64 { .Some(value.to_u16()) } else { .None }
+}
+
+priv fn parse_u32(text: str) -> Option<u32> {
+    let value = try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if value <= 4294967295u64 { .Some(value.to_u32()) } else { .None }
+}
+
+priv fn parse_i32(text: str) -> Option<i32> {
+    let value = try { std.num.parse_i64(text)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if value >= -2147483648i64 && value <= 2147483647i64 { .Some(value.to_i32()) } else { .None }
+}
+
+priv fn parse_i64(text: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(text)?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn parse_f64(text: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(text)?) } catch {
+        std.Malformed { .. } => .None
+    }
+}

@@ -19,6 +19,14 @@ jobs:
       - name: Check out
         uses: actions/checkout@v4
 
+      - name: Cache the Windows SDK and VC runtime
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/sidetab-xwin
+            ~/.cache/sidetab-vcredist
+          key: ${{ runner.os }}-xwin-0.10.0-${{ hashFiles('scripts/windows-sdk.sh', 'scripts/install-xwin.sh', 'scripts/fetch-vcredist.py') }}
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -38,6 +46,9 @@ jobs:
 
       - name: Install Blood
         run: ./scripts/install-blood.sh
+
+      - name: Fetch Blood packages
+        run: ~/.blood/bin/blood pkg fetch
 
       # Release signing secrets: SIDETAB_KEYSTORE_BASE64 (the release.keystore file),
       # SIDETAB_KEYSTORE_PASSWORD, SIDETAB_KEY_ALIAS (defaults to sidetab) and
@@ -95,27 +106,37 @@ jobs:
 
       - name: Build the Mac app
         run: |
-          brew install librsvg
+          brew install librsvg llvm lld xwin
           ./scripts/install-blood.sh
           ./scripts/build-mac.sh --no-install
           test "$(plutil -extract CFBundleShortVersionString raw dist/Sidetab.app/Contents/Info.plist)" = "${GITHUB_REF_NAME#v}"
           cmp dist/sidetab.apk dist/Sidetab.app/Contents/Resources/sidetab.apk
           codesign --verify --deep --strict dist/Sidetab.app
 
+      - name: Build the Windows app
+        run: |
+          ./scripts/build-windows.sh
+          test -f dist/Sidetab-windows-x64.zip
+          export PATH="/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/lld/bin:$PATH"
+          llvm-readobj --file-headers dist/build-windows/sidetab.exe | grep -q 'IMAGE_SUBSYSTEM_WINDOWS_GUI'
+          llvm-readobj --file-headers dist/build-windows/sidetab-engine.exe | grep -q 'IMAGE_SUBSYSTEM_WINDOWS_CUI'
+
       - name: Package the artifacts
         run: |
           ditto -c -k --keepParent dist/Sidetab.app dist/Sidetab-macos-arm64.zip
           cp dist/sidetab.apk dist/Sidetab-android.apk
           cd dist
-          shasum -a 256 Sidetab-macos-arm64.zip Sidetab-android.apk > SHA256SUMS
+          shasum -a 256 Sidetab-macos-arm64.zip Sidetab-android.apk Sidetab-windows-x64.zip > SHA256SUMS
 
       - name: Write the installation notes
         run: |
           cat > dist/release-notes.md <<'EOF'
-          Download both files to update the Mac and tablet together.
+          Download the builds to update the Mac, Windows PC and tablet together.
 
           - **Apple silicon, macOS 14+**: Unzip `Sidetab-macos-arm64.zip` and move Sidetab to Applications.
             The app is ad-hoc signed and not notarized. If blocked, use **Privacy & Security → Open Anyway**.
+          - **Windows 10/11 x64**: Unzip `Sidetab-windows-x64.zip` and run
+            `powershell -ExecutionPolicy Bypass -File install-windows.ps1 -Launch`.
           - **Android 8+**: Open `Sidetab-android.apk` on the tablet and allow installation from that source.
 
           See the [setup guide](https://github.com/andresmarpz/sidetab#readme) for pairing and USB requirements.
@@ -128,6 +149,7 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             dist/Sidetab-macos-arm64.zip \
             dist/Sidetab-android.apk \
+            dist/Sidetab-windows-x64.zip \
             dist/SHA256SUMS \
             --title "Sidetab $GITHUB_REF_NAME" \
             --notes-file dist/release-notes.md

@@ -236,6 +236,7 @@ pub shareable extern service Os {
     fn tcp_close(sock: u64) = "st_tcp_close";
     fn advertise(name: [u8], kind: [u8], port: u16, txt: [u8]) -> u64 = "st_advertise";
     fn advertise_stop(service: u64) = "st_advertise_stop";
+    fn advertise_stop_async(service: u64) = "st_advertise_stop_async";
     fn interfaces(mut out: [u8]) -> u64 = "st_interfaces";
     fn host_name(mut out: [u8]) -> u64 = "st_host_name";
     fn data_dir(mut out: [u8]) -> u64 = "st_data_dir";

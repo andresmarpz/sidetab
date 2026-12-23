@@ -48,12 +48,48 @@ pub fn Sender.share<T: ?Discard + std.Portable>(s: Sender<T>) -> Sender<T> {
 
 /// False when the loop has gone.
 pub fn Sender.send<T: std.Portable>(s: Sender<T>, move item: T) -> bool needs { Os } {
-    let sent = s.items.try_send(move item) is .Ok(_)
-    if sent { Os.queue_wake(s.queue) }
-    sent
+    match s.items.try_send(move item) {
+        .Ok(_) => {
+            Os.queue_wake(s.queue)
+            true
+        },
+        .Err(_) => false,
+    }
 }
 
-pub fn Sender.close<T: std.Portable>(move s: Sender<T>) {
+/// Sends a linear item; when the loop has gone, `drop_item` consumes it.
+pub fn Sender.post<T: ?Discard + std.Portable>(
+    s: Sender<T>,
+    move item: T,
+    drop_item: |move T| -> (),
+) -> bool needs { Os } {
+    match s.items.try_send(move item) {
+        .Ok(_) => {
+            Os.queue_wake(s.queue)
+            true
+        },
+        .Err(.Closed { item: rejected }) => {
+            drop_item(move rejected)
+            false
+        },
+        .Err(.Full { item: rejected }) => {
+            drop_item(move rejected)
+            false
+        },
+    }
+}
+
+pub fn Sender.close<T: ?Discard + std.Portable>(move s: Sender<T>) {
     let Sender { items, .. } = move s
     std.sync.Sink.release(move items)
+}
+
+/// Closes a mailbox whose items may be linear, consuming each buffered item with `drop_item`.
+pub fn Mailbox.close_with<T: ?Discard + std.Portable>(
+    move m: Mailbox<T>,
+    drop_item: |move T| -> (),
+) needs { Os } {
+    let Mailbox { queue, items } = move m
+    std.sync.Channel.close_drain<T>(move items, drop_item)
+    Os.queue_free(queue)
 }

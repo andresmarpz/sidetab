@@ -1,0 +1,999 @@
+/// The streaming session for one tablet connection. The session loop runs in its own fork and
+/// owns every native handle it touches.
+///
+/// Frame ownership: `Os` frame handles are owned references. A frame handle taken from a native
+/// queue event belongs to the session loop; it is released exactly once on every path. It is
+/// either released immediately, stored in one owning field (`LatestFrame.buffer`,
+/// `VideoState.last_buffer`, `VideoState.last_native_buffer`, or a deferred region frame), or
+/// handed to `enqueue_latest_frame`, which takes ownership and must store or release it. Moving
+/// a handle between fields transfers ownership; a second owner needs `Os.frame_retain` and its
+/// own release. Replacing a stored frame releases the old handle first. Stills event frames stay
+/// owned by the event loop and are released after the handler returns (a worker that keeps one
+/// retains it). Teardown releases every stored handle once.
+namespace engine;
+
+pub struct SessionConfig {
+    pub id: u64,
+    pub hello: sidetab.hello.Hello,
+    pub settings: sidetab.settings.Settings,
+    pub host_name: str,
+    pub serial: u32,
+    pub region_copy_allowed: bool,
+    pub link_budget_enabled: bool,
+    pub software_encoder: bool,
+    pub fake_source: bool,
+    pub telemetry: Option<TelemetryHandle>,
+}
+
+@derive(Copy)
+pub struct Deadlines {
+    pub tick_us: i64,
+    pub idle_us: i64,
+    pub idle_token: u64,
+    pub settle_us: i64,
+    pub settle_token: u64,
+    pub retry_us: i64,
+    pub still_us: i64,
+    pub still_drain_us: i64,
+    pub deferred_region_us: i64,
+    pub region_settle_us: i64,
+    pub link_us: i64,
+}
+
+pub fn Deadlines.new() -> Deadlines {
+    Deadlines {
+        tick_us: 0i64
+        idle_us: 0i64
+        idle_token: 0u64
+        settle_us: 0i64
+        settle_token: 0u64
+        retry_us: 0i64
+        still_us: 0i64
+        still_drain_us: 0i64
+        deferred_region_us: 0i64
+        region_settle_us: 0i64
+        link_us: 0i64
+    }
+}
+
+/// Microseconds the mailbox may block before the next due deadline; never negative.
+pub fn Deadlines.nearest_wait_us(d: Deadlines, now_us: i64) -> i64 {
+    let nearest: i64 = 0i64
+    let found: bool = false
+    if d.tick_us != 0i64 { nearest = d.tick_us; found = true }
+    if d.idle_us != 0i64 && (!found || d.idle_us < nearest) { nearest = d.idle_us; found = true }
+    if d.settle_us != 0i64 && (!found || d.settle_us < nearest) { nearest = d.settle_us; found = true }
+    if d.retry_us != 0i64 && (!found || d.retry_us < nearest) { nearest = d.retry_us; found = true }
+    if d.still_us != 0i64 && (!found || d.still_us < nearest) { nearest = d.still_us; found = true }
+    if d.still_drain_us != 0i64 && (!found || d.still_drain_us < nearest) { nearest = d.still_drain_us; found = true }
+    if d.deferred_region_us != 0i64 && (!found || d.deferred_region_us < nearest) { nearest = d.deferred_region_us; found = true }
+    if d.region_settle_us != 0i64 && (!found || d.region_settle_us < nearest) { nearest = d.region_settle_us; found = true }
+    if d.link_us != 0i64 && (!found || d.link_us < nearest) { nearest = d.link_us; found = true }
+    if !found {
+        return 1_000_000i64
+    }
+    let wait = nearest - now_us
+    if wait < 0i64 { 0i64 } else if wait > 1_000_000i64 { 1_000_000i64 } else { wait }
+}
+
+@derive(Copy, Eq)
+pub enum Rep { Native, Scaled }
+
+pub struct PolicyDecision {
+    pub rep: Rep,
+    pub rung: Option<i64>,
+    pub reason: str,
+}
+
+@derive(Copy, Eq)
+pub enum PendingKind {
+    Tiles
+    Scaled { rung: i64 }
+    Native
+    Region
+}
+
+@derive(Copy, Eq)
+pub enum EncoderKind { Native, Tiles, Scaled }
+
+@derive(Copy)
+pub struct EncoderSlot {
+    pub id: u32,
+    pub kind: EncoderKind,
+    pub rung: i64,
+    pub index: i64,
+}
+
+pub struct TileOut {
+    pub index: i64,
+    pub data: Vec<u8>,
+    pub keyframe: bool,
+}
+
+pub struct RegionInfo {
+    pub refresh: bool,
+    pub rate: i64,
+    pub rect_count: i64,
+    pub copies: i64,
+    pub copy_pixels: i64,
+    pub shift: Option<sidetab.region_copy.RegionShift>,
+    pub detect_us: u64,
+    pub verifies: i64,
+    pub segments: i64,
+    pub copy_detected: bool,
+    pub blocks_l: i64,
+    pub blocks_v: i64,
+    pub blocks_s: i64,
+    pub raw_bytes: i64,
+    pub comp_bytes: i64,
+    pub diff_us: u64,
+    pub pack_us: u64,
+    pub comp_us: u64,
+    pub why: str,
+}
+
+pub struct PendingSet {
+    pub kind: PendingKind,
+    pub pts_micros: u64,
+    pub mask: u8,
+    pub keyframe: bool,
+    pub prime: bool,
+    pub started: f64,
+    pub sc_pts_us: u64,
+    pub cap_us: u64,
+    pub enc_start_us: u64,
+    pub cut_done_us: u64,
+    pub key_reason: Option<str>,
+    pub dirty_blocks: Option<sidetab.block_mask.BlockMask>,
+    pub cls: i64,
+    pub scale_us: u64,
+    pub tiles: Vec<TileOut>,
+    pub region_info: Option<RegionInfo>,
+}
+
+pub fn PendingSet.expected(set: PendingSet) -> u64 {
+    match set.kind {
+        .Tiles => std.u8.popcount(set.mask).to_u64()
+        _ => 1u64
+    }
+}
+
+pub fn PendingSet.complete(set: PendingSet) -> bool {
+    set.tiles.len() >= set.expected()
+}
+
+pub struct UnackedSet {
+    pub pts: u64,
+    pub sent_at_us: i64,
+    pub kind: PendingKind,
+    pub unit: i64,
+    pub cls: i64,
+    pub bytes: i64,
+    pub encode_us: i64,
+    pub clean: bool,
+}
+
+pub struct LatestFrame {
+    pub capture: u64,
+    pub buffer: u64,
+    pub pts_us: u64,
+    pub sc_pts_us: u64,
+    pub cap_us: u64,
+    pub display_us: u64,
+    pub dirty: Vec<sidetab.block_mask.DirtyRect>,
+    pub unknown_dirty: bool,
+}
+
+pub struct StillItem {
+    pub rect: sidetab.block_mask.BlockRect,
+    pub png: Vec<u8>,
+    pub pts_micros: u64,
+    pub snapshot_epoch: u64,
+    pub capture_us: u64,
+    pub encode_us: u64,
+}
+
+pub struct VideoBytesSample {
+    pub us: i64,
+    pub bytes: i64,
+}
+
+pub struct RegionGroup {
+    pub rects: Vec<sidetab.region_copy.PixelRect>,
+    pub chunks: Vec<sidetab.region_codec.Chunk>,
+    pub raw_bytes: i64,
+    pub comp_bytes: i64,
+}
+
+pub struct RegionDetectInfo {
+    pub copies: i64,
+    pub copy_pixels: i64,
+    pub shift: Option<sidetab.region_copy.RegionShift>,
+    pub detect_us: u64,
+    pub verifies: i64,
+    pub segments: i64,
+}
+
+pub struct DisplayState {
+    pub display: u64,
+    pub display_id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width_pt: u32,
+    pub height_pt: u32,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub display_hz: i64,
+    pub high_refresh_refused: bool,
+    pub active_scale: f64,
+    pub active_point_width: u32,
+    pub active_point_height: u32,
+    pub active_pixel_width: u32,
+    pub active_pixel_height: u32,
+    pub region_refresh_requested_at: f64,
+    pub last_region_refresh_at: f64,
+    pub logged_region_native_ignored: bool,
+}
+
+pub struct CaptureState {
+    pub capture: u64,
+    pub latest_frame: Option<LatestFrame>,
+    pub frame_drain_scheduled: bool,
+    pub coalesced_skipped: i64,
+    pub capture_rate_window_start_us: i64,
+    pub capture_rate_last_us: i64,
+    pub capture_rate_frames: i64,
+    pub logged_capture_rate_warning: bool,
+}
+
+pub struct VideoState {
+    pub stream_mode: sidetab.hello.StreamMode,
+    pub stream_fps: i64,
+    pub hybrid_plan: Option<sidetab.hello.HybridPlan>,
+    pub has_native: bool,
+    pub encoder: u64,
+    pub tile_encoders: Vec<u64>,
+    pub scaled_encoders: Vec<u64>,
+    pub encoder_slots: Vec<EncoderSlot>,
+    pub next_encoder_id: u32,
+    pub policy: Option<sidetab.motion_policy.Policy>,
+    pub content_probe: Option<sidetab.content_probe.ContentProbe>,
+    pub needs_prime: bool,
+    pub tablet_scaled_rung: i64,
+    pub scaled_last_key_at: f64,
+    pub scaled_in_flight: i64,
+    pub deferred_rep: PendingKind,
+    pub last_frame_rep: PendingKind,
+    pub last_policy_rep: Option<Rep>,
+    pub last_policy_rung: Option<i64>,
+    pub last_decision_us: u64,
+    pub native_needs_key: bool,
+    pub native_key_reason: str,
+    pub scaled_needs_key: bool,
+    pub scaled_key_reason: str,
+    pub last_scaled_submit_rung: i64,
+    pub last_native_key_at: f64,
+    pub frames_sent: i64,
+    pub bytes_sent: i64,
+    pub skipped_frames: i64,
+    pub encode_ms_total: f64,
+    pub encode_count: i64,
+    pub untiled_in_flight: i64,
+    pub last_buffer: u64,
+    pub last_native_buffer: u64,
+    pub last_pts_us: u64,
+    pub last_pts_valid: bool,
+    pub last_cap_us: u64,
+    pub last_sc_pts_us: u64,
+    pub last_submitted_pts_micros: u64,
+    pub frame_sequence: u64,
+    pub still_sent: bool,
+    pub idle_retries: i64,
+    pub deferred_frame_pending: bool,
+    pub pending_dirty_mask: u8,
+    pub pending_sets: Vec<PendingSet>,
+    pub unacked_sets: Vec<UnackedSet>,
+    pub acks_seen: bool,
+    pub last_native_sent_us: i64,
+    pub last_scaled_sent_us: i64,
+    pub last_scaled_submit_us: i64,
+}
+
+pub struct TilesState {
+    pub grid: Option<sidetab.tiles.TileGrid>,
+    pub tile_stale_mask: u8,
+    pub last_full_set_at: f64,
+    pub tile_keyframe_at: Vec<f64>,
+    pub last_tile_refresh_at: f64,
+}
+
+pub struct RegionsState {
+    pub gpu: Option<RegionGpu>,
+    pub planner: Option<sidetab.region_planner.Planner>,
+    pub active: bool,
+    pub unavailable: bool,
+    pub copy_allowed: bool,
+    pub copy_negotiated: bool,
+    pub last_shift: Option<sidetab.region_copy_detect.Previous>,
+    pub codec: sidetab.region_codec.Codec,
+    pub needs_refresh: bool,
+    pub rate_governor: Option<sidetab.rate_governor.RateGovernor>,
+    pub deferred_region_frame: Option<(LatestFrame, i64)>,
+    pub last_processed_cap_us: u64,
+    pub decimated_frames: i64,
+    pub refresh_requested_at: f64,
+    pub last_refresh_at: f64,
+    pub logged_native_ignored: bool,
+    pub copy_detect: Option<CopyDetect>,
+    pub split: Option<sidetab.region_planner.Split>,
+    pub decision: Option<sidetab.region_planner.Decision>,
+    pub due_mask: Option<sidetab.block_mask.BlockMask>,
+}
+
+pub struct StillsState {
+    pub tracker: Option<sidetab.stills.StillTracker>,
+    pub pending_dirty_blocks: Option<sidetab.block_mask.BlockMask>,
+    pub queue: Vec<StillItem>,
+    pub in_flight: bool,
+    pub generation: u64,
+    pub has_sent_video_frame: bool,
+    pub logged_capture_error: bool,
+    pub worker: Option<StillsWorker>,
+}
+
+pub struct LinkState {
+    pub enabled: bool,
+    pub active: bool,
+    pub meter: Option<sidetab.link_budget.LinkMeter>,
+    pub rung_governor: Option<sidetab.link_budget.RungGovernor>,
+    pub region_bucket: Option<sidetab.link_budget.RegionBucket>,
+    pub region_rate_bps: f64,
+    pub video_target_bps: i64,
+    pub last_budget_compute_us: i64,
+    pub last_link_tick_us: i64,
+    pub last_link_line_us: i64,
+    pub last_link_ping_us: i64,
+    pub last_rtt_feed_us: i64,
+    pub video_bytes_window: Vec<VideoBytesSample>,
+    pub region_bytes_since_line: i64,
+    pub overflow_count: i64,
+    pub overflow_bytes: i64,
+    pub settle_blocks_since_line: i64,
+    pub region_est_bytes_per_block: f64,
+    pub last_bitrate_change_us: i64,
+}
+
+pub struct Session {
+    pub id: u64,
+    pub client: ClientLink,
+    pub to_engine: Sender<EngineMail>,
+    pub hello: sidetab.hello.Hello,
+    pub settings: sidetab.settings.Settings,
+    pub host_name: str,
+    pub serial: u32,
+    pub region_copy_allowed: bool,
+    pub link_budget_enabled: bool,
+    pub software_encoder: bool,
+    pub fake_source: bool,
+    pub telemetry: Option<TelemetryHandle>,
+    pub display: DisplayState,
+    pub capture: CaptureState,
+    pub video: VideoState,
+    pub tiles: TilesState,
+    pub regions: RegionsState,
+    pub stills: StillsState,
+    pub link: LinkState,
+    pub cursor: CursorSampler,
+    pub deadlines: Deadlines,
+    pub started: bool,
+    pub stopped: bool,
+    pub cancelling: bool,
+    pub pipeline_generation: u64,
+}
+
+/// Selects the stream mode and hybrid plan the way `Session.init` does.
+pub fn initial_stream(
+    hello: sidetab.hello.Hello,
+    settings: sidetab.settings.Settings,
+) -> (sidetab.hello.StreamMode, i64, Option<sidetab.hello.HybridPlan>, bool) {
+    let plan = hello.hybrid_plan(settings.fps.to_i64(), settings.dynamic_resolution)
+    match plan {
+        .Some(value) => {
+            let has_native = value.native.is_some()
+            let mode = match value.native {
+                .Some(native_mode) => native_mode,
+                .None => sidetab.hello.StreamMode {
+                    width_px: value.canvas_width
+                    height_px: value.canvas_height
+                    max_fps: value.fps
+                    tiles_x: 1i64
+                    tiles_y: 1i64
+                },
+            }
+            let fps = value.fps
+            (mode, fps, .Some(value), has_native)
+        }
+        .None => {
+            let selection = hello.select_mode(settings.fps.to_i64(), sidetab.settings.Prefer.wire(settings.prefer))
+            (selection.0, selection.1, .None, false)
+        }
+    }
+}
+
+pub fn Session.new(
+    move config: SessionConfig,
+    move link: ClientLink,
+    move to_engine: Sender<EngineMail>,
+) -> Session {
+    let SessionConfig {
+        id,
+        hello,
+        settings,
+        host_name,
+        serial,
+        region_copy_allowed,
+        link_budget_enabled,
+        software_encoder,
+        fake_source,
+        telemetry,
+    } = move config
+    let (mode, fps, plan, has_native) = initial_stream(hello, settings)
+    let active_scale = settings.scale
+    Session {
+        id
+        client: link
+        to_engine
+        hello
+        settings
+        host_name
+        serial
+        region_copy_allowed
+        link_budget_enabled
+        software_encoder
+        fake_source
+        telemetry
+        display: DisplayState {
+            display: 0u64
+            display_id: 0u32
+            x: 0i32
+            y: 0i32
+            width_pt: 0u32
+            height_pt: 0u32
+            pixel_width: 0u32
+            pixel_height: 0u32
+            display_hz: 60i64
+            high_refresh_refused: false
+            active_scale
+            active_point_width: 0u32
+            active_point_height: 0u32
+            active_pixel_width: 0u32
+            active_pixel_height: 0u32
+            region_refresh_requested_at: 0.0
+            last_region_refresh_at: 0.0
+            logged_region_native_ignored: false
+        }
+        capture: CaptureState {
+            capture: 0u64
+            latest_frame: .None
+            frame_drain_scheduled: false
+            coalesced_skipped: 0i64
+            capture_rate_window_start_us: 0i64
+            capture_rate_last_us: 0i64
+            capture_rate_frames: 0i64
+            logged_capture_rate_warning: false
+        }
+        video: VideoState {
+            stream_mode: mode
+            stream_fps: fps
+            hybrid_plan: plan
+            has_native
+            encoder: 0u64
+            tile_encoders: []
+            scaled_encoders: []
+            encoder_slots: []
+            next_encoder_id: 1u32
+            policy: .None
+            content_probe: .None
+            needs_prime: false
+            tablet_scaled_rung: -1i64
+            scaled_last_key_at: 0.0
+            scaled_in_flight: 0i64
+            deferred_rep: PendingKind.Native
+            last_frame_rep: PendingKind.Native
+            last_policy_rep: .None
+            last_policy_rung: .None
+            last_decision_us: 0u64
+            native_needs_key: true
+            native_key_reason: "initial"
+            scaled_needs_key: false
+            scaled_key_reason: "initial"
+            last_scaled_submit_rung: -1i64
+            last_native_key_at: 0.0
+            frames_sent: 0i64
+            bytes_sent: 0i64
+            skipped_frames: 0i64
+            encode_ms_total: 0.0
+            encode_count: 0i64
+            untiled_in_flight: 0i64
+            last_buffer: 0u64
+            last_native_buffer: 0u64
+            last_pts_us: 0u64
+            last_pts_valid: false
+            last_cap_us: 0u64
+            last_sc_pts_us: 0u64
+            last_submitted_pts_micros: 0u64
+            frame_sequence: 0u64
+            still_sent: false
+            idle_retries: 0i64
+            deferred_frame_pending: false
+            pending_dirty_mask: 0u8
+            pending_sets: []
+            unacked_sets: []
+            acks_seen: false
+            last_native_sent_us: 0i64
+            last_scaled_sent_us: 0i64
+            last_scaled_submit_us: 0i64
+        }
+        tiles: TilesState {
+            grid: .None
+            tile_stale_mask: 0u8
+            last_full_set_at: 0.0
+            tile_keyframe_at: []
+            last_tile_refresh_at: 0.0
+        }
+        regions: RegionsState {
+            gpu: .None
+            planner: .None
+            active: false
+            unavailable: false
+            copy_allowed: region_copy_allowed
+            copy_negotiated: false
+            last_shift: .None
+            codec: sidetab.region_codec.Codec.Raw
+            needs_refresh: false
+            rate_governor: .None
+            deferred_region_frame: .None
+            last_processed_cap_us: 0u64
+            decimated_frames: 0i64
+            refresh_requested_at: 0.0
+            last_refresh_at: 0.0
+            logged_native_ignored: false
+            copy_detect: .None
+            split: .None
+            decision: .None
+            due_mask: .None
+        }
+        stills: StillsState {
+            tracker: .None
+            pending_dirty_blocks: .None
+            queue: []
+            in_flight: false
+            generation: 0u64
+            has_sent_video_frame: false
+            logged_capture_error: false
+            worker: .None
+        }
+        link: LinkState {
+            enabled: link_budget_enabled
+            active: false
+            meter: .None
+            rung_governor: .None
+            region_bucket: .None
+            region_rate_bps: sidetab.link_budget.REGION_MIN_RATE_BPS
+            video_target_bps: 0i64
+            last_budget_compute_us: 0i64
+            last_link_tick_us: 0i64
+            last_link_line_us: 0i64
+            last_link_ping_us: 0i64
+            last_rtt_feed_us: 0i64
+            video_bytes_window: []
+            region_bytes_since_line: 0i64
+            overflow_count: 0i64
+            overflow_bytes: 0i64
+            settle_blocks_since_line: 0i64
+            region_est_bytes_per_block: sidetab.link_budget.INITIAL_EST_BYTES_PER_BLOCK
+            last_bitrate_change_us: 0i64
+        }
+        cursor: CursorSampler.new()
+        deadlines: Deadlines.new()
+        started: false
+        stopped: false
+        cancelling: false
+        pipeline_generation: 0u64
+    }
+}
+
+pub fn now_us_i64() -> i64 needs { Os } {
+    Os.now_us().to_i64()
+}
+
+pub fn now_secs() -> f64 needs { Os } {
+    Os.now_us().to_f64() / 1_000_000.0
+}
+
+pub fn log_message(message: str) needs { Os } {
+    let line: str = "[session] ${message}"
+    Os.log(std.bytes.of_str(line).view_of())
+}
+
+pub fn emit_note(s: Session, move note: SessionNote) needs { Os } {
+    let _ = Sender.send(s.to_engine, EngineMail.Session { session: s.id, note })
+}
+
+pub fn emit_event(s: Session, move event: sidetab.control.Event) needs { Os } {
+    let note = SessionNote.Event { event }
+    emit_note(s, move note)
+}
+
+pub fn telemetry_active(s: Session) -> bool {
+    match s.telemetry {
+        .Some(handle) => TelemetryHandle.is_active(handle),
+        .None => false,
+    }
+}
+
+pub fn is_tiled(s: Session) -> bool {
+    sidetab.hello.StreamMode.tiled(s.video.stream_mode)
+}
+
+pub fn has_native_path(s: Session) -> bool {
+    s.video.hybrid_plan is .None || s.video.has_native
+}
+
+pub fn max_allowed_frame_qp(s: Session) -> u32 {
+    sidetab.settings.Settings.max_allowed_frame_qp(s.settings)
+}
+
+pub fn front_presented(s: Session) -> bool {
+    if !s.settings.front_buffer || !(s.regions.active || s.video.hybrid_plan is .Some) {
+        return false
+    }
+    for entry in s.hello.present {
+        if entry == "front" { return true }
+    }
+    false
+}
+
+pub fn find_encoder(s: Session, id: u32) -> Option<EncoderSlot> {
+    for slot in s.video.encoder_slots {
+        if slot.id == id {
+            return .Some(slot)
+        }
+    }
+    .None
+}
+
+pub fn emit_telemetry_line(s: Session, line: str) {
+    match s.telemetry {
+        .Some(handle) => {
+            let _ = TelemetryHandle.emit_line(handle, line)
+        }
+        .None => {}
+    }
+}
+
+pub fn take_bytes_handle(handle: u64) -> Vec<u8> needs { Os } {
+    if handle == 0u64 { return [] }
+    let len = Os.bytes_len(handle)
+    let data: Vec<u8> = Vec.zeroed_u8(len)
+    if len > 0u64 {
+        let view: [u8] = data.slice_mut(0u64, len)
+        let _ = Os.bytes_read(handle, mut view)
+    }
+    Os.bytes_free(handle)
+    data
+}
+
+pub fn take_str_handle(handle: u64) -> str needs { Os } {
+    let data = take_bytes_handle(handle)
+    try {
+        std.text.from_utf8(data)?
+    } catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+pub fn read_frame_dirty(frame: u64) -> Vec<sidetab.block_mask.DirtyRect> needs { Os } {
+    if frame == 0u64 { return [] }
+    let info = FrameInfo { width: 0u32, height: 0u32, format: 0u32, dirty_count: 0u32 }
+    if Os.frame_info(frame, mut info) == 0i32 || info.dirty_count == 0u32 {
+        return []
+    }
+    let count = info.dirty_count.to_u64()
+    let buf: Vec<Rect> = Vec.filled(count, Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 })
+    let slice: [Rect] = buf.slice_mut(0u64, count)
+    let got = Os.frame_dirty(frame, mut slice)
+    let n: u64 = std.num.min(got, count)
+    let out: Vec<sidetab.block_mask.DirtyRect> =
+        Vec.with_capacity<sidetab.block_mask.DirtyRect>(n)
+    for i in 0..n {
+        let r = buf[i]
+        if !std.f64.is_finite(r.x) || !std.f64.is_finite(r.y)
+            || !std.f64.is_finite(r.width) || !std.f64.is_finite(r.height) {
+            continue
+        }
+        let x0f = std.f64.min(r.x, r.x + r.width)
+        let x1f = std.f64.max(r.x, r.x + r.width)
+        let y0f = std.f64.min(r.y, r.y + r.height)
+        let y1f = std.f64.max(r.y, r.y + r.height)
+        let x0 = std.f64.floor(x0f).to_i32_sat()
+        let y0 = std.f64.floor(y0f).to_i32_sat()
+        let x1 = std.f64.ceil(x1f).to_i32_sat()
+        let y1 = std.f64.ceil(y1f).to_i32_sat()
+        if x1 > x0 && y1 > y0 {
+            out.push(sidetab.block_mask.DirtyRect {
+                x: x0
+                y: y0
+                width: x1 - x0
+                height: y1 - y0
+            })
+        }
+    }
+    out
+}
+
+fn drain_mailbox(mut s: Session, mail: Mailbox<SessionMail>) needs { Os, std.tasks.Tasks, std.sys.Clock } {
+    loop {
+        match Mailbox.take(mail) {
+            .Some(item) => handle_mail(mut s, item),
+            .None => break,
+        }
+        if s.stopped { break }
+    }
+}
+
+fn dispatch_sample(
+    mut s: Session,
+    source: u32,
+    data: Vec<u8>,
+    pts_us: u64,
+    keyframe: bool,
+    scale_us: u64,
+) needs { Os, std.tasks.Tasks, std.sys.Clock } {
+    match find_encoder(s, source) {
+        .Some(slot) => match slot.kind {
+            .Native => send_frame(mut s, data, keyframe, pts_us),
+            .Tiles => handle_tile_output(mut s, slot.index, data, keyframe, pts_us),
+            .Scaled => {
+                update_scaled_set(mut s, pts_us, scale_us)
+                handle_scaled_output(mut s, slot.rung, data, keyframe, pts_us)
+            }
+        },
+        .None => {}
+    }
+}
+
+fn dispatch_dropped(
+    mut s: Session,
+    source: u32,
+    pts_us: u64,
+) needs { Os, std.tasks.Tasks, std.sys.Clock } {
+    match find_encoder(s, source) {
+        .Some(slot) => match slot.kind {
+            .Native => handle_untiled_drop(mut s, pts_us),
+            .Tiles => handle_tile_drop(mut s, slot.index, pts_us),
+            .Scaled => handle_scaled_drop(mut s, slot.rung, pts_us),
+        },
+        .None => {}
+    }
+}
+
+fn handle_encoder_error(s: Session, source: u32, message: str) needs { Os } {
+    match find_encoder(s, source) {
+        .Some(slot) => match slot.kind {
+            .Native => log_message("encoder: ${message}"),
+            .Tiles => log_message("tile ${slot.index} encoder: ${message}"),
+            .Scaled => log_message("scaled rung ${slot.index} encoder: ${message}"),
+        },
+        .None => {}
+    }
+}
+
+fn handle_native_event(
+    mut s: Session,
+    event: Event,
+    mail: Mailbox<SessionMail>,
+) needs { Os, std.tasks.Tasks, std.sys.Clock } {
+    match event.kind {
+        EVENT_WAKE => drain_mailbox(mut s, mail),
+        EVENT_FRAME => {
+            if event.handle == 0u64 { return }
+            if s.stopped || s.capture.capture == 0u64 {
+                Os.frame_release(event.handle)
+                return
+            }
+            let dirty = read_frame_dirty(event.handle)
+            let cap_us = if event.c != 0u64 { event.c } else { Os.now_us() }
+            enqueue_latest_frame(
+                mut s, s.capture.capture, event.handle, event.b, cap_us, event.a, dirty
+            )
+        }
+        EVENT_CAPTURE_FAILED => {
+            let message = take_str_handle(event.handle)
+            handle_capture_error(mut s, message, s.pipeline_generation)
+        }
+        EVENT_STILL => {
+            handle_still_event(mut s, event.source, event.handle)
+            if event.handle != 0u64 { Os.frame_release(event.handle) }
+        }
+        EVENT_SAMPLE => {
+            let data = take_bytes_handle(event.handle)
+            dispatch_sample(mut s, event.source, data, event.a, event.b != 0u64, event.c)
+        }
+        EVENT_SAMPLE_DROPPED => dispatch_dropped(mut s, event.source, event.a),
+        EVENT_ENCODER_FAILED => {
+            let message = take_str_handle(event.handle)
+            handle_encoder_error(s, event.source, message)
+        }
+        EVENT_DISPLAY_CHANGED => poll_display_mode(mut s),
+        EVENT_QUIT => stop_locked(mut s, .None, false, false, .None),
+        EVENT_FRONT_APP => {
+            if event.handle != 0u64 { Os.bytes_free(event.handle) }
+        }
+        _ => {
+            let _ = event
+        }
+    }
+}
+
+pub fn handle_mail(mut s: Session, item: SessionMail) needs { Os, std.tasks.Tasks, std.sys.Clock } {
+    match item {
+        .Message { kind, payload } => handle(mut s, kind, payload),
+        .Ack { pts_us, stats } => record_ack(mut s, pts_us, stats),
+        .Presented { payload, received_us } => handle_presented(s, payload, received_us),
+        .SendDone { token: _, bytes, start_us, done_us, waited } => {
+            handle_send_done(mut s, bytes, start_us, done_us, waited)
+        }
+        .Reconfigure { settings, rebuild } => reconfigure(mut s, settings, rebuild),
+        .HostName { name } => update_host_name(mut s, name),
+        .Telemetry { active } => set_telemetry_enabled(mut s, active),
+        .TelemetryCommand { text } => handle_telemetry_command(mut s, text),
+        .StillsReady { generation } => handle_stills_ready(mut s, generation),
+        .Stop { reason, bye, close, deactivated } => {
+            stop_locked(mut s, reason, bye, close, deactivated)
+        }
+    }
+}
+
+fn fire_deadlines(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Clock } {
+    let now = now_us_i64()
+    if s.deadlines.deferred_region_us != 0i64 && now >= s.deadlines.deferred_region_us {
+        s.deadlines.deferred_region_us = 0i64
+        fire_deferred_region_frame(mut s)
+    }
+    if !s.stopped && s.deadlines.retry_us != 0i64 && now >= s.deadlines.retry_us {
+        s.deadlines.retry_us = 0i64
+        run_congestion_retry(mut s)
+    }
+    if !s.stopped && s.deadlines.still_drain_us != 0i64 && now >= s.deadlines.still_drain_us {
+        s.deadlines.still_drain_us = now + 4_000i64
+        let generation = s.pipeline_generation
+        drain_still_queue(mut s, generation)
+    }
+    if !s.stopped && s.deadlines.region_settle_us != 0i64 && now >= s.deadlines.region_settle_us {
+        s.deadlines.region_settle_us = now + 25_000i64
+        region_settle_tick(mut s)
+    }
+    if !s.stopped && s.deadlines.link_us != 0i64 && now >= s.deadlines.link_us {
+        s.deadlines.link_us = now + 25_000i64
+        link_tick(mut s)
+    }
+    if !s.stopped && s.deadlines.still_us != 0i64 && now >= s.deadlines.still_us {
+        s.deadlines.still_us = now + 50_000i64
+        still_tick(mut s)
+    }
+    if !s.stopped && s.deadlines.idle_us != 0i64 && now >= s.deadlines.idle_us {
+        let token = s.deadlines.idle_token
+        s.deadlines.idle_us = 0i64
+        if token == s.video.frame_sequence {
+            send_idle_refresh(mut s)
+        }
+    }
+    if !s.stopped && s.deadlines.settle_us != 0i64 && now >= s.deadlines.settle_us {
+        let token = s.deadlines.settle_token
+        s.deadlines.settle_us = 0i64
+        if token == s.video.frame_sequence {
+            send_settle_set(mut s)
+        }
+    }
+    if !s.stopped && s.deadlines.tick_us != 0i64 && now >= s.deadlines.tick_us {
+        s.deadlines.tick_us = now + 1_000_000i64
+        tick(mut s)
+    }
+}
+
+pub fn run_session(
+    move config: SessionConfig,
+    move link: ClientLink,
+    move mail: Mailbox<SessionMail>,
+    move to_engine: Sender<EngineMail>,
+) needs { Os, std.tasks.Tasks, std.sys.Clock } {
+    let session = Session.new(move config, move link, move to_engine)
+    let sender = mail.sender()
+    ClientLink.attach(session.client, move sender)
+    start_pipeline(mut session)
+    while !session.stopped {
+        let now = now_us_i64()
+        let wait_us = session.deadlines.nearest_wait_us(now)
+        match Mailbox.wait(mail, wait_us) {
+            .Some(event) => handle_native_event(mut session, event, mail),
+            .None => {}
+        }
+        let drained: i64 = 0i64
+        while !session.stopped && drained < 256i64 {
+            match Mailbox.wait(mail, 0i64) {
+                .Some(event) => {
+                    handle_native_event(mut session, event, mail)
+                    drained += 1i64
+                }
+                .None => break,
+            }
+        }
+        if !session.stopped {
+            fire_deadlines(mut session)
+        }
+        if !session.stopped && session.capture.latest_frame is .Some(_) {
+            drain_latest_frame(mut session)
+        }
+    }
+    if session.started {
+        teardown_pipeline(mut session)
+    }
+    ClientLink.detach(session.client)
+    let _ = session.to_engine.send(EngineMail.Session {
+        session: session.id,
+        note: SessionNote.Stopped,
+    })
+    close_session(move session)
+    Mailbox.close(move mail)
+}
+
+fn close_session(move s: Session) needs { Os } {
+    let Session {
+        client,
+        to_engine,
+        telemetry,
+        display,
+        capture,
+        video,
+        regions,
+        ..
+    } = move s
+    if display.display != 0u64 {
+        Os.display_destroy(display.display)
+    }
+    if capture.capture != 0u64 {
+        Os.capture_stop(capture.capture)
+    }
+    match capture.latest_frame {
+        .Some(frame) => {
+            if frame.buffer != 0u64 { Os.frame_release(frame.buffer) }
+        }
+        .None => {}
+    }
+    match regions.deferred_region_frame {
+        .Some(pending) => {
+            if pending.0.buffer != 0u64 { Os.frame_release(pending.0.buffer) }
+        }
+        .None => {}
+    }
+    if video.last_buffer != 0u64 { Os.frame_release(video.last_buffer) }
+    if video.last_native_buffer != 0u64 { Os.frame_release(video.last_native_buffer) }
+    if video.encoder != 0u64 { Os.encoder_free(video.encoder) }
+    for encoder in video.tile_encoders {
+        if encoder != 0u64 { Os.encoder_free(encoder) }
+    }
+    for encoder in video.scaled_encoders {
+        if encoder != 0u64 { Os.encoder_free(encoder) }
+    }
+    match regions.gpu {
+        .Some(gpu) => RegionGpu.release(move gpu),
+        .None => {}
+    }
+    match telemetry {
+        .Some(handle) => TelemetryHandle.release(move handle),
+        .None => {}
+    }
+    Sender.close(move to_engine)
+    ClientLink.release(move client)
+}

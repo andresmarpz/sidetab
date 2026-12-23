@@ -1,0 +1,484 @@
+/// Session video: the scaled rung path, the untiled native path, tiles, pending sets, acks,
+/// keyframes, congestion retry, idle refresh and the settle set.
+namespace engine;
+
+pub fn create_scaled_path(
+    mut s: Session,
+    plan: sidetab.hello.HybridPlan,
+    generation: u64,
+) -> bool needs { Os } {
+    let _ = s
+    let _ = plan
+    let _ = generation
+    false
+}
+
+pub fn handle_scaled_output(
+    mut s: Session,
+    rung: i64,
+    data: Vec<u8>,
+    keyframe: bool,
+    pts_micros: u64,
+) needs { Os } {
+    let _ = s
+    let _ = rung
+    let _ = data
+    let _ = keyframe
+    let _ = pts_micros
+}
+
+pub fn handle_scaled_drop(mut s: Session, rung: i64, pts_micros: u64) needs { Os } {
+    let _ = s
+    let _ = rung
+    let _ = pts_micros
+}
+
+pub fn handle_scaled_frame(
+    mut s: Session,
+    buffer: u64,
+    pts_us: u64,
+    sc_pts_us: u64,
+    cap_us: u64,
+    dirty: Vec<sidetab.block_mask.DirtyRect>,
+    unknown_dirty: bool,
+    rung: i64,
+    cls: i64,
+    explicit_dirty: Option<sidetab.block_mask.BlockMask>,
+    explicit_pts: Option<u64>,
+    force_keyframe: bool,
+) -> bool needs { Os } {
+    let _ = s
+    let _ = buffer
+    let _ = pts_us
+    let _ = sc_pts_us
+    let _ = cap_us
+    let _ = dirty
+    let _ = unknown_dirty
+    let _ = rung
+    let _ = cls
+    let _ = explicit_dirty
+    let _ = explicit_pts
+    let _ = force_keyframe
+    false
+}
+
+pub fn prime_scaled(
+    mut s: Session,
+    buffer: u64,
+    pts_us: u64,
+    sc_pts_us: u64,
+    cap_us: u64,
+) needs { Os } {
+    let _ = s
+    let _ = buffer
+    let _ = pts_us
+    let _ = sc_pts_us
+    let _ = cap_us
+}
+
+pub fn update_scaled_set(mut s: Session, pts_micros: u64, scale_us: u64) {
+    let _ = s
+    let _ = pts_micros
+    let _ = scale_us
+}
+
+pub fn handle_scaled_scale_failure(mut s: Session, pts_micros: u64) needs { Os } {
+    let _ = s
+    let _ = pts_micros
+}
+
+pub fn defer_scaled(mut s: Session, rung: i64) needs { Os } {
+    let _ = s
+    let _ = rung
+}
+
+pub fn skip_scaled(
+    mut s: Session,
+    reason: str,
+    backlog: Backlog,
+    enc_start_us: u64,
+    rung: i64,
+) needs { Os } {
+    let _ = s
+    let _ = reason
+    let _ = backlog
+    let _ = enc_start_us
+    let _ = rung
+}
+
+pub fn scaled_keyframe(s: Session, now_secs: f64, rung: i64) -> (bool, Option<str>) {
+    let _ = s
+    let _ = now_secs
+    let _ = rung
+    (false, .None)
+}
+
+pub fn mark_scaled_keyframe(mut s: Session, time_secs: f64) {
+    let _ = s
+    let _ = time_secs
+}
+
+pub fn adjust_in_flight(mut s: Session, kind: PendingKind, delta: i64) {
+    let _ = s
+    let _ = kind
+    let _ = delta
+}
+
+pub fn flush_scaled(mut s: Session, move set: PendingSet, rung: i64) needs { Os } {
+    let _ = s
+    let _ = set
+    let _ = rung
+}
+
+pub fn submit_scaled(
+    mut s: Session,
+    buffer: u64,
+    pts_us: u64,
+    rung: i64,
+    sc_pts_us: u64,
+    cap_us: u64,
+    keyframe: bool,
+    high_quality: bool,
+    dirty_blocks: Option<sidetab.block_mask.BlockMask>,
+    key_reason: Option<str>,
+    cls: i64,
+    prime: bool,
+    explicit_pts: Option<u64>,
+) -> bool needs { Os } {
+    let _ = s
+    let _ = buffer
+    let _ = pts_us
+    let _ = rung
+    let _ = sc_pts_us
+    let _ = cap_us
+    let _ = keyframe
+    let _ = high_quality
+    let _ = dirty_blocks
+    let _ = key_reason
+    let _ = cls
+    let _ = prime
+    let _ = explicit_pts
+    false
+}
+
+pub fn handle_frame(
+    mut s: Session,
+    buffer: u64,
+    pts_us: u64,
+    sc_pts_us: u64,
+    cap_us: u64,
+    dirty: Vec<sidetab.block_mask.DirtyRect>,
+    unknown_dirty: bool,
+    cls: i64,
+) needs { Os } {
+    let _ = s
+    let _ = buffer
+    let _ = pts_us
+    let _ = sc_pts_us
+    let _ = cap_us
+    let _ = dirty
+    let _ = unknown_dirty
+    let _ = cls
+}
+
+pub fn handle_tiled_frame(
+    mut s: Session,
+    buffer: u64,
+    pts_us: u64,
+    sc_pts_us: u64,
+    cap_us: u64,
+    dirty: Vec<sidetab.block_mask.DirtyRect>,
+    unknown_dirty: bool,
+    cls: i64,
+) needs { Os } {
+    let _ = s
+    let _ = buffer
+    let _ = pts_us
+    let _ = sc_pts_us
+    let _ = cap_us
+    let _ = dirty
+    let _ = unknown_dirty
+    let _ = cls
+}
+
+pub fn record_dirty_blocks(
+    mut s: Session,
+    dirty: [sidetab.block_mask.DirtyRect],
+    unknown: bool,
+    now_secs: f64,
+) {
+    let _ = s
+    let _ = dirty
+    let _ = unknown
+    let _ = now_secs
+}
+
+pub fn take_pending_dirty_blocks(mut s: Session) -> Option<sidetab.block_mask.BlockMask> {
+    let _ = s
+    .None
+}
+
+pub fn flush_ready_sets(mut s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn handle_tile_output(
+    mut s: Session,
+    tile: i64,
+    data: Vec<u8>,
+    keyframe: bool,
+    pts_micros: u64,
+) needs { Os } {
+    let _ = s
+    let _ = tile
+    let _ = data
+    let _ = keyframe
+    let _ = pts_micros
+}
+
+pub fn handle_tile_drop(mut s: Session, tile: i64, pts_micros: u64) needs { Os } {
+    let _ = s
+    let _ = tile
+    let _ = pts_micros
+}
+
+pub fn handle_untiled_drop(mut s: Session, pts_micros: u64) needs { Os } {
+    let _ = s
+    let _ = pts_micros
+}
+
+pub fn discard_sets_from(mut s: Session, start_index: u64, reason: str) needs { Os } {
+    let _ = s
+    let _ = start_index
+    let _ = reason
+}
+
+pub fn flush_set(mut s: Session, move set: PendingSet) needs { Os } {
+    let _ = s
+    let _ = set
+}
+
+pub fn flush_native(mut s: Session, move set: PendingSet) needs { Os } {
+    let _ = s
+    let _ = set
+}
+
+pub fn drop_stalled_sets(mut s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn send_frame(mut s: Session, data: Vec<u8>, keyframe: bool, pts_micros: u64) needs { Os } {
+    let _ = s
+    let _ = data
+    let _ = keyframe
+    let _ = pts_micros
+}
+
+pub fn send_immediate_keyframe_if_possible(mut s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn schedule_congestion_retry(mut s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn cancel_congestion_retry(mut s: Session) {
+    let _ = s
+}
+
+pub fn run_congestion_retry(mut s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn retry_scaled_frame(mut s: Session, rung: i64) needs { Os } {
+    let _ = s
+    let _ = rung
+}
+
+pub fn tablet_behind(mut s: Session, kind: PendingKind) -> bool needs { Os } {
+    let _ = s
+    let _ = kind
+    false
+}
+
+pub fn record_ack(
+    mut s: Session,
+    pts: u64,
+    stats: Option<sidetab.wire.AckStats>,
+) needs { Os } {
+    let _ = s
+    let _ = pts
+    let _ = stats
+}
+
+pub fn mark_full_keyframe(mut s: Session, time_secs: f64) {
+    let _ = s
+    let _ = time_secs
+}
+
+pub fn stale_tile(mut s: Session, now_secs: f64, count: i64) -> Option<i64> {
+    let _ = s
+    let _ = now_secs
+    let _ = count
+    .None
+}
+
+pub fn ensure_tile_keyframe_times(mut s: Session, count: i64) {
+    let _ = s
+    let _ = count
+}
+
+pub fn encode_tiles(
+    mut s: Session,
+    buffer: u64,
+    pts_us: u64,
+    pts_micros: u64,
+    keyframe: bool,
+    key_mask: u8,
+    high_quality: bool,
+    mask: u8,
+    dirty_blocks: Option<sidetab.block_mask.BlockMask>,
+    sc_pts_us: u64,
+    cap_us: u64,
+    enc_start_us: u64,
+    key_reason: Option<str>,
+    cls: i64,
+) -> bool needs { Os } {
+    let _ = s
+    let _ = buffer
+    let _ = pts_us
+    let _ = pts_micros
+    let _ = keyframe
+    let _ = key_mask
+    let _ = high_quality
+    let _ = mask
+    let _ = dirty_blocks
+    let _ = sc_pts_us
+    let _ = cap_us
+    let _ = enc_start_us
+    let _ = key_reason
+    let _ = cls
+    false
+}
+
+pub fn policy_area(
+    s: Session,
+    dirty: [sidetab.block_mask.DirtyRect],
+    unknown: bool,
+) -> (i64, f64) {
+    let _ = s
+    let _ = dirty
+    let _ = unknown
+    (1i64, 1.0)
+}
+
+pub fn decide(
+    mut s: Session,
+    dirty: Vec<sidetab.block_mask.DirtyRect>,
+    unknown_dirty: bool,
+    buffer: u64,
+    cap_us: u64,
+    sc_pts_us: u64,
+) -> PolicyDecision needs { Os } {
+    let _ = s
+    let _ = dirty
+    let _ = unknown_dirty
+    let _ = buffer
+    let _ = cap_us
+    let _ = sc_pts_us
+    PolicyDecision { rep: Rep.Scaled, rung: .Some(0i64), reason: "stub" }
+}
+
+pub fn emit_decision(
+    s: Session,
+    decision: PolicyDecision,
+    dirty: Vec<sidetab.block_mask.DirtyRect>,
+    claimed_unknown: bool,
+    unknown: bool,
+    check: Option<(u64, i64)>,
+    p: i64,
+    a: f64,
+    cls: i64,
+    cap_us: u64,
+    sc_pts_us: u64,
+    drain_us: u64,
+    backlog: Backlog,
+) {
+    let _ = s
+    let _ = decision
+    let _ = dirty
+    let _ = claimed_unknown
+    let _ = unknown
+    let _ = check
+    let _ = p
+    let _ = a
+    let _ = cls
+    let _ = cap_us
+    let _ = sc_pts_us
+    let _ = drain_us
+    let _ = backlog
+}
+
+pub fn emit_switch(mut s: Session, decision: PolicyDecision) needs { Os } {
+    let _ = s
+    let _ = decision
+}
+
+pub fn rep_label(rep: Option<Rep>, rung: Option<i64>) -> str {
+    let _ = rep
+    let _ = rung
+    "n"
+}
+
+pub fn clean_sample(
+    mut s: Session,
+    rep: Rep,
+    keyframe: bool,
+    sent_at_us: i64,
+) -> bool {
+    let _ = s
+    let _ = rep
+    let _ = keyframe
+    let _ = sent_at_us
+    false
+}
+
+pub fn schedule_idle_refresh(mut s: Session, delay_ms: i64) needs { Os } {
+    let _ = s
+    let _ = delay_ms
+}
+
+pub fn retry_idle_refresh(mut s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn send_idle_refresh(mut s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn send_scaled_idle_refresh(mut s: Session, buffer: u64) needs { Os } {
+    let _ = s
+    let _ = buffer
+}
+
+pub fn scaled_rung_for_idle(s: Session) -> Option<i64> {
+    let _ = s
+    .None
+}
+
+pub fn schedule_settle(mut s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn send_settle_set(mut s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn handle_lossless_toggled(mut s: Session, enabled: bool) needs { Os } {
+    let _ = s
+    let _ = enabled
+}
+
+pub fn cancel_idle_refresh(mut s: Session) {
+    let _ = s
+}

@@ -1,0 +1,32 @@
+/// Cursor sampler (Cursor.swift): position every 4 ms and shape every 50 ms in its own fork.
+/// Contract for the session struct and stills focus; the sampler is filled in with the pipeline.
+namespace engine;
+
+pub struct CursorSampler {
+    pub running: bool,
+}
+
+pub fn CursorSampler.new() -> CursorSampler {
+    CursorSampler { running: false }
+}
+
+/// Last sampled position in display-normalized coordinates, while the cursor is inside.
+pub fn cursor_last_point(s: Session) -> Option<(f32, f32)> {
+    let _ = s.cursor
+    .None
+}
+
+pub fn cursor_nudge(s: Session) {
+    let _ = s.cursor
+}
+
+pub fn CursorSampler.start(mut c: CursorSampler, display_id: u32, stream_width: u32, pixel_scale: f32) {
+    let _ = display_id
+    let _ = stream_width
+    let _ = pixel_scale
+    c.running = true
+}
+
+pub fn CursorSampler.stop(mut c: CursorSampler) {
+    c.running = false
+}

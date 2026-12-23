@@ -1,0 +1,148 @@
+/// Session pipeline: display, capture, encoder setup, reconfiguration, teardown and errors.
+namespace engine;
+
+pub fn start_pipeline(mut s: Session) needs { Os, std.tasks.Tasks } {
+    let _ = s
+}
+
+pub fn open_display(mut s: Session, stream_fps: i64) -> Option<u64> needs { Os } {
+    let _ = s
+    let _ = stream_fps
+    .None
+}
+
+pub fn create_virtual_display(mut s: Session, fps: i64) -> Option<u64> needs { Os } {
+    let _ = s
+    let _ = fps
+    .None
+}
+
+pub fn start_capture(mut s: Session, display: u64) needs { Os, std.tasks.Tasks } {
+    let _ = s
+    let _ = display
+}
+
+pub fn enqueue_latest_frame(
+    mut s: Session,
+    capture: u64,
+    buffer: u64,
+    pts_us: u64,
+    cap_us: u64,
+    display_us: u64,
+    dirty: Vec<sidetab.block_mask.DirtyRect>,
+) needs { Os } {
+    let _ = s
+    let _ = capture
+    let _ = buffer
+    let _ = pts_us
+    let _ = cap_us
+    let _ = display_us
+    let _ = dirty
+}
+
+pub fn note_capture_rate(mut s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn clear_latest_frame(mut s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn drain_latest_frame(mut s: Session) needs { Os, std.tasks.Tasks } {
+    let _ = s
+}
+
+pub fn poll_display_mode(mut s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn select_display_scale(mut s: Session, scale: f64) needs { Os } {
+    let _ = s
+    let _ = scale
+}
+
+pub fn restart_capture(mut s: Session) needs { Os, std.tasks.Tasks } {
+    let _ = s
+}
+
+pub fn emit_display(s: Session, mode: DisplayMode) {
+    let _ = s
+    let _ = mode
+}
+
+pub fn remember_mode(mut s: Session, info: DisplayMode) {
+    let _ = s
+    let _ = info
+}
+
+pub fn closest_preset(scale: f64) -> f64 {
+    sidetab.settings.closest_preset(scale)
+}
+
+pub fn teardown_pipeline(mut s: Session) needs { Os, std.tasks.Tasks } {
+    let _ = s
+}
+
+pub fn send_config(mut s: Session) needs { Os } {
+    let _ = s
+}
+
+pub fn reconfigure(
+    mut s: Session,
+    new_settings: sidetab.settings.Settings,
+    rebuild: bool,
+) needs { Os, std.tasks.Tasks } {
+    let _ = s
+    let _ = new_settings
+    let _ = rebuild
+}
+
+pub fn stop_locked(
+    mut s: Session,
+    reason: Option<str>,
+    send_bye: bool,
+    close_client: bool,
+    deactivated_reason: Option<str>,
+) needs { Os, std.tasks.Tasks } {
+    let _ = s
+    let _ = reason
+    let _ = send_bye
+    let _ = close_client
+    let _ = deactivated_reason
+}
+
+pub fn stop(
+    mut s: Session,
+    reason: Option<str>,
+    send_bye: bool,
+    close_client: bool,
+    deactivated_reason: Option<str>,
+) needs { Os, std.tasks.Tasks } {
+    let _ = s
+    let _ = reason
+    let _ = send_bye
+    let _ = close_client
+    let _ = deactivated_reason
+}
+
+pub fn handle(mut s: Session, kind: u8, payload: Vec<u8>) needs { Os } {
+    let _ = s
+    let _ = kind
+    let _ = payload
+}
+
+pub fn handle_capture_error(mut s: Session, message: str, generation: u64) needs { Os, std.tasks.Tasks } {
+    let _ = s
+    let _ = message
+    let _ = generation
+}
+
+pub fn fail(mut s: Session, message: str) needs { Os } {
+    let _ = s
+    let _ = message
+}
+
+pub fn update_host_name(mut s: Session, name: str) {
+    let _ = s
+    let _ = name
+}

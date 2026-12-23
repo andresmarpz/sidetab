@@ -34,8 +34,27 @@ static bool exercise_thread_roles(void) {
     return ok;
 }
 
+static bool exercise_power_throttling(void) {
+    st_streaming(1);
+    PROCESS_POWER_THROTTLING_STATE state;
+    memset(&state, 0, sizeof(state));
+    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    BOOL got = GetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state));
+    st_streaming(0);
+    if (!got) {
+        printf("power_throttling: query unavailable (%lu)\n", (unsigned long)GetLastError());
+        return true;
+    }
+    unsigned long throttled = state.StateMask &
+        (PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION);
+    printf("power_throttling streaming: control=0x%lx state=0x%lx\n",
+           (unsigned long)state.ControlMask, (unsigned long)state.StateMask);
+    return sys_check("power_throttling_streaming_unthrottled", throttled == 0);
+}
+
 bool exercise_system(void) {
     bool ok = true;
     ok = exercise_thread_roles() && ok;
+    ok = exercise_power_throttling() && ok;
     return ok;
 }

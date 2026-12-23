@@ -762,10 +762,34 @@ void st_watch_system(StHandle queue) {
 
 static volatile LONG g_streaming_refs = 0;
 
+static void set_power_throttling(uint32_t streaming) {
+    static LONG logged = 0;
+    PROCESS_POWER_THROTTLING_STATE state;
+    memset(&state, 0, sizeof(state));
+    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    if (streaming) {
+        state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED |
+            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        state.StateMask = 0;
+    } else {
+        // Return the process to system-managed throttling.
+        state.ControlMask = 0;
+        state.StateMask = 0;
+    }
+    if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state))) {
+        if (InterlockedCompareExchange(&logged, 1, 0) == 0) {
+            win_log("[system] SetProcessInformation(ProcessPowerThrottling) failed (%lu)",
+                    (unsigned long)GetLastError());
+        }
+    }
+}
+
 void st_streaming(uint32_t active) {
     if (active) {
         LONG previous = InterlockedIncrement(&g_streaming_refs);
         if (previous == 1) {
+            // Allow timer resolution and keep the process out of EcoQoS while streaming.
+            set_power_throttling(1);
             MMRESULT result = timeBeginPeriod(1);
             if (result != TIMERR_NOERROR) {
                 win_log("[system] timeBeginPeriod(1) failed (%u)", (unsigned)result);
@@ -778,6 +802,7 @@ void st_streaming(uint32_t active) {
             if (result != TIMERR_NOERROR) {
                 win_log("[system] timeEndPeriod(1) failed (%u)", (unsigned)result);
             }
+            set_power_throttling(0);
         } else if (remaining < 0) {
             InterlockedExchange(&g_streaming_refs, 0);
         }

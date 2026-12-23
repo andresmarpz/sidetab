@@ -80,6 +80,16 @@ static bool check(const char *name, bool ok) {
     return ok;
 }
 
+static double percentile_ms(std::vector<double> values, double p) {
+    if (values.empty()) return 0.0;
+    std::sort(values.begin(), values.end());
+    double rank = (static_cast<double>(values.size()) - 1.0) * p;
+    size_t lo = static_cast<size_t>(std::floor(rank));
+    size_t hi = static_cast<size_t>(std::ceil(rank));
+    double frac = rank - static_cast<double>(lo);
+    return values[lo] * (1.0 - frac) + values[hi] * frac;
+}
+
 // ---- SIMD equivalence tests ------------------------------------------------------------------
 
 static const uint32_t TEST_SIZES[][2] = {
@@ -211,11 +221,364 @@ static bool test_simd(void) {
     return check("simd_byte_identical", ok);
 }
 
+// ---- Software encode table (before/after) ----------------------------------------------------
+
+struct TableRow {
+    std::string mode;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    double conv_p50 = 0.0, conv_p95 = 0.0;
+    double enc_p50 = 0.0, enc_p95 = 0.0;
+    double copy_p50 = 0.0, copy_p95 = 0.0;
+    double total_p50 = 0.0, total_p95 = 0.0;
+};
+
+static bool bench_software_mode(const char *mode, uint32_t width, uint32_t height,
+                                const std::vector<std::unique_ptr<WinFrame>> &frames, bool baseline,
+                                TableRow &row) {
+    win_encoder_bench_set_baseline(baseline);
+    StEncoderConfig config{};
+    config.id = 1;
+    config.width = width;
+    config.height = height;
+    config.fps = 60;
+    config.bitrate = 8000000;
+    config.high_bitrate = 32000000;
+    config.max_qp = 40;
+    config.software = 1;
+    std::string error;
+    std::unique_ptr<H264Encoder> encoder(create_mf_encoder(config, false, nullptr, error));
+    if (!encoder) {
+        win_encoder_bench_set_baseline(false);
+        printf("  %s %ux%u: expected software encoder, got failure: %s\n", mode, width, height, error.c_str());
+        return false;
+    }
+    std::vector<double> conv, enc, copies, total;
+    const uint32_t frame_count = 20;
+    for (uint32_t i = 0; i < frame_count; i++) {
+        EncodeRequest req;
+        req.frame = frames[i % frames.size()].get();
+        req.out_width = width;
+        req.out_height = height;
+        req.pts_us = 1000000ull + static_cast<uint64_t>(i) * 16667ull;
+        EncodeOutcome outcome;
+        if (!encoder->encode(req, outcome, error)) {
+            printf("  %s %ux%u frame %u: expected encode, got failure: %s\n", mode, width, height, i, error.c_str());
+            win_encoder_bench_set_baseline(false);
+            return false;
+        }
+        if (!outcome.has_sample) {
+            printf("  %s %ux%u frame %u: expected SAMPLE, got dropped\n", mode, width, height, i);
+            win_encoder_bench_set_baseline(false);
+            return false;
+        }
+        if (outcome.sample.bytes) st_bytes_free(outcome.sample.bytes);
+        conv.push_back(static_cast<double>(outcome.convert_us) / 1000.0);
+        enc.push_back(static_cast<double>(outcome.process_input_us + outcome.process_output_us) / 1000.0);
+        copies.push_back(static_cast<double>(outcome.copy_us) / 1000.0);
+        total.push_back(static_cast<double>(outcome.total_us) / 1000.0);
+    }
+    encoder.reset();
+    win_encoder_bench_set_baseline(false);
+    row.mode = mode;
+    row.width = width;
+    row.height = height;
+    row.conv_p50 = percentile_ms(conv, 0.50);
+    row.conv_p95 = percentile_ms(conv, 0.95);
+    row.enc_p50 = percentile_ms(enc, 0.50);
+    row.enc_p95 = percentile_ms(enc, 0.95);
+    row.copy_p50 = percentile_ms(copies, 0.50);
+    row.copy_p95 = percentile_ms(copies, 0.95);
+    row.total_p50 = percentile_ms(total, 0.50);
+    row.total_p95 = percentile_ms(total, 0.95);
+    return true;
+}
+
+static bool print_software_table(void) {
+    const uint32_t sizes[][2] = {{640, 400}, {1280, 800}, {2400, 1600}};
+    std::vector<TableRow> rows;
+    bool ok = true;
+    for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
+        uint32_t w = sizes[s][0];
+        uint32_t h = sizes[s][1];
+        std::vector<std::unique_ptr<WinFrame>> frames;
+        for (uint32_t i = 0; i < 4; i++) {
+            std::unique_ptr<WinFrame> frame(new (std::nothrow) WinFrame());
+            if (!frame) {
+                printf("  %ux%u: out of memory making frame %u\n", w, h, i);
+                return false;
+            }
+            frame->width = w;
+            frame->height = h;
+            fill_bench_frame(frame->pixels, w, h, i);
+            frames.push_back(std::move(frame));
+        }
+        TableRow before, after;
+        if (!bench_software_mode("before", w, h, frames, true, before)) ok = false;
+        if (!bench_software_mode("after", w, h, frames, false, after)) ok = false;
+        rows.push_back(before);
+        rows.push_back(after);
+    }
+    printf("software encode timings (ms), software, GitHub runner:\n");
+    printf("%-8s %-10s | conversion p50/p95 | encode p50/p95 | copies p50/p95 | total p50/p95\n", "mode", "size");
+    for (size_t i = 0; i < rows.size(); i++) {
+        const TableRow &r = rows[i];
+        printf("%-8s %4ux%-5u | %6.2f / %6.2f     | %6.2f / %6.2f | %6.2f / %6.2f | %6.2f / %6.2f\n",
+               r.mode.c_str(), r.width, r.height, r.conv_p50, r.conv_p95, r.enc_p50, r.enc_p95, r.copy_p50,
+               r.copy_p95, r.total_p50, r.total_p95);
+    }
+    return ok;
+}
+
+// ---- bench-encode mode -----------------------------------------------------------------------
+
+struct BenchTimes {
+    std::vector<double> frames;
+    std::vector<double> keyframes;
+    bool ok = true;
+    std::string error;
+};
+
+static void encode_bench_sequence(H264Encoder *encoder, WinFrame *const *frames, uint32_t frame_count,
+                                  uint32_t out_w, uint32_t out_h, int tile_index, BenchTimes &times) {
+    const uint32_t iterations = 40;
+    for (uint32_t i = 0; i < iterations; i++) {
+        EncodeRequest req;
+        req.frame = frames[i % frame_count];
+        req.out_width = out_w;
+        req.out_height = out_h;
+        if (tile_index >= 0) {
+            req.has_crop = true;
+            req.crop_x = static_cast<uint32_t>(tile_index % 2) * 1200u;
+            req.crop_y = static_cast<uint32_t>(tile_index / 2) * 800u;
+            req.crop_w = 1200;
+            req.crop_h = 800;
+        }
+        req.pts_us = 1000000ull + static_cast<uint64_t>(i) * 16667ull;
+        req.force_keyframe = (i % 8) == 0;
+        EncodeOutcome outcome;
+        uint64_t start = st_now_us();
+        bool encoded = encoder->encode(req, outcome, times.error);
+        double ms = static_cast<double>(st_now_us() - start) / 1000.0;
+        if (!encoded) {
+            times.ok = false;
+            return;
+        }
+        if (!outcome.has_sample) {
+            times.ok = false;
+            times.error = "encode dropped a frame";
+            return;
+        }
+        if (outcome.sample.bytes) st_bytes_free(outcome.sample.bytes);
+        if (req.force_keyframe) {
+            times.keyframes.push_back(ms);
+        } else {
+            times.frames.push_back(ms);
+        }
+    }
+}
+
+static void print_bench_line(const char *backend, const char *shape, const BenchTimes &times) {
+    if (!times.ok) {
+        printf("%-28s %-22s FAILED: %s\n", backend, shape, times.error.c_str());
+        return;
+    }
+    printf("%-28s %-22s frames p50=%.2f p95=%.2f ms (n=%zu) | keyframes p50=%.2f p95=%.2f ms (n=%zu)\n", backend,
+           shape, percentile_ms(times.frames, 0.50), percentile_ms(times.frames, 0.95), times.frames.size(),
+           percentile_ms(times.keyframes, 0.50), percentile_ms(times.keyframes, 0.95), times.keyframes.size());
+}
+
+static bool make_bench_gpu_frame(ComPtr<ID3D11Device> device, ComPtr<ID3D11DeviceContext> context, uint32_t width,
+                                 uint32_t height, uint32_t seed, std::unique_ptr<WinFrame> &out) {
+    std::vector<uint8_t> pixels;
+    fill_bench_frame(pixels, width, height, seed);
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.SampleDesc.Quality = 0;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    desc.CPUAccessFlags = 0;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+    ComPtr<ID3D11Texture2D> texture;
+    HRESULT hr = device->CreateTexture2D(&desc, nullptr, texture.GetAddressOf());
+    if (FAILED(hr) || !texture) {
+        win_log("[bench-encode] CreateTexture2D failed: 0x%08lX", static_cast<unsigned long>(hr));
+        return false;
+    }
+    ComPtr<IDXGIResource> resource;
+    hr = texture.As(&resource);
+    if (FAILED(hr) || !resource) {
+        win_log("[bench-encode] QI IDXGIResource failed: 0x%08lX", static_cast<unsigned long>(hr));
+        return false;
+    }
+    HANDLE shared = nullptr;
+    hr = resource->GetSharedHandle(&shared);
+    if (FAILED(hr) || !shared) {
+        win_log("[bench-encode] GetSharedHandle failed: 0x%08lX", static_cast<unsigned long>(hr));
+        return false;
+    }
+    context->UpdateSubresource(texture.Get(), 0, nullptr, pixels.data(), width * 4, 0);
+    D3D11_QUERY_DESC query_desc{};
+    query_desc.Query = D3D11_QUERY_EVENT;
+    query_desc.MiscFlags = 0;
+    ComPtr<ID3D11Query> query;
+    if (SUCCEEDED(device->CreateQuery(&query_desc, query.GetAddressOf())) && query) {
+        context->End(query.Get());
+        context->Flush();
+        uint64_t deadline = st_now_us() + 500000;
+        for (;;) {
+            BOOL done = FALSE;
+            HRESULT data_hr = context->GetData(query.Get(), &done, sizeof(done), 0);
+            if (FAILED(data_hr) || done != FALSE || st_now_us() > deadline) break;
+            Sleep(0);
+        }
+    }
+    std::unique_ptr<WinFrame> frame(new (std::nothrow) WinFrame());
+    if (!frame) return false;
+    frame->width = width;
+    frame->height = height;
+    frame->device = device;
+    frame->context = context;
+    frame->texture = texture;
+    frame->shared_handle = shared;
+    out = std::move(frame);
+    return true;
+}
+
+static bool create_bench_gpu_device(ComPtr<ID3D11Device> &device, ComPtr<ID3D11DeviceContext> &context) {
+    ComPtr<IDXGIAdapter1> adapter;
+    if (!win_display_adapter(adapter) || !adapter) {
+        ComPtr<IDXGIFactory1> factory;
+        HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(factory.GetAddressOf()));
+        if (FAILED(hr) || !factory) return false;
+        hr = factory->EnumAdapters1(0, adapter.GetAddressOf());
+        if (FAILED(hr) || !adapter) return false;
+    }
+    return win_create_d3d11_device(adapter.Get(), device, context);
+}
+
+static int bench_encode(void) {
+    const uint32_t full_w = 2400;
+    const uint32_t full_h = 1600;
+    std::vector<std::unique_ptr<WinFrame>> cpu_frames;
+    for (uint32_t i = 0; i < 4; i++) {
+        std::unique_ptr<WinFrame> frame(new (std::nothrow) WinFrame());
+        if (!frame) {
+            printf("bench-encode: out of memory making CPU frames\n");
+            return 1;
+        }
+        frame->width = full_w;
+        frame->height = full_h;
+        fill_bench_frame(frame->pixels, full_w, full_h, i);
+        cpu_frames.push_back(std::move(frame));
+    }
+    ComPtr<ID3D11Device> gpu_device;
+    ComPtr<ID3D11DeviceContext> gpu_context;
+    bool have_gpu_device = create_bench_gpu_device(gpu_device, gpu_context);
+    std::vector<std::unique_ptr<WinFrame>> gpu_frames;
+    if (have_gpu_device) {
+        for (uint32_t i = 0; i < 2; i++) {
+            std::unique_ptr<WinFrame> frame;
+            if (make_bench_gpu_frame(gpu_device, gpu_context, full_w, full_h, i, frame)) {
+                gpu_frames.push_back(std::move(frame));
+            }
+        }
+    }
+    const std::vector<std::unique_ptr<WinFrame>> *hw_frames =
+        gpu_frames.empty() ? &cpu_frames : &gpu_frames;
+    printf("bench-encode: GPU frames %s\n", gpu_frames.empty() ? "unavailable (CPU input)" : "ready");
+    struct BackendDef {
+        const char *name;
+        int kind;  // 0 NVENC, 1 hardware MF, 2 software MF
+    };
+    const BackendDef backends[] = {
+        {"NVENC", 0},
+        {"hardware MFT", 1},
+        {"software MFT", 2},
+    };
+    for (size_t b = 0; b < sizeof(backends) / sizeof(backends[0]); b++) {
+        StEncoderConfig tile_cfg{};
+        tile_cfg.id = static_cast<uint32_t>(b);
+        tile_cfg.width = 1200;
+        tile_cfg.height = 800;
+        tile_cfg.fps = 60;
+        tile_cfg.bitrate = 12500000;
+        tile_cfg.high_bitrate = 50000000;
+        tile_cfg.max_qp = 40;
+        tile_cfg.software = 0;
+        StEncoderConfig scaled_cfg = tile_cfg;
+        scaled_cfg.bitrate = 50000000;
+        scaled_cfg.high_bitrate = 200000000;
+        const std::vector<std::unique_ptr<WinFrame>> &frames = backends[b].kind == 2 ? cpu_frames : *hw_frames;
+        std::vector<WinFrame *> raw_frames;
+        for (size_t i = 0; i < frames.size(); i++) raw_frames.push_back(frames[i].get());
+        auto create = [&](const StEncoderConfig &cfg, std::string &error) -> H264Encoder * {
+            if (backends[b].kind == 0) return create_nvenc_encoder(cfg, gpu_device.Get(), error);
+            if (backends[b].kind == 1) return create_mf_encoder(cfg, true, gpu_device.Get(), error);
+            return create_mf_encoder(cfg, false, nullptr, error);
+        };
+        std::vector<std::unique_ptr<H264Encoder>> tile_encoders;
+        std::string error;
+        bool tiles_ok = true;
+        for (int t = 0; t < 4; t++) {
+            std::unique_ptr<H264Encoder> enc(create(tile_cfg, error));
+            if (!enc) {
+                tiles_ok = false;
+                break;
+            }
+            tile_encoders.push_back(std::move(enc));
+        }
+        if (!tiles_ok) {
+            printf("%-28s %-22s skipped: %s\n", backends[b].name, "4x1200x800 tiles", error.c_str());
+        } else {
+            BenchTimes tiles[4];
+            std::vector<std::thread> threads;
+            for (int t = 0; t < 4; t++) {
+                threads.emplace_back([&, t]() {
+                    encode_bench_sequence(tile_encoders[static_cast<size_t>(t)].get(), raw_frames.data(),
+                                          static_cast<uint32_t>(raw_frames.size()), 1200, 800, t, tiles[t]);
+                });
+            }
+            for (size_t t = 0; t < threads.size(); t++) threads[t].join();
+            BenchTimes merged;
+            for (int t = 0; t < 4; t++) {
+                if (!tiles[t].ok) {
+                    merged.ok = false;
+                    merged.error = tiles[t].error;
+                }
+                merged.frames.insert(merged.frames.end(), tiles[t].frames.begin(), tiles[t].frames.end());
+                merged.keyframes.insert(merged.keyframes.end(), tiles[t].keyframes.begin(), tiles[t].keyframes.end());
+            }
+            print_bench_line(backends[b].name, "4x1200x800 tiles", merged);
+        }
+        {
+            std::unique_ptr<H264Encoder> scaled_enc(create(scaled_cfg, error));
+            if (!scaled_enc) {
+                printf("%-28s %-22s skipped: %s\n", backends[b].name, "1x1200x800 scaled", error.c_str());
+            } else {
+                BenchTimes times;
+                encode_bench_sequence(scaled_enc.get(), raw_frames.data(), static_cast<uint32_t>(raw_frames.size()),
+                                      1200, 800, -1, times);
+                print_bench_line(backends[b].name, "1x1200x800 scaled", times);
+            }
+        }
+    }
+    return 0;
+}
+
 }  // namespace
 
 bool exercise_encoder_perf(void) {
     bool ok = true;
     ok = test_simd() && ok;
-    printf("%s\n", ok ? "encoder simd tests ok" : "encoder simd tests FAIL");
+    ok = print_software_table() && ok;
+    printf("%s\n", ok ? "encoder perf tests ok" : "encoder perf tests FAIL");
     return ok;
 }
+
+int encoder_bench_main(void) { return bench_encode(); }

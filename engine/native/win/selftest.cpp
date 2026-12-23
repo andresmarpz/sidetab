@@ -1073,8 +1073,10 @@ static bool exercise_encoders(void) {
 }
 
 bool exercise_encoder_perf(void);
+int encoder_bench_main(void);
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1 && std::strcmp(argv[1], "bench-encode") == 0) return encoder_bench_main();
     bool ok = true;
     uint8_t host[256];
     size_t host_len = st_host_name(host, sizeof(host));

@@ -133,8 +133,8 @@ class EngineProcess:
             pass
 
     def wait_ready(self):
-        deadline = time.monotonic() + READY_TIMEOUT
-        while time.monotonic() < deadline:
+        deadline = time.perf_counter() + READY_TIMEOUT
+        while time.perf_counter() < deadline:
             if self.ready.wait(0.05):
                 return
             if self.proc.poll() is not None:
@@ -150,8 +150,8 @@ class EngineProcess:
             raise CheckFailure("could not write to the engine's control channel")
 
     def wait_log_contains(self, text, timeout):
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        deadline = time.perf_counter() + timeout
+        while time.perf_counter() < deadline:
             if text in self.log_text():
                 return True
             if self.proc.poll() is not None:
@@ -167,7 +167,7 @@ class EngineProcess:
             raise CheckFailure("engine exited with code %s %s" % (code, when))
 
     def quit(self):
-        started = time.monotonic()
+        started = time.perf_counter()
         try:
             self._send({"cmd": "quit"})
         except (BrokenPipeError, OSError, ValueError):
@@ -179,7 +179,7 @@ class EngineProcess:
             self.proc.kill()
             self.proc.wait(timeout=5)
             raise CheckFailure("engine hung on quit for more than %.0fs" % QUIT_TIMEOUT)
-        elapsed = time.monotonic() - started
+        elapsed = time.perf_counter() - started
         if code != 0:
             raise CheckFailure("engine exited with code %s on quit" % code)
         return elapsed

@@ -223,7 +223,7 @@ jobs:
             --new engines/new/sidetab-engine.exe \
             --gate --seconds 3 --rounds 10 --max-rounds 14 \
             --scenarios classic,hybrid,stills,tiled \
-            --selftest build/selftest.exe --selftest-rounds 5 \
+            --selftest build/selftest.exe --selftest-rounds 10 \
             --out out/legacy/results.json
           legacy_code=$?
           python tools/engine_compare.py \

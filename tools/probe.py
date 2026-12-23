@@ -544,7 +544,7 @@ def _parse_client_reply(host_hello_bytes, expect_host_id):
 def connect_and_handshake(host, port, store, client_name, allow_new_host=False,
                           expect_host_id=None, proto=PROTOCOL):
     sock = socket.create_connection((host, port), timeout=5)
-    _TIMING["tcp_connected"] = time.monotonic()
+    _TIMING["tcp_connected"] = time.perf_counter()
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     sock.settimeout(10)
 
@@ -1836,7 +1836,7 @@ def main():
     stream_w, stream_h = 0, 0
     tiles_x, tiles_y = 1, 1
     start = time.time()
-    stream_start_mono = time.monotonic()
+    stream_start_mono = time.perf_counter()
     stream_start = start if initial_active else None
     last_ping = 0.0
     tapped = False
@@ -2033,7 +2033,7 @@ def main():
             break
 
         recv_time = time.time()
-        recv_mono = time.monotonic()
+        recv_mono = time.perf_counter()
         if pending_dirty is not None and t not in (FRAME, TILE, SCALED_FRAME):
             fail("DIRTY (pts=%d) was not immediately followed by FRAME, TILE or SCALED_FRAME (got 0x%02x)"
                  % (pending_dirty[0], t))
@@ -2485,7 +2485,7 @@ def main():
         else:
             print("unknown type 0x%02x len %d" % (t, len(p)), flush=True)
 
-    stream_end_mono = time.monotonic()
+    stream_end_mono = time.perf_counter()
     if a.timings:
         tcp_connected = _TIMING.get("tcp_connected")
         intervals = []

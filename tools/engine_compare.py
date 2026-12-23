@@ -191,13 +191,13 @@ def sample_process(proc):
 
 
 def wait_for_listening(port, started_mono, timeout=15.0):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    deadline = time.perf_counter() + timeout
+    while time.perf_counter() < deadline:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             sock.settimeout(0.05)
             if sock.connect_ex(("127.0.0.1", port)) == 0:
-                return (time.monotonic() - started_mono) * 1000.0
+                return (time.perf_counter() - started_mono) * 1000.0
         finally:
             sock.close()
         time.sleep(0.002)
@@ -254,7 +254,7 @@ def run_one(engine_path, engine_name, scenario, round_number, seconds, port):
             "--port", str(port),
             "--data-dir", os.path.join(out_dir, "engine"),
         ]
-        started = time.monotonic()
+        started = time.perf_counter()
         engine_proc = stream_check.EngineProcess(argv, out_dir)
         record["startup_listen_ms"] = wait_for_listening(port, started)
         engine_proc.wait_ready()

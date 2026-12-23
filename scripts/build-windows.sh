@@ -130,6 +130,8 @@ mkdir -p "$stage"
 cp "$binary" "$engine" "$stage/"
 cp "$build/msvcp140.dll" "$build/vcruntime140.dll" "$build/vcruntime140_1.dll" "$stage/"
 cp "$root/scripts/install-windows.ps1" "$root/scripts/uninstall-windows.ps1" "$stage/"
+cp "$root/LICENSE" "$stage/LICENSE.txt"
+cp "$root/licenses/Zstandard.txt" "$stage/Zstandard.txt"
 
 if [ -f "$dist/sidetab.apk" ]; then
   cp "$dist/sidetab.apk" "$stage/sidetab.apk"

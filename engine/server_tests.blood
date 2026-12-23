@@ -752,7 +752,8 @@ test "send_set encrypts in order, reports SendDone and presenteds while slow rea
             tv_check(empty.frames == 0i64 && empty.bytes == 0i64)
 
             // A slow reader blocks the writer, but send_set and presented delivery stay responsive.
-            let msgs_size: u64 = 64u64 * 1024u64
+            // 16 MB: more than the OS can buffer for a reader that never reads (4 MB on each side).
+            let msgs_size: u64 = 512u64 * 1024u64
             let sets: u64 = 16u64
             let started: u64 = Os.now_us()
             for i in 0..sets {

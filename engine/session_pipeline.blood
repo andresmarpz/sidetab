@@ -1395,7 +1395,7 @@ pub fn update_host_name(mut s: Session, name: str) {
     s.host_name = name.clone()
 }
 
-priv fn empty_policy() -> sidetab.motion_policy.Policy {
+pub fn empty_policy() -> sidetab.motion_policy.Policy {
     let cell = sidetab.motion_policy.Cell { value: 0.0f64, samples: 0u32 }
     sidetab.motion_policy.Policy {
         budgets: sidetab.motion_policy.Budgets {

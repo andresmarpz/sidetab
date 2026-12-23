@@ -478,4 +478,14 @@ int32_t st_frame_rect_equal(StHandle a_handle, StHandle b_handle, const StPixelR
     }
 }
 
+
+int64_t st_frame_rects_differ(StHandle a, StHandle b, const StPixelRect *rects, size_t count) {
+    if (!a || !b || (count > 0 && !rects) || count > 63) return -1;
+    int64_t bits = 0;
+    for (size_t index = 0; index < count; index++) {
+        if (st_frame_rect_equal(a, b, &rects[index]) == 0) bits |= (int64_t)1 << index;
+    }
+    return bits;
+}
+
 }  // extern "C"

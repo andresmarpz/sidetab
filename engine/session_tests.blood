@@ -421,7 +421,7 @@ test "cursor png encoder writes valid RGBA chunks" {
     assert raw.len() == 18u64
     assert raw[0] == 0u8
     assert raw[1] == 10u8 && raw[2] == 20u8 && raw[3] == 30u8 && raw[4] == 255u8
-    assert raw[5] == 40u8 && raw[8] == 128u8
+    assert raw[5] == 80u8 && raw[6] == 100u8 && raw[7] == 120u8 && raw[8] == 128u8
     assert raw[9] == 0u8 && raw[10] == 70u8 && raw[17] == 255u8
     let one: [u8] = [255u8, 255u8, 255u8, 255u8]
     assert encode_rgba_png(0u32, 1u32, one) is .None

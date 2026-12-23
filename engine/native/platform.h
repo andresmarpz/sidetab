@@ -88,6 +88,8 @@ int32_t st_frame_read(StHandle frame, uint32_t plane, const StPixelRect *rect, u
 int32_t st_frame_sample(StHandle frame, const uint32_t *xs, size_t x_count, const uint32_t *ys, size_t y_count,
                         uint8_t *out, size_t cap);
 int32_t st_frame_rect_equal(StHandle a, StHandle b, const StPixelRect *rect);
+// Bit i is set when rect i differs. Returns -1 on invalid input or a lock failure.
+int64_t st_frame_rects_differ(StHandle a, StHandle b, const StPixelRect *rects, size_t count);
 
 // ---- Virtual display ---------------------------------------------------------------------
 

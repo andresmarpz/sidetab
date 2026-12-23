@@ -339,6 +339,7 @@ pub struct StillsState {
     pub has_sent_video_frame: bool,
     pub logged_capture_error: bool,
     pub worker: Option<StillsWorker>,
+    pub pending: StillPending,
 }
 
 pub struct LinkState {
@@ -572,6 +573,7 @@ pub fn Session.new(
             has_sent_video_frame: false
             logged_capture_error: false
             worker: .None
+            pending: StillPending.new()
         }
         link: LinkState {
             enabled: link_budget_enabled
@@ -911,34 +913,56 @@ pub fn run_session(
     let session = Session.new(move config, move link, move to_engine)
     let sender = mail.sender()
     ClientLink.attach(session.client, move sender)
-    start_pipeline(mut session)
-    while !session.stopped {
-        let now = now_us_i64()
-        let wait_us = session.deadlines.nearest_wait_us(now)
-        match Mailbox.wait(mail, wait_us) {
-            .Some(event) => handle_native_event(mut session, event, mail),
-            .None => {}
+    let still_requests: std.sync.Channel<StillRequest> = std.sync.Channel.new<StillRequest>(1u64)
+    let still_results: std.sync.Channel<StillResult> = std.sync.Channel.new<StillResult>(0u64)
+    let still_results_tx: std.sync.Sink<StillResult> = still_results.sink()
+    let stills_mail: Sender<SessionMail> = mail.sender()
+    let stills_epoch: std.sync.Shared<std.sync.Atomic<u64>> =
+        std.sync.Shared.new_atomic<u64>(0u64)
+    let stills_epoch_worker: std.sync.Shared<std.sync.Atomic<u64>> =
+        std.sync.Shared.share(stills_epoch)
+    attach_stills_worker(
+        mut session, still_requests.sink(), move still_results, move stills_epoch
+    )
+    scope {
+        let still_task = fork {
+            run_stills_worker(still_requests, still_results_tx, stills_mail, stills_epoch_worker)
         }
-        let drained: i64 = 0i64
-        while !session.stopped && drained < 256i64 {
-            match Mailbox.wait(mail, 0i64) {
-                .Some(event) => {
-                    handle_native_event(mut session, event, mail)
-                    drained += 1i64
+        start_pipeline(mut session)
+        while !session.stopped {
+            let now = now_us_i64()
+            let wait_us = session.deadlines.nearest_wait_us(now)
+            match Mailbox.wait(mail, wait_us) {
+                .Some(event) => handle_native_event(mut session, event, mail),
+                .None => {}
+            }
+            let drained: i64 = 0i64
+            while !session.stopped && drained < 256i64 {
+                match Mailbox.wait(mail, 0i64) {
+                    .Some(event) => {
+                        handle_native_event(mut session, event, mail)
+                        drained += 1i64
+                    }
+                    .None => break,
                 }
-                .None => break,
+            }
+            if !session.stopped {
+                fire_deadlines(mut session)
+            }
+            if !session.stopped && session.capture.latest_frame is .Some(_) {
+                drain_latest_frame(mut session)
             }
         }
-        if !session.stopped {
-            fire_deadlines(mut session)
+        if session.started {
+            teardown_pipeline(mut session)
         }
-        if !session.stopped && session.capture.latest_frame is .Some(_) {
-            drain_latest_frame(mut session)
-        }
+        shutdown_stills_worker(mut session)
+        let _ = std.tasks.Task.join(move still_task)
     }
-    if session.started {
-        teardown_pipeline(mut session)
-    }
+    Sender.close(move stills_mail)
+    std.sync.Sink.release(move still_results_tx)
+    std.sync.Channel.close_drain(move still_requests) { move request => release_still_request(move request) }
+    std.sync.Shared.release_atomic(move stills_epoch_worker)
     ClientLink.detach(session.client)
     let _ = session.to_engine.send(EngineMail.Session {
         session: session.id,
@@ -957,6 +981,7 @@ fn close_session(move s: Session) needs { Os } {
         capture,
         video,
         regions,
+        stills,
         ..
     } = move s
     if display.display != 0u64 {
@@ -990,6 +1015,7 @@ fn close_session(move s: Session) needs { Os } {
         .Some(gpu) => RegionGpu.release(move gpu),
         .None => {}
     }
+    release_stills_state(move stills)
     match telemetry {
         .Some(handle) => TelemetryHandle.release(move handle),
         .None => {}

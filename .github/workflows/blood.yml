@@ -2,7 +2,7 @@ name: Blood
 
 on:
   push:
-    branches: [blood-port]
+    branches: [blood-port, "port/win-*", "port/perf-sched"]
   workflow_dispatch:
 
 permissions:

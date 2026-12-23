@@ -619,6 +619,10 @@ priv fn drive_video_ownership(
     s.video.hybrid_plan = .Some(plan.clone())
     let created = create_scaled_path(mut s, plan, 1u64)
     s.video.stream_fps = 60i64
+    // What the pipeline start sets for a stream like this one.
+    s.video.native_needs_key = has_native_path(s)
+    let tracker = sidetab.stills.StillTracker.new(W, H, true, now_secs())
+    s.stills.pending_dirty_blocks = .Some(tracker.empty_mask())
     send_test_frame(mut s, source, W, H, 1_000u64, 1_000u64, 0u64)
     let refresh = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), false, mut dec)
     let drained = refresh.ok
@@ -907,6 +911,168 @@ test "regions deferred frame skip and refresh request" {
         assert !s.regions.needs_refresh
         close_session(move s)
         Mailbox.close_with(move mail, |move item: EngineMail| -> () { drop_engine_mail(move item) })
+    }
+}
+
+/// A capture that finds no free slot, then a still screen: the next free slot must send it.
+/// Each reason is freed by one of the three events that can free it.
+/// Returns (skipped once, a retry without room does nothing, the picture arrived).
+priv fn skipped_capture_outcome(reason: str) -> (bool, bool, bool) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
+    let mail: Mailbox<EngineMail> = Mailbox.new()
+    let s = new_region_session(mail.sender(), W, H, false, VIDEO_WINDOW_CONFIG)
+    let source = pattern_bgra(W, H, 3u32)
+    let model: Vec<u8> = Vec.new<u8>()
+    model.resize_u8(W.to_u64() * H.to_u64() * 4u64, 0u8)
+    let dec = sidetab.region_decode.DecodeScratch.new()
+    send_test_frame(mut s, source, W, H, 1_000u64, 1_000u64, 0u64)
+    let first = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), false, mut dec)
+    let started_exact = first.ok && model_matches(model, source, W.to_u64() * H.to_u64())
+
+    if reason == "tabletBehind" {
+        s.video.acks_seen = true
+        let now = Os.now_us().to_i64()
+        for i in 0..4u64 {
+            s.video.unacked_sets.push(UnackedSet {
+                pts: i, sent_at_us: now, kind: PendingKind.Region, unit: 0i64,
+                cls: 0i64, bytes: 1i64, encode_us: 0i64, clean: false,
+            })
+        }
+    } else if reason == "backlog" {
+        let _ = backlog_add(s.client.core, 8_000_000i64, 1i64)
+    } else {
+        for i in 0..3u64 {
+            s.video.pending_sets.push(PendingSet {
+                kind: PendingKind.Scaled(0i64), pts_micros: i, mask: 1u8, keyframe: false,
+                prime: false, started: now_secs(), sc_pts_us: 0u64, cap_us: 0u64,
+                enc_start_us: 0u64, cut_done_us: 0u64, key_reason: .None, dirty_blocks: .None,
+                cls: 0i64, scale_us: 0u64, tiles: Vec.new<TileOut>(), region_info: .None,
+            })
+        }
+    }
+    paint_rect(mut source, W, H, 100i64, 100i64, 130i64, 130i64, 9u32)
+    send_test_frame(mut s, source, W, H, 2_000u64, 2_000u64, 0u64)
+    let skipped = started_exact && s.video.skipped_frames == 1i64
+
+    // Still no room: nothing is sent, and the retry is not a second skip.
+    region_settle_tick(mut s)
+    let blocked = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), false, mut dec)
+    let waited = blocked.messages == 0u64 && s.video.skipped_frames == 1i64
+
+    if reason == "tabletBehind" {
+        handle_mail(mut s, SessionMail.Ack { pts_us: 3u64, stats: .None, received_us: 0u64 })
+    } else if reason == "backlog" {
+        let _ = backlog_sub(s.client.core, 8_000_000i64, 1i64)
+        handle_mail(mut s, SessionMail.SendDone {
+            token: 0u64, cap_us: 0u64, bytes: 8_000_000i64, start_us: 0i64, done_us: 0i64, waited: false,
+        })
+    } else {
+        s.video.pending_sets.clear()
+        region_settle_tick(mut s)
+    }
+    let later = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), false, mut dec)
+    let arrived = later.ok && model_matches(model, source, W.to_u64() * H.to_u64())
+
+    close_session(move s)
+    Mailbox.close_with(move mail, |move item: EngineMail| -> () { drop_engine_mail(move item) })
+    (skipped, waited, arrived)
+}
+
+test "regions capture skipped with the tablet behind is sent on the next ack" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let (skipped, waited, arrived) = skipped_capture_outcome("tabletBehind")
+        assert skipped
+        assert waited
+        assert arrived
+    }
+}
+
+test "regions capture skipped on a full link is sent when the backlog drains" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let (skipped, waited, arrived) = skipped_capture_outcome("backlog")
+        assert skipped
+        assert waited
+        assert arrived
+    }
+}
+
+test "regions capture skipped behind pending sets is sent at the deadline" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let (skipped, waited, arrived) = skipped_capture_outcome("pendingSets")
+        assert skipped
+        assert waited
+        assert arrived
+    }
+}
+
+test "regions encoder drop keeps the lossless updates queued behind the video frame" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let source = pattern_bgra(W, H, 91u32)
+        let s = new_region_session(mail.sender(), W, H, false, VIDEO_WINDOW_CONFIG)
+        let model: Vec<u8> = Vec.new<u8>()
+        model.resize_u8(W.to_u64() * H.to_u64() * 4u64, 0u8)
+        let dec = sidetab.region_decode.DecodeScratch.new()
+        drive_video_ownership(mut s, mut source, mut model, mut dec)
+
+        paint_rect(mut source, W, H, 64i64, 64i64, 320i64, 320i64, 500u32)
+        send_test_frame(mut s, source, W, H, 20_000u64, 20_000u64, 0u64)
+        let video_pts = s.video.pending_sets[0u64].pts_micros
+        paint_rect(mut source, W, H, 400i64, 400i64, 430i64, 430i64, 777u32)
+        send_test_frame(mut s, source, W, H, 30_000u64, 30_000u64, 0u64)
+        handle_scaled_drop(mut s, 0i64, video_pts)
+
+        // The screen is now still; settle owes only the blocks that video owned.
+        for _ in 0..4u32 { region_settle_tick(mut s) }
+        complete_scaled_sets(mut s)
+        let later = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), false, mut dec)
+        assert later.ok && model_matches(model, source, W.to_u64() * H.to_u64())
+
+        let queue = s.queue
+        close_session(move s)
+        if queue != 0u64 { Os.queue_free(queue) }
+        Mailbox.close_with(move mail, |move item: EngineMail| -> () { drop_engine_mail(move item) })
+    }
+}
+
+test "regions encoder drop sends no video over blocks that settled after it" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let source = pattern_bgra(W, H, 91u32)
+        let s = new_region_session(mail.sender(), W, H, false, VIDEO_WINDOW_CONFIG)
+        let model: Vec<u8> = Vec.new<u8>()
+        model.resize_u8(W.to_u64() * H.to_u64() * 4u64, 0u8)
+        let dec = sidetab.region_decode.DecodeScratch.new()
+        drive_video_ownership(mut s, mut source, mut model, mut dec)
+
+        paint_rect(mut source, W, H, 64i64, 64i64, 320i64, 320i64, 500u32)
+        send_test_frame(mut s, source, W, H, 20_000u64, 20_000u64, 0u64)
+        let video_pts = s.video.pending_sets[0u64].pts_micros
+        // The video stops and settles while its last frame is still in the encoder.
+        for _ in 0..4u32 { region_settle_tick(mut s) }
+        handle_scaled_drop(mut s, 0i64, video_pts)
+
+        // The retry deadlines, then the encoder answers.
+        run_congestion_retry(mut s)
+        for _ in 0..4u32 { region_settle_tick(mut s) }
+        complete_scaled_sets(mut s)
+        let sent = drain_sent_messages(mut s)
+        let video_on_top = false
+        for i in 0..sent.len() {
+            if sent[i].0 == sidetab.wire.DIRTY { video_on_top = true }
+            if sent[i].0 == sidetab.wire.REGION { video_on_top = false }
+        }
+
+        let queue = s.queue
+        close_session(move s)
+        if queue != 0u64 { Os.queue_free(queue) }
+        Mailbox.close_with(move mail, |move item: EngineMail| -> () { drop_engine_mail(move item) })
+        assert sent.len() > 0u64
+        assert !video_on_top
     }
 }
 

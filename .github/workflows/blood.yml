@@ -24,6 +24,6 @@ jobs:
           clang --version
           clang -O1 -Wall -Wextra -c ../queue.c -o queue.o
           clang -O1 -Wall -Wextra -c ../net.c -o net.o
-          clang++ -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -O1 -Wall -Wextra selftest.cpp selftest_system.cpp frame.cpp capture.cpp display.cpp input.cpp crypto.cpp system.cpp encoder.cpp media_foundation.cpp nvenc.cpp nvapi.cpp queue.o net.o -o selftest.exe \
-            -ld3d11 -ldxgi -lmfplat -lmfuuid -lole32 -loleaut32 -luser32 -lgdi32 -ladvapi32 -lbcrypt -lncrypt -ldnsapi -liphlpapi -lws2_32 -lwinmm -lavrt -lshell32
+          clang++ -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -g -gcodeview -O1 -Wall -Wextra selftest.cpp selftest_system.cpp selftest_capture.cpp frame.cpp capture.cpp display.cpp input.cpp crypto.cpp system.cpp encoder.cpp media_foundation.cpp nvenc.cpp nvapi.cpp queue.o net.o -o selftest.exe \
+            -Wl,/IGNORE:4099 -ld3d11 -ldxgi -lmfplat -lmfuuid -lole32 -loleaut32 -luser32 -lgdi32 -ladvapi32 -lbcrypt -lncrypt -ldnsapi -liphlpapi -lws2_32 -lwinmm -lavrt -lshell32 -ldbghelp
           ./selftest.exe

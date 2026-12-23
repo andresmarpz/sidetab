@@ -1,0 +1,1929 @@
+/// Session video: the native and tiled frame paths, pending sets, acks, keyframes,
+/// congestion retry, idle refresh and the settle set.
+namespace engine;
+
+pub const SEND_REPORT_NATIVE: u8 = 0u8
+pub const SEND_REPORT_TILES: u8 = 1u8
+pub const SEND_REPORT_SCALED: u8 = 2u8
+
+/// What a completion report needs to write the `sent` telemetry line for one frame or tile set.
+pub struct SendReport {
+    pub token: u64
+    pub kind: u8
+    pub pts: u64
+    pub sc_pts_us: u64
+    pub cap_us: u64
+    pub enc_start_us: u64
+    pub cut_done_us: u64
+    pub enc_done_us: u64
+    pub bytes: i64
+    pub dirty_bytes: i64
+    pub mask: u8
+    pub key: bool
+    pub bl_frames: i64
+    pub bl_bytes: i64
+    pub hybrid: bool
+    pub rung: i64
+    pub scale_us: u64
+}
+
+priv fn policy_on_skip(mut s: Session, now_us: i64) {
+    let taken = std.mem.take<Option<sidetab.motion_policy.Policy>>(mut s.video.policy)
+    match move taken {
+        .Some(policy) => {
+            let _ = sidetab.motion_policy.on_skip(mut policy, now_us)
+            s.video.policy = .Some(move policy)
+        }
+        .None => {}
+    }
+}
+
+priv fn policy_on_encoded(mut s: Session, rep: Rep, unit: i64, encode_us: i64) {
+    let taken = std.mem.take<Option<sidetab.motion_policy.Policy>>(mut s.video.policy)
+    match move taken {
+        .Some(policy) => {
+            let scaled = match rep {
+                .Scaled => true,
+                .Native => false,
+            }
+            let _ = sidetab.motion_policy.on_encoded(mut policy, scaled, unit.to_u32(), encode_us)
+            s.video.policy = .Some(move policy)
+        }
+        .None => {}
+    }
+}
+
+priv fn policy_on_ack(
+    mut s: Session,
+    rep: Rep,
+    unit: i64,
+    cls: i64,
+    tablet_us: i64,
+    turnaround_us: i64,
+    bytes: i64,
+    clean: bool,
+    decode_us: i64,
+) {
+    let taken = std.mem.take<Option<sidetab.motion_policy.Policy>>(mut s.video.policy)
+    match move taken {
+        .Some(policy) => {
+            let scaled = match rep {
+                .Scaled => true,
+                .Native => false,
+            }
+            let _ = sidetab.motion_policy.on_ack(
+                mut policy,
+                scaled,
+                unit.to_u32(),
+                cls.to_u32(),
+                tablet_us,
+                turnaround_us,
+                bytes,
+                clean,
+                decode_us,
+            )
+            s.video.policy = .Some(move policy)
+        }
+        .None => {}
+    }
+}
+
+priv fn take_still_tracker(mut s: Session) -> Option<sidetab.stills.StillTracker> {
+    std.mem.take<Option<sidetab.stills.StillTracker>>(mut s.stills.tracker)
+}
+
+priv fn put_still_tracker(mut s: Session, move tracker: sidetab.stills.StillTracker) {
+    s.stills.tracker = .Some(move tracker)
+}
+
+priv fn empty_pending_dirty_mask(s: Session) -> Option<sidetab.block_mask.BlockMask> {
+    match s.stills.tracker {
+        .Some(tracker) => .Some(sidetab.stills.StillTracker.empty_mask(tracker)),
+        .None => .None,
+    }
+}
+
+priv fn emit_keyframe_line(s: Session, ts_us: u64, pts: u64, reason: str, bytes: i64) {
+    if !telemetry_active(s) { return }
+    emit_telemetry_line(
+        s,
+        "{\"t\":\"keyframe\",\"tsUs\":${ts_us},\"pts\":${pts},\"reason\":\"${reason}\",\"bytes\":${bytes}}",
+    )
+}
+
+priv fn emit_skip_line(s: Session, ts_us: u64, reason: str, bl: Backlog, pending_sets: i64) {
+    if !telemetry_active(s) { return }
+    emit_telemetry_line(
+        s,
+        "{\"t\":\"skip\",\"tsUs\":${ts_us},\"reason\":\"${reason}\",\"count\":1,\"blFrames\":${bl.frames},\"blBytes\":${bl.bytes},\"pendingSets\":${pending_sets}}",
+    )
+}
+
+pub fn begin_send_report(
+    mut s: Session,
+    kind: u8,
+    pts: u64,
+    sc_pts_us: u64,
+    cap_us: u64,
+    enc_start_us: u64,
+    cut_done_us: u64,
+    enc_done_us: u64,
+    bytes: i64,
+    dirty_bytes: i64,
+    mask: u8,
+    key: bool,
+    hybrid: bool,
+    rung: i64,
+    scale_us: u64,
+) -> u64 {
+    if !telemetry_active(s) { return 0u64 }
+    let bl = ClientLink.backlog(s.client)
+    let token = s.video.next_send_token
+    s.video.next_send_token = token.wrapping_add(1u64)
+    s.video.send_reports.push(SendReport {
+        token,
+        kind,
+        pts,
+        sc_pts_us,
+        cap_us,
+        enc_start_us,
+        cut_done_us,
+        enc_done_us,
+        bytes,
+        dirty_bytes,
+        mask,
+        key,
+        bl_frames: bl.frames,
+        bl_bytes: bl.bytes,
+        hybrid,
+        rung,
+        scale_us,
+    })
+    token
+}
+
+/// Completes one frame send: emits the pending `sent` line for its token.
+pub fn complete_send_report(
+    mut s: Session,
+    token: u64,
+    bytes: i64,
+    start_us: i64,
+    done_us: i64,
+) {
+    if token == 0u64 { return }
+    let index: i64 = -1i64
+    let i: u64 = 0u64
+    while i < s.video.send_reports.len() {
+        if s.video.send_reports[i].token == token {
+            index = i.to_i64()
+            break
+        }
+        i += 1u64
+    }
+    if index < 0i64 { return }
+    let report = match std.Vec.try_remove(mut s.video.send_reports, index.to_u64()) {
+        .Some(value) => value,
+        .None => return,
+    }
+    let key_text: str = if report.key { "true" } else { "false" }
+    let hybrid_fields: str = if report.hybrid { ",\"rep\":\"n\",\"scaleUs\":0" } else { "" }
+    let line: str = if report.kind == SEND_REPORT_TILES {
+        "{\"t\":\"sent\",\"pts\":${report.pts},\"scPtsUs\":${report.sc_pts_us},\"capUs\":${report.cap_us},\"encStartUs\":${report.enc_start_us},\"cutDoneUs\":${report.cut_done_us},\"encDoneUs\":${report.enc_done_us},\"sendStartUs\":${start_us},\"sendDoneUs\":${done_us},\"bytes\":${report.bytes},\"wireBytes\":${bytes},\"dirtyBytes\":${report.dirty_bytes},\"mask\":${report.mask},\"key\":${key_text},\"blFrames\":${report.bl_frames},\"blBytes\":${report.bl_bytes}${hybrid_fields}}"
+    } else if report.kind == SEND_REPORT_SCALED {
+        "{\"t\":\"sent\",\"pts\":${report.pts},\"scPtsUs\":${report.sc_pts_us},\"capUs\":${report.cap_us},\"encStartUs\":${report.enc_start_us},\"cutDoneUs\":${report.enc_start_us},\"encDoneUs\":${report.enc_done_us},\"sendStartUs\":${start_us},\"sendDoneUs\":${done_us},\"bytes\":${report.bytes},\"wireBytes\":${bytes},\"dirtyBytes\":${report.dirty_bytes},\"mask\":1,\"key\":${key_text},\"blFrames\":${report.bl_frames},\"blBytes\":${report.bl_bytes},\"rep\":\"s${report.rung}\",\"scaleUs\":${report.scale_us}}"
+    } else {
+        "{\"t\":\"sent\",\"pts\":${report.pts},\"scPtsUs\":${report.sc_pts_us},\"capUs\":${report.cap_us},\"encStartUs\":${report.enc_start_us},\"cutDoneUs\":${report.enc_start_us},\"encDoneUs\":${report.enc_done_us},\"sendStartUs\":${start_us},\"sendDoneUs\":${done_us},\"bytes\":${report.bytes},\"wireBytes\":${bytes},\"dirtyBytes\":${report.dirty_bytes},\"mask\":1,\"key\":${key_text},\"blFrames\":${report.bl_frames},\"blBytes\":${report.bl_bytes}${hybrid_fields}}"
+    }
+    emit_telemetry_line(s, line)
+}
+
+/// Moves the dirty block mask into the pending set and leaves a fresh empty mask behind.
+pub fn take_pending_dirty_blocks(mut s: Session) -> Option<sidetab.block_mask.BlockMask> {
+    let taken = std.mem.take<Option<sidetab.block_mask.BlockMask>>(mut s.stills.pending_dirty_blocks)
+    match move taken {
+        .Some(mask) => {
+            if mask.is_empty() {
+                s.stills.pending_dirty_blocks = .Some(move mask)
+                .None
+            } else {
+                s.stills.pending_dirty_blocks = empty_pending_dirty_mask(s)
+                .Some(move mask)
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn record_dirty_blocks(
+    mut s: Session,
+    dirty: [sidetab.block_mask.DirtyRect],
+    unknown: bool,
+    now_secs: f64,
+) {
+    let tracker_opt = take_still_tracker(mut s)
+    match move tracker_opt {
+        .Some(tracker) => {
+            let mask = sidetab.stills.StillTracker.mask_for_dirty_rects(tracker, dirty, unknown)
+            sidetab.stills.StillTracker.mark_dirty(mut tracker, mask, now_secs)
+            put_still_tracker(mut s, move tracker)
+            let pending = std.mem.take<Option<sidetab.block_mask.BlockMask>>(mut s.stills.pending_dirty_blocks)
+            match move pending {
+                .Some(existing) => {
+                    existing.form_union(mask)
+                    s.stills.pending_dirty_blocks = .Some(move existing)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn dirty_bytes_payload(pts_micros: u64, rects: [sidetab.block_mask.BlockRect]) -> std.bytes.Bytes {
+    let wire_rects: Vec<sidetab.wire.Rect> = Vec.with_capacity<sidetab.wire.Rect>(rects.len())
+    for rect in rects {
+        wire_rects.push(sidetab.wire.Rect {
+            x: rect.x.to_u16()
+            y: rect.y.to_u16()
+            w: rect.width.to_u16()
+            h: rect.height.to_u16()
+        })
+    }
+    let out = std.bytes.Bytes.with_capacity(10u64 + (rects.len() * 8u64))
+    sidetab.wire.append_dirty_payload(mut out, pts_micros, wire_rects.view_of())
+    out
+}
+
+/// Consumes the set's dirty mask through the still tracker; returns an optional DIRTY payload.
+priv fn dirty_payload_for_send(
+    mut s: Session,
+    move blocks: Option<sidetab.block_mask.BlockMask>,
+    pts_micros: u64,
+) -> (Option<std.bytes.Bytes>, i64) {
+    if !s.hello.supports_png_stills {
+        return (.None, 0i64)
+    }
+    let mask = match move blocks {
+        .Some(value) => value,
+        .None => return (.None, 0i64),
+    }
+    let tracker_opt = take_still_tracker(mut s)
+    let outcome: (Option<std.bytes.Bytes>, i64) = match move tracker_opt {
+        .None => (.None, 0i64),
+        .Some(tracker) => {
+            let rects = sidetab.stills.StillTracker.consume_dirty_for_send(mut tracker, mask)
+            put_still_tracker(mut s, move tracker)
+            match move rects {
+                .Some(list) => {
+                    if list.len() == 0u64 {
+                        (.None, 0i64)
+                    } else {
+                        let payload = dirty_bytes_payload(pts_micros, list.view_of())
+                        let len = payload.len().to_i64()
+                        (.Some(move payload), len)
+                    }
+                }
+                .None => (.None, 0i64),
+            }
+        }
+    }
+    outcome
+}
+
+priv fn replace_last_buffer(mut s: Session, buffer: u64) needs { Os } {
+    let old = s.video.last_buffer
+    if old != buffer {
+        if buffer != 0u64 { Os.frame_retain(buffer) }
+        if old != 0u64 { Os.frame_release(old) }
+    }
+    s.video.last_buffer = buffer
+}
+
+priv fn store_last_native_buffer(mut s: Session, buffer: u64) needs { Os } {
+    if buffer != 0u64 {
+        Os.frame_retain(buffer)
+    }
+    let old = s.video.last_native_buffer
+    s.video.last_native_buffer = buffer
+    if old != 0u64 {
+        Os.frame_release(old)
+    }
+}
+
+priv fn clear_last_native_buffer(mut s: Session) needs { Os } {
+    let old = s.video.last_native_buffer
+    s.video.last_native_buffer = 0u64
+    if old != 0u64 {
+        Os.frame_release(old)
+    }
+}
+
+/// Next PTS above the last submitted one; a duplicate or older capture takes one microsecond step.
+pub fn advance_pts(last_submitted: u64, raw_pts_us: u64) -> u64 {
+    if raw_pts_us <= last_submitted {
+        last_submitted.wrapping_add(1u64)
+    } else {
+        raw_pts_us
+    }
+}
+
+/// Next wire PTS: strictly above the last submitted PTS. Returns the submitted microseconds.
+pub fn next_pts(mut s: Session, raw_pts_us: u64) -> u64 {
+    let micros = advance_pts(s.video.last_submitted_pts_micros, raw_pts_us)
+    s.video.last_submitted_pts_micros = micros
+    micros
+}
+
+/// Whether a frame says anything about steady motion cost: not a keyframe, not after a pause.
+pub fn clean_sample_rule(last_sent_us: i64, sent_at_us: i64, keyframe: bool) -> bool {
+    let after_pause = sent_at_us - last_sent_us >= 250_000i64
+    !keyframe && !after_pause
+}
+
+/// Unacknowledged sets allowed in flight before captures wait.
+pub fn unacked_limit(kind: PendingKind) -> u64 {
+    match kind {
+        .Tiles => 4u64,
+        _ => 3u64,
+    }
+}
+
+/// Oldest tile due for its staggered safety keyframe, if any.
+pub fn oldest_stale_tile(times: [f64], last_refresh_at: f64, now: f64) -> Option<i64> {
+    let count = times.len()
+    if count == 0u64 { return .None }
+    if now - last_refresh_at < 10.0f64 / count.to_f64() {
+        return .None
+    }
+    let oldest: u64 = 0u64
+    let i: u64 = 1u64
+    while i < count {
+        if times[i] < times[oldest] {
+            oldest = i
+        }
+        i += 1u64
+    }
+    if now - times[oldest] > 10.0f64 {
+        .Some(oldest.to_i64())
+    } else {
+        .None
+    }
+}
+
+pub fn clean_sample(
+    mut s: Session,
+    rep: Rep,
+    keyframe: bool,
+    sent_at_us: i64,
+) -> bool {
+    let last: i64 = match rep {
+        .Native => s.video.last_native_sent_us,
+        .Scaled => s.video.last_scaled_sent_us,
+    }
+    let clean = clean_sample_rule(last, sent_at_us, keyframe)
+    match rep {
+        .Native => { s.video.last_native_sent_us = sent_at_us }
+        .Scaled => { s.video.last_scaled_sent_us = sent_at_us }
+    }
+    clean
+}
+
+pub fn handle_frame(
+    mut s: Session,
+    buffer: u64,
+    pts_us: u64,
+    sc_pts_us: u64,
+    cap_us: u64,
+    dirty: Vec<sidetab.block_mask.DirtyRect>,
+    unknown_dirty: bool,
+    cls: i64,
+) needs { Os } {
+    if s.stopped || s.video.encoder == 0u64 || buffer == 0u64 {
+        return
+    }
+    let encoder = s.video.encoder
+    let now = now_secs()
+    let enc_start_us = now_us_i64()
+    record_dirty_blocks(mut s, dirty.view_of(), unknown_dirty, now)
+    replace_last_buffer(mut s, buffer)
+    s.video.last_pts_us = pts_us
+    s.video.last_pts_valid = true
+    s.video.last_cap_us = cap_us
+    s.video.last_sc_pts_us = sc_pts_us
+    if s.video.deferred_frame_pending {
+        policy_on_skip(mut s, enc_start_us)
+    }
+    let backlog = ClientLink.backlog(s.client)
+    if backlog.frames > 2i64 || backlog.bytes > backlog_limit_bytes(s) || s.video.untiled_in_flight >= 2i64 {
+        s.video.skipped_frames += 1i64
+        let reason: str = if s.video.untiled_in_flight >= 2i64 { "inFlight" } else { "backlog" }
+        emit_skip_line(s, enc_start_us.to_u64(), reason, backlog, s.video.untiled_in_flight)
+        s.video.deferred_frame_pending = true
+        s.video.deferred_rep = PendingKind.Native
+        schedule_congestion_retry(mut s)
+        return
+    }
+    if tablet_behind(mut s, PendingKind.Native) {
+        s.video.skipped_frames += 1i64
+        emit_skip_line(s, enc_start_us.to_u64(), "tabletBehind", backlog, s.video.unacked_sets.len().to_i64())
+        s.video.deferred_frame_pending = true
+        s.video.deferred_rep = PendingKind.Native
+        schedule_congestion_retry(mut s)
+        return
+    }
+    cancel_congestion_retry(mut s)
+    s.video.deferred_frame_pending = false
+    let force = s.video.native_needs_key
+    let reason: Option<str> = if force { .Some(s.video.native_key_reason.clone()) } else { .None }
+    s.video.native_needs_key = false
+    let submitted = next_pts(mut s, pts_us)
+    s.video.last_pts_us = submitted
+    s.video.last_pts_valid = true
+    let dirty_for_frame = take_pending_dirty_blocks(mut s)
+    s.video.pending_sets.push(PendingSet {
+        kind: PendingKind.Native
+        pts_micros: submitted
+        mask: 1u8
+        keyframe: force
+        prime: false
+        started: now
+        sc_pts_us
+        cap_us
+        enc_start_us: enc_start_us.to_u64()
+        cut_done_us: 0u64
+        key_reason: reason
+        dirty_blocks: dirty_for_frame
+        cls
+        scale_us: 0u64
+        tiles: []
+        region_info: .None
+    })
+    s.video.untiled_in_flight += 1i64
+    s.video.last_frame_rep = PendingKind.Native
+    s.video.deferred_rep = PendingKind.Native
+    s.video.still_sent = false
+    s.video.idle_retries = 0i64
+    s.video.frame_sequence = s.video.frame_sequence.wrapping_add(1u64)
+    schedule_idle_refresh(mut s, 150i64)
+    if force {
+        s.video.last_native_key_at = now
+    }
+    let flags: u32 = if force { ENCODE_KEYFRAME } else { 0u32 }
+    Os.encoder_submit(encoder, buffer, submitted, flags)
+}
+
+priv fn dirty_rect_intersection(
+    a: sidetab.block_mask.DirtyRect,
+    b: sidetab.block_mask.DirtyRect,
+) -> Option<sidetab.block_mask.DirtyRect> {
+    let ax0 = a.x.to_i64()
+    let ay0 = a.y.to_i64()
+    let ax1 = ax0 + a.width.to_i64()
+    let ay1 = ay0 + a.height.to_i64()
+    let bx0 = b.x.to_i64()
+    let by0 = b.y.to_i64()
+    let bx1 = bx0 + b.width.to_i64()
+    let by1 = by0 + b.height.to_i64()
+    let x0 = std.num.max(ax0, bx0)
+    let y0 = std.num.max(ay0, by0)
+    let x1 = std.num.min(ax1, bx1)
+    let y1 = std.num.min(ay1, by1)
+    if x1 > x0 && y1 > y0 {
+        .Some(sidetab.block_mask.DirtyRect {
+            x: x0.to_i32()
+            y: y0.to_i32()
+            width: (x1 - x0).to_i32()
+            height: (y1 - y0).to_i32()
+        })
+    } else {
+        .None
+    }
+}
+
+priv fn tiles_encodable(s: Session, grid: sidetab.tiles.TileGrid, mask: u8) -> bool {
+    if s.video.tile_encoders.len() != grid.tile_count() {
+        return false
+    }
+    (mask | grid.full_mask()) == grid.full_mask()
+}
+
+pub fn handle_tiled_frame(
+    mut s: Session,
+    buffer: u64,
+    pts_us: u64,
+    sc_pts_us: u64,
+    cap_us: u64,
+    dirty: Vec<sidetab.block_mask.DirtyRect>,
+    unknown_dirty: bool,
+    cls: i64,
+) needs { Os } {
+    if s.stopped || buffer == 0u64 || s.tiles.grid is .None {
+        return
+    }
+    let .Some(grid) = s.tiles.grid else { return }
+    let now = now_secs()
+    let enc_start_us = now_us_i64()
+    let no_rects: [sidetab.block_mask.DirtyRect] = []
+    let dirty_mask = sidetab.tiles.TileGrid.mask_for_dirty_rects(
+        grid,
+        if unknown_dirty { no_rects } else { dirty.view_of() },
+    )
+    replace_last_buffer(mut s, buffer)
+    s.video.last_pts_us = pts_us
+    s.video.last_pts_valid = true
+    s.video.last_cap_us = cap_us
+    s.video.last_sc_pts_us = sc_pts_us
+    if s.video.deferred_frame_pending {
+        policy_on_skip(mut s, enc_start_us)
+    }
+    let backlog = ClientLink.backlog(s.client)
+    if backlog.frames > 2i64 || backlog.bytes > backlog_limit_bytes(s) {
+        record_dirty_blocks(mut s, dirty.view_of(), unknown_dirty, now)
+        s.video.skipped_frames += 1i64
+        emit_skip_line(s, enc_start_us.to_u64(), "backlog", backlog, s.video.pending_sets.len().to_i64())
+        s.video.pending_dirty_mask = s.video.pending_dirty_mask | dirty_mask
+        s.video.deferred_frame_pending = true
+        s.video.deferred_rep = PendingKind.Tiles
+        schedule_congestion_retry(mut s)
+        return
+    }
+    drop_stalled_sets(mut s)
+    if tablet_behind(mut s, PendingKind.Tiles) {
+        record_dirty_blocks(mut s, dirty.view_of(), unknown_dirty, now)
+        s.video.skipped_frames += 1i64
+        emit_skip_line(s, enc_start_us.to_u64(), "tabletBehind", backlog, s.video.unacked_sets.len().to_i64())
+        s.video.pending_dirty_mask = s.video.pending_dirty_mask | dirty_mask
+        s.video.deferred_frame_pending = true
+        s.video.deferred_rep = PendingKind.Tiles
+        schedule_congestion_retry(mut s)
+        return
+    }
+    if s.video.pending_sets.len() >= 2u64 {
+        record_dirty_blocks(mut s, dirty.view_of(), unknown_dirty, now)
+        s.video.skipped_frames += 1i64
+        emit_skip_line(s, enc_start_us.to_u64(), "pendingSets", backlog, s.video.pending_sets.len().to_i64())
+        s.video.pending_dirty_mask = s.video.pending_dirty_mask | dirty_mask
+        s.video.deferred_frame_pending = true
+        s.video.deferred_rep = PendingKind.Tiles
+        schedule_congestion_retry(mut s)
+        return
+    }
+    cancel_congestion_retry(mut s)
+    let force = s.video.native_needs_key
+    let reason: Option<str> = if force { .Some(s.video.native_key_reason.clone()) } else { .None }
+    let refresh_mask: u8 = 0u8
+    if !force {
+        if stale_tile(mut s, now, grid.tile_count().to_i64()) is .Some(tile) {
+            refresh_mask = 1u8 << tile.to_u8()
+            reason = .Some("periodic")
+        }
+    }
+    let stale_mask = if s.video.hybrid_plan is .Some(_) { s.tiles.tile_stale_mask } else { 0u8 }
+    let full_mask = grid.full_mask()
+    let required_mask = if force { full_mask } else { s.video.pending_dirty_mask | refresh_mask | stale_mask }
+    let candidate_mask = if force { full_mask } else { dirty_mask | required_mask }
+    let mask = candidate_mask
+    let previous = s.video.last_native_buffer
+    if previous != 0u64 && previous != buffer {
+        let tile_count = grid.tile_count()
+        let ti: u64 = 0u64
+        while ti < tile_count {
+            let bit = 1u8 << ti.to_u8()
+            if (mask & bit) != 0u8 && (required_mask & bit) == 0u8 {
+                let tile_rect = sidetab.tiles.TileGrid.tile_rect(grid, ti)
+                let rect = PixelRect {
+                    x: tile_rect.x.to_u32()
+                    y: tile_rect.y.to_u32()
+                    width: tile_rect.width.to_u32()
+                    height: tile_rect.height.to_u32()
+                }
+                if Os.frame_rect_equal(previous, buffer, rect) != 0i32 {
+                    mask = mask ^ bit
+                }
+            }
+            ti += 1u64
+        }
+    }
+    if !tiles_encodable(s, grid, candidate_mask) {
+        record_dirty_blocks(mut s, dirty.view_of(), unknown_dirty, now)
+        s.video.native_needs_key = true
+        s.video.native_key_reason = "cutFailed"
+        s.video.pending_dirty_mask = s.video.pending_dirty_mask | candidate_mask
+        s.video.deferred_frame_pending = true
+        s.video.deferred_rep = PendingKind.Tiles
+        schedule_congestion_retry(mut s)
+        return
+    }
+    if mask == 0u8 {
+        return
+    }
+    if mask == full_mask {
+        record_dirty_blocks(mut s, dirty.view_of(), unknown_dirty, now)
+    } else {
+        let changed_rects: Vec<sidetab.block_mask.DirtyRect> =
+            Vec.with_capacity<sidetab.block_mask.DirtyRect>(std.u8.popcount(mask).to_u64())
+        let ti: u64 = 0u64
+        let tile_count = grid.tile_count()
+        while ti < tile_count {
+            if (mask & (1u8 << ti.to_u8())) != 0u8 {
+                changed_rects.push(sidetab.tiles.TileGrid.tile_rect(grid, ti))
+            }
+            ti += 1u64
+        }
+        if unknown_dirty || dirty.len() == 0u64 {
+            record_dirty_blocks(mut s, changed_rects.view_of(), false, now)
+        } else {
+            let clipped: Vec<sidetab.block_mask.DirtyRect> = Vec.new<sidetab.block_mask.DirtyRect>()
+            for d in dirty {
+                for tile_rect in changed_rects {
+                    if dirty_rect_intersection(d, tile_rect) is .Some(inter) {
+                        clipped.push(inter)
+                    }
+                }
+            }
+            if clipped.len() == 0u64 {
+                record_dirty_blocks(mut s, changed_rects.view_of(), false, now)
+            } else {
+                record_dirty_blocks(mut s, clipped.view_of(), false, now)
+            }
+        }
+    }
+    let key_mask = refresh_mask
+    if s.video.hybrid_plan is .Some(_) {
+        ensure_tile_keyframe_times(mut s, grid.tile_count().to_i64())
+        let ti: u64 = 0u64
+        while ti < grid.tile_count() {
+            let bit = 1u8 << ti.to_u8()
+            if (mask & bit) != 0u8 && (force || now - s.tiles.tile_keyframe_at[ti] > 10.0f64) {
+                key_mask = key_mask | bit
+            }
+            ti += 1u64
+        }
+    }
+    let submitted = next_pts(mut s, pts_us)
+    s.video.last_pts_us = submitted
+    s.video.last_pts_valid = true
+    s.video.still_sent = false
+    s.video.idle_retries = 0i64
+    s.video.frame_sequence = s.video.frame_sequence.wrapping_add(1u64)
+    schedule_idle_refresh(mut s, 150i64)
+    let dirty_for_set = take_pending_dirty_blocks(mut s)
+    let encoded = encode_tiles(
+        mut s,
+        buffer,
+        submitted,
+        submitted,
+        force,
+        key_mask,
+        false,
+        mask,
+        move dirty_for_set,
+        sc_pts_us,
+        cap_us,
+        enc_start_us.to_u64(),
+        reason,
+        cls,
+    )
+    if !encoded {
+        s.video.native_needs_key = true
+        s.video.native_key_reason = "cutFailed"
+        s.video.pending_dirty_mask = s.video.pending_dirty_mask | mask
+        s.video.deferred_frame_pending = true
+        s.video.deferred_rep = PendingKind.Tiles
+        schedule_congestion_retry(mut s)
+        return
+    }
+    store_last_native_buffer(mut s, buffer)
+    s.video.native_needs_key = false
+    s.video.deferred_frame_pending = false
+    s.video.pending_dirty_mask = 0u8
+    s.video.last_frame_rep = PendingKind.Tiles
+    s.video.deferred_rep = PendingKind.Tiles
+    if s.video.hybrid_plan is .Some(_) {
+        s.tiles.tile_stale_mask = 0u8
+    }
+    if force {
+        mark_full_keyframe(mut s, now)
+    } else {
+        if s.video.hybrid_plan is .Some(_) && key_mask != 0u8 {
+            ensure_tile_keyframe_times(mut s, grid.tile_count().to_i64())
+            let ti: u64 = 0u64
+            while ti < grid.tile_count() {
+                if (key_mask & (1u8 << ti.to_u8())) != 0u8 {
+                    s.tiles.tile_keyframe_at[ti] = now
+                }
+                ti += 1u64
+            }
+        }
+        if refresh_mask != 0u8 {
+            s.tiles.tile_keyframe_at[std.u8.trailing_zeros(refresh_mask).to_u64()] = now
+            s.tiles.last_tile_refresh_at = now
+        }
+    }
+}
+
+pub fn ensure_tile_keyframe_times(mut s: Session, count: i64) {
+    if count < 0i64 { return }
+    let want = count.to_u64()
+    if s.tiles.tile_keyframe_at.len() != want {
+        s.tiles.tile_keyframe_at = Vec.filled<f64>(want, s.tiles.last_full_set_at)
+    }
+}
+
+pub fn mark_full_keyframe(mut s: Session, time_secs: f64) {
+    s.tiles.last_full_set_at = time_secs
+    for i in 0..s.tiles.tile_keyframe_at.len() {
+        s.tiles.tile_keyframe_at[i] = time_secs
+    }
+}
+
+pub fn stale_tile(mut s: Session, now_secs: f64, count: i64) -> Option<i64> {
+    if count < 0i64 { return .None }
+    let want = count.to_u64()
+    if s.tiles.tile_keyframe_at.len() != want {
+        s.tiles.tile_keyframe_at = Vec.filled<f64>(want, s.tiles.last_full_set_at)
+    }
+    if count <= 0i64 { return .None }
+    oldest_stale_tile(s.tiles.tile_keyframe_at.view_of(), s.tiles.last_tile_refresh_at, now_secs)
+}
+
+pub fn encode_tiles(
+    mut s: Session,
+    buffer: u64,
+    pts_us: u64,
+    pts_micros: u64,
+    keyframe: bool,
+    key_mask: u8,
+    high_quality: bool,
+    mask: u8,
+    move dirty_blocks: Option<sidetab.block_mask.BlockMask>,
+    sc_pts_us: u64,
+    cap_us: u64,
+    enc_start_us: u64,
+    move key_reason: Option<str>,
+    cls: i64,
+) -> bool needs { Os } {
+    if s.tiles.grid is .None {
+        return false
+    }
+    let .Some(grid) = s.tiles.grid else { return false }
+    if !tiles_encodable(s, grid, mask) {
+        return false
+    }
+    let started = now_secs()
+    let cut_done_us = now_us_i64().to_u64()
+    s.video.pending_sets.push(PendingSet {
+        kind: PendingKind.Tiles
+        pts_micros
+        mask
+        keyframe
+        prime: false
+        started
+        sc_pts_us
+        cap_us
+        enc_start_us
+        cut_done_us
+        key_reason
+        dirty_blocks
+        cls
+        scale_us: 0u64
+        tiles: []
+        region_info: .None
+    })
+    if keyframe {
+        s.video.last_native_key_at = started
+    }
+    let tile_count = grid.tile_count()
+    let i: u64 = 0u64
+    while i < tile_count {
+        let bit = 1u8 << i.to_u8()
+        if (mask & bit) != 0u8 {
+            let encoder = s.video.tile_encoders[i]
+            let force = keyframe || (key_mask & bit) != 0u8
+            let flags: u32 = (if force { ENCODE_KEYFRAME } else { 0u32 })
+                | (if high_quality { ENCODE_HIGH_BITRATE } else { 0u32 })
+            Os.encoder_submit(encoder, buffer, pts_us, flags)
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn handle_tile_output(
+    mut s: Session,
+    tile: i64,
+    move data: Vec<u8>,
+    keyframe: bool,
+    pts_micros: u64,
+) needs { Os } {
+    if s.stopped || tile < 0i64 || tile >= 8i64 {
+        return
+    }
+    let index: i64 = -1i64
+    let i: u64 = 0u64
+    while i < s.video.pending_sets.len() {
+        if s.video.pending_sets[i].pts_micros == pts_micros {
+            index = i.to_i64()
+            break
+        }
+        i += 1u64
+    }
+    if index < 0i64 {
+        return
+    }
+    let idx = index.to_u64()
+    let bit = 1u8 << tile.to_u8()
+    if (s.video.pending_sets[idx].mask & bit) == 0u8 {
+        return
+    }
+    let ti: u64 = 0u64
+    while ti < s.video.pending_sets[idx].tiles.len() {
+        if s.video.pending_sets[idx].tiles[ti].index == tile {
+            return
+        }
+        ti += 1u64
+    }
+    s.video.pending_sets[idx].tiles.push(TileOut {
+        index: tile
+        data: move data
+        keyframe
+    })
+    flush_ready_sets(mut s)
+}
+
+pub fn flush_ready_sets(mut s: Session) needs { Os } {
+    loop {
+        if s.video.pending_sets.len() == 0u64 { break }
+        if !PendingSet.complete(s.video.pending_sets[0]) { break }
+        let removed = std.Vec.try_remove(mut s.video.pending_sets, 0u64)
+        match removed {
+            .None => break,
+            .Some(set) => {
+                let kind = set.kind
+                match kind {
+                    .Tiles => flush_set(mut s, move set),
+                    .Scaled { rung } => flush_scaled(mut s, move set, rung),
+                    .Native => flush_native(mut s, move set),
+                    .Region => flush_region(mut s, move set),
+                }
+            }
+        }
+    }
+}
+
+pub fn handle_tile_drop(mut s: Session, tile: i64, pts_micros: u64) needs { Os } {
+    if s.stopped {
+        return
+    }
+    let index: i64 = -1i64
+    let i: u64 = 0u64
+    while i < s.video.pending_sets.len() {
+        if s.video.pending_sets[i].pts_micros == pts_micros {
+            index = i.to_i64()
+            break
+        }
+        i += 1u64
+    }
+    if index < 0i64 {
+        return
+    }
+    discard_sets_from(mut s, index.to_u64(), "tile ${tile} dropped by encoder")
+}
+
+pub fn handle_untiled_drop(mut s: Session, pts_micros: u64) needs { Os } {
+    if s.stopped {
+        return
+    }
+    let index: i64 = -1i64
+    let i: u64 = 0u64
+    while i < s.video.pending_sets.len() {
+        if s.video.pending_sets[i].kind == PendingKind.Native
+            && s.video.pending_sets[i].pts_micros == pts_micros {
+            index = i.to_i64()
+            break
+        }
+        i += 1u64
+    }
+    if index >= 0i64 {
+        discard_sets_from(mut s, index.to_u64(), "untiledEncoderDrop")
+        return
+    }
+    s.video.native_needs_key = true
+    s.video.native_key_reason = "drop"
+    if s.video.last_buffer != 0u64 {
+        s.video.deferred_frame_pending = true
+        s.video.deferred_rep = PendingKind.Native
+        schedule_congestion_retry(mut s)
+    }
+}
+
+priv fn union_pending_dirty(mut s: Session, move mask: sidetab.block_mask.BlockMask) {
+    let pending = std.mem.take<Option<sidetab.block_mask.BlockMask>>(mut s.stills.pending_dirty_blocks)
+    match move pending {
+        .Some(existing) => {
+            existing.form_union(mask)
+            s.stills.pending_dirty_blocks = .Some(move existing)
+        }
+        .None => {}
+    }
+}
+
+pub fn discard_sets_from(mut s: Session, start_index: u64, reason: str) needs { Os } {
+    if start_index >= s.video.pending_sets.len() {
+        return
+    }
+    let start = start_index
+    let end = start + 1u64
+    while end < s.video.pending_sets.len() && !s.video.pending_sets[end].keyframe {
+        end += 1u64
+    }
+    let dropped_native = false
+    let dropped_scaled = false
+    let dropped_copies = false
+    let i = start
+    while i < end {
+        let kind = s.video.pending_sets[i].kind
+        let has_copies = match s.video.pending_sets[i].region_info {
+            .Some(info) => info.copies > 0i64,
+            .None => false,
+        }
+        let dirty = std.mem.take<Option<sidetab.block_mask.BlockMask>>(mut s.video.pending_sets[i].dirty_blocks)
+        match move dirty {
+            .Some(mask) => union_pending_dirty(mut s, move mask),
+            .None => {}
+        }
+        adjust_in_flight(mut s, kind, -1i64)
+        match kind {
+            .Scaled { .. } => dropped_scaled = true,
+            .Tiles => {
+                dropped_native = true
+                if has_copies { dropped_copies = true }
+            }
+            .Native => {
+                dropped_native = true
+                if has_copies { dropped_copies = true }
+            }
+            .Region => {
+                dropped_native = true
+                if has_copies { dropped_copies = true }
+            }
+        }
+        i += 1u64
+    }
+    let dropped_count = end - start
+    if telemetry_active(s) {
+        let now_us = Os.now_us()
+        let safe_reason = std.text.replace(reason, "\"", "'")
+        let j = start
+        while j < end {
+            emit_telemetry_line(
+                s,
+                "{\"t\":\"drop\",\"tsUs\":${now_us},\"pts\":${s.video.pending_sets[j].pts_micros},\"reason\":\"${safe_reason}\"}",
+            )
+            j += 1u64
+        }
+    }
+    let removed: u64 = 0u64
+    while removed < dropped_count {
+        let _ = std.Vec.try_remove(mut s.video.pending_sets, start)
+        removed += 1u64
+    }
+    if dropped_native {
+        s.video.native_needs_key = true
+        s.video.native_key_reason = "drop"
+        clear_last_native_buffer(mut s)
+    }
+    if dropped_scaled {
+        s.video.scaled_needs_key = true
+        s.video.scaled_key_reason = "drop"
+    }
+    if dropped_copies {
+        request_region_refresh(mut s)
+    }
+    log_message("dropped ${dropped_count.to_i64()} set(s) (${reason})")
+    flush_ready_sets(mut s)
+    if s.video.last_buffer != 0u64 {
+        s.video.deferred_frame_pending = true
+        schedule_congestion_retry(mut s)
+    }
+}
+
+pub fn flush_set(mut s: Session, move set: PendingSet) needs { Os } {
+    if s.tiles.grid is .None {
+        return
+    }
+    let .Some(grid) = s.tiles.grid else { return }
+    let PendingSet {
+        kind: _
+        pts_micros
+        mask
+        keyframe
+        prime: _
+        started
+        sc_pts_us
+        cap_us
+        enc_start_us
+        cut_done_us
+        key_reason
+        dirty_blocks
+        cls
+        scale_us: _
+        tiles
+        region_info: _
+    } = move set
+    let payloads: Vec<std.bytes.Bytes> =
+        Vec.with_capacity<std.bytes.Bytes>(std.u8.popcount(mask).to_u64())
+    let bytes: i64 = 0i64
+    let tile_count = grid.tile_count()
+    let i: u64 = 0u64
+    while i < tile_count {
+        let bit = 1u8 << i.to_u8()
+        if (mask & bit) != 0u8 {
+            let found: i64 = -1i64
+            let ti: u64 = 0u64
+            while ti < tiles.len() {
+                if tiles[ti].index == i.to_i64() {
+                    found = ti.to_i64()
+                    break
+                }
+                ti += 1u64
+            }
+            if found >= 0i64 {
+                let tile = tiles[found.to_u64()]
+                let payload = std.bytes.Bytes.with_capacity(tile.data.len() + 11u64)
+                sidetab.wire.append_tile_payload(
+                    mut payload,
+                    pts_micros,
+                    tile.keyframe,
+                    i.to_u8(),
+                    mask,
+                    tile.data.view_of(),
+                )
+                payloads.push(move payload)
+                bytes += tile.data.len().to_i64()
+            }
+        }
+        i += 1u64
+    }
+    if payloads.len() == 0u64 {
+        return
+    }
+    let (dirty_opt, dirty_bytes) = dirty_payload_for_send(mut s, move dirty_blocks, pts_micros)
+    let enc_done_us = now_us_i64().to_u64()
+    let hybrid = s.video.hybrid_plan is .Some(_)
+    if telemetry_active(s) && (keyframe || key_reason is .Some(_)) {
+        let r: str = key_reason ?? "unknown"
+        emit_keyframe_line(s, enc_done_us, pts_micros, r, bytes)
+    }
+    let token = begin_send_report(
+        mut s,
+        SEND_REPORT_TILES,
+        pts_micros,
+        sc_pts_us,
+        cap_us,
+        enc_start_us,
+        cut_done_us,
+        enc_done_us,
+        bytes,
+        dirty_bytes,
+        mask,
+        keyframe,
+        hybrid,
+        0i64,
+        0u64,
+    )
+    let messages: Vec<OutMessage> =
+        Vec.with_capacity<OutMessage>(payloads.len() + 1u64)
+    match move dirty_opt {
+        .Some(payload) => messages.push(OutMessage.new(sidetab.wire.DIRTY, move payload)),
+        .None => {}
+    }
+    for payload in move payloads {
+        messages.push(OutMessage.new(sidetab.wire.TILE, move payload))
+    }
+    ClientLink.send_set(s.client, move messages, token)
+    record_video_sent(mut s, bytes + dirty_bytes)
+    let encode_us = std.f64.max(0.0f64, (now_secs() - started) * 1_000_000.0f64).to_i64()
+    let sent_at_us = now_us_i64()
+    let any_key = false
+    for tile in tiles {
+        if tile.keyframe { any_key = true }
+    }
+    let unit = std.u8.popcount(mask).to_i64()
+    let clean = clean_sample(mut s, Rep.Native, any_key, sent_at_us)
+    s.video.unacked_sets.push(UnackedSet {
+        pts: pts_micros
+        sent_at_us
+        kind: PendingKind.Tiles
+        unit
+        cls
+        bytes
+        encode_us
+        clean
+    })
+    policy_on_encoded(mut s, Rep.Native, unit, encode_us)
+    s.stills.has_sent_video_frame = true
+    s.video.frames_sent += 1i64
+    s.video.bytes_sent += bytes + dirty_bytes
+    s.video.encode_ms_total += (now_secs() - started) * 1000.0f64
+    s.video.encode_count += 1i64
+}
+
+pub fn flush_native(mut s: Session, move set: PendingSet) needs { Os } {
+    if s.stopped {
+        return
+    }
+    let PendingSet {
+        kind
+        pts_micros
+        mask: _
+        keyframe: _
+        prime: _
+        started
+        sc_pts_us
+        cap_us
+        enc_start_us
+        cut_done_us: _
+        key_reason
+        dirty_blocks
+        cls
+        scale_us: _
+        tiles
+        region_info: _
+    } = move set
+    let tile_index: i64 = -1i64
+    let ti: u64 = 0u64
+    while ti < tiles.len() {
+        if tiles[ti].index == 0i64 {
+            tile_index = ti.to_i64()
+            break
+        }
+        ti += 1u64
+    }
+    if tile_index < 0i64 {
+        return
+    }
+    adjust_in_flight(mut s, kind, -1i64)
+    let tile = tiles[tile_index.to_u64()]
+    let frame_bytes = tile.data.len().to_i64()
+    let payload = std.bytes.Bytes.with_capacity(tile.data.len() + 9u64)
+    sidetab.wire.append_frame_payload(mut payload, pts_micros, tile.keyframe, tile.data.view_of())
+    let (dirty_opt, dirty_bytes) = dirty_payload_for_send(mut s, move dirty_blocks, pts_micros)
+    let enc_done_us = now_us_i64().to_u64()
+    let encode_us = std.f64.max(0.0f64, (now_secs() - started) * 1_000_000.0f64).to_i64()
+    let hybrid = s.video.hybrid_plan is .Some(_)
+    if telemetry_active(s) && tile.keyframe {
+        let r: str = key_reason ?? "unknown"
+        emit_keyframe_line(s, enc_done_us, pts_micros, r, frame_bytes)
+    }
+    let token = begin_send_report(
+        mut s,
+        SEND_REPORT_NATIVE,
+        pts_micros,
+        sc_pts_us,
+        cap_us,
+        enc_start_us,
+        enc_start_us,
+        enc_done_us,
+        frame_bytes,
+        dirty_bytes,
+        1u8,
+        tile.keyframe,
+        hybrid,
+        0i64,
+        0u64,
+    )
+    let messages: Vec<OutMessage> = Vec.with_capacity<OutMessage>(2u64)
+    match move dirty_opt {
+        .Some(payload) => messages.push(OutMessage.new(sidetab.wire.DIRTY, move payload)),
+        .None => {}
+    }
+    messages.push(OutMessage.new(sidetab.wire.FRAME, move payload))
+    ClientLink.send_set(s.client, move messages, token)
+    record_video_sent(mut s, frame_bytes + dirty_bytes)
+    let sent_at_us = now_us_i64()
+    let clean = clean_sample(mut s, Rep.Native, tile.keyframe, sent_at_us)
+    s.video.unacked_sets.push(UnackedSet {
+        pts: pts_micros
+        sent_at_us
+        kind: PendingKind.Native
+        unit: 1i64
+        cls
+        bytes: frame_bytes
+        encode_us
+        clean
+    })
+    policy_on_encoded(mut s, Rep.Native, 1i64, encode_us)
+    s.stills.has_sent_video_frame = true
+    s.video.frames_sent += 1i64
+    s.video.bytes_sent += frame_bytes + dirty_bytes
+    s.video.encode_ms_total += (now_secs() - started) * 1000.0f64
+    s.video.encode_count += 1i64
+}
+
+pub fn drop_stalled_sets(mut s: Session) needs { Os } {
+    if s.video.pending_sets.len() == 0u64 {
+        return
+    }
+    let now = now_secs()
+    let stalled: i64 = -1i64
+    let i: u64 = 0u64
+    while i < s.video.pending_sets.len() {
+        if now - s.video.pending_sets[i].started > 0.5f64 {
+            stalled = i.to_i64()
+            break
+        }
+        i += 1u64
+    }
+    if stalled >= 0i64 {
+        discard_sets_from(mut s, stalled.to_u64(), "stalled")
+    }
+}
+
+pub fn send_frame(
+    mut s: Session,
+    move data: Vec<u8>,
+    keyframe: bool,
+    pts_micros: u64,
+) needs { Os } {
+    if s.stopped {
+        return
+    }
+    let index: i64 = -1i64
+    let i: u64 = 0u64
+    while i < s.video.pending_sets.len() {
+        if s.video.pending_sets[i].kind == PendingKind.Native
+            && s.video.pending_sets[i].pts_micros == pts_micros {
+            index = i.to_i64()
+            break
+        }
+        i += 1u64
+    }
+    if index < 0i64 {
+        return
+    }
+    let idx = index.to_u64()
+    let found: i64 = -1i64
+    let ti: u64 = 0u64
+    while ti < s.video.pending_sets[idx].tiles.len() {
+        if s.video.pending_sets[idx].tiles[ti].index == 0i64 {
+            found = ti.to_i64()
+            break
+        }
+        ti += 1u64
+    }
+    if found >= 0i64 {
+        let _ = std.Vec.try_remove(mut s.video.pending_sets[idx].tiles, found.to_u64())
+    }
+    s.video.pending_sets[idx].tiles.push(TileOut {
+        index: 0i64
+        data: move data
+        keyframe
+    })
+    flush_ready_sets(mut s)
+}
+
+pub fn schedule_congestion_retry(mut s: Session) needs { Os } {
+    if s.deadlines.retry_us != 0i64 || s.stopped {
+        return
+    }
+    s.deadlines.retry_us = now_us_i64() + 25_000i64
+}
+
+pub fn cancel_congestion_retry(mut s: Session) {
+    s.deadlines.retry_us = 0i64
+}
+
+pub fn run_congestion_retry(mut s: Session) needs { Os } {
+    if s.stopped
+        || (!s.video.deferred_frame_pending && !s.video.native_needs_key)
+        || s.video.last_buffer == 0u64
+        || !s.video.last_pts_valid {
+        return
+    }
+    if s.video.native_needs_key {
+        send_immediate_keyframe_if_possible(mut s)
+        return
+    }
+    if s.video.hybrid_plan is .Some(_) {
+        match s.video.deferred_rep {
+            .Scaled { rung } => {
+                retry_scaled_frame(mut s, rung)
+                return
+            }
+            _ => {}
+        }
+    }
+    let backlog = ClientLink.backlog(s.client)
+    if backlog.frames > 2i64 || backlog.bytes > backlog_limit_bytes(s) {
+        schedule_congestion_retry(mut s)
+        return
+    }
+    let buffer = s.video.last_buffer
+    if is_tiled(s) {
+        drop_stalled_sets(mut s)
+        if s.video.pending_sets.len() >= 2u64
+            || tablet_behind(mut s, PendingKind.Tiles)
+            || s.tiles.grid is .None {
+            schedule_congestion_retry(mut s)
+            return
+        }
+        let .Some(grid) = s.tiles.grid else { return }
+        let mask = if s.video.pending_dirty_mask == 0u8 {
+            grid.full_mask()
+        } else {
+            s.video.pending_dirty_mask
+        }
+        if !tiles_encodable(s, grid, mask) {
+            schedule_congestion_retry(mut s)
+            return
+        }
+        let submitted = next_pts(mut s, s.video.last_pts_us)
+        s.video.last_pts_us = submitted
+        s.video.last_pts_valid = true
+        let dirty_for_set = take_pending_dirty_blocks(mut s)
+        let now_us = now_us_i64().to_u64()
+        let cap_us = if s.video.last_cap_us > 0u64 { s.video.last_cap_us } else { now_us }
+        let ok = encode_tiles(
+            mut s,
+            buffer,
+            submitted,
+            submitted,
+            false,
+            0u8,
+            false,
+            mask,
+            move dirty_for_set,
+            s.video.last_sc_pts_us,
+            cap_us,
+            now_us,
+            .None,
+            3i64,
+        )
+        if !ok {
+            schedule_congestion_retry(mut s)
+            return
+        }
+        s.video.deferred_frame_pending = false
+        s.video.pending_dirty_mask = 0u8
+        s.video.last_frame_rep = PendingKind.Tiles
+        s.video.still_sent = false
+        s.video.idle_retries = 0i64
+        s.video.frame_sequence = s.video.frame_sequence.wrapping_add(1u64)
+        schedule_idle_refresh(mut s, 150i64)
+    } else {
+        if s.video.untiled_in_flight >= 2i64
+            || tablet_behind(mut s, PendingKind.Native)
+            || s.video.encoder == 0u64 {
+            schedule_congestion_retry(mut s)
+            return
+        }
+        let encoder = s.video.encoder
+        let submitted = next_pts(mut s, s.video.last_pts_us)
+        s.video.last_pts_us = submitted
+        s.video.last_pts_valid = true
+        let dirty_for_frame = take_pending_dirty_blocks(mut s)
+        let now = now_secs()
+        let now_us = now_us_i64().to_u64()
+        let cap_us = if s.video.last_cap_us > 0u64 { s.video.last_cap_us } else { now_us }
+        s.video.pending_sets.push(PendingSet {
+            kind: PendingKind.Native
+            pts_micros: submitted
+            mask: 1u8
+            keyframe: false
+            prime: false
+            started: now
+            sc_pts_us: s.video.last_sc_pts_us
+            cap_us
+            enc_start_us: now_us
+            cut_done_us: 0u64
+            key_reason: .None
+            dirty_blocks: dirty_for_frame
+            cls: 3i64
+            scale_us: 0u64
+            tiles: []
+            region_info: .None
+        })
+        s.video.untiled_in_flight += 1i64
+        s.video.last_frame_rep = PendingKind.Native
+        s.video.deferred_frame_pending = false
+        s.video.still_sent = false
+        s.video.idle_retries = 0i64
+        s.video.frame_sequence = s.video.frame_sequence.wrapping_add(1u64)
+        schedule_idle_refresh(mut s, 150i64)
+        Os.encoder_submit(encoder, buffer, submitted, 0u32)
+    }
+}
+
+pub fn send_immediate_keyframe_if_possible(mut s: Session) needs { Os } {
+    if s.stopped || !has_native_path(s) || s.video.last_buffer == 0u64 || !s.video.last_pts_valid {
+        return
+    }
+    let backlog = ClientLink.backlog(s.client)
+    if backlog.frames > 2i64 || backlog.bytes > backlog_limit_bytes(s) {
+        schedule_congestion_retry(mut s)
+        return
+    }
+    let buffer = s.video.last_buffer
+    if is_tiled(s) {
+        drop_stalled_sets(mut s)
+        if s.video.pending_sets.len() >= 2u64 || s.tiles.grid is .None {
+            schedule_congestion_retry(mut s)
+            return
+        }
+        let .Some(grid) = s.tiles.grid else { return }
+        let mask = grid.full_mask()
+        if !tiles_encodable(s, grid, mask) {
+            schedule_congestion_retry(mut s)
+            return
+        }
+        let submitted = next_pts(mut s, s.video.last_pts_us)
+        s.video.last_pts_us = submitted
+        s.video.last_pts_valid = true
+        let dirty_for_set = take_pending_dirty_blocks(mut s)
+        let now_us = now_us_i64().to_u64()
+        let cap_us = if s.video.last_cap_us > 0u64 { s.video.last_cap_us } else { now_us }
+        let ok = encode_tiles(
+            mut s,
+            buffer,
+            submitted,
+            submitted,
+            true,
+            0u8,
+            false,
+            mask,
+            move dirty_for_set,
+            s.video.last_sc_pts_us,
+            cap_us,
+            now_us,
+            .Some(s.video.native_key_reason.clone()),
+            3i64,
+        )
+        if !ok {
+            schedule_congestion_retry(mut s)
+            return
+        }
+        s.video.native_needs_key = false
+        s.video.deferred_frame_pending = false
+        s.video.pending_dirty_mask = 0u8
+        s.video.last_frame_rep = PendingKind.Tiles
+        store_last_native_buffer(mut s, buffer)
+        if s.video.hybrid_plan is .Some(_) {
+            s.tiles.tile_stale_mask = 0u8
+        }
+        mark_full_keyframe(mut s, now_secs())
+        cancel_congestion_retry(mut s)
+    } else {
+        if s.video.untiled_in_flight >= 2i64 || s.video.encoder == 0u64 {
+            schedule_congestion_retry(mut s)
+            return
+        }
+        let encoder = s.video.encoder
+        let submitted = next_pts(mut s, s.video.last_pts_us)
+        s.video.last_pts_us = submitted
+        s.video.last_pts_valid = true
+        let dirty_for_frame = take_pending_dirty_blocks(mut s)
+        let now = now_secs()
+        let now_us = now_us_i64().to_u64()
+        let cap_us = if s.video.last_cap_us > 0u64 { s.video.last_cap_us } else { now_us }
+        s.video.pending_sets.push(PendingSet {
+            kind: PendingKind.Native
+            pts_micros: submitted
+            mask: 1u8
+            keyframe: true
+            prime: false
+            started: now
+            sc_pts_us: s.video.last_sc_pts_us
+            cap_us
+            enc_start_us: now_us
+            cut_done_us: 0u64
+            key_reason: .Some(s.video.native_key_reason.clone())
+            dirty_blocks: dirty_for_frame
+            cls: 3i64
+            scale_us: 0u64
+            tiles: []
+            region_info: .None
+        })
+        s.video.untiled_in_flight += 1i64
+        s.video.last_frame_rep = PendingKind.Native
+        s.video.native_needs_key = false
+        s.video.deferred_frame_pending = false
+        cancel_congestion_retry(mut s)
+        Os.encoder_submit(encoder, buffer, submitted, ENCODE_KEYFRAME)
+    }
+}
+
+pub fn tablet_behind(mut s: Session, kind: PendingKind) -> bool needs { Os } {
+    if !s.video.acks_seen {
+        return false
+    }
+    let now_us = now_us_i64()
+    loop {
+        if s.video.unacked_sets.len() == 0u64 { break }
+        if now_us - s.video.unacked_sets[0].sent_at_us <= 500_000i64 { break }
+        let _ = std.Vec.try_remove(mut s.video.unacked_sets, 0u64)
+    }
+    s.video.unacked_sets.len() >= unacked_limit(kind)
+}
+
+pub fn record_ack(
+    mut s: Session,
+    pts: u64,
+    stats: Option<sidetab.wire.AckStats>,
+) needs { Os } {
+    s.video.acks_seen = true
+    let entry_index: i64 = -1i64
+    if s.video.hybrid_plan is .Some(_) && s.video.policy is .Some(_) {
+        let i: u64 = 0u64
+        while i < s.video.unacked_sets.len() {
+            if s.video.unacked_sets[i].pts == pts {
+                entry_index = i.to_i64()
+                break
+            }
+            i += 1u64
+        }
+    }
+    match stats {
+        .Some(stats_value) => {
+            if entry_index >= 0i64 {
+                let idx = entry_index.to_u64()
+                let entry_kind = s.video.unacked_sets[idx].kind
+                let rep: Rep = match entry_kind {
+                    .Tiles => Rep.Native,
+                    .Native => Rep.Native,
+                    .Scaled { .. } => Rep.Scaled,
+                    .Region => Rep.Scaled,
+                }
+                let unit = s.video.unacked_sets[idx].unit
+                let cls = s.video.unacked_sets[idx].cls
+                let bytes = s.video.unacked_sets[idx].bytes
+                let clean = s.video.unacked_sets[idx].clean
+                let sent_at_us = s.video.unacked_sets[idx].sent_at_us
+                let now_us = now_us_i64()
+                let turnaround = std.num.max(0i64, now_us - sent_at_us)
+                policy_on_ack(
+                    mut s,
+                    rep,
+                    unit,
+                    cls,
+                    stats_value.tablet_us.to_i64(),
+                    turnaround,
+                    bytes,
+                    clean,
+                    stats_value.decode_us.to_i64(),
+                )
+            }
+        }
+        .None => {}
+    }
+    let i = s.video.unacked_sets.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.video.unacked_sets[i].pts <= pts {
+            let _ = std.Vec.try_remove(mut s.video.unacked_sets, i)
+        }
+    }
+    if s.video.deferred_frame_pending
+        && !s.video.native_needs_key
+        && s.deadlines.retry_us != 0i64 {
+        let rep = s.video.deferred_rep
+        if !tablet_behind(mut s, rep) {
+            cancel_congestion_retry(mut s)
+            run_congestion_retry(mut s)
+        }
+    }
+}
+
+pub fn schedule_idle_refresh(mut s: Session, delay_ms: i64) needs { Os } {
+    if s.regions.active {
+        return
+    }
+    schedule_settle(mut s)
+    if !s.settings.idle_refresh {
+        return
+    }
+    s.deadlines.idle_us = now_us_i64() + delay_ms * 1000i64
+    s.deadlines.idle_token = s.video.frame_sequence
+}
+
+pub fn retry_idle_refresh(mut s: Session) needs { Os } {
+    if s.video.idle_retries < 10i64 {
+        s.video.idle_retries += 1i64
+        schedule_idle_refresh(mut s, 50i64)
+    }
+}
+
+pub fn cancel_idle_refresh(mut s: Session) {
+    s.deadlines.idle_us = 0i64
+    s.deadlines.settle_us = 0i64
+}
+
+pub fn schedule_settle(mut s: Session) needs { Os } {
+    if s.regions.active {
+        return
+    }
+    s.deadlines.settle_us = 0i64
+    if !(s.video.hybrid_plan is .Some(_))
+        || !s.video.has_native
+        || !is_tiled(s)
+        || !ClientLink.is_loopback(s.client) {
+        return
+    }
+    s.deadlines.settle_us = now_us_i64() + 100_000i64
+    s.deadlines.settle_token = s.video.frame_sequence
+}
+
+priv fn refresh_content_probe(mut s: Session, buffer: u64) needs { Os } {
+    let dims = match s.video.content_probe {
+        .Some(probe) => (probe.width, probe.height),
+        .None => return,
+    }
+    let info = FrameInfo { width: 0u32, height: 0u32, format: 0u32, dirty_count: 0u32 }
+    if Os.frame_info(buffer, mut info) == 0i32 {
+        return
+    }
+    if info.format != FORMAT_NV12 || info.width != dims.0 || info.height != dims.1 {
+        return
+    }
+    let width = info.width.to_u64()
+    let height = info.height.to_u64()
+    if width == 0u64 || height == 0u64 || width > 65536u64 || height > 65536u64 {
+        return
+    }
+    let len = width * height
+    if len > 268_435_456u64 {
+        return
+    }
+    let luma: Vec<u8> = Vec.zeroed_u8(len)
+    let rect = PixelRect { x: 0u32, y: 0u32, width: info.width, height: info.height }
+    let view: [u8] = luma.slice_mut(0u64, len)
+    if Os.frame_read(buffer, 0u32, rect, mut view) == 0i32 {
+        return
+    }
+    let probe_opt = std.mem.take<Option<sidetab.content_probe.ContentProbe>>(mut s.video.content_probe)
+    match move probe_opt {
+        .Some(probe) => {
+            let _ = sidetab.content_probe.ContentProbe.refresh(mut probe, luma.view_of(), width)
+            s.video.content_probe = .Some(move probe)
+        }
+        .None => {}
+    }
+}
+
+pub fn send_idle_refresh(mut s: Session) needs { Os } {
+    if s.regions.active {
+        return
+    }
+    if !s.stopped && s.video.last_buffer != 0u64 {
+        let buffer = s.video.last_buffer
+        refresh_content_probe(mut s, buffer)
+    }
+    if s.stopped
+        || !s.settings.idle_refresh
+        || s.video.still_sent
+        || s.video.last_buffer == 0u64
+        || !s.video.last_pts_valid {
+        return
+    }
+    let buffer = s.video.last_buffer
+    if s.video.deferred_frame_pending {
+        retry_idle_refresh(mut s)
+        return
+    }
+    let backlog = ClientLink.backlog(s.client)
+    if backlog.frames > 2i64 || backlog.bytes > backlog_limit_bytes(s) {
+        retry_idle_refresh(mut s)
+        return
+    }
+    if s.video.hybrid_plan is .Some(_) && !s.video.has_native {
+        send_scaled_idle_refresh(mut s, buffer)
+        return
+    }
+    if is_tiled(s) {
+        drop_stalled_sets(mut s)
+        if s.tiles.grid is .None {
+            return
+        }
+        let .Some(grid) = s.tiles.grid else { return }
+        if s.video.pending_sets.len() >= 2u64 {
+            retry_idle_refresh(mut s)
+            return
+        }
+        let mask = grid.full_mask()
+        if !tiles_encodable(s, grid, mask) {
+            retry_idle_refresh(mut s)
+            return
+        }
+        let submitted = next_pts(mut s, s.video.last_pts_us)
+        s.video.last_pts_us = submitted
+        s.video.last_pts_valid = true
+        let now_us = now_us_i64().to_u64()
+        let ok = encode_tiles(
+            mut s,
+            buffer,
+            submitted,
+            submitted,
+            true,
+            0u8,
+            true,
+            mask,
+            .None,
+            s.video.last_sc_pts_us,
+            now_us,
+            now_us,
+            .Some("idleRefresh"),
+            3i64,
+        )
+        if !ok {
+            retry_idle_refresh(mut s)
+            return
+        }
+        s.video.still_sent = true
+        s.video.native_needs_key = false
+        s.video.deferred_frame_pending = false
+        s.video.pending_dirty_mask = 0u8
+        s.video.last_frame_rep = PendingKind.Tiles
+        store_last_native_buffer(mut s, buffer)
+        if s.video.hybrid_plan is .Some(_) {
+            s.tiles.tile_stale_mask = 0u8
+        }
+        mark_full_keyframe(mut s, now_secs())
+    } else {
+        if s.video.encoder == 0u64 {
+            return
+        }
+        if s.video.untiled_in_flight >= 2i64 {
+            retry_idle_refresh(mut s)
+            return
+        }
+        let encoder = s.video.encoder
+        let submitted = next_pts(mut s, s.video.last_pts_us)
+        s.video.last_pts_us = submitted
+        s.video.last_pts_valid = true
+        let now = now_secs()
+        let now_us = now_us_i64().to_u64()
+        s.video.pending_sets.push(PendingSet {
+            kind: PendingKind.Native
+            pts_micros: submitted
+            mask: 1u8
+            keyframe: true
+            prime: false
+            started: now
+            sc_pts_us: s.video.last_sc_pts_us
+            cap_us: now_us
+            enc_start_us: now_us
+            cut_done_us: 0u64
+            key_reason: .Some("idleRefresh")
+            dirty_blocks: .None
+            cls: 3i64
+            scale_us: 0u64
+            tiles: []
+            region_info: .None
+        })
+        s.video.untiled_in_flight += 1i64
+        s.video.last_frame_rep = PendingKind.Native
+        s.video.still_sent = true
+        s.video.native_needs_key = false
+        s.video.deferred_frame_pending = false
+        Os.encoder_submit(encoder, buffer, submitted, ENCODE_KEYFRAME | ENCODE_HIGH_BITRATE)
+    }
+}
+
+pub fn send_settle_set(mut s: Session) needs { Os } {
+    if s.regions.active {
+        return
+    }
+    if s.stopped
+        || !(s.video.hybrid_plan is .Some(_))
+        || !s.video.has_native
+        || !is_tiled(s)
+        || !ClientLink.is_loopback(s.client)
+        || s.tiles.tile_stale_mask == 0u8
+        || s.video.last_buffer == 0u64
+        || !s.video.last_pts_valid {
+        return
+    }
+    if s.tiles.grid is .None {
+        return
+    }
+    let .Some(grid) = s.tiles.grid else { return }
+    let last_rep_scaled = match s.video.last_frame_rep {
+        .Scaled { .. } => true,
+        _ => false,
+    }
+    if !last_rep_scaled {
+        return
+    }
+    if s.video.native_needs_key
+        || tablet_behind(mut s, PendingKind.Tiles)
+        || s.video.pending_sets.len() >= 2u64
+        || s.video.deferred_frame_pending {
+        return
+    }
+    let buffer = s.video.last_buffer
+    let mask = s.tiles.tile_stale_mask
+    ensure_tile_keyframe_times(mut s, grid.tile_count().to_i64())
+    let now = now_secs()
+    let key_mask: u8 = 0u8
+    let tile_count = grid.tile_count()
+    let i: u64 = 0u64
+    while i < tile_count {
+        let bit = 1u8 << i.to_u8()
+        if (mask & bit) != 0u8 && now - s.tiles.tile_keyframe_at[i] > 10.0f64 {
+            key_mask = key_mask | bit
+        }
+        i += 1u64
+    }
+    if !tiles_encodable(s, grid, mask) {
+        return
+    }
+    let submitted = next_pts(mut s, s.video.last_pts_us)
+    s.video.last_pts_us = submitted
+    s.video.last_pts_valid = true
+    let now_us = now_us_i64().to_u64()
+    let cap_us = if s.video.last_cap_us > 0u64 { s.video.last_cap_us } else { now_us }
+    let reason: Option<str> = if key_mask != 0u8 { .Some("settle") } else { .None }
+    let ok = encode_tiles(
+        mut s,
+        buffer,
+        submitted,
+        submitted,
+        false,
+        key_mask,
+        false,
+        mask,
+        .None,
+        s.video.last_sc_pts_us,
+        cap_us,
+        now_us,
+        reason,
+        3i64,
+    )
+    if !ok {
+        return
+    }
+    s.tiles.tile_stale_mask = 0u8
+    s.video.last_frame_rep = PendingKind.Tiles
+    let i: u64 = 0u64
+    while i < tile_count {
+        if (key_mask & (1u8 << i.to_u8())) != 0u8 {
+            s.tiles.tile_keyframe_at[i] = now
+        }
+        i += 1u64
+    }
+}
+
+pub fn handle_lossless_toggled(mut s: Session, enabled: bool) needs { Os } {
+    if enabled {
+        if !s.hello.supports_png_stills {
+            return
+        }
+        if s.stills.has_sent_video_frame && s.stills.tracker is .Some(_) {
+            let tracker_opt = take_still_tracker(mut s)
+            match move tracker_opt {
+                .Some(tracker) => {
+                    sidetab.stills.StillTracker.touch_all_quiet_start(mut tracker, now_secs())
+                    put_still_tracker(mut s, move tracker)
+                }
+                .None => {}
+            }
+        }
+        start_still_timer(mut s)
+        return
+    }
+    stop_still_timer(mut s)
+    s.stills.generation = s.stills.generation.wrapping_add(1u64)
+    s.stills.in_flight = false
+    clear_still_queue(mut s)
+    if s.stills.tracker is .None {
+        return
+    }
+    let settled: Option<sidetab.block_mask.BlockMask> = match s.stills.tracker {
+        .Some(tracker) => {
+            let count = sidetab.stills.StillTracker.settled_count(tracker)
+            if count > 0u64 {
+                .Some(sidetab.stills.StillTracker.settled_mask(tracker))
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+    match move settled {
+        .None => return,
+        .Some(mask) => {
+            let pending = std.mem.take<Option<sidetab.block_mask.BlockMask>>(mut s.stills.pending_dirty_blocks)
+            match move pending {
+                .Some(existing) => {
+                    existing.form_union(mask)
+                    s.stills.pending_dirty_blocks = .Some(move existing)
+                }
+                .None => {}
+            }
+        }
+    }
+    if s.video.last_buffer != 0u64 {
+        s.video.deferred_frame_pending = true
+        run_congestion_retry(mut s)
+    }
+}

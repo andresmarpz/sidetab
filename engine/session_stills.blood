@@ -390,7 +390,17 @@ pub fn still_tick(mut s: Session) needs { Os, std.tasks.Tasks } {
     s.stills.pending.capture_start_us = capture_start_us
     s.stills.pending.rects = move rects
     s.stills.in_flight = true
-    Os.capture_still(s.capture.capture, request_id)
+    match s.capture.fake_source {
+        .Some(fake) => Os.queue_post(s.queue, Event {
+            kind: EVENT_STILL
+            source: request_id
+            handle: FakeSource.still_frame(fake)
+            a: 0u64
+            b: 0u64
+            c: 0u64
+        }),
+        .None => Os.capture_still(s.capture.capture, request_id),
+    }
 }
 
 pub fn handle_still_event(mut s: Session, request_id: u32, frame: u64) needs { Os } {

@@ -945,6 +945,19 @@ pub fn drain_latest_frame(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.C
                 return
             }
             if s.regions.active {
+                if s.video.needs_prime && !s.link.active {
+                    // Send the exact refresh REGION before the hidden prime so its pts precedes
+                    // the prime on the wire; later updates queue behind the prime and stay ordered.
+                    s.video.needs_prime = false
+                    handle_region_frame(mut s, move frame)
+                    if !s.stopped && s.video.last_buffer != 0u64 {
+                        prime_scaled(
+                            mut s, s.video.last_buffer, s.video.last_pts_us,
+                            s.video.last_sc_pts_us, s.video.last_cap_us
+                        )
+                    }
+                    return
+                }
                 if s.video.needs_prime {
                     s.video.needs_prime = false
                     prime_scaled(mut s, frame.buffer, frame.pts_us, frame.sc_pts_us, frame.cap_us)
@@ -1108,6 +1121,7 @@ priv fn cancel_local_timers(mut s: Session) needs { Os } {
     s.deadlines.deferred_region_us = 0i64
     s.deadlines.clock_us = 0i64
     s.deadlines.pace_us = 0i64
+    s.deadlines.ready_us = 0i64
     s.link.clock_sync_left = 0i64
     s.link.clock_sync_next_us = 0i64
     s.link.clock_sync_generation = 0u64
@@ -1459,6 +1473,11 @@ pub fn stop(
 pub fn handle(mut s: Session, kind: u8, payload: Vec<u8>) needs { Os } {
     if kind == sidetab.wire.KEYFRAME_REQUEST {
         if s.stopped { return }
+        if s.deadlines.ready_us != 0i64 {
+            // The tablet asks once its sink exists. Hold capture until then so the first
+            // frames are not drawn before the pipeline can accept them.
+            s.deadlines.ready_us = now_us_i64()
+        }
         let target: u8 = sidetab.wire.parse_keyframe_request(payload.view_of())
         let now: f64 = now_secs()
         if s.regions.active && (target & 0x04u8) != 0u8 {
@@ -2130,7 +2149,7 @@ pub fn start_pipeline(mut s: Session) needs { Os, std.sys.Clock, std.sys.Env } {
         send_telemetry_control(s, 1u8, .None)
         send_clock_sync_burst(mut s, 8i64)
     }
-    start_capture(mut s, s.display.display)
+    s.deadlines.ready_us = now_us_i64() + 120_000i64
     start_timer(mut s)
     start_still_timer(mut s)
     if s.regions.active {

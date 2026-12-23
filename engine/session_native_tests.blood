@@ -596,6 +596,11 @@ test "capture frame size change rebuilds tile encoders once and forces a keyfram
         s.queue = queue
         start_pipeline(mut s)
         assert s.started
+        assert s.deadlines.ready_us != 0i64 && s.capture.capture == 0u64
+        let ready_request: Vec<u8> = Vec.new<u8>()
+        ready_request.push(0u8)
+        handle(mut s, sidetab.wire.KEYFRAME_REQUEST, ready_request)
+        assert s.deadlines.ready_us <= now_us_i64()
         assert s.video.capture_width == 320u32 && s.video.capture_height == 240u32
         assert s.video.tile_encoders.len() == 2u64
         let first_id = s.video.tile_encoders[0]

@@ -90,6 +90,18 @@ portrait). Mac: MacBook Pro M5.
 
 ## Entries (newest first)
 
+### 2026-12-23: startup capture handshake and prime order — tablet tail stutter
+- Hypothesis: the tablet's video p95 tail is startup, not steady decode: the host captures before the client's sink exists, the app's first `KEYFRAME_REQUEST` arrives after the hidden prime started, and regions queue behind the prime's first-encode warm-up. The tablet worker's 36 paired runs also saw 100 ms outliers in `video_window`, `fullvideo` and `mix` with the old and new tablet app alike, pointing at the engine or the pacing between host and tablet.
+- Method: `engine/session_pipeline.blood` holds `start_capture` until the first `KEYFRAME_REQUEST` (120 ms cap) so frames are not drawn before the sink exists; with regions on and no link budget, the opening refresh `REGION` is submitted before the hidden prime so its PTS precedes the prime on the wire; pending REGION sets may queue up to 8 while the prime is encoding; `engine/session_native.blood` exposes `prime_holding`. `tools/latency_lab.py` sends `KEYFRAME_REQUEST` on CONFIG like the app's `setSink`, and `--device`/`--device-all` refuse a locked tablet like the harness scripts.
+- Numbers (27 paired lab runs, `video_window`/`fullvideo`/`mix` × `usb`/`wifi`/`badwifi` × seeds 1-3):
+  - Combined B−A: p95 median **−32.9 ms** (95% CI −47.2 to −1.1), p50 median +0.1 ms (CI −0.7 to +0.3), fps median −0.42 (CI −0.42 to 0.0).
+  - p95 medians old → new: `video_window` Wi-Fi 107.0 → 71.2 ms, bad Wi-Fi 234.2 → 195.6; `fullvideo` Wi-Fi 223.2 → 94.3, bad Wi-Fi 423.5 → 242.7; `mix` Wi-Fi 114.1 → 73.4, bad Wi-Fi 223.5 → 193.1. USB p95 stayed within ±3.9 ms (e.g. `fullvideo` 46.4 → 48.9).
+  - 494 Blood tests, Windows-target `blood check`, and all 21 `tools/stream_check.py` modes pass; lab decoding verifies 0 region/H.264/pixel/timestamp errors.
+  - Real tablet (content→present USB, 3 seeds each): `video_window` p50 22.30 → 22.32 ms, p95 96.45 → 29.10 ms (median Δ −67.35, 95% CI −70.42 to −2.42), fps 57.81 → 57.39; `fullvideo` p50 21.32 → 21.29 ms, p95 46.42 → 26.78 ms (Δ −6.36, CI −20.69 to −3.51), fps 56.24 → 56.18. Startup `pendingSets` skips disappeared; `tabletBehind` startup skips rose 4 → 6 and 6 → 8 (addressed by item 2).
+- Verdict: **KEPT** (lab and tablet p95).
+- Commit/branch: `port/latency-lab`.
+- Why: removes the duplicate startup keyframe window and keeps exact refresh ahead of the prime encode; device p95 falls 67 ms on `video_window` and 6-20 ms on `fullvideo` with p50 unchanged; the remaining startup skips are pacing (item 2).
+
 ### 2026-12-23: latency lab — closed loop, model check and real-tablet judge
 - Hypothesis: a simulated tablet speaking the real protocol, decoding the real payloads and using measured stage constants can score the real engine per workload/link; the device can calibrate the model and then judge changes.
 - Method: `tools/latency_lab.py`, `tools/lab_scene.py`, `tools/lab_model.py`, `docs/latency-lab.md`, scripted scenes in `engine/lab_scene.blood`. Offers hybrid + zstd regions + PNG stills; decodes zstd/lz4/raw REGION, PNG stills and H.264 with PyAV; verifies pixels and the 48-cell pixel timestamp against a scene mirror; models the 120 Hz tablet (8.6 ms serialized P decode, region upload floor, 4.5 ms video compose, 12.33 ms SF + vsync scan-out) and FIFO links (USB 36 MB/s 2.4 ms RTT, Wi-Fi 11.1 MB/s 9.2/13 ms + 110 stalls/min, bad Wi-Fi 7 MB/s 16/54 ms + 170 stalls/min). ACKs and PONGs return at modeled times so pacing and link meters stay closed loop. `--compare A B` interleaves builds with paired confidence intervals; `--device` runs the real tablet under the harness locks and `--device-all` locks per run.

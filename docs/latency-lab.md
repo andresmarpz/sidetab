@@ -68,6 +68,10 @@ tablet pipeline is:
 - present: 120 Hz panel vsync grid, swap to scan-out = SF 12.33 ms then the next vsync
   (median 16.7 ms, 16-18 ms measured);
 - ACK after swap (PRESENTED_ACK), paced through the modeled link back to the host;
+- startup: the client asks for a keyframe when CONFIG arrives, as the tablet app does once its
+  sink exists; the host holds capture until that request (120 ms cap), and with lossless regions
+  the opening refresh REGION is submitted before the hidden prime so its first picture does not
+  wait behind the prime's first-encode warm-up;
 - link: FIFO serialization at 36 MB/s USB (2.4/3.3 ms RTT), 11.1 MB/s Wi-Fi (9.2/13 ms RTT,
   110 stalls/min), 7 MB/s bad Wi-Fi (16/54 ms RTT, 170 stalls/min); propagation plus seeded
   tail jitter and receive stalls. HOST_PING/PONG RTT is modeled so the engine's link meter sees
@@ -136,8 +140,10 @@ python tools/latency_lab.py --device-all --engine build/sidetab-engine
 
 `--device` starts the engine with the harness data copy, runs the app over adb reverse, reads
 telemetry (`sent`, `pres`, `sync`, `region`, `skip`), maps tablet clock to host with RTT-synced
-samples, takes a final screenshot and compares it to the final reference scene. Device
-latency is content creation to tablet present (swap); the simulated comparison is `present_ms`
+samples, takes a final screenshot and compares it to the final reference scene. `--device` first
+runs `adb shell dumpsys trust` and exits 3 with `TABLET LOCKED: stop, no measurement, tell the
+lead` when `deviceLocked=1`; `--device-all` stops on the same status. Device latency is content
+creation to tablet present (swap); the simulated comparison is `present_ms`
 (visible adds the modeled SF scan-out wait). Screenshot MAE is 0.01% and 0.33% bad blocks
 (the Android edge pill only).
 

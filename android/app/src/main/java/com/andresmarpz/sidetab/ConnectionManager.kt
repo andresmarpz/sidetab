@@ -274,6 +274,19 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         activeSession?.offer(message)
     }
 
+    /** Direct input send on the calling (input) thread: no queue hop, no allocation per sample. */
+    fun sendPointer(phase: Int, x: Float, y: Float) {
+        activeSession?.sendInputPointer(phase, x, y)
+    }
+
+    fun sendScroll(dx: Float, dy: Float) {
+        activeSession?.sendInputScroll(dx, dy)
+    }
+
+    fun sendRightClick(x: Float, y: Float) {
+        activeSession?.sendInputRightClick(x, y)
+    }
+
     /** The set with [ptsUs] was shown; the host paces encoding on these (CONFIG `acks`). */
     fun sendPresentedAck(ptsUs: Long) {
         val session = activeSession ?: return
@@ -1135,6 +1148,13 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         private var plainBuffer = ByteArray(0)
         private val outgoing = LinkedBlockingQueue<Protocol.Message>(512)
 
+        @Volatile
+        private var writerOutput: OutputStream? = null
+        private val writeLock = Any()
+        private val inputPointerPayload = ByteArray(9)
+        private val inputScrollPayload = ByteArray(8)
+        private val inputFrame = ByteArray(Crypto.HEADER_SIZE + 9 + Crypto.TAG_SIZE)
+
         init {
             thread.isDaemon = true
         }
@@ -1529,6 +1549,7 @@ class ConnectionManager(context: Context, private val listener: Listener) {
         }
 
         private fun startWriter(output: OutputStream) {
+            writerOutput = output
             val started = Thread({ writerLoop(output) }, "sidetab-host-write")
             started.isDaemon = true
             writer = started
@@ -1599,9 +1620,70 @@ class ConnectionManager(context: Context, private val listener: Listener) {
 
         private fun writeMessage(output: OutputStream, message: Protocol.Message) {
             val secure = channel ?: throw IOException("no session keys")
-            output.write(secure.seal(message.type, message.payload))
-            output.flush()
-            lastSentMs = SystemClock.uptimeMillis()
+            synchronized(writeLock) {
+                output.write(secure.seal(message.type, message.payload))
+                output.flush()
+                lastSentMs = SystemClock.uptimeMillis()
+            }
+        }
+
+        fun sendInputPointer(phase: Int, x: Float, y: Float) {
+            if (!active || writerOutput == null || !live) {
+                offer(Protocol.pointer(phase, x, y))
+                return
+            }
+            val p = inputPointerPayload
+            p[0] = phase.toByte()
+            putFloatBE(p, 1, x)
+            putFloatBE(p, 5, y)
+            sendInput(Protocol.POINTER, p, 9)
+        }
+
+        fun sendInputScroll(dx: Float, dy: Float) {
+            if (!active || writerOutput == null || !live) {
+                offer(Protocol.scroll(dx, dy))
+                return
+            }
+            val p = inputScrollPayload
+            putFloatBE(p, 0, dx)
+            putFloatBE(p, 4, dy)
+            sendInput(Protocol.SCROLL, p, 8)
+        }
+
+        fun sendInputRightClick(x: Float, y: Float) {
+            if (!active || writerOutput == null || !live) {
+                offer(Protocol.rightClick(x, y))
+                return
+            }
+            val p = inputScrollPayload
+            putFloatBE(p, 0, x)
+            putFloatBE(p, 4, y)
+            sendInput(Protocol.RIGHT_CLICK, p, 8)
+        }
+
+        private fun putFloatBE(bytes: ByteArray, offset: Int, value: Float) {
+            val bits = java.lang.Float.floatToRawIntBits(value)
+            bytes[offset] = (bits ushr 24).toByte()
+            bytes[offset + 1] = (bits ushr 16).toByte()
+            bytes[offset + 2] = (bits ushr 8).toByte()
+            bytes[offset + 3] = bits.toByte()
+        }
+
+        private fun sendInput(type: Int, payload: ByteArray, length: Int) {
+            val out = writerOutput ?: return
+            val secure = channel ?: return
+            synchronized(writeLock) {
+                if (!alive()) return
+                try {
+                    val total = secure.sealInto(type, payload, 0, length, inputFrame)
+                    out.write(inputFrame, 0, total)
+                    out.flush()
+                    lastSentMs = SystemClock.uptimeMillis()
+                } catch (t: Throwable) {
+                    if (dropReason.isNullOrEmpty()) dropReason = sessionDescribe(t)
+                    closeSocket()
+                }
+            }
         }
 
         private fun readerLoop(input: InputStream) {

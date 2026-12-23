@@ -1,6 +1,8 @@
 package com.andresmarpz.sidetab
 
+import android.os.Build
 import android.os.SystemClock
+import android.util.Log
 import android.view.MotionEvent
 import android.view.View
 import kotlin.math.abs
@@ -12,10 +14,17 @@ import kotlin.math.hypot
  * the host list, and a tap toggles the stats overlay. No pointer or scroll event goes out for
  * those. Coordinates are normalized inside the video picture.
  */
+interface InputSink {
+    fun pointer(phase: Int, x: Float, y: Float)
+    fun scroll(dx: Float, dy: Float)
+    fun rightClick(x: Float, y: Float)
+}
+
 class TouchInput(
-    private val send: (Protocol.Message) -> Unit,
+    private val sink: InputSink,
     private val onThreeFinger: (ThreeFingerGesture.Result) -> Unit,
     swipePx: Float,
+    private val touchTrace: Boolean = false,
 ) : View.OnTouchListener {
 
     private enum class Mode { IDLE, POINTER, SCROLL }
@@ -49,6 +58,13 @@ class TouchInput(
     private var view: View? = null
 
     private val longPress = Runnable { fireLongPress() }
+
+    private fun eventTimeNanos(event: MotionEvent): Long =
+        if (Build.VERSION.SDK_INT >= 34) event.eventTimeNanos else event.eventTime * 1_000_000L
+
+    private fun historicalTimeNanos(event: MotionEvent, index: Int): Long =
+        if (Build.VERSION.SDK_INT >= 34) event.getHistoricalEventTimeNanos(index)
+        else event.getHistoricalEventTime(index) * 1_000_000L
 
     fun setVideoSize(width: Int, height: Int) {
         if (width > 0 && height > 0) {
@@ -86,21 +102,23 @@ class TouchInput(
         trackPointers(event, reset = true)
         // Deliver this gesture's moves as they arrive instead of batched once per vsync.
         v.requestUnbufferedDispatch(event)
-        sendPointer(Protocol.PHASE_DOWN, event.x, event.y)
+        sendPointer(Protocol.PHASE_DOWN, event.x, event.y, eventTimeNanos(event))
         v.postDelayed(longPress, LONG_PRESS_MS)
     }
 
     private fun onFingerDown(v: View, event: MotionEvent) {
         v.removeCallbacks(longPress)
+        // Two-finger scrolls take the same unbuffered path as one-finger drags.
+        v.requestUnbufferedDispatch(event)
         trackPointers(event, reset = true)
         if (event.pointerCount >= 3) {
-            if (mode == Mode.POINTER) sendPointer(Protocol.PHASE_UP, lastX, lastY)
+            if (mode == Mode.POINTER) sendPointer(Protocol.PHASE_UP, lastX, lastY, eventTimeNanos(event))
             mode = Mode.IDLE
             threeFinger = true
             gesture.start(event.eventTime, xs(event), ys(event))
             return
         }
-        if (mode == Mode.POINTER) sendPointer(Protocol.PHASE_UP, lastX, lastY)
+        if (mode == Mode.POINTER) sendPointer(Protocol.PHASE_UP, lastX, lastY, eventTimeNanos(event))
         mode = Mode.SCROLL
         lastMidX = midpointX(event)
         lastMidY = midpointY(event)
@@ -117,22 +135,35 @@ class TouchInput(
         if (mode == Mode.POINTER) {
             // Samples batched into this event, oldest first, then the current one.
             for (h in 0 until event.historySize) {
-                sendPointer(Protocol.PHASE_MOVE, event.getHistoricalX(h), event.getHistoricalY(h))
+                sendPointer(
+                    Protocol.PHASE_MOVE,
+                    event.getHistoricalX(h),
+                    event.getHistoricalY(h),
+                    historicalTimeNanos(event, h),
+                )
             }
             val x = event.x
             val y = event.y
             if (hypot(x - downX, y - downY) > SLOP_PX) moved = true
             lastX = x
             lastY = y
-            sendPointer(Protocol.PHASE_MOVE, x, y)
+            sendPointer(Protocol.PHASE_MOVE, x, y, eventTimeNanos(event))
             return
         }
         if (mode != Mode.SCROLL || event.pointerCount < 2) return
-        val midX = midpointX(event)
-        val midY = midpointY(event)
         val width = view?.width ?: return
         val height = view?.height ?: return
         if (width <= 0 || height <= 0) return
+        // Batched samples, oldest first, so a scroll is as smooth as a drag.
+        for (h in 0 until event.historySize) {
+            val hx = (event.getHistoricalX(0, h) + event.getHistoricalX(1, h)) * 0.5f
+            val hy = (event.getHistoricalY(0, h) + event.getHistoricalY(1, h)) * 0.5f
+            scrollTo(hx, hy, width, height, historicalTimeNanos(event, h))
+        }
+        scrollTo(midpointX(event), midpointY(event), width, height, eventTimeNanos(event))
+    }
+
+    private fun scrollTo(midX: Float, midY: Float, width: Int, height: Int, timeNanos: Long) {
         scrollX += (midX - lastMidX) * videoWidth / width
         scrollY += (midY - lastMidY) * videoHeight / height
         lastMidX = midX
@@ -142,7 +173,14 @@ class TouchInput(
         if (dx == 0f && dy == 0f) return
         scrollX -= dx
         scrollY -= dy
-        send(Protocol.scroll(dx, dy))
+        if (touchTrace) {
+            val s0 = System.nanoTime()
+            sink.scroll(dx, dy)
+            val s1 = System.nanoTime()
+            Log.println(Log.DEBUG, TAG_TOUCH, "s t=$timeNanos s0=$s0 s1=$s1 dx=$dx dy=$dy")
+        } else {
+            sink.scroll(dx, dy)
+        }
     }
 
     private fun onFingerUp(event: MotionEvent) {
@@ -162,7 +200,7 @@ class TouchInput(
             return
         }
         if (mode == Mode.POINTER && !longPressFired) {
-            sendPointer(Protocol.PHASE_UP, event.x, event.y)
+            sendPointer(Protocol.PHASE_UP, event.x, event.y, eventTimeNanos(event))
         }
         mode = Mode.IDLE
     }
@@ -197,18 +235,33 @@ class TouchInput(
         if (SystemClock.uptimeMillis() - downTime < LONG_PRESS_MS) return
         longPressFired = true
         mode = Mode.IDLE
-        sendPointer(Protocol.PHASE_UP, lastX, lastY)
+        sendPointer(Protocol.PHASE_UP, lastX, lastY, System.nanoTime())
         val width = view?.width ?: return
         val height = view?.height ?: return
         if (width <= 0 || height <= 0) return
-        send(Protocol.rightClick(clamp(downX / width), clamp(downY / height)))
+        if (touchTrace) {
+            val t = System.nanoTime()
+            sink.rightClick(clamp(downX / width), clamp(downY / height))
+            Log.println(Log.DEBUG, TAG_TOUCH, "r t=$t s0=$t s1=${System.nanoTime()} x=${clamp(downX / width)} y=${clamp(downY / height)}")
+        } else {
+            sink.rightClick(clamp(downX / width), clamp(downY / height))
+        }
     }
 
-    private fun sendPointer(phase: Int, x: Float, y: Float) {
+    private fun sendPointer(phase: Int, x: Float, y: Float, timeNanos: Long) {
         val width = view?.width ?: return
         val height = view?.height ?: return
         if (width <= 0 || height <= 0) return
-        send(Protocol.pointer(phase, clamp(x / width), clamp(y / height)))
+        val nx = clamp(x / width)
+        val ny = clamp(y / height)
+        if (touchTrace) {
+            val s0 = System.nanoTime()
+            sink.pointer(phase, nx, ny)
+            val s1 = System.nanoTime()
+            Log.println(Log.DEBUG, TAG_TOUCH, "p t=$timeNanos s0=$s0 s1=$s1 ph=$phase x=$nx y=$ny")
+        } else {
+            sink.pointer(phase, nx, ny)
+        }
     }
 
     private fun xs(event: MotionEvent): FloatArray =
@@ -232,5 +285,6 @@ class TouchInput(
         const val SLOP_PX = 16f
         const val THREE_FINGER_MS = 400L
         const val MAX_POINTERS = 10
+        const val TAG_TOUCH = "SidetabTouch"
     }
 }

@@ -48,6 +48,12 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     private lateinit var inputView: View
     private lateinit var stillOverlay: StillOverlay
     private lateinit var cursorOverlay: CursorOverlay
+    private var cursorLayer: CursorLayer? = null
+    private var lastCursorShape: CursorShapeData? = null
+    private var lastCursorPosition: CursorPositionData? = null
+
+    private class CursorShapeData(val hotX: Int, val hotY: Int, val png: ByteArray)
+    private class CursorPositionData(val visible: Boolean, val x: Float, val y: Float, val sampleUs: Long)
     private lateinit var statusPanel: LinearLayout
     private lateinit var statusTitle: TextView
     private lateinit var statusDetail: TextView
@@ -113,6 +119,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     private var firstPresentationPending = false
 
     private val ui = Handler(Looper.getMainLooper())
+    private var traceFlags = ""
 
     private val statsTick = object : Runnable {
         override fun run() {
@@ -135,6 +142,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        traceFlags = intent?.getStringExtra("trace") ?: ""
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {
@@ -165,10 +173,24 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         manager?.frontCopy = frontCopyMode
         // The probe has to finish before HELLO, or the connection omits `present` (§4.1).
         FrontBuffer.prefetch(this)
+        val inputSink = object : InputSink {
+            override fun pointer(phase: Int, x: Float, y: Float) {
+                manager?.sendPointer(phase, x, y)
+            }
+
+            override fun scroll(dx: Float, dy: Float) {
+                manager?.sendScroll(dx, dy)
+            }
+
+            override fun rightClick(x: Float, y: Float) {
+                manager?.sendRightClick(x, y)
+            }
+        }
         touch = TouchInput(
-            send = { manager?.send(it) },
+            sink = inputSink,
             onThreeFinger = { onThreeFinger(it) },
             swipePx = dp(56).toFloat(),
+            touchTrace = traceFlags.contains("touch"),
         )
         inputView.setOnTouchListener(touch)
         ui.postDelayed(statsTick, 1000)
@@ -297,6 +319,19 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     override fun onResume() {
         super.onResume()
         hideSystemBars()
+        cursorLayer?.predict = cursorPredictEnabled()
+        cursorLayer?.setActive(true)
+    }
+
+    override fun onPause() {
+        cursorLayer?.setActive(false)
+        super.onPause()
+    }
+
+    private fun cursorPredictEnabled(): Boolean = try {
+        Settings.Global.getInt(contentResolver, "sidetab_cursor_predict", 0) != 0
+    } catch (_: Throwable) {
+        false
     }
 
     override fun onStop() {
@@ -381,6 +416,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         hostListManual = manual
         hostList.visibility = View.VISIBLE
         statusPanel.visibility = View.GONE
+        updateCursorObscured()
         hostList.render(
             hostsState ?: HostsState(emptyList(), emptyList(), null),
             pendingTitle,
@@ -392,6 +428,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         if (!hostListVisible) return
         hostListVisible = false
         hostList.visibility = View.GONE
+        updateCursorObscured()
         if (hostsState?.activeId == null) {
             statusPanel.visibility = View.VISIBLE
             statusTitle.text = pendingTitle
@@ -818,6 +855,8 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         compositor = null
         canvasCompositor?.release()
         canvasCompositor = null
+        cursorLayer?.clear()
+        cursorOverlay.clear()
     }
 
     private fun onPictureShown() {
@@ -827,6 +866,39 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         }
         switchOverlay.pictureShown()
         if (hostListVisible && !hostListManual) hideHostList()
+        updateCursorObscured()
+    }
+
+    private fun updateCursorObscured() {
+        cursorLayer?.setObscured(hostListVisible)
+    }
+
+    private fun cursorPaintShown(sampleUs: Long, tabletUs: Long) {
+        manager?.sendCursorShown(sampleUs, tabletUs)
+    }
+
+    private fun addCursorOverlayIfNeeded() {
+        if (cursorLayer != null) return
+        if (cursorOverlay.parent != null) return
+        videoLayer.addView(
+            cursorOverlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START,
+            ),
+        )
+    }
+
+    private fun fallbackToCursorView() {
+        if (cursorLayer == null) return
+        Log.w(TAG, "cursor layer fallback to view")
+        val failed = cursorLayer
+        cursorLayer = null
+        failed?.release()
+        addCursorOverlayIfNeeded()
+        lastCursorShape?.let { cursorOverlay.submitShape(it.hotX, it.hotY, it.png) }
+        lastCursorPosition?.let { cursorOverlay.submitPosition(it.visible, it.x, it.y, it.sampleUs) }
     }
 
     private fun buildVideoViews() {
@@ -885,14 +957,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 FrameLayout.LayoutParams.MATCH_PARENT,
             ),
         )
-        videoLayer.addView(
-            cursorOverlay,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.START,
-            ),
-        )
+        addCursorOverlayIfNeeded()
     }
 
     // --- video layout ---
@@ -1039,6 +1104,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         stillOverlay.visibility = if (hybrid) View.GONE else View.VISIBLE
         if (hybrid) stillOverlay.clear() else stillOverlay.setPicture(config.widthPx, config.heightPx)
         cursorOverlay.setPicture(config.widthPx)
+        cursorLayer?.setPicture(config.widthPx)
         touch?.setVideoSize(config.widthPx, config.heightPx)
         if (rebuild) {
             releasePipeline()
@@ -1092,11 +1158,15 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     }
 
     override fun onCursorShape(hotspotX: Int, hotspotY: Int, png: ByteArray) {
-        cursorOverlay.submitShape(hotspotX, hotspotY, png)
+        lastCursorShape = CursorShapeData(hotspotX, hotspotY, png)
+        val layer = cursorLayer
+        if (layer != null) layer.submitShape(hotspotX, hotspotY, png) else cursorOverlay.submitShape(hotspotX, hotspotY, png)
     }
 
     override fun onCursorPosition(visible: Boolean, x: Float, y: Float, sampleUs: Long) {
-        cursorOverlay.submitPosition(visible, x, y, sampleUs)
+        lastCursorPosition = CursorPositionData(visible, x, y, sampleUs)
+        val layer = cursorLayer
+        if (layer != null) layer.submitPosition(visible, x, y, sampleUs) else cursorOverlay.submitPosition(visible, x, y, sampleUs)
     }
 
     override fun onPairPrompt(prompt: PairPrompt) {
@@ -1206,6 +1276,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                 switchSafety = null
             }
             switchOverlay.finishNow()
+            updateCursorObscured()
             showHostList(manual = false)
         } else {
             hideHostList()
@@ -1218,6 +1289,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         hideHostList()
         statusPanel.visibility = View.GONE
         switchOverlay.begin(entry.name, entry.os)
+        updateCursorObscured()
         switchSafety?.let { ui.removeCallbacks(it) }
         val safety = Runnable {
             switchSafety = null
@@ -1374,15 +1446,22 @@ class MainActivity : Activity(), ConnectionManager.Listener {
             ),
         )
         cursorOverlay = CursorOverlay(this)
-        cursorOverlay.onShown = { sampleUs, tabletUs -> manager?.sendCursorShown(sampleUs, tabletUs) }
-        videoLayer.addView(
-            cursorOverlay,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.START,
-            ),
-        )
+        cursorOverlay.onShown = { sampleUs, tabletUs -> cursorPaintShown(sampleUs, tabletUs) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !traceFlags.contains("view")) {
+            cursorLayer = try {
+                CursorLayer(
+                    root = root,
+                    videoLayer = videoLayer,
+                    onShown = { sampleUs, tabletUs -> cursorPaintShown(sampleUs, tabletUs) },
+                    onUnavailable = { fallbackToCursorView() },
+                    traceSf = traceFlags.contains("sf"),
+                ).also { it.predict = cursorPredictEnabled() }
+            } catch (t: Throwable) {
+                Log.w(TAG, "cursor layer unavailable: ${t.message}")
+                null
+            }
+        }
+        addCursorOverlayIfNeeded()
 
         inputView = View(this).apply {
             setBackgroundColor(Color.TRANSPARENT)

@@ -1,0 +1,1109 @@
+namespace engine;
+
+priv fn tv_check(ok: bool) { assert ok }
+
+priv fn tv_pause(us: u64) needs { std.tasks.Tasks } {
+    if (try std.tasks.sleep(std.time.nanos(us))) is .Err(_) { () }
+}
+
+priv fn tv_fd_count() -> u64 needs { std.os.Libc } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.os.list_dir("/dev/fd")?
+    } catch {
+        std.os.Errno { .. } => return 0u64,
+    }
+    entries.len()
+}
+
+priv fn tv_make_server_config(name: str) -> ServerConfig {
+    ServerConfig.new("id", name, 1234u16, false, false)
+}
+
+priv struct TClient {
+    fd: std.os.Fd
+    send_cipher: u64
+    recv_cipher: u64
+    send_counter: sidetab.pairing.FrameCounter
+    recv_counter: sidetab.pairing.FrameCounter
+}
+
+priv fn TClient.close(move c: TClient) needs { Os, std.sys.Net } {
+    let TClient {
+        fd
+        send_cipher
+        recv_cipher
+        send_counter: _
+        recv_counter: _
+    } = move c
+    if send_cipher != 0u64 { Os.cipher_free(send_cipher) }
+    if recv_cipher != 0u64 { Os.cipher_free(recv_cipher) }
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn tv_close_mailbox(move mail: Mailbox<EngineMail>) needs { Os } {
+    mail.close_with(|move item: EngineMail| -> () {
+        drop_engine_mail(move item)
+    })
+}
+
+priv fn tv_start_server_fork(config: ServerConfig, to: Sender<EngineMail>, stop: std.sync.Atomic<bool>)
+    needs { Os, std.tasks.Tasks, std.sys.Clock } {
+    let shared_to: Sender<EngineMail> = to.share()
+    run_server(config, move shared_to, stop)
+}
+
+priv fn tv_start_server_once(config: ServerConfig, to: Sender<EngineMail>, stop: std.sync.Atomic<bool>)
+    needs { Os, std.tasks.Tasks, std.sys.Clock } {
+    let shared_to: Sender<EngineMail> = to.share()
+    run_server(config, move shared_to, stop)
+}
+
+priv fn tv_next_mail(mail: Mailbox<EngineMail>, timeout_us: u64) -> Option<EngineMail> needs { Os } {
+    let deadline: u64 = Os.now_us() + timeout_us
+    loop {
+        let item: Option<EngineMail> = mail.take()
+        match move item {
+            .Some(message) => return .Some(message),
+            .None => (),
+        }
+        let now: u64 = Os.now_us()
+        if now >= deadline { return .None }
+        let _ = mail.wait((deadline - now).to_i64())
+    }
+}
+
+priv fn tv_wait_port(mail: Mailbox<EngineMail>) -> u16 needs { Os } {
+    loop {
+        let message: Option<EngineMail> = tv_next_mail(mail, 2_000_000u64)
+        let msg: EngineMail = match move message {
+            .Some(value) => value,
+            .None => { tv_check(false); return 0u16 },
+        }
+        match move msg {
+            .ServerReady { port } => return port,
+            .ServerFailed { message } => {
+                tv_check(message.len == 0)
+                return 0u16
+            },
+            .ClientOpened { link } => ClientLink.release(move link),
+            other => drop_engine_mail(move other),
+        }
+    }
+    0u16
+}
+
+priv fn tv_expect_link(mail: Mailbox<EngineMail>, timeout_us: u64) -> ClientLink needs { Os } {
+    let deadline: u64 = Os.now_us() + timeout_us
+    loop {
+        let now: u64 = Os.now_us()
+        tv_check(now < deadline)
+        let maybe: Option<EngineMail> = tv_next_mail(mail, deadline - now)
+        let msg: EngineMail = match move maybe {
+            .Some(value) => value,
+            .None => { tv_check(false); return ClientLink.open(0u64, 0u64, "x", false, 1u64) },
+        }
+        match move msg {
+            .ClientOpened { link } => return link,
+            other => drop_engine_mail(move other),
+        }
+    }
+    ClientLink.open(0u64, 0u64, "x", false, 1u64)
+}
+
+priv fn tv_expect_hello(mail: Mailbox<EngineMail>, timeout_us: u64) -> Vec<u8> needs { Os } {
+    let deadline: u64 = Os.now_us() + timeout_us
+    loop {
+        let now: u64 = Os.now_us()
+        tv_check(now < deadline)
+        let maybe: Option<EngineMail> = tv_next_mail(mail, deadline - now)
+        let msg: EngineMail = match move maybe {
+            .Some(value) => value,
+            .None => { tv_check(false); return Vec.new<u8>() },
+        }
+        match move msg {
+            .ClientHello { client: _, payload } => return payload,
+            .ClientOpened { link } => ClientLink.release(move link),
+            other => drop_engine_mail(move other),
+        }
+    }
+    Vec.new<u8>()
+}
+
+priv fn tv_expect_client_closed(mail: Mailbox<EngineMail>, timeout_us: u64) -> str needs { Os } {
+    let deadline: u64 = Os.now_us() + timeout_us
+    loop {
+        let now: u64 = Os.now_us()
+        if now >= deadline { return "" }
+        let maybe: Option<EngineMail> = tv_next_mail(mail, deadline - now)
+        let msg: EngineMail = match move maybe {
+            .Some(value) => value,
+            .None => return "",
+        }
+        match move msg {
+            .ClientClosed { client: _, reason } => return reason,
+            .ClientOpened { link } => ClientLink.release(move link),
+            other => drop_engine_mail(move other),
+        }
+    }
+    ""
+}
+
+priv fn tv_send_frame(fd: std.os.Fd, kind: u8, payload: [u8]) -> bool needs { std.sys.Net } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload.len + 5u64)
+    let ok: bool = sidetab.wire.append_frame(mut out, kind, payload)
+    if !ok { return false }
+    tv_send_all(fd, out.view_of())
+}
+
+priv fn tv_send_all(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(fd, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn tv_recv_exact(fd: std.os.Fd, count: u64) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count)
+    while buf.len() < count {
+        let got: u64 = try {
+            std.sys.Net.recv_upto(fd, mut buf, count - buf.len())?
+        } catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        if got == 0u64 { return .None }
+    }
+    .Some(std.slice.to_vec(buf.view_of()))
+}
+
+priv fn tv_read_frame(fd: std.os.Fd) -> Option<(u8, Vec<u8>)> needs { std.sys.Net } {
+    let header: Vec<u8> = tv_recv_exact(fd, 5u64) ?? return .None
+    if header.len() < 5u64 { return .None }
+    let kind: u8 = header[0]
+    let length: u64 = std.bytes.load_u32_be(header.view_of(), 1u64).to_u64()
+    if length > sidetab.wire.MAX_PAYLOAD + 16u64 { return .None }
+    let body: Vec<u8> = tv_recv_exact(fd, length) ?? return .None
+    .Some((kind, body))
+}
+
+priv fn client_tv_send_frame(mut c: TClient, kind: u8, payload: [u8]) -> bool needs { Os, std.sys.Net } {
+    let .Some(nonce) = c.send_counter.take_nonce() else { return false }
+    let .Some(header) = sidetab.pairing.frame_aad(kind, payload.len) else { return false }
+    let wire_len: u64 = payload.len + 16u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(wire_len + 5u64)
+    out.push_byte(kind)
+    out.push_u32_be(wire_len.to_u32())
+    let start: u64 = out.len()
+    out.resize(start + wire_len, 0u8)
+    let dest: [u8] = out.slice_mut(start, start + wire_len)
+    if Os.cipher_seal(c.send_cipher, nonce, header, payload, mut dest) != 1i32 { return false }
+    tv_send_all(c.fd, out.view_of())
+}
+
+priv fn tv_client_recv_frame(mut c: TClient) -> Option<(u8, Vec<u8>)> needs { Os, std.sys.Net } {
+    let .Some(header) = tv_read_frame(c.fd) else { return .None }
+    let kind: u8 = header.0
+    let body: Vec<u8> = header.1
+    if body.len() < 16u64 { return .None }
+    let .Some(nonce) = c.recv_counter.take_nonce() else { return .None }
+    let aad = sidetab.pairing.frame_header(kind, body.len().to_u32())
+    let plain_len: u64 = body.len() - 16u64
+    let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plain_len)
+    plain.resize(plain_len, 0u8)
+    let dest: [u8] = plain.slice_mut(0u64, plain_len)
+    if Os.cipher_open(c.recv_cipher, nonce, aad, body.view_of(), mut dest) != 1i32 { return .None }
+    .Some((kind, std.slice.to_vec(plain.view_of())))
+}
+
+priv fn tv_json_str(data: [u8], key: str) -> Option<str> {
+    let value: std.json.Value = try {
+        std.json.Value.parse_bytes(data)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(field) = std.json.Value.get_view(value, key) else { return .None }
+    match std.json.Value.as_str(field) {
+        .Some(text) => .Some(text.clone()),
+        .None => .None,
+    }
+}
+
+priv fn tv_client_build_hello(
+    client_priv: [u8; 32],
+    client_pub: [u8; 65],
+    eph_priv: [u8; 32],
+    eph_pub: [u8; 65],
+    nonce: [u8; 32],
+) -> (Vec<u8>, Vec<u8>) {
+    let _ = client_priv
+    let _ = eph_priv
+    let id: str = sidetab.trust_store.device_id(client_pub) ?? "client"
+    let commit: [u8; 32] = sidetab.pairing.commit(client_pub, eph_pub, nonce) ?? [0u8; 32]
+    let commit_slice: [u8] = commit
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"commit\":")
+    std.json.push_str(mut out, sidetab.pairing.base64_encode(commit_slice))
+    out.push_str(",\"ephemeral\":")
+    std.json.push_str(mut out, sidetab.pairing.base64_encode(eph_pub))
+    out.push_str(",\"id\":")
+    std.json.push_str(mut out, id)
+    out.push_str(",\"name\":\"test tablet\",\"protocol\":3,\"publicKey\":")
+    std.json.push_str(mut out, sidetab.pairing.base64_encode(client_pub))
+    out.push_byte('}')
+    let payload: Vec<u8> = out.into_vec()
+    let nonce_slice: [u8] = nonce
+    (payload, std.slice.to_vec(nonce_slice))
+}
+
+priv fn tv_connect_handshake(mail: Mailbox<EngineMail>, addr: std.sys.SocketAddr) -> (ClientLink, TClient) needs { Os, std.sys.Net } {
+    let client_priv: [u8; 32] = [0u8; 32]
+    let client_pub: [u8; 65] = [0u8; 65]
+    let eph_priv: [u8; 32] = [0u8; 32]
+    let eph_pub: [u8; 65] = [0u8; 65]
+    let nonce: [u8; 32] = [0u8; 32]
+    if Os.p256_generate(mut client_priv, mut client_pub) != 1i32 { tv_check(false) }
+    if Os.p256_generate(mut eph_priv, mut eph_pub) != 1i32 { tv_check(false) }
+    if Os.random(mut nonce) != 1i32 { tv_check(false) }
+    let built: (Vec<u8>, Vec<u8>) = tv_client_build_hello(client_priv, client_pub, eph_priv, eph_pub, nonce)
+    let hello_payload: Vec<u8> = built.0
+    let _client_nonce: Vec<u8> = built.1
+
+    let client_fd: std.os.Fd = std.sys.Net.connect(addr, .None) ?? std.os.from_raw(-1)
+
+    tv_check(tv_send_frame(client_fd, sidetab.wire.CLIENT_HELLO, hello_payload.view_of()))
+
+    let link: ClientLink = tv_expect_link(mail, 2_000_000u64)
+    let received_hello: Vec<u8> = tv_expect_hello(mail, 2_000_000u64)
+    let parsed = match sidetab.wire.parse_client_hello(received_hello.view_of()) {
+        .Ok(value) => value,
+        .Outdated { .. } => {
+            ClientLink.release(move link)
+            std.sys.Net.close_quiet(move client_fd)
+            tv_check(false)
+            return (ClientLink.open(0u64, 0u64, "x", false, 1u64), TClient { fd: std.os.from_raw(-1), send_cipher: 0u64, recv_cipher: 0u64, send_counter: sidetab.pairing.FrameCounter.new(), recv_counter: sidetab.pairing.FrameCounter.new() })
+        },
+        .Invalid => {
+            ClientLink.release(move link)
+            std.sys.Net.close_quiet(move client_fd)
+            tv_check(false)
+            return (ClientLink.open(0u64, 0u64, "x", false, 1u64), TClient { fd: std.os.from_raw(-1), send_cipher: 0u64, recv_cipher: 0u64, send_counter: sidetab.pairing.FrameCounter.new(), recv_counter: sidetab.pairing.FrameCounter.new() })
+        },
+    }
+
+    let host_static_priv: [u8; 32] = [0u8; 32]
+    let host_static_pub: [u8; 65] = [0u8; 65]
+    let host_eph_priv: [u8; 32] = [0u8; 32]
+    let host_eph_pub: [u8; 65] = [0u8; 65]
+    let host_nonce: [u8; 32] = [0u8; 32]
+    if Os.p256_generate(mut host_static_priv, mut host_static_pub) != 1i32 { tv_check(false) }
+    if Os.p256_generate(mut host_eph_priv, mut host_eph_pub) != 1i32 { tv_check(false) }
+    if Os.random(mut host_nonce) != 1i32 { tv_check(false) }
+    let host_id: str = sidetab.trust_store.device_id(host_static_pub) ?? "host"
+    let host_hello: sidetab.wire.HostHello = sidetab.wire.HostHello {
+        id: host_id
+        name: "Test Host"
+        os: "macos"
+        public_key: sidetab.pairing.base64_encode(host_static_pub)
+        ephemeral: sidetab.pairing.base64_encode(host_eph_pub)
+        nonce: sidetab.pairing.base64_encode(host_nonce)
+    }
+    let hh: std.bytes.Bytes = std.bytes.Bytes.new()
+    sidetab.wire.append_host_hello_payload(mut hh, host_hello)
+
+    let dh1: [u8; 32] = [0u8; 32]
+    let dh2: [u8; 32] = [0u8; 32]
+    let dh3: [u8; 32] = [0u8; 32]
+    if Os.p256_shared(host_eph_priv, parsed.ephemeral, mut dh1) != 1i32 { tv_check(false) }
+    if Os.p256_shared(host_eph_priv, parsed.public_key, mut dh2) != 1i32 { tv_check(false) }
+    if Os.p256_shared(host_static_priv, parsed.ephemeral, mut dh3) != 1i32 { tv_check(false) }
+    let host_keys: sidetab.pairing.HandshakeKeys =
+        sidetab.pairing.derive_from_messages(dh1, dh2, dh3, received_hello.view_of(), hh.view_of())
+            ?? sidetab.pairing.HandshakeKeys { transcript: [0u8; 32], prk: [0u8; 32], client_to_host: [0u8; 32], host_to_client: [0u8; 32] }
+    let confirm_text: str = sidetab.pairing.host_confirm_payload(false)
+    let confirm: std.bytes.Bytes = std.bytes.Bytes.new()
+    confirm.push_str(confirm_text)
+    link.complete_handshake(move hh, host_keys, move confirm)
+
+    let first: Option<(u8, Vec<u8>)> = tv_read_frame(client_fd)
+    let (hello_frame_kind, host_hello_payload): (u8, Vec<u8>) = match first {
+        .Some(value) => value,
+        .None => {
+            ClientLink.release(move link)
+            std.sys.Net.close_quiet(move client_fd)
+            tv_check(false)
+            return (ClientLink.open(0u64, 0u64, "x", false, 1u64), TClient { fd: std.os.from_raw(-1), send_cipher: 0u64, recv_cipher: 0u64, send_counter: sidetab.pairing.FrameCounter.new(), recv_counter: sidetab.pairing.FrameCounter.new() })
+        },
+    }
+    tv_check(hello_frame_kind == sidetab.wire.HOST_HELLO)
+    let host_pub_b64: str = tv_json_str(host_hello_payload.view_of(), "publicKey") ?? ""
+    let host_eph_b64: str = tv_json_str(host_hello_payload.view_of(), "ephemeral") ?? ""
+    let host_nonce_b64: str = tv_json_str(host_hello_payload.view_of(), "nonce") ?? ""
+    let host_pub_bytes: Vec<u8> = sidetab.pairing.base64_decode(host_pub_b64) ?? Vec.new<u8>()
+    let host_eph_bytes: Vec<u8> = sidetab.pairing.base64_decode(host_eph_b64) ?? Vec.new<u8>()
+    let host_nonce_bytes: Vec<u8> = sidetab.pairing.base64_decode(host_nonce_b64) ?? Vec.new<u8>()
+    tv_check(host_pub_bytes.len() == 65u64 && host_eph_bytes.len() == 65u64 && host_nonce_bytes.len() == 32u64)
+    let ch1: [u8; 32] = [0u8; 32]
+    let ch2: [u8; 32] = [0u8; 32]
+    let ch3: [u8; 32] = [0u8; 32]
+    if Os.p256_shared(eph_priv, host_eph_bytes.view_of(), mut ch1) != 1i32 { tv_check(false) }
+    if Os.p256_shared(client_priv, host_eph_bytes.view_of(), mut ch2) != 1i32 { tv_check(false) }
+    if Os.p256_shared(eph_priv, host_pub_bytes.view_of(), mut ch3) != 1i32 { tv_check(false) }
+    let client_keys: sidetab.pairing.HandshakeKeys =
+        sidetab.pairing.derive_from_messages(ch1, ch2, ch3, hello_payload.view_of(), host_hello_payload.view_of())
+            ?? sidetab.pairing.HandshakeKeys { transcript: [0u8; 32], prk: [0u8; 32], client_to_host: [0u8; 32], host_to_client: [0u8; 32] }
+    let send_cipher: u64 = Os.cipher_new(client_keys.client_to_host)
+    let recv_cipher: u64 = Os.cipher_new(client_keys.host_to_client)
+    tv_check(send_cipher != 0u64 && recv_cipher != 0u64)
+    let client: TClient = TClient {
+        fd: client_fd
+        send_cipher
+        recv_cipher
+        send_counter: sidetab.pairing.FrameCounter.new()
+        recv_counter: sidetab.pairing.FrameCounter.new()
+    }
+    let hello_confirm: Option<(u8, Vec<u8>)> = tv_client_recv_frame(mut client)
+    let (confirm_kind, confirm_body): (u8, Vec<u8>) = match hello_confirm {
+        .Some(value) => value,
+        .None => {
+            ClientLink.release(move link)
+            client.close()
+            tv_check(false)
+            return (ClientLink.open(0u64, 0u64, "x", false, 1u64), TClient { fd: std.os.from_raw(-1), send_cipher: 0u64, recv_cipher: 0u64, send_counter: sidetab.pairing.FrameCounter.new(), recv_counter: sidetab.pairing.FrameCounter.new() })
+        },
+    }
+    tv_check(confirm_kind == sidetab.wire.HOST_CONFIRM)
+    tv_check(std.bytes.eq(confirm_body.view_of(), b"{\"known\":false}"))
+    (link, client)
+}
+
+test "server ready, accept, handshake order, disconnect" {
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let to: Sender<EngineMail> = mail.sender()
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let config: ServerConfig = ServerConfig.new("host-id", "Test Host", 0u16, false, false)
+        let port: u16 = 0u16
+        scope {
+            let server_task = fork { tv_start_server_fork(config, to, stop) }
+            port = tv_wait_port(mail)
+            tv_check(port != 0u16)
+            let (link, client): (ClientLink, TClient) = tv_connect_handshake(mail, std.sys.SocketAddr.localhost(port))
+            tv_check(link.id() == 1u64)
+            tv_check(link.peer().starts_with("127.0.0.1:") || link.peer().starts_with("::1:"))
+            tv_check(link.is_loopback())
+            client.close()
+            let reason: str = tv_expect_client_closed(mail, 2_000_000u64)
+            tv_check(reason == "connection closed")
+            ClientLink.release(move link)
+            stop.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok<()>(move server_task)
+        }
+        to.close()
+        tv_close_mailbox(move mail)
+        ServerConfig.release(move config)
+    }
+}
+
+priv fn client_tv_send_tampered(mut c: TClient, kind: u8, payload: [u8]) -> bool needs { Os, std.sys.Net } {
+    let .Some(nonce) = c.send_counter.take_nonce() else { return false }
+    let .Some(header) = sidetab.pairing.frame_aad(kind, payload.len) else { return false }
+    let wire_len: u64 = payload.len + 16u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(wire_len + 5u64)
+    out.push_byte(kind)
+    out.push_u32_be(wire_len.to_u32())
+    let start: u64 = out.len()
+    out.resize(start + wire_len, 0u8)
+    let dest: [u8] = out.slice_mut(start, start + wire_len)
+    if Os.cipher_seal(c.send_cipher, nonce, header, payload, mut dest) != 1i32 { return false }
+    out.set(start + wire_len - 1u64, out.byte(start + wire_len - 1u64) ^ 1u8)
+    tv_send_all(c.fd, out.view_of())
+}
+
+priv fn tv_send_header(fd: std.os.Fd, kind: u8, length: u64) -> bool needs { std.sys.Net } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64)
+    out.push_byte(kind)
+    out.push_u32_be(length.to_u32())
+    tv_send_all(fd, out.view_of())
+}
+
+priv fn tv_expect_client_message(mail: Mailbox<EngineMail>, timeout_us: u64) -> (bool, u8, Vec<u8>) needs { Os } {
+    let deadline: u64 = Os.now_us() + timeout_us
+    loop {
+        let now: u64 = Os.now_us()
+        if now >= deadline { return (false, 0u8, Vec.new<u8>()) }
+        let maybe: Option<EngineMail> = tv_next_mail(mail, deadline - now)
+        let msg: EngineMail = match move maybe {
+            .Some(v) => v,
+            .None => return (false, 0u8, Vec.new<u8>()),
+        }
+        match move msg {
+            .ClientMessage { client: _, kind, payload } => return (true, kind, payload),
+            .ClientOpened { link } => ClientLink.release(move link),
+            other => drop_engine_mail(move other),
+        }
+    }
+    (false, 0u8, Vec.new<u8>())
+}
+
+priv fn tv_expect_presented(mail: Mailbox<SessionMail>, timeout_us: u64) -> (bool, Vec<u8>) needs { Os } {
+    let deadline: u64 = Os.now_us() + timeout_us
+    loop {
+        let now: u64 = Os.now_us()
+        if now >= deadline { return (false, Vec.new<u8>()) }
+        let got: Option<SessionMail> = tv_expect_session(mail, deadline - now)
+        let msg: SessionMail = match move got {
+            .Some(value) => value,
+            .None => return (false, Vec.new<u8>()),
+        }
+        match move msg {
+            .Presented { payload, received_us } => return (received_us > 0u64, payload),
+            other => { let _ = other },
+        }
+    }
+    (false, Vec.new<u8>())
+}
+
+priv fn tv_expect_session(mail: Mailbox<SessionMail>, timeout_us: u64) -> Option<SessionMail> needs { Os } {
+    let deadline: u64 = Os.now_us() + timeout_us
+    loop {
+        let item: Option<SessionMail> = mail.take()
+        match move item {
+            .Some(message) => return .Some(message),
+            .None => (),
+        }
+        let now: u64 = Os.now_us()
+        if now >= deadline { return .None }
+        let _ = mail.wait((deadline - now).to_i64())
+    }
+    .None
+}
+
+priv fn tv_zero_messages(count: u64, size: u64) -> Vec<OutMessage> {
+    let messages: Vec<OutMessage> = Vec.new<OutMessage>()
+    for _ in 0..count {
+        let payload: std.bytes.Bytes = std.bytes.Bytes.zeroed(size)
+        messages.push(OutMessage.new(sidetab.wire.FRAME, move payload))
+    }
+    messages
+}
+
+test "handshake requires CLIENT_HELLO first and closes with clear BYE" {
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let to: Sender<EngineMail> = mail.sender()
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let config: ServerConfig = ServerConfig.new("host-id", "Test Host", 0u16, false, false)
+        let port: u16 = 0u16
+        scope {
+            let server_task = fork { tv_start_server_fork(config, to, stop) }
+            port = tv_wait_port(mail)
+            let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) ?? std.os.from_raw(-1)
+            let link: ClientLink = tv_expect_link(mail, 2_000_000u64)
+            tv_check(tv_send_frame(fd, sidetab.wire.FRAME, b"x"))
+            let frame: Option<(u8, Vec<u8>)> = tv_read_frame(fd)
+            let (kind, payload): (u8, Vec<u8>) = match frame {
+                .Some(value) => value,
+                .None => { tv_check(false); (0u8, Vec.new<u8>()) },
+            }
+            tv_check(kind == sidetab.wire.BYE)
+            tv_check(std.bytes.eq(payload.view_of(), b"{\"protocol\":3,\"reason\":\"handshake required\"}"))
+            let eof: Option<Vec<u8>> = tv_recv_exact(fd, 1u64)
+            tv_check(eof is .None)
+            std.sys.Net.close_quiet(move fd)
+            let reason: str = tv_expect_client_closed(mail, 2_000_000u64)
+            tv_check(reason == "connection closed")
+            ClientLink.release(move link)
+            stop.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok<()>(move server_task)
+        }
+        to.close()
+        tv_close_mailbox(move mail)
+        ServerConfig.release(move config)
+    }
+}
+
+test "handshake rejects out-of-range CLIENT_HELLO length" {
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let to: Sender<EngineMail> = mail.sender()
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let config: ServerConfig = ServerConfig.new("host-id", "Test Host", 0u16, false, false)
+        let port: u16 = 0u16
+        scope {
+            let server_task = fork { tv_start_server_fork(config, to, stop) }
+            port = tv_wait_port(mail)
+            for bad_len in 0..2u64 {
+                let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) ?? std.os.from_raw(-1)
+                let link: ClientLink = tv_expect_link(mail, 2_000_000u64)
+                let length: u64 = if bad_len == 0u64 { 0u64 } else { sidetab.wire.MAX_HANDSHAKE_PAYLOAD + 1u64 }
+                tv_check(tv_send_header(fd, sidetab.wire.CLIENT_HELLO, length))
+                let eof: Option<Vec<u8>> = tv_recv_exact(fd, 1u64)
+                tv_check(eof is .None)
+                std.sys.Net.close_quiet(move fd)
+                let reason: str = tv_expect_client_closed(mail, 2_000_000u64)
+                tv_check(reason == "connection closed")
+                ClientLink.release(move link)
+            }
+            stop.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok<()>(move server_task)
+        }
+        to.close()
+        tv_close_mailbox(move mail)
+        ServerConfig.release(move config)
+    }
+}
+
+test "reject handshake sends clear HOST_HELLO then closes" {
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let to: Sender<EngineMail> = mail.sender()
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let config: ServerConfig = ServerConfig.new("host-id", "Test Host", 0u16, false, false)
+        let port: u16 = 0u16
+        scope {
+            let server_task = fork { tv_start_server_fork(config, to, stop) }
+            port = tv_wait_port(mail)
+            let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) ?? std.os.from_raw(-1)
+            let cpriv: [u8; 32] = [0u8; 32]
+            let cpub: [u8; 65] = [0u8; 65]
+            let epriv: [u8; 32] = [0u8; 32]
+            let epub: [u8; 65] = [0u8; 65]
+            let nonce: [u8; 32] = [0u8; 32]
+            if Os.p256_generate(mut cpriv, mut cpub) != 1i32 { tv_check(false) }
+            if Os.p256_generate(mut epriv, mut epub) != 1i32 { tv_check(false) }
+            if Os.random(mut nonce) != 1i32 { tv_check(false) }
+            let built: (Vec<u8>, Vec<u8>) = tv_client_build_hello(cpriv, cpub, epriv, epub, nonce)
+            tv_check(tv_send_frame(fd, sidetab.wire.CLIENT_HELLO, built.0.view_of()))
+            let link: ClientLink = tv_expect_link(mail, 2_000_000u64)
+            let _hello: Vec<u8> = tv_expect_hello(mail, 2_000_000u64)
+            let reply: std.bytes.Bytes = std.bytes.Bytes.new()
+            reply.push_str("{\"error\":\"update Sidetab on this tablet\",\"protocol\":3}")
+            ClientLink.reject_handshake(link, move reply)
+            let first: Option<(u8, Vec<u8>)> = tv_read_frame(fd)
+            let (kind, payload): (u8, Vec<u8>) = match first {
+                .Some(value) => value,
+                .None => { tv_check(false); (0u8, Vec.new<u8>()) },
+            }
+            tv_check(kind == sidetab.wire.HOST_HELLO)
+            tv_check(std.bytes.eq(payload.view_of(), b"{\"error\":\"update Sidetab on this tablet\",\"protocol\":3}"))
+            let started: u64 = Os.now_us()
+            let eof: Option<Vec<u8>> = tv_recv_exact(fd, 1u64)
+            let elapsed: u64 = Os.now_us() - started
+            tv_check(eof is .None)
+            tv_check(elapsed >= 20_000u64 && elapsed <= 1_000_000u64)
+            std.sys.Net.close_quiet(move fd)
+            let reason: str = tv_expect_client_closed(mail, 2_000_000u64)
+            tv_check(reason == "connection closed")
+            ClientLink.release(move link)
+            stop.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok<()>(move server_task)
+        }
+        to.close()
+        tv_close_mailbox(move mail)
+        ServerConfig.release(move config)
+    }
+}
+
+test "encrypted ping, pong RTT and tamper closes with authentication failed" {
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let to: Sender<EngineMail> = mail.sender()
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let config: ServerConfig = ServerConfig.new("host-id", "Test Host", 0u16, false, false)
+        let port: u16 = 0u16
+        scope {
+            let server_task = fork { tv_start_server_fork(config, to, stop) }
+            port = tv_wait_port(mail)
+            let (link, client): (ClientLink, TClient) = tv_connect_handshake(mail, std.sys.SocketAddr.localhost(port))
+
+            let ping: std.bytes.Bytes = std.bytes.Bytes.new()
+            ping.push_str("abc123")
+            tv_check(client_tv_send_frame(mut client, sidetab.wire.PING, ping.view_of()))
+            let pong: Option<(u8, Vec<u8>)> = tv_client_recv_frame(mut client)
+            let (pong_kind, pong_body): (u8, Vec<u8>) = match pong {
+                .Some(value) => value,
+                .None => { tv_check(false); (0u8, Vec.new<u8>()) },
+            }
+            tv_check(pong_kind == sidetab.wire.HOST_PONG)
+            tv_check(std.bytes.eq(pong_body.view_of(), b"abc123"))
+
+            let stamp: u64 = Os.now_us() - 5_000u64
+            let pong_payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+            pong_payload.push_u64_be(stamp)
+            tv_check(client_tv_send_frame(mut client, sidetab.wire.PONG, pong_payload.view_of()))
+            let deadline: u64 = Os.now_us() + 2_000_000u64
+            while link.latest_rtt_ms() <= 0.0 && Os.now_us() < deadline {
+                tv_pause(1_000u64)
+            }
+            tv_check(link.latest_rtt_ms() > 0.0)
+            tv_check(link.latest_rtt_ms() < 5_000.0)
+
+            tv_check(client_tv_send_tampered(mut client, sidetab.wire.FRAME, b"tamper"))
+            let reason: str = tv_expect_client_closed(mail, 2_000_000u64)
+            tv_check(reason == "authentication failed")
+            let eof: Option<Vec<u8>> = tv_recv_exact(client.fd, 1u64)
+            tv_check(eof is .None)
+            client.close()
+            ClientLink.release(move link)
+            stop.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok<()>(move server_task)
+        }
+        to.close()
+        tv_close_mailbox(move mail)
+        ServerConfig.release(move config)
+    }
+}
+
+test "oversized encrypted frames close with invalid encrypted frame length" {
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let to: Sender<EngineMail> = mail.sender()
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let config: ServerConfig = ServerConfig.new("host-id", "Test Host", 0u16, false, false)
+        let port: u16 = 0u16
+        scope {
+            let server_task = fork { tv_start_server_fork(config, to, stop) }
+            port = tv_wait_port(mail)
+            for bad in 0..3u64 {
+                let (link, client): (ClientLink, TClient) = tv_connect_handshake(mail, std.sys.SocketAddr.localhost(port))
+                let length: u64 = if bad == 0u64 {
+                    0u64
+                } else if bad == 1u64 {
+                    15u64
+                } else {
+                    sidetab.wire.MAX_PAYLOAD + 17u64
+                }
+                tv_check(tv_send_header(client.fd, sidetab.wire.FRAME, length))
+                let reason: str = tv_expect_client_closed(mail, 2_000_000u64)
+                tv_check(reason == "invalid encrypted frame length")
+                let eof: Option<Vec<u8>> = tv_recv_exact(client.fd, 1u64)
+                tv_check(eof is .None)
+                client.close()
+                ClientLink.release(move link)
+            }
+            stop.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok<()>(move server_task)
+        }
+        to.close()
+        tv_close_mailbox(move mail)
+        ServerConfig.release(move config)
+    }
+}
+
+test "send_set encrypts in order, reports SendDone and presenteds while slow reader blocks writer" {
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let to: Sender<EngineMail> = mail.sender()
+        let session_mail: Mailbox<SessionMail> = Mailbox.new()
+        let session_to: Sender<SessionMail> = session_mail.sender()
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let config: ServerConfig = ServerConfig.new("host-id", "Test Host", 0u16, false, false)
+        let port: u16 = 0u16
+        scope {
+            let server_task = fork { tv_start_server_fork(config, to, stop) }
+            port = tv_wait_port(mail)
+            let (link, client): (ClientLink, TClient) = tv_connect_handshake(mail, std.sys.SocketAddr.localhost(port))
+            link.attach(session_to.share())
+
+            // Normal ordered send_set: two messages in one logical frame.
+            let first: Vec<OutMessage> = Vec.new<OutMessage>()
+            let a: std.bytes.Bytes = std.bytes.Bytes.new()
+            a.push_str("dirty")
+            first.push(OutMessage.new(sidetab.wire.DIRTY, move a))
+            let b: std.bytes.Bytes = std.bytes.Bytes.new()
+            b.push_str("frame-body")
+            first.push(OutMessage.new(sidetab.wire.FRAME, move b))
+            link.send_set(move first, 777u64)
+            let msg_a: Option<(u8, Vec<u8>)> = tv_client_recv_frame(mut client)
+            let msg_b: Option<(u8, Vec<u8>)> = tv_client_recv_frame(mut client)
+            let (ka, pa): (u8, Vec<u8>) = match msg_a {
+                .Some(v) => v,
+                .None => { tv_check(false); (0u8, Vec.new<u8>()) },
+            }
+            let (kb, pb): (u8, Vec<u8>) = match msg_b {
+                .Some(v) => v,
+                .None => { tv_check(false); (0u8, Vec.new<u8>()) },
+            }
+            tv_check(ka == sidetab.wire.DIRTY && kb == sidetab.wire.FRAME)
+            tv_check(std.bytes.eq(pa.view_of(), b"dirty"))
+            tv_check(std.bytes.eq(pb.view_of(), b"frame-body"))
+            let done: Option<SessionMail> = tv_expect_session(session_mail, 2_000_000u64)
+            let done_mail: SessionMail = match move done {
+                .Some(v) => v,
+                .None => { tv_check(false); SessionMail.Telemetry { active: false } },
+            }
+            match move done_mail {
+                .SendDone { token, bytes, start_us, done_us, waited } => {
+                    tv_check(token == 777u64)
+                    tv_check(bytes == (5i64 + 21i64) + (10i64 + 21i64))
+                    tv_check(done_us >= start_us)
+                    tv_check(!waited)
+                },
+                other => { let _ = other; tv_check(false) },
+            }
+            let deadline: u64 = Os.now_us() + 1_000_000u64
+            while Os.now_us() < deadline {
+                let q = link.backlog()
+                if q.frames == 0i64 && q.bytes == 0i64 { break }
+                tv_pause(1_000u64)
+            }
+            let empty = link.backlog()
+            tv_check(empty.frames == 0i64 && empty.bytes == 0i64)
+
+            // A slow reader blocks the writer, but send_set and presented delivery stay responsive.
+            let msgs_size: u64 = 64u64 * 1024u64
+            let sets: u64 = 16u64
+            let started: u64 = Os.now_us()
+            for i in 0..sets {
+                link.send_set(tv_zero_messages(2u64, msgs_size), 900u64 + i)
+            }
+            let call_elapsed: u64 = Os.now_us() - started
+            tv_check(call_elapsed < 200_000u64)
+            let settle_deadline: u64 = Os.now_us() + 1_000_000u64
+            let last_frames: i64 = -1i64
+            let last_bytes: i64 = -1i64
+            let stable_since: u64 = Os.now_us()
+            while Os.now_us() < settle_deadline {
+                tv_pause(5_000u64)
+                let q = link.backlog()
+                if q.frames != last_frames || q.bytes != last_bytes {
+                    last_frames = q.frames
+                    last_bytes = q.bytes
+                    stable_since = Os.now_us()
+                    continue
+                }
+                if Os.now_us() - stable_since >= 30_000u64 && q.frames > 0i64 && q.bytes > 0i64 {
+                    break
+                }
+            }
+            let queued = link.backlog()
+            tv_check(queued.frames > 0i64)
+            tv_check(queued.frames <= sets.to_i64())
+            tv_check(queued.bytes > 0i64)
+
+            let presented_payload: std.bytes.Bytes = std.bytes.Bytes.new()
+            presented_payload.push_str("shown")
+            tv_check(client_tv_send_frame(mut client, sidetab.wire.PRESENTED, presented_payload.view_of()))
+            let (presented_ok, presented_body): (bool, Vec<u8>) = tv_expect_presented(session_mail, 500_000u64)
+            tv_check(presented_ok)
+            tv_check(std.bytes.eq(presented_body.view_of(), b"shown"))
+
+            let close_start: u64 = Os.now_us()
+            ClientLink.close(link, .Some("stop"))
+            let reason: str = tv_expect_client_closed(mail, 3_000_000u64)
+            let close_elapsed: u64 = Os.now_us() - close_start
+            tv_check(reason.len() > 0u64)
+            tv_check(close_elapsed >= 850_000u64)
+            tv_check(close_elapsed <= 2_500_000u64)
+            client.close()
+            ClientLink.release(move link)
+            stop.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok<()>(move server_task)
+        }
+        to.close()
+        session_to.close()
+        tv_close_mailbox(move mail)
+        session_mail.close()
+        ServerConfig.release(move config)
+    }
+}
+
+test "close sends BYE then waits about 50 ms, close without reason closes at once" {
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let to: Sender<EngineMail> = mail.sender()
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let config: ServerConfig = ServerConfig.new("host-id", "Test Host", 0u16, false, false)
+        let port: u16 = 0u16
+        scope {
+            let server_task = fork { tv_start_server_fork(config, to, stop) }
+            port = tv_wait_port(mail)
+            let (link, client): (ClientLink, TClient) = tv_connect_handshake(mail, std.sys.SocketAddr.localhost(port))
+            let queued_payload: std.bytes.Bytes = std.bytes.Bytes.new()
+            queued_payload.push_str("last-before-bye")
+            link.send(sidetab.wire.FRAME, move queued_payload)
+            let started: u64 = Os.now_us()
+            ClientLink.close(link, .Some("shutdown"))
+            let queued_frame: Option<(u8, Vec<u8>)> = tv_client_recv_frame(mut client)
+            let (queued_kind, queued_body): (u8, Vec<u8>) = match queued_frame {
+                .Some(v) => v,
+                .None => { tv_check(false); (0u8, Vec.new<u8>()) },
+            }
+            tv_check(queued_kind == sidetab.wire.FRAME)
+            tv_check(std.bytes.eq(queued_body.view_of(), b"last-before-bye"))
+            let bye: Option<(u8, Vec<u8>)> = tv_client_recv_frame(mut client)
+            let (kind, body): (u8, Vec<u8>) = match bye {
+                .Some(v) => v,
+                .None => { tv_check(false); (0u8, Vec.new<u8>()) },
+            }
+            tv_check(kind == sidetab.wire.BYE)
+            tv_check(std.bytes.eq(body.view_of(), b"{\"reason\":\"shutdown\"}"))
+            let eof: Option<Vec<u8>> = tv_recv_exact(client.fd, 1u64)
+            let elapsed: u64 = Os.now_us() - started
+            tv_check(eof is .None)
+            tv_check(elapsed >= 40_000u64 && elapsed <= 500_000u64)
+            client.close()
+            let reason: str = tv_expect_client_closed(mail, 2_000_000u64)
+            tv_check(reason == "connection closed")
+            ClientLink.release(move link)
+
+            let (link2, client2): (ClientLink, TClient) = tv_connect_handshake(mail, std.sys.SocketAddr.localhost(port))
+            let started2: u64 = Os.now_us()
+            ClientLink.close(link2, .None)
+            let eof2: Option<Vec<u8>> = tv_recv_exact(client2.fd, 1u64)
+            let elapsed2: u64 = Os.now_us() - started2
+            tv_check(eof2 is .None)
+            tv_check(elapsed2 <= 300_000u64)
+            client2.close()
+            let reason2: str = tv_expect_client_closed(mail, 2_000_000u64)
+            tv_check(reason2 == "connection closed")
+            ClientLink.release(move link2)
+
+            stop.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok<()>(move server_task)
+        }
+        to.close()
+        tv_close_mailbox(move mail)
+        ServerConfig.release(move config)
+    }
+}
+
+test "loopback classification and treat-loopback-as-wifi" {
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        tv_check(is_loopback_host("127.0.0.1"))
+        tv_check(is_loopback_host("127.9.8.7"))
+        tv_check(is_loopback_host("127.0.0.1%lo0"))
+        tv_check(is_loopback_host("::1"))
+        tv_check(is_loopback_host("::FFFF:127.0.0.1"))
+        tv_check(is_loopback_host("LOCALHOST"))
+        tv_check(!is_loopback_host("10.0.0.5"))
+        tv_check(!is_loopback_host("::ffff:10.0.0.5"))
+        tv_check(!is_loopback_host("fe80::1%en0"))
+        tv_check(!is_loopback_host(""))
+    }
+}
+
+test "listens on IPv4 and IPv6 loopback and honours treat-loopback-as-wifi" {
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let to: Sender<EngineMail> = mail.sender()
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let config: ServerConfig = ServerConfig.new("host-id", "Test Host", 0u16, false, true)
+        let port: u16 = 0u16
+        scope {
+            let server_task = fork { tv_start_server_fork(config, to, stop) }
+            port = tv_wait_port(mail)
+            let (link4, client4): (ClientLink, TClient) = tv_connect_handshake(mail, std.sys.SocketAddr.localhost(port))
+            tv_check(link4.peer().starts_with("127.0.0.1:"))
+            tv_check(!link4.is_loopback())
+            client4.close()
+            let reason4: str = tv_expect_client_closed(mail, 2_000_000u64)
+            tv_check(reason4 == "connection closed")
+            ClientLink.release(move link4)
+
+            config.rename("Renamed Host")
+            tv_check(config.name() == "Renamed Host")
+            let (link6, client6): (ClientLink, TClient) = tv_connect_handshake(mail, std.sys.SocketAddr.localhost_v6(port))
+            tv_check(link6.peer().starts_with("::1:"))
+            tv_check(!link6.is_loopback())
+            client6.close()
+            let reason6: str = tv_expect_client_closed(mail, 2_000_000u64)
+            tv_check(reason6 == "connection closed")
+            ClientLink.release(move link6)
+
+            stop.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok<()>(move server_task)
+        }
+        to.close()
+        tv_close_mailbox(move mail)
+        ServerConfig.release(move config)
+    }
+}
+
+test "bind conflict reports ServerFailed and a second server can bind after stop" {
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let to: Sender<EngineMail> = mail.sender()
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let first: ServerConfig = ServerConfig.new("host-id", "Test Host", 0u16, false, false)
+        let port: u16 = 0u16
+        scope {
+            let first_task = fork { tv_start_server_fork(first, to, stop) }
+            port = tv_wait_port(mail)
+            tv_check(port != 0u16)
+            let second: ServerConfig = ServerConfig.new("host-id", "Other", port, false, false)
+            let failed: str = tv_run_expect_failed(second)
+            tv_check(failed.len() > 0u64)
+            ServerConfig.release(move second)
+            stop.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok<()>(move first_task)
+        }
+        to.close()
+        tv_close_mailbox(move mail)
+        ServerConfig.release(move first)
+
+        let mail2: Mailbox<EngineMail> = Mailbox.new()
+        let to2: Sender<EngineMail> = mail2.sender()
+        let stop2: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let again: ServerConfig = ServerConfig.new("host-id", "Test Host", port, false, false)
+        scope {
+            let task2 = fork { tv_start_server_fork(again, to2, stop2) }
+            let port2: u16 = tv_wait_port(mail2)
+            tv_check(port2 == port)
+            stop2.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok<()>(move task2)
+        }
+        to2.close()
+        tv_close_mailbox(move mail2)
+        ServerConfig.release(move again)
+    }
+}
+
+priv fn tv_run_expect_failed(config: ServerConfig) -> str needs { Os, std.tasks.Tasks, std.sys.Clock } {
+    let mail: Mailbox<EngineMail> = Mailbox.new()
+    let to: Sender<EngineMail> = mail.sender()
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let message: str = ""
+    scope {
+        let task = fork { tv_start_server_once(config, to, stop) }
+        let reply: Option<EngineMail> = tv_next_mail(mail, 2_000_000u64)
+        match move reply {
+            .Some(mail_item) => match move mail_item {
+                .ServerFailed { message: text } => message = text,
+                .ServerReady { port: _ } => tv_check(false),
+                other => drop_engine_mail(move other),
+            },
+            .None => tv_check(false),
+        }
+        stop.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok<()>(move task)
+    }
+    to.close()
+    tv_close_mailbox(move mail)
+    message
+}
+
+test "ServerConfig shares name changes and releases each handle" {
+    provide { std.sys.Host } {
+        let config: ServerConfig = tv_make_server_config("Studio")
+        tv_check(config.host_id() == "id")
+        tv_check(config.port() == 1234u16)
+        tv_check(!config.advertise())
+        tv_check(!config.treat_loopback_as_wifi())
+        tv_check(config.name() == "Studio")
+        let shared: ServerConfig = ServerConfig.share(config)
+        config.rename("Desk")
+        tv_check(config.name() == "Desk")
+        tv_check(shared.name() == "Desk")
+        ServerConfig.release(move config)
+        tv_check(shared.name() == "Desk")
+        ServerConfig.release(move shared)
+    }
+}
+
+test "100 connect and disconnect cycles keep working" {
+    provide { std.sys.Host, Os, std.os.Libc, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let to: Sender<EngineMail> = mail.sender()
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let config: ServerConfig = ServerConfig.new("host-id", "Test Host", 0u16, false, false)
+        let port: u16 = 0u16
+        scope {
+            let server_task = fork { tv_start_server_fork(config, to, stop) }
+            port = tv_wait_port(mail)
+            let warm: (ClientLink, TClient) = tv_connect_handshake(mail, std.sys.SocketAddr.localhost(port))
+            warm.1.close()
+            let warm_reason: str = tv_expect_client_closed(mail, 2_000_000u64)
+            tv_check(warm_reason == "connection closed")
+            ClientLink.release(move warm.0)
+            let fds_before: u64 = tv_fd_count()
+            for i in 0..100u64 {
+                let (link, client): (ClientLink, TClient) = tv_connect_handshake(mail, std.sys.SocketAddr.localhost(port))
+                tv_check(link.id() == i + 2u64)
+                client.close()
+                let reason: str = tv_expect_client_closed(mail, 2_000_000u64)
+                tv_check(reason == "connection closed")
+                ClientLink.release(move link)
+            }
+            let fds_after: u64 = tv_fd_count()
+            if fds_before > 0u64 {
+                tv_check(fds_after <= fds_before + 2u64 && fds_after + 2u64 >= fds_before)
+            }
+            let (last, last_client): (ClientLink, TClient) = tv_connect_handshake(mail, std.sys.SocketAddr.localhost(port))
+            tv_check(last.id() == 102u64)
+            last_client.close()
+            let last_reason: str = tv_expect_client_closed(mail, 2_000_000u64)
+            tv_check(last_reason == "connection closed")
+            ClientLink.release(move last)
+            stop.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok<()>(move server_task)
+        }
+        to.close()
+        tv_close_mailbox(move mail)
+        ServerConfig.release(move config)
+    }
+}
+
+test "presented ack carries stats and generic messages reach the engine" {
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let to: Sender<EngineMail> = mail.sender()
+        let session_mail: Mailbox<SessionMail> = Mailbox.new()
+        let session_to: Sender<SessionMail> = session_mail.sender()
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let config: ServerConfig = ServerConfig.new("host-id", "Test Host", 0u16, false, false)
+        let port: u16 = 0u16
+        scope {
+            let server_task = fork { tv_start_server_fork(config, to, stop) }
+            port = tv_wait_port(mail)
+            let (link, client): (ClientLink, TClient) = tv_connect_handshake(mail, std.sys.SocketAddr.localhost(port))
+            link.attach(session_to.share())
+
+            let ack_payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+            ack_payload.push_u64_be(123456789u64)
+            ack_payload.push_u32_be(700u32)
+            ack_payload.push_u32_be(900u32)
+            tv_check(client_tv_send_frame(mut client, sidetab.wire.PRESENTED_ACK, ack_payload.view_of()))
+            let ack_mail: Option<SessionMail> = tv_expect_session(session_mail, 2_000_000u64)
+            let ack_item: SessionMail = match move ack_mail {
+                .Some(v) => v,
+                .None => { tv_check(false); SessionMail.Telemetry { active: false } },
+            }
+            match move ack_item {
+                .Ack { pts_us, stats } => {
+                    tv_check(pts_us == 123456789u64)
+                    match stats {
+                        .Some(value) => {
+                            tv_check(value.tablet_us == 700u32)
+                            tv_check(value.decode_us == 900u32)
+                        },
+                        .None => tv_check(false),
+                    }
+                },
+                other => { let _ = other; tv_check(false) },
+            }
+
+            let generic: std.bytes.Bytes = std.bytes.Bytes.new()
+            generic.push_str("activate-me")
+            tv_check(client_tv_send_frame(mut client, sidetab.wire.ACTIVATE, generic.view_of()))
+            let (found, kind, payload): (bool, u8, Vec<u8>) = tv_expect_client_message(mail, 2_000_000u64)
+            tv_check(found)
+            tv_check(kind == sidetab.wire.ACTIVATE)
+            tv_check(std.bytes.eq(payload.view_of(), b"activate-me"))
+
+            ClientLink.detach(link)
+            client.close()
+            let reason: str = tv_expect_client_closed(mail, 2_000_000u64)
+            tv_check(reason == "connection closed")
+            ClientLink.release(move link)
+            stop.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok<()>(move server_task)
+        }
+        to.close()
+        session_to.close()
+        tv_close_mailbox(move mail)
+        session_mail.close()
+        ServerConfig.release(move config)
+    }
+}

@@ -49,3 +49,26 @@ pub enum SessionMail {
     StillsReady { generation: u64 }
     Stop { reason: Option<str>, bye: bool, close: bool, deactivated: Option<str> }
 }
+
+/// Consumes one mail item, releasing the client handle it may carry.
+pub fn drop_engine_mail(move mail: EngineMail) {
+    match move mail {
+        .ClientOpened { link } => ClientLink.release(move link),
+        .Command { command } => { let _ = command },
+        .ControlClosed => (),
+        .ServerReady { port: _ } => (),
+        .ServerFailed { message } => { let _ = message },
+        .ClientHello { client: _, payload } => { let _ = payload },
+        .ClientMessage { client: _, kind: _, payload } => { let _ = payload },
+        .ClientClosed { client: _, reason } => { let _ = reason },
+        .Session { session: _, note } => { let _ = note },
+        .TelemetryCommand { text } => { let _ = text },
+        .TelemetryActive { active: _ } => (),
+    }
+}
+
+pub fn send_engine(s: Sender<EngineMail>, move mail: EngineMail) -> bool needs { Os } {
+    s.post(move mail, |move item: EngineMail| -> () {
+        drop_engine_mail(move item)
+    })
+}

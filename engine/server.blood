@@ -1,0 +1,386 @@
+/// TCP listener and Bonjour advertisement for the host engine.
+namespace engine;
+
+/// Server settings shared with the engine loop. Renaming updates the advertisement.
+pub struct ServerConfig {
+    priv host_id: str
+    priv name: std.sync.Shared<std.sync.Mutex<str>>
+    port: u16
+    advertise: bool
+    treat_loopback_as_wifi: bool
+}
+
+pub fn ServerConfig.new(
+    host_id: str,
+    name: str,
+    port: u16,
+    advertise: bool,
+    treat_loopback_as_wifi: bool,
+) -> ServerConfig {
+    ServerConfig {
+        host_id: host_id.clone()
+        name: std.sync.Shared.new_mutex<str>(name.clone())
+        port
+        advertise
+        treat_loopback_as_wifi
+    }
+}
+
+pub fn ServerConfig.host_id(c: ServerConfig) -> str { c.host_id.clone() }
+pub fn ServerConfig.port(c: ServerConfig) -> u16 { c.port }
+pub fn ServerConfig.advertise(c: ServerConfig) -> bool { c.advertise }
+pub fn ServerConfig.treat_loopback_as_wifi(c: ServerConfig) -> bool { c.treat_loopback_as_wifi }
+
+pub fn ServerConfig.name(c: ServerConfig) -> str {
+    std.sync.Shared.with_mutex<str, str>(c.name, |mut text: str| -> str { text.clone() })
+}
+
+pub fn ServerConfig.rename(c: ServerConfig, name: str) {
+    std.sync.Shared.with_mutex<str, ()>(c.name, |mut text: str| -> () { text = name.clone() })
+}
+
+pub fn ServerConfig.share(c: ServerConfig) -> ServerConfig {
+    ServerConfig {
+        host_id: c.host_id.clone()
+        name: std.sync.Shared.share<std.sync.Mutex<str>>(c.name)
+        port: c.port
+        advertise: c.advertise
+        treat_loopback_as_wifi: c.treat_loopback_as_wifi
+    }
+}
+
+pub fn ServerConfig.release(move c: ServerConfig) {
+    let ServerConfig { host_id: _, name, port: _, advertise: _, treat_loopback_as_wifi: _ } = move c
+    std.sync.Shared.release_mutex_with<str>(move name, |move text: str| -> () { let _ = text })
+}
+
+@derive(Copy)
+priv struct Listeners {
+    v4: u64
+    v6: u64
+    port: u16
+}
+
+priv enum AdvertiseCmd {
+    Rename { name: str }
+    Stop
+}
+
+struct ClientDescriptor {
+    id: u64
+    sock: u64
+    is_loopback: bool
+    host_len: u64
+    host: [u8; 64]
+    port: u16
+}
+
+const ACCEPT_POLL_NANOS: u64 = 10_000_000u64
+
+/// Runs the listener until `stop` is set. Call it in a fork.
+pub fn run_server(config: ServerConfig, move to: Sender<EngineMail>, stop: std.sync.Atomic<bool>)
+    needs { Os, std.tasks.Tasks, std.sys.Clock } {
+    let opened: Option<Listeners> = open_listeners(config.port)
+    let listeners: Listeners = match opened {
+        .Some(value) => value,
+        .None => {
+            let message: str = "could not bind TCP port ${config.port.to_u64()}"
+            let _ = send_engine(to, EngineMail.ServerFailed { message })
+            Sender.close(move to)
+            return
+        },
+    }
+    let _ = send_engine(to, EngineMail.ServerReady { port: listeners.port })
+
+    let adv_ch: std.sync.Channel<AdvertiseCmd> = std.sync.Channel.unbounded<AdvertiseCmd>()
+    let adv_sink: std.sync.Sink<AdvertiseCmd> = adv_ch.sink()
+    let opened_ch: std.sync.Channel<ClientLink> = std.sync.Channel.unbounded<ClientLink>()
+    let opened_sink: std.sync.Sink<ClientLink> = opened_ch.sink()
+    let client_ch: std.sync.Channel<ClientDescriptor> = std.sync.Channel.unbounded<ClientDescriptor>()
+    let client_sink: std.sync.Sink<ClientDescriptor> = client_ch.sink()
+    let links: Vec<ClientLink> = Vec.new_linear<ClientLink>()
+    let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> =
+        Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+    let next_id: u64 = 1u64
+    let spawned: u64 = 0u64
+    let received: u64 = 0u64
+    let last_name: str = config.name()
+
+    scope {
+        let adv_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            advertiser_loop(config, adv_ch, listeners.port)
+        }
+        loop {
+            if stop.load(std.sync.Ordering.Acquire) { break }
+            let now: u64 = Os.now_us()
+            let current_name: str = config.name()
+            if current_name != last_name {
+                let _ = adv_sink.try_send(AdvertiseCmd.Rename { name: current_name.clone() })
+                last_name = current_name
+            }
+            drain_opened(opened_ch, mut links, mut received)
+            tick_links(mut links, now)
+            let accepted: bool = false
+            for which in 0..2u64 {
+                let listener: u64 = if which == 0u64 { listeners.v4 } else { listeners.v6 }
+                if listener == 0u64 { continue }
+                loop {
+                    let sock: u64 = Os.tcp_accept(listener)
+                    if sock == 0u64 { break }
+                    accepted = true
+                    let id: u64 = next_id
+                    next_id += 1u64
+                    let descriptor: ClientDescriptor = make_descriptor(id, sock, config)
+                    match client_sink.try_send(move descriptor) {
+                        .Ok(_) => {
+                            spawned += 1u64
+                            let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                                spawn_client(client_ch, stop, to, opened_sink)
+                            }
+                            tasks.push_linear(move task)
+                        },
+                        .Err(.Closed { item }) => Os.tcp_close(item.sock),
+                        .Err(.Full { item }) => Os.tcp_close(item.sock),
+                    }
+                }
+            }
+            if !accepted {
+                if (try std.tasks.sleep(std.time.nanos(ACCEPT_POLL_NANOS))) is .Err(_) { break }
+            }
+        }
+
+        Os.tcp_close(listeners.v4)
+        if listeners.v6 != 0u64 { Os.tcp_close(listeners.v6) }
+
+        while received < spawned || links.len_linear() > 0u64 {
+            drain_opened(opened_ch, mut links, mut received)
+            let now: u64 = Os.now_us()
+            while links.len_linear() > 0u64 {
+                let link: ClientLink = links.pop_linear() ?? break
+                ClientLink.close(link, .None)
+                ClientLink.tick(link, now)
+                ClientLink.release(move link)
+            }
+            if received < spawned {
+                if (try std.tasks.sleep(std.time.nanos(1_000_000u64))) is .Err(_) { () }
+            }
+        }
+
+        std.Vec.drain_with<ClientLink>(move links, |move link: ClientLink| -> () {
+            ClientLink.release(move link)
+        })
+        std.Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(
+            move tasks,
+            |move task: std.tasks.Task<(), std.tasks.NoError>| -> () {
+                std.tasks.Task.join_ok<()>(move task)
+            },
+        )
+        let _ = adv_sink.try_send(AdvertiseCmd.Stop)
+        std.tasks.Task.join_ok<()>(move adv_task)
+    }
+
+    std.sync.Sink.release<AdvertiseCmd>(move adv_sink)
+    std.sync.Channel.release<AdvertiseCmd>(move adv_ch)
+    std.sync.Sink.release<ClientLink>(move opened_sink)
+    std.sync.Channel.close_drain<ClientLink>(move opened_ch, |move link: ClientLink| -> () {
+        ClientLink.release(move link)
+    })
+    std.sync.Sink.release<ClientDescriptor>(move client_sink)
+    std.sync.Channel.release<ClientDescriptor>(move client_ch)
+    Sender.close(move to)
+}
+
+priv fn make_descriptor(id: u64, sock: u64, config: ServerConfig) -> ClientDescriptor needs { Os } {
+    let host: [u8; 64] = [0u8; 64]
+    let full: u64 = Os.tcp_peer_host(sock, mut host)
+    let host_len: u64 = if full > 64u64 { 64u64 } else { full }
+    let raw_host: str = bytes_to_ascii(host[0..host_len])
+    let loopback: bool = if config.treat_loopback_as_wifi { false } else { is_loopback_host(raw_host) }
+    let port: u16 = Os.tcp_peer_port(sock)
+    ClientDescriptor { id, sock, is_loopback: loopback, host_len, host, port }
+}
+
+priv fn spawn_client(
+    desc_ch: std.sync.Channel<ClientDescriptor>,
+    stop: std.sync.Atomic<bool>,
+    to: Sender<EngineMail>,
+    opened: std.sync.Sink<ClientLink>,
+) needs { Os, std.tasks.Tasks } {
+    let descriptor: ClientDescriptor = try {
+        desc_ch.recv()?
+    } catch {
+        std.sync.ChannelClosed {} => return,
+    }
+    let raw_host: str = bytes_to_ascii(descriptor.host[0..descriptor.host_len])
+    let peer: str = "${raw_host}:${descriptor.port.to_u64()}"
+    let link: ClientLink = ClientLink.open(
+        descriptor.id,
+        descriptor.sock,
+        peer,
+        descriptor.is_loopback,
+        HANDSHAKE_TIMEOUT_US,
+    )
+    let queued: bool = send_opened(opened, ClientLink.share(link))
+    if !queued {
+        ClientLink.dispose(move link)
+        return
+    }
+    if stop.load(std.sync.Ordering.Acquire) {
+        ClientLink.dispose(move link)
+        return
+    }
+    let announced: bool = send_engine(to, EngineMail.ClientOpened { link: ClientLink.share(link) })
+    if !announced {
+        ClientLink.close(link, .None)
+        ClientLink.tick(link, Os.now_us())
+    }
+    let shared_to: Sender<EngineMail> = to.share()
+    client_connection_task(move link, move shared_to)
+}
+
+priv fn send_opened(opened: std.sync.Sink<ClientLink>, move link: ClientLink) -> bool {
+    match opened.try_send(move link) {
+        .Ok(_) => true,
+        .Err(.Closed { item }) => {
+            ClientLink.release(move item)
+            false
+        },
+        .Err(.Full { item }) => {
+            ClientLink.release(move item)
+            false
+        },
+    }
+}
+
+priv fn bytes_to_ascii(data: [u8]) -> str {
+    try {
+        std.bytes.to_str_ascii(data)?
+    } catch {
+        std.Malformed { .. } => "unknown",
+    }
+}
+
+priv fn drain_opened(ch: std.sync.Channel<ClientLink>, mut links: Vec<ClientLink>, mut received: u64) {
+    loop {
+        match ch.try_recv() {
+            .Ok(link) => {
+                links.push_linear(move link)
+                received += 1u64
+            },
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn tick_links(mut links: Vec<ClientLink>, now_us: u64) needs { Os } {
+    let i: u64 = 0u64
+    while i < links.len_linear() {
+        let link: ClientLink = links.view_linear()[i]
+        if link.is_done() {
+            let removed: Option<ClientLink> = links.try_remove(i)
+            match move removed {
+                .Some(old) => ClientLink.release(move old),
+                .None => (),
+            }
+        } else {
+            ClientLink.tick(link, now_us)
+            i += 1u64
+        }
+    }
+}
+
+priv fn open_listeners(requested: u16) -> Option<Listeners> needs { Os } {
+    let attempts: u64 = if requested == 0u16 { 4u64 } else { 1u64 }
+    for _ in 0..attempts {
+        let port6: u16 = 0u16
+        let v6: u64 = Os.tcp_listen(1u32, requested, mut port6)
+        if v6 != 0u64 {
+            let port4: u16 = 0u16
+            let v4: u64 = Os.tcp_listen(0u32, port6, mut port4)
+            if v4 != 0u64 {
+                if port4 != port6 {
+                    Os.tcp_close(v4)
+                    Os.tcp_close(v6)
+                    continue
+                }
+                return .Some(Listeners { v4, v6, port: port6 })
+            }
+            Os.tcp_close(v6)
+            if requested == 0u16 { continue }
+            return .None
+        }
+        let port4: u16 = 0u16
+        let v4: u64 = Os.tcp_listen(0u32, requested, mut port4)
+        if v4 != 0u64 {
+            return .Some(Listeners { v4, v6: 0u64, port: port4 })
+        }
+        if requested == 0u16 { continue }
+        return .None
+    }
+    .None
+}
+
+pub fn is_loopback_host(host: str) -> bool {
+    let cut: u64 = host.find("%") ?? host.len
+    let bare: str = host[0..cut].clone()
+    let lower: str = std.text.ascii_lower_str(bare)
+    bare == "127.0.0.1"
+        || bare == "::1"
+        || lower == "localhost"
+        || bare.starts_with("127.")
+        || lower.starts_with("::ffff:127.")
+}
+
+priv fn advertiser_loop(config: ServerConfig, ch: std.sync.Channel<AdvertiseCmd>, port: u16) needs { Os } {
+    let host_id: str = config.host_id()
+    let os_name: str = if std.os.windows() { "windows" } else { "macos" }
+    let enabled: bool = config.advertise()
+    let service: u64 = 0u64
+    let current: str = config.name()
+    let detached_stop: bool = false
+    if enabled {
+        service = advertise_one(host_id, current, os_name, port)
+    }
+    loop {
+        let cmd: AdvertiseCmd = try {
+            ch.recv()?
+        } catch {
+            std.sync.ChannelClosed {} => break,
+        }
+        match move cmd {
+            .Stop => {
+                detached_stop = true
+                break
+            },
+            .Rename { name } => {
+                if enabled {
+                    if service != 0u64 {
+                        stop_advertise(service)
+                        service = 0u64
+                    }
+                    service = advertise_one(host_id, name, os_name, port)
+                }
+            },
+        }
+    }
+    if service != 0u64 {
+        if detached_stop {
+            Os.advertise_stop_async(service)
+        } else {
+            stop_advertise(service)
+        }
+    }
+}
+
+priv fn advertise_one(host_id: str, name: str, os_name: str, port: u16) -> u64 needs { Os } {
+    let txt_str: str = "id=${host_id}\nname=${name}\nos=${os_name}\nproto=3"
+    let kind: str = "_sidetab._tcp"
+    let name_bytes: [u8] = name
+    let kind_bytes: [u8] = kind
+    let txt_bytes: [u8] = txt_str
+    Os.advertise(name_bytes, kind_bytes, port, txt_bytes)
+}
+
+priv fn stop_advertise(service: u64) needs { Os } {
+    Os.advertise_stop(service)
+}

@@ -247,6 +247,8 @@ static bool exercise_thread_roles(void) {
     int capture_priority = GetThreadPriority(GetCurrentThread());
     st_thread_role(ST_THREAD_ROLE_NORMAL);
     int restored = GetThreadPriority(GetCurrentThread());
+    printf("thread priorities: original=%d stream=%d capture=%d restored=%d\n",
+           original, stream_priority, capture_priority, restored);
     bool ok = true;
     ok = sys_check("thread_role_stream_not_realtime", stream_priority != THREAD_PRIORITY_TIME_CRITICAL) && ok;
     ok = sys_check("thread_role_capture_not_realtime", capture_priority != THREAD_PRIORITY_TIME_CRITICAL) && ok;

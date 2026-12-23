@@ -573,6 +573,7 @@ pub fn append_region_set(
         pts_micros, flags, codec, scratch.wire_copies.view_of(), scratch.wire_rects.view_of(),
         scratch.combined_chunks.view_of(), comp_slice, mut payload
     )
+    let enc_done_us = Os.now_us()
     let info = RegionInfo {
         refresh: (flags & sidetab.region_codec.FLAG_REFRESH) != 0u8
         rate: current_region_rate(s)
@@ -592,6 +593,7 @@ pub fn append_region_set(
         diff_us
         pack_us
         comp_us
+        enc_done_us
         why: why.clone()
     }
     let region_info = match detect {
@@ -1603,6 +1605,7 @@ priv fn region_settle_tick_inner(
     if tablet_behind(mut s, PendingKind.Region) || s.video.pending_sets.len() >= 3u64 {
         return
     }
+    let enc_start_us = Os.now_us()
     planner.settle_due(now_us, mut due)
     if due.is_empty() {
         return
@@ -1705,7 +1708,6 @@ priv fn region_settle_tick_inner(
         comp_bytes = scratch.encoder.groups[0u64].comp_bytes
     }
     let pts = region_next_pts(mut s, Os.now_us())
-    let enc_start_us = Os.now_us()
     scratch.combined_rects.clear()
     let n_rects = scratch.encoder.groups[0u64].rects.len()
     let ri: u64 = 0u64
@@ -1832,9 +1834,7 @@ pub fn flush_region(mut s: Session, move set: PendingSet) needs { Os } {
     tiles.reverse()
     let tile = try { tiles.pop()? } catch { std.NotFound { .. } => return }
     let payload_bytes = std.bytes.Bytes.from_vec(tile.data)
-    let enc_done_us = enc_start_us
-        .wrapping_add(info.pack_us)
-        .wrapping_add(info.comp_us)
+    let enc_done_us = std.num.max(info.enc_done_us, enc_start_us)
     let telemetry_on = telemetry_active(s)
     if telemetry_on {
         let copy_fields: str = if info.copy_detected {
@@ -1878,7 +1878,7 @@ pub fn flush_region(mut s: Session, move set: PendingSet) needs { Os } {
         unit: 1i64
         cls
         bytes: info.comp_bytes
-        encode_us: info.pack_us.wrapping_add(info.comp_us).to_i64()
+        encode_us: enc_done_us.saturating_sub(enc_start_us).to_i64()
         clean: false
     })
     s.video.frames_sent += 1i64

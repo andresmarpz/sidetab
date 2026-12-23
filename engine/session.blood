@@ -136,6 +136,7 @@ pub struct RegionInfo {
     pub diff_us: u64,
     pub pack_us: u64,
     pub comp_us: u64,
+    pub enc_done_us: u64,
     pub why: str,
 }
 

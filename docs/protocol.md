@@ -346,7 +346,7 @@ An empty payload still means bits 0|1 and never requests regions.
 
 **Telemetry:** each REGION queued produces a `region` flight line (`refresh`, `rects`, `blocksL`,
 `blocksV`, `blocksS`, `rawBytes`, `compBytes`, `diffUs`, `packUs`, `compUs`, `codec`), and its `sent`
-line uses `rep:"r"`. When copy is negotiated every REGION whose frame ran detection adds `copies`
+line uses `rep:"r"`; its `encStartUs`/`encDoneUs` bound the whole lossless encode (diff, pack, compress, message build), so `encode` and `enc -> socket write` match the other reps. When copy is negotiated every REGION whose frame ran detection adds `copies`
 (the copy ops in the message), `copyPx` (Σ w*h), `shift` (`[dx,dy]` of the accepted shift, or `null`),
 `detectUs`, `verifies` (candidates verified per pixel) and `segs` (changed segments left after the
 copy). A frame with too little change to detect carries none of them.

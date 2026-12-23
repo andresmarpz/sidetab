@@ -102,6 +102,8 @@ void bench_panel_show(uint64_t panel);
 void bench_panel_set_origin(uint64_t panel, double x, double y);
 int32_t bench_panel_frame(uint64_t panel, BenchRect *out);
 void bench_panel_set_title(uint64_t panel, const uint8_t *title, size_t title_len);
+int32_t bench_panel_set_html(uint64_t panel, const uint8_t *html, size_t html_len, const uint8_t *base_url, size_t base_url_len);
+double bench_panel_eval_number(uint64_t panel, const uint8_t *script, size_t script_len);
 void bench_panel_draw(uint64_t panel, const BenchPrim *prims, size_t prim_count,
                       const uint8_t *text, size_t text_len);
 void bench_panel_close(uint64_t panel);

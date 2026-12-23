@@ -156,8 +156,7 @@ pub fn find_adb() -> str needs { std.sys.Fs, std.sys.Env } {
     "/usr/bin/env"
 }
 
-pub fn capture_tablet(serial: str, path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    let adb: str = find_adb()
+pub fn capture_tablet_with_adb(adb: str, serial: str, path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     let cmd: std.sys.Command = std.sys.command(adb)
     if !serial.is_empty() {
         std.sys.arg(mut cmd, "-s")
@@ -184,9 +183,14 @@ pub fn capture_tablet(serial: str, path: str) -> bool needs { std.sys.Fs, std.sy
     }
 }
 
-pub fn capture_mac(display: BenchDisplay, path: str) -> bool needs { BenchMac } {
+pub fn capture_tablet(serial: str, path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let adb: str = find_adb()
+    capture_tablet_with_adb(adb, serial, path)
+}
+
+pub fn capture_mac_index(capture_index: u32, path: str) -> bool needs { BenchMediaSys } {
     let b: [u8] = path
-    BenchMac.bench_capture_display_png(display.capture_index, b) == 1
+    BenchMediaSys.bench_capture_display_png(capture_index, b) == 1
 }
 
 // ---- Crispness -------------------------------------------------------------------------
@@ -207,21 +211,21 @@ pub fn measure_error_message(e: MeasureError) -> str {
     }
 }
 
-pub fn load_png_pixels(path: str) -> Option<PixelImage> needs { BenchMac } {
+pub fn load_png_pixels(path: str) -> Option<PixelImage> needs { BenchMediaSys } {
     let b: [u8] = path
-    let handle: u64 = BenchMac.bench_image_open(b)
+    let handle: u64 = BenchMediaSys.bench_image_open(b)
     if handle == 0u64 { return .None }
-    let w: u32 = BenchMac.bench_image_width(handle)
-    let h: u32 = BenchMac.bench_image_height(handle)
+    let w: u32 = BenchMediaSys.bench_image_width(handle)
+    let h: u32 = BenchMediaSys.bench_image_height(handle)
     if w == 0u32 || h == 0u32 {
-        BenchMac.bench_image_close(handle)
+        BenchMediaSys.bench_image_close(handle)
         return .None
     }
     let need: u64 = w.to_u64() * h.to_u64() * 4u64
     let pixels: Vec<u8> = Vec.filled<u8>(need, 0u8)
     let pix_slice: [u8] = pixels.slice_mut(0u64, need)
-    let ok: i32 = BenchMac.bench_image_copy_pixels(handle, mut pix_slice)
-    BenchMac.bench_image_close(handle)
+    let ok: i32 = BenchMediaSys.bench_image_copy_pixels(handle, mut pix_slice)
+    BenchMediaSys.bench_image_close(handle)
     if ok != 1 { return .None }
     .Some(PixelImage { width: w.to_i64(), height: h.to_i64(), pixels })
 }
@@ -231,11 +235,11 @@ pub fn measure_crispness(
     serial: str,
     out_dir: str,
     tag: str,
-) -> CrispnessResult needs { BenchMac, std.sys.Fs, std.sys.Process, std.sys.Env } fails { MeasureError } {
+) -> CrispnessResult needs { BenchMediaSys, std.sys.Fs, std.sys.Process, std.sys.Env } fails { MeasureError } {
     make_dir_all(out_dir)
     let mac_path: str = join_path(out_dir, "${tag}_mac.png")
     let tab_path: str = join_path(out_dir, "${tag}_tab.png")
-    if !capture_mac(display, mac_path) {
+    if !capture_mac_index(display.capture_index, mac_path) {
         fail MeasureError.CaptureFailed { what: "mac display" }
     }
     if !capture_tablet(serial, tab_path) {
@@ -253,21 +257,22 @@ pub fn measure_crispness(
 }
 
 pub fn measure_masked_crispness(
-    display: BenchDisplay,
+    adb: str,
     serial: str,
+    capture_index: u32,
     out_dir: str,
     tag: str,
     display_width: f64,
     display_height: f64,
     exclude_rects: Vec<CrispRect>,
-) -> CrispnessResult needs { BenchMac, std.sys.Fs, std.sys.Process, std.sys.Env } fails { MeasureError } {
+) -> CrispnessResult needs { BenchMediaSys, std.sys.Fs, std.sys.Process } fails { MeasureError } {
     make_dir_all(out_dir)
     let mac_path: str = join_path(out_dir, "${tag}_mac.png")
     let tab_path: str = join_path(out_dir, "${tag}_tab.png")
-    if !capture_mac(display, mac_path) {
+    if !capture_mac_index(capture_index, mac_path) {
         fail MeasureError.CaptureFailed { what: "mac display" }
     }
-    if !capture_tablet(serial, tab_path) {
+    if !capture_tablet_with_adb(adb, serial, tab_path) {
         fail MeasureError.CaptureFailed { what: "tablet" }
     }
     let mac: PixelImage = load_png_pixels(mac_path) ?? fail MeasureError.DecodeFailed { path: mac_path }

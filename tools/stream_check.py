@@ -292,11 +292,13 @@ def main(argv):
         engine_proc.wait_ready()
         engine_proc.ensure_running("after ready")
         code, probe_log, error = run_probe(args, out_dir, args.python)
+        engine_exit = engine_proc.proc.poll()
         if error:
             raise CheckFailure(error)
+        if engine_exit is not None:
+            raise CheckFailure("engine exited with code %s during the probe" % engine_exit)
         if code != 0:
             raise CheckFailure("probe exited with code %s" % code)
-        engine_proc.ensure_running("during the probe")
         stats = engine_proc.stats()
         if engine_proc.affinity is not None:
             affinity_text = ", affinity=0x%x" % engine_proc.affinity

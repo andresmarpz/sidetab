@@ -103,6 +103,8 @@ jobs:
           SIDETAB_REGIONS_WARP=1 $PY tools/stream_check.py --engine "$ENGINE" --port 7946 --label regions -- --hybrid --regions --seconds 5
           SIDETAB_REGIONS_WARP=1 SIDETAB_REGION_COPY=1 $PY tools/stream_check.py --engine "$ENGINE" --port 7947 --label regions-copy -- --regions --copy --seconds 5
       - name: Run stream check with two cores
+        env:
+          BLOOD_THREADS: '2'
         run: |
           .venv/Scripts/python.exe tools/stream_check.py --engine build/sidetab-engine.exe \
             --port 7945 --label two-cores --affinity 3 -- --seconds 5

@@ -986,3 +986,25 @@ portrait). Mac: MacBook Pro M5.
 - Why: every pointer move is one more composition on the tablet; above the panel rate it only
   adds CPU.
 
+
+### 2026-12-23: how much could a second connection for small messages win?
+- Hypothesis: cursor messages pass video in our own queue but not video already in the shared TCP
+  connection, so a second small connection (cursor, acks, ping, key frame requests) could cut
+  their delay. Measure the upper limit before building anything.
+- Method: `tools/cursor_link_delay.py`: latency-lab client and link model (one FIFO link), this
+  branch's engine, 250 scripted cursor positions a second, engine send time -> modeled arrival,
+  `endlessvideo` against a static picture, 5 seeds of 8 s per link, about 8,600 samples per cell.
+- Numbers (ms, p50 / p95 / p99):
+
+  | Link | With video | No video | Difference | Video Mbps |
+  |---|---|---|---|---|
+  | usb | 1.27 / 3.92 / 8.92 | 1.25 / 1.71 / 6.61 | 0.01 / 2.22 / 2.31 | 50.5 |
+  | wifi | 6.85 / 15.88 / 32.62 | 4.66 / 10.09 / 29.73 | 2.20 / 5.80 / 2.89 | 48.7 |
+  | badwifi | 20.38 / 54.03 / 78.04 | 10.58 / 47.65 / 72.51 | 9.80 / 6.37 / 5.53 | 33.7 |
+
+  p95 difference per seed: usb 2.1-2.3, wifi 3.4-9.0, badwifi 2.7-11.4.
+- Verdict: OPEN, not dead. The p95 difference is above 2 ms on wifi (5.8) and just above on usb
+  (2.2). badwifi: 6.4 ms p95, 9.8 ms p50. Nothing built.
+- Why: these are upper limits from a model, not a tablet. The model counts all queued video
+  ahead of a cursor message and has no socket backpressure. A second connection would still
+  share the same cable or radio, so the real gain should be smaller.

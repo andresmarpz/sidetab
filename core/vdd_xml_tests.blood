@@ -1,0 +1,21 @@
+namespace sidetab.tests.vdd_xml
+
+test "appends missing tablet resolution preserving existing xml" {
+    let sample = "<?xml version='1.0' encoding='utf-8'?>\n<vdd_settings>\n    <monitors>\n        <count>1</count>\n    </monitors>\n    <gpu>\n        <friendlyname>NVIDIA GeForce RTX 4090</friendlyname>\n    </gpu>\n    <global>\n        <g_refresh_rate>60</g_refresh_rate>\n    </global>\n    <resolutions>\n        <resolution>\n            <width>1920</width>\n            <height>1080</height>\n            <refresh_rate>60</refresh_rate>\n        </resolution>\n    </resolutions>\n</vdd_settings>\n"
+    let (updated, changed) = sidetab.vdd_xml.ensure_vdd_resolutions(.Some(sample), [(2400u32, 1600u32, 60u32)])
+    assert changed
+    assert updated.contains("NVIDIA GeForce RTX 4090")
+    assert updated.contains("<width>2400</width>")
+    assert updated.contains("<height>1600</height>")
+
+    let (_, changed_again) = sidetab.vdd_xml.ensure_vdd_resolutions(.Some(updated), [(2400u32, 1600u32, 60u32)])
+    assert !changed_again
+}
+
+test "creates default xml when missing" {
+    let (xml, changed) = sidetab.vdd_xml.ensure_vdd_resolutions(.None, [(2400u32, 1600u32, 60u32), (2400u32, 1600u32, 120u32)])
+    assert changed
+    assert xml.contains("<count>1</count>")
+    assert xml.contains("<width>2400</width>")
+    assert xml.contains("<refresh_rate>120</refresh_rate>")
+}

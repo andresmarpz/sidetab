@@ -1,0 +1,144 @@
+/// Headless element-box checks shared by the test suite and the panel check binary.
+namespace panel
+
+fn center_failure(w: ui.Scene<UiMsg>, id: ui.Id, center_horizontally: bool) -> bool {
+    let r = match w.rect_of(id) {
+        Option.Some(value) => value,
+        Option.None => return true,
+    }
+    let node = match w.slab.v.decl.find(id) {
+        Option.Some(ix) => ix.to_u64(),
+        Option.None => return true,
+    }
+    let base = ui.engine.resolved_base(w.slab.v.decl, w.slab.laid, node, r.h)
+    let empty_metrics = ui.engine.TextSystem.empty(ui.OutlineText {}, w.slab.v.decl.font[node])
+    let cap_center = r.y + base - empty_metrics.cap * 0.5
+    let box_center = r.y + r.h * 0.5
+    let vertical_ok = (cap_center - box_center).abs() <= 0.02f32
+    let horizontal_ok = if center_horizontally {
+        let pad = w.slab.v.decl.pad_of(node)
+        let tr = ui.engine.button_text_rect(r, pad)
+        let text_center = tr.x + tr.w * 0.5
+        let box_x_center = r.x + r.w * 0.5
+        (text_center - box_x_center).abs() <= 0.02f32
+    } else {
+        true
+    }
+    !(vertical_ok && horizontal_ok)
+}
+
+fn center_ids(w: ui.Scene<UiMsg>, ids: [ui.Id], centered: bool) -> u64 {
+    let failures: u64 = 0u64
+    for id in ids {
+        if center_failure(w, id, centered) {
+            failures += 1u64
+        }
+    }
+    failures
+}
+
+fn check_popover_layout() -> u64 {
+    let state = State.sample()
+    let w = ui.Scene.open<UiMsg>(2048u64, POPOVER_WIDTH, 420.0)
+    w.prefer(.Instant)
+    let app = AppState.new(move state, true, 0u64)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, |s: AppState, mut v: ui.View<UiMsg>| {
+        popover_view_with(mut v, s.state, s.dark, s.now_ns, false, false)
+    })
+    let root = ui.key("tray-window").child("tray-popover")
+    let segments: [ui.Id; 3] = [
+        root.child("tray-fps-row").child("tray-fps").child("segment0"),
+        root.child("tray-fps-row").child("tray-fps").child("segment1"),
+        root.child("tray-fps-row").child("tray-fps").child("segment2"),
+    ]
+    let items: [ui.Id; 5] = [
+        root.child("tray-menu").child("tray-disconnect"),
+        root.child("tray-menu").child("tray-pair"),
+        root.child("tray-menu").child("tray-open"),
+        root.child("tray-menu").child("tray-settings"),
+        root.child("tray-menu").child("tray-quit"),
+    ]
+    center_ids(w, segments, true) + center_ids(w, items, false)
+}
+
+fn check_home_layout() -> u64 {
+    let state = State.sample()
+    let w = ui.Scene.open<UiMsg>(2048u64, 520.0, 1200.0)
+    w.prefer(.Instant)
+    let app = AppState.new(move state, true, 0u64)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, |s: AppState, mut v: ui.View<UiMsg>| {
+        draw_app(s, mut v)
+    })
+    let content = ui.key("root").child("window").child("scroll-wrap").child("viewport").child("page-center").child("content")
+    let buttons: [ui.Id; 2] = [
+        content.child("status-card").child("status-stats").child("disconnect-button"),
+        content.child("tablets-card").child("tablets-header").child("pair-qr-button"),
+    ]
+    let display = content.child("display-section").child("display-card")
+    let xml_ids: [ui.Id; 7] = [
+        display.child("size-row").child("scale-control").child("segment0"),
+        display.child("size-row").child("scale-control").child("segment1"),
+        display.child("size-row").child("scale-control").child("segment2"),
+        display.child("size-row").child("scale-control").child("segment3"),
+        display.child("fps-row").child("fps-control").child("segment0"),
+        display.child("fps-row").child("fps-control").child("segment1"),
+        display.child("fps-row").child("fps-control").child("segment2"),
+    ]
+    center_ids(w, buttons, true) + center_ids(w, xml_ids, true)
+}
+
+fn check_settings_layout() -> u64 {
+    let state = State.sample()
+    state.page = Page.Settings
+    let w = ui.Scene.open<UiMsg>(2048u64, 560.0, 1600.0)
+    w.prefer(.Instant)
+    let app = AppState.new(move state, true, 0u64)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, |s: AppState, mut v: ui.View<UiMsg>| {
+        draw_app(s, mut v)
+    })
+    let content = ui.key("root").child("window").child("scroll-wrap").child("viewport").child("page-center").child("content")
+    let display = content.child("display-section").child("display-card")
+    let ids: [ui.Id; 14] = [
+        display.child("size-row").child("scale-control").child("segment0"),
+        display.child("size-row").child("scale-control").child("segment1"),
+        display.child("size-row").child("scale-control").child("segment2"),
+        display.child("size-row").child("scale-control").child("segment3"),
+        display.child("fps-row").child("fps-control").child("segment0"),
+        display.child("fps-row").child("fps-control").child("segment1"),
+        display.child("fps-row").child("fps-control").child("segment2"),
+        display.child("quality-row").child("quality-control").child("segment0"),
+        display.child("quality-row").child("quality-control").child("segment1"),
+        display.child("quality-row").child("quality-control").child("segment2"),
+        display.child("quality-row").child("quality-control").child("segment3"),
+        content.child("connection-section").child("connection-card").child("computer-row").child("rename-computer"),
+        content.child("connection-section").child("connection-card").child("pair-qr-row").child("pair-qr-button"),
+        content.child("connection-section").child("connection-card").child("tablet-app-row").child("install-tablet-app"),
+    ]
+    center_ids(w, ids, true)
+}
+
+fn check_onboarding_layout() -> u64 {
+    let state = State.sample()
+    state.onboarding = Option.Some(Step.Welcome)
+    state.onboarding_entered = true
+    let w = ui.Scene.open<UiMsg>(2048u64, 520.0, 720.0)
+    w.prefer(.Instant)
+    let app = AppState.new(move state, true, 0u64)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, |s: AppState, mut v: ui.View<UiMsg>| {
+        draw_app(s, mut v)
+    })
+    let root = ui.key("root").child("window").child("onboarding").child("onboarding-welcome")
+    let ids: [ui.Id; 1] = [root.child("onboarding-footer").child("onboarding-primary")]
+    center_ids(w, ids, true)
+}
+
+/// Number of interactive labels whose cap-height center misses its element-box center.
+/// Zero when every button, segment and menu row is vertically centered (and centered
+/// buttons/segments horizontally centered too).
+pub fn text_center_failures() -> u64 {
+    check_popover_layout() + check_home_layout() + check_settings_layout() + check_onboarding_layout()
+}

@@ -257,6 +257,42 @@ cat > '__DIR__/stdin.log'
     }
 }
 
+test "a mark queued before shutdown reaches the engine before quit" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let script_body: str = r#"
+printf '%s\n' '{"event":"ready","port":7878,"service":"Test Mac"}'
+cat > '__DIR__/stdin.log'
+"#
+        let (td, script) = test_script("supervisor-mark", script_body)?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let (mailbox, poster) = panel.Mailbox.open()
+        let epoch = std.sync.Shared.new_atomic<u64>(0u64)
+        let pid = std.sync.Shared.new_atomic<u32>(0u32)
+        let quitting = std.sync.Shared.new_atomic<bool>(false)
+        let limits = panel.Limits { limit: 5u64, window_ns: 60_000_000_000u64, delay_ns: 20_000_000u64 }
+        let (engine, worker) = panel.Engine.start_with_limits(move poster, move epoch, move pid, move quitting, Option.Some(script), Option.None, limits)
+        let seen: Vec<panel.Msg> = []
+        scope {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { panel.EngineWorker.run(worker) }
+            seen = wait_until(mailbox, move seen, "ready", 10_000_000_000u64)
+            assert has_ready(seen)
+            engine.mark("late adb restore")
+            engine.shutdown()
+            std.tasks.Task.join_ok<()>(move task)
+        }
+        panel.EngineWorker.release(move worker)
+        let log: str = read_log(panel.join_host(dir, "stdin.log"))
+        let mark_at: u64 = log.find("\"cmd\":\"mark\"") ?? 999999u64
+        let quit_at: u64 = log.find("\"cmd\":\"quit\"") ?? 999999u64
+        assert mark_at < 999999u64
+        assert quit_at < 999999u64
+        assert mark_at < quit_at
+        assert log.contains("late adb restore")
+        mailbox.close()
+    }
+}
+
 test "the engine starts with a data dir and receives the pairing commands" {
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks } {
         let script_body: str = r#"

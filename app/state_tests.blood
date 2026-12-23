@@ -462,6 +462,8 @@ test "a last seen timestamp reads as a day" {
     assert state.tablet_status(panel.PairedTablet { id: "x", name: "X", last_seen: Option.Some("2026-12-05T18:20:00Z") }) == "Last seen 5 Dec"
     assert state.tablet_status(panel.PairedTablet { id: "x", name: "X", last_seen: Option.Some("2026-01-31T00:00:00Z") }) == "Last seen 31 Jan"
     assert state.tablet_status(panel.PairedTablet { id: "x", name: "X", last_seen: Option.Some("not a date") }) == "Not connected"
+    assert state.tablet_status(panel.PairedTablet { id: "x", name: "X", last_seen: Option.Some("2026-12-xT18:20:00Z") }) == "Not connected"
+    assert state.tablet_status(panel.PairedTablet { id: "x", name: "X", last_seen: Option.Some("2026-13-05T00:00:00Z") }) == "Not connected"
 }
 
 test "settings actions change state without a backend" {

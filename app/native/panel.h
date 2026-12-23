@@ -16,6 +16,7 @@ enum {
     SP_EVENT_NONE = 0,
     SP_EVENT_CLICK = 1,  // primary click on the icon
     SP_EVENT_MENU = 2,   // value: the index of the chosen menu line
+    SP_EVENT_WAKE = 3,   // system appearance, power or screen state changed
 };
 
 typedef struct SpEvent {
@@ -46,9 +47,11 @@ uint32_t sp_login_set(uint32_t enabled);  // returns the new status
 void sp_login_settings(void);             // opens the OS page where the user approves it
 
 void sp_set_app_id(void);    // Windows AppUserModelID "com.andresmarpz.sidetab"; nothing on macOS
+void sp_setup_app_menu(void); // macOS standard app-menu items; nothing elsewhere
 void sp_focus_app(void);     // brings the panel's main window to the front
 void sp_minimize_app(void);  // for a launch from the login item
 int32_t sp_set_max_size(double width, double height);  // content maximum in points; 1 ok, 0 unsupported
+int32_t sp_fix_popover(void);  // removes the OS backdrop/border/rounding behind the popover surface; 1 when found
 int32_t sp_system_dark(void);       // 1 when the system appearance is dark
 double sp_primary_height(void);     // primary display height in points (macOS top-left coordinate base)
 // CPU time consumed by the calling thread, in nanoseconds (for performance measurements).

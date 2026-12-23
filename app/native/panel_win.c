@@ -615,6 +615,16 @@ static LRESULT CALLBACK sp_tray_wndproc(HWND hwnd, UINT message, WPARAM wparam, 
                 sp_open_menu(anchor);
             }
             return 0;
+        case WM_SETTINGCHANGE:
+            if (lparam != 0 && wcscmp((const wchar_t *)lparam, L"ImmersiveColorSet") == 0) {
+                sp_post_event(SP_EVENT_WAKE, 0);
+            }
+            return 0;
+        case WM_POWERBROADCAST:
+            if (wparam == PBT_APMRESUMEAUTOMATIC || wparam == PBT_APMRESUMESUSPEND) {
+                sp_post_event(SP_EVENT_WAKE, 0);
+            }
+            return TRUE;
         case WM_DESTROY: {
             int previous = gMenuPhase;
             gMenuPhase = MENU_CLOSING;
@@ -1003,6 +1013,73 @@ void sp_login_settings(void) {
 
 static HWND sp_main_window(void);
 
+// The UI shell sets a Mica-like DWM backdrop on every non-overlay window, which also sits
+// behind a transparent popover's rounded corners. Turn the backdrop, border and rounding off
+// for our WS_POPUP panel so the popover surface is the only visible chrome.
+typedef HRESULT(WINAPI *SpDwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
+
+typedef struct SpPopoverFix {
+    DWORD process_id;
+    SpDwmSetWindowAttribute set_attribute;
+    unsigned matched;
+    unsigned applied;
+} SpPopoverFix;
+
+static BOOL CALLBACK sp_fix_popover_window(HWND hwnd, LPARAM lparam) {
+    SpPopoverFix *ctx = (SpPopoverFix *)lparam;
+    DWORD process_id = 0;
+    GetWindowThreadProcessId(hwnd, &process_id);
+    if (process_id != ctx->process_id) return TRUE;
+    if (!ctx->set_attribute) return FALSE;
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    if ((style & WS_POPUP) == 0) return TRUE;
+    wchar_t cls[64];
+    if (GetClassNameW(hwnd, cls, 64) <= 0) return TRUE;
+    if (wcscmp(cls, L"BloodUiWindowClass") != 0) return TRUE;
+    enum {
+        SP_DWMWA_WINDOW_CORNER_PREFERENCE = 33,
+        SP_DWMWA_BORDER_COLOR = 34,
+        SP_DWMWA_SYSTEMBACKDROP_TYPE = 38,
+        SP_DWMWCP_DONOTROUND = 1,
+        SP_DWMSBT_NONE = 1,
+    };
+    int backdrop = SP_DWMSBT_NONE;
+    int corners = SP_DWMWCP_DONOTROUND;
+    DWORD border = 0xFFFFFFFEu;
+    ctx->matched++;
+    if (SUCCEEDED(ctx->set_attribute(hwnd, SP_DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop)))
+        || SUCCEEDED(ctx->set_attribute(hwnd, SP_DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof(corners)))) {
+        ctx->applied++;
+    }
+    (void)ctx->set_attribute(hwnd, SP_DWMWA_BORDER_COLOR, &border, sizeof(border));
+    return TRUE;
+}
+
+int32_t sp_fix_popover(void) {
+    HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    if (!dwm) return 0;
+    SpDwmSetWindowAttribute set_attribute =
+        (SpDwmSetWindowAttribute)(void *)GetProcAddress(dwm, "DwmSetWindowAttribute");
+    if (!set_attribute) {
+        FreeLibrary(dwm);
+        return 0;
+    }
+    SpPopoverFix ctx;
+    ctx.process_id = GetCurrentProcessId();
+    ctx.set_attribute = set_attribute;
+    ctx.matched = 0;
+    ctx.applied = 0;
+    EnumWindows(sp_fix_popover_window, (LPARAM)&ctx);
+    if (ctx.matched == 0) {
+        // Still hidden on first open; the caller retries on the next turn until prepared.
+        sp_logf("panel: sp_fix_popover: no popover window found");
+    } else if (ctx.applied == 0) {
+        sp_logf("panel: sp_fix_popover: DWM attributes were rejected");
+    }
+    FreeLibrary(dwm);
+    return ctx.matched > 0 ? 1 : 0;
+}
+
 static void sp_apply_window_icon(void) {
     HWND hwnd = sp_main_window();
     if (!hwnd) return;
@@ -1017,6 +1094,8 @@ static void sp_apply_window_icon(void) {
     if (big_icon) SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)big_icon);
     if (small_icon) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)small_icon);
 }
+
+void sp_setup_app_menu(void) {}
 
 void sp_set_app_id(void) {
     HRESULT hr = SetCurrentProcessExplicitAppUserModelID(SP_APP_ID);
@@ -1138,13 +1217,14 @@ static LRESULT CALLBACK sp_max_size_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPAR
         DWORD style = (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE);
         DWORD exstyle = (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         if (AdjustWindowRectExForDpi(&rc, style, FALSE, exstyle, dpi)) {
+            LONG outer_w = rc.right - rc.left;
+            LONG outer_h = rc.bottom - rc.top;
             MINMAXINFO *mmi = (MINMAXINFO *)lp;
-            if (mmi->ptMaxTrackSize.x > rc.right - rc.left) {
-                mmi->ptMaxTrackSize.x = rc.right - rc.left;
-            }
-            if (mmi->ptMaxTrackSize.y > rc.bottom - rc.top) {
-                mmi->ptMaxTrackSize.y = rc.bottom - rc.top;
-            }
+            if (mmi->ptMaxTrackSize.x > outer_w) mmi->ptMaxTrackSize.x = outer_w;
+            if (mmi->ptMaxTrackSize.y > outer_h) mmi->ptMaxTrackSize.y = outer_h;
+            // Maximizing must honor the same maximum as dragging the frame.
+            if (mmi->ptMaxSize.x > outer_w) mmi->ptMaxSize.x = outer_w;
+            if (mmi->ptMaxSize.y > outer_h) mmi->ptMaxSize.y = outer_h;
         }
         return result;
     }

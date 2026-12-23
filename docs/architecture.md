@@ -206,6 +206,9 @@ supervisor and settings UI around the engine:
   services.
 - `native/panel_*.m`, `native/panel_win.c` and `native/panel.h` are the thin window/panel
   bindings. `app/windows/` holds the Windows icon, manifest and resource script.
+- `snapshots.blood` renders the headless popover scenes; `layout_checks.blood` asserts button,
+  segment and menu-row text centring from element boxes for both `blood test` and the Windows
+  `panel_check` binary.
 
 The panel's data directory is `~/Library/Application Support/Sidetab` on macOS and
 `%APPDATA%\Sidetab` on Windows. Engine supervision restarts a dead engine with a cooling-off

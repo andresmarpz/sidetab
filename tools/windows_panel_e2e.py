@@ -4,7 +4,7 @@
 Run on Windows (windows-latest CI):
 
   python tools/windows_panel_e2e.py --snaps --app PATH\\sidetab.exe --out DIR
-      Render representative scenes headlessly with --snap under WARP and verify each PNG.
+      Render every scene and popover headlessly with --snap under WARP and verify each PNG.
 
   python tools/windows_panel_e2e.py --app PATH\\sidetab.exe --out DIR\\desktop.png
       Launch the real panel with the fake-source engine, show its window and open the tray
@@ -24,18 +24,6 @@ import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-SNAP_CASES = [
-    ("connected-usb", "dark"),
-    ("connected-usb", "light"),
-    ("tablets-list", "dark"),
-    ("tablets-list", "light"),
-    ("pair-qr", "dark"),
-    ("pairing-usb", "dark"),
-    ("permissions", "light"),
-    ("get-app", "dark"),
-]
-
-
 def warp_env(extra=None):
     env = os.environ.copy()
     env["BLOOD_UI_FORCE_WARP"] = "1"
@@ -47,34 +35,10 @@ def warp_env(extra=None):
 
 
 def run_snaps(args):
-    from PIL import Image
+    import panel_snapshots
 
     out_dir = os.path.abspath(args.out)
-    os.makedirs(out_dir, exist_ok=True)
-    for scene, theme in SNAP_CASES:
-        path = os.path.join(out_dir, "%s-%s.png" % (scene, theme))
-        command = [os.path.abspath(args.app), "--snap", path, "--scene", scene, "--theme", theme]
-        result = subprocess.run(
-            command, cwd=REPO, env=warp_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            timeout=60.0,
-        )
-        if result.returncode != 0:
-            raise RuntimeError(
-                "snap %s/%s failed (exit %s): %s" %
-                (scene, theme, result.returncode,
-                 (result.stdout + result.stderr).decode("utf-8", "replace")[-400:])
-            )
-        if not os.path.isfile(path) or os.path.getsize(path) < 10000:
-            raise RuntimeError("snap %s/%s produced no usable PNG" % (scene, theme))
-        with Image.open(path) as image:
-            image.load()
-            if image.size != (1040, 1440):
-                raise RuntimeError("snap %s/%s has size %s, expected (1040, 1440)" % (scene, theme, image.size))
-            extrema = image.convert("RGB").getextrema()
-            if not any(lo != hi for lo, hi in extrema):
-                raise RuntimeError("snap %s/%s is a flat image" % (scene, theme))
-        print("windows snap: %s-%s %dx%d %d bytes" % (scene, theme, 1040, 1440, os.path.getsize(path)), flush=True)
-    return 0
+    return panel_snapshots.capture(args.app, out_dir)
 
 
 def window_title(hwnd, user32):
@@ -186,6 +150,10 @@ def run_desktop(args):
     user32.PostMessageW.restype = wintypes.BOOL
     user32.GetSystemMetrics.argtypes = [ctypes.c_int]
     user32.GetSystemMetrics.restype = ctypes.c_int
+    get_dpi = getattr(user32, "GetDpiForWindow", None)
+    if get_dpi is not None:
+        get_dpi.argtypes = [wintypes.HWND]
+        get_dpi.restype = wintypes.UINT
 
     workdir = os.path.abspath(args.work_dir or tempfile.mkdtemp(prefix="sidetab-windows-e2e-"))
     os.makedirs(workdir, exist_ok=True)
@@ -237,6 +205,27 @@ def run_desktop(args):
         moved_rect = window_rect(main["hwnd"], user32, wintypes)
         if moved_rect is not None:
             main["rect"] = moved_rect
+
+        # The maximize button stays enabled as on the old Windows panel, but the 600 x 960 pt
+        # maximum must clamp maximizing too, not only frame edges.
+        dpi = get_dpi(main["hwnd"]) if get_dpi is not None else 96
+        scale = (dpi / 96.0) if dpi >= 48 else 1.0
+        user32.ShowWindow(main["hwnd"], 3)  # SW_MAXIMIZE
+        time.sleep(0.35)
+        maximized = window_rect(main["hwnd"], user32, wintypes)
+        allowed_w = round(600 * scale) + 64
+        allowed_h = round(960 * scale) + 64
+        if maximized is None or maximized[2] > allowed_w or maximized[3] > allowed_h:
+            raise RuntimeError(
+                "maximized window %s exceeds the 600 x 960 pt maximum at scale %.2f (allowed +64 px: %d x %d)"
+                % (maximized, scale, allowed_w, allowed_h))
+        info["maximized"] = {"rect": maximized, "scale": scale}
+        user32.ShowWindow(main["hwnd"], 9)  # SW_RESTORE
+        user32.SetWindowPos(main["hwnd"], 0, x, y, width, height, 0x0040 | 0x0010)
+        time.sleep(0.25)
+        restored = window_rect(main["hwnd"], user32, wintypes)
+        if restored is not None:
+            main["rect"] = restored
 
         tray = None
         deadline = time.monotonic() + 10.0

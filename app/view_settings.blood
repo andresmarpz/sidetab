@@ -151,6 +151,7 @@ fn rename_row(mut v: ui.View<UiMsg>, s: State, t: Theme, content_w: f32) {
                     font: .Some(t.ty.ui.font(.Left))
                     style: fst
                 }, |move change: ui.FieldChange| -> UiMsg { UiMsg.RenameChange(move change) })
+                v.on_key(.Enter, ui.Mods {}, UiMsg.SaveRename)
                 v.row("rename-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, justify: .End }, |mut v| {
                     button(mut v, "rename-cancel", "Cancel", ButtonKind.Ghost, ButtonSize.Large, t, UiMsg.CancelRename)
                     button(mut v, "rename-save", "Save", ButtonKind.Contrast, ButtonSize.Large, t, UiMsg.SaveRename)
@@ -248,6 +249,7 @@ fn tablet_app_row(mut v: ui.View<UiMsg>, s: State, t: Theme, content_w: f32) {
             color: .Some(t.c.text_faint)
             font: t.ty.ui_medium.font(.Center)
             radius: m.radius
+            text_trim: ui.TextTrim.Cap
             pad: insets(m.px, 4.0, m.px, 4.0)
             opacity: 0.6
         })
@@ -293,6 +295,7 @@ fn login_row(mut v: ui.View<UiMsg>, s: State, t: Theme, content_w: f32) {
                     color: .Some(t.c.text_accent)
                     font: t.ty.small.font(.Left)
                     radius: 2.0
+                    text_trim: ui.TextTrim.Cap
                     pad: ui.Insets.zero()
                 })
                 v.button_box("login-item-approval-link", "Needs approval", .Hug, .Fixed { pt: 12.0 }, st, UiMsg.OpenLoginSettings)

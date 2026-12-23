@@ -1,0 +1,22 @@
+namespace panel
+
+test "popover text centers" {
+    assert check_popover_layout() == 0u64
+}
+
+test "home text centers" {
+    assert check_home_layout() == 0u64
+}
+
+test "settings text centers" {
+    assert check_settings_layout() == 0u64
+}
+
+test "onboarding text centers" {
+    assert check_onboarding_layout() == 0u64
+}
+
+test "buttons, segments and menu rows center their text inside their element boxes" {
+    let failures: u64 = text_center_failures()
+    assert failures == 0u64
+}

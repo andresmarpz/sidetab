@@ -69,6 +69,10 @@ if [ "$1" = "-s" ]; then
               if [ -f "$dir/refresh-$serial" ]; then cat "$dir/refresh-$serial"; else echo "null"; fi
               ;;
             put)
+              if [ -f "$dir/slow-put-$serial" ]; then
+                sleep 5
+                touch "$dir/slow-put-done-$serial"
+              fi
               printf '%s\n' "$5" > "$dir/refresh-$serial"
               ;;
             delete)
@@ -94,6 +98,15 @@ fn fake_set(f: Fake, name: str, contents: str) -> () needs { std.sys.Fs } fails 
 
 fn fake_touch(f: Fake, name: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
     let _ = std.sys.Fs.write(panel.join_host(f.dir, name), std.bytes.of_str(""))?
+}
+
+fn fake_touch_quiet(f: Fake, name: str) -> bool needs { std.sys.Fs } {
+    try {
+        fake_touch(f, name)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
 }
 
 fn fake_remove(f: Fake, name: str) needs { std.sys.Fs } {
@@ -640,6 +653,62 @@ test "quitting cancels a running install and restores refresh within the old lim
             assert !fake_has(fake, "installed-R58M12345")
             let restored: str = std.sys.Fs.read_text(panel.join_host(fake.dir, "refresh-R58M12345")) ?? ""
             assert restored.trim() == "60.0"
+        }
+        handle.close()
+        worker.release()
+        mailbox.close()
+    }
+}
+
+test "quitting cancels a disconnect restore and still restores the saved rate" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Env.Snapshot, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (td, fake) = make_fake("adb-quit-restore", TABLET)?
+        defer std.r#test.TempDir.close_quiet(move td)
+        fake_set(fake, "characteristics-R58M12345", "tablet")?
+        fake_touch(fake, "installed-R58M12345")?
+        fake_set(fake, "refresh-R58M12345", "60.0")?
+        let (mailbox, poster) = panel.Mailbox.open()
+        let epoch: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let connected: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(true)
+        let connected_flag: std.sync.Shared<std.sync.Atomic<bool>> = connected.share()
+        let (handle, worker) = panel.Adb.new(move poster, move epoch, move connected)
+        std.sync.Shared.with_mutex<panel.Watcher, ()>(worker.watcher, |mut w: panel.Watcher| -> () {
+            w.adb = std.Option.Some(fake.adb.clone())
+        })
+        scope {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { panel.Adb.run(worker) }
+            let deadline: u64 = std.sys.Clock.now() + 9_000_000_000u64
+            let held: bool = false
+            while !held && std.sys.Clock.now() < deadline {
+                let raw: str = std.sys.Fs.read_text(panel.join_host(fake.dir, "refresh-R58M12345")) ?? ""
+                if raw.trim() == "120.0" { held = true } else { std.sys.Clock.sleep(std.time.millis(20i64)) }
+            }
+            assert held
+            // Disconnect with a slow restore command in flight, then request quit.
+            assert fake_touch_quiet(fake, "slow-put-R58M12345")
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(connected_flag, |a: std.sync.Atomic<bool>| -> () {
+                std.sync.Atomic.store<bool>(a, false, std.sync.Ordering.Release)
+            })
+            std.sync.Shared.release_atomic<bool>(move connected_flag)
+            let restore_seen: bool = false
+            let wait_deadline: u64 = std.sys.Clock.now() + 6_000_000_000u64
+            while !restore_seen && std.sys.Clock.now() < wait_deadline {
+                if fake_count(fake, "60.0") > 0u64 { restore_seen = true } else { std.sys.Clock.sleep(std.time.millis(20i64)) }
+            }
+            assert restore_seen
+            let quit_at: u64 = std.sys.Clock.now()
+            fake_remove(fake, "slow-put-R58M12345")
+            handle.quit()
+            assert handle.wait_done(2_000_000_000u64)
+            std.tasks.Task.join_ok<()>(move task)
+            assert std.sys.Clock.now() - quit_at < 1_500_000_000u64
+            let restored: str = std.sys.Fs.read_text(panel.join_host(fake.dir, "refresh-R58M12345")) ?? ""
+            assert restored.trim() == "60.0"
+            let mut_messages: Vec<panel.Msg> = Vec.new<panel.Msg>()
+            for message in move mailbox.drain() {
+                mut_messages.push(move message)
+            }
+            assert messages_have_flight(mut_messages, "restored peak_refresh_rate -> 60.0")
         }
         handle.close()
         worker.release()

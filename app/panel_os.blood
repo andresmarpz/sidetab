@@ -26,6 +26,7 @@ pub const ICON_ATTENTION: u32 = 2u32
 pub const EVENT_NONE: u32 = 0u32
 pub const EVENT_CLICK: u32 = 1u32
 pub const EVENT_MENU: u32 = 2u32
+pub const EVENT_WAKE: u32 = 3u32
 
 pub const LOGIN_UNSUPPORTED: u32 = 0u32
 pub const LOGIN_DISABLED: u32 = 1u32
@@ -42,9 +43,11 @@ pub extern service Panel {
     fn next_event(mut out: Event) -> i32 = "sp_next_event";
     fn wake_fd() -> i32 = "sp_wake_fd";
     fn set_app_id() = "sp_set_app_id";
+    fn setup_app_menu() = "sp_setup_app_menu";
     fn focus_app() = "sp_focus_app";
     fn minimize_app() = "sp_minimize_app";
     fn set_max_size(width: f64, height: f64) -> i32 = "sp_set_max_size";
+    fn fix_popover() -> i32 = "sp_fix_popover";
     fn system_dark() -> i32 = "sp_system_dark";
     fn primary_height() -> f64 = "sp_primary_height";
     fn thread_cpu_ns() -> u64 = "sp_thread_cpu_ns";

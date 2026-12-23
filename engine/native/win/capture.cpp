@@ -1050,8 +1050,9 @@ struct Capture {
         }
 
         if (!has_desktop_frame || (!had_image && cursor_dirty.empty())) return 0;
-        raw_dirty.insert(raw_dirty.end(), cursor_dirty.begin(), cursor_dirty.end());
+        // Decided before the cursor rects join, or a failed read would look like a cursor-only change.
         bool unknown_dirty = first_frame || (had_image && raw_dirty.empty());
+        raw_dirty.insert(raw_dirty.end(), cursor_dirty.begin(), cursor_dirty.end());
         if (stop.load()) return -1;
 
         int slot_index = -1;

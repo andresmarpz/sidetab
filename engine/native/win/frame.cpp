@@ -140,7 +140,11 @@ bool read_gpu_region(const WinFrame *frame, uint32_t x, uint32_t y, uint32_t wid
     std::lock_guard<std::mutex> lock(g_reader_mutex);
     if (!ensure_reader(frame)) return false;
     ComPtr<ID3D11Texture2D> source;
-    if (!open_shared_texture(frame, source)) return false;
+    if (!open_shared_texture(frame, source)) {
+        // The display may have moved to another GPU, or the reader's device was lost: start over once.
+        g_reader = StillReader();
+        if (!ensure_reader(frame) || !open_shared_texture(frame, source)) return false;
+    }
     if (!ensure_staging(frame, width, height)) return false;
 
     D3D11_BOX box{};

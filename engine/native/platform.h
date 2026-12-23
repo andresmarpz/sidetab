@@ -51,6 +51,8 @@ void st_queue_post(StHandle queue, const StEvent *event);
 void st_queue_wake(StHandle queue);  // any number of wakes before a wait count as one
 // 1: got one, 0: timed out. timeout_us < 0 waits until woken or an event arrives.
 int32_t st_queue_wait(StHandle queue, StEvent *out, int64_t timeout_us);
+// When the event st_queue_wait last returned was posted. Read it on the waiting thread.
+uint64_t st_queue_posted_us(StHandle queue);
 
 // Runs the OS main loop on the main thread until st_main_quit.
 void st_main_run(void);
@@ -237,6 +239,8 @@ typedef struct StBlockCopy {
 StHandle st_regions_new(uint32_t width, uint32_t height);
 void st_regions_free(StHandle regions);
 int32_t st_regions_changed(StHandle regions, StHandle frame, uint32_t *bits, size_t words);
+// 64 px block mask words (ceil(blocksX*blocksY/32)) compared against the reference; read-only.
+int32_t st_regions_changed_blocks(StHandle regions, StHandle frame, uint32_t *bits, size_t words);
 int32_t st_regions_shift_mismatch(StHandle regions, StHandle frame, int32_t dx, int32_t dy, const StPixelRect *area,
                                   uint32_t *bits, size_t words);
 int32_t st_regions_probe_hashes(StHandle regions, StHandle frame, const StPoint *points, size_t count,

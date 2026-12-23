@@ -16,6 +16,7 @@ pub const SCENARIO_LONG_STILL: u32 = 9u32;
 pub const SCENARIO_MIX: u32 = 10u32;
 /// `fullvideo` that never stops, for device runs longer than the lab's scenes.
 pub const SCENARIO_ENDLESS_VIDEO: u32 = 11u32;
+pub const SCENARIO_VIDEO_PAUSE: u32 = 12u32;
 
 pub const BAR_H: i32 = 64i32;
 pub const BAR_CELL: i32 = 24i32;
@@ -36,6 +37,7 @@ pub fn scenario_id(name: str) -> u32 {
     else if name == "long_still" || name == "still" { SCENARIO_LONG_STILL }
     else if name == "mix" { SCENARIO_MIX }
     else if name == "endlessvideo" { SCENARIO_ENDLESS_VIDEO }
+    else if name == "video_pause" || name == "video-pause" { SCENARIO_VIDEO_PAUSE }
     else { SCENARIO_NONE }
 }
 
@@ -51,6 +53,7 @@ pub fn scenario_name(id: u32) -> str {
     else if id == SCENARIO_LONG_STILL { "long_still" }
     else if id == SCENARIO_MIX { "mix" }
     else if id == SCENARIO_ENDLESS_VIDEO { "endlessvideo" }
+    else if id == SCENARIO_VIDEO_PAUSE { "video_pause" }
     else { "none" }
 }
 
@@ -60,6 +63,11 @@ pub fn scenario_stop_tick(id: u32) -> u64 {
     else if id == SCENARIO_LONG_STILL { 0u64 }
     else if id == SCENARIO_ENDLESS_VIDEO { std.u64.MAX }
     else { 144u64 }
+}
+
+/// Scenes that emit an identical frame on ticks with no content change (quiet captures).
+pub fn scenario_quiet_frames(id: u32) -> bool {
+    id == SCENARIO_VIDEO_PAUSE
 }
 
 @derive(Copy, Eq)
@@ -746,6 +754,43 @@ priv fn init_mix(mut s: LabScene) {
     copy_rect(mut s.buf, s.width, s.height, 150i32, 980i32, s.win, s.win_w, s.win_h, 0i32, 0i32, 700i32, 450i32)
 }
 
+priv fn step_video_pause(mut s: LabScene, tick: u64, mut dirty: Vec<LabRect>) -> bool {
+    let body_y: i32 = 64i32;
+    let body_h: i32 = s.height.to_i32() - 64i32;
+    if tick == 0u64 {
+        s.tile_w = s.width + 256u32;
+        s.tile_h = body_h.to_u32() + 128u32;
+        s.tile = make_noise_tile(s.tile_w, s.tile_h, 8u32, s.seed)
+    }
+    if tick > 144u64 { return false }
+    let video: bool = tick <= 23u64 || (tick >= 60u64 && tick <= 83u64)
+        || (tick >= 120u64 && tick <= 143u64)
+    if video {
+        let sx: i32 = ((tick * 8u64) % 256u64).to_i32()
+        let sy: i32 = ((tick * 4u64) % 128u64).to_i32()
+        copy_rect(mut s.buf, s.width, s.height, 0i32, body_y, s.tile, s.tile_w, s.tile_h,
+            sx, sy, s.width.to_i32(), body_h)
+        push_rect(mut dirty, 0i32, body_y, s.width.to_i32(), body_h)
+        return true
+    }
+    if tick == 36u64 {
+        fill_rect(mut s.buf, s.width, s.height, 200i32, 300i32, 120i32, 80i32, 240u8, 240u8, 240u8)
+        push_rect(mut dirty, 200i32, 300i32, 120i32, 80i32)
+        return true
+    }
+    if tick == 96u64 {
+        fill_rect(mut s.buf, s.width, s.height, 420i32, 300i32, 120i32, 80i32, 200u8, 200u8, 200u8)
+        push_rect(mut dirty, 420i32, 300i32, 120i32, 80i32)
+        return true
+    }
+    if tick == 144u64 {
+        fill_rect(mut s.buf, s.width, s.height, 640i32, 300i32, 120i32, 80i32, 160u8, 160u8, 160u8)
+        push_rect(mut dirty, 640i32, 300i32, 120i32, 80i32)
+        return true
+    }
+    false
+}
+
 priv fn step_mix(mut s: LabScene, tick: u64, mut dirty: Vec<LabRect>) -> bool {
     if tick == 0u64 {
         init_mix(mut s)
@@ -819,6 +864,7 @@ pub fn LabScene.step(mut s: LabScene, tick: u64, mut dirty: Vec<LabRect>) -> boo
         SCENARIO_APP_SWITCH => step_app_switch(mut s, tick, mut dirty),
         SCENARIO_LONG_STILL => step_long_still(mut s, tick, mut dirty),
         SCENARIO_MIX => step_mix(mut s, tick, mut dirty),
+        SCENARIO_VIDEO_PAUSE => step_video_pause(mut s, tick, mut dirty),
         _ => false,
     }
 }
@@ -920,6 +966,27 @@ pub fn run_lab_capture(queue: u64, move source: FakeSource, stop: std.tasks.Canc
                         di += 1u64
                     }
                 }
+            }
+            if !changed && scenario_quiet_frames(source.scenario)
+                && processed >= 0i64
+                && processed.to_u64() <= scenario_stop_tick(source.scenario)
+                && frames.len() > 0u64 {
+                let capture_us: u64 = Os.now_us()
+                let latest: i64 = 0i64
+                let fi2: u64 = 1u64
+                while fi2 < frames.len() {
+                    if syncs[fi2] >= syncs[latest.to_u64()] { latest = fi2.to_i64() }
+                    fi2 += 1u64
+                }
+                let handle: u64 = frames[latest.to_u64()]
+                Os.frame_retain(handle)
+                source.publish(processed.to_u64())
+                source.publish_created(capture_us)
+                let arrival: u64 = Os.now_us()
+                Os.queue_post(queue, Event {
+                    kind: EVENT_FRAME, source: 0u32, handle: handle,
+                    a: 0u64, b: capture_us, c: arrival,
+                })
             }
             if changed {
                 let created_us: u64 = Os.now_us()

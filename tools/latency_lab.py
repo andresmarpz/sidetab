@@ -78,7 +78,7 @@ SCALED_FRAME = 0x8D
 REGION = 0x8E
 
 SCENARIOS = ["typing", "caret_spinner", "code_scroll", "page_scroll", "window_drag",
-             "video_window", "fullvideo", "app_switch", "long_still", "mix"]
+             "video_window", "fullvideo", "app_switch", "long_still", "mix", "video_pause"]
 FULL_W, FULL_H = 2400, 1600
 HYBRID_SCALED = [
     {"widthPx": 1632, "heightPx": 1088, "maxFps": 60},
@@ -879,6 +879,156 @@ class SimTablet:
 
 # ---- Offline decode, verification and scoring ---------------------------------------------
 
+class _BitReader:
+    def __init__(self, data):
+        self.data = data
+        self.pos = 0
+
+    def u(self, n):
+        v = 0
+        for _ in range(n):
+            if self.pos >> 3 >= len(self.data):
+                raise ValueError("short bitstream")
+            v = (v << 1) | ((self.data[self.pos >> 3] >> (7 - (self.pos & 7))) & 1)
+            self.pos += 1
+        return v
+
+    def ue(self):
+        zeros = 0
+        while self.u(1) == 0:
+            zeros += 1
+            if zeros > 31:
+                raise ValueError("bad exp-golomb")
+        return (1 << zeros) - 1 + (self.u(zeros) if zeros else 0)
+
+    def se(self):
+        v = self.ue()
+        return (v + 1) // 2 if (v & 1) else -(v // 2)
+
+
+def _rbsp(nal):
+    out = bytearray()
+    zeros = 0
+    for b in nal:
+        if zeros >= 2 and b == 3:
+            zeros = 0
+            continue
+        out.append(b)
+        if b == 0:
+            zeros += 1
+        else:
+            zeros = 0
+    return bytes(out)
+
+
+def _annex_b_nalus(data):
+    starts = []
+    i = 0
+    while i + 3 <= len(data):
+        if data[i] == 0 and data[i + 1] == 0 and data[i + 2] == 1:
+            starts.append((i, 3))
+            i += 3
+        elif i + 4 <= len(data) and data[i] == 0 and data[i + 1] == 0 and data[i + 2] == 0 and data[i + 3] == 1:
+            starts.append((i, 4))
+            i += 4
+        else:
+            i += 1
+    out = []
+    for idx, (pos, sc) in enumerate(starts):
+        end = starts[idx + 1][0] if idx + 1 < len(starts) else len(data)
+        nal = data[pos + sc:end]
+        if nal:
+            out.append(nal)
+    return out
+
+
+def _parse_sps(nal):
+    r = _BitReader(_rbsp(nal[1:]))
+    profile = r.u(8)
+    r.u(8)  # constraint flags
+    r.u(8)  # level
+    r.ue()  # sps id
+    chroma_format_idc = 1
+    separate_colour_plane = 0
+    if profile in (100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135):
+        chroma_format_idc = r.ue()
+        if chroma_format_idc == 3:
+            separate_colour_plane = r.u(1)
+        r.ue()  # bit_depth_luma_minus8
+        r.ue()  # bit_depth_chroma_minus8
+        r.u(1)  # qpprime_y_zero_transform_bypass_flag
+        if r.u(1):  # seq_scaling_matrix_present_flag
+            count = 8 if chroma_format_idc != 3 else 12
+            for i in range(count):
+                if r.u(1):
+                    last = 8
+                    nxt = 8
+                    for _ in range(63 if i < 6 else 15):
+                        if nxt != 0:
+                            nxt = (last + r.se() + 256) % 256
+                        last = last if nxt == 0 else nxt
+    log2_max_frame_num = r.ue() + 4
+    poc_type = r.ue()
+    if poc_type == 0:
+        r.ue()
+    elif poc_type == 1:
+        r.u(1)
+        r.se()
+        r.se()
+        for _ in range(r.ue()):
+            r.se()
+    r.ue()  # max_num_ref_frames
+    r.u(1)  # gaps_in_frame_num_value_allowed_flag
+    r.ue()  # pic_width_in_mbs_minus1
+    r.ue()  # pic_height_in_map_units_minus1
+    frame_mbs_only = r.u(1)
+    if not frame_mbs_only:
+        r.u(1)
+    r.u(1)  # direct_8x8_inference_flag
+    return {"log2_max_frame_num": log2_max_frame_num,
+            "frame_mbs_only": bool(frame_mbs_only),
+            "separate_colour_plane": bool(separate_colour_plane)}
+
+
+def _parse_slice_header(nal, sps):
+    r = _BitReader(_rbsp(nal[1:]))
+    r.ue()  # first_mb_in_slice
+    slice_type = r.ue() % 5
+    r.ue()  # pps id
+    if sps and sps.get("separate_colour_plane"):
+        r.u(2)
+    frame_num = 0
+    if sps:
+        frame_num = r.u(sps["log2_max_frame_num"])
+    nal_type = nal[0] & 0x1f
+    return {"nal_type": nal_type, "slice_type": slice_type,
+            "frame_num": frame_num, "idr": nal_type == 5}
+
+
+def h264_packet_info(data, ctx_store):
+    """Returns (slice_type, frame_num, idr, log2_max_frame_num) for one frame packet."""
+    nals = _annex_b_nalus(data)
+    if not nals:
+        return None
+    for nal in nals:
+        nt = nal[0] & 0x1f
+        if nt == 7:
+            try:
+                ctx_store["sps"] = _parse_sps(nal)
+            except Exception:
+                pass
+    sps = ctx_store.get("sps")
+    for nal in nals:
+        nt = nal[0] & 0x1f
+        if nt in (1, 5):
+            try:
+                info = _parse_slice_header(nal, sps)
+                return info, ctx_store.get("sps")
+            except Exception:
+                return None
+    return None
+
+
 def scene_change_ticks(scenario, seed, width=FULL_W, height=FULL_H):
     sc = lab_scene.Scene(width, height, lab_scene.SCENARIOS[scenario], seed)
     ticks = []
@@ -934,11 +1084,15 @@ def score_run(res):
     tick_created = {}
     tick_shown_event = {}
     errors = {"region_errors": 0, "still_errors": 0, "h264_errors": 0,
+              "h264_frame_gap": 0, "h264_pixel_error": 0,
               "stamp_mismatch": 0, "pixel_mismatch": 0, "dual_emit": 0}
     error_examples = []
     mae_sum = 0.0
     mae_count = 0
+    mae_max_pct = 0.0
     video_frames = 0
+    h264_prev = {}
+    h264_parse_state = {}
     lossless_messages = 0
     pending_dirty = None
     tick_ref_cache = {}
@@ -1133,6 +1287,27 @@ def score_run(res):
                 data = payload[9:]
             else:
                 data = payload[11:]
+            info = h264_packet_info(data, h264_parse_state.setdefault(ev_key, {}))
+            if info is not None:
+                sinfo, sps = info
+                prev = h264_prev.get(ev_key)
+                if not sinfo["idr"]:
+                    if prev is None or not sps:
+                        errors["h264_frame_gap"] += 1
+                        if len(error_examples) < 8:
+                            error_examples.append("H264 P without ref %s pts %s frame_num %d" % (ev_key, ev.get("pts"), sinfo["frame_num"]))
+                    else:
+                        max_num = 1 << sps["log2_max_frame_num"]
+                        expected = (prev["frame_num"] + 1) % max_num
+                        if sinfo["frame_num"] != expected:
+                            errors["h264_frame_gap"] += 1
+                            if len(error_examples) < 8:
+                                error_examples.append("H264 frame_num gap %s pts %s prev %d got %d (expected %d)" % (ev_key, ev.get("pts"), prev["frame_num"], sinfo["frame_num"], expected))
+                h264_prev[ev_key] = sinfo
+            else:
+                errors["h264_frame_gap"] += 1
+                if len(error_examples) < 8:
+                    error_examples.append("H264 slice not parsed %s pts %s" % (ev_key, ev.get("pts")))
             decode_failed = False
             if ctx is not None:
                 try:
@@ -1162,7 +1337,9 @@ def score_run(res):
             created = unwrap32(created32, ev.get("t_visible") or t_arr)
             # Engine PTS can be bumped after a settle uses wall time; the pixel stamp is the
             # content creation clock. Flag only gross disagreement (pool/decoder corruption).
-            if ev.get("pts") and abs(created - ev["pts"]) > 5000:
+            # A quiet capture repeats the last picture's stamp under a newer pts.
+            age = created - ev["pts"] if ev.get("pts") else 0
+            if age > 5000 or (age < -5000 and scenario != "video_pause"):
                 errors["stamp_mismatch"] += 1
                 if len(error_examples) < 5:
                     error_examples.append("stamp created %d != pts %d tick %d" % (created, ev["pts"], tick))
@@ -1190,8 +1367,16 @@ def score_run(res):
                     b = ref_small.crop(box)
                     diff = ImageChops.difference(a, b)
                     stat = ImageStat.Stat(diff)
-                    mae_sum += sum(stat.mean) / 3.0
+                    mae = sum(stat.mean) / 3.0
+                    mae_sum += mae
                     mae_count += 1
+                    pct = mae / 255.0 * 100.0
+                    if pct > mae_max_pct:
+                        mae_max_pct = pct
+                    if pct > 20.0:
+                        errors["h264_pixel_error"] += 1
+                        if len(error_examples) < 8:
+                            error_examples.append("H264 pixel error pts %s tick %s MAE %.1f%%" % (ev.get("pts"), tick, pct))
             decoded_events.append({"ev": ev, "tick": tick, "created": created,
                                    "img": frame_img})
             continue
@@ -1351,6 +1536,7 @@ def score_run(res):
         "refresh_slots": refresh_slots,
         "exact_after_motion_ms": None if exact_ms is None else round(exact_ms, 2),
         "picture_error_pct": round(mae_sum / mae_count / 255.0 * 100.0, 3) if mae_count else None,
+        "picture_error_max_pct": round(mae_max_pct, 3) if mae_count else None,
         "mae_samples": mae_count,
         "bytes": total_wire,
         "mbps": round(mbps, 2),

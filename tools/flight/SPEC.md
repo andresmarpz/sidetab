@@ -64,7 +64,7 @@ Per-frame stages (ms, null when an input is missing):
 - `glass` = map(pres.tabPresentUs) − cap.dispUs (if no cap line, null). For a front frame (`flags` bit 7)
   `tabPresentUs` is the GPU-fence completion, so `glass` is `glass*`: the same formula plus half a refresh
   period (the average wait to the middle of the panel).
-- `rep` = sent.rep or "n" when missing; `bytes`, `key`, `blBytes` from sent. For `rep:"r"`, `encode` is `packUs + compUs` (taken from the `region` line) and `decode` is the ACK's `decodeUs`.
+- `rep` = sent.rep or "n" when missing; `bytes`, `key`, `blBytes` from sent. For `rep:"r"`, `encode` is `encDoneUs - cutDoneUs` like every other rep; since 2026-12-23 that covers diff, pack, compress and message build, and older recordings still parse (their `encode` only covered pack and compress). `decode` is the ACK's `decodeUs`.
 Discard stage values that are negative by more than 2 ms or > 5000 ms (clock glitch) by setting them null.
 
 ## CLI

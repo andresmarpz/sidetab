@@ -1237,7 +1237,7 @@ test "presented ack carries stats and generic messages reach the engine" {
                 .None => { tv_check(false); SessionMail.Telemetry { active: false } },
             }
             match move ack_item {
-                .Ack { pts_us, stats } => {
+                .Ack { pts_us, stats, received_us: _ } => {
                     tv_check(pts_us == 123456789u64)
                     match stats {
                         .Some(value) => {

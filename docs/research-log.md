@@ -925,6 +925,152 @@ portrait). Mac: MacBook Pro M5.
   - Control (gate 0 = R2 code alone, at 120 Hz): drag 36.3/52.4 vs 37.6/49.7 at 60 Hz, video 59.6 uFPS, so 120 Hz is closer to breaking even than round 2 suggested.
   - `high_refresh` stays default off. Log: 283dff9 on the branch.
 
+## 2026-12-23: macOS region capture to socket
+
+### 2026-12-23: region encode stage accounting
+- Hypothesis: the `encode` stage misses diff, pack and message build, so region latency is misattributed.
+- Method: set `RegionInfo.encDoneUs` after the message is built (diff, pack, compression and message build included) and take `encStartUs` before packing; flight `encode = encDoneUs - cutDoneUs`. Updates `engine/session_regions.blood`, `engine/session.blood`, flight SPEC.
+- Numbers: before, region `encode` equalled only the `packUs + compUs` slice and `enc -> write` absorbed the rest (typing example: encode 0.38 ms vs diff 0.65 ms + pack 0.27 ms + comp 0.08 ms); after, stages sum to `encode` and `enc -> write` is socket write only (~0.07 ms p50 typing, 0.14 ms drag).
+- Verdict: **KEPT.**
+- Commit/branch: `1d3f167`, `port/mac-capture`.
+- Why: the true end of encoding is needed to compare stage gains.
+
+### 2026-12-23: where the lossless diff wait goes
+- Hypothesis: the ~3 ms lossless diff wait is a hidden pre-kernel fence or CPU handoff.
+- Method: real and instrumented runs, split around Metal command commits and kernel timestamps; also logged ScreenCaptureKit dirty claims for ten frames per workload.
+- Numbers: CPU precommit ~55 us; kernel timestamps ~45 us; GPUStart -> GPUEnd p50 0.7-1.3 ms typing, 2.7-2.8 ms drag, 0.6-1.3 ms fullvideo/scroll; p95 4.8-7.4 ms; GPUEnd -> handler ~55 us; handler -> wait return ~10 us; CPU wake ~65 us; no pre-kernel WindowServer fence. Idle ramp only appeared with 300 ms gaps.
+- Verdict: **DEAD END** for CPU-side wait hiding.
+- Commit/branch: none (`port/mac-capture`).
+- Why: the wait is GPU execution plus contention in the command buffer, not a fence that can be removed. Do not spend time on spin waits.
+
+### 2026-12-23: gate diff on ScreenCaptureKit dirty claims
+- Hypothesis: SCK dirty rects can bound the diff area.
+- Method: compared SCK claims with the Metal diff mask on real frames of all six workloads.
+- Numbers: SCK claimed the full display on every captured frame of typing, drag, video and fullvideo; one youtube frame had 6 changed blocks outside the claimed area.
+- Verdict: **REJECTED.**
+- Commit/branch: none (`port/mac-capture`).
+- Why: claims are not trustworthy enough for pixel identity; narrowing the diff would lose updates.
+
+### 2026-12-23: block diff that also commits the reference
+- Hypothesis: one command buffer can diff and copy changed pixels into the reference, avoiding a later reference copy.
+- Method: `regionBlockDiffCommit` compute shader writes changed pixels into a `ShaderWrite` reference and returns the block mask; session uses it instead of segment diff plus pack commit.
+- Numbers: test masks matched pure diff over 1500 random frames; single real run drag engine CPU 3.98 s vs 3.82 s for the old engine (and 3.19 s after making the reference read-only, below); glass drag p50 27.5 vs 30.2 ms.
+- Verdict: **REVERTED** (superseded by the read-only diff below).
+- Commit/branch: `116318d` then `b9ea6b2`, `port/mac-capture`.
+- Why: `MTLTextureUsageShaderWrite` on the reference made every reference read slower on drag; a read-only reference plus existing blit commit costs less CPU.
+
+### 2026-12-23: skip pack and compression for video-owned blocks
+- Hypothesis: when exclusive video owns every changed block, packing and compressing lossless bytes is wasted work.
+- Method: non-copy path skips pack, compression and REGION build when sticky blocks are non-empty (`skip_pack`), submits video with the changed mask, and commits those blocks to the reference with one `commit`; failure invalidates and forces dirty. Tests cover fallback and settle edit.
+- Numbers: single real round vs `new`: video `cap -> encodeStart` p50 3-4 ms -> 0.03 ms; drag E2E 24.2/36.6 -> 22.1/31.6 ms, glass 30.2/30.5 -> 27.5/27.8 ms; fullvideo E2E 29.4/32.9 -> 26.0/29.2 ms; scroll E2E 32.4/34.8 -> 29.5/32.9 ms; typing flat. All 3601 real frames had zero mask mismatches before the early-submit change.
+- Verdict: **KEPT.**
+- Commit/branch: `e34a94c`, `port/mac-capture`.
+- Why: removes lossless work from frames that only need video, with no extra drops.
+
+### 2026-12-23: early video submit when sticky blocks remain
+- Hypothesis: submitting the scaled frame before diff hides the diff wait on the video-owned path.
+- Method: if the previous capture ended video-owned and sticky blocks still exist, save scaled encoder state and submit video before diff with an empty dirty mask; discard and restore if sticky is empty, otherwise attach `decision.video` as its dirty mask. Tests cover keep, discard and video-to-lossless settle.
+- Numbers: single round with early submit kept fullvideo E2E 26.0/29.2 ms; `cap -> encStart` p95 fullvideo still 12.8 ms (tail from the first changed frame), p50 0.04 ms. Detailed A/B in the final entry below.
+- Verdict: **KEPT.**
+- Commit/branch: `0fb6404`, `port/mac-capture`.
+- Why: removes diff from the critical path when video owns the frame; restores state cleanly when lossless takes over.
+
+### 2026-12-23: warp-voted segment and block diff kernels
+- Hypothesis: one atomic per changed pixel serializes dense changes; one atomic per changed warp is faster.
+- Method: `regionSegmentDiff` first tried one threadgroup per 64 px block with threadgroup barriers; replaced by one thread per pixel, `simd_any` vote, lane 0 writes one bit. `regionBlockDiff` uses the same vote for block bits. Third-party frame check compares both masks over random frames.
+- Numbers: Metal microbench 2400x1600 sparse diff (old per-pixel atomic -> warp vote): p50 889 -> 538 us, p95 1814 -> 751 us; dense p50 ~444 -> 450 us; random mask equality test 1500 frames passes; targeted region tests 13/13.
+- Verdict: **KEPT** (barrier version **REVERTED**).
+- Commit/branch: `f8cf552` (barrier version) then `b9ea6b2`, `port/mac-capture`.
+- Why: fewer atomics without threadgroup barriers.
+
+### 2026-12-23: session-wide LZ4 for lossless regions
+- Hypothesis: faster compression lowers drag engine CPU.
+- Method: force LZ4 for regions with the normal USB budget (262144) and with a 1 MiB budget to stop drag frames overflowing into video.
+- Numbers: normal budget: drag frames 262-309 KB, 66.5% of drag captures became video (crispness fail). 1 MiB budget: wire p50/p95 8.36/18.56 ms, E2E 25.7/37.2 ms, glass 30.4/47.2 ms, engine CPU 2.48 s vs 3.98 s.
+- Verdict: **REVERTED.**
+- Commit/branch: none (`port/mac-capture`).
+- Why: CPU drops, but 1 MiB LZ4 frames make wire and latency worse; normal budget loses lossless drag.
+
+### 2026-12-23: drag CPU profile and zstd chunk size
+- Hypothesis: Blood zstd is slower per byte than the old Swift libzstd; a 128 KiB host chunk hits its hlog16 fast path and helps.
+- Method: sampled drag profile; tried `HOST_CHUNK_RAW = 131072` with the grid block diff (`mc-z128`).
+- Numbers: profile: compression ~86% of engine CPU (session thread + 3 workers); Blood zstd ~1.4-2x CPU per byte vs old Swift libzstd. 128 KiB chunk, real drag 8 s: engine CPU 3.95 s (no gain), E2E 20.1/29.2 ms, glass 24.6/33.0 ms, encode p50/p95 5.12/8.59 ms.
+- Verdict: **REVERTED.**
+- Commit/branch: none (`port/mac-capture`).
+- Why: no CPU gain; keeps the protocol's 262144 host chunk constant.
+
+### 2026-12-23: read-only reference and blit commits
+- Hypothesis: the `ShaderWrite` reference usage is the drag regression; keeping the reference read-only and using blit commits restores drag CPU.
+- Method: diff kernels only compare; reference descriptor uses `ShaderRead`; session updates the reference through `pack_and_commit`, or one `commit` for video-owned skipped-pack blocks. Real-frame verification with temporary `diffcheck` telemetry compared segment and block masks on every frame.
+- Numbers: real verification: 3709 frames, 1,631,191 changed blocks, 0 mismatches. Single run drag: CPU 3.98 -> 3.19 s; E2E 22.1/31.6 -> 20.6/27.3 ms. Final interleaved A/B below.
+- Verdict: **KEPT.**
+- Commit/branch: `b9ea6b2`, `port/mac-capture`.
+- Why: lower drag CPU and no lossless regressions.
+
+### 2026-12-23: final A/B (partial: tablet locked during rounds 2-4)
+- Hypothesis: the read-only diff, warp-vote kernels, skip-pack and early video submit improve the real app path against the accounting-fixed base (`1d3f167`).
+- Method: 4 planned interleaved rounds of `mc-base` (`1d3f167`) and `mc-final` (`b9ea6b2`) through `app.sh`, all six workloads, 8 s each, with a watcher recording `bench -w <workload>` windows for flight `sendDoneUs - capUs`. Vars: `mc-base` and `mc-final` signed into the fixed app path by the shared harness.
+- Numbers (valid runs only: 1 base round `ab1base`; 2 final rounds `ab1final`, `ab2final`; `cap->sent`, glass, E2E in ms p50/p95/p99; CPU in s; RSS in MB):
+  - typing: base skips 0, cap->sent 1.8/3.3/16.6, glass 15.3/23.6/23.7, e2e 7.3/9.8/14.9, 8.4 fps, 0.46 s, 110 MB; final skips 0,0, cap->sent 2.3/5.8/7.5, glass 14.5/22.9/27.1, e2e 7.8/12.9/15.8, 8.4 fps, 0.44 s, 116 MB.
+  - drag: base skips 0, cap->sent 3.9/7.5/13.3, glass 31.0/31.2/47.6, e2e 20.1/36.7/42.8, 59.8 fps, 3.37 s, 110 MB; final skips 0,0, cap->sent 3.8/8.2/12.8, glass 26.2/34.6/38.8, e2e 19.4/26.5/29.1, 58.7 fps, 3.15 s, 118 MB.
+  - scroll: base skips 2 (tabletBehind=2), cap->sent 9.1/12.5/15.6, glass 38.8/39.0/47.0, e2e 32.3/35.4/40.6, 59.6 fps, 1.61 s, 113 MB; final skips 0,0, cap->sent 7.1/10.3/12.7, glass 38.0/42.3/46.2, e2e 28.5/35.1/39.4, 59.2 fps, 1.25 s, 118 MB.
+  - video: base skips 2, cap->sent 7.9/11.7/22.1, glass 34.0/42.2/50.3, e2e 27.2/42.9/45.6, 59.6 fps, 1.49 s, 117 MB; final skips 2,0, cap->sent 7.0/9.6/18.1, glass 33.0/37.4/41.5, e2e 24.2/32.1/35.0, 59.1 fps, 1.29 s, 118 MB.
+  - fullvideo: base skips 1, cap->sent 8.9/14.8/18.1, glass 33.1/41.4/49.6, e2e 24.4/30.4/32.8, 60.0 fps, 1.71 s, 116 MB; final skips 1,1, cap->sent 7.2/15.1/17.4, glass 32.3/40.8/40.9, e2e 21.1/29.2/32.4, 59.1 fps, 1.27 s, 119 MB.
+  - youtube: base skips 1, cap->sent 9.6/14.3/19.4, glass 32.4/40.5/40.5, e2e 26.4/36.1/36.9, 59.9 fps, 1.99 s, 119 MB; final skips 1,2, cap->sent 7.2/12.4/18.6, glass 35.6/35.8/44.2, e2e 25.6/31.5/32.5, 58.5 fps, 1.65 s, 120 MB.
+- Invalid runs: `ab2base`, `ab3base`, `ab3final`, `ab4final`, `ab4base` printed `NOT STREAMING` (tablet behind its pattern lock, `deviceLocked=1`); no bench data, not counted. The A/B wrapper continued because its echo check had a wrong log path. Stop real-capture runs while the tablet is locked.
+- Verdict: **OPEN** for full 4-round claim; directionally **KEPT** for code.
+- Commit/branch: `b9ea6b2`, `port/mac-capture`.
+- Why: valid rounds show lower drag CPU and latency, scroll p50 down and no scroll skips, fewer fullvideo/youtube skips except one youtube skip; 1 base + 2 final rounds is not the required 4 per variant. Rerun only after the tablet is unlocked.
+
+### 2026-12-23: merge and post-merge verification
+- Method: merged `blood-port` (`75f967d`) into `port/mac-capture` (`d658a59`), resolved no conflicts; the video-owned region test now creates a real scaled queue and rung encoder through `create_scaled_path` (`d582284`), since lazy scaled encoders reject a placeholder 0 handle.
+- Numbers:
+  - `blood check` on macOS and `BLOOD_TARGET=x86_64-pc-windows-msvc`: both ok.
+  - `blood test --release`: 496 executed, 496 passed.
+  - `tools/stage_compare/run.py --gate --verify` after merge: 53 pass, 2 inconclusive (`region_diff_1200`, `copy_detect_probe_1200`), 0 fail, every digest ok, PNG pixel verify identical for all stills and cursor stages.
+  - Stream checks from `.github/workflows/blood-macos.yml`: 22/22 pass, including regions, regions-copy, all resize/size-change and idle wake checks.
+  - Real-frame pixel mask check (pre-merge engine, unchanged region code after merge): 3709 frames, 1,631,191 blocks, 0 mismatches.
+- Tablet lock: `tablet.lock` released; no real-capture runs while `deviceLocked=1`. Invalid A/B runs `ab2base`, `ab3base`, `ab3final`, `ab4final`, `ab4base` excluded; valid rounds remain 1 base + 2 final.
+- Verdict: **READY** except the 4-round A/B claim (requires 2 more valid final and 3 more valid base rounds once the tablet is unlocked).
+- Commit/branch: `d658a59`, `d582284`, `port/mac-capture`.
+
+### 2026-12-23: early video frame must stay in the H.264 reference chain
+- Hypothesis: dropping an already encoded early frame (diff found nothing for video) breaks the tablet's reference chain.
+- Method: new lab scene `video_pause` and `tools/lab_chain_test.py` check `frame_num` order, decode and picture error; unit test for a quiet capture. Both failed first (2 `h264_frame_gap` in every `video_pause` run). Fix: the frame is still sent, flagged PRIME (decoded, not shown, no ack), queued after the lossless set. Alternative measured: force a key frame after each discard.
+- Numbers: chain test 24/24 with no errors (`video_pause`, `mix`, `video_window`, `fullvideo` x USB, Wi-Fi x 3 seeds). Forced key frame vs PRIME, 3 seeds: p50 +2.1 to +3.4 ms USB, +41 to +42 ms Wi-Fi, p95 +4 to +20 ms, fps median -4.6.
+- Verdict: PRIME **KEPT**; forced key frame **REJECTED**.
+- Commit/branch: `eb8c27c`, `6d40a6f`, `port/mac-capture`.
+- Why: the encoder already uses the frame as a reference.
+- Note: a later run of the same test gave one `stamp_mismatch` on `mix` USB seed 3. 20 reruns per build: base 4 runs, branch 3. In those runs a settle refresh took a wall-clock pts, so the next video pts was more than 5 ms past its pixel stamp.
+
+### 2026-12-23: diff kernels for any SIMD layout
+- Hypothesis: the warp vote (lane 0 writes one bit) loses changes when a SIMD group spans two segments or blocks.
+- Method: edge tests over threadgroups 32x8, 16x8, 20x8 and 48x4. The old kernel fails them, also on the shipped 32x8 at the right edge (widths not multiple of 32). New kernel: one atomic per SIMD group only when all lanes share the index, else one per changed lane. Metal microbench 2400x1600, GPU time.
+- Numbers (p50, 16 ms between dispatches): sparse 396 vs 397 us, dense 429 vs 398 us (+31 us loss; a repeat gave 428 vs 398). Back to back: 238-239 us for all variants. A `simd_min`/`simd_max` variant was +30 us sparse, +44 us dense.
+- Verdict: **KEPT.** The 889 -> 538 us gain in the warp-vote entry above does **not reproduce**.
+- Commit/branch: `d1d91e5`, `port/mac-capture`.
+- Why: correct on every layout.
+
+### 2026-12-23: a failed video submit must still be settled
+- Method: test with a failed submit on a mixed frame; it failed first. The planner now records the video blocks also when the submit fails, so settle sends them without a new capture. A successful mixed frame already became exact before.
+- Verdict: **KEPT.**
+- Commit/branch: `5390b59`, `port/mac-capture`.
+
+### 2026-12-23: typing p95 loss in the partial A/B
+- Hypothesis: the branch adds typing latency (partial A/B: capture->sent p95 3.3 -> 5.8 ms, 1 base round vs 2 final).
+- Method: lab `typing` USB, 48 interleaved runs per build, 864 frames each, bootstrap over runs. Measured while another benchmark could overlap (two lock files); both builds saw the same load.
+- Numbers: capture->sent p50 1.282 vs 1.277 ms, p95 4.313 vs 4.330 ms (difference 95% CI -0.81 to +0.88).
+- Verdict: **does not reproduce.**
+
+### 2026-12-23: how long encoder output and acks wait for the session loop
+- Hypothesis: diff, GPU waits and compression run in `session_loop`, so a finished video frame waits for them; a region worker would help.
+- Method: `loopWait` telemetry (post time in the native queue, or in the client reader for acks; take time in the loop). Step timing lines only in a lab build. Lab `video_window` and `mix`, USB and Wi-Fi, 8 seeds, base and branch interleaved.
+- Numbers (branch / base, quiet Mac): encoder output p95 0.014-0.015 / 0.014 ms, p99 at most 0.042 ms, over 1 ms 0.0-0.2% / 0.0%. Ack p95 0.047-0.076 / 0.028-0.030 ms, p99 about 1.27 / 1.08-1.27 ms. Waits over 1 ms were mostly behind the diff.
+- Loaded Mac (load average about 9): p99 4-6 ms and 2-3% over 1 ms. Do not use those numbers.
+- Real tablet, 3 interleaved rounds (scroll, video, fullvideo): encoder output p95 0.022-0.024 ms on both builds, over 1 ms 0.0-0.4%. Ack p95 1.7-4.7 ms, base and branch alike (base 1.8-4.7, branch 1.7-3.5). These builds have no step lines, so the step that holds an ack is not known.
+- Verdict: **idea dead for encoder output** (p95 far below 1 ms). No region worker. **OPEN** for acks on the real tablet.
+- Commit/branch: `f91e735`, `port/mac-capture`.
+
 ### 2026-12-23: control path: reader-thread input, adaptive cursor, SurfaceControl pointer
 - Hypothesis: Handling tablet input on the connection reader thread, sending urgent writer
   messages ahead of video, polling the cursor faster after movement, and moving the cursor on a
@@ -1088,3 +1234,8 @@ portrait). Mac: MacBook Pro M5.
   gave 1 false difference in 32 rows. Five runs at once gave 6. The Wi-Fi tail limit was raised after that.
 - The "slower start" of the Windows engine was the probe: a refused connect takes about 11 ms on Windows.
   With a new connect every 1 ms the new engine answers in 31.1 ms and the old one in 37.2.
+### 2026-12-23: real tablet A/B, region path fixes (3 rounds)
+- Method: base (`1d3f167` + `75f967d` + loop-wait timer) and branch (`49f2c6f`), interleaved through `app.sh`, 6 workloads, 8 s each. Medians of rounds.
+- Numbers (glass p50/p95 ms, engine CPU s, base -> branch): typing 13.9/19.9 -> 16.2/22.6, 0.45 -> 0.46; drag 29.7/32.5 -> 30.1/32.1, 3.54 -> 3.48; scroll 37.3/40.1 -> 39.5/39.7, 1.60 -> 1.39; video 34.1/36.7 -> 31.2/38.9, 1.52 -> 1.43; fullvideo 33.4/38.4 -> 30.6/38.2, 1.66 -> 1.44; youtube 35.0/37.8 -> 37.3/38.2, 2.03 -> 1.75. RSS +1 to +7 MB. Typing capture->sent p95 6.1 -> 5.8 ms. Unseen early frames: 28 in 3 branch rounds.
+- Verdict: **KEPT.** Glass p50 and p95 per round overlap between builds; CPU is lower on scroll, video, fullvideo and youtube.
+- Commit/branch: `49f2c6f`, `port/mac-capture`.

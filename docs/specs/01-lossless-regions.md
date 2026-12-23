@@ -264,13 +264,17 @@ final class RegionGPU {
 - The SCK surface is wrapped as `MTLTexture(.r32Uint, shaderRead)`, made with
   `makeTexture(descriptor:iosurface:plane:0)`. Cache them by `IOSurfaceGetID` in a dictionary
   of at most 16 entries, evicting the oldest; SCK reuses a small pool.
-- The reference is a private `.r32Uint` texture of the canvas size.
+- The reference is a private `.r32Uint` texture of the canvas size, created with
+  `MTLTextureUsageShaderRead` only. A `ShaderWrite` reference made every read slower; the
+  reference is updated by blits in `packAndCommit` or `commit`, never by the diff kernel.
 - The staging buffer is `MTLBuffer(length: w*h*3, .storageModeShared)`.
 
 **Diff kernel:**
 
-- One thread per pixel, threadgroup 32×8. If the pixel differs from the reference, it does an
-  atomic store of 1 into `flags[(y/64)*blocksX + x/64]`.
+- One thread per pixel, threadgroup 32×8. Both textures are read-only. A warp vote
+  (`simd_any`) lets one thread per changed warp (lane 0) set its bit, instead of one atomic
+  per changed pixel. The segment diff sets one bit per (pixel row, 64 px block column); the
+  block diff sets one bit per 64 px block.
 - `blocksX = ceil(w/64)`, `blocksY = ceil(h/64)`. The flags buffer is shared and zeroed with a
   blit fill in the same command buffer.
 - The result converts to `BlockMask` (`core/block_mask.blood`, the same 64 px grid
@@ -442,8 +446,25 @@ policy path is unused.
      undo the reference for V with `regionGPU.invalidate(blocks: V)`. That needs a small
      addition: a per-block "force dirty" bitmask OR-ed into the next `changedBlocks` result.
      Then V's change is re-sent next frame.
-10. `regionPlanner.commit(lossless: L, video: submittedVideo ? V : ∅)`.
+10. `regionPlanner.commit(lossless: L, video: V)`, also when the submit failed.
 11. Call `flushReadySets()`.
+
+**Current host path (Blood, 2026-12-23):**
+
+- Diff only compares. The reference is updated by `packAndCommit` for lossless rects, or by
+  one `commit` for the video-owned blocks when lossless packing is skipped.
+- When the previous capture left sticky blocks, the scaled frame for the next changed frame
+  is submitted before diff, flagged PRIME and with no DIRTY. If the diff gives video any block,
+  the pending set loses the flag and takes `V` as its dirty mask. If not, it goes out as PRIME:
+  the tablet decodes it and shows nothing. It must go out, because the encoder already uses it
+  as a reference. Its REGION, if any, has the pts before it and is queued ahead of it.
+- A capture whose video submit fails is still committed as video-owned, so settle sends its
+  blocks even when no other capture follows.
+- When `exclusive` gives every changed block to video (`V` non-empty, `L` empty), the capture
+  skips pack, compression and message build for `V`, submits video, then commits `V` to the
+  reference. This is the video-owned fast path; copy-active captures still pack.
+- Telemetry `encDoneUs` is recorded after the message is built (diff, pack, compression and
+  message build included); `encode = encDoneUs - cutDoneUs`.
 
 **`regionSettleTick()`:**
 

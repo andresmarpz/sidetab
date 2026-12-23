@@ -1,0 +1,107 @@
+/// Control protocol I/O: stdin commands into a Sender, events out to stdout or the log.
+namespace engine;
+
+/// What the stdin reader hands to the engine loop.
+pub enum ControlInput {
+    Command { command: sidetab.control.Command },
+    Eof,
+}
+
+/// Reads control command lines from stdin, sending each parsed command and a final Eof mark.
+/// Runs in a fork: `let task = fork { stdin_reader(sender) }`.
+pub fn stdin_reader(move out: Sender<ControlInput>) needs { std.sys.Stdio, Os } {
+    let pending: str = ""
+    let buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        buffer.clear()
+        let got: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Stdio.read_in(mut buffer)?)
+        } catch {
+            e => .Err(e)
+        }
+        match got {
+            .Err(_) => break,
+            .Ok(0) => break,
+            .Ok(read) => {
+                pending.push(std.text.from_utf8_lossy(buffer.view_of()[0..read]))
+                pending = dispatch_lines(pending, out)
+            }
+        }
+    }
+    let tail: str = pending.trim()
+    if tail.len > 0 {
+        dispatch_one(tail, out)
+    }
+    let _ = out.send(ControlInput.Eof)
+    out.close()
+}
+
+priv fn dispatch_lines(text: str, out: Sender<ControlInput>) -> str needs { Os } {
+    let rest: str = text.clone()
+    loop {
+        let found: Result<u64, std.NotFound> = try {
+            .Ok(rest.find("\n")?)
+        } catch {
+            std.NotFound {} => .Err(std.NotFound {})
+        }
+        match found {
+            .Err(_) => break rest,
+            .Ok(index) => {
+                let line: str = rest[0..index].trim()
+                let next: str = rest[(index + 1u64)..rest.len].clone()
+                if line.len > 0 {
+                    dispatch_one(line, out)
+                }
+                rest = move next
+            }
+        }
+    }
+}
+
+priv fn dispatch_one(line: str, out: Sender<ControlInput>) needs { Os } {
+    match sidetab.control.Command.parse(line) {
+        .Some(command) => {
+            let _ = out.send(.Command { command })
+        }
+        .None => log("control: ignoring unreadable line: $line"),
+    }
+}
+
+/// The engine's event output: JSONL on stdout when the control protocol is active, else log lines.
+/// Share with `share()` and release the last handle with `release()`.
+pub struct EventOut {
+    lock: std.sync.Shared<std.sync.Mutex<()>>,
+    stdio: bool,
+}
+
+pub fn EventOut.new(stdio: bool) -> EventOut {
+    EventOut { lock: std.sync.Shared.new_mutex(()), stdio }
+}
+
+pub fn EventOut.share(o: EventOut) -> EventOut {
+    EventOut { lock: std.sync.Shared.share(o.lock), stdio: o.stdio }
+}
+
+pub fn EventOut.release(move o: EventOut) {
+    std.sync.Shared.release_mutex(move o.lock)
+}
+
+/// Writes one event as a whole JSON line and flushes it, or logs it when control stdio is off.
+pub fn EventOut.emit(o: EventOut, event: sidetab.control.Event) needs { std.sys.Stdio, Os } {
+    let line: str = sidetab.control.Event.to_json(event)
+    if !o.stdio {
+        log("event $line")
+        return
+    }
+    let payload: str = line.clone()
+    payload.push("\n")
+    let bytes: Vec<u8> = std.bytes.of_str(payload)
+    let _: bool = std.sync.Shared.with_mutex(o.lock, |mut _guard: ()| -> bool {
+        try {
+            std.sys.Stdio.write_out(bytes.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    })
+}

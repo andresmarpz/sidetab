@@ -1,0 +1,78 @@
+namespace engine;
+
+test "event output writes one whole JSON line to stdout" {
+    provide { std.sys.Stdio.Capture, Os } {
+        let out = EventOut.new(true)
+        out.emit(sidetab.control.Event.identity("ab12", "Studio"))
+        let first_bytes = std.sys.Stdio.Capture.stdout_bytes()
+        let first_want = std.bytes.of_str("{\"event\":\"identity\",\"id\":\"ab12\",\"name\":\"Studio\"}\n")
+        assert std.bytes.eq(first_bytes.view_of(), first_want.view_of())
+        let second = out.share()
+        second.emit(sidetab.control.Event.scale(1.5))
+        let both_bytes = std.sys.Stdio.Capture.stdout_bytes()
+        let both_want = std.bytes.of_str("{\"event\":\"identity\",\"id\":\"ab12\",\"name\":\"Studio\"}\n{\"event\":\"scale\",\"scale\":1.5}\n")
+        assert std.bytes.eq(both_bytes.view_of(), both_want.view_of())
+        second.release()
+        out.release()
+    }
+}
+
+priv fn read_sender_from_handoff(handoff: std.sync.Channel<Sender<ControlInput>>) -> Sender<ControlInput>
+    needs { std.sys.Clock } {
+    loop {
+        match std.sync.Channel.try_recv(handoff) {
+            .Ok(value) => break value,
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(1i64)),
+        }
+    }
+}
+
+priv fn run_stdin_from_handoff(handoff: std.sync.Channel<Sender<ControlInput>>)
+    needs { std.sys.Clock, std.sys.Stdio, Os } {
+    let sender = read_sender_from_handoff(handoff)
+    stdin_reader(move sender)
+}
+
+test "stdin reader parses commands, skips blank and unreadable lines, and sends Eof" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Fixed, Os, std.tasks.PoolTasks } {
+        std.sys.Stdio.Capture.feed_text("{\"cmd\":\"quit\"}\n\nnot json\n{\"cmd\":\"pair\",\"id\":\"abc\",\"accept\":true}\n{\"cmd\":\"rename\",\"name\":\"  Work  \"}\n  {\"cmd\":\"disconnect\"}")
+        let mail: Mailbox<ControlInput> = Mailbox.new()
+        let sender = mail.sender()
+        let handoff: std.sync.Channel<Sender<ControlInput>> = std.sync.Channel.new<Sender<ControlInput>>(1u64)
+        match handoff.try_send(move sender) {
+            .Ok(_) => {},
+            .Err(error) => {
+                match error {
+                    .Closed { item } => Sender.close(move item),
+                    .Full { item } => Sender.close(move item),
+                }
+            }
+        }
+        scope {
+            let task = fork { run_stdin_from_handoff(handoff) }
+            let _ = std.tasks.Task.join_ok(move task)
+        }
+        let got_quit: bool = false
+        let got_pair: bool = false
+        let got_rename: bool = false
+        let got_disconnect: bool = false
+        let got_eof: bool = false
+        while mail.take() is .Some(input) {
+            match input {
+                .Eof => got_eof = true,
+                .Command { command } => {
+                    match command {
+                        .Quit => got_quit = true,
+                        .Pair { id, accept } => got_pair = id == "abc" && accept,
+                        .Rename { name } => got_rename = name == "  Work  ",
+                        .Disconnect { id } => got_disconnect = id is .None,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert got_quit && got_pair && got_rename && got_disconnect && got_eof
+        std.sync.Channel.close_drain(move handoff) { move item => Sender.close(move item) }
+        mail.close()
+    }
+}

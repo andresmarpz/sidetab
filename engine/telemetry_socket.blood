@@ -1,0 +1,972 @@
+/// Telemetry fan-out: the unix socket at `<dataDir>/telemetry.sock` and the rotating flight
+/// recorder under `~/Library/Logs/Sidetab/flight/`. macOS only; Windows is inert like the Rust engine.
+namespace engine;
+
+pub const FILE_CAP: i64 = 20i64 * 1024i64 * 1024i64
+pub const TOTAL_CAP: i64 = 200i64 * 1024i64 * 1024i64
+pub const CLOCK_INTERVAL_NS: u64 = 10_000_000_000u64
+
+/// What the hub reports back to the engine loop.
+pub enum TelemetryNotice {
+    Command { text: str }
+    Active { active: bool }
+}
+
+pub enum TelemetryOp {
+    Line { line: str }
+    Stop
+}
+
+/// One flight-recorder file for retention.
+pub struct FlightFile {
+    pub path: str
+    pub size: i64
+    pub modified_ns: i64
+}
+
+/// Files to delete, oldest first, until the folder plus `reserve` fits `total_cap`.
+pub fn retention_prune(mut files: Vec<FlightFile>, reserve: i64, total_cap: i64) -> Vec<str> {
+    files.sort_by(|a: FlightFile, b: FlightFile| -> std.Ordering {
+        if a.modified_ns != b.modified_ns {
+            a.modified_ns.cmp(b.modified_ns)
+        } else {
+            a.path.cmp(b.path)
+        }
+    })
+    let total: i64 = reserve
+    for i in 0..files.len() {
+        total += files[i].size
+    }
+    let removed: Vec<str> = Vec.new<str>()
+    for i in 0..files.len() {
+        if total <= total_cap { break }
+        removed.push(files[i].path.clone())
+        total -= files[i].size
+    }
+    removed
+}
+
+/// A shareable handle the engine and session use to emit telemetry lines. Release every handle.
+pub struct TelemetryHandle {
+    ops: std.sync.Sink<TelemetryOp>
+    active: std.sync.Shared<std.sync.Atomic<bool>>
+    wake: std.sys.Waker
+}
+
+pub struct TelemetryWorker {
+    data_dir: str
+    record_dir: str
+    state_path: str
+    socket_path: str
+    notices: Sender<TelemetryNotice>
+    ops: std.sync.Channel<TelemetryOp>
+    poller: std.sys.Poller
+    wake: std.sys.Waker
+    active: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+pub fn default_record_dir() -> str needs { std.sys.Env } {
+    match std.sys.home_dir_for(std.path.PathFlavor.Posix) {
+        .Some(home) => std.path.join_in(std.path.PathFlavor.Posix, home, "Library/Logs/Sidetab/flight"),
+        .None => std.path.join_in(std.path.PathFlavor.Posix, std.sys.temp_dir_for(std.path.PathFlavor.Posix), "Sidetab/flight"),
+    }
+}
+
+/// Opens the hub with the default flight-recorder folder. Fork `TelemetryWorker.serve` to run it.
+pub fn open(data_dir: str, move notices: Sender<TelemetryNotice>) -> (TelemetryHandle, TelemetryWorker)
+    needs { std.sys.Poll, std.sys.Env } fails { std.sys.IoError } {
+    let record_dir: str = default_record_dir()
+    open_in(data_dir, record_dir, move notices)?
+}
+
+/// Opens the hub writing recordings under `record_dir` (tests point this at a temp folder).
+pub fn open_in(data_dir: str, record_dir: str, move notices: Sender<TelemetryNotice>) -> (TelemetryHandle, TelemetryWorker)
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    let opened: Result<std.sys.Poller, std.sys.IoError> = try {
+        .Ok(std.sys.Poll.open()?)
+    } catch {
+        e => .Err(e)
+    }
+    let poller: std.sys.Poller = match opened {
+        .Ok(p) => p,
+        .Err(e) => {
+            Sender.close(move notices)
+            fail e
+        }
+    }
+    let made_waker: Result<std.sys.Waker, std.sys.IoError> = try {
+        .Ok(poller.waker(std.sys.WAKE_TOKEN)?)
+    } catch {
+        e => .Err(e)
+    }
+    let wake: std.sys.Waker = match made_waker {
+        .Ok(w) => w,
+        .Err(e) => {
+            let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+            Sender.close(move notices)
+            fail e
+        }
+    }
+    let ops: std.sync.Channel<TelemetryOp> = std.sync.Channel.unbounded<TelemetryOp>()
+    let sink: std.sync.Sink<TelemetryOp> = ops.sink()
+    let active: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+    let handle_active: std.sync.Shared<std.sync.Atomic<bool>> = active.share()
+    let handle_wake: std.sys.Waker = wake.share()
+    let handle = TelemetryHandle { ops: sink, active: handle_active, wake: handle_wake }
+    let worker = TelemetryWorker {
+        data_dir: data_dir.clone()
+        record_dir: record_dir.clone()
+        state_path: std.path.join(data_dir, "flight.json")
+        socket_path: std.path.join(data_dir, "telemetry.sock")
+        notices
+        ops
+        poller
+        wake
+        active
+    }
+    (handle, worker)
+}
+
+pub fn TelemetryHandle.share(h: TelemetryHandle) -> TelemetryHandle {
+    TelemetryHandle {
+        ops: h.ops.share()
+        active: h.active.share()
+        wake: h.wake.share()
+    }
+}
+
+pub fn TelemetryHandle.release(move h: TelemetryHandle) {
+    let TelemetryHandle { ops, active, wake } = move h
+    std.sync.Sink.release(move ops)
+    std.sync.Shared.release_atomic<bool>(move active)
+    std.sys.Waker.release(move wake)
+}
+
+pub fn TelemetryHandle.is_active(h: TelemetryHandle) -> bool {
+    std.sync.Shared.with(h.active, |a: std.sync.Atomic<bool>| -> bool {
+        std.sync.Atomic.load(a, std.sync.Ordering.Acquire)
+    })
+}
+
+pub fn TelemetryHandle.emit_line(h: TelemetryHandle, line: str) -> bool {
+    if !h.is_active() { return false }
+    match h.ops.try_send(.Line { line: line.clone() }) {
+        .Ok(_) => {
+            h.wake.wake()
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+pub fn TelemetryHandle.emit_mark(h: TelemetryHandle, text: str) -> bool needs { std.sys.Clock, Os } {
+    if !h.is_active() { return false }
+    let line: str = mark_line(uptime_us(), wall_ms(), text)
+    match h.ops.try_send(.Line { line }) {
+        .Ok(_) => {
+            h.wake.wake()
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+/// Sends the stop message; the fork running `serve` returns after cleaning up.
+pub fn TelemetryHandle.stop(h: TelemetryHandle) {
+    match h.ops.try_send(.Stop) {
+        .Ok(_) => h.wake.wake(),
+        .Err(_) => {}
+    }
+}
+
+pub fn TelemetryWorker.close(move w: TelemetryWorker) needs { std.sys.Poll } {
+    let TelemetryWorker { data_dir: _, record_dir: _, state_path: _, socket_path: _, notices, ops, poller, wake, active } = move w
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Waker.release(move wake)
+    std.sync.Shared.release_atomic<bool>(move active)
+    std.sync.Channel.release(move ops)
+    Sender.close(move notices)
+}
+
+/// Local mirror of `sidetab.telemetry.TelemetryCommand` until the pacing branch merges.
+pub enum TelemetrySocketCommand {
+    RecordOn
+    RecordOff
+    RecordStatus
+    Mark { text: str }
+    Other { text: str }
+}
+
+pub fn parse_socket_command(raw: str) -> Option<TelemetrySocketCommand> {
+    let cmd: str = raw.trim()
+    if cmd.len == 0 { return .None }
+    if cmd == "record on" { return .Some(.RecordOn) }
+    if cmd == "record off" { return .Some(.RecordOff) }
+    if cmd == "record status" { return .Some(.RecordStatus) }
+    if cmd.starts_with("mark") {
+        let rest: view str = cmd[4..cmd.len]
+        return .Some(.Mark { text: rest.trim().clone() })
+    }
+    .Some(.Other { text: cmd })
+}
+
+pub fn quote(text: str) -> str {
+    let out: str = "\""
+    for c in text.chars() {
+        if c == 34u32 {
+            std.text.push(mut out, "\\\"")
+        } else if c == 92u32 {
+            std.text.push(mut out, "\\\\")
+        } else if c == 47u32 {
+            std.text.push(mut out, "\\/")
+        } else if c == 8u32 {
+            std.text.push(mut out, "\\b")
+        } else if c == 12u32 {
+            std.text.push(mut out, "\\f")
+        } else if c == 10u32 {
+            std.text.push(mut out, "\\n")
+        } else if c == 13u32 {
+            std.text.push(mut out, "\\r")
+        } else if c == 9u32 {
+            std.text.push(mut out, "\\t")
+        } else if c < 32u32 {
+            std.text.push(mut out, "\\u00")
+            let hi: u32 = (c >> 4u32) & 15u32
+            let lo: u32 = c & 15u32
+            std.text.push_scalar(mut out, if hi < 10u32 { 48u32 + hi } else { 87u32 + hi })
+            std.text.push_scalar(mut out, if lo < 10u32 { 48u32 + lo } else { 87u32 + lo })
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    std.text.push(mut out, "\"")
+    out
+}
+
+pub fn line_bytes(line: str) -> Vec<u8> {
+    let payload: str = line.clone()
+    if !payload.ends_with("\n") { payload.push("\n") }
+    std.bytes.of_str(payload)
+}
+
+pub fn clock_line(ts_us: u64, wall_ms: i64) -> str {
+    "{\"t\":\"clock\",\"tsUs\":${ts_us},\"wallMs\":${wall_ms}}"
+}
+
+pub fn mark_line(ts_us: u64, wall_ms: i64, text: str) -> str {
+    "{\"t\":\"mark\",\"tsUs\":${ts_us},\"wallMs\":${wall_ms},\"text\":${quote(text)}}"
+}
+
+pub fn rec_off_line(ts_us: u64) -> str {
+    "{\"t\":\"rec\",\"tsUs\":${ts_us},\"event\":\"off\"}"
+}
+
+pub fn rec_open_line(ts_us: u64, pid: i64) -> str {
+    "{\"t\":\"rec\",\"tsUs\":${ts_us},\"event\":\"open\",\"pid\":${pid}}"
+}
+
+pub fn status_line(recording: bool, file: str, bytes: i64) -> str {
+    let rec: str = if recording { "true" } else { "false" }
+    "{\"t\":\"status\",\"recording\":${rec},\"file\":${quote(file)},\"bytes\":${bytes}}"
+}
+
+/// Path chmod for the socket (`0600`); the engine root must provide this service like `Os`.
+shareable extern service TelemetryChmod {
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+}
+
+priv struct Client {
+    fd: i32
+    token: std.sys.Token
+    pending: str
+}
+
+@derive(Copy)
+priv enum ClientWrite {
+    Ok
+    Slow
+    Failed
+}
+
+priv struct Hub {
+    data_dir: str
+    record_dir: str
+    state_path: str
+    socket_path: str
+    listener: i32
+    next_token: u64
+    clients: Vec<Client>
+    recording: bool
+    file_fd: i32
+    file_path: str
+    file_bytes: i64
+    next_clock_ns: u64
+    file_cap: i64
+    total_cap: i64
+}
+
+pub fn TelemetryWorker.serve(move worker: TelemetryWorker)
+    needs { std.sys.Poll, std.sys.Fs, std.sys.Clock, std.os.Libc, Os, TelemetryChmod } {
+    let TelemetryWorker { data_dir, record_dir, state_path, socket_path, notices, ops, poller, wake, active } = move worker
+    let hub = Hub {
+        data_dir: data_dir.clone()
+        record_dir: record_dir.clone()
+        state_path: state_path.clone()
+        socket_path: socket_path.clone()
+        listener: -1i32
+        next_token: 2u64
+        clients: Vec.new<Client>()
+        recording: false
+        file_fd: -1i32
+        file_path: ""
+        file_bytes: 0i64
+        next_clock_ns: 0u64
+        file_cap: FILE_CAP
+        total_cap: TOTAL_CAP
+    }
+    if !(std.os.target() is .Windows) {
+        hub.listener = start_socket(socket_path)
+        if hub.listener >= 0i32 {
+            let registered: Result<(), std.sys.IoError> = try {
+                .Ok(std.sys.Poll.register(mut poller, hub.listener, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?)
+            } catch {
+                e => .Err(e)
+            }
+            if registered is .Err(_) {
+                std.os.close_quiet(std.os.from_raw(hub.listener))
+                hub.listener = -1i32
+            }
+        }
+    }
+    if !(std.os.target() is .Windows) && read_recording_state(state_path) {
+        set_recording(mut hub, true, false, mut poller, notices, active)
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(16)
+    let stop: bool = false
+    while !stop {
+        let now_ns: u64 = std.sys.Clock.now()
+        let timeout: Option<u64> = if hub.recording && hub.next_clock_ns != 0u64 {
+            if now_ns >= hub.next_clock_ns {
+                write_clock(mut hub, mut poller, notices, active)
+                hub.next_clock_ns = now_ns + CLOCK_INTERVAL_NS
+            }
+            .Some(hub.next_clock_ns - now_ns)
+        } else {
+            .None
+        }
+        let waited: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Poll.wait(mut poller, mut events, timeout)?)
+        } catch {
+            e => .Err(e)
+        }
+        match waited {
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(10i64)),
+            .Ok(_) => {
+                for i in 0..events.len() {
+                    let event = events[i]
+                    if event.token == std.sys.WAKE_TOKEN { continue }
+                    if event.token.raw == 1u64 && hub.listener >= 0i32 {
+                        accept_clients(mut hub, mut poller, notices, active)
+                        continue
+                    }
+                    match find_client_token(hub, event.token) {
+                        .Some(index) => read_client(mut hub, index, event.token, mut poller, notices, active),
+                        .None => {}
+                    }
+                }
+            }
+        }
+        if !(std.os.target() is .Windows) {
+            let now_check: u64 = std.sys.Clock.now()
+            if hub.recording && hub.next_clock_ns != 0u64 && now_check >= hub.next_clock_ns {
+                write_clock(mut hub, mut poller, notices, active)
+                hub.next_clock_ns = now_check + CLOCK_INTERVAL_NS
+            }
+        }
+        stop = drain_ops(mut hub, ops, mut poller, notices, active)
+    }
+    shutdown_hub(mut hub)
+    store_active(active, false)
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Waker.release(move wake)
+    std.sync.Shared.release_atomic<bool>(move active)
+    std.sync.Channel.release(move ops)
+    Sender.close(move notices)
+}
+
+priv fn drain_ops(
+    mut hub: Hub,
+    ops: std.sync.Channel<TelemetryOp>,
+    mut poller: std.sys.Poller,
+    notices: Sender<TelemetryNotice>,
+    active: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { std.sys.Poll, std.sys.Fs, std.sys.Clock, std.os.Libc, Os } {
+    loop {
+        match std.sync.Channel.try_recv(ops) {
+            .Ok(op) => {
+                match op {
+                    .Line { line } => {
+                        if !(std.os.target() is .Windows) {
+                            write_locked(mut hub, line, mut poller, notices, active)
+                        }
+                    }
+                    .Stop => break true,
+                }
+            }
+            .Err(error) => {
+                match error {
+                    std.sync.TryRecvError.Empty => break false,
+                    std.sync.TryRecvError.Closed => break true,
+                }
+            }
+        }
+    }
+}
+
+priv fn load_active(active: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(active, |a: std.sync.Atomic<bool>| -> bool {
+        std.sync.Atomic.load(a, std.sync.Ordering.Acquire)
+    })
+}
+
+priv fn store_active(active: std.sync.Shared<std.sync.Atomic<bool>>, value: bool) {
+    let _: () = std.sync.Shared.with(active, |a: std.sync.Atomic<bool>| -> () {
+        std.sync.Atomic.store(a, value, std.sync.Ordering.Release)
+    })
+}
+
+priv fn update_active(mut hub: Hub, notices: Sender<TelemetryNotice>, active: std.sync.Shared<std.sync.Atomic<bool>>) needs { Os } {
+    let now: bool = hub.recording || hub.clients.len() > 0
+    let was: bool = load_active(active)
+    if was != now {
+        store_active(active, now)
+        let _ = notices.send(.Active { active: now })
+    }
+}
+
+priv fn start_socket(socket_path: str) -> i32 needs { std.os.Libc, Os, TelemetryChmod } {
+    if std.os.target() is .Windows { return -1i32 }
+    std.os.unlink_quiet(socket_path)
+    let bound: Result<std.os.Fd, std.os.Errno> = try {
+        .Ok(std.os.unix_listen(socket_path, 4i32)?)
+    } catch {
+        e => .Err(e)
+    }
+    let fd: std.os.Fd = match bound {
+        .Err(e) => {
+            log("[telemetry] bind($socket_path) failed: $e")
+            return -1i32
+        }
+        .Ok(value) => value,
+    }
+    if std.os.target() is .MacOs | .Linux {
+        let changed: bool = try {
+            provide { std.mem.Arena } {
+                let cpath: std.ffi.CStr = std.ffi.CStr.from_str(socket_path)?
+                provide { TelemetryChmod } {
+                    let _ = TelemetryChmod.chmod(cpath, 384u32)?
+                }
+                true
+            }
+        } catch {
+            std.Malformed { .. } => false,
+            std.os.Errno { .. } => false,
+        }
+        let _ = changed
+    }
+    let raw: i32 = std.os.into_raw(move fd)
+    let nonblock: Result<(), std.os.Errno> = try {
+        .Ok(std.os.fcntl_nonblocking(raw, true)?)
+    } catch {
+        e => .Err(e)
+    }
+    if nonblock is .Err(e) {
+        std.os.close_quiet(std.os.from_raw(raw))
+        log("[telemetry] listen($socket_path) failed: $e")
+        return -1i32
+    }
+    raw
+}
+
+priv fn shutdown_hub(mut hub: Hub) needs { std.os.Libc } {
+    for i in 0..hub.clients.len() {
+        std.os.close_quiet(std.os.from_raw(hub.clients[i].fd))
+    }
+    hub.clients.clear()
+    if hub.listener >= 0i32 {
+        std.os.close_quiet(std.os.from_raw(hub.listener))
+        hub.listener = -1i32
+    }
+    if !(std.os.target() is .Windows) {
+        std.os.unlink_quiet(hub.socket_path)
+    }
+    close_file(mut hub)
+    hub.recording = false
+}
+
+priv fn close_file(mut hub: Hub) needs { std.os.Libc } {
+    if hub.file_fd >= 0i32 {
+        std.os.close_quiet(std.os.from_raw(hub.file_fd))
+        hub.file_fd = -1i32
+    }
+}
+
+priv fn read_recording_state(path: str) -> bool needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return false
+    }
+    if !std.json.Value.is_object(parsed) { return false }
+    let .Some(field) = std.json.Value.get_view(parsed, "recording") else { return false }
+    match std.json.Value.as_bool(field) {
+        .Some(value) => value,
+        .None => false,
+    }
+}
+
+priv fn persist_recording(path: str, on: bool) needs { std.sys.Fs } {
+    let text: str = if on { "{\"recording\":true}" } else { "{\"recording\":false}" }
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let _ = try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn flight_stamp() -> str needs { std.sys.Clock } {
+    let ts: std.time.Timestamp = std.sys.Clock.wall()
+    let secs: i64 = std.i64.div_floor(ts.ns, 1_000_000_000i64)
+    let offset_res: Result<i64, std.sys.IoError> = try {
+        .Ok(std.sys.Clock.zone_offset(ts)?)
+    } catch {
+        e => .Err(e)
+    }
+    let offset: i64 = match offset_res {
+        .Ok(value) => value,
+        .Err(_) => 0i64,
+    }
+    let local: i64 = secs + offset
+    let stamp: str = if local > 0i64 {
+        sidetab.trust_store.format_unix_rfc3339(local.to_u64())
+    } else {
+        "1970-01-01T00:00:00Z"
+    }
+    let out: str = ""
+    std.text.push(mut out, stamp[0..4])
+    std.text.push(mut out, stamp[5..7])
+    std.text.push(mut out, stamp[8..10])
+    out.push("-")
+    std.text.push(mut out, stamp[11..13])
+    std.text.push(mut out, stamp[14..16])
+    std.text.push(mut out, stamp[17..19])
+    out
+}
+
+priv fn prune_locked(hub: Hub) needs { std.sys.Fs } {
+    let listing: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.list(hub.record_dir)?)
+    } catch {
+        e => .Err(e)
+    }
+    let entries: Vec<std.sys.DirEntry> = match listing {
+        .Ok(value) => value,
+        .Err(_) => return,
+    }
+    let files: Vec<FlightFile> = Vec.new<FlightFile>()
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if !name.starts_with("flight-") || !name.ends_with(".jsonl") { continue }
+        let path: str = std.path.join(hub.record_dir, name)
+        let st: Result<std.sys.Stat, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.stat(path)?)
+        } catch {
+            e => .Err(e)
+        }
+        match st {
+            .Ok(info) => files.push(FlightFile {
+                path
+                size: info.len.to_i64()
+                modified_ns: info.modified.ns
+            }),
+            .Err(_) => {}
+        }
+    }
+    let doomed: Vec<str> = retention_prune(mut files, hub.file_cap, hub.total_cap)
+    for i in 0..doomed.len() {
+        let _ = try {
+            std.sys.Fs.remove(doomed[i])?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+}
+
+priv fn open_file(
+    mut hub: Hub,
+    mut poller: std.sys.Poller,
+    notices: Sender<TelemetryNotice>,
+    active: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Poll, std.sys.Fs, std.sys.Clock, std.os.Libc, Os } {
+    close_file(mut hub)
+    let _ = try {
+        std.sys.Fs.make_dir_all(hub.record_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    prune_locked(hub)
+    let stamp: str = flight_stamp()
+    let name: str = "flight-${stamp}.jsonl"
+    let path: str = std.path.join(hub.record_dir, name)
+    hub.file_path = path.clone()
+    hub.file_bytes = 0i64
+    let opened: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Append, 0o600)?)
+    } catch {
+        e => .Err(e)
+    }
+    match opened {
+        .Err(e) => {
+            hub.file_fd = -1i32
+            log("[telemetry] cannot open $path: $e")
+        }
+        .Ok(fd) => {
+            hub.file_fd = std.os.into_raw(move fd)
+            log("[telemetry] flight recorder writing $path")
+            let open_line: str = rec_open_line(uptime_us(), std.os.current_pid().to_i64())
+            write_locked(mut hub, open_line, mut poller, notices, active)
+            let clock: str = clock_line(uptime_us(), wall_ms())
+            write_locked(mut hub, clock, mut poller, notices, active)
+            let _ = notices.send(.Command { text: "hello" })
+        }
+    }
+}
+
+priv fn set_recording(
+    mut hub: Hub,
+    on: bool,
+    persist: bool,
+    mut poller: std.sys.Poller,
+    notices: Sender<TelemetryNotice>,
+    active: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Poll, std.sys.Fs, std.sys.Clock, std.os.Libc, Os } {
+    if persist { persist_recording(hub.state_path, on) }
+    if on == hub.recording { return }
+    hub.recording = on
+    if on {
+        open_file(mut hub, mut poller, notices, active)
+        hub.next_clock_ns = std.sys.Clock.now() + CLOCK_INTERVAL_NS
+    } else {
+        let off_line: str = rec_off_line(uptime_us())
+        write_locked(mut hub, off_line, mut poller, notices, active)
+        hub.next_clock_ns = 0u64
+        close_file(mut hub)
+    }
+    update_active(mut hub, notices, active)
+}
+
+priv fn write_clock(
+    mut hub: Hub,
+    mut poller: std.sys.Poller,
+    notices: Sender<TelemetryNotice>,
+    active: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Poll, std.sys.Fs, std.sys.Clock, std.os.Libc, Os } {
+    let line: str = clock_line(uptime_us(), wall_ms())
+    write_locked(mut hub, line, mut poller, notices, active)
+}
+
+priv fn write_file(mut hub: Hub, bytes: [u8]) needs { std.os.Libc } {
+    if hub.file_fd < 0i32 { return }
+    let offset: u64 = 0u64
+    while offset < bytes.len {
+        let got: Result<i64, std.os.Errno> = try {
+            .Ok(std.os.Libc.write(hub.file_fd, bytes[offset..bytes.len])?)
+        } catch {
+            e => .Err(e)
+        }
+        match got {
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                return
+            }
+            .Ok(n) => {
+                if n <= 0i64 { return }
+                offset += n.to_u64()
+                hub.file_bytes += n
+            }
+        }
+    }
+}
+
+priv fn write_locked(
+    mut hub: Hub,
+    line: str,
+    mut poller: std.sys.Poller,
+    notices: Sender<TelemetryNotice>,
+    active: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Poll, std.sys.Fs, std.sys.Clock, std.os.Libc, Os } {
+    let bytes: Vec<u8> = line_bytes(line)
+    if hub.file_fd >= 0i32 {
+        write_file(mut hub, bytes.view_of())
+        if hub.file_bytes >= hub.file_cap {
+            open_file(mut hub, mut poller, notices, active)
+        }
+    }
+    if hub.clients.len() == 0u64 { return }
+    let dead: Vec<std.sys.Token> = Vec.new<std.sys.Token>()
+    for i in 0..hub.clients.len() {
+        let outcome: ClientWrite = write_client(hub.clients[i].fd, bytes.view_of())
+        if !(outcome is ClientWrite.Ok) {
+            dead.push(hub.clients[i].token)
+        }
+    }
+    for i in 0..dead.len() {
+        remove_client(mut hub, dead[i], mut poller, notices, active)
+    }
+}
+
+priv fn write_client(fd: i32, bytes: [u8]) -> ClientWrite needs { std.os.Libc } {
+    let offset: u64 = 0u64
+    while offset < bytes.len {
+        let got: Result<i64, std.os.Errno> = try {
+            .Ok(std.os.Libc.write(fd, bytes[offset..bytes.len])?)
+        } catch {
+            e => .Err(e)
+        }
+        match got {
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                if e.code == std.os.EAGAIN { return ClientWrite.Slow }
+                return ClientWrite.Failed
+            }
+            .Ok(n) => {
+                if n <= 0i64 { return ClientWrite.Failed }
+                offset += n.to_u64()
+            }
+        }
+    }
+    ClientWrite.Ok
+}
+
+priv fn find_client_token(hub: Hub, token: std.sys.Token) -> Option<u64> {
+    for i in 0..hub.clients.len() {
+        if hub.clients[i].token == token { return .Some(i) }
+    }
+    .None
+}
+
+priv fn remove_client(
+    mut hub: Hub,
+    token: std.sys.Token,
+    mut poller: std.sys.Poller,
+    notices: Sender<TelemetryNotice>,
+    active: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Poll, std.os.Libc, Os } {
+    let .Some(index) = find_client_token(hub, token) else { return }
+    let removed: Result<Client, std.NotFound> = try {
+        .Ok(hub.clients.remove(index)?)
+    } catch {
+        std.NotFound { .. } => .Err(std.NotFound {})
+    }
+    match removed {
+        .Err(_) => {}
+        .Ok(client) => {
+            let deregistered: Result<(), std.sys.IoError> = try {
+                .Ok(std.sys.Poll.deregister(mut poller, client.fd)?)
+            } catch {
+                e => .Err(e)
+            }
+            let _ = deregistered
+            std.os.close_quiet(std.os.from_raw(client.fd))
+            update_active(mut hub, notices, active)
+        }
+    }
+}
+
+priv fn accept_clients(
+    mut hub: Hub,
+    mut poller: std.sys.Poller,
+    notices: Sender<TelemetryNotice>,
+    active: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Poll, std.os.Libc, Os } {
+    if std.os.target() is .Windows { return }
+    loop {
+        let listener = std.os.from_raw(hub.listener)
+        let accepted: Result<std.os.Fd, std.os.Errno> = try {
+            .Ok(std.os.unix_accept(listener)?)
+        } catch {
+            e => .Err(e)
+        }
+        let _ = std.os.into_raw(move listener)
+        match accepted {
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                break
+            }
+            .Ok(client) => {
+                let raw: i32 = std.os.into_raw(move client)
+                let client_fd = std.os.from_raw(raw)
+                let nonblock: Result<(), std.os.Errno> = try {
+                    .Ok(std.os.fcntl_nonblocking(raw, true)?)
+                } catch {
+                    e => .Err(e)
+                }
+                let _ = try {
+                    std.os.set_option(client_fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, 1i32)?
+                    true
+                } catch {
+                    std.os.Errno { .. } => false
+                }
+                let _ = try {
+                    std.os.set_option(client_fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, 1048576i32)?
+                    true
+                } catch {
+                    std.os.Errno { .. } => false
+                }
+                let _ = std.os.into_raw(move client_fd)
+                if nonblock is .Err(_) {
+                    std.os.close_quiet(std.os.from_raw(raw))
+                    break
+                }
+                let token: std.sys.Token = std.sys.Token { raw: hub.next_token }
+                let registered: Result<(), std.sys.IoError> = try {
+                    .Ok(std.sys.Poll.register(mut poller, raw, token, std.sys.Interest.of(.Readable))?)
+                } catch {
+                    e => .Err(e)
+                }
+                if registered is .Err(_) {
+                    std.os.close_quiet(std.os.from_raw(raw))
+                    break
+                }
+                hub.next_token += 1u64
+                let was_active: bool = load_active(active)
+                hub.clients.push(Client { fd: raw, token, pending: "" })
+                update_active(mut hub, notices, active)
+                if was_active {
+                    let _ = notices.send(.Command { text: "hello" })
+                }
+            }
+        }
+    }
+}
+
+priv fn take_lines(text: str) -> (Vec<str>, str) {
+    let lines: Vec<str> = Vec.new<str>()
+    let rest: str = text.clone()
+    loop {
+        let found: Result<u64, std.NotFound> = try {
+            .Ok(rest.find("\n")?)
+        } catch {
+            std.NotFound {} => .Err(std.NotFound {})
+        }
+        match found {
+            .Err(_) => break,
+            .Ok(index) => {
+                let line: str = rest[0..index].trim()
+                let next: str = rest[(index + 1u64)..rest.len].clone()
+                if line.len > 0 { lines.push(line) }
+                rest = move next
+            }
+        }
+    }
+    (lines, rest)
+}
+
+priv fn read_client(
+    mut hub: Hub,
+    index: u64,
+    token: std.sys.Token,
+    mut poller: std.sys.Poller,
+    notices: Sender<TelemetryNotice>,
+    active: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Poll, std.sys.Fs, std.sys.Clock, std.os.Libc, Os } {
+    if index >= hub.clients.len() { return }
+    let fd: i32 = hub.clients[index].fd
+    let buf: [u8; 1024] = [0u8; 1024]
+    loop {
+        let got: Result<i64, std.os.Errno> = try {
+            .Ok(std.os.Libc.read(fd, mut buf)?)
+        } catch {
+            e => .Err(e)
+        }
+        match got {
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                if e.code == std.os.EAGAIN { return }
+                remove_client(mut hub, token, mut poller, notices, active)
+                return
+            }
+            .Ok(0) => {
+                remove_client(mut hub, token, mut poller, notices, active)
+                return
+            }
+            .Ok(n) => {
+                if n < 0i64 { return }
+                let chunk: str = std.text.from_utf8_lossy(buf[0..n.to_u64()])
+                let .Some(again) = find_client_token(hub, token) else { return }
+                let pending: str = hub.clients[again].pending.clone()
+                pending.push(chunk)
+                let (commands, rest) = take_lines(pending)
+                hub.clients[again].pending = rest
+                for i in 0..commands.len() {
+                    handle_command(mut hub, commands[i], token, mut poller, notices, active)
+                }
+                if find_client_token(hub, token) is .None { return }
+            }
+        }
+    }
+}
+
+priv fn reply_status(hub: Hub, token: std.sys.Token) needs { std.os.Libc } {
+    let .Some(index) = find_client_token(hub, token) else { return }
+    let file: str = if hub.file_fd >= 0i32 { hub.file_path.clone() } else { "" }
+    let line: str = status_line(hub.recording, file, hub.file_bytes)
+    let payload: str = line.clone()
+    payload.push("\n")
+    let bytes: Vec<u8> = std.bytes.of_str(payload)
+    let got: Result<i64, std.os.Errno> = try {
+        .Ok(std.os.Libc.write(hub.clients[index].fd, bytes.view_of())?)
+    } catch {
+        e => .Err(e)
+    }
+    let _ = got
+}
+
+priv fn handle_command(
+    mut hub: Hub,
+    cmd: str,
+    requester: std.sys.Token,
+    mut poller: std.sys.Poller,
+    notices: Sender<TelemetryNotice>,
+    active: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Poll, std.sys.Fs, std.sys.Clock, std.os.Libc, Os } {
+    match parse_socket_command(cmd) {
+        .None => {}
+        .Some(.RecordOn) => {
+            set_recording(mut hub, true, true, mut poller, notices, active)
+            reply_status(hub, requester)
+        }
+        .Some(.RecordOff) => {
+            set_recording(mut hub, false, true, mut poller, notices, active)
+            reply_status(hub, requester)
+        }
+        .Some(.RecordStatus) => reply_status(hub, requester),
+        .Some(.Mark { text }) => {
+            let line: str = mark_line(uptime_us(), wall_ms(), text)
+            write_locked(mut hub, line, mut poller, notices, active)
+        }
+        .Some(.Other { text }) => {
+            let _ = notices.send(.Command { text })
+        }
+    }
+}

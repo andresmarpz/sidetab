@@ -7,7 +7,7 @@ Package {
         Dep { name: "sidetab", source: .Workspace, allow_ffi: true }
     ]
     ffi: Ffi {
-        symbols: ["st_*"]
+        symbols: ["st_*", "chmod"]
         macos: Link {
             c_sources: ["native/queue.c", "native/net.c", "native/mac/frame.m", "native/mac/display.m", "native/mac/capture.m", "native/mac/encoder.m", "native/mac/regions.m", "native/mac/input.m", "native/mac/crypto.m", "native/mac/system.m"]
             frameworks: ["AppKit", "ApplicationServices", "Foundation", "CoreFoundation", "CoreGraphics", "CoreMedia", "CoreVideo", "IOSurface", "Metal", "ScreenCaptureKit", "Security", "SystemConfiguration", "VideoToolbox"]

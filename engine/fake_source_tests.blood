@@ -1,0 +1,178 @@
+namespace engine;
+
+test "fake pattern has the known probes, grid and bands" {
+    // Probe A: RGB 0x12,0xab,0x56 -> BGRA
+    assert static_pixel_bgra(200u32, 200u32, 1280u32, 720u32) == [0x56u8, 0xabu8, 0x12u8, 255u8]
+    assert static_pixel_bgra(263u32, 263u32, 1280u32, 720u32) == [0x56u8, 0xabu8, 0x12u8, 255u8]
+    assert static_pixel_bgra(264u32, 264u32, 1280u32, 720u32) != [0x56u8, 0xabu8, 0x12u8, 255u8]
+    // Probe B: RGB 0xe4,0x33,0x99 -> BGRA
+    assert static_pixel_bgra(600u32, 400u32, 1280u32, 720u32) == [0x99u8, 0x33u8, 0xe4u8, 255u8]
+    assert static_pixel_bgra(663u32, 463u32, 1280u32, 720u32) == [0x99u8, 0x33u8, 0xe4u8, 255u8]
+    // Grid lines every 64 px.
+    assert static_pixel_bgra(64u32, 10u32, 1280u32, 720u32) == [0x38u8, 0x38u8, 0x38u8, 255u8]
+    assert static_pixel_bgra(10u32, 128u32, 1280u32, 720u32) == [0x38u8, 0x38u8, 0x38u8, 255u8]
+    // Left gradient: r = x*220/width, g = y*220/height, b = 40.
+    assert static_pixel_bgra(10u32, 20u32, 1280u32, 720u32) == [40u8, 6u8, 1u8, 255u8]
+    // Right half: six coloured vertical bands.
+    assert static_pixel_bgra(650u32, 10u32, 1280u32, 720u32) == [52u8, 64u8, 235u8, 255u8]
+    assert static_pixel_bgra(760u32, 10u32, 1280u32, 720u32) == [48u8, 196u8, 245u8, 255u8]
+    assert static_pixel_bgra(1279u32, 10u32, 1280u32, 720u32) == [245u8, 240u8, 240u8, 255u8]
+}
+
+test "dirty rect scaling floors the origin and ceilings the end" {
+    let r = DirtyRect.new(16, 16, 96, 96)
+    let half = DirtyRect.scale_to(r, 1280u32, 720u32, 640u32, 360u32) ?? DirtyRect.new(0, 0, 0, 0)
+    assert half.x == 8 && half.y == 8 && half.width == 48 && half.height == 48
+    let clipped = DirtyRect.scale_to(DirtyRect.new(-10, -10, 20, 20), 100u32, 100u32, 50u32, 50u32) ?? DirtyRect.new(0, 0, 0, 0)
+    assert clipped.x == 0 && clipped.y == 0
+    assert DirtyRect.scale_to(r, 1280u32, 720u32, 0u32, 360u32) is .None
+    assert DirtyRect.clip(DirtyRect.new(10, 10, 200, 200), 50i32, 50i32) == .Some(DirtyRect.new(10, 10, 40, 40))
+}
+
+test "moving square advances, restores and pauses on frames 20 to 26" {
+    let capture = FakeCapture.new_at(1280u32, 720u32, 1280u32, 720u32, 30u32, 0u64)
+    assert capture.frame_interval_ns == 33_333_333u64
+    let first = capture.advance(0u64) ?? FakeStep { pts_us: 1u64, dirty: Vec.new<DirtyRect>(), unknown_dirty: false }
+    assert first.unknown_dirty
+    assert first.dirty.len() == 0
+    assert first.pts_us == 0u64
+    // Frame 0 draws at (16,16) with r=64,g=128,b=32.
+    assert capture.pixel(20u32, 20u32) == [32u8, 128u8, 64u8, 255u8]
+
+    let second = capture.advance(33_333_333u64) ?? FakeStep { pts_us: 1u64, dirty: Vec.new<DirtyRect>(), unknown_dirty: false }
+    assert !second.unknown_dirty
+    assert second.pts_us == 33_333u64
+    assert second.dirty.len() == 2
+    assert second.dirty[0] == DirtyRect.new(16, 16, 96, 96)
+    assert second.dirty[1] == DirtyRect.new(30, 21, 96, 96)
+    // Old square area restored to the static gradient.
+    assert capture.pixel(20u32, 20u32) == [40u8, 6u8, 3u8, 255u8]
+
+    // Advance to frame_index 20.
+    let t: u64 = 33_333_333u64 * 2u64
+    while capture.frame_index < 20u64 {
+        let _ = capture.advance(t)
+        t += 33_333_333u64
+    }
+    let paused = capture.advance(t)
+    assert paused is .None
+    assert capture.frame_index == 21u64
+    t += 33_333_333u64
+    let still_paused = capture.advance(t)
+    assert still_paused is .None
+    assert capture.frame_index == 22u64
+}
+
+test "still capture reconstructs the current picture from the frame index" {
+    let capture = FakeCapture.new_at(320u32, 240u32, 320u32, 240u32, 30u32, 0u64)
+    let t: u64 = 0u64
+    while capture.frame_index <= 32u64 {
+        let index = capture.frame_index
+        let current = capture.pixels()
+        // The picture before advancing by `index` steps matches still_bgra_for(index).
+        let still = still_bgra_for(320u32, 240u32, 320u32, 240u32, index)
+        assert std.bytes.eq(current, still.view_of())
+        let _ = capture.advance(t)
+        t += 33_333_333u64
+    }
+    // Still with a different stream size uses the bilinear resize path.
+    let capture2 = FakeCapture.new_at(64u32, 64u32, 32u32, 32u32, 30u32, 0u64)
+    let _ = capture2.advance(0u64)
+    let resized = capture2.still_bgra(32u32, 32u32)
+    assert resized.len() == 32u64 * 32u64 * 4u64
+    assert resized[0] != capture2.buffer[0]
+}
+
+test "resize_bgra averages a 2x2 picture into one pixel" {
+    let src: [u8; 16] = [
+        0u8, 100u8, 200u8, 255u8,
+        10u8, 110u8, 210u8, 255u8,
+        20u8, 120u8, 220u8, 255u8,
+        30u8, 130u8, 230u8, 255u8,
+    ]
+    let dst = resize_bgra(src, 8u64, 2u32, 2u32, 1u32, 1u32)
+    assert dst.len() == 4u64
+    assert dst[0] == 15u8
+    assert dst[1] == 115u8
+    assert dst[2] == 215u8
+    assert dst[3] == 255u8
+}
+
+test "fake display geometry follows the position and scale" {
+    let display = FakeDisplay.new()
+    assert display.poll_geometry() is .None
+    let left = display.activate(2400u32, 1600u32, 2.0, "left")
+    assert left.display_id == 99u32
+    assert left.device_name == "\\\\.\\FAKE_SIDETAB"
+    assert left.x == -2400i32 && left.y == 0i32
+    assert left.width_pt() == 1200u32 && left.height_pt() == 800u32
+    assert display.poll_geometry() is .Some(_)
+    let scaled = display.set_scale(1.5)?
+    assert scaled.scale == 1.5
+    let right = display.set_position("right")?
+    assert right.x == 1920i32
+    let kept = display.set_position("other")?
+    assert kept.x == 1920i32
+    display.deactivate()
+    assert display.poll_geometry() is .None
+    let failed: bool = try {
+        let _ = display.set_scale(2.0)?
+        false
+    } catch {
+        FakeDisplayError.NoActiveDisplay => true
+    }
+    assert failed
+}
+
+test "fake source shares the frame index between handles" {
+    let source = FakeSource.new(320u32, 240u32, 320u32, 240u32, 120u32)
+    assert source.fps == 30u32
+    source.publish(7u64)
+    let other = source.share()
+    assert other.frame_index() == 7u64
+    other.publish(9u64)
+    assert source.frame_index() == 9u64
+    FakeSource.release(move other)
+    FakeSource.release(move source)
+}
+
+priv fn run_fake_from_handoff(handoff: std.sync.Channel<FakeSource>, queue: u64, stop: std.tasks.CancelToken)
+    needs { Os, std.sys.Clock, std.tasks.Tasks } {
+    let source: FakeSource = loop {
+        match std.sync.Channel.try_recv(handoff) {
+            .Ok(value) => break value,
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(1i64)),
+        }
+    }
+    run_fake_capture(queue, move source, stop)
+}
+
+test "fake capture posts frame events in a fork until cancelled" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let queue: u64 = Os.queue_new()
+        defer Os.queue_free(queue)
+        let source = FakeSource.new(64u32, 64u32, 64u32, 64u32, 30u32)
+        let handoff: std.sync.Channel<FakeSource> = std.sync.Channel.new<FakeSource>(1u64)
+        match handoff.try_send(move source) {
+            .Ok(_) => {},
+            .Err(error) => {
+                match error {
+                    .Closed { item } => FakeSource.release(move item),
+                    .Full { item } => FakeSource.release(move item),
+                }
+            }
+        }
+        let saw_frame: bool = false
+        scope {
+            let stop = std.tasks.scope_token()
+            let task = fork { run_fake_from_handoff(handoff, queue, stop) }
+            let event = Event { kind: 0u32, source: 0u32, handle: 0u64, a: 0u64, b: 0u64, c: 0u64 }
+            let n: i32 = Os.queue_wait(queue, mut event, 2_000_000i64)
+            if n != 0 && event.kind == EVENT_FRAME && event.handle != 0u64 { saw_frame = true }
+            assert saw_frame
+            stop.cancel()
+            let _ = std.tasks.Task.join(move task)
+        }
+        std.sync.Channel.close_drain(move handoff) { move item => FakeSource.release(move item) }
+    }
+}

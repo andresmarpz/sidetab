@@ -1,0 +1,23 @@
+/// Wall and monotonic clock helpers for the engine.
+namespace engine;
+
+/// Wall-clock seconds since the Unix epoch.
+pub fn unix_secs() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000_000i64).to_u64() }
+}
+
+/// The current wall clock as RFC 3339 UTC, e.g. `2026-12-05T18:00:00Z`.
+pub fn now_rfc3339() -> str needs { std.sys.Clock } {
+    sidetab.trust_store.format_unix_rfc3339(unix_secs())
+}
+
+/// Wall-clock milliseconds since the Unix epoch, matching Swift's trusted.json timestamps.
+pub fn wall_ms() -> i64 needs { std.sys.Clock } {
+    std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000i64)
+}
+
+/// Engine uptime in microseconds, the one monotonic clock for frames, capture and telemetry.
+pub fn uptime_us() -> u64 needs { Os } {
+    Os.now_us()
+}

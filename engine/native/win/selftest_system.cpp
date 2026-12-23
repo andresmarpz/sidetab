@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -366,6 +367,40 @@ static bool exercise_power_throttling(void) {
     return sys_check("power_throttling_streaming_unthrottled", throttled == 0);
 }
 
+// `powercfg /requests` lists every power request with its reason. It needs an elevated shell.
+static bool read_power_requests(std::string &out) {
+    FILE *pipe = _popen("powercfg /requests 2>&1", "r");
+    if (!pipe) return false;
+    char buffer[512];
+    out.clear();
+    while (fgets(buffer, sizeof(buffer), pipe)) out += buffer;
+    return _pclose(pipe) == 0;
+}
+
+static bool exercise_display_awake(void) {
+    const char *reason = "Sidetab is showing this screen on a tablet";
+    std::string before, during, after;
+    if (!read_power_requests(before)) {
+        printf("display_awake: powercfg /requests unavailable (not elevated)\n");
+        return true;
+    }
+    st_streaming(1);
+    st_streaming(1);
+    st_streaming(0);
+    bool read_during = read_power_requests(during);
+    st_streaming(0);
+    bool read_after = read_power_requests(after);
+    size_t display = during.find("DISPLAY:");
+    size_t entry = during.find(reason);
+    bool held = read_during && display != std::string::npos && entry != std::string::npos && entry > display &&
+        entry < during.find("SYSTEM:");
+    bool ok = sys_check("display_awake_while_a_session_streams", held && before.find(reason) == std::string::npos);
+    ok = sys_check("display_awake_released_after_the_last_session",
+                   read_after && after.find(reason) == std::string::npos) && ok;
+    if (!ok) printf("%s", during.c_str());
+    return ok;
+}
+
 static bool exercise_gpu_scheduling(void) {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
@@ -563,6 +598,7 @@ bool exercise_system(void) {
     bool ok = true;
     ok = exercise_role_scheduling() && ok;
     ok = exercise_power_throttling() && ok;
+    ok = exercise_display_awake() && ok;
     ok = exercise_gpu_scheduling() && ok;
     ok = exercise_queue_events() && ok;
     ok = exercise_queue_timing() && ok;

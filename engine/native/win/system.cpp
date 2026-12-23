@@ -861,6 +861,34 @@ void st_watch_system(StHandle queue) {
 
 static volatile LONG g_streaming_refs = 0;
 
+// The request object counts set and clear calls, so overlapping sessions stay balanced.
+static HANDLE display_request(void) {
+    static HANDLE request = []() -> HANDLE {
+        static wchar_t text[] = L"Sidetab is showing this screen on a tablet";
+        REASON_CONTEXT reason{};
+        reason.Version = POWER_REQUEST_CONTEXT_VERSION;
+        reason.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
+        reason.Reason.SimpleReasonString = text;
+        HANDLE handle = PowerCreateRequest(&reason);
+        if (handle == INVALID_HANDLE_VALUE) {
+            win_log("[system] PowerCreateRequest failed (%lu)", (unsigned long)GetLastError());
+        }
+        return handle;
+    }();
+    return request;
+}
+
+// Windows needs the system request too, or the display request does not stop sleep.
+static void set_display_awake(uint32_t awake) {
+    HANDLE request = display_request();
+    if (request == INVALID_HANDLE_VALUE) return;
+    const POWER_REQUEST_TYPE types[] = {PowerRequestDisplayRequired, PowerRequestSystemRequired};
+    for (POWER_REQUEST_TYPE type : types) {
+        BOOL ok = awake ? PowerSetRequest(request, type) : PowerClearRequest(request, type);
+        if (!ok) win_log("[system] power request %d failed (%lu)", (int)type, (unsigned long)GetLastError());
+    }
+}
+
 static void set_power_throttling(uint32_t streaming) {
     static LONG logged = 0;
     PROCESS_POWER_THROTTLING_STATE state;
@@ -890,6 +918,7 @@ void st_streaming(uint32_t active) {
             // Allow timer resolution and keep the process out of EcoQoS while streaming.
             std::call_once(g_nvapi_once, win_nvapi_drs_apply);
             set_power_throttling(1);
+            set_display_awake(1);
             MMRESULT result = timeBeginPeriod(1);
             if (result != TIMERR_NOERROR) {
                 win_log("[system] timeBeginPeriod(1) failed (%u)", (unsigned)result);
@@ -903,6 +932,7 @@ void st_streaming(uint32_t active) {
                 win_log("[system] timeEndPeriod(1) failed (%u)", (unsigned)result);
             }
             set_power_throttling(0);
+            set_display_awake(0);
         } else if (remaining < 0) {
             InterlockedExchange(&g_streaming_refs, 0);
         }

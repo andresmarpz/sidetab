@@ -21,6 +21,8 @@ unless a source gives one; the experiment is what decides.
   lost packets, not a radio that stops for 100 ms.
 - Nothing here removes the 16-18 ms swap-to-light floor, and nothing there explains the ~100 ms
   outliers. `port/latency-lab` traced most of those to startup and cut them; merge that first.
+- Two design ideas go beyond settings: keep region work from holding back finished video frames (A),
+  and give the cursor and control their own connection (B). Both need one measurement first.
 - Sidetab is already ahead on lossless text, measuring, the client-drawn cursor and not flooding a
   slow tablet.
 
@@ -41,6 +43,64 @@ In the Sidetab columns, `W/` = `engine/native/win/` and `T/` =
 **Licence.** All five projects are GPL-3.0 and Sidetab is MIT. This report holds facts and ideas in
 our own words. Write each change from platform documentation and our own tests, with their source
 closed. Items marked **(L)** need extra care, because the natural code would look like theirs.
+
+## How their streaming works, and what the design teaches
+
+```text
+capture thread --[1 slot, newest wins]--> encode thread --[queue]--> send thread --UDP--> receive thread
+                                                ^                                            |
+                                                '---- "send a keyframe" / "these are lost" --'
+                                                                                             v
+                                       screen <-- output thread, newest frame wins <-- hardware decoder
+```
+
+- **Setup.** HTTPS for pairing, RTSP to agree on size, codec and bitrate, then three separate UDP
+  paths: video, audio, and an ENet control path that carries input (`S/stream.h:19-21`) `[code]`.
+- **Host.** Capture, encode and send are different threads. Capture leaves its picture in one slot,
+  and a newer picture replaces an unread one (`S/video.cpp:3218`, `S/thread_safe.h`) `[code]`.
+- **Every frame is a video frame.** One H.264, HEVC or AV1 stream carries text, video and cursor.
+- **Repair.** The client reports lost frames or asks for a keyframe; the host never waits for it.
+- **Client.** On devices that allow it, the receive thread feeds the decoder directly. The output
+  thread keeps only the newest decoded frame in its lowest-latency mode, and gives it straight to the
+  display layer (`A/binding/video/MediaCodecDecoderRenderer.java:1015-1055,1755`) `[code]`.
+
+| Design choice | Theirs | Ours | Verdict |
+|---|---|---|---|
+| Picture model | one video stream | exact regions plus video | keep ours: exact text, no video decode for small changes |
+| Newest frame wins | one slot before the encoder | the same (`latest_frame`) | equal |
+| Slow client | keeps sending, client drops | acks hold capture | keep ours; tune it (item 4) |
+| Host threads | one job per thread | one session thread does most of it | **learn: A** |
+| Network paths | video apart from control | everything on one TCP connection | **learn: B** |
+| Tablet output | decoder to display layer | decoder to GL canvas to display | ours costs ~4.8 ms, but regions need the canvas |
+
+### A. Do not let region work hold back a finished video frame
+
+- **We:** one session thread receives captures, finished H.264 frames, acks and timers
+  (`engine/session.blood:876-960,1104-1130`). It also runs the region diff, waits for the GPU
+  (`waitUntilCompleted` in `engine/native/mac/regions.m`) and compresses, before it reads the next
+  event (`engine/session_regions.blood:820`) `[code]`.
+- **Why:** a video frame that finishes encoding during that work waits for it. So does an ack that
+  would free a slot. Region encoding in a drag took 5.1 ms p50 and 8.6 ms p95 in the
+  `port/mac-capture` log `[ours]`, so the wait could reach that size in mixed content `[infer]`.
+- **Idea:** a region worker with a one-slot, newest-wins input. The session thread only orders and
+  sends. Effort M-L. Risk: regions and video must still reach the tablet in the right order.
+- **Prove it first:** log the time from "encoder done" to "session thread picks it up", on
+  `video_window` and `mix`. If p95 is under 1 ms, drop the idea. Mac first: regions are off by
+  default on Windows.
+
+### B. A second connection for the cursor and control
+
+- **We:** cursor, control and video share one TCP connection. An urgent message can pass video in our
+  own queue, but not video already in the kernel: 279,680 bytes in our loopback test, about 56 ms at
+  40 Mb/s (`engine/native/net.c`) `[ours]`. After a lost packet, TCP also holds everything behind it.
+- **They:** keep control on its own path, so late video cannot delay it `[code]`.
+- **Idea:** a second small TCP connection for cursor, acks, ping and keyframe requests. This takes the
+  useful part of their design without UDP. Effort L: the protocol now treats a second connection
+  from the same tablet as a replacement (`docs/protocol.md:23`), and pairing must bind the two.
+- **Limit:** it does not help when the radio stops, because both connections stop.
+- **Prove it first:** record cursor send-to-arrival time in the `badwifi` profile during `fullvideo`
+  and with no video. The difference is the most this can win. It may already be small after
+  `port/control-path`.
 
 ## Ranked ideas
 
@@ -301,7 +361,7 @@ lines in one place, M = one module, L = protocol or several modules.
 | Hybrid-GPU hooks | They hook a system DLL so capture works on laptops with two GPUs (`S/platform/windows/display_base.cpp:445-484`). Too fragile. We already pick the adapter that owns the output (`W/capture.cpp:882`). |
 | Bundled virtual display changes | Apollo uses its own driver. Changing ours gives no known latency gain. |
 | Decoder straight to a video layer | Our docs rejected it: it breaks the single canvas, and does not move the 16-18 ms floor. |
-| ENet channels, gamepad, relative mouse | They solve problems of a game stream over UDP. |
+| ENet itself, gamepad, relative mouse | They serve a game stream over UDP. The separate control path is worth taking: idea B. |
 | Scroll inertia | They have none. It would be our own design. |
 
 AMD and Intel: Sunshine runs AMF at ultra-low latency with latency-bound VBR and VBAQ

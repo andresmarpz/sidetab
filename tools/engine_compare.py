@@ -1,19 +1,29 @@
 #!/usr/bin/env python3
 """Compare two Sidetab engines with the fake source, round by round.
 
-The engines are started one at a time on the same machine (old, new, new, old, ...), always
-with --fake-source, and driven by tools/probe.py through tools/stream_check.py. It measures
-startup, connect to first frame and first still, CPU, memory, received frame rate, frame
-interval spread, quit time and executable size.
+The engines are started one at a time on the same host (alternating old/new order each pair),
+always with --fake-source, and driven by tools/probe.py through tools/stream_check.py.
 
-With --gate it becomes a build gate: paired bootstrap 95% intervals of the median difference
-per metric, with a small floor per metric. Exit codes: 0 pass, 1 slower, 2 inconclusive or
-broken. Rounds are fixed before the run; a wide interval is reported as inconclusive instead
-of being re-rolled until it turns green.
+Gate design (fixed before a run; never extended after seeing a result):
+- Planned paired-round looks are 20, 40 and 80 accepted pairs.
+- A row is tested only while undecided. Its two-sided confidence interval uses
+  alpha = 0.05 / (number of looks * number of rows) (Bonferroni over planned looks and
+  rows), so family-wise error over all looks and rows is at most 5%. A row stops at the
+  first look whose interval decides it: pass, worse-within-tolerance (ci_low > 0 and
+  ci_low <= floor), or fail (ci_low > floor). Rows still undecided after look 80 are
+  inconclusive, and any inconclusive row makes the gate exit 2 (blocked).
+- Tail frame-interval rows pool every raw interval from each side's accepted rounds and
+  bootstrap whole paired rounds (paired cluster bootstrap of the pooled p50/p95 change),
+  instead of taking a median of per-round p95 values.
+- Every paired round is watched by an independent host-stall watcher process
+  (tools/host_watch.py). If the watcher sees a scheduling gap >= HOST_STALL_THRESHOLD_MS,
+  the whole pair is rejected and both sides are repeated, up to HOST_STALL_MAX_RETRIES
+  times; every rejected attempt and its reason is kept in the results JSON and logs.
+- CPU time on Windows comes from QueryProcessCycleTime cycles calibrated against QPC
+  (not GetProcessTimes' 15.6 ms scheduler ticks); macOS uses proc_pid_rusage nanoseconds.
+- The floors in METRICS are fixed and kept unless A/A data justifies a written proposal.
 
-Usage:
-    python3 tools/engine_compare.py --old PATH --new PATH --rounds 10 --out results.json
-    python3 tools/engine_compare.py --old PATH --new PATH --gate --out results.json
+Exit codes: 0 pass, 1 slower, 2 inconclusive or broken.
 """
 import argparse
 import ctypes
@@ -27,6 +37,7 @@ import re
 import shutil
 import socket
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -48,6 +59,15 @@ sys.path.insert(0, HERE)
 import stream_check  # reuses EngineProcess, run_probe and the check error type
 
 SCENARIOS = ("classic", "hybrid", "stills", "tiled", "regions")
+
+# Gate design constants (fixed before a run; CLI overrides exist for local harness tests only).
+GATE_ALPHA = 0.05
+PLANNED_LOOKS = (20, 40, 80)
+HOST_STALL_THRESHOLD_MS = 25.0
+HOST_STALL_INTERVAL_MS = 2.0
+HOST_STALL_MAX_RETRIES = 2
+BOOTSTRAP_ITERATIONS = 4000
+SELFTEST_ROWS = 30
 
 SCOPE_NOTE = (
     "Fake source only: the picture is generated in CPU memory at about 24 fps with pauses by "
@@ -130,6 +150,14 @@ if os.name == "nt":
         ctypes.POINTER(_FILETIME),
     ]
     _kernel32.GetProcessTimes.restype = wintypes.BOOL
+    _kernel32.GetCurrentProcess.argtypes = []
+    _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    try:
+        _kernel32.QueryProcessCycleTime.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(ctypes.c_ulonglong)]
+        _kernel32.QueryProcessCycleTime.restype = wintypes.BOOL
+    except AttributeError:
+        pass
     _psapi.GetProcessMemoryInfo.argtypes = [
         wintypes.HANDLE,
         ctypes.POINTER(_PROCESS_MEMORY_COUNTERS),
@@ -138,8 +166,91 @@ if os.name == "nt":
     _psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
 
 
+_CPU_COUNTER = {
+    "method": "ps",
+    "cycles_per_second": None,
+    "calibrated": False,
+}
+
+
 def _filetime_seconds(ft):
     return ((ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 1e7
+
+
+def init_cpu_counter():
+    """Set up the host's fine-grained process CPU counter before measuring."""
+    global _CPU_COUNTER
+    if os.name == "nt":
+        query = getattr(_kernel32, "QueryProcessCycleTime", None)
+        if query is not None:
+            handle = _kernel32.GetCurrentProcess()
+            readings = []
+            for _ in range(3):
+                before = ctypes.c_ulonglong(0)
+                after = ctypes.c_ulonglong(0)
+                if not query(handle, ctypes.byref(before)):
+                    break
+                t0 = time.perf_counter()
+                while time.perf_counter() - t0 < 0.12:
+                    pass
+                t1 = time.perf_counter()
+                if not query(handle, ctypes.byref(after)):
+                    break
+                if after.value > before.value and t1 > t0:
+                    readings.append((after.value - before.value) / (t1 - t0))
+            if readings:
+                readings.sort()
+                rate = readings[len(readings) // 2]
+                if 1e8 < rate < 1e12:
+                    _CPU_COUNTER = {
+                        "method": "win_query_process_cycle_time",
+                        "cycles_per_second": rate,
+                        "calibrated": True,
+                    }
+                    return _CPU_COUNTER
+        _CPU_COUNTER = {"method": "win_get_process_times", "cycles_per_second": None, "calibrated": True}
+        return _CPU_COUNTER
+    if sys.platform == "darwin":
+        _CPU_COUNTER = {"method": "darwin_proc_pid_rusage", "cycles_per_second": None, "calibrated": True}
+        return _CPU_COUNTER
+    _CPU_COUNTER = {"method": "ps", "cycles_per_second": None, "calibrated": True}
+    return _CPU_COUNTER
+
+
+def cpu_counter_info():
+    return dict(_CPU_COUNTER)
+
+
+_MAC_LIBPROC = None
+_MAC_TIMEBASE = None
+
+
+def _mac_cpu_seconds(pid):
+    global _MAC_LIBPROC, _MAC_TIMEBASE
+    try:
+        if _MAC_LIBPROC is None:
+            lib = ctypes.CDLL("/usr/lib/libproc.dylib")
+            lib.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+            lib.proc_pid_rusage.restype = ctypes.c_int
+            _MAC_LIBPROC = lib
+            class _Timebase(ctypes.Structure):
+                _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+            timebase = _Timebase()
+            libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            libsystem.mach_timebase_info.argtypes = [ctypes.POINTER(_Timebase)]
+            libsystem.mach_timebase_info.restype = ctypes.c_int
+            if libsystem.mach_timebase_info(ctypes.byref(timebase)) == 0 and timebase.denom:
+                _MAC_TIMEBASE = (timebase.numer, timebase.denom)
+            else:
+                _MAC_TIMEBASE = (1, 1)
+        buffer = ctypes.create_string_buffer(4096)
+        if _MAC_LIBPROC.proc_pid_rusage(int(pid), 4, buffer) != 0:
+            return None
+        user_ticks, system_ticks = struct.unpack_from("<QQ", buffer.raw, 16)
+        numer, denom = _MAC_TIMEBASE
+        return (user_ticks + system_ticks) * numer / (denom * 1e9)
+    except Exception:
+        return None
 
 
 def _parse_ps_time(text):
@@ -161,21 +272,28 @@ def sample_process(proc):
         return None
     if os.name == "nt":
         handle = wintypes.HANDLE(int(proc._handle))
-        creation = _FILETIME()
-        exit_time = _FILETIME()
-        kernel = _FILETIME()
-        user = _FILETIME()
-        if not _kernel32.GetProcessTimes(
-            handle, ctypes.byref(creation), ctypes.byref(exit_time),
-            ctypes.byref(kernel), ctypes.byref(user)
-        ):
-            return None
         counters = _PROCESS_MEMORY_COUNTERS()
         counters.cb = ctypes.sizeof(counters)
         if not _psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
             return None
+        cpu_s = None
+        if _CPU_COUNTER["method"] == "win_query_process_cycle_time":
+            cycles = ctypes.c_ulonglong(0)
+            if _kernel32.QueryProcessCycleTime(handle, ctypes.byref(cycles)):
+                cpu_s = cycles.value / _CPU_COUNTER["cycles_per_second"]
+        if cpu_s is None:
+            creation = _FILETIME()
+            exit_time = _FILETIME()
+            kernel = _FILETIME()
+            user = _FILETIME()
+            if not _kernel32.GetProcessTimes(
+                handle, ctypes.byref(creation), ctypes.byref(exit_time),
+                ctypes.byref(kernel), ctypes.byref(user)
+            ):
+                return None
+            cpu_s = _filetime_seconds(kernel) + _filetime_seconds(user)
         return {
-            "cpu_s": _filetime_seconds(kernel) + _filetime_seconds(user),
+            "cpu_s": cpu_s,
             "rss_bytes": int(counters.WorkingSetSize),
             "peak_bytes": int(counters.PeakWorkingSetSize),
         }
@@ -196,7 +314,9 @@ def sample_process(proc):
         rss_kb = int(parts[0])
     except ValueError:
         return None
-    cpu_s = _parse_ps_time(parts[1])
+    cpu_s = _mac_cpu_seconds(proc.pid) if sys.platform == "darwin" else None
+    if cpu_s is None:
+        cpu_s = _parse_ps_time(parts[1])
     if cpu_s is None:
         return None
     return {
@@ -252,7 +372,7 @@ def percentile(sorted_values, p):
     return sorted_values[index]
 
 
-def run_one(engine_path, engine_name, scenario, round_number, seconds, port, extra_engine_args=(), keep_intervals=False, probe_no_cursor=False, template_dir=None, probe_template_dir=None):
+def run_one(engine_path, engine_name, scenario, round_number, seconds, port, extra_engine_args=(), keep_intervals=False, probe_no_cursor=False, template_dir=None, probe_template_dir=None, engine_env=None):
     out_dir = tempfile.mkdtemp(prefix="sidetab-engine-compare-")
     engine_data_dir = os.path.join(out_dir, "engine")
     probe_data_dir = os.path.join(out_dir, "probe")
@@ -312,7 +432,8 @@ def run_one(engine_path, engine_name, scenario, round_number, seconds, port, ext
 
         if scenario != "regions":
             release_probe()
-        engine_proc = stream_check.EngineProcess(argv, out_dir, high_priority=True)
+        engine_proc = stream_check.EngineProcess(
+            argv, out_dir, high_priority=True, env=engine_env)
         engine_proc.wait_ready()
         engine_proc.ensure_running("after ready")
         if scenario == "regions":
@@ -453,7 +574,102 @@ def summarize(values):
     }
 
 
-def bootstrap_median_ci(diffs, seed_key, iterations=4000):
+HOST_WATCH_SCRIPT = os.path.join(HERE, "host_watch.py")
+
+
+def start_host_watch(threshold_ms=HOST_STALL_THRESHOLD_MS, interval_ms=HOST_STALL_INTERVAL_MS):
+    directory = tempfile.mkdtemp(prefix="sidetab-host-watch-")
+    out_path = os.path.join(directory, "watch.json")
+    ready_path = os.path.join(directory, "ready")
+    stop_path = os.path.join(directory, "stop")
+    log_path = os.path.join(directory, "watch.log")
+    log = open(log_path, "w", encoding="utf-8")
+    argv = [
+        sys.executable, HOST_WATCH_SCRIPT,
+        "--out", out_path, "--ready", ready_path, "--stop", stop_path,
+        "--threshold-ms", str(threshold_ms), "--interval-ms", str(interval_ms),
+        "--max-seconds", "300",
+    ]
+    try:
+        proc = subprocess.Popen(
+            argv, stdout=log, stderr=subprocess.STDOUT, text=True,
+            encoding="utf-8", errors="replace")
+    except OSError as error:
+        log.close()
+        shutil.rmtree(directory, ignore_errors=True)
+        raise stream_check.CheckFailure("could not start host watcher: %s" % error)
+    deadline = time.perf_counter() + 10.0
+    while not os.path.exists(ready_path):
+        if proc.poll() is not None:
+            tail = stream_check.read_text(log_path)[-1200:]
+            log.close()
+            shutil.rmtree(directory, ignore_errors=True)
+            raise stream_check.CheckFailure(
+                "host watcher exited with code %s before ready: %s" % (proc.returncode, tail))
+        if time.perf_counter() >= deadline:
+            proc.kill()
+            proc.wait(timeout=5)
+            log.close()
+            shutil.rmtree(directory, ignore_errors=True)
+            raise stream_check.CheckFailure("host watcher did not become ready within 10s")
+        time.sleep(0.0005)
+    return {
+        "proc": proc, "log": log, "directory": directory,
+        "out_path": out_path, "stop_path": stop_path, "log_path": log_path,
+        "threshold_ms": threshold_ms, "interval_ms": interval_ms,
+        "started_monotonic_ns": time.monotonic_ns(),
+    }
+
+
+def stop_host_watch(handle):
+    if handle is None:
+        return None
+    proc = handle["proc"]
+    try:
+        with open(handle["stop_path"], "w", encoding="utf-8") as stop_file:
+            stop_file.write("stop\n")
+    except OSError as error:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        result = {
+            "error": "could not write host watcher stop file: %s" % error,
+            "threshold_ms": handle["threshold_ms"], "interval_ms": handle["interval_ms"],
+            "gaps": [], "max_gap_ms": None, "stopped_by_timeout": True,
+        }
+    else:
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+        result = None
+        if os.path.isfile(handle["out_path"]):
+            try:
+                with open(handle["out_path"], "r", encoding="utf-8") as watch_file:
+                    result = json.load(watch_file)
+            except (OSError, ValueError) as error:
+                result = {"error": "could not read host watcher output: %s" % error}
+        if result is None:
+            result = {
+                "error": "host watcher wrote no output (exit code %s)" % proc.returncode,
+                "threshold_ms": handle["threshold_ms"], "interval_ms": handle["interval_ms"],
+                "gaps": [], "max_gap_ms": None, "stopped_by_timeout": True,
+            }
+        result.setdefault("gaps", [])
+        result.setdefault("threshold_ms", handle["threshold_ms"])
+        result.setdefault("interval_ms", handle["interval_ms"])
+        result["log_tail"] = stream_check.read_text(handle["log_path"])[-800:]
+    try:
+        handle["log"].close()
+    except OSError:
+        pass
+    shutil.rmtree(handle["directory"], ignore_errors=True)
+    return result
+
+
+def bootstrap_median_ci(diffs, seed_key, alpha=GATE_ALPHA, iterations=BOOTSTRAP_ITERATIONS):
     if not diffs:
         return None, None
     rng = random.Random(zlib.crc32(seed_key.encode("utf-8")))
@@ -463,7 +679,7 @@ def bootstrap_median_ci(diffs, seed_key, iterations=4000):
         sample = [diffs[rng.randrange(n)] for _ in range(n)]
         medians.append(statistics.median(sample))
     medians.sort()
-    return percentile(medians, 0.025), percentile(medians, 0.975)
+    return percentile(medians, alpha / 2.0), percentile(medians, 1.0 - alpha / 2.0)
 
 
 def classify_gate(old_median, new_median, paired_diff_median, ci_low, ci_high, floor, pass_pct=0.05):
@@ -495,12 +711,13 @@ def classify_gate(old_median, new_median, paired_diff_median, ci_low, ci_high, f
 
 
 def paired_gate(old_values, new_values, higher_is_worse, abs_floor, pct_floor, seed_key,
-                pass_pct=0.05):
+                pass_pct=0.05, alpha=GATE_ALPHA):
     """Gate one metric from paired values; positive difference means new is worse."""
     if not old_values and not new_values:
-        return {"status": "not_applicable", "reason": "no values in this scenario"}
+        return {"status": "not_applicable", "reason": "no values in this scenario",
+                "alpha": alpha}
     if len(old_values) != len(new_values) or not old_values:
-        return {"status": "broken", "reason": "paired values missing"}
+        return {"status": "broken", "reason": "paired values missing", "alpha": alpha}
     diffs = []
     for old_value, new_value in zip(old_values, new_values):
         old_value = float(old_value)
@@ -508,7 +725,7 @@ def paired_gate(old_values, new_values, higher_is_worse, abs_floor, pct_floor, s
         diffs.append((new_value - old_value) if higher_is_worse else (old_value - new_value))
     old_median = statistics.median(float(v) for v in old_values)
     new_median = statistics.median(float(v) for v in new_values)
-    ci_low, ci_high = bootstrap_median_ci(diffs, seed_key)
+    ci_low, ci_high = bootstrap_median_ci(diffs, seed_key, alpha)
     floor = max(abs_floor, abs(old_median) * pct_floor)
     result = classify_gate(
         old_median, new_median, statistics.median(diffs), ci_low, ci_high, floor, pass_pct
@@ -517,12 +734,13 @@ def paired_gate(old_values, new_values, higher_is_worse, abs_floor, pct_floor, s
         "n": len(diffs),
         "old_median": old_median,
         "new_median": new_median,
+        "alpha": alpha,
     })
     return result
 
 
-def pooled_interval_gate(old_runs, new_runs, key, quantile, seed_key):
-    """Paired cluster bootstrap of pooled frame-interval p50/p95 across all rounds."""
+def pooled_interval_gate(old_runs, new_runs, key, quantile, seed_key, alpha=GATE_ALPHA):
+    """Pool all raw intervals per side per look; paired cluster bootstrap of the change."""
     old_by_round = {r["round"]: r for r in old_runs if r.get("ok")}
     new_by_round = {r["round"]: r for r in new_runs if r.get("ok")}
     pairs = []
@@ -530,85 +748,105 @@ def pooled_interval_gate(old_runs, new_runs, key, quantile, seed_key):
         old_record = old_by_round.get(round_number)
         new_record = new_by_round.get(round_number)
         if not old_record or not new_record:
-            return {"status": "broken", "reason": "a paired round failed or missed this metric"}
+            return {"status": "broken", "reason": "a paired round failed or missed this metric",
+                    "alpha": alpha}
         old_intervals = old_record.get("frame_intervals_ms")
         new_intervals = new_record.get("frame_intervals_ms")
         if not old_intervals or not new_intervals:
-            return {"status": "broken", "reason": "frame intervals missing"}
-        pairs.append((old_intervals, new_intervals))
+            return {"status": "broken", "reason": "frame intervals missing", "alpha": alpha}
+        pairs.append((sorted(float(x) for x in old_intervals),
+                      sorted(float(x) for x in new_intervals)))
     if not pairs:
-        return {"status": "broken", "reason": "no frame intervals"}
-    old_all = sorted(float(x) for pair in pairs for x in pair[0])
-    new_all = sorted(float(x) for pair in pairs for x in pair[1])
+        return {"status": "broken", "reason": "no frame intervals", "alpha": alpha}
+    old_all = sorted(value for pair in pairs for value in pair[0])
+    new_all = sorted(value for pair in pairs for value in pair[1])
     old_stat = percentile(old_all, quantile)
     new_stat = percentile(new_all, quantile)
-    diffs = []
-    for old_intervals, new_intervals in pairs:
-        diffs.append(
-            percentile(sorted(new_intervals), quantile) -
-            percentile(sorted(old_intervals), quantile)
-        )
-    rng = random.Random(zlib.crc32(seed_key.encode("utf-8")))
+    point_diff = new_stat - old_stat
+    rng = random.Random(zlib.crc32(("engine:pooled:%s:%s:%d" % (key, seed_key, len(pairs))).encode("utf-8")))
     n = len(pairs)
     boot = []
-    for _ in range(1000):
-        picks = [rng.randrange(n) for _ in range(n)]
-        old_pool = sorted(float(x) for i in picks for x in pairs[i][0])
-        new_pool = sorted(float(x) for i in picks for x in pairs[i][1])
+    for _ in range(BOOTSTRAP_ITERATIONS):
+        old_pool = []
+        new_pool = []
+        for _ in range(n):
+            old_values, new_values = pairs[rng.randrange(n)]
+            old_pool.extend(old_values)
+            new_pool.extend(new_values)
+        old_pool.sort()
+        new_pool.sort()
         boot.append(percentile(new_pool, quantile) - percentile(old_pool, quantile))
     boot.sort()
-    ci_low = percentile(boot, 0.025)
-    ci_high = percentile(boot, 0.975)
+    ci_low = percentile(boot, alpha / 2.0)
+    ci_high = percentile(boot, 1.0 - alpha / 2.0)
     floor = max(0.5, abs(old_stat) * 0.02)
     result = classify_gate(
-        old_stat, new_stat, statistics.median(diffs), ci_low, ci_high, floor, 0.05
+        old_stat, new_stat, point_diff, ci_low, ci_high, floor, 0.05
     )
     result.update({
-        "n": len(pairs),
+        "n": n,
         "old_median": old_stat,
         "new_median": new_stat,
         "pooled": True,
+        "raw_samples_old": len(old_all),
+        "raw_samples_new": len(new_all),
+        "alpha": alpha,
     })
     return result
 
 
-def evaluate_engine_gate(old_runs, new_runs):
+def evaluate_engine_gate(old_runs, new_runs, alpha, decided=None, look=None, active_keys=None):
     gate = {}
+    decided = {} if decided is None else decided
     old_by_round = {r["round"]: r for r in old_runs}
     new_by_round = {r["round"]: r for r in new_runs}
+    if active_keys is None:
+        active_keys = [item[0] for item in METRICS]
     for key, label, unit, higher_is_worse, abs_floor in METRICS:
+        if key not in active_keys:
+            gate[key] = {"status": "not_applicable", "reason": "not measured in this scenario",
+                         "alpha": alpha}
+            continue
+        if key in decided:
+            gate[key] = dict(decided[key])
+            continue
         if key in ("frame_interval_p50_ms", "frame_interval_p95_ms"):
             quantile = 0.5 if key == "frame_interval_p50_ms" else 0.95
-            gate[key] = pooled_interval_gate(
-                old_runs, new_runs, key, quantile, "engine:pooled:%s:%d" % (key, len(old_runs))
-            )
-            continue
-        old_values = []
-        new_values = []
-        missing = False
-        for round_number in sorted(set(old_by_round) | set(new_by_round)):
-            old_record = old_by_round.get(round_number)
-            new_record = new_by_round.get(round_number)
-            if not old_record or not new_record or not old_record.get("ok") or not new_record.get("ok"):
-                missing = True
-                continue
-            old_value = old_record.get(key)
-            new_value = new_record.get(key)
-            if old_value is None and new_value is None:
-                continue
-            if old_value is None or new_value is None:
-                missing = True
-                continue
-            old_values.append(old_value)
-            new_values.append(new_value)
-        if missing:
-            gate[key] = {"status": "broken", "reason": "a paired round failed or missed this metric"}
-            continue
-        gate[key] = paired_gate(
-            old_values, new_values, higher_is_worse, abs_floor, 0.02,
-            "engine:%s:%s" % (key, len(old_values)),
-        )
-    statuses = [entry["status"] for entry in gate.values() if entry["status"] != "not_applicable"]
+            entry = pooled_interval_gate(
+                old_runs, new_runs, key, quantile,
+                "engine:look:%s:%s:%d" % (key, look, len(old_runs)), alpha)
+        else:
+            old_values = []
+            new_values = []
+            missing = False
+            for round_number in sorted(set(old_by_round) | set(new_by_round)):
+                old_record = old_by_round.get(round_number)
+                new_record = new_by_round.get(round_number)
+                if not old_record or not new_record or not old_record.get("ok") or not new_record.get("ok"):
+                    missing = True
+                    continue
+                old_value = old_record.get(key)
+                new_value = new_record.get(key)
+                if old_value is None and new_value is None:
+                    continue
+                if old_value is None or new_value is None:
+                    missing = True
+                    continue
+                old_values.append(old_value)
+                new_values.append(new_value)
+            if missing:
+                entry = {"status": "broken", "reason": "a paired round failed or missed this metric",
+                         "alpha": alpha}
+            else:
+                entry = paired_gate(
+                    old_values, new_values, higher_is_worse, abs_floor, 0.02,
+                    "engine:look:%s:%d:%d" % (key, look, len(old_values)), alpha=alpha)
+        if entry["status"] not in ("inconclusive", "not_applicable", "broken"):
+            entry["decided_at_look"] = look
+            decided[key] = dict(entry)
+        gate[key] = entry
+    statuses = [entry["status"] for entry in gate.values()
+                if entry["status"] not in ("not_applicable",)]
     if "broken" in statuses:
         overall = "broken"
     elif "fail" in statuses:
@@ -617,7 +855,7 @@ def evaluate_engine_gate(old_runs, new_runs):
         overall = "inconclusive"
     else:
         overall = "pass"
-    return gate, overall
+    return gate, decided, overall
 
 
 def build_scenario_summary(old_runs, new_runs):
@@ -720,23 +958,29 @@ def _parse_selftest_output(text):
     return old_values, new_values
 
 
-def run_selftest_gate(selftest_path, rounds):
+def run_selftest_gate(selftest_path, looks):
+    looks = list(looks)
+    alpha = GATE_ALPHA / (len(looks) * SELFTEST_ROWS)
     section = {
         "path": selftest_path,
-        "rounds": rounds,
+        "looks": looks,
+        "alpha": alpha,
+        "confidence": 1.0 - alpha,
         "rounds_measured": 0,
         "note": SELFTEST_NOTE,
         "metrics": {},
+        "look_trace": [],
         "status": "broken",
         "error": None,
     }
     per_round = []
+    decided = {}
+    last_gate = {}
     env = os.environ.copy()
     env["SIDETAB_REGIONS_WARP"] = "1"
     env["SIDETAB_CAPTURE_VARIANT"] = "full-cpu,stale-cpu"
-    # The round count is fixed before looking at outcomes; extra looks after an
-    # inconclusive interval would make the 95% intervals too optimistic.
-    for round_number in range(1, rounds + 1):
+    # The design is in the module docstring: fixed looks, Bonferroni over looks and rows.
+    for round_number in range(1, looks[-1] + 1):
         try:
             popen_extra = {}
             if os.name == "nt":
@@ -757,25 +1001,53 @@ def run_selftest_gate(selftest_path, rounds):
         if not old_values or set(old_values) != set(new_values):
             section["error"] = "selftest round %d lacked paired stage values" % round_number
             return section
+        if len(old_values) != SELFTEST_ROWS:
+            section["error"] = "selftest round %d produced %d rows, expected %d" % (
+                round_number, len(old_values), SELFTEST_ROWS)
+            return section
         per_round.append((old_values, new_values))
+        section["rounds_measured"] = len(per_round)
         print("selftest round %d: %d paired stage metrics" % (round_number, len(old_values)),
               flush=True)
-    keys = sorted(per_round[0][0])
-    for key in keys:
-        old_values = [item[0][key] for item in per_round]
-        new_values = [item[1][key] for item in per_round]
-        if "/timer/" in key:
-            abs_floor = 0.05 if key.endswith("_p95_ms") else 0.02
-        else:
-            abs_floor = 0.05
-        gate = paired_gate(
-            old_values, new_values, True, abs_floor, 0.05,
-            "selftest:%s:%d" % (key, len(old_values)), pass_pct=0.0
-        )
-        gate["old_values"] = old_values
-        gate["new_values"] = new_values
-        section["metrics"][key] = gate
-    statuses = [entry["status"] for entry in section["metrics"].values()]
+        if round_number not in looks:
+            continue
+        keys = sorted(per_round[0][0])
+        current_gate = {}
+        for key in keys:
+            if key in decided:
+                current_gate[key] = dict(decided[key])
+                continue
+            old_vals = [item[0][key] for item in per_round]
+            new_vals = [item[1][key] for item in per_round]
+            if "/timer/" in key:
+                abs_floor = 0.05 if key.endswith("_p95_ms") else 0.02
+            else:
+                abs_floor = 0.05
+            gate = paired_gate(
+                old_vals, new_vals, True, abs_floor, 0.05,
+                "selftest:look:%d:%s:%d" % (round_number, key, len(old_vals)),
+                pass_pct=0.0, alpha=alpha,
+            )
+            gate["old_values"] = old_vals
+            gate["new_values"] = new_vals
+            if gate["status"] not in ("inconclusive", "not_applicable", "broken"):
+                gate["decided_at_look"] = round_number
+                decided[key] = dict(gate)
+            current_gate[key] = gate
+        last_gate = current_gate
+        section["look_trace"].append({
+            "look": round_number,
+            "decided": [key for key in keys
+                        if current_gate[key].get("decided_at_look") == round_number],
+            "statuses": {key: current_gate[key]["status"] for key in keys},
+        })
+        if all(key in decided for key in keys):
+            break
+    if not last_gate:
+        section["error"] = "selftest produced no planned look"
+        return section
+    section["metrics"] = last_gate
+    statuses = [entry["status"] for entry in last_gate.values()]
     if "broken" in statuses:
         section["status"] = "broken"
     elif "fail" in statuses:
@@ -784,9 +1056,7 @@ def run_selftest_gate(selftest_path, rounds):
         section["status"] = "inconclusive"
     else:
         section["status"] = "pass"
-    section["rounds_measured"] = len(per_round)
     return section
-
 
 def format_value(value, key):
     if value is None:
@@ -821,6 +1091,8 @@ def _gate_table_row(key, label, unit, entry):
         verdict = "broken"
     else:
         verdict = status
+    if gate.get("decided_at_look") is not None and status not in ("not_applicable", "broken"):
+        verdict += " @%s" % gate["decided_at_look"]
     ci_text = "n/a"
     if gate.get("ci_low") is not None:
         ci_text = "%s .. %s" % (format_value(gate["ci_low"], key), format_value(gate["ci_high"], key))
@@ -846,20 +1118,36 @@ def render_markdown(results):
     gate_mode = results.get("gate", {}).get("enabled", False)
     lines = ["# Engine comparison", ""]
     lines.append("- Mode: `--fake-source` only in CPU memory%s." % ("; gate mode" if gate_mode else ""))
-    lines.append("- Rounds per engine and scenario: %d; stream seconds per run: %s." % (
-        results["rounds"], results["seconds"]))
-    lines.append("- Old (baseline `%s`): `%s` (%d bytes); New: `%s` (%d bytes)." % (
-        results["old"].get("name", os.path.basename(results["old"]["path"])),
-        results["old"]["path"], results["old"]["size_bytes"],
-        results["new"]["path"], results["new"]["size_bytes"]))
-    lines.append("- Host: %s (%s)." % (
-        results["host"]["platform"], results["host"]["machine"]))
+    if results.get("old") and results.get("new"):
+        lines.append("- Planned rounds / looks: %s; stream seconds per run: %s." % (
+            results.get("looks") or results["rounds"], results["seconds"]))
+        lines.append("- Old (baseline `%s`): `%s` (%d bytes); New: `%s` (%d bytes)." % (
+            results["old"].get("name", os.path.basename(results["old"]["path"])),
+            results["old"]["path"], results["old"]["size_bytes"],
+            results["new"]["path"], results["new"]["size_bytes"]))
+    else:
+        lines.append("- Self-test-only gate; planned looks: %s." % (results.get("looks"),))
+    if results.get("engine_env"):
+        lines.append("- Scripted source environment: `%s`." % json.dumps(results["engine_env"], sort_keys=True))
+    lines.append("- Host: %s (%s); CPU counter: %s." % (
+        results["host"]["platform"], results["host"]["machine"],
+        results["host"].get("cpu_counter", {}).get("method", "unknown")))
     lines.append("- Scope: %s" % SCOPE_NOTE)
     lines.append("- Pipeline telemetry: %s" % TELEMETRY_NOTE)
     if results.get("probe_no_cursor"):
         lines.append("- Probe HELLO omits the client-side cursor offer so both engines use the same path.")
     if gate_mode:
+        design = results["gate"].get("design") or {}
         lines.append("- Gate configuration: %s" % GATE_NOTE)
+        if design:
+            lines.append(
+                "- Gate design: fixed looks `%s`; family alpha %s; engine row alpha %s "
+                "(%d rows); self-test row alpha %s (%d rows); host-stall threshold %s ms, "
+                "max retries %s; rejected pairs retained in results JSON." % (
+                    design.get("planned_looks"), design.get("family_alpha"),
+                    design.get("engine_row_alpha"), design.get("engine_rows"),
+                    design.get("selftest_row_alpha"), design.get("selftest_rows"),
+                    design.get("host_stall_threshold_ms"), design.get("host_stall_max_retries")))
         lines.append("- Gate result: **%s** (exit %s)." % (
             results["gate"]["status"].upper(), results["gate"]["exit_code"]))
     lines.append("")
@@ -951,8 +1239,9 @@ def render_markdown(results):
         lines.append("")
         old_failed = [r for r in data["rounds"] if r["engine"] == "old" and not r["ok"]]
         new_failed = [r for r in data["rounds"] if r["engine"] == "new" and not r["ok"]]
-        lines.append("Rounds measured per engine: %d; failed old %d, new %d." % (
-            data.get("rounds_measured", results["rounds"]), len(old_failed), len(new_failed)))
+        lines.append("Rounds measured per engine: %d; failed old %d, new %d; host-stall pairs rejected: %d; stopped at look: %s." % (
+            data.get("rounds_measured", results["rounds"]), len(old_failed), len(new_failed),
+            data.get("host_stalls_rejected", 0), data.get("stopped_at_look")))
         if data.get("status"):
             lines.append("")
             lines.append("Gate scenario status: **%s**." % data["status"].upper())
@@ -962,7 +1251,7 @@ def render_markdown(results):
                     record["engine"], record["round"], record["error"]))
         lines.append("")
         if gate_mode:
-            lines.append("| Metric | Old median | Old p95 | Old spread | New median | New p95 | New spread | Paired delta median | 95% CI | Floor | Gate |")
+            lines.append("| Metric | Old median | Old p95 | Old spread | New median | New p95 | New spread | Paired delta | CI | Floor | Gate |")
             lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
             order = sorted(
                 METRICS,
@@ -1025,7 +1314,7 @@ def render_markdown(results):
             lines.append("")
             lines.append("Error: %s" % selftest["error"])
         lines.append("")
-        lines.append("| Stage metric | Old median | Old spread | New median | New spread | Paired delta | 95% CI | Floor | Gate |")
+        lines.append("| Stage metric | Old median | Old spread | New median | New spread | Paired delta | CI | Floor | Gate |")
         lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---|")
         keys = sorted(
             selftest.get("metrics", {}).keys(),
@@ -1068,18 +1357,43 @@ def render_markdown(results):
 
 def scenario_run(engine_path, engine_name, scenario, round_number, seconds, port,
                  extra_engine_args=(), keep_intervals=False, probe_no_cursor=False,
-                 template_dir=None, probe_template_dir=None):
+                 template_dir=None, probe_template_dir=None, engine_env=None):
     return run_one(
         engine_path, engine_name, scenario, round_number, seconds, port,
-        extra_engine_args, keep_intervals, probe_no_cursor, template_dir, probe_template_dir)
+        extra_engine_args, keep_intervals, probe_no_cursor, template_dir, probe_template_dir,
+        engine_env=engine_env)
+
+
+def _parse_looks(text):
+    try:
+        values = [int(part.strip()) for part in text.split(",") if part.strip()]
+    except ValueError:
+        raise argparse.ArgumentTypeError("looks must be comma-separated integers")
+    if not values or values[0] < 1 or any(b <= a for a, b in zip(values, values[1:])):
+        raise argparse.ArgumentTypeError("looks must be positive and strictly increasing")
+    return tuple(values)
+
+
+def _look_status(gate_entries):
+    statuses = [entry.get("status") for entry in gate_entries.values()]
+    if "broken" in statuses:
+        return "broken"
+    if "fail" in statuses:
+        return "fail"
+    if "inconclusive" in statuses:
+        return "inconclusive"
+    return "pass"
 
 
 def main(argv):
     parser = argparse.ArgumentParser(
         description="Interleaved old/new engine comparison with the fake source.")
-    parser.add_argument("--old", required=True, help="path to the old engine executable")
-    parser.add_argument("--new", required=True, help="path to the new engine executable")
-    parser.add_argument("--rounds", type=int, default=10, help="measured rounds per engine")
+    parser.add_argument("--old", default=None, help="path to the old engine executable")
+    parser.add_argument("--new", default=None, help="path to the new engine executable")
+    parser.add_argument("--rounds", type=int, default=10,
+                        help="measured paired rounds in non-gate comparison mode")
+    parser.add_argument("--looks", default=",".join(str(x) for x in PLANNED_LOOKS),
+                        help="fixed planned accepted-pair looks for gate mode (default 20,40,80)")
     parser.add_argument("--out", required=True, help="path to write results JSON")
     parser.add_argument("--seconds", type=float, default=4.0,
                         help="stream seconds per probe run (default 4)")
@@ -1093,28 +1407,53 @@ def main(argv):
                         help="name of the old/baseline engine shown in tables")
     parser.add_argument("--no-cursor", action="store_true",
                         help="do not offer the client-side cursor in probe HELLO")
+    parser.add_argument("--fake-scenario", default=None,
+                        help="set SIDETAB_FAKE_SCENARIO for both engines (scripted Blood source)")
+    parser.add_argument("--fake-seed", default=None, help="set SIDETAB_FAKE_SEED when scripted")
+    parser.add_argument("--capture-fps", type=int, default=None,
+                        help="set SIDETAB_CAPTURE_FPS (60 or 120) for scripted scenes")
     parser.add_argument("--selftest", default=None,
                         help="Windows native self-test executable for WARP stage gate metrics")
-    parser.add_argument("--selftest-rounds", type=int, default=5,
-                        help="paired runs of the native self-test stage metrics (default 5)")
+    parser.add_argument("--selftest-only", action="store_true",
+                        help="only run the sequential Windows self-test gate")
+    parser.add_argument("--stall-threshold-ms", type=float, default=HOST_STALL_THRESHOLD_MS,
+                        help="host watcher gap threshold in ms (default 25)")
+    parser.add_argument("--stall-max-retries", type=int, default=HOST_STALL_MAX_RETRIES,
+                        help="max host-stall retries per pair (default 2)")
     args = parser.parse_args(argv)
+    try:
+        looks = _parse_looks(args.looks)
+    except argparse.ArgumentTypeError as error:
+        parser.error(str(error))
     if args.rounds < 1:
         parser.error("--rounds must be at least 1")
     if args.seconds <= 0:
         parser.error("--seconds must be positive")
-    if args.selftest_rounds < 1:
-        parser.error("--selftest-rounds must be at least 1")
+    if args.capture_fps is not None and args.capture_fps not in (60, 120):
+        parser.error("--capture-fps must be 60 or 120")
+    if args.stall_threshold_ms <= 0:
+        parser.error("--stall-threshold-ms must be positive")
+    if args.stall_max_retries < 0:
+        parser.error("--stall-max-retries must not be negative")
+    if args.selftest_only:
+        if not args.selftest:
+            parser.error("--selftest-only requires --selftest")
+    else:
+        if not args.old or not args.new:
+            parser.error("--old and --new are required unless --selftest-only is used")
+        for path in (args.old, args.new):
+            if not os.path.isfile(path):
+                parser.error("engine not found: %s" % path)
     scenarios = [s.strip() for s in args.scenarios.split(",") if s.strip()]
     for scenario in scenarios:
         if scenario not in SCENARIOS:
             parser.error("unknown scenario %r (choose from %s)" % (scenario, ", ".join(SCENARIOS)))
-    for path in (args.old, args.new):
-        if not os.path.isfile(path):
-            parser.error("engine not found: %s" % path)
     if args.selftest and not os.path.isfile(args.selftest):
         parser.error("selftest not found: %s" % args.selftest)
 
+    cpu_counter = init_cpu_counter()
     started_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    engine_alpha = GATE_ALPHA / (len(looks) * len(METRICS))
     results = {
         "started_at": started_at,
         "host": {
@@ -1123,33 +1462,62 @@ def main(argv):
             "machine": platform.machine(),
             "processor": platform.processor(),
             "python": platform.python_version(),
+            "cpu_counter": cpu_counter,
         },
-        "rounds": args.rounds,
+        "rounds": looks[-1] if args.gate else args.rounds,
+        "looks": list(looks),
         "seconds": args.seconds,
-        "old": {
-            "path": args.old,
-            "name": args.baseline_name or os.path.basename(args.old),
-            "size_bytes": os.path.getsize(args.old),
-        },
-        "new": {
-            "path": args.new,
-            "size_bytes": os.path.getsize(args.new),
-        },
         "scope": SCOPE_NOTE,
         "pipeline_telemetry": {"included": False, "reason": TELEMETRY_NOTE},
         "scenarios": {},
         "probe_no_cursor": bool(args.no_cursor),
         "gate": {
-            "enabled": bool(args.gate),
+            "enabled": bool(args.gate or args.selftest_only),
             "status": "pass",
             "exit_code": 0,
+            "design": {
+                "planned_looks": list(looks),
+                "family_alpha": GATE_ALPHA,
+                "engine_rows": len(METRICS),
+                "engine_row_alpha": engine_alpha,
+                "selftest_rows": SELFTEST_ROWS,
+                "selftest_row_alpha": GATE_ALPHA / (len(looks) * SELFTEST_ROWS),
+                "host_stall_threshold_ms": args.stall_threshold_ms,
+                "host_stall_max_retries": args.stall_max_retries,
+                "bootstrap_iterations": BOOTSTRAP_ITERATIONS,
+            },
             "engine_args": ["--no-idle-refresh"] if args.gate else [],
         },
     }
+    if not args.selftest_only:
+        results["old"] = {
+            "path": args.old,
+            "name": args.baseline_name or os.path.basename(args.old),
+            "size_bytes": os.path.getsize(args.old),
+        }
+        results["new"] = {
+            "path": args.new,
+            "size_bytes": os.path.getsize(args.new),
+        }
+        if args.fake_scenario or args.capture_fps is not None:
+            results["engine_env"] = {}
+            if args.fake_scenario:
+                results["engine_env"]["SIDETAB_FAKE_SCENARIO"] = args.fake_scenario
+                results["engine_env"]["SIDETAB_FAKE_SEED"] = str(args.fake_seed or "1")
+            if args.capture_fps is not None:
+                results["engine_env"]["SIDETAB_CAPTURE_FPS"] = str(args.capture_fps)
+
+    engine_env = None
+    if args.fake_scenario or args.capture_fps is not None:
+        engine_env = os.environ.copy()
+        if args.fake_scenario:
+            engine_env["SIDETAB_FAKE_SCENARIO"] = args.fake_scenario
+            engine_env["SIDETAB_FAKE_SEED"] = str(args.fake_seed or "1")
+        if args.capture_fps is not None:
+            engine_env["SIDETAB_CAPTURE_FPS"] = str(args.capture_fps)
 
     port_counter = 0
     any_failure = False
-    overall_gate_statuses = []
 
     def next_port():
         nonlocal port_counter
@@ -1173,21 +1541,28 @@ def main(argv):
             pass
         return directory
 
-    prepared_engine = prepare_identity_dir("sidetab-engine-prepared-")
-    prepared_probe = prepare_identity_dir("sidetab-probe-prepared-")
+    if args.selftest and (args.gate or args.selftest_only):
+        # The engine family and self-test family are each Bonferroni-corrected over their
+        # planned looks and rows; running the self-test after the engine scenarios keeps
+        # the WARP measurement free of streaming CPU contention.
+        pass
+
+    if not args.selftest_only:
+        prepared_engine = prepare_identity_dir("sidetab-engine-prepared-")
+        prepared_probe = prepare_identity_dir("sidetab-probe-prepared-")
+    else:
+        prepared_engine = prepared_probe = None
     try:
         if args.gate:
-            # Fixed rounds are chosen before the first result. Stopping only when a
-            # row has turned conclusive would bias the confidence intervals.
             for scenario in scenarios:
-                records = []
                 warmup_records = []
                 warmup_extra = ["--no-idle-refresh"]
                 for side, engine_path in (("old", args.old), ("new", args.new)):
                     port = next_port()
                     warmup = scenario_run(
                         engine_path, side, scenario, 0, min(1.0, args.seconds), port,
-                        warmup_extra, False, args.no_cursor, prepared_engine, prepared_probe)
+                        warmup_extra, False, args.no_cursor, prepared_engine, prepared_probe,
+                        engine_env=engine_env)
                     warmup_records.append({
                         "engine": side,
                         "ok": warmup.get("ok"),
@@ -1197,74 +1572,193 @@ def main(argv):
                         scenario, side,
                         "ok" if warmup.get("ok") else "FAILED: %s" % warmup.get("error")),
                         flush=True)
-                for next_round in range(1, args.rounds + 1):
-                    if next_round % 2 == 1:
+                accepted_records = []
+                rejected_pairs = []
+                look_trace = []
+                decided = {}
+                active_keys = [key for key, _, _, _, _ in METRICS
+                               if not (key == "connect_first_still_ms"
+                                       and scenario not in ("stills", "hybrid"))]
+                gate_entries = {
+                    key: ({"status": "inconclusive", "reason": "no look reached"}
+                          if key in active_keys else
+                          {"status": "not_applicable", "reason": "not measured in this scenario"})
+                    for key, _, _, _, _ in METRICS
+                }
+                scenario_status = "broken"
+                stopped_at_look = None
+                pair_broken = False
+                max_attempts = 1 + args.stall_max_retries
+                for pair_index in range(1, looks[-1] + 1):
+                    if pair_broken:
+                        break
+                    if pair_index % 2 == 1:
                         order = [("old", args.old), ("new", args.new)]
                     else:
                         order = [("new", args.new), ("old", args.old)]
-                    run_broken = False
-                    for side, engine_path in order:
-                        port = next_port()
-                        record = scenario_run(
-                            engine_path, side, scenario, next_round, args.seconds, port,
-                            warmup_extra, True, args.no_cursor, prepared_engine, prepared_probe)
-                        record["order"] = "first" if side == order[0][0] else "second"
-                        print("%s round %d %-3s: %s" % (
-                            scenario, next_round, side,
-                            "ok" if record["ok"] else "FAILED: %s" % record["error"]),
-                            flush=True)
-                        if not record["ok"]:
+                    accepted_this_pair = None
+                    for attempt in range(1, max_attempts + 1):
+                        watch_handle = start_host_watch(
+                            args.stall_threshold_ms, HOST_STALL_INTERVAL_MS)
+                        watch_result = None
+                        pair_records = []
+                        failed_here = False
+                        try:
+                            for side, engine_path in order:
+                                port = next_port()
+                                record = scenario_run(
+                                    engine_path, side, scenario, pair_index, args.seconds, port,
+                                    warmup_extra, True, args.no_cursor, prepared_engine,
+                                    prepared_probe, engine_env=engine_env)
+                                record["round"] = pair_index
+                                record["attempt"] = attempt
+                                record["order"] = "first" if side == order[0][0] else "second"
+                                pair_records.append(record)
+                                print("%s pair %d attempt %d %-3s: %s" % (
+                                    scenario, pair_index, attempt, side,
+                                    "ok" if record["ok"] else "FAILED: %s" % record["error"]),
+                                    flush=True)
+                                if not record["ok"]:
+                                    failed_here = True
+                                    break
+                        finally:
+                            watch_result = stop_host_watch(watch_handle)
+                        if failed_here:
                             any_failure = True
-                            run_broken = True
-                        records.append(record)
-                        if run_broken:
+                            pair_broken = True
+                            rejected_pairs.append({
+                                "round": pair_index,
+                                "attempt": attempt,
+                                "reason": "run_failed",
+                                "records": pair_records,
+                                "host_watch": watch_result,
+                            })
+                            for record in pair_records:
+                                record["host_watch"] = watch_result
                             break
-                    if run_broken:
+                        gaps = watch_result.get("gaps") or []
+                        watch_error = watch_result.get("error")
+                        if watch_error:
+                            any_failure = True
+                            pair_broken = True
+                            rejected_pairs.append({
+                                "round": pair_index,
+                                "attempt": attempt,
+                                "reason": "watcher_error: %s" % watch_error,
+                                "records": pair_records,
+                                "host_watch": watch_result,
+                            })
+                            break
+                        watch_summary = {
+                            "method": watch_result.get("method"),
+                            "threshold_ms": watch_result.get("threshold_ms"),
+                            "interval_ms": watch_result.get("interval_ms"),
+                            "samples": watch_result.get("samples"),
+                            "max_gap_ms": watch_result.get("max_gap_ms"),
+                            "gaps": gaps,
+                        }
+                        for record in pair_records:
+                            record["host_watch"] = watch_summary
+                        stalled = bool(gaps)
+                        if stalled and attempt < max_attempts:
+                            reason = "host_stall max_gap_ms=%.1f gaps=%d threshold_ms=%.1f" % (
+                                watch_result.get("max_gap_ms") or 0.0, len(gaps),
+                                watch_result.get("threshold_ms") or args.stall_threshold_ms)
+                            rejected_pairs.append({
+                                "round": pair_index,
+                                "attempt": attempt,
+                                "reason": reason,
+                                "records": pair_records,
+                                "host_watch": watch_result,
+                            })
+                            print("%s pair %d attempt %d REJECTED: %s; repeating both sides" % (
+                                scenario, pair_index, attempt, reason), flush=True)
+                            continue
+                        if stalled:
+                            reason = "host_stall retries exhausted max_gap_ms=%.1f gaps=%d" % (
+                                watch_result.get("max_gap_ms") or 0.0, len(gaps))
+                            for record in pair_records:
+                                record["host_stall_exhausted"] = reason
+                            print("%s pair %d attempt %d accepted WITH WARNING: %s" % (
+                                scenario, pair_index, attempt, reason), flush=True)
+                        accepted_this_pair = pair_records
                         break
-                old_runs = [r for r in records if r["engine"] == "old"]
-                new_runs = [r for r in records if r["engine"] == "new"]
-                summary = build_scenario_summary(old_runs, new_runs)
-                if any_failure or not all(r["ok"] for r in records):
-                    gate_entries = {
-                        key: {"status": "broken", "reason": "a paired round failed"}
-                        for key, _, _, _, _ in METRICS
-                    }
+                    if pair_broken:
+                        break
+                    if accepted_this_pair is None:
+                        any_failure = True
+                        pair_broken = True
+                        break
+                    accepted_records.extend(accepted_this_pair)
+                    if pair_index in looks:
+                        old_runs = [r for r in accepted_records if r["engine"] == "old"]
+                        new_runs = [r for r in accepted_records if r["engine"] == "new"]
+                        gate_entries, decided, _ = evaluate_engine_gate(
+                            old_runs, new_runs, engine_alpha, decided=decided, look=pair_index,
+                            active_keys=active_keys)
+                        statuses = {key: entry.get("status") for key, entry in gate_entries.items()}
+                        newly_decided = [key for key, entry in gate_entries.items()
+                                         if entry.get("decided_at_look") == pair_index]
+                        undecided = [key for key in active_keys
+                                     if key not in decided
+                                     and gate_entries.get(key, {}).get("status") == "inconclusive"]
+                        look_trace.append({
+                            "look": pair_index,
+                            "accepted_pairs": len(new_runs),
+                            "decided": newly_decided,
+                            "undecided": undecided,
+                            "statuses": statuses,
+                        })
+                        print("%s look %d (%d accepted pairs): decided %s; undecided %s" % (
+                            scenario, pair_index, len(new_runs),
+                            ",".join("%s=%s" % (key, gate_entries[key]["status"])
+                                     for key in newly_decided) or "none",
+                            ",".join(undecided) or "none"), flush=True)
+                        if not undecided and "broken" not in statuses.values():
+                            stopped_at_look = pair_index
+                            break
+                old_runs = [r for r in accepted_records if r["engine"] == "old"]
+                new_runs = [r for r in accepted_records if r["engine"] == "new"]
+                if not pair_broken and accepted_records:
+                    gate_entries, decided, _ = evaluate_engine_gate(
+                        old_runs, new_runs, engine_alpha, decided=decided,
+                        look=len(new_runs), active_keys=active_keys)
+                if pair_broken or any(entry.get("status") == "broken"
+                                      for entry in gate_entries.values()):
                     scenario_status = "broken"
                 else:
-                    gate_entries, scenario_status = evaluate_engine_gate(old_runs, new_runs)
+                    scenario_status = _look_status(gate_entries)
                 results["scenarios"][scenario] = {
-                    "rounds": records,
-                    "rounds_measured": len([r for r in records if r["engine"] == "new"]),
-                    "summary": summary,
+                    "rounds": accepted_records,
+                    "rounds_measured": len(new_runs),
+                    "rejected_pairs": rejected_pairs,
+                    "pairs_attempted": len(new_runs) + len(rejected_pairs),
+                    "host_stalls_rejected": len(rejected_pairs),
+                    "looks": list(looks),
+                    "look_trace": look_trace,
+                    "stopped_at_look": stopped_at_look,
+                    "summary": build_scenario_summary(old_runs, new_runs),
                     "gate": gate_entries,
                     "status": scenario_status,
                     "warmup": warmup_records,
+                    "alpha": engine_alpha,
                 }
-                overall_gate_statuses.append(scenario_status)
-                if any_failure:
+                if any_failure or scenario_status == "broken":
                     break
-            if any_failure or "broken" in overall_gate_statuses:
+            if any_failure or any(sc.get("status") == "broken"
+                                  for sc in results["scenarios"].values()):
                 results["gate"]["status"] = "broken"
                 results["gate"]["exit_code"] = 2
-            elif "fail" in overall_gate_statuses:
+            elif any(sc.get("status") == "fail" for sc in results["scenarios"].values()):
                 results["gate"]["status"] = "fail"
                 results["gate"]["exit_code"] = 1
-            elif "inconclusive" in overall_gate_statuses:
+            elif any(sc.get("status") == "inconclusive" for sc in results["scenarios"].values()):
                 results["gate"]["status"] = "inconclusive"
                 results["gate"]["exit_code"] = 2
             else:
                 results["gate"]["status"] = "pass"
                 results["gate"]["exit_code"] = 0
-            if args.selftest:
-                selftest = run_selftest_gate(args.selftest, args.selftest_rounds)
-                results["selftest"] = selftest
-                if selftest["status"] == "fail" and results["gate"]["exit_code"] == 0:
-                    results["gate"]["status"] = "fail"
-                    results["gate"]["exit_code"] = 1
-                elif selftest["status"] in ("broken", "inconclusive") and results["gate"]["exit_code"] == 0:
-                    results["gate"]["status"] = "inconclusive" if selftest["status"] == "inconclusive" else "broken"
-                    results["gate"]["exit_code"] = 2
-        else:
+        elif not args.selftest_only:
             for scenario in scenarios:
                 rounds = []
                 for round_index in range(args.rounds):
@@ -1276,7 +1770,8 @@ def main(argv):
                         port = next_port()
                         record = scenario_run(
                             engine_path, side, scenario, round_index + 1, args.seconds, port,
-                            (), False, args.no_cursor, prepared_engine, prepared_probe)
+                            (), False, args.no_cursor, prepared_engine, prepared_probe,
+                            engine_env=engine_env)
                         record["order"] = "first" if side == order[0][0] else "second"
                         print("%s round %d %-3s: %s" % (
                             scenario, round_index + 1, side,
@@ -1292,9 +1787,30 @@ def main(argv):
                     "rounds_measured": len(new_runs),
                     "summary": build_scenario_summary(old_runs, new_runs),
                 }
+        if args.selftest and (args.gate or args.selftest_only):
+            selftest = run_selftest_gate(args.selftest, looks)
+            results["selftest"] = selftest
+            if args.selftest_only:
+                if selftest["status"] == "fail":
+                    results["gate"]["status"] = "fail"
+                    results["gate"]["exit_code"] = 1
+                elif selftest["status"] in ("broken", "inconclusive"):
+                    results["gate"]["status"] = "inconclusive" if selftest["status"] == "inconclusive" else "broken"
+                    results["gate"]["exit_code"] = 2
+                else:
+                    results["gate"]["status"] = "pass"
+                    results["gate"]["exit_code"] = 0
+            elif selftest["status"] == "fail" and results["gate"]["exit_code"] == 0:
+                results["gate"]["status"] = "fail"
+                results["gate"]["exit_code"] = 1
+            elif selftest["status"] in ("broken", "inconclusive") and results["gate"]["exit_code"] == 0:
+                results["gate"]["status"] = "inconclusive" if selftest["status"] == "inconclusive" else "broken"
+                results["gate"]["exit_code"] = 2
     finally:
-        shutil.rmtree(prepared_engine, ignore_errors=True)
-        shutil.rmtree(prepared_probe, ignore_errors=True)
+        if prepared_engine:
+            shutil.rmtree(prepared_engine, ignore_errors=True)
+        if prepared_probe:
+            shutil.rmtree(prepared_probe, ignore_errors=True)
 
     markdown = render_markdown(results)
     results["markdown"] = markdown
@@ -1308,10 +1824,9 @@ def main(argv):
     print(markdown)
     print()
     print("wrote %s" % args.out)
-    if args.gate:
+    if args.gate or args.selftest_only:
         return results["gate"]["exit_code"]
     return 1 if any_failure else 0
-
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))

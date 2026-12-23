@@ -131,7 +131,7 @@ def set_windows_affinity(proc, mask):
 
 
 class EngineProcess:
-    def __init__(self, argv, out_dir, affinity=None, high_priority=False):
+    def __init__(self, argv, out_dir, affinity=None, high_priority=False, env=None):
         self.out_dir = out_dir
         self.events_path = os.path.join(out_dir, "events.log")
         self.stderr_path = os.path.join(out_dir, "engine.log")
@@ -140,6 +140,8 @@ class EngineProcess:
         self.affinity = None
         try:
             popen_extra = {}
+            if env is not None:
+                popen_extra["env"] = env
             if os.name == "nt" and high_priority:
                 popen_extra["creationflags"] = subprocess.HIGH_PRIORITY_CLASS
             self.proc = subprocess.Popen(

@@ -127,7 +127,8 @@ queues.
   - `captureStill` uses `SCScreenshotManager.captureSampleBuffer` at the stream size in BGRA
     for lossless stills. Not `captureImage(contentFilter:)`: on macOS 26 it renders the display
     without window shadows and the 1 px window rim, so stills pasted bare wallpaper around every
-    window (`research/still-shadow/compare.swift`: 146 of 950 blocks differ, max 215).
+    window (`research/results/shadow-ring-2026-12-06.md`: 146 of 950 blocks differ, max 215; the
+    comparison script is in commit `75f99a0`).
 - **`Encoder.swift`** — VideoToolbox H.264.
   - `VTCompressionSessionCreate` with low-latency rate control and a hardware-encoder
     requirement, relaxing the hardware requirement only if creation fails.

@@ -1,0 +1,14 @@
+/// Region codec corpus benchmark: exact dirty blocks, scroll shift match, production REGION
+/// encode/decode timing and wire sizes. Uses the real codecs in `core/`.
+Package {
+    name: "region_codec"
+    src: "."
+    entry: "region_codec.main"
+    deps: [Dep { name: "sidetab", source: .Workspace }]
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Env, .Fs, .Stdio]
+    batches: [
+        Batch { name: "region_codec", include: ["tools/region_codec/*.blood"], exclude: ["tools/region_codec/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["tools/region_codec/*_tests.blood"] }
+    ]
+}

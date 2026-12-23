@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # On-device decode study for docs/architecture-review.md. NEEDS EXCLUSIVE TABLET TIME (~10 min).
 #   research/decode-lab/run.sh <corpus-dir> <region-payload-dir> [serial]
-# <corpus-dir> comes from research/region-codec/render_corpus.sh, <region-payload-dir> from
-# `region-codec encode`. Encodes typing/hover/scroll tile streams with VideoToolbox (H.264 and
-# HEVC, as the engine would), then on the tablet times queue->output per frame for:
+# <corpus-dir> comes from tools/region_codec/render_corpus.sh, <region-payload-dir> from
+# `blood run region_codec.main --release -- encode <corpus> <out>`. Encodes typing/hover/scroll
+# tile streams with VideoToolbox (H.264 and HEVC, as the engine would), then on the tablet times
+# queue->output per frame for:
 #   hardware AVC low-latency (Surface and ByteBuffer output), software AVC (c2.android),
-#   hardware HEVC low-latency; and the lossless region decoder (LZ4/zstd/QOI + canvas copy).
+#   hardware HEVC low-latency; and the lossless region decoder (LZ4/zstd + canvas copy).
 set -euo pipefail
 corpus="$1"; payloads="$2"; serial="${3:-$(adb get-serialno)}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -51,10 +52,11 @@ for s in typing hover codescroll; do
   run c2.qti.avc.decoder.low_latency avc surface single $remote/${s}_s2.h264 1200 800
 done
 
-echo "==> lossless region decode (aarch64 static, one A78/A55 core as scheduled)"
-cargo build --release --target aarch64-unknown-linux-musl --manifest-path "$root/research/region-codec/Cargo.toml" \
-  --config 'target.aarch64-unknown-linux-musl.linker="rust-lld"' >/dev/null 2>&1
-adb push -q "$root/research/region-codec/target/aarch64-unknown-linux-musl/release/region-codec" "$remote/" >/dev/null
+echo "==> lossless region decode (aarch64 Blood binary, one A78/A55 core as scheduled)"
+blood="${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}"
+(cd "$root" && "$blood" build region_codec.main --release --opt 3 --lto thin \
+  --target android-arm64 -o "$work/region-codec") >/dev/null
+adb push -q "$work/region-codec" "$remote/" >/dev/null
 adb push -q "$payloads" "$remote/payloads" >/dev/null
 adb shell "chmod 755 $remote/region-codec; taskset 80 $remote/region-codec decode $remote/payloads 2>/dev/null || $remote/region-codec decode $remote/payloads"
 adb shell "rm -rf $remote"

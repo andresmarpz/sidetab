@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Renders the UI corpus offscreen with headless Chrome at 2400x1600 (1200x800 points, 2x).
-# Usage: research/region-codec/render_corpus.sh <out-dir>
+# Usage: tools/region_codec/render_corpus.sh <out-dir>
 set -euo pipefail
 out="$1"; src="$(cd "$(dirname "$0")/corpus-src" && pwd)"
 chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"

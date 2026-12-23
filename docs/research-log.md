@@ -87,6 +87,48 @@ portrait). Mac: MacBook Pro M5.
 
 ## Entries (newest first)
 
+### 2026-12-22: Swift and Rust research prototypes retired; region corpus benchmark in Blood
+- Hypothesis: the architecture-review prototypes answered their questions and their code can be
+  recovered from git; only the corpus codec benchmark stays useful for future measurements.
+- Method: removed `research/metal-diff/diff.swift`, `research/still-shadow/compare.swift`, and the
+  Rust `research/region-codec` (`Cargo.toml`, `Cargo.lock`, `src/main.rs`); ported the corpus
+  benchmark to `tools/region_codec/` (Blood, using `sidetab.region_codec` and
+  `sidetab.region_decode` from `core/`) and moved the corpus sources and renderer to
+  `tools/region_codec/{corpus-src,render_corpus.sh}`. `research/decode-lab/run.sh` now builds the
+  Blood tool for `android-arm64` instead of Cargo.
+- Numbers:
+  - Still-shadow diagnostic: 146–148 of 950 blocks differ, max 215; `captureSampleBuffer` matches
+    the SCStream (0 diff). Fix is in the engine; full evidence in
+    `research/results/shadow-ring-2026-12-06.md` and the 2026-12-06 entry below.
+  - Metal diff prototype: pooled surfaces p50 0.959 / p95 1.033 ms, new surface every frame p50
+    1.154 / p95 1.589 ms at 2400×1600 (600 diffs, commit+wait+readback); full file
+    `research/results/metal-diff-m5.txt`. Production uses the Metal diff; the CPU prototype is
+    superseded.
+  - Region codec corpus (same rendered corpus, M5): Blood tool reproduces dirty area and raw
+    packed bytes exactly (9 rows; e.g. typing 0.001/0.002 Mpx and 3.0/4.5 KB; pagescroll40
+    1.543/1.609 Mpx and 4520.2/4713.0 KB). Blood `lz4 KB / zstd KB` p50 vs Rust one-shot payload
+    p50: typing 0.6/0.4 vs 0.5/0.4; hover 5.8/3.9 vs 5.2/4.0; drag 6.3/3.3 vs 5.2/3.7;
+    codescroll 279.4/165.0 vs 232.5/144.8; codescroll-scroll 7.3/4.7 vs 6.4/4.7; pagescroll8
+    520.9/284.4 vs 424.0/220.5; pagescroll8-scroll 5.3/3.7 vs 4.7/3.7; pagescroll40
+    511.0/284.5 vs 418.0/224.6; pagescroll40-scroll 17.0/9.8 vs 14.1/10.3. The scroll win is
+    unchanged: pagescroll40 zstd 284.5→9.8 KB, lz4 511.0→17.0 KB. Blood sizes are full production
+    REGION messages chunked at `HOST_CHUNK_RAW` = 256 KiB, so large frames pay chunk restarts and
+    headers (and Blood's own LZ4/zstd encoders differ from `lz4_flex`/libzstd); ratios and the
+    codec ranking agree. The tool keeps the study's 16 px dirty grid, finer than the 64 px wire
+    grid, so its decode run calls `region_decode.decompress_chunks` + the reference blit rather
+    than the wire parser. Blood `decode` timings (p50 ms, LZ4/zstd): pagescroll40 ~2.9/2.1,
+    pagescroll40-scroll ~0.10/0.08; Rust decode was 2.19/5.58 and 0.09/0.41 ms (its zstd was
+    ruzstd). QOI/PNG/xor/zstd-3 study
+    codecs were not ported: the result already showed PNG 2–4× larger than zstd-1 and slower, QOI
+    no advantage, XOR not worth a mode, and zstd-3 not used in the product.
+- Verdict: **KEPT** (findings in production; corpus benchmark ported to Blood).
+- Commit/branch: original Rust `research/region-codec` last at `cebaa66`; metal-diff
+  `research/metal-diff/diff.swift` last at `cebaa66`; still-shadow
+  `research/still-shadow/compare.swift` last at `75f99a0`. Results stay in
+  `research/results/{region-encode-m5.md,region-decode-m5.md,metal-diff-m5.txt,shadow-ring-2026-12-06.md}`.
+- Why: Swift/Rust port cleanup; the corpus benchmark remains useful for evaluating new UI
+  corpora and codec settings against the production core.
+
 ### 2026-12-07: Stage 7 validation — Wi-Fi 5 GHz link budget and rung governor (spec 05 §9)
 - Hypothesis: spec 05's link meter, token bucket, chunked settles, progressive refresh and rung governor stop Wi-Fi collapse on `youtube`, `scroll`, `drag` and `fullvideo`.
 - Method: `night-0607` (`c2b4559`), real 5 GHz Wi-Fi (5220 MHz, 120 Hz panel, `ADB=/usr/bin/false` + `adb reverse --remove-all`), all 6 workloads back to back, plus post-restart SF glass check on `typing` and `youtube`.

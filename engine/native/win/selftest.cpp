@@ -1,6 +1,5 @@
 // Runs the Windows bindings that need no display, driver or pointer. CI builds and runs it.
 #include "../platform.h"
-#include "win.h"
 
 #include <cstdio>
 #include <cstring>
@@ -146,25 +145,29 @@ static StHandle make_test_frame(uint32_t width, uint32_t height, uint32_t seed) 
     return st_frame_from_bgra(pixels.data(), pixels.size(), width, height, nullptr, 0);
 }
 
-static void drain_events(StHandle queue, std::vector<TestEvent> &events) {
+static bool read_event(StHandle queue, int64_t timeout_us, TestEvent &event) {
     StEvent raw;
-    while (st_queue_wait(queue, &raw, 0)) {
-        TestEvent event;
-        event.kind = raw.kind;
-        event.source = raw.source;
-        event.a = raw.a;
-        event.b = raw.b;
-        event.c = raw.c;
-        if (raw.handle) {
-            if (raw.kind == ST_EVENT_SAMPLE) {
-                size_t len = st_bytes_len(raw.handle);
-                event.bytes.resize(len);
-                if (len) st_bytes_read(raw.handle, event.bytes.data(), len);
-            }
-            st_bytes_free(raw.handle);
+    if (!st_queue_wait(queue, &raw, timeout_us)) return false;
+    event = TestEvent{};
+    event.kind = raw.kind;
+    event.source = raw.source;
+    event.a = raw.a;
+    event.b = raw.b;
+    event.c = raw.c;
+    if (raw.handle) {
+        if (raw.kind == ST_EVENT_SAMPLE) {
+            size_t len = st_bytes_len(raw.handle);
+            event.bytes.resize(len);
+            if (len) st_bytes_read(raw.handle, event.bytes.data(), len);
         }
-        events.push_back(std::move(event));
+        st_bytes_free(raw.handle);
     }
+    return true;
+}
+
+static void drain_events(StHandle queue, std::vector<TestEvent> &events) {
+    TestEvent event;
+    while (read_event(queue, 0, event)) events.push_back(std::move(event));
 }
 
 static void split_nals(const std::vector<uint8_t> &data, std::vector<std::pair<size_t, size_t>> &nals) {
@@ -848,28 +851,7 @@ static StHandle make_realistic_frame(uint32_t width, uint32_t height, uint32_t f
 struct DiagRow {
     std::string scenario;
     double avg_bytes = 0.0;
-    WinEncoderBitrateDiag diag{};
 };
-
-static void print_diag_row(const DiagRow &row) {
-    const WinEncoderBitrateDiag &d = row.diag;
-    char qp_set[32];
-    if (d.max_qp_set) {
-        snprintf(qp_set, sizeof(qp_set), "0x%08lX", static_cast<unsigned long>(d.set_max_qp_hr));
-    } else {
-        snprintf(qp_set, sizeof(qp_set), "skipped");
-    }
-    printf("%-28s | avg %7.0f B | mean set=0x%08lX get=0x%08lX val=%u | max set=0x%08lX get=0x%08lX val=%u | "
-           "rc set=0x%08lX get=0x%08lX val=%u | out_avg get=0x%08lX val=%u | qp set=%s get=0x%08lX val=%u | "
-           "cfg %u/%u raised=%d\n",
-           row.scenario.c_str(), row.avg_bytes, static_cast<unsigned long>(d.set_mean_hr),
-           static_cast<unsigned long>(d.get_mean_hr), d.mean_bitrate, static_cast<unsigned long>(d.set_max_hr),
-           static_cast<unsigned long>(d.get_max_hr), d.max_bitrate, static_cast<unsigned long>(d.set_rc_hr),
-           static_cast<unsigned long>(d.get_rc_hr), d.rate_control_mode,
-           static_cast<unsigned long>(d.get_output_avg_hr), d.output_avg_bitrate, qp_set,
-           static_cast<unsigned long>(d.get_max_qp_hr), d.max_qp, d.normal_bitrate, d.high_bitrate,
-           d.bitrate_raised);
-}
 
 static StHandle diag_create_encoder(StHandle queue, uint32_t id, uint32_t max_qp, uint32_t bitrate,
                                     const char *label) {
@@ -905,32 +887,24 @@ static bool run_diag_segment(const char *scenario, StHandle encoder, StHandle qu
         st_encoder_submit(encoder, frame, p, 0);
         st_frame_release(frame);
     }
-    WinEncoderBitrateDiag diag{};
-    bool queried = win_encoder_bitrate_diag(encoder, &diag);
-    std::vector<TestEvent> events;
-    drain_events(queue, events);
-    if (!queried) {
-        printf("  %s: expected bitrate diagnostics, got failure\n", scenario);
-        return false;
-    }
     bool ok = true;
-    if (events.size() != total_frames) {
-        printf("  %s: expected %u events, got %zu\n", scenario, total_frames, events.size());
-        ok = false;
-    }
     double sum = 0.0;
     uint32_t measured = 0;
-    size_t limit = events.size() < total_frames ? events.size() : total_frames;
-    for (size_t i = 0; i < limit; i++) {
-        if (events[i].kind != ST_EVENT_SAMPLE) {
-            printf("  %s frame %zu: expected SAMPLE, got %u\n", scenario, i, static_cast<unsigned>(events[i].kind));
+    for (uint32_t i = 0; i < total_frames; i++) {
+        TestEvent event;
+        if (!read_event(queue, 5000000, event)) {
+            printf("  %s frame %u: expected an event within 5 s, got timeout\n", scenario, i);
+            return false;
+        }
+        if (event.kind != ST_EVENT_SAMPLE) {
+            printf("  %s frame %u: expected SAMPLE, got %u\n", scenario, i, static_cast<unsigned>(event.kind));
             ok = false;
             continue;
         }
-        if (!expect_u64("source", source_id, events[i].source)) ok = false;
-        if (!expect_u64("pts", pts[i], events[i].a)) ok = false;
+        if (!expect_u64("source", source_id, event.source)) ok = false;
+        if (!expect_u64("pts", pts[i], event.a)) ok = false;
         if (i >= skip_frames) {
-            sum += static_cast<double>(events[i].bytes.size());
+            sum += static_cast<double>(event.bytes.size());
             measured++;
         }
     }
@@ -940,7 +914,6 @@ static bool run_diag_segment(const char *scenario, StHandle encoder, StHandle qu
     }
     row.scenario = scenario;
     row.avg_bytes = measured ? sum / static_cast<double>(measured) : 0.0;
-    row.diag = diag;
     return ok;
 }
 
@@ -1034,9 +1007,10 @@ static bool exercise_encoder_bitrate_diag(void) {
         if (!within_about_factor(name, switch1b, created1)) ok = false;
         (void)switch1a;
     }
-    printf("bitrate diagnostic table:\n");
-    printf("scenario                     | frame size  | bitrate property HRESULTs and read-back values\n");
-    for (size_t i = 0; i < rows.size(); i++) print_diag_row(rows[i]);
+    printf("bitrate diagnostic table (software, GitHub runner):\n");
+    for (size_t i = 0; i < rows.size(); i++) {
+        printf("%-32s %8.0f B/frame\n", rows[i].scenario.c_str(), rows[i].avg_bytes);
+    }
     return check("encoder_bitrate_diag", ok);
 }
 

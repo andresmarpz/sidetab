@@ -1,12 +1,69 @@
 /// Session link budget, link meter, telemetry lines, the 1 s tick and stats.
 namespace engine;
 
+pub fn send_host_ping(s: Session, now_us: i64) needs { Os } {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    sidetab.wire.append_host_ping_payload(mut payload, now_us.to_u64())
+    ClientLink.send(s.client, sidetab.wire.HOST_PING, move payload)
+}
+
+pub fn send_telemetry_control(s: Session, mode: u8, host_time_us: Option<u64>) needs { Os } {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    sidetab.wire.append_telemetry_payload(mut payload, mode, host_time_us)
+    ClientLink.send(s.client, sidetab.wire.TELEMETRY, move payload)
+}
+
+priv fn link_meter_bps(s: Session) -> Option<f64> {
+    match s.link.meter {
+        .Some(meter) => .Some(meter.bps()),
+        .None => .None,
+    }
+}
+
 pub fn start_link_budget(mut s: Session) needs { Os } {
-    let _ = s
+    stop_link_budget(mut s)
+    s.link.active = s.link.enabled && !ClientLink.is_loopback(s.client)
+    if !s.link.active { return }
+    let start_us: i64 = now_us_i64()
+    let meter = sidetab.link_budget.LinkMeter.new(sidetab.link_budget.LinkMeterConfig {}, start_us)
+    let bps: f64 = meter.bps()
+    s.link.meter = .Some(meter)
+    let count: i64 = s.video.scaled_encoders.len().to_i64()
+    let rung_count: i64 = if count > 1i64 { count } else { 1i64 }
+    s.link.rung_governor = .Some(sidetab.link_budget.RungGovernor.new(rung_count, sidetab.link_budget.RungGovernorConfig {}))
+    s.link.region_bucket = .Some(sidetab.link_budget.RegionBucket.new(sidetab.link_budget.BUCKET_DEPTH_WIFI, start_us))
+    s.link.region_rate_bps = sidetab.link_budget.region_rate(bps, 0.0f64)
+    let rounded_settings: f64 = std.f64.round(s.settings.bitrate_mbps * 1_000_000.0)
+    let settings_bps: i64 = rounded_settings.to_i64()
+    let video_target: i64 = if s.link.video_target_bps > 0i64 {
+        std.num.min(settings_bps, s.link.video_target_bps)
+    } else {
+        settings_bps
+    }
+    s.link.video_target_bps = video_target
+    let now_us: i64 = now_us_i64()
+    s.link.last_budget_compute_us = now_us
+    s.link.last_link_tick_us = now_us
+    s.link.last_link_line_us = now_us
+    s.link.last_link_ping_us = now_us
+    s.link.last_rtt_feed_us = now_us
+    s.link.region_est_bytes_per_block = sidetab.link_budget.INITIAL_EST_BYTES_PER_BLOCK
+    s.link.last_bitrate_change_us = 0i64
+    s.link.video_bytes_window.clear()
+    s.link.region_bytes_since_line = 0i64
+    s.link.overflow_count = 0i64
+    s.link.overflow_bytes = 0i64
+    s.link.settle_blocks_since_line = 0i64
+    s.deadlines.link_us = now_us + 25_000i64
 }
 
 pub fn stop_link_budget(mut s: Session) {
-    let _ = s
+    s.deadlines.link_us = 0i64
+    s.link.meter = .None
+    s.link.rung_governor = .None
+    s.link.region_bucket = .None
+    s.link.active = false
+    s.link.video_bytes_window.clear()
 }
 
 pub fn handle_send_done(
@@ -16,77 +73,372 @@ pub fn handle_send_done(
     done_us: i64,
     waited: bool,
 ) {
-    let _ = s
-    let _ = bytes
-    let _ = start_us
-    let _ = done_us
-    let _ = waited
+    if !s.link.active { return }
+    let meter_opt = std.mem.take<Option<sidetab.link_budget.LinkMeter>>(mut s.link.meter)
+    match move meter_opt {
+        .Some(meter) => {
+            meter.on_send_done(bytes, start_us, done_us, waited)
+            s.link.meter = .Some(move meter)
+        }
+        .None => {}
+    }
 }
 
 pub fn link_tick(mut s: Session) needs { Os } {
-    let _ = s
+    if s.stopped || !s.link.active {
+        s.deadlines.link_us = 0i64
+        return
+    }
+    let now_us: i64 = now_us_i64()
+    if now_us - s.link.last_link_ping_us >= 250_000i64 {
+        s.link.last_link_ping_us = now_us
+        send_host_ping(s, now_us)
+    }
+    let meter_opt = std.mem.take<Option<sidetab.link_budget.LinkMeter>>(mut s.link.meter)
+    match move meter_opt {
+        .Some(meter) => {
+            if now_us - s.link.last_rtt_feed_us >= 250_000i64 {
+                s.link.last_rtt_feed_us = now_us
+                let rtt: f64 = ClientLink.latest_rtt_ms(s.client)
+                if rtt > 0.0f64 { meter.on_rtt(rtt, now_us) }
+            }
+            meter.tick(now_us)
+            s.link.meter = .Some(move meter)
+        }
+        .None => {
+            s.deadlines.link_us = 0i64
+            return
+        }
+    }
+    let bucket_opt = s.link.region_bucket
+    match bucket_opt {
+        .Some(bucket) => {
+            let next_bucket = bucket
+            next_bucket.refill(now_us, s.link.region_rate_bps)
+            s.link.region_bucket = .Some(next_bucket)
+        }
+        .None => {}
+    }
+    if now_us - s.link.last_budget_compute_us >= 250_000i64 {
+        s.link.last_budget_compute_us = now_us
+        recompute_budgets(mut s, now_us)
+    }
+    if s.regions.active {
+        let gov_opt = std.mem.take<Option<sidetab.link_budget.RungGovernor>>(mut s.link.rung_governor)
+        match move gov_opt {
+            .Some(governor) => {
+                let backlog = ClientLink.backlog(s.client)
+                let change = governor.tick(
+                    now_us,
+                    s.link.video_target_bps.to_f64(),
+                    backlog.bytes,
+                    backlog_limit_bytes(s),
+                )
+                match change.why {
+                    .Some(why) => {
+                        let line: str = "{\"t\":\"rung\",\"tsUs\":${now_us},\"rung\":${change.rung},\"why\":\"${why}\"}"
+                        emit_telemetry_line(s, line)
+                    }
+                    .None => {}
+                }
+                s.link.rung_governor = .Some(move governor)
+            }
+            .None => {}
+        }
+    }
+    if now_us - s.link.last_link_line_us >= 1_000_000i64 {
+        s.link.last_link_line_us = now_us
+        emit_link_line(mut s, now_us)
+        s.link.region_bytes_since_line = 0i64
+        s.link.overflow_count = 0i64
+        s.link.overflow_bytes = 0i64
+        s.link.settle_blocks_since_line = 0i64
+    }
+    s.link.last_link_tick_us = now_us
 }
 
 pub fn recompute_budgets(mut s: Session, now_us: i64) needs { Os } {
-    let _ = s
-    let _ = now_us
+    let bps_opt: Option<f64> = link_meter_bps(s)
+    let bps: f64 = match bps_opt {
+        .Some(value) => value,
+        .None => return,
+    }
+    let video_1s: f64 = video_bytes_in_last_second(mut s, now_us)
+    s.link.region_rate_bps = sidetab.link_budget.region_rate(bps, video_1s)
+    let rounded_settings: f64 = std.f64.round(s.settings.bitrate_mbps * 1_000_000.0)
+    let settings_bps: i64 = rounded_settings.to_i64()
+    let target_f: f64 = sidetab.link_budget.video_target_bps(bps, settings_bps)
+    let target: i64 = target_f.to_i64()
+    if s.link.video_target_bps <= 0i64 {
+        s.link.video_target_bps = target
+        return
+    }
+    if now_us - s.link.last_bitrate_change_us < 1_000_000i64 { return }
+    let diff_raw = target - s.link.video_target_bps
+    let diff = if diff_raw < 0i64 { -diff_raw } else { diff_raw }
+    if diff * 100i64 >= s.link.video_target_bps * 15i64 {
+        s.link.video_target_bps = target
+        s.link.last_bitrate_change_us = now_us
+        apply_encoder_bitrate(mut s, target)
+    }
 }
 
 pub fn apply_encoder_bitrate(mut s: Session, bps: i64) needs { Os } {
-    let _ = s
-    let _ = bps
+    let bitrate_mbps: f64 = s.settings.bitrate_mbps
+    let native_high: f64 = default_high_mbps(bitrate_mbps)
+    let native_ratio: f64 = encoder_ratio(bitrate_mbps, native_high)
+    let (normal_bps, high_bps) = target_pair(bps, native_ratio)
+    if s.video.encoder != 0u64 {
+        Os.encoder_set_bitrate(s.video.encoder, normal_bps, high_bps)
+    }
+    if s.video.tile_encoders.len() > 0u64 {
+        let count: i64 = s.video.tile_encoders.len().to_i64()
+        let per_tile: i64 = std.num.max(1i64, bps / count)
+        let count_f: f64 = s.video.tile_encoders.len().to_f64()
+        let tile_mbps: f64 = bitrate_mbps / count_f
+        let tile_high_raw: f64 = tile_mbps * 4.0
+        let tile_high_floor: f64 = if tile_high_raw > 15.0 { tile_high_raw } else { 15.0 }
+        let tile_high_mbps: f64 = if tile_high_floor < 50.0 { tile_high_floor } else { 50.0 }
+        let tile_ratio: f64 = encoder_ratio(tile_mbps, tile_high_mbps)
+        let (tile_normal, tile_high) = target_pair(per_tile, tile_ratio)
+        for encoder in s.video.tile_encoders {
+            if encoder != 0u64 {
+                Os.encoder_set_bitrate(encoder, tile_normal, tile_high)
+            }
+        }
+    }
+    if s.video.scaled_encoders.len() > 0u64 {
+        for encoder in s.video.scaled_encoders {
+            if encoder != 0u64 {
+                Os.encoder_set_bitrate(encoder, normal_bps, high_bps)
+            }
+        }
+    }
 }
 
 pub fn record_video_sent(mut s: Session, bytes: i64) needs { Os } {
-    let _ = s
-    let _ = bytes
+    if !s.link.active { return }
+    let sample: VideoBytesSample = VideoBytesSample { us: now_us_i64(), bytes }
+    s.link.video_bytes_window.push(sample)
 }
 
 pub fn video_bytes_in_last_second(mut s: Session, now_us: i64) -> f64 {
-    let _ = s
-    let _ = now_us
-    0.0
+    s.link.video_bytes_window.retain(|sample: VideoBytesSample| -> bool {
+        now_us - sample.us <= 1_000_000i64
+    })
+    let total: i64 = 0i64
+    for sample in s.link.video_bytes_window {
+        total += sample.bytes
+    }
+    total.to_f64()
 }
 
 pub fn backlog_limit_bytes(s: Session) -> i64 {
-    let _ = s
-    1_500_000i64
+    if !s.link.active { return 1_500_000i64 }
+    match s.link.meter {
+        .Some(meter) => sidetab.link_budget.backlog_limit(meter.bps()),
+        .None => 1_500_000i64,
+    }
 }
 
-pub fn emit_link_line(s: Session, now_us: i64) {
-    let _ = s
-    let _ = now_us
+pub fn emit_link_line(mut s: Session, now_us: i64) {
+    if !telemetry_active(s) { return }
+    let meter_opt = std.mem.take<Option<sidetab.link_budget.LinkMeter>>(mut s.link.meter)
+    let meter_fields: Option<(f64, Option<f64>, Option<f64>, f64, f64)> = match move meter_opt {
+        .Some(meter) => {
+            let values = (meter.bps(), meter.sample_bps(), meter.min_rtt_ms(), meter.goodput_bps(), meter.cap_bps())
+            s.link.meter = .Some(move meter)
+            .Some(values)
+        }
+        .None => .None,
+    }
+    let (bps, sample_bps, min_rtt, goodput_bps, cap_bps) = match meter_fields {
+        .Some(values) => values,
+        .None => return,
+    }
+    let sample_mbps: str = match sample_bps {
+        .Some(value) => std.text.fmt_f64_fixed_ties_even(value * 8.0 / 1_000_000.0, 2u64),
+        .None => "null".clone(),
+    }
+    let min_rtt_text: str = match min_rtt {
+        .Some(value) => std.text.fmt_f64_fixed_ties_even(value, 1u64),
+        .None => "null".clone(),
+    }
+    let goodput_mbps: f64 = goodput_bps * 8.0 / 1_000_000.0
+    let cap_mbps: f64 = cap_bps * 8.0 / 1_000_000.0
+    let video_mbps: f64 = video_bytes_in_last_second(mut s, now_us) * 8.0 / 1_000_000.0
+    let region_mbps: f64 = s.link.region_bytes_since_line.to_f64() * 8.0 / 1_000_000.0
+    let tokens: f64 = match s.link.region_bucket {
+        .Some(bucket) => bucket.tokens(),
+        .None => 0.0f64,
+    }
+    let tokens_i: i64 = std.f64.round(tokens).to_i64()
+    let rtt: f64 = ClientLink.latest_rtt_ms(s.client)
+    let line: str = "{\"t\":\"link\",\"tsUs\":${now_us},\"linkMbps\":${shortest_f64(round2(bps * 8.0 / 1_000_000.0))},\"sampleMbps\":${sample_mbps},\"goodputMbps\":${shortest_f64(round2(goodput_mbps))},\"capMbps\":${shortest_f64(round2(cap_mbps))},\"rttMs\":${shortest_f64(round2(rtt))},\"minRttMs\":${min_rtt_text},\"videoMbps\":${shortest_f64(round2(video_mbps))},\"regionMbps\":${shortest_f64(round2(region_mbps))},\"rateMbps\":${shortest_f64(round2(s.link.region_rate_bps * 8.0 / 1_000_000.0))},\"tokens\":${tokens_i},\"encMbps\":${shortest_f64(round1(s.link.video_target_bps.to_f64() / 1_000_000.0))},\"backlogLimit\":${backlog_limit_bytes(s)},\"overflow\":${s.link.overflow_count},\"overflowBytes\":${s.link.overflow_bytes},\"settleBlocks\":${s.link.settle_blocks_since_line}}"
+    emit_telemetry_line(s, line)
 }
 
 pub fn start_timer(mut s: Session) needs { Os } {
-    let _ = s
+    s.deadlines.tick_us = now_us_i64() + 1_000_000i64
 }
 
-pub fn tick(mut s: Session) needs { Os } {
-    let _ = s
+pub fn tick(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Env, std.sys.Clock } {
+    if s.stopped { return }
+    poll_display_mode(mut s)
+    if is_tiled(s) {
+        drop_stalled_sets(mut s)
+    }
+    let now_us: i64 = now_us_i64()
+    if !s.link.active {
+        send_host_ping(s, now_us)
+    }
+    if telemetry_active(s) {
+        let rtt: f64 = ClientLink.latest_rtt_ms(s.client)
+        let line: str = "{\"t\":\"ping\",\"tsUs\":${now_us},\"rttMs\":${shortest_f64(round2(rtt))}}"
+        emit_telemetry_line(s, line)
+        send_telemetry_control(s, 2u8, .Some(Os.now_us()))
+    }
+    let encode_ms: f64 = if s.video.encode_count > 0i64 {
+        s.video.encode_ms_total / s.video.encode_count.to_f64()
+    } else {
+        0.0f64
+    }
+    let mbps: f64 = s.video.bytes_sent.to_f64() * 8.0 / 1_000_000.0
+    let rtt: f64 = ClientLink.latest_rtt_ms(s.client)
+    let skipped: u32 = if s.video.skipped_frames <= 0i64 {
+        0u32
+    } else if s.video.skipped_frames >= std.u32.MAX.to_i64() {
+        std.u32.MAX
+    } else {
+        s.video.skipped_frames.to_u32()
+    }
+    emit_event(s, sidetab.control.Event.stats(
+        round1(s.video.frames_sent.to_f64()).to_f32(),
+        round1(mbps).to_f32(),
+        round1(encode_ms).to_f32(),
+        round1(rtt).to_f32(),
+        skipped,
+    ))
+    s.video.frames_sent = 0i64
+    s.video.bytes_sent = 0i64
+    s.video.skipped_frames = 0i64
+    s.video.encode_ms_total = 0.0f64
+    s.video.encode_count = 0i64
+}
+
+priv fn policy_budgets_json(policy: sidetab.motion_policy.Policy) -> str {
+    "\"tabMax\":${policy.budgets.tab_max},\"tabUp\":${policy.budgets.tab_up},\"encMax\":${policy.budgets.enc_max},\"latMax\":${policy.budgets.lat_max}"
 }
 
 pub fn emit_telemetry_hello(s: Session) needs { Os } {
-    let _ = s
+    if !telemetry_active(s) { return }
+    let transport: str = if ClientLink.is_loopback(s.client) { "usb" } else { "wifi" }
+    let peer_raw: str = ClientLink.peer(s.client)
+    let peer_escaped: str = std.text.replace(peer_raw, "\"", "\\\"")
+    let rungs_text: str = ""
+    match s.video.hybrid_plan {
+        .Some(plan) => {
+            let count: u64 = if s.video.scaled_encoders.len() < plan.rungs.len() {
+                s.video.scaled_encoders.len()
+            } else {
+                plan.rungs.len()
+            }
+            for i in 0..count {
+                if i > 0u64 { std.text.push(mut rungs_text, ",") }
+                let rung = plan.rungs[i]
+                std.text.push(mut rungs_text, "\"${rung.width_px}x${rung.height_px}\"")
+            }
+        }
+        .None => {}
+    }
+    let budgets: str = match s.video.policy {
+        .Some(policy) => ",${policy_budgets_json(policy)}",
+        .None => "".clone(),
+    }
+    let adaptive: bool = s.regions.rate_governor is .Some(_)
+    let present: str = if front_presented(s) { "front" } else { "queue" }
+    let prefer: str = sidetab.settings.Prefer.wire(s.settings.prefer)
+    let ts_us: u64 = Os.now_us()
+    let line: str = "{\"t\":\"hello\",\"transport\":\"${transport}\",\"peer\":\"${peer_escaped}\",\"widthPx\":${s.video.stream_mode.width_px},\"heightPx\":${s.video.stream_mode.height_px},\"tilesX\":${s.video.stream_mode.tiles_x},\"tilesY\":${s.video.stream_mode.tiles_y},\"fps\":${s.video.stream_fps},\"displayHz\":${s.display.display_hz},\"adaptive\":${bool_text(adaptive)},\"bitrateMbps\":${shortest_f64(s.settings.bitrate_mbps)},\"lossless\":${bool_text(s.settings.lossless)},\"idleRefresh\":${bool_text(s.settings.idle_refresh)},\"tsUs\":${ts_us},\"scale\":${shortest_f64(s.settings.scale)},\"prefer\":\"${prefer}\",\"dynamic\":${bool_text(s.settings.dynamic_resolution)},\"hybrid\":${bool_text(s.video.hybrid_plan is .Some(_))},\"rungs\":[${rungs_text}],\"present\":\"${present}\"${budgets}}"
+    emit_telemetry_line(s, line)
 }
 
 pub fn send_clock_sync_burst(mut s: Session, count: i64) needs { Os } {
-    let _ = s
-    let _ = count
+    if s.stopped { return }
+    if count <= 0i64 {
+        s.link.clock_sync_left = 0i64
+        s.deadlines.clock_us = 0i64
+        return
+    }
+    let now_us: i64 = now_us_i64()
+    s.link.clock_sync_generation = s.pipeline_generation
+    s.link.clock_sync_left = count
+    s.link.clock_sync_next_us = now_us
+    s.deadlines.clock_us = now_us
+}
+
+pub fn fire_clock_sync(mut s: Session) needs { Os } {
+    if s.deadlines.clock_us == 0i64 { return }
+    let now_us: i64 = now_us_i64()
+    if now_us < s.deadlines.clock_us { return }
+    if s.stopped || s.link.clock_sync_generation != s.pipeline_generation {
+        s.deadlines.clock_us = 0i64
+        s.link.clock_sync_left = 0i64
+        return
+    }
+    while s.link.clock_sync_left > 0i64 && now_us >= s.deadlines.clock_us {
+        if telemetry_active(s) {
+            send_telemetry_control(s, 2u8, .Some(Os.now_us()))
+        }
+        s.link.clock_sync_left -= 1i64
+        s.link.clock_sync_next_us += 15_000i64
+        if s.link.clock_sync_left > 0i64 {
+            s.deadlines.clock_us = s.link.clock_sync_next_us
+        } else {
+            s.deadlines.clock_us = 0i64
+        }
+    }
 }
 
 pub fn set_telemetry_enabled(mut s: Session, enabled: bool) needs { Os } {
-    let _ = s
-    let _ = enabled
+    if s.stopped { return }
+    send_telemetry_control(s, if enabled { 1u8 } else { 0u8 }, .None)
+    if enabled {
+        emit_telemetry_hello(s)
+        send_clock_sync_burst(mut s, 8i64)
+    }
 }
 
 pub fn handle_telemetry_command(mut s: Session, text: str) needs { Os } {
-    let _ = s
-    let _ = text
+    if s.stopped { return }
+    if text == "sync" {
+        send_clock_sync_burst(mut s, 8i64)
+    } else if text == "hello" || text == "info" {
+        emit_telemetry_hello(s)
+    }
 }
 
 pub fn handle_presented(s: Session, payload: Vec<u8>, received_us: u64) {
-    let _ = s
-    let _ = payload
-    let _ = received_us
+    if !telemetry_active(s) { return }
+    let report_opt = sidetab.telemetry.PresentedReport.parse(payload.view_of())
+    match report_opt {
+        .None => {}
+        .Some(report) => {
+            if report.is_cursor_draw() {
+                let line: str = "{\"t\":\"curp\",\"sampleUs\":${report.pts_micros},\"tabDrawUs\":${report.tablet_present_us},\"ackRecvUs\":${received_us}}"
+                emit_telemetry_line(s, line)
+            } else if report.is_clock_sync() {
+                let rtt_us: u64 = if received_us >= report.pts_micros {
+                    received_us - report.pts_micros
+                } else {
+                    0u64
+                }
+                let line: str = "{\"t\":\"sync\",\"hostSendUs\":${report.pts_micros},\"tabletUs\":${report.tablet_present_us},\"hostRecvUs\":${received_us},\"rttUs\":${rtt_us}}"
+                emit_telemetry_line(s, line)
+            } else {
+                let line: str = "{\"t\":\"pres\",\"pts\":${report.pts_micros},\"ackRecvUs\":${received_us},\"tabPresentUs\":${report.tablet_present_us},\"tabRecvFirstUs\":${report.tablet_recv_first_us},\"recvSpanUs\":${report.recv_span_us},\"inputWaitUs\":${report.input_wait_us},\"decodeUs\":${report.decode_us},\"presentHoldUs\":${report.present_hold_us},\"tabDrop\":${report.tablet_dropped},\"tabInc\":${report.tablet_incomplete},\"inc\":${bool_text(report.is_incomplete())},\"key\":${bool_text(report.is_keyframe())},\"late\":${bool_text(report.is_late_drop())},\"flags\":${report.flags},\"tilesPres\":${report.tiles_presented},\"tilesExp\":${report.tiles_expected},\"inFlight\":${report.in_flight}}"
+                emit_telemetry_line(s, line)
+            }
+        }
+    }
 }

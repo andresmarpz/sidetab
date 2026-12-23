@@ -1,0 +1,597 @@
+namespace engine;
+
+priv fn scaled_hello() -> sidetab.hello.Hello {
+    let modes: Vec<sidetab.hello.StreamMode> = Vec.new<sidetab.hello.StreamMode>()
+    modes.push(sidetab.hello.StreamMode {
+        width_px: 640i64
+        height_px: 360i64
+        max_fps: 60i64
+        tiles_x: 1i64
+        tiles_y: 1i64
+    })
+    let scaled: Vec<sidetab.hello.ScaledRung> = Vec.new<sidetab.hello.ScaledRung>()
+    scaled.push(sidetab.hello.ScaledRung { width_px: 320i64, height_px: 180i64, max_fps: 60i64 })
+    sidetab.hello.Hello {
+        device: "test"
+        width_px: 640i64
+        height_px: 360i64
+        density_dpi: 240.0
+        max_fps: 60i64
+        decoder: .None
+        modes
+        supports_png_stills: true
+        hybrid: .Some(sidetab.hello.HybridCaps { scaled, adaptive: true })
+        regions: .None
+        present: Vec.new<str>()
+        supports_cursor: false
+        active: true
+    }
+}
+
+priv fn scaled_config() -> SessionConfig {
+    SessionConfig {
+        id: 1u64
+        hello: scaled_hello()
+        settings: sidetab.settings.Settings { bitrate_mbps: 5.0 }
+        host_name: "test"
+        serial: 1u32
+        region_copy_allowed: false
+        link_budget_enabled: false
+        software_encoder: true
+        fake_source: false
+        telemetry: .None
+    }
+}
+
+priv fn new_test_session(with_encoder: bool) -> (Session, Mailbox<EngineMail>) needs { Os } {
+    let mailbox: Mailbox<EngineMail> = Mailbox.new()
+    let sender = Mailbox.sender(mailbox)
+    let link = ClientLink.open(7u64, 0u64, "test", true, HANDSHAKE_TIMEOUT_US)
+    let s = Session.new(move scaled_config(), move link, move sender)
+    if with_encoder {
+        s.queue = Os.queue_new()
+        let hello = scaled_hello()
+        let plan = match hello.hybrid_plan(60i64, true) {
+            .Some(value) => value,
+            .None => sidetab.hello.HybridPlan {
+                canvas_width: 128i64
+                canvas_height: 64i64
+                native: .None
+                rungs: Vec.new<sidetab.hello.ScaledRung>()
+                fps: 60i64
+            },
+        }
+        let _ = create_scaled_path(mut s, plan, 1u64)
+    }
+    (s, mailbox)
+}
+
+priv fn cleanup_test_session(move s: Session, move mailbox: Mailbox<EngineMail>) needs { Os } {
+    let queue = s.queue
+    close_session(move s)
+    // The encoders are gone, so nothing posts to the queue any more.
+    if queue != 0u64 { Os.queue_free(queue) }
+    Mailbox.close_with(move mailbox, |move mail: EngineMail| -> () { drop_engine_mail(move mail) })
+}
+
+priv fn make_frame() -> u64 needs { Os } {
+    let pixels: Vec<u8> = Vec.zeroed_u8(128u64 * 64u64 * 4u64)
+    let dirty: [Rect] = []
+    Os.frame_from_bgra(pixels.view_of(), 128u32, 64u32, dirty)
+}
+
+priv fn make_dirty() -> Vec<sidetab.block_mask.DirtyRect> {
+    Vec.new<sidetab.block_mask.DirtyRect>()
+}
+
+priv fn zero_policy() -> sidetab.motion_policy.Policy {
+    let cell = sidetab.motion_policy.Cell { value: 0.0, samples: 0u32 }
+    sidetab.motion_policy.Policy {
+        budgets: sidetab.motion_policy.Budgets {
+            frame: 0i64
+            tab_max: 0i64
+            tab_up: 0i64
+            enc_max: 0i64
+            lat_max: 0i64
+            native_tab_max: 0i64
+            native_enc_max: 0i64
+            native_lat_max: 0i64
+            probe_interval: 0i64
+        }
+        us_per_byte: 0.0
+        native_untiled_mp: 0.0
+        rung_mps: [0.0; 16]
+        rung_count: 0u32
+        native_tiles: 0u32
+        has_native: false
+        scaled: false
+        started: false
+        probe_bad: false
+        rung: 0u32
+        onset_frames: 0u32
+        probe_left: 0u32
+        probe_acks: 0u32
+        warmup_left: 0u32
+        skip_count: 0u32
+        last_frame_at: 0i64
+        onset_since: 0i64
+        scaled_since: 0i64
+        up_native_since: 0i64
+        up_rung_since: 0i64
+        rung_changed_at: 0i64
+        last_probe_at: 0i64
+        backlog_bad_since: 0i64
+        wire_base: 0.0
+        skips: [0i64; 128]
+        native: sidetab.motion_policy.NativeCosts {
+            tablet: [cell; 36]
+            stage: [cell; 36]
+            bytes: [cell; 36]
+            encode: [cell; 9]
+        }
+        scaled_costs: sidetab.motion_policy.ScaledCosts {
+            tablet: [cell; 64]
+            stage: [cell; 64]
+            bytes: [cell; 64]
+            encode: [cell; 16]
+        }
+    }
+}
+
+priv fn make_policy(fps: u32, wifi: bool, has_native: bool, rungs: [f64]) -> sidetab.motion_policy.Policy {
+    let policy = zero_policy()
+    let _ = sidetab.motion_policy.init(mut policy, fps, wifi, has_native, 1u32, 0.08, rungs)
+    policy
+}
+
+test "scaled labels and pure keyframe decisions" {
+    provide { Os } {
+    assert rep_label(.None, .None) == "n"
+    assert rep_label(.Some(Rep.Native), .None) == "n"
+    assert rep_label(.Some(Rep.Scaled), .Some(2i64)) == "s2"
+    assert rep_label(.Some(Rep.Scaled), .None) == "s0"
+    assert reason_name(1u32) == "fits" && reason_name(4u32) == "onset"
+    assert reason_name(12u32) == "probeEnd" && reason_name(0u32) == ""
+    let (s, ch) = new_test_session(false)
+    s.video.scaled_needs_key = true
+    s.video.scaled_key_reason = "restart"
+    let first = scaled_keyframe(s, 1.0, 0i64)
+    assert first.0 && first.1 == .Some("restart")
+    s.video.scaled_needs_key = false
+    s.video.last_scaled_submit_rung = -1i64
+    let initial = scaled_keyframe(s, 1.0, 0i64)
+    assert initial.0 && initial.1 == .Some("initial")
+    s.video.last_scaled_submit_rung = 0i64
+    s.video.scaled_last_key_at = 1.0
+    let steady = scaled_keyframe(s, 2.0, 0i64)
+    assert !steady.0 && steady.1 is .None
+    let rung = scaled_keyframe(s, 2.0, 1i64)
+    assert rung.0 && rung.1 == .Some("rung")
+    let periodic = scaled_keyframe(s, 11.5, 0i64)
+    assert periodic.0 && periodic.1 == .Some("periodic")
+    adjust_in_flight(mut s, PendingKind.Native, 1i64)
+    assert s.video.untiled_in_flight == 1i64
+    adjust_in_flight(mut s, PendingKind.Native, -3i64)
+    assert s.video.untiled_in_flight == 0i64
+    adjust_in_flight(mut s, PendingKind.Scaled(1i64), 2i64)
+    assert s.video.scaled_in_flight == 2i64
+    adjust_in_flight(mut s, PendingKind.Tiles, 5i64)
+    assert s.video.scaled_in_flight == 2i64 && s.video.untiled_in_flight == 0i64
+    cleanup_test_session(move s, move ch)
+    }
+}
+
+test "scaled wire payloads match the protocol bytes" {
+    provide { Os } {
+    let annex: [u8] = [0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x65u8]
+    let payload = scaled_frame_payload(
+        0x0102030405060708u64,
+        sidetab.wire.ScaledFrameFlags { keyframe: true, prime: true },
+        2i64,
+        1632i64,
+        1088i64,
+        annex,
+    )
+    let bytes = payload.view_of()
+    assert bytes.len() == 14u64 + 5u64
+    assert bytes[0] == 1u8 && bytes[7] == 8u8
+    assert bytes[8] == 3u8 && bytes[9] == 2u8
+    assert bytes[10] == 0x06u8 && bytes[11] == 0x60u8
+    assert bytes[12] == 0x04u8 && bytes[13] == 0x40u8
+    assert bytes[14] == 0u8 && bytes[18] == 0x65u8
+    let plain = scaled_frame_payload(
+        0u64,
+        sidetab.wire.ScaledFrameFlags { keyframe: false, prime: false },
+        0i64,
+        1200i64,
+        800i64,
+        [],
+    )
+    let plain_bytes = plain.view_of()
+    assert plain_bytes.len() == 14u64
+    assert plain_bytes[8] == 0u8 && plain_bytes[9] == 0u8
+    assert plain_bytes[10] == 0x04u8 && plain_bytes[11] == 0xb0u8
+    let rects: Vec<sidetab.block_mask.BlockRect> = Vec.new<sidetab.block_mask.BlockRect>()
+    rects.push(sidetab.block_mask.BlockRect {
+        col_start: 0u64
+        col_end: 2u64
+        row_start: 1u64
+        row_end: 2u64
+        x: 0u32
+        y: 64u32
+        width: 128u32
+        height: 64u32
+    })
+    let dirty = dirty_payload_bytes(6u64, rects.view_of())
+    let d = dirty.view_of()
+    assert d.len() == 18u64
+    assert d[0] == 0u8 && d[7] == 6u8
+    assert d[8] == 0u8 && d[9] == 1u8
+    assert d[10] == 0u8 && d[11] == 0u8 && d[12] == 0u8 && d[13] == 64u8
+    assert d[14] == 0u8 && d[15] == 128u8 && d[16] == 0u8 && d[17] == 64u8
+    }
+}
+
+test "content probe compares sampled grids and ignores BGRA" {
+    provide { Os } {
+    let probe = sidetab.content_probe.ContentProbe.new(128u32, 64u32)
+    let first: Vec<u8> = Vec.filled(probe.sample_count(), 10u8)
+    assert probe.changed_samples(first) is .None
+    let same: Vec<u8> = Vec.filled(probe.sample_count(), 12u8)
+    match probe.changed_samples(same) {
+        .Some(rects) => assert rects.len() == 0u64,
+        .None => assert false,
+    }
+    let changed: Vec<u8> = Vec.filled(probe.sample_count(), 10u8)
+    changed[0] = 20u8
+    match probe.changed_samples(changed) {
+        .Some(rects) => {
+            assert rects.len() == 1u64
+            assert rects[0] == sidetab.block_mask.DirtyRect.new(0, 0, 64, 64)
+        }
+        .None => assert false,
+    }
+    let refreshed = sidetab.content_probe.ContentProbe.new(128u32, 64u32)
+    assert refreshed.refresh_samples(Vec.filled(refreshed.sample_count(), 7u8))
+    match refreshed.changed_samples(Vec.filled(refreshed.sample_count(), 9u8)) {
+        .Some(rects) => assert rects.len() == 0u64,
+        .None => assert false,
+    }
+    let (s, ch) = new_test_session(false)
+    s.video.content_probe = .Some(sidetab.content_probe.ContentProbe.new(128u32, 64u32))
+    let frame = make_frame()
+    assert content_probe_changed(mut s, frame) is .None
+    Os.frame_release(frame)
+    cleanup_test_session(move s, move ch)
+    }
+}
+
+test "policy area counts touched tiles and still blocks" {
+    provide { Os } {
+    let (s, ch) = new_test_session(true)
+    let grid = sidetab.tiles.TileGrid.new(640u32, 360u32, 2u32, 2u32) ?? sidetab.tiles.TileGrid {
+        width: 640u32
+        height: 360u32
+        tiles_x: 2u32
+        tiles_y: 2u32
+        tile_width: 320u32
+        tile_height: 180u32
+    }
+    s.video.stream_mode = sidetab.hello.StreamMode {
+        width_px: 640i64
+        height_px: 360i64
+        max_fps: 60i64
+        tiles_x: 2i64
+        tiles_y: 2i64
+    }
+    s.tiles.grid = .Some(grid)
+    s.stills.tracker = .Some(sidetab.stills.StillTracker.new(640u32, 360u32, true, 0.0))
+    let dirty: Vec<sidetab.block_mask.DirtyRect> = Vec.new<sidetab.block_mask.DirtyRect>()
+    dirty.push(sidetab.block_mask.DirtyRect.new(0, 0, 200, 360))
+    let (p, a) = policy_area(s, dirty.view_of(), false)
+    assert p == 2i64
+    assert a == 0.4
+    let (unknown_p, unknown_a) = policy_area(s, dirty.view_of(), true)
+    assert unknown_p == 4i64 && unknown_a == 1.0
+    let empty: [sidetab.block_mask.DirtyRect] = []
+    let (empty_p, empty_a) = policy_area(s, empty, false)
+    assert empty_p == 4i64 && empty_a == 1.0
+    cleanup_test_session(move s, move ch)
+    }
+}
+
+test "scaled path creates rung encoders and rejects a bad rung" {
+    provide { Os } {
+    let (s, ch) = new_test_session(false)
+    let hello = scaled_hello()
+    let plan = match hello.hybrid_plan(60i64, true) {
+        .Some(value) => value,
+        .None => sidetab.hello.HybridPlan {
+            canvas_width: 128i64
+            canvas_height: 64i64
+            native: .None
+            rungs: Vec.new<sidetab.hello.ScaledRung>()
+            fps: 60i64
+        },
+    }
+    s.queue = Os.queue_new()
+    assert create_scaled_path(mut s, plan, 1u64)
+    assert s.video.scaled_encoders.len() == 1u64
+    assert s.video.encoder_slots.len() == 1u64
+    let slot = match find_encoder(s, 1u32) {
+        .Some(value) => value,
+        .None => EncoderSlot { id: 0u32, kind: EncoderKind.Native, rung: -1i64, index: -1i64 },
+    }
+    assert slot.kind is EncoderKind.Scaled && slot.rung == 0i64 && slot.index == 0i64
+    let bad_plan = sidetab.hello.HybridPlan {
+        canvas_width: 128i64
+        canvas_height: 64i64
+        native: .None
+        rungs: Vec.new<sidetab.hello.ScaledRung>()
+        fps: 60i64
+    }
+    bad_plan.rungs.push(sidetab.hello.ScaledRung { width_px: 3i64, height_px: 3i64, max_fps: 60i64 })
+    let (s2, ch2) = new_test_session(false)
+    s2.queue = Os.queue_new()
+    assert !create_scaled_path(mut s2, bad_plan, 1u64)
+    assert s2.video.scaled_encoders.len() == 0u64
+    cleanup_test_session(move s2, move ch2)
+    cleanup_test_session(move s, move ch)
+    }
+}
+
+test "scaled frame submits, skips at the gate, and flushes bookkeeping" {
+    provide { Os } {
+    let (s, ch) = new_test_session(true)
+    let frame1 = make_frame()
+    assert handle_scaled_frame(
+        mut s, frame1, 100u64, 100u64, 90u64, make_dirty(), false,
+        0i64, 1i64, .None, .None, false
+    )
+    Os.frame_release(frame1)
+    assert s.video.pending_sets.len() == 1u64
+    assert s.video.scaled_in_flight == 1i64
+    assert s.video.last_buffer == frame1
+    assert s.video.last_pts_valid && s.video.last_pts_us == 100u64
+    assert s.video.last_submitted_pts_micros == 100u64
+    assert s.video.last_scaled_submit_rung == 0i64
+    assert s.video.last_frame_rep == PendingKind.Scaled(0i64)
+    assert s.video.deferred_rep == PendingKind.Scaled(0i64)
+    let set1 = s.video.pending_sets[0]
+    assert set1.kind == PendingKind.Scaled(0i64)
+    assert set1.pts_micros == 100u64 && set1.sc_pts_us == 100u64 && set1.cap_us == 90u64
+    assert set1.keyframe && set1.key_reason == .Some("initial")
+    assert !set1.prime && set1.mask == 1u8 && set1.cls == 1i64
+    let frame2 = make_frame()
+    assert handle_scaled_frame(
+        mut s, frame2, 100u64, 101u64, 95u64, make_dirty(), false,
+        0i64, 2i64, .None, .None, false
+    )
+    Os.frame_release(frame2)
+    assert s.video.pending_sets.len() == 2u64 && s.video.scaled_in_flight == 2i64
+    assert s.video.pending_sets[1].pts_micros == 101u64
+    assert !s.video.pending_sets[1].keyframe && s.video.pending_sets[1].key_reason is .None
+    assert s.video.last_buffer == frame2
+    let frame3 = make_frame()
+    assert !handle_scaled_frame(
+        mut s, frame3, 200u64, 200u64, 200u64, make_dirty(), false,
+        0i64, 1i64, .None, .None, false
+    )
+    Os.frame_release(frame3)
+    assert s.video.skipped_frames == 1i64
+    assert s.video.deferred_frame_pending
+    assert s.video.pending_sets.len() == 2u64
+    assert s.video.last_buffer == frame3
+    update_scaled_set(mut s, 100u64, 42u64)
+    assert s.video.pending_sets[0].scale_us == 42u64
+    handle_scaled_output(mut s, 0i64, [1u8, 2u8, 3u8], true, 100u64)
+    assert s.video.pending_sets[0].tiles.len() == 1u64
+    assert s.video.pending_sets[0].tiles[0].keyframe && s.video.pending_sets[0].tiles[0].data.len() == 3u64
+    handle_scaled_drop(mut s, 0i64, 999u64)
+    assert s.video.pending_sets.len() == 2u64
+    let removed = s.video.pending_sets.try_remove(0u64)
+    match removed {
+        .Some(set) => {
+            flush_scaled(mut s, set, 0i64)
+        }
+        .None => assert false,
+    }
+    assert s.video.scaled_in_flight == 1i64
+    assert s.video.unacked_sets.len() == 1u64
+    assert s.video.unacked_sets[0].pts == 100u64
+    assert s.video.unacked_sets[0].unit == 0i64
+    assert s.video.unacked_sets[0].bytes == 3i64
+    assert s.video.unacked_sets[0].cls == 1i64
+    assert s.video.frames_sent == 1i64 && s.video.bytes_sent == 3i64
+    assert s.video.encode_count == 1i64 && s.video.tablet_scaled_rung == 0i64
+    assert s.stills.has_sent_video_frame
+    cleanup_test_session(move s, move ch)
+    }
+}
+
+test "prime, retry and idle refresh submit their own keyframes" {
+    provide { Os } {
+    let (s, ch) = new_test_session(true)
+    let frame = make_frame()
+    assert handle_scaled_frame(
+        mut s, frame, 50u64, 50u64, 50u64, make_dirty(), true,
+        0i64, 3i64, .None, .None, false
+    )
+    Os.frame_release(frame)
+    assert s.video.pending_sets[0].keyframe && s.video.pending_sets[0].key_reason == .Some("initial")
+    let prime_frame = make_frame()
+    prime_scaled(mut s, prime_frame, 60u64, 60u64, 60u64)
+    Os.frame_release(prime_frame)
+    assert s.video.pending_sets.len() >= 2u64
+    assert s.video.pending_sets[1].prime && s.video.pending_sets[1].key_reason == .Some("prime")
+    cleanup_test_session(move s, move ch)
+
+    let (s2, ch2) = new_test_session(true)
+    let primed = make_frame()
+    prime_scaled(mut s2, primed, 70u64, 70u64, 70u64)
+    s2.video.last_buffer = primed
+    assert s2.video.pending_sets.len() == 1u64
+    let pset = s2.video.pending_sets[0]
+    assert pset.prime && pset.keyframe && pset.key_reason == .Some("prime")
+    assert pset.cls == 3i64 && s2.video.scaled_in_flight == 1i64
+    assert s2.video.deferred_rep == PendingKind.Native
+    let first_pts = pset.pts_micros
+    s2.video.deferred_frame_pending = true
+    s2.video.pending_dirty_mask = 7u8
+    retry_scaled_frame(mut s2, 0i64)
+    assert s2.video.pending_sets.len() == 2u64
+    assert s2.video.pending_sets[1].pts_micros == first_pts + 1u64
+    assert s2.video.pending_sets[1].cls == 3i64 && !s2.video.pending_sets[1].prime
+    assert !s2.video.deferred_frame_pending && s2.video.pending_dirty_mask == 0u8
+    cleanup_test_session(move s2, move ch2)
+
+    let (s3, ch3) = new_test_session(true)
+    let idle_frame = make_frame()
+    assert handle_scaled_frame(
+        mut s3, idle_frame, 10u64, 10u64, 10u64, make_dirty(), false,
+        0i64, 3i64, .None, .None, false
+    )
+    Os.frame_release(idle_frame)
+    s3.video.still_sent = false
+    s3.video.deferred_frame_pending = true
+    let before = s3.video.pending_sets.len()
+    send_scaled_idle_refresh(mut s3, s3.video.last_buffer)
+    assert s3.video.pending_sets.len() == before + 1u64
+    let idle_set = s3.video.pending_sets[before]
+    assert idle_set.keyframe && idle_set.key_reason == .Some("idleRefresh")
+    assert idle_set.cls == 3i64 && !idle_set.prime
+    assert s3.video.still_sent && !s3.video.deferred_frame_pending
+    assert idle_set.kind == PendingKind.Scaled(0i64)
+    cleanup_test_session(move s3, move ch3)
+    }
+}
+
+test "scale failure drops the set, unions dirty blocks and marks a keyframe debt" {
+    provide { Os } {
+    let (s, ch) = new_test_session(true)
+    let target = sidetab.block_mask.BlockMask.new(2u64, 1u64, 128u32, 64u32)
+    target.set(0u64)
+    s.stills.pending_dirty_blocks = .Some(target)
+    let dropped = sidetab.block_mask.BlockMask.new(2u64, 1u64, 128u32, 64u32)
+    dropped.set(1u64)
+    let frame = make_frame()
+    assert handle_scaled_frame(
+        mut s, frame, 30u64, 30u64, 30u64, make_dirty(), false,
+        0i64, 2i64, .Some(dropped), .Some(30u64), true
+    )
+    Os.frame_release(frame)
+    assert s.video.pending_sets.len() == 1u64 && s.video.scaled_in_flight == 1i64
+    assert s.video.pending_sets[0].keyframe && s.video.pending_sets[0].key_reason == .Some("refresh")
+    assert s.video.pending_sets[0].pts_micros == 30u64
+    handle_scaled_scale_failure(mut s, 30u64)
+    assert s.video.pending_sets.len() == 0u64
+    assert s.video.scaled_in_flight == 0i64
+    assert s.video.scaled_needs_key && s.video.scaled_key_reason == "scaleFailed"
+    assert s.video.deferred_frame_pending
+    assert s.video.deferred_rep == PendingKind.Scaled(0i64)
+    match s.stills.pending_dirty_blocks {
+        .Some(mask) => assert mask.contains(0u64) && mask.contains(1u64),
+        .None => assert false,
+    }
+    handle_scaled_scale_failure(mut s, 999u64)
+    assert s.video.scaled_in_flight == 0i64
+    assert s.video.scaled_key_reason == "scaleFailed"
+    cleanup_test_session(move s, move ch)
+    }
+}
+
+test "idle rung uses the tablet rung when valid" {
+    provide { Os } {
+    let (s, ch) = new_test_session(true)
+    s.video.tablet_scaled_rung = -1i64
+    assert scaled_rung_for_idle(s) == .Some(0i64)
+    s.video.tablet_scaled_rung = 0i64
+    assert scaled_rung_for_idle(s) == .Some(0i64)
+    s.video.tablet_scaled_rung = 5i64
+    assert scaled_rung_for_idle(s) == .Some(0i64)
+    cleanup_test_session(move s, move ch)
+    let (s2, ch2) = new_test_session(false)
+    assert scaled_rung_for_idle(s2) is .None
+    cleanup_test_session(move s2, move ch2)
+    }
+}
+
+test "decide maps the policy and switches representations" {
+    provide { Os } {
+    let (s, ch) = new_test_session(true)
+    let fallback = decide(mut s, make_dirty(), false, 0u64, 0u64, 0u64)
+    assert fallback.rep == Rep.Scaled && fallback.rung == .Some(0i64)
+    assert fallback.cls == 3i64 && fallback.reason == "scaled"
+    let scaled_only = make_policy(60u32, true, false, [0.5f64])
+    s.video.policy = .Some(scaled_only)
+    s.video.last_policy_rep = .Some(Rep.Scaled)
+    s.video.last_policy_rung = .Some(0i64)
+    let onset = decide(mut s, make_dirty(), false, 0u64, 0u64, 0u64)
+    assert onset.rep == Rep.Scaled && onset.rung == .Some(0i64)
+    assert onset.reason == "onset" && onset.cls == 3i64
+    assert s.video.last_policy_rep == .Some(Rep.Scaled)
+    assert s.video.last_policy_rung == .Some(0i64)
+    let down_policy = make_policy(60u32, true, false, [10.0f64, 5.0f64])
+    let now = now_us_i64()
+    down_policy.has_native = false
+    down_policy.scaled = true
+    down_policy.started = true
+    down_policy.rung = 0u32
+    down_policy.probe_left = 0u32
+    down_policy.rung_changed_at = now - 1_000_000i64
+    down_policy.scaled_since = now - 10_000_000i64
+    down_policy.last_frame_at = now
+    s.video.policy = .Some(down_policy)
+    s.video.last_policy_rep = .Some(Rep.Scaled)
+    s.video.last_policy_rung = .Some(0i64)
+    let down = decide(mut s, make_dirty(), true, 0u64, 0u64, 0u64)
+    assert down.rep == Rep.Scaled && down.rung == .Some(1i64)
+    assert down.reason == "down" && down.cls == 3i64
+    assert s.video.last_policy_rep == .Some(Rep.Scaled)
+    assert s.video.last_policy_rung == .Some(1i64)
+    cleanup_test_session(move s, move ch)
+    }
+}
+
+test "emit switch logs the rest return and updates the last representation" {
+    provide { Os } {
+    let (s, ch) = new_test_session(false)
+    s.video.last_policy_rep = .Some(Rep.Scaled)
+    s.video.last_policy_rung = .Some(2i64)
+    s.video.last_decision_us = 123u64
+    emit_switch(mut s, PolicyDecision { rep: Rep.Native, rung: .None, reason: "onset", cls: 3i64 })
+    assert s.video.last_policy_rep == .Some(Rep.Native)
+    assert s.video.last_policy_rung is .None
+    assert s.video.last_decision_us != 123u64
+    emit_switch(mut s, PolicyDecision { rep: Rep.Scaled, rung: .Some(0i64), reason: "down", cls: 3i64 })
+    assert s.video.last_policy_rep == .Some(Rep.Scaled)
+    assert s.video.last_policy_rung == .Some(0i64)
+    emit_switch(mut s, PolicyDecision { rep: Rep.Scaled, rung: .Some(0i64), reason: "hold", cls: 3i64 })
+    assert s.video.last_policy_rung == .Some(0i64)
+    cleanup_test_session(move s, move ch)
+    }
+}
+
+test "frameless and stopped paths do not take the frame handle" {
+    provide { Os } {
+    let (s, ch) = new_test_session(true)
+    let frame = make_frame()
+    s.stopped = true
+    assert !handle_scaled_frame(
+        mut s, frame, 1u64, 1u64, 1u64, make_dirty(), false,
+        0i64, 3i64, .None, .None, false
+    )
+    Os.frame_release(frame)
+    assert s.video.pending_sets.len() == 0u64 && s.video.last_buffer == 0u64
+    s.stopped = false
+    s.video.hybrid_plan = .None
+    let frame2 = make_frame()
+    assert !handle_scaled_frame(
+        mut s, frame2, 1u64, 1u64, 1u64, make_dirty(), false,
+        0i64, 3i64, .None, .None, false
+    )
+    Os.frame_release(frame2)
+    assert s.video.pending_sets.len() == 0u64 && s.video.last_buffer == 0u64
+    cleanup_test_session(move s, move ch)
+    }
+}

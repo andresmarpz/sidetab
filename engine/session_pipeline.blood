@@ -1,25 +1,701 @@
 /// Session pipeline: display, capture, encoder setup, reconfiguration, teardown and errors.
 namespace engine;
 
-pub fn start_pipeline(mut s: Session) needs { Os, std.tasks.Tasks } {
-    let _ = s
+/// Commands sent to the session's fake capture fork.
+pub enum FakeCaptureCommand {
+    Start {
+        source: FakeSource
+        cancel: std.tasks.CancelSource
+    }
 }
 
-pub fn open_display(mut s: Session, stream_fps: i64) -> Option<u64> needs { Os } {
-    let _ = s
-    let _ = stream_fps
-    .None
+pub fn release_fake_capture_command(move cmd: FakeCaptureCommand) {
+    match move cmd {
+        .Start { source, cancel } => {
+            FakeSource.release(move source)
+            std.tasks.CancelSource.close(move cancel)
+        }
+    }
 }
 
-pub fn create_virtual_display(mut s: Session, fps: i64) -> Option<u64> needs { Os } {
-    let _ = s
-    let _ = fps
-    .None
+/// Runs fake capture generations for the session loop until the command channel closes.
+pub fn fake_capture_worker(queue: u64, commands: std.sync.Channel<FakeCaptureCommand>)
+    needs { Os, std.tasks.Tasks, std.sys.Clock } {
+    let done: bool = false
+    while !done {
+        let next: Result<FakeCaptureCommand, std.sync.ChannelClosed> = try {
+            .Ok(commands.recv()?)
+        } catch {
+            error => .Err(error)
+        }
+        match next {
+            .Err(_) => done = true,
+            .Ok(cmd) => match move cmd {
+                .Start { source, cancel } => {
+                    let token: std.tasks.CancelToken = std.tasks.CancelSource.token(cancel)
+                    run_fake_capture(queue, move source, token)
+                    std.tasks.CancelSource.close(move cancel)
+                }
+            },
+        }
+    }
 }
 
-pub fn start_capture(mut s: Session, display: u64) needs { Os, std.tasks.Tasks } {
-    let _ = s
-    let _ = display
+pub fn close_fake_capture_control(mut s: Session) {
+    let taken = std.mem.take<Option<std.sync.Sink<FakeCaptureCommand>>>(mut s.fake_capture_tx)
+    match taken {
+        .Some(tx) => std.sync.Sink.release<FakeCaptureCommand>(move tx),
+        .None => {}
+    }
+}
+
+priv fn send_fake_capture_command(mut s: Session, move cmd: FakeCaptureCommand) {
+    let sent: bool = match s.fake_capture_tx {
+        .Some(tx) => match std.sync.Sink.try_send<FakeCaptureCommand>(tx, move cmd) {
+            .Ok(_) => true,
+            .Err(error) => {
+                match error {
+                    .Full { item } => release_fake_capture_command(move item),
+                    .Closed { item } => release_fake_capture_command(move item),
+                }
+                false
+            }
+        },
+        .None => {
+            release_fake_capture_command(move cmd)
+            false
+        }
+    }
+    let _ = sent
+}
+
+priv fn stop_fake_capture(mut s: Session) {
+    let cancel = std.mem.take<Option<std.tasks.CancelSource>>(mut s.capture.fake_cancel)
+    match cancel {
+        .Some(c) => {
+            std.tasks.CancelSource.cancel(c)
+            std.tasks.CancelSource.close(move c)
+        }
+        .None => {}
+    }
+    let source = std.mem.take<Option<FakeSource>>(mut s.capture.fake_source)
+    match source {
+        .Some(src) => FakeSource.release(move src),
+        .None => {}
+    }
+}
+
+priv fn shortest_f64(value: f64) -> str {
+    let text: str = ""
+    std.text.push_f64_shortest(mut text, value)
+    text
+}
+
+priv fn round_places(value: f64, places: f64) -> f64 {
+    std.f64.round(value * places) / places
+}
+
+priv fn round1(value: f64) -> f64 { round_places(value, 10.0) }
+priv fn round2(value: f64) -> f64 { round_places(value, 100.0) }
+fn round4(value: f64) -> f64 { round_places(value, 10_000.0) }
+
+priv fn debug_rate(name: str) -> Option<i64> needs { std.sys.Env } {
+    let raw: Option<str> = std.sys.Env.var_non_empty(name)
+    match raw {
+        .Some(text) => {
+            let parsed: Option<i64> = try {
+                .Some(std.num.parse_i64(std.text.trim(text))?)
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => .None
+            }
+            match parsed {
+                .Some(value) => if value >= 30i64 && value <= 240i64 { .Some(value) } else { .None },
+                .None => .None,
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn sat_u32(v: i64) -> u32 {
+    if v <= 0i64 { 0u32 } else if v > std.u32.MAX.to_i64() { std.u32.MAX } else { v.to_u32() }
+}
+
+priv fn encoder_fps(fps: i64) -> u32 {
+    if fps <= 0i64 { 1u32 } else { sat_u32(fps) }
+}
+
+priv fn bitrate_bps(mbps: f64) -> u32 {
+    if !std.f64.is_finite(mbps) || mbps <= 0.0 { return 1u32 }
+    let rounded = std.f64.round(mbps * 1_000_000.0)
+    if rounded <= 1.0 { 1u32 } else if rounded >= 4_294_967_295.0 { std.u32.MAX } else { rounded.to_u32() }
+}
+
+priv fn high_bitrate_bps(high_mbps: f64) -> u32 {
+    if !std.f64.is_finite(high_mbps) || high_mbps <= 0.0 { return 1u32 }
+    let rounded = std.f64.round(high_mbps * 1_000_000.0)
+    if rounded <= 1.0 { 1u32 } else if rounded >= 4_294_967_295.0 { std.u32.MAX } else { rounded.to_u32() }
+}
+
+priv fn default_high_mbps(bitrate_mbps: f64) -> f64 {
+    let quadrupled = bitrate_mbps * 4.0
+    let floor = if quadrupled > 60.0 { quadrupled } else { 60.0 }
+    if floor < 200.0 { floor } else { 200.0 }
+}
+
+priv fn encoder_ratio(bitrate_mbps: f64, high_mbps: f64) -> f64 {
+    let normal = bitrate_bps(bitrate_mbps).to_f64()
+    let high = high_bitrate_bps(high_mbps).to_f64()
+    if normal > 0.0 { high / normal } else { 4.0 }
+}
+
+priv fn target_pair(normal_bps: i64, ratio: f64) -> (u32, u32) {
+    let normal_raw = if normal_bps > 200_000_000i64 { 200_000_000i64 } else if normal_bps < 1i64 { 1i64 } else { normal_bps }
+    let high_raw = std.f64.round(normal_raw.to_f64() * ratio)
+    let high_i = if high_raw < 1.0 { 1i64 } else if high_raw > 200_000_000.0 { 200_000_000i64 } else { high_raw.to_i64() }
+    (normal_raw.to_u32(), high_i.to_u32())
+}
+
+priv fn empty_pixel_rect() -> PixelRect {
+    PixelRect { x: 0u32, y: 0u32, width: 0u32, height: 0u32 }
+}
+
+priv fn empty_display_mode() -> DisplayMode {
+    DisplayMode {
+        display_id: 0u32
+        active: 0u32
+        x: 0i32
+        y: 0i32
+        point_width: 0u32
+        point_height: 0u32
+        pixel_width: 0u32
+        pixel_height: 0u32
+        refresh_hz: 0.0f64
+        scale: 0.0f64
+    }
+}
+
+priv fn point_size(pixel_width: u32, pixel_height: u32, scale: f64) -> (u32, u32) {
+    let divisor: f64 = if std.f64.is_nan(scale) || scale < 1.0 { 1.0 } else { scale }
+    let pw = std.f64.round(pixel_width.to_f64() / divisor)
+    let ph = std.f64.round(pixel_height.to_f64() / divisor)
+    let w: u32 = if pw <= 1.0 { 1u32 } else if pw >= std.u32.MAX.to_f64() { std.u32.MAX } else { pw.to_u32() }
+    let h: u32 = if ph <= 1.0 { 1u32 } else if ph >= std.u32.MAX.to_f64() { std.u32.MAX } else { ph.to_u32() }
+    (w, h)
+}
+
+priv fn backing_size(point_width: u32, point_height: u32, scale: f64) -> (u32, u32) {
+    if scale > 1.0 {
+        let w = std.u64.saturating_mul(point_width.to_u64(), 2u64)
+        let h = std.u64.saturating_mul(point_height.to_u64(), 2u64)
+        let cw: u32 = if w > std.u32.MAX.to_u64() { std.u32.MAX } else { w.to_u32() }
+        let ch: u32 = if h > std.u32.MAX.to_u64() { std.u32.MAX } else { h.to_u32() }
+        (cw, ch)
+    } else {
+        (point_width, point_height)
+    }
+}
+
+priv fn display_request_for(s: Session, fps: i64) -> (DisplayRequest, Vec<PointSize>) {
+    let pixel_w = sat_u32(s.hello.width_px)
+    let pixel_h = sat_u32(s.hello.height_px)
+    let configured = if s.settings.scale < 1.0 { 1.0 } else { s.settings.scale }
+    let presets: [f64; 4] = [1.0, 1.25, 1.5, 2.0]
+    let scales: Vec<f64> = Vec.with_capacity<f64>(5u64)
+    scales.push(configured)
+    for preset in presets {
+        let diff = preset - configured
+        let abs_diff = if diff < 0.0 { -diff } else { diff }
+        if abs_diff > 0.001 { scales.push(preset) }
+    }
+    let modes: Vec<PointSize> = Vec.with_capacity<PointSize>(scales.len())
+    let max_w: u32 = 0u32
+    let max_h: u32 = 0u32
+    for scale in scales {
+        let (pw, ph) = point_size(pixel_w, pixel_h, scale)
+        modes.push(PointSize { width: pw, height: ph })
+        let (bw, bh) = backing_size(pw, ph, scale)
+        if bw > max_w { max_w = bw }
+        if bh > max_h { max_h = bh }
+    }
+    let (cfg_pw, cfg_ph) = point_size(pixel_w, pixel_h, configured)
+    let (cfg_bw, cfg_bh) = backing_size(cfg_pw, cfg_ph, configured)
+    if cfg_bw > max_w { max_w = cfg_bw }
+    if cfg_bh > max_h { max_h = cfg_bh }
+    let dpi: f64 = if s.hello.density_dpi > 1.0 { s.hello.density_dpi } else { 240.0 }
+    let refresh: u32 = if fps > 0i64 { sat_u32(fps) } else { 60u32 }
+    let request = DisplayRequest {
+        pixel_width: pixel_w
+        pixel_height: pixel_h
+        max_pixel_width: max_w
+        max_pixel_height: max_h
+        refresh_hz: refresh
+        max_refresh_hz: refresh
+        serial: s.serial
+        reserved: 0u32
+        millimeters_wide: pixel_w.to_f64() / dpi * 25.4
+        millimeters_high: pixel_h.to_f64() / dpi * 25.4
+        scale: configured
+    }
+    (request, modes)
+}
+
+pub fn current_display_mode(s: Session) -> Option<DisplayMode> needs { Os } {
+    if s.fake_source {
+        match s.display.fake_display {
+            .Some(fake) => match FakeDisplay.poll_geometry(fake) {
+                .Some(geom) => .Some(FakeGeometry.as_mode(geom, s.display.display_hz.to_f64())),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } else {
+        if s.display.display == 0u64 { return .None }
+        let mode = empty_display_mode()
+        if Os.display_mode(s.display.display, mut mode) == 1i32 {
+            .Some(mode)
+        } else {
+            .None
+        }
+    }
+}
+
+pub fn remember_mode(mut s: Session, info: DisplayMode) {
+    s.display.display_id = info.display_id
+    s.display.x = info.x
+    s.display.y = info.y
+    s.display.width_pt = info.point_width
+    s.display.height_pt = info.point_height
+    s.display.pixel_width = info.pixel_width
+    s.display.pixel_height = info.pixel_height
+    s.display.active_point_width = info.point_width
+    s.display.active_point_height = info.point_height
+    s.display.active_pixel_width = info.pixel_width
+    s.display.active_pixel_height = info.pixel_height
+}
+
+priv fn destroy_display(mut s: Session) -> bool needs { Os } {
+    let had: bool = if s.fake_source {
+        s.display.fake_display is .Some(_)
+    } else {
+        s.display.display != 0u64
+    }
+    if s.fake_source {
+        s.display.fake_display = .None
+        s.display.display = 0u64
+    } else {
+        if s.display.display != 0u64 {
+            Os.display_destroy(s.display.display)
+            s.display.display = 0u64
+        }
+    }
+    had
+}
+
+priv fn select_scale_raw(mut s: Session, scale: f64) needs { Os } {
+    if s.fake_source {
+        let taken = std.mem.take<Option<FakeDisplay>>(mut s.display.fake_display)
+        match move taken {
+            .Some(fake) => {
+                let _res: Option<FakeGeometry> = try {
+                    .Some(fake.set_scale(scale)?)
+                } catch {
+                    FakeDisplayError.NoActiveDisplay => .None
+                }
+                s.display.fake_display = .Some(move fake)
+            }
+            .None => {}
+        }
+        return
+    }
+    if s.display.display == 0u64 { return }
+    let configured = if scale < 1.0 { 1.0 } else { scale }
+    let pixel_w = sat_u32(s.hello.width_px)
+    let pixel_h = sat_u32(s.hello.height_px)
+    let (pw, ph) = point_size(pixel_w, pixel_h, configured)
+    let (bw, bh) = backing_size(pw, ph, configured)
+    let wanted = DisplayMode {
+        display_id: s.display.display_id
+        active: 1u32
+        x: s.display.x
+        y: s.display.y
+        point_width: pw
+        point_height: ph
+        pixel_width: bw
+        pixel_height: bh
+        refresh_hz: s.display.display_hz.to_f64()
+        scale: configured
+    }
+    let _ = Os.display_select(s.display.display, wanted)
+}
+
+priv fn display_span_width(mode: DisplayMode) -> u32 {
+    if std.os.windows() { mode.pixel_width } else { mode.point_width }
+}
+
+priv fn display_span_height(mode: DisplayMode) -> u32 {
+    if std.os.windows() { mode.pixel_height } else { mode.point_height }
+}
+
+priv fn list_displays() -> Vec<DisplayMode> needs { Os } {
+    let cap: u64 = 8u64
+    loop {
+        let buf: Vec<DisplayMode> = Vec.filled(cap, empty_display_mode())
+        let slice: [DisplayMode] = buf.slice_mut(0u64, cap)
+        let count: u64 = Os.displays(mut slice)
+        if count > cap {
+            cap = count
+            continue
+        }
+        let out: Vec<DisplayMode> = Vec.with_capacity<DisplayMode>(count)
+        for i in 0..count {
+            let mode = buf[i]
+            out.push(mode)
+        }
+        return out
+    }
+}
+
+priv fn apply_position(mut s: Session, position: sidetab.settings.Position) needs { Os } {
+    if s.fake_source {
+        if position is sidetab.settings.Position.Auto { return }
+        let pos_text: str = sidetab.settings.Position.wire(position)
+        let taken = std.mem.take<Option<FakeDisplay>>(mut s.display.fake_display)
+        match move taken {
+            .Some(fake) => {
+                let _res: Option<FakeGeometry> = try {
+                    .Some(fake.set_position(pos_text)?)
+                } catch {
+                    FakeDisplayError.NoActiveDisplay => .None
+                }
+                s.display.fake_display = .Some(move fake)
+            }
+            .None => {}
+        }
+        return
+    }
+    if position is sidetab.settings.Position.Auto { return }
+    if s.display.display == 0u64 { return }
+    let displays: Vec<DisplayMode> = list_displays()
+    let win: bool = std.os.windows()
+    let self_width: u32 = if win { s.display.pixel_width } else { s.display.width_pt }
+    let main_w: f64 = if displays.len() > 0u64 { display_span_width(displays[0]).to_f64() } else { 0.0 }
+    let main_y: f64 = if displays.len() > 0u64 { displays[0].y.to_f64() } else { 0.0 }
+    let has_other: bool = false
+    let min_x: f64 = 0.0
+    let max_x: f64 = 0.0
+    for mode in displays {
+        if mode.display_id == s.display.display_id { continue }
+        let left = mode.x.to_f64()
+        let right = left + display_span_width(mode).to_f64()
+        if !has_other {
+            min_x = left
+            max_x = right
+            has_other = true
+        } else {
+            if left < min_x { min_x = left }
+            if right > max_x { max_x = right }
+        }
+    }
+    let origin_x: f64 = match position {
+        .Left => {
+            let base = if has_other { min_x } else { 0.0 }
+            std.f64.round(base - self_width.to_f64())
+        }
+        .Right => {
+            let base = if has_other { max_x } else { main_w }
+            std.f64.round(base)
+        }
+        .Auto => return,
+    }
+    let origin_y: f64 = std.f64.round(main_y)
+    let _ = Os.display_move(s.display.display, origin_x.to_i32(), origin_y.to_i32())
+}
+
+priv fn wait_for_active(s: Session, timeout_us: i64) -> bool needs { Os, std.sys.Clock } {
+    let deadline: i64 = Os.now_us().to_i64() + timeout_us
+    loop {
+        if s.cancelling || s.stopped { return false }
+        match current_display_mode(s) {
+            .Some(mode) => {
+                if mode.active != 0u32 && mode.point_width > 0u32 && mode.point_height > 0u32 {
+                    return true
+                }
+            }
+            .None => {}
+        }
+        let now: i64 = Os.now_us().to_i64()
+        if now >= deadline { break }
+        let remaining = deadline - now
+        let slice: i64 = if remaining > 50_000i64 { 50_000i64 } else { remaining }
+        std.sys.Clock.sleep(std.time.nanos(slice.to_u64() * 1000u64))
+    }
+    if s.cancelling || s.stopped { return false }
+    log_message("virtual display: not active after waiting")
+    false
+}
+
+priv fn create_display_once(mut s: Session, fps: i64) -> bool needs { Os } {
+    if s.fake_source {
+        let fake = FakeDisplay.new()
+        let pw = sat_u32(s.hello.width_px)
+        let ph = sat_u32(s.hello.height_px)
+        let _ = fake.activate(pw, ph, s.settings.scale, "auto")
+        s.display.fake_display = .Some(fake)
+        s.display.display = 1u64
+        return true
+    }
+    let (request, modes) = display_request_for(s, fps)
+    let handle: u64 = Os.display_create(s.queue, request, modes.view_of())
+    if handle == 0u64 { return false }
+    s.display.display = handle
+    true
+}
+
+pub fn open_display(mut s: Session, stream_fps: i64) -> Option<u64>
+    needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
+    let asked_start: i64 = s.display.display_hz
+    let asked_hz: i64 = asked_start
+    let fallback_tried: bool = false
+    loop {
+        let display: u64 = match create_virtual_display(mut s, asked_hz) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        match current_display_mode(s) {
+            .Some(info) => remember_mode(mut s, info),
+            .None => {}
+        }
+        select_scale_raw(mut s, s.settings.scale)
+        match current_display_mode(s) {
+            .Some(info) => remember_mode(mut s, info),
+            .None => {}
+        }
+        apply_position(mut s, s.settings.position)
+        if asked_hz > stream_fps && !fallback_tried {
+            match current_display_mode(s) {
+                .Some(mode) => {
+                    let granted: f64 = mode.refresh_hz
+                    let diff = granted - asked_hz.to_f64()
+                    let abs_diff = if diff < 0.0 { -diff } else { diff }
+                    if abs_diff > 1.0 {
+                        log_message("virtual display refused ${asked_hz} Hz (got ${shortest_f64(round1(granted))})")
+                        s.display.high_refresh_refused = true
+                        fallback_tried = true
+                        asked_hz = stream_fps
+                        s.display.display_hz = stream_fps
+                        let _ = destroy_display(mut s)
+                        continue
+                    }
+                }
+                .None => {}
+            }
+        }
+        return .Some(display)
+    }
+}
+
+pub fn create_virtual_display(mut s: Session, fps: i64) -> Option<u64>
+    needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
+    let active: bool = false
+    let attempt: i64 = 1i64
+    while attempt <= 3i64 {
+        if s.cancelling || s.stopped { break }
+        let created: bool = create_display_once(mut s, fps)
+        if created && wait_for_active(s, 1_200_000i64) {
+            active = true
+            break
+        }
+        if s.cancelling || s.stopped {
+            let _ = destroy_display(mut s)
+            break
+        }
+        if created {
+            let display_id: u32 = match current_display_mode(s) {
+                .Some(mode) => mode.display_id,
+                .None => 0u32,
+            }
+            log_message("display ${display_id} did not activate, applying settings again")
+            if !s.fake_source && s.display.display != 0u64 {
+                let _ = Os.display_reapply(s.display.display)
+            }
+            if wait_for_active(s, 1_500_000i64) {
+                active = true
+                break
+            }
+        }
+        log_message("virtual display attempt ${attempt} did not activate")
+        let _ = destroy_display(mut s)
+        if s.cancelling || s.stopped { break }
+        std.sys.Clock.sleep(std.time.millis(300i64))
+        attempt += 1i64
+    }
+    if s.cancelling || s.stopped {
+        let _ = destroy_display(mut s)
+        s.started = false
+        return .None
+    }
+    if !active {
+        engine.fail(mut s, "the virtual display did not become active")
+        return .None
+    }
+    .Some(s.display.display)
+}
+
+priv fn emit_input_target_none(s: Session) needs { Os } {
+    emit_note(s, SessionNote.InputTarget {
+        display: InputTarget {
+            display_id: 0u32
+            x: 0i32
+            y: 0i32
+            width: 0u32
+            height: 0u32
+            video_height: 0u32
+        }
+    })
+}
+
+priv fn send_input_target(s: Session, mode: DisplayMode) needs { Os } {
+    let win: bool = std.os.windows()
+    let width: u32 = if win { mode.pixel_width } else { mode.point_width }
+    let height: u32 = if win { mode.pixel_height } else { mode.point_height }
+    emit_note(s, SessionNote.InputTarget {
+        display: InputTarget {
+            display_id: mode.display_id
+            x: mode.x
+            y: mode.y
+            width
+            height
+            video_height: sat_u32(s.video.stream_mode.height_px)
+        }
+    })
+}
+
+pub fn emit_display(s: Session, mode: DisplayMode) needs { Os } {
+    if mode.point_width == 0u32 || mode.point_height == 0u32 { return }
+    emit_event(s, sidetab.control.Event.display(
+        mode.display_id,
+        mode.point_width.to_f64().to_f32(),
+        mode.point_height.to_f64().to_f32(),
+        mode.x.to_f64().to_f32(),
+        mode.y.to_f64().to_f32(),
+    ))
+}
+
+priv fn cursor_bounds_for(s: Session) -> sidetab.input_math.DisplayBounds {
+    let win: bool = std.os.windows()
+    let width: u32 = if win { s.display.active_pixel_width } else { s.display.active_point_width }
+    let height: u32 = if win { s.display.active_pixel_height } else { s.display.active_point_height }
+    sidetab.input_math.DisplayBounds.new(
+        s.display.x.to_f64(),
+        s.display.y.to_f64(),
+        width.to_f64(),
+        height.to_f64(),
+    )
+}
+
+priv fn mode_from_state(s: Session) -> DisplayMode {
+    DisplayMode {
+        display_id: s.display.display_id
+        active: 1u32
+        x: s.display.x
+        y: s.display.y
+        point_width: s.display.width_pt
+        point_height: s.display.height_pt
+        pixel_width: s.display.pixel_width
+        pixel_height: s.display.pixel_height
+        refresh_hz: s.display.display_hz.to_f64()
+        scale: s.display.active_scale
+    }
+}
+
+pub fn start_capture(mut s: Session, display: u64) needs { Os, std.tasks.Tasks, std.sys.Env, std.sys.Clock } {
+    let stream_w: u32 = sat_u32(s.video.stream_mode.width_px)
+    let stream_h: u32 = sat_u32(s.video.stream_mode.height_px)
+    let capture_fps_i: i64 = match debug_rate("SIDETAB_CAPTURE_FPS") {
+        .Some(value) => value,
+        .None => s.display.display_hz,
+    }
+    let capture_fps: u32 = encoder_fps(capture_fps_i)
+    if s.fake_source {
+        stop_fake_capture(mut s)
+        let canvas_w: u32 = sat_u32(s.hello.width_px)
+        let canvas_h: u32 = sat_u32(s.hello.height_px)
+        let source = FakeSource.new(canvas_w, canvas_h, stream_w, stream_h, capture_fps)
+        let held = FakeSource.share(source)
+        let old_source = std.mem.replace<Option<FakeSource>>(mut s.capture.fake_source, .Some(held))
+        match old_source {
+            .Some(old) => FakeSource.release(move old),
+            .None => {}
+        }
+        let cancel = std.tasks.CancelSource.new()
+        let worker_cancel = std.tasks.CancelSource.share(cancel)
+        let old_cancel = std.mem.replace<Option<std.tasks.CancelSource>>(mut s.capture.fake_cancel, .Some(cancel))
+        match old_cancel {
+            .Some(old) => std.tasks.CancelSource.close(move old),
+            .None => {}
+        }
+        s.capture.capture = 1u64
+        send_fake_capture_command(mut s, FakeCaptureCommand.Start {
+            source: move source
+            cancel: move worker_cancel
+        })
+    } else {
+        let format: u32 = if s.regions.active { FORMAT_BGRA } else { FORMAT_NV12 }
+        let shows_cursor: u32 = if s.hello.supports_cursor { 0u32 } else { 1u32 }
+        let config = CaptureConfig {
+            width: stream_w
+            height: stream_h
+            fps: capture_fps
+            format
+            shows_cursor
+            reserved: 0u32
+        }
+        let handle: u64 = Os.capture_start(s.queue, display, config)
+        if handle == 0u64 {
+            handle_capture_error(mut s, "capture start failed", s.pipeline_generation)
+            return
+        }
+        s.capture.capture = handle
+    }
+    s.video.native_needs_key = has_native_path(s)
+    s.capture.capture_rate_window_start_us = 0i64
+    s.capture.capture_rate_last_us = 0i64
+    s.capture.capture_rate_frames = 0i64
+    if s.regions.active {
+        let gpu_opt = std.mem.take<Option<RegionGpu>>(mut s.regions.gpu)
+        match move gpu_opt {
+            .Some(gpu) => {
+                gpu.invalidate_reference()
+                s.regions.gpu = .Some(move gpu)
+            }
+            .None => {}
+        }
+        let planner_opt = std.mem.take<Option<sidetab.region_planner.Planner>>(mut s.regions.planner)
+        match move planner_opt {
+            .Some(planner) => {
+                planner.reset()
+                s.regions.planner = .Some(move planner)
+            }
+            .None => {}
+        }
+        let gov_opt = std.mem.take<Option<sidetab.rate_governor.RateGovernor>>(mut s.regions.rate_governor)
+        match move gov_opt {
+            .Some(gov) => {
+                gov.reset()
+                s.regions.rate_governor = .Some(move gov)
+            }
+            .None => {}
+        }
+        cancel_deferred_region_frame(mut s)
+        request_region_refresh(mut s)
+    }
+    if s.hello.supports_cursor {
+        s.cursor.stop()
+        let bounds = cursor_bounds_for(s)
+        let pixel_scale: f64 = sidetab.cursor.pixel_scale(stream_w, bounds.width)
+        s.cursor.start(s.display.display_id, stream_w, pixel_scale, bounds)
+    }
 }
 
 pub fn enqueue_latest_frame(
@@ -29,72 +705,553 @@ pub fn enqueue_latest_frame(
     pts_us: u64,
     cap_us: u64,
     display_us: u64,
-    dirty: Vec<sidetab.block_mask.DirtyRect>,
+    move dirty: Vec<sidetab.block_mask.DirtyRect>,
 ) needs { Os } {
-    let _ = s
-    let _ = capture
-    let _ = buffer
-    let _ = pts_us
-    let _ = cap_us
-    let _ = display_us
-    let _ = dirty
+    let cap_i: i64 = cap_us.to_i64()
+    if s.capture.capture_rate_last_us != 0i64
+        && cap_i - s.capture.capture_rate_last_us > 250_000i64 {
+        s.capture.capture_rate_window_start_us = 0i64
+        s.capture.capture_rate_frames = 0i64
+    }
+    s.capture.capture_rate_last_us = cap_i
+    if s.capture.capture_rate_window_start_us == 0i64 {
+        s.capture.capture_rate_window_start_us = cap_i
+    }
+    s.capture.capture_rate_frames += 1i64
+    let existing = std.mem.take<Option<LatestFrame>>(mut s.capture.latest_frame)
+    match move existing {
+        .Some(old) => {
+            if old.buffer != 0u64 { Os.frame_release(old.buffer) }
+            if old.capture == capture {
+                s.capture.coalesced_skipped += 1i64
+                let unknown: bool = old.unknown_dirty || dirty.len() == 0u64
+                let merged: Vec<sidetab.block_mask.DirtyRect> = Vec.new()
+                if !unknown {
+                    for rect in old.dirty { merged.push(rect) }
+                    for rect in dirty { merged.push(rect) }
+                }
+                s.capture.latest_frame = .Some(LatestFrame {
+                    capture
+                    buffer
+                    pts_us
+                    sc_pts_us: pts_us
+                    cap_us
+                    display_us
+                    dirty: merged
+                    unknown_dirty: unknown
+                })
+            } else {
+                let unknown: bool = dirty.len() == 0u64
+                s.capture.latest_frame = .Some(LatestFrame {
+                    capture
+                    buffer
+                    pts_us
+                    sc_pts_us: pts_us
+                    cap_us
+                    display_us
+                    dirty
+                    unknown_dirty: unknown
+                })
+            }
+        }
+        .None => {
+            let unknown: bool = dirty.len() == 0u64
+            s.capture.latest_frame = .Some(LatestFrame {
+                capture
+                buffer
+                pts_us
+                sc_pts_us: pts_us
+                cap_us
+                display_us
+                dirty
+                unknown_dirty: unknown
+            })
+        }
+    }
+    s.capture.frame_drain_scheduled = true
 }
 
 pub fn note_capture_rate(mut s: Session) needs { Os } {
-    let _ = s
+    if s.display.display_hz <= 60i64 || s.capture.logged_capture_rate_warning { return }
+    let now_us: i64 = Os.now_us().to_i64()
+    let start_us: i64 = s.capture.capture_rate_window_start_us
+    let frames: i64 = s.capture.capture_rate_frames
+    if start_us != 0i64 && now_us - start_us >= 2_000_000i64 {
+        s.capture.capture_rate_window_start_us = now_us
+        s.capture.capture_rate_frames = 0i64
+    }
+    if start_us == 0i64 { return }
+    let elapsed: f64 = (now_us - start_us).to_f64() / 1_000_000.0
+    if elapsed < 2.0 { return }
+    let observed: f64 = frames.to_f64() / elapsed
+    if observed >= 100.0 { return }
+    s.capture.logged_capture_rate_warning = true
+    let rounded: i64 = std.f64.round(observed).to_i64()
+    log_message("capture at ${rounded} fps on a ${s.display.display_hz} Hz display")
 }
 
 pub fn clear_latest_frame(mut s: Session) needs { Os } {
-    let _ = s
+    let existing = std.mem.take<Option<LatestFrame>>(mut s.capture.latest_frame)
+    match move existing {
+        .Some(frame) => {
+            if frame.buffer != 0u64 { Os.frame_release(frame.buffer) }
+        }
+        .None => {}
+    }
+    s.capture.frame_drain_scheduled = false
+    s.capture.coalesced_skipped = 0i64
 }
 
 pub fn drain_latest_frame(mut s: Session) needs { Os, std.tasks.Tasks } {
-    let _ = s
+    let frame_opt = std.mem.take<Option<LatestFrame>>(mut s.capture.latest_frame)
+    let dropped: i64 = s.capture.coalesced_skipped
+    s.capture.coalesced_skipped = 0i64
+    s.capture.frame_drain_scheduled = false
+    match move frame_opt {
+        .None => return,
+        .Some(frame) => {
+            s.video.skipped_frames += dropped
+            note_capture_rate(mut s)
+            if dropped > 0i64 {
+                let now_us: i64 = now_us_i64()
+                let policy_opt = std.mem.take<Option<sidetab.motion_policy.Policy>>(mut s.video.policy)
+                match move policy_opt {
+                    .Some(policy) => {
+                        for _ in 0..dropped {
+                            let _ = sidetab.motion_policy.on_skip(mut policy, now_us)
+                        }
+                        s.video.policy = .Some(move policy)
+                    }
+                    .None => {}
+                }
+                if telemetry_active(s) {
+                    let bl = ClientLink.backlog(s.client)
+                    let line: str = "{\"t\":\"skip\",\"tsUs\":${now_us},\"reason\":\"coalesced\",\"count\":${dropped},\"blFrames\":${bl.frames},\"blBytes\":${bl.bytes},\"pendingSets\":${s.video.pending_sets.len()}}"
+                    emit_telemetry_line(s, line)
+                }
+            }
+            if s.stopped || s.capture.capture != frame.capture {
+                if frame.buffer != 0u64 { Os.frame_release(frame.buffer) }
+                return
+            }
+            if s.regions.active {
+                if s.video.needs_prime {
+                    s.video.needs_prime = false
+                    prime_scaled(mut s, frame.buffer, frame.pts_us, frame.sc_pts_us, frame.cap_us)
+                }
+                handle_region_frame(mut s, move frame)
+                return
+            }
+            if s.video.hybrid_plan is .None {
+                if is_tiled(s) {
+                    handle_tiled_frame(mut s, frame.buffer, frame.pts_us, frame.sc_pts_us, frame.cap_us, frame.dirty, frame.unknown_dirty, 3i64)
+                } else {
+                    handle_frame(mut s, frame.buffer, frame.pts_us, frame.sc_pts_us, frame.cap_us, frame.dirty, frame.unknown_dirty, 3i64)
+                }
+                if frame.buffer != 0u64 { Os.frame_release(frame.buffer) }
+                return
+            }
+            if s.video.needs_prime && s.video.has_native {
+                s.video.needs_prime = false
+                prime_scaled(mut s, frame.buffer, frame.pts_us, frame.sc_pts_us, frame.cap_us)
+                if is_tiled(s) {
+                    handle_tiled_frame(mut s, frame.buffer, frame.pts_us, frame.sc_pts_us, frame.cap_us, frame.dirty, frame.unknown_dirty, 3i64)
+                } else {
+                    handle_frame(mut s, frame.buffer, frame.pts_us, frame.sc_pts_us, frame.cap_us, frame.dirty, frame.unknown_dirty, 3i64)
+                }
+                if frame.buffer != 0u64 { Os.frame_release(frame.buffer) }
+                return
+            }
+            let decision: PolicyDecision = decide(mut s, frame.dirty, frame.unknown_dirty, frame.buffer, frame.cap_us, frame.sc_pts_us)
+            let cls: i64 = decision.cls
+            match decision.rep {
+                .Native => {
+                    if is_tiled(s) {
+                        handle_tiled_frame(mut s, frame.buffer, frame.pts_us, frame.sc_pts_us, frame.cap_us, frame.dirty, frame.unknown_dirty, cls)
+                    } else {
+                        handle_frame(mut s, frame.buffer, frame.pts_us, frame.sc_pts_us, frame.cap_us, frame.dirty, frame.unknown_dirty, cls)
+                    }
+                }
+                .Scaled => {
+                    if s.video.scaled_encoders.len() == 0u64 {
+                        if frame.buffer != 0u64 { Os.frame_release(frame.buffer) }
+                        return
+                    }
+                    let count: i64 = s.video.scaled_encoders.len().to_i64()
+                    let requested: i64 = match decision.rung { .Some(v) => v, .None => 0i64 }
+                    let clamped: i64 = std.num.min(std.num.max(requested, 0i64), count - 1i64)
+                    handle_scaled_frame(mut s, frame.buffer, frame.pts_us, frame.sc_pts_us, frame.cap_us, frame.dirty, frame.unknown_dirty, clamped, cls, .None, .None, false)
+                }
+            }
+            if frame.buffer != 0u64 { Os.frame_release(frame.buffer) }
+        }
+    }
 }
 
-pub fn poll_display_mode(mut s: Session) needs { Os } {
-    let _ = s
+pub fn poll_display_mode(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Env, std.sys.Clock } {
+    if s.stopped { return }
+    if !s.fake_source && s.display.display == 0u64 { return }
+    let info: DisplayMode = match current_display_mode(s) {
+        .Some(value) => value,
+        .None => return,
+    }
+    let preset: f64 = sidetab.settings.closest_preset(info.scale)
+    let same_preset: bool = {
+        let diff = preset - s.display.active_scale
+        let abs_diff = if diff < 0.0 { -diff } else { diff }
+        abs_diff < 0.005
+    }
+    let same_size: bool = info.point_width == s.display.active_point_width
+        && info.point_height == s.display.active_point_height
+        && info.pixel_width == s.display.active_pixel_width
+        && info.pixel_height == s.display.active_pixel_height
+    if same_preset && same_size { return }
+    s.display.active_scale = preset
+    remember_mode(mut s, info)
+    s.settings.scale = preset
+    log_message("display mode changed: ${info.point_width}x${info.point_height} points, scale ${shortest_f64(round2(info.scale))} -> ${shortest_f64(preset)}, capture ${s.video.stream_mode.width_px}x${s.video.stream_mode.height_px}")
+    if !same_preset {
+        emit_note(s, SessionNote.ScaleChanged { scale: preset })
+        emit_event(s, sidetab.control.Event.scale(preset))
+    }
+    emit_display(s, info)
+    send_input_target(s, info)
+    restart_capture(mut s)
 }
 
-pub fn select_display_scale(mut s: Session, scale: f64) needs { Os } {
-    let _ = s
-    let _ = scale
+pub fn select_display_scale(mut s: Session, scale: f64) needs { Os, std.tasks.Tasks, std.sys.Env, std.sys.Clock } {
+    if s.stopped { return }
+    if !s.fake_source && s.display.display == 0u64 { return }
+    log_message("selecting display mode for scale ${shortest_f64(scale)}")
+    select_scale_raw(mut s, scale)
+    match current_display_mode(s) {
+        .Some(info) => {
+            let preset: f64 = sidetab.settings.closest_preset(info.scale)
+            s.display.active_scale = preset
+            remember_mode(mut s, info)
+            s.settings.scale = preset
+            let diff = info.scale - scale
+            let abs_diff = if diff < 0.0 { -diff } else { diff }
+            if abs_diff > 0.01 {
+                log_message("display kept scale ${shortest_f64(round2(info.scale))} instead of ${shortest_f64(scale)}")
+                emit_note(s, SessionNote.ScaleChanged { scale: preset })
+            }
+            emit_display(s, info)
+            send_input_target(s, info)
+        }
+        .None => {}
+    }
+    restart_capture(mut s)
 }
 
-pub fn restart_capture(mut s: Session) needs { Os, std.tasks.Tasks } {
-    let _ = s
+priv fn release_last_buffers(mut s: Session) needs { Os } {
+    if s.video.last_buffer != 0u64 {
+        Os.frame_release(s.video.last_buffer)
+        s.video.last_buffer = 0u64
+    }
+    if s.video.last_native_buffer != 0u64 {
+        Os.frame_release(s.video.last_native_buffer)
+        s.video.last_native_buffer = 0u64
+    }
 }
 
-pub fn emit_display(s: Session, mode: DisplayMode) {
-    let _ = s
-    let _ = mode
+priv fn clear_capture_state(mut s: Session) needs { Os } {
+    clear_latest_frame(mut s)
 }
 
-pub fn remember_mode(mut s: Session, info: DisplayMode) {
-    let _ = s
-    let _ = info
+priv fn stop_capture(mut s: Session) needs { Os } {
+    if s.fake_source {
+        stop_fake_capture(mut s)
+        s.capture.capture = 0u64
+    } else if s.capture.capture != 0u64 {
+        Os.capture_stop(s.capture.capture)
+        s.capture.capture = 0u64
+    }
 }
 
-pub fn closest_preset(scale: f64) -> f64 {
-    sidetab.settings.closest_preset(scale)
+priv fn free_encoders(mut s: Session) needs { Os } {
+    if s.video.encoder != 0u64 {
+        Os.encoder_free(s.video.encoder)
+        s.video.encoder = 0u64
+    }
+    for encoder in s.video.tile_encoders {
+        if encoder != 0u64 { Os.encoder_free(encoder) }
+    }
+    s.video.tile_encoders.clear()
+    for encoder in s.video.scaled_encoders {
+        if encoder != 0u64 { Os.encoder_free(encoder) }
+    }
+    s.video.scaled_encoders.clear()
+    s.video.encoder_slots.clear()
+}
+
+priv fn cancel_local_timers(mut s: Session) needs { Os } {
+    s.deadlines.idle_us = 0i64
+    s.deadlines.idle_token = 0u64
+    s.deadlines.settle_us = 0i64
+    s.deadlines.settle_token = 0u64
+    s.deadlines.retry_us = 0i64
+    s.deadlines.tick_us = 0i64
+    s.deadlines.still_us = 0i64
+    s.deadlines.still_drain_us = 0i64
+    s.deadlines.region_settle_us = 0i64
+    s.deadlines.deferred_region_us = 0i64
+    s.deadlines.clock_us = 0i64
+    s.link.clock_sync_left = 0i64
+    s.link.clock_sync_next_us = 0i64
+    s.link.clock_sync_generation = 0u64
+}
+
+/// Tears down everything the active pipeline owns; safe to call twice.
+priv fn release_pipeline(mut s: Session) -> bool needs { Os, std.tasks.Tasks } {
+    cancel_local_timers(mut s)
+    stop_still_timer(mut s)
+    stop_region_settle_timer(mut s)
+    stop_link_budget(mut s)
+    s.deadlines.still_us = 0i64
+    s.deadlines.still_drain_us = 0i64
+    s.deadlines.region_settle_us = 0i64
+    s.deadlines.tick_us = 0i64
+    s.stills.generation = s.stills.generation.wrapping_add(1u64)
+    s.stills.in_flight = false
+    s.stills.tracker = .None
+    s.stills.pending_dirty_blocks = .None
+    clear_still_queue(mut s)
+    s.stills.has_sent_video_frame = false
+    s.deadlines.still_us = 0i64
+    s.deadlines.still_drain_us = 0i64
+    clear_capture_state(mut s)
+    emit_input_target_none(s)
+    stop_capture(mut s)
+    s.cursor.stop()
+    free_encoders(mut s)
+    s.tiles.grid = .None
+    let gpu_opt = std.mem.take<Option<RegionGpu>>(mut s.regions.gpu)
+    match move gpu_opt {
+        .Some(gpu) => RegionGpu.release(move gpu),
+        .None => {}
+    }
+    s.regions.planner = .None
+    s.regions.active = false
+    s.regions.copy_negotiated = false
+    s.regions.last_shift = .None
+    s.regions.needs_refresh = false
+    cancel_deferred_region_frame(mut s)
+    s.deadlines.deferred_region_us = 0i64
+    s.regions.rate_governor = .None
+    s.regions.decimated_frames = 0i64
+    s.regions.last_processed_cap_us = 0u64
+    s.video.last_scaled_submit_us = 0i64
+    s.regions.copy_detect = .None
+    s.regions.split = .None
+    s.regions.decision = .None
+    s.regions.due_mask = .None
+    s.video.policy = .None
+    s.video.content_probe = .None
+    s.video.hybrid_plan = .None
+    s.video.has_native = false
+    s.video.pending_sets.clear()
+    s.video.unacked_sets.clear()
+    s.video.untiled_in_flight = 0i64
+    s.video.scaled_in_flight = 0i64
+    s.tiles.tile_stale_mask = 0u8
+    s.video.needs_prime = false
+    release_last_buffers(mut s)
+    s.video.last_pts_valid = false
+    s.video.deferred_frame_pending = false
+    s.video.pending_dirty_mask = 0u8
+    let had_display: bool = destroy_display(mut s)
+    had_display
 }
 
 pub fn teardown_pipeline(mut s: Session) needs { Os, std.tasks.Tasks } {
-    let _ = s
+    s.pipeline_generation = s.pipeline_generation.wrapping_add(1u64)
+    let _ = release_pipeline(mut s)
+    s.video.still_sent = false
+    s.video.idle_retries = 0i64
+    s.video.deferred_frame_pending = false
+    s.video.pending_dirty_mask = 0u8
+    s.video.frame_sequence = 0u64
+    s.started = false
+    s.video.hybrid_plan = .None
+    s.video.has_native = false
+    s.video.deferred_rep = PendingKind.Native
+}
+
+pub fn restart_capture(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Env, std.sys.Clock } {
+    if s.stopped { return }
+    if !s.fake_source && s.display.display == 0u64 { return }
+    if s.fake_source && s.display.fake_display is .None { return }
+    s.deadlines.idle_us = 0i64
+    s.deadlines.idle_token = 0u64
+    s.deadlines.settle_us = 0i64
+    s.deadlines.settle_token = 0u64
+    s.deadlines.retry_us = 0i64
+    clear_latest_frame(mut s)
+    stop_capture(mut s)
+    s.cursor.stop()
+    s.video.pending_sets.clear()
+    s.video.unacked_sets.clear()
+    s.video.pending_dirty_mask = 0u8
+    s.video.deferred_frame_pending = false
+    release_last_buffers(mut s)
+    s.video.last_pts_valid = false
+    s.video.still_sent = false
+    s.video.idle_retries = 0i64
+    s.stills.generation = s.stills.generation.wrapping_add(1u64)
+    s.stills.in_flight = false
+    clear_still_queue(mut s)
+    s.deadlines.still_drain_us = 0i64
+    s.video.untiled_in_flight = 0i64
+    s.video.scaled_in_flight = 0i64
+    s.tiles.tile_stale_mask = 0u8
+    s.video.needs_prime = s.video.has_native || s.regions.active
+    if s.regions.active {
+        let gpu_opt = std.mem.take<Option<RegionGpu>>(mut s.regions.gpu)
+        match move gpu_opt {
+            .Some(gpu) => {
+                gpu.invalidate_reference()
+                s.regions.gpu = .Some(move gpu)
+            }
+            .None => {}
+        }
+        let planner_opt = std.mem.take<Option<sidetab.region_planner.Planner>>(mut s.regions.planner)
+        match move planner_opt {
+            .Some(planner) => {
+                planner.reset()
+                s.regions.planner = .Some(move planner)
+            }
+            .None => {}
+        }
+        request_region_refresh(mut s)
+    }
+    if s.video.hybrid_plan is .Some(_) {
+        s.video.scaled_needs_key = true
+        s.video.scaled_key_reason = "restart"
+    }
+    if s.stills.tracker is .Some(_) {
+        let tracker_opt = std.mem.take<Option<sidetab.stills.StillTracker>>(mut s.stills.tracker)
+        match move tracker_opt {
+            .Some(tracker) => {
+                let all = tracker.mark_all_dirty(now_secs())
+                let pending_opt = std.mem.take<Option<sidetab.block_mask.BlockMask>>(mut s.stills.pending_dirty_blocks)
+                match pending_opt {
+                    .Some(pending) => {
+                        pending.form_union(all)
+                        s.stills.pending_dirty_blocks = .Some(pending)
+                    }
+                    .None => s.stills.pending_dirty_blocks = .Some(all),
+                }
+                s.stills.tracker = .Some(move tracker)
+            }
+            .None => {}
+        }
+    }
+    start_capture(mut s, s.display.display)
 }
 
 pub fn send_config(mut s: Session) needs { Os } {
-    let _ = s
+    clear_still_queue(mut s)
+    s.deadlines.still_drain_us = 0i64
+    let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    let width_px: i64 = s.video.stream_mode.width_px
+    let height_px: i64 = s.video.stream_mode.height_px
+    let fps: i64 = s.video.stream_fps
+    let tiles_x: i64 = if s.regions.active { 1i64 } else { s.video.stream_mode.tiles_x }
+    let tiles_y: i64 = if s.regions.active { 1i64 } else { s.video.stream_mode.tiles_y }
+    let hybrid_ref: Option<view sidetab.hello.HybridPlan> = match s.video.hybrid_plan {
+        .Some(plan) => .Some(plan),
+        .None => .None,
+    }
+    let codec_opt: Option<str> = if s.regions.active { .Some(s.regions.codec.name()) } else { .None }
+    let present: sidetab.wire.PresentMode = if front_presented(s) { .Front } else { .Queue }
+    sidetab.wire.append_config_payload(
+        mut payload,
+        width_px,
+        height_px,
+        fps,
+        s.host_name,
+        tiles_x,
+        tiles_y,
+        hybrid_ref,
+        codec_opt,
+        s.regions.copy_negotiated,
+        present,
+    )
+    ClientLink.send(s.client, sidetab.wire.CONFIG, move payload)
 }
 
 pub fn reconfigure(
     mut s: Session,
     new_settings: sidetab.settings.Settings,
     rebuild: bool,
-) needs { Os, std.tasks.Tasks } {
-    let _ = s
-    let _ = new_settings
-    let _ = rebuild
+) needs { Os, std.tasks.Tasks, std.sys.Env, std.sys.Clock } {
+    if s.stopped || s.cancelling { return }
+    let old_settings = s.settings
+    s.settings = new_settings
+    emit_telemetry_hello(s)
+    if !new_settings.idle_refresh {
+        s.deadlines.idle_us = 0i64
+        s.deadlines.idle_token = 0u64
+        s.deadlines.settle_us = 0i64
+        s.deadlines.settle_token = 0u64
+    }
+    let gov_opt = std.mem.take<Option<sidetab.rate_governor.RateGovernor>>(mut s.regions.rate_governor)
+    match move gov_opt {
+        .Some(gov) => {
+            gov.reset()
+            s.regions.rate_governor = .Some(move gov)
+        }
+        .None => {}
+    }
+    let heavy: bool = new_settings.fps != old_settings.fps
+        || new_settings.prefer != old_settings.prefer
+        || new_settings.bitrate_mbps != old_settings.bitrate_mbps
+        || new_settings.dynamic_resolution != old_settings.dynamic_resolution
+        || new_settings.regions != old_settings.regions
+        || new_settings.front_buffer != old_settings.front_buffer
+        || new_settings.high_refresh != old_settings.high_refresh
+        || (s.regions.active && !new_settings.lossless)
+    let scale_diff = new_settings.scale - s.display.active_scale
+    let scale_changed: bool = {
+        let abs_diff = if scale_diff < 0.0 { -scale_diff } else { scale_diff }
+        abs_diff > 0.005
+    }
+    let position_changed: bool = old_settings.position != new_settings.position
+    if heavy {
+        log_message("reconfiguring: scale ${shortest_f64(new_settings.scale)}, ${new_settings.fps} fps, ${shortest_f64(new_settings.bitrate_mbps)} Mbps, prefer ${sidetab.settings.Prefer.wire(new_settings.prefer)}")
+        teardown_pipeline(mut s)
+        start_pipeline(mut s)
+        if !s.stopped && s.started {
+            emit_note(s, SessionNote.StreamChanged {
+                mode: s.video.stream_mode
+                fps: s.video.stream_fps
+            })
+        }
+        return
+    }
+    if scale_changed {
+        select_display_scale(mut s, new_settings.scale)
+    }
+    if new_settings.lossless != old_settings.lossless {
+        handle_lossless_toggled(mut s, new_settings.lossless)
+    }
+    if position_changed || (scale_changed && new_settings.position != sidetab.settings.Position.Auto) {
+        log_message("moving display ${sidetab.settings.Position.wire(new_settings.position)}")
+        if s.fake_source || s.display.display != 0u64 {
+            apply_position(mut s, new_settings.position)
+            match current_display_mode(s) {
+                .Some(info) => {
+                    remember_mode(mut s, info)
+                    emit_display(s, info)
+                    send_input_target(s, info)
+                }
+                .None => {}
+            }
+        }
+    } else if !scale_changed && rebuild {
+        log_message("configure matches the live stream, nothing to do")
+    }
 }
 
 pub fn stop_locked(
@@ -104,11 +1261,37 @@ pub fn stop_locked(
     close_client: bool,
     deactivated_reason: Option<str>,
 ) needs { Os, std.tasks.Tasks } {
-    let _ = s
-    let _ = reason
-    let _ = send_bye
-    let _ = close_client
-    let _ = deactivated_reason
+    if s.stopped { return }
+    s.stopped = true
+    s.pipeline_generation = s.pipeline_generation.wrapping_add(1u64)
+    match deactivated_reason {
+        .Some(text) => {
+            let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+            sidetab.wire.append_deactivated_payload(mut payload, text)
+            ClientLink.send(s.client, sidetab.wire.DEACTIVATED, move payload)
+        }
+        .None => {}
+    }
+    let reason_text: str = match reason { .Some(text) => text.clone(), .None => "no reason".clone() }
+    let deactivated_flag: bool = deactivated_reason is .Some(_)
+    log_message("stopping (${reason_text}, bye ${send_bye}, deactivated ${deactivated_flag})")
+    let had_display: bool = release_pipeline(mut s)
+    if had_display {
+        log_message("display destroyed")
+    }
+    if close_client {
+        let close_reason: Option<str> = if send_bye {
+            match reason {
+                .Some(text) => .Some(text.clone()),
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        ClientLink.close(s.client, close_reason)
+    }
+    let ended_reason: str = match reason { .Some(text) => text.clone(), .None => "connection closed".clone() }
+    emit_note(s, SessionNote.Ended { reason: ended_reason })
 }
 
 pub fn stop(
@@ -118,31 +1301,601 @@ pub fn stop(
     close_client: bool,
     deactivated_reason: Option<str>,
 ) needs { Os, std.tasks.Tasks } {
-    let _ = s
-    let _ = reason
-    let _ = send_bye
-    let _ = close_client
-    let _ = deactivated_reason
+    s.cancelling = true
+    stop_locked(mut s, reason, send_bye, close_client, deactivated_reason)
 }
 
 pub fn handle(mut s: Session, kind: u8, payload: Vec<u8>) needs { Os } {
-    let _ = s
-    let _ = kind
-    let _ = payload
+    if kind == sidetab.wire.KEYFRAME_REQUEST {
+        if s.stopped { return }
+        let target: u8 = sidetab.wire.parse_keyframe_request(payload.view_of())
+        let now: f64 = now_secs()
+        if s.regions.active && (target & 0x04u8) != 0u8 {
+            if now - s.regions.last_refresh_at >= 0.4 {
+                s.regions.last_refresh_at = now
+                request_region_refresh(mut s)
+            }
+        }
+        if s.regions.active && (target & 0x01u8) != 0u8 && !s.regions.logged_native_ignored {
+            s.regions.logged_native_ignored = true
+            log_message("KEYFRAME_REQUEST bit 0 ignored: regions own the exact picture")
+        }
+        if (target & 0x02u8) != 0u8 {
+            s.video.scaled_needs_key = true
+            s.video.scaled_key_reason = "request"
+            let scaled_last: bool = match s.video.last_frame_rep {
+                .Scaled { rung: _ } => true,
+                _ => false,
+            }
+            if scaled_last && now - s.video.scaled_last_key_at >= 0.4 {
+                let rung: i64 = std.num.max(s.video.last_scaled_submit_rung, 0i64)
+                retry_scaled_frame(mut s, rung)
+            }
+        }
+        if (target & 0x01u8) == 0u8 || !has_native_path(s) || s.regions.active { return }
+        if now - s.video.last_native_key_at < 0.4 { return }
+        s.video.native_needs_key = true
+        s.video.native_key_reason = "request"
+        send_immediate_keyframe_if_possible(mut s)
+    }
 }
 
 pub fn handle_capture_error(mut s: Session, message: str, generation: u64) needs { Os, std.tasks.Tasks } {
-    let _ = s
-    let _ = message
-    let _ = generation
+    if s.stopped || s.pipeline_generation != generation { return }
+    emit_event(s, sidetab.control.Event.error(message))
+    stop_locked(mut s, .Some("capture failed"), true, true, .None)
 }
 
-pub fn fail(mut s: Session, message: str) needs { Os } {
-    let _ = s
-    let _ = message
+pub fn fail(mut s: Session, message: str) needs { Os, std.tasks.Tasks } {
+    if s.stopped { return }
+    emit_event(s, sidetab.control.Event.error(message))
+    stop_locked(mut s, .Some("stream setup failed"), true, true, .None)
 }
 
 pub fn update_host_name(mut s: Session, name: str) {
-    let _ = s
-    let _ = name
+    s.host_name = name.clone()
 }
+
+priv fn empty_policy() -> sidetab.motion_policy.Policy {
+    let cell = sidetab.motion_policy.Cell { value: 0.0f64, samples: 0u32 }
+    sidetab.motion_policy.Policy {
+        budgets: sidetab.motion_policy.Budgets {
+            frame: 0i64
+            tab_max: 0i64
+            tab_up: 0i64
+            enc_max: 0i64
+            lat_max: 0i64
+            native_tab_max: 0i64
+            native_enc_max: 0i64
+            native_lat_max: 0i64
+            probe_interval: 0i64
+        }
+        us_per_byte: 0.0f64
+        native_untiled_mp: 0.0f64
+        rung_mps: [0.0f64; 16]
+        rung_count: 0u32
+        native_tiles: 0u32
+        has_native: false
+        scaled: false
+        started: false
+        probe_bad: false
+        rung: 0u32
+        onset_frames: 0u32
+        probe_left: 0u32
+        probe_acks: 0u32
+        warmup_left: 0u32
+        skip_count: 0u32
+        last_frame_at: 0i64
+        onset_since: 0i64
+        scaled_since: 0i64
+        up_native_since: 0i64
+        up_rung_since: 0i64
+        rung_changed_at: 0i64
+        last_probe_at: 0i64
+        backlog_bad_since: 0i64
+        wire_base: 0.0f64
+        skips: [0i64; 128]
+        native: sidetab.motion_policy.NativeCosts {
+            tablet: [cell; 36]
+            stage: [cell; 36]
+            bytes: [cell; 36]
+            encode: [cell; 9]
+        }
+        scaled_costs: sidetab.motion_policy.ScaledCosts {
+            tablet: [cell; 64]
+            stage: [cell; 64]
+            bytes: [cell; 64]
+            encode: [cell; 16]
+        }
+    }
+}
+
+priv fn set_rung_governor_count(mut s: Session, count: i64) {
+    let gov_opt = std.mem.take<Option<sidetab.link_budget.RungGovernor>>(mut s.link.rung_governor)
+    match move gov_opt {
+        .Some(gov) => {
+            gov.set_rung_count(count)
+            s.link.rung_governor = .Some(move gov)
+        }
+        .None => {}
+    }
+}
+
+priv fn create_encoder(mut s: Session, id: u32, width: u32, height: u32, fps: u32, crop: PixelRect, bitrate_mbps: f64, high_mbps: f64) -> u64 needs { Os } {
+    let config = EncoderConfig {
+        id
+        width
+        height
+        fps
+        crop
+        bitrate: bitrate_bps(bitrate_mbps)
+        high_bitrate: high_bitrate_bps(high_mbps)
+        max_qp: max_allowed_frame_qp(s)
+        software: if s.software_encoder { 1u32 } else { 0u32 }
+    }
+    Os.encoder_new(s.queue, config)
+}
+
+priv fn create_native_encoder(mut s: Session) -> bool needs { Os, std.tasks.Tasks } {
+    let width: u32 = sat_u32(s.video.stream_mode.width_px)
+    let height: u32 = sat_u32(s.video.stream_mode.height_px)
+    let id: u32 = s.video.next_encoder_id
+    s.video.next_encoder_id = s.video.next_encoder_id.wrapping_add(1u32)
+    let bitrate_mbps: f64 = s.settings.bitrate_mbps
+    let high_mbps: f64 = default_high_mbps(bitrate_mbps)
+    let handle: u64 = create_encoder(
+        mut s,
+        id,
+        width,
+        height,
+        encoder_fps(s.video.stream_fps),
+        empty_pixel_rect(),
+        bitrate_mbps,
+        high_mbps,
+    )
+    if handle == 0u64 {
+        engine.fail(mut s, "the H.264 encoder could not be created")
+        return false
+    }
+    s.video.encoder = handle
+    s.video.encoder_slots.push(EncoderSlot {
+        id
+        kind: EncoderKind.Native
+        rung: -1i64
+        index: 0i64
+    })
+    true
+}
+
+priv fn create_tile_encoders(mut s: Session, grid: sidetab.tiles.TileGrid) -> bool needs { Os, std.tasks.Tasks } {
+    let count: u64 = grid.tile_count()
+    let count_f: f64 = count.to_f64()
+    let tile_mbps: f64 = s.settings.bitrate_mbps / count_f
+    let tile_high_raw: f64 = tile_mbps * 4.0
+    let tile_high_floor: f64 = if tile_high_raw > 15.0 { tile_high_raw } else { 15.0 }
+    let tile_high_mbps: f64 = if tile_high_floor < 50.0 { tile_high_floor } else { 50.0 }
+    let handles: Vec<u64> = Vec.with_capacity<u64>(count)
+    let slots: Vec<EncoderSlot> = Vec.with_capacity<EncoderSlot>(count)
+    let index: u64 = 0u64
+    while index < count {
+        let rect = sidetab.tiles.TileGrid.tile_rect(grid, index)
+        let x_valid = rect.x >= 0i32
+        let y_valid = rect.y >= 0i32
+        let w_valid = rect.width > 0i32
+        let h_valid = rect.height > 0i32
+        if !x_valid || !y_valid || !w_valid || !h_valid {
+            for encoder in handles {
+                if encoder != 0u64 { Os.encoder_free(encoder) }
+            }
+            engine.fail(mut s, "the tile buffers could not be created")
+            return false
+        }
+        let crop = PixelRect {
+            x: rect.x.to_u32()
+            y: rect.y.to_u32()
+            width: rect.width.to_u32()
+            height: rect.height.to_u32()
+        }
+        let id: u32 = s.video.next_encoder_id
+        s.video.next_encoder_id = s.video.next_encoder_id.wrapping_add(1u32)
+        let handle: u64 = create_encoder(
+            mut s,
+            id,
+            grid.tile_width,
+            grid.tile_height,
+            encoder_fps(s.video.stream_fps),
+            crop,
+            tile_mbps,
+            tile_high_mbps,
+        )
+        if handle == 0u64 {
+            for encoder in handles {
+                if encoder != 0u64 { Os.encoder_free(encoder) }
+            }
+            let message: str = "the H.264 encoder for tile ${index} could not be created"
+            engine.fail(mut s, message)
+            return false
+        }
+        handles.push(handle)
+        slots.push(EncoderSlot {
+            id
+            kind: EncoderKind.Tiles
+            rung: -1i64
+            index: index.to_i64()
+        })
+        index += 1u64
+    }
+    for slot in slots { s.video.encoder_slots.push(slot) }
+    for handle in handles { s.video.tile_encoders.push(handle) }
+    true
+}
+
+priv fn create_region_planner(mut s: Session) needs { Os } {
+    let block_size: i64 = sidetab.block_mask.BLOCK_SIZE.to_i64()
+    let blocks_x: i64 = (s.hello.width_px + block_size - 1i64) / block_size
+    let blocks_y: i64 = (s.hello.height_px + block_size - 1i64) / block_size
+    let loopback: bool = ClientLink.is_loopback(s.client)
+    let settle_us: i64 = if loopback { 100_000i64 } else { 200_000i64 }
+    let budget_bytes: i64 = if loopback { 262_144i64 } else { 65_536i64 }
+    let hot_blocks_max: i64 = blocks_x * blocks_y * 2i64 / 5i64
+    let config = sidetab.region_planner.RegionPlannerConfig {
+        hot_min: 5i64
+        settle_us
+        budget_bytes
+        video_bytes_per_block: .None
+        hot_blocks_max: .Some(hot_blocks_max)
+        exclusive: true
+        sticky_min: .Some(16i64)
+    }
+    let planner = sidetab.region_planner.Planner.new(blocks_x, blocks_y, config)
+    s.regions.planner = .Some(planner)
+    s.video.policy = .None
+    s.video.content_probe = .None
+}
+
+priv fn create_motion_policy(mut s: Session) needs { Os } {
+    let plan_opt = std.mem.take<Option<sidetab.hello.HybridPlan>>(mut s.video.hybrid_plan)
+    match move plan_opt {
+        .Some(plan) => {
+            let canvas_width = plan.canvas_width
+            let canvas_height = plan.canvas_height
+            let plan_fps = plan.fps
+            let has_native = s.video.has_native
+            let tiled_now = is_tiled(s)
+            let untiled_mp: f64 = if has_native && !tiled_now {
+                canvas_width.to_f64() * canvas_height.to_f64() / 1_000_000.0
+            } else {
+                0.0f64
+            }
+            let native_tiles: u32 = if has_native { sat_u32(s.video.stream_mode.tile_count()) } else { 1u32 }
+            let rung_count: u64 = s.video.scaled_encoders.len()
+            let rung_mps: Vec<f64> = Vec.with_capacity<f64>(rung_count)
+            let i: u64 = 0u64
+            while i < rung_count {
+                if i < plan.rungs.len() {
+                    rung_mps.push(plan.rungs[i].megapixels())
+                } else {
+                    rung_mps.push(0.0f64)
+                }
+                i += 1u64
+            }
+            if rung_mps.len() > 0u64 {
+                let policy = empty_policy()
+                let wifi: bool = !ClientLink.is_loopback(s.client)
+                let fps_u: u32 = encoder_fps(plan_fps)
+                let cap: u64 = if rung_mps.len() > 16u64 { 16u64 } else { rung_mps.len() }
+                let rungs_slice: [f64] = rung_mps.view_of()[0u64..cap]
+                let _ = sidetab.motion_policy.init(mut policy, fps_u, wifi, has_native, native_tiles, untiled_mp, rungs_slice)
+                s.video.policy = .Some(move policy)
+                if has_native {
+                    s.video.content_probe = .Some(sidetab.content_probe.ContentProbe.new(
+                        sat_u32(s.video.stream_mode.width_px),
+                        sat_u32(s.video.stream_mode.height_px),
+                    ))
+                } else {
+                    s.video.content_probe = .None
+                }
+                s.video.last_policy_rep = if has_native { .Some(Rep.Native) } else { .Some(Rep.Scaled) }
+                s.video.last_policy_rung = if has_native { .None } else { .Some(0i64) }
+            } else {
+                s.video.policy = .None
+            }
+            s.video.hybrid_plan = .Some(move plan)
+        }
+        .None => {}
+    }
+}
+
+pub fn start_pipeline(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
+    if s.started || s.stopped || s.cancelling { return }
+    s.started = true
+    s.pipeline_generation = s.pipeline_generation.wrapping_add(1u64)
+    let generation: u64 = s.pipeline_generation
+    start_link_budget(mut s)
+    let plan: Option<sidetab.hello.HybridPlan> = s.hello.hybrid_plan(s.settings.fps.to_i64(), s.settings.dynamic_resolution)
+    s.regions.active = false
+    let has_region_caps: bool = s.hello.regions is .Some(_)
+    if has_region_caps && plan is .Some(_) && !s.regions.unavailable {
+        if !s.settings.lossless {
+            log_message("regions off: lossless is disabled")
+        } else if !s.settings.regions {
+            log_message("regions off: the desktop app turned them off")
+        } else if !s.settings.dynamic_resolution {
+            log_message("regions off: dynamic resolution is disabled and the video path needs a rung")
+        } else {
+            let chosen: Option<sidetab.region_codec.Codec> = match s.hello.regions {
+                .Some(caps) => sidetab.region_codec.Codec.choose(caps.codecs.view_of()),
+                .None => .None,
+            }
+            match chosen {
+                .Some(codec) => {
+                    match RegionGpu.new(sat_u32(s.hello.width_px), sat_u32(s.hello.height_px)) {
+                        .Some(gpu) => {
+                            s.regions.gpu = .Some(gpu)
+                            s.regions.codec = codec
+                            s.regions.active = true
+                            let plan_taken = std.mem.take<Option<sidetab.hello.HybridPlan>>(mut plan)
+                            match move plan_taken {
+                                .Some(base) => {
+                                    let sidetab.hello.HybridPlan { canvas_width, canvas_height, rungs, fps, .. } = move base
+                                    plan = .Some(sidetab.hello.HybridPlan {
+                                        canvas_width
+                                        canvas_height
+                                        native: .None
+                                        rungs
+                                        fps
+                                    })
+                                }
+                                .None => {}
+                            }
+                        }
+                        .None => log_message("regions off: no Metal region path could be created"),
+                    }
+                }
+                .None => log_message("regions off: no Metal region path could be created"),
+            }
+        }
+    }
+    let scaled_ok: bool = false;
+    if plan is .Some(candidate) {
+        scaled_ok = create_scaled_path(mut s, candidate, generation)
+        if scaled_ok {
+            let scaled_count: u64 = s.video.scaled_encoders.len()
+            let count: u64 = if scaled_count < candidate.rungs.len() { scaled_count } else { candidate.rungs.len() }
+            let rungs: Vec<sidetab.hello.ScaledRung> = Vec.with_capacity<sidetab.hello.ScaledRung>(count)
+            for i in 0..count {
+                rungs.push(candidate.rungs[i])
+            }
+            let new_plan = sidetab.hello.HybridPlan {
+                canvas_width: candidate.canvas_width
+                canvas_height: candidate.canvas_height
+                native: candidate.native
+                rungs
+                fps: candidate.fps
+            }
+            s.video.hybrid_plan = .Some(new_plan)
+            s.video.has_native = candidate.native is .Some(_)
+            s.video.stream_mode = match candidate.native {
+                .Some(native_mode) => native_mode,
+                .None => sidetab.hello.StreamMode {
+                    width_px: candidate.canvas_width
+                    height_px: candidate.canvas_height
+                    max_fps: candidate.fps
+                    tiles_x: 1i64
+                    tiles_y: 1i64
+                },
+            }
+            s.video.stream_fps = candidate.fps
+        }
+    }
+    if !scaled_ok {
+        if s.regions.active {
+            log_message("the scaled path could not be created, regions are off")
+        }
+        s.regions.active = false
+        let gpu_opt = std.mem.take<Option<RegionGpu>>(mut s.regions.gpu)
+        match move gpu_opt {
+            .Some(gpu) => RegionGpu.release(move gpu),
+            .None => {}
+        }
+        s.regions.planner = .None
+        if plan is .Some(_) {
+            log_message("the scaled path could not be created, using the classic stream")
+        }
+        plan = .None
+        s.video.hybrid_plan = .None
+        s.video.has_native = false
+        let selection = s.hello.select_mode(s.settings.fps.to_i64(), sidetab.settings.Prefer.wire(s.settings.prefer))
+        s.video.stream_mode = selection.0
+        s.video.stream_fps = selection.1
+    }
+    let rung_count: i64 = if s.video.scaled_encoders.len() > 0u64 { s.video.scaled_encoders.len().to_i64() } else { 1i64 }
+    let governor_count: i64 = if rung_count > 1i64 { rung_count } else { 1i64 }
+    set_rung_governor_count(mut s, governor_count)
+    let stream_width: u32 = sat_u32(s.video.stream_mode.width_px)
+    let stream_height: u32 = sat_u32(s.video.stream_mode.height_px)
+    let env_copy: bool = match std.sys.Env.var_non_empty("SIDETAB_REGION_COPY") {
+        .Some(text) => text == "1",
+        .None => false,
+    }
+    let copy_offered: bool = match s.hello.regions {
+        .Some(caps) => caps.copy >= 1i64,
+        .None => false,
+    }
+    s.regions.copy_negotiated = s.regions.active && s.regions.copy_allowed && env_copy && copy_offered
+    s.regions.last_shift = .None
+    let capture_override: Option<i64> = debug_rate("SIDETAB_CAPTURE_FPS")
+    let display_override: Option<i64> = match debug_rate("SIDETAB_FORCE_DISPLAY_HZ") {
+        .Some(value) => .Some(value),
+        .None => debug_rate("SIDETAB_DISPLAY_HZ"),
+    }
+    let display_hz_calc: i64 = match display_override {
+        .Some(value) => value,
+        .None => sidetab.rate_governor.display_hz(
+            s.settings.high_refresh,
+            s.regions.active,
+            s.hello.max_fps,
+            s.settings.fps.to_i64(),
+            s.display.high_refresh_refused,
+            s.video.stream_fps,
+        ),
+    }
+    s.display.display_hz = display_hz_calc
+    if open_display(mut s, s.video.stream_fps) is .None { return }
+    let adaptive: bool = s.display.display_hz > 60i64 && capture_override is .None && display_override is .None
+    if adaptive {
+        let block_size: i64 = sidetab.block_mask.BLOCK_SIZE.to_i64()
+        let blocks_x: i64 = (s.hello.width_px + block_size - 1i64) / block_size
+        let blocks_y: i64 = (s.hello.height_px + block_size - 1i64) / block_size
+        let motion_blocks: i64 = std.num.max(1i64, blocks_x * blocks_y * 7i64 / 100i64)
+        let interval_us: i64 = 1_000_000i64 / s.display.display_hz
+        let config = sidetab.rate_governor.RateGovernorConfig {
+            slow_hz: 60i64
+            exit_us: 250_000i64
+            margin_us: 2_000i64
+            capture_interval_us: interval_us
+            motion_blocks
+        }
+        s.regions.rate_governor = .Some(sidetab.rate_governor.RateGovernor.new(config))
+    } else {
+        s.regions.rate_governor = .None
+    }
+    let capture_fps_log: i64 = match capture_override { .Some(value) => value, .None => s.display.display_hz }
+    log_message("display ${s.display.display_hz} Hz, capture ${capture_fps_log} fps, video ${s.video.stream_fps} fps, adaptive ${adaptive}")
+    match current_display_mode(s) {
+        .Some(info) => {
+            s.display.active_scale = sidetab.settings.closest_preset(info.scale)
+            remember_mode(mut s, info)
+            let diff = info.scale - s.settings.scale
+            let abs_diff = if diff < 0.0 { -diff } else { diff }
+            if abs_diff > 0.01 {
+                let requested: f64 = s.settings.scale
+                s.settings.scale = s.display.active_scale
+                log_message("display came up at ${info.point_width}x${info.point_height} points instead of scale ${shortest_f64(requested)}")
+                emit_note(s, SessionNote.ScaleChanged { scale: s.display.active_scale })
+                emit_event(s, sidetab.control.Event.scale(s.display.active_scale))
+            }
+            emit_display(s, info)
+            send_input_target(s, info)
+        }
+        .None => {}
+    }
+    if s.video.hybrid_plan is .Some(_) && !s.video.has_native {
+        // scaled-only hybrid stream: encoders were created by create_scaled_path
+    } else if is_tiled(s) {
+        let grid = match sidetab.tiles.TileGrid.new(
+            stream_width,
+            stream_height,
+            sat_u32(s.video.stream_mode.tiles_x),
+            sat_u32(s.video.stream_mode.tiles_y),
+        ) {
+            .Some(value) => value,
+            .None => {
+                engine.fail(mut s, "the tile buffers could not be created")
+                return
+            }
+        }
+        s.tiles.grid = .Some(grid)
+        if !create_tile_encoders(mut s, grid) { return }
+    } else {
+        if !create_native_encoder(mut s) { return }
+    }
+    if s.link.active {
+        apply_encoder_bitrate(mut s, s.link.video_target_bps)
+    }
+    if s.cancelling || s.stopped {
+        teardown_pipeline(mut s)
+        return
+    }
+    let now_seconds: f64 = now_secs()
+    let tracker = sidetab.stills.StillTracker.new(stream_width, stream_height, ClientLink.is_loopback(s.client), now_seconds)
+    let empty_mask = tracker.empty_mask()
+    s.stills.tracker = .Some(tracker)
+    s.stills.pending_dirty_blocks = .Some(empty_mask)
+    s.stills.in_flight = false
+    s.stills.generation = s.stills.generation.wrapping_add(1u64)
+    s.stills.has_sent_video_frame = false
+    s.stills.logged_capture_error = false
+    s.video.needs_prime = s.video.has_native || s.regions.active
+    s.video.tablet_scaled_rung = -1i64
+    s.video.scaled_last_key_at = 0.0f64
+    s.video.scaled_in_flight = 0i64
+    s.tiles.tile_stale_mask = 0u8
+    s.video.native_needs_key = has_native_path(s)
+    s.video.native_key_reason = "initial"
+    s.video.scaled_needs_key = false
+    s.video.scaled_key_reason = "initial"
+    s.video.last_scaled_submit_rung = -1i64
+    let initial_rep: PendingKind = if s.video.hybrid_plan is .None {
+        PendingKind.Native
+    } else if s.video.has_native {
+        if is_tiled(s) { PendingKind.Tiles } else { PendingKind.Native }
+    } else {
+        PendingKind.Scaled { rung: 0i64 }
+    }
+    s.video.deferred_rep = initial_rep
+    s.video.last_frame_rep = initial_rep
+    s.video.policy = .None
+    s.video.content_probe = .None
+    s.video.last_policy_rep = .None
+    s.video.last_policy_rung = .None
+    if s.regions.active {
+        create_region_planner(mut s)
+    } else if s.video.hybrid_plan is .Some(_) {
+        create_motion_policy(mut s)
+    }
+    send_config(mut s)
+    if telemetry_active(s) {
+        emit_telemetry_hello(s)
+        send_telemetry_control(s, 1u8, .None)
+        send_clock_sync_burst(mut s, 8i64)
+    }
+    start_capture(mut s, s.display.display)
+    start_timer(mut s)
+    start_still_timer(mut s)
+    if s.regions.active {
+        start_region_settle_timer(mut s)
+    }
+    let prefer_text: str = sidetab.settings.Prefer.wire(s.settings.prefer)
+    if is_tiled(s) {
+        let tile_w: u32 = match s.tiles.grid { .Some(grid) => grid.tile_width, .None => 0u32 }
+        let tile_h: u32 = match s.tiles.grid { .Some(grid) => grid.tile_height, .None => 0u32 }
+        log_message("streaming ${stream_width}x${stream_height} at ${s.video.stream_fps} fps in ${s.video.stream_mode.tiles_x}x${s.video.stream_mode.tiles_y} tiles of ${tile_w}x${tile_h} (${s.settings.fps} requested, ${prefer_text}), scale ${shortest_f64(s.settings.scale)}, ${shortest_f64(s.settings.bitrate_mbps)} Mbps, display ${s.hello.width_px}x${s.hello.height_px}")
+    } else {
+        log_message("streaming ${stream_width}x${stream_height} at ${s.video.stream_fps} fps (${s.settings.fps} requested, ${prefer_text}), scale ${shortest_f64(s.settings.scale)}, ${shortest_f64(s.settings.bitrate_mbps)} Mbps, display ${s.hello.width_px}x${s.hello.height_px}")
+    }
+    if s.video.hybrid_plan is .Some(_) {
+        let plan_opt = std.mem.take<Option<sidetab.hello.HybridPlan>>(mut s.video.hybrid_plan)
+        match move plan_opt {
+            .Some(plan) => {
+                let native_text: str = if s.video.has_native {
+                    if is_tiled(s) { "tiles" } else { "frame" }
+                } else {
+                    "none"
+                }
+                let rungs_text: str = ""
+                let count: u64 = if s.video.scaled_encoders.len() < plan.rungs.len() {
+                    s.video.scaled_encoders.len()
+                } else {
+                    plan.rungs.len()
+                }
+                for i in 0..count {
+                    if i > 0u64 { std.text.push(mut rungs_text, " ") }
+                    let rung = plan.rungs[i]
+                    std.text.push(mut rungs_text, "${rung.width_px}x${rung.height_px}")
+                }
+                let regions_text: str = ""
+                if s.regions.active {
+                    let copy_text: str = if s.regions.copy_negotiated { " copy" } else { "" }
+                    regions_text = ", regions ${s.regions.codec.name()}${copy_text}"
+                }
+                log_message("hybrid: canvas ${plan.canvas_width}x${plan.canvas_height}, native ${native_text}, rungs ${rungs_text}${regions_text}")
+                s.video.hybrid_plan = .Some(move plan)
+            }
+            .None => {}
+        }
+    }
+}
+
+// These two are here only to keep the classic/video branch above readable; the real
+// implementations live in the other session files and are replaced as work lands.

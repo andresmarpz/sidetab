@@ -1,0 +1,574 @@
+/// The tablet's HELLO and its negotiated stream modes (`docs/protocol.md`).
+/// Every field comes from the network and is checked like the Swift engine: a wrong type or an
+/// out-of-range number falls back or refuses, never traps.
+namespace sidetab.hello
+
+@derive(Copy, Eq)
+pub struct StreamMode {
+    pub width_px: i64,
+    pub height_px: i64,
+    pub max_fps: i64,
+    pub tiles_x: i64,
+    pub tiles_y: i64,
+}
+
+pub fn StreamMode.area(m: StreamMode) -> i64 { m.width_px * m.height_px }
+pub fn StreamMode.tile_count(m: StreamMode) -> i64 { m.tiles_x * m.tiles_y }
+pub fn StreamMode.tiled(m: StreamMode) -> bool { m.tile_count() > 1i64 }
+
+@derive(Copy, Eq)
+pub struct ScaledRung {
+    pub width_px: i64,
+    pub height_px: i64,
+    pub max_fps: i64,
+}
+
+pub fn ScaledRung.area(r: ScaledRung) -> i64 { r.width_px * r.height_px }
+pub fn ScaledRung.megapixels(r: ScaledRung) -> f64 {
+    r.area().to_f64() / 1000000.0
+}
+
+@derive(Eq)
+pub struct HybridCaps {
+    pub scaled: Vec<ScaledRung>,
+    pub adaptive: bool,
+}
+
+@derive(Eq)
+pub struct RegionCaps {
+    pub codecs: Vec<str>,
+    pub max_raw_bytes: i64,
+    pub copy: i64,
+}
+
+@derive(Eq)
+pub struct HybridPlan {
+    pub canvas_width: i64,
+    pub canvas_height: i64,
+    pub native: Option<StreamMode>,
+    pub rungs: Vec<ScaledRung>,
+    pub fps: i64,
+}
+
+@derive(Eq)
+pub struct Hello {
+    pub device: str,
+    pub width_px: i64,
+    pub height_px: i64,
+    pub density_dpi: f64,
+    pub max_fps: i64,
+    pub decoder: Option<str>,
+    pub modes: Vec<StreamMode>,
+    pub supports_png_stills: bool,
+    pub hybrid: Option<HybridCaps>,
+    pub regions: Option<RegionCaps>,
+    pub present: Vec<str>,
+    pub supports_cursor: bool,
+    pub active: bool,
+}
+
+priv const MAX_DIMENSION: i64 = 16384i64
+priv const MAX_SCALED_EDGE: i64 = 4096i64
+priv const MIN_SCALED_FPS: i64 = 30i64
+priv const MAX_HYBRID_RUNGS: u64 = 4u64
+
+/// Foundation's JSONSerialization refuses a positive number that overflows to +infinity, while
+/// `std.json` keeps it as a raw token. Reject those before reading the document.
+pub fn swift_json_ok(data: [u8]) -> bool {
+    let n: u64 = data.len
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = data[i]
+        if c == '"' {
+            i += 1u64
+            while i < n {
+                let d: u8 = data[i]
+                if d == '\\' {
+                    i += 2u64
+                    continue
+                }
+                i += 1u64
+                if d == '"' { break }
+            }
+            continue
+        }
+        if c == '-' || (c >= '0' && c <= '9') {
+            let start: u64 = i
+            i += 1u64
+            while i < n {
+                let d: u8 = data[i]
+                if (d >= '0' && d <= '9') || d == '.' || d == '+' || d == '-' || d == 'e' || d == 'E' {
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+            let token: [u8] = data[start..i]
+            let floatish: bool = false
+            for b in token {
+                if b == '.' || b == 'e' || b == 'E' { floatish = true }
+            }
+            if floatish {
+                let value: f64 = std.num.parse_f64_bytes(token) ?? 0.0
+                if std.f64.is_infinite(value) && value > 0.0 { return false }
+            } else {
+                let digits: u64 = if c == '-' { token.len - 1u64 } else { token.len }
+                if digits > 167u64 { return false }
+            }
+            continue
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_doc(data: [u8]) -> Option<std.json.Doc> from { data } {
+    if !swift_json_ok(data) { return .None }
+    let doc: std.json.Doc = try { std.json.Doc.parse_bytes(data)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    // Only an object root can carry the fields of any message here.
+    if !doc.root().is_object() { return .None }
+    .Some(doc)
+}
+
+priv fn raw_is_float(token: [u8]) -> bool {
+    for b in token {
+        if b == '.' || b == 'e' || b == 'E' { return true }
+    }
+    false
+}
+
+/// Swift's NSNumber.intValue for a decimal integer: the low 64 bits, two's complement.
+priv fn raw_integer_i64(token: [u8]) -> Option<i64> {
+    let n: u64 = token.len
+    if n == 0u64 { return .None }
+    let i: u64 = 0u64
+    let negative: bool = token[0] == '-'
+    if negative { i = 1u64 }
+    if i >= n { return .None }
+    let acc: u64 = 0u64
+    while i < n {
+        let b: u8 = token[i]
+        if b < '0' || b > '9' { return .None }
+        acc = acc.wrapping_mul(10u64).wrapping_add((b - '0').to_u64())
+        i += 1u64
+    }
+    let bits: u64 = if negative { 0u64.wrapping_sub(acc) } else { acc }
+    .Some(bits.to_i64())
+}
+
+priv fn double_i64(x: f64) -> i64 {
+    if x >= 9223372036854775808.0 { return std.i64.MAX }
+    if x <= -9223372036854775808.0 { return std.i64.MIN }
+    std.f64.trunc(x).to_i64()
+}
+
+/// NSNumber.intValue on a parsed JSON value; booleans count as 1/0 for the non-strict casts.
+priv fn number_i64(node: std.json.DocNode) -> Option<i64> {
+    if node.is_bool() {
+        return .Some(if node.as_bool() ?? false { 1i64 } else { 0i64 })
+    }
+    if !node.is_number() { return .None }
+    let token: [u8] = node.raw_bytes()
+    if raw_is_float(token) {
+        // A fixed-point token with more than 16 integer digits becomes NSDecimalNumber in
+        // Foundation, which truncates toward zero and keeps the low 64 bits.
+        let has_exp: bool = std.bytes.find_byte_opt(token, 'e') is .Some || std.bytes.find_byte_opt(token, 'E') is .Some
+        if !has_exp && std.bytes.find_byte_opt(token, '.') is .Some {
+            let start: u64 = if token.len > 0u64 && token[0] == '-' { 1u64 } else { 0u64 }
+            let i: u64 = start
+            while i < token.len && token[i] != '.' {
+                if token[i] < '0' || token[i] > '9' { break }
+                i += 1u64
+            }
+            if i < token.len && token[i] == '.' {
+                let digits: u64 = i - start
+                if digits > 16u64 {
+                    let acc: u64 = 0u64
+                    let j: u64 = start
+                    while j < i {
+                        acc = acc.wrapping_mul(10u64).wrapping_add((token[j] - '0').to_u64())
+                        j += 1u64
+                    }
+                    let bits: u64 = if start == 1u64 { 0u64.wrapping_sub(acc) } else { acc }
+                    return .Some(bits.to_i64())
+                }
+            }
+        }
+        if node.as_f64() is .Some(x) {
+            if std.f64.is_finite(x) { return .Some(double_i64(x)) }
+            return .Some(if x < 0.0 { std.i64.MIN } else { std.i64.MAX })
+        }
+        let parsed: f64 = std.num.parse_f64_bytes(token) ?? 0.0
+        if std.f64.is_finite(parsed) { return .Some(double_i64(parsed)) }
+        return .Some(if parsed < 0.0 { std.i64.MIN } else { std.i64.MAX })
+    }
+    raw_integer_i64(token)
+}
+
+priv fn number_f64(node: std.json.DocNode) -> Option<f64> {
+    if node.is_bool() {
+        return .Some(if node.as_bool() ?? false { 1.0 } else { 0.0 })
+    }
+    if !node.is_number() { return .None }
+    if node.as_f64() is .Some(x) { return .Some(x) }
+    let token: [u8] = node.raw_bytes()
+    let parsed: f64 = try { std.num.parse_f64_bytes(token)? } catch { std.Malformed { .. } => return .None }
+    .Some(parsed)
+}
+
+pub fn parse_strict_bool(value: std.json.DocNode) -> Option<bool> {
+    value.as_bool()
+}
+
+pub fn parse_strict_int(value: std.json.DocNode) -> Option<i64> {
+    if value.is_bool() || !value.is_number() { return .None }
+    let x: f64 = number_f64(value) ?? return .None
+    if !std.f64.is_finite(x) || std.f64.floor(x) != x { return .None }
+    number_i64(value)
+}
+
+priv fn field_i64(object: std.json.DocNode, key: str, fallback: i64) -> i64 {
+    match object.get(key) {
+        .Some(node) => number_i64(node) ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn field_f64(object: std.json.DocNode, key: str, fallback: f64) -> f64 {
+    match object.get(key) {
+        .Some(node) => number_f64(node) ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn string_array(value: Option<std.json.DocNode>) -> Option<Vec<str>> {
+    let node: std.json.DocNode = match value {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !node.is_array() { return .None }
+    let out: Vec<str> = Vec.new<str>()
+    let it: std.json.DocElems = node.elems()
+    while it.next(node) is .Some(elem) {
+        if !elem.is_str() { return .None }
+        out.push(elem.as_str() ?? "")
+    }
+    .Some(out)
+}
+
+priv fn contains_str(items: Vec<str>, want: str) -> bool {
+    for item in items {
+        if item == want { return true }
+    }
+    false
+}
+
+priv fn mul2(x: i64) -> i64 { (x / 2i64) * 2i64 }
+
+pub fn Hello.parse(data: [u8]) -> Option<Hello> {
+    let doc: std.json.Doc = match parse_doc(data) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let object: std.json.DocNode = doc.root()
+
+    let protocol_node = object.get("protocol") ?? return .None
+    let protocol = parse_strict_int(protocol_node) ?? return .None
+    if protocol != 3i64 { return .None }
+
+    let active: bool = match object.get("active") {
+        .Some(node) => parse_strict_bool(node) ?? return .None,
+        .None => true,
+    }
+
+    let width: i64 = field_i64(object, "widthPx", 0i64)
+    let height: i64 = field_i64(object, "heightPx", 0i64)
+    if width <= 1i64 || height <= 1i64 || width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return .None
+    }
+    let device: str = match object.get("device") {
+        .Some(node) if node.is_str() => node.as_str() ?? "tablet",
+        _ => "tablet",
+    }
+    let raw_dpi: f64 = field_f64(object, "densityDpi", 240.0)
+    let density_dpi: f64 = if std.f64.is_finite(raw_dpi) && raw_dpi > 1.0 { raw_dpi } else { 240.0 }
+    let raw_max_fps: i64 = field_i64(object, "maxFps", 60i64)
+    let max_fps: i64 = if raw_max_fps < 1i64 { 1i64 } else if raw_max_fps > 240i64 { 240i64 } else { raw_max_fps }
+    let decoder: Option<str> = match object.get("decoder") {
+        .Some(node) if node.is_str() => .Some(node.as_str() ?? ""),
+        _ => .None,
+    }
+    let landscape_width: i64 = if width > height { width } else { height }
+    let landscape_height: i64 = if width > height { height } else { width }
+
+    let modes: Vec<StreamMode> = Vec.new<StreamMode>()
+    let modes_node = object.get("modes")
+    if modes_node is .Some(entries) && entries.is_array() {
+        let all_objects: bool = true
+        let scan: std.json.DocElems = entries.elems()
+        while scan.next(entries) is .Some(entry) {
+            if !entry.is_object() { all_objects = false }
+        }
+        if all_objects {
+            let it: std.json.DocElems = entries.elems()
+            while it.next(entries) is .Some(entry) {
+                let mode_width: i64 = field_i64(entry, "widthPx", 0i64)
+                let mode_height: i64 = field_i64(entry, "heightPx", 0i64)
+                if mode_width <= 1i64 || mode_height <= 1i64
+                    || mode_width > MAX_DIMENSION || mode_height > MAX_DIMENSION {
+                    continue
+                }
+                let mode_fps: i64 = field_i64(entry, "maxFps", 60i64)
+                let width_px: i64 = mul2(mode_width)
+                let height_px: i64 = mul2(mode_height)
+                let requested_x: i64 = field_i64(entry, "tilesX", 1i64)
+                let requested_y: i64 = field_i64(entry, "tilesY", 1i64)
+                if requested_x < 1i64 || requested_y < 1i64
+                    || requested_x > 8i64 || requested_y > 8i64 { continue }
+                if requested_x * requested_y > 8i64 { continue }
+                if width_px % requested_x != 0i64 || height_px % requested_y != 0i64 { continue }
+                if (width_px / requested_x) % 2i64 != 0i64
+                    || (height_px / requested_y) % 2i64 != 0i64 { continue }
+                let fps: i64 = if mode_fps > 0i64 {
+                    if mode_fps > 240i64 { 240i64 } else { mode_fps }
+                } else {
+                    60i64
+                }
+                modes.push(StreamMode {
+                    width_px,
+                    height_px,
+                    max_fps: fps,
+                    tiles_x: requested_x,
+                    tiles_y: requested_y,
+                })
+            }
+        }
+    }
+    if modes.len() == 0u64 {
+        modes.push(StreamMode {
+            width_px: mul2(landscape_width),
+            height_px: mul2(landscape_height),
+            max_fps: 60i64,
+            tiles_x: 1i64,
+            tiles_y: 1i64,
+        })
+    }
+    modes.sort_by(|lhs: StreamMode, rhs: StreamMode| -> std.Ordering {
+        let a: i64 = lhs.area()
+        let b: i64 = rhs.area()
+        if a != b {
+            if a > b { .Less } else { .Greater }
+        } else if lhs.width_px != rhs.width_px {
+            if lhs.width_px > rhs.width_px { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    })
+
+    let stills: Vec<str> = string_array(object.get("stills")) ?? Vec.new<str>()
+    let cursor: Vec<str> = string_array(object.get("cursor")) ?? Vec.new<str>()
+    let present: Vec<str> = string_array(object.get("present")) ?? Vec.new<str>()
+    let supports_png_stills: bool = contains_str(stills, "png")
+    let canvas_width: i64 = mul2(landscape_width)
+    let canvas_height: i64 = mul2(landscape_height)
+    let hybrid: Option<HybridCaps> = if supports_png_stills {
+        parse_hybrid(object.get("hybrid"), canvas_width, canvas_height)
+    } else {
+        .None
+    }
+    let regions: Option<RegionCaps> = if supports_png_stills {
+        parse_regions(object.get("regions"), canvas_width, canvas_height)
+    } else {
+        .None
+    }
+
+    .Some(Hello {
+        device,
+        width_px: canvas_width,
+        height_px: canvas_height,
+        density_dpi,
+        max_fps,
+        decoder,
+        modes,
+        supports_png_stills,
+        hybrid,
+        regions,
+        present,
+        supports_cursor: contains_str(cursor, "png"),
+        active,
+    })
+}
+
+pub fn parse_regions(value: Option<std.json.DocNode>, canvas_width: i64, canvas_height: i64) -> Option<RegionCaps> {
+    let node: std.json.DocNode = match value {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !node.is_object() { return .None }
+    let codecs_node = node.get("codecs") ?? return .None
+    let codecs: Vec<str> = string_array(.Some(codecs_node)) ?? return .None
+    if codecs.len() == 0u64 { return .None }
+    let known: Vec<str> = Vec.new<str>()
+    for codec in move codecs {
+        if codec == "raw" || codec == "zstd" || codec == "lz4" {
+            known.push(codec)
+        }
+    }
+    if known.len() == 0u64 { return .None }
+    let cap: i64 = canvas_width * canvas_height * 3i64
+    let raw_max: i64 = field_i64(node, "maxRawBytes", cap)
+    if raw_max <= 0i64 { return .None }
+    let raw_copy: i64 = field_i64(node, "copy", 0i64)
+    let copy: i64 = if raw_copy < 0i64 { 0i64 } else if raw_copy > 255i64 { 255i64 } else { raw_copy }
+    let max_raw: i64 = if raw_max < cap { raw_max } else { cap }
+    .Some(RegionCaps { codecs: known, max_raw_bytes: max_raw, copy })
+}
+
+pub fn parse_hybrid(value: Option<std.json.DocNode>, canvas_width: i64, canvas_height: i64) -> Option<HybridCaps> {
+    let node: std.json.DocNode = match value {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !node.is_object() { return .None }
+    let entries = node.get("scaled") ?? return .None
+    if !entries.is_array() { return .None }
+    let canvas_area: i64 = canvas_width * canvas_height
+    let canvas_aspect: f64 = canvas_width.to_f64() / canvas_height.to_f64()
+    let rungs: Vec<ScaledRung> = Vec.new<ScaledRung>()
+    let it: std.json.DocElems = entries.elems()
+    while it.next(entries) is .Some(entry) {
+        if !entry.is_object() { return .None }
+        let width: i64 = field_i64(entry, "widthPx", 0i64)
+        let height: i64 = field_i64(entry, "heightPx", 0i64)
+        if width <= 0i64 || height <= 0i64
+            || width > MAX_SCALED_EDGE || height > MAX_SCALED_EDGE
+            || width % 8i64 != 0i64 || height % 8i64 != 0i64 { continue }
+        if width * height >= canvas_area { continue }
+        let aspect: f64 = width.to_f64() / height.to_f64()
+        let delta: f64 = std.f64.abs(aspect - canvas_aspect)
+        if delta > canvas_aspect * 0.01 { continue }
+        let fps: i64 = field_i64(entry, "maxFps", 60i64)
+        if fps < MIN_SCALED_FPS { continue }
+        rungs.push(ScaledRung { width_px: width, height_px: height, max_fps: fps })
+    }
+    rungs.sort_by(|lhs: ScaledRung, rhs: ScaledRung| -> std.Ordering {
+        let a: i64 = lhs.area()
+        let b: i64 = rhs.area()
+        if a != b {
+            if a > b { .Less } else { .Greater }
+        } else if lhs.width_px != rhs.width_px {
+            if lhs.width_px > rhs.width_px { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    })
+    let unique: Vec<ScaledRung> = Vec.new<ScaledRung>()
+    for rung in rungs {
+        let duplicate: bool = false
+        for seen in unique {
+            if seen.width_px == rung.width_px && seen.height_px == rung.height_px { duplicate = true }
+        }
+        if !duplicate {
+            unique.push(rung)
+            if unique.len() == MAX_HYBRID_RUNGS { break }
+        }
+    }
+    if unique.len() == 0u64 { return .None }
+    let adaptive: bool = match node.get("adaptive") {
+        .Some(v) => parse_strict_bool(v) ?? false,
+        .None => false,
+    }
+    .Some(HybridCaps { scaled: unique, adaptive })
+}
+
+pub fn Hello.hybrid_plan(h: Hello, desired_fps: i64, dynamic: bool) -> Option<HybridPlan> {
+    if !dynamic || !h.supports_png_stills { return .None }
+    let hybrid: view HybridCaps = match h.hybrid {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let native: Option<StreamMode> = if h.modes.len() > 0u64 {
+        let mode: StreamMode = h.modes[0]
+        if mode.width_px == h.width_px && mode.height_px == h.height_px { .Some(mode) } else { .None }
+    } else {
+        .None
+    }
+    let cap: i64 = std.num.min(desired_fps, 60i64)
+    let rungs: Vec<ScaledRung> = Vec.new<ScaledRung>()
+    let i: u64 = 0u64
+    while i < hybrid.scaled.len() {
+        let rung: ScaledRung = hybrid.scaled[i]
+        if rung.max_fps >= cap {
+            rungs.push(rung)
+            if !hybrid.adaptive { break }
+        }
+        i += 1u64
+    }
+    if rungs.len() == 0u64 { return .None }
+    let first: ScaledRung = rungs[0]
+    let top_fps: i64 = match native {
+        .Some(mode) => mode.max_fps,
+        .None => first.max_fps,
+    }
+    let fps: i64 = std.num.min(desired_fps, top_fps)
+    .Some(HybridPlan {
+        canvas_width: h.width_px,
+        canvas_height: h.height_px,
+        native,
+        rungs,
+        fps,
+    })
+}
+
+pub fn Hello.select_mode(h: Hello, desired_fps: i64, prefer: str) -> (StreamMode, i64) {
+    if h.modes.len() == 0u64 {
+        return (StreamMode { width_px: 2i64, height_px: 2i64, max_fps: 60i64, tiles_x: 1i64, tiles_y: 1i64 }, std.num.min(desired_fps, 60i64))
+    }
+    if prefer == "smoothness" {
+        for mode in h.modes {
+            if mode.max_fps >= desired_fps {
+                return (mode, std.num.min(desired_fps, mode.max_fps))
+            }
+        }
+        let highest: i64 = h.modes[0].max_fps
+        for mode in h.modes {
+            if mode.max_fps > highest { highest = mode.max_fps }
+        }
+        let best: StreamMode = h.modes[0]
+        let best_area: i64 = -1i64
+        let found: bool = false
+        for mode in h.modes {
+            if mode.max_fps != highest { continue }
+            let area: i64 = mode.area()
+            if !found || area > best_area {
+                best = mode
+                best_area = area
+                found = true
+            }
+        }
+        return (best, best.max_fps)
+    }
+    let mode: StreamMode = h.modes[0]
+    (mode, std.num.min(desired_fps, mode.max_fps))
+}
+
+/// Swift's `hybridConfigObject`, serialized with sorted keys like JSONSerialization.
+pub fn append_hybrid_config_object(mut out: std.bytes.Bytes, plan: HybridPlan) {
+    out.push_str("{\"native\":")
+    out.push_str(if plan.native.is_some() { "true" } else { "false" })
+    out.push_str(",\"scaled\":[")
+    let i: u64 = 0u64
+    while i < plan.rungs.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let rung: ScaledRung = plan.rungs[i]
+        out.push_str("{\"heightPx\":")
+        out.push_i64(rung.height_px)
+        out.push_str(",\"widthPx\":")
+        out.push_i64(rung.width_px)
+        out.push_byte('}')
+        i += 1u64
+    }
+    out.push_str("]}")
+}

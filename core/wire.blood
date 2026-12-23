@@ -1,0 +1,918 @@
+/// Wire protocol message types, outer framing and plaintext payload codecs
+/// (`docs/protocol.md`, `docs/pairing.md`). Encryption and the handshake keys live elsewhere.
+namespace sidetab.wire
+
+// Client -> host message types.
+pub const HELLO: u8 = 0x01u8
+pub const POINTER: u8 = 0x02u8
+pub const SCROLL: u8 = 0x03u8
+pub const RIGHT_CLICK: u8 = 0x04u8
+pub const KEYFRAME_REQUEST: u8 = 0x05u8
+pub const PING: u8 = 0x06u8
+pub const PONG: u8 = 0x07u8
+pub const ACTIVATE: u8 = 0x08u8
+pub const PRESENTED: u8 = 0x09u8
+pub const PRESENTED_ACK: u8 = 0x0Au8
+pub const CLIENT_HELLO: u8 = 0x10u8
+pub const PAIR_REQUEST: u8 = 0x11u8
+pub const PAIR_CONFIRM: u8 = 0x12u8
+
+// Host -> client message types.
+pub const CONFIG: u8 = 0x81u8
+pub const FRAME: u8 = 0x82u8
+pub const TILE: u8 = 0x83u8
+pub const STILL: u8 = 0x84u8
+pub const DIRTY: u8 = 0x85u8
+pub const HOST_PONG: u8 = 0x86u8
+pub const BYE: u8 = 0x87u8
+pub const HOST_PING: u8 = 0x88u8
+pub const DEACTIVATED: u8 = 0x89u8
+pub const TELEMETRY: u8 = 0x8Au8
+pub const CURSOR_SHAPE: u8 = 0x8Bu8
+pub const CURSOR_POS: u8 = 0x8Cu8
+pub const SCALED_FRAME: u8 = 0x8Du8
+pub const REGION: u8 = 0x8Eu8
+pub const HOST_HELLO: u8 = 0x90u8
+pub const PAIR_RESULT: u8 = 0x91u8
+pub const HOST_CONFIRM: u8 = 0x92u8
+
+pub const FRAME_HEADER_LEN: u64 = 5u64
+pub const CIPHER_TAG_LEN: u64 = 16u64
+pub const MAX_HANDSHAKE_PAYLOAD: u64 = 65536u64
+pub const MAX_PAYLOAD: u64 = 4194304u64
+
+pub const KEYFRAME_TARGET_NATIVE: u8 = 0x01u8
+pub const KEYFRAME_TARGET_SCALED: u8 = 0x02u8
+pub const KEYFRAME_TARGET_REGIONS: u8 = 0x04u8
+
+pub const PRESENTED_FLAG_INCOMPLETE: u8 = 0x01u8
+pub const PRESENTED_FLAG_KEYFRAME: u8 = 0x02u8
+pub const PRESENTED_FLAG_CLOCK_SYNC: u8 = 0x04u8
+pub const PRESENTED_FLAG_LATE_DROP: u8 = 0x08u8
+pub const PRESENTED_FLAG_CURSOR_DRAW: u8 = 0x10u8
+pub const PRESENTED_FLAG_SCALED: u8 = 0x20u8
+pub const PRESENTED_FLAG_REGION: u8 = 0x40u8
+pub const PRESENTED_FLAG_FRONT: u8 = 0x80u8
+
+pub const SCALED_FLAG_KEYFRAME: u8 = 0x01u8
+pub const SCALED_FLAG_PRIME: u8 = 0x02u8
+
+pub const STILL_FORMAT_PNG: u8 = 0x01u8
+pub const REGION_CODEC_RAW: u8 = 0u8
+pub const REGION_CODEC_ZSTD: u8 = 1u8
+pub const REGION_CODEC_LZ4: u8 = 2u8
+pub const REGION_FLAG_REFRESH: u8 = 0x01u8
+pub const REGION_FLAG_COPIES: u8 = 0x02u8
+
+pub const PHASE_DOWN: u8 = 0u8
+pub const PHASE_MOVE: u8 = 1u8
+pub const PHASE_UP: u8 = 2u8
+
+@derive(Copy, Eq)
+pub struct AckStats {
+    pub tablet_us: u32,
+    pub decode_us: u32,
+}
+
+@derive(Copy, Eq)
+pub struct PresentedAck {
+    pub pts_micros: u64,
+    pub stats: Option<AckStats>,
+}
+
+@derive(Copy)
+pub struct Pointer {
+    pub phase: u8,
+    pub x: f32,
+    pub y: f32,
+}
+
+@derive(Copy)
+pub struct Scroll {
+    pub dx: f32,
+    pub dy: f32,
+}
+
+@derive(Copy)
+pub struct RightClick {
+    pub x: f32,
+    pub y: f32,
+}
+
+@derive(Copy, Eq)
+pub struct Presented {
+    pub pts_micros: u64,
+    pub tablet_present_us: u64,
+    pub tablet_recv_first_us: u64,
+    pub recv_span_us: u32,
+    pub input_wait_us: u32,
+    pub decode_us: u32,
+    pub present_hold_us: u32,
+    pub tablet_dropped: u32,
+    pub tablet_incomplete: u32,
+    pub flags: u8,
+    pub tiles_presented: u8,
+    pub tiles_expected: u8,
+    pub in_flight: u8,
+}
+
+pub fn Presented.is_incomplete(p: Presented) -> bool { (p.flags & PRESENTED_FLAG_INCOMPLETE) != 0u8 }
+pub fn Presented.is_keyframe(p: Presented) -> bool { (p.flags & PRESENTED_FLAG_KEYFRAME) != 0u8 }
+pub fn Presented.is_clock_sync(p: Presented) -> bool { (p.flags & PRESENTED_FLAG_CLOCK_SYNC) != 0u8 }
+pub fn Presented.is_late_drop(p: Presented) -> bool { (p.flags & PRESENTED_FLAG_LATE_DROP) != 0u8 }
+pub fn Presented.is_cursor_draw(p: Presented) -> bool { (p.flags & PRESENTED_FLAG_CURSOR_DRAW) != 0u8 }
+pub fn Presented.is_scaled(p: Presented) -> bool { (p.flags & PRESENTED_FLAG_SCALED) != 0u8 }
+pub fn Presented.is_region(p: Presented) -> bool { (p.flags & PRESENTED_FLAG_REGION) != 0u8 }
+pub fn Presented.is_front(p: Presented) -> bool { (p.flags & PRESENTED_FLAG_FRONT) != 0u8 }
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+}
+
+@derive(Copy, Eq)
+pub struct CopyOp {
+    pub sx: u16,
+    pub sy: u16,
+    pub dx: u16,
+    pub dy: u16,
+    pub w: u16,
+    pub h: u16,
+}
+
+@derive(Copy, Eq)
+pub struct RegionChunk {
+    pub raw_len: u32,
+    pub comp_len: u32,
+}
+
+@derive(Copy, Eq)
+pub struct ScaledFrameFlags {
+    pub keyframe: bool = false,
+    pub prime: bool = false,
+}
+
+@derive(Copy, Eq)
+pub enum PresentMode {
+    Queue,
+    Front,
+}
+
+pub struct HostHello {
+    pub id: str,
+    pub name: str,
+    pub os: str,
+    pub public_key: str,
+    pub ephemeral: str,
+    pub nonce: str,
+}
+
+pub struct VersionMismatchHello {
+    pub id: str,
+    pub name: str,
+    pub os: str,
+    pub public_key: str,
+    pub nonce: str,
+}
+
+@derive(Eq)
+pub struct ClientHello {
+    pub id: str,
+    pub name: str,
+    pub public_key: [u8; 65],
+    pub public_key_base64: str,
+    pub ephemeral: [u8; 65],
+    pub commit: [u8; 32],
+}
+
+pub enum ClientHelloParse {
+    Ok(ClientHello),
+    Outdated { protocol: i64, name: str },
+    Invalid,
+}
+
+@derive(Copy, Eq)
+pub enum PairMethod {
+    Code,
+    Usb,
+    Qr,
+}
+
+pub fn PairMethod.as_str(m: PairMethod) -> str {
+    match m {
+        .Code => "code",
+        .Usb => "usb",
+        .Qr => "qr",
+    }
+}
+
+@derive(Eq)
+pub struct PairRequest {
+    pub method: PairMethod,
+    pub nonce: [u8; 32],
+    pub token_proof: Option<[u8; 32]>,
+}
+
+// Outer framing
+
+@derive(Copy, Eq)
+pub enum FrameStatus {
+    Frame,
+    NeedMore,
+    Invalid,
+}
+
+@derive(Copy, Eq)
+pub struct FrameHeader {
+    pub kind: u8,
+    pub length: u64,
+}
+
+@derive(Copy)
+pub struct Frame {
+    pub kind: u8,
+    pub payload: [u8],
+}
+
+/// Incremental outer-frame reader over a growing byte buffer. Consumed frames are skipped with
+/// a start offset; the buffer is compacted only when most of it is dead, so a batch of frames in
+/// one read is scanned without per-frame copies.
+pub struct FrameReader {
+    buf: std.bytes.Bytes,
+    start: u64,
+    max_payload: u64,
+    bad: bool,
+}
+
+pub fn FrameReader.new() -> FrameReader {
+    FrameReader.with_limit(MAX_PAYLOAD)
+}
+
+pub fn FrameReader.with_limit(max_payload: u64) -> FrameReader {
+    FrameReader { buf: std.bytes.Bytes.new(), start: 0u64, max_payload, bad: false }
+}
+
+pub fn FrameReader.push(mut r: FrameReader, data: [u8]) -> bool {
+    if r.bad { return false }
+    r.buf.push_bytes(data)
+    if r.status() is FrameStatus.Invalid {
+        r.bad = true
+        return false
+    }
+    true
+}
+
+pub fn FrameReader.status(r: FrameReader) -> FrameStatus {
+    if r.bad { return .Invalid }
+    let v: [u8] = r.buf.view_of()
+    let avail: u64 = v.len() - r.start
+    if avail < FRAME_HEADER_LEN { return .NeedMore }
+    let length: u64 = std.bytes.load_u32_be(v, r.start + 1u64).to_u64()
+    if length > r.max_payload { return .Invalid }
+    if avail - FRAME_HEADER_LEN < length { return .NeedMore }
+    .Frame
+}
+
+pub fn FrameReader.header(r: FrameReader) -> Option<FrameHeader> {
+    if r.status() is FrameStatus.Frame {
+        let v: [u8] = r.buf.view_of()
+        .Some(FrameHeader { kind: v[r.start], length: std.bytes.load_u32_be(v, r.start + 1u64).to_u64() })
+    } else {
+        .None
+    }
+}
+
+pub fn FrameReader.peek(r: FrameReader) -> Option<Frame> from { r } {
+    if r.status() is FrameStatus.Frame {
+        let v: [u8] = r.buf.view_of()
+        let length: u64 = std.bytes.load_u32_be(v, r.start + 1u64).to_u64()
+        let from: u64 = r.start + FRAME_HEADER_LEN
+        .Some(Frame { kind: v[r.start], payload: v[from..from + length] })
+    } else {
+        .None
+    }
+}
+
+pub fn FrameReader.advance(mut r: FrameReader) -> bool {
+    if r.bad { return false }
+    let v: [u8] = r.buf.view_of()
+    let avail: u64 = v.len() - r.start
+    if avail < FRAME_HEADER_LEN { return false }
+    let length: u64 = std.bytes.load_u32_be(v, r.start + 1u64).to_u64()
+    if length > r.max_payload || avail - FRAME_HEADER_LEN < length { return false }
+    r.start += FRAME_HEADER_LEN + length
+    if r.start == r.buf.len() {
+        r.buf.clear()
+        r.start = 0u64
+    } else if r.start >= 65536u64 && r.start >= r.buf.len() - r.start {
+        let remaining: u64 = r.buf.len() - r.start
+        r.buf.copy_within(0u64, r.start, remaining)
+        r.buf.truncate(remaining)
+        r.start = 0u64
+    }
+    true
+}
+
+pub fn FrameReader.buffered(r: FrameReader) -> u64 {
+    r.buf.len() - r.start
+}
+
+pub fn FrameReader.is_bad(r: FrameReader) -> bool { r.bad }
+
+pub fn FrameReader.clear(mut r: FrameReader) {
+    r.buf.clear()
+    r.start = 0u64
+    r.bad = false
+}
+
+/// Frame a plaintext payload (`ClientConnection.unencryptedFrame`).
+pub fn append_frame(mut out: std.bytes.Bytes, kind: u8, payload: [u8]) -> bool {
+    if payload.len > MAX_PAYLOAD { return false }
+    out.push_byte(kind)
+    out.push_u32_be(payload.len.to_u32())
+    out.push_bytes(payload)
+    true
+}
+
+pub fn handshake_length_valid(length: u64) -> bool {
+    length > 0u64 && length <= MAX_HANDSHAKE_PAYLOAD
+}
+
+pub fn valid_handshake_header(kind: u8, length: u64) -> bool {
+    kind == CLIENT_HELLO && handshake_length_valid(length)
+}
+
+pub fn valid_encrypted_length(length: u64) -> bool {
+    length >= CIPHER_TAG_LEN && length <= MAX_PAYLOAD + CIPHER_TAG_LEN
+}
+
+// JSON payload builders (sorted keys, without escaping slashes, like Foundation JSONSerialization)
+
+pub fn append_bye_payload(mut out: std.bytes.Bytes, reason: str) {
+    out.push_str("{\"reason\":")
+    std.json.push_str(mut out, reason)
+    out.push_byte('}')
+}
+
+pub fn append_deactivated_payload(mut out: std.bytes.Bytes, reason: str) {
+    append_bye_payload(mut out, reason)
+}
+
+pub fn append_cleartext_bye_payload(mut out: std.bytes.Bytes, reason: str) {
+    out.push_str("{\"protocol\":3,\"reason\":")
+    std.json.push_str(mut out, reason)
+    out.push_byte('}')
+}
+
+pub fn append_pair_result_payload(mut out: std.bytes.Bytes, accept: bool, reason: str) {
+    out.push_str("{\"accept\":")
+    out.push_str(if accept { "true" } else { "false" })
+    out.push_str(",\"reason\":")
+    std.json.push_str(mut out, reason)
+    out.push_byte('}')
+}
+
+pub fn append_host_confirm_payload(mut out: std.bytes.Bytes, known: bool) {
+    out.push_str(if known { "{\"known\":true}" } else { "{\"known\":false}" })
+}
+
+pub fn append_host_hello_payload(mut out: std.bytes.Bytes, hello: HostHello) {
+    out.push_str("{\"ephemeral\":")
+    std.json.push_str(mut out, hello.ephemeral)
+    out.push_str(",\"id\":")
+    std.json.push_str(mut out, hello.id)
+    out.push_str(",\"name\":")
+    std.json.push_str(mut out, hello.name)
+    out.push_str(",\"nonce\":")
+    std.json.push_str(mut out, hello.nonce)
+    out.push_str(",\"os\":")
+    std.json.push_str(mut out, hello.os)
+    out.push_str(",\"protocol\":3,\"publicKey\":")
+    std.json.push_str(mut out, hello.public_key)
+    out.push_byte('}')
+}
+
+pub fn append_version_mismatch_hello_payload(mut out: std.bytes.Bytes, hello: VersionMismatchHello) {
+    out.push_str("{\"ephemeral\":")
+    std.json.push_str(mut out, hello.public_key)
+    out.push_str(",\"error\":\"update Sidetab on this tablet\",\"id\":")
+    std.json.push_str(mut out, hello.id)
+    out.push_str(",\"known\":false,\"name\":")
+    std.json.push_str(mut out, hello.name)
+    out.push_str(",\"nonce\":")
+    std.json.push_str(mut out, hello.nonce)
+    out.push_str(",\"os\":")
+    std.json.push_str(mut out, hello.os)
+    out.push_str(",\"protocol\":3,\"publicKey\":")
+    std.json.push_str(mut out, hello.public_key)
+    out.push_byte('}')
+}
+
+pub fn append_config_payload(
+    mut out: std.bytes.Bytes,
+    width_px: i64,
+    height_px: i64,
+    fps: i64,
+    host_name: str,
+    tiles_x: i64,
+    tiles_y: i64,
+    hybrid: Option<view sidetab.hello.HybridPlan>,
+    regions_codec: Option<str>,
+    regions_copy: bool,
+    present: PresentMode,
+) {
+    out.push_str("{\"acks\":true,\"codec\":\"h264\",\"fps\":")
+    out.push_i64(fps)
+    out.push_str(",\"heightPx\":")
+    out.push_i64(height_px)
+    out.push_str(",\"host\":")
+    std.json.push_str(mut out, host_name)
+    if hybrid is .Some(plan) {
+        out.push_str(",\"hybrid\":")
+        sidetab.hello.append_hybrid_config_object(mut out, plan)
+    }
+    if present is PresentMode.Front {
+        out.push_str(",\"present\":\"front\"")
+    }
+    out.push_str(",\"protocol\":3")
+    if regions_codec is .Some(codec) {
+        out.push_str(",\"regions\":{\"codec\":")
+        std.json.push_str(mut out, codec)
+        if regions_copy { out.push_str(",\"copy\":true") }
+        out.push_byte('}')
+    }
+    out.push_str(",\"tilesX\":")
+    out.push_i64(tiles_x)
+    out.push_str(",\"tilesY\":")
+    out.push_i64(tiles_y)
+    out.push_str(",\"widthPx\":")
+    out.push_i64(width_px)
+    out.push_byte('}')
+}
+
+// Binary payload builders
+
+pub fn append_frame_payload(mut out: std.bytes.Bytes, pts_micros: u64, keyframe: bool, annex_b: [u8]) {
+    out.push_u64_be(pts_micros)
+    out.push_byte(if keyframe { 0x01u8 } else { 0x00u8 })
+    out.push_bytes(annex_b)
+}
+
+pub fn append_tile_payload(
+    mut out: std.bytes.Bytes,
+    pts_micros: u64,
+    keyframe: bool,
+    tile_index: u8,
+    tile_mask: u8,
+    annex_b: [u8],
+) {
+    out.push_u64_be(pts_micros)
+    out.push_byte(if keyframe { 0x01u8 } else { 0x00u8 })
+    out.push_byte(tile_index)
+    out.push_byte(tile_mask)
+    out.push_bytes(annex_b)
+}
+
+pub fn append_scaled_frame_payload(
+    mut out: std.bytes.Bytes,
+    pts_micros: u64,
+    flags: ScaledFrameFlags,
+    rung: u8,
+    width_px: u16,
+    height_px: u16,
+    annex_b: [u8],
+) {
+    out.push_u64_be(pts_micros)
+    let bits: u8 = (if flags.keyframe { SCALED_FLAG_KEYFRAME } else { 0u8 })
+        | (if flags.prime { SCALED_FLAG_PRIME } else { 0u8 })
+    out.push_byte(bits)
+    out.push_byte(rung)
+    out.push_u16_be(width_px)
+    out.push_u16_be(height_px)
+    out.push_bytes(annex_b)
+}
+
+pub fn append_still_payload(
+    mut out: std.bytes.Bytes,
+    pts_micros: u64,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    png: [u8],
+) {
+    out.push_u64_be(pts_micros)
+    out.push_u16_be(x)
+    out.push_u16_be(y)
+    out.push_u16_be(w)
+    out.push_u16_be(h)
+    out.push_byte(STILL_FORMAT_PNG)
+    out.push_bytes(png)
+}
+
+pub fn append_dirty_payload(mut out: std.bytes.Bytes, pts_micros: u64, rects: [Rect])
+    requires rects.len <= 65535u64 {
+    out.push_u64_be(pts_micros)
+    out.push_u16_be(rects.len.to_u16())
+    for rect in rects {
+        out.push_u16_be(rect.x)
+        out.push_u16_be(rect.y)
+        out.push_u16_be(rect.w)
+        out.push_u16_be(rect.h)
+    }
+}
+
+/// Writes a REGION payload. `data` is the concatenated compressed chunk bytes; each
+/// `RegionChunk.comp_len` is its slice length in `data`.
+pub fn append_region_payload(
+    mut out: std.bytes.Bytes,
+    pts_micros: u64,
+    flags: u8,
+    codec: u8,
+    copies: [CopyOp],
+    rects: [Rect],
+    chunks: [RegionChunk],
+    data: [u8],
+) requires copies.len <= 65535u64 && rects.len <= 65535u64 && chunks.len <= 65535u64 {
+    out.push_u64_be(pts_micros)
+    out.push_byte(flags)
+    out.push_byte(codec)
+    if (flags & REGION_FLAG_COPIES) != 0u8 {
+        out.push_u16_be(copies.len.to_u16())
+        for copy in copies {
+            out.push_u16_be(copy.sx)
+            out.push_u16_be(copy.sy)
+            out.push_u16_be(copy.dx)
+            out.push_u16_be(copy.dy)
+            out.push_u16_be(copy.w)
+            out.push_u16_be(copy.h)
+        }
+    }
+    out.push_u16_be(rects.len.to_u16())
+    for rect in rects {
+        out.push_u16_be(rect.x)
+        out.push_u16_be(rect.y)
+        out.push_u16_be(rect.w)
+        out.push_u16_be(rect.h)
+    }
+    out.push_u16_be(chunks.len.to_u16())
+    for chunk in chunks {
+        out.push_u32_be(chunk.raw_len)
+        out.push_u32_be(chunk.comp_len)
+    }
+    out.push_bytes(data)
+}
+
+pub fn append_host_ping_payload(mut out: std.bytes.Bytes, host_time_micros: u64) {
+    out.push_u64_be(host_time_micros)
+}
+
+pub fn append_host_pong_payload(mut out: std.bytes.Bytes, ping_payload: [u8]) {
+    out.push_bytes(ping_payload)
+}
+
+pub fn append_telemetry_payload(mut out: std.bytes.Bytes, mode: u8, host_time_micros: Option<u64>) {
+    out.push_byte(mode)
+    if host_time_micros is .Some(timestamp) {
+        out.push_u64_be(timestamp)
+    }
+}
+
+pub fn append_cursor_shape_payload(mut out: std.bytes.Bytes, hotspot_x: u16, hotspot_y: u16, png: [u8]) {
+    out.push_u16_be(hotspot_x)
+    out.push_u16_be(hotspot_y)
+    out.push_bytes(png)
+}
+
+pub fn append_cursor_position_payload(
+    mut out: std.bytes.Bytes,
+    visible: bool,
+    x: f32,
+    y: f32,
+    host_time_micros: u64,
+) {
+    out.push_byte(if visible { 0x01u8 } else { 0x00u8 })
+    out.push_u32_be(std.f32.to_bits(x))
+    out.push_u32_be(std.f32.to_bits(y))
+    out.push_u64_be(host_time_micros)
+}
+
+// Parsers for tablet -> host payloads
+
+priv fn parse_json_doc(data: [u8]) -> Option<std.json.Doc> from { data } {
+    if !sidetab.hello.swift_json_ok(data) { return .None }
+    let doc: std.json.Doc = try { std.json.Doc.parse_bytes(data)? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !doc.root().is_object() { return .None }
+    .Some(doc)
+}
+
+priv fn load_f32(data: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_be(data, at))
+}
+
+pub fn parse_pointer(data: [u8]) -> Option<Pointer> {
+    if data.len < 9u64 { return .None }
+    .Some(Pointer { phase: data[0], x: load_f32(data, 1u64), y: load_f32(data, 5u64) })
+}
+
+pub fn parse_scroll(data: [u8]) -> Option<Scroll> {
+    if data.len < 8u64 { return .None }
+    .Some(Scroll { dx: load_f32(data, 0u64), dy: load_f32(data, 4u64) })
+}
+
+pub fn parse_right_click(data: [u8]) -> Option<RightClick> {
+    if data.len < 8u64 { return .None }
+    .Some(RightClick { x: load_f32(data, 0u64), y: load_f32(data, 4u64) })
+}
+
+pub fn parse_keyframe_request(data: [u8]) -> u8 {
+    if data.len == 0u64 { 0x03u8 } else { data[0] }
+}
+
+pub fn parse_time_payload(data: [u8]) -> Option<u64> {
+    if data.len < 8u64 { return .None }
+    .Some(std.bytes.load_u64_be(data, 0u64))
+}
+
+pub fn parse_ping(data: [u8]) -> Option<u64> { parse_time_payload(data) }
+pub fn parse_pong(data: [u8]) -> Option<u64> { parse_time_payload(data) }
+
+pub fn parse_presented(data: [u8]) -> Option<Presented> {
+    if data.len < 52u64 { return .None }
+    .Some(Presented {
+        pts_micros: std.bytes.load_u64_be(data, 0u64),
+        tablet_present_us: std.bytes.load_u64_be(data, 8u64),
+        tablet_recv_first_us: std.bytes.load_u64_be(data, 16u64),
+        recv_span_us: std.bytes.load_u32_be(data, 24u64),
+        input_wait_us: std.bytes.load_u32_be(data, 28u64),
+        decode_us: std.bytes.load_u32_be(data, 32u64),
+        present_hold_us: std.bytes.load_u32_be(data, 36u64),
+        tablet_dropped: std.bytes.load_u32_be(data, 40u64),
+        tablet_incomplete: std.bytes.load_u32_be(data, 44u64),
+        flags: data[48],
+        tiles_presented: data[49],
+        tiles_expected: data[50],
+        in_flight: data[51],
+    })
+}
+
+pub fn parse_presented_ack(data: [u8]) -> Option<PresentedAck> {
+    if data.len < 8u64 { return .None }
+    let pts: u64 = std.bytes.load_u64_be(data, 0u64)
+    let stats: Option<AckStats> = if data.len >= 16u64 {
+        .Some(AckStats {
+            tablet_us: std.bytes.load_u32_be(data, 8u64),
+            decode_us: std.bytes.load_u32_be(data, 12u64),
+        })
+    } else {
+        .None
+    }
+    .Some(PresentedAck { pts_micros: pts, stats })
+}
+
+pub fn parse_hello(data: [u8]) -> Option<sidetab.hello.Hello> {
+    sidetab.hello.Hello.parse(data)
+}
+
+pub fn parse_activate(data: [u8]) -> Option<bool> {
+    let doc: std.json.Doc = parse_json_doc(data) ?? return .None
+    let node = doc.root().get("active") ?? return .None
+    sidetab.hello.parse_strict_bool(node)
+}
+
+pub fn parse_pair_confirm(data: [u8]) -> Option<bool> {
+    let doc: std.json.Doc = parse_json_doc(data) ?? return .None
+    let node = doc.root().get("accept") ?? return .None
+    sidetab.hello.parse_strict_bool(node)
+}
+
+/// Strict JSON integer field for CLIENT_HELLO: floats (even `3.0`) and booleans are invalid.
+priv fn strict_protocol(node: std.json.DocNode) -> Option<i64> {
+    if node.is_bool() || !node.is_number() { return .None }
+    let token: [u8] = node.raw_bytes()
+    for b in token {
+        if b == '.' || b == 'e' || b == 'E' { return .None }
+    }
+    if node.as_i64() is .Some(v) { return .Some(v) }
+    if node.as_u64() is .Some(v) { return .Some(v.to_i64()) }
+    .None
+}
+
+priv fn trim_name(s: str) -> str {
+    s.trim()
+}
+
+priv fn prefix_scalars(s: str, max: u64) -> str {
+    let at: u64 = 0u64
+    let count: u64 = 0u64
+    while at < s.len() && count < max {
+        let d = std.text.decode_char(s, at)
+        at += d.len
+        count += 1u64
+    }
+    if at >= s.len() {
+        s.clone()
+    } else {
+        let part: view str = s[0u64..at]
+        part.to_owned()
+    }
+}
+
+priv fn outdated_name(node: Option<std.json.DocNode>) -> str {
+    let raw: str = match node {
+        .Some(n) if n.is_str() => trim_name(n.as_str() ?? ""),
+        _ => "",
+    }
+    if raw.is_empty() {
+        return "a tablet"
+    }
+    let cut: str = prefix_scalars(raw, 64u64)
+    if cut.is_empty() { "a tablet" } else { cut }
+}
+
+priv fn decode_b64_standard(s: str) -> Option<Vec<u8>> {
+    let bytes: [u8] = s
+    let decoded: Vec<u8> = try {
+        std.enc.base64_decode_vec_with(bytes, std.enc.Base64.Standard, std.enc.Base64Mode.Strict)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(decoded)
+}
+
+priv fn decode_b64_url_nopad(s: str) -> Option<Vec<u8>> {
+    if s.is_empty() { return .None }
+    let bytes: [u8] = s
+    for b in bytes {
+        let ok: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { return .None }
+    }
+    if bytes.len % 4u64 == 1u64 { return .None }
+    let decoded: Vec<u8> = try {
+        std.enc.base64_decode_vec_with(bytes, std.enc.Base64.UrlNoPad, std.enc.Base64Mode.Strict)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(decoded)
+}
+
+/// SEC1 uncompressed P-256 point check: 0x04 || x || y, both below p, y^2 = x^3 - 3x + b.
+priv fn p256_point_ok(point: [u8]) -> bool {
+    if point.len != 65u64 || point[0] != 0x04u8 { return false }
+    let p: std.bigint.BigInt = try {
+        std.bigint.BigInt.parse_radix("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff", 16u32)?
+    } catch {
+        std.Malformed { .. } => return false,
+    }
+    let b: std.bigint.BigInt = try {
+        std.bigint.BigInt.parse_radix("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b", 16u32)?
+    } catch {
+        std.Malformed { .. } => return false,
+    }
+    let x_hex: str = std.enc.hex_str(point[1u64..33u64])
+    let y_hex: str = std.enc.hex_str(point[33u64..65u64])
+    let x: std.bigint.BigInt = try { std.bigint.BigInt.parse_radix(x_hex, 16u32)? } catch {
+        std.Malformed { .. } => return false,
+    }
+    let y: std.bigint.BigInt = try { std.bigint.BigInt.parse_radix(y_hex, 16u32)? } catch {
+        std.Malformed { .. } => return false,
+    }
+    if x >= p || y >= p { return false }
+    let lhs_raw: std.bigint.BigInt = std.bigint.BigInt.rem(std.bigint.BigInt.mul(y, y), p) ?? return false
+    let x2: std.bigint.BigInt = std.bigint.BigInt.mul(x, x)
+    let x3: std.bigint.BigInt = std.bigint.BigInt.rem(std.bigint.BigInt.mul(x2, x), p) ?? return false
+    let three_x: std.bigint.BigInt = std.bigint.BigInt.rem(
+        std.bigint.BigInt.mul(std.bigint.BigInt.from_u64(3u64), x), p) ?? return false
+    let diff: std.bigint.BigInt = std.bigint.BigInt.sub(x3, three_x)
+    let total: std.bigint.BigInt = std.bigint.BigInt.add(diff, b)
+    let rhs_raw: std.bigint.BigInt = std.bigint.BigInt.rem(total, p) ?? return false
+    let rhs: std.bigint.BigInt = if rhs_raw.is_neg() { std.bigint.BigInt.add(rhs_raw, p) } else { rhs_raw }
+    let lhs: std.bigint.BigInt = if lhs_raw.is_neg() { std.bigint.BigInt.add(lhs_raw, p) } else { lhs_raw }
+    lhs == rhs
+}
+
+priv fn copy65(src: Vec<u8>) -> [u8; 65] {
+    let out: [u8; 65] = [0u8; 65]
+    for i in 0u64..65u64 { out[i] = src[i] }
+    out
+}
+
+priv fn copy32(src: Vec<u8>) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = src[i] }
+    out
+}
+
+pub fn parse_client_hello(data: [u8]) -> ClientHelloParse {
+    let doc: std.json.Doc = match parse_json_doc(data) {
+        .Some(d) => d,
+        .None => return .Invalid,
+    }
+    let object: std.json.DocNode = doc.root()
+    let proto_node = object.get("protocol") ?? return .Invalid
+    let protocol = strict_protocol(proto_node) ?? return .Invalid
+    if protocol != 3i64 {
+        return .Outdated { protocol, name: outdated_name(object.get("name")) }
+    }
+    let id: str = match object.get("id") {
+        .Some(n) if n.is_str() => n.as_str() ?? return .Invalid,
+        _ => return .Invalid,
+    }
+    let public_b64: str = match object.get("publicKey") {
+        .Some(n) if n.is_str() => n.as_str() ?? return .Invalid,
+        _ => return .Invalid,
+    }
+    let ephemeral_b64: str = match object.get("ephemeral") {
+        .Some(n) if n.is_str() => n.as_str() ?? return .Invalid,
+        _ => return .Invalid,
+    }
+    let commit_b64: str = match object.get("commit") {
+        .Some(n) if n.is_str() => n.as_str() ?? return .Invalid,
+        _ => return .Invalid,
+    }
+    let public_bytes: Vec<u8> = decode_b64_standard(public_b64) ?? return .Invalid
+    let ephemeral_bytes: Vec<u8> = decode_b64_standard(ephemeral_b64) ?? return .Invalid
+    let commit_bytes: Vec<u8> = decode_b64_standard(commit_b64) ?? return .Invalid
+    if public_bytes.len() != 65u64 || ephemeral_bytes.len() != 65u64 || commit_bytes.len() != 32u64 {
+        return .Invalid
+    }
+    if !p256_point_ok(public_bytes.view_of()) || !p256_point_ok(ephemeral_bytes.view_of()) {
+        return .Invalid
+    }
+    let digest: [u8; 32] = std.crypto.sha256(public_bytes.view_of())
+    let digest_slice: [u8] = digest
+    let hex_digest: str = std.enc.hex_str(digest_slice)
+    let expected_id: view str = hex_digest[0u64..32u64]
+    if id != expected_id { return .Invalid }
+    let raw_name: str = match object.get("name") {
+        .Some(n) if n.is_str() => trim_name(n.as_str() ?? ""),
+        _ => "",
+    }
+    let name: str = if raw_name.is_empty() { "tablet" } else { prefix_scalars(raw_name, 64u64) }
+    let public_key: [u8; 65] = copy65(public_bytes)
+    let ephemeral: [u8; 65] = copy65(ephemeral_bytes)
+    let commit: [u8; 32] = copy32(commit_bytes)
+    let public_key_slice: [u8] = public_key
+    let public_key_base64: str = std.enc.base64_str(public_key_slice, std.enc.Base64.Standard)
+    .Ok(ClientHello { id: id.clone(), name, public_key, public_key_base64, ephemeral, commit })
+}
+
+/// Pair request method only (the nonce and proof belong to the pairing module).
+pub fn parse_pair_request_type(data: [u8]) -> Option<PairMethod> {
+    let doc: std.json.Doc = parse_json_doc(data) ?? return .None
+    let method = match doc.root().get("method") {
+        .Some(n) if n.is_str() => n.as_str() ?? return .None,
+        _ => return .None,
+    }
+    match_method(method)
+}
+
+priv fn match_method(method: str) -> Option<PairMethod> {
+    if method == "code" { .Some(.Code) }
+    else if method == "usb" { .Some(.Usb) }
+    else if method == "qr" { .Some(.Qr) }
+    else { .None }
+}
+
+/// Full PAIR_REQUEST parse matching the Swift engine and the old Rust tests.
+pub fn parse_pair_request_full(data: [u8]) -> Option<PairRequest> {
+    let doc: std.json.Doc = parse_json_doc(data) ?? return .None
+    let object: std.json.DocNode = doc.root()
+    let method_text = match object.get("method") {
+        .Some(n) if n.is_str() => n.as_str() ?? return .None,
+        _ => return .None,
+    }
+    let method = match_method(method_text) ?? return .None
+    let nonce_text = match object.get("nonce") {
+        .Some(n) if n.is_str() => n.as_str() ?? return .None,
+        _ => return .None,
+    }
+    let nonce_bytes: Vec<u8> = decode_b64_standard(nonce_text) ?? return .None
+    if nonce_bytes.len() != 32u64 { return .None }
+    let nonce: [u8; 32] = copy32(nonce_bytes)
+    let token_proof: Option<[u8; 32]> = .None
+    if method is .Qr {
+        let proof_text = match object.get("tokenProof") {
+            .Some(n) if n.is_str() => n.as_str() ?? return .None,
+            _ => return .None,
+        }
+        let proof_bytes: Vec<u8> = decode_b64_url_nopad(proof_text) ?? return .None
+        if proof_bytes.len() != 32u64 { return .None }
+        token_proof = .Some(copy32(proof_bytes))
+    }
+    .Some(PairRequest { method, nonce, token_proof })
+}
+
+/// PAIR_REQUEST payload returning only its method; a malformed request is rejected.
+pub fn parse_pair_request(data: [u8]) -> Option<PairMethod> {
+    match parse_pair_request_full(data) {
+        .Some(request) => .Some(request.method),
+        .None => .None,
+    }
+}

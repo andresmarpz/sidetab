@@ -64,6 +64,7 @@ typedef struct Queue {
     HANDLE timer;
     volatile LONG wait_flag;
     int condition_waiters;
+    int event_waiters;
 #else
     Condition ready;
 #endif
@@ -100,9 +101,11 @@ StHandle st_queue_new(void) {
 
 static void queue_signal(Queue *queue) {
 #ifdef _WIN32
-    SetEvent(queue->posted);
-    InterlockedIncrement(&queue->wait_flag);
-    WakeByAddressAll((PVOID)&queue->wait_flag);
+    if (queue->event_waiters > 0) SetEvent(queue->posted);
+    if (queue->condition_waiters > 0) {
+        InterlockedIncrement(&queue->wait_flag);
+        WakeByAddressAll((PVOID)&queue->wait_flag);
+    }
 #else
     condition_signal(&queue->ready);
 #endif
@@ -201,9 +204,11 @@ int32_t st_queue_wait(StHandle handle, StEvent *out, int64_t timeout_us) {
             queue->condition_waiters -= 1;
         } else {
             ResetEvent(queue->posted);
+            queue->event_waiters += 1;
             mutex_unlock(&queue->mutex);
             queue_wait_timeout(queue, timeout_us);
             mutex_lock(&queue->mutex);
+            queue->event_waiters -= 1;
         }
 #else
         condition_wait(&queue->ready, &queue->mutex, timeout_us);

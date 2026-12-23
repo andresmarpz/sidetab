@@ -333,6 +333,36 @@ def pacing(presents_ns, start_ns, end_ns):
     return [(b - a) / 1e6 for a, b in zip(times, times[1:])]
 
 
+PERFETTO_CONFIG = """
+buffers { size_kb: 98304 fill_policy: RING_BUFFER }
+data_sources { config { name: "linux.ftrace" ftrace_config {
+  ftrace_events: "sched/sched_switch"
+  ftrace_events: "sched/sched_waking"
+  ftrace_events: "power/cpu_frequency"
+  ftrace_events: "power/gpu_frequency"
+  ftrace_events: "kgsl/kgsl_pwrlevel"
+  ftrace_events: "kgsl/kgsl_gpu_frequency"
+  atrace_categories: "gfx"
+  atrace_categories: "view"
+  atrace_apps: "com.andresmarpz.sidetab"
+} } }
+data_sources { config { name: "linux.process_stats" } }
+data_sources { config { name: "android.surfaceflinger.frametimeline" } }
+duration_ms: %d
+"""
+
+TRACE_ON_TABLET = "/data/misc/perfetto-traces/sidetab.pftrace"
+
+
+def start_trace(seconds):
+    proc = subprocess.Popen(
+        [ADB, "shell", "perfetto", "--txt", "-c", "-", "-o", TRACE_ON_TABLET],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+    proc.stdin.write(PERFETTO_CONFIG % int(seconds * 1000))
+    proc.stdin.close()
+    return proc
+
+
 def require_unlocked():
     win = adb("shell", "dumpsys", "window")
     if "isKeyguardShowing=true" in win:
@@ -411,6 +441,14 @@ def pointer_run(args, rate, load, label, force_kind="auto"):
                 presents.update(a for _, a in sample_latency(name))
 
         next_video = 0.0
+        trace = None
+        dumped = False
+        if args.diag:
+            os.makedirs(args.diag, exist_ok=True)
+            adb("shell", "dumpsys", "SurfaceFlinger", "--timestats", "-clear", "-enable")
+        if args.perfetto:
+            os.makedirs(args.perfetto, exist_ok=True)
+            trace = start_trace(args.seconds)
         start_us = host_uptime_us()
         wall0 = time.monotonic()
         app_pid, app_ticks0 = app_cpu_ticks()
@@ -420,6 +458,10 @@ def pointer_run(args, rate, load, label, force_kind="auto"):
             if layer and kind == "view" and not args.pacing_only:
                 for d, a in sample_latency(layer):
                     rows[d] = a
+            if args.diag and not dumped and time.monotonic() - wall0 > args.seconds / 2:
+                with open(os.path.join(args.diag, label + ".sf"), "w") as f:
+                    f.write(adb("shell", "dumpsys", "SurfaceFlinger"))
+                dumped = True
             if time.monotonic() >= next_video:
                 poll_video()
                 next_video = time.monotonic() + 1.0
@@ -436,6 +478,13 @@ def pointer_run(args, rate, load, label, force_kind="auto"):
         _, app_ticks1 = app_cpu_ticks()
         app_cpu = (app_ticks1 - app_ticks0) / 100.0 / wall * 100.0 if wall > 0 else 0.0
         engine_cpu = (host_cpu_seconds(engine.proc.pid) - host_cpu0) / wall * 100.0 if wall > 0 else 0.0
+        if args.diag:
+            with open(os.path.join(args.diag, label + ".timestats"), "w") as f:
+                f.write(adb("shell", "dumpsys", "SurfaceFlinger", "--timestats", "-dump"))
+            adb("shell", "dumpsys", "SurfaceFlinger", "--timestats", "-disable")
+        if trace is not None:
+            trace.wait(timeout=30)
+            adb("pull", TRACE_ON_TABLET, os.path.join(args.perfetto, label + ".pftrace"), check=True)
         time.sleep(0.25)
         lines = tele.take()
         curps = [l for l in lines if l.get("t") == "curp" and start_us <= int(l.get("sampleUs", 0)) <= end_us]
@@ -443,6 +492,7 @@ def pointer_run(args, rate, load, label, force_kind="auto"):
         offset = clock_offset_us(syncs)
         sf = sorted(rows.items())
         apply_ms = []
+        sample_us = []
         visible_ms = []
         sf_apply_ms = []
         if offset is not None:
@@ -450,6 +500,7 @@ def pointer_run(args, rate, load, label, force_kind="auto"):
                 sample = int(c.get("sampleUs"))
                 draw = int(c["tabDrawUs"])
                 apply_ms.append((draw - offset - sample) / 1000.0)
+                sample_us.append(sample)
                 if kind == "layer":
                     continue
                 start = draw * 1000
@@ -471,7 +522,7 @@ def pointer_run(args, rate, load, label, force_kind="auto"):
                 "frame_ms": intervals,
                 "action": "pointer", "label": label, "kind": kind, "rate": rate, "load": load,
                 "n": len(curps), "expected": int(rate * args.seconds),
-                "apply_ms": apply_ms, "visible_ms": visible_ms, "sf_apply_ms": sf_apply_ms,
+                "apply_ms": apply_ms, "sample_us": sample_us, "visible_ms": visible_ms, "sf_apply_ms": sf_apply_ms,
                 "app_cpu": app_cpu, "engine_cpu": engine_cpu,
             })
         expected = int(rate * args.seconds)
@@ -644,6 +695,9 @@ def main():
     ap.add_argument("--engine-arg", action="append", default=[])
     ap.add_argument("--pacing-only", action="store_true",
                     help="do not poll the View window, so View and layer cost the tablet alike")
+    ap.add_argument("--diag", default=None,
+                    help="directory for SurfaceFlinger timestats and a mid-run dump (perturbs the run)")
+    ap.add_argument("--perfetto", default=None, help="directory for one Perfetto trace per run")
     ap.add_argument("--install-apk", default=None)
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--raw", default=None, help="write raw latency samples as JSON")

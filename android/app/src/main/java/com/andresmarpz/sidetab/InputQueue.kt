@@ -2,9 +2,9 @@ package com.andresmarpz.sidetab
 
 /**
  * Pending tablet input for the dedicated input sender thread. Pointer down/up, right click and
- * scroll sums are never dropped and keep their order; adjacent moves merge into the newest one
- * and adjacent scrolls add their sums while the socket is behind. Not thread-safe: the sender
- * guards it with its own short lock.
+ * scroll sums are never dropped and keep their order. Every move is kept until [MERGE_BEHIND]
+ * events wait, which means the socket is behind; then a new move replaces a waiting newest move.
+ * Adjacent scrolls add their sums. Not thread-safe: the sender guards it with its own lock.
  */
 class InputSlot {
     var type = 0
@@ -29,7 +29,7 @@ class InputQueue(initialCapacity: Int = 128) {
     fun isEmpty(): Boolean = count == 0
 
     fun enqueuePointer(phase: Int, x: Float, y: Float, timeNanos: Long) {
-        if (phase == PHASE_MOVE && count > 0) {
+        if (phase == PHASE_MOVE && count >= MERGE_BEHIND) {
             val tail = indexOf(count - 1)
             if (types[tail] == TYPE_POINTER && phases[tail] == PHASE_MOVE) {
                 xs[tail] = x
@@ -120,5 +120,7 @@ class InputQueue(initialCapacity: Int = 128) {
         const val TYPE_SCROLL = 1
         const val TYPE_RIGHT_CLICK = 2
         const val PHASE_MOVE = 1
+        /** More than the history samples of one touch event, which arrive in a tight loop. */
+        const val MERGE_BEHIND = 32
     }
 }

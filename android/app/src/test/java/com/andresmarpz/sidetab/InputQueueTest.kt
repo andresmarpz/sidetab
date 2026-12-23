@@ -23,53 +23,46 @@ class InputQueueTest {
     }
 
     @Test
-    fun `adjacent moves merge into the newest one`() {
+    fun `a batch of history samples arrives complete on an idle socket`() {
         val queue = InputQueue()
-        queue.enqueuePointer(0, 0.1f, 0.1f, 10L)
-        queue.enqueuePointer(1, 0.2f, 0.2f, 20L)
-        queue.enqueuePointer(1, 0.3f, 0.3f, 30L)
-        queue.enqueuePointer(1, 0.4f, 0.4f, 40L)
-        queue.enqueuePointer(2, 0.4f, 0.4f, 50L)
+        queue.enqueuePointer(0, 0f, 0f, 0L)
+        for (i in 1..30) queue.enqueuePointer(1, i.toFloat(), 0f, i.toLong())
+        queue.enqueuePointer(2, 30f, 0f, 31L)
         assertEquals(
-            listOf("p0:0.1,0.1@10", "p1:0.4,0.4@40", "p2:0.4,0.4@50"),
+            listOf("p0:0.0,0.0@0") + (1..30).map { "p1:$it.0,0.0@$it" } + "p2:30.0,0.0@31",
             drain(queue),
         )
     }
 
     @Test
-    fun `moves on both sides of a control event stay separate`() {
+    fun `moves merge into the newest one only when the socket is behind`() {
         val queue = InputQueue()
-        queue.enqueuePointer(1, 0.1f, 0.1f, 10L)
-        queue.enqueueScroll(2f, -1f, 20L)
-        queue.enqueuePointer(1, 0.2f, 0.2f, 30L)
-        queue.enqueuePointer(1, 0.3f, 0.3f, 40L)
-        queue.enqueuePointer(1, 0.9f, 0.9f, 50L)
-        assertEquals(
-            listOf("p1:0.1,0.1@10", "s:2.0,-1.0@20", "p1:0.9,0.9@50"),
-            drain(queue),
-        )
+        for (i in 1..100) queue.enqueuePointer(1, i.toFloat(), 0f, i.toLong())
+        assertEquals(InputQueue.MERGE_BEHIND, queue.size())
+        val items = drain(queue)
+        assertEquals("p1:31.0,0.0@31", items[InputQueue.MERGE_BEHIND - 2])
+        assertEquals("p1:100.0,0.0@100", items.last())
     }
 
     @Test
-    fun `down up and right click are never merged or lost`() {
+    fun `down up and right click are never merged or lost while behind`() {
         val queue = InputQueue(4)
-        queue.enqueuePointer(0, 0.5f, 0.5f, 1L)
-        queue.enqueuePointer(2, 0.5f, 0.5f, 2L)
-        queue.enqueueRightClick(0.5f, 0.5f, 3L)
-        queue.enqueuePointer(0, 0.2f, 0.2f, 4L)
-        queue.enqueuePointer(1, 0.25f, 0.25f, 5L)
-        queue.enqueuePointer(1, 0.3f, 0.3f, 6L)
-        queue.enqueuePointer(2, 0.3f, 0.3f, 7L)
+        for (i in 1..InputQueue.MERGE_BEHIND) queue.enqueuePointer(1, i.toFloat(), 0f, i.toLong())
+        queue.enqueuePointer(2, 1f, 1f, 100L)
+        queue.enqueueRightClick(2f, 2f, 101L)
+        queue.enqueuePointer(0, 3f, 3f, 102L)
+        queue.enqueuePointer(1, 4f, 4f, 103L)
+        queue.enqueuePointer(1, 5f, 5f, 104L)
+        queue.enqueuePointer(2, 5f, 5f, 105L)
         assertEquals(
             listOf(
-                "p0:0.5,0.5@1",
-                "p2:0.5,0.5@2",
-                "r:0.5,0.5@3",
-                "p0:0.2,0.2@4",
-                "p1:0.3,0.3@6",
-                "p2:0.3,0.3@7",
+                "p2:1.0,1.0@100",
+                "r:2.0,2.0@101",
+                "p0:3.0,3.0@102",
+                "p1:5.0,5.0@104",
+                "p2:5.0,5.0@105",
             ),
-            drain(queue),
+            drain(queue).drop(InputQueue.MERGE_BEHIND),
         )
     }
 

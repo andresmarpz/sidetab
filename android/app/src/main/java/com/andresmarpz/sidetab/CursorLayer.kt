@@ -8,17 +8,12 @@ import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.PorterDuff
 import android.graphics.Rect
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.Surface
 import android.view.SurfaceControl
 import android.view.View
-import java.time.Duration
-import java.util.concurrent.Executor
-import java.util.concurrent.Executors
-import java.util.function.Consumer
 import kotlin.math.roundToInt
 
 /**
@@ -34,7 +29,6 @@ class CursorLayer(
     private val videoLayer: View,
     private val onShown: (Long, Long) -> Unit,
     private val onUnavailable: () -> Unit,
-    private val traceSf: Boolean = false,
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val lock = Any()
@@ -72,12 +66,6 @@ class CursorLayer(
 
     /** Optional one-display-period lead, off by default. */
     var predict = false
-
-    private val sfExecutor: Executor by lazy {
-        Executors.newSingleThreadExecutor { r ->
-            Thread(r, "sidetab-cursor-sf").apply { isDaemon = true }
-        }
-    }
 
     private val layoutListener = View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
         refreshLayout()
@@ -432,36 +420,9 @@ class CursorLayer(
             val left = ox + x * pw - hx * scale
             val top = oy + y * ph - hy * scale
             try {
-                val applyNs = System.nanoTime()
                 val tx = SurfaceControl.Transaction()
                 tx.setPosition(ctlNow, left, top)
                 tx.setVisibility(ctlNow, true)
-                if (traceSf && Build.VERSION.SDK_INT >= 35) {
-                    try {
-                        tx.addTransactionCompletedListener(sfExecutor, Consumer { stats ->
-                            var present = -1L
-                            var valid = false
-                            var signaled = false
-                            var error = ""
-                            try {
-                                val fence = stats.presentFence
-                                valid = fence.isValid
-                                signaled = if (valid) fence.await(Duration.ofMillis(60)) else false
-                                present = if (signaled) fence.signalTime else -1L
-                                fence.close()
-                            } catch (t: Throwable) {
-                                error = " err=${t.message}"
-                            }
-                            Log.println(
-                                Log.DEBUG,
-                                TAG_SF,
-                                "m sample=$sampleUs apply=$applyNs latch=${stats.latchTimeNanos} " +
-                                    "present=$present valid=$valid signaled=$signaled$error",
-                            )
-                        })
-                    } catch (_: Throwable) {
-                    }
-                }
                 tx.apply()
                 shown = true
             } catch (t: Throwable) {
@@ -569,6 +530,5 @@ class CursorLayer(
         const val MAX_CURSOR_PX = 512
         const val MAX_PREDICT_US = 8_333L
         const val MAX_PREDICT_PX = 6f
-        const val TAG_SF = "SidetabCursorSF"
     }
 }

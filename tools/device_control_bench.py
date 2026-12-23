@@ -6,10 +6,13 @@ Run with both locks held, for example:
     .venv/bin/python tools/device_control_bench.py --engine build/sidetab-engine \
     --action pointer --rate 120 --load idle --label layer-idle
 
+Use the bench APK: release code plus the test hooks that enable the tablet traces.
+
 Pointer mode starts the engine with SIDETAB_FAKE_CURSOR_HZ so the cursor worker sends
 scripted CURSOR_POS messages, gathers the tablet's cursor-draw reports (telemetry curp) and
-SurfaceFlinger latency rows for the cursor layer or activity window, and reports
-sample -> apply and sample -> visible (scan-out) latencies.
+reports sample -> apply. For the View pointer it also reads SurfaceFlinger latency rows of the
+activity window and reports sample -> visible (scan-out). The layer has no scan-out time:
+SurfaceFlinger gives no valid present fence for a position-only transaction.
 
 Touch mode starts the engine with SIDETAB_INPUT_TRACE=1, pushes scripted swipes over adb,
 and joins the tablet's touch sample event time (log.tag.SidetabTouch DEBUG) with the engine
@@ -313,6 +316,23 @@ def sample_latency(layer):
     return rows
 
 
+def video_layers():
+    names = adb("shell", "dumpsys", "SurfaceFlinger", "--list").splitlines()
+    out = []
+    for line in names:
+        m = re.search(r"RequestedLayerState\{(.*?) parentId=", line)
+        name = m.group(1) if m else line.strip()
+        if name.startswith("SurfaceView[com.andresmarpz.sidetab") and "(BLAST)" in name:
+            out.append(name)
+    return out
+
+
+def pacing(presents_ns, start_ns, end_ns):
+    """Intervals between the video pictures put on screen inside the window, in ms."""
+    times = sorted(t for t in presents_ns if start_ns <= t <= end_ns)
+    return [(b - a) / 1e6 for a, b in zip(times, times[1:])]
+
+
 def require_unlocked():
     win = adb("shell", "dumpsys", "window")
     if "isKeyguardShowing=true" in win:
@@ -336,7 +356,7 @@ def pointer_run(args, rate, load, label, force_kind="auto"):
     else:
         env["SIDETAB_FAKE_FULL_MOTION"] = "1"
     engine_args = args.engine_arg + ["--no-regions", "--no-dynamic-resolution"]
-    engine = EngineProc(args.engine, label, env, engine_args)
+    engine = EngineProc(args.engine, label, env, engine_args, auto_pair=True)
     tele = None
     try:
         engine.wait_ready()
@@ -344,7 +364,7 @@ def pointer_run(args, rate, load, label, force_kind="auto"):
         tele.start()
         adb("reverse", "tcp:7878", "tcp:7878")
         adb("shell", "settings", "put", "system", "peak_refresh_rate", "120.0")
-        launch_app("sf,view" if force_kind == "view" else "sf")
+        launch_app("view" if force_kind == "view" else "")
         if not engine.wait_connected():
             raise RuntimeError("tablet did not connect")
         time.sleep(1.2)
@@ -379,6 +399,14 @@ def pointer_run(args, rate, load, label, force_kind="auto"):
                     break
             if layer is None:
                 layer = window_layers[0]
+        videos = video_layers()
+        presents = set()
+
+        def poll_video():
+            for name in videos:
+                presents.update(a for _, a in sample_latency(name))
+
+        next_video = 0.0
         start_us = host_uptime_us()
         wall0 = time.monotonic()
         app_pid, app_ticks0 = app_cpu_ticks()
@@ -388,6 +416,9 @@ def pointer_run(args, rate, load, label, force_kind="auto"):
             if layer and kind == "view":
                 for d, a in sample_latency(layer):
                     rows[d] = a
+            if time.monotonic() >= next_video:
+                poll_video()
+                next_video = time.monotonic() + 1.0
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -396,6 +427,7 @@ def pointer_run(args, rate, load, label, force_kind="auto"):
             for d, a in sample_latency(layer):
                 rows[d] = a
         end_us = host_uptime_us()
+        poll_video()
         wall = time.monotonic() - wall0
         _, app_ticks1 = app_cpu_ticks()
         app_cpu = (app_ticks1 - app_ticks0) / 100.0 / wall * 100.0 if wall > 0 else 0.0
@@ -406,63 +438,47 @@ def pointer_run(args, rate, load, label, force_kind="auto"):
         syncs = [l for l in lines if l.get("t") == "sync"]
         offset = clock_offset_us(syncs)
         sf = sorted(rows.items())
-        sf_logs = {}
-        if kind == "layer":
-            log = adb("logcat", "-d")
-            for line in log.splitlines():
-                if "SidetabCursorSF" not in line:
-                    continue
-                m = re.search(
-                    r"m sample=(-?\d+) apply=(-?\d+) latch=(-?\d+) present=(-?\d+)", line)
-                if m:
-                    sf_logs[int(m.group(1))] = (
-                        int(m.group(2)), int(m.group(3)), int(m.group(4)))
         apply_ms = []
         visible_ms = []
-        latch_ms = []
         sf_apply_ms = []
         if offset is not None:
             for c in curps:
                 sample = int(c.get("sampleUs"))
                 draw = int(c["tabDrawUs"])
+                apply_ms.append((draw - offset - sample) / 1000.0)
                 if kind == "layer":
-                    sf_entry = sf_logs.get(sample)
-                    if sf_entry is not None:
-                        apply_ns, latch_ns, present_ns = sf_entry
-                        apply_ms.append((apply_ns / 1000.0 - offset - sample) / 1000.0)
-                        if latch_ns > 0:
-                            latch_ms.append((latch_ns / 1000.0 - offset - sample) / 1000.0)
-                        if present_ns > 0:
-                            visible_ms.append((present_ns / 1000.0 - offset - sample) / 1000.0)
-                            sf_apply_ms.append((present_ns - apply_ns) / 1_000_000.0)
-                else:
-                    apply_ms.append((draw - offset - sample) / 1000.0)
-                    start = draw * 1000
-                    chosen = None
-                    for desired_ns, actual_ns in sf:
-                        if desired_ns >= start:
-                            if desired_ns - start <= 60_000_000:
-                                chosen = actual_ns
-                            break
-                    if chosen is not None:
-                        visible_ms.append((chosen / 1000.0 - offset - sample) / 1000.0)
-                        sf_apply_ms.append((chosen / 1000.0 - draw) / 1000.0)
+                    continue
+                start = draw * 1000
+                chosen = None
+                for desired_ns, actual_ns in sf:
+                    if desired_ns >= start:
+                        if desired_ns - start <= 60_000_000:
+                            chosen = actual_ns
+                        break
+                if chosen is not None:
+                    visible_ms.append((chosen / 1000.0 - offset - sample) / 1000.0)
+                    sf_apply_ms.append((chosen / 1000.0 - draw) / 1000.0)
+        intervals = []
+        if offset is not None:
+            intervals = pacing(presents, (start_us + offset) * 1000, (end_us + offset) * 1000)
+        late = sum(1 for v in intervals if v > 25.0)
         if getattr(args, "records", None) is not None:
             args.records.append({
+                "frame_ms": intervals,
                 "action": "pointer", "label": label, "kind": kind, "rate": rate, "load": load,
                 "n": len(curps), "expected": int(rate * args.seconds),
                 "apply_ms": apply_ms, "visible_ms": visible_ms, "sf_apply_ms": sf_apply_ms,
-                "latch_ms": latch_ms, "app_cpu": app_cpu, "engine_cpu": engine_cpu,
+                "app_cpu": app_cpu, "engine_cpu": engine_cpu,
             })
         expected = int(rate * args.seconds)
         print("pointer label=%s kind=%s layer=%s rate=%d load=%s curp=%d/%d sync=%d offset=%s app_cpu=%.1f%% engine_cpu=%.1f%%" % (
             label, kind, layer, rate, load, len(curps), expected, len(syncs),
             ("%.1f" % offset) if offset is not None else "none", app_cpu, engine_cpu))
+        print("  " + dist_line("video frame interval", intervals))
+        print("  video frames=%d over 25 ms=%d" % (len(intervals), late))
         print("  " + dist_line("sample->apply", apply_ms))
         print("  " + dist_line("sample->SF present", visible_ms))
         print("  " + dist_line("apply->SF present", sf_apply_ms))
-        if kind == "layer":
-            print("  " + dist_line("sample->SF latch", latch_ms))
         if args.verbose:
             print("  layers cursor=%s window=%s" % (cursor_layers[:3], window_layers[:3]))
             log = adb("logcat", "-d", "-s", "Sidetab:I", "Sidetab:W")

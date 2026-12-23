@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Touch input correctness test on the real tablet with the fake-source engine.
 
-Hold both locks for the whole run:
+Needs the bench APK (test hooks). Hold both locks for the whole run:
   lockf -k $TMPDIR/opencode/tablet.lock lockf -k $TMPDIR/opencode/quiet.lock \
     .venv/bin/python tools/device_touch_test.py --engine build/sidetab-engine \
-    --apk build/sidetab-release.apk --rounds 10
+    --apk android/app/build/outputs/apk/bench/app-bench.apk \
+    --release-apk android/app/build/outputs/apk/release/app-release.apk --rounds 10
 
 Each round checks swipe, fast taps, long press, two-finger scroll and a swipe while
 the engine is SIGSTOPped for 3 s, once with a static picture and once with full-motion
 video. Checks: no disconnect, no NetworkOnMainThread/FATAL, every pointer down has an
 up and no button is left held, host positions match the tablet's written positions
 within 1 px, event counts match, and the touch trace exists after the network resumes.
+While the engine reads normally, every sample the app queued must also be written (no merge).
+--release-apk then installs the release build and checks that it ignores the test hooks.
 """
 import argparse
 import json
@@ -258,6 +261,11 @@ class Case:
         bad = app_bad_lines(log)
         if bad:
             raise RuntimeError("%s: bad logcat: %s" % (name, " | ".join(bad[:3])))
+        if not stall:
+            queued = sum("SidetabTouch" in l and " p t=" in l for l in log.splitlines())
+            written = len(parse_tablet_log(log)[0])
+            if queued != written:
+                raise RuntimeError("%s: %d samples queued but %d written" % (name, queued, written))
         lines = self.telemetry.take()
         errors, counts = validate_segment(name, log, lines, host_display_bounds(self.engine), check_scroll)
         for key, want in expected.items():
@@ -355,10 +363,48 @@ def run_round(engine_path, label, motion, round_index):
     return errors
 
 
+def release_ignores_hooks(engine_path, apk):
+    """The release build must not run a test gesture or trace touch for an outside intent."""
+    print(adb("install", "-r", apk).strip().splitlines()[-1])
+    engine = dcb.EngineProc(engine_path, "release-hooks", {"SIDETAB_INPUT_TRACE": "1", "SIDETAB_FAKE_STATIC": "1"},
+                            [], auto_pair=True)
+    tele = None
+    try:
+        engine.wait_ready()
+        tele = dcb.Telemetry(os.path.join(dcb.DATA_DIR, "telemetry.sock"))
+        tele.start()
+        dcb.launch_app("touch")
+        if not engine.wait_connected():
+            return ["release: tablet did not connect"]
+        time.sleep(2.5)
+        tele.take()
+        inject(engine, "am", "start", "-n", "com.andresmarpz.sidetab/.MainActivity",
+               "--es", "trace", "touch", "--es", "testGesture", "scroll")
+        time.sleep(1.0)
+        mouse, scroll = host_traces(tele.take())
+        if mouse or scroll:
+            return ["release: the test gesture reached the host (%d mouse, %d scroll)" % (len(mouse), len(scroll))]
+        # Positive control: real touch still arrives, so the check above could have failed.
+        inject(engine, "input", "touchscreen", "swipe", "600", "800", "1500", "900", "300")
+        time.sleep(0.6)
+        mouse, _ = host_traces(tele.take())
+        if not mouse:
+            return ["release: a real swipe did not reach the host"]
+        if "SidetabTouch" in adb("logcat", "-d"):
+            return ["release: touch positions were logged"]
+        return []
+    finally:
+        if tele is not None:
+            tele.close()
+        engine.stop()
+        adb("shell", "am", "force-stop", "com.andresmarpz.sidetab")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--engine", required=True)
     ap.add_argument("--apk", required=True)
+    ap.add_argument("--release-apk", default=None)
     ap.add_argument("--rounds", type=int, default=10)
     ap.add_argument("--label", default="touch")
     ap.add_argument("--skip-motion", action="store_true")
@@ -384,6 +430,10 @@ def main():
                     print("motion round %d FAIL: %s" % (i, "; ".join(errors)))
                 else:
                     print("motion round %d PASS" % i)
+        if args.release_apk:
+            errors = release_ignores_hooks(args.engine, args.release_apk)
+            failures.extend(errors)
+            print("release ignores test hooks: %s" % ("FAIL: " + "; ".join(errors) if errors else "PASS"))
     finally:
         adb("reverse", "--remove", "tcp:7878")
         adb("shell", "am", "force-stop", "com.andresmarpz.sidetab")

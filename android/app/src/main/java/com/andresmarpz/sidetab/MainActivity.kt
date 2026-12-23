@@ -28,8 +28,6 @@ import android.view.Gravity
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
-import android.view.InputDevice
-import android.view.MotionEvent
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
@@ -144,7 +142,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        traceFlags = intent?.getStringExtra("trace") ?: ""
+        traceFlags = DebugHooks.traceFlags(this, intent) ?: ""
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {
@@ -207,14 +205,11 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         super.onNewIntent(intent)
         if (intent == null) return
         setIntent(intent)
-        intent.getStringExtra("trace")?.let { traceFlags = it }
+        DebugHooks.traceFlags(this, intent)?.let { traceFlags = it }
         manager?.debugHybridAllowed = DebugHooks.hybridAllowed(this, intent)
         manager?.debugRegionsAllowed = DebugHooks.regionsAllowed(this, intent)
         manager?.debugRegionCopyAllowed = DebugHooks.regionCopyAllowed(this, intent)
         manager?.inputTrace = traceFlags.contains("touch")
-        if (traceFlags.contains("touch") && intent.hasExtra("testGesture")) {
-            runTestGesture(intent.getStringExtra("testGesture") ?: "")
-        }
         upscaleMode = DebugHooks.upscale(this, intent) ?: "linear"
         frontAllowed = DebugHooks.frontAllowed(this, intent)
         frontCopyMode = DebugHooks.frontCopy(this, intent)
@@ -334,87 +329,6 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     override fun onPause() {
         cursorLayer?.setActive(false)
         super.onPause()
-    }
-
-    /** Diagnostic-only gestures and overlays for device tests (`trace=touch`). */
-    private fun runTestGesture(name: String) {
-        when (name) {
-            "scroll" -> runTestScrollGesture()
-            "hostlist" -> showHostList(manual = true)
-            "hidehosts" -> hideHostList()
-            "stats" -> toggleStats()
-            "switchoverlay" -> {
-                switchOverlay.finishNow()
-                switchOverlay.begin("Test computer", "macos")
-                updateCursorObscured()
-            }
-            "hideswitch" -> {
-                switchOverlay.finishNow()
-                updateCursorObscured()
-            }
-            "shapes" -> runTestShapeChange()
-        }
-    }
-
-    private fun runTestShapeChange() {
-        fun png(size: Int, argb: Int): ByteArray {
-            val bitmap = android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888)
-            bitmap.eraseColor(argb)
-            val out = java.io.ByteArrayOutputStream()
-            bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
-            bitmap.recycle()
-            return out.toByteArray()
-        }
-        val small = png(12, 0xFFFF2020.toInt())
-        val large = png(48, 0xFF20A0FF.toInt())
-        onCursorShape(2, 2, small)
-        ui.postDelayed({ onCursorShape(6, 6, large) }, 1200L)
-    }
-
-    private fun runTestScrollGesture() {
-        val view = inputView
-        val w = view.width
-        val h = view.height
-        if (w <= 0 || h <= 0) return
-        val downTime = SystemClock.uptimeMillis()
-        val props = Array(2) {
-            android.view.MotionEvent.PointerProperties().apply {
-                id = it
-                toolType = MotionEvent.TOOL_TYPE_FINGER
-            }
-        }
-        fun send(action: Int, count: Int, x0: Float, y0: Float, x1: Float, y1: Float, delay: Long) {
-            ui.postDelayed({
-                val coords = Array(2) { MotionEvent.PointerCoords() }
-                coords[0].x = x0
-                coords[0].y = y0
-                coords[1].x = x1
-                coords[1].y = y1
-                val now = SystemClock.uptimeMillis()
-                val event = MotionEvent.obtain(
-                    downTime, now, action, count, props, coords,
-                    0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0,
-                )
-                view.dispatchTouchEvent(event)
-                event.recycle()
-            }, delay)
-        }
-        val x0 = w * 0.35f
-        val x1 = w * 0.65f
-        val y0 = h * 0.45f
-        val span = h * 0.2f
-        send(MotionEvent.ACTION_DOWN, 1, x0, y0, 0f, 0f, 0L)
-        val pointerDown = MotionEvent.ACTION_POINTER_DOWN or
-            (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
-        send(pointerDown, 2, x0, y0, x1, y0, 40L)
-        for (step in 1..8) {
-            val y = y0 + span * step / 8f
-            send(MotionEvent.ACTION_MOVE, 2, x0, y, x1, y, 40L + step * 16L)
-        }
-        val pointerUp = MotionEvent.ACTION_POINTER_UP or
-            (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
-        send(pointerUp, 2, x0, y0 + span, x1, y0 + span, 220L)
-        send(MotionEvent.ACTION_UP, 1, x0, y0 + span, 0f, 0f, 240L)
     }
 
     private fun cursorPredictEnabled(): Boolean = try {
@@ -959,11 +873,8 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     }
 
     private fun updateCursorObscured() {
-        val obscured = hostListVisible ||
-            switchOverlay.visibility == View.VISIBLE ||
-            statsText.visibility == View.VISIBLE ||
-            statusPanel.visibility == View.VISIBLE
-        cursorLayer?.setObscured(obscured)
+        // The layer draws over every view. It stays over the stats and status text.
+        cursorLayer?.setObscured(hostListVisible || switchOverlay.visibility == View.VISIBLE)
     }
 
     private fun cursorPaintShown(sampleUs: Long, tabletUs: Long) {
@@ -1402,7 +1313,6 @@ class MainActivity : Activity(), ConnectionManager.Listener {
         statusTitle.text = title
         statusDetail.text = subtitle
         statusDetail.visibility = if (subtitle.isEmpty()) View.GONE else View.VISIBLE
-        updateCursorObscured()
         if (fade) {
             ui.postDelayed({
                 if (generation != statusGeneration) return@postDelayed
@@ -1410,10 +1320,7 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                     .alpha(0f)
                     .setDuration(400)
                     .withEndAction {
-                        if (generation == statusGeneration) {
-                            statusPanel.visibility = View.GONE
-                            updateCursorObscured()
-                        }
+                        if (generation == statusGeneration) statusPanel.visibility = View.GONE
                     }
                     .start()
             }, 1200)
@@ -1465,7 +1372,6 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     private fun toggleStats() {
         statsVisible = !statsVisible
         statsText.visibility = if (statsVisible) View.VISIBLE else View.GONE
-        updateCursorObscured()
         refreshStats()
     }
 
@@ -1552,7 +1458,6 @@ class MainActivity : Activity(), ConnectionManager.Listener {
                     videoLayer = videoLayer,
                     onShown = { sampleUs, tabletUs -> cursorPaintShown(sampleUs, tabletUs) },
                     onUnavailable = { fallbackToCursorView() },
-                    traceSf = traceFlags.contains("sf"),
                 ).also { it.predict = cursorPredictEnabled() }
             } catch (t: Throwable) {
                 Log.w(TAG, "cursor layer unavailable: ${t.message}")
@@ -1721,6 +1626,24 @@ class MainActivity : Activity(), ConnectionManager.Listener {
     // --- debug intents (emulator tests, debug builds only) ---
 
     private val debugActions = object : DebugActions {
+        override fun inputView(): View = this@MainActivity.inputView
+
+        override fun showSwitchOverlay(visible: Boolean) {
+            switchOverlay.finishNow()
+            if (visible) switchOverlay.begin("Test computer", "macos")
+            updateCursorObscured()
+        }
+
+        override fun scaleCursorStream(divisor: Int) {
+            val width = lastConfig?.widthPx ?: return
+            cursorOverlay.setPicture(width / divisor)
+            cursorLayer?.setPicture(width / divisor)
+        }
+
+        override fun showCursorShape(hotspotX: Int, hotspotY: Int, png: ByteArray) {
+            onCursorShape(hotspotX, hotspotY, png)
+        }
+
         override fun setComposeTiles(enabled: Boolean) {
             composeTiles = enabled
         }

@@ -181,7 +181,14 @@ StHandle st_frame_from_bgra_unbacked(const uint8_t *pixels, size_t len, uint32_t
 uint32_t st_frame_refs(StHandle handle) {
     StFrame *frame = frame_from_handle(handle);
     if (!frame) return 0;
-    return (uint32_t)atomic_load(&frame->refs);
+    uint32_t refs = (uint32_t)atomic_load(&frame->refs);
+    if (frame->buffer) {
+        CFIndex buffer_refs = CFGetRetainCount((CFTypeRef)frame->buffer);
+        if (buffer_refs > (CFIndex)refs) {
+            refs = buffer_refs > (CFIndex)UINT32_MAX ? UINT32_MAX : (uint32_t)buffer_refs;
+        }
+    }
+    return refs;
 }
 
 int32_t st_frame_update_bgra(StHandle handle, const uint8_t *pixels, size_t len, uint32_t width,

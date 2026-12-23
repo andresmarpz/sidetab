@@ -17,8 +17,10 @@ pub const SCENARIO_MIX: u32 = 10u32;
 
 pub const BAR_H: i32 = 64i32;
 pub const BAR_CELL: i32 = 24i32;
-pub const BAR_CELLS: u64 = 48u64;
-pub const BAR_WIDTH: i32 = 1152i32;
+pub const BAR_DATA_CELLS: u64 = 48u64;
+pub const BAR_MARK_CELLS: u64 = 29u64;
+pub const BAR_CELLS: u64 = 77u64;
+pub const BAR_WIDTH: i32 = 1848i32;
 
 pub fn scenario_id(name: str) -> u32 {
     if name == "typing" { SCENARIO_TYPING }
@@ -217,18 +219,36 @@ priv fn draw_char(
 
 pub fn draw_barcode(mut buf: Vec<u8>, bw: u32, bh: u32, tick: u64, created_us: u32) {
     let i: u64 = 0u64
-    while i < BAR_CELLS {
+    while i < BAR_DATA_CELLS {
         let bit: u64 = if i < 16u64 {
             (tick >> i) & 1u64
         } else {
             ((created_us.to_u64()) >> (i - 16u64)) & 1u64
         }
-        let on: bool = bit != 0u64
-        let b: u8 = if on { 240u8 } else { 20u8 }
-        let g: u8 = if on { 240u8 } else { 20u8 }
-        let r: u8 = if on { 240u8 } else { 20u8 }
-        fill_rect(mut buf, bw, bh, i.to_i32() * BAR_CELL, 0i32, BAR_CELL, BAR_H, b, g, r)
+        let b: u8 = if bit != 0u64 { 240u8 } else { 20u8 }
+        let x0: i32 = i.to_i32() * BAR_CELL
+        fill_rect(mut buf, bw, bh, x0, 0i32, BAR_CELL, BAR_H, b, b, b)
+        let stripe: i32 = 0i32
+        while stripe < 8i32 {
+            let mbit: u64 = (tick & 255u64) >> stripe.to_u64() & 1u64
+            let v: u8 = if mbit != 0u64 { 240u8 } else { 20u8 }
+            fill_rect(mut buf, bw, bh, x0 + stripe * 3i32, 56i32, 3i32, 8i32, v, v, v)
+            stripe += 1i32
+        }
         i += 1u64
+    }
+    // Per-block tick stripes keep every timestamp block dirty on every content change.
+    let m: u64 = 0u64
+    while m < BAR_MARK_CELLS {
+        let x0: i32 = (BAR_DATA_CELLS + m).to_i32() * BAR_CELL
+        let stripe: i32 = 0i32
+        while stripe < 8i32 {
+            let bit: u64 = (tick & 255u64) >> stripe.to_u64() & 1u64
+            let v: u8 = if bit != 0u64 { 240u8 } else { 20u8 }
+            fill_rect(mut buf, bw, bh, x0 + stripe * 3i32, 0i32, 3i32, BAR_H, v, v, v)
+            stripe += 1i32
+        }
+        m += 1u64
     }
 }
 
@@ -406,7 +426,7 @@ priv fn draw_caret(mut s: LabScene, x: i32, y: i32, on: bool) {
     if on {
         fill_rect(mut s.buf, s.width, s.height, x, y, 3i32, 21i32, 255u8, 160u8, 90u8)
     } else {
-        fill_rect(mut s.buf, s.width, s.height, x, y, 3i32, 21i32, 40u8, 32u8, 30u8)
+        fill_rect(mut s.buf, s.width, s.height, x, y, 3i32, 21i32, 30u8, 32u8, 40u8)
     }
 }
 
@@ -432,15 +452,16 @@ priv fn step_typing(mut s: LabScene, tick: u64, mut dirty: Vec<LabRect>) -> bool
         let index: u64 = tick / 8u64 - 1u64
         let (x, y) = typing_pos(index)
         // Erase the old caret, draw the character, move the caret one cell right.
-        fill_rect(mut s.buf, s.width, s.height, x, y, 3i32, 21i32, 40u8, 32u8, 30u8)
+        fill_rect(mut s.buf, s.width, s.height, x, y, 3i32, 21i32, 30u8, 32u8, 40u8)
+        let dx0: i32 = if index > 0u64 { typing_pos(index - 1u64).0 - 6i32 } else { x - 6i32 }
         if index > 0u64 {
             let (px, py) = typing_pos(index - 1u64)
-            fill_rect(mut s.buf, s.width, s.height, px, py, 3i32, 21i32, 40u8, 32u8, 30u8)
+            fill_rect(mut s.buf, s.width, s.height, px, py, 3i32, 21i32, 30u8, 32u8, 40u8)
         }
         draw_char(mut s.buf, s.width, s.height, x, y, 3i32, typing_char(index, s.seed), 232u8, 232u8, 232u8)
         let (nx, ny) = typing_pos(index + 1u64)
         draw_caret(mut s, nx, ny, true)
-        push_rect(mut dirty, x - 12i32, y - 6i32, 48i32, 34i32)
+        push_rect(mut dirty, dx0, y - 6i32, nx + 9i32 - dx0, 34i32)
         return true
     }
     false
@@ -481,13 +502,14 @@ priv fn step_caret_spinner(mut s: LabScene, tick: u64, mut dirty: Vec<LabRect>) 
     if tick % 8u64 == 0u64 {
         let index: u64 = tick / 8u64 - 1u64
         let (x, y) = typing_pos(index)
-        fill_rect(mut s.buf, s.width, s.height, x, y, 3i32, 21i32, 40u8, 32u8, 30u8)
+        fill_rect(mut s.buf, s.width, s.height, x, y, 3i32, 21i32, 30u8, 32u8, 40u8)
+        let dx0: i32 = if index > 0u64 { typing_pos(index - 1u64).0 - 6i32 } else { x - 6i32 }
         if index > 0u64 {
             let (px, py) = typing_pos(index - 1u64)
-            fill_rect(mut s.buf, s.width, s.height, px, py, 3i32, 21i32, 40u8, 32u8, 30u8)
+            fill_rect(mut s.buf, s.width, s.height, px, py, 3i32, 21i32, 30u8, 32u8, 40u8)
         }
         draw_char(mut s.buf, s.width, s.height, x, y, 3i32, typing_char(index, s.seed), 232u8, 232u8, 232u8)
-        push_rect(mut dirty, x - 12i32, y - 6i32, 48i32, 34i32)
+        push_rect(mut dirty, dx0, y - 6i32, x + 21i32 - dx0, 34i32)
     }
     if tick % 30u64 == 0u64 {
         s.caret_on = !s.caret_on
@@ -733,14 +755,15 @@ priv fn step_mix(mut s: LabScene, tick: u64, mut dirty: Vec<LabRect>) -> bool {
         let index: u64 = tick / 8u64 - 1u64
         let x: i32 = 110i32 + index.to_i32() * 18i32
         let y: i32 = 230i32
-        fill_rect(mut s.buf, s.width, s.height, x, y, 3i32, 21i32, 40u8, 32u8, 30u8)
+        fill_rect(mut s.buf, s.width, s.height, x, y, 3i32, 21i32, 30u8, 32u8, 40u8)
+        let dx0: i32 = if index > 0u64 { 110i32 + (index - 1u64).to_i32() * 18i32 - 6i32 } else { x - 6i32 }
         if index > 0u64 {
             let px: i32 = 110i32 + (index - 1u64).to_i32() * 18i32
-            fill_rect(mut s.buf, s.width, s.height, px, y, 3i32, 21i32, 40u8, 32u8, 30u8)
+            fill_rect(mut s.buf, s.width, s.height, px, y, 3i32, 21i32, 30u8, 32u8, 40u8)
         }
         draw_char(mut s.buf, s.width, s.height, x, y, 3i32, typing_char(index, s.seed), 232u8, 232u8, 232u8)
         draw_caret(mut s, x + 18i32, y, true)
-        push_rect(mut dirty, x - 12i32, y - 6i32, 48i32, 34i32)
+        push_rect(mut dirty, dx0, y - 6i32, x + 27i32 - dx0, 34i32)
     }
     if tick == 48u64 {
         // Editor switches to the scrollable page.

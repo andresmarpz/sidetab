@@ -1,0 +1,540 @@
+/// Sidetab wire protocol v3 pairing logic (docs/pairing.md).
+///
+/// P-256 key agreement and AES-GCM stay in the operating system's crypto library. This module is
+/// pure: it takes the ECDH shared secrets as bytes and produces every derived value, frame nonce,
+/// frame AAD, pairing payload parser and QR link.
+namespace sidetab.pairing
+
+pub const PROTOCOL_VERSION: u32 = 3
+pub const POINT_LEN: u64 = 65
+pub const NONCE_LEN: u64 = 32
+pub const COMMIT_LEN: u64 = 32
+pub const QR_TOKEN_LEN: u64 = 16
+pub const QR_PROOF_LEN: u64 = 32
+pub const HEADER_LEN: u64 = 5
+pub const TAG_LEN: u64 = 16
+/// A direction never uses a frame counter of `2^31` or more.
+pub const MAX_FRAME_COUNTER: u64 = 2147483648
+pub const MAX_HANDSHAKE_PAYLOAD: u64 = 65536
+pub const QR_TTL_SECONDS: u32 = 120
+pub const QR_MAX_FAILED_ATTEMPTS: u32 = 5
+pub const QR_MAX_ADDRESSES: u64 = 4
+pub const QR_MAX_NAME_BYTES: u64 = 48
+
+@derive(Eq)
+pub struct HandshakeKeys {
+    pub transcript: [u8; 32]
+    pub prk: [u8; 32]
+    pub client_to_host: [u8; 32]
+    pub host_to_client: [u8; 32]
+}
+
+pub fn is_uncompressed_point(encoded: [u8]) -> bool {
+    encoded.len == POINT_LEN && encoded[0] == 4u8
+}
+
+/// `hex(SHA-256(public key)[:16])`.
+pub fn device_id(public_key: [u8]) -> Option<str> {
+    if !is_uncompressed_point(public_key) { return .None }
+    let digest = std.crypto.sha256(public_key)
+    .Some(std.enc.hex_str(digest[0..16]))
+}
+
+/// `SHA-256("sidetab v3 commit" || clientStatic || clientEphemeral || nonce)`.
+pub fn commit(client_static: [u8], client_ephemeral: [u8], nonce: [u8]) -> Option<[u8; 32]> {
+    if client_static.len != POINT_LEN || client_ephemeral.len != POINT_LEN || nonce.len != NONCE_LEN {
+        return .None
+    }
+    let label: [u8] = "sidetab v3 commit"
+    let h = std.crypto.Sha256.new()
+    h.update(label)
+    h.update(client_static)
+    h.update(client_ephemeral)
+    h.update(nonce)
+    .Some(h.finish())
+}
+
+/// `SHA-256(u32be(len(CLIENT_HELLO)) || CLIENT_HELLO || u32be(len(HOST_HELLO)) || HOST_HELLO)`.
+pub fn transcript_hash(client_hello: [u8], host_hello: [u8]) -> Option<[u8; 32]> {
+    if client_hello.len > 4294967295u64 || host_hello.len > 4294967295u64 { return .None }
+    let h = std.crypto.Sha256.new()
+    let length: [u8; 4] = [0u8; 4]
+    put_u32_be(mut length, client_hello.len.to_u32())
+    h.update(length)
+    h.update(client_hello)
+    put_u32_be(mut length, host_hello.len.to_u32())
+    h.update(length)
+    h.update(host_hello)
+    .Some(h.finish())
+}
+
+/// HKDF-Extract(salt = transcript, ikm = dh1 || dh2 || dh3).
+pub fn prk_from_ikm(ikm: [u8], transcript: [u8; 32]) -> Option<[u8; 32]> {
+    if ikm.len != 96u64 { return .None }
+    .Some(std.crypto.hkdf_sha256_extract(transcript, ikm))
+}
+
+/// All handshake keys from the three ECDH shared secrets and the transcript hash.
+pub fn derive_keys(dh1: [u8; 32], dh2: [u8; 32], dh3: [u8; 32], transcript: [u8; 32]) -> HandshakeKeys {
+    let ikm: [u8; 96] = [0u8; 96]
+    for i in 0..32u64 {
+        ikm[i] = dh1[i]
+        ikm[32u64 + i] = dh2[i]
+        ikm[64u64 + i] = dh3[i]
+    }
+    let prk = std.crypto.hkdf_sha256_extract(transcript, ikm)
+    std.mem.volatile_zero(mut ikm)
+    let info_c2h: [u8] = "sidetab v3 client to host"
+    let info_h2c: [u8] = "sidetab v3 host to client"
+    HandshakeKeys {
+        transcript,
+        prk,
+        client_to_host: hkdf_expand_32(prk, info_c2h),
+        host_to_client: hkdf_expand_32(prk, info_h2c),
+    }
+}
+
+/// Same as [[derive_keys]] with the two exact hello payloads on the wire.
+pub fn derive_from_messages(dh1: [u8; 32], dh2: [u8; 32], dh3: [u8; 32], client_hello: [u8], host_hello: [u8]) -> Option<HandshakeKeys> {
+    let .Some(transcript) = transcript_hash(client_hello, host_hello) else { return .None }
+    .Some(derive_keys(dh1, dh2, dh3, transcript))
+}
+
+/// Six digits shown as two groups of three, e.g. `"803 206"`.
+pub fn pair_code(prk: [u8; 32], client_nonce: [u8; 32], host_nonce: [u8; 32]) -> str {
+    let label: [u8] = "sidetab v3 pair code"
+    let info: [u8; 84] = [0u8; 84]
+    for i in 0..label.len { info[i] = label[i] }
+    for i in 0..32u64 {
+        info[20u64 + i] = client_nonce[i]
+        info[52u64 + i] = host_nonce[i]
+    }
+    let okm = hkdf_expand_8(prk, info)
+    let value = std.bytes.load_u64_be(okm, 0) % 1000000u64
+    let out: str = ""
+    std.text.push_u64_pad_start(mut out, value / 1000u64, 3u64, std.text.Char(48u32))
+    out.push(" ")
+    std.text.push_u64_pad_start(mut out, value % 1000u64, 3u64, std.text.Char(48u32))
+    out
+}
+
+/// `HMAC-SHA256(key = token, msg = "sidetab v3 qr pair" || transcript)`.
+pub fn qr_proof(token: [u8; 16], transcript: [u8; 32]) -> [u8; 32] {
+    let label: [u8] = "sidetab v3 qr pair"
+    let message: [u8; 50] = [0u8; 50]
+    for i in 0..label.len { message[i] = label[i] }
+    for i in 0..32u64 { message[18u64 + i] = transcript[i] }
+    std.crypto.hmac_sha256(token, message)
+}
+
+pub fn verify_qr_proof(token: [u8; 16], transcript: [u8; 32], proof: [u8]) -> bool {
+    if proof.len != QR_PROOF_LEN { return false }
+    let label: [u8] = "sidetab v3 qr pair"
+    let message: [u8; 50] = [0u8; 50]
+    for i in 0..label.len { message[i] = label[i] }
+    for i in 0..32u64 { message[18u64 + i] = transcript[i] }
+    std.crypto.hmac_sha256_verify(token, message, proof)
+}
+
+pub fn constant_time_eq(a: [u8], b: [u8]) -> bool {
+    std.crypto.ct_eq(a, b)
+}
+
+pub fn host_confirm_payload(known: bool) -> str {
+    if known { "{\"known\":true}" } else { "{\"known\":false}" }
+}
+
+// Base64 and base64url
+
+pub fn base64_encode(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.Standard)
+}
+
+pub fn base64_decode(text: str) -> Option<Vec<u8>> {
+    let bytes: [u8] = text
+    try {
+        .Some(std.enc.base64_decode_vec(bytes, std.enc.Base64.Standard)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+/// Unpadded base64url (RFC 4648 section 5).
+pub fn base64url_encode(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad)
+}
+
+pub fn base64url_decode(text: str) -> Option<Vec<u8>> {
+    if text.is_empty() { return .None }
+    let bytes: [u8] = text
+    try {
+        .Some(std.enc.base64_decode_vec(bytes, std.enc.Base64.UrlNoPad)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+// Frame nonce, header/AAD and counter rules
+
+pub fn frame_nonce(counter: u64) -> Option<[u8; 12]> {
+    if counter >= MAX_FRAME_COUNTER { return .None }
+    let nonce: [u8; 12] = [0u8; 12]
+    put_u64_be_at(mut nonce, 4u64, counter)
+    .Some(nonce)
+}
+
+/// The 5 cleartext header bytes, also used as the GCM AAD.
+pub fn frame_header(msg_type: u8, wire_len: u32) -> [u8; 5] {
+    let header: [u8; 5] = [0u8; 5]
+    header[0] = msg_type
+    header[1] = (wire_len >> 24u32).to_u8()
+    header[2] = (wire_len >> 16u32).to_u8()
+    header[3] = (wire_len >> 8u32).to_u8()
+    header[4] = wire_len.to_u8()
+    header
+}
+
+/// AAD for a frame carrying `plaintext_len` bytes: type || u32be(plaintext_len + 16).
+pub fn frame_aad(msg_type: u8, plaintext_len: u64) -> Option<[u8; 5]> {
+    let max_plain = std.u32.MAX.to_u64() - TAG_LEN
+    if plaintext_len > max_plain { return .None }
+    .Some(frame_header(msg_type, (plaintext_len + TAG_LEN).to_u32()))
+}
+
+/// One direction's counter. A counter is reserved before encryption so a failed call never reuses
+/// a nonce.
+@derive(Copy, Eq)
+pub struct FrameCounter { pub value: u64 }
+
+pub fn FrameCounter.new() -> FrameCounter {
+    FrameCounter { value: 0u64 }
+}
+
+pub fn FrameCounter.take_nonce(mut c: FrameCounter) -> Option<[u8; 12]> {
+    let .Some(nonce) = frame_nonce(c.value) else { return .None }
+    c.value += 1u64
+    .Some(nonce)
+}
+
+pub fn FrameCounter.is_exhausted(c: FrameCounter) -> bool {
+    c.value >= MAX_FRAME_COUNTER
+}
+
+// PairRequest parsing
+
+@derive(Copy, Eq)
+pub enum PairMethod { Code, Usb, Qr }
+
+@derive(Eq)
+pub struct PairRequest {
+    pub method: PairMethod
+    pub nonce: [u8; 32]
+    pub token_proof: Option<[u8; 32]>
+}
+
+/// Strict PAIR_REQUEST JSON: unknown keys are ignored; a `qr` request also needs a 43-character
+/// unpadded base64url `tokenProof`.
+pub fn parse_pair_request(data: [u8]) -> Option<PairRequest> {
+    let value = try {
+        std.json.Value.parse_bytes(data)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !value.is_object() { return .None }
+    let .Some(method_value) = value.get_view("method") else { return .None }
+    let .Some(method_text) = method_value.as_str() else { return .None }
+    let method = if method_text == "code" {
+        PairMethod.Code
+    } else if method_text == "usb" {
+        PairMethod.Usb
+    } else if method_text == "qr" {
+        PairMethod.Qr
+    } else {
+        return .None
+    }
+    let .Some(nonce_value) = value.get_view("nonce") else { return .None }
+    let .Some(nonce_text) = nonce_value.as_str() else { return .None }
+    let .Some(nonce_bytes) = base64_decode(nonce_text) else { return .None }
+    let .Some(nonce) = copy32(nonce_bytes.view_of()) else { return .None }
+    let proof: Option<[u8; 32]> = if method is PairMethod.Qr {
+        let .Some(proof_value) = value.get_view("tokenProof") else { return .None }
+        let .Some(proof_text) = proof_value.as_str() else { return .None }
+        let .Some(proof_bytes) = base64url_decode(proof_text) else { return .None }
+        let .Some(proof_array) = copy32(proof_bytes.view_of()) else { return .None }
+        .Some(proof_array)
+    } else {
+        .None
+    }
+    .Some(PairRequest { method, nonce, token_proof: proof })
+}
+
+// QR token lifetime and attempts. Times are integer microseconds on a monotonic clock.
+
+@derive(Copy, Eq)
+pub struct QrToken {
+    pub token: [u8; 16]
+    pub expires_at_us: i64
+    pub failed_attempts: u32
+    pub active: bool
+}
+
+@derive(Copy, Eq)
+pub enum QrCheck { Accepted, Expired, WrongProof, TooManyFailures }
+
+pub fn QrToken.new(token: [u8; 16], ttl_seconds: u32, now_us: i64) -> QrToken {
+    let delta = ttl_seconds.to_i64() * 1000000i64
+    let expires_at = if now_us > std.i64.MAX - delta { std.i64.MAX } else { now_us + delta }
+    QrToken { token, expires_at_us: expires_at, failed_attempts: 0u32, active: true }
+}
+
+pub fn QrToken.is_expired(t: QrToken, now_us: i64) -> bool {
+    now_us >= t.expires_at_us
+}
+
+pub fn QrToken.is_active(t: QrToken, now_us: i64) -> bool {
+    t.active && !t.is_expired(now_us)
+}
+
+pub fn QrToken.invalidate(mut t: QrToken) {
+    t.active = false
+}
+
+/// Counts a failed proof. Returns true when this failure reaches the lockout.
+pub fn QrToken.record_failure(mut t: QrToken) -> bool {
+    if t.failed_attempts < std.u32.MAX { t.failed_attempts += 1u32 }
+    if t.failed_attempts >= QR_MAX_FAILED_ATTEMPTS {
+        t.active = false
+        true
+    } else {
+        false
+    }
+}
+
+/// Checks a QR proof in constant time, invalidating on success or at the fifth failure. An
+/// expired, used or cancelled token answers `Expired` without counting a failure.
+pub fn QrToken.check_proof(mut t: QrToken, transcript: [u8; 32], proof: [u8], now_us: i64) -> QrCheck {
+    if !t.active || t.is_expired(now_us) { return .Expired }
+    if verify_qr_proof(t.token, transcript, proof) {
+        t.active = false
+        return .Accepted
+    }
+    if t.record_failure() { .TooManyFailures } else { .WrongProof }
+}
+
+// QR link text and LAN address selection
+
+/// Builds `sidetab://pair?v=1&id=...&n=...&a=...&p=...&t=...`.
+pub fn build_pair_uri(host_id: str, name: str, addresses: [str], port: u16, token: [u8; 16]) -> str {
+    let trimmed = trim_unicode(name)
+    let cut = truncate_utf8(trimmed, QR_MAX_NAME_BYTES)
+    let encoded_name = percent_encode(cut)
+    let uri: str = "sidetab://pair?v=1&id="
+    uri.push(host_id)
+    if !encoded_name.is_empty() {
+        uri.push("&n=")
+        uri.push(encoded_name)
+    }
+    uri.push("&a=")
+    for i in 0..addresses.len {
+        if i > 0 { uri.push(",") }
+        uri.push(addresses[i])
+    }
+    uri.push("&p=")
+    std.text.push_u64(mut uri, port.to_u64())
+    uri.push("&t=")
+    uri.push(base64url_encode(token))
+    uri
+}
+
+/// Percent-encodes every byte outside the RFC 3986 unreserved set, with uppercase hex.
+pub fn percent_encode(text: str) -> str {
+    let out: str = ""
+    std.enc.push_percent(mut out, text, std.enc.PercentSet.Component)
+    out
+}
+
+/// Cuts `text` on a UTF-8 character boundary to at most `max_bytes` bytes.
+pub fn truncate_utf8(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    let end = std.text.floor_char_boundary(text, max_bytes)
+    text[0..end].clone()
+}
+
+/// Entries are `(interface name, address text, is_loopback)`. Loopback, link-local, multicast,
+/// unspecified and IPv4-mapped addresses are dropped; private IPv4 on `en*` interfaces comes
+/// first, then other private IPv4, then other IPv4, then routable IPv6. Addresses sort by tier
+/// then lexicographically, duplicates are dropped, and the result holds at most 4 addresses plus
+/// `127.0.0.1` at the end when `include_loopback` is true.
+pub fn select_addresses(entries: [(str, str, bool)], include_loopback: bool) -> Vec<str> {
+    let found: Vec<AddrEntry> = Vec.with_capacity(entries.len)
+    for entry in entries {
+        let name: view str = entry.0
+        let address: view str = entry.1
+        let is_loopback: bool = entry.2
+        if is_loopback || excluded_interface(name) { continue }
+        let .Some(tier) = address_tier(address, name.starts_with("en")) else { continue }
+        found.push(AddrEntry { tier, address: address.to_owned() })
+    }
+    found.sort_by(|a: AddrEntry, b: AddrEntry| -> std.Ordering {
+        a.tier.cmp(b.tier).then(std.text.cmp(a.address, b.address))
+    })
+    let out: Vec<str> = Vec.with_capacity(QR_MAX_ADDRESSES)
+    for entry in move found {
+        if out.len() >= QR_MAX_ADDRESSES { break }
+        if out.contains(entry.address) { continue }
+        out.push(entry.address)
+    }
+    if include_loopback && out.len() < QR_MAX_ADDRESSES && !out.contains("127.0.0.1") {
+        out.push("127.0.0.1")
+    }
+    out
+}
+
+// Private helpers
+
+priv struct AddrEntry { tier: u32, address: str }
+
+priv fn put_u32_be(mut dst: [u8; 4], v: u32) {
+    dst[0] = (v >> 24u32).to_u8()
+    dst[1] = (v >> 16u32).to_u8()
+    dst[2] = (v >> 8u32).to_u8()
+    dst[3] = v.to_u8()
+}
+
+priv fn put_u64_be_at(mut dst: [u8; 12], at: u64, v: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        dst[at + i] = (v >> (56u64 - i * 8u64)).to_u8()
+        i += 1u64
+    }
+}
+
+priv fn hkdf_expand_32(prk: [u8; 32], info: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    try {
+        std.crypto.hkdf_sha256_expand_into(prk, info, mut out)?
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => return out
+    }
+    out
+}
+
+priv fn hkdf_expand_8(prk: [u8; 32], info: [u8]) -> [u8; 8] {
+    let out: [u8; 8] = [0u8; 8]
+    try {
+        std.crypto.hkdf_sha256_expand_into(prk, info, mut out)?
+    } catch {
+        std.crypto.HkdfError.OutputTooLong => return out
+    }
+    out
+}
+
+priv fn copy32(bytes: [u8]) -> Option<[u8; 32]> {
+    if bytes.len != 32u64 { return .None }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = bytes[i] }
+    .Some(out)
+}
+
+priv fn excluded_interface(name: str) -> bool {
+    let prefixes: [str; 9] = ["lo", "awdl", "llw", "anpi", "ap", "gif", "stf", "XHC", "bridge"]
+    for i in 0..9u64 {
+        if name.starts_with(prefixes[i]) { return true }
+    }
+    false
+}
+
+priv fn parse_octet(part: str) -> Option<u8> {
+    if part.len() == 0u64 || part.len() > 3u64 { return .None }
+    if part.len() > 1u64 && part.byte(0u64) == 48u8 { return .None }
+    let value: u64 = 0u64
+    for i in 0..part.len() {
+        let c: u8 = part.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        value = value * 10u64 + (c - 48u8).to_u64()
+    }
+    if value > 255u64 { return .None }
+    .Some(value.to_u8())
+}
+
+priv fn ipv4_octets(address: str) -> Option<[u8; 4]> {
+    let parts = address.split(".")
+    if parts.len() != 4u64 { return .None }
+    let out: [u8; 4] = [0u8; 4]
+    for i in 0..4u64 {
+        let part: view str = parts[i]
+        let .Some(octet) = parse_octet(part) else { return .None }
+        out[i] = octet
+    }
+    .Some(out)
+}
+
+priv fn first_hextet(lower: str) -> Option<u64> {
+    let end = lower.find(":") ?? lower.len()
+    let text: str = lower[0..end].clone()
+    if text.is_empty() { return .None }
+    let value: u64 = 0u64
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        let digit: u8 = if c >= 48u8 && c <= 57u8 {
+            c - 48u8
+        } else if c >= 97u8 && c <= 102u8 {
+            c - 97u8 + 10u8
+        } else {
+            return .None
+        }
+        if i >= 16u64 { return .None }
+        value = (value << 4u64) | digit.to_u64()
+    }
+    .Some(value)
+}
+
+priv fn address_tier(address: str, physical: bool) -> Option<u32> {
+    if ipv4_octets(address) is .Some(o) {
+        if o[0] == 127u8 || o[0] == 0u8 { return .None }
+        if o[0] == 169u8 && o[1] == 254u8 { return .None }
+        if o[0] >= 224u8 { return .None }
+        if o[0] == 10u8
+            || (o[0] == 172u8 && o[1] >= 16u8 && o[1] <= 31u8)
+            || (o[0] == 192u8 && o[1] == 168u8) {
+            return .Some(if physical { 0u32 } else { 1u32 })
+        }
+        return .Some(2u32)
+    }
+    let zone_at = address.find("%") ?? address.len()
+    let without_zone: str = address[0..zone_at].clone()
+    let lower = without_zone.lower()
+    if lower.starts_with("::ffff:") && lower.contains(".") { return .None }
+    let .Some(first) = first_hextet(lower) else { return .None }
+    if first == 0u64 || first == 1u64 { return .None }
+    if first >= 0xfe80u64 && first <= 0xfebfu64 { return .None }
+    if first >= 0xff00u64 && first <= 0xffffu64 { return .None }
+    if (first >= 0xfc00u64 && first <= 0xfdffu64) || (first >= 0x2000u64 && first <= 0x3fffu64) {
+        return .Some(if physical { 3u32 } else { 4u32 })
+    }
+    .None
+}
+
+priv fn is_unicode_space(c: u32) -> bool {
+    c == 0x20u32 || (c >= 0x09u32 && c <= 0x0du32) || c == 0x85u32 || c == 0xa0u32
+        || c == 0x1680u32 || (c >= 0x2000u32 && c <= 0x200au32) || c == 0x2028u32
+        || c == 0x2029u32 || c == 0x202fu32 || c == 0x205fu32 || c == 0x3000u32
+}
+
+priv fn scalar_len(c: u32) -> u64 {
+    if c < 0x80u32 { 1u64 } else if c < 0x800u32 { 2u64 } else if c < 0x10000u32 { 3u64 } else { 4u64 }
+}
+
+priv fn trim_unicode(s: str) -> str {
+    let first: u64 = s.len()
+    let last: u64 = 0u64
+    for (i, ch) in s.char_indices() {
+        let cp: u32 = ch
+        if !is_unicode_space(cp) {
+            if first == s.len() { first = i }
+            last = i + scalar_len(cp)
+        }
+    }
+    if first >= s.len() { return "" }
+    s[first..last].clone()
+}

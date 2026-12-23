@@ -391,6 +391,18 @@ int32_t st_p256_shared(const uint8_t *private_key, size_t private_len, const uin
     return ok;
 }
 
+int32_t st_p256_shared_public(const uint8_t *private_key, size_t private_len, const uint8_t *own_public,
+                              size_t own_len, const uint8_t *peer_public, size_t peer_len,
+                              uint8_t *secret, size_t secret_len) {
+    (void)own_public;
+    if (own_len != 65) {
+        st_logf("st_p256_shared_public: invalid own public key length");
+        return 0;
+    }
+    return st_p256_shared(private_key, private_len, peer_public, peer_len, secret, secret_len);
+}
+
+
 // ---- AES-256-GCM -------------------------------------------------------------------------
 
 typedef struct Cipher {

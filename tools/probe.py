@@ -1417,7 +1417,7 @@ def composite_overlay(base_png, out_png, stream_w, stream_h, block_owner, still_
     return None
 
 
-def make_hello(name, w, h, modes_json, stills, active, hybrid=False, regions=False, copy=False, front=False, cursor=True):
+def make_hello(name, w, h, modes_json, stills, active, hybrid=False, regions=False, copy=False, front=False, cursor=True, hybrid_scaled=None):
     hello = {
         "protocol": PROTOCOL,
         "device": name,
@@ -1432,7 +1432,7 @@ def make_hello(name, w, h, modes_json, stills, active, hybrid=False, regions=Fal
     if stills or hybrid:
         hello["stills"] = ["png"]
     if hybrid:
-        hello["hybrid"] = {"scaled": HYBRID_SCALED, "adaptive": True}
+        hello["hybrid"] = {"scaled": json.loads(hybrid_scaled) if hybrid_scaled else HYBRID_SCALED, "adaptive": True}
     if regions:
         hello["regions"] = {"codecs": ["raw"], "maxRawBytes": w * h * 3}
         if copy:
@@ -1719,6 +1719,12 @@ def main():
                     help="screen size in the HELLO (default 1920x1200, or 2400x1600 with --hybrid)")
     ap.add_argument("--hybrid", action="store_true",
                     help='offer the §9.1 scaled ladder plus "stills":["png"] and check hybrid frames')
+    ap.add_argument("--hybrid-scaled", default=None,
+                    help="JSON scaled ladder offered in HELLO (implies --hybrid)")
+    ap.add_argument("--allow-unprimed-scaled", action="store_true",
+                    help="accept a first SCALED_FRAME keyframe without the prime bit (scaled-only switch measurement)")
+    ap.add_argument("--switch-measure", action="store_true",
+                    help="hybrid run that only measures rung switches without prime/keyframe checks")
     ap.add_argument("--out", default=os.path.join(default_tmp, "sidetab-probe.h264"))
     ap.add_argument("--png", default=os.path.join(default_tmp, "sidetab-probe.png"))
     ap.add_argument("--video-png", default=None, help="optional path to save un-composited video PNG")
@@ -1748,10 +1754,15 @@ def main():
     a = ap.parse_args()
     if a.copy:
         a.regions = True
+    if a.hybrid_scaled:
+        a.hybrid = True
     if a.regions:
         a.hybrid = True
     if a.size is None:
         a.size = "2400x1600" if a.hybrid else "1920x1200"
+    if a.switch_measure:
+        a.hybrid = True
+        a.allow_unprimed_scaled = True
 
     if a.self_test_vectors:
         sys.exit(run_self_test_vectors(a.self_test_vectors))
@@ -1772,13 +1783,19 @@ def main():
             handle.write("ready\n")
     if a.start_file:
         wait_deadline = time.perf_counter() + 20.0
-        while not os.path.exists(a.start_file):
+        while True:
+            try:
+                with open(a.start_file, "r", encoding="utf-8") as handle:
+                    text = handle.read().strip()
+                if text:
+                    _TIMING["start_ns"] = int(text)
+                    break
+            except (OSError, ValueError):
+                pass
             if time.perf_counter() >= wait_deadline:
-                print("ERROR: start file was not written", flush=True)
+                print("ERROR: start file was not readable", flush=True)
                 sys.exit(1)
             time.sleep(0.0005)
-        with open(a.start_file, "r", encoding="utf-8") as handle:
-            _TIMING["start_ns"] = int(handle.read().strip())
     conn, locally_trusted, host, port = dial(a, store, a.name, target)
 
     ensure_paired(
@@ -1791,7 +1808,7 @@ def main():
     initial_active = not (a.standby or a.activate_after is not None)
     conn.send(HELLO, make_hello(a.name, w, h, a.modes, a.stills, active=initial_active,
                                 hybrid=a.hybrid, regions=a.regions, copy=a.copy, front=a.front,
-                                cursor=not a.no_cursor))
+                                cursor=not a.no_cursor, hybrid_scaled=a.hybrid_scaled))
     print("sent HELLO protocol=3 active=%s hybrid=%s regions=%s front=%s" % (
         initial_active, a.hybrid, a.regions, a.front), flush=True)
     if a.hybrid and abs(3 / 2 - w / h) / (w / h) > 0.01:
@@ -1825,6 +1842,8 @@ def main():
     tiles_seen = 0
     frames_seen = 0
     last_hybrid_pts = None
+    last_scaled_rung = None
+    rung_changes = []
     unacked = []             # [(pts, received_at)] for hybrid pacing checks
     max_unacked = 0
     kr_scaled_at = None
@@ -2456,6 +2475,17 @@ def main():
                 fail("SCALED_FRAME flags 0x%02x have reserved bits set" % flags)
             note_hybrid_pts(pts, "SCALED_FRAME")
             note_frame(recv_mono)
+            if last_scaled_rung != rung:
+                at_ms = round((recv_mono - stream_start_mono) * 1000.0, 2)
+                rung_changes.append({
+                    "at_ms": at_ms,
+                    "frame": len(frame_times) - 1,
+                    "rung": rung,
+                    "pts": pts,
+                })
+                print("SCALED_FRAME rung switch to %d at %.2fms frame %d" % (
+                    rung, at_ms, len(frame_times) - 1), flush=True)
+                last_scaled_rung = rung
             if hybrid_config is None or rung >= len(hybrid_config):
                 fail("SCALED_FRAME rung %d has no CONFIG hybrid.scaled entry" % rung)
                 continue
@@ -2468,19 +2498,23 @@ def main():
                 scaled_frames += 1
                 if tiles_seen or frames_seen:
                     fail("first SCALED_FRAME arrived after native video")
-                if not (is_prime and is_key):
-                    fail("first SCALED_FRAME must be keyframe|prime (flags=0x%02x)" % flags)
-                if rung != 0:
-                    fail("first SCALED_FRAME must use rung 0 (S0), got %d" % rung)
-                if pending_dirty is not None:
-                    fail("first SCALED_FRAME was preceded by DIRTY (pts=%d)" % pending_dirty[0])
-                    pending_dirty = None
-                types = nal_types(data)
-                if not (is_key and types[:2] == [7, 8] and data.startswith(b"\x00\x00\x00\x01")):
-                    fail("first SCALED_FRAME must be a keyframe starting with 00000001 SPS PPS")
+                if not a.switch_measure:
+                    if not ((is_prime or a.allow_unprimed_scaled) and is_key):
+                        fail("first SCALED_FRAME must be keyframe|prime (flags=0x%02x)" % flags)
+                    if rung != 0:
+                        fail("first SCALED_FRAME must use rung 0 (S0), got %d" % rung)
+                    if pending_dirty is not None:
+                        fail("first SCALED_FRAME was preceded by DIRTY (pts=%d)" % pending_dirty[0])
+                        pending_dirty = None
+                    types = nal_types(data)
+                    if not (is_key and types[:2] == [7, 8] and data.startswith(b"\x00\x00\x00\x01")):
+                        fail("first SCALED_FRAME must be a keyframe starting with 00000001 SPS PPS")
+                    else:
+                        print("prime SCALED_FRAME pts=%d rung=%d %dx%d nal_types=%s bytes=%d" % (
+                            pts, rung, rw, rh, types[:4], len(data)), flush=True)
                 else:
-                    print("prime SCALED_FRAME pts=%d rung=%d %dx%d nal_types=%s bytes=%d" % (
-                        pts, rung, rw, rh, types[:4], len(data)), flush=True)
+                    if pending_dirty is not None:
+                        pending_dirty = None
                 continue
             if is_prime:
                 fail("SCALED_FRAME pts=%d is prime after the first one" % pts)
@@ -2505,7 +2539,7 @@ def main():
                 else:
                     print("scaled KEYFRAME_REQUEST satisfied in %.1f ms" % (
                         (time.time() - kr_scaled_at) * 1000.0), flush=True)
-            if kr_scaled_at is None and nonprime_scaled == 1:
+            if kr_scaled_at is None and nonprime_scaled == 1 and not a.switch_measure:
                 conn.send(KEYFRAME_REQUEST, b"\x02")
                 kr_scaled_at = time.time()
                 print("sent KEYFRAME_REQUEST [0x02] at %.2fs" % (kr_scaled_at - start), flush=True)
@@ -2537,6 +2571,12 @@ def main():
         for i in range(1, len(frame_times)):
             intervals.append(round((frame_times[i] - frame_times[i - 1]) * 1000.0, 4))
         stream_seconds = max(0.0, stream_end_mono - stream_start_mono)
+        switch_intervals = []
+        for change in rung_changes:
+            if change.get("rung", 0) > 0:
+                center = int(change.get("frame", 0))
+                for idx in range(max(0, center - 3), min(len(intervals), center + 4)):
+                    switch_intervals.append(intervals[idx])
         timing = {
             "first_frame_ms": round((first_frame_mono - tcp_connected) * 1000.0, 4)
                 if tcp_connected is not None and first_frame_mono is not None else None,
@@ -2548,6 +2588,10 @@ def main():
                 if start_ns is not None and _TIMING.get("connected_ns") is not None else None,
             "stream_seconds": round(stream_seconds, 6),
             "frame_count": len(frame_times),
+            "max_frame_interval_ms": round(max(intervals), 4) if intervals else None,
+            "switch_frame_intervals_ms": switch_intervals,
+            "switch_max_frame_interval_ms": round(max(switch_intervals), 4) if switch_intervals else None,
+            "rung_changes": rung_changes,
             "still_count": still_msgs,
             "frame_intervals_ms": intervals,
         }

@@ -256,19 +256,13 @@ int32_t st_p256_public(const uint8_t *private_key, size_t private_len, uint8_t *
     return 1;
 }
 
-int32_t st_p256_shared(const uint8_t *private_key, size_t private_len, const uint8_t *peer_public, size_t peer_len,
-                       uint8_t *secret, size_t secret_len) {
-    if (!private_key || !peer_public || !secret || private_len != 32 || peer_len != 65 || secret_len < 32) {
-        win_log("[crypto] p256_shared requires 32-byte private, 65-byte peer, and 32-byte secret buffers");
-        return 0;
-    }
+static int32_t p256_shared_with_xy(const uint8_t *private_key, const uint8_t own_x[32],
+                                   const uint8_t own_y[32], const uint8_t *peer_public,
+                                   uint8_t *secret, size_t secret_len) {
     if (peer_public[0] != 0x04) {
         win_log("[crypto] peer public key is not uncompressed SEC1");
         return 0;
     }
-    uint8_t own_x[32], own_y[32];
-    if (!public_from_scalar(private_key, own_x, own_y)) return 0;
-
     uint8_t own_blob[104];
     uint8_t peer_blob[72];
     uint8_t raw[64];
@@ -322,7 +316,6 @@ int32_t st_p256_shared(const uint8_t *private_key, size_t private_len, const uin
         win_log("[crypto] BCryptDeriveKey(RAW_SECRET) returned %lu bytes", (unsigned long)raw_len);
         goto cleanup;
     }
-    // BCRYPT_KDF_RAW_SECRET returns the X coordinate in little-endian byte order.
     for (int i = 0; i < 32; i++) secret[i] = raw[31 - i];
     ok = 1;
 
@@ -335,6 +328,35 @@ cleanup:
     SecureZeroMemory(raw, sizeof(raw));
     if (!ok) SecureZeroMemory(secret, secret_len < 32 ? secret_len : 32);
     return ok;
+}
+
+int32_t st_p256_shared(const uint8_t *private_key, size_t private_len, const uint8_t *peer_public, size_t peer_len,
+                       uint8_t *secret, size_t secret_len) {
+    if (!private_key || !peer_public || !secret || private_len != 32 || peer_len != 65 || secret_len < 32) {
+        win_log("[crypto] p256_shared requires 32-byte private, 65-byte peer, and 32-byte secret buffers");
+        return 0;
+    }
+    uint8_t own_x[32], own_y[32];
+    if (!public_from_scalar(private_key, own_x, own_y)) return 0;
+    return p256_shared_with_xy(private_key, own_x, own_y, peer_public, secret, secret_len);
+}
+
+int32_t st_p256_shared_public(const uint8_t *private_key, size_t private_len, const uint8_t *own_public,
+                              size_t own_len, const uint8_t *peer_public, size_t peer_len,
+                              uint8_t *secret, size_t secret_len) {
+    if (!private_key || !own_public || !peer_public || !secret || private_len != 32 || own_len != 65 ||
+        peer_len != 65 || secret_len < 32) {
+        win_log("[crypto] p256_shared_public requires private, own, peer, and secret buffers");
+        return 0;
+    }
+    if (own_public[0] != 0x04) {
+        win_log("[crypto] own public key is not uncompressed SEC1");
+        return 0;
+    }
+    uint8_t own_x[32], own_y[32];
+    memcpy(own_x, own_public + 1, 32);
+    memcpy(own_y, own_public + 33, 32);
+    return p256_shared_with_xy(private_key, own_x, own_y, peer_public, secret, secret_len);
 }
 
 // ---- AES-256-GCM ---------------------------------------------------------------------------

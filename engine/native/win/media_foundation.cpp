@@ -579,7 +579,9 @@ void set_codec_api_pre(ICodecAPI *api, const StEncoderConfig &config, uint32_t b
     // per-tile encode time (scroll set.encode 16 -> 9 ms p50) at the same bitrate.
     HRESULT qvs = set_u32_value(api, CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, 0);
     if (FAILED(qvs)) log_property_failed_once(g_logged_quality_speed_failed, "AVEncCommonQualityVsSpeed", qvs);
-    if (!hardware && !win_encoder_bench_baseline_enabled) {
+    static const uint64_t PARALLEL_MIN_PIXELS = 500000ull;
+    bool parallel_software = static_cast<uint64_t>(config.width) * config.height >= PARALLEL_MIN_PIXELS;
+    if (!hardware && !win_encoder_bench_baseline_enabled && parallel_software) {
         SYSTEM_INFO sys_info;
         GetSystemInfo(&sys_info);
         uint32_t workers = sys_info.dwNumberOfProcessors;
@@ -749,8 +751,6 @@ public:
     bool low_delay_vbr = false;
     AnnexBNormalizer normalizer;
     std::vector<uint8_t> normalize_scratch;
-    std::vector<uint8_t> cropped_scratch;
-    std::vector<uint8_t> resized_scratch;
     std::vector<uint8_t> nv12_scratch;
     std::unique_ptr<GpuNv12Converter> gpu_converter;
     size_t pending_need_input = 0;
@@ -801,31 +801,20 @@ public:
             error = "CPU frame buffer is smaller than its dimensions";
             return false;
         }
-        std::vector<uint8_t> &cropped = cropped_scratch;
-        std::vector<uint8_t> &resized = resized_scratch;
-        cropped.clear();
-        resized.clear();
         uint64_t convert_start = st_now_us();
         if (req.has_crop) {
             if (req.crop_w == config.width && req.crop_h == config.height) {
                 win_bgra_region_to_nv12(pixels, stride, req.crop_x, req.crop_y, req.crop_w, req.crop_h, nv12_scratch);
             } else {
-                size_t cw = req.crop_w;
-                size_t ch = req.crop_h;
-                cropped.assign(cw * ch * 4, 0);
-                for (size_t row = 0; row < ch; row++) {
-                    const uint8_t *src_row =
-                        pixels + ((size_t)req.crop_y + row) * stride + (size_t)req.crop_x * 4;
-                    std::memcpy(cropped.data() + row * cw * 4, src_row, cw * 4);
-                }
-                win_resize_bgra(cropped.data(), cw * 4, (uint32_t)cw, (uint32_t)ch, config.width, config.height, resized);
-                win_bgra_to_nv12(resized.data(), out_w * 4, config.width, config.height, nv12_scratch);
+                win_resize_bgra_region_to_nv12(pixels, stride, frame->width, frame->height, req.crop_x,
+                                                req.crop_y, req.crop_w, req.crop_h, config.width, config.height,
+                                                nv12_scratch);
             }
         } else if (fw == out_w && fh == out_h) {
             win_bgra_to_nv12(pixels, stride, config.width, config.height, nv12_scratch);
         } else {
-            win_resize_bgra(pixels, stride, frame->width, frame->height, config.width, config.height, resized);
-            win_bgra_to_nv12(resized.data(), out_w * 4, config.width, config.height, nv12_scratch);
+            win_resize_bgra_region_to_nv12(pixels, stride, frame->width, frame->height, 0, 0, frame->width,
+                                            frame->height, config.width, config.height, nv12_scratch);
         }
         convert_us += st_now_us() - convert_start;
         uint64_t copy_start = st_now_us();

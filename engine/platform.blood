@@ -256,6 +256,7 @@ pub shareable extern service Os {
     fn p256_generate(mut private_key: [u8], mut public_key: [u8]) -> i32 = "st_p256_generate";
     fn p256_public(private_key: [u8], mut public_key: [u8]) -> i32 = "st_p256_public";
     fn p256_shared(private_key: [u8], peer_public: [u8], mut secret: [u8]) -> i32 = "st_p256_shared";
+    fn p256_shared_public(private_key: [u8], own_public: [u8], peer_public: [u8], mut secret: [u8]) -> i32 = "st_p256_shared_public";
     fn cipher_new(key: [u8]) -> u64 = "st_cipher_new";
     fn cipher_free(cipher: u64) = "st_cipher_free";
     fn cipher_seal(cipher: u64, nonce: [u8], aad: [u8], plain: [u8], mut out: [u8]) -> i32 = "st_cipher_seal";

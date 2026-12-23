@@ -9,9 +9,171 @@ permissions:
   contents: write
 
 jobs:
+  engine-compare:
+    name: Engine performance gate
+    if: vars.SIDETAB_CI_RELEASE == 'true'
+    uses: ./.github/workflows/engine-compare.yml
+
+  release-windows-build:
+    name: Build Windows engine for release checks
+    if: vars.SIDETAB_CI_RELEASE == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: ./scripts/install-blood.sh
+      - name: Fetch Blood packages
+        run: ~/.blood/bin/blood pkg fetch
+      - name: Install xwin
+        run: ./scripts/install-xwin.sh
+      - name: Install LLVM and lld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19 llvm-19
+      - name: Cache the Windows SDK
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/sidetab-xwin
+          key: ${{ runner.os }}-xwin-0.10.0-${{ hashFiles('scripts/install-xwin.sh', 'scripts/windows-sdk.sh') }}
+      - name: Build the Windows engine
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.blood/bin:$PATH"
+          source scripts/windows-sdk.sh
+          mkdir -p build
+          cd engine
+          blood build engine.main --release --opt s --lto full --symbols --target x86_64-pc-windows-msvc -o ../build/sidetab-engine.exe
+      - name: Upload the Windows engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-engine
+          path: build/sidetab-engine.exe
+          if-no-files-found: error
+
+  release-windows-checks:
+    name: Windows release checks
+    if: vars.SIDETAB_CI_RELEASE == 'true'
+    needs: release-windows-build
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the Windows engine
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows-engine
+          path: build
+      - name: Install Blood
+        run: ./scripts/install-blood.sh
+      - name: Fetch Blood packages
+        run: ~/.blood/bin/blood pkg fetch
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install probe dependencies
+        run: |
+          python -m venv .venv
+          .venv/Scripts/python.exe -m pip install --upgrade pip
+          .venv/Scripts/python.exe -m pip install cryptography zstandard lz4 av pillow
+      - name: Run stream checks
+        run: |
+          PY=.venv/Scripts/python.exe
+          ENGINE=build/sidetab-engine.exe
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7940 --label classic -- --seconds 5
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7948 --label classic-diff -- --seconds 5 --size 1920x1200 --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60}]'
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7941 --label hybrid -- --hybrid --seconds 5
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7949 --label hybrid-diff -- --hybrid --seconds 5 --size 1920x1280
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7942 --label stills -- --stills --seconds 5
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7950 --label stills-diff -- --stills --seconds 5 --size 2400x1600 --modes '[{"widthPx":1920,"heightPx":1280,"maxFps":60}]'
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7943 --label tiled -- --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60,"tilesX":2,"tilesY":2}]' --seconds 5 --size 1920x1200
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7951 --label tiled-match -- --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60,"tilesX":2,"tilesY":2}]' --seconds 5 --size 2400x1600
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7952 --label tiled-large -- --modes '[{"widthPx":1920,"heightPx":1280,"maxFps":60,"tilesX":2,"tilesY":2}]' --seconds 5 --size 2400x1600
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7944 --label keyframe -- --seconds 5 --keyframe-request-at 2
+      - name: Run stream checks with regions
+        run: |
+          PY=.venv/Scripts/python.exe
+          ENGINE=build/sidetab-engine.exe
+          SIDETAB_REGIONS_WARP=1 $PY tools/stream_check.py --engine "$ENGINE" --port 7946 --label regions --enable-regions -- --hybrid --regions --seconds 5
+          SIDETAB_REGIONS_WARP=1 $PY tools/stream_check.py --engine "$ENGINE" --port 7953 --label regions-diff --enable-regions -- --hybrid --regions --size 1920x1280 --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60}]' --seconds 5
+          SIDETAB_REGIONS_WARP=1 SIDETAB_REGION_COPY=1 $PY tools/stream_check.py --engine "$ENGINE" --port 7947 --label regions-copy --enable-regions -- --regions --copy --seconds 5
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7945 --label two-cores --affinity 3 -- --hybrid --seconds 5
+      - name: Run pairing interop
+        run: |
+          .venv/Scripts/python.exe tools/interop_v3.py --engine build/sidetab-engine.exe \
+            --windows --python .venv/Scripts/python.exe
+      - name: Run Blood tests
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood test --release
+
+  release-macos-checks:
+    name: macOS release checks
+    if: vars.SIDETAB_CI_RELEASE == 'true'
+    runs-on: macos-15
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: ./scripts/install-blood.sh
+      - name: Fetch Blood packages
+        run: ~/.blood/bin/blood pkg fetch
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install probe dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install cryptography zstandard lz4 av pillow
+      - name: Build the engine
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          export MACOSX_DEPLOYMENT_TARGET=14.0
+          mkdir -p build
+          cd engine
+          blood build engine.main --release --opt s --lto full --symbols -o ../build/sidetab-engine
+      - name: Run stream checks
+        run: |
+          PY=.venv/bin/python
+          ENGINE=build/sidetab-engine
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7940 --label classic -- --seconds 5
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7948 --label classic-diff -- --seconds 5 --size 1920x1200 --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60}]'
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7941 --label hybrid -- --hybrid --seconds 5
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7949 --label hybrid-diff -- --hybrid --seconds 5 --size 1920x1280
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7942 --label stills -- --stills --seconds 5
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7950 --label stills-diff -- --stills --seconds 5 --size 2400x1600 --modes '[{"widthPx":1920,"heightPx":1280,"maxFps":60}]'
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7943 --label tiled -- --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60,"tilesX":2,"tilesY":2}]' --seconds 5 --size 1920x1200
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7951 --label tiled-match -- --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60,"tilesX":2,"tilesY":2}]' --seconds 5 --size 2400x1600
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7952 --label tiled-large -- --modes '[{"widthPx":1920,"heightPx":1280,"maxFps":60,"tilesX":2,"tilesY":2}]' --seconds 5 --size 2400x1600
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7944 --label keyframe -- --seconds 5 --keyframe-request-at 2
+      - name: Run stream checks with regions
+        run: |
+          PY=.venv/bin/python
+          ENGINE=build/sidetab-engine
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7946 --label regions -- --hybrid --regions --seconds 5
+          $PY tools/stream_check.py --engine "$ENGINE" --port 7953 --label regions-diff -- --hybrid --regions --size 1920x1280 --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60}]' --seconds 5
+          SIDETAB_REGION_COPY=1 $PY tools/stream_check.py --engine "$ENGINE" --port 7947 --label regions-copy -- --regions --copy --seconds 5
+      - name: Run pairing interop
+        run: |
+          .venv/bin/python tools/interop_v3.py --engine build/sidetab-engine --windows \
+            --python .venv/bin/python
+      - name: Run Blood tests
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood test --release
+
   release:
     # Local releases keep the signing key off GitHub. Opt in after configuring signing secrets.
-    if: vars.SIDETAB_CI_RELEASE == 'true'
+    needs: [engine-compare, release-windows-checks, release-macos-checks]
+    if: ${{ !cancelled() && vars.SIDETAB_CI_RELEASE == 'true' && needs.engine-compare.result == 'success' && needs.release-windows-checks.result == 'success' && needs.release-macos-checks.result == 'success' }}
     name: Build and publish
     runs-on: macos-latest
     timeout-minutes: 60

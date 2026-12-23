@@ -239,7 +239,8 @@ cat > '__DIR__/stdin.log'
             assert sent.contains("\"idleRefresh\":true")
             assert sent.contains("\"lossless\":true")
             assert sent.contains("\"dynamicResolution\":true")
-            assert sent.contains("\"regions\":true")
+            let regions_wire: str = if sidetab.settings.REGIONS_DEFAULT { "\"regions\":true" } else { "\"regions\":false" }
+            assert sent.contains(regions_wire)
             assert sent.contains("\"frontBuffer\":false")
             assert sent.contains("\"highRefresh\":false")
             engine.configure(panel.Settings { idle_refresh: false, ..panel.Settings {} })

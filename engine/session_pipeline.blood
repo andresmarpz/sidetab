@@ -800,7 +800,7 @@ pub fn clear_latest_frame(mut s: Session) needs { Os } {
     s.capture.coalesced_skipped = 0i64
 }
 
-pub fn drain_latest_frame(mut s: Session) needs { Os, std.tasks.Tasks } {
+pub fn drain_latest_frame(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
     let frame_opt = std.mem.take<Option<LatestFrame>>(mut s.capture.latest_frame)
     let dropped: i64 = s.capture.coalesced_skipped
     s.capture.coalesced_skipped = 0i64
@@ -1044,6 +1044,8 @@ priv fn release_pipeline(mut s: Session) -> bool needs { Os } {
     s.regions.split = .None
     s.regions.decision = .None
     s.regions.due_mask = .None
+    s.regions.scratch = RegionScratch.new()
+    s.regions.fail_streak = 0i64
     s.video.policy = .None
     s.video.content_probe = .None
     s.video.hybrid_plan = .None

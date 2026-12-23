@@ -1069,6 +1069,7 @@ bool exercise_capture(void) {
     ComPtr<ID3D11Device> warp_device;
     ComPtr<ID3D11DeviceContext> warp_context;
     capture_begin("capture_bench_software_warp");
+    printf("capture_bench: software WARP production variant is stale-cpu\n");
     if (create_warp_device(warp_device, warp_context, error)) {
         ok = run_capture_benchmark(warp_device.Get(), warp_context.Get(), "software WARP", 200) && ok;
     } else {

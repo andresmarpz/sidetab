@@ -119,6 +119,27 @@ static std::string make_error(const char *what, HRESULT hr) {
     return std::string(buffer);
 }
 
+static bool adapter_is_software(IDXGIAdapter1 *adapter, const std::string &name) {
+    DXGI_ADAPTER_DESC1 desc{};
+    if (adapter && SUCCEEDED(adapter->GetDesc1(&desc)) &&
+        (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) {
+        return true;
+    }
+    std::string lower = name;
+    for (size_t i = 0; i < lower.size(); ++i) {
+        if (lower[i] >= 'A' && lower[i] <= 'Z') lower[i] = static_cast<char>(lower[i] - 'A' + 'a');
+    }
+    return lower.find("basic render driver") != std::string::npos ||
+           lower.find("warp") != std::string::npos;
+}
+
+static std::string capture_variant_env() {
+    char buffer[64];
+    DWORD len = GetEnvironmentVariableA("SIDETAB_CAPTURE_VARIANT", buffer, sizeof(buffer));
+    if (len == 0 || len >= sizeof(buffer)) return std::string();
+    return std::string(buffer, len);
+}
+
 }  // namespace
 
 typedef HRESULT(WINAPI *D3DCompileFn)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *,
@@ -1047,11 +1068,34 @@ struct Capture {
         }
         if (!win_create_d3d11_device(adapter.Get(), device, context)) return false;
         if (!win_create_d3d11_device(adapter.Get(), enc_device, enc_context)) return false;
-        if (!composer.init(device.Get(), context.Get(), enc_device.Get(), enc_context.Get(), gate, true,
-                           error)) {
+        bool software_adapter = adapter_is_software(adapter.Get(), adapter_name);
+        bool use_gpu_cursor = !software_adapter;
+        bool full_copies = false;
+        std::string variant = capture_variant_env();
+        if (variant == "stale-gpu") {
+            use_gpu_cursor = true;
+            full_copies = false;
+        } else if (variant == "stale-cpu") {
+            use_gpu_cursor = false;
+            full_copies = false;
+        } else if (variant == "full-gpu") {
+            use_gpu_cursor = true;
+            full_copies = true;
+        } else if (variant == "full-cpu") {
+            use_gpu_cursor = false;
+            full_copies = true;
+        } else if (!variant.empty() && variant != "all") {
+            win_log("[capture] ignoring unknown SIDETAB_CAPTURE_VARIANT '%s'", variant.c_str());
+        }
+        if (!composer.init(device.Get(), context.Get(), enc_device.Get(), enc_context.Get(), gate,
+                           use_gpu_cursor, error)) {
             win_log("[capture] %s", error.c_str());
             return false;
         }
+        composer.set_full_copies(full_copies);
+        composer.set_cursor_shader_enabled(use_gpu_cursor);
+        win_log("[capture] variant: %s copies, %s cursor%s", full_copies ? "full" : "stale",
+                use_gpu_cursor ? "GPU" : "CPU", software_adapter ? " (software adapter)" : "");
         if (!recreate_duplication(error)) {
             win_log("[capture] %s", error.c_str());
             return false;

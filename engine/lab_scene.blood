@@ -1,0 +1,1055 @@
+/// Scripted fake capture content for the latency lab (`SIDETAB_FAKE_SCENARIO`).
+/// Frames are deterministic from their tick and seed, and the top band carries the tick and the
+/// content creation time in 48 high-contrast cells (16-bit tick, 32-bit microseconds).
+namespace engine;
+
+pub const SCENARIO_NONE: u32 = 0u32;
+pub const SCENARIO_TYPING: u32 = 1u32;
+pub const SCENARIO_CARET_SPINNER: u32 = 2u32;
+pub const SCENARIO_CODE_SCROLL: u32 = 3u32;
+pub const SCENARIO_PAGE_SCROLL: u32 = 4u32;
+pub const SCENARIO_WINDOW_DRAG: u32 = 5u32;
+pub const SCENARIO_VIDEO_WINDOW: u32 = 6u32;
+pub const SCENARIO_FULLVIDEO: u32 = 7u32;
+pub const SCENARIO_APP_SWITCH: u32 = 8u32;
+pub const SCENARIO_LONG_STILL: u32 = 9u32;
+pub const SCENARIO_MIX: u32 = 10u32;
+
+pub const BAR_H: i32 = 64i32;
+pub const BAR_CELL: i32 = 24i32;
+pub const BAR_DATA_CELLS: u64 = 48u64;
+pub const BAR_MARK_CELLS: u64 = 29u64;
+pub const BAR_CELLS: u64 = 77u64;
+pub const BAR_WIDTH: i32 = 1848i32;
+
+pub fn scenario_id(name: str) -> u32 {
+    if name == "typing" { SCENARIO_TYPING }
+    else if name == "caret_spinner" || name == "typing-spinner" || name == "spinner" { SCENARIO_CARET_SPINNER }
+    else if name == "code_scroll" || name == "codescroll" { SCENARIO_CODE_SCROLL }
+    else if name == "page_scroll" || name == "pagescroll" { SCENARIO_PAGE_SCROLL }
+    else if name == "window_drag" || name == "drag" { SCENARIO_WINDOW_DRAG }
+    else if name == "video_window" || name == "video" { SCENARIO_VIDEO_WINDOW }
+    else if name == "fullvideo" || name == "full_video" { SCENARIO_FULLVIDEO }
+    else if name == "app_switch" || name == "appswitch" { SCENARIO_APP_SWITCH }
+    else if name == "long_still" || name == "still" { SCENARIO_LONG_STILL }
+    else if name == "mix" { SCENARIO_MIX }
+    else { SCENARIO_NONE }
+}
+
+pub fn scenario_name(id: u32) -> str {
+    if id == SCENARIO_TYPING { "typing" }
+    else if id == SCENARIO_CARET_SPINNER { "caret_spinner" }
+    else if id == SCENARIO_CODE_SCROLL { "code_scroll" }
+    else if id == SCENARIO_PAGE_SCROLL { "page_scroll" }
+    else if id == SCENARIO_WINDOW_DRAG { "window_drag" }
+    else if id == SCENARIO_VIDEO_WINDOW { "video_window" }
+    else if id == SCENARIO_FULLVIDEO { "fullvideo" }
+    else if id == SCENARIO_APP_SWITCH { "app_switch" }
+    else if id == SCENARIO_LONG_STILL { "long_still" }
+    else if id == SCENARIO_MIX { "mix" }
+    else { "none" }
+}
+
+/// Content stops changing here (ticks at 60 Hz); the lab settles after it.
+pub fn scenario_stop_tick(id: u32) -> u64 {
+    if id == SCENARIO_APP_SWITCH { 120u64 }
+    else if id == SCENARIO_LONG_STILL { 0u64 }
+    else { 144u64 }
+}
+
+@derive(Copy, Eq)
+pub struct LabRect {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+pub fn LabRect.new(x: i32, y: i32, w: i32, h: i32) -> LabRect {
+    LabRect { x, y, w, h }
+}
+
+pub const ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 +-*/=()[]{}<>:_,.!?"
+
+pub fn doc_line(line: u64, seed: u64, length: u64) -> str {
+    let out: str = ""
+    let alen: u64 = std.text.len(ALPHABET)
+    let i: u64 = 0u64
+    while i < length {
+        let idx: u64 = (line.wrapping_mul(131u64).wrapping_add(i.wrapping_mul(17u64))
+            .wrapping_add(seed.wrapping_mul(29u64)).wrapping_add(i.wrapping_mul(i).wrapping_mul(3u64))) % alen
+        let ch: u8 = if i % 9u64 == 8u64 { 32u8 } else { std.text.byte(ALPHABET, idx) }
+        std.text.push_byte(mut out, ch)
+        i += 1u64
+    }
+    out
+}
+
+pub fn typing_char(index: u64, seed: u64) -> u8 {
+    let alen: u64 = std.text.len(ALPHABET)
+    let idx: u64 = (index.wrapping_mul(37u64).wrapping_add(seed.wrapping_mul(13u64))).wrapping_add(11u64) % alen
+    std.text.byte(ALPHABET, idx)
+}
+
+pub fn noise_color(cx: u64, cy: u64, seed: u64) -> (u8, u8, u8) {
+    let h: u64 = cx.wrapping_mul(0x9E3779B97F4A7C15u64)
+        .wrapping_add(cy.wrapping_mul(0xC2B2AE3D27D4EB4Fu64))
+        .wrapping_add(seed.wrapping_mul(0x165667B19E3779F9u64))
+        .wrapping_add(0xD1B54A32D192ED03u64)
+    h = (h ^ (h >> 30u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    h = (h ^ (h >> 27u64)).wrapping_mul(0x94D049BB133111EBu64)
+    h = h ^ (h >> 31u64)
+    let b: u8 = (36u64 + (h & 0xC0u64)).to_u8()
+    let g: u8 = (36u64 + ((h >> 8u64) & 0xC0u64)).to_u8()
+    let r: u8 = (36u64 + ((h >> 16u64) & 0xC0u64)).to_u8()
+    (b, g, r)
+}
+
+// ---- BGRA primitives ---------------------------------------------------------------------
+
+priv fn fill_rect(
+    mut buf: Vec<u8>, bw: u32, bh: u32, x: i32, y: i32, w: i32, h: i32, b: u8, g: u8, r: u8
+) {
+    let x0: i32 = std.num.max(x, 0i32)
+    let y0: i32 = std.num.max(y, 0i32)
+    let x1: i32 = std.num.min(x + w, bw.to_i32())
+    let y1: i32 = std.num.min(y + h, bh.to_i32())
+    if x1 <= x0 || y1 <= y0 { return }
+    let yy: i32 = y0
+    while yy < y1 {
+        let row_off: u64 = (yy.to_u64() * bw.to_u64() + x0.to_u64()) * 4u64
+        let xx: i32 = x0
+        while xx < x1 {
+            let off: u64 = row_off + (xx - x0).to_u64() * 4u64
+            buf[off] = b
+            buf[off + 1u64] = g
+            buf[off + 2u64] = r
+            buf[off + 3u64] = 255u8
+            xx += 1i32
+        }
+        yy += 1i32
+    }
+}
+
+priv fn copy_rect(
+    mut dst: Vec<u8>, dw: u32, dh: u32, dx: i32, dy: i32,
+    src: Vec<u8>, sw: u32, sh: u32, sx: i32, sy: i32, w: i32, h: i32
+) {
+    // Clip both sides by the same amount so pixel correspondence is kept.
+    let x0: i32 = std.num.max(0i32, std.num.max(-dx, -sx))
+    let y0: i32 = std.num.max(0i32, std.num.max(-dy, -sy))
+    let x1: i32 = std.num.min(w, std.num.min(dw.to_i32() - dx, sw.to_i32() - sx))
+    let y1: i32 = std.num.min(h, std.num.min(dh.to_i32() - dy, sh.to_i32() - sy))
+    if x1 <= x0 || y1 <= y0 { return }
+    let row_bytes: u64 = (x1 - x0).to_u64() * 4u64
+    let src_view: [u8] = src.view_of()
+    let yy: i32 = y0
+    while yy < y1 {
+        let doff: u64 = ((dy + yy).to_u64() * dw.to_u64() + (dx + x0).to_u64()) * 4u64
+        let soff: u64 = ((sy + yy).to_u64() * sw.to_u64() + (sx + x0).to_u64()) * 4u64
+        let dslice: [u8] = dst.slice_mut(doff, doff + row_bytes)
+        let sslice: [u8] = src_view[soff..soff + row_bytes]
+        let _ = std.slice.copy_bytes(mut dslice, sslice)
+        yy += 1i32
+    }
+}
+
+priv const GLYPH_TABLE: [u8; 665] = [
+        0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x04u8,0x04u8,0x04u8,0x04u8,0x04u8,0x00u8,0x04u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x02u8,0x04u8,0x08u8,0x08u8,0x08u8,0x04u8,0x02u8,0x08u8,0x04u8,0x02u8,0x02u8,0x02u8,0x04u8,0x08u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x04u8,0x04u8,0x1fu8,0x04u8,0x04u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x04u8,0x04u8,0x08u8,0x00u8,0x00u8,0x00u8,0x1fu8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x04u8,0x04u8,0x01u8,0x02u8,0x02u8,0x04u8,0x08u8,0x08u8,0x10u8,0x0eu8,0x11u8,0x13u8,0x15u8,0x19u8,0x11u8,0x0eu8,0x04u8,0x0cu8,0x04u8,0x04u8,0x04u8,0x04u8,0x0eu8,0x0eu8,0x11u8,0x01u8,0x02u8,0x04u8,0x08u8,0x1fu8,0x1eu8,0x01u8,0x01u8,0x0eu8,0x01u8,0x01u8,0x1eu8,0x02u8,0x06u8,0x0au8,0x12u8,0x1fu8,0x02u8,0x02u8,0x1fu8,0x10u8,0x1eu8,0x01u8,0x01u8,0x11u8,0x0eu8,0x0eu8,0x10u8,0x10u8,0x1eu8,0x11u8,0x11u8,0x0eu8,0x1fu8,0x01u8,0x02u8,0x04u8,0x08u8,0x08u8,0x08u8,0x0eu8,0x11u8,0x11u8,0x0eu8,0x11u8,0x11u8,0x0eu8,0x0eu8,0x11u8,0x11u8,0x0fu8,0x01u8,0x01u8,0x0eu8,0x00u8,0x04u8,0x04u8,0x00u8,0x04u8,0x04u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x02u8,0x04u8,0x08u8,0x10u8,0x08u8,0x04u8,0x02u8,0x00u8,0x00u8,0x1fu8,0x00u8,0x1fu8,0x00u8,0x00u8,0x08u8,0x04u8,0x02u8,0x01u8,0x02u8,0x04u8,0x08u8,0x0eu8,0x11u8,0x01u8,0x02u8,0x04u8,0x00u8,0x04u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x0eu8,0x11u8,0x11u8,0x1fu8,0x11u8,0x11u8,0x11u8,0x1eu8,0x11u8,0x11u8,0x1eu8,0x11u8,0x11u8,0x1eu8,0x0eu8,0x11u8,0x10u8,0x10u8,0x10u8,0x11u8,0x0eu8,0x1eu8,0x11u8,0x11u8,0x11u8,0x11u8,0x11u8,0x1eu8,0x1fu8,0x10u8,0x10u8,0x1eu8,0x10u8,0x10u8,0x1fu8,0x1fu8,0x10u8,0x10u8,0x1eu8,0x10u8,0x10u8,0x10u8,0x0eu8,0x11u8,0x10u8,0x17u8,0x11u8,0x11u8,0x0eu8,0x11u8,0x11u8,0x11u8,0x1fu8,0x11u8,0x11u8,0x11u8,0x0eu8,0x04u8,0x04u8,0x04u8,0x04u8,0x04u8,0x0eu8,0x07u8,0x02u8,0x02u8,0x02u8,0x02u8,0x12u8,0x0cu8,0x11u8,0x12u8,0x14u8,0x18u8,0x14u8,0x12u8,0x11u8,0x10u8,0x10u8,0x10u8,0x10u8,0x10u8,0x10u8,0x1fu8,0x11u8,0x1bu8,0x15u8,0x15u8,0x11u8,0x11u8,0x11u8,0x11u8,0x19u8,0x15u8,0x13u8,0x11u8,0x11u8,0x11u8,0x0eu8,0x11u8,0x11u8,0x11u8,0x11u8,0x11u8,0x0eu8,0x1eu8,0x11u8,0x11u8,0x1eu8,0x10u8,0x10u8,0x10u8,0x0eu8,0x11u8,0x11u8,0x11u8,0x15u8,0x12u8,0x0du8,0x1eu8,0x11u8,0x11u8,0x1eu8,0x14u8,0x12u8,0x11u8,0x0fu8,0x10u8,0x10u8,0x0eu8,0x01u8,0x01u8,0x1eu8,0x1fu8,0x04u8,0x04u8,0x04u8,0x04u8,0x04u8,0x04u8,0x11u8,0x11u8,0x11u8,0x11u8,0x11u8,0x11u8,0x0eu8,0x11u8,0x11u8,0x11u8,0x11u8,0x11u8,0x0au8,0x04u8,0x11u8,0x11u8,0x11u8,0x15u8,0x15u8,0x1bu8,0x11u8,0x11u8,0x11u8,0x0au8,0x04u8,0x0au8,0x11u8,0x11u8,0x11u8,0x11u8,0x0au8,0x04u8,0x04u8,0x04u8,0x04u8,0x1fu8,0x01u8,0x02u8,0x04u8,0x08u8,0x10u8,0x1fu8,0x0eu8,0x08u8,0x08u8,0x08u8,0x08u8,0x08u8,0x0eu8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x0eu8,0x02u8,0x02u8,0x02u8,0x02u8,0x02u8,0x0eu8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x1fu8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x06u8,0x08u8,0x08u8,0x10u8,0x08u8,0x08u8,0x06u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x0cu8,0x02u8,0x02u8,0x01u8,0x02u8,0x02u8,0x0cu8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8,0x00u8
+    ]
+
+priv fn draw_glyph_byte(
+    mut buf: Vec<u8>, bw: u32, bh: u32, x: i32, y: i32, scale: i32, ch: u8, b: u8, g: u8, r: u8
+) {
+    let mut_c: u8 = ch
+    if mut_c >= 97u8 && mut_c <= 122u8 { mut_c -= 32u8 }
+    if mut_c < 32u8 || mut_c > 126u8 { return }
+    let idx: u64 = (mut_c - 32u8).to_u64() * 7u64
+    let row: u64 = 0u64
+    while row < 7u64 {
+        let bits: u8 = GLYPH_TABLE[idx + row]
+        let col: u64 = 0u64
+        while col < 5u64 {
+            if (bits & (16u8 >> col.to_u8())) != 0u8 {
+                let gx: i32 = x + col.to_i32() * scale
+                let gy: i32 = y + row.to_i32() * scale
+                let dy: i32 = 0i32
+                while dy < scale {
+                    let dx: i32 = 0i32
+                    while dx < scale {
+                        let px: i32 = gx + dx
+                        let py: i32 = gy + dy
+                        if px >= 0i32 && py >= 0i32 && px < bw.to_i32() && py < bh.to_i32() {
+                            let off: u64 = (py.to_u64() * bw.to_u64() + px.to_u64()) * 4u64
+                            buf[off] = b
+                            buf[off + 1u64] = g
+                            buf[off + 2u64] = r
+                            buf[off + 3u64] = 255u8
+                        }
+                        dx += 1i32
+                    }
+                    dy += 1i32
+                }
+            }
+            col += 1u64
+        }
+        row += 1u64
+    }
+}
+
+priv fn draw_text(
+    mut buf: Vec<u8>, bw: u32, bh: u32, x: i32, y: i32, scale: i32, text: str, b: u8, g: u8, r: u8
+) {
+    let i: u64 = 0u64
+    let n: u64 = std.text.len(text)
+    while i < n {
+        let ch: u8 = std.text.byte(text, i)
+        draw_glyph_byte(mut buf, bw, bh, x + i.to_i32() * 6i32 * scale, y, scale, ch, b, g, r)
+        i += 1u64
+    }
+}
+
+priv fn draw_char(
+    mut buf: Vec<u8>, bw: u32, bh: u32, x: i32, y: i32, scale: i32, ch: u8, b: u8, g: u8, r: u8
+) {
+    draw_glyph_byte(mut buf, bw, bh, x, y, scale, ch, b, g, r)
+}
+
+// ---- Bars, windows and pre-rendered pages ------------------------------------------------
+
+pub fn draw_barcode(mut buf: Vec<u8>, bw: u32, bh: u32, tick: u64, created_us: u32) {
+    let i: u64 = 0u64
+    while i < BAR_DATA_CELLS {
+        let bit: u64 = if i < 16u64 {
+            (tick >> i) & 1u64
+        } else {
+            ((created_us.to_u64()) >> (i - 16u64)) & 1u64
+        }
+        let b: u8 = if bit != 0u64 { 240u8 } else { 20u8 }
+        let x0: i32 = i.to_i32() * BAR_CELL
+        fill_rect(mut buf, bw, bh, x0, 0i32, BAR_CELL, BAR_H, b, b, b)
+        let stripe: i32 = 0i32
+        while stripe < 8i32 {
+            let mbit: u64 = (tick & 255u64) >> stripe.to_u64() & 1u64
+            let v: u8 = if mbit != 0u64 { 240u8 } else { 20u8 }
+            fill_rect(mut buf, bw, bh, x0 + stripe * 3i32, 56i32, 3i32, 8i32, v, v, v)
+            stripe += 1i32
+        }
+        i += 1u64
+    }
+    // Per-block tick stripes keep every timestamp block dirty on every content change.
+    let m: u64 = 0u64
+    while m < BAR_MARK_CELLS {
+        let x0: i32 = (BAR_DATA_CELLS + m).to_i32() * BAR_CELL
+        let stripe: i32 = 0i32
+        while stripe < 8i32 {
+            let bit: u64 = (tick & 255u64) >> stripe.to_u64() & 1u64
+            let v: u8 = if bit != 0u64 { 240u8 } else { 20u8 }
+            fill_rect(mut buf, bw, bh, x0 + stripe * 3i32, 0i32, 3i32, BAR_H, v, v, v)
+            stripe += 1i32
+        }
+        m += 1u64
+    }
+}
+
+priv fn make_base(width: u32, height: u32) -> Vec<u8> {
+    let size: u64 = width.to_u64() * height.to_u64() * 4u64
+    let buf: Vec<u8> = Vec.filled(size, 0u8)
+    fill_rect(mut buf, width, height, 0i32, 0i32, width.to_i32(), height.to_i32(), 20u8, 22u8, 26u8)
+    let y: i32 = 64i32
+    let h: i32 = height.to_i32()
+    while y < h - 72i32 && y < h {
+        let t: u64 = (y - 64i32).to_u64()
+        let denom: u64 = if h > 200i32 { (h - 136i32).to_u64() } else { 1u64 }
+        let b: u8 = (26u64 + (t * 18u64) / denom).to_u8()
+        let g: u8 = (30u64 + (t * 22u64) / denom).to_u8()
+        let r: u8 = (38u64 + (t * 26u64) / denom).to_u8()
+        fill_rect(mut buf, width, height, 0i32, y, width.to_i32(), 1i32, b, g, r)
+        y += 1i32
+    }
+    fill_rect(mut buf, width, height, 0i32, h - 72i32, width.to_i32(), 72i32, 16u8, 18u8, 24u8)
+    fill_rect(mut buf, width, height, 0i32, 0i32, width.to_i32(), 64i32, 18u8, 18u8, 20u8)
+    draw_text(mut buf, width, height, BAR_WIDTH + 40i32, 20i32, 2i32, "SIDETAB LATENCY LAB", 130u8, 140u8, 150u8)
+    buf
+}
+
+priv fn draw_window_frame(
+    mut buf: Vec<u8>, bw: u32, bh: u32, x: i32, y: i32, w: i32, h: i32,
+    title: str, title_b: u8, title_g: u8, title_r: u8, body_b: u8, body_g: u8, body_r: u8
+) {
+    fill_rect(mut buf, bw, bh, x, y, w, h, body_b, body_g, body_r)
+    fill_rect(mut buf, bw, bh, x, y, w, 40i32, title_b, title_g, title_r)
+    fill_rect(mut buf, bw, bh, x, y + 40i32, 2i32, h - 40i32, 20u8, 22u8, 28u8)
+    fill_rect(mut buf, bw, bh, x + w - 2i32, y + 40i32, 2i32, h - 40i32, 20u8, 22u8, 28u8)
+    draw_text(mut buf, bw, bh, x + 16i32, y + 13i32, 2i32, title, 228u8, 232u8, 238u8)
+}
+
+priv fn draw_lines(
+    mut buf: Vec<u8>, bw: u32, bh: u32, x: i32, y: i32, scale: i32, line_h: i32,
+    first: u64, count: u64, length: u64, seed: u64, color_mode: u64
+) {
+    let i: u64 = 0u64
+    while i < count {
+        let line = doc_line(first + i, seed, length)
+        let b: u8 = if color_mode == 0u64 { 218u8 } else if color_mode == 1u64 {
+            if (first + i) % 7u64 == 0u64 { 240u8 } else { 210u8 }
+        } else { 40u8 }
+        let g: u8 = if color_mode == 0u64 { 222u8 } else if color_mode == 1u64 {
+            if (first + i) % 7u64 == 0u64 { 180u8 } else { 214u8 }
+        } else { 46u8 }
+        let r: u8 = if color_mode == 0u64 { 228u8 } else if color_mode == 1u64 {
+            if (first + i) % 7u64 == 0u64 { 120u8 } else { 222u8 }
+        } else { 56u8 }
+        draw_text(mut buf, bw, bh, x, y + i.to_i32() * line_h, scale, line, b, g, r)
+        i += 1u64
+    }
+}
+
+priv fn make_page(width: u32, height: u32, seed: u64, light: bool, lines: u64, line_len: u64) -> Vec<u8> {
+    let size: u64 = width.to_u64() * height.to_u64() * 4u64
+    let page: Vec<u8> = Vec.filled(size, 0u8)
+    if light {
+        fill_rect(mut page, width, height, 0i32, 0i32, width.to_i32(), height.to_i32(), 236u8, 236u8, 232u8)
+        let i: u64 = 0u64
+        while i < lines {
+            let line = doc_line(i, seed, line_len)
+            let r: u8 = if i % 11u64 == 0u64 { 150u8 } else { 34u8 }
+            let g: u8 = if i % 11u64 == 0u64 { 58u8 } else { 38u8 }
+            let b: u8 = if i % 11u64 == 0u64 { 54u8 } else { 46u8 }
+            draw_text(mut page, width, height, 160i32, 24i32 + i.to_i32() * 20i32, 2i32, line, b, g, r)
+            i += 1u64
+        }
+    } else {
+        fill_rect(mut page, width, height, 0i32, 0i32, width.to_i32(), height.to_i32(), 30u8, 32u8, 40u8)
+        let i: u64 = 0u64
+        while i < lines {
+            let line = doc_line(i, seed, line_len)
+            let r: u8 = if i % 7u64 == 0u64 { 240u8 } else { 222u8 }
+            let g: u8 = if i % 7u64 == 0u64 { 180u8 } else { 214u8 }
+            let b: u8 = if i % 7u64 == 0u64 { 120u8 } else { 210u8 }
+            draw_text(mut page, width, height, 14i32, 8i32 + i.to_i32() * 20i32, 2i32, line, b, g, r)
+            i += 1u64
+        }
+    }
+    page
+}
+
+priv fn make_noise_tile(width: u32, height: u32, cell: u32, seed: u64) -> Vec<u8> {
+    let size: u64 = width.to_u64() * height.to_u64() * 4u64
+    let tile: Vec<u8> = Vec.filled(size, 0u8)
+    let cw: u32 = (width + cell - 1u32) / cell
+    let ch: u32 = (height + cell - 1u32) / cell
+    let cy: u32 = 0u32
+    while cy < ch {
+        let cx: u32 = 0u32
+        while cx < cw {
+            let (b, g, r) = noise_color(cx.to_u64(), cy.to_u64(), seed)
+            fill_rect(mut tile, width, height, (cx * cell).to_i32(), (cy * cell).to_i32(),
+                cell.to_i32(), cell.to_i32(), b, g, r)
+            cx += 1u32
+        }
+        cy += 1u32
+    }
+    tile
+}
+
+// ---- Scene state and per-workload updates ------------------------------------------------
+
+pub struct LabScene {
+    pub width: u32
+    pub height: u32
+    pub scenario: u32
+    pub seed: u64
+    pub tick: u64
+    pub buf: Vec<u8>
+    pub base: Vec<u8>
+    pub page: Vec<u8>
+    pub page_w: u32
+    pub page_h: u32
+    pub tile: Vec<u8>
+    pub tile_w: u32
+    pub tile_h: u32
+    pub win: Vec<u8>
+    pub win_w: u32
+    pub win_h: u32
+    pub sx: i64
+    pub sy: i64
+    pub vx: i64
+    pub vy: i64
+    pub started: bool
+    pub caret_on: bool
+    pub chars_drawn: i64
+}
+
+pub fn LabScene.new(width: u32, height: u32, scenario: u32, seed: u64) -> LabScene {
+    let base: Vec<u8> = make_base(width, height)
+    let buf: Vec<u8> = base.clone()
+    let scene = LabScene {
+        width
+        height
+        scenario
+        seed
+        tick: 0u64
+        buf
+        base
+        page: Vec.new<u8>()
+        page_w: 0u32
+        page_h: 0u32
+        tile: Vec.new<u8>()
+        tile_w: 0u32
+        tile_h: 0u32
+        win: Vec.new<u8>()
+        win_w: 0u32
+        win_h: 0u32
+        sx: 420i64
+        sy: 380i64
+        vx: 7i64
+        vy: 3i64
+        started: false
+        caret_on: true
+        chars_drawn: 0i64
+    }
+    scene
+}
+
+priv fn push_rect(mut dirty: Vec<LabRect>, x: i32, y: i32, w: i32, h: i32) {
+    dirty.push(LabRect.new(x, y, w, h))
+}
+
+priv fn draw_editor_base(mut s: LabScene, title: str) {
+    draw_window_frame(mut s.buf, s.width, s.height, 240i32, 180i32, 1500i32, 720i32,
+        title, 56u8, 60u8, 78u8, 30u8, 32u8, 40u8)
+    draw_text(mut s.buf, s.width, s.height, 280i32, 228i32, 2i32, "TEXT INPUT", 120u8, 132u8, 148u8)
+}
+
+priv fn draw_caret(mut s: LabScene, x: i32, y: i32, on: bool) {
+    if on {
+        fill_rect(mut s.buf, s.width, s.height, x, y, 3i32, 21i32, 255u8, 160u8, 90u8)
+    } else {
+        fill_rect(mut s.buf, s.width, s.height, x, y, 3i32, 21i32, 30u8, 32u8, 40u8)
+    }
+}
+
+priv fn typing_pos(index: u64) -> (i32, i32) {
+    let col: i64 = index.to_i64() % 78i64
+    let row: i64 = index.to_i64() / 78i64
+    (280i32 + (col * 18i64).to_i32(), 270i32 + (row * 30i64).to_i32())
+}
+
+priv fn init_typing(mut s: LabScene, tick: u64, mut dirty: Vec<LabRect>) {
+    let _ = tick
+    let _ = dirty
+    draw_editor_base(mut s, "EDITOR")
+    draw_caret(mut s, 280i32, 270i32, true)
+}
+
+priv fn step_typing(mut s: LabScene, tick: u64, mut dirty: Vec<LabRect>) -> bool {
+    if tick == 0u64 {
+        init_typing(mut s, tick, mut dirty)
+        return true
+    }
+    if tick % 8u64 == 0u64 && tick <= 144u64 {
+        let index: u64 = tick / 8u64 - 1u64
+        let (x, y) = typing_pos(index)
+        // Erase the old caret, draw the character, move the caret one cell right.
+        fill_rect(mut s.buf, s.width, s.height, x, y, 3i32, 21i32, 30u8, 32u8, 40u8)
+        let dx0: i32 = if index > 0u64 { typing_pos(index - 1u64).0 - 6i32 } else { x - 6i32 }
+        if index > 0u64 {
+            let (px, py) = typing_pos(index - 1u64)
+            fill_rect(mut s.buf, s.width, s.height, px, py, 3i32, 21i32, 30u8, 32u8, 40u8)
+        }
+        draw_char(mut s.buf, s.width, s.height, x, y, 3i32, typing_char(index, s.seed), 232u8, 232u8, 232u8)
+        let (nx, ny) = typing_pos(index + 1u64)
+        draw_caret(mut s, nx, ny, true)
+        push_rect(mut dirty, dx0, y - 6i32, nx + 9i32 - dx0, 34i32)
+        return true
+    }
+    false
+}
+
+pub const SPIN_DX: [i32; 8] = [0, 14, 20, 14, 0, -14, -20, -14]
+pub const SPIN_DY: [i32; 8] = [-20, -14, 0, 14, 20, 14, 0, -14]
+
+priv fn draw_spinner(mut s: LabScene, tick: u64) {
+    let bx: i32 = 1620i32
+    let by: i32 = 260i32
+    fill_rect(mut s.buf, s.width, s.height, bx, by, 64i32, 64i32, 30u8, 32u8, 40u8)
+    let cx: i32 = bx + 32i32
+    let cy: i32 = by + 32i32
+    let j: u64 = 0u64
+    while j < 8u64 {
+        let phase: u64 = (j + tick) % 8u64
+        let v: u8 = (50u64 + phase * 24u64).to_u8()
+        let dx: i32 = SPIN_DX[j]
+        let dy: i32 = SPIN_DY[j]
+        fill_rect(mut s.buf, s.width, s.height, cx + dx - 6i32, cy + dy - 6i32, 12i32, 12i32,
+            v, (150u64 + phase * 12u64).to_u8(), 240u8)
+        j += 1u64
+    }
+}
+
+priv fn step_caret_spinner(mut s: LabScene, tick: u64, mut dirty: Vec<LabRect>) -> bool {
+    if tick == 0u64 {
+        draw_editor_base(mut s, "EDITOR")
+        draw_spinner(mut s, 0u64)
+        draw_caret(mut s, 280i32, 270i32, true)
+        return true
+    }
+    if tick > 144u64 { return false }
+    draw_spinner(mut s, tick)
+    push_rect(mut dirty, 1620i32, 260i32, 64i32, 64i32)
+    let mut_any: bool = true
+    if tick % 8u64 == 0u64 {
+        let index: u64 = tick / 8u64 - 1u64
+        let (x, y) = typing_pos(index)
+        fill_rect(mut s.buf, s.width, s.height, x, y, 3i32, 21i32, 30u8, 32u8, 40u8)
+        let dx0: i32 = if index > 0u64 { typing_pos(index - 1u64).0 - 6i32 } else { x - 6i32 }
+        if index > 0u64 {
+            let (px, py) = typing_pos(index - 1u64)
+            fill_rect(mut s.buf, s.width, s.height, px, py, 3i32, 21i32, 30u8, 32u8, 40u8)
+        }
+        draw_char(mut s.buf, s.width, s.height, x, y, 3i32, typing_char(index, s.seed), 232u8, 232u8, 232u8)
+        push_rect(mut dirty, dx0, y - 6i32, x + 21i32 - dx0, 34i32)
+    }
+    if tick % 30u64 == 0u64 {
+        s.caret_on = !s.caret_on
+        let index: u64 = (tick / 8u64)
+        let (x, y) = typing_pos(index)
+        draw_caret(mut s, x, y, s.caret_on)
+        push_rect(mut dirty, x - 4i32, y - 4i32, 12i32, 28i32)
+    }
+    mut_any
+}
+
+priv fn step_code_scroll(mut s: LabScene, tick: u64, mut dirty: Vec<LabRect>) -> bool {
+    if tick == 0u64 {
+        draw_window_frame(mut s.buf, s.width, s.height, 200i32, 160i32, 1400i32, 1000i32,
+            "CODE", 56u8, 60u8, 78u8, 30u8, 32u8, 40u8)
+        s.page_w = 1400u32
+        s.page_h = 2400u32
+        s.page = make_page(1400u32, 2400u32, s.seed, false, 118u64, 110u64)
+        copy_rect(mut s.buf, s.width, s.height, 200i32, 200i32, s.page, s.page_w, s.page_h, 0i32, 0i32, 1400i32, 960i32)
+        return true
+    }
+    if tick >= 6u64 && tick <= 144u64 {
+        let off: i32 = ((tick - 6u64) * 4u64).to_i32()
+        copy_rect(mut s.buf, s.width, s.height, 200i32, 200i32, s.page, s.page_w, s.page_h, 0i32, off, 1400i32, 960i32)
+        push_rect(mut dirty, 200i32, 200i32, 1400i32, 960i32)
+        return true
+    }
+    false
+}
+
+priv fn step_page_scroll(mut s: LabScene, tick: u64, mut dirty: Vec<LabRect>) -> bool {
+    if tick == 0u64 {
+        s.page_w = s.width
+        s.page_h = 2800u32
+        s.page = make_page(s.page_w, s.page_h, s.seed, true, 136u64, 130u64)
+        let vis_h: i32 = s.height.to_i32() - 64i32
+        copy_rect(mut s.buf, s.width, s.height, 0i32, 64i32, s.page, s.page_w, s.page_h, 0i32, 0i32, s.width.to_i32(), vis_h)
+        return true
+    }
+    if tick >= 6u64 && tick <= 144u64 {
+        let off: i32 = ((tick - 6u64) * 8u64).to_i32()
+        let vis_h: i32 = s.height.to_i32() - 64i32
+        copy_rect(mut s.buf, s.width, s.height, 0i32, 64i32, s.page, s.page_w, s.page_h, 0i32, off, s.width.to_i32(), vis_h)
+        push_rect(mut dirty, 0i32, 64i32, s.width.to_i32(), vis_h)
+        return true
+    }
+    false
+}
+
+priv fn make_drag_window(width: u32, height: u32, seed: u64) -> Vec<u8> {
+    let size: u64 = width.to_u64() * height.to_u64() * 4u64
+    let win: Vec<u8> = Vec.filled(size, 0u8)
+    fill_rect(mut win, width, height, 0i32, 0i32, width.to_i32(), height.to_i32(), 32u8, 35u8, 44u8)
+    fill_rect(mut win, width, height, 0i32, 0i32, width.to_i32(), 40i32, 58u8, 62u8, 78u8)
+    draw_text(mut win, width, height, 16i32, 13i32, 2i32, "DRAG WINDOW", 228u8, 232u8, 238u8)
+    fill_rect(mut win, width, height, 24i32, 64i32, 120i32, 56i32, 60u8, 130u8, 210u8)
+    fill_rect(mut win, width, height, 160i32, 64i32, 120i32, 56i32, 80u8, 170u8, 110u8)
+    fill_rect(mut win, width, height, 296i32, 64i32, 120i32, 56i32, 190u8, 120u8, 70u8)
+    draw_lines(mut win, width, height, 24i32, 150i32, 2i32, 24i32, 0u64, 14u64, 68u64, seed, 0u64)
+    win
+}
+
+priv fn step_window_drag(mut s: LabScene, tick: u64, mut dirty: Vec<LabRect>) -> bool {
+    if tick == 0u64 {
+        s.win_w = 900u32
+        s.win_h = 600u32
+        s.win = make_drag_window(s.win_w, s.win_h, s.seed)
+        s.sx = 420i64
+        s.sy = 380i64
+        s.vx = 7i64
+        s.vy = 3i64
+        copy_rect(mut s.buf, s.width, s.height, 420i32, 380i32, s.win, s.win_w, s.win_h, 0i32, 0i32, 900i32, 600i32)
+        return true
+    }
+    if tick < 6u64 || tick > 144u64 { return false }
+    let old_x: i32 = s.sx.to_i32()
+    let old_y: i32 = s.sy.to_i32()
+    s.sx += s.vx
+    s.sy += s.vy
+    let max_x: i64 = s.width.to_i64() - 80i64 - 900i64
+    let max_y: i64 = s.height.to_i64() - 120i64 - 600i64
+    if s.sx < 80i64 { s.sx = 80i64; s.vx = -s.vx }
+    if s.sx > max_x { s.sx = max_x; s.vx = -s.vx }
+    if s.sy < 140i64 { s.sy = 140i64; s.vy = -s.vy }
+    if s.sy > max_y { s.sy = max_y; s.vy = -s.vy }
+    // Put the old window area back from the static background, then draw it at the new spot.
+    copy_rect(mut s.buf, s.width, s.height, old_x, old_y, s.base, s.width, s.height, old_x, old_y, 900i32, 600i32)
+    let new_x: i32 = s.sx.to_i32()
+    let new_y: i32 = s.sy.to_i32()
+    copy_rect(mut s.buf, s.width, s.height, new_x, new_y, s.win, s.win_w, s.win_h, 0i32, 0i32, 900i32, 600i32)
+    push_rect(mut dirty, old_x, old_y, 900i32, 600i32)
+    push_rect(mut dirty, new_x, new_y, 900i32, 600i32)
+    true
+}
+
+priv fn copy_video_content(mut s: LabScene, tick: u64) {
+    let sx: i32 = ((tick * 2u64) % 300u64).to_i32()
+    let sy: i32 = ((tick * 3u64) % 200u64).to_i32()
+    copy_rect(mut s.buf, s.width, s.height, 920i32, 190i32, s.tile, s.tile_w, s.tile_h, sx, sy, 1120i32, 700i32)
+}
+
+priv fn step_video_window(mut s: LabScene, tick: u64, mut dirty: Vec<LabRect>) -> bool {
+    if tick == 0u64 {
+        draw_window_frame(mut s.buf, s.width, s.height, 100i32, 150i32, 720i32, 1000i32,
+            "CHAT", 56u8, 60u8, 78u8, 32u8, 35u8, 44u8)
+        draw_lines(mut s.buf, s.width, s.height, 128i32, 210i32, 2i32, 24i32, 0u64, 22u64, 54u64, s.seed, 0u64)
+        draw_window_frame(mut s.buf, s.width, s.height, 920i32, 150i32, 1120i32, 740i32,
+            "VIDEO", 58u8, 62u8, 78u8, 32u8, 35u8, 44u8)
+        s.tile_w = 1420u32
+        s.tile_h = 900u32
+        s.tile = make_noise_tile(s.tile_w, s.tile_h, 2u32, s.seed)
+        copy_video_content(mut s, 0u64)
+        return true
+    }
+    if tick > 144u64 { return false }
+    copy_video_content(mut s, tick)
+    push_rect(mut dirty, 920i32, 190i32, 1120i32, 700i32)
+    true
+}
+
+priv fn step_fullvideo(mut s: LabScene, tick: u64, mut dirty: Vec<LabRect>) -> bool {
+    let body_y: i32 = 64i32
+    let body_h: i32 = s.height.to_i32() - 64i32
+    if tick == 0u64 {
+        s.tile_w = s.width + 256u32
+        s.tile_h = body_h.to_u32() + 128u32
+        s.tile = make_noise_tile(s.tile_w, s.tile_h, 8u32, s.seed)
+    } else if tick > 144u64 {
+        return false
+    }
+    let sx: i32 = ((tick * 8u64) % 256u64).to_i32()
+    let sy: i32 = ((tick * 4u64) % 128u64).to_i32()
+    copy_rect(mut s.buf, s.width, s.height, 0i32, body_y, s.tile, s.tile_w, s.tile_h,
+        sx, sy, s.width.to_i32(), body_h)
+    push_rect(mut dirty, 0i32, body_y, s.width.to_i32(), body_h)
+    true
+}
+
+priv fn draw_layout_a(mut s: LabScene) {
+    fill_rect(mut s.buf, s.width, s.height, 0i32, 64i32, s.width.to_i32(), s.height.to_i32() - 64i32, 30u8, 38u8, 54u8)
+    fill_rect(mut s.buf, s.width, s.height, 0i32, 64i32, 420i32, s.height.to_i32() - 64i32, 20u8, 26u8, 36u8)
+    draw_lines(mut s.buf, s.width, s.height, 24i32, 100i32, 2i32, 28i32, 0u64, 10u64, 28u64, s.seed, 0u64)
+    fill_rect(mut s.buf, s.width, s.height, 460i32, 120i32, 1740i32, 1300i32, 38u8, 42u8, 56u8)
+    draw_text(mut s.buf, s.width, s.height, 500i32, 150i32, 3i32, "INBOX", 236u8, 238u8, 242u8)
+    draw_lines(mut s.buf, s.width, s.height, 500i32, 224i32, 2i32, 24i32, 0u64, 18u64, 120u64, s.seed, 0u64)
+}
+
+priv fn draw_layout_b(mut s: LabScene) {
+    fill_rect(mut s.buf, s.width, s.height, 0i32, 64i32, s.width.to_i32(), s.height.to_i32() - 64i32, 226u8, 230u8, 232u8)
+    fill_rect(mut s.buf, s.width, s.height, 0i32, 64i32, s.width.to_i32(), 76i32, 180u8, 100u8, 50u8)
+    draw_text(mut s.buf, s.width, s.height, 120i32, 78i32, 3i32, "SHEET", 250u8, 250u8, 250u8)
+    fill_rect(mut s.buf, s.width, s.height, 280i32, 180i32, 1840i32, 1240i32, 250u8, 250u8, 248u8)
+    let row: i32 = 0i32
+    while row < 8i32 {
+        let col: i32 = 0i32
+        while col < 6i32 {
+            let v: u8 = (120i32 + ((row * 3i32 + col * 5i32) % 110i32)).to_u8()
+            fill_rect(mut s.buf, s.width, s.height, 330i32 + col * 290i32, 260i32 + row * 110i32,
+                250i32, 70i32, 255u8 - v, v, v / 2u8 + 60u8)
+            col += 1i32
+        }
+        row += 1i32
+    }
+    draw_lines(mut s.buf, s.width, s.height, 330i32, 1160i32, 2i32, 24i32, 0u64, 6u64, 120u64, s.seed, 2u64)
+}
+
+priv fn draw_layout_c(mut s: LabScene) {
+    fill_rect(mut s.buf, s.width, s.height, 0i32, 64i32, s.width.to_i32(), s.height.to_i32() - 64i32, 14u8, 18u8, 24u8)
+    fill_rect(mut s.buf, s.width, s.height, 100i32, 110i32, 2200i32, 1400i32, 99u8, 99u8, 99u8)
+    fill_rect(mut s.buf, s.width, s.height, 104i32, 114i32, 2192i32, 1392i32, 10u8, 12u8, 16u8)
+    draw_text(mut s.buf, s.width, s.height, 130i32, 128i32, 2i32, "TERMINAL", 150u8, 220u8, 130u8)
+    draw_lines(mut s.buf, s.width, s.height, 130i32, 176i32, 2i32, 24i32, 0u64, 30u64, 170u64, s.seed, 1u64)
+}
+
+priv fn step_app_switch(mut s: LabScene, tick: u64, mut dirty: Vec<LabRect>) -> bool {
+    let body_h: i32 = s.height.to_i32() - 64i32
+    if tick == 0u64 {
+        draw_layout_a(mut s)
+        push_rect(mut dirty, 0i32, 64i32, s.width.to_i32(), body_h)
+        return true
+    }
+    if tick == 60u64 {
+        draw_layout_b(mut s)
+        push_rect(mut dirty, 0i32, 64i32, s.width.to_i32(), body_h)
+        return true
+    }
+    if tick == 120u64 {
+        draw_layout_c(mut s)
+        push_rect(mut dirty, 0i32, 64i32, s.width.to_i32(), body_h)
+        return true
+    }
+    false
+}
+
+priv fn step_long_still(mut s: LabScene, tick: u64, mut dirty: Vec<LabRect>) -> bool {
+    let _ = dirty
+    if tick != 0u64 { return false }
+    draw_window_frame(mut s.buf, s.width, s.height, 500i32, 300i32, 1400i32, 900i32,
+        "REPORT", 58u8, 62u8, 78u8, 36u8, 40u8, 52u8)
+    draw_text(mut s.buf, s.width, s.height, 540i32, 360i32, 3i32, "LONG STILL", 236u8, 238u8, 242u8)
+    draw_lines(mut s.buf, s.width, s.height, 540i32, 430i32, 2i32, 26i32, 0u64, 16u64, 100u64, s.seed, 0u64)
+    true
+}
+
+priv fn copy_mix_video(mut s: LabScene, tick: u64) {
+    let sx: i32 = ((tick * 2u64) % 300u64).to_i32()
+    let sy: i32 = ((tick * 3u64) % 200u64).to_i32()
+    copy_rect(mut s.buf, s.width, s.height, 1120i32, 190i32, s.tile, s.tile_w, s.tile_h, sx, sy, 1120i32, 700i32)
+}
+
+priv fn init_mix(mut s: LabScene) {
+    draw_window_frame(mut s.buf, s.width, s.height, 80i32, 150i32, 980i32, 820i32,
+        "EDITOR", 56u8, 60u8, 78u8, 30u8, 32u8, 40u8)
+    fill_rect(mut s.buf, s.width, s.height, 82i32, 192i32, 976i32, 776i32, 30u8, 32u8, 40u8)
+    draw_caret(mut s, 110i32, 230i32, true)
+    draw_window_frame(mut s.buf, s.width, s.height, 1120i32, 150i32, 1120i32, 740i32,
+        "VIDEO", 58u8, 62u8, 78u8, 32u8, 35u8, 44u8)
+    s.tile_w = 1420u32
+    s.tile_h = 900u32
+    s.tile = make_noise_tile(s.tile_w, s.tile_h, 2u32, s.seed)
+    copy_mix_video(mut s, 0u64)
+    s.win_w = 700u32
+    s.win_h = 450u32
+    s.win = make_drag_window(700u32, 450u32, s.seed)
+    s.sx = 150i64
+    s.sy = 980i64
+    s.vx = 9i64
+    s.vy = 3i64
+    copy_rect(mut s.buf, s.width, s.height, 150i32, 980i32, s.win, s.win_w, s.win_h, 0i32, 0i32, 700i32, 450i32)
+}
+
+priv fn step_mix(mut s: LabScene, tick: u64, mut dirty: Vec<LabRect>) -> bool {
+    if tick == 0u64 {
+        init_mix(mut s)
+        return true
+    }
+    if tick > 144u64 { return false }
+    // Video runs through the whole sequence.
+    copy_mix_video(mut s, tick)
+    push_rect(mut dirty, 1120i32, 190i32, 1120i32, 700i32)
+    // Typing in the editor for ticks 8..40.
+    if tick % 8u64 == 0u64 && tick <= 40u64 {
+        let index: u64 = tick / 8u64 - 1u64
+        let x: i32 = 110i32 + index.to_i32() * 18i32
+        let y: i32 = 230i32
+        fill_rect(mut s.buf, s.width, s.height, x, y, 3i32, 21i32, 30u8, 32u8, 40u8)
+        let dx0: i32 = if index > 0u64 { 110i32 + (index - 1u64).to_i32() * 18i32 - 6i32 } else { x - 6i32 }
+        if index > 0u64 {
+            let px: i32 = 110i32 + (index - 1u64).to_i32() * 18i32
+            fill_rect(mut s.buf, s.width, s.height, px, y, 3i32, 21i32, 30u8, 32u8, 40u8)
+        }
+        draw_char(mut s.buf, s.width, s.height, x, y, 3i32, typing_char(index, s.seed), 232u8, 232u8, 232u8)
+        draw_caret(mut s, x + 18i32, y, true)
+        push_rect(mut dirty, dx0, y - 6i32, x + 27i32 - dx0, 34i32)
+    }
+    if tick == 48u64 {
+        // Editor switches to the scrollable page.
+        s.page_w = 980u32
+        s.page_h = 1600u32
+        s.page = make_page(980u32, 1600u32, s.seed, false, 76u64, 78u64)
+    }
+    if tick >= 48u64 && tick <= 96u64 {
+        let off: i32 = ((tick - 48u64) * 4u64).to_i32()
+        copy_rect(mut s.buf, s.width, s.height, 82i32, 192i32, s.page, s.page_w, s.page_h, 0i32, off, 976i32, 776i32)
+        push_rect(mut dirty, 82i32, 192i32, 976i32, 776i32)
+    }
+    // Drag window moves in the last phase.
+    if tick >= 96u64 {
+        let old_x: i32 = s.sx.to_i32()
+        let old_y: i32 = s.sy.to_i32()
+        s.sx += s.vx
+        s.sy += s.vy
+        let max_x: i64 = s.width.to_i64() - 100i64 - 700i64
+        if s.sx < 100i64 { s.sx = 100i64; s.vx = -s.vx }
+        if s.sx > max_x { s.sx = max_x; s.vx = -s.vx }
+        if s.sy < 980i64 { s.sy = 980i64; s.vy = -s.vy }
+        if s.sy > 1050i64 { s.sy = 1050i64; s.vy = -s.vy }
+        copy_rect(mut s.buf, s.width, s.height, old_x, old_y, s.base, s.width, s.height, old_x, old_y, 700i32, 450i32)
+        let new_x: i32 = s.sx.to_i32()
+        let new_y: i32 = s.sy.to_i32()
+        copy_rect(mut s.buf, s.width, s.height, new_x, new_y, s.win, s.win_w, s.win_h, 0i32, 0i32, 700i32, 450i32)
+        push_rect(mut dirty, old_x, old_y, 700i32, 450i32)
+        push_rect(mut dirty, new_x, new_y, 700i32, 450i32)
+    }
+    true
+}
+
+/// Advances the scene to `tick` and appends content dirty rects. True when pixels changed.
+pub fn LabScene.step(mut s: LabScene, tick: u64, mut dirty: Vec<LabRect>) -> bool {
+    if s.scenario == SCENARIO_NONE { return false }
+    s.tick = tick
+    match s.scenario {
+        SCENARIO_TYPING => step_typing(mut s, tick, mut dirty),
+        SCENARIO_CARET_SPINNER => step_caret_spinner(mut s, tick, mut dirty),
+        SCENARIO_CODE_SCROLL => step_code_scroll(mut s, tick, mut dirty),
+        SCENARIO_PAGE_SCROLL => step_page_scroll(mut s, tick, mut dirty),
+        SCENARIO_WINDOW_DRAG => step_window_drag(mut s, tick, mut dirty),
+        SCENARIO_VIDEO_WINDOW => step_video_window(mut s, tick, mut dirty),
+        SCENARIO_FULLVIDEO => step_fullvideo(mut s, tick, mut dirty),
+        SCENARIO_APP_SWITCH => step_app_switch(mut s, tick, mut dirty),
+        SCENARIO_LONG_STILL => step_long_still(mut s, tick, mut dirty),
+        SCENARIO_MIX => step_mix(mut s, tick, mut dirty),
+        _ => false,
+    }
+}
+
+/// Builds the exact frame for a tick and creation time (used for lossless stills).
+pub fn render_scene_frame(
+    width: u32, height: u32, scenario: u32, seed: u64, tick: u64, created_us: u32
+) -> Vec<u8> {
+    let scene = LabScene.new(width, height, scenario, seed)
+    let dirty: Vec<LabRect> = Vec.new<LabRect>()
+    let t: u64 = 0u64
+    while t <= tick {
+        let _ = scene.step(t, mut dirty)
+        t += 1u64
+    }
+    draw_barcode(mut scene.buf, width, height, tick, created_us)
+    scene.buf
+}
+
+// ---- Frame ring and capture loop ----------------------------------------------------------
+
+pub const LAB_POOL_MAX: u64 = 8u64;
+const LAB_HISTORY: u64 = 16u64;
+const LAB_BATCH_RECTS: u64 = 8u64;
+
+@derive(Copy)
+struct LabBatch {
+    rects: [LabRect; 8],
+    count: u64,
+}
+
+priv fn LabBatch.blank() -> LabBatch {
+    let r = LabRect.new(0i32, 0i32, 0i32, 0i32)
+    LabBatch { rects: [r, r, r, r, r, r, r, r], count: 0u64 }
+}
+
+priv fn merge_dirty(mut acc: Vec<LabRect>, r: LabRect) {
+    if r.w <= 0i32 || r.h <= 0i32 { return }
+    if acc.len() < LAB_BATCH_RECTS - 1u64 {
+        acc.push(r)
+        return
+    }
+    let x0: i32 = r.x
+    let y0: i32 = r.y
+    let x1: i32 = r.x + r.w
+    let y1: i32 = r.y + r.h
+    let i: u64 = 0u64
+    while i < acc.len() {
+        let q: LabRect = acc[i]
+        if q.x < x0 { x0 = q.x }
+        if q.y < y0 { y0 = q.y }
+        if q.x + q.w > x1 { x1 = q.x + q.w }
+        if q.y + q.h > y1 { y1 = q.y + q.h }
+        i += 1u64
+    }
+    acc.clear()
+    acc.push(LabRect.new(x0, y0, x1 - x0, y1 - y0))
+}
+
+priv fn rect_out(r: LabRect) -> Rect {
+    Rect { x: r.x.to_f64(), y: r.y.to_f64(), width: r.w.to_f64(), height: r.h.to_f64() }
+}
+
+pub fn run_lab_capture(queue: u64, move source: FakeSource, stop: std.tasks.CancelToken)
+    needs { Os, std.sys.Clock, std.tasks.Tasks } {
+    defer FakeSource.release(move source)
+    let width: u32 = if source.frame_width > 1u32 { source.frame_width } else { source.width }
+    let height: u32 = if source.frame_height > 1u32 { source.frame_height } else { source.height }
+    if width < 64u32 || height < 128u32 { return }
+    let fps_i: u32 = if source.script_fps >= 10u32 && source.script_fps <= 240u32 { source.script_fps } else { 60u32 }
+    let period_ns: u64 = 1_000_000_000u64 / fps_i.to_u64()
+    let scene: LabScene = LabScene.new(width, height, source.scenario, source.seed)
+    let start_ns: u64 = std.sys.Clock.now()
+    let processed: i64 = -1i64
+    let changed: bool = false
+    let dirty_acc: Vec<LabRect> = Vec.new<LabRect>()
+    let dirty_tick: Vec<LabRect> = Vec.new<LabRect>()
+    let frames: Vec<u64> = Vec.new<u64>()
+    let syncs: Vec<u64> = Vec.new<u64>()
+    let blank: LabBatch = LabBatch.blank()
+    let batches: [LabBatch; 16] = [blank, blank, blank, blank, blank, blank, blank, blank,
+        blank, blank, blank, blank, blank, blank, blank, blank]
+    let version: u64 = 0u64
+    while !stop.is_cancelled() {
+        let now_ns: u64 = std.sys.Clock.now()
+        let elapsed: u64 = if now_ns > start_ns { now_ns - start_ns } else { 0u64 }
+        let due_u: u64 = elapsed / period_ns
+        let due: i64 = if due_u > 1_000_000u64 { 1_000_000i64 } else { due_u.to_i64() }
+        if due > processed {
+            while processed < due {
+                processed += 1i64
+                dirty_tick.clear()
+                let did: bool = scene.step(processed.to_u64(), mut dirty_tick)
+                if did {
+                    changed = true
+                    let di: u64 = 0u64
+                    while di < dirty_tick.len() {
+                        merge_dirty(mut dirty_acc, dirty_tick[di])
+                        di += 1u64
+                    }
+                }
+            }
+            if changed {
+                let created_us: u64 = Os.now_us()
+                let created32: u32 = (created_us & 0xffff_ffffu64).to_u32()
+                draw_barcode(mut scene.buf, width, height, processed.to_u64(), created32)
+                merge_dirty(mut dirty_acc, LabRect.new(0i32, 0i32, BAR_WIDTH, BAR_H))
+                version += 1u64
+                let bi: u64 = version % LAB_HISTORY
+                let mut_batch: LabBatch = batches[bi]
+                mut_batch.count = dirty_acc.len()
+                let bj: u64 = 0u64
+                while bj < dirty_acc.len() && bj < LAB_BATCH_RECTS {
+                    mut_batch.rects[bj] = dirty_acc[bj]
+                    bj += 1u64
+                }
+                batches[bi] = mut_batch
+                let dirty_rects: Vec<Rect> = Vec.new<Rect>()
+                if version > 1u64 {
+                    let k: u64 = 0u64
+                    while k < dirty_acc.len() {
+                        dirty_rects.push(rect_out(dirty_acc[k]))
+                        k += 1u64
+                    }
+                }
+                let mut_best: Option<u64> = .None
+                let fi: u64 = 0u64
+                while fi < frames.len() {
+                    if Os.frame_refs(frames[fi]) == 1u32 {
+                        match mut_best {
+                            .Some(b) => if syncs[fi] > syncs[b] { mut_best = .Some(fi) },
+                            .None => mut_best = .Some(fi),
+                        }
+                    }
+                    fi += 1u64
+                }
+                let emitted: bool = false
+                match mut_best {
+                    .Some(slot) => {
+                        let sync_v: u64 = syncs[slot]
+                        let copy_lab: Vec<LabRect> = Vec.new<LabRect>()
+                        let mut_full: bool = sync_v >= version
+                        if !mut_full {
+                            if version - sync_v >= LAB_HISTORY {
+                                mut_full = true
+                            } else {
+                                let total_area: u64 = 0u64
+                                let v: u64 = sync_v + 1u64
+                                while v <= version {
+                                    let batch: LabBatch = batches[v % LAB_HISTORY]
+                                    let q: u64 = 0u64
+                                    while q < batch.count {
+                                        let rr: LabRect = batch.rects[q]
+                                        total_area += rr.w.to_u64() * rr.h.to_u64()
+                                        q += 1u64
+                                    }
+                                    v += 1u64
+                                }
+                                if total_area > width.to_u64() * height.to_u64() {
+                                    mut_full = true
+                                }
+                            }
+                        }
+                        if mut_full {
+                            copy_lab.push(LabRect.new(0i32, 0i32, width.to_i32(), height.to_i32()))
+                        } else {
+                            let v: u64 = sync_v + 1u64
+                            while v <= version {
+                                let batch: LabBatch = batches[v % LAB_HISTORY]
+                                let q: u64 = 0u64
+                                while q < batch.count {
+                                    copy_lab.push(batch.rects[q])
+                                    q += 1u64
+                                }
+                                v += 1u64
+                            }
+                        }
+                        let copy_rects: Vec<Rect> = Vec.new<Rect>()
+                        let ci: u64 = 0u64
+                        while ci < copy_lab.len() {
+                            copy_rects.push(rect_out(copy_lab[ci]))
+                            ci += 1u64
+                        }
+                        if Os.frame_update_bgra(
+                            frames[slot], scene.buf.view_of(), width, height,
+                            copy_rects.view_of(), dirty_rects.view_of()
+                        ) == 1i32 {
+                            syncs[slot] = version
+                            Os.frame_retain(frames[slot])
+                            source.publish(processed.to_u64())
+                            source.publish_created(created_us)
+                            let arrival: u64 = Os.now_us()
+                            Os.queue_post(queue, Event {
+                                kind: EVENT_FRAME, source: 0u32, handle: frames[slot],
+                                a: 0u64, b: created_us, c: arrival,
+                            })
+                            emitted = true
+                        }
+                    }
+                    .None => {
+                        if frames.len() < LAB_POOL_MAX {
+                            let handle: u64 = Os.frame_from_bgra(
+                                scene.buf.view_of(), width, height, dirty_rects.view_of()
+                            )
+                            if handle != 0u64 {
+                                frames.push(handle)
+                                syncs.push(version)
+                                Os.frame_retain(handle)
+                                source.publish(processed.to_u64())
+                                source.publish_created(created_us)
+                                let arrival: u64 = Os.now_us()
+                                Os.queue_post(queue, Event {
+                                    kind: EVENT_FRAME, source: 0u32, handle: handle,
+                                    a: 0u64, b: created_us, c: arrival,
+                                })
+                                emitted = true
+                            }
+                        }
+                    }
+                }
+                if emitted {
+                    changed = false
+                    dirty_acc.clear()
+                }
+            }
+        }
+        let next_x: i64 = processed + 1i64
+        let next_ns: u64 = start_ns + next_x.to_u64() * period_ns
+        let after_ns: u64 = std.sys.Clock.now()
+        if after_ns < next_ns {
+            let rem: u64 = next_ns - after_ns
+            let slice: u64 = if rem > 20_000_000u64 { 20_000_000u64 } else { rem }
+            std.sys.Clock.sleep(std.time.nanos(slice))
+        }
+    }
+    let fi: u64 = 0u64
+    while fi < frames.len() {
+        Os.frame_release(frames[fi])
+        fi += 1u64
+    }
+}

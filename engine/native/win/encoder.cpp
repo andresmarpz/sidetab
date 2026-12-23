@@ -154,6 +154,18 @@ ComPtr<IDXGIAdapter1> default_adapter() {
     return adapter;
 }
 
+bool adapter_is_software(IDXGIAdapter1 *adapter) {
+    if (!adapter) return false;
+    DXGI_ADAPTER_DESC1 desc{};
+    if (FAILED(adapter->GetDesc1(&desc))) return false;
+    if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) return true;
+    return desc.Description[0] == L'M' && desc.Description[1] == L'i' &&
+           desc.Description[2] == L'c' && desc.Description[3] == L'r' &&
+           desc.Description[4] == L'o' && desc.Description[5] == L's' &&
+           desc.Description[6] == L'o' && desc.Description[7] == L'f' &&
+           desc.Description[8] == L't';
+}
+
 struct ParentDeviceEntry {
     LUID luid{};
     ComPtr<ID3D11Device> device;
@@ -435,55 +447,63 @@ H264Encoder *create_backend(const StEncoderConfig &config, LUID &adapter_luid_ou
     if (config.software != 1) {
         ComPtr<IDXGIAdapter1> adapter;
         if (!win_display_adapter(adapter) || !adapter) adapter = default_adapter();
+        // A software adapter has no hardware encoder; creating a D3D11 device for the
+        // hardware probe only adds working set to software streams.
+        bool hardware_possible = adapter && !adapter_is_software(adapter.Get());
+        if (!hardware_possible) {
+            win_log("[encoder] no hardware adapter; using software Media Foundation H.264 MFT");
+        }
         LUID luid{};
         ComPtr<ID3D11Device> parent_device;
         ComPtr<ID3D11DeviceContext> parent_context;
         bool parent_ok = false;
-        if (adapter && adapter_luid_of(adapter.Get(), luid)) {
+        if (hardware_possible && adapter_luid_of(adapter.Get(), luid)) {
             parent_ok = parent_device_for(luid, adapter.Get(), parent_device, parent_context);
-        } else if (adapter) {
+        } else if (hardware_possible) {
             win_log("[encoder] could not read the DXGI adapter LUID");
         }
         ID3D11Device *device = parent_ok ? parent_device.Get() : nullptr;
 
-        std::string nv_error;
-        H264Encoder *nv = nullptr;
-        try {
-            nv = create_nvenc_encoder(config, device, nv_error);
-        } catch (const std::exception &e) {
-            nv_error = e.what();
-        } catch (...) {
-            nv_error = "unknown error";
-        }
-        if (nv) {
-            if (parent_ok) {
-                adapter_luid_out = luid;
-                has_adapter_out = true;
+        if (hardware_possible) {
+            std::string nv_error;
+            H264Encoder *nv = nullptr;
+            try {
+                nv = create_nvenc_encoder(config, device, nv_error);
+            } catch (const std::exception &e) {
+                nv_error = e.what();
+            } catch (...) {
+                nv_error = "unknown error";
             }
-            return nv;
-        }
-        if (device) {
-            win_log("[encoder] direct NVENC unavailable (%s); trying Media Foundation MFT", nv_error.c_str());
-        }
+            if (nv) {
+                if (parent_ok) {
+                    adapter_luid_out = luid;
+                    has_adapter_out = true;
+                }
+                return nv;
+            }
+            if (device) {
+                win_log("[encoder] direct NVENC unavailable (%s); trying Media Foundation MFT", nv_error.c_str());
+            }
 
-        std::string hw_error;
-        H264Encoder *hw = nullptr;
-        try {
-            hw = create_mf_encoder(config, true, device, hw_error);
-        } catch (const std::exception &e) {
-            hw_error = e.what();
-        } catch (...) {
-            hw_error = "unknown error";
-        }
-        if (hw) {
-            if (parent_ok) {
-                adapter_luid_out = luid;
-                has_adapter_out = true;
+            std::string hw_error;
+            H264Encoder *hw = nullptr;
+            try {
+                hw = create_mf_encoder(config, true, device, hw_error);
+            } catch (const std::exception &e) {
+                hw_error = e.what();
+            } catch (...) {
+                hw_error = "unknown error";
             }
-            return hw;
+            if (hw) {
+                if (parent_ok) {
+                    adapter_luid_out = luid;
+                    has_adapter_out = true;
+                }
+                return hw;
+            }
+            win_log("[encoder] hardware H.264 MFT unavailable (%s); falling back to software CMSH264EncoderMFT",
+                    hw_error.c_str());
         }
-        win_log("[encoder] hardware H.264 MFT unavailable (%s); falling back to software CMSH264EncoderMFT",
-                hw_error.c_str());
     }
 
     std::string sw_error;

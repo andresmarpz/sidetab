@@ -237,6 +237,54 @@ StHandle st_frame_from_bgra_unbacked(const uint8_t *pixels, size_t len, uint32_t
     return st_frame_from_bgra(pixels, len, width, height, dirty, dirty_count);
 }
 
+uint32_t st_frame_refs(StHandle handle) {
+    WinFrame *frame = win_frame(handle);
+    if (!frame) return 0;
+    return (uint32_t)frame->refs.load(std::memory_order_acquire);
+}
+
+int32_t st_frame_update_bgra(StHandle handle, const uint8_t *pixels, size_t len, uint32_t width,
+                             uint32_t height, const StRect *copy_rects, size_t copy_count,
+                             const StRect *dirty_rects, size_t dirty_count) {
+    try {
+        WinFrame *frame = win_frame(handle);
+        if (!frame || !pixels || width == 0 || height == 0) return 0;
+        size_t needed = 0;
+        if (!pixel_bytes(width, height, needed) || len < needed) return 0;
+        if (copy_count > 0 && !copy_rects) return 0;
+        if (dirty_count > 0 && !dirty_rects) return 0;
+        if (frame->refs.load(std::memory_order_acquire) != 1) return 0;
+        if (frame->texture || frame->width != width || frame->height != height ||
+            frame->pixels.size() < needed) {
+            return 0;
+        }
+        size_t src_stride = static_cast<size_t>(width) * 4;
+        for (size_t i = 0; i < copy_count; i++) {
+            double x0d = copy_rects[i].x, y0d = copy_rects[i].y;
+            double x1d = x0d + copy_rects[i].width, y1d = y0d + copy_rects[i].height;
+            if (!(x1d > 0 && y1d > 0 && x0d < (double)width && y0d < (double)height)) continue;
+            if (x0d < 0) x0d = 0;
+            if (y0d < 0) y0d = 0;
+            if (x1d > (double)width) x1d = (double)width;
+            if (y1d > (double)height) y1d = (double)height;
+            size_t x0 = (size_t)x0d, y0 = (size_t)y0d;
+            size_t x1 = (size_t)x1d, y1 = (size_t)y1d;
+            if (x1 <= x0 || y1 <= y0) continue;
+            size_t row_bytes = (x1 - x0) * 4;
+            for (size_t y = y0; y < y1; y++) {
+                std::memcpy(frame->pixels.data() + y * src_stride + x0 * 4,
+                            pixels + y * src_stride + x0 * 4, row_bytes);
+            }
+        }
+        frame->dirty.clear();
+        if (dirty_count > 0) frame->dirty.assign(dirty_rects, dirty_rects + dirty_count);
+        return 1;
+    } catch (...) {
+        win_log("[frame] st_frame_update_bgra failed");
+        return 0;
+    }
+}
+
 int32_t st_frame_surface(StHandle handle) {
     try {
         WinFrame *frame = win_frame(handle);

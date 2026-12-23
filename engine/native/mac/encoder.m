@@ -264,7 +264,6 @@ static VTPixelTransferSessionRef enc_make_transfer_session(void) {
         (__bridge id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES,
     };
     NSDictionary *softwareSpec = @{
-        (__bridge id)kVTVideoEncoderSpecification_EnableLowLatencyRateControl: @YES,
         (__bridge id)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @NO,
     };
     NSDictionary *relaxedSpec = @{

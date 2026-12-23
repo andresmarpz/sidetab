@@ -1,0 +1,65 @@
+namespace bench
+
+test "workload text helpers match Swift formatting" {
+    assert zero_pad_i64(7i64, 4u64) == "0007"
+    assert zero_pad_i64(123i64, 2u64) == "123"
+    assert format_two_digits(5i64) == "05"
+    assert format_two_digits(61i64) == "61"
+    assert hex_lower_u64(0u64) == "0"
+    assert hex_lower_u64(254u64) == "fe"
+    assert scroll_line_text(0i64) == "000000 | tile-scroll | pts=00000000 | func renderTile(index: 0, mask: 0x0F, qp: 36) -> latency=0.0 ms | ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789"
+    assert scroll_line_text(4i64) == "000004 | tile-scroll | pts=00066668 | func renderTile(index: 0, mask: 0x0F, qp: 36) -> latency=2.8 ms | ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789"
+    assert drag_card_text(12i64, 3i64) == "[0015] Checking tearing, streaking, stale stills, and head-of-line blocks"
+    assert video_ticker_text(0.0) == "TICKER 000001 · gradient   0.0° · video workload · moving content stays inside this panel"
+    let row = hscroll_line(1i64)
+    assert row.starts_with("t1_0·render(pass: 0, mask: 0x0)")
+    assert row.contains(" t1_2·render(pass: 74, mask: 0x1a)")
+}
+
+test "chat appends lines and drops from the front at view capacity" {
+    let c = ChatState.new()
+    c.append_line(100.0)
+    assert c.lines.len() == 1u64
+    assert c.lines[0] == "00:01 user1: overlapping work 137 ms"
+    for _ in 0..10u64 { c.append_line(100.0) }
+    // maxLines = max(1, Int((100 - 64) / 20)) = 1
+    assert c.lines.len() == 1u64
+    assert c.seq == 11i64
+    assert c.lines[0] == "00:11 user11: overlapping work 510 ms"
+    let wide = ChatState.new()
+    for _ in 0..10u64 { wide.append_line(1000.0) }
+    assert wide.lines.len() == 10u64
+    assert wide.lines[0].starts_with("00:01 ")
+}
+
+test "typing repeats the sample and spinner starts flashed" {
+    let t = TypingState.new(false)
+    assert t.spinner_phase is .None && t.latch_flash_phase == 0i64
+    for _ in 0..TYPING_SAMPLE.len() { t.append_next() }
+    assert t.text == TYPING_SAMPLE
+    t.append_next()
+    assert t.text.byte(TYPING_SAMPLE.len()) == TYPING_SAMPLE.byte(0u64)
+    let sp = TypingState.new(true)
+    match sp.spinner_phase {
+        .Some(v) => assert v == 0.0,
+        .None => assert false,
+    }
+    assert sp.latch_flash_phase == 1i64
+    assert typing_due(0.25) == 2i64
+}
+
+test "window and pointer paths follow the Swift trig and rounding" {
+    let (x0, y0) = drag_window_origin(0.0, 0.0, 2400.0, 1600.0, 0.0)
+    assert x0 == 950.0 && y0 == 1197.0
+    let (x1, _) = drag_window_origin(0.0, 0.0, 2400.0, 1600.0, 1.0)
+    let expected_x = (950.0 + 855.0 * std.f64.sin(2.0 * std.f64.PI * 0.37)).round()
+    assert x1 == expected_x
+    let (cx, cy) = appkit_to_cg(1200.0, 800.0, 900.0)
+    assert cx == 1200.0 && cy == 100.0
+    let (px, py) = cgdrag_start_origin(0.0, 0.0, 2400.0, 1600.0)
+    assert px == 960.0 && py == 640.0
+    assert cgdrag_radius_x(2400.0) == std.num.min(300.0, (2400.0 - 480.0) * 0.44)
+    assert cgdrag_radius_y(1600.0) == std.num.min(190.0, (1600.0 - 320.0) * 0.42)
+}
+
+fn round_val(x: f64) -> f64 { x }

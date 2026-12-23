@@ -1,0 +1,492 @@
+namespace bench
+
+pub struct TelemetryHello {
+    pub transport: str
+    pub peer: str
+    pub width_px: i64
+    pub height_px: i64
+    pub tiles_x: i64
+    pub tiles_y: i64
+    pub fps: i64
+    pub bitrate_mbps: f64
+    pub lossless: bool
+    pub idle_refresh: bool
+    pub display_hz: i64
+}
+
+@derive(Copy)
+pub struct SyncSample {
+    pub host_send_us: u64
+    pub tablet_us: u64
+    pub host_recv_us: u64
+    pub rtt_us: u64
+}
+
+pub fn SyncSample.offset_us(s: SyncSample) -> f64 {
+    let host_mid: f64 = 0.5 * (s.host_send_us.to_f64() + s.host_recv_us.to_f64())
+    s.tablet_us.to_f64() - host_mid
+}
+
+pub struct SentEvent {
+    pub pts: u64
+    pub sc_pts_us: u64
+    pub cap_us: u64
+    pub enc_start_us: u64
+    pub cut_done_us: u64
+    pub enc_done_us: u64
+    pub send_start_us: u64
+    pub send_done_us: u64
+    pub bytes: i64
+    pub wire_bytes: i64
+    pub dirty_bytes: i64
+    pub mask: i64
+    pub key: bool
+    pub bl_frames: i64
+    pub bl_bytes: i64
+    pub rep: str
+    pub scale_us: u64
+}
+
+pub struct SwitchEvent {
+    pub ts_us: u64
+    pub from: str
+    pub to: str
+    pub reason: str
+}
+
+pub struct PresEvent {
+    pub pts: u64
+    pub ack_recv_us: u64
+    pub tab_present_us: u64
+    pub tab_recv_first_us: u64
+    pub recv_span_us: u64
+    pub input_wait_us: u64
+    pub decode_us: u64
+    pub present_hold_us: u64
+    pub tab_drop: u64
+    pub tab_inc: u64
+    pub inc: bool
+    pub key: bool
+    pub late: bool
+    pub flags: i64
+    pub tiles_pres: i64
+    pub tiles_exp: i64
+    pub in_flight: i64
+}
+
+pub fn PresEvent.front(p: PresEvent) -> bool {
+    (p.flags & 0x80i64) != 0i64
+}
+
+@derive(Copy)
+pub struct RegionEvent {
+    pub pts: u64
+    pub copies: i64
+    pub copy_pixels: i64
+    pub comp_bytes: i64
+    pub detected: bool
+}
+
+pub struct StillEvent {
+    pub ts_us: u64
+    pub pts: u64
+    pub rects: i64
+    pub bytes: i64
+    pub wire_bytes: i64
+    pub capture_us: u64
+    pub encode_us: u64
+    pub bl_frames: i64
+    pub bl_bytes: i64
+}
+
+pub struct SkipEvent {
+    pub ts_us: u64
+    pub reason: str
+    pub count: i64
+    pub bl_frames: i64
+    pub bl_bytes: i64
+    pub pending_sets: i64
+}
+
+pub struct KeyframeEvent {
+    pub ts_us: u64
+    pub pts: u64
+    pub reason: str
+    pub bytes: i64
+}
+
+@derive(Copy)
+pub struct PingEvent {
+    pub ts_us: u64
+    pub rtt_ms: f64
+}
+
+@derive(Copy)
+pub struct CapEvent {
+    pub pts_us: u64
+    pub disp_us: u64
+    pub cb_us: u64
+}
+
+pub struct DropEvent {
+    pub ts_us: u64
+    pub pts: u64
+    pub reason: str
+}
+
+@derive(Copy)
+pub struct CursorDraw {
+    pub sample_us: u64
+    pub tab_draw_us: u64
+}
+
+/// Everything the telemetry reader collected. `regions` deliberately survives
+/// `reset_window_data`, matching the Swift client's reset list.
+pub struct TelemetryData {
+    pub hello: Option<TelemetryHello>
+    pub syncs: Vec<SyncSample>
+    pub sents: Vec<SentEvent>
+    pub presents: Vec<PresEvent>
+    pub stills: Vec<StillEvent>
+    pub regions: Vec<RegionEvent>
+    pub skips: Vec<SkipEvent>
+    pub keyframes: Vec<KeyframeEvent>
+    pub pings: Vec<PingEvent>
+    pub drops: Vec<DropEvent>
+    pub switches: Vec<SwitchEvent>
+    pub caps: Map<u64, CapEvent>
+    pub cursor_draws: Vec<CursorDraw>
+    pub raw_lines: Vec<str>
+    pub save_raw: bool
+}
+
+pub fn TelemetryData.new(save_raw: bool) -> TelemetryData {
+    TelemetryData {
+        hello: .None,
+        syncs: Vec.new(),
+        sents: Vec.new(),
+        presents: Vec.new(),
+        stills: Vec.new(),
+        regions: Vec.new(),
+        skips: Vec.new(),
+        keyframes: Vec.new(),
+        pings: Vec.new(),
+        drops: Vec.new(),
+        switches: Vec.new(),
+        caps: Map.new(),
+        cursor_draws: Vec.new(),
+        raw_lines: Vec.new(),
+        save_raw,
+    }
+}
+
+pub fn TelemetryData.sync_count(d: TelemetryData) -> u64 {
+    d.syncs.len()
+}
+
+pub fn TelemetryData.reset_window_data(mut d: TelemetryData) {
+    d.sents.clear()
+    d.presents.clear()
+    d.stills.clear()
+    d.skips.clear()
+    d.keyframes.clear()
+    d.pings.clear()
+    d.drops.clear()
+    d.switches.clear()
+    d.caps.clear()
+    d.cursor_draws.clear()
+}
+
+pub fn TelemetryData.raw_trace_text(d: TelemetryData) -> str {
+    let out: str = ""
+    for line in d.raw_lines {
+        std.text.push(mut out, line)
+        std.text.push(mut out, "\n")
+    }
+    if d.raw_lines.is_empty() {
+        std.text.push(mut out, "\n")
+    }
+    out
+}
+
+// ---- JSON field helpers ----------------------------------------------------------------
+
+priv fn field_cursor(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let got: Option<std.json.Cursor> = try {
+        c.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    got
+}
+
+priv fn kind_of(v: std.json.Cursor) -> Option<std.json.Kind> {
+    try {
+        .Some(v.kind()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn number_u64(v: std.json.Cursor) -> Option<u64> {
+    let got_u: Option<u64> = try { .Some(v.as_u64()?) } catch { std.json.Bad { .. } => .None }
+    if got_u is .Some(x) { return .Some(x) }
+    let got_i: Option<i64> = try { .Some(v.as_i64()?) } catch { std.json.Bad { .. } => .None }
+    if got_i is .Some(x) { return .Some(x.to_u64()) }
+    let got_f: Option<f64> = try { .Some(v.as_f64()?) } catch { std.json.Bad { .. } => .None }
+    match got_f {
+        .None => .None,
+        .Some(f) => {
+            if f >= 0.0 {
+                if f >= 18_446_744_073_709_551_615.0 { return .Some(std.u64.MAX) }
+                .Some(f.trunc().to_u64())
+            } else if f <= -9_223_372_036_854_775_808.0 {
+                .Some(0u64)
+            } else {
+                .Some(f.trunc().to_i64().to_u64())
+            }
+        },
+    }
+}
+
+priv fn number_i64(v: std.json.Cursor) -> Option<i64> {
+    let got_i: Option<i64> = try { .Some(v.as_i64()?) } catch { std.json.Bad { .. } => .None }
+    if got_i is .Some(x) { return .Some(x) }
+    let got_u: Option<u64> = try { .Some(v.as_u64()?) } catch { std.json.Bad { .. } => .None }
+    if got_u is .Some(x) {
+        if x <= std.i64.MAX.to_u64() { return .Some(x.to_i64()) }
+        return .Some(-1i64)
+    }
+    let got_f: Option<f64> = try { .Some(v.as_f64()?) } catch { std.json.Bad { .. } => .None }
+    match got_f {
+        .None => .None,
+        .Some(f) => {
+            if f >= 9_223_372_036_854_775_807.0 { return .Some(std.i64.MAX) }
+            if f <= -9_223_372_036_854_775_808.0 { return .Some(std.i64.MIN) }
+            .Some(f.trunc().to_i64())
+        },
+    }
+}
+
+pub fn json_u64(c: std.json.Cursor, key: str) -> u64 {
+    match field_cursor(c, key) {
+        .None => 0u64,
+        .Some(v) => match kind_of(v) {
+            .Some(.Number) => number_u64(v) ?? 0u64,
+            .Some(.Bool) => if (try { v.as_bool()? } catch { std.json.Bad { .. } => false }) { 1u64 } else { 0u64 },
+            _ => 0u64,
+        },
+    }
+}
+
+pub fn json_i64(c: std.json.Cursor, key: str) -> i64 {
+    match field_cursor(c, key) {
+        .None => 0i64,
+        .Some(v) => match kind_of(v) {
+            .Some(.Number) => number_i64(v) ?? 0i64,
+            .Some(.Bool) => if (try { v.as_bool()? } catch { std.json.Bad { .. } => false }) { 1i64 } else { 0i64 },
+            _ => 0i64,
+        },
+    }
+}
+
+pub fn json_f64(c: std.json.Cursor, key: str) -> f64 {
+    match field_cursor(c, key) {
+        .None => 0.0,
+        .Some(v) => match kind_of(v) {
+            .Some(.Number) => (try { v.as_f64()? } catch { std.json.Bad { .. } => 0.0 }),
+            .Some(.Bool) => if (try { v.as_bool()? } catch { std.json.Bad { .. } => false }) { 1.0 } else { 0.0 },
+            _ => 0.0,
+        },
+    }
+}
+
+pub fn json_bool(c: std.json.Cursor, key: str) -> bool {
+    match field_cursor(c, key) {
+        .None => false,
+        .Some(v) => match kind_of(v) {
+            .Some(.Bool) => (try { v.as_bool()? } catch { std.json.Bad { .. } => false }),
+            .Some(.Number) => (number_u64(v) ?? 0u64) != 0u64 || (number_i64(v) ?? 0i64) != 0i64 || json_num_nonzero(v),
+            _ => false,
+        },
+    }
+}
+
+priv fn json_num_nonzero(v: std.json.Cursor) -> bool {
+    let f: f64 = try { v.as_f64()? } catch { std.json.Bad { .. } => 0.0 }
+    f != 0.0
+}
+
+pub fn json_str(c: std.json.Cursor, key: str) -> str {
+    match field_cursor(c, key) {
+        .None => "",
+        .Some(v) => match kind_of(v) {
+            .Some(.Str) => v.as_str() ?? "",
+            _ => "",
+        },
+    }
+}
+
+pub fn json_has(c: std.json.Cursor, key: str) -> bool {
+    field_cursor(c, key) is .Some(_)
+}
+
+// ---- NDJSON ingestion ------------------------------------------------------------------
+
+/// Parses one telemetry NDJSON line. Malformed lines and non-object documents are ignored.
+pub fn ingest_line(mut d: TelemetryData, line: str) {
+    if d.save_raw {
+        d.raw_lines.push(line.clone())
+    }
+    let bytes: [u8] = line
+    let checker = std.json.Cursor.new(bytes)
+    let complete: bool = try {
+        match checker.next_doc()? {
+            .None => true,
+            .Some(_) => checker.at_end(),
+        }
+    } catch {
+        std.json.Bad { .. } => return,
+    }
+    if !complete { return }
+    let root = std.json.Cursor.new(bytes)
+    let doc_opt: Option<std.json.Cursor> = try {
+        root.next_doc()?
+    } catch {
+        std.json.Bad { .. } => return,
+    }
+    let doc = match doc_opt {
+        .Some(v) => v,
+        .None => return,
+    }
+    let kind: Option<std.json.Kind> = kind_of(doc)
+    if !(kind is .Some(.Object)) { return }
+    let t: str = json_str(doc, "t")
+    if t == "hello" {
+        d.hello = .Some(TelemetryHello {
+            transport: json_str(doc, "transport"),
+            peer: json_str(doc, "peer"),
+            width_px: json_i64(doc, "widthPx"),
+            height_px: json_i64(doc, "heightPx"),
+            tiles_x: json_i64(doc, "tilesX"),
+            tiles_y: json_i64(doc, "tilesY"),
+            fps: json_i64(doc, "fps"),
+            bitrate_mbps: json_f64(doc, "bitrateMbps"),
+            lossless: json_bool(doc, "lossless"),
+            idle_refresh: json_bool(doc, "idleRefresh"),
+            display_hz: json_i64(doc, "displayHz"),
+        })
+    } else if t == "sync" {
+        d.syncs.push(SyncSample {
+            host_send_us: json_u64(doc, "hostSendUs"),
+            tablet_us: json_u64(doc, "tabletUs"),
+            host_recv_us: json_u64(doc, "hostRecvUs"),
+            rtt_us: json_u64(doc, "rttUs"),
+        })
+    } else if t == "sent" {
+        let rep_str: str = json_str(doc, "rep")
+        let rep: str = if rep_str.is_empty() { "n" } else { rep_str }
+        d.sents.push(SentEvent {
+            pts: json_u64(doc, "pts"),
+            sc_pts_us: json_u64(doc, "scPtsUs"),
+            cap_us: json_u64(doc, "capUs"),
+            enc_start_us: json_u64(doc, "encStartUs"),
+            cut_done_us: json_u64(doc, "cutDoneUs"),
+            enc_done_us: json_u64(doc, "encDoneUs"),
+            send_start_us: json_u64(doc, "sendStartUs"),
+            send_done_us: json_u64(doc, "sendDoneUs"),
+            bytes: json_i64(doc, "bytes"),
+            wire_bytes: json_i64(doc, "wireBytes"),
+            dirty_bytes: json_i64(doc, "dirtyBytes"),
+            mask: json_i64(doc, "mask"),
+            key: json_bool(doc, "key"),
+            bl_frames: json_i64(doc, "blFrames"),
+            bl_bytes: json_i64(doc, "blBytes"),
+            rep,
+            scale_us: json_u64(doc, "scaleUs"),
+        })
+    } else if t == "pres" {
+        d.presents.push(PresEvent {
+            pts: json_u64(doc, "pts"),
+            ack_recv_us: json_u64(doc, "ackRecvUs"),
+            tab_present_us: json_u64(doc, "tabPresentUs"),
+            tab_recv_first_us: json_u64(doc, "tabRecvFirstUs"),
+            recv_span_us: json_u64(doc, "recvSpanUs"),
+            input_wait_us: json_u64(doc, "inputWaitUs"),
+            decode_us: json_u64(doc, "decodeUs"),
+            present_hold_us: json_u64(doc, "presentHoldUs"),
+            tab_drop: json_u64(doc, "tabDrop"),
+            tab_inc: json_u64(doc, "tabInc"),
+            inc: json_bool(doc, "inc"),
+            key: json_bool(doc, "key"),
+            late: json_bool(doc, "late"),
+            flags: json_i64(doc, "flags"),
+            tiles_pres: json_i64(doc, "tilesPres"),
+            tiles_exp: json_i64(doc, "tilesExp"),
+            in_flight: json_i64(doc, "inFlight"),
+        })
+    } else if t == "region" {
+        d.regions.push(RegionEvent {
+            pts: json_u64(doc, "pts"),
+            copies: json_i64(doc, "copies"),
+            copy_pixels: json_i64(doc, "copyPx"),
+            comp_bytes: json_i64(doc, "compBytes"),
+            detected: json_has(doc, "copies"),
+        })
+    } else if t == "still" {
+        d.stills.push(StillEvent {
+            ts_us: json_u64(doc, "tsUs"),
+            pts: json_u64(doc, "pts"),
+            rects: json_i64(doc, "rects"),
+            bytes: json_i64(doc, "bytes"),
+            wire_bytes: json_i64(doc, "wireBytes"),
+            capture_us: json_u64(doc, "captureUs"),
+            encode_us: json_u64(doc, "encodeUs"),
+            bl_frames: json_i64(doc, "blFrames"),
+            bl_bytes: json_i64(doc, "blBytes"),
+        })
+    } else if t == "skip" {
+        d.skips.push(SkipEvent {
+            ts_us: json_u64(doc, "tsUs"),
+            reason: json_str(doc, "reason"),
+            count: json_i64(doc, "count"),
+            bl_frames: json_i64(doc, "blFrames"),
+            bl_bytes: json_i64(doc, "blBytes"),
+            pending_sets: json_i64(doc, "pendingSets"),
+        })
+    } else if t == "keyframe" {
+        d.keyframes.push(KeyframeEvent {
+            ts_us: json_u64(doc, "tsUs"),
+            pts: json_u64(doc, "pts"),
+            reason: json_str(doc, "reason"),
+            bytes: json_i64(doc, "bytes"),
+        })
+    } else if t == "ping" {
+        d.pings.push(PingEvent { ts_us: json_u64(doc, "tsUs"), rtt_ms: json_f64(doc, "rttMs") })
+    } else if t == "cap" {
+        let ev = CapEvent {
+            pts_us: json_u64(doc, "ptsUs"),
+            disp_us: json_u64(doc, "dispUs"),
+            cb_us: json_u64(doc, "cbUs"),
+        }
+        d.caps.insert(ev.pts_us, ev)
+    } else if t == "curp" {
+        d.cursor_draws.push(CursorDraw {
+            sample_us: json_u64(doc, "sampleUs"),
+            tab_draw_us: json_u64(doc, "tabDrawUs"),
+        })
+    } else if t == "drop" {
+        d.drops.push(DropEvent {
+            ts_us: json_u64(doc, "tsUs"),
+            pts: json_u64(doc, "pts"),
+            reason: json_str(doc, "reason"),
+        })
+    } else if t == "switch" {
+        d.switches.push(SwitchEvent {
+            ts_us: json_u64(doc, "tsUs"),
+            from: json_str(doc, "from"),
+            to: json_str(doc, "to"),
+            reason: json_str(doc, "reason"),
+        })
+    }
+}

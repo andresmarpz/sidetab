@@ -1,0 +1,31 @@
+namespace bench
+
+test "latency output parses periods, rows and rejects bad values" {
+    let out = "16666666\n100 200 300\nbad\n0 50 1\n100 -5 1\n100 0 1\n100 9999999999999999999 1\n@@\n20000000\n400 500 1\n"
+    let parsed = parse_latency_output(out)
+    assert parsed.refresh_period_ns == 20000000
+    assert parsed.any_row
+    assert parsed.rows.len() == 2
+    assert parsed.rows[0].desired_ns == 100 && parsed.rows[0].actual_ns == 200
+    assert parsed.rows[1].desired_ns == 400 && parsed.rows[1].actual_ns == 500
+    let empty = parse_latency_output("@@bad@@\n")
+    assert !empty.any_row
+    assert empty.rows.len() == 0
+    let no_period = parse_latency_output("  10\t20   30\r\n")
+    assert no_period.any_row && no_period.refresh_period_ns == 0
+    assert no_period.rows.len() == 1 && no_period.rows[0].desired_ns == 10 && no_period.rows[0].actual_ns == 20
+    let period_zero = parse_latency_output("0\n1 2 3")
+    assert period_zero.refresh_period_ns == 0 && period_zero.any_row
+}
+
+test "layer list matches video and window regexes, sorted unique" {
+    let video = "SurfaceView[x]\n1a SurfaceView[com.andresmarpz.sidetab/com.andresmarpz.sidetab.MainActivity](BLAST)#12 extra\nff SurfaceView[com.andresmarpz.sidetab/com.andresmarpz.sidetab.MainActivity](BLAST)#3\nzz SurfaceView[com.andresmarpz.sidetab/x](BLAST)#4\n1a SurfaceView[com.andresmarpz.sidetab/com.andresmarpz.sidetab.MainActivity](BLAST)#12\n"
+    let names = parse_layer_list(video, .Video)
+    assert names.len() == 2
+    assert names[0] == "1a SurfaceView[com.andresmarpz.sidetab/com.andresmarpz.sidetab.MainActivity](BLAST)#12"
+    assert names[1] == "ff SurfaceView[com.andresmarpz.sidetab/com.andresmarpz.sidetab.MainActivity](BLAST)#3"
+    let win = "{com.andresmarpz.sidetab/com.andresmarpz.sidetab.MainActivity#42} x {com.andresmarpz.sidetab/com.andresmarpz.sidetab.MainActivity#42} {com.andresmarpz.sidetab/com.andresmarpz.sidetab.MainActivity#x} {com.andresmarpz.other/com.andresmarpz.sidetab.MainActivity#1}"
+    let windows = parse_layer_list(win, .Window)
+    assert windows.len() == 1
+    assert windows[0] == "com.andresmarpz.sidetab/com.andresmarpz.sidetab.MainActivity#42"
+}

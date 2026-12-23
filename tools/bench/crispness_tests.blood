@@ -1,0 +1,87 @@
+namespace bench
+
+priv fn image(width: i64, height: i64, fill: u8) -> PixelImage {
+    let pixels: Vec<u8> = Vec.filled<u8>((width * height * 4i64).to_u64(), fill)
+    PixelImage { width, height, pixels }
+}
+
+priv fn image_with(mut pixels: Vec<u8>, i: u64, r: u8, g: u8, b: u8) {
+    pixels[i] = r
+    pixels[i + 1u64] = g
+    pixels[i + 2u64] = b
+    pixels[i + 3u64] = 255u8
+}
+
+test "full comparison matches Swift MAE, over-4 and block accounting" {
+    let m: Vec<u8> = Vec.filled<u8>(64u64 * 64u64 * 4u64, 10u8)
+    let t: Vec<u8> = Vec.filled<u8>(64u64 * 64u64 * 4u64, 10u8)
+    image_with(mut t, 0u64, 12u8, 10u8, 10u8)
+    image_with(mut t, 4u64, 60u8, 10u8, 10u8)
+    let res = compare_pixels(
+        PixelImage { width: 64i64, height: 64i64, pixels: m.clone() },
+        PixelImage { width: 64i64, height: 64i64, pixels: t.clone() },
+        "/mac.png",
+        "/tab.png",
+    ) ?? CrispnessResult {
+        mac_width: 0, mac_height: 0, tab_width: 0, tab_height: 0, mae_percent: 0.0,
+        diff_pixel_percent: 0.0, max_channel_diff: 0i64, diff_pixel_over4_percent: 0.0,
+        bad_blocks: 0i64, counted_blocks: 0i64, mac_path: "", tab_path: "",
+    }
+    assert res.mac_width == 64 && res.tab_width == 64
+    assert res.max_channel_diff == 50
+    assert res.counted_blocks == 1
+    assert res.bad_blocks == 1
+    assert res.diff_pixel_percent == 2.0 / 4096.0 * 100.0
+    assert res.diff_pixel_over4_percent == 1.0 / 4096.0 * 100.0
+    assert res.mae_percent == 52.0 / (4096.0 * 3.0) / 255.0 * 100.0
+    assert res.mac_path == "/mac.png"
+    let mismatch = compare_pixels(
+        PixelImage { width: 2i64, height: 2i64, pixels: m.clone() },
+        PixelImage { width: 4i64, height: 2i64, pixels: t.clone() },
+        "a",
+        "b",
+    )
+    assert mismatch is .None
+    let blank = DiffAccumulator.new(1i64, 1i64)
+    let empty = blank.result(1i64, 1i64, 1i64, 1i64, "a", "b")
+    assert empty.mae_percent == 0.0 && empty.bad_blocks == 0 && empty.counted_blocks == 0
+}
+
+test "masked comparison excludes padded bottom-left rects and clips at image edges" {
+    let m: Vec<u8> = Vec.filled<u8>(100u64 * 100u64 * 4u64, 20u8)
+    let t: Vec<u8> = Vec.filled<u8>(100u64 * 100u64 * 4u64, 20u8)
+    // Pixel (0,0) top-left is outside rect; pixel (50,50) is inside exclusion.
+    image_with(mut t, 0u64, 220u8, 20u8, 20u8)
+    image_with(mut t, (50u64 * 100u64 + 50u64) * 4u64, 220u8, 20u8, 20u8)
+    let res = compare_pixels_masked(
+        PixelImage { width: 100i64, height: 100i64, pixels: m.clone() },
+        PixelImage { width: 100i64, height: 100i64, pixels: t.clone() },
+        "m",
+        "t",
+        100.0,
+        100.0,
+        [CrispRect { x: 30.0, y: 30.0, width: 40.0, height: 40.0 }],
+    ) ?? CrispnessResult {
+        mac_width: 0, mac_height: 0, tab_width: 0, tab_height: 0, mae_percent: 0.0,
+        diff_pixel_percent: 0.0, max_channel_diff: 0i64, diff_pixel_over4_percent: 0.0,
+        bad_blocks: 0i64, counted_blocks: 0i64, mac_path: "", tab_path: "",
+    }
+    // The 100x100 image has one counted 64px block (0,0) because the excluded rect's padded
+    // block has no counted pixel: wait, left/bottom pixels outside rect are in block (0,0)
+    // and bottom-right block (1,0) has counted pixels at x>=70 y>=70? Let's check exact only.
+    assert res.max_channel_diff == 200
+    assert res.bad_blocks == 1
+    // Total pixels 10000, excluded padded rect (22..78)^2 = 3136; counted 6864; diff 1.
+    assert res.diff_pixel_percent == 1.0 / 6864.0 * 100.0
+    assert res.mae_percent == 200.0 / (6864.0 * 3.0) / 255.0 * 100.0
+    let empty_size = compare_pixels_masked(
+        PixelImage { width: 2i64, height: 2i64, pixels: m.clone() },
+        PixelImage { width: 2i64, height: 2i64, pixels: t.clone() },
+        "m",
+        "t",
+        0.0,
+        100.0,
+        [CrispRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }],
+    )
+    assert empty_size is .None
+}

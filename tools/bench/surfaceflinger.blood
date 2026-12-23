@@ -1,0 +1,215 @@
+namespace bench
+
+/// One `dumpsys SurfaceFlinger --latency` row.
+@derive(Copy, Eq)
+pub struct Row {
+    pub desired_ns: i64
+    pub actual_ns: i64
+}
+
+pub struct LatencyParse {
+    pub rows: Vec<Row>
+    pub refresh_period_ns: i64
+    pub any_row: bool
+}
+
+/// Splits `text` the way Swift's `String.split(whereSeparator:)` does: empty fields are
+/// omitted, and spaces, tabs and carriage returns separate fields.
+priv fn split_ws(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = line
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        if b == ' ' || b == '\t' || b == '\r' {
+            if i > start {
+                out.push(std.text.from_utf8_slice(bytes[start..i]) ?? "")
+            }
+            let j: u64 = i + 1u64
+            i = j
+            start = j
+        } else {
+            i += 1u64
+        }
+    }
+    if i > start {
+        out.push(std.text.from_utf8_slice(bytes[start..i]) ?? "")
+    }
+    out
+}
+
+/// Swift's `String.split(separator: "\n")` on UTF-8 text, keeping every non-empty slice.
+priv fn split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = text
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len {
+        if bytes[i] == '\n' {
+            if i > start {
+                out.push(std.text.from_utf8_slice(bytes[start..i]) ?? "")
+            }
+            let j: u64 = i + 1u64
+            i = j
+            start = j
+        } else {
+            i += 1u64
+        }
+    }
+    if i > start {
+        out.push(std.text.from_utf8_slice(bytes[start..i]) ?? "")
+    }
+    out
+}
+
+/// Splits by `@@` like `components(separatedBy:)`, keeping empty pieces.
+priv fn split_blocks(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = text
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i + 1u64 < bytes.len {
+        if bytes[i] == '@' && bytes[i + 1u64] == '@' {
+            out.push(std.text.from_utf8_slice(bytes[start..i]) ?? "")
+            i += 2u64
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    out.push(std.text.from_utf8_slice(bytes[start..bytes.len]) ?? "")
+    out
+}
+
+fn parse_i64_or_none(text: str) -> Option<i64> {
+    try {
+        .Some(std.text.parse_i64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Parses the concatenated output of `dumpsys SurfaceFlinger --latency <layer>` blocks separated
+/// by `@@`. Rows with non-positive or huge times are dropped, matching the Swift parser.
+pub fn parse_latency_output(out: str) -> LatencyParse {
+    let rows: Vec<Row> = []
+    let period: i64 = 0i64
+    let empty: bool = true
+    let half_max: i64 = std.i64.MAX / 2i64
+    for block in split_blocks(out) {
+        let first: bool = true
+        for line in split_lines(block) {
+            let parts: Vec<str> = split_ws(line)
+            if first && parts.len() == 1u64 {
+                match parse_i64_or_none(parts[0]) {
+                    .Some(p) => {
+                        period = p
+                        first = false
+                        continue
+                    },
+                    .None => (),
+                }
+            }
+            first = false
+            if parts.len() != 3u64 { continue }
+            let desired: Option<i64> = parse_i64_or_none(parts[0])
+            let actual: Option<i64> = parse_i64_or_none(parts[1])
+            let _unused = parse_i64_or_none(parts[2])
+            if desired is .None || actual is .None { continue }
+            let d: i64 = desired ?? 0i64
+            let a: i64 = actual ?? 0i64
+            if !(a > 0i64 && a < half_max && d > 0i64 && d < half_max) { continue }
+            rows.push(Row { desired_ns: d, actual_ns: a })
+            empty = false
+        }
+    }
+    LatencyParse { rows, refresh_period_ns: period, any_row: !empty }
+}
+
+@derive(Copy)
+pub enum LayerKind {
+    Video
+    Window
+}
+
+priv fn is_lower_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn starts_at(bytes: [u8], at: u64, needle: str) -> bool {
+    let n: [u8] = needle
+    if at + n.len > bytes.len { return false }
+    for j in 0..n.len {
+        if bytes[at + j] != n[j] { return false }
+    }
+    true
+}
+
+/// Extracts layer names matched by the Swift sampler's regexes: `Video` matches
+/// `[0-9a-f]+ SurfaceView[com.andresmarpz.sidetab/...](BLAST)#digits`; `Window` matches
+/// `com.andresmarpz.sidetab/com.andresmarpz.sidetab.MainActivity#digits` right after `{`.
+/// Returns sorted unique names.
+pub fn parse_layer_list(text: str, kind: LayerKind) -> Vec<str> {
+    let bytes: [u8] = text
+    let found: Vec<str> = []
+    let i: u64 = 0u64
+    while i < bytes.len {
+        match kind {
+            .Video => {
+                if !is_lower_hex(bytes[i]) {
+                    i += 1u64
+                    continue
+                }
+                let start: u64 = i
+                let mut_i: u64 = i
+                while mut_i < bytes.len && is_lower_hex(bytes[mut_i]) { mut_i += 1u64 }
+                if !starts_at(bytes, mut_i, " SurfaceView[com.andresmarpz.sidetab/") {
+                    i += 1u64
+                    continue
+                }
+                let mut_j: u64 = mut_i + 36u64
+                while mut_j < bytes.len && bytes[mut_j] != ']' { mut_j += 1u64 }
+                if mut_j >= bytes.len || !starts_at(bytes, mut_j, "](BLAST)#") {
+                    i += 1u64
+                    continue
+                }
+                let mut_k: u64 = mut_j + 9u64
+                if mut_k >= bytes.len || !is_digit(bytes[mut_k]) {
+                    i += 1u64
+                    continue
+                }
+                while mut_k < bytes.len && is_digit(bytes[mut_k]) { mut_k += 1u64 }
+                found.push(std.text.from_utf8_slice(bytes[start..mut_k]) ?? "")
+                i = mut_k
+            },
+            .Window => {
+                let needle: str = "com.andresmarpz.sidetab/com.andresmarpz.sidetab.MainActivity#"
+                if bytes[i] == '{' && starts_at(bytes, i + 1u64, needle) {
+                    let start: u64 = i + 1u64
+                    let mut_k: u64 = start + needle.len()
+                    if mut_k < bytes.len && is_digit(bytes[mut_k]) {
+                        while mut_k < bytes.len && is_digit(bytes[mut_k]) { mut_k += 1u64 }
+                        found.push(std.text.from_utf8_slice(bytes[start..mut_k]) ?? "")
+                        i = mut_k
+                        continue
+                    }
+                }
+                i += 1u64
+            },
+        }
+    }
+    found.sort()
+    let out: Vec<str> = []
+    for name in move found {
+        if out.is_empty() || out[out.len() - 1u64] != name {
+            out.push(name)
+        }
+    }
+    out
+}

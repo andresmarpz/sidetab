@@ -42,6 +42,10 @@ pub fn Prefer.parse(text: str) -> Option<Prefer> {
     .None
 }
 
+/// Platform default for lossless regions: Windows stays off until the D3D11 path is
+/// benchmarked on a real GPU; flip here once it is.
+pub const REGIONS_DEFAULT: bool = if std.os.target() is .Windows { false } else { true }
+
 @derive(Copy, Eq)
 pub struct Settings {
     pub scale: f64 = 2.0
@@ -52,7 +56,7 @@ pub struct Settings {
     pub idle_refresh: bool = true
     pub lossless: bool = true
     pub dynamic_resolution: bool = true
-    pub regions: bool = true
+    pub regions: bool = REGIONS_DEFAULT
     pub front_buffer: bool = false
     pub high_refresh: bool = false
 }

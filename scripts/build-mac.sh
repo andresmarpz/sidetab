@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Builds the engine and the app, assembles and signs dist/Sidetab.app, then installs it in
-# ~/Applications (so Spotlight, Raycast and Launchpad find it). Pass --no-install to skip that.
+# Builds the engine and the panel with Blood, assembles and signs dist/Sidetab.app, then installs
+# it in ~/Applications (so Spotlight, Raycast and Launchpad find it). Pass --no-install to skip that.
 set -euo pipefail
 
 install=true
@@ -8,27 +8,41 @@ install=true
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 dist="$root/dist"
+build="$dist/build-mac"
 bundle="$dist/Sidetab.app"
 contents="$bundle/Contents"
 macos="$contents/MacOS"
 resources="$contents/Resources"
 
-echo "==> Core"
-"$root/scripts/build-core.sh"
-
-echo "==> Engine"
-(cd "$root/engine" && swift build -c release)
-engine="$root/engine/.build/release/sidetab-engine"
-if [ ! -f "$engine" ]; then
-  echo "error: swift build finished without $engine" >&2
+blood="${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}"
+if [ ! -x "$blood" ]; then
+  echo "error: Blood is missing; run scripts/install-blood.sh first" >&2
+  exit 1
+fi
+version="$(cat "$root/core/.blood-version")"
+found="$("$blood" --version | awk '{print $2}')"
+if [ "$found" != "$version" ]; then
+  echo "error: Blood $found is installed, but the project needs $version (pre-1.0 releases break each other)" >&2
   exit 1
 fi
 
-echo "==> App"
-(cd "$root/app" && cargo build --release)
-binary="$root/app/target/release/sidetab"
+export MACOSX_DEPLOYMENT_TARGET=14.0
+rm -rf "$build"
+mkdir -p "$build"
+
+echo "==> Engine"
+(cd "$root/engine" && "$blood" build engine.main --release -o "$build/sidetab-engine")
+engine="$build/sidetab-engine"
+if [ ! -f "$engine" ]; then
+  echo "error: Blood build finished without $engine" >&2
+  exit 1
+fi
+
+echo "==> Panel"
+(cd "$root/app" && "$blood" build panel.main --release -o "$build/sidetab")
+binary="$build/sidetab"
 if [ ! -f "$binary" ]; then
-  echo "error: cargo build finished without $binary" >&2
+  echo "error: Blood build finished without $binary" >&2
   exit 1
 fi
 
@@ -110,13 +124,16 @@ cat > "$agents/com.andresmarpz.sidetab.login.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+plutil -lint "$contents/Info.plist"
 plutil -lint "$agents/com.andresmarpz.sidetab.login.plist"
 
 echo "==> Sign"
 # A stable identity keeps macOS privacy approvals across rebuilds; ad-hoc signatures change
 # every build, so macOS treats each build as a new app. Create one with make-signing-cert.sh.
 identity="${SIDETAB_SIGN_IDENTITY:-Sidetab Local Signing}"
-if ! security find-certificate -c "$identity" >/dev/null 2>&1; then
+if [ "$identity" = "none" ] || [ "$identity" = "-" ]; then
+  identity="-"
+elif ! security find-certificate -c "$identity" >/dev/null 2>&1; then
   echo "warning: no \"$identity\" signing identity (run scripts/make-signing-cert.sh); signing ad-hoc," >&2
   echo "         so macOS asks for Screen Recording again after every rebuild" >&2
   identity="-"

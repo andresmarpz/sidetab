@@ -598,25 +598,19 @@ priv fn recv_exact(sock: u64, mut buf: std.bytes.Bytes, count: u64, deadline_us:
     buf.resize(count, 0u8)
     let at: u64 = 0u64
     while at < count {
-        let piece: [u8] = buf.slice_mut(at, count)
-        let n: i64 = Os.tcp_recv(sock, mut piece, 0i64)
-        if n == -2i64 {
-            if deadline_us != 0u64 {
-                let now: u64 = Os.now_us()
-                if now >= deadline_us { return ReadOutcome.Timeout }
-                let remaining_us: u64 = deadline_us - now
-                let sleep_us: u64 = std.num.min(1000u64, remaining_us)
-                let pause: std.sync.WaitFlag = std.sync.WaitFlag.new()
-                let _ = std.sync.WaitFlag.wait_timeout(pause, sleep_us * 1000u64)
-                std.sync.WaitFlag.close(move pause)
-            } else {
-                let pause: std.sync.WaitFlag = std.sync.WaitFlag.new()
-                let _ = std.sync.WaitFlag.wait_timeout(pause, 1_000_000u64)
-                std.sync.WaitFlag.close(move pause)
-            }
-            continue
+        let timeout: i64 = if deadline_us == 0u64 {
+            -1i64
+        } else {
+            let now: u64 = Os.now_us()
+            if now >= deadline_us { return ReadOutcome.Timeout }
+            (deadline_us - now).to_i64()
         }
-        if n < 0i64 { return ReadOutcome.Closed }
+        let piece: [u8] = buf.slice_mut(at, count)
+        let n: i64 = Os.tcp_recv(sock, mut piece, timeout)
+        if n < 0i64 {
+            if n == -2i64 && deadline_us != 0u64 { return ReadOutcome.Timeout }
+            return ReadOutcome.Closed
+        }
         if n == 0i64 { return ReadOutcome.Closed }
         at += n.to_u64()
     }

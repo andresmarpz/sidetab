@@ -24,25 +24,8 @@ pub fn Mailbox.sender<T: ?Discard + std.Portable>(m: Mailbox<T>) -> Sender<T> {
 /// The next OS event, or none after `timeout_us`. On [[EVENT_WAKE]], call [[Mailbox.take]] until it is empty.
 pub fn Mailbox.wait<T: ?Discard + std.Portable>(m: Mailbox<T>, timeout_us: i64) -> Option<Event> needs { Os } {
     let event = Event { kind: 0, source: 0, handle: 0, a: 0, b: 0, c: 0 }
-    if Os.queue_wait(m.queue, mut event, 0i64) == 1 { return .Some(event) }
-    if timeout_us == 0i64 { return .None }
-    let start: i64 = Os.now_us().to_i64()
-    let deadline: i64 = if timeout_us < 0i64 {
-        std.i64.MAX
-    } else {
-        std.i64.saturating_add(start, timeout_us)
-    }
-    while true {
-        let now: i64 = Os.now_us().to_i64()
-        if now >= deadline { return .None }
-        let remaining: i64 = deadline - now
-        let sleep_us: i64 = std.num.min(1000i64, remaining)
-        let pause: std.sync.WaitFlag = std.sync.WaitFlag.new()
-        let _ = std.sync.WaitFlag.wait_timeout(pause, sleep_us.to_u64() * 1000u64)
-        std.sync.WaitFlag.close(move pause)
-        if Os.queue_wait(m.queue, mut event, 0i64) == 1 { return .Some(event) }
-    }
-    .None
+    if Os.queue_wait(m.queue, mut event, timeout_us) == 0 { return .None }
+    .Some(event)
 }
 
 pub fn Mailbox.take<T: ?Discard + std.Portable>(m: Mailbox<T>) -> Option<T> {

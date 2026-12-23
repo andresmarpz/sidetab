@@ -147,11 +147,34 @@ priv fn ensure_encoder_slot(mut enc: RegionEncoder, index: u64) {
     }
 }
 
+pub const REGION_FAILURE_LIMIT: i64 = 3i64
+
 pub fn request_region_refresh(mut s: Session) needs { Os } {
     s.regions.needs_refresh = true
     let now = now_secs()
     s.regions.refresh_requested_at = now
     s.display.region_refresh_requested_at = now
+}
+
+priv fn region_note_success(mut s: Session) {
+    s.regions.fail_streak = 0i64
+}
+
+priv fn region_note_failure(mut s: Session) {
+    s.regions.fail_streak += 1i64
+    if s.regions.fail_streak >= REGION_FAILURE_LIMIT {
+        s.regions.unavailable = true
+    }
+}
+
+priv fn rebuild_without_regions(mut s: Session) needs { Os, std.sys.Clock, std.sys.Env } {
+    if !s.regions.unavailable || !s.regions.active || s.stopped || s.cancelling {
+        return
+    }
+    log_message("regions off: the GPU failed ${REGION_FAILURE_LIMIT} updates in a row, using video")
+    s.regions.needs_refresh = false
+    teardown_pipeline(mut s)
+    start_pipeline(mut s)
 }
 
 pub fn region_canvas_size(s: Session) -> (i64, i64) {
@@ -723,6 +746,7 @@ priv fn send_region_refresh_inner(
     )
     let pack_us = Os.now_us().saturating_sub(pack_start)
     if raw_len != expected {
+        region_note_failure(mut s)
         request_region_refresh(mut s)
         return
     }
@@ -730,6 +754,7 @@ priv fn send_region_refresh_inner(
     let ok = compress_region_groups(mut scratch, s.regions.codec, true, false)
     let comp_us = Os.now_us().saturating_sub(comp_start)
     if !ok {
+        region_note_failure(mut s)
         request_region_refresh(mut s)
         return
     }
@@ -776,6 +801,8 @@ priv fn send_region_refresh_inner(
     planner.commit(all, region_empty_mask(s))
     s.regions.needs_refresh = false
     s.regions.last_shift = .None
+    flush_ready_sets(mut s)
+    region_note_success(mut s)
 }
 
 pub fn send_region_refresh(
@@ -787,7 +814,7 @@ pub fn send_region_refresh(
     enc_start_us: u64,
     diff_us: u64,
     started: f64,
-) needs { Os , std.tasks.Tasks} {
+) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
     if s.regions.gpu is .None || s.regions.planner is .None {
         return
     }
@@ -803,9 +830,10 @@ pub fn send_region_refresh(
     s.regions.gpu = .Some(gpu)
     s.regions.planner = .Some(planner)
     s.regions.scratch = scratch
+    rebuild_without_regions(mut s)
 }
 
-pub fn handle_region_frame(mut s: Session, move frame: LatestFrame) needs { Os , std.tasks.Tasks} {
+pub fn handle_region_frame(mut s: Session, move frame: LatestFrame) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
     if s.stopped || !s.regions.active {
         if frame.buffer != 0u64 {
             Os.frame_release(frame.buffer)
@@ -946,16 +974,20 @@ priv fn process_region_frame_inner(
         diff_us = Os.now_us().saturating_sub(diff_start)
     }
     if scratch.changed.is_empty() {
+        region_note_success(mut s)
         finish_region_frame(mut s, frame_us, frame.cap_us, false, "quiet")
         return
     }
 
     if s.regions.needs_refresh {
         if s.link.active {
-            let _ = progressive_refresh_inner(
+            let refreshed = progressive_refresh_inner(
                 mut s, mut gpu, mut planner, frame.buffer, frame.pts_us,
                 frame.sc_pts_us, frame.cap_us, enc_start_us
             )
+            if refreshed {
+                region_note_success(mut s)
+            }
         } else {
             let pts = region_next_pts(mut s, frame.pts_us)
             send_region_refresh_inner(
@@ -1059,7 +1091,9 @@ priv fn process_region_frame_inner(
                 "capture",
             )
         }
-            let copied = !scratch.copies.is_empty()
+        flush_ready_sets(mut s)
+        let copied = !scratch.copies.is_empty()
+        region_note_success(mut s)
         finish_region_frame(
             mut s, frame_us, frame.cap_us, copied, if copied { "copy" } else { "quiet" }
         )
@@ -1087,6 +1121,7 @@ priv fn process_region_frame_inner(
     )
     let pack_us = Os.now_us().saturating_sub(pack_start)
     if raw_len != expected_raw {
+        region_note_failure(mut s)
         request_region_refresh(mut s)
         finish_region_frame(mut s, frame_us, frame.cap_us, false, "quiet")
         return
@@ -1098,11 +1133,13 @@ priv fn process_region_frame_inner(
         let ok = compress_region_groups(mut scratch, s.regions.codec, has_hot, has_cold)
         comp_us = Os.now_us().saturating_sub(comp_start)
         if !ok {
+            region_note_failure(mut s)
             request_region_refresh(mut s)
             finish_region_frame(mut s, frame_us, frame.cap_us, false, "quiet")
             return
         }
     }
+    region_note_success(mut s)
     let hot_comp_bytes: i64 = if has_hot {
         scratch.encoder.groups[0u64].comp_bytes
     } else {
@@ -1275,6 +1312,7 @@ priv fn process_region_frame_inner(
         region_empty_mask(s)
     }
     planner.commit(decision.lossless, video_owned)
+    flush_ready_sets(mut s)
     let copied = match detect_info {
         .Some(d) => d.copies > 0i64,
         .None => false,
@@ -1290,7 +1328,11 @@ priv fn process_region_frame_inner(
     finish_region_frame(mut s, frame_us, frame.cap_us, motion.0, motion.1)
 }
 
-pub fn process_region_frame(mut s: Session, frame: LatestFrame, frame_us: i64) needs { Os , std.tasks.Tasks} {
+pub fn process_region_frame(
+    mut s: Session,
+    frame: LatestFrame,
+    frame_us: i64,
+) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
     if s.stopped || !s.regions.active {
         return
     }
@@ -1325,6 +1367,7 @@ pub fn process_region_frame(mut s: Session, frame: LatestFrame, frame_us: i64) n
     s.regions.decision = .Some(decision)
     s.regions.due_mask = .Some(due_mask)
     s.regions.scratch = scratch
+    rebuild_without_regions(mut s)
 }
 
 pub fn region_motion(
@@ -1415,7 +1458,7 @@ pub fn cancel_deferred_region_frame(mut s: Session) needs { Os } {
     s.deadlines.deferred_region_us = 0i64
 }
 
-pub fn fire_deferred_region_frame(mut s: Session) needs { Os , std.tasks.Tasks} {
+pub fn fire_deferred_region_frame(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
     s.deadlines.deferred_region_us = 0i64
     let old = std.mem.take<Option<(LatestFrame, i64)>>(mut s.regions.deferred_region_frame)
     let .Some(pending) = old else { return }
@@ -1606,6 +1649,7 @@ priv fn region_settle_tick_inner(
     )
     let pack_us = Os.now_us().saturating_sub(pack_start)
     if raw_len != expected_raw {
+        region_note_failure(mut s)
         request_region_refresh(mut s)
         return
     }
@@ -1613,6 +1657,7 @@ priv fn region_settle_tick_inner(
     let ok = compress_region_groups(mut scratch, s.regions.codec, true, false)
     let comp_us = Os.now_us().saturating_sub(comp_start)
     if !ok {
+        region_note_failure(mut s)
         request_region_refresh(mut s)
         return
     }
@@ -1637,6 +1682,7 @@ priv fn region_settle_tick_inner(
         )
         pack_us = pack_us.saturating_add(Os.now_us().saturating_sub(repack_start))
         if repacked_len != expected2 {
+            region_note_failure(mut s)
             request_region_refresh(mut s)
             return
         }
@@ -1644,6 +1690,7 @@ priv fn region_settle_tick_inner(
         let ok2 = compress_region_groups(mut scratch, s.regions.codec, true, false)
         comp_us = comp_us.saturating_add(Os.now_us().saturating_sub(recomp_start))
         if !ok2 {
+            region_note_failure(mut s)
             request_region_refresh(mut s)
             return
         }
@@ -1694,9 +1741,11 @@ priv fn region_settle_tick_inner(
     s.link.settle_blocks_since_line += picked.len().to_i64()
     update_region_estimate(mut s, comp_bytes, picked.len().to_i64())
     planner.commit(picked_mask, region_empty_mask(s))
+    flush_ready_sets(mut s)
+    region_note_success(mut s)
 }
 
-pub fn region_settle_tick(mut s: Session) needs { Os , std.tasks.Tasks} {
+pub fn region_settle_tick(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
     if s.stopped || !s.regions.active || s.regions.gpu is .None
         || s.regions.planner is .None {
         return
@@ -1724,6 +1773,7 @@ pub fn region_settle_tick(mut s: Session) needs { Os , std.tasks.Tasks} {
     s.regions.planner = .Some(planner)
     s.regions.due_mask = .Some(due)
     s.regions.scratch = scratch
+    rebuild_without_regions(mut s)
 }
 
 pub fn region_copy_active(s: Session) -> bool {
@@ -1775,18 +1825,10 @@ pub fn flush_region(mut s: Session, move set: PendingSet) needs { Os } {
     tiles.reverse()
     let tile = try { tiles.pop()? } catch { std.NotFound { .. } => return }
     let payload_bytes = std.bytes.Bytes.from_vec(tile.data)
-    let wire_bytes: i64 = payload_bytes.len().to_i64()
-        + sidetab.wire.FRAME_HEADER_LEN.to_i64()
-        + sidetab.wire.CIPHER_TAG_LEN.to_i64()
     let enc_done_us = enc_start_us
         .wrapping_add(info.pack_us)
         .wrapping_add(info.comp_us)
     let telemetry_on = telemetry_active(s)
-    let backlog = if telemetry_on {
-        ClientLink.backlog(s.client)
-    } else {
-        Backlog { frames: 0i64, bytes: 0i64 }
-    }
     if telemetry_on {
         let copy_fields: str = if info.copy_detected {
             let shift_text: str = match info.shift {
@@ -1800,13 +1842,26 @@ pub fn flush_region(mut s: Session, move set: PendingSet) needs { Os } {
         let line = "{\"t\":\"region\",\"pts\":${pts_micros},\"capUs\":${cap_us},\"rate\":${info.rate},\"refresh\":${region_bool_text(info.refresh)},\"rects\":${info.rect_count},\"blocksL\":${info.blocks_l},\"blocksV\":${info.blocks_v},\"blocksS\":${info.blocks_s},\"rawBytes\":${info.raw_bytes},\"compBytes\":${info.comp_bytes},\"diffUs\":${info.diff_us},\"packUs\":${info.pack_us},\"compUs\":${info.comp_us},\"codec\":\"${sidetab.region_codec.Codec.name(s.regions.codec)}\",\"why\":\"${info.why}\"${copy_fields}}"
         emit_telemetry_line(s, line)
     }
-    let send_start_us = Os.now_us()
-    ClientLink.send(s.client, sidetab.wire.REGION, move payload_bytes)
-    let send_done_us = Os.now_us()
-    if telemetry_on {
-        let line = "{\"t\":\"sent\",\"pts\":${pts_micros},\"scPtsUs\":${sc_pts_us},\"capUs\":${cap_us},\"encStartUs\":${enc_start_us},\"cutDoneUs\":${enc_start_us},\"encDoneUs\":${enc_done_us},\"sendStartUs\":${send_start_us},\"sendDoneUs\":${send_done_us},\"bytes\":${info.comp_bytes},\"wireBytes\":${wire_bytes},\"dirtyBytes\":0,\"mask\":1,\"key\":false,\"blFrames\":${backlog.frames},\"blBytes\":${backlog.bytes},\"rep\":\"r\",\"scaleUs\":0}"
-        emit_telemetry_line(s, line)
-    }
+    let token = begin_send_report(
+        mut s,
+        SEND_REPORT_REGION,
+        pts_micros,
+        sc_pts_us,
+        cap_us,
+        enc_start_us,
+        enc_start_us,
+        enc_done_us,
+        info.comp_bytes,
+        0i64,
+        1u8,
+        false,
+        false,
+        0i64,
+        0u64,
+    )
+    let messages: Vec<OutMessage> = Vec.with_capacity<OutMessage>(1u64)
+    messages.push(OutMessage.new(sidetab.wire.REGION, move payload_bytes))
+    ClientLink.send_set(s.client, move messages, token)
     s.link.region_bytes_since_line += info.comp_bytes
     let sent_at_us = Os.now_us().to_i64()
     s.video.unacked_sets.push(UnackedSet {

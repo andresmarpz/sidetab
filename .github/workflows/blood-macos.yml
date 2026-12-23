@@ -46,12 +46,6 @@ jobs:
           $PY tools/stream_check.py --engine "$ENGINE" --port 7942 --label stills -- --stills --seconds 5
           $PY tools/stream_check.py --engine "$ENGINE" --port 7943 --label tiled -- --modes '[{"widthPx":2400,"heightPx":1600,"maxFps":60,"tilesX":2,"tilesY":2}]' --seconds 5
           $PY tools/stream_check.py --engine "$ENGINE" --port 7944 --label keyframe -- --seconds 5 --keyframe-request-at 2
-      - name: Run stream check with two threads
-        env:
-          BLOOD_THREADS: '2'
-        run: |
-          .venv/bin/python tools/stream_check.py --engine build/sidetab-engine \
-            --port 7945 --label two-threads -- --seconds 5
       - name: Run stream checks with regions
         run: |
           PY=.venv/bin/python

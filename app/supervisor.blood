@@ -197,7 +197,8 @@ pub fn Engine.configure(engine: Engine, settings: Settings) {
         idle_refresh: Option.Some(settings.idle_refresh)
         lossless: Option.Some(settings.idle_refresh)
         dynamic_resolution: Option.Some(settings.dynamic_resolution)
-        regions: Option.Some(settings.regions)
+        // The old Windows app saved this as on for everyone, though it had no effect there.
+        regions: Option.Some(settings.regions && sidetab.settings.REGIONS_DEFAULT)
         front_buffer: Option.Some(settings.front_buffer)
         high_refresh: Option.Some(settings.high_refresh)
     }

@@ -302,7 +302,7 @@ pub fn has_pending_latest_frame(s: Session) -> bool {
     s.capture.latest_frame is .Some(_)
 }
 
-pub fn still_tick(mut s: Session) needs { Os, std.tasks.Tasks } {
+pub fn still_tick(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
     if s.stopped || !s.hello.supports_png_stills || !s.settings.lossless {
         return
     }
@@ -511,7 +511,7 @@ pub fn handle_still_event(mut s: Session, request_id: u32, frame: u64) needs { O
 pub fn handle_stills_ready(
     mut s: Session,
     generation: u64,
-) needs { Os, std.tasks.Tasks } {
+) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
     let _ = generation
     loop {
         let next: Option<StillResult> = match s.stills.worker {
@@ -578,7 +578,7 @@ pub fn handle_still_encoded(
     still_generation: u64,
     capture_us: u64,
     encode_us: u64,
-) needs { Os, std.tasks.Tasks } {
+) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
     if s.stopped || s.pipeline_generation != generation
         || s.stills.generation != still_generation {
         return

@@ -33,7 +33,7 @@ test "defaults match both engines" {
     let s = opts.settings
     assert s.scale == 2.0 && s.fps == 60 && s.bitrate_mbps == 50.0
     assert s.position == .Auto && s.prefer == .Sharpness
-    assert s.idle_refresh && s.lossless && s.dynamic_resolution && s.regions
+    assert s.idle_refresh && s.lossless && s.dynamic_resolution && s.regions == REGIONS_DEFAULT
     assert !s.front_buffer && !s.high_refresh
     assert s == Settings.default()
 }

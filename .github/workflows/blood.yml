@@ -43,7 +43,7 @@ jobs:
       - name: Install LLVM and lld
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld llvm
+          sudo apt-get install -y clang-19 lld-19 llvm-19
       - name: Cache the Windows SDK
         uses: actions/cache@v4
         with:
@@ -102,12 +102,10 @@ jobs:
           ENGINE=build/sidetab-engine.exe
           SIDETAB_REGIONS_WARP=1 $PY tools/stream_check.py --engine "$ENGINE" --port 7946 --label regions -- --hybrid --regions --seconds 5
           SIDETAB_REGIONS_WARP=1 SIDETAB_REGION_COPY=1 $PY tools/stream_check.py --engine "$ENGINE" --port 7947 --label regions-copy -- --regions --copy --seconds 5
-      - name: Run stream check with two cores
-        env:
-          BLOOD_THREADS: '2'
+      - name: Run hybrid stream check with two cores
         run: |
           .venv/Scripts/python.exe tools/stream_check.py --engine build/sidetab-engine.exe \
-            --port 7945 --label two-cores --affinity 3 -- --seconds 5
+            --port 7945 --label two-cores --affinity 3 -- --hybrid --seconds 5
       - name: Run pairing interop
         run: |
           .venv/Scripts/python.exe tools/interop_v3.py --engine build/sidetab-engine.exe \

@@ -1,11 +1,17 @@
 namespace panel.settings_tests
 
+priv fn regions_default() -> bool { true }
+
+priv fn regions_json() -> str {
+    if regions_default() { "true" } else { "false" }
+}
+
 test "saved settings take the engine defaults and snap to values it accepts" {
     let empty: panel.Settings = std.json.decode<panel.Settings>("{}")?
     assert empty.scale == 2.0f32 && empty.fps == 60u32 && empty.bitrate_mbps == 50u32
     assert empty.prefer is panel.Prefer.Sharpness && empty.idle_refresh
     assert empty.dynamic_resolution
-    assert empty.regions
+    assert empty.regions == regions_default()
     assert !empty.front_buffer
     assert !empty.high_refresh
     assert empty.position is panel.Position.Auto
@@ -28,7 +34,7 @@ test "settings from before the new options migrate to the nearest preset" {
     let old: panel.Settings = std.json.decode<panel.Settings>("{\"scale\":1.0,\"fps\":30,\"bitrate_mbps\":40,\"position\":\"right\"}")?
     let migrated: panel.Settings = old.sanitized()
     assert migrated.scale == 1.0f32 && migrated.fps == 30u32
-    assert migrated.regions
+    assert migrated.regions == regions_default()
     assert !migrated.front_buffer
     assert !migrated.high_refresh
     assert migrated.bitrate_mbps == 50u32
@@ -60,7 +66,8 @@ test "indices and protocol names follow the controls" {
 }
 
 test "the JSON text matches serde_json pretty output and replaces the file atomically" {
-    let expected: str = "{\n  \"scale\": 2.0,\n  \"fps\": 60,\n  \"bitrate_mbps\": 50,\n  \"prefer\": \"sharpness\",\n  \"idle_refresh\": true,\n  \"dynamic_resolution\": true,\n  \"regions\": true,\n  \"front_buffer\": false,\n  \"high_refresh\": false,\n  \"position\": \"auto\",\n  \"advanced\": false,\n  \"onboarded\": false\n}"
+    let rg: str = regions_json()
+    let expected: str = "{\n  \"scale\": 2.0,\n  \"fps\": 60,\n  \"bitrate_mbps\": 50,\n  \"prefer\": \"sharpness\",\n  \"idle_refresh\": true,\n  \"dynamic_resolution\": true,\n  \"regions\": ${rg},\n  \"front_buffer\": false,\n  \"high_refresh\": false,\n  \"position\": \"auto\",\n  \"advanced\": false,\n  \"onboarded\": false\n}"
     assert std.json.encode_pretty<panel.Settings>(panel.Settings {}) == expected
 
     provide { std.sys.Host } {
@@ -73,7 +80,7 @@ test "the JSON text matches serde_json pretty output and replaces the file atomi
         let saved: std.Result<(), std.sys.IoError> = panel.Settings.save_in(dir, settings)
         assert saved is std.Result.Ok(())
         let stored: str = std.sys.Fs.read_text(path.clone())?
-        assert stored == "{\n  \"scale\": 1.25,\n  \"fps\": 60,\n  \"bitrate_mbps\": 50,\n  \"prefer\": \"sharpness\",\n  \"idle_refresh\": true,\n  \"dynamic_resolution\": true,\n  \"regions\": true,\n  \"front_buffer\": false,\n  \"high_refresh\": false,\n  \"position\": \"auto\",\n  \"advanced\": false,\n  \"onboarded\": false\n}\n"
+        assert stored == "{\n  \"scale\": 1.25,\n  \"fps\": 60,\n  \"bitrate_mbps\": 50,\n  \"prefer\": \"sharpness\",\n  \"idle_refresh\": true,\n  \"dynamic_resolution\": true,\n  \"regions\": ${rg},\n  \"front_buffer\": false,\n  \"high_refresh\": false,\n  \"position\": \"auto\",\n  \"advanced\": false,\n  \"onboarded\": false\n}\n"
         let entries = std.sys.Fs.list(dir)?
         for entry in entries {
             assert !entry.name.starts_with("settings.json.tmp")

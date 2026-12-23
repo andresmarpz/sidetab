@@ -99,6 +99,19 @@ test "pixel scroll accumulator keeps fractions across messages" {
     assert bad is .None
     let nan = acc2.accumulate(bounds, 800, std.f32.NAN, 1.0)
     assert nan is .None
+
+    // Ten 1 px video messages at factor 0.5: old per-message rounding (half away from zero)
+    // sent 10 px; keeping fractions sends 5 px exactly, with each message at most 1 px.
+    let acc3 = sidetab.input_math.PixelScrollAccumulator.new()
+    let total: i32 = 0i32
+    let max_step: i32 = 0i32
+    for _ in 0..10 {
+        let .Some(part) = acc3.accumulate(bounds, 1600, 0.0, 1.0) else { assert false; return }
+        total += part.vertical
+        if part.vertical > max_step { max_step = part.vertical }
+    }
+    assert total == 5
+    assert max_step == 1
 }
 
 test "global point clamps normalized input to display edges" {

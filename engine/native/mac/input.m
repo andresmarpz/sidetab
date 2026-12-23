@@ -26,7 +26,18 @@ static void on_main(dispatch_block_t block) {
     else dispatch_sync(dispatch_get_main_queue(), block);
 }
 
+static uint32_t input_role_stream_enter(void) {
+    uint32_t previous = st_mac_thread_role_current();
+    st_thread_role(ST_THREAD_ROLE_STREAM);
+    return previous;
+}
+
+static void input_role_leave(uint32_t previous) {
+    st_thread_role(previous);
+}
+
 int32_t st_input_mouse(uint32_t action, double x, double y) {
+    uint32_t previous_role = input_role_stream_enter();
     CGEventType type;
     CGMouseButton button;
     switch (action) {
@@ -38,39 +49,47 @@ int32_t st_input_mouse(uint32_t action, double x, double y) {
         case ST_MOUSE_RIGHT_UP:   type = kCGEventRightMouseUp;  button = kCGMouseButtonRight; break;
         default:
             st_logf("st_input_mouse: unknown action %u", action);
+            input_role_leave(previous_role);
             return 0;
     }
     if (!isfinite(x) || !isfinite(y)) {
         st_logf("st_input_mouse: non-finite position");
+        input_role_leave(previous_role);
         return 0;
     }
-    if (!require_accessibility()) return 0;
+    if (!require_accessibility()) { input_role_leave(previous_role); return 0; }
 
     CGEventRef event = CGEventCreateMouseEvent(NULL, type, CGPointMake(x, y), button);
     if (!event) {
         st_logf("st_input_mouse: CGEventCreateMouseEvent failed");
+        input_role_leave(previous_role);
         return 0;
     }
     CGEventPost(kCGHIDEventTap, event);
     CFRelease(event);
+    input_role_leave(previous_role);
     return 1;
 }
 
 int32_t st_input_scroll(int32_t dx, int32_t dy, uint32_t at_point, double x, double y) {
+    uint32_t previous_role = input_role_stream_enter();
     if (at_point && (!isfinite(x) || !isfinite(y))) {
         st_logf("st_input_scroll: non-finite position");
+        input_role_leave(previous_role);
         return 0;
     }
-    if (!require_accessibility()) return 0;
+    if (!require_accessibility()) { input_role_leave(previous_role); return 0; }
 
     CGEventRef event = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, (int32_t)dy, (int32_t)dx);
     if (!event) {
         st_logf("st_input_scroll: CGEventCreateScrollWheelEvent failed");
+        input_role_leave(previous_role);
         return 0;
     }
     if (at_point) CGEventSetLocation(event, CGPointMake(x, y));
     CGEventPost(kCGHIDEventTap, event);
     CFRelease(event);
+    input_role_leave(previous_role);
     return 1;
 }
 

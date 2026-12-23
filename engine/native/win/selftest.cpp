@@ -1182,6 +1182,7 @@ static bool exercise_encoders(void) {
 
 bool exercise_capture(void);
 int capture_bench_main(void);
+bool exercise_system(void);
 
 int main(int argc, char **argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1227,6 +1228,8 @@ int main(int argc, char **argv) {
     ok = exercise_capture() && ok;
     begin_test("encoders");
     ok = exercise_encoders() && ok;
+    begin_test("system");
+    ok = exercise_system() && ok;
     begin_test("streaming");
     st_streaming(1);
     st_streaming(0);

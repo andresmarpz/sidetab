@@ -618,6 +618,8 @@ priv fn recv_exact(sock: u64, mut buf: std.bytes.Bytes, count: u64, deadline_us:
 }
 
 priv fn reader_loop(link: ClientLink, to: Sender<EngineMail>) needs { Os } {
+    Os.thread_role(THREAD_ROLE_STREAM)
+    defer Os.thread_role(THREAD_ROLE_NORMAL)
     std.sync.Shared.with<ClientCore, ()>(link.core, |core: ClientCore| -> () {
         reader_run(core, to)
     })
@@ -853,6 +855,8 @@ priv fn session_run(core: ClientCore) needs { Os } {
 }
 
 priv fn writer_loop(link: ClientLink) needs { Os, std.tasks.Tasks } {
+    Os.thread_role(THREAD_ROLE_STREAM)
+    defer Os.thread_role(THREAD_ROLE_NORMAL)
     let own: ClientLink = ClientLink.share(link)
     std.sync.Shared.with<ClientCore, ()>(own.core, |core: ClientCore| -> () {
         writer_run(core)

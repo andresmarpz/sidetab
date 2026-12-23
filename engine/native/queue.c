@@ -8,15 +8,10 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 typedef CRITICAL_SECTION Mutex;
-typedef CONDITION_VARIABLE Condition;
 #define mutex_init(m) InitializeCriticalSection(m)
 #define mutex_free(m) DeleteCriticalSection(m)
 #define mutex_lock(m) EnterCriticalSection(m)
 #define mutex_unlock(m) LeaveCriticalSection(m)
-#define condition_init(c) InitializeConditionVariable(c)
-#define condition_free(c) ((void)(c))
-#define condition_signal(c) WakeConditionVariable(c)
-static void condition_wait(Condition *c, Mutex *m, int64_t us) { SleepConditionVariableCS(c, m, (DWORD)((us + 999) / 1000)); }
 #else
 #include <pthread.h>
 #include <time.h>
@@ -61,7 +56,12 @@ void st_bytes_free(StHandle handle) { free((void *)(uintptr_t)handle); }
 
 typedef struct Queue {
     Mutex mutex;
+#ifdef _WIN32
+    HANDLE posted;
+    HANDLE timer;
+#else
     Condition ready;
+#endif
     StEvent *ring;
     size_t capacity, head, count;
     int wake_pending;
@@ -77,8 +77,28 @@ StHandle st_queue_new(void) {
         return 0;
     }
     mutex_init(&queue->mutex);
+#ifdef _WIN32
+    queue->posted = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!queue->posted) {
+        mutex_free(&queue->mutex);
+        free(queue->ring);
+        free(queue);
+        return 0;
+    }
+    queue->timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!queue->timer) queue->timer = CreateWaitableTimerW(NULL, FALSE, NULL);
+#else
     condition_init(&queue->ready);
+#endif
     return (StHandle)(uintptr_t)queue;
+}
+
+static void queue_signal(Queue *queue) {
+#ifdef _WIN32
+    SetEvent(queue->posted);
+#else
+    condition_signal(&queue->ready);
+#endif
 }
 
 static void release_event(const StEvent *event) {
@@ -91,7 +111,12 @@ void st_queue_free(StHandle handle) {
     Queue *queue = (Queue *)(uintptr_t)handle;
     if (!queue) return;
     for (size_t i = 0; i < queue->count; i++) release_event(&queue->ring[(queue->head + i) % queue->capacity]);
+#ifdef _WIN32
+    if (queue->timer) CloseHandle(queue->timer);
+    if (queue->posted) CloseHandle(queue->posted);
+#else
     condition_free(&queue->ready);
+#endif
     mutex_free(&queue->mutex);
     free(queue->ring);
     free(queue);
@@ -116,24 +141,55 @@ void st_queue_post(StHandle handle, const StEvent *event) {
         release_event(event);
         return;
     }
+    int signal = queue->count == 0 && !queue->wake_pending;
     queue->ring[(queue->head + queue->count++) % queue->capacity] = *event;
-    condition_signal(&queue->ready);
+    if (signal) queue_signal(queue);
     mutex_unlock(&queue->mutex);
 }
 
 void st_queue_wake(StHandle handle) {
     Queue *queue = (Queue *)(uintptr_t)handle;
     mutex_lock(&queue->mutex);
+    int signal = !queue->wake_pending && queue->count == 0;
     queue->wake_pending = 1;
-    condition_signal(&queue->ready);
+    if (signal) queue_signal(queue);
     mutex_unlock(&queue->mutex);
 }
+
+#ifdef _WIN32
+static void queue_wait_timeout(Queue *queue, int64_t timeout_us) {
+    if (queue->timer) {
+        const int64_t max_wait_us = 365LL * 24 * 3600 * 1000000LL;
+        if (timeout_us > max_wait_us) timeout_us = max_wait_us;
+        LARGE_INTEGER due;
+        due.QuadPart = -(timeout_us * 10LL);
+        if (SetWaitableTimer(queue->timer, &due, 0, NULL, NULL, FALSE)) {
+            HANDLE handles[2] = {queue->posted, queue->timer};
+            WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+            return;
+        }
+    }
+    DWORD ms = (DWORD)((timeout_us + 999) / 1000);
+    if (ms == 0) ms = 1;
+    if (ms > 0xFFFFFFFEul) ms = 0xFFFFFFFEul;
+    WaitForSingleObject(queue->posted, ms);
+}
+#endif
 
 int32_t st_queue_wait(StHandle handle, StEvent *out, int64_t timeout_us) {
     Queue *queue = (Queue *)(uintptr_t)handle;
     int32_t got = 0;
     mutex_lock(&queue->mutex);
-    if (!queue->count && !queue->wake_pending && timeout_us > 0) condition_wait(&queue->ready, &queue->mutex, timeout_us);
+    if (!queue->count && !queue->wake_pending && timeout_us > 0) {
+#ifdef _WIN32
+        ResetEvent(queue->posted);
+        mutex_unlock(&queue->mutex);
+        queue_wait_timeout(queue, timeout_us);
+        mutex_lock(&queue->mutex);
+#else
+        condition_wait(&queue->ready, &queue->mutex, timeout_us);
+#endif
+    }
     if (queue->wake_pending) {
         queue->wake_pending = 0;
         *out = (StEvent){.kind = ST_EVENT_WAKE};

@@ -280,7 +280,17 @@ uint32_t st_permissions(uint32_t request);  // request 1: let the OS ask the use
 
 // Posts QUIT and FRONT_APP events to `queue`.
 void st_watch_system(StHandle queue);
-// Low-latency scheduling while a stream runs (App Nap off, 1 ms timers).
+// ---- CPU scheduling ----------------------------------------------------------------------
+
+enum {
+    ST_THREAD_ROLE_NORMAL = 0,
+    ST_THREAD_ROLE_STREAM = 1,   // session, sockets and input injection
+    ST_THREAD_ROLE_CAPTURE = 2,  // native capture and encode workers
+};
+// Changes the calling thread's scheduling role. Normal restores the thread's previous state.
+void st_thread_role(uint32_t role);
+
+// Low-latency scheduling while a stream runs (App Nap off, 1 ms timers, no EcoQoS).
 void st_streaming(uint32_t active);
 void st_log(const uint8_t *text, size_t len);  // one line to stderr with a wall-clock time
 

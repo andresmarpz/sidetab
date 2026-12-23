@@ -267,6 +267,7 @@ bool create_private_d3d11(IDXGIAdapter1 *adapter, ComPtr<ID3D11Device> &device, 
     }
     ComPtr<ID3D11Multithread> multithread;
     if (SUCCEEDED(device.As(&multithread))) multithread->SetMultithreadProtected(TRUE);
+    win_apply_gpu_scheduling(device.Get());
     return true;
 }
 

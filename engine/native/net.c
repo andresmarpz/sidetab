@@ -30,7 +30,8 @@ typedef int Sock;
 // Loopback measurement on macOS with a non-reading peer (SO_NWRITE with a blocked 16 KiB send):
 // default TCP_NOTSENT_LOWAT 0 held 657080 B; TCP_NOTSENT_LOWAT 32768 held 279680 B (~56 ms at
 // 40 Mb/s), while SO_SNDBUF=16384 held 16384 B but caps throughput. Windows has no
-// TCP_NOTSENT_LOWAT, so it uses SO_SNDBUF=65536 (65536 B blocked on macOS).
+// TCP_NOTSENT_LOWAT; leaving SO_SNDBUF unset keeps Windows' dynamic send buffering, which grows
+// with the connection's bandwidth-delay product (a fixed 64 KiB cap throttles high-RTT Wi-Fi).
 static void tune_stream(Sock sock) {
     int one = 1;
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));
@@ -45,9 +46,6 @@ static void tune_stream(Sock sock) {
     int lowat = 32 * 1024;
     setsockopt(sock, IPPROTO_TCP, 513, (const char *)&lowat, sizeof(lowat));
 #endif
-#else
-    int sndbuf = 64 * 1024;
-    setsockopt(sock, SOL_SOCKET, SO_SNDBUF, (const char *)&sndbuf, sizeof(sndbuf));
 #endif
 }
 

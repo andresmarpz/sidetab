@@ -6,15 +6,140 @@
 #include <iphlpapi.h>
 #include <windns.h>
 #include <mmsystem.h>
+#include <avrt.h>
+#include <winternl.h>
+#include <d3dkmthk.h>
 #include <wctype.h>
 
 #include <stdio.h>
+#include <mutex>
 
 #include "../platform.h"
 #include "win.h"
 #include "win_internal.h"
 
 struct Advertise;
+
+// ---- GPU scheduling -----------------------------------------------------------------------
+
+static std::once_flag g_gpu_process_once;
+static std::once_flag g_gpu_log_once;
+
+static void gpu_scheduling_fail(const char *what, unsigned long code) {
+    std::call_once(g_gpu_log_once, [what, code]() {
+        win_log("[gpu] %s failed (0x%lx); continuing without GPU priority", what, code);
+    });
+}
+
+static void apply_process_gpu_scheduling(void) {
+    HANDLE token = NULL;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
+        LUID luid;
+        if (LookupPrivilegeValueW(NULL, L"SeIncreaseBasePriorityPrivilege", &luid)) {
+            TOKEN_PRIVILEGES privileges;
+            memset(&privileges, 0, sizeof(privileges));
+            privileges.PrivilegeCount = 1;
+            privileges.Privileges[0].Luid = luid;
+            privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            AdjustTokenPrivileges(token, FALSE, &privileges, sizeof(privileges), NULL, NULL);
+        }
+        CloseHandle(token);
+    }
+    HMODULE gdi32 = GetModuleHandleW(L"gdi32.dll");
+    if (!gdi32) gdi32 = LoadLibraryW(L"gdi32.dll");
+    if (!gdi32) {
+        gpu_scheduling_fail("load gdi32", (unsigned long)GetLastError());
+        return;
+    }
+    typedef NTSTATUS(APIENTRY *SetProcessPriorityFn)(HANDLE, D3DKMT_SCHEDULINGPRIORITYCLASS);
+    SetProcessPriorityFn set_priority = reinterpret_cast<SetProcessPriorityFn>(
+        GetProcAddress(gdi32, "D3DKMTSetProcessSchedulingPriorityClass"));
+    if (!set_priority) {
+        gpu_scheduling_fail("D3DKMTSetProcessSchedulingPriorityClass", (unsigned long)GetLastError());
+        return;
+    }
+    // HIGH rather than REALTIME: realtime can freeze NVIDIA encoders, especially with HAGS.
+    NTSTATUS status = set_priority(GetCurrentProcess(), D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH);
+    if (status < 0) gpu_scheduling_fail("D3DKMTSetProcessSchedulingPriorityClass", (unsigned long)status);
+}
+
+void win_apply_gpu_scheduling(ID3D11Device *device) {
+    if (!device) return;
+    std::call_once(g_gpu_process_once, apply_process_gpu_scheduling);
+    IDXGIDevice *dxgi_device = NULL;
+    HRESULT hr = device->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void **>(&dxgi_device));
+    if (FAILED(hr) || !dxgi_device) {
+        gpu_scheduling_fail("QueryInterface(IDXGIDevice)", (unsigned long)hr);
+        return;
+    }
+    hr = dxgi_device->SetGPUThreadPriority(7);
+    dxgi_device->Release();
+    if (FAILED(hr)) gpu_scheduling_fail("IDXGIDevice::SetGPUThreadPriority", (unsigned long)hr);
+}
+
+// ---- CPU scheduling ----------------------------------------------------------------------
+
+static _Thread_local uint32_t thread_role_current = ST_THREAD_ROLE_NORMAL;
+static _Thread_local int thread_role_saved_priority = THREAD_PRIORITY_NORMAL;
+static _Thread_local int thread_role_priority_saved = 0;
+static _Thread_local HANDLE thread_role_task = NULL;
+
+uint32_t win_thread_role_current(void) {
+    return thread_role_current;
+}
+
+static void role_leave_mmcss(void) {
+    if (thread_role_task) {
+        if (!AvRevertMmThreadCharacteristics(thread_role_task)) {
+            win_log("[role] AvRevertMmThreadCharacteristics failed (%lu)", (unsigned long)GetLastError());
+        }
+        thread_role_task = NULL;
+    }
+    if (thread_role_priority_saved) {
+        if (!SetThreadPriority(GetCurrentThread(), thread_role_saved_priority)) {
+            win_log("[role] SetThreadPriority restore failed (%lu)", (unsigned long)GetLastError());
+        }
+        thread_role_priority_saved = 0;
+    }
+}
+
+void st_thread_role(uint32_t role) {
+    if (role > ST_THREAD_ROLE_CAPTURE) {
+        win_log("[role] unknown role %u", (unsigned)role);
+        return;
+    }
+    if (role == thread_role_current) return;
+    if (role == ST_THREAD_ROLE_NORMAL) {
+        role_leave_mmcss();
+        thread_role_current = ST_THREAD_ROLE_NORMAL;
+        return;
+    }
+    if (!thread_role_priority_saved && !thread_role_task) {
+        int priority = GetThreadPriority(GetCurrentThread());
+        if (priority != THREAD_PRIORITY_ERROR_RETURN) {
+            thread_role_saved_priority = priority;
+            thread_role_priority_saved = 1;
+        }
+    }
+    // "Capture" is MMCSS's background capture/encode task: Medium category,
+    // Background Only, so it keeps its share without a window or foreground focus.
+    if (!thread_role_task && !thread_role_priority_saved) {
+        DWORD task_index = 0;
+        thread_role_task = AvSetMmThreadCharacteristicsW(L"Capture", &task_index);
+    }
+    AVRT_PRIORITY priority = role == ST_THREAD_ROLE_STREAM ? AVRT_PRIORITY_CRITICAL : AVRT_PRIORITY_HIGH;
+    if (thread_role_task) {
+        if (!AvSetMmThreadPriority(thread_role_task, priority)) {
+            win_log("[role] AvSetMmThreadPriority failed (%lu)", (unsigned long)GetLastError());
+        }
+    } else {
+        int fallback = role == ST_THREAD_ROLE_STREAM ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_ABOVE_NORMAL;
+        if (!SetThreadPriority(GetCurrentThread(), fallback)) {
+            win_log("[role] SetThreadPriority failed (%lu)", (unsigned long)GetLastError());
+        }
+    }
+    thread_role_current = role;
+}
 
 // ---- Process main loop ---------------------------------------------------------------------
 
@@ -687,8 +812,11 @@ static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
     }
 }
 
+static std::once_flag g_nvapi_once;
+
 void st_watch_system(StHandle queue) {
     win_ensure_dpi_awareness();
+    std::call_once(g_nvapi_once, win_nvapi_drs_apply);
     InterlockedExchangePointer(&g_watch_queue, (PVOID)(uintptr_t)queue);
     if (!SetConsoleCtrlHandler(console_ctrl_handler, TRUE)) {
         win_log("[system] SetConsoleCtrlHandler failed (%lu)", (unsigned long)GetLastError());
@@ -697,10 +825,35 @@ void st_watch_system(StHandle queue) {
 
 static volatile LONG g_streaming_refs = 0;
 
+static void set_power_throttling(uint32_t streaming) {
+    static LONG logged = 0;
+    PROCESS_POWER_THROTTLING_STATE state;
+    memset(&state, 0, sizeof(state));
+    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    if (streaming) {
+        state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED |
+            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+        state.StateMask = 0;
+    } else {
+        // Return the process to system-managed throttling.
+        state.ControlMask = 0;
+        state.StateMask = 0;
+    }
+    if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state))) {
+        if (InterlockedCompareExchange(&logged, 1, 0) == 0) {
+            win_log("[system] SetProcessInformation(ProcessPowerThrottling) failed (%lu)",
+                    (unsigned long)GetLastError());
+        }
+    }
+}
+
 void st_streaming(uint32_t active) {
     if (active) {
         LONG previous = InterlockedIncrement(&g_streaming_refs);
         if (previous == 1) {
+            // Allow timer resolution and keep the process out of EcoQoS while streaming.
+            std::call_once(g_nvapi_once, win_nvapi_drs_apply);
+            set_power_throttling(1);
             MMRESULT result = timeBeginPeriod(1);
             if (result != TIMERR_NOERROR) {
                 win_log("[system] timeBeginPeriod(1) failed (%u)", (unsigned)result);
@@ -713,6 +866,7 @@ void st_streaming(uint32_t active) {
             if (result != TIMERR_NOERROR) {
                 win_log("[system] timeEndPeriod(1) failed (%u)", (unsigned)result);
             }
+            set_power_throttling(0);
         } else if (remaining < 0) {
             InterlockedExchange(&g_streaming_refs, 0);
         }

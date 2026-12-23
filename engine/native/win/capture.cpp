@@ -1407,6 +1407,7 @@ struct Capture {
 };
 
 static void capture_thread(Capture *capture) {
+    st_thread_role(ST_THREAD_ROLE_CAPTURE);
     bool ok = false;
     try {
         ok = capture->init();

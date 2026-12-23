@@ -214,6 +214,7 @@ pub fn tablet_menu_overlay(mut v: ui.View<UiMsg>, s: State, t: Theme, content_w:
                     color: .Some(t.c.danger.fg)
                     font: t.ty.ui_medium.font(.Left)
                     radius: 4.0
+                    text_trim: ui.TextTrim.Cap
                     pad: insets(8.0, 4.0, 8.0, 4.0)
                 })
                 v.button_box("forget-item", "Forget", .Fill, .Fixed { pt: 28.0 }, item_st, UiMsg.AskForget(target.clone()))

@@ -33,7 +33,10 @@ fn scene_pair_request(mut s: State, kind: PairKind, code: str, transport: Transp
 
 pub fn scene_state(name: str, now_ns: u64) -> State {
     let s: State = State.sample()
-    if name == "get-app" {
+    if name == "welcome" {
+        s.onboarding = Option.Some(Step.Welcome)
+        s.onboarding_entered = true
+    } else if name == "get-app" {
         s.onboarding = Option.Some(Step.GetApp)
     } else if name == "connected-usb" {
         let _ = s
@@ -522,12 +525,10 @@ pub fn app_shell(rt: AppRuntime, mut sh: ui.app.Shell<WinId, UiMsg>) {
         sh.on_close(UiMsg.TrayEscape)
         sh.on_change(|info: ui.WindowInfo| -> UiMsg { UiMsg.TrayFocus(info.focused) })
     }
-    if rt.tray.installed {
-        if rt.tray.wake_fd >= 0i32 {
-            sh.fd(rt.tray.wake_fd, UiMsg.TrayEvents)
-        } else {
-            sh.every("tray-poll", std.time.millis(60), UiMsg.TrayEvents)
-        }
+    if rt.tray.wake_fd >= 0i32 {
+        sh.fd(rt.tray.wake_fd, UiMsg.TrayEvents)
+    } else {
+        sh.every("tray-poll", std.time.millis(60), UiMsg.TrayEvents)
     }
     if rt.next_poll_ns > 0u64 {
         sh.at("poll", rt.next_poll_ns, UiMsg.AppPoll)
@@ -551,7 +552,9 @@ fn drain_tray_events(mut rt: AppRuntime, now_ns: u64) -> bool needs { Panel } {
         if Panel.next_event(mut ev) == 0i32 {
             break
         }
-        if ev.kind == EVENT_CLICK {
+        if ev.kind == EVENT_WAKE {
+            changed = true
+        } else if ev.kind == EVENT_CLICK {
             let was_shown: bool = rt.tray.shown
             let had_origin: bool = rt.tray.has_origin
             let ox: f32 = rt.tray.origin_x
@@ -593,6 +596,7 @@ fn after_turn(mut r: ui.app.Runner<WinId, UiMsg>, mut rt: AppRuntime) needs { ui
         rt.ready = true
         tray_install(mut rt.tray, rt.app.state)
         let _ = Panel.set_max_size(600.0, 960.0)
+        Panel.setup_app_menu()
         let _ = r.with_window(WIN_MAIN, |mut sh| { let _ = install_font_features(mut sh) })
         if rt.pending_minimize {
             Panel.minimize_app()
@@ -602,7 +606,7 @@ fn after_turn(mut r: ui.app.Runner<WinId, UiMsg>, mut rt: AppRuntime) needs { ui
     }
     if !rt.popover_prepared {
         let ok = r.with_window(WIN_POPOVER, |mut sh| { let _ = install_font_features(mut sh) })
-        if ok {
+        if ok && Panel.fix_popover() != 0i32 {
             rt.popover_prepared = true
             let _ = r.invalidate(WIN_POPOVER)
         }
@@ -789,6 +793,9 @@ pub fn main() -> u8 {
         return provide { Panel, ui.WindowHost, std.tasks.PoolTasks } {
         let dark = mode_theme == "dark"
         let now_ns: u64 = std.perf.now_ns()
+        if mode_scene == "popover" || mode_scene == "popover-idle" {
+            return snapshot_popover(out, dark, mode_scene == "popover-idle")
+        }
         let state: State = scene_state(mode_scene, now_ns)
         let tok_theme: ui.tokens.Theme = if dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
         let sh = ui.Window.open(520.0, 720.0, "Sidetab", tok_theme, ui.SurfaceMode.Headless { scale: .Retina2x })

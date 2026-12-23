@@ -235,6 +235,45 @@ test "the computer name renames in place on settings" {
     assert has_node(w, row)
 }
 
+test "Tab moves focus and Enter activates the focused switch" {
+    let s = settings_state()
+    let w = settings_window()
+    let app = test_app(move s)
+    test_step(mut w, app)
+    let card = page_content().child("advanced-section").child("advanced-card")
+    let sw = card.child("dynamic-resolution-row").child("dynamic-resolution-row-switch").child("action")
+    let before: bool = app.state.settings.dynamic_resolution
+    test_click(mut w, mut app, sw)
+    assert app.state.settings.dynamic_resolution == !before
+    assert w.focused() == sw
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Enter }, test_draw, test_on)
+    assert app.state.settings.dynamic_resolution == before
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Tab }, test_draw, test_on)
+    assert w.focused() != sw
+}
+
+test "Enter saves a computer rename" {
+    let s = settings_state()
+    let w = settings_window()
+    let app = test_app(move s)
+    test_step(mut w, app)
+    let card = page_content().child("connection-section").child("connection-card")
+    test_click(mut w, mut app, card.child("computer-row").child("rename-computer"))
+    assert app.state.renaming
+    test_step(mut w, app)
+    let input = card.child("computer-rename").child("editor").child("computer-name-input")
+    test_click(mut w, mut app, input)
+    app.state.rename_edit.set("Ada's Laptop")
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Enter }, test_draw, test_on)
+    assert !app.state.renaming
+    assert app.state.computer_name() == "Ada's Laptop"
+}
+
+test "titlebar leading inset reserves traffic lights only on macOS" {
+    assert leading_inset_for(Os.Mac) == 76.0f32
+    assert leading_inset_for(Os.Windows) == 0.0f32
+}
+
 test "settings pairs over wifi with the qr sheet" {
     let s = settings_state()
     let w = settings_window()

@@ -588,9 +588,153 @@ void sp_login_settings(void) {
     }
 }
 
-// ---- App id, focus, minimize ---------------------------------------------------------------
+// ---- App id, system observers, menu -------------------------------------------------------
 
-void sp_set_app_id(void) {}
+int32_t sp_fix_popover(void) {
+    return 1;
+}
+
+static NSMutableArray *gObservers;
+
+static void sp_add_observer(id<NSObject> token) {
+    if (!gObservers) gObservers = [[NSMutableArray alloc] init];
+    if (gObservers && token) [gObservers addObject:token];
+}
+
+static void sp_install_system_observers(void) {
+    static BOOL installed = NO;
+    if (installed) return;
+    installed = YES;
+    void (^wake)(NSNotification *) = ^(NSNotification *note) {
+        (void)note;
+        sp_post_event(SP_EVENT_WAKE, 0);
+    };
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    sp_add_observer([center addObserverForName:NSSystemColorsDidChangeNotification
+                                        object:nil
+                                         queue:[NSOperationQueue mainQueue]
+                                    usingBlock:wake]);
+    NSWorkspace *workspace = [NSWorkspace sharedWorkspace];
+    NSNotificationCenter *workspaceCenter = workspace.notificationCenter;
+    for (NSNotificationName name in @[NSWorkspaceWillSleepNotification,
+                                       NSWorkspaceDidWakeNotification,
+                                       NSWorkspaceScreensDidSleepNotification,
+                                       NSWorkspaceScreensDidWakeNotification]) {
+        sp_add_observer([workspaceCenter addObserverForName:name
+                                                     object:nil
+                                                      queue:[NSOperationQueue mainQueue]
+                                                 usingBlock:wake]);
+    }
+    NSDistributedNotificationCenter *distributed = [NSDistributedNotificationCenter defaultCenter];
+    sp_add_observer([distributed addObserverForName:@"AppleInterfaceThemeChangedNotification"
+                                              object:nil
+                                               queue:[NSOperationQueue mainQueue]
+                                          usingBlock:wake]);
+}
+
+static NSString *sp_bundle_display_name(void) {
+    NSBundle *bundle = [NSBundle mainBundle];
+    for (NSString *key in @[@"CFBundleDisplayName", @"CFBundleName"]) {
+        id value = [bundle objectForInfoDictionaryKey:key];
+        if ([value isKindOfClass:[NSString class]] && [(NSString *)value length] > 0) {
+            return value;
+        }
+    }
+    NSString *process = [[NSProcessInfo processInfo] processName];
+    return process.length > 0 ? process : @"Sidetab";
+}
+
+static BOOL sp_menu_has_action(NSMenu *menu, SEL action) {
+    for (NSInteger i = 0; i < (NSInteger)menu.numberOfItems; i++) {
+        NSMenuItem *item = [menu itemAtIndex:i];
+        if (item.action == action) return YES;
+    }
+    return NO;
+}
+
+static NSMenu *sp_top_menu(NSMenu *bar, NSString *title) {
+    for (NSInteger i = 0; i < (NSInteger)bar.numberOfItems; i++) {
+        NSMenu *sub = [[bar itemAtIndex:i] submenu];
+        if (sub && [sub.title isEqualToString:title]) return sub;
+    }
+    return nil;
+}
+
+void sp_setup_app_menu(void) {
+    static BOOL patched = NO;
+    if (patched) return;
+    @autoreleasepool {
+        NSMenu *bar = [NSApp mainMenu];
+        if (!bar || bar.numberOfItems == 0) return;
+        NSMenu *appMenu = [[bar itemAtIndex:0] submenu];
+        if (!appMenu) return;
+        NSString *name = sp_bundle_display_name();
+        if (!sp_menu_has_action(appMenu, @selector(orderFrontStandardAboutPanel:))) {
+            NSMenuItem *about = [[NSMenuItem alloc]
+                initWithTitle:[@"About " stringByAppendingString:name]
+                       action:@selector(orderFrontStandardAboutPanel:)
+                keyEquivalent:@""];
+            [appMenu insertItem:about atIndex:0];
+            [appMenu insertItem:[NSMenuItem separatorItem] atIndex:1];
+        }
+        BOOL hasServices = NO;
+        for (NSInteger i = 0; i < (NSInteger)appMenu.numberOfItems; i++) {
+            NSMenuItem *item = [appMenu itemAtIndex:i];
+            if (item.submenu && [item.submenu.title isEqualToString:@"Services"]) {
+                hasServices = YES;
+                break;
+            }
+        }
+        if (!hasServices) {
+            NSMenu *services = [[NSMenu alloc] initWithTitle:@"Services"];
+            NSMenuItem *servicesItem = [[NSMenuItem alloc] initWithTitle:@"Services"
+                                                                   action:NULL
+                                                            keyEquivalent:@""];
+            servicesItem.submenu = services;
+            NSInteger after = 0;
+            for (NSInteger i = 0; i < (NSInteger)appMenu.numberOfItems; i++) {
+                if ([appMenu itemAtIndex:i].action == @selector(orderFrontStandardAboutPanel:)) {
+                    after = i + 1;
+                    break;
+                }
+            }
+            if (after > 0) {
+                [appMenu insertItem:[NSMenuItem separatorItem] atIndex:after];
+                [appMenu insertItem:servicesItem atIndex:after + 1];
+                [appMenu insertItem:[NSMenuItem separatorItem] atIndex:after + 2];
+            } else {
+                [appMenu insertItem:servicesItem atIndex:0];
+                [appMenu insertItem:[NSMenuItem separatorItem] atIndex:1];
+            }
+            [NSApp setServicesMenu:services];
+        }
+        NSMenu *editMenu = sp_top_menu(bar, @"Edit");
+        if (editMenu && !sp_menu_has_action(editMenu, @selector(startDictation:))) {
+            [editMenu addItem:[NSMenuItem separatorItem]];
+            [editMenu addItemWithTitle:@"Start Dictation"
+                                action:@selector(startDictation:)
+                         keyEquivalent:@""];
+            NSMenuItem *emoji = [editMenu addItemWithTitle:@"Emoji & Symbols"
+                                                    action:@selector(orderFrontCharacterPalette:)
+                                             keyEquivalent:@" "];
+            emoji.keyEquivalentModifierMask =
+                NSEventModifierFlagCommand | NSEventModifierFlagControl;
+        }
+        NSMenu *windowMenu = sp_top_menu(bar, @"Window");
+        if (windowMenu && !sp_menu_has_action(windowMenu, @selector(arrangeInFront:))) {
+            [windowMenu addItem:[NSMenuItem separatorItem]];
+            [windowMenu addItemWithTitle:@"Bring All to Front"
+                                   action:@selector(arrangeInFront:)
+                            keyEquivalent:@""];
+        }
+        patched = YES;
+    }
+}
+
+void sp_set_app_id(void) {
+    sp_install_system_observers();
+    sp_setup_app_menu();
+}
 
 static NSWindow *sp_main_window(void) {
     NSWindow *main = [NSApp mainWindow];

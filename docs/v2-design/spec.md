@@ -1,6 +1,9 @@
 # Sidetab app v2: design spec
 
 Status: design only, iteration 2. No code changed.
+> Historical design record: this spec names Rune and rune-kit because the panel was first
+> designed for that toolkit. The implemented panel is the Blood package `panel` in `app/`
+> (`app/*.blood` and `app/native/`). Rune component names below are design history.
 Paper: file "Rune Kit", page "Sidetab App v2". The page "Sidetab App v1" is kept as a reference.
 Toolkit: Rune and rune-kit at rev `ab1a2a6`. Screens use only rune-kit default components, layout containers, kit type styles and kit tokens. Two things are drawn by the app: the device illustrations (plain shapes) and one icon (the gear, see [Gaps](#6-gaps)). Anything else the kit lacks is listed under Gaps, not faked.
 

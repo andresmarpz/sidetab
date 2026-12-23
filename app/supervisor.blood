@@ -400,14 +400,7 @@ priv fn run_child(
     let exited: bool = false
 
     loop {
-        if !quit_started && load_bool(quitting) {
-            let cmd: sidetab.control.Command = sidetab.control.Command.quit()
-            let _ = write_command(mut child, cmd)
-            std.sys.IoChild.close_stdin(mut child)
-            quit_started = true
-            quit_deadline = std.sys.Clock.now() + QUIT_GRACE_NS
-        }
-        // Drain queued commands without blocking the UI.
+        // Write queued commands first so marks queued by shutdown precede quit.
         let reading_cmds: bool = true
         while reading_cmds {
             let next: std.Result<sidetab.control.Command, std.sync.TryRecvError> = commands.try_recv()
@@ -436,6 +429,13 @@ priv fn run_child(
                     }
                 },
             }
+        }
+        if !quit_started && load_bool(quitting) {
+            let cmd: sidetab.control.Command = sidetab.control.Command.quit()
+            let _ = write_command(mut child, cmd)
+            std.sys.IoChild.close_stdin(mut child)
+            quit_started = true
+            quit_deadline = std.sys.Clock.now() + QUIT_GRACE_NS
         }
 
         // Read whatever output is ready without waiting.

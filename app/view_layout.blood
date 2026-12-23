@@ -344,14 +344,16 @@ pub fn insets(l: f32, t: f32, r: f32, b: f32) -> ui.Insets {
     ui.Insets { left: l, top: t, right: r, bottom: b }
 }
 
-/// Elevated page card: the kit's raised surface (drop shadow and half-point ring). The ring
-/// sat on the page in sRGB; resolve it over that backdrop so the inward border matches.
+/// Elevated page card: the kit's raised surface (drop shadow and half-point ring).
+/// Border colours resolve to the backdrop in dark where the ring reads as a light line; in
+/// light the inward ring blends over the card itself, so the authored alpha matches closer.
 pub fn card_style(t: Theme) -> ui.Style {
+    let border = if t.dark { linear_alpha(t.c.border_base, t.c.bg_deep) } else { t.c.border_base }
     ui.Style {
         bg: .Some(t.c.bg_base)
         radius: CARD_RADIUS
         border_w: 0.5
-        border: .Some(linear_alpha(t.c.border_base, t.c.bg_deep))
+        border: .Some(border)
         shadow_blur: 2.0
         shadow_dy: 1.0
         shadow_alpha: shadow_alpha(t, t.c.bg_deep)
@@ -548,6 +550,7 @@ pub fn button_style<Msg>(mut v: ui.View<Msg>, t: Theme, kind: ButtonKind, size: 
         color: .Some(ink)
         font: t.ty.ui_medium.font(.Center)
         radius: m.radius
+        text_trim: ui.TextTrim.Cap
         // Symmetric vertical padding lets the layout center labels of tall (36 pt) buttons too.
         pad: insets(m.px, 4.0, m.px, 4.0)
     }
@@ -798,6 +801,11 @@ pub fn icon_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, symbol: str, 
     })
 }
 
+/// The raised selected segment's ring stacks the page ring and its own ring over the page.
+pub fn segment_border(t: Theme) -> ui.Color {
+    linear_alpha(t.c.border_muted, linear_alpha(t.c.border_base, t.c.bg_base))
+}
+
 /// A horizontal segmented control with equal segments and a raised selected plate.
 /// `pick(i)` sends the message for choosing segment `i`.
 pub fn segmented<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], selected: u64, w: ui.Sizing, t: Theme, pick: |u64| -> Msg) {
@@ -822,12 +830,13 @@ pub fn segmented<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], selected: u6
                 color: .Some(ink)
                 font: ts.font(.Center)
                 radius: 6.0
+                text_trim: ui.TextTrim.Cap
                 pad: ui.Insets.zero()
             }
             if on {
                 st = ui.Style {
                     border_w: 0.5
-                    border: .Some(linear_alpha(t.c.border_muted, t.c.layer_01))
+                    border: .Some(segment_border(t))
                     ..st
                 }
             }

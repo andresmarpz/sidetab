@@ -1423,8 +1423,8 @@ pub fn State.open_on_tablet(mut s: State) {
     }
 }
 
-/// Sends `quit`, gives the engine up to two seconds, then saves the settings.
-pub fn State.shutdown(mut s: State) needs { std.sys.Env, std.sys.Fs } {
+/// Sends `quit`, waits for the adb restore, then stops the engine and saves the settings.
+pub fn State.shutdown(mut s: State) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
     if s.backend is Option.None {
         return
     }
@@ -1441,6 +1441,7 @@ pub fn State.shutdown(mut s: State) needs { std.sys.Env, std.sys.Fs } {
         Option.None => (),
     }
     AdbHandle.quit(adb)
+    let _ = AdbHandle.wait_done(adb, 1_500_000_000u64)
     AdbHandle.close(move adb)
     for message in mailbox.drain() {
         match message {
@@ -1552,9 +1553,15 @@ priv fn short_date(iso: str) -> Option<str> {
     let date: str = iso[0u64..10u64].clone()
     let parts: Vec<str> = date.split("-")
     if parts.len() < 3u64 { return Option.None }
-    let month: u64 = parse_u64_opt(parts[1]) ?? 0u64
-    let day: u64 = parse_u64_opt(parts[2]) ?? 0u64
-    if month < 1u64 || month > 12u64 { return Option.None }
+    let month: u64 = match parse_u64_opt(parts[1]) {
+        Option.Some(value) => value,
+        Option.None => return Option.None,
+    }
+    let day: u64 = match parse_u64_opt(parts[2]) {
+        Option.Some(value) => value,
+        Option.None => return Option.None,
+    }
+    if month < 1u64 || month > 12u64 || day > 4294967295u64 { return Option.None }
     let names: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
     Option.Some("${day} ${names[month - 1u64]}")
 }

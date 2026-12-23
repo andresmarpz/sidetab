@@ -1,0 +1,26 @@
+/// Headless popover snapshots for visual parity checks.
+namespace panel
+
+pub fn snapshot_popover(out: str, dark: bool, idle: bool) -> u8 needs { Panel, ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    let now_ns: u64 = std.perf.now_ns()
+    let state: State = State.sample()
+    if idle {
+        scene_standby(mut state)
+        state.engine = EngineState.Ready
+        state.permissions = Option.None
+        state.login_item = Option.Some(LoginItemStatus.Disabled)
+    }
+    let height: f32 = popover_height(state)
+    let tok_theme: ui.tokens.Theme = if dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    let sh = ui.Window.open(POPOVER_WIDTH, height, "Sidetab", tok_theme, ui.SurfaceMode.Headless { scale: .Retina2x })
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    let _ = install_fonts(mut sh)
+    let w = ui.Scene.open<UiMsg>(2048, POPOVER_WIDTH, height)
+    w.prefer(.Instant)
+    let app = AppState.new(move state, dark, now_ns)
+    let k = w.step_host_with(app, mut sh, |s: AppState, mut v: ui.View<UiMsg>| { draw_tray(s, false, mut v) })
+    let _ = sh.present_offscreen(mut w, k, true)
+    if out.is_empty() { return 0u8 }
+    if sh.screenshot(out) { 0u8 } else { 3u8 }
+}

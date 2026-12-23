@@ -223,8 +223,9 @@ fn driver_page(mut v: ui.View<UiMsg>, s: State, t: Theme, motion: bool) {
                     let st = v.style(t.ty.ui.style(t.c.text_base))
                     v.text_box("driver-waiting", "Waiting for the installer…", .Fill, .Fixed { pt: 20.0 }, st)
                     let track_st = v.style(ui.Style { bg: .Some(t.c.layer_02), corners: .Capsule })
-                    v.stack("progress", ui.Box { w: .Fill, h: .Fixed { pt: 6.0 }, style: track_st }, |mut v| {
-                        v.spacer("progress-fill", .Fixed { pt: 140.0 }, .Fill)
+                    let fill_st = v.style(ui.Style { bg: .Some(t.c.bg_accent), corners: .Capsule })
+                    v.row("progress", ui.Box { w: .Fill, h: .Fixed { pt: 6.0 }, style: track_st }, |mut v| {
+                        v.rect("progress-fill", ui.Box { w: .Fixed { pt: 140.0 }, h: .Fill, style: fill_st })
                     })
                     v.describe(0u8, "Waiting for the installer")
                 })

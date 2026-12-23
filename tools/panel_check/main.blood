@@ -440,6 +440,8 @@ pub fn main() -> u8 {
                 return 2u8
             }
             check_log("panel check: engine=${ctx.engine} port=${ctx.port.to_u64()}")
+            let center_failures: u64 = panel.text_center_failures()
+            ctx.expect(center_failures == 0u64, "button/segment/menu text centering failed (${center_failures} element(s))")
             let _ = phase_stream(mut ctx)
             let _ = phase_restart(mut ctx)
             if ctx.failures == 0u64 {

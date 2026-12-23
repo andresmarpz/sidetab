@@ -52,6 +52,20 @@ fn tint(bg: ui.Color, hex: u32, a: f32) -> ui.Color {
 
 fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
 
+// Direct3D's interpolated edge math can land a hair off zero when a shared sharp mesh edge
+// lies on pixel centres, leaving a one-pixel gap (a dark seam across gradients). Nudge the
+// mesh sub-pixel on Windows so no edge sits exactly on the sampling grid.
+const MESH_NUDGE_X: f32 = 0.0137f32
+const MESH_NUDGE_Y: f32 = 0.0113f32
+
+fn tri_art(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt, d: ui.canvas.Pt, ca: ui.Color, cb: ui.Color, cd: ui.Color, flags: u32) {
+    if std.os.target() is .Windows {
+        c.tri(pt(a.x + MESH_NUDGE_X, a.y + MESH_NUDGE_Y), pt(b.x + MESH_NUDGE_X, b.y + MESH_NUDGE_Y), pt(d.x + MESH_NUDGE_X, d.y + MESH_NUDGE_Y), ca, cb, cd, flags)
+    } else {
+        c.tri(a, b, d, ca, cb, cd, flags)
+    }
+}
+
 /// Premultiplied sRGB interpolation between two gradient stops.
 fn mix_stop(a: ui.Color, b: ui.Color, u: f32) -> ui.Color {
     let t = clamp01(u)
@@ -149,7 +163,7 @@ fn rr_fan(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, tl: f32, tr: f32
         let t = i.to_f32() / es.to_f32()
         let p = pt(x + rtl + (w - rtl - rtr) * t, y)
         let pi = ink_at(p.x, p.y)
-        c.tri(pt(cx, cy), prev, p, ci, prev_i, pi, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+        tri_art(mut c, pt(cx, cy), prev, p, ci, prev_i, pi, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
         prev = p
         prev_i = pi
     }
@@ -159,7 +173,7 @@ fn rr_fan(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, tl: f32, tr: f32
             let a = -HALF_PI + (i.to_f32() / cs.to_f32()) * HALF_PI
             let p = pt(x + w - rtr + std.f32.cos(a) * rtr, y + rtr + std.f32.sin(a) * rtr)
             let pi = ink_at(p.x, p.y)
-            c.tri(pt(cx, cy), prev, p, ci, prev_i, pi, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+            tri_art(mut c, pt(cx, cy), prev, p, ci, prev_i, pi, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
             prev = p
             prev_i = pi
         }
@@ -169,7 +183,7 @@ fn rr_fan(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, tl: f32, tr: f32
         let t = i.to_f32() / es.to_f32()
         let p = pt(x + w, y + rtr + (h - rtr - rbr) * t)
         let pi = ink_at(p.x, p.y)
-        c.tri(pt(cx, cy), prev, p, ci, prev_i, pi, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+        tri_art(mut c, pt(cx, cy), prev, p, ci, prev_i, pi, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
         prev = p
         prev_i = pi
     }
@@ -179,7 +193,7 @@ fn rr_fan(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, tl: f32, tr: f32
             let a = (i.to_f32() / cs.to_f32()) * HALF_PI
             let p = pt(x + w - rbr + std.f32.cos(a) * rbr, y + h - rbr + std.f32.sin(a) * rbr)
             let pi = ink_at(p.x, p.y)
-            c.tri(pt(cx, cy), prev, p, ci, prev_i, pi, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+            tri_art(mut c, pt(cx, cy), prev, p, ci, prev_i, pi, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
             prev = p
             prev_i = pi
         }
@@ -189,7 +203,7 @@ fn rr_fan(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, tl: f32, tr: f32
         let t = i.to_f32() / es.to_f32()
         let p = pt(x + w - rbr - (w - rbl - rbr) * t, y + h)
         let pi = ink_at(p.x, p.y)
-        c.tri(pt(cx, cy), prev, p, ci, prev_i, pi, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+        tri_art(mut c, pt(cx, cy), prev, p, ci, prev_i, pi, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
         prev = p
         prev_i = pi
     }
@@ -199,7 +213,7 @@ fn rr_fan(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, tl: f32, tr: f32
             let a = HALF_PI + (i.to_f32() / cs.to_f32()) * HALF_PI
             let p = pt(x + rbl + std.f32.cos(a) * rbl, y + h - rbl + std.f32.sin(a) * rbl)
             let pi = ink_at(p.x, p.y)
-            c.tri(pt(cx, cy), prev, p, ci, prev_i, pi, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+            tri_art(mut c, pt(cx, cy), prev, p, ci, prev_i, pi, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
             prev = p
             prev_i = pi
         }
@@ -209,7 +223,7 @@ fn rr_fan(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, tl: f32, tr: f32
         let t = i.to_f32() / es.to_f32()
         let p = pt(x, y + h - rbl - (h - rtl - rbl) * t)
         let pi = ink_at(p.x, p.y)
-        c.tri(pt(cx, cy), prev, p, ci, prev_i, pi, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+        tri_art(mut c, pt(cx, cy), prev, p, ci, prev_i, pi, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
         prev = p
         prev_i = pi
     }
@@ -219,7 +233,7 @@ fn rr_fan(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, tl: f32, tr: f32
             let a = PI + (i.to_f32() / cs.to_f32()) * HALF_PI
             let p = pt(x + rtl + std.f32.cos(a) * rtl, y + rtl + std.f32.sin(a) * rtl)
             let pi = ink_at(p.x, p.y)
-            c.tri(pt(cx, cy), prev, p, ci, prev_i, pi, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+            tri_art(mut c, pt(cx, cy), prev, p, ci, prev_i, pi, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
             prev = p
             prev_i = pi
         }
@@ -274,7 +288,7 @@ fn disc(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, ink_at: |f32, f32| -> ui
         let a = (i.to_f32() / n.to_f32()) * TAU
         let p = pt(cx + std.f32.cos(a) * r, cy + std.f32.sin(a) * r)
         let pi = ink_at(p.x, p.y)
-        c.tri(pt(cx, cy), prev, p, ci, prev_i, pi, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
+        tri_art(mut c, pt(cx, cy), prev, p, ci, prev_i, pi, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_CA)
         prev = p
         prev_i = pi
     }
@@ -307,8 +321,8 @@ fn grid_band(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32, ya: f
             let f2: u32 = (if col + 1u64 < cols { ui.engine.TRI_SHARP_AB } else { 0u32 })
                 | (if y1 < y + h { ui.engine.TRI_SHARP_BC } else { 0u32 })
                 | ui.engine.TRI_SHARP_CA
-            c.tri(pt(ax, y0), pt(bx, y0), pt(dx, y1), ia, ib, id, f1)
-            c.tri(pt(bx, y0), pt(ex, y1), pt(dx, y1), ib, ie, id, f2)
+            tri_art(mut c, pt(ax, y0), pt(bx, y0), pt(dx, y1), ia, ib, id, f1)
+            tri_art(mut c, pt(bx, y0), pt(ex, y1), pt(dx, y1), ib, ie, id, f2)
         }
     }
 }
@@ -375,8 +389,8 @@ fn shadow_ring(mut c: ui.canvas.Ctx, x0: f32, y0: f32, w0: f32, h0: f32, r0: f32
         let p01 = shadow_pt(x0, y0, w0, h0, r0, d0, j)
         let p10 = shadow_pt(x0, y0, w0, h0, r0, d1, i)
         let p11 = shadow_pt(x0, y0, w0, h0, r0, d1, j)
-        c.tri(p00, p01, p10, c0, c0, c1, (ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA))
-        c.tri(p01, p11, p10, c0, c1, c1, (ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA))
+        tri_art(mut c, p00, p01, p10, c0, c0, c1, (ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA))
+        tri_art(mut c, p01, p11, p10, c0, c1, c1, (ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA))
     }
 }
 
@@ -410,7 +424,7 @@ fn paint_tablet_shadow(mut c: ui.canvas.Ctx, width: f32, height: f32, radius: f3
             let j = (i + 1u64) % 16u64
             let p0 = shadow_pt(x0, y0, w0, h0, r0, d0, i)
             let p1 = shadow_pt(x0, y0, w0, h0, r0, d0, j)
-            c.tri(center, p0, p1, c_in, c_in, c_in, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA)
+            tri_art(mut c, center, p0, p1, c_in, c_in, c_in, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA)
         }
         shadow_ring(mut c, x0, y0, w0, h0, r0, d0, d1, a_in, a1)
         shadow_ring(mut c, x0, y0, w0, h0, r0, d1, d2, a1, a2)
@@ -557,11 +571,11 @@ fn paint_glass_band(mut c: ui.canvas.Ctx, sx: f32, sy: f32, sw: f32, sh: f32, ra
         let c_clr = ui.Color.clear()
         let flags: u32 = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
         // Gradient body from the rounded left silhouette to the 0.38 stop.
-        c.tri(pt(l0, y0), pt(g0, y0), pt(g1, y1), c_l0, c_mid, c_mid, flags)
-        c.tri(pt(l0, y0), pt(g1, y1), pt(l1, y1), c_l0, c_mid, c_l1, flags)
+        tri_art(mut c, pt(l0, y0), pt(g0, y0), pt(g1, y1), c_l0, c_mid, c_mid, flags)
+        tri_art(mut c, pt(l0, y0), pt(g1, y1), pt(l1, y1), c_l0, c_mid, c_l1, flags)
         // The 0.38..0.385 falloff to transparent, kept as its own thin strip.
-        c.tri(pt(g0, y0), pt(f0, y0), pt(f1, y1), c_mid, c_clr, c_clr, flags)
-        c.tri(pt(g0, y0), pt(f1, y1), pt(g1, y1), c_mid, c_clr, c_mid, flags)
+        tri_art(mut c, pt(g0, y0), pt(f0, y0), pt(f1, y1), c_mid, c_clr, c_clr, flags)
+        tri_art(mut c, pt(g0, y0), pt(f1, y1), pt(g1, y1), c_mid, c_clr, c_mid, flags)
     }
 }
 
@@ -697,7 +711,7 @@ fn paint_canvas_art(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, sw: f3
     let stops = [
         GradStop { at: 0.0, c: hx(0xffb86b) }
         GradStop { at: 0.45, c: hx(0xf0648a) }
-        GradStop { at: 1.0, c: hx(0x6a4ce7) }
+        GradStop { at: 1.0, c: hx(0x6a4ce0) }
     ]
     let corner_band = minf(maxf(art_rad * 1.35, 2.0), art_h * 0.22)
     grid_band(mut c, art_x, art_y, art_w, art_h, art_rad, 0.0, corner_band, 2u64, 8u64, |px: f32, py: f32| -> ui.Color {
@@ -710,7 +724,7 @@ fn paint_canvas_art(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, sw: f3
         radial_ink(stops, art_x + art_w * 0.30, art_y + art_h * 0.20, art_w * 0.80, art_h * 0.90, px, py)
     })
     // Inset hairline around the art.
-    rr_outline(mut c, art_x + 0.25, art_y + 0.25, art_w - 0.5, art_h - 0.5, maxf(art_rad - 0.25, 0.0), 0.5, white(0.035))
+    rr_outline(mut c, art_x + 0.25, art_y + 0.25, art_w - 0.5, art_h - 0.5, maxf(art_rad - 0.25, 0.0), 0.5, white(0.12))
 }
 
 fn paint_menubar(mut c: ui.canvas.Ctx, sx: f32, sy: f32, sw: f32, sh: f32, screen_rad: f32) {
@@ -936,7 +950,7 @@ fn paint_laptop_shadow(mut c: ui.canvas.Ctx, base_w: f32, lh: f32, base_h: f32, 
             let j = (i + 1u64) % 16u64
             let p0 = shadow_pt(x0, y0, w0, h0, r0, d0, i)
             let p1 = shadow_pt(x0, y0, w0, h0, r0, d0, j)
-            c.tri(center, p0, p1, c_in, c_in, c_in, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA)
+            tri_art(mut c, center, p0, p1, c_in, c_in, c_in, ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA)
         }
         shadow_ring(mut c, x0, y0, w0, h0, r0, d0, d1, a_in, a1)
         shadow_ring(mut c, x0, y0, w0, h0, r0, d1, d2, a1, a2)
@@ -1065,9 +1079,9 @@ pub fn laptop<Msg>(mut v: ui.View<Msg>, key: str, k: Theme, lid_width: f32) {
     let base_h = r2(maxf(lh * 0.055, 6.0))
     let size = ui.Size { w: base_w, h: lh + base_h }
     let lid_x = (base_w - lid_width) * 0.5
-    let (_, bezel, _, sw, sh, screen_radius) = laptop_lid_metrics(lid_width)
+    let (_, bezel, bezel_bottom, sw, sh, screen_radius) = laptop_lid_metrics(lid_width)
     let scr_x = lid_x + 1.0 + bezel
-    let scr_y = 1.0 + bezel
+    let scr_y = 1.0 + bezel_bottom
     let band = screen_base_y(sh, screen_radius)
     v.stack(key, ui.Box { w: .Fixed { pt: base_w }, h: .Fixed { pt: lh + base_h } }, |mut v| {
         v.decorative()

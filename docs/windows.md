@@ -33,6 +33,10 @@ The engine is in `engine/`:
   display, capture, encoder (Media Foundation and NVENC), regions, input, crypto and system.
 - `engine/native/win/selftest*.cpp` holds the native self-tests for those bindings.
 
+The desktop panel is the `panel` Blood package in `app/`: `app/*.blood` holds its state, views
+and platform services, and `app/native/panel_win.c` the notification-area icon/menu, Run-key
+login item, AppUserModelID and window focus/minimize/max-size bindings.
+
 Build for Windows from macOS or Linux with xwin, clang and lld:
 
 ```sh
@@ -165,6 +169,12 @@ behind frame work.
 - `.github/workflows/blood.yml` runs the Windows native self-test on `windows-latest`, builds
   `sidetab-engine.exe`, and runs `tools/stream_check.py` (classic, hybrid, stills, tiled,
   keyframe, regions, regions with copy, two-core affinity) and `tools/interop_v3.py`.
+- `.github/workflows/windows.yml` cross-builds the Windows app, renders every panel scene and
+  popover under WARP with `tools/panel_snapshots.py` (through
+  `tools/windows_panel_e2e.py --snaps`), runs the fake-source `tools/panel_check.py`
+  end-to-end and text-centre check, checks the maximized window clamps to the 600×960 pt
+  maximum, captures a desktop screenshot, and compares the Windows snapshots per region
+  against macOS in the `macos-parity` job with `tools/panel_parity.py`.
 - The native self-test compiles `engine/native/win/selftest*.cpp` and runs capture, encoder,
   system and region checks. On a machine without a hardware adapter, set
   `SIDETAB_REGIONS_WARP=1` to allow WARP for the region checks.

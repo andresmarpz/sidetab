@@ -110,6 +110,7 @@ test "the qr sheet shows the code and a countdown" {
     pr_frame(mut w, move s)
     assert has_node(w, pr_qr_card())
     assert has_node(w, pr_qr_card().child("pair-qr-code"))
+    assert w.a11y.speak(pr_qr_card().child("pair-qr-code")).contains("Pairing QR code")
     let countdown = pr_text(w, pr_qr_card().child("pair-qr-countdown"))
     assert countdown.starts_with("Expires in ")
     let content = ui.key("root").child("window").child("scroll-wrap").child("viewport").child("page-center").child("content")
@@ -135,6 +136,24 @@ test "the qr sheet repeats the engine error and offers close" {
     assert !has_node(w, pr_qr_card().child("pair-qr-code"))
     assert pr_text(w, pr_qr_card().child("pair-qr-status-wrap").child("pair-qr-status")) == "No local network address found. Connect to Wi-Fi or Ethernet and try again."
     assert pr_has_label(w, "Close".clone())
+}
+
+test "Escape rejects a pairing request and closes the qr sheet" {
+    let s = State.sample()
+    s.pair_request = Option.Some(pr_request("042 917".clone(), Transport.Wifi, PairKind.Code, Option.None))
+    let w = pr_window()
+    let app = test_app(move s)
+    test_step(mut w, app)
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Escape }, test_draw, test_on)
+    assert app.state.pair_request is Option.None
+
+    let s2 = State.sample()
+    assert pr_ready_qr(mut s2)
+    let w2 = pr_window()
+    let app2 = test_app(move s2)
+    test_step(mut w2, app2)
+    w2.input_with(mut app2, ui.Input.Key { key: ui.KeyIn.Escape }, test_draw, test_on)
+    assert app2.state.pair_qr is PairQrState.Idle
 }
 
 test "a pairing request opens over the page and its reject button answers it" {

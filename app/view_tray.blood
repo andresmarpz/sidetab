@@ -278,12 +278,13 @@ fn tray_segmented(mut v: ui.View<UiMsg>, key: str, labels: [str], selected: u64,
                 color: .Some(ink)
                 font: ts.font(.Center)
                 radius: 6.0
+                text_trim: ui.TextTrim.Cap
                 pad: ui.Insets.zero()
             }
             if on {
                 st = ui.Style {
                     border_w: 0.5
-                    border: .Some(linear_alpha(t.c.border_muted, t.c.layer_01))
+                    border: .Some(segment_border(t))
                     ..st
                 }
             }
@@ -302,6 +303,7 @@ fn tray_menu_item(mut v: ui.View<UiMsg>, key: str, label: str, enabled: bool, t:
         color: .Some(t.c.text_base)
         font: t.ty.body.font(.Left)
         radius: 0.0
+        text_trim: ui.TextTrim.Cap
         pad: insets(16.0, 0.0, 16.0, 0.0)
         opacity: if enabled { 1.0f32 } else { 0.4f32 }
     })

@@ -199,6 +199,47 @@ static bool test_simd(void) {
             printf("  resize %ux%u -> %ux%u: expected byte-identical scalar/SIMD, got difference\n", w, h, dw, dh);
             ok = false;
         }
+        for (int force_scalar = 0; force_scalar < 2; force_scalar++) {
+            win_color_bench_force_scalar = force_scalar != 0;
+            std::vector<uint8_t> resized, expected, direct;
+            win_resize_bgra(pixels.data(), static_cast<size_t>(w) * 4, w, h, dw, dh, resized);
+            win_bgra_to_nv12(resized.data(), static_cast<size_t>(dw) * 4, dw, dh, expected);
+            win_resize_bgra_region_to_nv12(pixels.data(), static_cast<size_t>(w) * 4, w, h, 0, 0, w, h, dw, dh,
+                                           direct);
+            if (expected != direct) {
+                printf("  resize region %ux%u -> %ux%u%s: expected same NV12 as resize and convert\n", w, h, dw,
+                       dh, force_scalar ? " scalar" : "");
+                ok = false;
+            }
+            if (w >= 5 && h >= 5) {
+                uint32_t cx = w / 5, cy = h / 7;
+                uint32_t cw = (w - cx) & ~1u;
+                uint32_t ch = (h - cy) & ~1u;
+                if (cw >= 2 && ch >= 2) {
+                    uint32_t rdw = (cw * 5) / 4, rdh = (ch * 3) / 2;
+                    if (rdw == cw) rdw++;
+                    if (rdh == ch) rdh++;
+                    if (rdh < 2) rdh = 2;
+                    std::vector<uint8_t> cropped(static_cast<size_t>(cw) * ch * 4);
+                    for (uint32_t row = 0; row < ch; row++) {
+                        std::memcpy(cropped.data() + static_cast<size_t>(row) * cw * 4,
+                                    pixels.data() + (static_cast<size_t>(cy) + row) * w * 4 + static_cast<size_t>(cx) * 4,
+                                    static_cast<size_t>(cw) * 4);
+                    }
+                    std::vector<uint8_t> crop_resized, crop_expected, crop_direct;
+                    win_resize_bgra(cropped.data(), static_cast<size_t>(cw) * 4, cw, ch, rdw, rdh, crop_resized);
+                    win_bgra_to_nv12(crop_resized.data(), static_cast<size_t>(rdw) * 4, rdw, rdh, crop_expected);
+                    win_resize_bgra_region_to_nv12(pixels.data(), static_cast<size_t>(w) * 4, w, h, cx, cy, cw, ch, rdw,
+                                                   rdh, crop_direct);
+                    if (crop_expected != crop_direct) {
+                        printf("  resize region crop %ux%u at %u,%u -> %ux%u%s: expected same NV12\n", cw, ch, cx,
+                               cy, rdw, rdh, force_scalar ? " scalar" : "");
+                        ok = false;
+                    }
+                }
+            }
+        }
+        win_color_bench_force_scalar = false;
         std::vector<uint8_t> reference = resize_double_reference(pixels.data(), static_cast<size_t>(w) * 4, w, h, dw, dh);
         if (reference.size() != fixed_scalar.size()) {
             printf("  resize %ux%u -> %ux%u: expected %zu bytes, got %zu\n", w, h, dw, dh, reference.size(),

@@ -133,6 +133,12 @@ priv layer EngineHostLive: EngineHost needs { Os, std.sys.Fs, std.os.Libc, std.s
         return .Some(secret)
     }
 
+    fn p256_shared_public(private_key: [u8; 32], own_public: [u8; 65], peer_public: [u8; 65]) -> Option<[u8; 32]> {
+        let secret: [u8; 32] = [0u8; 32]
+        if Os.p256_shared_public(private_key, own_public, peer_public, mut secret) == 0 { return .None }
+        .Some(secret)
+    }
+
     fn permissions() -> u32 {
         Os.permissions(0u32)
     }
@@ -570,6 +576,7 @@ priv fn rt_telemetry_worker_drop(move worker: TelemetryWorker) needs { std.sys.P
 
 priv fn rt_open_telemetry(data_dir: str, record_dir: str, to_engine: Sender<EngineMail>)
     -> TelemetryState needs { std.sys.Poll, Os, WorkerStart } {
+    if std.os.windows() { return TelemetryState.Off }
     let notice_box: Mailbox<TelemetryNotice> = Mailbox.new()
     let notice_sender: Sender<TelemetryNotice> = notice_box.sender()
     let stop_sender: Sender<TelemetryNotice> = Mailbox.sender(notice_box)

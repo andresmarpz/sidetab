@@ -480,8 +480,9 @@ test "settings actions change state without a backend" {
     assert !state.settings.idle_refresh
     state.toggle_dynamic_resolution()
     assert !state.settings.dynamic_resolution
+    let before_regions: bool = state.settings.regions
     state.toggle_regions()
-    assert !state.settings.regions
+    assert state.settings.regions == !before_regions
     state.toggle_front_buffer()
     assert state.settings.front_buffer
     state.toggle_high_refresh()

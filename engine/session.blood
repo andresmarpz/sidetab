@@ -340,6 +340,7 @@ pub struct RegionsState {
     pub decision: Option<sidetab.region_planner.Decision>,
     pub due_mask: Option<sidetab.block_mask.BlockMask>,
     pub scratch: RegionScratch,
+    pub fail_streak: i64,
 }
 
 pub struct StillsState {
@@ -587,6 +588,7 @@ pub fn Session.new(
             decision: .None
             due_mask: .None
             scratch: RegionScratch.new()
+            fail_streak: 0i64
         }
         stills: StillsState {
             tracker: .None
@@ -901,7 +903,7 @@ pub fn handle_mail(mut s: Session, item: SessionMail) needs { Os, std.tasks.Task
     }
 }
 
-fn fire_deadlines(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Env } {
+fn fire_deadlines(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
     let now = now_us_i64()
     if s.deadlines.deferred_region_us != 0i64 && now >= s.deadlines.deferred_region_us {
         s.deadlines.deferred_region_us = 0i64

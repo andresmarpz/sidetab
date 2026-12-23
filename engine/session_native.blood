@@ -5,8 +5,9 @@ namespace engine;
 pub const SEND_REPORT_NATIVE: u8 = 0u8
 pub const SEND_REPORT_TILES: u8 = 1u8
 pub const SEND_REPORT_SCALED: u8 = 2u8
+pub const SEND_REPORT_REGION: u8 = 3u8
 
-/// What a completion report needs to write the `sent` telemetry line for one frame or tile set.
+/// What a completion report needs to write the `sent` telemetry line for one frame, tile set or REGION.
 pub struct SendReport {
     pub token: u64
     pub kind: u8
@@ -191,6 +192,8 @@ pub fn complete_send_report(
         "{\"t\":\"sent\",\"pts\":${report.pts},\"scPtsUs\":${report.sc_pts_us},\"capUs\":${report.cap_us},\"encStartUs\":${report.enc_start_us},\"cutDoneUs\":${report.cut_done_us},\"encDoneUs\":${report.enc_done_us},\"sendStartUs\":${start_us},\"sendDoneUs\":${done_us},\"bytes\":${report.bytes},\"wireBytes\":${bytes},\"dirtyBytes\":${report.dirty_bytes},\"mask\":${report.mask},\"key\":${key_text},\"blFrames\":${report.bl_frames},\"blBytes\":${report.bl_bytes}${hybrid_fields}}"
     } else if report.kind == SEND_REPORT_SCALED {
         "{\"t\":\"sent\",\"pts\":${report.pts},\"scPtsUs\":${report.sc_pts_us},\"capUs\":${report.cap_us},\"encStartUs\":${report.enc_start_us},\"cutDoneUs\":${report.enc_start_us},\"encDoneUs\":${report.enc_done_us},\"sendStartUs\":${start_us},\"sendDoneUs\":${done_us},\"bytes\":${report.bytes},\"wireBytes\":${bytes},\"dirtyBytes\":${report.dirty_bytes},\"mask\":1,\"key\":${key_text},\"blFrames\":${report.bl_frames},\"blBytes\":${report.bl_bytes},\"rep\":\"s${report.rung}\",\"scaleUs\":${report.scale_us}}"
+    } else if report.kind == SEND_REPORT_REGION {
+        "{\"t\":\"sent\",\"pts\":${report.pts},\"scPtsUs\":${report.sc_pts_us},\"capUs\":${report.cap_us},\"encStartUs\":${report.enc_start_us},\"cutDoneUs\":${report.cut_done_us},\"encDoneUs\":${report.enc_done_us},\"sendStartUs\":${start_us},\"sendDoneUs\":${done_us},\"bytes\":${report.bytes},\"wireBytes\":${bytes},\"dirtyBytes\":${report.dirty_bytes},\"mask\":1,\"key\":${key_text},\"blFrames\":${report.bl_frames},\"blBytes\":${report.bl_bytes},\"rep\":\"r\",\"scaleUs\":${report.scale_us}}"
     } else {
         "{\"t\":\"sent\",\"pts\":${report.pts},\"scPtsUs\":${report.sc_pts_us},\"capUs\":${report.cap_us},\"encStartUs\":${report.enc_start_us},\"cutDoneUs\":${report.enc_start_us},\"encDoneUs\":${report.enc_done_us},\"sendStartUs\":${start_us},\"sendDoneUs\":${done_us},\"bytes\":${report.bytes},\"wireBytes\":${bytes},\"dirtyBytes\":${report.dirty_bytes},\"mask\":1,\"key\":${key_text},\"blFrames\":${report.bl_frames},\"blBytes\":${report.bl_bytes}${hybrid_fields}}"
     }

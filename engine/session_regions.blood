@@ -967,11 +967,12 @@ priv fn process_region_frame_inner(
 
     let diff_us: u64 = 0u64
     let has_segments = false
+    let copy_active = region_copy_active(s)
     if s.regions.needs_refresh {
         let all = gpu.full_mask()
         scratch.changed.copy_from(all)
         scratch.segments.clear()
-    } else if region_copy_active(s) {
+    } else if copy_active {
         let diff_start = Os.now_us()
         gpu.changed_segments(frame.buffer, mut scratch.segments)
         diff_us = Os.now_us().saturating_sub(diff_start)
@@ -979,7 +980,7 @@ priv fn process_region_frame_inner(
         has_segments = true
     } else {
         let diff_start = Os.now_us()
-        gpu.changed_blocks_into(frame.buffer, mut scratch.segments, mut scratch.changed)
+        gpu.changed_blocks_commit(frame.buffer, mut scratch.changed)
         diff_us = Os.now_us().saturating_sub(diff_start)
     }
     if scratch.changed.is_empty() {
@@ -1011,7 +1012,6 @@ priv fn process_region_frame_inner(
     let (canvas_w, canvas_h) = region_canvas_size(s)
     scratch.copies.clear()
     let detect_info: Option<RegionDetectInfo> = .None
-    let copy_active = region_copy_active(s)
     if copy_active && has_segments && region_count(scratch.changed) >= 16i64 {
         let previous = s.regions.last_shift
         gpu.detect_copy(
@@ -1109,58 +1109,63 @@ priv fn process_region_frame_inner(
         return
     }
 
-    fill_region_rect_groups(mut scratch, split, copy_active, canvas_w, canvas_h)
-    let has_hot = !scratch.rect_groups.hot.is_empty()
-    let has_cold = !scratch.rect_groups.cold.is_empty()
-    fill_gpu_rects(mut scratch.gpu_rects_a, scratch.rect_groups.hot.view_of())
-    append_gpu_rects(mut scratch.gpu_rects_a, scratch.rect_groups.cold.view_of())
-    fill_gpu_rects(mut scratch.gpu_rects_b, scratch.rect_groups.sticky.view_of())
-    let expected_raw: u64 = 0u64
-    for r in scratch.gpu_rects_a {
-        expected_raw = expected_raw.saturating_add(
-            r.width.to_u64().saturating_mul(r.height.to_u64()).saturating_mul(3u64)
-        )
-    }
-    let pack_start = Os.now_us()
-    let raw_len = gpu.pack_and_commit(
-        frame.buffer,
-        scratch.gpu_rects_a.view_of(),
-        scratch.gpu_rects_b.view_of(),
-        mut scratch.pack,
-    )
-    let pack_us = Os.now_us().saturating_sub(pack_start)
-    if raw_len != expected_raw {
-        region_note_failure(mut s)
-        request_region_refresh(mut s)
-        finish_region_frame(mut s, frame_us, frame.cap_us, false, "quiet")
-        return
-    }
-
+    let skip_pack = !copy_active && !split.sticky.is_empty()
+    let has_hot = false
+    let has_cold = false
+    let pack_us: u64 = 0u64
     let comp_us: u64 = 0u64
-    if has_hot || has_cold {
-        let comp_start = Os.now_us()
-        let ok = compress_region_groups(mut scratch, s.regions.codec, has_hot, has_cold)
-        comp_us = Os.now_us().saturating_sub(comp_start)
-        if !ok {
+    if !skip_pack {
+        fill_region_rect_groups(mut scratch, split, copy_active, canvas_w, canvas_h)
+        has_hot = !scratch.rect_groups.hot.is_empty()
+        has_cold = !scratch.rect_groups.cold.is_empty()
+        fill_gpu_rects(mut scratch.gpu_rects_a, scratch.rect_groups.hot.view_of())
+        append_gpu_rects(mut scratch.gpu_rects_a, scratch.rect_groups.cold.view_of())
+        fill_gpu_rects(mut scratch.gpu_rects_b, scratch.rect_groups.sticky.view_of())
+        let expected_raw: u64 = 0u64
+        for r in scratch.gpu_rects_a {
+            expected_raw = expected_raw.saturating_add(
+                r.width.to_u64().saturating_mul(r.height.to_u64()).saturating_mul(3u64)
+            )
+        }
+        let pack_start = Os.now_us()
+        let raw_len = gpu.pack_and_commit(
+            frame.buffer,
+            scratch.gpu_rects_a.view_of(),
+            scratch.gpu_rects_b.view_of(),
+            mut scratch.pack,
+        )
+        pack_us = Os.now_us().saturating_sub(pack_start)
+        if raw_len != expected_raw {
             region_note_failure(mut s)
             request_region_refresh(mut s)
             finish_region_frame(mut s, frame_us, frame.cap_us, false, "quiet")
             return
         }
+        if has_hot || has_cold {
+            let comp_start = Os.now_us()
+            let ok = compress_region_groups(mut scratch, s.regions.codec, has_hot, has_cold)
+            comp_us = Os.now_us().saturating_sub(comp_start)
+            if !ok {
+                region_note_failure(mut s)
+                request_region_refresh(mut s)
+                finish_region_frame(mut s, frame_us, frame.cap_us, false, "quiet")
+                return
+            }
+        }
     }
     region_note_success(mut s)
-    let hot_comp_bytes: i64 = if has_hot {
+    let hot_comp_bytes: i64 = if !skip_pack && has_hot {
         scratch.encoder.groups[0u64].comp_bytes
     } else {
         0i64
     }
     let cold_slot: u64 = if has_hot { 1u64 } else { 0u64 }
-    let cold_comp_bytes: i64 = if has_cold {
+    let cold_comp_bytes: i64 = if !skip_pack && has_cold {
         scratch.encoder.groups[cold_slot].comp_bytes
     } else {
         0i64
     }
-    let cold_comp_start: u64 = if has_hot {
+    let cold_comp_start: u64 = if !skip_pack && has_hot {
         std.num.max(0i64, hot_comp_bytes).to_u64()
     } else {
         0u64

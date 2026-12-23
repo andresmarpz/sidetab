@@ -407,6 +407,97 @@ test "regions video fallback invalidates and settles" {
     }
 }
 
+
+test "regions video-owned blocks settle back to lossless and later edits are sent" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let sender = mail.sender()
+        let config = sidetab.region_planner.RegionPlannerConfig {
+            hot_min: 5i64
+            settle_us: 0i64
+            budget_bytes: 262_144i64
+            video_bytes_per_block: .None
+            hot_blocks_max: .Some(10i64)
+            exclusive: true
+            sticky_min: .Some(16i64)
+        }
+        let s = new_region_session(move sender, W, H, false, config)
+        s.video.hybrid_plan = .Some(sidetab.hello.HybridPlan {
+            canvas_width: W.to_i64()
+            canvas_height: H.to_i64()
+            native: .None
+            rungs: [
+                sidetab.hello.ScaledRung { width_px: 384i64, height_px: 384i64, max_fps: 60i64 },
+            ]
+            fps: 60i64
+        })
+        s.video.scaled_encoders.push(0u64)
+        s.video.stream_fps = 60i64
+        let model: Vec<u8> = Vec.new<u8>()
+        model.resize_u8(W.to_u64() * H.to_u64() * 4u64, 0u8)
+        let dec = sidetab.region_decode.DecodeScratch.new()
+        let source = pattern_bgra(W, H, 91u32)
+        send_test_frame(mut s, source, W, H, 1_000u64, 1_000u64, 0u64)
+        let d1 = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), false, mut dec)
+        assert d1.ok && d1.messages == 1u64 && d1.refresh
+        assert model_matches(model, source, W.to_u64() * H.to_u64())
+
+        // Drive 20 blocks (4x5 blocks = 256x256 px) through hot -> video ownership.
+        let frame: i64 = 1i64
+        while frame < 8i64 {
+            let x0: i64 = 64i64
+            let y0: i64 = 64i64
+            let x1: i64 = 320i64
+            let y1: i64 = 320i64
+            paint_rect(mut source, W, H, x0, y0, x1, y1, (100i64 + frame).to_u32())
+            let pts = (frame.to_u64() + 1u64) * 1_000u64
+            send_test_frame(mut s, source, W, H, pts, pts, 0u64)
+            // Complete any scaled pending set the fake encoder queued and drain the socket.
+            let done = false
+            while !done {
+                let found = false
+                let i: u64 = 0u64
+                while i < s.video.pending_sets.len() {
+                    let set = s.video.pending_sets[i]
+                    if set.kind == PendingKind.Scaled(0i64) {
+                        let set_pts = set.pts_micros
+                        handle_scaled_output(mut s, 0i64, [1u8, 2u8, 3u8], false, set_pts)
+                        found = true
+                        break
+                    }
+                    i += 1u64
+                }
+                if !found { done = true }
+            }
+            let d = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), false, mut dec)
+            assert d.ok
+            // Video-owned captures must not send REGIONs.
+            if frame >= 6i64 {
+                assert d.messages == 0u64
+            }
+            frame += 1i64
+        }
+        // The tablet model still shows the old frame until the blocks settle.
+        assert !model_matches(model, source, W.to_u64() * H.to_u64())
+        region_settle_tick(mut s)
+        let ds = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), false, mut dec)
+        assert ds.ok && ds.messages == 1u64 && !ds.refresh
+        assert model_matches(model, source, W.to_u64() * H.to_u64())
+
+        // An edit in a block that went video -> lossless must be sent lossless again.
+        paint_rect(mut source, W, H, 70i64, 80i64, 100i64, 110i64, 777u32)
+        let pts = 20_000u64
+        send_test_frame(mut s, source, W, H, pts, pts, 0u64)
+        let de = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), false, mut dec)
+        assert de.ok && de.messages == 1u64 && !de.refresh
+        assert model_matches(model, source, W.to_u64() * H.to_u64())
+
+        close_session(move s)
+        Mailbox.close_with(move mail, |move item: EngineMail| -> () { drop_engine_mail(move item) })
+    }
+}
+
 test "regions link overflow moves the capture to video then settles" {
     if std.os.target() is .Windows { return }
     provide { std.sys.Host, Os, std.tasks.PoolTasks } {

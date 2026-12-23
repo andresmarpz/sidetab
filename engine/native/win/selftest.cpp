@@ -1185,6 +1185,248 @@ static bool exercise_encoders(void) {
 
 bool exercise_capture(void);
 int capture_bench_main(void);
+
+extern "C" size_t st_test_cursor_shape_from_info(const CURSORINFO *cursor, double scale, StCursorShape *info,
+                                                uint8_t *rgba, size_t cap);
+extern "C" size_t st_test_cursor_shape_icon(void *hcursor, double scale, StCursorShape *info, uint8_t *rgba,
+                                           size_t cap);
+
+static HICON make_mono_cursor_icon(int width, int height, int hot_x, int hot_y, uint8_t and_byte,
+                                   uint8_t xor_byte) {
+    size_t stride = (((size_t)width + 31) / 32) * 4;
+    size_t total = stride * (size_t)(height * 2);
+    std::vector<uint8_t> rows(total, 0);
+    for (int y = 0; y < height; ++y) {
+        memset(rows.data() + (size_t)y * stride, and_byte, 1);
+        memset(rows.data() + (size_t)(y + height) * stride, xor_byte, 1);
+    }
+    struct {
+        BITMAPINFO info;
+        RGBQUAD extra;
+    } bmi;
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.info.bmiHeader.biWidth = width;
+    bmi.info.bmiHeader.biHeight = -(LONG)(height * 2);
+    bmi.info.bmiHeader.biPlanes = 1;
+    bmi.info.bmiHeader.biBitCount = 1;
+    bmi.info.bmiHeader.biCompression = BI_RGB;
+    bmi.info.bmiColors[0].rgbRed = 0;
+    bmi.info.bmiColors[0].rgbGreen = 0;
+    bmi.info.bmiColors[0].rgbBlue = 0;
+    bmi.extra.rgbRed = 255;
+    bmi.extra.rgbGreen = 255;
+    bmi.extra.rgbBlue = 255;
+    void *bits = nullptr;
+    HDC hdc = GetDC(NULL);
+    HBITMAP mask = CreateDIBSection(hdc, &bmi.info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(NULL, hdc);
+    if (!mask || !bits) return nullptr;
+    memcpy(bits, rows.data(), total);
+    ICONINFO icon;
+    memset(&icon, 0, sizeof(icon));
+    icon.fIcon = TRUE;
+    icon.xHotspot = (DWORD)hot_x;
+    icon.yHotspot = (DWORD)hot_y;
+    icon.hbmMask = mask;
+    icon.hbmColor = nullptr;
+    HICON handle = CreateIconIndirect(&icon);
+    DeleteObject(mask);
+    return handle;
+}
+
+static HICON make_color_cursor_icon(int width, int height, int hot_x, int hot_y,
+                                    const std::vector<uint32_t> &bgra, uint8_t mask_byte, bool use_mask) {
+    BITMAPINFO info;
+    memset(&info, 0, sizeof(info));
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void *bits = nullptr;
+    HDC hdc = GetDC(NULL);
+    HBITMAP color = CreateDIBSection(hdc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(NULL, hdc);
+    if (!color || !bits) return nullptr;
+    memcpy(bits, bgra.data(), bgra.size() * sizeof(uint32_t));
+    HBITMAP mask = nullptr;
+    if (use_mask) {
+        size_t stride = (((size_t)width + 31) / 32) * 4;
+        std::vector<uint8_t> rows(stride * (size_t)height, 0);
+        for (int y = 0; y < height; ++y) memset(rows.data() + (size_t)y * stride, mask_byte, 1);
+        struct {
+            BITMAPINFO info;
+            RGBQUAD extra;
+        } mask_bmi;
+        memset(&mask_bmi, 0, sizeof(mask_bmi));
+        mask_bmi.info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        mask_bmi.info.bmiHeader.biWidth = width;
+        mask_bmi.info.bmiHeader.biHeight = -height;
+        mask_bmi.info.bmiHeader.biPlanes = 1;
+        mask_bmi.info.bmiHeader.biBitCount = 1;
+        mask_bmi.info.bmiHeader.biCompression = BI_RGB;
+        mask_bmi.extra.rgbRed = 255;
+        mask_bmi.extra.rgbGreen = 255;
+        mask_bmi.extra.rgbBlue = 255;
+        void *mask_bits = nullptr;
+        HDC hdc2 = GetDC(NULL);
+        mask = CreateDIBSection(hdc2, &mask_bmi.info, DIB_RGB_COLORS, &mask_bits, nullptr, 0);
+        ReleaseDC(NULL, hdc2);
+        if (!mask || !mask_bits) {
+            DeleteObject(color);
+            if (mask) DeleteObject(mask);
+            return nullptr;
+        }
+        memcpy(mask_bits, rows.data(), rows.size());
+    }
+    ICONINFO icon;
+    memset(&icon, 0, sizeof(icon));
+    icon.fIcon = TRUE;
+    icon.xHotspot = (DWORD)hot_x;
+    icon.yHotspot = (DWORD)hot_y;
+    icon.hbmColor = color;
+    icon.hbmMask = mask;
+    HICON handle = CreateIconIndirect(&icon);
+    DeleteObject(color);
+    if (mask) DeleteObject(mask);
+    return handle;
+}
+
+static bool exercise_cursor_shapes() {
+    bool ok = true;
+    std::vector<uint8_t> rgba(512 * 512 * 4);
+    StCursorShape info;
+    memset(&info, 0, sizeof(info));
+
+    HICON arrow = (HICON)LoadCursor(nullptr, IDC_ARROW);
+    ok = check("cursor_shape_arrow", arrow != nullptr) && ok;
+    if (arrow) {
+        size_t len1 = st_test_cursor_shape_icon(arrow, 1.0, &info, rgba.data(), rgba.size());
+        uint32_t w1 = info.width, h1 = info.height, hx1 = info.hot_x, hy1 = info.hot_y;
+        ok = check("cursor_arrow_pixels", len1 == (size_t)w1 * h1 * 4 && len1 > 0) && ok;
+        size_t len2 = st_test_cursor_shape_icon(arrow, 2.0, &info, rgba.data(), rgba.size());
+        ok = check("cursor_arrow_scale2",
+                   len2 == (size_t)info.width * info.height * 4 && info.width == w1 * 2 &&
+                       info.height == h1 * 2 && info.hot_x == hx1 * 2 && info.hot_y == hy1 * 2) &&
+             ok;
+    }
+
+    HICON ibeam = (HICON)LoadCursor(nullptr, IDC_IBEAM);
+    if (ibeam) {
+        size_t len = st_test_cursor_shape_icon(ibeam, 1.0, &info, rgba.data(), rgba.size());
+        uint32_t visible = 0, clear = 0;
+        for (size_t i = 3; i < len; i += 4) {
+            if (rgba[i] == 0) clear += 1;
+            else if (rgba[i] == 255) visible += 1;
+        }
+        ok = check("cursor_text_shape", len > 0 && visible > 0 && clear > 0) && ok;
+    }
+
+    // Monochrome cursor with all four AND/XOR combinations in every row.
+    // Columns 0..7 repeat [black, white, transparent, inverted] twice.
+    HICON mono = make_mono_cursor_icon(8, 4, 2, 1, 0xCC, 0xAA);
+    ok = check("cursor_mono_created", mono != nullptr) && ok;
+    if (mono) {
+        size_t len = st_test_cursor_shape_icon(mono, 1.0, &info, rgba.data(), rgba.size());
+        ok = check("cursor_mono_size", len > 0 && info.width == 8 && info.height == 4 && info.hot_x == 2 && info.hot_y == 1) && ok;
+        int black = 0, white = 0, transparent = 0, gray = 0;
+        for (size_t i = 0; i + 3 < len; i += 4) {
+            uint8_t r = rgba[i], g = rgba[i + 1], b = rgba[i + 2], a = rgba[i + 3];
+            if (a == 0) transparent += 1;
+            else if (r == 0 && g == 0 && b == 0) black += 1;
+            else if (r == 255 && g == 255 && b == 255) white += 1;
+            else if (r == 128 && g == 128 && b == 128) gray += 1;
+        }
+        ok = check("cursor_mono_four_kinds", black == 8 && white == 8 && transparent == 8 && gray == 8) && ok;
+        size_t len2 = st_test_cursor_shape_icon(mono, 1.5, &info, rgba.data(), rgba.size());
+        ok = check("cursor_mono_scale_hotspot",
+                   len2 > 0 && info.width == 12 && info.height == 6 && info.hot_x == 3 && info.hot_y == 2) &&
+             ok;
+        // Transparent pixels must be fully zeroed so PNG unpremultiplication stays clean.
+        bool clean = true;
+        for (size_t i = 0; i + 3 < len; i += 4) {
+            if (rgba[i + 3] == 0 && (rgba[i] != 0 || rgba[i + 1] != 0 || rgba[i + 2] != 0)) clean = false;
+        }
+        ok = check("cursor_mono_transparent_zero", clean) && ok;
+        DestroyIcon(mono);
+    }
+
+    // 32-bit color cursor with real alpha: premultiplied output that the engine unpremultiplies.
+    {
+        std::vector<uint32_t> pixels = {0xFFFF0000u, 0x8000FF00u, 0x000000FFu};
+        HICON color = make_color_cursor_icon(3, 1, 2, 0, pixels, 0, false);
+        ok = check("cursor_color_created", color != nullptr) && ok;
+        if (color) {
+            size_t len = st_test_cursor_shape_icon(color, 1.0, &info, rgba.data(), rgba.size());
+            ok = check("cursor_color_alpha",
+                       len == 12 && info.width == 3 && info.height == 1 &&
+                           rgba[0] == 255 && rgba[1] == 0 && rgba[2] == 0 && rgba[3] == 255 &&
+                           rgba[4] == 0 && rgba[5] == 128 && rgba[6] == 0 && rgba[7] == 128 &&
+                           rgba[8] == 0 && rgba[9] == 0 && rgba[10] == 0 && rgba[11] == 0) &&
+                 ok;
+            DestroyIcon(color);
+        }
+    }
+
+    // Legacy 32-bit color cursor with no alpha channel: the AND mask decides transparency.
+    {
+        std::vector<uint32_t> pixels = {0x000000FFu, 0x000000FFu};
+        HICON masked = make_color_cursor_icon(2, 1, 0, 0, pixels, 0x40, true);  // bit 1 of MSB first: x=1 transparent
+        ok = check("cursor_masked_created", masked != nullptr) && ok;
+        if (masked) {
+            size_t len = st_test_cursor_shape_icon(masked, 1.0, &info, rgba.data(), rgba.size());
+            ok = check("cursor_masked_pixels",
+                       len == 8 && rgba[0] == 0 && rgba[1] == 0 && rgba[2] == 255 && rgba[3] == 255 &&
+                           rgba[7] == 0) &&
+                 ok;
+            DestroyIcon(masked);
+        }
+    }
+
+    // Hidden pointer: CURSOR_SHOWING clear or no cursor handle yields no shape.
+    {
+        CURSORINFO hidden;
+        memset(&hidden, 0, sizeof(hidden));
+        hidden.cbSize = sizeof(hidden);
+        hidden.hCursor = arrow;
+        hidden.flags = 0;
+        size_t len = st_test_cursor_shape_from_info(&hidden, 1.0, &info, rgba.data(), rgba.size());
+        ok = check("cursor_hidden_flags", len == 0) && ok;
+        hidden.flags = CURSOR_SHOWING;
+        hidden.hCursor = nullptr;
+        len = st_test_cursor_shape_from_info(&hidden, 1.0, &info, rgba.data(), rgba.size());
+        ok = check("cursor_hidden_handle", len == 0) && ok;
+        hidden.hCursor = arrow;
+        len = st_test_cursor_shape_from_info(&hidden, 1.0, &info, rgba.data(), rgba.size());
+        ok = check("cursor_visible_info", arrow != nullptr && len > 0) && ok;
+    }
+
+    // Animated cursor resource, when this Windows install has one.
+    {
+        WIN32_FIND_DATAW found;
+        HANDLE search = FindFirstFileW(L"C:\\Windows\\Cursors\\*.ani", &found);
+        if (search != INVALID_HANDLE_VALUE) {
+            wchar_t path[MAX_PATH];
+            wsprintfW(path, L"C:\\Windows\\Cursors\\%s", found.cFileName);
+            FindClose(search);
+            HICON animated = (HICON)LoadCursorFromFileW(path);
+            if (animated) {
+                size_t len = st_test_cursor_shape_icon(animated, 1.0, &info, rgba.data(), rgba.size());
+                ok = check("cursor_animated_shape", len > 0 && info.width > 0 && info.height > 0) && ok;
+                DestroyCursor(animated);
+            } else {
+                ok = check("cursor_animated_load", false) && ok;
+            }
+        } else {
+            printf("  cursor_animated_shape: no .ani cursor installed, skipped\n");
+        }
+    }
+    return ok;
+}
+
+
 bool exercise_system(void);
 bool exercise_encoder_perf(void);
 int encoder_bench_main(void);
@@ -1239,6 +1481,8 @@ int main(int argc, char **argv) {
     ok = exercise_encoders() && ok;
     begin_test("encoder speed");
     ok = exercise_encoder_perf() && ok;
+    begin_test("cursor shapes");
+    ok = exercise_cursor_shapes() && ok;
     begin_test("system");
     ok = exercise_system() && ok;
     begin_test("streaming");

@@ -228,8 +228,7 @@ static uint8_t mask_bit(const MaskBits *mask, uint32_t x, uint32_t y) {
     return (mask->bits[(size_t)y * mask->stride + (size_t)(x / 8)] & (0x80u >> (x & 7))) ? 1 : 0;
 }
 
-size_t st_cursor_shape(double scale, StCursorShape *info, uint8_t *rgba, size_t cap) {
-    win_ensure_dpi_awareness();
+static size_t cursor_shape_from_icon(ICONINFO icon, double scale, StCursorShape *info, uint8_t *rgba, size_t cap) {
     if (!info) {
         win_log("[cursor] cursor_shape requires an info output");
         return 0;
@@ -240,22 +239,6 @@ size_t st_cursor_shape(double scale, StCursorShape *info, uint8_t *rgba, size_t 
     }
     if (!std::isfinite(scale) || scale <= 0.0) {
         win_log("[cursor] cursor_shape rejected scale %f", scale);
-        return 0;
-    }
-
-    CURSORINFO cursor;
-    memset(&cursor, 0, sizeof(cursor));
-    cursor.cbSize = sizeof(cursor);
-    if (!GetCursorInfo(&cursor)) {
-        win_log("[cursor] GetCursorInfo failed (%lu)", (unsigned long)GetLastError());
-        return 0;
-    }
-    if ((cursor.flags & CURSOR_SHOWING) == 0 || !cursor.hCursor) return 0;
-
-    ICONINFO icon;
-    memset(&icon, 0, sizeof(icon));
-    if (!GetIconInfo(cursor.hCursor, &icon)) {
-        win_log("[cursor] GetIconInfo failed (%lu)", (unsigned long)GetLastError());
         return 0;
     }
 
@@ -416,4 +399,55 @@ cleanup:
     if (icon.hbmMask) DeleteObject(icon.hbmMask);
     if (icon.hbmColor) DeleteObject(icon.hbmColor);
     return ok ? result : 0;
+}
+
+size_t st_cursor_shape(double scale, StCursorShape *info, uint8_t *rgba, size_t cap) {
+    win_ensure_dpi_awareness();
+    if (!info) {
+        win_log("[cursor] cursor_shape requires an info output");
+        return 0;
+    }
+    if (rgba == NULL && cap > 0) {
+        win_log("[cursor] cursor_shape requires a pixel buffer when cap is %zu", cap);
+        return 0;
+    }
+    if (!std::isfinite(scale) || scale <= 0.0) {
+        win_log("[cursor] cursor_shape rejected scale %f", scale);
+        return 0;
+    }
+
+    CURSORINFO cursor;
+    memset(&cursor, 0, sizeof(cursor));
+    cursor.cbSize = sizeof(cursor);
+    if (!GetCursorInfo(&cursor)) {
+        win_log("[cursor] GetCursorInfo failed (%lu)", (unsigned long)GetLastError());
+        return 0;
+    }
+    if ((cursor.flags & CURSOR_SHOWING) == 0 || !cursor.hCursor) return 0;
+
+    ICONINFO icon;
+    memset(&icon, 0, sizeof(icon));
+    if (!GetIconInfo(cursor.hCursor, &icon)) {
+        win_log("[cursor] GetIconInfo failed (%lu)", (unsigned long)GetLastError());
+        return 0;
+    }
+    return cursor_shape_from_icon(icon, scale, info, rgba, cap);
+}
+
+extern "C" size_t st_test_cursor_shape_from_info(const CURSORINFO *cursor, double scale, StCursorShape *info, uint8_t *rgba, size_t cap) {
+    win_ensure_dpi_awareness();
+    if (!cursor || (cursor->flags & CURSOR_SHOWING) == 0 || !cursor->hCursor) return 0;
+    ICONINFO icon;
+    memset(&icon, 0, sizeof(icon));
+    if (!GetIconInfo(cursor->hCursor, &icon)) return 0;
+    return cursor_shape_from_icon(icon, scale, info, rgba, cap);
+}
+
+extern "C" size_t st_test_cursor_shape_icon(void *hcursor, double scale, StCursorShape *info, uint8_t *rgba, size_t cap) {
+    win_ensure_dpi_awareness();
+    if (!hcursor) return 0;
+    ICONINFO icon;
+    memset(&icon, 0, sizeof(icon));
+    if (!GetIconInfo((HICON)hcursor, &icon)) return 0;
+    return cursor_shape_from_icon(icon, scale, info, rgba, cap);
 }

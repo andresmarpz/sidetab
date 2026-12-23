@@ -1064,6 +1064,11 @@ bool exercise_capture(void) {
     ok = exercise_compose_path(true, "capture_compose_gpu", 0x1234u) && ok;
     capture_begin("capture_compose_cpu");
     ok = exercise_compose_path(false, "capture_compose_cpu", 0x5678u) && ok;
+    capture_begin("capture_pointer_excluded");
+    ok = capture_check("capture_pointer_excluded",
+                       !capture_should_emit(true, false, 0) && capture_should_emit(true, true, 0) &&
+                           capture_should_emit(true, false, 1)) &&
+         ok;
     capture_begin("capture_duplication_probe");
     exercise_duplication_probe();
 

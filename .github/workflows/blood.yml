@@ -126,6 +126,9 @@ jobs:
         run: |
           .venv/Scripts/python.exe tools/stream_check.py --engine build/sidetab-engine.exe \
             --port 7945 --label two-cores --affinity 3 -- --hybrid --seconds 5
+      - name: Run client-side cursor check
+        run: |
+          .venv/Scripts/python.exe tools/cursor_check.py --engine build/sidetab-engine.exe --port 7963
       - name: Run pairing interop
         run: |
           .venv/Scripts/python.exe tools/interop_v3.py --engine build/sidetab-engine.exe \

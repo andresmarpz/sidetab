@@ -1,0 +1,302 @@
+namespace sidetab.region_codec_tests
+
+priv fn load() -> std.json.Value needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("docs/test-vectors/regions-v1.json") ?? ""
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn str_of(v: std.json.Value, k: str) -> str {
+    let .Some(x) = v.get_view(k) else { return "" }
+    x.as_str() ?? ""
+}
+
+priv fn n(v: std.json.Value, k: str) -> u64 {
+    let .Some(x) = v.get_view(k) else { return 0 }
+    x.as_u64() ?? 0
+}
+
+priv fn bool_of(v: std.json.Value, k: str) -> bool {
+    let .Some(x) = v.get_view(k) else { return false }
+    x.as_bool() ?? false
+}
+
+priv fn unhex(t: str) -> Vec<u8> { std.enc.hex_decode_vec(t) ?? [] }
+
+priv fn rects_of(v: std.json.Value) -> Vec<sidetab.region_codec.Rect> {
+    let out: Vec<sidetab.region_codec.Rect> = []
+    let .Some(list) = v.get_view("rects") else { return out }
+    for i in 0..list.len() {
+        let .Some(row) = list.at_view(i) else { continue }
+        let .Some(x) = row.at_view(0) else { continue }
+        let .Some(y) = row.at_view(1) else { continue }
+        let .Some(w) = row.at_view(2) else { continue }
+        let .Some(h) = row.at_view(3) else { continue }
+        out.push(sidetab.region_codec.Rect {
+            x: (x.as_u64() ?? 0).to_u32(), y: (y.as_u64() ?? 0).to_u32(),
+            w: (w.as_u64() ?? 0).to_u32(), h: (h.as_u64() ?? 0).to_u32(),
+        })
+    }
+    out
+}
+
+priv fn copies_of(v: std.json.Value) -> Vec<sidetab.region_codec.Copy> {
+    let out: Vec<sidetab.region_codec.Copy> = []
+    let .Some(list) = v.get_view("copies") else { return out }
+    for i in 0..list.len() {
+        let .Some(row) = list.at_view(i) else { continue }
+        let .Some(sx) = row.at_view(0) else { continue }
+        let .Some(sy) = row.at_view(1) else { continue }
+        let .Some(dx) = row.at_view(2) else { continue }
+        let .Some(dy) = row.at_view(3) else { continue }
+        let .Some(w) = row.at_view(4) else { continue }
+        let .Some(h) = row.at_view(5) else { continue }
+        out.push(sidetab.region_codec.Copy {
+            sx: (sx.as_u64() ?? 0).to_u32(), sy: (sy.as_u64() ?? 0).to_u32(),
+            dx: (dx.as_u64() ?? 0).to_u32(), dy: (dy.as_u64() ?? 0).to_u32(),
+            w: (w.as_u64() ?? 0).to_u32(), h: (h.as_u64() ?? 0).to_u32(),
+        })
+    }
+    out
+}
+
+priv fn codec_of(v: std.json.Value) -> sidetab.region_codec.Codec {
+    match n(v, "codec") {
+        0 => sidetab.region_codec.Codec.Raw
+        1 => sidetab.region_codec.Codec.Zstd
+        _ => sidetab.region_codec.Codec.Lz4
+    }
+}
+
+/// Full-canvas BGRA from the vector `pattern` (R=(7x+3y)&255, G=(x^y)&255, B=(x*y+11)&255).
+priv fn pattern_bgra(w: u64, h: u64, next: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let r: u8 = if next { ((5 * x + 11 * y) & 255).to_u8() } else { ((7 * x + 3 * y) & 255).to_u8() }
+            let g: u8 = if next { ((x + 3 * y) & 255).to_u8() } else { ((x ^ y) & 255).to_u8() }
+            let b: u8 = if next { (((7 * x) ^ y) & 255).to_u8() } else { ((x * y + 11) & 255).to_u8() }
+            out.push_byte(b)
+            out.push_byte(g)
+            out.push_byte(r)
+            out.push_byte(255)
+        }
+    }
+    out
+}
+
+priv fn sha256_rgba(rgb: [u8]) -> str {
+    let rgba: Vec<u8> = Vec.with_capacity(rgb.len / 3 * 4)
+    let i: u64 = 0
+    while i + 2 < rgb.len {
+        rgba.push_byte(rgb[i])
+        rgba.push_byte(rgb[i + 1])
+        rgba.push_byte(rgb[i + 2])
+        rgba.push_byte(255)
+        i += 3
+    }
+    let sha = std.crypto.Sha256.new()
+    sha.update(rgba)
+    std.enc.hex_32(sha.finish())
+}
+
+test "encoder matches raw region vectors byte for byte" {
+    provide { std.sys.Host } {
+        let root = load()
+        let .Some(list) = root.get_view("messages") else { assert false; return }
+        let scratch = sidetab.region_codec.EncodeScratch.new()
+        let seen: u64 = 0
+        for i in 0..list.len() {
+            let .Some(m) = list.at_view(i) else { continue }
+            let w = n(m, "canvasW")
+            let h = n(m, "canvasH")
+            let rects = rects_of(m)
+            let bgra = pattern_bgra(w, h, false)
+            let out: Vec<u8> = []
+            let _ = sidetab.region_codec.encode(
+                n(m, "ptsUs"), n(m, "flags").to_u8(), codec_of(m), [], rects,
+                bgra, w * 4, n(m, "chunkRawBytes"), mut scratch, mut out
+            )?
+            assert std.enc.hex_str(out) == str_of(m, "payloadHex")
+            seen += 1
+        }
+        assert seen == 4
+    }
+}
+
+test "encoder round-trips zstd and lz4 vectors" {
+    provide { std.sys.Host } {
+        let root = load()
+        let scratch = sidetab.region_codec.EncodeScratch.new()
+        let dec = sidetab.region_decode.DecodeScratch.new()
+        let seen: u64 = 0
+        for key in ["zstdMessages", "lz4Messages"] {
+            let .Some(list) = root.get_view(key) else { continue }
+            for i in 0..list.len() {
+                let .Some(m) = list.at_view(i) else { continue }
+                let w = n(m, "canvasW")
+                let h = n(m, "canvasH")
+                let rects = rects_of(m)
+                let bgra = pattern_bgra(w, h, false)
+                let out: Vec<u8> = []
+                let _ = sidetab.region_codec.encode(
+                    n(m, "ptsUs"), n(m, "flags").to_u8(), codec_of(m), [], rects,
+                    bgra, w * 4, n(m, "chunkRawBytes"), mut scratch, mut out
+                )?
+                let header = sidetab.region_decode.parse(out, w, h, w * h * 3, false)?
+                let rgb: Vec<u8> = []
+                sidetab.region_decode.decompress(header, out, mut rgb, mut dec)?
+                assert sha256_rgba(rgb) == str_of(m, "rgbaSha256")
+                seen += 1
+            }
+        }
+        assert seen == 9
+    }
+}
+
+test "copy message encoding matches raw vectors byte for byte" {
+    provide { std.sys.Host } {
+        let root = load()
+        let .Some(list) = root.get_view("copyMessages") else { assert false; return }
+        let scratch = sidetab.region_codec.EncodeScratch.new()
+        let seen: u64 = 0
+        for i in 0..list.len() {
+            let .Some(m) = list.at_view(i) else { continue }
+            let w = n(m, "canvasW")
+            let h = n(m, "canvasH")
+            let rects = rects_of(m)
+            let copies = copies_of(m)
+            let bgra = pattern_bgra(w, h, true)
+            let out: Vec<u8> = []
+            let _ = sidetab.region_codec.encode(
+                n(m, "ptsUs"), n(m, "flags").to_u8(), codec_of(m), copies, rects,
+                bgra, w * 4, n(m, "chunkRawBytes"), mut scratch, mut out
+            )?
+            assert std.enc.hex_str(out) == str_of(m, "payloadHex")
+            seen += 1
+        }
+        assert seen == 4
+    }
+}
+
+test "encoder packs BGRA with row stride into rects" {
+    let w: u64 = 136
+    let h: u64 = 72
+    let stride: u64 = w * 4 + 8
+    let bgra: Vec<u8> = Vec.with_capacity(stride * h)
+    for y in 0..h {
+        for x in 0..w {
+            let r: u8 = ((x * 3 + y * 5) & 255).to_u8()
+            let g: u8 = ((x ^ (y * 7)) & 255).to_u8()
+            let b: u8 = ((x + y * 11) & 255).to_u8()
+            bgra.push_byte(b)
+            bgra.push_byte(g)
+            bgra.push_byte(r)
+            bgra.push_byte(255)
+        }
+        for _ in 0..8 { bgra.push_byte(0xee) }
+    }
+    let rects: [sidetab.region_codec.Rect; 3] = [
+        sidetab.region_codec.Rect { x: 0, y: 0, w: 64, h: 64 },
+        sidetab.region_codec.Rect { x: 128, y: 0, w: 8, h: 64 },
+        sidetab.region_codec.Rect { x: 0, y: 64, w: 64, h: 8 },
+    ]
+    let scratch = sidetab.region_codec.EncodeScratch.new()
+    let out: Vec<u8> = []
+    let _ = sidetab.region_codec.encode(
+        77, 0, sidetab.region_codec.Codec.Raw, [], rects, bgra, stride, 1000,
+        mut scratch, mut out
+    )?
+    let canvas = sidetab.region_decode.decode_canvas(out, w, h, w * h * 3, false)?
+    assert canvas.len() == w * h * 4
+    for r in rects {
+        for row in 0..r.h.to_u64() {
+            for col in 0..r.w.to_u64() {
+                let x: u64 = r.x.to_u64() + col
+                let y: u64 = r.y.to_u64() + row
+                let src: u64 = y * stride + x * 4
+                let dst: u64 = (y * w + x) * 4
+                assert canvas[dst] == bgra[src + 2]
+                assert canvas[dst + 1] == bgra[src + 1]
+                assert canvas[dst + 2] == bgra[src]
+                assert canvas[dst + 3] == 255
+            }
+        }
+    }
+}
+
+test "two encoded groups assemble into one message" {
+    let w: u64 = 192
+    let h: u64 = 128
+    let bgra = pattern_bgra(w, h, false)
+    let group_a: [sidetab.region_codec.Rect; 1] = [sidetab.region_codec.Rect { x: 0, y: 0, w: 64, h: 64 }]
+    let group_b: [sidetab.region_codec.Rect; 1] = [sidetab.region_codec.Rect { x: 64, y: 0, w: 128, h: 64 }]
+    let scratch = sidetab.region_codec.EncodeScratch.new()
+    scratch.clear_groups()
+    let _ = scratch.append_group(bgra, w * 4, group_a, sidetab.region_codec.Codec.Zstd, 262144)?
+    let _ = scratch.append_group(bgra, w * 4, group_b, sidetab.region_codec.Codec.Zstd, 262144)?
+    let all: [sidetab.region_codec.Rect; 2] = [
+        sidetab.region_codec.Rect { x: 0, y: 0, w: 64, h: 64 },
+        sidetab.region_codec.Rect { x: 64, y: 0, w: 128, h: 64 },
+    ]
+    let out: Vec<u8> = []
+    let _ = sidetab.region_codec.build_message(
+        1234, 0, sidetab.region_codec.Codec.Zstd, [], all,
+        scratch.chunks_view(), scratch.comp_view(), mut out
+    )
+    let header = sidetab.region_decode.parse(out, w, h, w * h * 3, false)?
+    assert header.rects.len() == 2
+    assert header.chunks.len() == 2
+    let dec = sidetab.region_decode.DecodeScratch.new()
+    let rgb: Vec<u8> = []
+    sidetab.region_decode.decompress(header, out, mut rgb, mut dec)?
+    let expected_rgb: Vec<u8> = []
+    let _ = sidetab.region_codec.pack_rgb_from_bgra(mut expected_rgb, bgra, w * 4, all)?
+    assert sha256_rgba(rgb) == sha256_rgba(expected_rgb)
+}
+
+test "codec names, ids and negotiation choice" {
+    assert sidetab.region_codec.Codec.Raw.id() == 0
+    assert sidetab.region_codec.Codec.Zstd.id() == 1
+    assert sidetab.region_codec.Codec.Lz4.id() == 2
+    assert sidetab.region_codec.Codec.named("zstd") is .Some(sidetab.region_codec.Codec.Zstd)
+    assert sidetab.region_codec.Codec.named("brotli") is .None
+    assert sidetab.region_codec.Codec.from_id(2) is .Some(sidetab.region_codec.Codec.Lz4)
+    assert sidetab.region_codec.Codec.from_id(3) is .None
+    assert sidetab.region_codec.Codec.choose(["brotli", "lz4", "zstd"]) is .Some(sidetab.region_codec.Codec.Lz4)
+    assert sidetab.region_codec.Codec.choose(["brotli"]) is .None
+    assert sidetab.region_codec.Codec.Zstd.name() == "zstd"
+}
+
+test "parallel encoders keep independent scratch state" {
+    provide { std.tasks.PoolTasks } {
+        let w: u64 = 192
+        let h: u64 = 128
+        let bgra = pattern_bgra(w, h, false)
+        let rects: [sidetab.region_codec.Rect; 2] = [
+            sidetab.region_codec.Rect { x: 0, y: 0, w: 64, h: 64 },
+            sidetab.region_codec.Rect { x: 64, y: 0, w: 128, h: 64 },
+        ]
+        let ids: [u8; 2] = [1u8, 2u8]
+        let sums = std.tasks.par_map(ids, |id: u8| -> u64 {
+            let codec: sidetab.region_codec.Codec = if id == 1 {
+                sidetab.region_codec.Codec.Zstd
+            } else {
+                sidetab.region_codec.Codec.Lz4
+            }
+            let sc = sidetab.region_codec.EncodeScratch.new()
+            let out: Vec<u8> = []
+            let n: u64 = sidetab.region_codec.encode(
+                9, 0, codec, [], rects, bgra, w * 4, 262144, mut sc, mut out
+            ) ?? 0
+            if n == 0 { 0 } else { n * 256 + out[n - 1].to_u64() }
+        })
+        assert sums.len() == 2
+        assert sums[0] != 0 && sums[1] != 0
+        let sc = sidetab.region_codec.EncodeScratch.new()
+        let out0: Vec<u8> = []
+        let n0: u64 = sidetab.region_codec.encode(
+            9, 0, sidetab.region_codec.Codec.Zstd, [], rects, bgra, w * 4, 262144, mut sc, mut out0
+        ) ?? 0
+        assert sums[0] == n0 * 256 + out0[n0 - 1].to_u64()
+    }
+}

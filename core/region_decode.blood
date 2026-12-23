@@ -1,0 +1,548 @@
+/// Tablet REGION decoder: parse and validate a message (spec 01 §3.1 and spec 04 §4), decompress
+/// its chunks, apply COPY ops with snapshot semantics to a caller-owned RGBA canvas, then unpack
+/// each rect's RGB24 pixels into RGBA with alpha 255. Every length from the wire is checked before
+/// use; hostile input fails with Error and never traps.
+namespace sidetab.region_decode
+
+pub struct Header {
+    pub pts_us: u64
+    pub flags: u8
+    pub codec: sidetab.region_codec.Codec
+    pub rects: Vec<sidetab.region_codec.Rect>
+    pub copies: Vec<sidetab.region_codec.Copy>
+    pub chunks: Vec<sidetab.region_codec.Chunk>
+    pub data_offset: u64
+    pub raw_bytes: u64
+}
+
+pub fn Header.new() -> Header {
+    Header {
+        pts_us: 0
+        flags: 0
+        codec: sidetab.region_codec.Codec.Raw
+        rects: Vec.new<sidetab.region_codec.Rect>()
+        copies: Vec.new<sidetab.region_codec.Copy>()
+        chunks: Vec.new<sidetab.region_codec.Chunk>()
+        data_offset: 0
+        raw_bytes: 0
+    }
+}
+
+pub fn Header.refresh(h: Header) -> bool { h.flags & sidetab.region_codec.FLAG_REFRESH != 0 }
+pub fn Header.has_copies(h: Header) -> bool { h.flags & sidetab.region_codec.FLAG_COPIES != 0 }
+
+pub fn Header.raw_len(h: Header) -> u64 {
+    let n: u64 = 0
+    for c in h.chunks { n += c.raw_len.to_u64() }
+    n
+}
+
+/// Reusable decoder buffers. One belongs to one caller/thread; parse and decode reuse its header
+/// vectors, overlap bitmap, RGB buffer, copy snapshot and zstd tables across messages.
+pub struct DecodeScratch {
+    pub header: Header
+    priv taken: Vec<u64>
+    priv rgb: Vec<u8>
+    priv snapshot: Vec<u8>
+    priv chunk_buf: buf<u8>
+    priv zstd: sidetab.region_zstd.DecompressScratch
+}
+
+pub fn DecodeScratch.new() -> DecodeScratch {
+    DecodeScratch {
+        header: Header.new()
+        taken: Vec.new<u64>()
+        rgb: Vec.new<u8>()
+        snapshot: Vec.new<u8>()
+        chunk_buf: std.buf.new<u8>()
+        zstd: sidetab.region_zstd.DecompressScratch.new()
+    }
+}
+
+pub fn DecodeScratch.rgb_view(s: DecodeScratch) -> [u8] from { s } {
+    s.rgb.view_of()
+}
+
+pub fn parse(
+    payload: [u8], canvas_w: u64, canvas_h: u64, max_raw: u64, copy_enabled: bool
+) -> Header fails { sidetab.region_codec.Error } {
+    let h = Header.new()
+    parse_into(payload, canvas_w, canvas_h, max_raw, copy_enabled, mut h)?
+    h
+}
+
+pub fn parse_into(
+    payload: [u8], canvas_w: u64, canvas_h: u64, max_raw: u64, copy_enabled: bool, mut out: Header
+) fails { sidetab.region_codec.Error } {
+    let taken: Vec<u64> = Vec.new<u64>()
+    parse_core(payload, canvas_w, canvas_h, max_raw, copy_enabled, mut out, mut taken)?
+}
+
+pub fn DecodeScratch.parse(
+    mut s: DecodeScratch, payload: [u8], canvas_w: u64, canvas_h: u64, max_raw: u64, copy_enabled: bool
+) fails { sidetab.region_codec.Error } {
+    parse_core(payload, canvas_w, canvas_h, max_raw, copy_enabled, mut s.header, mut s.taken)?
+}
+
+priv fn ensure_taken(mut taken: Vec<u64>, words: u64) {
+    taken.clear()
+    let i: u64 = 0
+    while i < words {
+        taken.push(0u64)
+        i += 1
+    }
+}
+
+priv fn parse_core(
+    payload: [u8], canvas_w: u64, canvas_h: u64, max_raw: u64, copy_enabled: bool,
+    mut out: Header, mut taken: Vec<u64>
+) fails { sidetab.region_codec.Error } {
+    out.pts_us = 0
+    out.flags = 0
+    out.codec = sidetab.region_codec.Codec.Raw
+    out.rects.clear()
+    out.copies.clear()
+    out.chunks.clear()
+    out.data_offset = 0
+    out.raw_bytes = 0
+
+    if payload.len < 12 { fail sidetab.region_codec.Error.Truncated }
+    if canvas_w == 0 || canvas_h == 0 { fail sidetab.region_codec.Error.Length(0) }
+    if canvas_w > 1_000_000 || canvas_h > 1_000_000 { fail sidetab.region_codec.Error.TooLarge }
+    let pts_us: u64 = std.bytes.load_u64_be(payload, 0)
+    let flags: u8 = payload[8]
+    let codec_id: u8 = payload[9]
+    let codec: sidetab.region_codec.Codec = match sidetab.region_codec.Codec.from_id(codec_id) {
+        .Some(c) => c
+        .None => fail sidetab.region_codec.Error.BadCodec
+    }
+    let has_copies: bool = flags & sidetab.region_codec.FLAG_COPIES != 0
+    let refresh: bool = flags & sidetab.region_codec.FLAG_REFRESH != 0
+    if has_copies {
+        if !copy_enabled || refresh { fail sidetab.region_codec.Error.BadCopy }
+    }
+
+    let offset: u64 = 10
+    if has_copies {
+        if payload.len < offset + 2 { fail sidetab.region_codec.Error.Truncated }
+        let copy_count: u64 = std.bytes.load_u16_be(payload, offset).to_u64()
+        offset += 2
+        if copy_count < 1 || copy_count > sidetab.region_codec.MAX_COPIES { fail sidetab.region_codec.Error.BadCopy }
+        if copy_count * 12 > payload.len - offset { fail sidetab.region_codec.Error.Truncated }
+        for _ in 0..copy_count {
+            let sx: u64 = std.bytes.load_u16_be(payload, offset).to_u64()
+            let sy: u64 = std.bytes.load_u16_be(payload, offset + 2).to_u64()
+            let dx: u64 = std.bytes.load_u16_be(payload, offset + 4).to_u64()
+            let dy: u64 = std.bytes.load_u16_be(payload, offset + 6).to_u64()
+            let w: u64 = std.bytes.load_u16_be(payload, offset + 8).to_u64()
+            let h: u64 = std.bytes.load_u16_be(payload, offset + 10).to_u64()
+            offset += 12
+            if w == 0 || h == 0 { fail sidetab.region_codec.Error.BadCopy }
+            if sx + w > canvas_w || sy + h > canvas_h { fail sidetab.region_codec.Error.BadCopy }
+            if dx + w > canvas_w || dy + h > canvas_h { fail sidetab.region_codec.Error.BadCopy }
+            for other in out.copies {
+                let ox: u64 = other.dx.to_u64()
+                let oy: u64 = other.dy.to_u64()
+                let ow: u64 = other.w.to_u64()
+                let oh: u64 = other.h.to_u64()
+                if dx < ox + ow && ox < dx + w && dy < oy + oh && oy < dy + h {
+                    fail sidetab.region_codec.Error.BadCopy
+                }
+            }
+            out.copies.push(sidetab.region_codec.Copy {
+                sx: sx.to_u32(), sy: sy.to_u32(), dx: dx.to_u32(), dy: dy.to_u32(),
+                w: w.to_u32(), h: h.to_u32(),
+            })
+        }
+    }
+
+    if payload.len < offset + 2 { fail sidetab.region_codec.Error.Truncated }
+    let rect_count: u64 = std.bytes.load_u16_be(payload, offset).to_u64()
+    offset += 2
+    if rect_count > sidetab.region_codec.MAX_RECTS { fail sidetab.region_codec.Error.Length(rect_count) }
+    if !has_copies && rect_count == 0 { fail sidetab.region_codec.Error.Length(0) }
+    if rect_count * 8 > payload.len - offset { fail sidetab.region_codec.Error.Truncated }
+
+    let blocks_x: u64 = (canvas_w + sidetab.region_codec.BLOCK - 1) / sidetab.region_codec.BLOCK
+    let blocks_y: u64 = (canvas_h + sidetab.region_codec.BLOCK - 1) / sidetab.region_codec.BLOCK
+    if rect_count > 0 {
+        let bits: u64 = if copy_enabled { canvas_h * blocks_x } else { blocks_x * blocks_y }
+        if bits > 67_108_864 { fail sidetab.region_codec.Error.TooLarge }
+        ensure_taken(mut taken, (bits + 63) / 64)
+    }
+
+    let pixel_bytes: u64 = 0
+    let index: u64 = 0
+    while index < rect_count {
+        let x: u64 = std.bytes.load_u16_be(payload, offset).to_u64()
+        let y: u64 = std.bytes.load_u16_be(payload, offset + 2).to_u64()
+        let w: u64 = std.bytes.load_u16_be(payload, offset + 4).to_u64()
+        let h: u64 = std.bytes.load_u16_be(payload, offset + 6).to_u64()
+        offset += 8
+        if w == 0 || h == 0 || x >= canvas_w || y >= canvas_h { fail sidetab.region_codec.Error.Length(index) }
+        if x + w > canvas_w || y + h > canvas_h { fail sidetab.region_codec.Error.Length(index) }
+        if x % sidetab.region_codec.BLOCK != 0 { fail sidetab.region_codec.Error.Length(index) }
+        if x + w != canvas_w && w % sidetab.region_codec.BLOCK != 0 { fail sidetab.region_codec.Error.Length(index) }
+        if !copy_enabled {
+            if y % sidetab.region_codec.BLOCK != 0 { fail sidetab.region_codec.Error.Length(index) }
+            if y + h != canvas_h && h % sidetab.region_codec.BLOCK != 0 { fail sidetab.region_codec.Error.Length(index) }
+        }
+        let c0: u64 = x / sidetab.region_codec.BLOCK
+        let c1: u64 = (x + w + sidetab.region_codec.BLOCK - 1) / sidetab.region_codec.BLOCK
+        if copy_enabled {
+            let row: u64 = y
+            while row < y + h {
+                let base: u64 = row * blocks_x
+                let col: u64 = c0
+                while col < c1 {
+                    let bit_index: u64 = base + col
+                    let word: u64 = bit_index >> 6
+                    let bit: u64 = 1u64 << (bit_index & 63)
+                    if taken[word] & bit != 0 { fail sidetab.region_codec.Error.Length(index) }
+                    taken[word] = taken[word] | bit
+                    col += 1
+                }
+                row += 1
+            }
+        } else {
+            let r0: u64 = y / sidetab.region_codec.BLOCK
+            let r1: u64 = (y + h + sidetab.region_codec.BLOCK - 1) / sidetab.region_codec.BLOCK
+            let row: u64 = r0
+            while row < r1 {
+                let base: u64 = row * blocks_x
+                let col: u64 = c0
+                while col < c1 {
+                    let bit_index: u64 = base + col
+                    let word: u64 = bit_index >> 6
+                    let bit: u64 = 1u64 << (bit_index & 63)
+                    if taken[word] & bit != 0 { fail sidetab.region_codec.Error.Length(index) }
+                    taken[word] = taken[word] | bit
+                    col += 1
+                }
+                row += 1
+            }
+        }
+        pixel_bytes += w * h * 3
+        out.rects.push(sidetab.region_codec.Rect { x: x.to_u32(), y: y.to_u32(), w: w.to_u32(), h: h.to_u32() })
+        index += 1
+    }
+
+    if payload.len < offset + 2 { fail sidetab.region_codec.Error.Truncated }
+    let chunk_count: u64 = std.bytes.load_u16_be(payload, offset).to_u64()
+    offset += 2
+    if rect_count == 0 {
+        if !has_copies || chunk_count != 0 { fail sidetab.region_codec.Error.BadChunk(chunk_count) }
+    } else if chunk_count < 1 || chunk_count > sidetab.region_codec.MAX_CHUNKS {
+        fail sidetab.region_codec.Error.BadChunk(chunk_count)
+    }
+    if chunk_count * 8 > payload.len - offset { fail sidetab.region_codec.Error.Truncated }
+
+    let raw_total: u64 = 0
+    let comp_total: u64 = 0
+    let ci: u64 = 0
+    while ci < chunk_count {
+        let raw_len: u64 = std.bytes.load_u32_be(payload, offset).to_u64()
+        let comp_len: u64 = std.bytes.load_u32_be(payload, offset + 4).to_u64()
+        offset += 8
+        if raw_len > sidetab.region_codec.MAX_CHUNK_RAW { fail sidetab.region_codec.Error.TooLarge }
+        if raw_len == 0 { fail sidetab.region_codec.Error.BadChunk(ci) }
+        if codec is sidetab.region_codec.Codec.Raw && comp_len != raw_len { fail sidetab.region_codec.Error.BadChunk(ci) }
+        raw_total += raw_len
+        comp_total += comp_len
+        out.chunks.push(sidetab.region_codec.Chunk { raw_len: raw_len.to_u32(), comp_len: comp_len.to_u32() })
+        ci += 1
+    }
+
+    let data_offset: u64 = offset
+    if payload.len < data_offset { fail sidetab.region_codec.Error.Truncated }
+    let data_len: u64 = payload.len - data_offset
+    if comp_total != data_len { fail sidetab.region_codec.Error.Length(comp_total) }
+    if raw_total > max_raw { fail sidetab.region_codec.Error.TooLarge }
+    if raw_total != pixel_bytes { fail sidetab.region_codec.Error.Length(raw_total) }
+
+    out.pts_us = pts_us
+    out.flags = flags
+    out.codec = codec
+    out.data_offset = data_offset
+    out.raw_bytes = raw_total
+}
+
+/// Decodes `chunks` from `data` into `rgb`, whose contents are replaced with the raw RGB stream.
+pub fn decompress_chunks(
+    codec: sidetab.region_codec.Codec, data: [u8], chunks: [sidetab.region_codec.Chunk],
+    mut rgb: Vec<u8>, mut scratch: DecodeScratch
+) fails { sidetab.region_codec.Error } {
+    decompress_chunks_zstd(codec, data, chunks, mut rgb, mut scratch.zstd, mut scratch.chunk_buf)?
+}
+
+priv fn decompress_chunks_zstd(
+    codec: sidetab.region_codec.Codec, data: [u8], chunks: [sidetab.region_codec.Chunk],
+    mut rgb: Vec<u8>, mut zstd: sidetab.region_zstd.DecompressScratch, mut chunk_buf: buf<u8>
+) fails { sidetab.region_codec.Error } {
+    if chunks.len == 0 { fail sidetab.region_codec.Error.BadChunk(0) }
+    let comp_total: u64 = 0
+    let raw_total: u64 = 0
+    let index: u64 = 0
+    while index < chunks.len {
+        let ch = chunks[index]
+        let raw_len: u64 = ch.raw_len.to_u64()
+        let comp_len: u64 = ch.comp_len.to_u64()
+        if raw_len > sidetab.region_codec.MAX_CHUNK_RAW { fail sidetab.region_codec.Error.TooLarge }
+        let comp_end: u64 = comp_total + comp_len
+        if comp_end > data.len { fail sidetab.region_codec.Error.BadChunk(index) }
+        comp_total = comp_end
+        raw_total += raw_len
+        index += 1
+    }
+    if comp_total != data.len { fail sidetab.region_codec.Error.Length(comp_total) }
+    rgb.clear()
+    let at: u64 = 0
+    index = 0
+    while index < chunks.len {
+        let ch = chunks[index]
+        let raw_len: u64 = ch.raw_len.to_u64()
+        let comp_len: u64 = ch.comp_len.to_u64()
+        let src: [u8] = data[at..at + comp_len]
+        at += comp_len
+        match codec {
+            sidetab.region_codec.Codec.Raw => {
+                if comp_len != raw_len { fail sidetab.region_codec.Error.Length(comp_len) }
+                rgb.push_bytes(src)
+            }
+            sidetab.region_codec.Codec.Zstd => {
+                sidetab.region_zstd.ensure_buf(mut chunk_buf, raw_len)
+                let n: u64 = sidetab.region_zstd.decompress_buf(
+                    src, raw_len, mut zstd, mut chunk_buf
+                ) ?? 0
+                if n != raw_len { fail sidetab.region_codec.Error.Length(n) }
+                rgb.push_bytes(chunk_buf.slice_u8(0, n))
+            }
+            sidetab.region_codec.Codec.Lz4 => {
+                let base: u64 = rgb.len()
+                rgb.resize_u8(base + raw_len, 0)
+                let dst: [u8] = rgb.slice_mut(base, base + raw_len)
+                let n: u64 = lz4_decompress_block(src, mut dst) ?? 0
+                if n != raw_len {
+                    rgb.truncate(base)
+                    fail sidetab.region_codec.Error.Length(n)
+                }
+            }
+        }
+        index += 1
+    }
+    if rgb.len() != raw_total { fail sidetab.region_codec.Error.Length(rgb.len()) }
+}
+
+pub fn decompress(
+    header: Header, payload: [u8], mut rgb: Vec<u8>, mut scratch: DecodeScratch
+) fails { sidetab.region_codec.Error } {
+    if header.data_offset > payload.len { fail sidetab.region_codec.Error.Truncated }
+    if header.chunks.len() == 0 {
+        if header.raw_bytes != 0 { fail sidetab.region_codec.Error.BadChunk(0) }
+        rgb.clear()
+        return
+    }
+    decompress_chunks(
+        header.codec, payload[header.data_offset..payload.len], header.chunks.view_of(),
+        mut rgb, mut scratch
+    )?
+}
+
+/// Expands RGB24 to RGBA with alpha 255 for `min(rgb.len / 3, rgba.len / 4)` pixels.
+pub fn expand_rgba(rgb: [u8], mut rgba: [u8]) -> u64 {
+    let pixels: u64 = std.num.min(rgb.len / 3, rgba.len / 4)
+    if pixels == 0 { return 0 }
+    let idx: simd<u8, 16> = std.simd.u8x16.from_array(
+        [0u8, 1u8, 2u8, 128u8, 3u8, 4u8, 5u8, 128u8, 6u8, 7u8, 8u8, 128u8, 9u8, 10u8, 11u8, 128u8]
+    )
+    let alpha: simd<u8, 16> = std.simd.u8x16.from_array(
+        [0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8]
+    )
+    let i: u64 = 0
+    while i + 4 <= pixels && i * 3 + 16 <= rgb.len {
+        let v: simd<u8, 16> = std.simd.u8x16.load(rgb, i * 3)
+        std.simd.u8x16.store(std.simd.u8x16.swizzle(v, idx) | alpha, mut rgba, i * 4)
+        i += 4
+    }
+    while i < pixels {
+        let s: u64 = i * 3
+        let d: u64 = i * 4
+        rgba[d] = rgb[s]
+        rgba[d + 1] = rgb[s + 1]
+        rgba[d + 2] = rgb[s + 2]
+        rgba[d + 3] = 255
+        i += 1
+    }
+    pixels
+}
+
+pub fn DecodeScratch.decode(
+    mut s: DecodeScratch, payload: [u8], canvas_w: u64, canvas_h: u64, max_raw: u64,
+    copy_enabled: bool, mut canvas: [u8]
+) fails { sidetab.region_codec.Error } {
+    parse_core(payload, canvas_w, canvas_h, max_raw, copy_enabled, mut s.header, mut s.taken)?
+    apply_decoded(mut s, payload, canvas_w, canvas_h, mut canvas)?
+}
+
+pub fn decode_into(
+    payload: [u8], canvas_w: u64, canvas_h: u64, max_raw: u64, copy_enabled: bool,
+    mut canvas: [u8], mut scratch: DecodeScratch
+) fails { sidetab.region_codec.Error } {
+    scratch.decode(payload, canvas_w, canvas_h, max_raw, copy_enabled, mut canvas)?
+}
+
+pub fn decode_canvas(
+    payload: [u8], canvas_w: u64, canvas_h: u64, max_raw: u64, copy_enabled: bool
+) -> Vec<u8> fails { sidetab.region_codec.Error } {
+    if canvas_w == 0 || canvas_h == 0 { fail sidetab.region_codec.Error.Length(0) }
+    if canvas_w > 1_000_000 || canvas_h > 1_000_000 { fail sidetab.region_codec.Error.TooLarge }
+    let bytes: u64 = canvas_w * canvas_h * 4
+    let canvas: Vec<u8> = Vec.new<u8>()
+    canvas.resize_u8(bytes, 0)
+    let scratch: DecodeScratch = DecodeScratch.new()
+    decode_into(payload, canvas_w, canvas_h, max_raw, copy_enabled, mut canvas, mut scratch)?
+    canvas
+}
+
+priv fn apply_decoded(
+    mut s: DecodeScratch, payload: [u8], canvas_w: u64, canvas_h: u64, mut canvas: [u8]
+) fails { sidetab.region_codec.Error } {
+    let canvas_bytes: u64 = canvas_w * canvas_h * 4
+    if canvas.len < canvas_bytes { fail sidetab.region_codec.Error.Length(canvas.len) }
+    if s.header.data_offset > payload.len { fail sidetab.region_codec.Error.Truncated }
+    let comp: [u8] = payload[s.header.data_offset..payload.len]
+    if s.header.chunks.len() == 0 {
+        if s.header.raw_bytes != 0 { fail sidetab.region_codec.Error.BadChunk(0) }
+        s.rgb.clear()
+    } else {
+        decompress_chunks_zstd(
+            s.header.codec, comp, s.header.chunks.view_of(), mut s.rgb, mut s.zstd, mut s.chunk_buf
+        )?
+    }
+    if s.rgb.len() != s.header.raw_bytes { fail sidetab.region_codec.Error.Length(s.rgb.len()) }
+
+    if s.header.copies.len() > 0 {
+        s.snapshot.resize_u8(canvas_bytes, 0)
+        {
+            let snap: [u8] = s.snapshot.view_of_mut()
+            let _ = std.slice.copy_bytes(mut snap[0..canvas_bytes], canvas[0..canvas_bytes])
+        }
+        for c in s.header.copies {
+            let w: u64 = c.w.to_u64()
+            let h: u64 = c.h.to_u64()
+            let row_bytes: u64 = w * 4
+            let row: u64 = 0
+            while row < h {
+                let src_off: u64 = ((c.sy.to_u64() + row) * canvas_w + c.sx.to_u64()) * 4
+                let dst_off: u64 = ((c.dy.to_u64() + row) * canvas_w + c.dx.to_u64()) * 4
+                let snap_view: [u8] = s.snapshot.view_of()
+                let _ = std.slice.copy_bytes(
+                    mut canvas[dst_off..dst_off + row_bytes],
+                    snap_view[src_off..src_off + row_bytes]
+                )
+                row += 1
+            }
+        }
+    }
+
+    let idx: simd<u8, 16> = std.simd.u8x16.from_array(
+        [0u8, 1u8, 2u8, 128u8, 3u8, 4u8, 5u8, 128u8, 6u8, 7u8, 8u8, 128u8, 9u8, 10u8, 11u8, 128u8]
+    )
+    let alpha: simd<u8, 16> = std.simd.u8x16.from_array(
+        [0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8]
+    )
+    let rgb: [u8] = s.rgb.view_of()
+    let rgb_at: u64 = 0
+    for r in s.header.rects {
+        let w: u64 = r.w.to_u64()
+        let h: u64 = r.h.to_u64()
+        let row_bytes: u64 = w * 3
+        let row: u64 = 0
+        while row < h {
+            let src_at: u64 = rgb_at
+            let dst_at: u64 = ((r.y.to_u64() + row) * canvas_w + r.x.to_u64()) * 4
+            let groups: u64 = w / 4
+            let i: u64 = 0
+            while i < groups && src_at + i * 12 + 16 <= rgb.len {
+                let v: simd<u8, 16> = std.simd.u8x16.load(rgb, src_at + i * 12)
+                std.simd.u8x16.store(
+                    std.simd.u8x16.swizzle(v, idx) | alpha,
+                    mut canvas,
+                    dst_at + i * 16
+                )
+                i += 1
+            }
+            let col: u64 = i * 4
+            while col < w {
+                let sp: u64 = src_at + col * 3
+                let dp: u64 = dst_at + col * 4
+                canvas[dp] = rgb[sp]
+                canvas[dp + 1] = rgb[sp + 1]
+                canvas[dp + 2] = rgb[sp + 2]
+                canvas[dp + 3] = 255
+                col += 1
+            }
+            rgb_at += row_bytes
+            row += 1
+        }
+    }
+}
+
+// LZ4 raw block decoder (standard block format, no frame header).
+
+priv fn lz4_decompress_block(src: [u8], mut dst: [u8]) -> u64 fails { sidetab.region_codec.Error } {
+    let ip: u64 = 0
+    let op: u64 = 0
+    let n: u64 = src.len
+    let cap: u64 = dst.len
+    while ip < n {
+        let token: u8 = src[ip]
+        ip += 1
+        let lit_len: u64 = (token >> 4).to_u64()
+        if lit_len == 15 {
+            loop {
+                if ip >= n { fail sidetab.region_codec.Error.Truncated }
+                let add: u64 = src[ip].to_u64()
+                ip += 1
+                lit_len += add
+                if add != 255 { break }
+            }
+        }
+        if lit_len > n - ip || lit_len > cap - op { fail sidetab.region_codec.Error.Length(0) }
+        if lit_len > 0 {
+            let _ = std.slice.copy_bytes(mut dst[op..op + lit_len], src[ip..ip + lit_len])
+            ip += lit_len
+            op += lit_len
+        }
+        if ip == n { break }
+        if ip + 2 > n { fail sidetab.region_codec.Error.Truncated }
+        let offset: u64 = std.bytes.load_u16_le(src, ip).to_u64()
+        ip += 2
+        if offset == 0 || offset > op { fail sidetab.region_codec.Error.Length(0) }
+        let mlen: u64 = (token & 15).to_u64() + 4
+        if token & 15 == 15 {
+            loop {
+                if ip >= n { fail sidetab.region_codec.Error.Truncated }
+                let add: u64 = src[ip].to_u64()
+                ip += 1
+                mlen += add
+                if add != 255 { break }
+            }
+        }
+        if mlen > cap - op { fail sidetab.region_codec.Error.Length(0) }
+        if offset >= mlen {
+            std.slice.copy_within(mut dst, op, op - offset, mlen)
+        } else {
+            std.slice.copy_within(mut dst, op, op - offset, offset)
+            let filled: u64 = offset
+            while filled < mlen {
+                let left: u64 = mlen - filled
+                let chunk: u64 = if filled < left { filled } else { left }
+                std.slice.copy_within(mut dst, op + filled, op, chunk)
+                filled += chunk
+            }
+        }
+        op += mlen
+    }
+    op
+}

@@ -90,6 +90,20 @@ portrait). Mac: MacBook Pro M5.
 
 ## Entries (newest first)
 
+### 2026-12-23: sequential engine gate, A/A proof and what it cannot resolve
+
+- **Design** (`tools/engine_compare.py`, `tools/host_watch.py`): looks at 20/40/80/160/320 pairs (self-test 20/40/80, hosted macOS 160), Bonferroni over looks and rows, exact median interval, balanced random run order, separate `startup` scenario with 8 launches per side and pair.
+- **Harness faults found by running A/A, all fixed:**
+  - Strict ON/NO alternation repeats every 4 launches. On 4-core Windows runners one launch in four had 2 to 4 times more long frame gaps, so identical engines failed `regions` p95 in 5 of 10 trials.
+  - Windows retries a refused connect after 500 ms, so process start to first reply read about 520 ms for both engines and hid every startup difference.
+  - A row with its interval just above zero was closed as "within tolerance" however high the interval reached.
+  - A slow disk flush (both engines flush `trusted.json` on every HELLO) pushed CONFIG past a 2 s window and broke the run.
+- **Windows A/A, final design** (run 51391927413): old/old 5 of 10 full trials (43 of 50 jobs), new/new 4 of 10 (53 of 60), no false "slower". Slowed builds: 1 ms and 2 ms per frame 6 of 6 caught, 26 ms connect 6 of 6, 3 ms connect 0 of 3 (the sleep was hidden behind engine start-up and had no measurable effect).
+- **Smallest slowdown the gate can fail on Windows** (floor + median half-width): start to first reply 2.1 ms on 38; connect to first frame 3.8 ms on 70 (hybrid 6.9, tiled 8.7, regions 9.4); first still 13 ms; fps 0.6 to 1.2; frame gap p50 0.8 to 1.3 ms; p95 1.3 to 1.9 ms (tiled 4.0, regions 4.3); CPU per frame 1.1 to 2 ms (tiled, regions 3.4 to 3.8); quit 3 to 5 ms; memory 2.5 to 9 MB.
+- **Below runner resolution, floors unchanged:** `regions` p95, old-engine `tiled` p95 and quit, old-engine connect to first frame.
+- **macOS:** hosted `macos-15` runners never passed a job (encoder and timer noise, runners often not acquired, engine stops sending CONFIG after about 510 launches). Not proven on a local Mac either.
+- **Losses the gate now shows on Windows:** start to first reply +3.5 to +6.5 ms against the old engine; `hybrid` frame gap p50 32.1 to 33.7 ms against the accepted Blood baseline `313f680` (2 of 2 runs).
+
 ### 2026-12-23: Windows GPU load fields, 20-round loss re-measure, 60 fps scripted source
 - Hypothesis: the apparent 10 % old vs 0 % new GPU load was a counter fallback, not engine work; most old-vs-new losses were fixed by `port/bench-ab`/`port/latency-lab` already in `blood-port`; the old fake source hides pacing with its 30 Hz clamp and 7/40-tick pause.
 - Method:

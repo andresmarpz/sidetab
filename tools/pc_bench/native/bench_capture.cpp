@@ -564,6 +564,7 @@ struct CaptureRunner {
         double total_events = 0.0;
         std::vector<double> capture_ms;
         std::vector<double> acquire_ms;
+        std::vector<double> timeout_ms;
         std::vector<double> interval_ms;
         double thread_cpu_ms = 0.0;
         double process_cpu_ms = 0.0;
@@ -608,6 +609,8 @@ struct CaptureRunner {
             if (stats) {
                 stats->timeouts += 1.0;
                 stats->total_events += 1.0;
+                stats->timeout_ms.push_back(static_cast<double>(acquired - call_start) * 1e6 /
+                                            qpc_freq() / 1000.0);
             }
             return true;
         }
@@ -716,6 +719,7 @@ std::string pass_json(const CaptureRunner::PassStats &s) {
     out += ",\"events\":" + json_int(static_cast<long long>(s.total_events));
     out += ",\"capture_ms\":" + json_summary(s.capture_ms, true);
     out += ",\"acquire_ms\":" + json_summary(s.acquire_ms, false);
+    out += ",\"timeout_ms\":" + json_summary(s.timeout_ms, false);
     out += ",\"interval_ms\":" + json_summary(s.interval_ms, false);
     double frames = s.frames > 0 ? s.frames : 1.0;
     double secs = s.seconds > 0.001 ? s.seconds : 0.001;
@@ -744,7 +748,17 @@ std::string run_capture_bench(const Args &args) {
     timeBeginPeriod(1);
     PrimaryOutput info;
     primary_output(info);
+    bool hardware = false;
+    if (info.adapter) {
+        DXGI_ADAPTER_DESC1 adesc{};
+        if (SUCCEEDED(info.adapter->GetDesc1(&adesc))) {
+            bool software = (adesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 ||
+                            (adesc.VendorId == 0x1414 && adesc.DeviceId == 0x008c);
+            hardware = !software;
+        }
+    }
     result = "{\"ok\":true";
+    result += ",\"hardware\":" + json_bool(hardware);
     result += ",\"adapter\":" + json_string(info.adapter_name);
     result += ",\"display\":{\"device\":" + json_string(info.device_name) +
               ",\"width\":" + json_int(static_cast<long long>(window.width)) +

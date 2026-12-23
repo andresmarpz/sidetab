@@ -280,7 +280,7 @@ def capture_section(result):
                  "acquired (p50/p95 ms); CPU is the capture thread per frame. Cursor move uses a synthetic cursor "
                  "in the capture composer; the real pointer is never moved.")
     lines.append("")
-    lines.append("| Scenario | Variant | Frames | Capture p50/p95 ms | Acquire p50 ms | Thread CPU ms/frame | Process CPU ms/s | Timeouts |")
+    lines.append("| Scenario | Variant | Frames | Capture p50/p95 ms | Acquire/timeout p50 ms | Thread CPU ms/frame | Process CPU ms/s | Timeouts |")
     lines.append("|---|---|---:|---:|---:|---:|---:|---:|")
     agg = collect_capture_samples(data, scenarios=["small", "full", "cursor"])
     all_variant_samples = {}
@@ -302,6 +302,8 @@ def capture_section(result):
                 frames += int(p.get("frames") or 0)
                 timeouts += int(p.get("timeouts") or 0)
                 acq50 = (p.get("acquire_ms") or {}).get("p50")
+                if acq50 is None:
+                    acq50 = (p.get("timeout_ms") or {}).get("p50")
                 if acq50 is not None:
                     acquire.append(float(acq50))
                 if p.get("frames"):
@@ -349,6 +351,10 @@ def capture_section(result):
                                  "95%% CI of the median difference %.3f..%.3f ms does not clear the %.3f ms floor." % (
                                      best, medians[best], default_median, delta, ci_low, ci_high, floor)}
         rec["medians_ms"] = medians
+    if data.get("hardware") is False:
+        rec = dict(rec)
+        rec["reason"] = "software renderer (WARP): the path was exercised, but the timings differ from a real GPU and cannot decide the hardware default. " + rec.get("reason", "")
+        rec["recommendation"] = "Noise too high"
     lines.append("**Capture variant recommendation: %s**" % rec["recommendation"])
     lines.append("- Rule: compare all moving scenarios' capture samples with a bootstrap 95% CI of the median "
                  "difference against the current hardware default stale-gpu, with floor max(0.01 ms, 2% of default). "
@@ -416,8 +422,18 @@ def regions_section(result):
             encode_values.append(float(se.get("p50", 0.0)))
     old_lossless = statistics.median(still_values) if still_values else None
     old_video = statistics.median(encode_values) if encode_values else None
+    old_cap_still = []
+    for r in old_runs:
+        perf = r.get("perf") or {}
+        entry = perf.get("cap.still")
+        if isinstance(entry, dict):
+            old_cap_still.append(float(entry.get("p50", 0.0)))
+    old_cap = statistics.median(old_cap_still) if old_cap_still else None
     lines.append("Old Rust path baselines: lossless stills (still.read + still.png p50) = %s ms; "
-                 "video set.encode p50 = %s ms." % (fmt(old_lossless, 3), fmt(old_video, 3)))
+                 "still capture (cap.still p50) = %s ms; video set.encode p50 = %s ms. "
+                 "The old engine does not record a separate still PNG time on the fake source, so the rule "
+                 "uses still.read+still.png when present and otherwise set.encode." % (
+                     fmt(old_lossless, 3), fmt(old_cap, 3), fmt(old_video, 3)))
     full_summary = summary(full, "total_ms")
     full_samples = [float(x) for x in (full_summary.get("samples") or [])]
     full_p50 = full_summary.get("p50")
@@ -454,11 +470,16 @@ def regions_section(result):
                    "reason": "new %.3f ms vs %s %.3f ms; 95%% CI of new-old %.3f..%.3f ms does not clear "
                              "the %.3f ms floor." % (full_p50, baseline_label, baseline,
                                                      ci_new_minus_old_low, ci_new_minus_old_high, floor)}
+    if data.get("hardware") is False:
+        rec = dict(rec)
+        rec["recommendation"] = "Noise too high (software WARP; keep OFF)"
+        rec["reason"] = "software renderer (WARP) only exercised the path; it cannot decide the real-GPU default. " + rec.get("reason", "")
     lines.append("")
     lines.append("**Regions default recommendation: %s**" % rec["recommendation"])
     lines.append("- Rule: regions are recommended ON only when the full-canvas GPU total (diff + pack + copy back) "
-                 "is clearly below the old Rust lossless stills path (bootstrap 95% CI of the median difference "
-                 "below -max(0.05 ms, 3%)); overlapping intervals give Noise too high.")
+                 "is clearly below the old Rust path (still.read+still.png when recorded, otherwise old Rust "
+                 "set.encode; bootstrap 95% CI of the median difference below -max(0.05 ms, 3%)); overlapping "
+                 "intervals give Noise too high.")
     lines.append("- %s" % rec["reason"])
     lines.append("- Current setting in core/settings.blood is REGIONS_DEFAULT=false on Windows; record the result "
                  "before changing it.")
@@ -483,7 +504,7 @@ def encoders_section(result):
             lines.append("- No tests ran.")
             lines.append("")
             continue
-        lines.append("| Test | OK | Create ms | Encode p50/p95 ms | Key ms | Avg bytes | Decode frames / MAE | Error |")
+        lines.append("| Test | OK | Create ms | Encode p50/p95 ms | Key ms | Avg bytes | Decode frames / luma MAE | Error |")
         lines.append("|---|---|---:|---:|---:|---:|---|---|")
         for name, t in tests.items():
             if not isinstance(t, dict):
@@ -497,7 +518,7 @@ def encoders_section(result):
                 fmt(enc.get("p95") if isinstance(enc, dict) else None, 2),
                 fmt((t.get("keyframe_ms") or {}).get("p50") if isinstance(t.get("keyframe_ms"), dict) else None, 2),
                 fmt(t.get("bytes_avg"), 0),
-                fmt(dec.get("frames"), 0), fmt(dec.get("mae"), 3),
+                fmt(dec.get("frames"), 0), fmt(dec.get("mae_luma", dec.get("mae")), 3),
                 err.replace("|", "/")[:80]))
         lines.append("")
     return lines

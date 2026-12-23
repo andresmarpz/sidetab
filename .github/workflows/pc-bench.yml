@@ -28,11 +28,22 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             legacy-target
-          key: ${{ runner.os }}-cargo-legacy-a7f1934-v1
+          key: ${{ runner.os }}-cargo-legacy-a7f1934-v2
       - name: Check out old source outside the repository tree
         run: |
           legacy="$RUNNER_TEMP/legacy"
           git worktree add --detach "$legacy" a7f1934
+          # Loopback bind only so Windows Firewall does not prompt; no other source change.
+          python - "$legacy/windows/src/server.rs" <<'PY'
+          import sys
+          path = sys.argv[1]
+          text = open(path, encoding="utf-8").read()
+          old = 'TcpListener::bind(("0.0.0.0", port))'
+          new = 'TcpListener::bind(("127.0.0.1", port))'
+          if old not in text:
+              raise SystemExit("old bind line not found")
+          open(path, "w", encoding="utf-8").write(text.replace(old, new))
+          PY
       - name: Build old Rust engine
         env:
           CARGO_TARGET_DIR: legacy-target
@@ -111,7 +122,13 @@ jobs:
         with:
           name: sidetab-pc-bench-package
           path: artifact
+      - name: Check engines listen on loopback only
+        run: |
+          folder="$(python tools/pc_bench/ci_smoke.py extract artifact/Sidetab-PC-Bench.zip 'OneDrive Bench Loop/Sidetab PC Bench')"
+          python tools/pc_bench/ci_smoke.py loopback-check "$folder"
       - name: Run full benchmark from the unzipped package
+        env:
+          SIDETAB_REGIONS_WARP: "1"
         run: |
           folder="$(python tools/pc_bench/ci_smoke.py extract artifact/Sidetab-PC-Bench.zip 'OneDrive Bench/Sidetab PC Bench')"
           python tools/pc_bench/ci_smoke.py run-main "$folder" --artifact-dir artifacts/main --timeout 1200
@@ -124,6 +141,7 @@ jobs:
           python tools/pc_bench/ci_smoke.py force-fail "$folder" --part timers --fast --timeout 600
           cp "$folder/sidetab-benchmark-result.zip" artifacts/forced-fail-result.zip
       - name: Closing the console half-way ends all children and leaves nothing behind
+        if: always()
         run: |
           folder="$(python tools/pc_bench/ci_smoke.py extract artifact/Sidetab-PC-Bench.zip 'OneDrive Bench Closed/Sidetab PC Bench')"
           python tools/pc_bench/ci_smoke.py console-close "$folder" --fast

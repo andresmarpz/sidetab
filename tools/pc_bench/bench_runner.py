@@ -673,6 +673,7 @@ class Bench:
             "sidetab_running_before": bool(running),
             "sidetab_waited_seconds": sidetab_waited,
             "nvapi_guard_env": os.environ.get("SIDETAB_NO_GPU_PROFILE"),
+            "network": "loopback only (SIDETAB_BIND_LOOPBACK=1; old engine built with loopback bind)",
             "python_version": sys.version.split()[0],
             "package_engines": {
                 "new": {"size_bytes": NEW_ENGINE.stat().st_size if NEW_ENGINE.is_file() else None,
@@ -941,6 +942,7 @@ def main(argv=None):
     paragraph.add_argument("--no-pause", action="store_true", help="accepted by the .cmd entry")
     args = paragraph.parse_args(argv)
     os.environ.setdefault("SIDETAB_NO_GPU_PROFILE", "1")
+    os.environ["SIDETAB_BIND_LOOPBACK"] = "1"
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     os.environ["PYTHONNOUSERSITE"] = "1"
     if WORK.exists():

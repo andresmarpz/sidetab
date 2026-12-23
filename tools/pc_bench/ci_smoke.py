@@ -120,11 +120,23 @@ def check_result_zip(package_dir, expected_error_part=None, fast=False):
     return result, result_zip
 
 
+def registry_diff_detail(before, after, key):
+    b = {item[0] + ":" + item[1] for item in (before.get("registry", {}).get(key, {}) or {}).get("items", [])}
+    a = {item[0] + ":" + item[1] for item in (after.get("registry", {}).get(key, {}) or {}).get("items", [])}
+    added = sorted(a - b)[:10]
+    removed = sorted(b - a)[:10]
+    return "added=%s removed=%s" % (added, removed)
+
+
 def snapshot_compare(package_dir, before):
     after = outside_snapshot(package_dir)
     diffs = compare_snapshots(before, after)
     if diffs:
-        raise AssertionError("outside changes detected: %s" % ", ".join(diffs))
+        details = []
+        for key in ("hkcu_run", "hkcu_sidetab", "nvdrs"):
+            if any(d.endswith("/" + key) or d == key for d in diffs):
+                details.append("%s: %s" % (key, registry_diff_detail(before, after, key)))
+        raise AssertionError("outside changes detected: %s; %s" % (", ".join(diffs), "; ".join(details)))
     leftover = [p for p in win_support.processes_under(str(package_dir)) if p["pid"] != os.getpid()]
     if leftover:
         raise AssertionError("leftover processes: %s" % leftover)
@@ -247,6 +259,68 @@ def mode_console_close(args):
         shutil.rmtree(package_dir / name, ignore_errors=True)
 
 
+
+def mode_loopback(args):
+    package_dir = Path(args.folder)
+    import tempfile
+    base_tmp = Path(tempfile.mkdtemp(prefix="sidetab-loopback-"))
+    try:
+        for index, (label, engine) in enumerate((
+            ("new", package_dir / "engines" / "sidetab-engine-new.exe"),
+            ("old", package_dir / "engines" / "sidetab-engine-old.exe"),
+        )):
+            port = 7998 + index
+            data_dir = base_tmp / label
+            env = os.environ.copy()
+            env["SIDETAB_BIND_LOOPBACK"] = "1"
+            env["SIDETAB_NO_GPU_PROFILE"] = "1"
+            proc = subprocess.Popen(
+                [str(engine), "--control-stdio", "--fake-source", "--no-bonjour",
+                 "--port", str(port), "--data-dir", str(data_dir)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, env=env, creationflags=0x08000000)
+            ready = False
+            deadline = time.perf_counter() + 15.0
+            while time.perf_counter() < deadline:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(event, dict) and event.get("event") == "ready":
+                    ready = True
+                    break
+            if not ready:
+                proc.kill()
+                raise AssertionError("%s engine did not become ready for loopback check" % label)
+            try:
+                out = subprocess.run(["netstat", "-ano", "-p", "tcp"], capture_output=True,
+                                     text=True, timeout=10).stdout
+                listeners = []
+                for line in out.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 4 and parts[0] == "TCP" and parts[3] == "LISTENING" and                             parts[1].endswith(":%d" % port):
+                        listeners.append(parts[1])
+                if not listeners:
+                    raise AssertionError("%s engine did not listen on port %d" % (label, port))
+                for addr in listeners:
+                    if addr.startswith("0.0.0.0:") or addr.startswith("[::]:") or addr.startswith("*:"):
+                        raise AssertionError("%s engine listens on all interfaces: %s" % (label, addr))
+                print("%s engine listeners: %s" % (label, ", ".join(listeners)))
+            finally:
+                try:
+                    proc.stdin.write('{"cmd":"quit"}\n')
+                    proc.stdin.flush()
+                    proc.wait(timeout=5)
+                except Exception:
+                    proc.kill()
+                    proc.wait(timeout=5)
+    finally:
+        shutil.rmtree(base_tmp, ignore_errors=True)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
@@ -265,12 +339,15 @@ def main(argv=None):
     p = sub.add_parser("console-close")
     p.add_argument("folder")
     p.add_argument("--fast", action="store_true")
+    p = sub.add_parser("loopback-check")
+    p.add_argument("folder")
     args = parser.parse_args(argv)
     {
         "extract": mode_extract,
         "run-main": mode_run_main,
         "force-fail": mode_force_fail,
         "console-close": mode_console_close,
+        "loopback-check": mode_loopback,
     }[args.command](args)
     return 0
 

@@ -15,7 +15,7 @@ How to run (3 steps)
 
 What it does
 ------------
-- Runs both engines on loopback only (127.0.0.1), so Windows Firewall does not ask.
+- Runs both engines on loopback only (127.0.0.1 / ::1), so Windows Firewall does not ask.
 - No administrator rights, no installation, no registry writes, no autostart entry,
   no display mode changes and no NVIDIA driver profile writes. The runner sets
   SIDETAB_NO_GPU_PROFILE=1 for every engine and uses no virtual display driver.

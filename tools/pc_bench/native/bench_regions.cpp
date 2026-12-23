@@ -83,7 +83,8 @@ bool create_device(IDXGIAdapter1 *adapter, ComPtr<ID3D11Device> &device,
                    ComPtr<ID3D11DeviceContext> &context) {
     static const D3D_FEATURE_LEVEL levels[1] = {D3D_FEATURE_LEVEL_11_0};
     D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
-    HRESULT hr = D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+    D3D_DRIVER_TYPE driver = adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_WARP;
+    HRESULT hr = D3D11CreateDevice(adapter, driver, nullptr,
                                    D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, 1, D3D11_SDK_VERSION,
                                    device.ReleaseAndGetAddressOf(), &got,
                                    context.ReleaseAndGetAddressOf());
@@ -267,6 +268,12 @@ std::string run_regions_bench() {
     std::vector<uint8_t> small_out(64 * 64 * 3, 0);
     std::vector<uint8_t> full_out(static_cast<size_t>(kWidth) * kHeight * 3, 0);
 
+    // WARP is only a path check; keep it short so WARP CI finishes.
+    const int small_iterations = hardware ? 40 : 2;
+    const int full_iterations = hardware ? 20 : 1;
+    const int split_iterations = hardware ? 20 : 1;
+    const int op_warmup = hardware ? 3 : 1;
+
     // Establish a clean reference.
     bool init_ok = st_regions_commit(regions, win_frame_handle(gpu.frames[0]), &full_rect, 1) == 1;
     if (!init_ok) {
@@ -278,8 +285,8 @@ std::string run_regions_bench() {
     std::vector<double> small_diff, small_pack, small_total;
     {
         bool ok = true;
-        const int iterations = 40;
-        for (int i = -3; i < iterations && ok; ++i) {
+        const int iterations = small_iterations;
+        for (int i = -(hardware ? 3 : 1); i < iterations && ok; ++i) {
             uint64_t t0 = st_now_us();
             int32_t rc = st_regions_changed(regions, win_frame_handle(gpu.frames[i & 1 ? 1 : 0]), bits.data(),
                                             bits.size());
@@ -306,8 +313,8 @@ std::string run_regions_bench() {
     {
         (void)st_regions_commit(regions, win_frame_handle(gpu.frames[0]), &full_rect, 1);
         bool ok = true;
-        const int iterations = 20;
-        for (int i = -2; i < iterations && ok; ++i) {
+        const int iterations = full_iterations;
+        for (int i = -(hardware ? 2 : 0); i < iterations && ok; ++i) {
             int frame_index = (i & 1) ? 2 : 0;  // full, base
             uint64_t t0 = st_now_us();
             int32_t rc = st_regions_changed(regions, win_frame_handle(gpu.frames[frame_index]),
@@ -334,8 +341,8 @@ std::string run_regions_bench() {
     std::vector<double> pack_compute, pack_copyback, pack_with_copy;
     {
         bool ok = true;
-        const int iterations = 20;
-        for (int i = -2; i < iterations && ok; ++i) {
+        const int iterations = split_iterations;
+        for (int i = -(hardware ? 2 : 0); i < iterations && ok; ++i) {
             int frame_index = (i & 1) ? 2 : 0;
             uint64_t t0 = st_now_us();
             size_t len0 = st_regions_pack(regions, win_frame_handle(gpu.frames[frame_index]), &full_rect, 1,
@@ -365,19 +372,20 @@ std::string run_regions_bench() {
     // Other GPU stages measured for completeness.
     const int shift_dy_i = shift_dy;
     StPixelRect shift_area{0, 0, kWidth, kHeight};
+    StPixelRect match_area = hardware ? full_rect : StPixelRect{0, 0, 256, 256};
     OpResult changed_only = run_op(
         [&]() {
             return st_regions_changed(regions, win_frame_handle(gpu.frames[1]), bits.data(), bits.size()) ==
                    static_cast<int32_t>(words);
         },
-        3, 40, true);
+        op_warmup, hardware ? 40 : 3, true);
     OpResult shift_res = run_op(
         [&]() {
             return st_regions_shift_mismatch(regions, win_frame_handle(gpu.frames[3]), 0, shift_dy_i,
                                              &shift_area, bits.data(), bits.size()) ==
                    static_cast<int32_t>(words);
         },
-        3, 20, true);
+        op_warmup, hardware ? 20 : 2, true);
     std::vector<StPoint> points;
     for (int i = 0; i < 512; ++i) {
         StPoint p{};
@@ -394,7 +402,7 @@ std::string run_regions_bench() {
                                            uniforms.data(), uniforms.size()) ==
                    static_cast<int32_t>(points.size());
         },
-        3, 40, true);
+        op_warmup, hardware ? 40 : 3, true);
     auto cpu_window_hash = [&](const Canvas &c, uint32_t x, uint32_t y) {
         uint64_t h = 0;
         for (uint32_t k = 0; k < 64; ++k) h = h * kHashPrime + static_cast<uint64_t>(c.at(x + k, y));
@@ -409,11 +417,11 @@ std::string run_regions_bench() {
     std::vector<StMatch> matches(4096);
     OpResult match_res = run_op(
         [&]() {
-            int64_t r = st_regions_reference_matches(regions, sorted.data(), sorted.size(), &full_rect,
+            int64_t r = st_regions_reference_matches(regions, sorted.data(), sorted.size(), &match_area,
                                                      matches.data(), matches.size());
             return r >= 0;
         },
-        2, 10, true);
+        hardware ? 2 : 1, hardware ? 10 : 2, true);
     std::vector<StBlockCopy> copies;
     for (uint32_t i = 0; i < 8; ++i) {
         StBlockCopy c{};
@@ -426,12 +434,13 @@ std::string run_regions_bench() {
         copies.push_back(c);
     }
     OpResult copies_res = run_op(
-        [&]() { return st_regions_apply_copies(regions, copies.data(), copies.size()) == 1; }, 3, 20, true);
+        [&]() { return st_regions_apply_copies(regions, copies.data(), copies.size()) == 1; },
+        op_warmup, hardware ? 20 : 3, true);
     OpResult commit_res = run_op(
         [&]() {
             return st_regions_commit(regions, win_frame_handle(gpu.frames[0]), &full_rect, 1) == 1;
         },
-        3, 20, true);
+        op_warmup, hardware ? 20 : 3, true);
 
     result += ",\"ops\":{";
     result += "\"changed\":" + op_json(changed_only);

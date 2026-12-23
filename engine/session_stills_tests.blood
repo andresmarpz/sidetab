@@ -1,0 +1,601 @@
+namespace engine;
+
+priv fn still_rect(
+    col_start: u64,
+    col_end: u64,
+    row_start: u64,
+    row_end: u64,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> sidetab.block_mask.BlockRect {
+    sidetab.block_mask.BlockRect {
+        col_start
+        col_end
+        row_start
+        row_end
+        x
+        y
+        width
+        height
+    }
+}
+
+priv fn still_block(x: u32, y: u32) -> sidetab.block_mask.BlockRect {
+    let col = (x / 64u32).to_u64()
+    let row = (y / 64u32).to_u64()
+    still_rect(col, col + 1u64, row, row + 1u64, x, y, 64u32, 64u32)
+}
+
+priv fn still_hello(width: u32, height: u32) -> sidetab.hello.Hello {
+    sidetab.hello.Hello {
+        device: "test"
+        width_px: width.to_i64()
+        height_px: height.to_i64()
+        density_dpi: 2.0
+        max_fps: 60i64
+        decoder: .None
+        modes: [sidetab.hello.StreamMode {
+            width_px: width.to_i64()
+            height_px: height.to_i64()
+            max_fps: 60i64
+            tiles_x: 1i64
+            tiles_y: 1i64
+        }].to_vec()
+        supports_png_stills: true
+        hybrid: .None
+        regions: .None
+        present: []
+        supports_cursor: false
+        active: true
+    }
+}
+
+priv fn make_session(width: u32, height: u32) -> (Session, Mailbox<EngineMail>) needs { Os } {
+    let box: Mailbox<EngineMail> = Mailbox.new()
+    let sender = box.sender()
+    let link = ClientLink { id_: 1u64 }
+    let config = SessionConfig {
+        id: 1u64
+        hello: still_hello(width, height)
+        settings: sidetab.settings.Settings.default()
+        host_name: "test"
+        serial: 1u32
+        region_copy_allowed: false
+        link_budget_enabled: false
+        software_encoder: false
+        fake_source: false
+        telemetry: .None
+    }
+    let session = Session.new(move config, move link, move sender)
+    (session, box)
+}
+
+priv fn use_hybrid_canvas(mut s: Session, width: u32, height: u32) {
+    s.video.hybrid_plan = .Some(sidetab.hello.HybridPlan {
+        canvas_width: width.to_i64()
+        canvas_height: height.to_i64()
+        native: .None
+        rungs: []
+        fps: 60i64
+    })
+}
+
+priv fn test_pixel(x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let v = (x * 2_654_435_761u64 + y * 40_503u64 + (x ^ y)) & 0xffff_ffffu64
+    (
+        (v & 0xff).to_u8(),
+        ((v >> 8) & 0xff).to_u8(),
+        ((v >> 16) & 0xff).to_u8(),
+        (64u64 + (v >> 24) % 192u64).to_u8(),
+    )
+}
+
+priv fn fill_bgra(width: u32, height: u32) -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.filled(width.to_u64() * height.to_u64() * 4u64, 0u8)
+    for y in 0..height.to_u64() {
+        for x in 0..width.to_u64() {
+            let (b, g, r, a) = test_pixel(x, y)
+            let at = (y * width.to_u64() + x) * 4u64
+            pixels[at] = b
+            pixels[at + 1u64] = g
+            pixels[at + 2u64] = r
+            pixels[at + 3u64] = a
+        }
+    }
+    pixels
+}
+
+priv fn decode_png_rgb(png: [u8]) -> (u32, u32, Vec<u8>) fails { std.compress.deflate.Error } {
+    assert png.len() >= 8u64
+    assert std.bytes.eq(png[0..8], b"\x89PNG\r\n\x1a\n")
+    let at: u64 = 8u64
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let idat: Vec<u8> = []
+    let saw_ihdr = false
+    let saw_iend = false
+    while at < png.len() {
+        assert at + 12u64 <= png.len()
+        let len = std.bytes.load_u32_be(png, at).to_u64()
+        assert at + 12u64 + len <= png.len()
+        let name = png[at + 4u64..at + 8u64]
+        let data = png[at + 8u64..at + 8u64 + len]
+        let want_crc = std.bytes.load_u32_be(png, at + 8u64 + len)
+        let got_crc = std.hash.crc32(png[at + 4u64..at + 8u64 + len])
+        assert want_crc == got_crc
+        if std.bytes.eq(name, b"IHDR") {
+            assert len == 13u64
+            saw_ihdr = true
+            width = std.bytes.load_u32_be(data, 0u64)
+            height = std.bytes.load_u32_be(data, 4u64)
+            assert data[8] == 8u8 && data[9] == 2u8
+        } else if std.bytes.eq(name, b"IDAT") {
+            idat.push_bytes(data)
+        } else if std.bytes.eq(name, b"IEND") {
+            assert len == 0u64
+            saw_iend = true
+        }
+        at += 12u64 + len
+    }
+    assert saw_ihdr && saw_iend
+    assert at == png.len()
+    let raw = std.compress.deflate.inflate_zlib(
+        idat.view_of(), std.compress.deflate.Options.default()
+    )?
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let row_bytes = w * 3u64
+    assert raw.len() == (row_bytes + 1u64) * h
+    let rgb: Vec<u8> = Vec.filled(w * h * 3u64, 0u8)
+    for y in 0..h {
+        let base = y * (row_bytes + 1u64)
+        assert raw[base] == 2u8
+        let out = y * row_bytes
+        for i in 0..row_bytes {
+            let left: u8 = if i >= 3u64 { rgb[out + i - 3u64] } else { 0u8 }
+            rgb[out + i] = std.u8.wrapping_add(raw[base + 1u64 + i], left)
+        }
+    }
+    (width, height, rgb)
+}
+
+priv fn wait_stills_ready(mail: Mailbox<SessionMail>) -> Option<u64> needs { Os } {
+    let deadline = Os.now_us() + 3_000_000u64
+    loop {
+        let _ = mail.wait(50_000i64)
+        loop {
+            match mail.take() {
+                .Some(item) => match item {
+                    .StillsReady { generation } => return .Some(generation),
+                    _ => {}
+                },
+                .None => break,
+            }
+        }
+        if Os.now_us() >= deadline {
+            return .None
+        }
+    }
+}
+
+test "focus ordering is nearest first and keeps ties in order" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let (s, box) = make_session(256u32, 256u32)
+        use_hybrid_canvas(mut s, 256u32, 256u32)
+        let top = still_block(112u32, 0u32)
+        let left = still_block(0u32, 0u32)
+        let right = still_block(192u32, 0u32)
+        let bottom = still_block(128u32, 192u32)
+        let rects: Vec<sidetab.block_mask.BlockRect> = [bottom, right, left, top].to_vec()
+        let ordered = order_by_focus(mut s, move rects)
+        assert ordered.len() == 4u64
+        assert ordered[0] == top
+        assert ordered[1] == right
+        assert ordered[2] == left
+        assert ordered[3] == bottom
+        assert squared_distance(top, 128.0, 0.0) < squared_distance(bottom, 128.0, 0.0)
+        close_session(move s)
+        Mailbox.close(move box)
+    }
+}
+
+test "still event frame encodes in the worker and decodes back to the source pixels" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks, std.mem.Arena } {
+        let (s, box) = make_session(64u32, 64u32)
+        use_hybrid_canvas(mut s, 64u32, 64u32)
+        s.stills.tracker = .Some(sidetab.stills.StillTracker.new(64u32, 64u32, false, 0.0))
+
+        let requests: std.sync.Channel<StillRequest> = std.sync.Channel.new<StillRequest>(1u64)
+        let results: std.sync.Channel<StillResult> = std.sync.Channel.new<StillResult>(0u64)
+        let results_tx = results.sink()
+        let requests_tx = requests.sink()
+        let epoch = std.sync.Shared.new_atomic<u64>(0u64)
+        let epoch_worker = std.sync.Shared.share(epoch)
+        let wake_box: Mailbox<SessionMail> = Mailbox.new()
+        let wake = wake_box.sender()
+        attach_stills_worker(mut s, move requests_tx, move results, move epoch)
+
+        let pixels = fill_bgra(64u32, 64u32)
+        let frame = Os.frame_from_bgra(pixels.view_of(), 64u32, 64u32, [])
+        assert frame != 0u64
+        let rect = still_rect(0u64, 1u64, 0u64, 1u64, 8u32, 12u32, 32u32, 20u32)
+        s.stills.pending.request_id = 7u32
+        s.stills.pending.generation = s.pipeline_generation
+        s.stills.pending.still_generation = s.stills.generation
+        s.stills.pending.pts_micros = 1234u64
+        s.stills.pending.snapshot_epoch = 0u64
+        s.stills.pending.capture_start_us = Os.now_us()
+        s.stills.pending.rects = [rect].to_vec()
+        s.stills.in_flight = true
+
+        scope {
+            let task = fork { run_stills_worker(requests, results_tx, wake, epoch_worker) }
+            handle_still_event(mut s, 7u32, frame)
+            Os.frame_release(frame)
+            assert s.stills.pending.request_id == 0u32
+            assert s.stills.in_flight
+            let ready = wait_stills_ready(wake_box)
+            assert ready is .Some(_)
+            handle_stills_ready(mut s, s.pipeline_generation)
+            assert !s.stills.in_flight
+            assert s.stills.queue.len() == 1u64
+            let item = s.stills.queue[0u64]
+            assert item.rect == rect
+            assert item.pts_micros == 1234u64
+            assert item.capture_us <= Os.now_us()
+            assert item.encode_us > 0u64
+            let decoded: Result<(u32, u32, Vec<u8>), std.compress.deflate.Error> = try {
+                .Ok(decode_png_rgb(item.png.view_of())?)
+            } catch {
+                error => .Err(error)
+            }
+            let (dw, dh, rgb) = match decoded {
+                .Ok(value) => value,
+                .Err(_) => {
+                    assert false
+                    (0u32, 0u32, Vec.new<u8>())
+                }
+            }
+            assert dw == rect.width && dh == rect.height
+            for y in 0..rect.height.to_u64() {
+                for x in 0..rect.width.to_u64() {
+                    let (want_b, want_g, want_r, _) = test_pixel(
+                        rect.x.to_u64() + x, rect.y.to_u64() + y
+                    )
+                    let at = (y * dw.to_u64() + x) * 3u64
+                    assert rgb[at] == want_r && rgb[at + 1u64] == want_g && rgb[at + 2u64] == want_b
+                }
+            }
+            shutdown_stills_worker(mut s)
+            let _ = std.tasks.Task.join_ok(move task)
+        }
+        Sender.close(move wake)
+        std.sync.Sink.release(move results_tx)
+        std.sync.Channel.close_drain(move requests) { move item => release_still_request(move item) }
+        std.sync.Shared.release_atomic(move epoch_worker)
+        Mailbox.close(move wake_box)
+        close_session(move s)
+        Mailbox.close(move box)
+    }
+}
+
+test "generation changes drop old results and handle_stills_ready drains stale batches" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let (s, box) = make_session(64u32, 64u32)
+        use_hybrid_canvas(mut s, 64u32, 64u32)
+        s.stills.tracker = .Some(sidetab.stills.StillTracker.new(64u32, 64u32, false, 0.0))
+
+        let requests: std.sync.Channel<StillRequest> = std.sync.Channel.new<StillRequest>(1u64)
+        let results: std.sync.Channel<StillResult> = std.sync.Channel.new<StillResult>(0u64)
+        let results_tx = results.sink()
+        let requests_tx = requests.sink()
+        let epoch = std.sync.Shared.new_atomic<u64>(0u64)
+        attach_stills_worker(mut s, move requests_tx, move results, move epoch)
+
+        let rect = still_block(0u32, 0u32)
+        let png: Vec<u8> = Vec.filled(10u64, 0u8)
+        s.stills.in_flight = true
+        s.pipeline_generation = 2u64
+        s.stills.generation = 5u64
+        handle_still_encoded(
+            mut s, [(rect, png.clone())].to_vec(), 100u64, 0u64, 1u64, 5u64, 1u64, 2u64
+        )
+        assert s.stills.in_flight
+        assert s.stills.queue.is_empty()
+        handle_still_encoded(
+            mut s, [(rect, png.clone())].to_vec(), 100u64, 0u64, 2u64, 4u64, 1u64, 2u64
+        )
+        assert s.stills.in_flight
+        assert s.stills.queue.is_empty()
+
+        let stale = StillResult {
+            encoded: [(rect, png.clone())].to_vec()
+            pts_micros: 100u64
+            snapshot_epoch: 0u64
+            generation: 1u64
+            still_generation: 5u64
+            capture_us: 1u64
+            encode_us: 2u64
+        }
+        assert results_tx.try_send(move stale) is .Ok(_)
+        handle_stills_ready(mut s, 1u64)
+        assert s.stills.in_flight
+        assert s.stills.queue.is_empty()
+
+        let current = StillResult {
+            encoded: [(rect, png.clone())].to_vec()
+            pts_micros: 200u64
+            snapshot_epoch: 0u64
+            generation: 2u64
+            still_generation: 5u64
+            capture_us: 3u64
+            encode_us: 4u64
+        }
+        assert results_tx.try_send(move current) is .Ok(_)
+        handle_stills_ready(mut s, 2u64)
+        assert !s.stills.in_flight
+        assert s.stills.queue.len() == 1u64
+        assert s.stills.queue[0u64].pts_micros == 200u64
+
+        std.sync.Sink.release(move results_tx)
+        std.sync.Channel.release(move requests)
+        close_session(move s)
+        Mailbox.close(move box)
+    }
+}
+
+test "worker drops a request whose epoch was cancelled and releases its frame" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks, std.mem.Arena } {
+        let requests: std.sync.Channel<StillRequest> = std.sync.Channel.new<StillRequest>(1u64)
+        let results: std.sync.Channel<StillResult> = std.sync.Channel.new<StillResult>(0u64)
+        let results_tx = results.sink()
+        let requests_tx = requests.sink()
+        let epoch = std.sync.Shared.new_atomic<u64>(0u64)
+        let epoch_worker = std.sync.Shared.share(epoch)
+        let wake_box: Mailbox<SessionMail> = Mailbox.new()
+        let wake = wake_box.sender()
+        let pixels = fill_bgra(8u32, 8u32)
+        let frame = Os.frame_from_bgra(pixels.view_of(), 8u32, 8u32, [])
+        assert frame != 0u64
+        scope {
+            let task = fork { run_stills_worker(requests, results_tx, wake, epoch_worker) }
+            let request = StillRequest {
+                frame
+                rects: [still_rect(0u64, 1u64, 0u64, 1u64, 0u32, 0u32, 8u32, 8u32)].to_vec()
+                pts_micros: 1u64
+                snapshot_epoch: 0u64
+                generation: 1u64
+                still_generation: 1u64
+                capture_us: 0u64
+                epoch: 99u64
+            }
+            assert requests.try_send(move request) is .Ok(_)
+            std.sync.Sink.close(requests_tx)
+            let _ = std.tasks.Task.join_ok(move task)
+        }
+        assert results.try_recv() is .Err(_)
+        let _ = wake_box.wait(10_000i64)
+        assert wake_box.take() is .None
+        Sender.close(move wake)
+        std.sync.Sink.release(move results_tx)
+        std.sync.Sink.release(requests_tx)
+        std.sync.Channel.release(move requests)
+        std.sync.Channel.release(move results)
+        std.sync.Shared.release_atomic(move epoch_worker)
+        std.sync.Shared.release_atomic(move epoch)
+        Mailbox.close(move wake_box)
+    }
+}
+
+test "new dirt during an encode prevents the stale rect from being sent" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let (s, box) = make_session(64u32, 64u32)
+        let tracker = sidetab.stills.StillTracker.new(64u32, 64u32, false, 0.0)
+        let mask = tracker.mask_for_dirty_rects(
+            [sidetab.block_mask.DirtyRect.new(0i32, 0i32, 64i32, 64i32)], false
+        )
+        tracker.mark_dirty(mask, 0.0)
+        s.stills.tracker = .Some(tracker)
+        let rect = still_block(0u32, 0u32)
+        let png: Vec<u8> = Vec.filled(10u64, 0u8)
+        let generation = s.pipeline_generation
+        let still_generation = s.stills.generation
+        handle_still_encoded(
+            mut s, [(rect, png)].to_vec(), 100u64, 0u64, generation, still_generation, 1u64, 2u64
+        )
+        assert !s.stills.in_flight
+        assert s.stills.queue.is_empty()
+        assert s.video.bytes_sent == 0i64
+        match s.stills.tracker {
+            .Some(t) => {
+                assert t.settled_count() == 0u64
+                assert !t.can_send_rect(rect, 0u64)
+            }
+            .None => assert false,
+        }
+        // Hybrid queue keeps the item until the drain checks the snapshot epoch.
+        use_hybrid_canvas(mut s, 64u32, 64u32)
+        let later_png: Vec<u8> = Vec.filled(10u64, 0u8)
+        handle_still_encoded(
+            mut s, [(rect, later_png)].to_vec(), 101u64, 0u64, generation, still_generation, 1u64, 2u64
+        )
+        assert s.stills.queue.len() == 1u64
+        drain_still_queue(mut s, generation)
+        assert s.stills.queue.is_empty()
+        assert s.deadlines.still_drain_us == 0i64
+        match s.stills.tracker {
+            .Some(t) => assert t.settled_count() == 0u64,
+            .None => assert false,
+        }
+        close_session(move s)
+        Mailbox.close(move box)
+    }
+}
+
+test "drain respects backlog formula and stops when the budget runs out" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let usb = sidetab.stills.STILL_INFLIGHT_USB_BYTES.to_i64()
+        let wifi = sidetab.stills.STILL_INFLIGHT_WIFI_BYTES.to_i64()
+        assert still_backlog_fits(Backlog.new(0i64, 0i64), 100i64, wifi)
+        assert still_backlog_fits(Backlog.new(1i64, 1000i64), wifi - 1000i64, wifi)
+        assert !still_backlog_fits(Backlog.new(1i64, 1000i64), wifi - 999i64, wifi)
+        assert !still_backlog_fits(Backlog.new(2i64, 0i64), 1i64, usb)
+        // A rect larger than the limit still goes out on an idle wire.
+        assert still_backlog_fits(Backlog.new(1i64, 0i64), usb + 1i64, usb)
+
+        let (s, box) = make_session(128u32, 128u32)
+        use_hybrid_canvas(mut s, 128u32, 128u32)
+        s.stills.tracker = .Some(sidetab.stills.StillTracker.new(128u32, 128u32, false, 0.0))
+        let rect1 = still_block(0u32, 0u32)
+        let rect2 = still_block(64u32, 0u32)
+        let huge_png: Vec<u8> = Vec.filled(1_700_000u64, 0u8)
+        let small_png: Vec<u8> = Vec.filled(16u64, 0u8)
+        s.stills.queue.push(StillItem {
+            rect: rect1
+            png: huge_png
+            pts_micros: 10u64
+            snapshot_epoch: 0u64
+            capture_us: 5u64
+            encode_us: 6u64
+        })
+        s.stills.queue.push(StillItem {
+            rect: rect2
+            png: small_png
+            pts_micros: 11u64
+            snapshot_epoch: 0u64
+            capture_us: 7u64
+            encode_us: 8u64
+        })
+        start_still_drain_timer(mut s)
+        assert s.deadlines.still_drain_us != 0i64
+        drain_still_queue(mut s, s.pipeline_generation)
+        assert s.stills.queue.len() == 1u64
+        assert s.stills.queue[0u64].rect == rect2
+        assert s.deadlines.still_drain_us != 0i64
+        match s.stills.tracker {
+            .Some(t) => assert t.settled_count() > 0u64 && t.can_send_rect(rect2, 0u64),
+            .None => assert false,
+        }
+        clear_still_queue(mut s)
+        assert s.stills.queue.is_empty()
+        assert s.deadlines.still_drain_us == 0i64
+        close_session(move s)
+        Mailbox.close(move box)
+    }
+}
+
+test "drain clears the queue on a generation change" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let (s, box) = make_session(64u32, 64u32)
+        use_hybrid_canvas(mut s, 64u32, 64u32)
+        s.stills.tracker = .Some(sidetab.stills.StillTracker.new(64u32, 64u32, false, 0.0))
+        s.stills.queue.push(StillItem {
+            rect: still_block(0u32, 0u32)
+            png: Vec.filled(16u64, 0u8)
+            pts_micros: 1u64
+            snapshot_epoch: 0u64
+            capture_us: 0u64
+            encode_us: 0u64
+        })
+        start_still_drain_timer(mut s)
+        assert s.deadlines.still_drain_us != 0i64
+        drain_still_queue(mut s, s.pipeline_generation + 1u64)
+        assert s.stills.queue.is_empty()
+        assert s.deadlines.still_drain_us == 0i64
+        close_session(move s)
+        Mailbox.close(move box)
+    }
+}
+
+test "late capture after stop, failed capture and size mismatch clear in-flight state" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let (s, box) = make_session(64u32, 64u32)
+        let pixels = fill_bgra(64u32, 64u32)
+        let frame = Os.frame_from_bgra(pixels.view_of(), 64u32, 64u32, [])
+        assert frame != 0u64
+        s.stills.pending.request_id = 7u32
+        s.stills.pending.generation = s.pipeline_generation
+        s.stills.pending.still_generation = s.stills.generation
+        s.stills.pending.rects = [still_block(0u32, 0u32)].to_vec()
+        s.stills.in_flight = true
+        stop_still_timer(mut s)
+        assert s.stills.pending.request_id == 0u32
+        handle_still_event(mut s, 7u32, frame)
+        Os.frame_release(frame)
+        assert s.stills.pending.request_id == 0u32
+
+        s.stills.pending.request_id = 8u32
+        s.stills.pending.generation = s.pipeline_generation
+        s.stills.pending.still_generation = s.stills.generation
+        s.stills.pending.rects = [still_block(0u32, 0u32)].to_vec()
+        s.stills.in_flight = true
+        s.stills.logged_capture_error = false
+        handle_still_event(mut s, 8u32, 0u64)
+        assert !s.stills.in_flight
+        assert s.stills.pending.request_id == 0u32
+        assert s.stills.logged_capture_error
+
+        let small_pixels = fill_bgra(32u32, 32u32)
+        let small = Os.frame_from_bgra(small_pixels.view_of(), 32u32, 32u32, [])
+        assert small != 0u64
+        s.stills.pending.request_id = 9u32
+        s.stills.pending.generation = s.pipeline_generation
+        s.stills.pending.still_generation = s.stills.generation
+        s.stills.pending.rects = [still_block(0u32, 0u32)].to_vec()
+        s.stills.in_flight = true
+        s.stills.logged_capture_error = false
+        handle_still_event(mut s, 9u32, small)
+        Os.frame_release(small)
+        assert !s.stills.in_flight
+        assert s.stills.pending.request_id == 0u32
+        assert s.stills.logged_capture_error
+        close_session(move s)
+        Mailbox.close(move box)
+    }
+}
+
+test "full request queue releases the retained frame and clears in-flight" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let (s, box) = make_session(64u32, 64u32)
+        let requests: std.sync.Channel<StillRequest> = std.sync.Channel.new<StillRequest>(1u64)
+        let results: std.sync.Channel<StillResult> = std.sync.Channel.new<StillResult>(0u64)
+        let results_tx = results.sink()
+        let requests_tx = requests.sink()
+        let epoch = std.sync.Shared.new_atomic<u64>(0u64)
+        attach_stills_worker(mut s, move requests_tx, move results, move epoch)
+
+        let pixels = fill_bgra(64u32, 64u32)
+        let frame1 = Os.frame_from_bgra(pixels.view_of(), 64u32, 64u32, [])
+        let frame2 = Os.frame_from_bgra(pixels.view_of(), 64u32, 64u32, [])
+        assert frame1 != 0u64 && frame2 != 0u64
+        let rect = still_block(0u32, 0u32)
+        s.stills.pending.request_id = 10u32
+        s.stills.pending.generation = s.pipeline_generation
+        s.stills.pending.still_generation = s.stills.generation
+        s.stills.pending.rects = [rect].to_vec()
+        s.stills.in_flight = true
+        handle_still_event(mut s, 10u32, frame1)
+        Os.frame_release(frame1)
+        assert s.stills.pending.request_id == 0u32
+        assert s.stills.in_flight
+        assert requests.len() == 1u64
+
+        s.stills.pending.request_id = 11u32
+        s.stills.pending.generation = s.pipeline_generation
+        s.stills.pending.still_generation = s.stills.generation
+        s.stills.pending.rects = [rect].to_vec()
+        s.stills.in_flight = true
+        handle_still_event(mut s, 11u32, frame2)
+        Os.frame_release(frame2)
+        assert s.stills.pending.request_id == 0u32
+        assert !s.stills.in_flight
+        assert requests.len() == 1u64
+
+        std.sync.Sink.release(move results_tx)
+        std.sync.Channel.close_drain(move requests) { move item => release_still_request(move item) }
+        close_session(move s)
+        Mailbox.close(move box)
+    }
+}

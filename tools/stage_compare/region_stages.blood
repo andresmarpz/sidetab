@@ -112,14 +112,13 @@ pub fn run_region_diff(args: Args) needs { engine.Os, Bench, std.sys.Stdio } {
     let _ = engine.RegionGpu.commit(mut gpu, frame_a, full.view_of())
     let cols = (w.to_u64() + 63u64) / 64u64
     let rows = (h.to_u64() + 63u64) / 64u64
-    let segs = sidetab.region_copy.SegmentMask.new(cols.to_i64(), h.to_i64(), .Some(w.to_i64()))
     let changed = sidetab.block_mask.BlockMask.new(cols, rows, w, h)
     let samples: Vec<u64> = Vec.with_capacity<u64>(args.iters)
     let total = args.warmup + args.iters
     let t: u64 = 0u64
     while t < total {
         let t0 = now_ns()
-        engine.RegionGpu.changed_blocks_into(mut gpu, frame_b, mut segs, mut changed)
+        engine.RegionGpu.changed_blocks_into(mut gpu, frame_b, mut changed)
         let dt = now_ns() - t0
         if t >= args.warmup { samples.push(dt) }
         t += 1u64

@@ -1086,7 +1086,7 @@ priv fn process_region_frame_inner(
         has_segments = true
     } else {
         let diff_start = Os.now_us()
-        gpu.changed_blocks_commit(frame.buffer, mut scratch.changed)
+        gpu.changed_blocks_into(frame.buffer, mut scratch.changed)
         diff_us = Os.now_us().saturating_sub(diff_start)
     }
     if scratch.changed.is_empty() {
@@ -1466,6 +1466,14 @@ priv fn process_region_frame_inner(
     } else if early_pending {
         discard_early_scaled(mut s, early_pts)
         early_pending = false
+    }
+    if skip_pack && !copy_active && video_submitted {
+        fill_merged_rects_for_mask(mut scratch, decision.video)
+        fill_gpu_rects(mut scratch.gpu_rects_a, scratch.rect_groups.hot.view_of())
+        if !gpu.commit(frame.buffer, scratch.gpu_rects_a.view_of()) {
+            region_note_failure(mut s)
+            request_region_refresh(mut s)
+        }
     }
     if copies_to_video && !video_submitted {
         s.regions.last_shift = .None

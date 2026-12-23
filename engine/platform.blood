@@ -240,7 +240,7 @@ pub shareable extern service Os {
     fn regions_new(width: u32, height: u32) -> u64 = "st_regions_new";
     fn regions_free(regions: u64) = "st_regions_free";
     fn regions_changed(regions: u64, frame: u64, mut bits: [u32]) -> i32 = "st_regions_changed";
-    fn regions_changed_commit(regions: u64, frame: u64, mut bits: [u32]) -> i32 = "st_regions_changed_commit";
+    fn regions_changed_blocks(regions: u64, frame: u64, mut bits: [u32]) -> i32 = "st_regions_changed_blocks";
     fn regions_shift_mismatch(regions: u64, frame: u64, dx: i32, dy: i32, area: PixelRect, mut bits: [u32]) -> i32 = "st_regions_shift_mismatch";
     fn regions_probe_hashes(regions: u64, frame: u64, points: [Point], mut hashes: [u64], mut uniform: [u32]) -> i32 = "st_regions_probe_hashes";
     fn regions_reference_matches(regions: u64, sorted_hashes: [u64], area: PixelRect, mut out: [Match]) -> i64 = "st_regions_reference_matches";

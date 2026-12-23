@@ -133,28 +133,8 @@ pub fn RegionGpu.changed_segments(
     gpu.force_dirty.clear()
 }
 
-/// Blocks differing from the reference; `scratch` holds the intermediate segment mask.
+/// Blocks differing from the reference, read-only.
 pub fn RegionGpu.changed_blocks_into(
-    mut gpu: RegionGpu,
-    frame: u64,
-    mut scratch: sidetab.region_copy.SegmentMask,
-    mut out: sidetab.block_mask.BlockMask
-) needs { Os } {
-    gpu.changed_segments(frame, mut scratch)
-    scratch.blocks_into(gpu.blocks_y, mut out)
-}
-
-pub fn RegionGpu.changed_blocks(mut gpu: RegionGpu, frame: u64) -> sidetab.block_mask.BlockMask needs { Os } {
-    let (bx, h, w) = segment_mask_shape(gpu)
-    let scratch = sidetab.region_copy.SegmentMask.new(bx, h, w)
-    let out = sidetab.block_mask.BlockMask.new(gpu.blocks_x, gpu.blocks_y, gpu.width, gpu.height)
-    gpu.changed_blocks_into(frame, mut scratch, mut out)
-    out
-}
-
-/// Blocks differing from the reference, and copies the changed pixels into the reference.
-/// Used by the session's default path so a sent capture needs no separate reference copy.
-pub fn RegionGpu.changed_blocks_commit(
     mut gpu: RegionGpu,
     frame: u64,
     mut out: sidetab.block_mask.BlockMask
@@ -169,7 +149,7 @@ pub fn RegionGpu.changed_blocks_commit(
     let needed = (cells + 31u64) / 32u64
     if needed == 0u64 { return }
     let bits_view: [u32] = gpu.bits.slice_mut(0u64, needed)
-    let words = Os.regions_changed_commit(gpu.regions, frame, mut bits_view)
+    let words = Os.regions_changed_blocks(gpu.regions, frame, mut bits_view)
     if words != needed.to_i32() {
         out.set_all()
         return
@@ -185,6 +165,12 @@ pub fn RegionGpu.changed_blocks_commit(
         out.set(block)
     })
     gpu.force_dirty.clear()
+}
+
+pub fn RegionGpu.changed_blocks(mut gpu: RegionGpu, frame: u64) -> sidetab.block_mask.BlockMask needs { Os } {
+    let out = sidetab.block_mask.BlockMask.new(gpu.blocks_x, gpu.blocks_y, gpu.width, gpu.height)
+    gpu.changed_blocks_into(frame, mut out)
+    out
 }
 
 /// Packs `rects` into `out` as RGB24 and copies `rects` plus `also_commit` into the reference.

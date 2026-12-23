@@ -110,17 +110,21 @@ priv fn check_gpu_commit(width: u32, height: u32) needs { Os } {
     let blocks_y: u64 = (height.to_u64() + 63u64) / 64u64
     let total = blocks_x * blocks_y
     let pixels = gpu_pixels(width, height)
-    let dirty: Vec<Rect> = []
-    let frame = Os.frame_from_bgra(pixels.view_of(), width, height, dirty.view_of())
+    let dirty: [Rect] = []
+    let frame = Os.frame_from_bgra(pixels.view_of(), width, height, dirty)
     assert frame != 0u64
+    let full_rect = PixelRect { x: 0u32, y: 0u32, width, height }
     let out = sidetab.block_mask.BlockMask.new(blocks_x, blocks_y, width, height)
 
-    RegionGpu.changed_blocks_commit(mut gpu, frame, mut out)
+    // The diff only compares: asking twice returns the same mask until commit updates the reference.
+    RegionGpu.changed_blocks_into(mut gpu, frame, mut out)
     assert out.count() == total
-    RegionGpu.changed_blocks_commit(mut gpu, frame, mut out)
-    assert out.is_empty()
+    RegionGpu.changed_blocks_into(mut gpu, frame, mut out)
+    assert out.count() == total
+    assert RegionGpu.commit(mut gpu, frame, [full_rect])
+    assert RegionGpu.changed_blocks(mut gpu, frame).is_empty()
 
-    // Flip two pixels in two different blocks: exactly those blocks, then quiet again.
+    // Flip two pixels in two different blocks: exactly those blocks, then commit them one at a time.
     let first_index: u64 = 1u64 * blocks_x + std.num.min(1u64, blocks_x - 1u64)
     let second_index: u64 = (blocks_y - 1u64) * blocks_x + (blocks_x - 1u64)
     let first_x = (first_index % blocks_x) * 64u64 + 5u64
@@ -131,29 +135,33 @@ priv fn check_gpu_commit(width: u32, height: u32) needs { Os } {
     let at2: u64 = (second_y * width.to_u64() + second_x) * 4u64
     pixels[at1] = pixels[at1] ^ 0x7fu8
     pixels[at2] = pixels[at2] ^ 0x11u8
-    let next = Os.frame_from_bgra(pixels.view_of(), width, height, dirty.view_of())
-    RegionGpu.changed_blocks_commit(mut gpu, next, mut out)
-    assert out.count() == 2u64
-    assert out.contains(first_index)
-    assert out.contains(second_index)
-    // The pure comparison now sees no difference, so the reference really holds the frame.
-    RegionGpu.changed_blocks_commit(mut gpu, next, mut out)
-    assert out.is_empty()
-    // A one-pixel change updates the whole block's reference; restoring that pixel flips it back.
-    pixels[at1] = pixels[at1] ^ 0x7fu8
-    let restored = Os.frame_from_bgra(pixels.view_of(), width, height, dirty.view_of())
-    RegionGpu.changed_blocks_commit(mut gpu, restored, mut out)
-    assert out.count() == 1u64
-    assert out.contains(first_index)
-    RegionGpu.changed_blocks_commit(mut gpu, restored, mut out)
-    assert out.is_empty()
+    let next = Os.frame_from_bgra(pixels.view_of(), width, height, dirty)
+    let mask = RegionGpu.changed_blocks(mut gpu, next)
+    assert mask.count() == 2u64
+    assert mask.contains(first_index)
+    assert mask.contains(second_index)
+    let first_rect = PixelRect {
+        x: ((first_index % blocks_x) * 64u64).to_u32()
+        y: ((first_index / blocks_x) * 64u64).to_u32()
+        width: std.num.min(64u64, width.to_u64() - (first_index % blocks_x) * 64u64).to_u32()
+        height: std.num.min(64u64, height.to_u64() - (first_index / blocks_x) * 64u64).to_u32()
+    }
+    assert RegionGpu.commit(mut gpu, next, [first_rect])
+    let remaining = RegionGpu.changed_blocks(mut gpu, next)
+    assert remaining.count() == 1u64 && remaining.contains(second_index)
+    let second_rect = PixelRect {
+        x: ((second_index % blocks_x) * 64u64).to_u32()
+        y: ((second_index / blocks_x) * 64u64).to_u32()
+        width: std.num.min(64u64, width.to_u64() - (second_index % blocks_x) * 64u64).to_u32()
+        height: std.num.min(64u64, height.to_u64() - (second_index / blocks_x) * 64u64).to_u32()
+    }
+    assert RegionGpu.commit(mut gpu, next, [second_rect])
+    assert RegionGpu.changed_blocks(mut gpu, next).is_empty()
 
     Os.frame_release(frame)
     Os.frame_release(next)
-    Os.frame_release(restored)
     RegionGpu.release(move gpu)
 }
-
 
 priv fn masks_same(a: sidetab.block_mask.BlockMask, b: sidetab.block_mask.BlockMask) -> bool {
     if a.cols != b.cols || a.rows != b.rows || a.words.len() != b.words.len() { return false }
@@ -163,19 +171,16 @@ priv fn masks_same(a: sidetab.block_mask.BlockMask, b: sidetab.block_mask.BlockM
     true
 }
 
-priv fn check_gpu_commit_random(width: u32, height: u32, steps: u64) needs { Os } {
+priv fn check_gpu_diff_random(width: u32, height: u32, steps: u64) needs { Os } {
     let .Some(gpu) = RegionGpu.new(width, height) else { return }
     let blocks_x: u64 = (width.to_u64() + 63u64) / 64u64
     let blocks_y: u64 = (height.to_u64() + 63u64) / 64u64
-    let total = blocks_x * blocks_y
     let pixels = gpu_pixels(width, height)
     let dirty: [Rect] = []
+    let full_rect = PixelRect { x: 0u32, y: 0u32, width, height }
     let first = Os.frame_from_bgra(pixels.view_of(), width, height, dirty)
     assert first != 0u64
-    let committed = sidetab.block_mask.BlockMask.new(blocks_x, blocks_y, width, height)
-    RegionGpu.changed_blocks_commit(mut gpu, first, mut committed)
-    assert committed.count() == total
-    assert RegionGpu.changed_blocks(mut gpu, first).is_empty()
+    assert RegionGpu.commit(mut gpu, first, [full_rect])
     Os.frame_release(first)
 
     let rng: u64 = 0x9e3779b97f4a7c15u64 ^ width.to_u64() ^ (height.to_u64() << 32u64)
@@ -214,9 +219,14 @@ priv fn check_gpu_commit_random(width: u32, height: u32, steps: u64) needs { Os 
         }
         let frame = Os.frame_from_bgra(pixels.view_of(), width, height, dirty)
         assert frame != 0u64
-        let before = RegionGpu.changed_blocks(mut gpu, frame)
-        RegionGpu.changed_blocks_commit(mut gpu, frame, mut committed)
-        assert masks_same(before, committed)
+        let segments = sidetab.region_copy.SegmentMask.new(blocks_x.to_i64(), height.to_i64(), .Some(width.to_i64()))
+        RegionGpu.changed_segments(mut gpu, frame, mut segments)
+        let slow = sidetab.block_mask.BlockMask.new(blocks_x, blocks_y, width, height)
+        segments.blocks_into(blocks_y, mut slow)
+        let fast = RegionGpu.changed_blocks(mut gpu, frame)
+        assert masks_same(slow, fast)
+        assert masks_same(fast, RegionGpu.changed_blocks(mut gpu, frame))
+        assert RegionGpu.commit(mut gpu, frame, [full_rect])
         assert RegionGpu.changed_blocks(mut gpu, frame).is_empty()
         Os.frame_release(frame)
         step += 1u64
@@ -224,11 +234,11 @@ priv fn check_gpu_commit_random(width: u32, height: u32, steps: u64) needs { Os 
     RegionGpu.release(move gpu)
 }
 
-test "region gpu commit diff matches pure diff over random frames" {
+test "region gpu block diff matches segment diff over random frames" {
     if std.os.target() is .Windows { return }
     provide { std.sys.Host, Os } {
-        check_gpu_commit_random(512u32, 512u32, 1200u64)
-        check_gpu_commit_random(320u32, 200u32, 300u64)
+        check_gpu_diff_random(512u32, 512u32, 1200u64)
+        check_gpu_diff_random(320u32, 200u32, 300u64)
     }
 }
 

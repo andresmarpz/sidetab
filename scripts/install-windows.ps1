@@ -6,7 +6,8 @@ an entry in Settings > Apps. No administrator rights; safe to run again to updat
 
 .DESCRIPTION
 1. Stops a running Sidetab (the app, and the engine it started from the install folder).
-2. Copies sidetab.exe, sidetab-engine.exe and sidetab.apk (if present) to the install folder.
+2. Copies sidetab.exe, sidetab-engine.exe, the Visual C++ runtime DLLs and sidetab.apk (if present)
+   to the install folder.
 3. Creates "%APPDATA%\Microsoft\Windows\Start Menu\Programs\Sidetab.lnk".
 4. Registers an uninstall entry under HKCU (unless -NoUninstallEntry), backed by uninstall.ps1.
 5. Makes sure adb.exe exists for USB tablets (unless -NoAdb): if the app would not find one, downloads
@@ -17,11 +18,11 @@ Settings, the host identity and paired tablets stay in %APPDATA%\Sidetab.
 
 .PARAMETER From
 Folder holding sidetab.exe and sidetab-engine.exe (an unzipped Sidetab-windows-x64.zip).
-Default: this script's own folder if it holds them, else the repository's release builds
-(app\target\release, windows\target\release, dist\sidetab.apk).
+Default: this script's own folder if it holds them, else the repository's build output
+(dist\build-windows, dist\sidetab.apk).
 
 .PARAMETER Build
-Run scripts\build-windows.ps1 first (repository checkout only).
+Run scripts\build-windows.ps1 (or scripts/build-windows.sh) first (repository checkout only).
 
 .PARAMETER NoAdb
 Skip the adb check and download.
@@ -63,8 +64,9 @@ if ($From) {
     $Apk = Join-Path $PSScriptRoot 'sidetab.apk'
     $UninstallSrc = Join-Path $PSScriptRoot 'uninstall-windows.ps1'
 } else {
-    $App = Join-Path $Root 'app\target\release\sidetab.exe'
-    $Engine = Join-Path $Root 'windows\target\release\sidetab-engine.exe'
+    $BuildDir = Join-Path $Root 'dist\build-windows'
+    $App = Join-Path $BuildDir 'sidetab.exe'
+    $Engine = Join-Path $BuildDir 'sidetab-engine.exe'
     $Apk = Join-Path $Root 'dist\sidetab.apk'
     $UninstallSrc = Join-Path $PSScriptRoot 'uninstall-windows.ps1'
 }
@@ -125,6 +127,15 @@ function Copy-WithRetry {
 Copy-WithRetry $App (Join-Path $InstallDir 'sidetab.exe')
 Copy-WithRetry $Engine (Join-Path $InstallDir 'sidetab-engine.exe')
 Copy-WithRetry $UninstallSrc (Join-Path $InstallDir 'uninstall.ps1')
+$SourceDir = Split-Path -Parent $App
+foreach ($dll in @('vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll')) {
+    $dllSrc = Join-Path $SourceDir $dll
+    if (Test-Path -LiteralPath $dllSrc) {
+        Copy-WithRetry $dllSrc (Join-Path $InstallDir $dll)
+    } else {
+        Write-Warning "Missing $dll next to sidetab.exe; Sidetab may not start without the Visual C++ runtime"
+    }
+}
 $InstalledApk = Join-Path $InstallDir 'sidetab.apk'
 if (Test-Path $Apk) {
     Copy-WithRetry $Apk $InstalledApk
@@ -176,7 +187,7 @@ if (-not $NoUninstallEntry) {
 
 # --- 5. adb for USB tablets ------------------------------------------------------------------
 # The app looks for adb.exe on PATH, in %ANDROID_HOME% / %ANDROID_SDK_ROOT%, then in
-# %LOCALAPPDATA%\Android\Sdk (app/src/adb.rs). Fetch Google's platform-tools there if none exists.
+# %LOCALAPPDATA%\Android\Sdk (app/adb.blood). Fetch Google's platform-tools there if none exists.
 function Find-Adb {
     $dirs = @($env:PATH -split ';' | Where-Object { $_ })
     foreach ($root in @($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT, (Join-Path $env:LOCALAPPDATA 'Android\Sdk'))) {

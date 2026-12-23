@@ -1,6 +1,8 @@
 name: Temp gate tool test
 
 on:
+  push:
+    paths: [.github/workflows/tmp-gate.yml]
   workflow_dispatch:
     inputs:
       scenario:

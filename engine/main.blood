@@ -576,8 +576,8 @@ priv fn rt_front_app(handle: u64, mut engine: Engine, now_us: i64) needs { Os } 
     engine.handle_front_app(name, bundle, now_us)
 }
 
-/// Starts VideoToolbox before the first session asks for an encoder, so session setup does not
-/// wait for the platform encoder service; the warm encoder is released immediately.
+/// The first encoder of a process takes about 300 ms on macOS while the system starts its encoder
+/// service, later ones 1 ms. Paying that at startup keeps it out of the first tablet's connection.
 priv fn warm_encoder_service(queue: u64, software_encoder: bool) needs { Os } {
     if std.os.windows() { return }
     let config = EncoderConfig {
@@ -679,6 +679,9 @@ priv fn engine_entry(
         let session_task: std.tasks.Task<(), std.tasks.NoError> = fork {
             rt_session_supervisor(session_start, to_engine)
         }
+        let warm_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+            warm_encoder_service(mailbox.queue, options.software_encoder)
+        }
         let control_reader_task: std.tasks.Task<(), std.tasks.NoError> = fork {
             rt_control_reader_entry(control_state)
         }
@@ -709,7 +712,6 @@ priv fn engine_entry(
                         .ClientCompleteHandshake { client, host_hello, keys, host_confirm } => {
                             match rt_link_index(links, client) {
                                 .Some(i) => {
-                                    warm_encoder_service(mailbox.queue, options.software_encoder)
                                     ClientLink.complete_handshake(
                                         links.view_linear()[i].link,
                                         std.bytes.Bytes.from_vec(host_hello),
@@ -966,6 +968,7 @@ priv fn engine_entry(
         server_stop.store(true, std.sync.Ordering.Release)
         telemetry_stop.store(true, std.sync.Ordering.Release)
         rt_telemetry_stop(telemetry_state)
+        std.tasks.Task.join_ok<()>(move warm_task)
         std.tasks.Task.join_ok<()>(move control_forward_task)
         std.tasks.Task.cancel(move control_reader_task)
         std.tasks.Task.join_ok<()>(move server_task)

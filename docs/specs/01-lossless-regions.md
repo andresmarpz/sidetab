@@ -446,7 +446,7 @@ policy path is unused.
      undo the reference for V with `regionGPU.invalidate(blocks: V)`. That needs a small
      addition: a per-block "force dirty" bitmask OR-ed into the next `changedBlocks` result.
      Then V's change is re-sent next frame.
-10. `regionPlanner.commit(lossless: L, video: submittedVideo ? V : ∅)`.
+10. `regionPlanner.commit(lossless: L, video: V)`, also when the submit failed.
 11. Call `flushReadySets()`.
 
 **Current host path (Blood, 2026-12-23):**
@@ -454,9 +454,12 @@ policy path is unused.
 - Diff only compares. The reference is updated by `packAndCommit` for lossless rects, or by
   one `commit` for the video-owned blocks when lossless packing is skipped.
 - When the previous capture left sticky blocks, the scaled frame for the next changed frame
-  is submitted before diff with an empty dirty mask and the scaled encoder state saved. If
-  diff finds no changed sticky block, the pending scaled set is dropped and the saved state
-  restored; lossless proceeds normally. Otherwise the pending set's dirty mask becomes `V`.
+  is submitted before diff, flagged PRIME and with no DIRTY. If the diff gives video any block,
+  the pending set loses the flag and takes `V` as its dirty mask. If not, it goes out as PRIME:
+  the tablet decodes it and shows nothing. It must go out, because the encoder already uses it
+  as a reference. Its REGION, if any, has the pts before it and is queued ahead of it.
+- A capture whose video submit fails is still committed as video-owned, so settle sends its
+  blocks even when no other capture follows.
 - When `exclusive` gives every changed block to video (`V` non-empty, `L` empty), the capture
   skips pack, compression and message build for `V`, submits video, then commits `V` to the
   reference. This is the video-owned fast path; copy-active captures still pack.

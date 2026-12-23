@@ -205,6 +205,7 @@ pub struct RegionGroup {
     pub comp_bytes: i64,
 }
 
+@derive(Copy)
 pub struct RegionDetectInfo {
     pub copies: i64,
     pub copy_pixels: i64,
@@ -328,6 +329,7 @@ pub struct RegionsState {
     pub split: Option<sidetab.region_planner.Split>,
     pub decision: Option<sidetab.region_planner.Decision>,
     pub due_mask: Option<sidetab.block_mask.BlockMask>,
+    pub scratch: RegionScratch,
 }
 
 pub struct StillsState {
@@ -562,6 +564,7 @@ pub fn Session.new(
             split: .None
             decision: .None
             due_mask: .None
+            scratch: RegionScratch.new()
         }
         stills: StillsState {
             tracker: .None

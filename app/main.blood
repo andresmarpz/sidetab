@@ -582,6 +582,16 @@ fn drain_tray_events(mut rt: AppRuntime, now_ns: u64) -> bool needs { Panel } {
     changed
 }
 
+fn refresh_art(mut r: ui.app.Runner<WinId, UiMsg>, mut rt: AppRuntime) needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    let old = rt.app.art
+    let next = ArtImages.none()
+    let _ = r.with_window(WIN_MAIN, |mut sh| {
+        next = prepare_art(rt.app.state, rt.app.dark, old, mut sh)
+    })
+    rt.app.art = next
+    rt.app.art_on = true
+}
+
 fn after_turn(mut r: ui.app.Runner<WinId, UiMsg>, mut rt: AppRuntime) needs { ui.WindowHost, Panel, std.sys.Fs, std.sys.Process } {
     let now: u64 = std.perf.now_ns()
     rt.app.now_ns = now
@@ -653,6 +663,7 @@ fn after_turn(mut r: ui.app.Runner<WinId, UiMsg>, mut rt: AppRuntime) needs { ui
     tray_sync(mut rt.tray, rt.app.state)
     rt.next_poll_ns = next_poll_deadline(rt.app.state, now)
     if dirty {
+        refresh_art(mut r, mut rt)
         r.invalidate_all()
     }
     if rt.tray.shown && !rt.tray.settled {
@@ -664,6 +675,7 @@ fn after_turn(mut r: ui.app.Runner<WinId, UiMsg>, mut rt: AppRuntime) needs { ui
 }
 
 fn run_real_app(move state: State, minimize_start: bool, fake_source: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, Panel, WakerHost, LoginItem } {
+    Panel.font_warm()
     Panel.set_app_id()
     let now: u64 = std.perf.now_ns()
     let dark: bool = Panel.system_dark() != 0i32
@@ -688,6 +700,12 @@ fn run_real_app(move state: State, minimize_start: bool, fake_source: bool) -> u
     if !r.is_open(WIN_MAIN) {
         return 2u8
     }
+    let first_art = ArtImages.none()
+    let _ = r.with_window(WIN_MAIN, |mut sh| {
+        first_art = prepare_art(rt.app.state, rt.app.dark, ArtImages.none(), mut sh)
+    })
+    rt.app.art = first_art
+    rt.app.art_on = true
     Panel.set_app_id()
     let main_host: u64 = r.window_handle(WIN_MAIN)
     if fake_source {
@@ -798,8 +816,11 @@ pub fn main() -> u8 {
         let w = ui.Scene.open<UiMsg>(2048, 520.0, 720.0)
         w.prefer(.Instant)
         let qr_id = upload_snapshot_qr(state, mut sh)
+        let art = prepare_art(state, dark, ArtImages.none(), mut sh)
         let app = AppState.new(move state, dark, now_ns)
         app.qr_image = qr_id
+        app.art = art
+        app.art_on = true
         let k = w.step_host_with(app, mut sh, |s: AppState, mut v: ui.View<UiMsg>| { draw_app(s, mut v) })
         let _ = sh.present_offscreen(mut w, k, true)
         if out.is_empty() { return 0u8 }

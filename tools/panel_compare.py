@@ -13,15 +13,17 @@ The old binary renders with Rune's headless tooling (`--first-pixels`, `--script
 the Blood binary uses its `--bench first|redraw|idle` modes in app/bench.blood. Runs are interleaved
 in paired rounds and compared on per-round paired differences with a bootstrap confidence interval.
 
-With `--gate`: exit 0 when Blood is no slower on every metric, 1 when a metric is slower beyond
-its noise floor, 2 when the result is inconclusive (or measurement could not finish).
+With `--gate`: exit 0 only when every metric passes, 1 when a metric is slower or inconclusive,
+2 when measurement could not finish. `--self-test` checks an old/old control and a slowed build.
 """
 import argparse
+import hashlib
 import json
 import os
 import random
 import re
 import select
+import shlex
 import shutil
 import statistics
 import subprocess
@@ -268,12 +270,20 @@ def work_directory(args):
     return directory
 
 
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def ensure_blood(args, workdir):
     if args.blood:
         return ensure_program(args.blood, "Blood")
     binary = os.path.join(workdir, "panel-blood")
     stamp = binary + ".stamp"
-    # Rebuild when any panel source is newer than the cached binary.
+    # Rebuild when panel sources or the ui patch/build inputs are newer than the cached binary.
     newest = 0.0
     for root in (os.path.join(REPO, "app"), os.path.join(REPO, "core")):
         for dirpath, dirnames, filenames in os.walk(root):
@@ -283,15 +293,21 @@ def ensure_blood(args, workdir):
                     newest = max(newest, os.path.getmtime(os.path.join(dirpath, name)))
                 except OSError:
                     pass
+    for extra in ("scripts/build-panel-patched.sh", "tools/patches/ui_mac_fast.patch",
+                  "tools/gen_ui_glyphs.c", "package.lock", "workspace.blood"):
+        try:
+            newest = max(newest, os.path.getmtime(os.path.join(REPO, extra)))
+        except OSError:
+            pass
     if not os.path.isfile(binary) or not os.path.isfile(stamp) or os.path.getmtime(stamp) < newest:
-        log("building Blood panel ...")
+        log("building Blood panel with the ui patch ...")
         blood = BLOOD if os.path.exists(BLOOD) else shutil.which("blood")
         if not blood:
             raise RuntimeError("blood compiler not found (set BLOOD)")
-        subprocess.run(
-            [blood, "build", "panel.main", "--release", "-o", binary],
-            cwd=os.path.join(REPO, "app"), check=True,
-        )
+        wrapper = os.path.join(REPO, "scripts", "build-panel-patched.sh")
+        env = os.environ.copy()
+        env["BLOOD"] = blood
+        subprocess.run([wrapper, "-o", binary], cwd=REPO, env=env, check=True)
         with open(stamp, "w", encoding="utf-8") as handle:
             handle.write("ok\n")
     return ensure_program(binary, "Blood")
@@ -300,20 +316,30 @@ def ensure_blood(args, workdir):
 def ensure_old(args, workdir):
     if args.old:
         return ensure_program(args.old, "old panel")
+    commit = subprocess.check_output(
+        ["git", "-C", REPO, "rev-parse", args.reference + "^{commit}"],
+        text=True, timeout=10.0,
+    ).strip()
     cache = os.path.join(workdir, "old-sidetab-" + args.reference)
+    stamp = cache + ".json"
     if os.path.isfile(cache) and os.access(cache, os.X_OK) and not args.rebuild_old:
-        return cache
+        try:
+            with open(stamp, encoding="utf-8") as handle:
+                saved = json.load(handle)
+            if saved.get("commit") == commit and saved.get("sha256") == file_sha256(cache):
+                return cache
+        except (OSError, ValueError):
+            pass
     source = os.path.join(workdir, "old-source-" + args.reference)
-    if args.rebuild_old or not os.path.isfile(os.path.join(source, "app", "Cargo.toml")):
-        if os.path.isdir(source):
-            shutil.rmtree(source)
-        os.makedirs(source)
-        log("extracting old panel at %s ..." % args.reference)
-        archive = subprocess.run(
-            ["git", "-C", REPO, "archive", args.reference, "app"],
-            stdout=subprocess.PIPE, check=True,
-        )
-        subprocess.run(["tar", "-x", "-C", source], input=archive.stdout, check=True)
+    if os.path.isdir(source):
+        shutil.rmtree(source)
+    os.makedirs(source)
+    log("extracting old panel at %s (%s) ..." % (args.reference, commit[:12]))
+    archive = subprocess.run(
+        ["git", "-C", REPO, "archive", commit, "app"],
+        stdout=subprocess.PIPE, check=True,
+    )
+    subprocess.run(["tar", "-x", "-C", source], input=archive.stdout, check=True)
     target = os.path.join(workdir, "old-cargo-target")
     log("building old panel (%s) ..." % args.reference)
     subprocess.run(
@@ -329,6 +355,8 @@ def ensure_old(args, workdir):
         raise RuntimeError("cargo did not produce %s" % built)
     shutil.copy2(built, cache)
     os.chmod(cache, 0o755)
+    with open(stamp, "w", encoding="utf-8") as handle:
+        json.dump({"reference": args.reference, "commit": commit, "sha256": file_sha256(cache)}, handle)
     return cache
 
 
@@ -408,92 +436,132 @@ def main(argv=None):
     parser.add_argument("--idle-rounds", type=int, default=2, help="interleaved paired rounds for idle/memory")
     parser.add_argument("--idle-seconds", type=int, default=30, help="real-time idle duration (default 30 s)")
     parser.add_argument("--rebuild-old", action="store_true", help="rebuild the cached old reference binary")
-    parser.add_argument("--gate", action="store_true", help="exit 1 if slower than old, 2 if inconclusive")
+    parser.add_argument("--gate", action="store_true", help="exit 0 only when every metric passes; 1 if slower or inconclusive")
+    parser.add_argument("--self-test", action="store_true", help="check old/old control and a deliberately slowed build")
     args = parser.parse_args(argv)
     if args.rounds < 1 or args.idle_rounds < 1 or args.idle_seconds < 1:
         parser.error("rounds, idle-rounds and idle-seconds must be positive")
 
     try:
         workdir = work_directory(args)
+        if args.self_test:
+            return self_test(args, workdir)
         old_bin = ensure_old(args, workdir)
         blood_bin = ensure_blood(args, workdir)
-        redraw_script(args, workdir)
-
-        # Warm both binaries once so the paired rounds measure warmed caches/shaders.
-        measure_startup(old_bin, True, args)
-        measure_startup(blood_bin, False, args)
-        measure_redraw(old_bin, True, args, workdir)
-        measure_redraw(blood_bin, False, args, workdir)
-
-        startup_old, startup_blood = [], []
-        redraw_old, redraw_blood = [], []
-        for round_index in range(args.rounds):
-            for side, is_old in paired_order(round_index, True):
-                if side == "old":
-                    value, _ = measure_startup(old_bin, True, args)
-                    startup_old.append(value)
-                    value = measure_redraw(old_bin, True, args, workdir)
-                    redraw_old.append(value)
-                else:
-                    value, _ = measure_startup(blood_bin, False, args)
-                    startup_blood.append(value)
-                    value = measure_redraw(blood_bin, False, args, workdir)
-                    redraw_blood.append(value)
-
-        idle_old, idle_blood = [], []
-        mem_old, mem_blood = [], []
-        for round_index in range(args.idle_rounds):
-            for side, is_old in paired_order(round_index, True):
-                if side == "old":
-                    cpu, memory = measure_idle(old_bin, True, args)
-                    idle_old.append(cpu)
-                    mem_old.append(memory)
-                else:
-                    cpu, memory = measure_idle(blood_bin, False, args)
-                    idle_blood.append(cpu)
-                    mem_blood.append(memory)
-
-        size_old = os.path.getsize(old_bin)
-        size_blood = os.path.getsize(blood_bin)
-
-        rows = []
-        rows.append(summarize("startup", startup_old, startup_blood, "ms", 1.0, 0.04,
-                              "%.2f" % statistics.median(startup_old), "%.2f" % statistics.median(startup_blood)))
-        rows.append(summarize("redraw", redraw_old, redraw_blood, "ms", 0.10, 0.05,
-                              "%.2f" % statistics.median(redraw_old), "%.2f" % statistics.median(redraw_blood)))
-        rows.append(summarize("idle_cpu", idle_old, idle_blood, "s", 0.02, 0.05,
-                              "%.2f" % statistics.median(idle_old), "%.2f" % statistics.median(idle_blood)))
-        rows.append(summarize("memory", mem_old, mem_blood, "kb", 1024.0, 0.03,
-                              "%.0f" % statistics.median(mem_old), "%.0f" % statistics.median(mem_blood)))
-        size_row = {
-            "name": "size", "unit": "MB", "old": size_old, "blood": size_blood,
-            "diff": (size_blood - size_old) / (1024.0 * 1024.0),
-            "ci_lo": (size_blood - size_old) / (1024.0 * 1024.0),
-            "ci_hi": (size_blood - size_old) / (1024.0 * 1024.0),
-            "floor": 0.0,
-            "verdict": "SLOWER" if size_blood > size_old else "pass",
-            "old_text": "%.2f" % (size_old / (1024.0 * 1024.0)),
-            "blood_text": "%.2f" % (size_blood / (1024.0 * 1024.0)),
-        }
-        rows.append(size_row)
-
-        log("panel comparison: %s vs old %s" % (os.path.basename(blood_bin), args.reference))
-        for row in rows:
-            log(format_row(row))
-        slower = [row["name"] for row in rows if row["verdict"] == "SLOWER"]
-        inconclusive = [row["name"] for row in rows if row["verdict"] == "inconclusive"]
-        log("verdict: %s" % ("SLOWER: " + ", ".join(slower) if slower else
-                             ("INCONCLUSIVE: " + ", ".join(inconclusive) if inconclusive else "pass")))
-        if not args.gate:
-            return 0
-        if slower:
-            return 1
-        if inconclusive:
-            return 2
-        return 0
+        return compare(args, workdir, old_bin, blood_bin)
     except Exception as exc:
         err("panel_compare: %s" % exc)
         return 2
+
+
+def same_old_binary(old_bin, blood_bin):
+    try:
+        return os.path.samefile(old_bin, blood_bin)
+    except OSError:
+        return os.path.realpath(old_bin) == os.path.realpath(blood_bin)
+
+
+def compare(args, workdir, old_bin, blood_bin):
+    blood_is_old = same_old_binary(old_bin, blood_bin)
+    redraw_script(args, workdir)
+
+    # Warm both binaries once so the paired rounds measure warmed caches/shaders.
+    measure_startup(old_bin, True, args)
+    measure_startup(blood_bin, blood_is_old, args)
+    measure_redraw(old_bin, True, args, workdir)
+    measure_redraw(blood_bin, blood_is_old, args, workdir)
+
+    startup_old, startup_blood = [], []
+    redraw_old, redraw_blood = [], []
+    for round_index in range(args.rounds):
+        for side, _ in paired_order(round_index, True):
+            if side == "old":
+                value, _ = measure_startup(old_bin, True, args)
+                startup_old.append(value)
+                value = measure_redraw(old_bin, True, args, workdir)
+                redraw_old.append(value)
+            else:
+                value, _ = measure_startup(blood_bin, blood_is_old, args)
+                startup_blood.append(value)
+                value = measure_redraw(blood_bin, blood_is_old, args, workdir)
+                redraw_blood.append(value)
+
+    idle_old, idle_blood = [], []
+    mem_old, mem_blood = [], []
+    for round_index in range(args.idle_rounds):
+        for side, _ in paired_order(round_index, True):
+            if side == "old":
+                cpu, memory = measure_idle(old_bin, True, args)
+                idle_old.append(cpu)
+                mem_old.append(memory)
+            else:
+                cpu, memory = measure_idle(blood_bin, blood_is_old, args)
+                idle_blood.append(cpu)
+                mem_blood.append(memory)
+
+    size_old = os.path.getsize(old_bin)
+    size_blood = os.path.getsize(blood_bin)
+
+    rows = []
+    rows.append(summarize("startup", startup_old, startup_blood, "ms", 1.0, 0.04,
+                          "%.2f" % statistics.median(startup_old), "%.2f" % statistics.median(startup_blood)))
+    rows.append(summarize("redraw", redraw_old, redraw_blood, "ms", 0.10, 0.05,
+                          "%.2f" % statistics.median(redraw_old), "%.2f" % statistics.median(redraw_blood)))
+    rows.append(summarize("idle_cpu", idle_old, idle_blood, "s", 0.02, 0.05,
+                          "%.2f" % statistics.median(idle_old), "%.2f" % statistics.median(idle_blood)))
+    rows.append(summarize("memory", mem_old, mem_blood, "kb", 1024.0, 0.03,
+                          "%.0f" % statistics.median(mem_old), "%.0f" % statistics.median(mem_blood)))
+    size_row = {
+        "name": "size", "unit": "MB", "old": size_old, "blood": size_blood,
+        "diff": (size_blood - size_old) / (1024.0 * 1024.0),
+        "ci_lo": (size_blood - size_old) / (1024.0 * 1024.0),
+        "ci_hi": (size_blood - size_old) / (1024.0 * 1024.0),
+        "floor": 0.0,
+        "verdict": "SLOWER" if size_blood > size_old else "pass",
+        "old_text": "%.2f" % (size_old / (1024.0 * 1024.0)),
+        "blood_text": "%.2f" % (size_blood / (1024.0 * 1024.0)),
+    }
+    rows.append(size_row)
+
+    log("panel comparison: %s vs old %s" % (os.path.basename(blood_bin), args.reference))
+    for row in rows:
+        log(format_row(row))
+    slower = [row["name"] for row in rows if row["verdict"] == "SLOWER"]
+    inconclusive = [row["name"] for row in rows if row["verdict"] == "inconclusive"]
+    log("verdict: %s" % ("SLOWER: " + ", ".join(slower) if slower else
+                         ("INCONCLUSIVE: " + ", ".join(inconclusive) if inconclusive else "pass")))
+    if not args.gate:
+        return 0
+    if slower or inconclusive:
+        return 1
+    return 0
+
+
+def self_test(args, workdir):
+    old_bin = ensure_old(args, workdir)
+    script = os.path.abspath(__file__)
+    base = [sys.executable, script, "--old", old_bin, "--rounds", str(max(args.rounds, 31)),
+            "--idle-rounds", "1", "--idle-seconds", "2", "--work-dir", workdir, "--gate"]
+    log("self-test: old/old control ...")
+    control = subprocess.run(base + ["--blood", old_bin], cwd=REPO,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if control.returncode != 0:
+        err("self-test FAILED: old/old control exited %d:\n%s" % (control.returncode, control.stdout[-1200:]))
+        return 1
+    blood_bin = ensure_blood(args, workdir)
+    slowed = os.path.join(workdir, "slowed-panel.sh")
+    with open(slowed, "w", encoding="utf-8") as handle:
+        handle.write("#!/bin/sh\ncase \" $* \" in\n  *\" first \"*) sleep 0.02 ;;\nesac\nexec %s \"$@\"\n" % shlex.quote(blood_bin))
+    os.chmod(slowed, 0o755)
+    log("self-test: deliberately slowed build ...")
+    slow = subprocess.run(base + ["--blood", slowed], cwd=REPO,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if slow.returncode != 1 or "SLOWER" not in slow.stdout:
+        err("self-test FAILED: slowed build exited %d (expected 1 SLOWER):\n%s" %
+            (slow.returncode, slow.stdout[-1200:]))
+        return 1
+    log("self-test: PASS (old/old pass, slowed build caught)")
+    return 0
 
 
 if __name__ == "__main__":

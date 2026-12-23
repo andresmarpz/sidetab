@@ -51,6 +51,7 @@ pub extern service Panel {
     fn bench_add_draw(ns: u64) = "sp_bench_add_draw";
     fn bench_draw_ns() -> u64 = "sp_bench_draw_ns";
     fn bench_draw_count() -> u64 = "sp_bench_draw_count";
+    fn font_warm() = "sp_font_warm";
 }
 
 /// Safe from any thread, unlike the rest: the panel calls it from a worker.

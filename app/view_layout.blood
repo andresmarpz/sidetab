@@ -145,6 +145,8 @@ pub struct Theme {
     pub c: Palette
     pub ty: TypeScale
     pub radius: Radius
+    pub art: ArtImages = ArtImages.none()
+    pub art_on: bool = false
 }
 
 pub fn neutral(dark: bool) -> Theme {

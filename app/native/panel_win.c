@@ -1241,3 +1241,6 @@ uint64_t sp_bench_draw_ns(void) {
 uint64_t sp_bench_draw_count(void) {
     return g_bench_draw_count;
 }
+
+void sp_font_warm(void) {}
+

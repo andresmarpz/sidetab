@@ -746,9 +746,31 @@ fn paint_menubar(mut c: ui.canvas.Ctx, sx: f32, sy: f32, sw: f32, sh: f32, scree
 
 // ---------------------------------------------------------------- tablet
 
+fn art_picture<Msg>(mut v: ui.View<Msg>, id: ui.ImageId, w: f32, h: f32, slot: u64) {
+    let (aw, ah) = art_slot_size(slot)
+    let row_w = aw - ART_PAD
+    v.col("art-crop", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, justify: .End }, |mut v| {
+        v.row("art-shift", ui.Box { w: .Fixed { pt: row_w }, h: .Fixed { pt: h + ART_PAD }, justify: .End, align: .Start }, |mut v| {
+            v.image("art-img", ui.Size { w: aw, h: ah }, id)
+        })
+    })
+}
+
 /// A landscape tablet `width` points wide, height is `width * TABLET_ASPECT`.
 pub fn tablet<Msg>(mut v: ui.View<Msg>, key: str, k: Theme, width: f32, screen: Screen, model: Model) {
     let h = width * TABLET_ASPECT
+    if k.art_on {
+        if art_slot_tablet(width, screen, model, k.dark) is Option.Some(slot) {
+            let id = k.art.ids[slot]
+            if !id.is_none() {
+                v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: h } }, |mut v| {
+                    v.decorative()
+                    art_picture(mut v, id, width, h, slot)
+                })
+                return
+            }
+        }
+    }
     let (base_radius, bezel_raw) = match model {
         Model.Ipad => (r2(h * 0.11), maxf(h * 0.058, 2.5))
         Model.Galaxy => (r2(h * 0.083), maxf(h * 0.051, 2.0))
@@ -1064,6 +1086,17 @@ pub fn laptop<Msg>(mut v: ui.View<Msg>, key: str, k: Theme, lid_width: f32) {
     let base_w = r2(lid_width * 1.16)
     let base_h = r2(maxf(lh * 0.055, 6.0))
     let size = ui.Size { w: base_w, h: lh + base_h }
+    if k.art_on {
+        let slot = art_slot_laptop(k.dark)
+        let id = k.art.ids[slot]
+        if !id.is_none() {
+            v.stack(key, ui.Box { w: .Fixed { pt: base_w }, h: .Fixed { pt: lh + base_h } }, |mut v| {
+                v.decorative()
+                art_picture(mut v, id, base_w, lh + base_h, slot)
+            })
+            return
+        }
+    }
     let lid_x = (base_w - lid_width) * 0.5
     let (_, bezel, _, sw, sh, screen_radius) = laptop_lid_metrics(lid_width)
     let scr_x = lid_x + 1.0 + bezel

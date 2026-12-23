@@ -1,0 +1,171 @@
+/// Prepared device-art images. The canvas painters stay as the fallback for other window scales,
+/// platforms, and tests; at 2x on macOS the same pixels come from small zlib-compressed images.
+namespace panel
+
+pub const ART_PAD: f32 = 32.0
+pub const ART_SLOTS: u64 = 18u64
+
+@derive(Copy)
+pub struct ArtImages {
+    pub ids: [ui.ImageId; 18],
+}
+
+pub fn ArtImages.none() -> ArtImages {
+    ArtImages { ids: [
+        ui.ImageId.none(), ui.ImageId.none(), ui.ImageId.none(),
+        ui.ImageId.none(), ui.ImageId.none(), ui.ImageId.none(),
+        ui.ImageId.none(), ui.ImageId.none(), ui.ImageId.none(),
+        ui.ImageId.none(), ui.ImageId.none(), ui.ImageId.none(),
+        ui.ImageId.none(), ui.ImageId.none(), ui.ImageId.none(),
+        ui.ImageId.none(), ui.ImageId.none(), ui.ImageId.none(),
+    ] }
+}
+
+pub fn art_theme(dark: bool) -> u64 { if dark { 0u64 } else { 1u64 } }
+
+pub fn art_slot_tablet(width: f32, screen: Screen, model: Model, dark: bool) -> Option<u64> {
+    let th = art_theme(dark)
+    if width == 148.0f32 && model is Model.Ipad {
+        if screen is Screen.Lit { return Option.Some(0u64 + th) }
+        if screen is Screen.Off { return Option.Some(2u64 + th) }
+        if screen is Screen.Connecting { return Option.Some(4u64 + th) }
+    } else if width == 116.0f32 {
+        let sm = if model is Model.Galaxy { 4u64 } else { 0u64 }
+        let sn = if screen is Screen.Lit { 0u64 } else if screen is Screen.Off { 2u64 } else { return Option.None }
+        return Option.Some(6u64 + sm + sn + th)
+    }
+    Option.None
+}
+
+pub fn art_slot_laptop(dark: bool) -> u64 { 16u64 + art_theme(dark) }
+
+pub fn art_slot_size(slot: u64) -> (f32, f32) {
+    if slot < 6u64 { (212.0f32, 164.0f32) }
+    else if slot < 14u64 { (180.0f32, 143.0f32) }
+    else if slot < 16u64 { (232.0f32, 178.0f32) }
+    else { (343.0f32, 227.0f32) }
+}
+
+fn art_asset_name(slot: u64) -> str {
+    match slot {
+        0u64 => "tab148-lit-dark.z",
+        1u64 => "tab148-lit-light.z",
+        2u64 => "tab148-off-dark.z",
+        3u64 => "tab148-off-light.z",
+        4u64 => "tab148-connecting-dark.z",
+        5u64 => "tab148-connecting-light.z",
+        6u64 => "tab116-lit-ipad-dark.z",
+        7u64 => "tab116-lit-ipad-light.z",
+        8u64 => "tab116-off-ipad-dark.z",
+        9u64 => "tab116-off-ipad-light.z",
+        10u64 => "tab116-lit-galaxy-dark.z",
+        11u64 => "tab116-lit-galaxy-light.z",
+        12u64 => "tab116-off-galaxy-dark.z",
+        13u64 => "tab116-off-galaxy-light.z",
+        14u64 => "tab168-dark.z",
+        15u64 => "tab168-light.z",
+        16u64 => "laptop-dark.z",
+        _ => "laptop-light.z",
+    }
+}
+
+fn art_file_path(file: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let candidates: Vec<str> = Vec.new<str>()
+    candidates.push("app/art/${file}")
+    if exe_dir() is Option.Some(dir) {
+        candidates.push(join_host(join_host(dir, "art"), file))
+        let resources: str = join_host(join_host(dir, ".."), "Resources")
+        candidates.push(join_host(join_host(resources, "art"), file))
+    }
+    if repo_root() is Option.Some(root) {
+        candidates.push(join_host(join_host(join_host(root, "app"), "art"), file))
+    }
+    for candidate in candidates {
+        if is_file(candidate) { return candidate.clone() }
+    }
+    "app/art/${file}"
+}
+
+fn art_load(slot: u64, mut sh: ui.Window) -> ui.ImageId needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    let path = art_file_path(art_asset_name(slot))
+    let bytes = std.sys.Fs.read_regular_bounded(path, 2_000_000u64) catch {
+        std.sys.IoError { .. } => { return ui.ImageId.none() },
+    }
+    let all: [u8] = bytes.view_of()
+    if all.len < 16u64 { return ui.ImageId.none() }
+    let w = std.bytes.load_u32_le(all, 0u64).to_u64()
+    let h = std.bytes.load_u32_le(all, 4u64).to_u64()
+    if w == 0u64 || h == 0u64 || w > 2048u64 || h > 2048u64 { return ui.ImageId.none() }
+    let want = w * h * 4u64
+    let raw = std.compress.deflate.inflate_zlib(all[8u64..all.len], std.compress.deflate.Options {
+        max_out: want + 64u64
+        size_hint: want
+    }) catch { e => { return ui.ImageId.none() } }
+    if raw.len() != want { return ui.ImageId.none() }
+    sh.upload_image(raw.view_of(), w, h)
+}
+
+/// The pre-rendered card image sits over the standard card background. Other home states draw
+/// the same art with the canvas painter.
+fn tablet_card_art_ok(s: State) -> bool {
+    if !live_client(s) { return false }
+    if s.driver is Option.Some(d) && !d.installed { return false }
+    if s.no_engine_response || s.pair_note is Option.Some(_) || s.usb_notice is Option.Some(_) { return false }
+    if s.last_error is Option.Some(_) { return false }
+    if s.airdrop_everyone {
+        if s.client is Option.Some(c) && c.transport is Transport.Wifi { return false }
+    }
+    if s.permissions is Option.Some(p) && p.missing() { return false }
+    match s.tablet {
+        Tablet.Unauthorized | Tablet.Offline | Tablet.NoAdb => return false,
+        Tablet.Found { installed: false, .. } => return false,
+        _ => (),
+    }
+    true
+}
+
+/// The art slots the current state can draw on its first frame. Loading only these keeps startup
+/// independent of the other device variants.
+fn art_needed(s: State, dark: bool) -> [bool; 18] {
+    let need: [bool; 18] = [
+        false, false, false, false, false, false,
+        false, false, false, false, false, false,
+        false, false, false, false, false, false,
+    ]
+    // Onboarding art stays on the canvas painter for its page background.
+    if s.onboarding is Option.Some(_) { return need }
+    if s.page is Page.Settings { return need }
+    if s.driver is Option.Some(d) && !d.installed {
+        if art_slot_tablet(148.0f32, Screen.Off, Model.Ipad, dark) is Option.Some(slot) { need[slot] = true }
+    } else if live_client(s) {
+        if art_slot_tablet(148.0f32, hero_screen(s), Model.Ipad, dark) is Option.Some(slot) { need[slot] = true }
+    }
+    if tablet_card_art_ok(s) {
+        for i in 0..s.tablets.len() {
+            let tablet = s.tablets[i]
+            if i % 2u64 != 0u64 { continue }
+            if s.confirm_forget is Option.Some(id) && id == tablet.id { continue }
+            let active = s.presence(tablet.id) is Option.Some(Presence.Active)
+            let screen = if active { Screen.Lit } else { Screen.Off }
+            let model = if active || i % 2u64 == 0u64 { Model.Ipad } else { Model.Galaxy }
+            if art_slot_tablet(116.0f32, screen, model, dark) is Option.Some(slot) { need[slot] = true }
+        }
+    }
+    need
+}
+
+/// Uploads any missing art the state needs and returns the image set.
+pub fn prepare_art(s: State, dark: bool, old: ArtImages, mut sh: ui.Window) -> ArtImages needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    let need = art_needed(s, dark)
+    let out = ArtImages.none()
+    for i in 0..ART_SLOTS {
+        if need[i] {
+            if !old.ids[i].is_none() {
+                out.ids[i] = old.ids[i]
+            } else {
+                out.ids[i] = art_load(i, mut sh)
+            }
+        }
+    }
+    out
+}

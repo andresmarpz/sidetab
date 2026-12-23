@@ -39,7 +39,7 @@ if [ ! -f "$engine" ]; then
 fi
 
 echo "==> Panel"
-(cd "$root/app" && "$blood" build panel.main --release -o "$build/sidetab")
+BLOOD="$blood" "$root/scripts/build-panel-patched.sh" -o "$build/sidetab"
 binary="$build/sidetab"
 if [ ! -f "$binary" ]; then
   echo "error: Blood build finished without $binary" >&2
@@ -60,6 +60,7 @@ cp "$root/LICENSE" "$resources/LICENSE.txt"
 cp "$root/licenses/Zstandard.txt" "$resources/Zstandard.txt"
 mkdir -p "$resources/fonts"
 cp "$root/app/fonts/Inter-Regular.ttf" "$root/app/fonts/Inter-Medium.ttf" "$root/app/fonts/Inter-SemiBold.ttf" "$root/app/fonts/Inter-LICENSE.txt" "$resources/fonts/"
+cp -R "$root/app/art" "$resources/art"
 cp "$binary" "$macos/sidetab"
 cp "$engine" "$macos/sidetab-engine"
 if [ -f "$dist/sidetab.apk" ]; then

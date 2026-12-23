@@ -54,6 +54,7 @@ fn bench_read_pixels(mut sh: ui.Window) -> u64 needs { ui.WindowHost } {
 
 /// `--bench first`: process start through the first frame's GPU readback (no PNG encode).
 fn bench_first(scene: str, theme: str) -> u8 needs { Panel, ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    Panel.font_warm()
     let t_entry: u64 = std.perf.now_ns()
     let dark: bool = theme == "dark"
     let tok_theme: ui.tokens.Theme = if dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
@@ -67,8 +68,11 @@ fn bench_first(scene: str, theme: str) -> u8 needs { Panel, ui.WindowHost, std.s
     w.prefer(.Instant)
     let state: State = scene_state(scene, t_entry)
     let qr_id = upload_snapshot_qr(state, mut sh)
+    let art = prepare_art(state, dark, ArtImages.none(), mut sh)
     let app = AppState.new(move state, dark, t_entry)
     app.qr_image = qr_id
+    app.art = art
+    app.art_on = true
     let t_ready: u64 = std.perf.now_ns()
     let k = w.step_host_with_deferred(app, mut sh, bench_draw)
     let t_layout: u64 = std.perf.now_ns()
@@ -107,6 +111,7 @@ fn bench_first(scene: str, theme: str) -> u8 needs { Panel, ui.WindowHost, std.s
 /// the CPU frame time (input routing, view build, layout, encode, submit), as the old tooling's
 /// `frame cpu` reports it; GPU completion is not awaited on either side.
 fn bench_redraw(scene: str, theme: str) -> u8 needs { Panel, ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    Panel.font_warm()
     let now_ns: u64 = std.perf.now_ns()
     let dark: bool = theme == "dark"
     let tok_theme: ui.tokens.Theme = if dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
@@ -118,8 +123,11 @@ fn bench_redraw(scene: str, theme: str) -> u8 needs { Panel, ui.WindowHost, std.
     w.prefer(.Instant)
     let state: State = scene_state(scene, now_ns)
     let qr_id = upload_snapshot_qr(state, mut sh)
+    let art = prepare_art(state, dark, ArtImages.none(), mut sh)
     let app = AppState.new(move state, dark, now_ns)
     app.qr_image = qr_id
+    app.art = art
+    app.art_on = true
     let k0 = w.step_host_with(app, mut sh, bench_draw)
     let _ = sh.present_offscreen(mut w, k0, true)
 
@@ -179,8 +187,11 @@ fn bench_idle(scene: str, theme: str, duration_s: u64) -> u8 needs { Panel, ui.W
     w.prefer(.Instant)
     let state: State = scene_state(scene, now_ns)
     let qr_id = upload_snapshot_qr(state, mut sh)
+    let art = prepare_art(state, dark, ArtImages.none(), mut sh)
     let app = AppState.new(move state, dark, now_ns)
     app.qr_image = qr_id
+    app.art = art
+    app.art_on = true
     let k0 = w.step_host_with(app, mut sh, bench_draw)
     let _ = sh.present_offscreen(mut w, k0, true)
     let read = bench_read_pixels(mut sh)

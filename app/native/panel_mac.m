@@ -11,6 +11,8 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#import <CoreText/CoreText.h>
+#import <CoreGraphics/CoreGraphics.h>
 
 #include "panel.h"
 #include "panel_icon.h"
@@ -697,4 +699,81 @@ uint64_t sp_bench_draw_ns(void) {
 
 uint64_t sp_bench_draw_count(void) {
     return g_bench_draw_count;
+}
+
+
+static CTFontDescriptorRef sp_load_desc(const char *path) {
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
+    if (!url) return NULL;
+    CFArrayRef arr = CTFontManagerCreateFontDescriptorsFromURL(url);
+    CFRelease(url);
+    CTFontDescriptorRef out = NULL;
+    if (arr && CFArrayGetCount(arr) > 0) {
+        out = (CTFontDescriptorRef)CFRetain(CFArrayGetValueAtIndex(arr, 0));
+    }
+    if (arr) CFRelease(arr);
+    return out;
+}
+
+static CTFontRef sp_mk_font_desc(CTFontDescriptorRef d, double size, int tab) {
+    if (!d) return NULL;
+    CTFontRef f = CTFontCreateWithFontDescriptor(d, (CGFloat)size, NULL);
+    if (!f) return NULL;
+    if (tab) {
+        int val = 1;
+        CFNumberRef num = CFNumberCreate(NULL, kCFNumberIntType, &val);
+        CFStringRef tag = CFStringCreateWithBytes(NULL, (const UInt8 *)"tnum", 4, kCFStringEncodingASCII, false);
+        const void *fkeys[2] = { kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue };
+        const void *fvals[2] = { tag, num };
+        CFDictionaryRef entry = (tag && num) ? CFDictionaryCreate(NULL, fkeys, fvals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
+        CFArrayRef farr = entry ? CFArrayCreate(NULL, (const void **)&entry, 1, &kCFTypeArrayCallBacks) : NULL;
+        const void *akeys[1] = { kCTFontFeatureSettingsAttribute };
+        const void *avals[1] = { farr };
+        CFDictionaryRef attrs = farr ? CFDictionaryCreate(NULL, akeys, avals, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks) : NULL;
+        CTFontDescriptorRef fd = attrs ? CTFontDescriptorCreateWithAttributes(attrs) : NULL;
+        CTFontRef tf = fd ? CTFontCreateCopyWithAttributes(f, (CGFloat)size, NULL, fd) : NULL;
+        if (tf) { CFRelease(f); f = tf; }
+        if (fd) CFRelease(fd); if (attrs) CFRelease(attrs); if (farr) CFRelease(farr); if (entry) CFRelease(entry);
+        if (num) CFRelease(num); if (tag) CFRelease(tag);
+    }
+    return f;
+}
+
+static void sp_warm_line_f(CTFontRef f, CFStringRef str) {
+    if (!f || !str) return;
+    const void *keys[1] = { kCTFontAttributeName };
+    const void *vals[1] = { f };
+    CFDictionaryRef attrs = CFDictionaryCreate(NULL, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFAttributedStringRef astr = attrs ? CFAttributedStringCreate(NULL, str, attrs) : NULL;
+    CTLineRef line = astr ? CTLineCreateWithAttributedString(astr) : NULL;
+    if (line) { double w = CTLineGetTypographicBounds(line, NULL, NULL, NULL); (void)w; CFRelease(line); }
+    if (astr) CFRelease(astr); if (attrs) CFRelease(attrs);
+}
+
+static void sp_font_warm_impl(void) {
+    @autoreleasepool {
+        CTFontDescriptorRef reg = sp_load_desc("app/fonts/Inter-Regular.ttf");
+        CTFontDescriptorRef med = sp_load_desc("app/fonts/Inter-Medium.ttf");
+        CTFontDescriptorRef semi = sp_load_desc("app/fonts/Inter-SemiBold.ttf");
+        CFStringRef sample = CFStringCreateWithCString(NULL, "No tablet connected 0123456789 The quick brown fox jumps over the lazy dog", kCFStringEncodingUTF8);
+        struct { CTFontDescriptorRef d; double size; int tab; } combos[] = {
+            {reg, 13, 0}, {med, 14, 0}, {reg, 14, 0}, {med, 13, 0}, {reg, 12, 0}, {med, 12, 0}, {reg, 11, 0}, {med, 15, 0}, {med, 22, 0},
+            {med, 14, 1}, {reg, 12, 1}, {med, 16, 0}, {semi, 24, 0}, {semi, 30, 1}, {med, 24, 0},
+        };
+        for (size_t i = 0; i < sizeof(combos)/sizeof(combos[0]); i++) {
+            CTFontRef f = sp_mk_font_desc(combos[i].d, combos[i].size, combos[i].tab);
+            if (f) { sp_warm_line_f(f, sample); CFRelease(f); }
+        }
+        if (sample) CFRelease(sample);
+        if (reg) CFRelease(reg); if (med) CFRelease(med); if (semi) CFRelease(semi);
+    }
+}
+
+static int g_font_warm_started = 0;
+void sp_font_warm(void) {
+    if (__sync_bool_compare_and_swap(&g_font_warm_started, 0, 1)) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            sp_font_warm_impl();
+        });
+    }
 }

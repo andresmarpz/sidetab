@@ -67,6 +67,8 @@ pub struct AppState {
     pub now_ns: u64,
     pub qr_image: ui.ImageId,
     pub motion: bool = false,
+    pub art: ArtImages = ArtImages.none(),
+    pub art_on: bool = false,
 }
 
 pub fn AppState.new(move state: State, dark: bool, now_ns: u64) -> AppState {
@@ -76,10 +78,12 @@ pub fn AppState.new(move state: State, dark: bool, now_ns: u64) -> AppState {
 /// Draw the whole main window for one frame.
 pub fn draw_app(s: AppState, mut v: ui.View<UiMsg>) {
     let t = neutral(s.dark)
+    t.art = s.art
+    t.art_on = s.art_on
     let inner_w = page_inner_width(mut v)
     let root_st = v.style(ui.Style { bg: .Some(t.c.bg_deep) })
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }, |mut v| {
-        v.col("window", ui.Box { w: .Fill, h: .Fill, style: root_st }, |mut v| {
+        v.col("window", ui.Box { w: .Fill, h: .Fill }, |mut v| {
             titlebar(mut v, s.state, t)
             if s.state.onboarding is Option.Some(step) {
                 onboarding_view(mut v, s.state, step, t, s.now_ns, s.qr_image, s.motion)

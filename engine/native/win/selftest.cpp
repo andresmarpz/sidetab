@@ -7,6 +7,9 @@
 #include <utility>
 #include <vector>
 
+// Defined in selftest_regions.cpp. Returns -1 for normal mode, or the bench exit code.
+int selftest_regions(int argc, char **argv, bool *ok);
+
 static bool check(const char *name, bool ok) {
     printf("%s: %s\n", name, ok ? "ok" : "FAIL");
     return ok;
@@ -857,8 +860,10 @@ static bool exercise_encoders(void) {
     return ok;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     bool ok = true;
+    int regions_exit = selftest_regions(argc, argv, &ok);
+    if (regions_exit >= 0) return regions_exit;
     uint8_t host[256];
     size_t host_len = st_host_name(host, sizeof(host));
     ok = check("host_name", host_len > 0 && host_len < sizeof(host)) && ok;

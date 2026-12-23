@@ -104,6 +104,142 @@ portrait). Mac: MacBook Pro M5.
 - Numbers: slow reader: our backlog read 319 bytes while the kernel still held 354 KB (2022) and 466 KB (2025), about 2.4 to 3 s at that rate; the largest unsent value was 763 KB beside a backlog of 869 KB. So the backlog counts only what has not reached `send`. Real capture: `cap.present` p50 0.07 ms, p95 15.5 ms (one refresh); no GPU give-up. Cost: `SIO_TCP_INFO` 1.6 to 2.0 us per call and four per second; 15 ns per perf sample.
 - Verdict: **KEPT** (measurements only; no policy change). Open: count the kernel's unsent bytes in the Windows backlog rule.
 
+### 2026-12-23: queue mode damage composition 6-round paired tablet test (reverted for queue)
+- Hypothesis: damage-only canvas composition reduces tablet upload/composition time enough to win in
+  queue mode as well as front mode.
+- Method: base APK `313f680` vs queue-damage test build (reverted), same merged
+  engine `03dd736`, `tools/latency_lab.py --device`, 6 rounds x 6 workloads (typing, window_drag,
+  video_window, page_scroll, fullvideo, mix), 3.4 s each, base/branch order alternating by round,
+  both locks held per round and released between rounds. Pair delta = branch - base; interval is
+  mean +- t(95 %, 5 df) * s / sqrt(6).
+- Numbers (tablet content->present ms; paired delta p50 / p95 [95 % CI]):
+  - typing: +0.23 [-0.13, 0.60] / +4.06 [-0.61, 8.73]
+  - window_drag: +0.45 [-1.84, 2.73] / -0.99 [-6.25, 4.27]
+  - video_window: -1.32 [-3.86, 1.23] / -19.26 [-66.05, 27.52]
+  - page_scroll: +0.36 [-3.07, 3.79] / -1.86 [-9.55, 5.82]
+  - fullvideo: -0.10 [-2.54, 2.34] / -47.94 [-134.74, 38.86]
+  - mix: +0.71 [-1.68, 3.11] / -40.95 [-77.16, -4.74] (p95 driven by base outliers; p50 flat/loss)
+  - Per-run p95 was dominated by 100 ms-class outliers (e.g. video_window base 109-123 ms in 5 of 6
+    rounds; fullvideo/mix similar), while p50 has no convincing gain and typing p95 is worse.
+- Verdict: **REVERTED for queue**. Damage composition did not win queue present latency; queue mode
+  keeps the old full direct composition, damage path is used only for front mode and the replay
+  test. Buffer-age/damage-history code removed.
+- Commit/branch: `port/tablet-present`.
+- Why: present telemetry stops at swap and queue rendering was already off the critical path; the
+  extra damage bookkeeping showed up as present-time cost. Pixel equality for both modes remains
+  required.
+
+### 2026-12-23: latency-lab tablet A/B of damage composition and front damage copy (losses first)
+- Hypothesis: composing only damaged rectangles instead of the full canvas should remove tablet
+  upload/compose time; front-buffer damage copies should remove the full-canvas front redraw.
+- Method: merged `origin/blood-port` (`03dd736`), built the base APK (`313f680`), the
+  experimental branch APK and merged engine. Ran `tools/latency_lab.py --device` on the real TCL
+  tablet (USB, 120 Hz peak, scripted pixel-checked scenes, 3.4 s, one run per workload) with both locks
+  around every install+run. Queue mode is the default; front mode used `-- --front-buffer`.
+  Screenshot check every run: MAE 0.007-0.009 %, bad blocks 0.33 % (Android edge pill only).
+- Numbers (tablet content->present, p50/p95 ms, base -> branch):
+  - Losses/neutral, queue default: typing 5.17/8.02 -> 5.93/11.96; window_drag 11.27/15.91 ->
+    11.38/16.35; video_window 23.68/37.17 -> 26.47/36.69; page_scroll 24.13/29.51 ->
+    24.05/28.54; mix 26.08/35.42 -> 25.20/35.02; fullvideo 25.37/153.63 -> 24.00/42.68
+    (p50 gain within run noise, p95 was a tail outlier in base).
+  - Gain with front enabled: typing 8.93/11.46 -> **6.16/8.97**; mix p50/mean 29.29/35.77 ->
+    **25.89/32.59**, but mix p95 39.09 -> 104.35 (one extra 100 ms outlier changed the p95
+    bracket; p99 152.82 vs 153.05). Front is off by default and still needs camera/tearing and
+    mix-tail confirmation.
+  - Reverted experiment: composing queue damage straight into the back buffer (no canvas FBO
+    copy) gave mix p50 26.08 -> 23.06 and window_drag 11.27/15.91 -> 9.54/14.53, but regressed
+    typing 5.17/8.02 -> 5.55/12.05, page_scroll p95 29.51 -> 56.94, video_window p95
+    37.17 -> 59.33 and mix p95 35.42 -> 81.48. Reverted, not committed.
+- Verdict: **OPEN** (front small-damage copy is the only present-time gain; default queue path
+  has losses/no clear gain; keep front default OFF).
+- Commit/branch: `port/tablet-present` (this log follows `8508250`; reverted experiment not
+  committed).
+- Why: present telemetry stops at swap (queue) or fence (front); queue composition savings are
+  mostly off that path while extra damage bookkeeping is on it, whereas the front copy/fence is
+  on the path. The lab's visible model still expects the upload/compose reduction to help glass
+  latency, which adb cannot measure.
+
+### 2026-12-23: damage-only canvas composition, skipped Catmull pass, front large-damage fallback (tablet)
+- Hypothesis: scissoring clear/base/still composition into the canvas FBO to the merged damage and
+  copying the same rectangles in both present modes removes the full-canvas GPU passes on UI
+  updates; keeping the Catmull FBO valid across unchanged scaled frames removes its repeated
+  pass; front mode can stay for small damage and leave the scan-out buffer for sustained large
+  damage.
+- Method: `android/.../CanvasCompositor.kt`, `FrontDamage.kt`, `GlWork.kt`, `RegionBuffers.kt`;
+  debug replay `ReplayActivity.kt`, JVM tests `FrontDamageTest`, `RegionBuffersTest`, and device
+  benchmark `scripts/bench-tablet-present.py`. Branch `port/tablet-present`. This experiment also
+  composed queue damage with EGL buffer age (reverted later; see the queue entry above); front
+  mode uses the damage rectangles and falls back to queue after two consecutive frames over 25 %
+  canvas damage;
+  standalone coverage, resize, mode switch, keyframe/rung change, fades, copies, clearStills and
+  first frame all force full damage. Mask uploads are skipped when the mask does not change;
+  stacked same-width REGION rects upload as one `glTexSubImage2D`; small compressed REGIONs
+  decode inline (≤ 32 KiB); decode pool and fence waiter run at urgent display priority; the
+  frame path uses reusable rect lists and a preallocated buffer-age ring.
+- Numbers (emulator AVD `sidetab_test`, headless SwiftShader; times not latency):
+  - Replay test: 3000 random sequences, 8999 actions over REGION (rects, refresh, copies), STILL,
+    DIRTY + SCALED/TILE, fade, clearStills, full-redraw switches and queue full-damage bypass;
+    exact pixel equality old full-redraw vs new damage = **true**; fade mode exact = **true**.
+  - GL work per frame at 2400×1600, release linear (`legacy` → `damage`; passes = full-canvas
+    pixel equivalents; uploads in one call and RGBA bytes):
+    - typing: 3.000 → 0.004 passes; 11,520,000 → 16,384 px; 1 call, 16,384 B (was 17,334 B with
+      the redundant mask upload removed);
+    - scroll: 3.000 → 0.160 passes; 11,520,000 → 614,400 px; 1 call, 614,400 B;
+    - drag: 3.000 → 0.085 passes; 11,520,000 → 327,680 px; 0 uploads;
+    - video: 3.000 → 0.388 passes; 11,520,000 → 1,490,944 px; 0 uploads;
+    - fullvideo (queue bypass): 2.000 → 2.000 passes; 7,680,000 px unchanged; 0 uploads.
+  - Catmull5 (`legacy` → `damage` passes/frame): typing 3.462 → 0.004; drag 3.460 → 0.546;
+    video 3.460 → 0.849; fullvideo 2.460 → 2.460. The 1632×1088 Catmull pass A is skipped when
+    the scaled frame did not change (typing steady state; one-time setup is outside the samples).
+  - **Device (real TCL on USB, 120 Hz peak, scripted fake-source scenarios from the
+    latency-lab engine, old = base build vs new, 5 interleaved rounds, 2.1 s per run, 0.45 s
+    warmup; medians of rounds; times are real tablet numbers):**
+    - `mix` queue: E2E p50/p95/p99 26.21/33.90/41.42 → **23.53/32.69/42.11 ms**; presented fps
+      69.0 → 69.4; present interval p50/p95/p99 16.13/21.14/26.85 → 15.34/23.23/27.34 ms;
+      median per-run intervals over two refresh periods / at most one 36/10 → 46/12 (no gain in
+      evenness); SurfaceFlinger swap→visible p50/p95 17.85/24.65 → **17.65/23.22 ms**; skips
+      `tabletBehind` 1–2 every run before, 0–2 after; stage `swap` p50 0.66 → 0.41 ms. New logs
+      `draw` for every draw (including region uploads), old only for video sets, so `draw` p50
+      0.38 → 1.21 ms is not comparable across builds.
+    - `mix` front: E2E 28.08/37.84/64.35 → **24.25/33.48/35.62 ms**; fps 66.6 → 69.0; interval
+      p50/p95/p99 15.61/25.77/31.80 → 15.96/22.27/28.48 ms; `FRONT_GPU` p50/p95 6.20/10.43 →
+      **2.69/6.72 ms**; `rel->swap` 8.25/17.25 → 4.71/9.33 ms; skips 3–9 → 1–5 per run. New
+      falls back to queue in 4 of 5 runs when mix damage exceeds 25 % twice (`front disabled:
+      large damage`), old stays on the slow full redraw. One new run stayed front with E2E p50
+      27.46 ms and `FRONT_GPU` 6.23/11.73 ms, so the fallback depends on whether two large
+      frames occur in the measured window.
+    - `fullvideo` queue (one pair): E2E 26.71/32.09/35.05 → 24.09/29.63/49.87 ms; swap→visible
+      17.74/22.21 → 17.75/25.14 ms; skips 2 → 1. `fullvideo` front (one pair): E2E
+      28.57/33.95/47.28 → 22.79/32.93/86.02 ms; new falls back to queue after two full frames
+      (the p99 tail was worse in this single pair and needs more samples).
+    - `typing` front (one pair): E2E 7.51/12.53/12.53 → 6.44/14.64/14.64 ms (14 sparse frames;
+      p95 noise); `FRONT_GPU` p50/p95 3.64/8.44 → **0.82/14.01 ms** (p95 includes the post-run
+      CONFIG full copy); front stayed active for the workload.
+    - Picture check (default fake pattern, static pixels vs true background): queue and front
+      screenshots both **0.0615 % error** outside the app's host-switch card (the card hides after
+      1.28 s; script screenshots now wait 2.5 s).
+    - Tearing cannot be seen over adb; the front switch and panel tearing need a 240 fps camera
+      (run C). Front stays default OFF.
+- Verdict: **KEPT** (queue damage path and front fallback; front default stays OFF until a real
+  tablet proves it).
+- Commit/branch: `port/tablet-present`.
+- Why: every damaged pixel now costs only the clipped composition and copy; full redraws remain
+  available through `fullRedraw` and the legacy path and are pixel-identical.
+
+### 2026-12-23: fixed frame-period present timestamps (reverted)
+- Hypothesis: setting `eglPresentationTimeANDROID` to a fixed 1/60 s grid removes the 1-3-1-3
+  vsync pattern on a 120 Hz panel.
+- Method: `CanvasCompositor.presentTargetNs` target grid with idle stall resync; tablet A/B on
+  the scripted `video` scenario (old build vs new build with the grid), 2.1 s, same engine.
+- Numbers (USB, 120 Hz): old vs grid — frames in window 165 vs 165; present interval p50/p95/p99
+  16.67/33.49/71.0 vs 16.77/34.34/70.97 ms (no smoothing); frames whose SurfaceFlinger scan-out
+  was within 60 ms of the swap 120/165 vs 26/165, p50 swap→visible 17.8 vs 50.3 ms (the grid
+  drifted ahead of a slightly faster scene and held buffers in SurfaceFlinger). Reverted.
+- Verdict: **REVERTED** (restored `eglPresentationTimeANDROID(swapStartNs)`; smoothness still
+  OPEN for a vsync-phase-aware or front-mode pacing design).
+- Commit/branch: `port/tablet-present`.
+- Why: lowest latency wins; a free-running target grid can only delay frames relative to now.
+
 ### 2026-12-23: Windows GPU load fields, 20-round loss re-measure, 60 fps scripted source
 - Hypothesis: the apparent 10 % old vs 0 % new GPU load was a counter fallback, not engine work; most old-vs-new losses were fixed by `port/bench-ab`/`port/latency-lab` already in `blood-port`; the old fake source hides pacing with its 30 Hz clamp and 7/40-tick pause.
 - Method:

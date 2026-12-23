@@ -51,6 +51,10 @@ internal fun regionSource(hasTile: Boolean, tilePts: Long, hasScaled: Boolean, s
         else -> REGION_BLACK
     }
 
+/** Front present is only for small lossless updates; video and large damage stay queued. */
+internal fun frontAllowed(visibleVideoChange: Boolean, damagePixels: Long, maxPixels: Long): Boolean =
+    !visibleVideoChange && damagePixels <= maxPixels
+
 /** 0..255 mask value of a fade that started at [startMs] and lasts [fadeMs]. */
 internal fun fadeValue(startMs: Long, nowMs: Long, fadeMs: Long): Int {
     if (fadeMs <= 0L) return 255
@@ -88,6 +92,7 @@ class CanvasCompositor private constructor(
     private val legacyFull: Boolean = false,
     private val testOutput: Boolean = false,
     fullRedraw: Boolean = false,
+    private val forceFront: Boolean = false,
 ) : SetCompositor {
     private val tileCount = tilesX * tilesY
     private val regionCount = if (nativePresent) tileCount else 1
@@ -159,8 +164,16 @@ class CanvasCompositor private constructor(
      * allocation or switch clears it and the compositor draws straight to the surface again.
      */
     @Volatile
-    private var frontWanted = front
+    private var frontWanted = if (forceFront) front else false
+    private var frontRequested = front
+    private var frontSmallStreak = 0
     private val frontCopyMode = if (frontCopy == "full") "full" else "damage"
+
+    /** Timing of the present-mode switch, for the switch cost/look tests. Render thread only. */
+    private var frontSwitchStartNs = 0L
+    private var frontSwitchTarget = false
+    private var frontSwitchReason = ""
+    private var frontOffPending = false
 
     /** The surface is single-buffered right now; read by the overlay and the telemetry threads. */
     @Volatile
@@ -186,7 +199,7 @@ class CanvasCompositor private constructor(
     private val damage = FrontDamage(canvasW, canvasH)
     private val frameRects = RectList()
     private val trackingDamage: Boolean
-        get() = frontWanted || testOutput
+        get() = frontRequested || forceFront || testOutput
 
     private fun markRect(x: Int, y: Int, width: Int, height: Int) {
         if (trackingDamage) damage.addRect(x, y, width, height)
@@ -209,7 +222,6 @@ class CanvasCompositor private constructor(
     private val oldTilePts = LongArray(tileCount)
 
     private var lastCopyEndNs = 0L
-    private var frontLargeStreak = 0
     private val burstRedrawQueued = AtomicBoolean(false)
 
     private var fenceWaiter: FenceWaiter? = null
@@ -576,7 +588,18 @@ class CanvasCompositor private constructor(
             if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
                 // Auto-refresh lives on the window, not the EGL surface: turn it off before the
                 // surface goes, or the next compositor on this SurfaceView inherits it (spec 06 R4c).
-                if (frontWanted || frontActive || frontPending) FrontBuffer.apply(eglDisplay, eglSurface, false)
+                if (eglSurface != EGL14.EGL_NO_SURFACE &&
+                    (frontWanted || frontActive || frontPending || FrontBuffer.cached() == true)
+                ) {
+                    val applied = FrontBuffer.apply(eglDisplay, eglSurface, false)
+                    val renderBuffer = FrontBuffer.renderBuffer(eglDisplay, eglSurface)
+                    val autoRefresh = FrontBuffer.autoRefresh(eglDisplay, eglSurface)
+                    Log.i(
+                        TAG,
+                        "front teardown reset applied=$applied renderBuffer=0x${Integer.toHexString(renderBuffer)} " +
+                            "autoRefresh=${autoRefresh ?: "unknown"}",
+                    )
+                }
                 deleteGl()
                 EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
                 if (eglSurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, eglSurface)
@@ -687,6 +710,7 @@ class CanvasCompositor private constructor(
             }
             for (tile in 0 until tileCount) oldTilePts[tile] = tilePts[tile]
         }
+        var visibleVideoChange = false
         if (folded != null) {
             for (submission in folded) {
                 if (submission.ptsUs > drawPts) drawPts = submission.ptsUs
@@ -709,7 +733,7 @@ class CanvasCompositor private constructor(
                     val changed = source != oldSources[region] ||
                         (source == REGION_TILE && tilePts[region] > oldTilePts[region]) ||
                         (source == REGION_SCALED && scaledPts > oldScaledPts)
-                    if (changed) addRegionDamage(region)
+                    if (changed && addRegionDamage(region)) visibleVideoChange = true
                 }
             }
         }
@@ -730,16 +754,30 @@ class CanvasCompositor private constructor(
             damage.addRect(0, 0, canvasW, canvasH)
             if (catmull) fboReady = false
         }
-        if (frontActive && !testOutput && !forceFullRedraw) {
-            val damagedBlocks = if (trackDamage) damage.damagedBlocks().toLong() else 0L
-            val blockPixels = Protocol.BLOCK.toLong() * Protocol.BLOCK
-            if (damagedBlocks * blockPixels > frontMaxDamagePixels) {
-                frontLargeStreak++
-                // One full frame can be the initial picture; sustained large motion tears.
-                if (frontLargeStreak >= 2) fallBackToQueue("large damage")
+        // Front present is only for small lossless updates. Large changes and video base frames
+        // stay in queue mode; after two small updates in a row the surface may switch back.
+        val damagedBlocks = if (trackDamage) damage.damagedBlocks().toLong() else 0L
+        val blockPixels = Protocol.BLOCK.toLong() * Protocol.BLOCK
+        val smallEnough = frontAllowed(visibleVideoChange, damagedBlocks * blockPixels, frontMaxDamagePixels)
+        if (!forceFront && !testOutput && !forceFullRedraw && frontRequested) {
+            if (!smallEnough) {
+                frontSmallStreak = 0
+                if (frontWanted || frontActive || frontPending) {
+                    fallBackToQueue("large or video update", keepRequested = true)
+                }
+            } else if (!frontWanted && !frontActive && FrontBuffer.cached() == true) {
+                if (damagedBlocks > 0L) {
+                    frontSmallStreak++
+                    if (frontSmallStreak >= FRONT_ENTER_FRAMES) {
+                        frontSmallStreak = 0
+                        applyFront(true, "small update")
+                    }
+                }
             } else {
-                frontLargeStreak = 0
+                frontSmallStreak = 0
             }
+        } else {
+            frontSmallStreak = 0
         }
         if (frontWanted || testOutput || forceFullRedraw) damage.mergeInto(frameRects) else frameRects.clear()
         val merged = frameRects
@@ -833,6 +871,13 @@ class CanvasCompositor private constructor(
             regionShown.clear()
         }
         if (frontPending) confirmFront()
+        if (frontOffPending && !testOutput) {
+            val renderBuffer = FrontBuffer.renderBuffer(eglDisplay, eglSurface)
+            frontRenderBuffer = renderBuffer
+            if (renderBuffer != EGL14.EGL_SINGLE_BUFFER) {
+                endFrontSwitch(false, renderBuffer)
+            }
+        }
         if (fading > 0) scheduleFade()
         if (!decoded.isEmpty() && decoded.firstKey() == nextSeq) requestRedraw()
         return true
@@ -842,10 +887,10 @@ class CanvasCompositor private constructor(
      * A changed base source is only visible where the still mask is below 255. Blocks under an
      * opaque still keep their old base until the still clears, which damages them then.
      */
-    private fun addRegionDamage(region: Int) {
+    private fun addRegionDamage(region: Int): Boolean {
         if (mask.isEmpty()) {
             damage.addRect(regionLeft(region), regionTop(region), regionWidth(region), regionHeight(region))
-            return
+            return true
         }
         val left = regionLeft(region)
         val top = regionTop(region)
@@ -855,14 +900,17 @@ class CanvasCompositor private constructor(
         val lastBlockX = minOf((right - 1) / Protocol.BLOCK, book.blocksX - 1)
         val firstBlockY = top / Protocol.BLOCK
         val lastBlockY = minOf((bottom - 1) / Protocol.BLOCK, book.blocksY - 1)
+        var added = false
         for (blockY in firstBlockY..lastBlockY) {
             for (blockX in firstBlockX..lastBlockX) {
                 val index = blockY * book.blocksX + blockX
                 if (index in mask.indices && (mask[index].toInt() and 0xFF) < 255) {
                     damage.addBlock(index)
+                    added = true
                 }
             }
         }
+        return added
     }
 
     /**
@@ -898,13 +946,24 @@ class CanvasCompositor private constructor(
         waiter.submit(sync, swapStartNs, after)
     }
 
-    /** Switches the surface at the next swap; safe from any thread. Spec 02 §5.1. */
+    /** CONFIG asks for front present; small updates switch the surface when they arrive. */
     fun setFront(on: Boolean) {
         if (released) return
-        handler.post { if (!released) applyFront(on) }
+        handler.post {
+            if (released) return@post
+            frontRequested = on
+            if (!on && (frontWanted || frontActive || frontPending)) applyFront(false)
+        }
     }
 
-    private fun applyFront(on: Boolean) {
+    /** Immediate present-mode switch, for the switch cost/look tests. */
+    internal fun switchFront(on: Boolean, reason: String = "test") {
+        if (released) return
+        handler.post { if (!released) applyFront(on, reason) }
+    }
+
+    private fun applyFront(on: Boolean, reason: String = "config") {
+        frontRequested = on
         if (on && frontWanted && frontActive) return
         if (!on && !frontWanted && !frontActive) return
         if (eglDisplay == EGL14.EGL_NO_DISPLAY || eglSurface == EGL14.EGL_NO_SURFACE) {
@@ -916,6 +975,7 @@ class CanvasCompositor private constructor(
                 Log.w(TAG, "front requested but the device probe did not pass")
                 frontWanted = false
                 frontActive = false
+                frontRequested = false
                 return
             }
             frontWanted = true
@@ -923,12 +983,14 @@ class CanvasCompositor private constructor(
                 Log.w(TAG, "front requested but the surface attributes failed")
                 frontWanted = false
                 frontActive = false
+                frontRequested = false
                 FrontBuffer.apply(eglDisplay, eglSurface, false)
                 requestRedraw()
                 return
             }
+            beginFrontSwitch(true, reason)
             frontPending = true
-            frontLargeStreak = 0
+            frontSmallStreak = 0
             canvasFboValid = false
             // The first copy after the switch must fill the whole buffer, whatever the damage says.
             damage.addRect(0, 0, canvasW, canvasH)
@@ -942,9 +1004,30 @@ class CanvasCompositor private constructor(
             frontPending = false
             canvasFboValid = false
             FrontBuffer.apply(eglDisplay, eglSurface, false)
+            beginFrontSwitch(false, reason)
             damage.addRect(0, 0, canvasW, canvasH)
         }
         requestRedraw()
+    }
+
+    private fun beginFrontSwitch(on: Boolean, reason: String) {
+        frontSwitchStartNs = System.nanoTime()
+        frontSwitchTarget = on
+        frontSwitchReason = reason
+        frontOffPending = !on
+        Log.i(TAG, "front switch request on=$on reason=$reason at=$frontSwitchStartNs")
+    }
+
+    private fun endFrontSwitch(on: Boolean, renderBuffer: Int) {
+        if (frontSwitchStartNs == 0L) return
+        val dtUs = (System.nanoTime() - frontSwitchStartNs) / 1_000L
+        Log.i(
+            TAG,
+            "front switch done on=$on reason=$frontSwitchReason mode=${if (on) "front" else "queue"} " +
+                "renderBuffer=0x${Integer.toHexString(renderBuffer)} dtUs=$dtUs",
+        )
+        frontSwitchStartNs = 0L
+        frontOffPending = false
     }
 
     /** After the first swap following setFront(true): did the surface really go single-buffered? */
@@ -961,22 +1044,29 @@ class CanvasCompositor private constructor(
                         "eglConfig=$eglConfigId renderBuffer=0x${Integer.toHexString(renderBuffer)}",
                 )
             }
+            if (frontSwitchTarget) endFrontSwitch(true, renderBuffer)
         } else {
             fallBackToQueue("render buffer = 0x${Integer.toHexString(renderBuffer)}")
         }
     }
 
     /** Stays in queue mode and draws straight to the surface again, from a clean full picture. */
-    private fun fallBackToQueue(reason: String) {
+    private fun fallBackToQueue(reason: String, keepRequested: Boolean = false) {
         if (frontWanted || frontActive) Log.w(TAG, "front disabled: $reason")
         frontWanted = false
+        frontRequested = keepRequested
         frontActive = false
         frontPending = false
-        frontLargeStreak = 0
+        frontSmallStreak = 0
         canvasFboValid = false
         damage.addRect(0, 0, canvasW, canvasH)
         if (eglDisplay != EGL14.EGL_NO_DISPLAY && eglSurface != EGL14.EGL_NO_SURFACE) {
             FrontBuffer.apply(eglDisplay, eglSurface, false)
+        }
+        if (frontSwitchStartNs == 0L) beginFrontSwitch(false, reason) else {
+            frontSwitchTarget = false
+            frontOffPending = true
+            frontSwitchReason = reason
         }
         requestRedraw()
     }
@@ -1975,7 +2065,16 @@ class CanvasCompositor private constructor(
         EGL14.eglSwapInterval(eglDisplay, 0)
         // A compositor that died in front mode can leave shared-buffer and auto-refresh on this
         // window; reset both (the render-buffer half applies at the first swap) (spec 06 R4c).
-        if (FrontBuffer.cached() == true) FrontBuffer.apply(eglDisplay, eglSurface, false)
+        if (FrontBuffer.cached() == true) {
+            val applied = FrontBuffer.apply(eglDisplay, eglSurface, false)
+            val renderBuffer = FrontBuffer.renderBuffer(eglDisplay, eglSurface)
+            val autoRefresh = FrontBuffer.autoRefresh(eglDisplay, eglSurface)
+            Log.i(
+                TAG,
+                "front setup reset applied=$applied renderBuffer=0x${Integer.toHexString(renderBuffer)} " +
+                    "autoRefresh=${autoRefresh ?: "unknown"}",
+            )
+        }
         eglConfigId = FrontBuffer.configId(eglDisplay, eglContext)
 
         val maxTexture = IntArray(1)
@@ -2082,7 +2181,7 @@ class CanvasCompositor private constructor(
             damage.addRect(0, 0, canvasW, canvasH)
         }
         EGL14.eglSwapBuffers(eglDisplay, eglSurface)
-        if (frontWanted) applyFront(true)
+        if (forceFront && frontWanted) applyFront(true)
         glWork.clearAll()
         return true
     }
@@ -2252,6 +2351,9 @@ class CanvasCompositor private constructor(
         private const val UPLOAD_BUSY_BYTES = 512L * 1024L
         private const val UPLOAD_IDLE_BYTES = 1536L * 1024L
 
+        /** Consecutive small lossless draws needed before switching a queue surface to front. */
+        private const val FRONT_ENTER_FRAMES = 2
+
         /** RGBA decode targets: one decoding, one uploading, one spare. */
         private const val REGION_POOL = 3
 
@@ -2391,6 +2493,7 @@ class CanvasCompositor private constructor(
             legacyFull: Boolean = false,
             testOutput: Boolean = false,
             fullRedraw: Boolean = false,
+            forceFront: Boolean = false,
         ): CanvasCompositor? {
             if (canvasW <= 0 || canvasH <= 0 || tilesX <= 0 || tilesY <= 0) return null
             val compositor = CanvasCompositor(
@@ -2407,6 +2510,7 @@ class CanvasCompositor private constructor(
                 legacyFull,
                 testOutput,
                 fullRedraw,
+                forceFront,
             )
             val latch = CountDownLatch(1)
             var ok = false

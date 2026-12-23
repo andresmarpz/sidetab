@@ -80,6 +80,7 @@ internal class FrontDupSelfTest(
             front = front,
             frontCopy = copy,
             surfaceFormat = PixelFormat.OPAQUE,
+            forceFront = front,
         )
         if (created == null) {
             unavailable("the canvas compositor did not start")

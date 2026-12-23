@@ -47,4 +47,11 @@ class CanvasCompositorTest {
     fun `a zero fade shows the still at once`() {
         assertEquals(255, fadeValue(1000L, 1000L, 0L))
     }
+
+    @Test
+    fun `front is only allowed for small lossless updates`() {
+        org.junit.Assert.assertTrue(frontAllowed(false, 64L * 64L, 960_000L))
+        org.junit.Assert.assertFalse(frontAllowed(false, 960_001L, 960_000L))
+        org.junit.Assert.assertFalse(frontAllowed(true, 64L * 64L, 960_000L))
+    }
 }

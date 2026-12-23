@@ -150,6 +150,17 @@ object FrontBuffer {
         return value[0]
     }
 
+    /** Auto-refresh attribute if the driver can report it, null when it cannot be queried. */
+    fun autoRefresh(display: EGLDisplay, surface: EGLSurface): Int? {
+        if (display == EGL14.EGL_NO_DISPLAY || surface == EGL14.EGL_NO_SURFACE) return null
+        val value = IntArray(1)
+        return try {
+            if (EGL14.eglQuerySurface(display, surface, FRONT_BUFFER_AUTO_REFRESH_ANDROID, value, 0)) value[0] else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     /** The GL config id, logged when front becomes active so a later run can compare buffers. */
     fun configId(display: EGLDisplay, context: EGLContext): Int {
         val value = IntArray(1)

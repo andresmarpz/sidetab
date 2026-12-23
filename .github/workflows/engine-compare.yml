@@ -19,6 +19,7 @@ jobs:
     outputs:
       legacy: ${{ steps.read.outputs.legacy }}
       blood: ${{ steps.read.outputs.blood }}
+      blood_scripted: ${{ steps.read.outputs.blood_scripted }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -60,7 +61,12 @@ jobs:
           PY
           echo "legacy=$LEGACY" >> "$GITHUB_OUTPUT"
           echo "blood=$BLOOD" >> "$GITHUB_OUTPUT"
-          echo "legacy=$LEGACY blood=$BLOOD"
+          BLOOD_SCRIPTED=false
+          if git grep -q SIDETAB_FAKE_SCENARIO "$BLOOD" -- engine/fake_source.blood engine/session_pipeline.blood; then
+            BLOOD_SCRIPTED=true
+          fi
+          echo "blood_scripted=$BLOOD_SCRIPTED" >> "$GITHUB_OUTPUT"
+          echo "legacy=$LEGACY blood=$BLOOD scripted=$BLOOD_SCRIPTED"
 
   windows-new-build:
     name: Build new Windows engine
@@ -179,21 +185,21 @@ jobs:
     name: Gate Windows ${{ matrix.baseline }} ${{ matrix.scenario }}
     needs: [baselines, windows-new-build, windows-blood-build, windows-legacy-build]
     runs-on: windows-latest
-    timeout-minutes: 35
+    timeout-minutes: 45
     strategy:
       fail-fast: false
-      max-parallel: 5
+      max-parallel: 10
       matrix:
         include:
-          - {baseline: legacy, scenario: classic, selftest: true}
-          - {baseline: legacy, scenario: hybrid, selftest: false}
-          - {baseline: legacy, scenario: stills, selftest: false}
-          - {baseline: legacy, scenario: tiled, selftest: false}
-          - {baseline: blood, scenario: classic, selftest: false}
-          - {baseline: blood, scenario: hybrid, selftest: false}
-          - {baseline: blood, scenario: stills, selftest: false}
-          - {baseline: blood, scenario: tiled, selftest: false}
-          - {baseline: blood, scenario: regions, selftest: false}
+          - {baseline: legacy, scenario: classic}
+          - {baseline: legacy, scenario: hybrid}
+          - {baseline: legacy, scenario: stills}
+          - {baseline: legacy, scenario: tiled}
+          - {baseline: blood, scenario: classic, fake_scenario: typing, capture_fps: 60}
+          - {baseline: blood, scenario: hybrid, fake_scenario: window_drag, capture_fps: 60}
+          - {baseline: blood, scenario: stills, fake_scenario: typing, capture_fps: 120}
+          - {baseline: blood, scenario: tiled, fake_scenario: page_scroll, capture_fps: 60}
+          - {baseline: blood, scenario: regions, fake_scenario: typing, capture_fps: 60}
     defaults:
       run:
         shell: bash
@@ -222,16 +228,6 @@ jobs:
           python-version: '3.12'
       - name: Install probe dependencies
         run: python -m pip install --upgrade pip cryptography pillow
-      - name: Build the Windows self-test for WARP stage gates
-        if: matrix.selftest
-        run: |
-          mkdir -p build
-          cd engine/native/win
-          clang --version
-          clang -O1 -Wall -Wextra -c ../queue.c -o queue.o
-          clang -O1 -Wall -Wextra -c ../net.c -o net.o
-          clang++ -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -g -gcodeview -O1 -Wall -Wextra *.cpp queue.o net.o -o ../../../build/selftest.exe \
-            -Wl,/IGNORE:4099 -ld3d11 -ldxgi -lmfplat -lmfuuid -lole32 -loleaut32 -luser32 -lgdi32 -ladvapi32 -lbcrypt -lncrypt -ldnsapi -liphlpapi -lws2_32 -lwinmm -lavrt -lshell32 -ldbghelp -lsynchronization
       - name: Run the engine gate
         run: |
           args=(
@@ -239,8 +235,7 @@ jobs:
             --new engines/new/sidetab-engine.exe
             --gate
             --baseline-name "${{ matrix.baseline }}"
-            --seconds 5
-            --rounds 20
+            --seconds 2
             --scenarios "${{ matrix.scenario }}"
             --out out/results.json
           )
@@ -250,8 +245,8 @@ jobs:
           if [ "${{ matrix.scenario }}" = "regions" ]; then
             export SIDETAB_REGIONS_WARP=1
           fi
-          if [ "${{ matrix.selftest }}" = "true" ]; then
-            args+=(--selftest build/selftest.exe --selftest-rounds 20)
+          if [ "${{ matrix.baseline }}" = "blood" ] && [ "${{ needs.baselines.outputs.blood_scripted }}" = "true" ]; then
+            args+=(--fake-scenario "${{ matrix.fake_scenario }}" --capture-fps "${{ matrix.capture_fps }}")
           fi
           python tools/engine_compare.py "${args[@]}"
       - name: Upload results.json
@@ -262,11 +257,49 @@ jobs:
           path: out/results.json
           if-no-files-found: warn
 
+  windows-selftest:
+    name: Gate Windows native self-test
+    needs: baselines
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build the Windows self-test for WARP stage gates
+        run: |
+          mkdir -p build
+          cd engine/native/win
+          clang --version
+          clang -O1 -Wall -Wextra -c ../queue.c -o queue.o
+          clang -O1 -Wall -Wextra -c ../net.c -o net.o
+          clang++ -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -g -gcodeview -O1 -Wall -Wextra *.cpp queue.o net.o -o ../../../build/selftest.exe \
+            -Wl,/IGNORE:4099 -ld3d11 -ldxgi -lmfplat -lmfuuid -lole32 -loleaut32 -luser32 -lgdi32 -ladvapi32 -lbcrypt -lncrypt -ldnsapi -liphlpapi -lws2_32 -lwinmm -lavrt -lshell32 -ldbghelp -lsynchronization
+      - name: Run the sequential self-test gate
+        run: |
+          mkdir -p out
+          python tools/engine_compare.py --selftest build/selftest.exe --selftest-only --out out/results.json
+      - name: Upload results.json
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-compare-windows-selftest-results
+          path: out/results.json
+          if-no-files-found: warn
+
   macos-bench:
     name: Gate macOS engines
     needs: baselines
+    if: ${{ !cancelled() }}
     runs-on: macos-15
-    timeout-minutes: 35
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
     defaults:
       run:
         shell: bash
@@ -318,13 +351,18 @@ jobs:
         run: python -m pip install --upgrade pip cryptography pillow
       - name: Gate against the last accepted Blood engine
         run: |
-          python tools/engine_compare.py \
-            --old build/sidetab-engine-blood \
-            --new build/sidetab-engine \
-            --gate --baseline-name blood \
-            --seconds 5 --rounds 10 \
-            --scenarios classic,hybrid,stills,tiled,regions \
+          args=(
+            --old build/sidetab-engine-blood
+            --new build/sidetab-engine
+            --gate --baseline-name blood
+            --seconds 2
+            --scenarios classic,hybrid,stills,tiled,regions
             --out out/results.json
+          )
+          if [ "${{ needs.baselines.outputs.blood_scripted }}" = "true" ]; then
+            args+=(--fake-scenario typing --capture-fps 60)
+          fi
+          python tools/engine_compare.py "${args[@]}"
       - name: Upload results.json
         if: always()
         uses: actions/upload-artifact@v4

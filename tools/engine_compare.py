@@ -63,7 +63,7 @@ SCENARIOS = ("classic", "hybrid", "stills", "tiled", "regions")
 # Gate design constants (fixed before a run; CLI overrides exist for local harness tests only).
 GATE_ALPHA = 0.05
 PLANNED_LOOKS = (20, 40, 80)
-HOST_STALL_THRESHOLD_MS = 25.0
+HOST_STALL_THRESHOLD_MS = 15.0
 HOST_STALL_INTERVAL_MS = 2.0
 HOST_STALL_MAX_RETRIES = 2
 BOOTSTRAP_ITERATIONS = 4000
@@ -76,6 +76,21 @@ SCOPE_NOTE = (
     "cover real screen capture, display presentation or a real graphics card. The fake "
     "source content, 2400x1600 canvas layout and frame rate were checked in the source of "
     "both engines."
+)
+
+SCRIPTED_SCOPE_NOTE = (
+    "Fake source only: a scripted deterministic scene from engine/lab_scene.blood runs in "
+    "CPU memory at the requested 60 or 120 capture rate; the old unscripted 24 fps pattern "
+    "is not used. These numbers cover startup, connection, encode, encryption, sending, "
+    "CPU and memory. They do not cover real screen capture, display presentation or a real "
+    "graphics card. The scripted content and timestamp band were checked by the latency lab."
+)
+
+SCRIPTED_GATE_NOTE = (
+    "Gate streams run with --no-idle-refresh on both engines with the same scripted scene, "
+    "seed and capture fps. Both engines in a Blood-baseline comparison must support "
+    "SIDETAB_FAKE_SCENARIO; comparisons against the old engine keep the common unscripted "
+    "pattern because that engine ignores the scripted-source variables."
 )
 
 TELEMETRY_NOTE = (
@@ -1153,13 +1168,13 @@ def render_markdown(results):
     lines.append("- Host: %s (%s); CPU counter: %s." % (
         results["host"]["platform"], results["host"]["machine"],
         results["host"].get("cpu_counter", {}).get("method", "unknown")))
-    lines.append("- Scope: %s" % SCOPE_NOTE)
+    lines.append("- Scope: %s" % results.get("scope", SCOPE_NOTE))
     lines.append("- Pipeline telemetry: %s" % TELEMETRY_NOTE)
     if results.get("probe_no_cursor"):
         lines.append("- Probe HELLO omits the client-side cursor offer so both engines use the same path.")
     if gate_mode:
         design = results["gate"].get("design") or {}
-        lines.append("- Gate configuration: %s" % GATE_NOTE)
+        lines.append("- Gate configuration: %s" % results.get("gate", {}).get("configuration_note", GATE_NOTE))
         if design:
             lines.append(
                 "- Gate design: fixed looks `%s`; family alpha %s; engine row alpha %s "
@@ -1461,7 +1476,7 @@ def main(argv):
     parser.add_argument("--selftest-only", action="store_true",
                         help="only run the sequential Windows self-test gate")
     parser.add_argument("--stall-threshold-ms", type=float, default=HOST_STALL_THRESHOLD_MS,
-                        help="host watcher gap threshold in ms (default 25)")
+                        help="host watcher gap threshold in ms (default 15)")
     parser.add_argument("--stall-max-retries", type=int, default=HOST_STALL_MAX_RETRIES,
                         help="max host-stall retries per pair (default 2)")
     args = parser.parse_args(argv)
@@ -1552,7 +1567,13 @@ def main(argv):
                 results["engine_env"]["SIDETAB_CAPTURE_FPS"] = str(args.capture_fps)
 
     engine_env = None
-    if args.fake_scenario or args.capture_fps is not None:
+    scripted = bool(args.fake_scenario or args.capture_fps is not None)
+    if scripted:
+        results["scope"] = SCRIPTED_SCOPE_NOTE
+        results["gate"]["configuration_note"] = SCRIPTED_GATE_NOTE
+    elif args.gate or args.selftest_only:
+        results["gate"]["configuration_note"] = GATE_NOTE
+    if scripted:
         engine_env = os.environ.copy()
         if args.fake_scenario:
             engine_env["SIDETAB_FAKE_SCENARIO"] = args.fake_scenario

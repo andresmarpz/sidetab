@@ -1,0 +1,225 @@
+namespace sidetab.handshake_tests
+
+priv const VECTORS_PATH: str = "docs/test-vectors/pairing-v3.json"
+
+priv fn load_vectors() -> std.json.Value needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(VECTORS_PATH) ?? ""
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn obj(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? std.json.Value.Null
+}
+
+priv fn text(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.as_str() ?? ""
+}
+
+priv fn sub(v: std.json.Value, a: str, b: str) -> str {
+    text(obj(v, a), b)
+}
+
+priv fn unhex(t: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(t) ?? []
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    std.enc.hex_str(bytes)
+}
+
+priv fn arr32(bytes: [u8]) -> [u8; 32] requires bytes.len == 32 {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = bytes[i] }
+    out
+}
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+test "handshake keys use the three shared secrets and the exact hello payload bytes" {
+    provide { std.sys.Host } {
+        let root = load_vectors()
+        let inputs = obj(root, "inputs")
+        let messages = obj(root, "messages")
+        let client_hello = unhex(text(messages, "clientHelloHex"))
+        let host_hello = unhex(text(messages, "hostHelloHex"))
+        let dh1 = arr32(unhex(sub(root, "derived", "dh1Hex")))
+        let dh2 = arr32(unhex(sub(root, "derived", "dh2Hex")))
+        let dh3 = arr32(unhex(sub(root, "derived", "dh3Hex")))
+
+        let keys = sidetab.handshake.derive_handshake_keys(
+            dh1, dh2, dh3, client_hello.view_of(), host_hello.view_of()) ?? sidetab.pairing.HandshakeKeys {
+            transcript: [0u8; 32], prk: [0u8; 32], client_to_host: [0u8; 32], host_to_client: [0u8; 32],
+        }
+        assert hex(keys.transcript) == sub(root, "derived", "transcriptHex")
+        assert hex(keys.prk) == sub(root, "derived", "prkHex")
+        assert hex(keys.client_to_host) == sub(root, "derived", "kC2HHex")
+        assert hex(keys.host_to_client) == sub(root, "derived", "kH2CHex")
+
+        let hello = sidetab.wire.HostHello {
+            id: sub(root, "keys", "hostId"),
+            name: text(inputs, "hostName"),
+            os: "macos",
+            public_key: sub(root, "keys", "hostStaticPublicB64"),
+            ephemeral: sub(root, "keys", "hostEphemeralPublicB64"),
+            nonce: text(inputs, "hostNonceB64"),
+        }
+        let built = std.bytes.Bytes.new()
+        sidetab.wire.append_host_hello_payload(mut built, hello)
+        let canonical = built.view_of()
+        assert sidetab.handshake.host_hello_payload_matches(hello, canonical)
+        assert !sidetab.handshake.host_hello_payload_matches(hello, host_hello.view_of())
+        let wrong = built.clone()
+        wrong.push_byte(' ')
+        assert !sidetab.handshake.host_hello_payload_matches(hello, wrong.view_of())
+
+        let canonical_keys = sidetab.handshake.derive_handshake_keys(
+            dh1, dh2, dh3, client_hello.view_of(), canonical) ?? keys
+        let expected_transcript = sidetab.pairing.transcript_hash(client_hello.view_of(), canonical) ?? [0u8; 32]
+        assert hex(canonical_keys.transcript) == hex(expected_transcript)
+        assert hex(canonical_keys.transcript) != sub(root, "derived", "transcriptHex")
+    }
+}
+
+test "version mismatch hello matches Swift JSONSerialization bytes" {
+    provide { std.sys.Host } {
+        let root = load_vectors()
+        let inputs = obj(root, "inputs")
+        let host_id = sub(root, "keys", "hostId")
+        let host_name = text(inputs, "hostName")
+        let public_b64 = sub(root, "keys", "hostStaticPublicB64")
+        let public_bytes = unhex(sub(root, "keys", "hostStaticPublicHex"))
+        let payload = sidetab.handshake.version_mismatch_hello(host_id, host_name, "macos", public_bytes.view_of())
+        let expected = "{\"ephemeral\":\"${public_b64}\",\"error\":\"update Sidetab on this tablet\",\"id\":\"${host_id}\",\"known\":false,\"name\":\"Ada's MacBook Pro\",\"nonce\":\"AAAAAAAAAAAAAAAAAAAAAA==\",\"os\":\"macos\",\"protocol\":3,\"publicKey\":\"${public_b64}\"}"
+        let expected_bytes = bytes_of(expected)
+        assert std.bytes.eq(payload.view_of(), expected_bytes.view_of())
+
+        let tricky = sidetab.handshake.version_mismatch_hello("id/1", "A/B \"C\"\n\u{1}", "macos", [0u8; 3])
+        let tricky_expected = "{\"ephemeral\":\"AAAA\",\"error\":\"update Sidetab on this tablet\",\"id\":\"id/1\",\"known\":false,\"name\":\"A/B \\\"C\\\"\\n\\u0001\",\"nonce\":\"AAAAAAAAAAAAAAAAAAAAAA==\",\"os\":\"macos\",\"protocol\":3,\"publicKey\":\"AAAA\"}"
+        let tricky_bytes = bytes_of(tricky_expected)
+        assert std.bytes.eq(tricky.view_of(), tricky_bytes.view_of())
+    }
+}
+
+test "HOST_HELLO and HOST_CONFIRM parse and reject the negative vectors" {
+    provide { std.sys.Host } {
+        let root = load_vectors()
+        let messages = obj(root, "messages")
+        let inputs = obj(root, "inputs")
+        let plaintexts = obj(root, "plaintexts")
+        let valid_bytes = unhex(text(messages, "hostHelloHex"))
+        let parsed = sidetab.handshake.parse_host_hello(valid_bytes.view_of())
+        let hello = match parsed {
+            .Ok(v) => v,
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert hello.protocol == 3i64
+        assert hello.id == sub(root, "keys", "hostId")
+        assert hello.name == text(inputs, "hostName")
+        assert hello.os == "macos"
+        assert hex(hello.public_key) == sub(root, "keys", "hostStaticPublicHex")
+        assert hex(hello.ephemeral) == sub(root, "keys", "hostEphemeralPublicHex")
+        assert hex(hello.nonce) == text(inputs, "hostNonceHex")
+        assert hello.public_key_base64 == sub(root, "keys", "hostStaticPublicB64")
+
+        let negative = obj(root, "negative")
+        let saw_id = false
+        let saw_nonce = false
+        let saw_outdated = false
+        for i in 0..negative.len() {
+            let .Some(entry) = negative.at_view(i) else { continue }
+            let name = text(entry, "name")
+            let raw = bytes_of(text(entry, "hostHelloUtf8"))
+            if name.contains("id is not") {
+                saw_id = true
+                assert sidetab.handshake.parse_host_hello(raw.view_of()) is .Invalid
+            }
+            if name.contains("16-byte nonce") {
+                saw_nonce = true
+                assert sidetab.handshake.parse_host_hello(raw.view_of()) is .Invalid
+            }
+            if name.contains("protocol 2") {
+                saw_outdated = true
+                match sidetab.handshake.parse_host_hello(raw.view_of()) {
+                    .Outdated { protocol, name, os } => {
+                        assert protocol == 2i64
+                        assert name == "Ada's MacBook Pro"
+                        assert os == "macos"
+                    }
+                    _ => assert false,
+                }
+            }
+        }
+        assert saw_id
+        assert saw_nonce
+        assert saw_outdated
+
+        let empty_obj = bytes_of("{}")
+        assert sidetab.handshake.parse_host_hello(empty_obj.view_of()) is .Invalid
+        let not_json = bytes_of("not json")
+        assert sidetab.handshake.parse_host_hello(not_json.view_of()) is .Invalid
+        let float_proto = bytes_of("{\"protocol\":3.0}")
+        assert sidetab.handshake.parse_host_hello(float_proto.view_of()) is .Invalid
+        let bool_proto = bytes_of("{\"protocol\":true}")
+        assert sidetab.handshake.parse_host_hello(bool_proto.view_of()) is .Invalid
+
+        let known_true = bytes_of(text(plaintexts, "hostConfirmKnownTrue"))
+        let known_false = bytes_of(text(plaintexts, "hostConfirmKnownFalse"))
+        assert sidetab.handshake.parse_host_confirm(known_true.view_of()) == .Some(true)
+        assert sidetab.handshake.parse_host_confirm(known_false.view_of()) == .Some(false)
+        let no_known = bytes_of("{}")
+        let string_known = bytes_of("{\"known\":\"yes\"}")
+        let bad_json = bytes_of("not json")
+        assert sidetab.handshake.parse_host_confirm(no_known.view_of()) is .None
+        assert sidetab.handshake.parse_host_confirm(string_known.view_of()) is .None
+        assert sidetab.handshake.parse_host_confirm(bad_json.view_of()) is .None
+    }
+}
+
+test "CLIENT_HELLO parser rejects spoofed ids and reports protocol 2 as outdated" {
+    provide { std.sys.Host } {
+        let root = load_vectors()
+        let messages = obj(root, "messages")
+        let inputs = obj(root, "inputs")
+        let client_hello = unhex(text(messages, "clientHelloHex"))
+        let parsed = sidetab.wire.parse_client_hello(client_hello.view_of())
+        let client = match parsed {
+            .Ok(v) => v,
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert client.id == sub(root, "keys", "clientId")
+        assert client.name == text(inputs, "clientName")
+        assert hex(client.public_key) == sub(root, "keys", "clientStaticPublicHex")
+        assert hex(client.ephemeral) == sub(root, "keys", "clientEphemeralPublicHex")
+        assert hex(client.commit) == sub(root, "derived", "commitHex")
+
+        let outdated = bytes_of("{\"protocol\":2}")
+        match sidetab.wire.parse_client_hello(outdated.view_of()) {
+            .Outdated { protocol, name } => {
+                assert protocol == 2i64
+                assert name == "a tablet"
+            }
+            _ => assert false,
+        }
+
+        let client_pub = sub(root, "keys", "clientStaticPublicB64")
+        let client_eph = sub(root, "keys", "clientEphemeralPublicB64")
+        let commit = sub(root, "derived", "commitB64")
+        let spoofed = bytes_of("{\"protocol\":3,\"id\":\"00000000000000000000000000000000\",\"name\":\"Spoofer\",\"publicKey\":\"${client_pub}\",\"ephemeral\":\"${client_eph}\",\"commit\":\"${commit}\"}")
+        assert sidetab.wire.parse_client_hello(spoofed.view_of()) is .Invalid
+        let short_commit = bytes_of("{\"protocol\":3,\"id\":\"${sub(root, "keys", "clientId")}\",\"name\":\"t\",\"publicKey\":\"${client_pub}\",\"ephemeral\":\"${client_eph}\",\"commit\":\"AA==\"}")
+        assert sidetab.wire.parse_client_hello(short_commit.view_of()) is .Invalid
+        let float_proto = bytes_of("{\"protocol\":3.0}")
+        assert sidetab.wire.parse_client_hello(float_proto.view_of()) is .Invalid
+        let not_object = bytes_of("[]")
+        assert sidetab.wire.parse_client_hello(not_object.view_of()) is .Invalid
+    }
+}

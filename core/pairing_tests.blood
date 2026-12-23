@@ -97,8 +97,8 @@ test "handshake vectors: keys, commit, transcript, PRK and pair code" {
         let client_static_pub = unhex(sub(root, "keys", "clientStaticPublicHex"))
         let client_ephemeral_pub = unhex(sub(root, "keys", "clientEphemeralPublicHex"))
         let host_static_pub = unhex(sub(root, "keys", "hostStaticPublicHex"))
-        assert (sidetab.pairing.device_id(client_static_pub) ?? "") == sub(root, "keys", "clientId")
-        assert (sidetab.pairing.device_id(host_static_pub) ?? "") == sub(root, "keys", "hostId")
+        assert (sidetab.trust_store.device_id(client_static_pub) ?? "") == sub(root, "keys", "clientId")
+        assert (sidetab.trust_store.device_id(host_static_pub) ?? "") == sub(root, "keys", "hostId")
 
         let d1_secret = tls.p256_shared(host_ephemeral_sk, client_ephemeral_pub)?
         let dh1: [u8; 32] = d1_secret.expose()
@@ -467,7 +467,7 @@ test "QR URI, percent encoding, UTF-8 truncation and address selection" {
             ("en0", "192.168.1.42", false),
             ("en0", "fd12:3456::1", false),
         ]
-        let selected = sidetab.pairing.select_addresses(vec_entries, false)
+        let selected = sidetab.pairing.select_addresses(vec_entries, false, .Mac)
         assert selected.len() == 2u64
         assert selected[0] == "192.168.1.42"
         assert selected[1] == "fd12:3456::1"
@@ -486,7 +486,7 @@ test "QR URI, percent encoding, UTF-8 truncation and address selection" {
             ("awdl0", "192.168.2.2", false),
             ("en0", "10.0.0.5", false),
         ]
-        let got = sidetab.pairing.select_addresses(filtered, false)
+        let got = sidetab.pairing.select_addresses(filtered, false, .Mac)
         assert got.len() == 4u64
         assert got[0] == "10.0.0.5"
         assert got[1] == "192.168.1.42"
@@ -497,7 +497,7 @@ test "QR URI, percent encoding, UTF-8 truncation and address selection" {
             ("Ethernet", "192.168.1.42", false),
             ("docker0", "172.17.0.1", false),
         ]
-        let ordered = sidetab.pairing.select_addresses(nonphysical, false)
+        let ordered = sidetab.pairing.select_addresses(nonphysical, false, .Mac)
         assert ordered.len() == 2u64
         assert ordered[0] == "172.17.0.1"
         assert ordered[1] == "192.168.1.42"
@@ -511,7 +511,7 @@ test "QR URI, percent encoding, UTF-8 truncation and address selection" {
             ("e6", "::ffff:127.0.0.1", false),
             ("e7", "2001:db8::1", false),
         ]
-        let four = sidetab.pairing.select_addresses(capped, false)
+        let four = sidetab.pairing.select_addresses(capped, false, .Mac)
         assert four.len() == 4u64
         assert four[0] == "192.168.1.1"
         assert four[1] == "192.168.1.2"
@@ -519,21 +519,21 @@ test "QR URI, percent encoding, UTF-8 truncation and address selection" {
         assert four[3] == "192.168.1.4"
 
         let one: [(str, str, bool)] = [("en0", "192.168.1.42", false)]
-        let with_loopback = sidetab.pairing.select_addresses(one, true)
+        let with_loopback = sidetab.pairing.select_addresses(one, true, .Mac)
         assert with_loopback.len() == 2u64
         assert with_loopback[0] == "192.168.1.42"
         assert with_loopback[1] == "127.0.0.1"
-        let without_loopback = sidetab.pairing.select_addresses(one, false)
+        let without_loopback = sidetab.pairing.select_addresses(one, false, .Mac)
         assert without_loopback.len() == 1u64
         assert without_loopback[0] == "192.168.1.42"
         let empty: [(str, str, bool)] = []
-        let only_loopback = sidetab.pairing.select_addresses(empty, true)
+        let only_loopback = sidetab.pairing.select_addresses(empty, true, .Mac)
         assert only_loopback.len() == 1u64
         assert only_loopback[0] == "127.0.0.1"
-        assert sidetab.pairing.select_addresses(empty, false).is_empty()
+        assert sidetab.pairing.select_addresses(empty, false, .Mac).is_empty()
 
         let flagged: [(str, str, bool)] = [("en0", "192.168.1.42", true)]
-        assert sidetab.pairing.select_addresses(flagged, false).is_empty()
+        assert sidetab.pairing.select_addresses(flagged, false, .Mac).is_empty()
 
         let excluded: [(str, str, bool)] = [
             ("lo0", "192.168.1.42", false),
@@ -546,7 +546,7 @@ test "QR URI, percent encoding, UTF-8 truncation and address selection" {
             ("XHC0", "192.168.1.42", false),
             ("bridge0", "192.168.1.42", false),
         ]
-        assert sidetab.pairing.select_addresses(excluded, false).is_empty()
+        assert sidetab.pairing.select_addresses(excluded, false, .Mac).is_empty()
 
         let bad_addresses: [(str, str, bool)] = [
             ("en0", "192.168.01.1", false),
@@ -559,11 +559,89 @@ test "QR URI, percent encoding, UTF-8 truncation and address selection" {
             ("en0", "::1", false),
             ("en0", "fe80::1%en0", false),
         ]
-        assert sidetab.pairing.select_addresses(bad_addresses, false).is_empty()
+        assert sidetab.pairing.select_addresses(bad_addresses, false, .Mac).is_empty()
 
         let zoned: [(str, str, bool)] = [("en0", "2001:db8::1%en0", false)]
-        let zoned_out = sidetab.pairing.select_addresses(zoned, false)
+        let zoned_out = sidetab.pairing.select_addresses(zoned, false, .Mac)
         assert zoned_out.len() == 1u64
         assert zoned_out[0] == "2001:db8::1%en0"
     }
+}
+
+
+test "Windows address rule matches windows/src/pair_qr.rs" {
+    let entries: [(str, str, bool)] = [
+        ("docker0", "172.17.0.1", false),
+        ("Ethernet", "192.168.1.42", false),
+        ("Wi-Fi", "10.0.0.5", false),
+        ("Tailscale", "100.101.102.103", false),
+        ("lo0", "127.0.0.1", false),
+        ("Ethernet", "169.254.10.10", false),
+        ("Ethernet", "224.0.0.251", false),
+        ("Ethernet", "0.0.0.0", false),
+        ("Ethernet", "fd12:3456::1", false),
+        ("vEthernet (WSL)", "192.168.56.1", false),
+    ]
+    let got = sidetab.pairing.select_addresses(entries, false, .Windows)
+    assert got.len() == 4u64
+    assert got[0] == "10.0.0.5"
+    assert got[1] == "192.168.1.42"
+    assert got[2] == "172.17.0.1"
+    assert got[3] == "192.168.56.1"
+
+    let capped: [(str, str, bool)] = [
+        ("e1", "192.168.1.1", false),
+        ("e2", "192.168.1.2", false),
+        ("e3", "192.168.1.3", false),
+        ("e4", "192.168.1.4", false),
+        ("e5", "192.168.1.5", false),
+        ("e6", "::ffff:127.0.0.1", false),
+        ("e7", "2001:db8::1", false),
+    ]
+    let four = sidetab.pairing.select_addresses(capped, false, .Windows)
+    assert four.len() == 4u64
+    assert four[0] == "192.168.1.1"
+    assert four[1] == "192.168.1.2"
+    assert four[2] == "192.168.1.3"
+    assert four[3] == "192.168.1.4"
+
+    let one: [(str, str, bool)] = [("Ethernet", "192.168.1.42", false)]
+    let with_loopback = sidetab.pairing.select_addresses(one, true, .Windows)
+    assert with_loopback.len() == 2u64
+    assert with_loopback[0] == "192.168.1.42"
+    assert with_loopback[1] == "127.0.0.1"
+    let without_loopback = sidetab.pairing.select_addresses(one, false, .Windows)
+    assert without_loopback.len() == 1u64
+    assert without_loopback[0] == "192.168.1.42"
+    let empty: [(str, str, bool)] = []
+    let only_loopback = sidetab.pairing.select_addresses(empty, true, .Windows)
+    assert only_loopback.len() == 1u64
+    assert only_loopback[0] == "127.0.0.1"
+    assert sidetab.pairing.select_addresses(empty, false, .Windows).is_empty()
+
+    let ranking: [(str, str, bool)] = [
+        ("Ethernet", "10.0.0.99", false),
+        ("vEthernet (WSL)", "10.0.0.11", false),
+        ("Hyper-V Switch", "10.0.0.12", false),
+        ("utun4", "10.0.0.13", false),
+        ("Tailscale", "10.0.0.14", false),
+        ("Docker Desktop", "10.0.0.15", false),
+        ("VMware Network", "10.0.0.16", false),
+        ("VirtualBox Host-Only", "10.0.0.17", false),
+        ("Npcap Loopback", "10.0.0.18", false),
+        ("WireGuard Tunnel", "10.0.0.19", false),
+        ("WSL", "10.0.0.20", false),
+    ]
+    let ranked = sidetab.pairing.select_addresses(ranking, false, .Windows)
+    assert ranked.len() == 4u64
+    assert ranked[0] == "10.0.0.99"
+    assert ranked[1] == "10.0.0.11"
+    assert ranked[2] == "10.0.0.12"
+    assert ranked[3] == "10.0.0.13"
+
+    // Rust's Ipv4Addr::is_multicast only covers 224..=239; 240+ is ordinary tier 2.
+    let reserved: [(str, str, bool)] = [("Ethernet", "255.255.255.255", false)]
+    let kept = sidetab.pairing.select_addresses(reserved, false, .Windows)
+    assert kept.len() == 1u64
+    assert kept[0] == "255.255.255.255"
 }

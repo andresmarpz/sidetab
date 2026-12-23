@@ -90,6 +90,20 @@ portrait). Mac: MacBook Pro M5.
 
 ## Entries (newest first)
 
+### 2026-12-23: Windows thread roles never joined MMCSS; with the fix, MMCSS is not better on CI
+- Hypothesis: `st_thread_role` never called `AvSetMmThreadCharacteristicsW` (saved-priority flag set just before the condition that required it clear), so joining MMCSS "Capture" as intended may give steadier capture, encode and send.
+- Method: self test (task handle after STREAM and CAPTURE, kept over role changes, returned on NORMAL, priority restored, fallback when registration fails) fails on the old condition and passes with the fix on Windows Server 2022 and 2025. A/B with `SIDETAB_THREAD_ROLE=priority|mmcss`, engine at normal priority class, fake source, four modes, 12 interleaved rounds, idle and with one busy normal-priority process per logical processor (4 vCPU runners, software H.264; run `51344705875`). New perf stage `cap.sent` (capture to send done).
+- Numbers: idle, both images: every capture-to-send, encode and frame-interval p50/p95/p99 within 1 % of each other. Loaded (85 and 80 of 96 runs, job hit 45 min; stills 6 and 4 rounds): no consistent difference. Encode p95 ms priorities -> MMCSS: 2022 classic 15.17 -> 15.83 (MMCSS worse in 9/12), 2022 hybrid 16.01 -> 15.13 (better 9/12); encode p99 2025 classic 13.87 -> 15.96, hybrid 14.75 -> 17.99 (worse 8/12). Capture to send follows encode. A third condition with load above normal priority starved the test harness and gave no data.
+- Old engines: the Rust engine (`a7f1934`, `dbfbb50`) never joined MMCSS and set no thread priority (only `timeBeginPeriod(1)`); the C++ bindings at `a7f1934` already had this bug.
+- Verdict: **KEPT** bug fix, thread priorities stay the default. The MMCSS path stays only until the PC benchmark has run on real NVENC hardware; remove it if that says the same.
+- Not tested: real GPU, real capture under a game, other programs' network speed. Microsoft documents that MMCSS limits network receive to 10 packets per millisecond while multimedia threads run (Vista-era article; `NetworkThrottlingIndex` is 10 on the runners).
+
+### 2026-12-23: Windows measurements for present time, GPU give-ups and the kernel send queue
+- Hypothesis: the engine lacks three facts: how old a desktop present is when acquired, whether the capture GPU query ever gives up, and how much data `send` has accepted that is not sent.
+- Method: perf stages `cap.present` and `cap.interval` from `LastPresentTime`; a log line when the query gives up after 100 ms; `[net]` line every 250 ms while sending, from `SIO_TCP_INFO`. Checked on both runner images with a self test (peer that does not read), a 1.2 Mbit/s reader in front of the engine, and the real capture thread on the runner desktop (WARP, 64 Hz).
+- Numbers: slow reader: our backlog read 319 bytes while the kernel still held 354 KB (2022) and 466 KB (2025), about 2.4 to 3 s at that rate; the largest unsent value was 763 KB beside a backlog of 869 KB. So the backlog counts only what has not reached `send`. Real capture: `cap.present` p50 0.07 ms, p95 15.5 ms (one refresh); no GPU give-up. Cost: `SIO_TCP_INFO` 1.7 to 2.0 us per call, four per second.
+- Verdict: **KEPT** (measurements only; no policy change). Open: count the kernel's unsent bytes in the Windows backlog rule.
+
 ### 2026-12-23: Windows GPU load fields, 20-round loss re-measure, 60 fps scripted source
 - Hypothesis: the apparent 10 % old vs 0 % new GPU load was a counter fallback, not engine work; most old-vs-new losses were fixed by `port/bench-ab`/`port/latency-lab` already in `blood-port`; the old fake source hides pacing with its 30 Hz clamp and 7/40-tick pause.
 - Method:

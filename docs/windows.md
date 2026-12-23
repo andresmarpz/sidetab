@@ -108,9 +108,18 @@ Display Driver** (github.com/VirtualDrivers/Virtual-Display-Driver, MIT).
 - `DXGI_ERROR_ACCESS_LOST` (mode changes, lock screen, UAC secure desktop) recreates
   duplication. During the secure desktop no new frame is sent.
 - `AcquireNextFrame` waits with a timeout. Captured frames are paced to the CONFIG fps.
+- The perf line has `cap.present` (desktop present to acquired) and `cap.interval` (between
+  presents). The log says when the capture GPU query gives up after 100 ms.
 - The capture path detects a software display adapter and disables lossless regions there.
   Set `SIDETAB_REGIONS_WARP=1` to allow WARP for tests. `SIDETAB_CAPTURE_VARIANT` selects a
   capture benchmark variant for the native self-test.
+
+## Scheduling and power
+
+- Capture, encode and stream threads raise their thread priority. `SIDETAB_THREAD_ROLE=mmcss`
+  joins the MMCSS "Capture" task instead, for comparison.
+- While a session streams, a power request keeps the display and the system awake
+  (`powercfg /requests` shows it).
 
 ## Encode
 
@@ -141,6 +150,8 @@ behind frame work.
 ## Network, pairing, stills and regions
 
 - TCP 7878 with `TCP_NODELAY`, listening on IPv4 and IPv6.
+- `send` returns while data still waits in the kernel. A `[net]` log line shows the unsent bytes
+  (`SIO_TCP_INFO`) beside the engine's own backlog.
 - mDNS advertises `_sidetab._tcp` with the host id, name, OS and protocol version.
 - Allow `sidetab-engine.exe` through Windows Firewall for Private networks only. Windows may
   show the prompt on first bind; check the active network profile is Private.

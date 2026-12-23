@@ -371,14 +371,18 @@ priv fn perf_drain_native(mut s: Session) needs { Os } {
 pub fn perf_take_line(mut s: Session) -> Option<str> needs { Os } {
     if !s.perf_enabled { return .None }
     perf_drain_native(mut s)
+    let net: str = match ClientLink.take_send_queue(s.client) {
+        .Some(q) => " net.unsent=${q.unsent} net.backlog=${q.backlog} net.inflight=${q.inflight} net.retrans=${q.retrans} net.rttUs=${q.rtt_us} net.cwnd=${q.cwnd}",
+        .None => "",
+    }
     let stages: str = match s.perf.drain_line() {
         .Some(value) => value,
-        .None => return .None,
+        .None => if net.len() == 0u64 { return .None } else { "" },
     }
     let fps: i64 = s.video.frames_sent
     let skipped: i64 = if s.video.skipped_frames < 0i64 { 0i64 } else { s.video.skipped_frames }
     let inflight: u64 = s.video.pending_sets.len()
-    .Some("[perf] fps=${fps} skipped=${skipped} inflight=${inflight} ${stages}")
+    .Some("[perf] fps=${fps} skipped=${skipped} inflight=${inflight} ${stages}${net}")
 }
 
 pub fn tick(mut s: Session) needs { Os, std.sys.Env } {

@@ -150,8 +150,8 @@ behind frame work.
 ## Network, pairing, stills and regions
 
 - TCP 7878 with `TCP_NODELAY`, listening on IPv4 and IPv6.
-- `send` returns while data still waits in the kernel. A `[net]` log line shows the unsent bytes
-  (`SIO_TCP_INFO`) beside the engine's own backlog.
+- `send` returns while data still waits in the kernel. The `[perf]` line shows the largest unsent
+  value of the last second (`net.unsent`, from `SIO_TCP_INFO`) beside the engine's own backlog.
 - mDNS advertises `_sidetab._tcp` with the host id, name, OS and protocol version.
 - Allow `sidetab-engine.exe` through Windows Firewall for Private networks only. Windows may
   show the prompt on first bind; check the active network profile is Private.

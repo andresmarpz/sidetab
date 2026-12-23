@@ -63,4 +63,35 @@ class RegionBuffersTest {
     fun `an empty rect list has no offsets`() {
         assertEquals(0, regionOffsets(emptyList()).size)
     }
+
+    @Test
+    fun `stacked rects of the same width become one upload`() {
+        val rects = listOf(
+            PixelRect(64, 0, 64, 8),
+            PixelRect(64, 8, 64, 16),
+            PixelRect(64, 24, 64, 8),
+            PixelRect(128, 0, 64, 8),
+        )
+        val merged = mergeVerticalUploads(rects, regionOffsets(rects))
+        assertEquals(2, merged.size)
+        assertEquals(64, merged[0].x)
+        assertEquals(0, merged[0].y)
+        assertEquals(32, merged[0].height)
+        assertEquals(0, merged[0].offset)
+        assertEquals(128, merged[1].x)
+        assertEquals(64 * 32 * 4, merged[1].offset)
+    }
+
+    @Test
+    fun `a gap or different width stops a vertical merge`() {
+        val rects = listOf(
+            PixelRect(0, 0, 64, 64),
+            PixelRect(0, 72, 64, 64),
+            PixelRect(0, 144, 64, 8),
+            PixelRect(0, 152, 32, 8),
+        )
+        val merged = mergeVerticalUploads(rects, regionOffsets(rects))
+        assertEquals(4, merged.size)
+        assertEquals(listOf(64, 64, 8, 8), merged.map { it.height })
+    }
 }

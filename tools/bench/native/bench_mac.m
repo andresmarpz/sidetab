@@ -7,6 +7,7 @@
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <WebKit/WebKit.h>
 #import <fcntl.h>
 #import <math.h>
 #import <signal.h>
@@ -51,6 +52,51 @@ typedef struct BenchImage {
 - (BOOL)canBecomeKeyWindow { return NO; }
 - (BOOL)canBecomeMainWindow { return NO; }
 @end
+
+@interface BenchWebView : WKWebView
+@property (nonatomic, strong) WKFrameInfo *benchVideoFrame;
+@property (nonatomic, assign) BOOL benchVideoSeen;
+@property (nonatomic, strong) id benchHandler;
+@end
+@implementation BenchWebView
+@end
+
+@interface BenchWebHandler : NSObject <WKScriptMessageHandler>
+@property (nonatomic, weak) BenchWebView *web;
+@end
+@implementation BenchWebHandler
+- (void)userContentController:(WKUserContentController *)userContentController
+      didReceiveScriptMessage:(WKScriptMessage *)message {
+    (void)userContentController;
+    BenchWebView *web = self.web;
+    if (!web) return;
+    id body = message.body;
+    if ([body isKindOfClass:[NSNumber class]]) {
+        web.benchVideoSeen = YES;
+        if (message.frameInfo) web.benchVideoFrame = message.frameInfo;
+    }
+}
+@end
+
+// Runs in every frame (including the cross-origin YouTube iframe) and reports the video's
+// currentTime so Blood can verify playback before it starts measuring.
+static NSString *const kBenchVideoProbe =
+    @"(function(){"
+     "function benchTick(){try{"
+     "var vs=document.querySelectorAll('video');"
+     "var best=-1;"
+     "for(var i=0;i<vs.length;i++){"
+     "var v=vs[i];"
+     "if(v&&typeof v.currentTime==='number'&&v.currentTime>best){best=v.currentTime;}"
+     "}"
+     "if(best>=0&&window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.benchVideo){"
+     "window.webkit.messageHandlers.benchVideo.postMessage(best);"
+     "}"
+     "}catch(e){}}"
+     "setInterval(benchTick,100);"
+     "document.addEventListener('DOMContentLoaded',benchTick);"
+     "benchTick();"
+     "})();";
 
 static NSMutableArray<NSWindow *> *g_windows = nil;
 static CVDisplayLinkRef g_link = NULL;
@@ -464,6 +510,97 @@ void bench_panel_close(uint64_t panel) {
     NSWindow *win = (__bridge_transfer NSWindow *)(void *)(uintptr_t)panel;
     if (g_windows) [g_windows removeObjectIdenticalTo:win];
     bench_close_window(win);
+}
+
+int32_t bench_panel_set_html(uint64_t panel, const uint8_t *html, size_t html_len,
+                             const uint8_t *base_url, size_t base_url_len) {
+    NSWindow *win = bench_window(panel);
+    if (!win || !html || html_len == 0 || !base_url || base_url_len == 0) return 0;
+    @autoreleasepool {
+        NSString *html_str = [[NSString alloc] initWithBytes:html
+                                                      length:html_len
+                                                    encoding:NSUTF8StringEncoding];
+        NSString *base_str = [[NSString alloc] initWithBytes:base_url
+                                                      length:base_url_len
+                                                    encoding:NSUTF8StringEncoding];
+        if (!html_str || !base_str) return 0;
+        NSURL *url = [NSURL URLWithString:base_str];
+        if (!url) return 0;
+        WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
+        config.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+        WKUserContentController *ucc = [[WKUserContentController alloc] init];
+        WKUserScript *probe = [[WKUserScript alloc]
+            initWithSource:kBenchVideoProbe
+             injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+          forMainFrameOnly:NO];
+        [ucc addUserScript:probe];
+        BenchWebHandler *handler = [[BenchWebHandler alloc] init];
+        [ucc addScriptMessageHandler:handler name:@"benchVideo"];
+        config.userContentController = ucc;
+        NSRect bounds = win.contentView ? win.contentView.bounds
+                                        : NSMakeRect(0, 0, win.frame.size.width, win.frame.size.height);
+        BenchWebView *web = [[BenchWebView alloc] initWithFrame:bounds configuration:config];
+        handler.web = web;
+        web.benchHandler = handler;
+        web.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        [web loadHTMLString:html_str baseURL:url];
+        win.contentView = web;
+        return 1;
+    }
+}
+
+double bench_panel_eval_number(uint64_t panel, const uint8_t *script, size_t script_len) {
+    NSWindow *win = bench_window(panel);
+    if (!win || !script || script_len == 0) return -1000.0;
+    if (![win.contentView isKindOfClass:[BenchWebView class]]) return -1000.0;
+    BenchWebView *web = (BenchWebView *)win.contentView;
+    @autoreleasepool {
+        NSString *js = [[NSString alloc] initWithBytes:script
+                                                length:script_len
+                                              encoding:NSUTF8StringEncoding];
+        if (!js) return -1000.0;
+        typedef struct {
+            bool done;
+            int32_t status;
+            double value;
+        } BenchEvalState;
+        BenchEvalState *state = (BenchEvalState *)calloc(1, sizeof(BenchEvalState));
+        if (!state) return -1000.0;
+        void (^handler)(id, NSError *) = ^(id result, NSError *error) {
+            if (error) {
+                state->status = -1002;
+            } else if ([result isKindOfClass:[NSNumber class]]) {
+                state->status = 1;
+                state->value = [(NSNumber *)result doubleValue];
+            } else {
+                state->status = -1003;
+            }
+            state->done = true;
+        };
+        WKFrameInfo *frame = web.benchVideoSeen ? web.benchVideoFrame : nil;
+        if (frame) {
+            [web evaluateJavaScript:js
+                            inFrame:frame
+                     inContentWorld:WKContentWorld.pageWorld
+                  completionHandler:handler];
+        } else {
+            [web evaluateJavaScript:js completionHandler:handler];
+        }
+        CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 5.0;
+        while (!state->done && CFAbsoluteTimeGetCurrent() < deadline) {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false);
+            bench_drain_events();
+        }
+        if (!state->done) {
+            // A late completion may still write to state; leave it allocated.
+            return -1001.0;
+        }
+        int32_t status = state->status;
+        double value = state->value;
+        free(state);
+        if (status == 1) return value;
+        return status == -1002 ? -1002.0 : -1003.0;
+    }
 }
 
 static void bench_set_tick(uint64_t gen) {

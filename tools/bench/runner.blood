@@ -73,49 +73,16 @@ fn create_panel(x: f64, y: f64, w: f64, h: f64, style: u32, level: u32, shadow: 
     panel
 }
 
-fn video_layout(width: f64, height: f64) -> (CrispRect, CrispRect) {
+pub fn video_layout(width: f64, height: f64) -> (CrispRect, CrispRect) {
     let panel: CrispRect = CrispRect { x: 40.0, y: (height - 450.0) / 2.0, width: 800.0, height: 450.0 }
     let chat: CrispRect = CrispRect { x: width - 300.0, y: 0.0, width: 300.0, height }
     (panel, chat)
 }
 
-fn perform_mid_capture(
-    display: BenchDisplay,
-    opts: Options,
-    workload: str,
-    mut events: RunEvents,
-) needs { BenchMac, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
-    if workload == "video" {
-        let dir: str = match opts.screencap_dir {
-            .Some(d) => d,
-            .None => "/tmp/sidetab-bench-video",
-        }
-        let (panel_rect, chat_rect) = video_layout(display.width, display.height)
-        let excludes: Vec<CrispRect> = []
-        excludes.push(panel_rect)
-        excludes.push(chat_rect)
-        try {
-            let res: CrispnessResult = measure_masked_crispness(
-                display,
-                opts.serial,
-                dir,
-                "video_mid",
-                display.width,
-                display.height,
-                excludes,
-            )?
-            events.video_mid = .Some(res)
-        } catch {
-            MeasureError.CaptureFailed { what } => std.sys.Stdio.eprintln("WARN video mid-run MAE failed: could not capture ${what}"),
-            MeasureError.DecodeFailed { path } => std.sys.Stdio.eprintln("WARN video mid-run MAE failed: could not decode PNG at ${path}"),
-            MeasureError.SizeMismatch { mac_w, mac_h, tab_w, tab_h } => std.sys.Stdio.eprintln("WARN video mid-run MAE failed: size mismatch: mac ${mac_w}x${mac_h} vs tab ${tab_w}x${tab_h}"),
-            MeasureError.EmptyDisplay => std.sys.Stdio.eprintln("WARN video mid-run MAE failed: empty display size"),
-        }
-    } else if opts.screencap_dir is .Some(dir) {
-        make_dir_all(dir)
-        let path: str = join_path(dir, "${workload}_mid.png")
-        let _ = capture_tablet(opts.serial, path)
-    }
+fn trigger_mid(trigger: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.with(trigger, |a: std.sync.Atomic<u64>| -> () {
+        a.store(1u64, std.sync.Ordering.Release)
+    })
 }
 
 fn run_simple_scroll(
@@ -124,7 +91,8 @@ fn run_simple_scroll(
     mut tele: TelemetryConn,
     mut events: RunEvents,
     horizontal: bool,
-) -> RunOutcome needs { BenchMac, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    mid_trigger: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> RunOutcome needs { BenchMac, std.os.Libc } {
     let x: f64 = display.x + 60.0
     let y: f64 = display.y + 40.0
     let w: f64 = display.width - 120.0
@@ -149,7 +117,7 @@ fn run_simple_scroll(
         let t: f64 = elapsed_sec(started_ns)
         if !mid_done && t >= opts.duration * 0.5 {
             mid_done = true
-            perform_mid_capture(display, opts, opts.workload, mut events)
+            trigger_mid(mid_trigger)
         }
         if t >= opts.duration {
             BenchMac.bench_timer_stop()
@@ -172,7 +140,8 @@ fn run_full_anim(
     display: BenchDisplay,
     mut tele: TelemetryConn,
     mut events: RunEvents,
-) -> RunOutcome needs { BenchMac, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    mid_trigger: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> RunOutcome needs { BenchMac, std.os.Libc } {
     let started_ns: u64 = std.perf.now_ns()
     let window_start: u64 = motion_window_start(opts)
     let panel: u64 = create_panel(display.x, display.y, display.width, display.height, 0u32, 2u32, 1u32)
@@ -189,7 +158,7 @@ fn run_full_anim(
         let t: f64 = elapsed_sec(started_ns)
         if !mid_done && t >= opts.duration * 0.5 {
             mid_done = true
-            perform_mid_capture(display, opts, opts.workload, mut events)
+            trigger_mid(mid_trigger)
         }
         if t >= opts.duration {
             BenchMac.bench_timer_stop()
@@ -203,19 +172,60 @@ fn run_full_anim(
     RunOutcome { active_sec: end_t, window_start_us: window_start }
 }
 
+fn youtube_fail(message: str) needs { BenchMac, std.sys.Stdio, std.os.Libc } {
+    std.sys.Stdio.eprintln("ERROR: ${message}")
+    BenchMac.bench_cleanup()
+    std.os.exit(1u8)
+}
+
+fn youtube_html(id: str) -> str {
+    "<html><body style=\"margin:0;background:#000;overflow:hidden\">\n<iframe style=\"border:0;width:100vw;height:100vh\"\n src=\"https://www.youtube.com/embed/${id}?autoplay=1&mute=1&controls=0&playsinline=1&start=30\"\n allow=\"autoplay; encrypted-media\" referrerpolicy=\"strict-origin-when-cross-origin\"></iframe>\n</body></html>"
+}
+
 fn run_youtube(
     opts: Options,
     display: BenchDisplay,
     mut tele: TelemetryConn,
     mut events: RunEvents,
-) -> RunOutcome needs { BenchMac, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    mid_trigger: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> RunOutcome needs { BenchMac, std.os.Libc, std.sys.Env, std.sys.Stdio } {
+    let id: str = std.sys.Env.var("SIDETAB_BENCH_YT") ?? "LXb3EKWsInQ"
+    let panel: u64 = create_panel(display.x, display.y, display.width, display.height, 0u32, 2u32, 1u32)
+    let html: str = youtube_html(id)
+    let base_url: str = "https://sidetab.invalid/"
+    if BenchMac.bench_panel_set_html(panel, html, base_url) != 1 {
+        youtube_fail("could not create the youtube web view")
+    }
+    BenchMac.bench_panel_show(panel)
+    let start_script: str = "(() => { const vs = document.querySelectorAll('video'); let v = null; for (const x of vs) { if (!x || typeof x.currentTime !== 'number') continue; if (!v || x.readyState > v.readyState || ((x.currentSrc || x.src) && !(v.currentSrc || v.src))) { v = x; } } if (!v) return -1; v.muted = true; const p = v.play(); if (p && typeof p.catch === 'function') { p.catch(() => {}); } if (v.readyState < 2) return -1; return v.currentTime; })()"
+    let time_script: str = "(() => { const vs = document.querySelectorAll('video'); let best = -1; for (const x of vs) { if (x && typeof x.currentTime === 'number' && x.readyState >= 2 && x.currentTime > best) { best = x.currentTime; } } return best; })()"
+    let deadline_ns: u64 = std.perf.now_ns() + 15_000_000_000u64
+    let ready: bool = false
+    let last: f64 = -1000.0
+    while !ready && std.perf.now_ns() < deadline_ns {
+        let v: f64 = BenchMac.bench_panel_eval_number(panel, start_script)
+        last = v
+        if v >= 0.0 {
+            ready = true
+            break
+        }
+        if v == -1000.0 { break }
+        wait_poll(mut tele, 100u32)
+    }
+    if !ready {
+        youtube_fail("youtube video did not become ready (SIDETAB_BENCH_YT=${id}, eval=${fmt_f64(last, 3u64)})")
+    }
+    let t0: f64 = BenchMac.bench_panel_eval_number(panel, time_script)
+    if t0 < 0.0 {
+        youtube_fail("youtube video current time unavailable before measuring (eval=${fmt_f64(t0, 3u64)})")
+    }
+    wait_poll(mut tele, 1000u32)
+    let t1: f64 = BenchMac.bench_panel_eval_number(panel, time_script)
+    if t1 < 0.0 || t1 <= t0 {
+        youtube_fail("youtube video did not start playing: currentTime did not advance (${fmt_f64(t0, 3u64)} -> ${fmt_f64(t1, 3u64)} s)")
+    }
     let started_ns: u64 = std.perf.now_ns()
     let window_start: u64 = motion_window_start(opts)
-    let panel: u64 = create_panel(display.x, display.y, display.width, display.height, 0u32, 2u32, 1u32)
-    let scene: Scene = Scene.new()
-    scene.fill_rect(0.0, 0.0, display.width, display.height, BenchColor.rgb(0.0, 0.0, 0.0, 1.0))
-    draw_to_panel(panel, scene)
-    BenchMac.bench_panel_show(panel)
     let _ = BenchMac.bench_timer_start(display.display_id)
     let mid_done: bool = false
     let end_t: f64 = loop {
@@ -224,7 +234,7 @@ fn run_youtube(
         let t: f64 = elapsed_sec(started_ns)
         if !mid_done && t >= opts.duration * 0.5 {
             mid_done = true
-            perform_mid_capture(display, opts, opts.workload, mut events)
+            trigger_mid(mid_trigger)
         }
         if t >= opts.duration {
             BenchMac.bench_timer_stop()
@@ -239,7 +249,8 @@ fn run_drag(
     display: BenchDisplay,
     mut tele: TelemetryConn,
     mut events: RunEvents,
-) -> RunOutcome needs { BenchMac, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    mid_trigger: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> RunOutcome needs { BenchMac, std.os.Libc } {
     let _backdrop: u64 = show_backdrop(display)
     let win_w: f64 = 500.0
     let win_h: f64 = 340.0
@@ -262,7 +273,7 @@ fn run_drag(
         let t: f64 = elapsed_sec(started_ns)
         if !mid_done && t >= opts.duration * 0.5 {
             mid_done = true
-            perform_mid_capture(display, opts, opts.workload, mut events)
+            trigger_mid(mid_trigger)
         }
         if t >= opts.duration {
             BenchMac.bench_timer_stop()
@@ -283,7 +294,8 @@ fn run_onset(
     display: BenchDisplay,
     mut tele: TelemetryConn,
     mut events: RunEvents,
-) -> RunOutcome needs { BenchMac, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    mid_trigger: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> RunOutcome needs { BenchMac, std.os.Libc } {
     let _backdrop: u64 = show_backdrop(display)
     let win_w: f64 = 500.0
     let win_h: f64 = 340.0
@@ -320,7 +332,7 @@ fn run_onset(
         }
         if !mid_done && t >= opts.duration * 0.5 && should_move {
             mid_done = true
-            perform_mid_capture(display, opts, opts.workload, mut events)
+            trigger_mid(mid_trigger)
         }
         if should_move {
             frame_count += 1i64
@@ -339,7 +351,8 @@ fn run_cgdrag(
     display: BenchDisplay,
     mut tele: TelemetryConn,
     mut events: RunEvents,
-) -> RunOutcome needs { BenchMac, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    mid_trigger: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> RunOutcome needs { BenchMac, std.os.Libc } {
     let _backdrop: u64 = show_backdrop(display)
     let win_w: f64 = 480.0
     let win_h: f64 = 320.0
@@ -370,7 +383,7 @@ fn run_cgdrag(
         let t: f64 = elapsed_sec(drag_start_ns)
         if !mid_done && t >= opts.duration * 0.5 {
             mid_done = true
-            perform_mid_capture(display, opts, opts.workload, mut events)
+            trigger_mid(mid_trigger)
         }
         if t >= opts.duration {
             BenchMac.bench_timer_stop()
@@ -389,7 +402,8 @@ fn run_cursor(
     display: BenchDisplay,
     mut tele: TelemetryConn,
     mut events: RunEvents,
-) -> RunOutcome needs { BenchMac, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    mid_trigger: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> RunOutcome needs { BenchMac, std.os.Libc } {
     let _backdrop: u64 = show_backdrop(display)
     BenchMac.bench_mouse_snapshot()
     let center_app_x: f64 = display.x + display.width * 0.5
@@ -408,7 +422,7 @@ fn run_cursor(
         let t: f64 = elapsed_sec(start_ns)
         if !mid_done && t >= opts.duration * 0.5 {
             mid_done = true
-            perform_mid_capture(display, opts, opts.workload, mut events)
+            trigger_mid(mid_trigger)
         }
         if t >= opts.duration {
             BenchMac.bench_timer_stop()
@@ -427,7 +441,8 @@ fn run_transitions(
     display: BenchDisplay,
     mut tele: TelemetryConn,
     mut events: RunEvents,
-) -> RunOutcome needs { BenchMac, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    mid_trigger: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> RunOutcome needs { BenchMac, std.os.Libc } {
     let started_ns: u64 = std.perf.now_ns()
     let window_start: u64 = motion_window_start(opts)
     let _backdrop: u64 = show_backdrop(display)
@@ -460,7 +475,7 @@ fn run_transitions(
         let moving: bool = phase_in_cycle >= 2.0
         if !mid_done && t >= opts.duration * 0.55 && moving {
             mid_done = true
-            perform_mid_capture(display, opts, opts.workload, mut events)
+            trigger_mid(mid_trigger)
         }
         if moving {
             active_seconds += dt
@@ -480,7 +495,8 @@ fn run_typing(
     display: BenchDisplay,
     mut tele: TelemetryConn,
     mut events: RunEvents,
-) -> RunOutcome needs { BenchMac, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    mid_trigger: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> RunOutcome needs { BenchMac, std.os.Libc } {
     let with_spinner: bool = opts.workload == "typing-spinner"
     let started_ns: u64 = std.perf.now_ns()
     let window_start: u64 = motion_window_start(opts)
@@ -500,7 +516,7 @@ fn run_typing(
         let t: f64 = elapsed_sec(started_ns)
         if !mid_done && t >= opts.duration * 0.5 {
             mid_done = true
-            perform_mid_capture(display, opts, opts.workload, mut events)
+            trigger_mid(mid_trigger)
         }
         if t >= opts.duration {
             BenchMac.bench_timer_stop()
@@ -544,7 +560,8 @@ fn run_video(
     display: BenchDisplay,
     mut tele: TelemetryConn,
     mut events: RunEvents,
-) -> RunOutcome needs { BenchMac, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    mid_trigger: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> RunOutcome needs { BenchMac, std.os.Libc } {
     let _backdrop: u64 = show_backdrop(display)
     let (panel_rect, chat_rect) = video_layout(display.width, display.height)
     let panel_x: f64 = display.x + panel_rect.x
@@ -574,7 +591,7 @@ fn run_video(
         let t: f64 = elapsed_sec(started_ns)
         if !mid_done && t >= opts.duration * 0.5 {
             mid_done = true
-            perform_mid_capture(display, opts, opts.workload, mut events)
+            trigger_mid(mid_trigger)
         }
         if t >= opts.duration {
             BenchMac.bench_timer_stop()
@@ -599,29 +616,30 @@ pub fn run_workload(
     display: BenchDisplay,
     mut tele: TelemetryConn,
     mut events: RunEvents,
-) -> RunOutcome needs { BenchMac, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    mid_trigger: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> RunOutcome needs { BenchMac, std.os.Libc, std.sys.Env, std.sys.Stdio } {
     if opts.workload == "drag" {
-        run_drag(opts, display, mut tele, mut events)
+        run_drag(opts, display, mut tele, mut events, mid_trigger)
     } else if opts.workload == "scroll" {
-        run_simple_scroll(opts, display, mut tele, mut events, false)
+        run_simple_scroll(opts, display, mut tele, mut events, false, mid_trigger)
     } else if opts.workload == "hscroll" {
-        run_simple_scroll(opts, display, mut tele, mut events, true)
+        run_simple_scroll(opts, display, mut tele, mut events, true, mid_trigger)
     } else if opts.workload == "full" || opts.workload == "fullvideo" {
-        run_full_anim(opts, display, mut tele, mut events)
+        run_full_anim(opts, display, mut tele, mut events, mid_trigger)
     } else if opts.workload == "youtube" {
-        run_youtube(opts, display, mut tele, mut events)
+        run_youtube(opts, display, mut tele, mut events, mid_trigger)
     } else if opts.workload == "video" {
-        run_video(opts, display, mut tele, mut events)
+        run_video(opts, display, mut tele, mut events, mid_trigger)
     } else if opts.workload == "typing" || opts.workload == "typing-spinner" {
-        run_typing(opts, display, mut tele, mut events)
+        run_typing(opts, display, mut tele, mut events, mid_trigger)
     } else if opts.workload == "onset" {
-        run_onset(opts, display, mut tele, mut events)
+        run_onset(opts, display, mut tele, mut events, mid_trigger)
     } else if opts.workload == "cgdrag" {
-        run_cgdrag(opts, display, mut tele, mut events)
+        run_cgdrag(opts, display, mut tele, mut events, mid_trigger)
     } else if opts.workload == "cursor" {
-        run_cursor(opts, display, mut tele, mut events)
+        run_cursor(opts, display, mut tele, mut events, mid_trigger)
     } else if opts.workload == "transitions" {
-        run_transitions(opts, display, mut tele, mut events)
+        run_transitions(opts, display, mut tele, mut events, mid_trigger)
     } else {
         // Unknown workload: the Swift default branch calls onFinished(0) immediately.
         RunOutcome { active_sec: 0.0, window_start_us: motion_window_start(opts) }

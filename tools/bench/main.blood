@@ -37,7 +37,7 @@ fn ms_from_sec(sec: f64) -> u32 {
 }
 
 pub fn main() {
-    provide { std.sys.Host, std.os.Libc, BenchMac, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, BenchMac, BenchMediaSys, std.tasks.PoolTasks } {
         let args: Vec<str> = std.os.args()
         let env_serial: Option<str> = std.sys.Env.var("ANDROID_SERIAL")
         let home: str = std.sys.Env.var("HOME") ?? ""

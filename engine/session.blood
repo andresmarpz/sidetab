@@ -40,6 +40,7 @@ pub struct Deadlines {
     pub link_us: i64,
     pub clock_us: i64,
     pub pace_us: i64,
+    pub ready_us: i64,
 }
 
 pub fn Deadlines.new() -> Deadlines {
@@ -57,6 +58,7 @@ pub fn Deadlines.new() -> Deadlines {
         link_us: 0i64
         clock_us: 0i64
         pace_us: 0i64
+        ready_us: 0i64
     }
 }
 
@@ -75,6 +77,7 @@ pub fn Deadlines.nearest_wait_us(d: Deadlines, now_us: i64) -> i64 {
     if d.link_us != 0i64 && (!found || d.link_us < nearest) { nearest = d.link_us; found = true }
     if d.clock_us != 0i64 && (!found || d.clock_us < nearest) { nearest = d.clock_us; found = true }
     if d.pace_us != 0i64 && (!found || d.pace_us < nearest) { nearest = d.pace_us; found = true }
+    if d.ready_us != 0i64 && (!found || d.ready_us < nearest) { nearest = d.ready_us; found = true }
     if !found {
         return 1_000_000i64
     }
@@ -1006,6 +1009,10 @@ fn fire_deadlines(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Clock, st
         s.deadlines.pace_us = 0i64
         perf_record_ms(mut s, "pace.late", (now - target_us).to_f64() / 1000.0)
         drain_latest_frame(mut s)
+    }
+    if !s.stopped && s.deadlines.ready_us != 0i64 && now >= s.deadlines.ready_us {
+        s.deadlines.ready_us = 0i64
+        start_capture(mut s, s.display.display)
     }
     if s.deadlines.clock_us != 0i64 && now >= s.deadlines.clock_us {
         fire_clock_sync(mut s)

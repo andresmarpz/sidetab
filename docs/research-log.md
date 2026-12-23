@@ -90,6 +90,43 @@ portrait). Mac: MacBook Pro M5.
 
 ## Entries (newest first)
 
+### 2026-12-23: hold new captures until the tablet's first ack
+- Hypothesis: after the capture handshake, the worst frames are still in the first 250 ms. The host does not pace before the first ACK, so frames queue while the tablet sets up its surfaces and decoder.
+- Method: one set in flight until the first ACK (250 ms cap for tablets without ACKs); a REGION skipped in that window is kept and sent after 50 ms if no newer capture arrives. Also tried: keeping every skipped REGION (not only at startup), resending it at once on ACK, and no hidden prime.
+- Numbers (final version against the commit before it):
+  - Lab, `video_window` and `fullvideo`, seeds 22-27, 12 pairs per link, p50 / p95 ms: USB 41.0 / 46.6 → 40.9 / 47.1; Wi-Fi 51.7 / 84.8 → 51.4 / 76.3; bad Wi-Fi 66.1 / 228.4 → 64.4 / **153.1**.
+  - Losses: bad Wi-Fi time-to-sharp **+12.8 ms** (95% CI 5.9 to 18.9); USB fps **-0.3** (-0.5 to -0.2). The other 8 workloads did not finish.
+  - Tablet: not run for the final version. The version that kept every skipped REGION, 7 paired runs: p50 22.0 → 22.1, p95 68.5 → 49.7, p99 224 → 89 ms (pooled frames), fps +1.4, time-to-sharp **+10 ms** (1 to 20).
+  - Keeping every skipped REGION and resending on ACK added 10 ms to bad Wi-Fi p50. Dropping the prime did not help.
+- Verdict: **OPEN**. Not merged.
+- Commit/branch: local branch `port/startup-hold`, not pushed.
+- Why: large gain on the first frames, but time-to-sharp got worse and the final version has no tablet or full-workload run.
+
+### 2026-12-23: ack pacing by time, adaptive 4 and READY instead of the limit of 3
+- Hypothesis: the limit of 3 unacked sets (4 tile sets) allows only a 50 ms round trip at 60 fps, so one late swap costs a capture.
+- Method: four host variants against the limit of 3: hold while the oldest unacked set is older than a window (50, 55, 60 or 66 ms); limit 4 that drops to 3 after 500 ms at the limit; `READY` from `port/tablet-ready` freeing the slot. Lab: interleaved, 6 workloads, seeds 1-3. Tablet (USB, `port/tablet-ready` app for all variants): 7 paired groups (`video_window` 3, `fullvideo` 3, `mix` 1). Accept only if fps rises and p95 does not.
+- Numbers (change against the limit of 3, 95% CI):
+  - 66 ms window, lab: Wi-Fi fps +3.5, p95 **+8.4 ms** (1.7 to 16.4); bad Wi-Fi fps +8.0, p50 **+1.5 ms** (0.6 to 2.7), p95 +6.7 (-2.3 to 15.3); USB fps +0.5, p95 rises on `video_window` (+5.8, 0.6 to 9.6) and `typing` (+2.4, 0.2 to 4.0).
+  - 50 / 55 / 60 ms windows, lab: fps +2.1 to +5.4, but Wi-Fi p95 +4.9 to +6.6 and bad Wi-Fi p50 +1.3 to +1.9 (CI above 0 for all three).
+  - Adaptive 4, lab: Wi-Fi p95 **+14.9** (2.3 to 29.2), bad Wi-Fi **+17.6** (4.0 to 33.9). Tablet `video_window` p95 **+19.1** (10.9 to 27.5).
+  - READY, lab: no fps gain on Wi-Fi or bad Wi-Fi (-0.1). Tablet: fps +0.2 (-0.4 to 0.7), `video_window` p95 +3.7 (2.4 to 5.7).
+  - 66 ms window, tablet: fps +1.1 (0.5 to 1.8), p95 -3.5 (-10.9 to 3.4), mostly from startup; steady USB streaming almost never hits the limit.
+- Verdict: **REJECTED** (all four). The limit of 3 stays.
+- Commit/branch: none (experiment code not kept).
+- Why: a deeper limit buys fps on Wi-Fi only by letting frames queue, which costs latency; on USB there is little to gain.
+
+### 2026-12-23: startup capture handshake and prime order — tablet tail stutter
+- Hypothesis: the tablet's video p95 tail is startup, not steady decode: the host captures before the client's sink exists, the app's first `KEYFRAME_REQUEST` arrives after the hidden prime started, and regions queue behind the prime's first-encode warm-up. The tablet worker's 36 paired runs also saw 100 ms outliers in `video_window`, `fullvideo` and `mix` with the old and new tablet app alike, pointing at the engine or the pacing between host and tablet.
+- Method: `engine/session_pipeline.blood` holds `start_capture` until the first `KEYFRAME_REQUEST` (120 ms cap) so frames are not drawn before the sink exists; with regions on and no link budget, the opening refresh `REGION` is submitted before the hidden prime so its PTS precedes the prime on the wire; pending REGION sets may queue up to 8 while the prime is encoding; `engine/session_native.blood` exposes `prime_holding`. `tools/latency_lab.py` sends `KEYFRAME_REQUEST` on CONFIG like the app's `setSink`, and `--device`/`--device-all` refuse a locked tablet like the harness scripts.
+- Numbers (27 paired lab runs, `video_window`/`fullvideo`/`mix` × `usb`/`wifi`/`badwifi` × seeds 1-3):
+  - Combined B−A: p95 median **−32.9 ms** (95% CI −47.2 to −1.1), p50 median +0.1 ms (CI −0.7 to +0.3), fps median −0.42 (CI −0.42 to 0.0).
+  - p95 medians old → new: `video_window` Wi-Fi 107.0 → 71.2 ms, bad Wi-Fi 234.2 → 195.6; `fullvideo` Wi-Fi 223.2 → 94.3, bad Wi-Fi 423.5 → 242.7; `mix` Wi-Fi 114.1 → 73.4, bad Wi-Fi 223.5 → 193.1. USB p95 stayed within ±3.9 ms (e.g. `fullvideo` 46.4 → 48.9).
+  - 494 Blood tests, Windows-target `blood check`, and all 21 `tools/stream_check.py` modes pass; lab decoding verifies 0 region/H.264/pixel/timestamp errors.
+  - Real tablet (content→present USB, 3 seeds each): `video_window` p50 22.30 → 22.32 ms, p95 96.45 → 29.10 ms (median Δ −67.35, 95% CI −70.42 to −2.42), fps 57.81 → 57.39; `fullvideo` p50 21.32 → 21.29 ms, p95 46.42 → 26.78 ms (Δ −6.36, CI −20.69 to −3.51), fps 56.24 → 56.18. Startup `pendingSets` skips disappeared; `tabletBehind` startup skips rose 4 → 6 and 6 → 8 (addressed by item 2).
+- Verdict: **KEPT** (lab and tablet p95).
+- Commit/branch: `port/latency-lab`.
+- Why: removes the duplicate startup keyframe window and keeps exact refresh ahead of the prime encode; device p95 falls 67 ms on `video_window` and 6-20 ms on `fullvideo` with p50 unchanged; the remaining startup skips are pacing (item 2).
+
 ### 2026-12-23: Windows thread roles never joined MMCSS; with the fix, MMCSS is not better on CI
 - Hypothesis: `st_thread_role` never called `AvSetMmThreadCharacteristicsW` (saved-priority flag set just before the condition that required it clear), so joining MMCSS "Capture" as intended may give steadier capture, encode and send.
 - Method: self test (task handle after STREAM and CAPTURE, kept over role changes, returned on NORMAL, priority restored, fallback when registration fails) fails on the old condition and passes with the fix on Windows Server 2022 and 2025. A/B with `SIDETAB_THREAD_ROLE=priority|mmcss`, engine at normal priority class, fake source, four modes, 12 interleaved rounds, idle and with one busy normal-priority process per logical processor (4 vCPU runners, software H.264; run `51344705875`). New perf stage `cap.sent` (capture to send done).

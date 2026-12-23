@@ -934,12 +934,13 @@ priv fn process_region_frame_inner(
     let started = now_secs()
     let enc_start_us = Os.now_us()
     let backlog = ClientLink.backlog(s.client)
-    if tablet_behind(mut s, PendingKind.Region) || s.video.pending_sets.len() >= 3u64
+    let pending_limit: u64 = if prime_holding(s) { 8u64 } else { 3u64 }
+    if tablet_behind(mut s, PendingKind.Region) || s.video.pending_sets.len() >= pending_limit
         || backlog.bytes > backlog_limit_bytes(s) {
         s.video.skipped_frames += 1
         let reason: str = if tablet_behind(mut s, PendingKind.Region) {
             "tabletBehind"
-        } else if s.video.pending_sets.len() >= 3u64 {
+        } else if s.video.pending_sets.len() >= pending_limit {
             "pendingSets"
         } else {
             "backlog"
@@ -1600,7 +1601,8 @@ priv fn region_settle_tick_inner(
         )
         return
     }
-    if tablet_behind(mut s, PendingKind.Region) || s.video.pending_sets.len() >= 3u64 {
+    let settle_limit: u64 = if prime_holding(s) { 8u64 } else { 3u64 }
+    if tablet_behind(mut s, PendingKind.Region) || s.video.pending_sets.len() >= settle_limit {
         return
     }
     planner.settle_due(now_us, mut due)

@@ -351,6 +351,17 @@ pub fn unacked_limit(kind: PendingKind) -> u64 {
     }
 }
 
+pub fn prime_holding(s: Session) -> bool {
+    if s.video.pending_sets.len() == 0u64 {
+        return false
+    }
+    let head = s.video.pending_sets[0]
+    match head.kind {
+        .Scaled { rung: _ } => head.prime && !PendingSet.complete(head),
+        _ => false,
+    }
+}
+
 /// Oldest tile due for its staggered safety keyframe, if any.
 pub fn oldest_stale_tile(times: [f64], last_refresh_at: f64, now: f64) -> Option<i64> {
     let count = times.len()

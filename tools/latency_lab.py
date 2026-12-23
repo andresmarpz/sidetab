@@ -587,6 +587,8 @@ class SimTablet:
                 self.cpu_start = read_cpu_seconds(self.proc.proc.pid)
                 if self.link is None:
                     self.link = LinkModel(self.link_cfg, self.seed, t_arrive)
+                # The tablet asks for a keyframe once its sink is ready, as the app does in setSink.
+                self._schedule(t_arrive + self.link.reverse_delay(21), "send", (KEYFRAME_REQUEST, b""))
             self.events.append(ev)
             keep()
             return
@@ -1551,6 +1553,10 @@ def device_run(engine, scenario, seed, seconds, capture_fps, extra_engine_args=N
     adb = adb_path or shutil.which("adb") or "/opt/homebrew/bin/adb"
     if not os.path.exists(adb):
         raise RuntimeError("adb not found")
+    trust = subprocess.run([adb, "shell", "dumpsys", "trust"], capture_output=True)
+    if b"deviceLocked=1" in trust.stdout:
+        print("TABLET LOCKED: stop, no measurement, tell the lead", file=sys.stderr)
+        raise SystemExit(3)
     out_dir = tempfile.mkdtemp(prefix="sidetab-device-", dir=out_root)
     state_src = "/tmp/st-tab/Library/Application Support/Sidetab"
     # Short path: an AF_UNIX socket path is limited to ~104 bytes.
@@ -1609,6 +1615,9 @@ def device_run(engine, scenario, seed, seconds, capture_fps, extra_engine_args=N
         run_start = time.time()
         cpu_start = read_cpu_seconds(proc.proc.pid)
         time.sleep(max(0.2, seconds))
+        logcat_txt = ""
+        if out_root:
+            logcat_txt = subprocess.run([adb, "logcat", "-d"], capture_output=True).stdout.decode("utf-8", "replace")
         png = subprocess.run([adb, "exec-out", "screencap", "-p"], capture_output=True).stdout
         shot = None
         if png[:8] == b"\x89PNG\r\n\x1a\n":
@@ -1636,6 +1645,8 @@ def device_run(engine, scenario, seed, seconds, capture_fps, extra_engine_args=N
                 with open(os.path.join(out_dir, "telemetry.jsonl"), "w", encoding="utf-8") as handle:
                     for rec in lines:
                         handle.write(json.dumps(rec, separators=(",", ":")) + "\n")
+                with open(os.path.join(out_dir, "logcat.txt"), "w", encoding="utf-8") as handle:
+                    handle.write(logcat_txt)
             except OSError:
                 pass
         recs = []
@@ -1906,6 +1917,9 @@ def main(argv=None):
             wrapped = ["lockf", "-k", lock1, "lockf", "-k", lock2] + cmd
             print("device run %s ..." % sc, flush=True)
             rc = subprocess.run(wrapped).returncode
+            if rc == 3:
+                print("TABLET LOCKED: stop, no measurement, tell the lead", flush=True)
+                return 3
             if rc == 0 and os.path.exists(out_json):
                 with open(out_json, "r", encoding="utf-8") as handle:
                     got.extend(json.load(handle))

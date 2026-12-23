@@ -508,7 +508,7 @@ priv fn send_message(
     payload: [u8],
     now: i64,
 ) -> CapturedActions needs { engine.EngineHost } {
-    e.handle_mail(engine.EngineMail.ClientMessage { client, kind, payload: payload.to_vec(), received_us: 0u64 }, now)
+    e.handle_mail(engine.EngineMail.ClientMessage { client, kind, payload: payload.to_vec() }, now)
     inspect(e.take_actions())
 }
 
@@ -1081,6 +1081,37 @@ test "activation without screen recording parks the tablet in standby" {
         assert out.sends[0].kind == sidetab.wire.DEACTIVATED
         assert payload_text(out.sends[0].payload) == "{\"reason\":\"Allow Screen Recording for Sidetab on Test Mac, then tap it again\"}"
         assert has_event(out.events, sidetab.control.Event.permissions(false, true))
+    }
+}
+
+test "granting input permission during a session updates trust without reconnect" {
+    provide { FakeHostLive } {
+        let now = 1_000_000i64
+        FakeHostControl.set_perms(engine.CAN_CAPTURE)
+        let e = trusted_engine(now, point1(), "TabA")
+        e.start(now)
+        let _ = inspect(e.take_actions())
+        make_ready(mut e, 7878u16, now)
+        let _ = connect_client(mut e, 601u64, "192.168.1.70:5000", false, point1(), point2(), "TabA", now)
+        let hello = hello_payload("TabA", 1280i64, 800i64, true)
+        let out = send_message(mut e, 601u64, sidetab.wire.HELLO, hello.view_of(), now)
+        assert out.starts.len() == 1u64
+        assert out.input_starts.len() == 1u64
+        assert out.input_starts[0].0 == 601u64
+        assert !out.input_starts[0].1
+
+        // Accessibility is granted mid-session; the same session gets the new trust flag.
+        FakeHostControl.set_perms(engine.CAN_CAPTURE | engine.CAN_INPUT)
+        e.tick(now + engine.PERMISSIONS_INTERVAL_US)
+        let out = inspect(e.take_actions())
+        assert has_event(out.events, sidetab.control.Event.permissions(true, true))
+        assert out.input_trusts.len() == 1u64
+        assert out.input_trusts[0].0 == 601u64
+        assert out.input_trusts[0].1
+        assert out.input_stops.len() == 0u64
+        assert out.starts.len() == 0u64
+        assert out.stops.len() == 0u64
+        assert e.session is .Some
     }
 }
 

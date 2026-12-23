@@ -316,8 +316,7 @@ pub fn ClientLink.send(c: ClientLink, kind: u8, move payload: std.bytes.Bytes) {
     })
     if !open { return }
     let tracked: i64 = payload.len().to_i64() + 21i64
-    let waited: bool = backlog_add(c.core, tracked, 0i64)
-    let _ = waited
+    let _ = backlog_add(c.core, tracked, 0i64)
     if !enqueue_writer(c, WriterItem.Send { kind, payload: move payload }) {
         let _ = backlog_sub(c.core, tracked, 0i64)
     }
@@ -329,8 +328,7 @@ pub fn ClientLink.send_urgent(c: ClientLink, kind: u8, move payload: std.bytes.B
     })
     if !open { return }
     let tracked: i64 = payload.len().to_i64() + 21i64
-    let waited: bool = backlog_add(c.core, tracked, 0i64)
-    let _ = waited
+    let _ = backlog_add(c.core, tracked, 0i64)
     let item = WriterItem.Send { kind, payload: move payload }
     match c.urgent.try_send(move item) {
         .Ok(_) => {
@@ -1100,7 +1098,7 @@ priv fn reader_run(
             handle_reader_input(core, to, input_state, touch_log, scroll_log, fake_cursor, msg_kind, data, received_us)
         } else {
             let copy: Vec<u8> = std.slice.to_vec(data)
-            let _ = send_engine(to, EngineMail.ClientMessage { client: core.id, kind: msg_kind, payload: copy, received_us })
+            let _ = send_engine(to, EngineMail.ClientMessage { client: core.id, kind: msg_kind, payload: copy })
         }
     }
     Os.cipher_free(recv_cipher)

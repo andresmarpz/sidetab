@@ -437,7 +437,7 @@ priv fn tv_expect_client_message(mail: Mailbox<EngineMail>, timeout_us: u64) -> 
             .None => return (false, 0u8, Vec.new<u8>()),
         }
         match move msg {
-            .ClientMessage { client: _, kind, payload, received_us: _ } => return (true, kind, payload),
+            .ClientMessage { client: _, kind, payload } => return (true, kind, payload),
             .ClientOpened { link } => ClientLink.release(move link),
             other => drop_engine_mail(move other),
         }
@@ -676,6 +676,83 @@ test "oversized encrypted frames close with invalid encrypted frame length" {
                 client.close()
                 ClientLink.release(move link)
             }
+            config.stop()
+            std.tasks.Task.join_ok<()>(move server_task)
+        }
+        to.close()
+        tv_close_mailbox(move mail)
+        ServerConfig.release(move config)
+    }
+}
+
+test "granting input trust takes effect on the same reader without reconnect" {
+    provide { std.sys.Host, Os, std.tasks.PoolTasks, WorkerStart } {
+        let mail: Mailbox<EngineMail> = Mailbox.new()
+        let to: Sender<EngineMail> = mail.sender()
+        let config: ServerConfig = ServerConfig.new("host-id", "Test Host", 0u16, false, false)
+        let port: u16 = 0u16
+        scope {
+            let server_task = fork { tv_start_server_fork(config, to) }
+            port = tv_wait_port(mail)
+            let (link, client): (ClientLink, TClient) = tv_connect_handshake(mail, std.sys.SocketAddr.localhost(port))
+            ClientLink.set_input_mode(link, true, true)
+            ClientLink.start_input(link, false)
+            ClientLink.set_input_target(link, InputTarget {
+                display_id: 1u32
+                x: 0i32
+                y: 0i32
+                width: 1280u32
+                height: 800u32
+                video_height: 800u32
+            })
+            let payload: Vec<u8> = Vec.with_capacity<u8>(9u64)
+            payload.push_byte(1u8)
+            payload.push_u32_be(std.f32.to_bits(0.5f32))
+            payload.push_u32_be(std.f32.to_bits(0.5f32))
+            tv_check(client_tv_send_frame(mut client, sidetab.wire.POINTER, payload.view_of()))
+            let saw_trace: bool = false
+            let quiet_until: u64 = Os.now_us() + 300_000u64
+            while Os.now_us() < quiet_until {
+                let maybe: Option<EngineMail> = tv_next_mail(mail, 50_000u64)
+                match move maybe {
+                    .Some(msg) => match move msg {
+                        .InputTrace { line } => { let _ = line; saw_trace = true },
+                        .ClientOpened { link: opened } => ClientLink.release(move opened),
+                        other => drop_engine_mail(move other),
+                    },
+                    .None => {}
+                }
+            }
+            tv_check(!saw_trace)
+
+            ClientLink.set_input_trusted(link, true)
+            tv_check(client_tv_send_frame(mut client, sidetab.wire.POINTER, payload.view_of()))
+            let got_trace: bool = false
+            let deadline: u64 = Os.now_us() + 2_000_000u64
+            while Os.now_us() < deadline && !got_trace {
+                let maybe: Option<EngineMail> = tv_next_mail(mail, 100_000u64)
+                match move maybe {
+                    .Some(msg) => match move msg {
+                        .InputTrace { line } => {
+                            if line.starts_with("{\"t\":\"in\"") { got_trace = true } else { let _ = line }
+                        },
+                        .ClientOpened { link: opened } => ClientLink.release(move opened),
+                        other => drop_engine_mail(move other),
+                    },
+                    .None => {}
+                }
+            }
+            tv_check(got_trace)
+            match ClientLink.fake_cursor_position(link) {
+                .Some(point) => {
+                    tv_check(point.0 == 640.0f64)
+                    tv_check(point.1 == 400.0f64)
+                },
+                .None => tv_check(false),
+            }
+            client.close()
+            let _ = tv_expect_client_closed(mail, 2_000_000u64)
+            ClientLink.release(move link)
             config.stop()
             std.tasks.Task.join_ok<()>(move server_task)
         }

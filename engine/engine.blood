@@ -314,8 +314,8 @@ pub fn Engine.handle_mail(mut e: Engine, move mail: EngineMail, now_us: i64) -> 
             open_client(mut e, client, peer, loopback)
         },
         .ClientHello { client, payload } => e.handle_client_hello(client, payload.view_of(), now_us),
-        .ClientMessage { client, kind, payload, received_us } => {
-            handle_client_message(mut e, client, kind, payload.view_of(), now_us, received_us)
+        .ClientMessage { client, kind, payload } => {
+            handle_client_message(mut e, client, kind, payload.view_of(), now_us)
         },
         .ClientClosed { client, peer, reason } => handle_client_closed(mut e, client, peer, reason),
         .Session { session, note } => handle_session_note(mut e, session, note, now_us),
@@ -451,8 +451,6 @@ pub fn Engine.client_index(e: Engine, client: u64) -> Option<u64> {
     }
     .None
 }
-
-
 
 pub fn Engine.open_client(mut e: Engine, client: u64, peer: str, is_loopback: bool) {
     record_log(mut e, "client connected from ${peer}")
@@ -683,7 +681,7 @@ priv fn prune_timed(mut items: Vec<TimedKey>, now_us: i64, interval: i64) {
 
 // ---- Client messages -----------------------------------------------------------------------
 
-priv fn handle_client_message(mut e: Engine, client: u64, kind: u8, payload: [u8], now_us: i64, received_us: u64) -> () needs { EngineHost } {
+priv fn handle_client_message(mut e: Engine, client: u64, kind: u8, payload: [u8], now_us: i64) -> () needs { EngineHost } {
     let index = match e.client_index(client) {
         .Some(i) => i,
         .None => return,
@@ -760,7 +758,6 @@ priv fn handle_client_message(mut e: Engine, client: u64, kind: u8, payload: [u8
             } else if session_client(e) == .Some(client) {
                 let is_input: bool = kind == sidetab.wire.POINTER || kind == sidetab.wire.SCROLL || kind == sidetab.wire.RIGHT_CLICK
                 if !is_input && e.session is .Some(s) {
-                    let _ = received_us
                     let session_id = s.id
                     e.actions.push(Action.SessionMessage {
                         id: session_id
@@ -772,8 +769,6 @@ priv fn handle_client_message(mut e: Engine, client: u64, kind: u8, payload: [u8
         },
     }
 }
-
-
 
 // ---- Pairing -------------------------------------------------------------------------------
 

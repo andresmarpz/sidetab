@@ -1,0 +1,59 @@
+namespace engine;
+
+/// How any thread hands work to a loop: the channel holds the items, the native queue wakes the
+/// loop, which waits for OS events and mail in one place. Linear through its channel; saying so with
+/// `linear` would stop other threads from sharing it.
+pub struct Mailbox<T> {
+    queue: u64
+    items: std.sync.Channel<T>
+}
+
+pub struct Sender<T> {
+    queue: u64
+    items: std.sync.Sink<T>
+}
+
+pub fn Mailbox.new<T: ?Discard + std.Portable>() -> Mailbox<T> needs { Os } {
+    Mailbox { queue: Os.queue_new(), items: std.sync.Channel.unbounded() }
+}
+
+pub fn Mailbox.sender<T: ?Discard + std.Portable>(m: Mailbox<T>) -> Sender<T> {
+    Sender { queue: m.queue, items: m.items.sink() }
+}
+
+/// The next OS event, or none after `timeout_us`. On [[EVENT_WAKE]], call [[Mailbox.take]] until it is empty.
+pub fn Mailbox.wait<T: ?Discard + std.Portable>(m: Mailbox<T>, timeout_us: i64) -> Option<Event> needs { Os } {
+    let event = Event { kind: 0, source: 0, handle: 0, a: 0, b: 0, c: 0 }
+    if Os.queue_wait(m.queue, mut event, timeout_us) == 0 { return .None }
+    .Some(event)
+}
+
+pub fn Mailbox.take<T: ?Discard + std.Portable>(m: Mailbox<T>) -> Option<T> {
+    match m.items.try_recv() {
+        .Ok(item) => .Some(item),
+        .Err(_) => .None,
+    }
+}
+
+/// Call it after every producer has stopped: the native queue goes away with it.
+pub fn Mailbox.close<T: std.Portable>(move m: Mailbox<T>) needs { Os } {
+    let Mailbox { queue, items } = move m
+    std.sync.Channel.release(move items)
+    Os.queue_free(queue)
+}
+
+pub fn Sender.share<T: ?Discard + std.Portable>(s: Sender<T>) -> Sender<T> {
+    Sender { queue: s.queue, items: s.items.share() }
+}
+
+/// False when the loop has gone.
+pub fn Sender.send<T: std.Portable>(s: Sender<T>, move item: T) -> bool needs { Os } {
+    let sent = s.items.try_send(move item) is .Ok(_)
+    if sent { Os.queue_wake(s.queue) }
+    sent
+}
+
+pub fn Sender.close<T: std.Portable>(move s: Sender<T>) {
+    let Sender { items, .. } = move s
+    std.sync.Sink.release(move items)
+}

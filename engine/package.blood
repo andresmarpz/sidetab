@@ -1,0 +1,20 @@
+/// The host engine for macOS and Windows: server, pairing, sessions and streaming.
+/// Everything the operating system must do is behind `native/platform.h`.
+Package {
+    name: "engine"
+    entry: "engine.main"
+    deps: [
+        Dep { name: "sidetab", source: .Workspace, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["st_*"]
+        macos: Link {
+            c_sources: ["native/queue.c"]
+            c_flags: ["-Wall", "-Wextra", "-fobjc-arc"]
+        }
+        windows: Link {
+            c_sources: ["native/queue.c"]
+            c_flags: ["-Wall", "-Wextra"]
+        }
+    }
+}

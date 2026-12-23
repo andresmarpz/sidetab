@@ -1,0 +1,238 @@
+/// The operating system as the engine sees it. `native/platform.h` documents every call; this file
+/// only declares it, name for name.
+namespace engine;
+
+@repr(C)
+@derive(Copy)
+pub struct Event {
+    kind: u32
+    source: u32
+    handle: u64
+    a: u64
+    b: u64
+    c: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Rect {
+    x: f64
+    y: f64
+    width: f64
+    height: f64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct PixelRect {
+    x: u32
+    y: u32
+    width: u32
+    height: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct FrameInfo {
+    width: u32
+    height: u32
+    format: u32
+    dirty_count: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DisplayMode {
+    display_id: u32
+    active: u32
+    x: i32
+    y: i32
+    point_width: u32
+    point_height: u32
+    pixel_width: u32
+    pixel_height: u32
+    refresh_hz: f64
+    scale: f64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DisplayRequest {
+    pixel_width: u32
+    pixel_height: u32
+    max_pixel_width: u32
+    max_pixel_height: u32
+    refresh_hz: u32
+    max_refresh_hz: u32
+    serial: u32
+    reserved: u32
+    millimeters_wide: f64
+    millimeters_high: f64
+    scale: f64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct PointSize {
+    width: u32
+    height: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct CaptureConfig {
+    width: u32
+    height: u32
+    fps: u32
+    format: u32
+    shows_cursor: u32
+    reserved: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct EncoderConfig {
+    id: u32
+    width: u32
+    height: u32
+    fps: u32
+    crop: PixelRect
+    bitrate: u32
+    high_bitrate: u32
+    max_qp: u32
+    software: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Point {
+    x: u32
+    y: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Match {
+    x: i32
+    y: i32
+    probe: i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct BlockCopy {
+    sx: u32
+    sy: u32
+    dx: u32
+    dy: u32
+    width: u32
+    height: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct CursorShape {
+    width: u32
+    height: u32
+    hot_x: u32
+    hot_y: u32
+}
+
+pub const EVENT_WAKE: u32 = 1u32
+pub const EVENT_FRAME: u32 = 2u32
+pub const EVENT_CAPTURE_FAILED: u32 = 3u32
+pub const EVENT_STILL: u32 = 4u32
+pub const EVENT_SAMPLE: u32 = 5u32
+pub const EVENT_SAMPLE_DROPPED: u32 = 6u32
+pub const EVENT_ENCODER_FAILED: u32 = 7u32
+pub const EVENT_DISPLAY_CHANGED: u32 = 8u32
+pub const EVENT_QUIT: u32 = 9u32
+pub const EVENT_FRONT_APP: u32 = 10u32
+
+pub const FORMAT_BGRA: u32 = 1u32
+pub const FORMAT_NV12: u32 = 2u32
+
+pub const ENCODE_KEYFRAME: u32 = 1u32
+pub const ENCODE_HIGH_BITRATE: u32 = 2u32
+
+pub const MOUSE_MOVE: u32 = 0u32
+pub const MOUSE_DRAG: u32 = 1u32
+pub const MOUSE_LEFT_DOWN: u32 = 2u32
+pub const MOUSE_LEFT_UP: u32 = 3u32
+pub const MOUSE_RIGHT_DOWN: u32 = 4u32
+pub const MOUSE_RIGHT_UP: u32 = 5u32
+
+pub const CAN_CAPTURE: u32 = 1u32
+pub const CAN_INPUT: u32 = 2u32
+pub const AIRDROP_EVERYONE: u32 = 4u32
+
+pub shareable extern service Os {
+    fn queue_new() -> u64 = "st_queue_new";
+    fn queue_free(queue: u64) = "st_queue_free";
+    fn queue_post(queue: u64, event: Event) = "st_queue_post";
+    fn queue_wake(queue: u64) = "st_queue_wake";
+    fn queue_wait(queue: u64, mut out: Event, timeout_us: i64) -> i32 = "st_queue_wait";
+    fn main_run() = "st_main_run";
+    fn main_quit() = "st_main_quit";
+    fn now_us() -> u64 = "st_now_us";
+    fn bytes_new(data: [u8]) -> u64 = "st_bytes_new";
+    fn bytes_len(bytes: u64) -> u64 = "st_bytes_len";
+    fn bytes_read(bytes: u64, mut out: [u8]) -> i32 = "st_bytes_read";
+    fn bytes_free(bytes: u64) = "st_bytes_free";
+    fn frame_from_bgra(pixels: [u8], width: u32, height: u32, dirty: [Rect]) -> u64 = "st_frame_from_bgra";
+    fn frame_retain(frame: u64) = "st_frame_retain";
+    fn frame_release(frame: u64) = "st_frame_release";
+    fn frame_info(frame: u64, mut out: FrameInfo) -> i32 = "st_frame_info";
+    fn frame_dirty(frame: u64, mut out: [Rect]) -> u64 = "st_frame_dirty";
+    fn frame_read(frame: u64, plane: u32, rect: PixelRect, mut out: [u8]) -> i32 = "st_frame_read";
+    fn frame_sample(frame: u64, xs: [u32], ys: [u32], mut out: [u8]) -> i32 = "st_frame_sample";
+    fn frame_rect_equal(a: u64, b: u64, rect: PixelRect) -> i32 = "st_frame_rect_equal";
+    fn display_create(queue: u64, request: DisplayRequest, modes: [PointSize]) -> u64 = "st_display_create";
+    fn display_destroy(display: u64) = "st_display_destroy";
+    fn display_reapply(display: u64) -> i32 = "st_display_reapply";
+    fn display_mode(display: u64, mut out: DisplayMode) -> i32 = "st_display_mode";
+    fn display_select(display: u64, wanted: DisplayMode) -> i32 = "st_display_select";
+    fn display_move(display: u64, x: i32, y: i32) -> i32 = "st_display_move";
+    fn displays(mut out: [DisplayMode]) -> u64 = "st_displays";
+    fn display_driver(mut detail: [u8], mut len: u64) -> i32 = "st_display_driver";
+    fn display_driver_dir(mut out: [u8]) -> u64 = "st_display_driver_dir";
+    fn display_detach_stale() -> i32 = "st_display_detach_stale";
+    fn display_watchdog(arguments: [u8]) = "st_display_watchdog";
+    fn capture_start(queue: u64, display: u64, config: CaptureConfig) -> u64 = "st_capture_start";
+    fn capture_still(capture: u64, request_id: u32) = "st_capture_still";
+    fn capture_stop(capture: u64) = "st_capture_stop";
+    fn encoder_new(queue: u64, config: EncoderConfig) -> u64 = "st_encoder_new";
+    fn encoder_submit(encoder: u64, frame: u64, pts_us: u64, flags: u32) = "st_encoder_submit";
+    fn encoder_set_bitrate(encoder: u64, bitrate: u32, high_bitrate: u32) = "st_encoder_set_bitrate";
+    fn encoder_free(encoder: u64) = "st_encoder_free";
+    fn regions_new(width: u32, height: u32) -> u64 = "st_regions_new";
+    fn regions_free(regions: u64) = "st_regions_free";
+    fn regions_changed(regions: u64, frame: u64, mut bits: [u32]) -> i32 = "st_regions_changed";
+    fn regions_shift_mismatch(regions: u64, frame: u64, dx: i32, dy: i32, area: PixelRect, mut bits: [u32]) -> i32 = "st_regions_shift_mismatch";
+    fn regions_probe_hashes(regions: u64, frame: u64, points: [Point], mut hashes: [u64], mut uniform: [u32]) -> i32 = "st_regions_probe_hashes";
+    fn regions_reference_matches(regions: u64, sorted_hashes: [u64], area: PixelRect, mut out: [Match]) -> i64 = "st_regions_reference_matches";
+    fn regions_apply_copies(regions: u64, copies: [BlockCopy]) -> i32 = "st_regions_apply_copies";
+    fn regions_pack(regions: u64, frame: u64, rects: [PixelRect], also_commit: [PixelRect], mut out: [u8]) -> u64 = "st_regions_pack";
+    fn regions_commit(regions: u64, frame: u64, rects: [PixelRect]) -> i32 = "st_regions_commit";
+    fn input_mouse(action: u32, x: f64, y: f64) -> i32 = "st_input_mouse";
+    fn input_scroll(dx: i32, dy: i32, at_point: u32, x: f64, y: f64) -> i32 = "st_input_scroll";
+    fn cursor_position(mut x: f64, mut y: f64) -> i32 = "st_cursor_position";
+    fn cursor_shape(scale: f64, mut info: CursorShape, mut rgba: [u8]) -> u64 = "st_cursor_shape";
+    fn random(mut out: [u8]) -> i32 = "st_random";
+    fn p256_generate(mut private_key: [u8], mut public_key: [u8]) -> i32 = "st_p256_generate";
+    fn p256_public(private_key: [u8], mut public_key: [u8]) -> i32 = "st_p256_public";
+    fn p256_shared(private_key: [u8], peer_public: [u8], mut secret: [u8]) -> i32 = "st_p256_shared";
+    fn cipher_new(key: [u8]) -> u64 = "st_cipher_new";
+    fn cipher_free(cipher: u64) = "st_cipher_free";
+    fn cipher_seal(cipher: u64, nonce: [u8], aad: [u8], plain: [u8], mut out: [u8]) -> i32 = "st_cipher_seal";
+    fn cipher_open(cipher: u64, nonce: [u8], aad: [u8], sealed: [u8], mut out: [u8]) -> i32 = "st_cipher_open";
+    fn advertise(name: [u8], kind: [u8], port: u16, txt: [u8]) -> u64 = "st_advertise";
+    fn advertise_stop(service: u64) = "st_advertise_stop";
+    fn interfaces(mut out: [u8]) -> u64 = "st_interfaces";
+    fn host_name(mut out: [u8]) -> u64 = "st_host_name";
+    fn data_dir(mut out: [u8]) -> u64 = "st_data_dir";
+    fn permissions(request: u32) -> u32 = "st_permissions";
+    fn watch_system(queue: u64) = "st_watch_system";
+    fn streaming(active: u32) = "st_streaming";
+    fn log(text: [u8]) = "st_log";
+}

@@ -56,3 +56,22 @@ blood check && blood lint && blood test
 Commit on your own branch, one commit, message `core: port <module> to Blood`. Never push, never
 touch files outside your task, never edit test vectors. Report: files, public API, test output,
 every behaviour difference you found, and anything unfinished. An honest gap is fine; a hidden one is not.
+
+## The engine
+
+- `engine/native/platform.h` is the contract with the operating system; `engine/platform.blood`
+  declares the same calls for Blood. Change both together, and tell the owner of the port.
+- `engine/mailbox.blood`: how threads talk to a loop. The engine loop owns clients and pairing, the
+  session loop owns one stream. Each waits on one native queue, for OS events and mail alike.
+  State has one owner; nothing is shared behind a lock unless it is a counter.
+- A struct that holds a `Channel` or `Sink` is linear by itself. Do not write `linear` on it, or
+  `fork` refuses to share it.
+- `fork` bodies call one named function. An `extern service` used in a fork must be `shareable`.
+- `Vec.new()` and `Channel.new()` take their type from the left side: `let v: Vec<u8> = Vec.new()`.
+
+Build for Windows from macOS or Linux:
+
+```sh
+source scripts/windows-sdk.sh
+blood build engine.main --opt 3 --target x86_64-pc-windows-msvc -o build/sidetab-engine.exe
+```

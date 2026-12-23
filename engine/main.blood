@@ -1,0 +1,26 @@
+namespace engine;
+
+fn add_up(mail: Mailbox<u64>) -> u64 needs { Os } {
+    let sum = 0u64
+    while sum < 6 {
+        if mail.wait(1_000_000) is .Some(_) {
+            while mail.take() is .Some(n) { sum = sum + n }
+        }
+    }
+    sum
+}
+
+fn main() {
+    provide { std.sys.Host, Os, std.tasks.PoolTasks } {
+        let mail: Mailbox<u64> = Mailbox.new()
+        let sender = mail.sender()
+        scope {
+            let reader = fork { add_up(mail) }
+            for n in 1..4u64 { let _ = sender.send(n) }
+            let total = std.tasks.Task.join_ok(move reader)
+            std.sys.Stdio.eprintln("mailbox $total")
+        }
+        sender.close()
+        mail.close()
+    }
+}

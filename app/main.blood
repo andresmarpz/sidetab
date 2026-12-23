@@ -31,7 +31,7 @@ fn scene_pair_request(mut s: State, kind: PairKind, code: str, transport: Transp
     })
 }
 
-fn scene_state(name: str, now_ns: u64) -> State {
+pub fn scene_state(name: str, now_ns: u64) -> State {
     let s: State = State.sample()
     if name == "get-app" {
         s.onboarding = Option.Some(Step.GetApp)
@@ -309,7 +309,7 @@ fn qr_pixels_nearest(image: QrImage, target: u64) -> Vec<u8> {
     out
 }
 
-fn upload_snapshot_qr(s: State, mut sh: ui.Window) -> ui.ImageId needs { ui.WindowHost } {
+pub fn upload_snapshot_qr(s: State, mut sh: ui.Window) -> ui.ImageId needs { ui.WindowHost } {
     if s.pair_qr is PairQrState.Ready(qr) {
         let px = qr_pixels_nearest(qr.image, 400u64)
         return sh.upload_image(px.view_of(), 400u64, 400u64)
@@ -663,7 +663,7 @@ fn after_turn(mut r: ui.app.Runner<WinId, UiMsg>, mut rt: AppRuntime) needs { ui
     }
 }
 
-fn run_real_app(move state: State, minimize_start: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, Panel, WakerHost, LoginItem } {
+fn run_real_app(move state: State, minimize_start: bool, fake_source: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, Panel, WakerHost, LoginItem } {
     Panel.set_app_id()
     let now: u64 = std.perf.now_ns()
     let dark: bool = Panel.system_dark() != 0i32
@@ -690,7 +690,14 @@ fn run_real_app(move state: State, minimize_start: bool) -> u8 needs { std.sys.C
     }
     Panel.set_app_id()
     let main_host: u64 = r.window_handle(WIN_MAIN)
-    rt.app.state.setup(Waker.window(main_host))
+    if fake_source {
+        let extra: Vec<str> = Vec.with_capacity<str>(2u64)
+        extra.push("--fake-source")
+        extra.push("--no-bonjour")
+        rt.app.state.setup_with_engine(Waker.window(main_host), Option.None, Option.None, extra.view_of())
+    } else {
+        rt.app.state.setup(Waker.window(main_host))
+    }
     let workers_opt: Option<Workers> = rt.app.state.take_workers()
     match move workers_opt {
         Option.None => {
@@ -730,10 +737,23 @@ pub fn main() -> u8 {
         let out: str = ""
         let mode_theme: str = "light"
         let mode_scene: str = ""
+        let bench_mode: str = ""
+        let bench_duration: u64 = 30u64
+        let fake_source: bool = false
         let snapshot: bool = false
         let mut_i: u64 = 0u64
         while mut_i < args.len() {
-            if args[mut_i] == "--snap" {
+            if args[mut_i] == "--bench" {
+                if mut_i + 1u64 < args.len() {
+                    bench_mode = args[mut_i + 1u64].clone()
+                    mut_i += 2u64
+                } else {
+                    mut_i += 1u64
+                }
+            } else if args[mut_i] == "--duration" && mut_i + 1u64 < args.len() {
+                bench_duration = std.num.parse_u64(args[mut_i + 1u64]) ?? bench_duration
+                mut_i += 2u64
+            } else if args[mut_i] == "--snap" {
                 snapshot = true
                 if mut_i + 1u64 < args.len() {
                     out = args[mut_i + 1u64].clone()
@@ -747,15 +767,23 @@ pub fn main() -> u8 {
             } else if args[mut_i] == "--scene" && mut_i + 1u64 < args.len() {
                 mode_scene = args[mut_i + 1u64].clone()
                 mut_i += 2u64
+            } else if args[mut_i] == "--fake-source" {
+                fake_source = true
+                mut_i += 1u64
             } else {
                 mut_i += 1u64
+            }
+        }
+        if !bench_mode.is_empty() {
+            return provide { Panel, ui.WindowHost, std.tasks.PoolTasks } {
+                bench_main(bench_mode, mode_scene, mode_theme, bench_duration)
             }
         }
         if !snapshot {
             return provide { Panel, ui.WindowHost, std.sys.Env.Snapshot, std.tasks.PoolTasks, WakerHost.Live, LoginItem.Live } {
                 let state: State = State.new()
                 let minimize: bool = launched_at_login(args.view_of())
-                run_real_app(move state, minimize)
+                run_real_app(move state, minimize, fake_source)
             }
         }
         return provide { Panel, ui.WindowHost, std.tasks.PoolTasks } {

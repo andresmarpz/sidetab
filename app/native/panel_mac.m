@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "panel.h"
@@ -674,4 +675,26 @@ double sp_primary_height(void) {
         if (screens.count == 0) return 0.0;
         return (double)screens[0].frame.size.height;
     }
+}
+
+uint64_t sp_thread_cpu_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return 0uLL;
+    return (uint64_t)ts.tv_sec * 1000000000uLL + (uint64_t)ts.tv_nsec;
+}
+
+static uint64_t g_bench_draw_ns = 0uLL;
+static uint64_t g_bench_draw_count = 0uLL;
+
+void sp_bench_add_draw(uint64_t ns) {
+    g_bench_draw_ns += ns;
+    g_bench_draw_count += 1uLL;
+}
+
+uint64_t sp_bench_draw_ns(void) {
+    return g_bench_draw_ns;
+}
+
+uint64_t sp_bench_draw_count(void) {
+    return g_bench_draw_count;
 }

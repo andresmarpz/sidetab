@@ -423,6 +423,11 @@ pub fn wrap_lines<Msg>(mut v: ui.View<Msg>, text: str, ts: TypeStyle, width: f32
         lines.push("")
         return lines
     }
+    // Most labels fit on one line; one measured span beats measuring every word.
+    if width > 0.0 && v.measure_text(text, font) <= width {
+        lines.push(text.clone())
+        return lines
+    }
     let cur: str = ""
     let space_w = v.measure_text(" ", font)
     let cur_w: f32 = 0.0

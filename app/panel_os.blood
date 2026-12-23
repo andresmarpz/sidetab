@@ -47,6 +47,10 @@ pub extern service Panel {
     fn set_max_size(width: f64, height: f64) -> i32 = "sp_set_max_size";
     fn system_dark() -> i32 = "sp_system_dark";
     fn primary_height() -> f64 = "sp_primary_height";
+    fn thread_cpu_ns() -> u64 = "sp_thread_cpu_ns";
+    fn bench_add_draw(ns: u64) = "sp_bench_add_draw";
+    fn bench_draw_ns() -> u64 = "sp_bench_draw_ns";
+    fn bench_draw_count() -> u64 = "sp_bench_draw_count";
 }
 
 /// Safe from any thread, unlike the rest: the panel calls it from a worker.

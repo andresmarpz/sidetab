@@ -46,6 +46,14 @@ if [ ! -f "$binary" ]; then
   exit 1
 fi
 
+echo "==> Performance gate"
+python="${PYTHON:-$(command -v python3 || true)}"
+if [ -z "$python" ]; then
+  echo "error: python3 is required for the performance gate" >&2
+  exit 1
+fi
+"$python" "$root/tools/panel_compare.py" --blood "$binary" --gate
+
 echo "==> Bundle"
 rm -rf "$bundle"
 mkdir -p "$macos" "$resources"

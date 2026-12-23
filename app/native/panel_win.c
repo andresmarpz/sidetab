@@ -1213,3 +1213,31 @@ int32_t sp_system_dark(void) {
 double sp_primary_height(void) {
     return 0.0;
 }
+
+uint64_t sp_thread_cpu_ns(void) {
+    FILETIME created, exited, kernel, user;
+    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) return 0uLL;
+    ULARGE_INTEGER k, u;
+    k.LowPart = kernel.dwLowDateTime;
+    k.HighPart = kernel.dwHighDateTime;
+    u.LowPart = user.dwLowDateTime;
+    u.HighPart = user.dwHighDateTime;
+    // FILETIME counts 100 ns ticks.
+    return (k.QuadPart + u.QuadPart) * 100uLL;
+}
+
+static uint64_t g_bench_draw_ns = 0uLL;
+static uint64_t g_bench_draw_count = 0uLL;
+
+void sp_bench_add_draw(uint64_t ns) {
+    g_bench_draw_ns += ns;
+    g_bench_draw_count += 1uLL;
+}
+
+uint64_t sp_bench_draw_ns(void) {
+    return g_bench_draw_ns;
+}
+
+uint64_t sp_bench_draw_count(void) {
+    return g_bench_draw_count;
+}

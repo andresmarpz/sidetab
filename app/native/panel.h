@@ -51,6 +51,12 @@ void sp_minimize_app(void);  // for a launch from the login item
 int32_t sp_set_max_size(double width, double height);  // content maximum in points; 1 ok, 0 unsupported
 int32_t sp_system_dark(void);       // 1 when the system appearance is dark
 double sp_primary_height(void);     // primary display height in points (macOS top-left coordinate base)
+// CPU time consumed by the calling thread, in nanoseconds (for performance measurements).
+uint64_t sp_thread_cpu_ns(void);
+// Accumulated wall time spent drawing views, for the headless benchmark harness.
+void sp_bench_add_draw(uint64_t ns);
+uint64_t sp_bench_draw_ns(void);
+uint64_t sp_bench_draw_count(void);
 
 #ifdef __cplusplus
 }

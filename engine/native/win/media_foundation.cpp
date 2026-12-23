@@ -684,35 +684,6 @@ bool make_memory_buffer(const uint8_t *bytes, size_t len, ComPtr<IMFMediaBuffer>
     return true;
 }
 
-bool extract_sample_bytes(IMFSample *sample, std::vector<uint8_t> &out, std::string &error) {
-    ComPtr<IMFMediaBuffer> buf;
-    HRESULT hr = sample->ConvertToContiguousBuffer(&buf);
-    if (FAILED(hr)) {
-        error = fmt("ConvertToContiguousBuffer failed: 0x%08x", (unsigned)hr);
-        return false;
-    }
-    if (!buf) {
-        error = "ConvertToContiguousBuffer returned null buffer";
-        return false;
-    }
-    uint8_t *ptr = nullptr;
-    DWORD cur_len = 0;
-    hr = buf->Lock(&ptr, nullptr, &cur_len);
-    if (FAILED(hr)) {
-        error = fmt("Lock(out) failed: 0x%08x", (unsigned)hr);
-        return false;
-    }
-    if (cur_len > 0 && !ptr) {
-        buf->Unlock();
-        error = "Lock(out) returned null buffer";
-        return false;
-    }
-    out.clear();
-    if (cur_len > 0) out.assign(ptr, ptr + cur_len);
-    (void)buf->Unlock();
-    return true;
-}
-
 bool read_activate_name(IMFActivate *act, std::string &out) {
     UINT32 len = 0;
     if (FAILED(act->GetStringLength(MFT_FRIENDLY_NAME_Attribute, &len))) return false;
@@ -776,6 +747,9 @@ public:
     bool bitrate_raised = false;
     bool low_delay_vbr = false;
     AnnexBNormalizer normalizer;
+    std::vector<uint8_t> normalize_scratch;
+    std::vector<uint8_t> cropped_scratch;
+    std::vector<uint8_t> resized_scratch;
     std::vector<uint8_t> nv12_scratch;
     std::unique_ptr<GpuNv12Converter> gpu_converter;
     size_t pending_need_input = 0;
@@ -826,8 +800,10 @@ public:
             error = "CPU frame buffer is smaller than its dimensions";
             return false;
         }
-        std::vector<uint8_t> cropped;
-        std::vector<uint8_t> resized;
+        std::vector<uint8_t> &cropped = cropped_scratch;
+        std::vector<uint8_t> &resized = resized_scratch;
+        cropped.clear();
+        resized.clear();
         uint64_t convert_start = st_now_us();
         if (req.has_crop) {
             if (req.crop_w == config.width && req.crop_h == config.height) {
@@ -988,10 +964,26 @@ public:
                     has_sample = false;
                     return true;
                 }
-                std::vector<uint8_t> bytes;
+                ComPtr<IMFMediaBuffer> out_buffer;
+                HRESULT buffer_hr = taken->ConvertToContiguousBuffer(&out_buffer);
+                if (FAILED(buffer_hr) || !out_buffer) {
+                    error = fmt("ConvertToContiguousBuffer failed: 0x%08x", (unsigned)buffer_hr);
+                    return false;
+                }
+                uint8_t *locked = nullptr;
+                DWORD locked_len = 0;
                 uint64_t extract_start = st_now_us();
-                if (!extract_sample_bytes(taken.Get(), bytes, error)) return false;
+                buffer_hr = out_buffer->Lock(&locked, nullptr, &locked_len);
                 copy_us += st_now_us() - extract_start;
+                if (FAILED(buffer_hr)) {
+                    error = fmt("Lock(out) failed: 0x%08x", (unsigned)buffer_hr);
+                    return false;
+                }
+                if (locked_len > 0 && !locked) {
+                    (void)out_buffer->Unlock();
+                    error = "Lock(out) returned null buffer";
+                    return false;
+                }
                 UINT32 clean_val = 0;
                 if (FAILED(taken->GetUINT32(MFSampleExtension_CleanPoint, &clean_val))) clean_val = 0;
                 bool clean_point = clean_val != 0;
@@ -1000,14 +992,25 @@ public:
                 if (SUCCEEDED(taken->GetSampleTime(&sample_time)) && sample_time >= 0) {
                     sample_pts = (uint64_t)(sample_time / 10);
                 }
-                std::vector<uint8_t> annex_b;
+                const uint8_t *normalized_data = nullptr;
+                size_t normalized_len = 0;
                 bool keyframe = false;
-                uint64_t normalize_start = st_now_us();
-                bool normalized = normalizer.normalize(bytes.empty() ? nullptr : bytes.data(), bytes.size(),
-                                                       clean_point, annex_b, keyframe);
-                copy_us += st_now_us() - normalize_start;
+                bool normalized = false;
+                uint64_t copy_start = st_now_us();
+                StHandle event_bytes = 0;
+                if (locked_len > 0) {
+                    normalized = normalizer.normalize(locked, locked_len, clean_point, normalized_data, normalized_len,
+                                                      keyframe, normalize_scratch);
+                    if (normalized) event_bytes = st_bytes_new(normalized_data, normalized_len);
+                }
+                copy_us += st_now_us() - copy_start;
+                (void)out_buffer->Unlock();
                 if (normalized) {
-                    out_sample_encoded.annex_b = std::move(annex_b);
+                    if (!event_bytes) {
+                        error = "st_bytes_new failed";
+                        return false;
+                    }
+                    out_sample_encoded.bytes = event_bytes;
                     out_sample_encoded.keyframe = keyframe;
                     out_sample_encoded.pts_us = sample_pts;
                     has_sample = true;

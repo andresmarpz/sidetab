@@ -290,17 +290,15 @@ void post_dropped(Encoder *encoder, uint64_t pts_us) {
 }
 
 void post_sample(Encoder *encoder, uint64_t pts_us, const EncodedSample &sample, uint64_t scale_us) {
-    StHandle bytes = st_bytes_new(sample.annex_b.data(), sample.annex_b.size());
-    if (!bytes) {
-        win_log("[encoder %u] st_bytes_new failed for %llu byte sample", encoder->config.id,
-                (unsigned long long)sample.annex_b.size());
+    if (!sample.bytes) {
+        win_log("[encoder %u] sample has no bytes handle", encoder->config.id);
         post_dropped(encoder, pts_us);
         return;
     }
     StEvent event{};
     event.kind = ST_EVENT_SAMPLE;
     event.source = encoder->config.id;
-    event.handle = bytes;
+    event.handle = sample.bytes;
     event.a = pts_us;
     event.b = sample.keyframe ? 1 : 0;
     event.c = scale_us;
@@ -612,8 +610,8 @@ void AnnexBNormalizer::seed_parameter_sets(const uint8_t *data, size_t len) {
     }
 }
 
-bool AnnexBNormalizer::normalize(const uint8_t *raw, size_t raw_len, bool hinted_keyframe, std::vector<uint8_t> &out,
-                                 bool &is_keyframe) {
+bool AnnexBNormalizer::normalize(const uint8_t *raw, size_t raw_len, bool hinted_keyframe, const uint8_t *&out_data,
+                                 size_t &out_len, bool &is_keyframe, std::vector<uint8_t> &scratch) {
     std::vector<NalRange> nals = split_annex_b(raw, raw_len);
     if (nals.empty()) return false;
 
@@ -621,53 +619,85 @@ bool AnnexBNormalizer::normalize(const uint8_t *raw, size_t raw_len, bool hinted
     std::vector<NalRange> frame_sps;
     std::vector<NalRange> frame_pps;
     std::vector<NalRange> other_nals;
+    bool has_aud = false;
+    bool order_ok = true;
+    int phase = 0;
+    bool all_four_byte = true;
+    size_t expected_start = 0;
 
     for (const NalRange &range : nals) {
+        if (range.start < 4 || range.start - 4 != expected_start || raw[range.start - 4] != 0 ||
+            raw[range.start - 3] != 0 || raw[range.start - 2] != 0 || raw[range.start - 1] != 1) {
+            all_four_byte = false;
+        }
+        expected_start = range.end;
         size_t len = range.end - range.start;
         if (len == 0) continue;
         const uint8_t *nal = raw + range.start;
-        switch (nal[0] & 0x1f) {
+        uint8_t type = nal[0] & 0x1f;
+        switch (type) {
             case 7:
                 observe_param_set(nal, len);
                 frame_sps.push_back(range);
+                if (phase > 1) order_ok = false;
+                phase = 1;
                 break;
             case 8:
                 observe_param_set(nal, len);
                 frame_pps.push_back(range);
+                if (phase > 2) order_ok = false;
+                phase = 2;
                 break;
             case 9:
-                // Drop Access Unit Delimiters so keyframes start directly with SPS + PPS.
+                has_aud = true;
                 break;
             case 5:
                 has_idr = true;
                 other_nals.push_back(range);
+                phase = 3;
                 break;
             default:
                 other_nals.push_back(range);
+                phase = 3;
                 break;
         }
     }
 
     if (other_nals.empty()) return false;
-
     is_keyframe = hinted_keyframe || has_idr;
-    out.clear();
-    out.reserve(raw_len + 64);
 
-    if (is_keyframe) {
-        if (!frame_sps.empty()) {
-            for (const NalRange &range : frame_sps) push_nal(out, raw + range.start, range.end - range.start);
+    // Fast path: the normalized stream is byte-identical to the source buffer.
+    bool identity = all_four_byte && !has_aud && order_ok && (raw_len > 0);
+    if (identity) {
+        if (is_keyframe) {
+            identity = !frame_sps.empty() && !frame_pps.empty();
         } else {
-            for (const auto &s : sps) push_nal(out, s.data(), s.size());
-        }
-        if (!frame_pps.empty()) {
-            for (const NalRange &range : frame_pps) push_nal(out, raw + range.start, range.end - range.start);
-        } else {
-            for (const auto &p : pps) push_nal(out, p.data(), p.size());
+            identity = frame_sps.empty() && frame_pps.empty();
         }
     }
+    if (identity) {
+        out_data = raw;
+        out_len = raw_len;
+        return true;
+    }
 
-    for (const NalRange &range : other_nals) push_nal(out, raw + range.start, range.end - range.start);
+    scratch.clear();
+    scratch.reserve(raw_len + 64);
+    if (is_keyframe) {
+        if (!frame_sps.empty()) {
+            for (const NalRange &range : frame_sps) push_nal(scratch, raw + range.start, range.end - range.start);
+        } else {
+            for (const auto &s : sps) push_nal(scratch, s.data(), s.size());
+        }
+        if (!frame_pps.empty()) {
+            for (const NalRange &range : frame_pps) push_nal(scratch, raw + range.start, range.end - range.start);
+        } else {
+            for (const auto &p : pps) push_nal(scratch, p.data(), p.size());
+        }
+    }
+    for (const NalRange &range : other_nals) push_nal(scratch, raw + range.start, range.end - range.start);
+    out_data = scratch.data();
+    out_len = scratch.size();
     return true;
 }
 

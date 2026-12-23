@@ -9,7 +9,7 @@
 #include <vector>
 
 struct EncodedSample {
-    std::vector<uint8_t> annex_b;
+    StHandle bytes = 0;  // event-owned st_bytes_new handle, written directly from the source
     bool keyframe = false;
     uint64_t pts_us = 0;
 };
@@ -59,8 +59,9 @@ struct AnnexBNormalizer {
     std::vector<std::vector<uint8_t>> pps;
 
     void seed_parameter_sets(const uint8_t *data, size_t len);
-    bool normalize(const uint8_t *raw, size_t raw_len, bool hinted_keyframe, std::vector<uint8_t> &out,
-                   bool &is_keyframe);
+    // Writes the normalized stream either as a view of raw (zero-copy identity) or in scratch.
+    bool normalize(const uint8_t *raw, size_t raw_len, bool hinted_keyframe, const uint8_t *&out_data,
+                   size_t &out_len, bool &is_keyframe, std::vector<uint8_t> &scratch);
 
 private:
     void observe_param_set(const uint8_t *nal, size_t len);

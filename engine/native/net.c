@@ -27,10 +27,10 @@ typedef int Sock;
 #endif
 
 // Keep unsent bytes bounded so a blocking write reflects the link, not a deep kernel queue.
-// Loopback measurement on macOS with a non-reading peer: default TCP_NOTSENT_LOWAT 0 buffered
-// 272 KiB in the socket before blocking; 32 KiB cut SO_NWRITE to 37 KiB (~6.5 ms at 40 Mb/s)
-// without the throughput cap a small SO_SNDBUF imposes. Windows has no TCP_NOTSENT_LOWAT, so
-// it uses a 64 KiB SO_SNDBUF.
+// Loopback measurement on macOS with a non-reading peer (SO_NWRITE with a blocked 16 KiB send):
+// default TCP_NOTSENT_LOWAT 0 held 657080 B; TCP_NOTSENT_LOWAT 32768 held 279680 B (~56 ms at
+// 40 Mb/s), while SO_SNDBUF=16384 held 16384 B but caps throughput. Windows has no
+// TCP_NOTSENT_LOWAT, so it uses SO_SNDBUF=65536 (65536 B blocked on macOS).
 static void tune_stream(Sock sock) {
     int one = 1;
     setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof(one));

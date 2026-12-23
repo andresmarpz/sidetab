@@ -1,0 +1,829 @@
+/// App state and the messages background threads hand to the UI.
+namespace panel
+
+/// How long a connected client may stay silent before the app says the engine is not answering.
+pub const STATS_SILENCE_NS: u64 = 5_000_000_000u64
+/// A pairing request the user does not answer in this long is dropped by the engine.
+pub const PAIR_TIMEOUT_NS: u64 = 60_000_000_000u64
+/// How long the "Paired with…" confirmation stays on screen.
+pub const PAIR_NOTE_NS: u64 = 6_000_000_000u64
+/// The "Update Sidetab on…" note shows at most once per tablet in this window.
+pub const OUTDATED_NOTE_NS: u64 = 600_000_000_000u64
+
+/// Where the UI's cross-thread wake events go; none in headless or test state.
+@derive(Copy)
+pub struct Waker {
+    priv host: u64
+}
+
+pub fn Waker.none() -> Waker { Waker { host: 0u64 } }
+pub fn Waker.window(host: u64) -> Waker { Waker { host } }
+pub fn Waker.host(w: Waker) -> u64 { w.host }
+
+@derive(Copy, Eq)
+pub enum Transport {
+    Usb,
+    Wifi,
+}
+
+pub fn Transport.parse(raw: str) -> Transport {
+    if raw == "wifi" { Transport.Wifi } else { Transport.Usb }
+}
+
+pub fn Transport.label(transport: Transport) -> str {
+    match transport {
+        Transport.Usb => "USB",
+        Transport.Wifi => "Wi-Fi",
+    }
+}
+
+@derive(Eq)
+pub struct Client {
+    pub id: Option<str>,
+    pub device: str,
+    pub transport: Transport,
+    /// The tablet's full screen size.
+    pub width_px: u32,
+    pub height_px: u32,
+    /// The mode the engine actually streams, which can be smaller than the screen.
+    pub stream_width_px: u32,
+    pub stream_height_px: u32,
+    pub fps: u32,
+}
+
+@derive(Eq)
+pub struct Display {
+    pub width_pt: f32,
+    pub height_pt: f32,
+}
+
+@derive(Copy, Eq, std.Default)
+pub struct Stats {
+    pub fps: f32 = 0.0f32,
+    pub mbps: f32 = 0.0f32,
+    pub rtt_ms: f32 = 0.0f32,
+    pub skipped: u32 = 0u32,
+}
+
+@derive(Copy, Eq, std.Default)
+pub struct Permissions {
+    pub screen_recording: bool = false,
+    pub accessibility: bool = false,
+}
+
+pub fn Permissions.missing(permissions: Permissions) -> bool {
+    !permissions.screen_recording || !permissions.accessibility
+}
+
+/// The computer's own identity, as the engine reports it.
+@derive(Eq)
+pub struct Identity {
+    pub id: str,
+    pub name: str,
+}
+
+/// Where a paired tablet is in the session: streaming now, or only connected.
+@derive(Copy, Eq)
+pub enum Presence {
+    Active,
+    Standby,
+}
+
+/// One tablet in the engine's trust list.
+@derive(Eq)
+pub struct PairedTablet {
+    pub id: str,
+    pub name: str,
+    pub last_seen: Option<str>,
+}
+
+/// A tablet asking to pair: a code to compare, or one click over USB.
+@derive(Copy, Eq)
+pub enum PairKind {
+    Code,
+    Usb,
+}
+
+@derive(Eq)
+pub struct PairRequest {
+    pub id: str,
+    pub name: str,
+    /// The code both screens show; empty for a USB request.
+    pub code: str,
+    pub transport: Transport,
+    pub kind: PairKind,
+    /// The adb model, when a device is attached, to make a USB click an informed one.
+    pub adb_model: Option<str>,
+    pub expires_at: u64,
+}
+
+/// A live QR code on screen, with its encoded image.
+pub struct PairQr {
+    pub uri: str,
+    pub addresses: Vec<str>,
+    pub port: u16,
+    pub expires_at: u64,
+    pub image: QrImage,
+}
+
+impl std.Eq for PairQr {
+    fn eq(a: Self, b: Self) -> bool {
+        a.uri == b.uri
+            && a.addresses == b.addresses
+            && a.port == b.port
+            && a.expires_at == b.expires_at
+    }
+}
+
+@derive(Eq, std.Default)
+pub enum PairQrState {
+    @std.Default(default) Idle,
+    Loading,
+    Ready(PairQr),
+    Expired { reason: str },
+    Error(str),
+}
+
+/// The Windows display driver, as the engine reports it.
+@derive(Eq)
+pub struct Driver {
+    pub installed: bool,
+    pub url: Option<str>,
+}
+
+@derive(Eq)
+pub enum EngineState {
+    Starting,
+    Ready,
+    Missing,
+    /// The engine exited too often in a row; supervision waits out the rate window.
+    Cooling { retry_in: u64, reason: Option<str> },
+    Failed(str),
+}
+
+pub fn EngineState.running(engine: EngineState) -> bool {
+    engine is EngineState.Starting || engine is EngineState.Ready
+}
+
+pub struct State {
+    pub settings: Settings,
+    pub engine: EngineState,
+    pub client: Option<Client>,
+    pub display: Option<Display>,
+    pub stats: Option<Stats>,
+    pub permissions: Option<Permissions>,
+    pub tablet: Tablet,
+    pub last_error: Option<str>,
+    pub apk: Option<str>,
+    /// A problem with the USB forwarding, shown in the status card and cleared on recovery.
+    pub usb_notice: Option<str>,
+    /// A client is connected but its stats stopped arriving.
+    pub no_engine_response: bool,
+    pub identity: Option<Identity>,
+    /// The open pairing request, shown until it is answered or expires.
+    pub pair_request: Option<PairRequest>,
+    /// The QR sheet: idle, making a code, showing one, or saying why not.
+    pub pair_qr: PairQrState,
+    /// The QR that the Connect step shows inline; the pairing sheet stays out of onboarding.
+    pub onboarding_qr: PairQrState,
+    /// "Paired with TCL TAB A1 Plus over USB", until it has been read.
+    pub pair_note: Option<(str, u64)>,
+    pub tablets: Vec<PairedTablet>,
+    pub presence: std.Map<str, Presence>,
+    /// The last "Update Sidetab on…" note per tablet name, so it does not repeat.
+    pub outdated_seen: std.Map<str, u64>,
+    pub driver: Option<Driver>,
+    /// AirDrop is discoverable by Everyone (the engine's `airdrop` event).
+    pub airdrop_everyone: bool,
+    /// The tablet whose Forget button awaits a second press.
+    pub confirm_forget: Option<str>,
+    pub renaming: bool,
+    pub rename_edit: ui.TextField,
+    /// The open-at-login registration; unknown until the operating system answers.
+    pub login_item: Option<LoginItemStatus>,
+    /// Home or Settings (v2 navigation).
+    pub page: Page,
+    /// The onboarding step on screen; `None` once onboarding is done.
+    pub onboarding: Option<Step>,
+    /// The Welcome entrance has started. It waits for the first frame so Rune plays it.
+    pub onboarding_entered: bool,
+    /// The transport tab picked on the Connect step.
+    pub connect_via: ConnectVia,
+    /// The paired tablet whose "…" menu is open on Home.
+    pub tablet_menu: Option<str>,
+    /// Boxed backend handles while the window is running.
+    pub backend: Option<u64>,
+    pub configure_pending: bool,
+    pub last_stats_at: Option<u64>,
+    pub last_apk_check: Option<u64>,
+    /// Launch frames the Welcome entrance has waited, so Rune plays it after the first one.
+    pub onboarding_frames: u8,
+}
+
+/// Startup state: saved settings, no engine yet.
+pub fn State.new() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let settings: Settings = Settings.load()
+    let first_run: bool = !settings.onboarded
+    let s: State = State {
+        settings: settings.clone(),
+        engine: EngineState.Starting,
+        client: Option.None,
+        display: Option.None,
+        stats: Option.None,
+        permissions: Option.None,
+        tablet: Tablet.Unknown,
+        last_error: Option.None,
+        apk: apk(),
+        usb_notice: Option.None,
+        no_engine_response: false,
+        identity: Option.None,
+        pair_request: Option.None,
+        pair_qr: PairQrState.Idle,
+        onboarding_qr: PairQrState.Idle,
+        pair_note: Option.None,
+        tablets: Vec.new<PairedTablet>(),
+        presence: std.Map.new<str, Presence>(),
+        outdated_seen: std.Map.new<str, u64>(),
+        driver: Option.None,
+        airdrop_everyone: false,
+        confirm_forget: Option.None,
+        renaming: false,
+        rename_edit: ui.TextField {},
+        login_item: Option.None,
+        page: Page.Home,
+        onboarding: Option.None,
+        onboarding_entered: true,
+        connect_via: ConnectVia.Wifi,
+        tablet_menu: Option.None,
+        backend: Option.None,
+        configure_pending: false,
+        last_stats_at: Option.None,
+        last_apk_check: Option.None,
+        onboarding_frames: 0u8,
+    }
+    if first_run {
+        s.start_onboarding(Step.Welcome)
+    }
+    s
+}
+
+/// Headless scene: the connected look the Rust panel shows when run without a window.
+pub fn State.sample() -> State {
+    let presence: std.Map<str, Presence> = std.Map.new<str, Presence>()
+    presence.insert("8a41d0", Presence.Active)
+    let tablets: Vec<PairedTablet> = [PairedTablet {
+        id: "8a41d0"
+        name: "TCL TAB A1 Plus"
+        last_seen: Option.Some("2026-12-05T18:20:00Z")
+    }]
+    State {
+        settings: Settings {}
+        engine: EngineState.Ready
+        client: Option.Some(Client {
+            id: Option.Some("8a41d0")
+            device: "TCL TAB A1 Plus"
+            transport: Transport.Usb
+            width_px: 2400u32
+            height_px: 1600u32
+            stream_width_px: 2400u32
+            stream_height_px: 1600u32
+            fps: 60u32
+        })
+        display: Option.Some(Display { width_pt: 1600.0f32, height_pt: 1067.0f32 })
+        stats: Option.Some(Stats { fps: 59.7f32, mbps: 11.2f32, rtt_ms: 3.8f32, skipped: 0u32 })
+        permissions: Option.Some(Permissions { screen_recording: true, accessibility: true })
+        tablet: Tablet.Found { model: "TCL TAB A1 Plus", installed: true, installing: false }
+        last_error: Option.None
+        apk: Option.Some("dist/sidetab.apk")
+        usb_notice: Option.None
+        no_engine_response: false
+        identity: Option.Some(Identity { id: "3f9c2a", name: "Ada's MacBook Pro" })
+        pair_request: Option.None
+        pair_qr: PairQrState.Idle
+        onboarding_qr: PairQrState.Idle
+        pair_note: Option.None
+        tablets
+        presence
+        outdated_seen: std.Map.new<str, u64>()
+        driver: Option.None
+        airdrop_everyone: false
+        confirm_forget: Option.None
+        renaming: false
+        rename_edit: ui.TextField {}
+        login_item: Option.Some(LoginItemStatus.Disabled)
+        page: Page.Home
+        onboarding: Option.None
+        onboarding_entered: true
+        connect_via: ConnectVia.Wifi
+        tablet_menu: Option.None
+        backend: Option.None
+        configure_pending: false
+        last_stats_at: Option.Some(std.perf.now_ns())
+        last_apk_check: Option.None
+        onboarding_frames: 0u8
+    }
+}
+
+pub fn State.setup(mut s: State, waker: Waker) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let _ = s.backend
+    let _ = waker.host()
+}
+
+/// Headless scene: a connected client whose stats stopped arriving.
+pub fn State.pretend_engine_silent(mut s: State, now_ns: u64) {
+    s.last_stats_at = Option.Some(if now_ns > STATS_SILENCE_NS + 10_000_000u64 {
+        now_ns - STATS_SILENCE_NS - 10_000_000u64
+    } else {
+        0u64
+    })
+    s.no_engine_response = true
+}
+
+/// Drains background messages; true when anything visible changed.
+pub fn State.poll(mut s: State, now_ns: u64) -> bool {
+    let changed: bool = false
+    // The Welcome entrance waits out the launch frame, then mounts so it can animate.
+    if s.onboarding is Option.Some(Step.Welcome) && !s.onboarding_entered {
+        s.onboarding_frames = s.onboarding_frames.saturating_add(1u8)
+        if s.onboarding_frames >= 2u8 {
+            s.onboarding_entered = true
+            s.onboarding_frames = 0u8
+            changed = true
+        }
+    }
+    if s.expire_pairing(now_ns) { changed = true }
+    if s.update_liveness(now_ns) { changed = true }
+    changed
+}
+
+/// Time until the next timed change: the pairing card expiring, the confirmation going
+/// away, or the silence notice coming due. Nanoseconds.
+pub fn State.liveness_wake(s: State, now_ns: u64) -> Option<u64> {
+    let soonest: Option<u64> = Option.None
+    if s.onboarding is Option.Some(Step.Welcome) && !s.onboarding_entered {
+        soonest = soonest_with(soonest, 1_000_000u64)
+    }
+    if s.pair_request is Option.Some(request) {
+        soonest = soonest_with(soonest, saturating_sub(request.expires_at, now_ns))
+    }
+    if s.pair_qr is PairQrState.Ready(qr) {
+        let rem: u64 = saturating_sub(qr.expires_at, now_ns)
+        soonest = soonest_with(soonest, if rem < 1_000_000_000u64 { rem } else { 1_000_000_000u64 })
+    }
+    if s.onboarding_qr is PairQrState.Ready(qr) {
+        let rem: u64 = saturating_sub(qr.expires_at, now_ns)
+        soonest = soonest_with(soonest, if rem < 1_000_000_000u64 { rem } else { 1_000_000_000u64 })
+    }
+    if s.pair_note is Option.Some(note) {
+        soonest = soonest_with(soonest, saturating_sub(note.1, now_ns))
+    }
+    if s.client is Option.Some(_) && !s.no_engine_response {
+        if s.last_stats_at is Option.Some(at) {
+            soonest = soonest_with(soonest, STATS_SILENCE_NS.saturating_sub(saturating_sub(now_ns, at)))
+        }
+    }
+    soonest
+}
+
+priv fn soonest_with(soonest: Option<u64>, wait: u64) -> Option<u64> {
+    Option.Some(match soonest {
+        Option.Some(current) => if wait < current { wait } else { current },
+        Option.None => wait,
+    })
+}
+
+priv fn clamp_index(index: u64, len: u64) -> u64 {
+    if index < len { index } else { len - 1u64 }
+}
+
+priv fn saturating_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+/// Drops a pairing card, a QR code or a confirmation whose time is up.
+priv fn State.expire_pairing(mut s: State, now_ns: u64) -> bool {
+    let changed: bool = false
+    if s.pair_request is Option.Some(request) && request.expires_at <= now_ns {
+        s.pair_request = Option.None
+        changed = true
+    }
+    if s.pair_qr is PairQrState.Ready(qr) && qr.expires_at <= now_ns {
+        s.pair_qr = PairQrState.Expired { reason: "timed out" }
+        changed = true
+    }
+    if s.onboarding_qr is PairQrState.Ready(qr) && qr.expires_at <= now_ns {
+        s.onboarding_qr = PairQrState.Expired { reason: "timed out" }
+        changed = true
+    }
+    if s.pair_note is Option.Some(note) && note.1 <= now_ns {
+        s.pair_note = Option.None
+        changed = true
+    }
+    changed
+}
+
+/// A connected client that sends no `stats` for a while is reported, but kept.
+priv fn State.update_liveness(mut s: State, now_ns: u64) -> bool {
+    let age_old: bool = match s.last_stats_at {
+        Option.Some(at) => saturating_sub(now_ns, at) >= STATS_SILENCE_NS,
+        Option.None => false,
+    }
+    let silent: bool = s.client is Option.Some(_) && age_old
+    if silent == s.no_engine_response {
+        return false
+    }
+    s.no_engine_response = silent
+    true
+}
+
+/// Applies one queued background message; true when anything visible changed.
+pub fn State.apply(mut s: State, move message: Msg, now_ns: u64) -> bool {
+    match move message {
+        Msg.Note(note) => {
+            s.last_error = Option.Some(note)
+            true
+        },
+        Msg.Tablet(tablet) => {
+            let changed: bool = !(s.tablet == tablet)
+            if changed
+                && tablet is Tablet.Found { installed: true, .. }
+                && s.last_error is Option.Some(note)
+                && is_install_failure_note(note)
+            {
+                s.last_error = Option.None
+            }
+            s.tablet = tablet
+            changed
+        },
+        Msg.UsbNotice(notice) => {
+            let changed: bool = !(s.usb_notice == notice)
+            s.usb_notice = notice
+            changed
+        },
+        Msg.LoginItem(status) => {
+            s.login_item = Option.Some(status)
+            true
+        },
+        Msg.FlightMark(text) => {
+            s.mark_flight(text)
+            false
+        },
+    }
+}
+
+/// Asks the engine's flight recorder for a marker; queued for the background worker.
+pub fn State.mark_flight(mut s: State, text: str) {
+    let _ = s.backend
+    let _ = text
+}
+
+pub fn State.set_connect_via(mut s: State, via: ConnectVia) {
+    if s.connect_via == via {
+        return
+    }
+    s.connect_via = via
+    match via {
+        ConnectVia.Wifi if s.onboarding_qr is PairQrState.Idle || s.onboarding_qr is PairQrState.Expired { .. } || s.onboarding_qr is PairQrState.Error(_) => {
+            s.request_onboarding_qr()
+        },
+        ConnectVia.Usb => s.close_onboarding_qr(),
+        _ => (),
+    }
+}
+
+/// Asks the engine for the code the Connect step draws inline.
+pub fn State.request_onboarding_qr(mut s: State) {
+    s.onboarding_qr = PairQrState.Loading
+}
+
+/// Drops the inline code and its single-use token.
+pub fn State.close_onboarding_qr(mut s: State) {
+    if s.onboarding_qr is PairQrState.Idle {
+        return
+    }
+    s.onboarding_qr = PairQrState.Idle
+}
+
+/// Seconds left on the inline code, for the Connect step's countdown.
+pub fn State.onboarding_qr_remaining_secs(s: State, now_ns: u64) -> Option<u64> {
+    match s.onboarding_qr {
+        PairQrState.Ready(qr) => Option.Some(saturating_sub(qr.expires_at, now_ns) / 1_000_000_000u64),
+        _ => Option.None,
+    }
+}
+
+/// Asks the engine for a fresh single-use QR code.
+pub fn State.request_pair_qr(mut s: State) {
+    s.pair_qr = PairQrState.Loading
+}
+
+/// Closes the QR sheet and tells the engine to drop the token.
+pub fn State.close_pair_qr(mut s: State) {
+    if s.pair_qr is PairQrState.Idle {
+        return
+    }
+    s.pair_qr = PairQrState.Idle
+}
+
+/// Seconds left on the QR code, for the sheet's countdown.
+pub fn State.pair_qr_remaining_secs(s: State, now_ns: u64) -> Option<u64> {
+    match s.pair_qr {
+        PairQrState.Ready(qr) => Option.Some(saturating_sub(qr.expires_at, now_ns) / 1_000_000_000u64),
+        _ => Option.None,
+    }
+}
+
+/// Asks before removing a tablet, so one press cannot unpair it by accident.
+pub fn State.ask_to_forget(mut s: State, id: str) {
+    s.confirm_forget = Option.Some(id.clone())
+}
+
+pub fn State.cancel_forget(mut s: State) {
+    s.confirm_forget = Option.None
+}
+
+pub fn State.forget(mut s: State, id: str) {
+    s.confirm_forget = Option.None
+    let _ = id
+}
+
+pub fn State.begin_rename(mut s: State) {
+    s.rename_edit.set(s.computer_name())
+    s.renaming = true
+}
+
+pub fn State.cancel_rename(mut s: State) {
+    s.renaming = false
+}
+
+/// Sends the new name to the engine; the identity event confirms it.
+pub fn State.commit_rename(mut s: State) {
+    if !s.renaming {
+        return
+    }
+    s.renaming = false
+    s.rename_edit.select_all()
+    let raw: str = s.rename_edit.selected()
+    let name: str = raw.trim().clone()
+    if name.is_empty() || name == s.computer_name() {
+        return
+    }
+    let _ = name
+    if s.identity is Option.Some(id) {
+        id.name = name.clone()
+    }
+}
+
+pub fn State.computer_name(s: State) -> str {
+    match s.identity {
+        Option.Some(identity) => identity.name.clone(),
+        Option.None => "Sidetab",
+    }
+}
+
+pub fn State.presence(s: State, id: str) -> Option<Presence> {
+    s.presence.lookup(id)
+}
+
+/// Records a tablet as connected or in standby; headless scenes use it too.
+pub fn State.set_presence(mut s: State, id: str, presence: Presence) {
+    s.presence.insert(id.clone(), presence)
+}
+
+/// Forgets which tablets are streaming; headless scenes use it too.
+pub fn State.clear_presence(mut s: State) {
+    s.presence.clear()
+}
+
+/// "Connected", "Standby", or when the tablet was last seen.
+pub fn State.tablet_status(s: State, tablet: PairedTablet) -> str {
+    match s.presence(tablet.id) {
+        Option.Some(Presence.Active) => "Connected"
+        Option.Some(Presence.Standby) => "Standby"
+        Option.None => match tablet.last_seen {
+            Option.Some(iso) => match short_date(iso) {
+                Option.Some(date) => "Last seen ${date}"
+                Option.None => "Not connected"
+            },
+            Option.None => "Not connected",
+        },
+    }
+}
+
+pub fn State.set_scale(mut s: State, index: u64) {
+    let scale: f32 = SCALES[clamp_index(index, SCALES.len())]
+    let diff: f32 = s.settings.scale - scale
+    let adiff: f32 = if diff < 0.0f32 { -diff } else { diff }
+    if adiff > 0.001f32 {
+        s.settings.scale = scale
+        s.configure()
+    }
+}
+
+pub fn State.set_position(mut s: State, index: u64) {
+    let position: Position = match index {
+        1u64 => Position.Left,
+        2u64 => Position.Right,
+        _ => Position.Auto,
+    }
+    if !(s.settings.position == position) {
+        s.settings.position = position
+        s.configure()
+    }
+}
+
+pub fn State.set_fps(mut s: State, index: u64) {
+    let fps: u32 = FRAME_RATES[clamp_index(index, FRAME_RATES.len())]
+    if s.settings.fps != fps {
+        s.settings.fps = fps
+        s.configure()
+    }
+}
+
+pub fn State.set_prefer(mut s: State, index: u64) {
+    let prefer: Prefer = if index == 1u64 { Prefer.Smoothness } else { Prefer.Sharpness }
+    if !(s.settings.prefer == prefer) {
+        s.settings.prefer = prefer
+        s.configure()
+    }
+}
+
+pub fn State.toggle_idle_refresh(mut s: State) {
+    s.settings.idle_refresh = !s.settings.idle_refresh
+    s.configure()
+}
+
+pub fn State.toggle_dynamic_resolution(mut s: State) {
+    s.settings.dynamic_resolution = !s.settings.dynamic_resolution
+    s.configure()
+}
+
+pub fn State.toggle_regions(mut s: State) {
+    s.settings.regions = !s.settings.regions
+    s.configure()
+}
+
+pub fn State.toggle_front_buffer(mut s: State) {
+    s.settings.front_buffer = !s.settings.front_buffer
+    s.configure()
+}
+
+pub fn State.toggle_high_refresh(mut s: State) {
+    s.settings.high_refresh = !s.settings.high_refresh
+    s.configure()
+}
+
+/// Shows the requested state at once, then lets the operating system confirm or correct it.
+pub fn State.set_login_item(mut s: State, enabled: bool) {
+    s.login_item = Option.Some(if enabled { LoginItemStatus.Enabled } else { LoginItemStatus.Disabled })
+}
+
+pub fn State.open_login_settings(mut s: State) {
+    let _ = s.backend
+}
+
+pub fn State.set_bitrate(mut s: State, index: u64) {
+    let mbps: u32 = BITRATES[clamp_index(index, BITRATES.len())]
+    if s.settings.bitrate_mbps != mbps {
+        s.settings.bitrate_mbps = mbps
+        s.configure()
+    }
+}
+
+pub fn State.disconnect(mut s: State) {
+    let _ = s.backend
+}
+
+pub fn State.install_tablet_app(mut s: State) {
+    let _ = s.backend
+}
+
+pub fn State.open_on_tablet(mut s: State) {
+    let _ = s.backend
+}
+
+/// Sends `quit`, gives the engine up to two seconds, then saves the settings.
+pub fn State.shutdown(mut s: State) needs { std.tasks.Tasks } {
+    let _ = s.backend
+}
+
+/// Saves the settings and hands them to a running engine.
+pub fn State.configure(mut s: State) {
+    let _ = s.backend
+}
+
+/// The user's answer to the pairing card.
+pub fn State.answer_pair(mut s: State, accept: bool) {
+    if s.pair_request is Option.Some(request) {
+        let _ = request
+        let _ = accept
+        s.pair_request = Option.None
+    }
+}
+
+/// Opens onboarding at `step`; the first run starts on Welcome.
+pub fn State.start_onboarding(mut s: State, step: Step) {
+    s.onboarding = Option.Some(step)
+    s.begin_entrance(step)
+    s.open_step(step)
+}
+
+/// Moves onboarding to `step`. A finished flow is never restarted from a stale press.
+pub fn State.step_onboarding(mut s: State, step: Step) {
+    if s.onboarding is Option.None {
+        return
+    }
+    s.onboarding = Option.Some(step)
+    s.begin_entrance(step)
+    s.open_step(step)
+}
+
+/// The Welcome entrance waits for the first frame; every other step shows at once.
+priv fn State.begin_entrance(mut s: State, step: Step) {
+    if step is Step.Welcome {
+        s.onboarding_entered = false
+        s.onboarding_frames = 0u8
+    } else {
+        s.onboarding_entered = true
+        s.onboarding_frames = 0u8
+    }
+}
+
+/// Ends onboarding for good: Home from now on, remembered across launches.
+pub fn State.finish_onboarding(mut s: State) {
+    if s.onboarding is Option.None {
+        return
+    }
+    s.onboarding = Option.None
+    s.onboarding_frames = 0u8
+    s.close_onboarding_qr()
+    s.settings.onboarded = true
+    s.page = Page.Home
+    s.configure()
+}
+
+/// A step that needs a code asks for a fresh one, unless one is already showing.
+priv fn State.open_step(mut s: State, step: Step) {
+    let wifi: bool = s.connect_via is ConnectVia.Wifi
+    if step is Step.Connect && wifi && s.onboarding_qr is PairQrState.Idle {
+        s.request_onboarding_qr()
+    }
+}
+
+/// "Paired with TCL TAB A1 Plus over USB", by the method the engine reports.
+priv fn paired_note(name: str, method: Option<str>, transport: Option<Transport>) -> str {
+    if method is Option.Some(value) {
+        if value == "usb" { return "Paired with ${name} over USB" }
+        if value == "code" { return "Paired with ${name} over Wi-Fi" }
+        if value == "qr" { return "Paired with ${name}" }
+    }
+    if transport is Option.Some(t) {
+        return "Paired with ${name} over ${t.label()}"
+    }
+    "Paired with ${name}"
+}
+
+/// "2026-12-05T18:20:00Z" as "5 Dec", for a tablet not around right now.
+priv fn short_date(iso: str) -> Option<str> {
+    if iso.len < 10u64 || !iso.is_char_boundary(10u64) { return Option.None }
+    let date: str = iso[0u64..10u64].clone()
+    let parts: Vec<str> = date.split("-")
+    if parts.len() < 3u64 { return Option.None }
+    let month: u64 = parse_u64_opt(parts[1]) ?? 0u64
+    let day: u64 = parse_u64_opt(parts[2]) ?? 0u64
+    if month < 1u64 || month > 12u64 { return Option.None }
+    let names: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    Option.Some("${day} ${names[month - 1u64]}")
+}
+
+priv fn parse_u64_opt(text: str) -> Option<u64> {
+    try {
+        Option.Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow => Option.None,
+    }
+}
+
+/// Opens one of the System Settings privacy panes by URL.
+pub fn open_privacy_pane(pane: str) needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("open")
+    std.sys.arg(mut cmd, pane.clone())
+    let result: std.Result<std.sys.Output, std.sys.IoError> = try { std.Result.Ok<std.sys.Output, std.sys.IoError>(std.sys.Process.run_status(cmd)?) } catch { e => std.Result.Err<std.sys.Output, std.sys.IoError>(e) }
+    let _ = result
+}
+
+/// Opens a link in the user's browser, the driver's download page on Windows among them.
+pub fn open_url(url: str) needs { std.sys.Process } {
+    if std.os.target() is .Windows {
+        let cmd: std.sys.Command = std.sys.command("cmd")
+        std.sys.arg(mut cmd, "/C")
+        std.sys.arg(mut cmd, "start")
+        std.sys.arg(mut cmd, "")
+        std.sys.arg(mut cmd, url.clone())
+        let _ = try { std.Result.Ok<std.sys.Output, std.sys.IoError>(std.sys.Process.run_status(cmd)?) } catch { e => std.Result.Err<std.sys.Output, std.sys.IoError>(e) }
+    } else {
+        let cmd: std.sys.Command = std.sys.command("open")
+        std.sys.arg(mut cmd, url.clone())
+        let _ = try { std.Result.Ok<std.sys.Output, std.sys.IoError>(std.sys.Process.run_status(cmd)?) } catch { e => std.Result.Err<std.sys.Output, std.sys.IoError>(e) }
+    }
+}

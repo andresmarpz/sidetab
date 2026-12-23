@@ -1565,16 +1565,20 @@ def scenario_run(engine_path, engine_name, scenario, round_number, seconds, port
 
 
 class QuietLock:
-    """A shared measurement lock (flock, like lockf(1)), held for one pair at a time."""
+    """A shared measurement lock (flock, like lockf(1)), held for a short block of pairs.
 
-    def __init__(self, path):
+    One pair per turn starves this run when other holders keep the lock for minutes.
+    """
+
+    def __init__(self, path, block_s):
         self.path = path
+        self.block_s = block_s
         self.handle = None
         self.waited_s = 0.0
         self.longest_hold_s = 0.0
 
     def __enter__(self):
-        if self.path:
+        if self.path and not self.handle:
             import fcntl
             self.handle = open(self.path, "a")
             started = time.monotonic()
@@ -1584,12 +1588,16 @@ class QuietLock:
         return self
 
     def __exit__(self, *_):
+        if self.handle and time.monotonic() - self.held_since >= self.block_s:
+            self.release()
+        return False
+
+    def release(self):
         if self.handle:
             self.longest_hold_s = max(self.longest_hold_s, time.monotonic() - self.held_since)
             self.handle.close()
             self.handle = None
             time.sleep(1.0)  # let a waiting process take its turn
-        return False
 
 
 def _parse_looks(text):
@@ -1655,7 +1663,9 @@ def main(argv):
     parser.add_argument("--stall-max-retries", type=int, default=HOST_STALL_MAX_RETRIES,
                         help="max host-stall retries per pair (default 2)")
     parser.add_argument("--quiet-lock", default=None,
-                        help="gate mode: take this shared lock file around each pair, not the whole run")
+                        help="gate mode: take this shared lock file for blocks of pairs, not the whole run")
+    parser.add_argument("--quiet-block-s", type=float, default=180.0,
+                        help="release the quiet lock after this many seconds (default 180)")
     args = parser.parse_args(argv)
     try:
         looks = _parse_looks(args.looks)
@@ -1774,7 +1784,7 @@ def main(argv):
 
     port_counter = 0
     any_failure = False
-    quiet = QuietLock(args.quiet_lock)
+    quiet = QuietLock(args.quiet_lock, args.quiet_block_s)
 
     def next_port():
         nonlocal port_counter
@@ -2137,6 +2147,7 @@ def main(argv):
         if prepared_probe:
             shutil.rmtree(prepared_probe, ignore_errors=True)
 
+    quiet.release()
     if args.quiet_lock:
         results["quiet_lock"] = {"path": args.quiet_lock, "waited_s": round(quiet.waited_s, 1),
                                  "longest_hold_s": round(quiet.longest_hold_s, 1)}

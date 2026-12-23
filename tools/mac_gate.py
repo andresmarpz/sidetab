@@ -5,7 +5,7 @@
   python3 tools/mac_gate.py check   fail unless that file is a pass for the engine in this commit
 
 Commit the result file with the release. It is valid while the engine inputs and the baseline
-do not change. `run` takes the shared quiet lock for one pair at a time and can take hours.
+do not change. `run` takes the shared quiet lock for a few minutes at a time and can take hours.
 """
 
 import argparse

@@ -282,10 +282,9 @@ fn tray_segmented(mut v: ui.View<UiMsg>, key: str, labels: [str], selected: u64,
                 pad: ui.Insets.zero()
             }
             if on {
-                let stacked = linear_alpha(t.c.border_muted, linear_alpha(t.c.border_base, t.c.bg_base))
                 st = ui.Style {
                     border_w: 0.5
-                    border: .Some(stacked)
+                    border: .Some(segment_border(t))
                     ..st
                 }
             }

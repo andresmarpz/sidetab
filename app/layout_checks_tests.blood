@@ -20,3 +20,12 @@ test "buttons, segments and menu rows center their text inside their element box
     let failures: u64 = text_center_failures()
     assert failures == 0u64
 }
+
+test "dark selected segments stack both rings and light cards keep their authored ring" {
+    let dark = neutral(true)
+    let light = neutral(false)
+    assert segment_border(dark) == linear_alpha(dark.c.border_muted, linear_alpha(dark.c.border_base, dark.c.bg_base))
+    assert card_style(dark).border == Option.Some(linear_alpha(dark.c.border_base, dark.c.bg_deep))
+    assert card_style(light).border == Option.Some(light.c.border_base)
+    assert !(card_style(dark).border == card_style(light).border)
+}

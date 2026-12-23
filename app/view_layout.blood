@@ -801,6 +801,11 @@ pub fn icon_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, symbol: str, 
     })
 }
 
+/// The raised selected segment's ring stacks the page ring and its own ring over the page.
+pub fn segment_border(t: Theme) -> ui.Color {
+    linear_alpha(t.c.border_muted, linear_alpha(t.c.border_base, t.c.bg_base))
+}
+
 /// A horizontal segmented control with equal segments and a raised selected plate.
 /// `pick(i)` sends the message for choosing segment `i`.
 pub fn segmented<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], selected: u64, w: ui.Sizing, t: Theme, pick: |u64| -> Msg) {
@@ -829,10 +834,9 @@ pub fn segmented<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], selected: u6
                 pad: ui.Insets.zero()
             }
             if on {
-                let stacked = linear_alpha(t.c.border_muted, linear_alpha(t.c.border_base, t.c.bg_base))
                 st = ui.Style {
                     border_w: 0.5
-                    border: .Some(stacked)
+                    border: .Some(segment_border(t))
                     ..st
                 }
             }

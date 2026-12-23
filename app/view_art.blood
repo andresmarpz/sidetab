@@ -1,0 +1,764 @@
+/// Device illustrations: the tablet and laptop drawn from plain shapes, gradients and strokes on
+/// the GPU canvas. Decorations only: hidden from assistive technology and never interactive.
+namespace panel
+
+pub const TABLET_ASPECT: f32 = 100.0 / 148.0
+const DEG: f32 = 3.141592653589793 / 180.0
+
+/// What the tablet screen shows.
+@derive(Copy, Eq)
+pub enum Screen { Lit, Off, Connecting, Continues }
+
+/// Chassis style so two paired tablets read as different devices.
+@derive(Copy, Eq)
+pub enum Model { Ipad, Galaxy }
+
+@derive(Copy)
+pub struct GradStop { pub at: f32, pub c: ui.Color }
+
+fn hx(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+fn white(a: f32) -> ui.Color { ui.Color.from_rgb(0xffffff, a) }
+fn black(a: f32) -> ui.Color { ui.Color.from_rgb(0x000000, a) }
+fn r2(x: f32) -> f32 { std.f32.round(x * 2.0) * 0.5 }
+fn clamp01(x: f32) -> f32 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+fn maxf(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+fn minf(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+fn blend(bg: ui.Color, top: ui.Color) -> ui.Color { ui.Color.over_srgb(bg, top, top.a) }
+fn shade(k: Theme, a: f32) -> ui.Color {
+    if k.dark { black(a) } else { black(a * 0.55) }
+}
+
+fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+fn stops_ink(stops: [GradStop], t: f32) -> ui.Color {
+    let n = stops.len()
+    if n == 0u64 { return ui.Color.clear() }
+    let u = clamp01(t)
+    if u <= stops[0u64].at { return stops[0u64].c }
+    if u >= stops[n - 1u64].at { return stops[n - 1u64].c }
+    for i in 0..n - 1u64 {
+        let a = stops[i]
+        let b = stops[i + 1u64]
+        if u >= a.at && u <= b.at {
+            let span = b.at - a.at
+            let f: f32 = if span > 0.0 { (u - a.at) / span } else { 0.0 }
+            return ui.Color.mix_srgb(a.c, b.c, f)
+        }
+    }
+    stops[n - 1u64].c
+}
+
+fn lin_ink(stops: [GradStop], x: f32, y: f32, w: f32, h: f32, deg: f32, px: f32, py: f32) -> ui.Color {
+    let rad = deg * DEG
+    let vx = std.f32.sin(rad)
+    let vy = -std.f32.cos(rad)
+    let len = std.f32.abs(vx) * w + std.f32.abs(vy) * h
+    if !(len > 0.0) { return stops_ink(stops, 0.0) }
+    let cx = x + w * 0.5
+    let cy = y + h * 0.5
+    let d = ((px - cx) * vx + (py - cy) * vy) / len + 0.5
+    stops_ink(stops, d)
+}
+
+fn radial_ink(stops: [GradStop], cx: f32, cy: f32, rx: f32, ry: f32, px: f32, py: f32) -> ui.Color {
+    if !(std.f32.abs(rx) > 0.0) || !(std.f32.abs(ry) > 0.0) { return stops_ink(stops, 1.0) }
+    let nx = (px - cx) / rx
+    let ny = (py - cy) / ry
+    let t = std.f32.sqrt(nx * nx + ny * ny)
+    stops_ink(stops, t)
+}
+
+fn stroke_line(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+    c.line(pt(x0, y0), pt(x1, y1), st)
+}
+
+fn stroke_dot(mut c: ui.canvas.Ctx, x: f32, y: f32, diameter: f32, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: diameter, ink, caps: ui.CAP_ROUND }
+    c.line(pt(x, y), pt(x + 0.05, y), st)
+}
+
+/// A rounded rectangle filled by sampling `ink_at` at the centre and on its perimeter.
+fn rr_ink(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, tl: f32, tr: f32, br: f32, bl: f32, cs: u64, es: u64, ink_at: |f32, f32| -> ui.Color) {
+    if !(w > 0.0 && h > 0.0) { return }
+    let cx = x + w * 0.5
+    let cy = y + h * 0.5
+    let ci = ink_at(cx, cy)
+    let prev = pt(x + tl, y)
+    let prev_i = ink_at(prev.x, prev.y)
+    // Walk clockwise: top, TR, right, BR, bottom, BL, left, TL.
+    for i in 1..=es {
+        let t = i.to_f32() / es.to_f32()
+        let p = pt(x + tl + (w - tl - tr) * t, y)
+        let pi = ink_at(p.x, p.y)
+        c.tri(pt(cx, cy), prev, p, ci, prev_i, pi, 0u32)
+        prev = p
+        prev_i = pi
+    }
+    // TR corner
+    if tr > 0.0 {
+        for i in 1..=cs {
+            let a = -1.5707963267948966 + (i.to_f32() / cs.to_f32()) * 1.5707963267948966
+            let p = pt(x + w - tr + std.f32.cos(a) * tr, y + tr + std.f32.sin(a) * tr)
+            let pi = ink_at(p.x, p.y)
+            c.tri(pt(cx, cy), prev, p, ci, prev_i, pi, 0u32)
+            prev = p
+            prev_i = pi
+        }
+    }
+    for i in 1..=es {
+        let t = i.to_f32() / es.to_f32()
+        let p = pt(x + w, y + tr + (h - tr - br) * t)
+        let pi = ink_at(p.x, p.y)
+        c.tri(pt(cx, cy), prev, p, ci, prev_i, pi, 0u32)
+        prev = p
+        prev_i = pi
+    }
+    if br > 0.0 {
+        for i in 1..=cs {
+            let a = (i.to_f32() / cs.to_f32()) * 1.5707963267948966
+            let p = pt(x + w - br + std.f32.cos(a) * br, y + h - br + std.f32.sin(a) * br)
+            let pi = ink_at(p.x, p.y)
+            c.tri(pt(cx, cy), prev, p, ci, prev_i, pi, 0u32)
+            prev = p
+            prev_i = pi
+        }
+    }
+    for i in 1..=es {
+        let t = i.to_f32() / es.to_f32()
+        let p = pt(x + w - br - (w - bl - br) * t, y + h)
+        let pi = ink_at(p.x, p.y)
+        c.tri(pt(cx, cy), prev, p, ci, prev_i, pi, 0u32)
+        prev = p
+        prev_i = pi
+    }
+    if bl > 0.0 {
+        for i in 1..=cs {
+            let a = 1.5707963267948966 + (i.to_f32() / cs.to_f32()) * 1.5707963267948966
+            let p = pt(x + bl + std.f32.cos(a) * bl, y + h - bl + std.f32.sin(a) * bl)
+            let pi = ink_at(p.x, p.y)
+            c.tri(pt(cx, cy), prev, p, ci, prev_i, pi, 0u32)
+            prev = p
+            prev_i = pi
+        }
+    }
+    for i in 1..=es {
+        let t = i.to_f32() / es.to_f32()
+        let p = pt(x, y + h - bl - (h - tl - bl) * t)
+        let pi = ink_at(p.x, p.y)
+        c.tri(pt(cx, cy), prev, p, ci, prev_i, pi, 0u32)
+        prev = p
+        prev_i = pi
+    }
+    if tl > 0.0 {
+        for i in 1..=cs {
+            let a = 3.141592653589793 + (i.to_f32() / cs.to_f32()) * 1.5707963267948966
+            let p = pt(x + tl + std.f32.cos(a) * tl, y + tl + std.f32.sin(a) * tl)
+            let pi = ink_at(p.x, p.y)
+            c.tri(pt(cx, cy), prev, p, ci, prev_i, pi, 0u32)
+            prev = p
+            prev_i = pi
+        }
+    }
+}
+
+fn rr_solid(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32, ink: ui.Color) {
+    rr_ink(mut c, x, y, w, h, r, r, r, r, 2u64, 1u64, |px: f32, py: f32| -> ui.Color {
+        let _ = (px, py)
+        ink
+    })
+}
+
+fn rr_vgrad(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32, stops: [GradStop], cs: u64) {
+    rr_ink(mut c, x, y, w, h, r, r, r, r, cs, 2u64, |px: f32, py: f32| -> ui.Color {
+        lin_ink(stops, x, y, w, h, 180.0, px, py)
+    })
+}
+
+fn disc(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, ink_at: |f32, f32| -> ui.Color) {
+    if !(r > 0.0) { return }
+    let ci = ink_at(cx, cy)
+    let n: u64 = 12u64
+    let prev = pt(cx + r, cy)
+    let prev_i = ink_at(prev.x, prev.y)
+    for i in 1..=n {
+        let a = (i.to_f32() / n.to_f32()) * 6.283185307179586
+        let p = pt(cx + std.f32.cos(a) * r, cy + std.f32.sin(a) * r)
+        let pi = ink_at(p.x, p.y)
+        c.tri(pt(cx, cy), prev, p, ci, prev_i, pi, 0u32)
+        prev = p
+        prev_i = pi
+    }
+}
+
+fn rr_x_left(x: f32, y: f32, w: f32, h: f32, r: f32, py: f32) -> f32 {
+    let rr = minf(r, minf(w, h) * 0.5)
+    let d = py - y
+    if d < rr && rr > 0.0 {
+        let k = rr - d
+        x + rr - std.f32.sqrt(maxf(rr * rr - k * k, 0.0))
+    } else if py > y + h - rr && rr > 0.0 {
+        let k = py - (y + h - rr)
+        x + rr - std.f32.sqrt(maxf(rr * rr - k * k, 0.0))
+    } else { x }
+}
+
+fn rr_x_right(x: f32, y: f32, w: f32, h: f32, r: f32, py: f32) -> f32 {
+    let rr = minf(r, minf(w, h) * 0.5)
+    let d = py - y
+    if d < rr && rr > 0.0 {
+        let k = rr - d
+        x + w - rr + std.f32.sqrt(maxf(rr * rr - k * k, 0.0))
+    } else if py > y + h - rr && rr > 0.0 {
+        let k = py - (y + h - rr)
+        x + w - rr + std.f32.sqrt(maxf(rr * rr - k * k, 0.0))
+    } else { x + w }
+}
+
+fn rounded_mesh(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32, rows: u64, cols: u64, ink_at: |f32, f32| -> ui.Color) {
+    if !(w > 0.0 && h > 0.0) { return }
+    for row in 0..rows {
+        let y0 = y + h * (row.to_f32() / rows.to_f32())
+        let y1 = y + h * ((row + 1u64).to_f32() / rows.to_f32())
+        let l0 = rr_x_left(x, y, w, h, r, y0)
+        let l1 = rr_x_left(x, y, w, h, r, y1)
+        let r0 = rr_x_right(x, y, w, h, r, y0)
+        let r1 = rr_x_right(x, y, w, h, r, y1)
+        for col in 0..cols {
+            let t0 = col.to_f32() / cols.to_f32()
+            let t1 = (col + 1u64).to_f32() / cols.to_f32()
+            let ax = l0 + (r0 - l0) * t0
+            let bx = l0 + (r0 - l0) * t1
+            let dx = l1 + (r1 - l1) * t0
+            let ex = l1 + (r1 - l1) * t1
+            let ia = ink_at(ax, y0)
+            let ib = ink_at(bx, y0)
+            let id = ink_at(dx, y1)
+            let ie = ink_at(ex, y1)
+            c.tri(pt(ax, y0), pt(bx, y0), pt(dx, y1), ia, ib, id, 0u32)
+            c.tri(pt(bx, y0), pt(ex, y1), pt(dx, y1), ib, ie, id, 0u32)
+        }
+    }
+}
+
+fn tab_shadow(k: Theme, width: f32, height: f32, mut c: ui.canvas.Ctx) {
+    let sh = if k.dark { 0.40 } else { 0.22 }
+    let y = r2(height * 0.1)
+    let blur = r2(height * 0.2)
+    let spread = -r2(height * 0.08)
+    rr_solid(mut c, 0.0 - spread, y - blur, width + 2.0 * spread, height + 2.0 * blur, 12.0 + blur, black(sh * 0.25))
+    rr_solid(mut c, 0.0, y, width, height, 11.0, black(sh * 0.35))
+}
+
+fn metal_stops(model: Model) -> [GradStop; 5] {
+    match model {
+        Model.Ipad => [
+            GradStop { at: 0.0, c: hx(0x76797f) }
+            GradStop { at: 0.14, c: hx(0x3b3d42) }
+            GradStop { at: 0.55, c: hx(0x26272b) }
+            GradStop { at: 0.92, c: hx(0x34363b) }
+            GradStop { at: 1.0, c: hx(0x55585e) }
+        ]
+        Model.Galaxy => [
+            GradStop { at: 0.0, c: hx(0x6e7177) }
+            GradStop { at: 0.14, c: hx(0x35373c) }
+            GradStop { at: 0.55, c: hx(0x212226) }
+            GradStop { at: 0.92, c: hx(0x2e3035) }
+            GradStop { at: 1.0, c: hx(0x4c4f55) }
+        ]
+    }
+}
+
+fn wallpaper_ink(sw: f32, sh: f32, px: f32, py: f32, alpha_mul: f32) -> ui.Color {
+    let base_stops = [
+        GradStop { at: 0.0, c: hx(0x1a2232) }
+        GradStop { at: 0.6, c: hx(0x0f131c) }
+        GradStop { at: 1.0, c: hx(0x0b0d12) }
+    ]
+    let col = lin_ink(base_stops, 0.0, 0.0, sw, sh, 160.0, px, py)
+    let blue_stops = [
+        GradStop { at: 0.0, c: hx(0x4c6ef5) }
+        GradStop { at: 0.30, c: hx(0x2b3f8f) }
+        GradStop { at: 0.70, c: ui.Color.clear() }
+        GradStop { at: 1.0, c: ui.Color.clear() }
+    ]
+    let blue = radial_ink(blue_stops, sw * 0.92, sh * 1.05, sw * 0.70, sh * 0.90, px, py)
+    col = blend(col, blue)
+    let teal_stops = [
+        GradStop { at: 0.0, c: hx(0x3a6c8f) }
+        GradStop { at: 0.65, c: ui.Color.clear() }
+        GradStop { at: 1.0, c: ui.Color.clear() }
+    ]
+    let teal = radial_ink(teal_stops, sw * 0.08, -sh * 0.10, sw * 0.60, sh * 0.70, px, py)
+    col = blend(col, teal)
+    ui.Color { a: col.a * alpha_mul, ..col }
+}
+
+fn off_glass_ink(sw: f32, sh: f32, px: f32, py: f32) -> ui.Color {
+    let base_stops = [
+        GradStop { at: 0.0, c: hx(0x1f2125) }
+        GradStop { at: 1.0, c: hx(0x0d0e10) }
+    ]
+    let col = lin_ink(base_stops, 0.0, 0.0, sw, sh, 150.0, px, py)
+    let rad_stops = [
+        GradStop { at: 0.0, c: hx(0x1a1c20) }
+        GradStop { at: 0.70, c: hx(0x0c0d0f) }
+        GradStop { at: 1.0, c: hx(0x0c0d0f) }
+    ]
+    col = radial_ink(rad_stops, sw * 0.5, sh * 0.4, sw * 1.2, sh * 1.2, px, py)
+    col
+}
+
+fn screen_color(sw: f32, sh: f32, screen: Screen, px: f32, py: f32) -> ui.Color {
+    match screen {
+        Screen.Lit | Screen.Continues => wallpaper_ink(sw, sh, px, py, 1.0),
+        Screen.Connecting => {
+            let base = hx(0x0d0e10)
+            let wall = wallpaper_ink(sw, sh, px, py, 1.0)
+            ui.Color.over_srgb(base, wall, 0.5)
+        }
+        Screen.Off => off_glass_ink(sw, sh, px, py),
+    }
+}
+
+fn glass_ink(sw: f32, sh: f32, px: f32, py: f32) -> ui.Color {
+    let stops = [
+        GradStop { at: 0.0, c: white(0.09) }
+        GradStop { at: 0.38, c: white(0.031) }
+        GradStop { at: 0.385, c: ui.Color.clear() }
+        GradStop { at: 1.0, c: ui.Color.clear() }
+    ]
+    lin_ink(stops, 0.0, 0.0, sw, sh, 118.0, px, py)
+}
+
+fn paint_editor_window(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, sw: f32) {
+    let rad = r2(maxf(sw * 0.022, 1.5))
+    let tb = r2(maxf(h * 0.14, 3.0))
+    let d = r2(maxf(sw * 0.018, 1.0))
+    let dot = r2(maxf(tb * 0.4, 1.5))
+    let pad = r2(maxf(tb * 0.35, 1.5))
+    let gap = r2(maxf(d * 0.9, 1.0))
+    let bg = hx(0x1c2029)
+    rr_solid(mut c, x, y + r2(w * 0.03), w, h, rad, black(0.28))
+    rr_solid(mut c, x, y, w, h, rad, bg)
+    // Title bar with rounded top corners.
+    rr_ink(mut c, x, y, w, tb, rad, rad, 0.0, 0.0, 2u64, 1u64, |px: f32, py: f32| -> ui.Color {
+        let _ = (px, py)
+        blend(bg, white(0.039))
+    })
+    // Window dots.
+    let dots_y = y + pad + dot * 0.5
+    let dx = x + pad
+    stroke_dot(mut c, dx, dots_y, dot, hx(0xff5f57))
+    dx += dot + gap
+    stroke_dot(mut c, dx, dots_y, dot, hx(0xfebc2e))
+    dx += dot + gap
+    stroke_dot(mut c, dx, dots_y, dot, hx(0x28c840))
+    // Body.
+    let body_y = y + tb
+    let body_h = h - tb
+    let g = r2(maxf(body_h * 0.06, 1.5))
+    let line_h = r2(maxf(body_h * 0.045, 1.0))
+    let side_w = r2(w * 0.26)
+    let side_pad = r2(maxf(g * 0.8, 1.5))
+    let side_bg = blend(bg, black(0.15))
+    rr_ink(mut c, x, body_y, side_w, body_h, 0.0, 0.0, 0.0, rad, 2u64, 1u64, |px: f32, py: f32| -> ui.Color {
+        let _ = (px, py)
+        side_bg
+    })
+    let code_w = w - side_w - 2.0 * g
+    let side_ws = [0.80f32, 0.60, 0.70, 0.50]
+    let side_as = [0.18f32, 0.12, 0.12, 0.12]
+    for i in 0..4u64 {
+        let ly = body_y + g + (line_h + g) * i.to_f32() + line_h * 0.5
+        let len = r2((side_w - 2.0 * side_pad) * side_ws[i])
+        stroke_line(mut c, x + side_pad, ly, x + side_pad + len, ly, line_h, white(side_as[i]))
+    }
+    let code_x = x + side_w + g
+    let code_ws = [0.70f32, 0.52, 0.84, 0.40, 0.66, 0.30]
+    let code_cols = [hx(0xc792ea), white(1.0), hx(0x82aaff), white(1.0), hx(0xc3e88d), white(1.0)]
+    let code_as = [0.50f32, 0.20, 0.50, 0.15, 0.45, 0.15]
+    for i in 0..6u64 {
+        let ly = body_y + g + (line_h + g) * i.to_f32() + line_h * 0.5
+        let len = r2(code_w * code_ws[i])
+        let ink = code_cols[i]
+        stroke_line(mut c, code_x, ly, code_x + len, ly, line_h, ink.with_alpha(code_as[i]))
+    }
+}
+
+fn paint_canvas_window(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, sw: f32) {
+    let rad = r2(maxf(sw * 0.022, 1.5))
+    let tb = r2(maxf(h * 0.14, 3.0))
+    let d = r2(maxf(sw * 0.018, 1.0))
+    let dot = r2(maxf(tb * 0.4, 1.5))
+    let pad = r2(maxf(tb * 0.35, 1.5))
+    let gap = r2(maxf(d * 0.9, 1.0))
+    let bg = hx(0x232833)
+    rr_solid(mut c, x, y + r2(w * 0.03), w, h, rad, black(0.28))
+    rr_solid(mut c, x, y, w, h, rad, bg)
+    rr_ink(mut c, x, y, w, tb, rad, rad, 0.0, 0.0, 2u64, 1u64, |px: f32, py: f32| -> ui.Color {
+        let _ = (px, py)
+        blend(bg, white(0.039))
+    })
+    let dots_y = y + pad + dot * 0.5
+    let dx = x + pad
+    stroke_dot(mut c, dx, dots_y, dot, hx(0xff5f57))
+    dx += dot + gap
+    stroke_dot(mut c, dx, dots_y, dot, hx(0xfebc2e))
+    dx += dot + gap
+    stroke_dot(mut c, dx, dots_y, dot, hx(0x28c840))
+    let body_y = y + tb
+    let body_h = h - tb
+    let ins = r2(maxf(body_h * 0.08, 2.0))
+    let g = r2(maxf(body_h * 0.06, 1.5))
+    let line_h = r2(maxf(body_h * 0.045, 1.0))
+    let inspector_w = r2(w * 0.22)
+    let art_w = maxf(w - 2.0 * ins - inspector_w - ins, 0.0)
+    let art_h = maxf(body_h - 2.0 * ins, 0.0)
+    let art_rad = maxf(r2(rad * 0.7), 1.0)
+    // Art preview: warm radial gradient.
+    let stops = [
+        GradStop { at: 0.0, c: hx(0xffb86b) }
+        GradStop { at: 0.45, c: hx(0xf0648a) }
+        GradStop { at: 1.0, c: hx(0x6a4ce0) }
+    ]
+    let art_x = x + ins
+    let art_y = body_y + ins
+    rr_ink(mut c, art_x, art_y, art_w, art_h, art_rad, art_rad, art_rad, art_rad, 3u64, 2u64, |px: f32, py: f32| -> ui.Color {
+        radial_ink(stops, art_x + art_w * 0.30, art_y + art_h * 0.20, art_w * 0.80, art_h * 0.90, px, py)
+    })
+    // Inspector bars.
+    let insp_x = art_x + art_w + ins
+    let insp_rows = [0.90f32, 0.60, 0.75, 0.45]
+    for i in 0..4u64 {
+        let ly = art_y + g + (line_h + g) * i.to_f32() + line_h * 0.5
+        let len = r2(inspector_w * insp_rows[i])
+        stroke_line(mut c, insp_x, ly, insp_x + len, ly, line_h, white(0.12))
+    }
+}
+
+/// A landscape tablet `width` points wide, height is `width * TABLET_ASPECT`.
+pub fn tablet<Msg>(mut v: ui.View<Msg>, key: str, k: Theme, width: f32, screen: Screen, model: Model) {
+    let h = width * TABLET_ASPECT
+    let (radius, bezel) = match model {
+        Model.Ipad => (r2(h * 0.11), maxf(r2(h * 0.058), 2.5))
+        Model.Galaxy => (r2(h * 0.083), maxf(r2(h * 0.051), 2.0))
+    }
+    let sw = width - 2.0 - 2.0 * bezel
+    let sh = h - 2.0 - 2.0 * bezel
+    let screen_radius = maxf(radius - 1.0 - bezel * 0.6, 1.5)
+    let cam = r2(maxf(bezel * 0.42, 1.5))
+    let size = ui.Size { w: width, h }
+
+    v.stack(key, ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: h } }, |mut v| {
+        v.decorative()
+        // Chassis, power keys, frame, camera, screen base.
+        v.canvas_static("c0", size, |mut c: ui.canvas.Ctx| {
+            tab_shadow(k, width, h, mut c)
+            rr_solid(mut c, 0.0, 0.0, width, h, radius, white(0.0))
+            // Power keys before the chassis so their bases tuck under the rim.
+            let key_h = r2(maxf(h * 0.012, 1.0))
+            let volume = r2(width * 0.12)
+            let power = r2(width * 0.07)
+            let (volume_x, power_x) = match model {
+                Model.Ipad => (r2(width * 0.7), r2(width * 0.1))
+                Model.Galaxy => (r2(width * 0.78), r2(width * 0.91))
+            }
+            let keys = [
+                GradStop { at: 0.0, c: hx(0x6a6d73) }
+                GradStop { at: 1.0, c: hx(0x3a3c40) }
+            ]
+            rr_ink(mut c, volume_x, -key_h, volume, key_h + 0.5, key_h, key_h, 0.0, 0.0, 1u64, 1u64, |px: f32, py: f32| -> ui.Color {
+                let _ = px
+                lin_ink(keys, 0.0, -key_h, width, key_h + 0.5, 180.0, 0.0, py)
+            })
+            rr_ink(mut c, power_x, -key_h, power, key_h + 0.5, key_h, key_h, 0.0, 0.0, 1u64, 1u64, |px: f32, py: f32| -> ui.Color {
+                let _ = px
+                lin_ink(keys, 0.0, -key_h, width, key_h + 0.5, 180.0, 0.0, py)
+            })
+            // Chassis body.
+            let metal = metal_stops(model)
+            rr_ink(mut c, 0.0, 0.0, width, h, radius, radius, radius, radius, 5u64, 4u64, |px: f32, py: f32| -> ui.Color {
+                lin_ink(metal, 0.0, 0.0, width, h, 180.0, px, py)
+            })
+            // Frame (black glass front), with an inset rim.
+            rr_solid(mut c, 1.0, 1.0, width - 2.0, h - 2.0, maxf(radius - 1.0, 0.0), hx(0x050506))
+            // Camera lens.
+            let cam_x = (width - 2.0 - cam) * 0.5
+            let cam_y = (bezel - cam) * 0.5
+            let cam_stops = [
+                GradStop { at: 0.0, c: hx(0x3a4a6a) }
+                GradStop { at: 0.55, c: hx(0x0e1320) }
+                GradStop { at: 1.0, c: hx(0x050608) }
+            ]
+            disc(mut c, 1.0 + cam_x + cam * 0.5, 1.0 + cam_y + cam * 0.5, cam * 0.5, |px: f32, py: f32| -> ui.Color {
+                radial_ink(cam_stops, 1.0 + cam_x + cam * 0.35, 1.0 + cam_y + cam * 0.35, cam * 0.46, cam * 0.46, px, py)
+            })
+        })
+        // Screen contents.
+        v.canvas_static("c1", size, |mut c: ui.canvas.Ctx| {
+            let sx = 1.0 + bezel
+            let sy = 1.0 + bezel
+            rounded_mesh(mut c, sx, sy, sw, sh, screen_radius, 7u64, 6u64, |px: f32, py: f32| -> ui.Color {
+                screen_color(sw, sh, screen, px - sx, py - sy)
+            })
+        })
+        if screen is Screen.Lit || screen is Screen.Continues {
+            // Menubar and windows.
+            v.canvas_static("c2", size, |mut c: ui.canvas.Ctx| {
+                let sx = 1.0 + bezel
+                let sy = 1.0 + bezel
+                let mb = r2(maxf(sh * 0.06, 3.0))
+                let bh = r2(maxf(mb * 0.32, 1.0))
+                let g = r2(maxf(sw * 0.025, 2.0))
+                rr_solid(mut c, sx, sy, sw, mb, 0.0, black(0.30))
+                let lx = sx + g
+                let ly = sy + mb * 0.5
+                let left = [0.03f32, 0.06, 0.04, 0.05]
+                let la = [0.70f32, 0.50, 0.35, 0.35]
+                for i in 0..4u64 {
+                    let bw = r2(sw * left[i])
+                    stroke_line(mut c, lx, ly, lx + bw - bh * 0.2, ly, bh, white(la[i]))
+                    lx += bw + g
+                }
+                let rx = sx + sw - g
+                let right = [0.07f32, 0.025, 0.025]
+                for i in 0..3u64 {
+                    let bw = r2(sw * right[i])
+                    stroke_line(mut c, rx - bw + bh * 0.2, ly, rx, ly, bh, white(0.50))
+                    rx -= bw + g
+                }
+            })
+            let sx = 1.0 + bezel
+            let sy = 1.0 + bezel
+            let mb = r2(maxf(sh * 0.06, 3.0))
+            let ed_x: f32 = 0.0
+            if screen is Screen.Lit {
+                ed_x = r2(sw * 0.06)
+            } else {
+                ed_x = r2(sw * 0.42)
+            }
+            let ed_y = sy + mb + r2(sh * 0.09)
+            let ed_w = r2(sw * if screen is Screen.Lit { 0.52 } else { 0.50 })
+            let ed_h = r2(sh * if screen is Screen.Lit { 0.58 } else { 0.50 })
+            let cv_x: f32 = if screen is Screen.Lit { r2(sw * 0.40) } else { -r2(sw * 0.30) }
+            let cv_y: f32 = if screen is Screen.Lit { r2(sh * 0.30) } else { r2(sh * 0.24) }
+            let cv_w = r2(sw * if screen is Screen.Lit { 0.54 } else { 0.62 })
+            let cv_h = r2(sh * if screen is Screen.Lit { 0.60 } else { 0.58 })
+            // Two windows on separate canvases to stay inside the 128 triangle budget.
+            v.canvas_static("c3", size, |mut c: ui.canvas.Ctx| {
+                paint_editor_window(mut c, sx + ed_x, ed_y, ed_w, ed_h, sw)
+            })
+            v.canvas_static("c4", size, |mut c: ui.canvas.Ctx| {
+                paint_canvas_window(mut c, sx + cv_x, cv_y, cv_w, cv_h, sw)
+            })
+        }
+        // Glass reflection over the screen.
+        v.canvas_static("c5", size, |mut c: ui.canvas.Ctx| {
+            let sx = 1.0 + bezel
+            let sy = 1.0 + bezel
+            rounded_mesh(mut c, sx, sy, sw, sh, screen_radius, 4u64, 5u64, |px: f32, py: f32| -> ui.Color {
+                glass_ink(sw, sh, px - sx, py - sy)
+            })
+        })
+    })
+}
+
+fn paint_lid(mut c: ui.canvas.Ctx, x: f32, y: f32, lid_w: f32, lh: f32) {
+    let edge = 1.0
+    let bezel = r2(maxf(lh * 0.045, 4.0))
+    let bezel_bottom = r2(bezel * 1.6)
+    let lid_radius = r2(lh * 0.07)
+    let base_radius = r2(lh * 0.025)
+    let outer_stops = [
+        GradStop { at: 0.0, c: hx(0x7a7d83) }
+        GradStop { at: 0.10, c: hx(0x3e4045) }
+        GradStop { at: 1.0, c: hx(0x2a2b2f) }
+    ]
+    rr_ink(mut c, x, y, lid_w, lh, lid_radius, lid_radius, base_radius, base_radius, 4u64, 3u64, |px: f32, py: f32| -> ui.Color {
+        lin_ink(outer_stops, x, y, lid_w, lh, 180.0, px, py)
+    })
+    // Black glass bezel inset by one point with its own rim.
+    rr_ink(mut c, x + edge, y + edge, lid_w - 2.0 * edge, lh - 2.0 * edge, maxf(lid_radius - 1.0, 0.0), maxf(lid_radius - 1.0, 0.0), maxf(base_radius - 1.0, 0.0), maxf(base_radius - 1.0, 0.0), 4u64, 3u64, |px: f32, py: f32| -> ui.Color {
+        let _ = (px, py)
+        hx(0x050506)
+    })
+    let sx = x + edge + 0.5
+    let sy = y + edge + 0.5
+    rr_ink(mut c, sx, sy, lid_w - 2.0 * edge - 1.0, lh - 2.0 * edge - 1.0, maxf(lid_radius - 1.5, 0.0), maxf(lid_radius - 1.5, 0.0), maxf(base_radius - 1.5, 0.0), maxf(base_radius - 1.5, 0.0), 2u64, 1u64, |px: f32, py: f32| -> ui.Color {
+        let _ = (px, py)
+        hx(0x050506)
+    })
+    // Screen.
+    let sw = lid_w - 2.0 * edge - 2.0 * bezel
+    let sh = lh - 2.0 * edge - bezel - bezel_bottom
+    let scr_x = x + edge + bezel
+    let scr_y = y + edge + bezel
+    let screen_radius = maxf(lh * 0.03, 1.5)
+    // Screen panel (wallpaper replacement happens in its own canvas layer).
+    rr_solid(mut c, scr_x, scr_y, sw, sh, screen_radius, hx(0x1a2232))
+    // Notch: small dark tab with rounded bottom corners at the top centre.
+    let notch_w = r2(sw * 0.10)
+    let notch_h = r2(bezel * 1.1)
+    let cam = r2(notch_h * 0.4)
+    let nx = scr_x + (sw - notch_w) * 0.5
+    rr_ink(mut c, nx, scr_y, notch_w, notch_h, 0.0, 0.0, r2(notch_h * 0.5), r2(notch_h * 0.5), 2u64, 1u64, |px: f32, py: f32| -> ui.Color {
+        let _ = (px, py)
+        hx(0x050506)
+    })
+    disc(mut c, nx + notch_w * 0.5, scr_y + notch_h * 0.5, cam * 0.5, |px: f32, py: f32| -> ui.Color {
+        let stops = [
+            GradStop { at: 0.0, c: hx(0x3a4a6a) }
+            GradStop { at: 1.0, c: hx(0x050608) }
+        ]
+        radial_ink(stops, nx + notch_w * 0.5 - cam * 0.15, scr_y + notch_h * 0.5 - cam * 0.15, cam * 0.46, cam * 0.46, px, py)
+    })
+}
+
+fn paint_laptop_screen(mut c: ui.canvas.Ctx, lid_x: f32, y: f32, lid_w: f32, lh: f32) {
+    let edge = 1.0
+    let bezel = r2(maxf(lh * 0.045, 4.0))
+    let bezel_bottom = r2(bezel * 1.6)
+    let sw = lid_w - 2.0 * edge - 2.0 * bezel
+    let sh = lh - 2.0 * edge - bezel - bezel_bottom
+    let scr_x = lid_x + edge + bezel
+    let scr_y = y + edge + bezel
+    let screen_radius = maxf(lh * 0.03, 1.5)
+    rounded_mesh(mut c, scr_x, scr_y, sw, sh, screen_radius, 6u64, 6u64, |px: f32, py: f32| -> ui.Color {
+        wallpaper_ink(sw, sh, px - scr_x, py - scr_y, 1.0)
+    })
+}
+
+fn paint_laptop_content(mut c: ui.canvas.Ctx, lid_x: f32, y: f32, lid_w: f32, lh: f32) {
+    let edge = 1.0
+    let bezel = r2(maxf(lh * 0.045, 4.0))
+    let bezel_bottom = r2(bezel * 1.6)
+    let sw = lid_w - 2.0 * edge - 2.0 * bezel
+    let sh = lh - 2.0 * edge - bezel - bezel_bottom
+    let scr_x = lid_x + edge + bezel
+    let scr_y = y + edge + bezel
+    let mb = r2(maxf(sh * 0.06, 3.0))
+    let g = r2(maxf(sw * 0.025, 2.0))
+    let bh = r2(maxf(mb * 0.32, 1.0))
+    // Menubar.
+    rr_solid(mut c, scr_x, scr_y, sw, mb, 0.0, black(0.30))
+    let lx = scr_x + g
+    let ly = scr_y + mb * 0.5
+    for i in 0..4u64 {
+        let p = [0.03f32, 0.06, 0.04, 0.05][i]
+        let bw = r2(sw * p)
+        stroke_line(mut c, lx, ly, lx + bw - bh * 0.2, ly, bh, white(0.50))
+        lx += bw + g
+    }
+    // Editor window.
+    let ew = r2(sw * 0.44)
+    let eh = r2(sh * 0.50)
+    let ex = scr_x + r2(sw * 0.07)
+    let ey = scr_y + r2(sh * 0.14)
+    paint_editor_window(mut c, ex, ey, ew, eh, sw)
+    // Canvas window, clamped inside the screen.
+    let cw = minf(r2(sw * 0.62), scr_x + sw - (scr_x + r2(sw * 0.58)) - 2.0)
+    let chh = r2(sh * 0.58)
+    let cx = scr_x + r2(sw * 0.58)
+    let cy = scr_y + r2(sh * 0.26)
+    paint_canvas_window(mut c, cx, cy, cw, chh, sw)
+    // Dock.
+    let dock_w = r2(sw * 0.42)
+    let dock_h = r2(maxf(sh * 0.09, 5.0))
+    let icon = r2(dock_h * 0.66)
+    let dock_x = scr_x + (sw - dock_w) * 0.5
+    let dock_y = scr_y + sh - r2(sh * 0.025) - dock_h
+    rr_ink(mut c, dock_x, dock_y, dock_w, dock_h, r2(dock_h * 0.32), r2(dock_h * 0.32), r2(dock_h * 0.32), r2(dock_h * 0.32), 2u64, 1u64, |px: f32, py: f32| -> ui.Color {
+        let _ = (px, py)
+        white(0.12)
+    })
+    let gap = r2(icon * 0.3)
+    let n_icons: u64 = 7u64
+    let total_w = icon * n_icons.to_f32() + gap * (n_icons - 1u64).to_f32()
+    let ix0 = dock_x + (dock_w - total_w) * 0.5
+    let iy = dock_y + (dock_h - icon) * 0.5
+    let tops: [u32; 7] = [0x5ac8fa, 0xffd60a, 0x30d158, 0xbf5af2, 0xff6482, 0xe5e5ea, 0x64d2ff]
+    let bottoms: [u32; 7] = [0x007aff, 0xff9f0a, 0x248a3d, 0x5e5ce6, 0xff375f, 0x8e8e93, 0x0a84ff]
+    for i in 0..n_icons {
+        let x = ix0 + (icon + gap) * i.to_f32()
+        let top = tops[i]
+        let bot = bottoms[i]
+        let stops = [
+            GradStop { at: 0.0, c: hx(top) }
+            GradStop { at: 1.0, c: hx(bot) }
+        ]
+        rr_ink(mut c, x, iy, icon, icon, r2(icon * 0.24), r2(icon * 0.24), r2(icon * 0.24), r2(icon * 0.24), 2u64, 1u64, |px: f32, py: f32| -> ui.Color {
+            lin_ink(stops, x, iy, icon, icon, 160.0, px, py)
+        })
+    }
+}
+
+fn paint_laptop_glass(mut c: ui.canvas.Ctx, lid_x: f32, y: f32, lid_w: f32, lh: f32) {
+    let edge = 1.0
+    let bezel = r2(maxf(lh * 0.045, 4.0))
+    let bezel_bottom = r2(bezel * 1.6)
+    let sw = lid_w - 2.0 * edge - 2.0 * bezel
+    let sh = lh - 2.0 * edge - bezel - bezel_bottom
+    let scr_x = lid_x + edge + bezel
+    let scr_y = y + edge + bezel
+    let screen_radius = maxf(lh * 0.03, 1.5)
+    rounded_mesh(mut c, scr_x, scr_y, sw, sh, screen_radius, 3u64, 4u64, |px: f32, py: f32| -> ui.Color {
+        glass_ink(sw, sh, px - scr_x, py - scr_y)
+    })
+}
+
+fn paint_laptop_base(mut c: ui.canvas.Ctx, lid_x: f32, y: f32, lid_w: f32, lh: f32) {
+    let base_w = r2(lid_w * 1.16)
+    let base_h = r2(maxf(lh * 0.055, 6.0))
+    let bx = lid_x - (base_w - lid_w) * 0.5
+    let by = y + lh
+    let stops = [
+        GradStop { at: 0.0, c: hx(0x9a9da3) }
+        GradStop { at: 0.30, c: hx(0x5c5f65) }
+        GradStop { at: 0.75, c: hx(0x36383c) }
+        GradStop { at: 1.0, c: hx(0x1e1f22) }
+    ]
+    let r = r2(base_h * 0.9)
+    rr_ink(mut c, bx, by, base_w, base_h, 1.0, 1.0, r, r, 4u64, 3u64, |px: f32, py: f32| -> ui.Color {
+        lin_ink(stops, bx, by, base_w, base_h, 180.0, px, py)
+    })
+    // Thumb notch.
+    let thumb_w = r2(lid_w * 0.16)
+    let thumb_stops = [
+        GradStop { at: 0.0, c: hx(0x2a2b2f) }
+        GradStop { at: 1.0, c: hx(0x4a4c51) }
+    ]
+    let th = r2(base_h * 0.4)
+    rr_ink(mut c, bx + (base_w - thumb_w) * 0.5, by, thumb_w, th, 0.0, 0.0, r2(base_h * 0.4), r2(base_h * 0.4), 2u64, 1u64, |px: f32, py: f32| -> ui.Color {
+        lin_ink(thumb_stops, bx + (base_w - thumb_w) * 0.5, by, thumb_w, th, 180.0, px, py)
+    })
+}
+
+/// A laptop whose lid is `lid_width` points wide (height = lid_width * 154/240), with its base.
+pub fn laptop<Msg>(mut v: ui.View<Msg>, key: str, k: Theme, lid_width: f32) {
+    let lh = lid_width * 154.0 / 240.0
+    let base_w = r2(lid_width * 1.16)
+    let base_h = r2(maxf(lh * 0.055, 6.0))
+    let size = ui.Size { w: base_w, h: lh + base_h }
+    let lid_x = (base_w - lid_width) * 0.5
+    v.stack(key, ui.Box { w: .Fixed { pt: base_w }, h: .Fixed { pt: lh + base_h } }, |mut v| {
+        v.decorative()
+        v.canvas_static("l0", size, |mut c: ui.canvas.Ctx| {
+            // Soft base shadow.
+            let sh = if k.dark { 0.50 } else { 0.275 }
+            rr_solid(mut c, 2.0 - base_h * 0.6, lh + base_h * 0.2 - base_h * 0.6, base_w - 4.0 + base_h * 1.2, base_h * 2.0, base_h * 1.4, black(sh * 0.35))
+            paint_lid(mut c, lid_x, 0.0, lid_width, lh)
+            paint_laptop_base(mut c, lid_x, 0.0, lid_width, lh)
+        })
+        v.canvas_static("l1", size, |mut c: ui.canvas.Ctx| {
+            paint_laptop_screen(mut c, lid_x, 0.0, lid_width, lh)
+        })
+        v.canvas_static("l2", size, |mut c: ui.canvas.Ctx| {
+            paint_laptop_content(mut c, lid_x, 0.0, lid_width, lh)
+        })
+        // Glass reflection over the laptop screen.
+        v.canvas_static("l3", size, |mut c: ui.canvas.Ctx| {
+            paint_laptop_glass(mut c, lid_x, 0.0, lid_width, lh)
+        })
+    })
+}

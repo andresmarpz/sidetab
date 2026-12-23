@@ -1,0 +1,678 @@
+/// The v2 desktop look: rune-kit's neutral tokens, type scale, radii, and the shared page
+/// pieces (cards, rows, headings, notices, buttons, segmented controls, switches, dialogs).
+namespace panel
+
+pub const PAGE_MAX_WIDTH: f32 = 560.0
+pub const PAGE_GUTTER: f32 = 20.0
+pub const CARD_RADIUS: f32 = 12.0
+pub const SCROLL_FADE: f32 = 20.0
+pub const HEADER_HEIGHT: f32 = 44.0
+pub const HEADER_BAND: f32 = 45.0
+
+pub fn rgb(hex: u32) -> ui.Color {
+    ui.Color.from_rgb(hex, 1.0)
+}
+
+pub fn rgba(hex: u32, a: f32) -> ui.Color {
+    ui.Color.from_rgb(hex, a)
+}
+
+/// Colours for one status role: success, warning, danger or info.
+@derive(Copy)
+pub struct StateColors {
+    pub bg: ui.Color
+    pub fg: ui.Color
+    pub border: ui.Color
+    pub icon: ui.Color
+}
+
+@derive(Copy)
+pub struct Palette {
+    pub bg_base: ui.Color
+    pub bg_deep: ui.Color
+    pub layer_01: ui.Color
+    pub layer_02: ui.Color
+    pub layer_03: ui.Color
+    pub layer_04: ui.Color
+    pub bg_accent: ui.Color
+    pub bg_contrast: ui.Color
+    pub bg_button_neutral: ui.Color
+    pub bg_inverse: ui.Color
+    pub text_base: ui.Color
+    pub text_muted: ui.Color
+    pub text_faint: ui.Color
+    pub text_contrast: ui.Color
+    pub text_accent: ui.Color
+    pub icon_base: ui.Color
+    pub icon_muted: ui.Color
+    pub icon_faint: ui.Color
+    pub icon_contrast: ui.Color
+    pub icon_accent: ui.Color
+    pub border_muted: ui.Color
+    pub border_base: ui.Color
+    pub border_strong: ui.Color
+    pub border_focus: ui.Color
+    pub hover: ui.Color
+    pub pressed: ui.Color
+    pub contrast_hover: ui.Color
+    pub contrast_pressed: ui.Color
+    pub scrim: ui.Color
+    pub shadow: ui.Color
+    pub shadow_soft: ui.Color
+    pub edge: ui.Color
+    pub knob: ui.Color
+    pub knob_on: ui.Color
+    pub success: StateColors
+    pub warning: StateColors
+    pub danger: StateColors
+    pub info: StateColors
+    pub white: ui.Color
+    pub black: ui.Color
+}
+
+/// Size in points, face slot (`ui.FACE_*`) and line height in points.
+@derive(Copy, Eq)
+pub struct TypeStyle {
+    pub size: f32
+    pub face: u8
+    pub line: f32
+    /// Letter spacing in points (0 when not tracked).
+    pub tracking: f32 = 0.0
+    /// Tabular figures requested.
+    pub tabular: bool = false
+}
+
+pub fn TypeStyle.body() -> TypeStyle {
+    TypeStyle { size: 13.0, face: ui.FACE_REGULAR, line: 20.0 }
+}
+
+pub fn TypeStyle.lh(t: TypeStyle, line: f32) -> TypeStyle {
+    TypeStyle { line, ..t }
+}
+
+pub fn TypeStyle.font(t: TypeStyle, align: ui.TextAlign) -> ui.Font {
+    ui.Font.aligned(t.size, t.face, align)
+}
+
+pub fn TypeStyle.style(t: TypeStyle, color: ui.Color) -> ui.Style {
+    ui.Style { font: t.font(.Left), color: .Some(color) }
+}
+
+pub fn TypeStyle.style_c(t: TypeStyle, color: ui.Color) -> ui.Style {
+    ui.Style { font: t.font(.Center), color: .Some(color) }
+}
+
+@derive(Copy)
+pub struct TypeScale {
+    pub ui: TypeStyle
+    pub ui_medium: TypeStyle
+    pub ui_compact: TypeStyle
+    pub small: TypeStyle
+    pub small_medium: TypeStyle
+    pub body: TypeStyle
+    pub body_medium: TypeStyle
+    pub text_small: TypeStyle
+    pub text_small_medium: TypeStyle
+    pub text_xsmall: TypeStyle
+    pub text_xsmall_medium: TypeStyle
+    pub mono: TypeStyle
+}
+
+pub fn TypeScale.caption(t: TypeScale) -> TypeStyle {
+    t.small.lh(16.0)
+}
+
+@derive(Copy)
+pub struct Radius {
+    pub xs: f32
+    pub sm: f32
+    pub md: f32
+    pub lg: f32
+    pub xl: f32
+}
+
+@derive(Copy)
+pub struct Theme {
+    pub dark: bool
+    pub c: Palette
+    pub ty: TypeScale
+    pub radius: Radius
+}
+
+pub fn neutral(dark: bool) -> Theme {
+    let white = rgb(0xffffff)
+    let black = rgb(0x000000)
+    let ui_text = TypeStyle { size: 13.0, face: ui.FACE_REGULAR, line: 20.0 }
+    let ui_medium = TypeStyle { face: ui.FACE_MEDIUM, ..ui_text }
+    let small = TypeStyle { size: 11.0, face: ui.FACE_REGULAR, line: 12.0 }
+    let body = TypeStyle { size: 14.0, face: ui.FACE_REGULAR, line: 21.0 }
+    let ts = TypeScale {
+        ui: ui_text
+        ui_medium
+        ui_compact: TypeStyle { line: 16.0, ..ui_text }
+        small
+        small_medium: TypeStyle { face: ui.FACE_MEDIUM, ..small }
+        body
+        body_medium: TypeStyle { face: ui.FACE_MEDIUM, ..body }
+        text_small: TypeStyle { size: 13.0, face: ui.FACE_REGULAR, line: 19.5 }
+        text_small_medium: TypeStyle { size: 13.0, face: ui.FACE_MEDIUM, line: 19.5 }
+        text_xsmall: TypeStyle { size: 12.0, face: ui.FACE_REGULAR, line: 18.0 }
+        text_xsmall_medium: TypeStyle { size: 12.0, face: ui.FACE_MEDIUM, line: 18.0 }
+        mono: TypeStyle { size: 12.0, face: ui.FACE_MONO, line: 18.0 }
+    }
+    let radius = Radius { xs: 2.0, sm: 4.0, md: 6.0, lg: 8.0, xl: 10.0 }
+    let c = if dark {
+        Palette {
+            bg_base: rgb(0x1c1d20)
+            bg_deep: rgb(0x121314)
+            layer_01: rgb(0x121314)
+            layer_02: rgba(0xffffff, 0.05)
+            layer_03: rgba(0xffffff, 0.085)
+            layer_04: rgb(0x4e5053)
+            bg_accent: rgb(0x4392f7)
+            bg_contrast: rgb(0xeff0f2)
+            bg_button_neutral: rgb(0x1c1d20)
+            bg_inverse: rgb(0xeff0f2)
+            text_base: rgb(0xeff0f2)
+            text_muted: rgb(0xa2a5aa)
+            text_faint: rgba(0xa2a5aa, 0.8)
+            text_contrast: rgb(0x1c1d20)
+            text_accent: rgb(0x4392f7)
+            icon_base: rgb(0xeff0f2)
+            icon_muted: rgb(0xa2a5aa)
+            icon_faint: rgba(0xa2a5aa, 0.7)
+            icon_contrast: rgb(0x1c1d20)
+            icon_accent: rgb(0x4392f7)
+            border_muted: rgba(0xffffff, 0.055)
+            border_base: rgba(0xffffff, 0.05)
+            border_strong: rgba(0xffffff, 0.055)
+            border_focus: rgb(0x4392f7)
+            hover: rgba(0xffffff, 0.016)
+            pressed: rgba(0xffffff, 0.03)
+            contrast_hover: rgba(0xffffff, 0.1)
+            contrast_pressed: rgba(0xffffff, 0.2)
+            scrim: rgba(0x000000, 0.3)
+            shadow: rgba(0x000000, 0.42)
+            shadow_soft: rgba(0x000000, 0.28)
+            edge: rgba(0x000000, 0.3)
+            knob: rgb(0xfafafa)
+            knob_on: rgb(0xfafafa)
+            success: StateColors { bg: rgb(0x1f3423), fg: rgb(0x5dc879), border: rgb(0x235430), icon: rgb(0x5dc879) }
+            warning: StateColors { bg: rgb(0x382c15), fg: rgb(0xdfa11a), border: rgb(0x5e4205), icon: rgb(0xdfa11a) }
+            danger: StateColors { bg: rgb(0x402624), fg: rgb(0xff847d), border: rgb(0x6c3531), icon: rgb(0xff847d) }
+            info: StateColors { bg: rgb(0x202f42), fg: rgb(0x6bb0ff), border: rgb(0x294872), icon: rgb(0x6bb0ff) }
+            white
+            black
+        }
+    } else {
+        Palette {
+            bg_base: rgb(0xffffff)
+            bg_deep: rgb(0xf0f1f4)
+            layer_01: rgb(0xf0f1f4)
+            layer_02: rgba(0x14161b, 0.13)
+            layer_03: rgba(0x14161b, 0.24)
+            layer_04: rgb(0xffffff)
+            bg_accent: rgb(0x2f7fe3)
+            bg_contrast: rgb(0x1a1c1f)
+            bg_button_neutral: rgb(0xffffff)
+            bg_inverse: rgb(0x1a1c1f)
+            text_base: rgb(0x1a1c1f)
+            text_muted: rgb(0x606369)
+            text_faint: rgba(0x606369, 0.8)
+            text_contrast: rgb(0xffffff)
+            text_accent: rgb(0x2f7fe3)
+            icon_base: rgb(0x1a1c1f)
+            icon_muted: rgb(0x606369)
+            icon_faint: rgba(0x606369, 0.7)
+            icon_contrast: rgb(0xffffff)
+            icon_accent: rgb(0x2f7fe3)
+            border_muted: rgba(0x000000, 0.13)
+            border_base: rgba(0x000000, 0.1)
+            border_strong: rgba(0x000000, 0.13)
+            border_focus: rgb(0x2f7fe3)
+            hover: rgba(0x14161b, 0.07)
+            pressed: rgba(0x14161b, 0.12)
+            contrast_hover: rgba(0xffffff, 0.1)
+            contrast_pressed: rgba(0xffffff, 0.2)
+            scrim: rgba(0x000000, 0.3)
+            shadow: rgba(0x12161f, 0.16)
+            shadow_soft: rgba(0x12161f, 0.07)
+            edge: rgba(0x12161f, 0.2)
+            knob: rgb(0xffffff)
+            knob_on: rgb(0xffffff)
+            success: StateColors { bg: rgb(0xdcf7e1), fg: rgb(0x00792f), border: rgb(0xa9ddb2), icon: rgb(0x00792f) }
+            warning: StateColors { bg: rgb(0xfdecd1), fg: rgb(0x8e5500), border: rgb(0xeac992), icon: rgb(0x8e5500) }
+            danger: StateColors { bg: rgb(0xffe5e1), fg: rgb(0xa83634), border: rgb(0xfebab4), icon: rgb(0xa83634) }
+            info: StateColors { bg: rgb(0xddf0ff), fg: rgb(0x1c62b6), border: rgb(0xacd1ff), icon: rgb(0x1c62b6) }
+            white
+            black
+        }
+    }
+    Theme { dark, c, ty: ts, radius }
+}
+
+/// The kit switch in the light theme would draw its off track white on a white card; borrow
+/// the translucent control-off grey instead, as the v2 design does.
+pub fn switch_off(t: Theme) -> ui.Color {
+    if t.dark { t.c.layer_04 } else { t.c.layer_03 }
+}
+
+/// `overlay` applied over `base` in encoded sRGB, matching the kit's hover and press washes.
+pub fn wash(base: ui.Color, overlay: ui.Color) -> ui.Color {
+    ui.Color.over_srgb(base, overlay, overlay.a)
+}
+
+pub fn hover_bg(t: Theme, base: ui.Color) -> ui.Color {
+    wash(base, t.c.hover)
+}
+
+pub fn pressed_bg(t: Theme, base: ui.Color) -> ui.Color {
+    wash(base, t.c.pressed)
+}
+
+pub fn contrast_hover_bg(t: Theme) -> ui.Color {
+    wash(t.c.bg_contrast, t.c.contrast_hover)
+}
+
+pub fn contrast_pressed_bg(t: Theme) -> ui.Color {
+    wash(t.c.bg_contrast, t.c.contrast_pressed)
+}
+
+/// A tinted status fill at the danger / warning / success roles.
+pub fn tinted_bg(t: Theme, base: ui.Color, state: StateColors) -> ui.Color {
+    if t.dark { base } else { ui.Color.over_srgb(base, state.fg, 0.08) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared surface, text and control builders tuned to the kit's neutral metrics.
+
+pub fn insets(l: f32, t: f32, r: f32, b: f32) -> ui.Insets {
+    ui.Insets { left: l, top: t, right: r, bottom: b }
+}
+
+/// Elevated page card: the kit's raised surface (drop shadow and half-point ring).
+pub fn card_style(t: Theme) -> ui.Style {
+    ui.Style {
+        bg: .Some(t.c.bg_base)
+        radius: CARD_RADIUS
+        border_w: 0.5
+        border: .Some(t.c.border_base)
+        shadow_blur: 2.0
+        shadow_dy: 1.0
+        shadow_alpha: if t.dark { 0.42 } else { 0.16 }
+    }
+}
+
+pub fn hairline_style(t: Theme) -> ui.Style {
+    ui.Style { bg: .Some(t.c.border_muted) }
+}
+
+pub fn hairline<Msg>(mut v: ui.View<Msg>, key: str, t: Theme) {
+    let st = v.style(hairline_style(t))
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: st })
+}
+
+/// The page content column's inner width at the current viewport.
+pub fn page_inner_width<Msg>(mut v: ui.View<Msg>) -> f32 {
+    let vp = v.vp()
+    let width = if vp.w < PAGE_MAX_WIDTH { vp.w } else { PAGE_MAX_WIDTH }
+    let inner = width - 2.0 * PAGE_GUTTER
+    if inner > 0.0 { inner } else { 0.0 }
+}
+
+/// Default type scale lookup helpers.
+pub fn ui_medium(t: Theme) -> TypeStyle {
+    t.ty.ui_medium
+}
+
+/// One-line text with the kit's line height and vertical centering.
+pub fn txt<Msg>(mut v: ui.View<Msg>, key: str, text: str, ts: TypeStyle, color: ui.Color, w: ui.Sizing) {
+    let st = v.style(ts.style(color))
+    v.text_box(key, text, w, .Fixed { pt: ts.line }, st)
+}
+
+pub fn txt_aligned<Msg>(mut v: ui.View<Msg>, key: str, text: str, ts: TypeStyle, color: ui.Color, w: ui.Sizing, align: ui.TextAlign) {
+    let st = v.style(ts.style_c(color))
+    let _ = align
+    v.text_box(key, text, w, .Fixed { pt: ts.line }, st)
+}
+
+pub fn txt_pad<Msg>(mut v: ui.View<Msg>, key: str, text: str, ts: TypeStyle, color: ui.Color, w: ui.Sizing, pad: ui.Insets) {
+    let st = v.style(ui.Style { pad, ..ts.style(color) })
+    v.text_box(key, text, w, .Fixed { pt: ts.line }, st)
+}
+
+pub fn txt_style<Msg>(mut v: ui.View<Msg>, key: str, text: str, ts: TypeStyle, color: ui.Color, w: ui.Sizing, h: ui.Sizing, align: ui.TextAlign) {
+    let st = match align {
+        .Center => v.style(ts.style_c(color)),
+        .Right => v.style(ui.Style { font: ts.font(.Right), color: .Some(color) }),
+        .Left => v.style(ts.style(color)),
+    }
+    v.text_box(key, text, w, h, st)
+}
+
+/// Greedy word wrap matching the width the text system measures. Returns the lines.
+pub fn wrap_lines<Msg>(mut v: ui.View<Msg>, text: str, ts: TypeStyle, width: f32) -> Vec<str> {
+    let font = ts.font(.Left)
+    let lines: Vec<str> = Vec.new<str>()
+    if text.is_empty() {
+        lines.push("".clone())
+        return lines
+    }
+    let cur: str = "".clone()
+    let space_w = v.measure_text(" ", font)
+    let cur_w: f32 = 0.0
+    for word in text.split(" ") {
+        let ww = v.measure_text(word, font)
+        if cur.is_empty() {
+            cur.push(word)
+            cur_w = ww
+        } else if cur_w + space_w + ww <= width {
+            cur.push(" ")
+            cur.push(word)
+            cur_w += space_w + ww
+        } else {
+            lines.push(cur)
+            cur = word.clone()
+            cur_w = ww
+        }
+    }
+    if !cur.is_empty() { lines.push(cur) }
+    if lines.is_empty() { lines.push("".clone()) }
+    lines
+}
+
+pub fn wrapped_height<Msg>(mut v: ui.View<Msg>, text: str, ts: TypeStyle, width: f32) -> f32 {
+    wrap_lines(mut v, text, ts, width).len().to_f32() * ts.line
+}
+
+/// Wrapped copy with the kit's line height. The accessible label stays one node with the full
+/// text; the visible glyphs are painted line by line so line spacing is the design's.
+pub fn txt_wrap<Msg>(mut v: ui.View<Msg>, key: str, text: str, ts: TypeStyle, color: ui.Color, width: f32, align: ui.TextAlign) {
+    let lines = wrap_lines(mut v, text, ts, width)
+    let n = lines.len()
+    let h = n.to_f32() * ts.line
+    v.col(key, ui.Box { w: .Fill, h: .Fixed { pt: h }, gap: 0.0 }, |mut v| {
+        let font = ts.font(align)
+        for i in 0..n {
+            let _ = v.paint_text(lines[i], ui.PaintText {
+                at: ui.Rect.new(0.0, i.to_f32() * ts.line, width, ts.line)
+                color
+                font
+            })
+        }
+        let clear = color.with_alpha(0.0)
+        let st = match align {
+            .Center => v.style(ts.style_c(clear)),
+            .Right => v.style(ui.Style { font: ts.font(.Right), color: .Some(clear) }),
+            .Left => v.style(ts.style(clear)),
+        }
+        v.text_box("text", text, .Fill, .Fill, st)
+    })
+}
+
+/// A section heading in the kit's muted medium 15 pt.
+pub fn heading_style(t: Theme) -> TypeStyle {
+    TypeStyle { size: 15.0, face: ui.FACE_MEDIUM, line: 20.0 }
+}
+
+pub fn heading<Msg>(mut v: ui.View<Msg>, key: str, title: str, t: Theme, w: ui.Sizing) {
+    let ts = heading_style(t)
+    let st = v.style(ui.Style { pad: insets(8.0, 0.0, 8.0, 0.0), ..ts.style(t.c.text_muted) })
+    v.text_box(key, title, w, .Fixed { pt: ts.line }, st)
+}
+
+@derive(Copy, Eq)
+pub enum ButtonKind { Neutral, Danger, Contrast, Ghost }
+
+@derive(Copy, Eq)
+pub enum ButtonSize { Small, Regular, Large, ExtraLarge }
+
+@derive(Copy)
+pub struct ButtonMetric { pub h: f32, pub px: f32, pub radius: f32 }
+
+pub fn button_metric(size: ButtonSize) -> ButtonMetric {
+    match size {
+        ButtonSize.Small => ButtonMetric { h: 20.0, px: 10.0, radius: 4.0 }
+        ButtonSize.Regular => ButtonMetric { h: 24.0, px: 12.0, radius: 6.0 }
+        ButtonSize.Large => ButtonMetric { h: 28.0, px: 14.0, radius: 8.0 }
+        ButtonSize.ExtraLarge => ButtonMetric { h: 36.0, px: 18.0, radius: 10.0 }
+    }
+}
+
+pub fn button_fill(t: Theme, kind: ButtonKind) -> (ui.Color, ui.Color, ui.Color) {
+    match kind {
+        ButtonKind.Neutral => {
+            let base = t.c.bg_button_neutral
+            (base, hover_bg(t, base), pressed_bg(t, base))
+        }
+        ButtonKind.Danger => {
+            let base = t.c.bg_button_neutral
+            (base, hover_bg(t, base), pressed_bg(t, base))
+        }
+        ButtonKind.Contrast => {
+            let base = t.c.bg_contrast
+            (base, wash(base, t.c.contrast_hover), wash(base, t.c.contrast_pressed))
+        }
+        ButtonKind.Ghost => (ui.Color.clear(), t.c.hover, t.c.pressed),
+    }
+}
+
+pub fn button_ink(t: Theme, kind: ButtonKind) -> ui.Color {
+    match kind {
+        ButtonKind.Neutral | ButtonKind.Ghost => t.c.text_base,
+        ButtonKind.Danger => t.c.danger.fg,
+        ButtonKind.Contrast => t.c.text_contrast,
+    }
+}
+
+pub fn button_style<Msg>(mut v: ui.View<Msg>, t: Theme, kind: ButtonKind, size: ButtonSize) -> ui.StyleId {
+    let m = button_metric(size)
+    let (base, hover, pressed) = button_fill(t, kind)
+    let ink = button_ink(t, kind)
+    let st = ui.Style {
+        bg: .Some(base)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(pressed)
+        color: .Some(ink)
+        font: t.ty.ui_medium.font(.Center)
+        radius: m.radius
+        pad: insets(m.px, 0.0, m.px, 0.0)
+    }
+    if kind is ButtonKind.Neutral | ButtonKind.Danger {
+        st = ui.Style {
+            border_w: 0.5
+            border: .Some(t.c.border_base)
+            shadow_blur: 1.5
+            shadow_dy: 1.0
+            shadow_alpha: if t.dark { 0.42 } else { 0.16 }
+            ..st
+        }
+    } else if kind is ButtonKind.Contrast {
+        st = ui.Style {
+            gradient: .Some(ui.Gradient {
+                from: wash(t.c.bg_contrast, t.c.contrast_hover)
+                to: t.c.bg_contrast
+                vertical: true
+            })
+            shadow_blur: 1.5
+            shadow_dy: 1.0
+            shadow_alpha: if t.dark { 0.42 } else { 0.16 }
+            ..st
+        }
+    }
+    v.style(st)
+}
+
+/// A kit push button. Its one node carries the accessible name and draws the label centered.
+pub fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, kind: ButtonKind, size: ButtonSize, t: Theme, move msg: Msg) {
+    let m = button_metric(size)
+    let st = button_style(mut v, t, kind, size)
+    v.button_box(key, label, .Hug, .Fixed { pt: m.h }, st, move msg)
+}
+
+@derive(Copy, Eq)
+pub enum IconButtonKind { Neutral, Ghost, GhostMuted }
+
+/// A square icon button with a centered SF Symbol and an accessible label.
+pub fn icon_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, symbol: str, side: f32, radius: f32, glyph: f32, kind: IconButtonKind, t: Theme, move msg: Msg) {
+    let (base, hover, pressed, ink) = match kind {
+        IconButtonKind.Neutral => {
+            let b = t.c.bg_button_neutral
+            (b, hover_bg(t, b), pressed_bg(t, b), t.c.icon_base)
+        }
+        IconButtonKind.Ghost => (ui.Color.clear(), t.c.hover, t.c.pressed, t.c.icon_base),
+        IconButtonKind.GhostMuted => (ui.Color.clear(), t.c.hover, t.c.pressed, t.c.icon_muted),
+    }
+    v.stack(key, ui.Box { w: .Fixed { pt: side }, h: .Fixed { pt: side } }, |mut v| {
+        let st = ui.Style {
+            bg: .Some(base)
+            hover_bg: .Some(hover)
+            pressed_bg: .Some(pressed)
+            color: .Some(ink)
+            font: ui.Font.sized(0.0, ui.FACE_REGULAR)
+            radius
+            pad: ui.Insets.zero()
+        }
+        if kind is IconButtonKind.Neutral {
+            st = ui.Style {
+                border_w: 0.5
+                border: .Some(t.c.border_base)
+                shadow_blur: 1.5
+                shadow_dy: 1.0
+                shadow_alpha: if t.dark { 0.42 } else { 0.16 }
+                ..st
+            }
+        }
+        let action_st = v.style(st)
+        v.button_box("action", label, .Fill, .Fill, action_st, move msg)
+        let inset = (side - glyph) * 0.5
+        let overlay_st = v.style(ui.Style { pad: ui.Insets.all(inset) })
+        v.col("overlay", ui.Box { style: overlay_st, h: .Fill, w: .Fill }, |mut v| {
+            v.decorative()
+            v.system_symbol("icon", symbol, glyph, glyph, 1u8, ui.IconTint.Color { color: ink })
+        })
+    })
+}
+
+/// A horizontal segmented control with equal segments and a raised selected plate.
+/// `pick(i)` sends the message for choosing segment `i`.
+pub fn segmented<Msg>(mut v: ui.View<Msg>, key: str, labels: [str], selected: u64, w: ui.Sizing, t: Theme, pick: |u64| -> Msg) {
+    let root = v.style(ui.Style {
+        bg: .Some(t.c.layer_01)
+        radius: 6.0
+        border_w: 0.5
+        border: .Some(t.c.border_base)
+    })
+    let ts = TypeStyle { size: 13.0, face: ui.FACE_REGULAR, line: 13.0 }
+    v.row(key, ui.Box { w, h: .Fixed { pt: 28.0 }, gap: 0.0, style: root }, |mut v| {
+        for i in 0..labels.len() {
+            let on = i == selected
+            let base = if on { t.c.bg_base } else { ui.Color.clear() }
+            let hover = if on { hover_bg(t, t.c.bg_base) } else { wash(t.c.layer_01, t.c.hover) }
+            let pressed = if on { pressed_bg(t, t.c.bg_base) } else { wash(t.c.layer_01, t.c.pressed) }
+            let ink = if on { t.c.text_base } else { t.c.text_muted }
+            let st = ui.Style {
+                bg: .Some(base)
+                hover_bg: .Some(hover)
+                pressed_bg: .Some(pressed)
+                color: .Some(ink)
+                font: ts.font(.Center)
+                radius: 6.0
+                pad: ui.Insets.zero()
+            }
+            if on {
+                st = ui.Style { border_w: 0.5, border: .Some(t.c.border_muted), ..st }
+            }
+            let seg_st = v.style(st)
+            v.button_box("segment${i}", labels[i], .Fill, .Fill, seg_st, pick(i))
+            v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        }
+    })
+}
+
+/// A compact iOS-style switch (`36 × 16`, 21 × 14 knob) with the accessible name and toggled
+/// state on its action button.
+pub fn switch<Msg>(mut v: ui.View<Msg>, key: str, label: str, checked: bool, t: Theme, move msg: Msg) {
+    v.stack(key, ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 16.0 } }, |mut v| {
+        let action_st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, ui.FACE_REGULAR)
+            bg: .Some(ui.Color.clear())
+            radius: 8.0
+            pad: ui.Insets.zero()
+        })
+        v.button_box("action", label, .Fill, .Fill, action_st, move msg)
+        v.describe_switch(checked)
+        let track_st = v.style(ui.Style {
+            bg: .Some(if checked { t.c.bg_accent } else { switch_off(t) })
+            corners: .Capsule
+        })
+        v.stack("track", ui.Box { w: .Fill, h: .Fill, style: track_st }, |mut v| {
+            v.decorative()
+            let x = if checked { 14.0 } else { 1.0 }
+            let pos_st = v.style(ui.Style { pad: insets(x, 1.0, 35.0 - x, 1.0) })
+            v.row("knob-pos", ui.Box { w: .Fill, h: .Fill, style: pos_st }, |mut v| {
+                let knob_st = v.style(ui.Style {
+                    bg: .Some(t.c.knob)
+                    corners: .Capsule
+                    shadow_blur: 0.5
+                    shadow_dy: 0.5
+                    shadow_alpha: if t.dark { 0.3 } else { 0.3 }
+                })
+                v.rect("knob", ui.Box { w: .Fixed { pt: 21.0 }, h: .Fixed { pt: 14.0 }, style: knob_st })
+            })
+        })
+    })
+}
+
+/// The label + optional note column of a row.
+pub fn copy_col<Msg>(mut v: ui.View<Msg>, t: Theme, label: str, description: str, has_desc: bool, grow: bool) {
+    let w: ui.Sizing = if grow { .Fill } else { .Fill }
+    v.col("copy", ui.Box { w, h: .Hug, gap: 2.0, min_w: 0.2 }, |mut v| {
+        txt(mut v, "label", label, t.ty.body_medium, t.c.text_base, .Fill)
+        if has_desc && !description.is_empty() {
+            txt_wrap(mut v, "detail", description, t.ty.small, t.c.text_muted, 200.0, .Left)
+        }
+    })
+}
+
+/// A notice band along the bottom of a card: tinted fill, rounded bottom corners.
+pub fn notice_band<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    colors: StateColors,
+    message: str,
+    t: Theme,
+    width: f32,
+    has_action: bool,
+    action: |mut ui.View<Msg>| -> (),
+) {
+    let band_st = v.style(ui.Style {
+        bg: .Some(colors.bg)
+        radii: .Some(ui.CornerRadii.new(0.0, 0.0, CARD_RADIUS, CARD_RADIUS))
+    })
+    let text_w = if has_action { width - 32.0 - 12.0 - 70.0 } else { width - 32.0 }
+    let line_w = if text_w > 0.0 { text_w } else { 0.0 }
+    v.row(key, ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: insets(16.0, 10.0, 16.0, 10.0)
+        gap: 12.0
+        align: .Center
+        justify: .SpaceBetween
+        style: band_st
+    }, |mut v| {
+        let body = t.ty.small
+        let lines = wrap_lines(mut v, message, body, line_w)
+        let h = lines.len().to_f32() * body.line
+        let msg_st = v.style(ui.Style { color: .Some(colors.fg), ..body.style(colors.fg) })
+        let _ = msg_st
+        if lines.len() == 1 {
+            txt(mut v, "message", message, body, colors.fg, .Fill)
+        } else {
+            txt_wrap(mut v, "message", message, body, colors.fg, line_w, .Left)
+            v.spacer("msg-pad", .Fixed { pt: 0.0 }, .Fixed { pt: h - body.line })
+        }
+        if has_action { action(mut v) }
+    })
+}

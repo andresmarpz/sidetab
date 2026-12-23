@@ -1,0 +1,64 @@
+namespace panel
+
+@derive(Copy)
+struct Preview { dark: bool }
+
+fn preview_draw(s: Preview, mut v: ui.View<u64>) {
+    let t = neutral(s.dark)
+    let root_st = v.style(ui.Style { bg: .Some(t.c.bg_deep) })
+    v.col("root", ui.Box { h: .Fill, style: root_st }, |mut v| {
+        v.row("at", ui.Box { w: .Fill, h: .Fixed { pt: 160.0 }, pad: ui.Insets.all(20.0) }, |mut v| {
+            tablet(mut v, "hero-art", t, 148.0, Screen.Lit, Model.Ipad)
+            v.spacer("gap", .Fixed { pt: 20.0 }, .Fixed { pt: 0.0 })
+            tablet(mut v, "card-art", t, 116.0, Screen.Off, Model.Galaxy)
+            v.spacer("gap2", .Fixed { pt: 20.0 }, .Fixed { pt: 0.0 })
+            tablet(mut v, "card-art2", t, 116.0, Screen.Lit, Model.Galaxy)
+        })
+        v.row("ui", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets.all(20.0), align: .Center }, |mut v| {
+            button(mut v, "btn", "Disconnect", ButtonKind.Neutral, ButtonSize.Large, t, 1u64)
+            button(mut v, "btn2", "Pair tablet…", ButtonKind.Neutral, ButtonSize.Regular, t, 2u64)
+            button(mut v, "btn3", "Continue", ButtonKind.Contrast, ButtonSize.ExtraLarge, t, 3u64)
+            button(mut v, "btn4", "Not now", ButtonKind.Ghost, ButtonSize.Large, t, 4u64)
+            segmented(mut v, "seg", ["More space", "Balanced", "Larger text", "Largest"], 3u64, .Fixed { pt: 448.0 }, t, |i: u64| -> u64 { i })
+        })
+        v.row("sw", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets.all(20.0), align: .Center }, |mut v| {
+            switch(mut v, "sw1", "Open at login", true, t, 10u64)
+            switch(mut v, "sw2", "Show in menu bar", false, t, 11u64)
+        })
+    })
+}
+
+/// Render one scene offscreen to a PNG and exit. `--snap OUT.png --scene NAME --theme light|dark`.
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args: Vec<str> = std.os.args()
+        let out: str = "".clone()
+        let theme: str = "light".clone()
+        let i: u64 = 0u64
+        while i < args.len() {
+            if args[i] == "--snap" && i + 1u64 < args.len() {
+                out = args[i + 1u64].clone()
+                i += 2u64
+            } else if args[i] == "--theme" && i + 1u64 < args.len() {
+                theme = args[i + 1u64].clone()
+                i += 2u64
+            } else if args[i] == "--scene" && i + 1u64 < args.len() {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+        let dark = theme == "dark"
+        let tok_theme: ui.tokens.Theme = if dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+        let sh = ui.Window.open(520.0, 720.0, "Sidetab", tok_theme, ui.SurfaceMode.Headless { scale: .Retina2x })
+        if !sh.is_open() { return 2u8 }
+        defer sh.close()
+        let w = ui.Scene.open<u64>(512, 520.0, 720.0)
+        w.prefer(.Instant)
+        let app = Preview { dark }
+        let k = w.step_host_with(app, mut sh, preview_draw)
+        let _ = sh.present_offscreen(mut w, k, true)
+        if out.is_empty() { return 0u8 }
+        if sh.screenshot(out) { 0u8 } else { 3u8 }
+    }
+}

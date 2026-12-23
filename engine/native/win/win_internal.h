@@ -11,6 +11,9 @@
 #include <string.h>
 #include <wchar.h>
 
+// Applies the per-executable NVIDIA DRS profile once; no-op without an NVIDIA driver.
+void win_nvapi_drs_apply(void);
+
 // Sets per-monitor-v2 DPI awareness once per process, before coordinates are read.
 void win_ensure_dpi_awareness(void);
 

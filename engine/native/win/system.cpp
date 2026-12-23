@@ -10,6 +10,7 @@
 #include <wctype.h>
 
 #include <stdio.h>
+#include <mutex>
 
 #include "../platform.h"
 #include "win.h"
@@ -784,11 +785,14 @@ static void set_power_throttling(uint32_t streaming) {
     }
 }
 
+static std::once_flag g_nvapi_once;
+
 void st_streaming(uint32_t active) {
     if (active) {
         LONG previous = InterlockedIncrement(&g_streaming_refs);
         if (previous == 1) {
             // Allow timer resolution and keep the process out of EcoQoS while streaming.
+            std::call_once(g_nvapi_once, win_nvapi_drs_apply);
             set_power_throttling(1);
             MMRESULT result = timeBeginPeriod(1);
             if (result != TIMERR_NOERROR) {

@@ -55,7 +55,7 @@ jobs:
           source scripts/windows-sdk.sh
           mkdir -p build
           cd engine
-          blood build engine.main --release --symbols --target x86_64-pc-windows-msvc -o ../build/sidetab-engine.exe
+          blood build engine.main --release --opt s --lto full --symbols --target x86_64-pc-windows-msvc -o ../build/sidetab-engine.exe
       - name: Upload the engine
         uses: actions/upload-artifact@v4
         with:

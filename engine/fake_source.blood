@@ -315,8 +315,12 @@ pub struct FakeSource {
     pub change_height: u32
     pub full_motion: bool
     pub static_capture: bool
+    pub scenario: u32
+    pub seed: u64
+    pub script_fps: u32
     index: std.sync.Shared<std.sync.Atomic<u64>>
     live_size: std.sync.Shared<std.sync.Atomic<u64>>
+    created_us: std.sync.Shared<std.sync.Atomic<u64>>
 }
 
 pub fn FakeSource.new(width: u32, height: u32, stream_width: u32, stream_height: u32, fps: u32) -> FakeSource {
@@ -352,9 +356,18 @@ pub fn FakeSource.new_with_layout(
         change_height
         full_motion: false
         static_capture: false
+        scenario: SCENARIO_NONE
+        seed: 0u64
+        script_fps: fps
         index: std.sync.Shared.new_atomic<u64>(0u64)
         live_size: std.sync.Shared.new_atomic<u64>(packed)
+        created_us: std.sync.Shared.new_atomic<u64>(0u64)
     }
+}
+
+pub fn FakeSource.scripted(mut s: FakeSource, scenario: u32, seed: u64) {
+    s.scenario = scenario
+    s.seed = seed
 }
 
 pub fn FakeSource.share(s: FakeSource) -> FakeSource {
@@ -371,14 +384,31 @@ pub fn FakeSource.share(s: FakeSource) -> FakeSource {
         change_height: s.change_height
         full_motion: s.full_motion
         static_capture: s.static_capture
+        scenario: s.scenario
+        seed: s.seed
+        script_fps: s.script_fps
         index: std.sync.Shared.share(s.index)
         live_size: std.sync.Shared.share(s.live_size)
+        created_us: std.sync.Shared.share(s.created_us)
     }
 }
 
 pub fn FakeSource.release(move s: FakeSource) {
     std.sync.Shared.release_atomic<u64>(move s.live_size)
     std.sync.Shared.release_atomic<u64>(move s.index)
+    std.sync.Shared.release_atomic<u64>(move s.created_us)
+}
+
+pub fn FakeSource.publish_created(s: FakeSource, created_us: u64) {
+    let _: () = std.sync.Shared.with(s.created_us, |a: std.sync.Atomic<u64>| -> () {
+        std.sync.Atomic.store(a, created_us, std.sync.Ordering.Release)
+    })
+}
+
+pub fn FakeSource.created_us(s: FakeSource) -> u64 {
+    std.sync.Shared.with(s.created_us, |a: std.sync.Atomic<u64>| -> u64 {
+        std.sync.Atomic.load(a, std.sync.Ordering.Acquire)
+    })
 }
 
 pub fn FakeSource.frame_index(s: FakeSource) -> u64 {
@@ -409,12 +439,25 @@ pub fn FakeSource.current_size(s: FakeSource) -> (u32, u32) {
 
 pub fn FakeSource.still_frame(s: FakeSource) -> u64 needs { Os } {
     let (w, h) = s.current_size()
+    if s.scenario != SCENARIO_NONE {
+        let created: u64 = s.created_us()
+        let pixels: Vec<u8> = render_scene_frame(
+            s.frame_width, s.frame_height, s.scenario, s.seed, s.frame_index(),
+            (created & 0xffff_ffffu64).to_u32()
+        )
+        let dirty: Vec<Rect> = Vec.new<Rect>()
+        return Os.frame_from_bgra(pixels.view_of(), s.frame_width, s.frame_height, dirty.view_of())
+    }
     still_frame_for(w, h, s.stream_width, s.stream_height, s.frame_index())
 }
 
 /// Runs the capture generator in a fork: posts EVENT_FRAME events until `stop` cancels or goes away.
 pub fn run_fake_capture(queue: u64, move source: FakeSource, stop: std.tasks.CancelToken)
     needs { Os, std.sys.Clock, std.tasks.Tasks } {
+    if source.scenario != SCENARIO_NONE {
+        run_lab_capture(queue, move source, stop)
+        return
+    }
     defer FakeSource.release(move source)
     let start: u64 = std.sys.Clock.now()
     let initial_w: u32 = source.frame_width

@@ -27,6 +27,7 @@ pub shareable service EngineHost {
     fn random_bytes(count: u64) -> Option<Vec<u8>>;
     fn p256_generate() -> Option<KeyPair>;
     fn p256_shared(private_key: [u8; 32], peer_public: [u8; 65]) -> Option<[u8; 32]>;
+    fn p256_shared_public(private_key: [u8; 32], own_public: [u8; 65], peer_public: [u8; 65]) -> Option<[u8; 32]>;
     fn permissions() -> u32;
     fn request_permissions() -> u32;
     fn network_addresses(include_loopback: bool) -> Vec<str>;
@@ -616,15 +617,15 @@ priv fn build_handshake(
     let hello_bytes = std.bytes.Bytes.new()
     sidetab.wire.append_host_hello_payload(mut hello_bytes, host_hello_object)
     let host_hello = hello_bytes.into_vec()
-    let dh1 = match EngineHost.p256_shared(private_key, client_hello.ephemeral) {
+    let dh1 = match EngineHost.p256_shared_public(private_key, host_ephemeral_pub, client_hello.ephemeral) {
         .Some(value) => value,
         .None => return .None,
     }
-    let dh2 = match EngineHost.p256_shared(private_key, client_hello.public_key) {
+    let dh2 = match EngineHost.p256_shared_public(private_key, host_ephemeral_pub, client_hello.public_key) {
         .Some(value) => value,
         .None => return .None,
     }
-    let dh3 = match EngineHost.p256_shared(e.identity.private_key, client_hello.ephemeral) {
+    let dh3 = match EngineHost.p256_shared_public(e.identity.private_key, e.identity.public_key, client_hello.ephemeral) {
         .Some(value) => value,
         .None => return .None,
     }

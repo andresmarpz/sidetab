@@ -213,6 +213,8 @@ pub struct State {
     pub connect_via: ConnectVia,
     /// The paired tablet whose "…" menu is open on Home.
     pub tablet_menu: Option<str>,
+    /// Window-space rect of the "…" trigger that opened it.
+    pub tablet_menu_anchor: Option<ui.Rect>,
     /// Boxed backend handles while the window is running.
     pub backend: Option<u64>,
     pub configure_pending: bool,
@@ -260,6 +262,7 @@ pub fn State.new() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         onboarding_entered: true
         connect_via: ConnectVia.Wifi
         tablet_menu: Option.None
+        tablet_menu_anchor: Option.None
         backend: Option.None
         configure_pending: false
         last_stats_at: Option.None
@@ -323,6 +326,7 @@ pub fn State.sample() -> State {
         onboarding_entered: true
         connect_via: ConnectVia.Wifi
         tablet_menu: Option.None
+        tablet_menu_anchor: Option.None
         backend: Option.None
         configure_pending: false
         last_stats_at: Option.Some(std.perf.now_ns())

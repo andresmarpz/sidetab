@@ -82,6 +82,12 @@ priv layer FakeHostLive: engine.EngineHost, FakeHostControl {
         return .Some([0u8; 32])
     }
 
+    fn p256_shared_public(_private_key: [u8; 32], _own_public: [u8; 65], _peer_public: [u8; 65]) -> Option<[u8; 32]> {
+        let failed: bool = std.sync.Shared.with_mutex<FakeHostState, bool>(state, |mut st: FakeHostState| -> bool { st.fail_crypto })
+        if failed { return .None }
+        return .Some([0u8; 32])
+    }
+
     fn permissions() -> u32 {
         std.sync.Shared.with_mutex<FakeHostState, u32>(state, |mut st: FakeHostState| -> u32 { st.perms })
     }

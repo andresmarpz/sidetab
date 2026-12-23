@@ -678,6 +678,21 @@ pub fn start_capture(mut s: Session, display: u64) needs { Os, std.sys.Env } {
             .Some(text) => text == "1",
             .None => false,
         }
+        match std.sys.Env.var_non_empty("SIDETAB_FAKE_SCENARIO") {
+            .Some(name) => {
+                let scene_id: u32 = scenario_id(std.text.trim(name))
+                if scene_id != SCENARIO_NONE {
+                    let seed: u64 = match std.sys.Env.var_non_empty("SIDETAB_FAKE_SEED") {
+                        .Some(text) => try { std.num.parse_u64(std.text.trim(text))? } catch {
+                            std.Malformed { .. } | std.Overflow { .. } => 1u64,
+                        },
+                        .None => 1u64,
+                    }
+                    source.scripted(scene_id, seed)
+                }
+            }
+            .None => {}
+        }
         let held = FakeSource.share(source)
         let old_source = std.mem.replace<Option<FakeSource>>(mut s.capture.fake_source, .Some(held))
         match old_source {

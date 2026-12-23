@@ -131,7 +131,7 @@ def set_windows_affinity(proc, mask):
 
 
 class EngineProcess:
-    def __init__(self, argv, out_dir, affinity=None):
+    def __init__(self, argv, out_dir, affinity=None, high_priority=False):
         self.out_dir = out_dir
         self.events_path = os.path.join(out_dir, "events.log")
         self.stderr_path = os.path.join(out_dir, "engine.log")
@@ -139,6 +139,9 @@ class EngineProcess:
         self.stderr_file = open(self.stderr_path, "w", encoding="utf-8")
         self.affinity = None
         try:
+            popen_extra = {}
+            if os.name == "nt" and high_priority:
+                popen_extra["creationflags"] = subprocess.HIGH_PRIORITY_CLASS
             self.proc = subprocess.Popen(
                 argv,
                 stdin=subprocess.PIPE,
@@ -148,6 +151,7 @@ class EngineProcess:
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
+                **popen_extra,
             )
         except OSError as error:
             self.close_files()
@@ -200,8 +204,8 @@ class EngineProcess:
             pass
 
     def wait_ready(self):
-        deadline = time.monotonic() + READY_TIMEOUT
-        while time.monotonic() < deadline:
+        deadline = time.perf_counter() + READY_TIMEOUT
+        while time.perf_counter() < deadline:
             if self.ready.wait(0.05):
                 return
             if self.proc.poll() is not None:
@@ -217,8 +221,8 @@ class EngineProcess:
             raise CheckFailure("could not write to the engine's control channel")
 
     def wait_log_contains(self, text, timeout):
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        deadline = time.perf_counter() + timeout
+        while time.perf_counter() < deadline:
             if text in self.log_text():
                 return True
             if self.proc.poll() is not None:
@@ -234,7 +238,7 @@ class EngineProcess:
             raise CheckFailure("engine exited with code %s %s" % (code, when))
 
     def quit(self):
-        started = time.monotonic()
+        started = time.perf_counter()
         try:
             self._send({"cmd": "quit"})
         except (BrokenPipeError, OSError, ValueError):
@@ -246,7 +250,7 @@ class EngineProcess:
             self.proc.kill()
             self.proc.wait(timeout=5)
             raise CheckFailure("engine hung on quit for more than %.0fs" % QUIT_TIMEOUT)
-        elapsed = time.monotonic() - started
+        elapsed = time.perf_counter() - started
         if code != 0:
             raise CheckFailure("engine exited with code %s on quit" % code)
         return elapsed
@@ -293,7 +297,7 @@ def read_text(path):
         return "<could not read %s: %s>" % (path, error)
 
 
-def run_probe(args, out_dir, python):
+def start_probe(args, out_dir, python, high_priority=False, extra_args=()):
     log_path = os.path.join(out_dir, "probe.log")
     argv = [
         python, PROBE,
@@ -302,23 +306,42 @@ def run_probe(args, out_dir, python):
         "--data-dir", os.path.join(out_dir, "probe"),
         "--pair", "auto",
         "--png", os.path.join(out_dir, "out.png"),
-    ] + args.probe_args
-    with open(log_path, "w", encoding="utf-8") as log:
-        proc = subprocess.Popen(
-            argv,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        try:
-            code = proc.wait(timeout=PROBE_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
-            return None, log_path, "probe timed out after %.0fs" % PROBE_TIMEOUT
+    ] + list(extra_args) + args.probe_args
+    popen_extra = {}
+    if os.name == "nt" and high_priority:
+        popen_extra["creationflags"] = subprocess.HIGH_PRIORITY_CLASS
+    log = open(log_path, "w", encoding="utf-8")
+    proc = subprocess.Popen(
+        argv,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **popen_extra,
+    )
+    return proc, log_path, log
+
+
+def finish_probe(proc, log, log_path, timeout=PROBE_TIMEOUT):
+    try:
+        code = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+        code = None
+    try:
+        log.close()
+    except OSError:
+        pass
+    if code is None:
+        return None, log_path, "probe timed out after %.0fs" % timeout
     return code, log_path, None
+
+
+def run_probe(args, out_dir, python, high_priority=False, extra_args=()):
+    proc, log_path, log = start_probe(args, out_dir, python, high_priority, extra_args)
+    return finish_probe(proc, log, log_path)
 
 
 def parse_args(argv):

@@ -194,6 +194,12 @@ void clear_unicode(NvU16 *target) {
     memset(target, 0, kMaxUnicodeChars * sizeof(NvU16));
 }
 
+bool profile_disabled() {
+    char value[8] = {};
+    DWORD len = GetEnvironmentVariableA("SIDETAB_NO_GPU_PROFILE", value, sizeof(value));
+    return len == 1 && value[0] == '1';
+}
+
 void set_unicode(NvU16 *target, const wchar_t *text) {
     clear_unicode(target);
     size_t i = 0;
@@ -413,6 +419,10 @@ void remove_our_profile(NvApi &api, NvDRSSessionHandle session, const wchar_t *e
 }  // namespace
 
 void win_nvapi_drs_apply(void) {
+    if (profile_disabled()) {
+        win_log("[nvapi] skipped: SIDETAB_NO_GPU_PROFILE=1");
+        return;
+    }
     wchar_t exe_name[512];
     if (!executable_name(exe_name, sizeof(exe_name) / sizeof(exe_name[0]))) return;
     NvApi api;
@@ -445,6 +455,10 @@ void win_nvapi_drs_apply(void) {
 }
 
 void st_remove_gpu_profile(void) {
+    if (profile_disabled()) {
+        win_log("[nvapi] removal skipped: SIDETAB_NO_GPU_PROFILE=1");
+        return;
+    }
     wchar_t exe_name[512];
     if (!executable_name(exe_name, sizeof(exe_name) / sizeof(exe_name[0]))) return;
     NvApi api;

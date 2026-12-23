@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Offline checks for tools/read_windows_bench.py recommendations."""
+import json
+import sys
+from pathlib import Path
+
+TOOLS = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(TOOLS))
+import read_windows_bench as reader
+
+
+def make_capture(variant_samples):
+    scenarios = {}
+    for variant, samples in variant_samples.items():
+        scenarios[variant] = [{
+            "ok": True, "frames": len(samples), "timeouts": 0,
+            "capture_ms": {"p50": sorted(samples)[len(samples) // 2], "samples": samples},
+            "thread_cpu_ms_per_frame": 0.1, "thread_cpu_ms_per_second": 1.0,
+        }]
+    return {"small": scenarios, "full": {}, "cursor": {}, "static": {}}
+
+
+def base_result():
+    return {"schema": 1, "status": "complete", "parts": {}}
+
+
+def test_capture_noise():
+    result = base_result()
+    def variant_samples(v):
+        base = 2.005 if v == "stale-cpu" else 2.01
+        return [base + (i % 3) * 0.0001 for i in range(40)]
+    result["parts"]["capture"] = {"ok": True, "data": {
+        "ok": True,
+        "scenarios": {
+            "small": {v: [{"ok": True, "frames": 40, "timeouts": 0,
+                           "capture_ms": {"p50": 2.01, "samples": variant_samples(v)},
+                           "thread_cpu_ms_per_frame": 0.1,
+                           "thread_cpu_ms_per_second": 1.0}]
+                      for v in ("stale-gpu", "stale-cpu", "full-gpu", "full-cpu")},
+            "full": {}, "cursor": {}, "static": {},
+        },
+    }}
+    _, rec = reader.capture_section(result)
+    assert rec["recommendation"] == "Noise too high", rec
+
+
+def test_capture_switch():
+    result = base_result()
+    fast = [1.0] * 40
+    slow = [2.0] * 40
+    result["parts"]["capture"] = {"ok": True, "data": {
+        "ok": True,
+        "scenarios": {
+            "small": {
+                "stale-gpu": [{"ok": True, "frames": 40, "capture_ms": {"p50": 2.0, "samples": slow},
+                               "thread_cpu_ms_per_frame": 0.1, "thread_cpu_ms_per_second": 1.0}],
+                "stale-cpu": [{"ok": True, "frames": 40, "capture_ms": {"p50": 1.0, "samples": fast},
+                               "thread_cpu_ms_per_frame": 0.1, "thread_cpu_ms_per_second": 1.0}],
+            },
+            "full": {}, "cursor": {}, "static": {},
+        },
+    }}
+    _, rec = reader.capture_section(result)
+    assert rec["recommendation"] == "Use stale-cpu", rec
+    result["parts"]["capture"]["data"]["hardware"] = False
+    _, rec = reader.capture_section(result)
+    assert rec["recommendation"] == "Noise too high", rec
+
+
+def test_regions_noise_and_clear():
+    engine_runs = []
+    for engine, reply in (("old", 4.0), ("new", 4.0)):
+        engine_runs.append({
+            "engine": engine, "ok": True,
+            "perf": {
+                "still.read": {"p50": reply - 0.5}, "still.png": {"p50": 0.5},
+                "set.encode": {"p50": 3.0},
+            },
+        })
+    result = base_result()
+    result["parts"]["engines"] = {"data": {"runs": engine_runs}}
+    result["parts"]["regions"] = {"ok": True, "data": {
+        "ok": True, "ops": {},
+        "full_canvas": {"total_ms": {"p50": 4.0, "p95": 4.1,
+                                     "samples": [4.0 + (i % 2) * 0.01 for i in range(20)]}},
+        "pack_split": {}, "small": {},
+    }}
+    _, rec = reader.regions_section(result)
+    assert rec["recommendation"].startswith("Noise too high"), rec
+    result["parts"]["regions"]["data"]["full_canvas"]["total_ms"]["samples"] = [1.0] * 20
+    result["parts"]["regions"]["data"]["full_canvas"]["total_ms"]["p50"] = 1.0
+    _, rec = reader.regions_section(result)
+    assert rec["recommendation"].startswith("REGIONS_DEFAULT = true"), rec
+    result["parts"]["regions"]["data"]["full_canvas"]["total_ms"]["samples"] = [9.0] * 20
+    result["parts"]["regions"]["data"]["full_canvas"]["total_ms"]["p50"] = 9.0
+    _, rec = reader.regions_section(result)
+    assert rec["recommendation"].startswith("REGIONS_DEFAULT = false"), rec
+    result["parts"]["regions"]["data"]["hardware"] = False
+    _, rec = reader.regions_section(result)
+    assert rec["recommendation"].startswith("Noise too high (software WARP"), rec
+
+
+def test_engine_losses_first():
+    runs = []
+    for rnd in (1, 2, 3):
+        runs.append({"engine": "old", "scenario": "classic", "round": rnd, "ok": True,
+                     "protocol_reply_ms": 100.0, "connect_first_frame_ms": 10.0,
+                     "cpu_per_frame_ms": 5.0, "fps": 60.0, "peak_mem_mb": 100.0,
+                     "steady_mem_mb": 90.0, "frame_intervals_ms": [16.6] * 30})
+        runs.append({"engine": "new", "scenario": "classic", "round": rnd, "ok": True,
+                     "protocol_reply_ms": 120.0, "connect_first_frame_ms": 8.0,
+                     "cpu_per_frame_ms": 3.0, "fps": 60.0, "peak_mem_mb": 110.0,
+                     "steady_mem_mb": 80.0, "frame_intervals_ms": [16.6] * 30})
+    result = base_result()
+    result["parts"]["engines"] = {"data": {"ok": True, "runs": runs}}
+    lines = reader.engine_table(result)
+    text = "\n".join(lines)
+    loss_index = text.find("| classic | start to first protocol reply")
+    win_index = text.find("| classic | connect to first frame")
+    assert loss_index != -1 and win_index != -1
+    assert loss_index < win_index, "losses are not listed first"
+
+
+if __name__ == "__main__":
+    for fn in (test_capture_noise, test_capture_switch, test_regions_noise_and_clear,
+               test_engine_losses_first):
+        fn()
+        print(fn.__name__, "ok")

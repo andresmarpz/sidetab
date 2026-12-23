@@ -108,6 +108,13 @@ StHandle st_frame_from_bgra(const uint8_t *pixels, size_t len, uint32_t width, u
 // Tests only: a frame without an OS GPU surface (macOS) so region fallback can be exercised.
 StHandle st_frame_from_bgra_unbacked(const uint8_t *pixels, size_t len, uint32_t width, uint32_t height,
                                      const StRect *dirty, size_t dirty_count);
+// Writes copy rects from a full-size BGRA picture into an existing frame and replaces its dirty
+// rects. The caller must own the only reference. 1 on success.
+int32_t st_frame_update_bgra(StHandle frame, const uint8_t *pixels, size_t len, uint32_t width,
+                             uint32_t height, const StRect *copy_rects, size_t copy_count,
+                             const StRect *dirty_rects, size_t dirty_count);
+// References currently held to a frame.
+uint32_t st_frame_refs(StHandle frame);
 // A BGRA frame scaled to width x height, or 0. Returns a new owned handle.
 StHandle st_frame_resize_bgra(StHandle frame, uint32_t width, uint32_t height);
 void st_frame_retain(StHandle frame);
@@ -274,6 +281,9 @@ int32_t st_p256_generate(uint8_t *private_key, size_t private_len, uint8_t *publ
 int32_t st_p256_public(const uint8_t *private_key, size_t private_len, uint8_t *public_key, size_t public_len);
 int32_t st_p256_shared(const uint8_t *private_key, size_t private_len, const uint8_t *peer_public, size_t peer_len,
                        uint8_t *secret, size_t secret_len);
+int32_t st_p256_shared_public(const uint8_t *private_key, size_t private_len, const uint8_t *own_public,
+                              size_t own_len, const uint8_t *peer_public, size_t peer_len,
+                              uint8_t *secret, size_t secret_len);
 // AES-256-GCM, 12-byte nonce, 16-byte tag. A cipher belongs to one direction and one thread.
 StHandle st_cipher_new(const uint8_t *key, size_t key_len);
 void st_cipher_free(StHandle cipher);

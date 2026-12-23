@@ -1,4 +1,7 @@
 // TCP sockets for the engine's server: thin POSIX/Winsock bindings behind platform.h.
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 #define _WIN32_WINNT 0x0600
 #include "platform.h"
 
@@ -444,16 +447,18 @@ StHandle st_tcp_listen(uint32_t ipv6, uint16_t port, uint16_t *out_port) {
     struct sockaddr_storage storage;
     memset(&storage, 0, sizeof(storage));
     socklen_t addrlen;
+    const char *loopback_env = getenv("SIDETAB_BIND_LOOPBACK");
+    int loopback_only = loopback_env && loopback_env[0] == '1' && loopback_env[1] == 0;
     if (ipv6) {
         struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&storage;
         sin6->sin6_family = AF_INET6;
-        sin6->sin6_addr = in6addr_any;
+        sin6->sin6_addr = loopback_only ? in6addr_loopback : in6addr_any;
         sin6->sin6_port = htons(port);
         addrlen = (socklen_t)sizeof(*sin6);
     } else {
         struct sockaddr_in *sin = (struct sockaddr_in *)&storage;
         sin->sin_family = AF_INET;
-        sin->sin_addr.s_addr = htonl(INADDR_ANY);
+        sin->sin_addr.s_addr = htonl(loopback_only ? INADDR_LOOPBACK : INADDR_ANY);
         sin->sin_port = htons(port);
         addrlen = (socklen_t)sizeof(*sin);
     }

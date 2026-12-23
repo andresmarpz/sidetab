@@ -1123,7 +1123,7 @@ pub fn flush_set(mut s: Session, move set: PendingSet) needs { Os } {
     for payload in move payloads {
         messages.push(OutMessage.new(sidetab.wire.TILE, move payload))
     }
-    ClientLink.send_set(s.client, move messages, token)
+    ClientLink.send_set(s.client, move messages, token, cap_us)
     record_video_sent(mut s, bytes + dirty_bytes)
     let encode_us = std.f64.max(0.0f64, (now_secs() - started) * 1_000_000.0f64).to_i64()
     let sent_at_us = now_us_i64()
@@ -1224,7 +1224,7 @@ pub fn flush_native(mut s: Session, move set: PendingSet) needs { Os } {
         .None => {}
     }
     messages.push(OutMessage.new(sidetab.wire.FRAME, move payload))
-    ClientLink.send_set(s.client, move messages, token)
+    ClientLink.send_set(s.client, move messages, token, cap_us)
     record_video_sent(mut s, frame_bytes + dirty_bytes)
     if s.perf_enabled {
         perf_record_flush(mut s, cap_us, encode_us, tile.keyframe)

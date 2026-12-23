@@ -1,5 +1,6 @@
 // H.264 encoder worker: owns one backend on its own serial thread and posts one event per submit.
 #include "encoder.h"
+#include "win_internal.h"
 #include "color.h"
 
 #include <d3d11_4.h>
@@ -523,7 +524,7 @@ H264Encoder *create_backend(const StEncoderConfig &config, LUID &adapter_luid_ou
 }
 
 unsigned __stdcall encoder_thread_main(void *parameter) {
-    st_thread_role(ST_THREAD_ROLE_CAPTURE);
+    WinThreadRole role(ST_THREAD_ROLE_CAPTURE);
     Encoder *encoder = static_cast<Encoder *>(parameter);
     H264Encoder *backend = nullptr;
     {

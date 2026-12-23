@@ -1,8 +1,9 @@
 Sidetab PC benchmark
 ====================
 
-This package measures the old Rust engine and the new Blood engine on this PC, plus
-capture variants, lossless regions on the GPU, hardware encoders and timers. It only
+This package measures the old Rust engine and the new Blood engine on this PC, thread
+priorities against MMCSS, capture variants, lossless regions on the GPU, hardware
+encoders and timers. It only
 runs benchmark processes and writes numbers and hashes inside this folder.
 
 How to run (3 steps)
@@ -10,7 +11,9 @@ How to run (3 steps)
 1. If Sidetab is running, quit it from its tray icon. The benchmark never kills it.
 2. Double-click Run-Sidetab-Bench.cmd.
    If Windows SmartScreen appears, choose More info, then Run anyway.
-3. Wait about 5 to 7 minutes. Do not move the mouse or type during the capture test.
+3. Wait about 7 to 9 minutes. Close games and other heavy programs first. Twice the
+   benchmark keeps all CPU cores busy on purpose for short moments, so the PC feels slow.
+   Do not move the mouse or type during the capture test.
    When it finishes, send back sidetab-benchmark-result.zip in this folder.
 
 What it does

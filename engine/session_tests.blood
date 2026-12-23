@@ -513,6 +513,30 @@ test "perf stages map native samples and drain one line in the old format" {
     }
 }
 
+test "the send queue peak goes on the perf line and nowhere else" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let (s, mailbox) = pipe_test_session(128i64, 64i64, true, false, true)
+        let full: SendQueue = SendQueue {
+            unsent: 354_466u64, backlog: 319i64, inflight: 7u64, retrans: 1u64, rtt_us: 23u64, cwnd: 65_535u64
+        }
+        let later: SendQueue = SendQueue {
+            unsent: 12u64, backlog: 0i64, inflight: 0u64, retrans: 3u64, rtt_us: 20u64, cwnd: 65_535u64
+        }
+        ClientLink.note_send_queue(s.client, full)
+        ClientLink.note_send_queue(s.client, later)
+        s.perf_enabled = false
+        assert perf_take_line(mut s) is .None
+        s.perf_enabled = true
+        let line = match perf_take_line(mut s) {
+            .Some(value) => value,
+            .None => "",
+        }
+        assert line == "[perf] fps=0 skipped=0 inflight=0  net.unsent=354466 net.backlog=319 net.inflight=7 net.retrans=3 net.rttUs=23 net.cwnd=65535"
+        assert perf_take_line(mut s) is .None
+        pipe_test_cleanup(move s, move mailbox)
+    }
+}
+
 test "encoder bitrate targets match the clamp and ratio rules" {
     assert target_pair(20_000_000i64, 4.0) == (20_000_000u32, 80_000_000u32)
     assert target_pair(0i64, 4.0) == (1u32, 4u32)

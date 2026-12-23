@@ -935,9 +935,12 @@ pub fn handle_mail(mut s: Session, item: SessionMail) needs { Os, std.tasks.Task
         .Message { kind, payload } => handle(mut s, kind, payload),
         .Ack { pts_us, stats } => record_ack(mut s, pts_us, stats),
         .Presented { payload, received_us } => handle_presented(s, payload, received_us),
-        .SendDone { token, bytes, start_us, done_us, waited } => {
+        .SendDone { token, cap_us, bytes, start_us, done_us, waited } => {
             if s.perf_enabled && done_us >= start_us {
                 perf_record_ms(mut s, "send.write", (done_us - start_us).to_f64() / 1000.0)
+                if cap_us != 0u64 && done_us >= cap_us.to_i64() {
+                    perf_record_ms(mut s, "cap.sent", (done_us - cap_us.to_i64()).to_f64() / 1000.0)
+                }
             }
             handle_send_done(mut s, bytes, start_us, done_us, waited)
             complete_send_report(mut s, token, bytes, start_us, done_us)

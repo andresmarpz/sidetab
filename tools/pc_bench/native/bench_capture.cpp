@@ -4,6 +4,7 @@
 #include "capture_compose.h"
 #include "cursor.h"
 #include "stale_rects.h"
+#include "win_internal.h"
 
 #include <dxgi1_2.h>
 #include <dxgi1_5.h>
@@ -566,6 +567,10 @@ struct CaptureRunner {
         std::vector<double> acquire_ms;
         std::vector<double> timeout_ms;
         std::vector<double> interval_ms;
+        std::vector<double> present_delay_ms;
+        std::vector<double> present_interval_ms;
+        double missed_presents = 0.0;
+        uint64_t last_present = 0;
         double thread_cpu_ms = 0.0;
         double process_cpu_ms = 0.0;
         bool ok = true;
@@ -629,6 +634,18 @@ struct CaptureRunner {
             raw_dirty.clear();
             cursor_dirty.clear();
             bool had_image = info.LastPresentTime.QuadPart != 0;
+            if (stats && had_image) {
+                uint64_t present = static_cast<uint64_t>(info.LastPresentTime.QuadPart);
+                double tick_ms = 1000.0 / qpc_freq();
+                stats->present_delay_ms.push_back(
+                    static_cast<double>(static_cast<int64_t>(acquired - present)) * tick_ms);
+                if (stats->last_present != 0 && present > stats->last_present) {
+                    stats->present_interval_ms.push_back(
+                        static_cast<double>(present - stats->last_present) * tick_ms);
+                }
+                stats->last_present = present;
+                if (info.AccumulatedFrames > 1) stats->missed_presents += info.AccumulatedFrames - 1;
+            }
             bool first_frame = !composer.has_desktop_frame();
             bool image_copied = false;
             if (had_image) {
@@ -721,6 +738,9 @@ std::string pass_json(const CaptureRunner::PassStats &s) {
     out += ",\"acquire_ms\":" + json_summary(s.acquire_ms, false);
     out += ",\"timeout_ms\":" + json_summary(s.timeout_ms, false);
     out += ",\"interval_ms\":" + json_summary(s.interval_ms, false);
+    out += ",\"present_delay_ms\":" + json_summary(s.present_delay_ms, false);
+    out += ",\"present_interval_ms\":" + json_summary(s.present_interval_ms, false);
+    out += ",\"missed_presents\":" + json_int(static_cast<long long>(s.missed_presents));
     double frames = s.frames > 0 ? s.frames : 1.0;
     double secs = s.seconds > 0.001 ? s.seconds : 0.001;
     out += ",\"fps\":" + json_num(s.frames / secs, 2);
@@ -731,11 +751,99 @@ std::string pass_json(const CaptureRunner::PassStats &s) {
     return out;
 }
 
+// Keeps every logical processor busy at normal priority, as a game or a build does.
+class CpuLoad {
+public:
+    explicit CpuLoad(bool on) {
+        if (!on) return;
+        unsigned count = std::max(1u, std::thread::hardware_concurrency());
+        for (unsigned i = 0; i < count; ++i) {
+            threads_.emplace_back([this]() {
+                volatile uint64_t spin = 0;
+                while (!stop_.load(std::memory_order_relaxed)) spin = spin + 1;
+            });
+        }
+    }
+    ~CpuLoad() {
+        stop_.store(true);
+        for (auto &thread : threads_) thread.join();
+    }
+
+private:
+    std::atomic<bool> stop_{false};
+    std::vector<std::thread> threads_;
+};
+
+// The capture thread with its thread role: thread priorities against MMCSS, interleaved.
+std::string run_role_bench(HWND window, double seconds, int rounds, bool &any_error) {
+    const char *load_names[2] = {"idle", "loaded"};
+    const char *role_names[2] = {"priority", "mmcss"};
+    const char *scenario_names[2] = {"small", "full"};
+    const int scenario_modes[2] = {1, 2};
+    std::string passes[2][2][2];
+    bool joined_mmcss = false;
+    for (int li = 0; li < 2; ++li) {
+        CpuLoad load(li == 1);
+        for (int si = 0; si < 2; ++si) {
+            SendMessageW(window, WM_APP_SET_MODE, static_cast<WPARAM>(scenario_modes[si]), 0);
+            for (int round = 0; round < rounds; ++round) {
+                for (int order = 0; order < 2; ++order) {
+                    int ri = (order + round) % 2;
+                    CaptureRunner runner;
+                    std::string err;
+                    CaptureRunner::PassStats stats;
+                    bool ok = runner.init(Variant{"stale-gpu", false, true});
+                    if (ok) {
+                        win_thread_role_set_task(ri == 1 ? L"Capture" : nullptr);
+                        st_thread_role(ST_THREAD_ROLE_CAPTURE);
+                        if (ri == 1 && win_thread_role_task()) joined_mmcss = true;
+                        ok = runner.measure(scenario_modes[si], seconds, 150, stats, err);
+                        st_thread_role(ST_THREAD_ROLE_NORMAL);
+                    }
+                    if (!ok) {
+                        any_error = true;
+                        stats.ok = false;
+                    }
+                    std::string pj = pass_json(stats);
+                    if (!ok) {
+                        pj.pop_back();
+                        pj += ",\"error\":" + json_string(err.empty() ? runner.error : err) + "}";
+                    }
+                    std::string &list = passes[li][ri][si];
+                    if (!list.empty()) list += ",";
+                    list += pj;
+                    runner.duplication.Reset();
+                    runner.composer.clear_slots();
+                    Sleep(15);
+                }
+            }
+        }
+    }
+    win_thread_role_set_task(nullptr);
+    std::string out = "{\"rounds\":" + json_int(rounds) + ",\"mmcss_joined\":" + json_bool(joined_mmcss);
+    for (int li = 0; li < 2; ++li) {
+        out += "," + json_string(load_names[li]) + ":{";
+        for (int ri = 0; ri < 2; ++ri) {
+            if (ri) out += ",";
+            out += json_string(role_names[ri]) + ":{";
+            for (int si = 0; si < 2; ++si) {
+                if (si) out += ",";
+                out += json_string(scenario_names[si]) + ":[" + passes[li][ri][si] + "]";
+            }
+            out += "}";
+        }
+        out += "}";
+    }
+    out += "}";
+    return out;
+}
+
 }  // namespace
 
 std::string run_capture_bench(const Args &args) {
     const double measure_seconds = std::max(0.4, std::min(3.0, args.number(L"--seconds", 1.1)));
     const int passes = static_cast<int>(std::max(1.0, std::min(4.0, args.number(L"--passes", 2))));
+    const int role_rounds = static_cast<int>(std::max(0.0, std::min(8.0, args.number(L"--role-rounds", 4))));
     std::string result = "{\"ok\":false";
     WindowState window;
     std::thread window_thread;
@@ -819,6 +927,9 @@ std::string run_capture_bench(const Args &args) {
         result += "}";
     }
     result += "}";
+    if (role_rounds > 0) {
+        result += ",\"roles\":" + run_role_bench(window.hwnd, measure_seconds, role_rounds, any_error);
+    }
     result += ",\"errors\":" + json_bool(any_error);
     if (window.hwnd) SendMessageW(window.hwnd, WM_APP_SET_MODE, 0, 0);
     stop_window(window, window_thread);

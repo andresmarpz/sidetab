@@ -1868,7 +1868,7 @@ pub fn flush_region(mut s: Session, move set: PendingSet) needs { Os } {
     )
     let messages: Vec<OutMessage> = Vec.with_capacity<OutMessage>(1u64)
     messages.push(OutMessage.new(sidetab.wire.REGION, move payload_bytes))
-    ClientLink.send_set(s.client, move messages, token)
+    ClientLink.send_set(s.client, move messages, token, cap_us)
     s.link.region_bytes_since_line += info.comp_bytes
     let sent_at_us = Os.now_us().to_i64()
     s.video.unacked_sets.push(UnackedSet {

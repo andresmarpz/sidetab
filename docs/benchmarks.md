@@ -546,6 +546,33 @@ View pointer (before this branch) against the layer:
 Late frames differ by less than the spread between rounds (View 250 Hz 3.4-9.4%, layer 250 Hz
 6.8-9.6%). The View drew at most once per refresh and applied about half the 250 Hz positions.
 
+### Pointer pacing against video (tablet, 2026-12-23)
+
+TCL TAB A1 Plus on USB at 120 Hz, bench APK, 3 interleaved rounds of 10 s each. Before is the app
+at `e5cc4df`, after at `e6808b2`. "Late" is a video frame more than 25 ms after the previous one.
+"Apply" is host sample to the pointer transaction. "Age" is how old the sample on screen is when
+SurfaceFlinger wakes (`tools/pointer_trace.py`, from Perfetto). The pointer layer has no scan-out
+time, so nothing here is measured at the glass.
+
+Video is the 60 fps `endlessvideo` scene (`device_control_bench.py --action pointer --load video
+--pacing-only --perfetto DIR`):
+
+| Pointer | Late, before -> after | Apply p50 / p95 ms | Age p50 / p95 ms | App CPU |
+|---|---|---|---|---|
+| 250 Hz | 8.43% -> 2.18% | 2.1 / 6.1 -> 4.2 / 8.2 | 4.6 / 8.4 -> 6.2 / 14.6 | 83% -> 76% |
+| 125 Hz | 5.13% -> 1.70% | 1.8 / 5.5 -> 6.1 / 9.9 | 6.3 / 10.5 -> 8.4 / 16.7 | 65% -> 69% |
+| still | 1.15% | - | - | 48% |
+
+Real capture: the `drag` benchmark through the signed test app (region updates), with the real
+pointer warped in an ellipse at 250 Hz. An injected mouse drag was not possible from the test
+session (no permission to post events).
+
+| | Late | Video buffers SurfaceFlinger deferred | Pointer updates a second |
+|---|---|---|---|
+| Before | 10.11% (171/1691) | 568 | 184 |
+| After | 5.78% (98/1695) | 17 | 61 |
+| Pointer left alone | 5.10% (86/1685) | 0 | 0 |
+
 ## 2026-12-23: original app (v0.2.0, Swift and Rust) against Blood, real tablet over USB
 
 Real screen capture, 6 s per workload, all interleaved runs of the evening pooled (median of runs). The Blood runs are

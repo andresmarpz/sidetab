@@ -1239,3 +1239,33 @@ portrait). Mac: MacBook Pro M5.
 - Numbers (glass p50/p95 ms, engine CPU s, base -> branch): typing 13.9/19.9 -> 16.2/22.6, 0.45 -> 0.46; drag 29.7/32.5 -> 30.1/32.1, 3.54 -> 3.48; scroll 37.3/40.1 -> 39.5/39.7, 1.60 -> 1.39; video 34.1/36.7 -> 31.2/38.9, 1.52 -> 1.43; fullvideo 33.4/38.4 -> 30.6/38.2, 1.66 -> 1.44; youtube 35.0/37.8 -> 37.3/38.2, 2.03 -> 1.75. RSS +1 to +7 MB. Typing capture->sent p95 6.1 -> 5.8 ms. Unseen early frames: 28 in 3 branch rounds.
 - Verdict: **KEPT.** Glass p50 and p95 per round overlap between builds; CPU is lower on scroll, video, fullvideo and youtube.
 - Commit/branch: `49f2c6f`, `port/mac-capture`.
+
+### 2026-12-23: why a moving pointer made video frames late
+- Hypothesis: one of GPU composition, the second layer, app CPU, the `CURSOR_SHOWN` reply, clock
+  speed, or pointer transactions taking the video's refresh.
+- Method: Perfetto traces (SurfaceFlinger, GPU fences, scheduling) over `endlessvideo`; a still
+  visible pointer; a build that handled each move but never applied the transaction.
+- Numbers: every layer stayed on a hardware overlay (0 GPU-composited frames). A still visible
+  pointer: 1 late frame of 487. Moving, 10 s: 36 late of 486, 49 video buffers deferred. Moving,
+  not applied: 4 of 489, none deferred, with the same app work and replies.
+- Why: SurfaceFlinger latches a buffer the GPU is still drawing only when it is the sole layer of
+  its transaction and the first transaction of the refresh (`LatchUnsignaledConfig::AutoSingleLayer`,
+  AOSP `shouldLatchUnsignaled` and `applyUnsignaledBufferTransaction`). The GPU took about 4 ms a
+  picture, so a pointer transaction in the same refresh cost the video one refresh.
+- Verdict: cause found. Clock speed could not be read on this tablet; it is not needed to explain
+  the loss.
+
+### 2026-12-23: pointer pacing against video
+- Method: apply the pointer once per refresh, 1.5 ms before the frame deadline, and skip a refresh
+  whose video picture is still on the GPU (`PointerPacer`, `VideoInFlight`).
+- Tried: once per refresh without the skip (6.9% late against 10.2% before): DEAD. 0.5 ms before
+  the deadline: often missed the wake and waited a whole refresh: DEAD. Skipping for as long as the
+  GPU was busy: fine on `endlessvideo`, but with real capture the GPU took 6.5 ms p50 and 23 ms p90
+  and the pointer fell to 31 updates a second: DEAD. Pointer inside the video's transaction: not
+  built, two layers in one transaction cannot latch early.
+- Numbers: "Pointer pacing against video" in `benchmarks.md`.
+- Verdict: **KEPT**, never skipping two refreshes in a row. Costs: pointer age p95 rises 6 ms
+  (p50 1.6-2.1 ms), and in a real-capture drag the pointer updates about 60 times a second instead
+  of up to 120. 125 Hz apply p50 rises 4.3 ms, just over half a refresh.
+- Commit/branch: `port/pointer-pacing`.
+

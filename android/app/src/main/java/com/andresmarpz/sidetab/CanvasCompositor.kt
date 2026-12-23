@@ -284,7 +284,7 @@ class CanvasCompositor private constructor(
     )
 
     /** One front-buffer copy waiting for its GPU fence. */
-    private class FenceJob(val sync: EGLSync, val swapStartNs: Long, val after: (Long) -> Unit)
+    private class FenceJob(val sync: EGLSync, val swapStartNs: Long, val front: Boolean, val after: (Long) -> Unit)
 
     /** Draws waiting for their sources, oldest first. Touched only on the compose thread. */
     private val waiting = ArrayDeque<Submission>()
@@ -574,6 +574,7 @@ class CanvasCompositor private constructor(
         if (deferDraw(folded)) return false
         val now = SystemClock.uptimeMillis()
         val drawStartNs = System.nanoTime()
+        VideoInFlight.started(drawStartNs)
         if (folded != null && lastLatchNs in 1..drawStartNs) {
             StageStats.add(StageStats.WAIT, (drawStartNs - lastLatchNs) / 1000L)
         }
@@ -623,6 +624,13 @@ class CanvasCompositor private constructor(
             Log.w(TAG, "eglSwapBuffers failed: 0x${Integer.toHexString(EGL14.eglGetError())}")
         }
         val swapReturnUs = System.nanoTime() / 1000L
+        // Tell the pointer when this picture stops depending on the GPU. A front buffer never
+        // waits for SurfaceFlinger to latch it, so it is done at once.
+        if (frontWanted) {
+            VideoInFlight.finished(drawStartNs)
+        } else {
+            submitFence(swapStartNs, front = false) { VideoInFlight.finished(drawStartNs) }
+        }
         if (folded != null) {
             StageStats.add(StageStats.DRAW, (swapStartNs - drawStartNs) / 1000L)
             StageStats.add(StageStats.SWAP, swapReturnUs - swapStartNs / 1000L)
@@ -643,7 +651,7 @@ class CanvasCompositor private constructor(
 
         if (offscreen && frontActive) {
             lastCopyEndNs = System.nanoTime()
-            submitFence(swapStartNs, afterPresent)
+            submitFence(swapStartNs, front = true, after = afterPresent)
         } else {
             afterPresent(swapReturnUs)
         }
@@ -676,8 +684,11 @@ class CanvasCompositor private constructor(
         return true
     }
 
-    /** The canvas copy's GPU completion: the moment a front frame reaches the composite buffer. */
-    private fun submitFence(swapStartNs: Long, after: (Long) -> Unit) {
+    /**
+     * Calls [after] when the GPU has finished the newest swap. In front mode that is the moment
+     * the canvas copy reaches the composite buffer.
+     */
+    private fun submitFence(swapStartNs: Long, front: Boolean, after: (Long) -> Unit) {
         val waiter = fenceWaiter
         val sync = if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
             EGL15.eglCreateSync(eglDisplay, EGL15.EGL_SYNC_FENCE, longArrayOf(EGL14.EGL_NONE.toLong()), 0)
@@ -688,7 +699,8 @@ class CanvasCompositor private constructor(
             after(System.nanoTime() / 1000L)
             return
         }
-        waiter.submit(sync, swapStartNs, after)
+        if (!front) GLES20.glFlush()
+        waiter.submit(sync, swapStartNs, front, after)
     }
 
     /** Switches the surface at the next swap; safe from any thread. Spec 02 §5.1. */
@@ -796,10 +808,10 @@ class CanvasCompositor private constructor(
             start()
         }
 
-        fun submit(sync: EGLSync, swapStartNs: Long, after: (Long) -> Unit) {
+        fun submit(sync: EGLSync, swapStartNs: Long, front: Boolean, after: (Long) -> Unit) {
             synchronized(lock) {
                 if (!running) return
-                jobs.addLast(FenceJob(sync, swapStartNs, after))
+                jobs.addLast(FenceJob(sync, swapStartNs, front, after))
                 lock.notifyAll()
             }
         }
@@ -842,8 +854,10 @@ class CanvasCompositor private constructor(
                 )
                 val doneUs = System.nanoTime() / 1000L
                 EGL15.eglDestroySync(eglDisplay, job.sync)
-                if (status == EGL15.EGL_TIMEOUT_EXPIRED) noteFenceTimeout()
-                StageStats.add(StageStats.FRONT_GPU, doneUs - job.swapStartNs / 1000L)
+                if (job.front) {
+                    if (status == EGL15.EGL_TIMEOUT_EXPIRED) noteFenceTimeout()
+                    StageStats.add(StageStats.FRONT_GPU, doneUs - job.swapStartNs / 1000L)
+                }
                 job.after(doneUs)
             }
         }
@@ -1555,8 +1569,8 @@ class CanvasCompositor private constructor(
         // whenever the device can present one.
         if (frontWanted || FrontBuffer.cached() == true) {
             copyProg = texProgram(COPY_FRAGMENT_SHADER) ?: return false
-            fenceWaiter = FenceWaiter()
         }
+        fenceWaiter = FenceWaiter()
 
         if (nativePresent) {
             GLES20.glGenTextures(tileCount, tileTextures, 0)

@@ -1,0 +1,167 @@
+/// Telemetry text, presented-frame parsing and stage aggregation cases.
+namespace sidetab.telemetry
+
+priv fn quoted_wants() {
+    assert quote("hi") == "\"hi\""
+    assert quote("a\"b") == "\"a\\\"b\""
+    assert quote("a\\b") == "\"a\\\\b\""
+    assert quote("a/b") == "\"a\\/b\""
+    assert quote("a\nb\tc\r\u{8}\u{c}") == "\"a\\nb\\tc\\r\\b\\f\""
+    assert quote("x\u{0}y") == "\"x\\u0000y\""
+    assert quote("x\u{7f}y") == "\"x\u{7f}y\""
+    assert quote("hé😀") == "\"hé😀\""
+}
+
+test "quote matches the Swift JSON string escaping" {
+    quoted_wants()
+}
+
+test "line builders produce the hub JSONL text" {
+    assert clock_line(1000, 1_700_000_000_000) == "{\"t\":\"clock\",\"tsUs\":1000,\"wallMs\":1700000000000}"
+    assert mark_line(2000, 1_700_000_000_123, "a/b\n") == "{\"t\":\"mark\",\"tsUs\":2000,\"wallMs\":1700000000123,\"text\":\"a\\/b\\n\"}"
+    assert rec_off_line(3000) == "{\"t\":\"rec\",\"tsUs\":3000,\"event\":\"off\"}"
+    assert rec_open_line(4000, 4321) == "{\"t\":\"rec\",\"tsUs\":4000,\"event\":\"open\",\"pid\":4321}"
+    assert status_line(true, "/tmp/a\"b", 99) == "{\"t\":\"status\",\"recording\":true,\"file\":\"\\/tmp\\/a\\\"b\",\"bytes\":99}"
+    assert status_line(false, "", 0) == "{\"t\":\"status\",\"recording\":false,\"file\":\"\",\"bytes\":0}"
+
+    let bytes = line_bytes("x")
+    assert bytes.len() == 2
+    assert bytes[0] == 'x'
+    assert bytes[1] == '\n'
+    let already = line_bytes("x\n")
+    assert already.len() == 2
+    assert std.text.from_utf8_slice(bytes.view_of())? == "x\n"
+}
+
+test "socket command parsing trims and dispatches like the hub" {
+    assert parse_command(" \t\n") is .None
+    assert parse_command("record on") is .Some(sidetab.telemetry.TelemetryCommand.RecordOn)
+    assert parse_command("  record off \n") is .Some(sidetab.telemetry.TelemetryCommand.RecordOff)
+    assert parse_command("record status") is .Some(sidetab.telemetry.TelemetryCommand.RecordStatus)
+    match parse_command("mark   hello world  ") {
+        .Some(sidetab.telemetry.TelemetryCommand.Mark { text }) => assert text == "hello world",
+        _ => assert false,
+    }
+    match parse_command("markfoo bar ") {
+        .Some(sidetab.telemetry.TelemetryCommand.Mark { text }) => assert text == "foo bar",
+        _ => assert false,
+    }
+    match parse_command(" sync ") {
+        .Some(sidetab.telemetry.TelemetryCommand.Other { text }) => assert text == "sync",
+        _ => assert false,
+    }
+    match parse_command("hello") {
+        .Some(sidetab.telemetry.TelemetryCommand.Other { text }) => assert text == "hello",
+        _ => assert false,
+    }
+}
+
+test "activity bucket counts and rate limits" {
+    let b = ActivityBucket.new("cur")
+    assert b.interval_us() == 100_000
+    assert b.hit(150_000, false, 10.0f32, -0.5f32, "move") is .None
+    assert b.count() == 0
+    let first = b.hit(150_000, true, 10.0f32, -0.5f32, "move") ?? ""
+    assert first == "{\"t\":\"cur\",\"tsUs\":150000,\"ph\":\"move\",\"n\":1,\"x\":10.0000,\"y\":-0.5000}"
+    assert b.hit(160_000, true, 1.0f32, 2.0f32, "move") is .None
+    assert b.hit(200_000, true, 1.0f32, 2.0f32, "move") is .None
+    assert b.count() == 2
+    let next = b.hit(250_000, true, 1.0f32, 2.0f32, "move") ?? ""
+    assert next == "{\"t\":\"cur\",\"tsUs\":250000,\"ph\":\"move\",\"n\":3,\"x\":1.0000,\"y\":2.0000}"
+    assert b.count() == 0
+    assert b.last_emit_us() == 250_000
+    assert ActivityBucket.new("touch", 50).interval_us() == 50
+    assert ActivityBucket.new("touch", 50).kind() == "touch"
+}
+
+test "presented report parses big-endian fields and flags" {
+    let short: Vec<u8> = Vec.filled<u8>(51, 0)
+    assert PresentedReport.parse(short.view_of()) is .None
+
+    let data: Vec<u8> = Vec.filled<u8>(52, 0)
+    for i in 0..52u64 { data[i] = (i + 1).to_u8() }
+    data[48] = 0x1fu8
+    let r = PresentedReport.parse(data.view_of()) ?? PresentedReport {
+        pts_micros: 0,
+        tablet_present_us: 0,
+        tablet_recv_first_us: 0,
+        recv_span_us: 0,
+        input_wait_us: 0,
+        decode_us: 0,
+        present_hold_us: 0,
+        tablet_dropped: 0,
+        tablet_incomplete: 0,
+        flags: 0,
+        tiles_presented: 0,
+        tiles_expected: 0,
+        in_flight: 0,
+    }
+    assert r.pts_micros == 0x0102030405060708u64
+    assert r.tablet_present_us == 0x090a0b0c0d0e0f10u64
+    assert r.tablet_recv_first_us == 0x1112131415161718u64
+    assert r.recv_span_us == 0x191a1b1cu32
+    assert r.input_wait_us == 0x1d1e1f20u32
+    assert r.decode_us == 0x21222324u32
+    assert r.present_hold_us == 0x25262728u32
+    assert r.tablet_dropped == 0x292a2b2cu32
+    assert r.tablet_incomplete == 0x2d2e2f30u32
+    assert r.flags == 0x1fu8
+    assert r.tiles_presented == 0x32u8
+    assert r.tiles_expected == 0x33u8
+    assert r.in_flight == 0x34u8
+    assert r.is_incomplete() && r.is_keyframe() && r.is_clock_sync() && r.is_late_drop() && r.is_cursor_draw()
+
+    data[48] = 0u8
+    let none = PresentedReport.parse(data.view_of()) ?? r
+    assert !none.is_incomplete() && !none.is_keyframe() && !none.is_clock_sync() && !none.is_late_drop() && !none.is_cursor_draw()
+    data[48] = 0x08u8
+    assert (PresentedReport.parse(data.view_of()) ?? r).is_late_drop()
+    let longer: Vec<u8> = Vec.filled<u8>(60, 0)
+    assert PresentedReport.parse(longer.view_of()) is .Some(_)
+}
+
+test "stage summarize matches the Rust percentile tests" {
+    let v: Vec<f32> = Vec.new()
+    for i in 1..=100u64 { v.push(i.to_f32()) }
+    let s = summarize(mut v)
+    assert s.count == 100
+    assert std.f64.abs(s.p50 - 51.0) < 1.01
+    assert std.f64.abs(s.p95 - 95.0) < 1.01
+    assert s.max == 100.0
+
+    let empty: Vec<f32> = Vec.new()
+    let e = summarize(mut empty)
+    assert e.count == 0
+    assert e.p50 == 0.0
+    assert e.p95 == 0.0
+    assert e.max == 0.0
+}
+
+test "stage tracker drains sorted formatted stages, tiles and caps" {
+    let tracker = StageTracker.new()
+    tracker.record_ms("b", 1.0)
+    tracker.record_ms("a", 1.0)
+    tracker.record_ms("b", 2.0)
+    tracker.record_ms("b", 3.0)
+    let line = tracker.drain_line() ?? ""
+    assert line == "a=1.0/1.0/1.0(n1) b=2.0/3.0/3.0(n3)"
+    assert tracker.drain_line() is .None
+
+    tracker.record_ns("cap", 1_500_000)
+    assert (tracker.drain_line() ?? "") == "cap=1.5/1.5/1.5(n1)"
+
+    assert tile_stage(2, "mft") == "t2.mft"
+    tracker.record_tile_ms(.Some(2u64), "mft", 4.0)
+    tracker.record_tile_ms(.Some(0u64), "vp", 2.0)
+    tracker.record_tile_ms(.Some(7u64), "vp", 8.0)
+    tracker.record_tile_ms(.None, "x", 0.5)
+    tracker.record_tile_ns(.Some(1u64), "total", 2_000_000)
+    let tile_line = tracker.drain_line() ?? ""
+    assert tile_line == "enc.x=0.5/0.5/0.5(n1) t0.vp=2.0/2.0/2.0(n1) t1.total=2.0/2.0/2.0(n1) t2.mft=4.0/4.0/4.0(n1) t7.vp=8.0/8.0/8.0(n1)"
+
+    let cap_tracker = StageTracker.new()
+    for i in 0..4_100u64 { cap_tracker.record_ms("many", (i % 10).to_f64()) }
+    let entries = cap_tracker.drain()
+    assert entries.len() == 1
+    assert entries[0].summary.count == MAX_SAMPLES_PER_STAGE
+}

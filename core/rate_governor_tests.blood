@@ -1,0 +1,199 @@
+/// Shared region vectors for the rate governor and display rate, plus the Swift motion and pacer cases.
+namespace sidetab.rate_governor
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json, Copy)
+struct RateConfigJson {
+    pub slow_hz: i64 = 60
+    pub exit_us: i64 = 250_000
+    pub margin_us: i64 = 2_000
+    pub capture_interval_us: i64 = 8_333
+    pub motion_blocks: i64 = 0
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct RateStepJson {
+    pub op: str
+    pub frame_us: i64 = 0
+    pub now_us: Option<i64> = .None
+    pub motion: bool = false
+    pub expect: Option<std.json.Value> = .None
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct RateCaseJson {
+    pub config: RateConfigJson
+    pub steps: Vec<RateStepJson>
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json, Copy)
+struct DisplayHzJson {
+    pub high_refresh: bool
+    pub regions_active: bool
+    pub hello_max_fps: i64
+    pub settings_fps: i64
+    pub refused: bool
+    pub stream_fps: i64
+    pub expect: i64
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct VectorsJson {
+    pub rate: Vec<RateCaseJson>
+    pub display_hz: Vec<DisplayHzJson>
+}
+
+priv fn load_vectors() -> VectorsJson needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text: str = std.sys.Fs.read_text("docs/test-vectors/regions-v1.json")?
+    std.json.decode<VectorsJson>(text)?
+}
+
+priv fn config_from(c: RateConfigJson) -> RateGovernorConfig {
+    RateGovernorConfig {
+        slow_hz: c.slow_hz
+        exit_us: c.exit_us
+        margin_us: c.margin_us
+        capture_interval_us: c.capture_interval_us
+        motion_blocks: c.motion_blocks
+    }
+}
+
+priv fn expect_mode_value(value: std.json.Value) -> RateMode {
+    match value {
+        std.json.Value.Str { value: text } =>
+            if text == "fast" { RateMode.Fast } else { RateMode.Slow },
+        _ => RateMode.Fast,
+    }
+}
+
+priv fn expect_optional_mode(value: Option<std.json.Value>) -> Option<RateMode> {
+    match value {
+        .None => .None,
+        .Some(std.json.Value.Null) => .None,
+        .Some(v) => .Some(expect_mode_value(v)),
+    }
+}
+
+priv fn expect_optional_i64(value: Option<std.json.Value>) -> Option<i64> {
+    match value {
+        .None => .None,
+        .Some(std.json.Value.Null) => .None,
+        .Some(v) => v.as_i64(),
+    }
+}
+
+priv fn run_rate(case: RateCaseJson) {
+    let governor = RateGovernor.new(config_from(case.config))
+    let deferred_frame: Option<i64> = .None
+    let deferred_deadline: Option<i64> = .None
+    for step in case.steps {
+        if step.op == "admit" {
+            let frame_us: i64 = step.frame_us
+            let now_us: i64 = step.now_us ?? frame_us
+            let expected: Option<std.json.Value> = step.expect
+            let result = governor.admit(frame_us, now_us)
+            match result {
+                .Process => {
+                    deferred_frame = .None
+                    deferred_deadline = .None
+                    let exp = expected ?? std.json.Value.Null
+                    match exp {
+                        std.json.Value.Str { value } => assert value == "process",
+                        _ => assert false,
+                    }
+                }
+                .DeferUntil { deadline_us } => {
+                    deferred_frame = .Some(frame_us)
+                    deferred_deadline = .Some(deadline_us)
+                    let exp = expected ?? std.json.Value.Null
+                    let want: i64 = (exp.get("deferUntil") ?? std.json.Value.Null).as_i64() ?? -9_999_999
+                    assert deadline_us == want
+                }
+            }
+        } else if step.op == "fire" {
+            let now_us: i64 = step.now_us ?? 0
+            let motion: bool = step.motion
+            let expected: Option<i64> = expect_optional_i64(step.expect)
+            let processed: Option<i64> = .None
+            if deferred_frame is .Some(pending) && deferred_deadline is .Some(deadline) && now_us >= deadline {
+                processed = .Some(pending)
+                let _ = governor.did_process(pending, motion)
+            }
+            deferred_frame = .None
+            deferred_deadline = .None
+            assert processed == expected
+        } else if step.op == "didProcess" {
+            let changed = governor.did_process(step.frame_us, step.motion)
+            let expected = expect_optional_mode(step.expect)
+            assert changed == expected
+        } else if step.op == "mode" {
+            let exp = step.expect ?? std.json.Value.Null
+            assert governor.mode() == expect_mode_value(exp)
+        } else if step.op == "reset" {
+            governor.reset()
+            deferred_frame = .None
+            deferred_deadline = .None
+        } else {
+            assert false
+        }
+    }
+}
+
+test "regions-v1 rate and displayHz vectors" {
+    provide { std.sys.Host } {
+        let vectors = load_vectors()?
+        for c in vectors.rate { run_rate(c) }
+        for row in vectors.display_hz {
+            let got: i64 = display_hz(
+                row.high_refresh,
+                row.regions_active,
+                row.hello_max_fps,
+                row.settings_fps,
+                row.refused,
+                row.stream_fps
+            )
+            assert got == row.expect
+        }
+    }
+}
+
+test "video pacer and motion match the Swift cases" {
+    assert should_submit_video(12_500, 0, 60)
+    assert !should_submit_video(12_499, 0, 60)
+    assert should_submit_video(27_500, 15_000, 60)
+    assert !should_submit_video(27_499, 15_000, 60)
+    assert should_submit_video(6_250, 0, 120)
+    assert !should_submit_video(6_249, 0, 120)
+    assert should_submit_video(25_000, 0, 30)
+    assert !should_submit_video(24_999, 0, 30)
+    assert should_submit_video(0, 0, 0)
+
+    check_motion(4, 0, 0, 6, false, 66, false, "quiet")
+    check_motion(15, 0, 0, 15, false, 66, false, "quiet")
+    check_motion(16, 0, 0, 16, false, 66, true, "hot")
+    check_motion(232, 0, 0, 240, false, 66, true, "hot")
+    check_motion(0, 16, 0, 16, false, 66, true, "video")
+    check_motion(3, 0, 1, 4, false, 66, true, "video")
+    check_motion(0, 0, 0, 2, true, 66, true, "copy")
+    check_motion(0, 0, 0, 66, false, 66, true, "area")
+    check_motion(0, 0, 0, 65, false, 66, false, "quiet")
+}
+
+priv fn check_motion(
+    hot_new: i64,
+    sticky: i64,
+    video: i64,
+    changed: i64,
+    copied: bool,
+    motion_blocks: i64,
+    want_motion: bool,
+    want_why: str,
+) {
+    let got = is_motion(hot_new, sticky, video, changed, copied, motion_blocks)
+    assert got.motion == want_motion
+    assert got.why == want_why
+}

@@ -1,0 +1,355 @@
+/// Telemetry text, presented-frame parsing and stage aggregation. Pure: line builders take
+/// their timestamps as parameters and return text or bytes; files and sockets belong to callers.
+namespace sidetab.telemetry
+
+/// Flight recorder limits from the host hub; the caller enforces them around file writes.
+pub const FILE_CAP: i64 = 20 * 1024 * 1024
+pub const TOTAL_CAP: i64 = 200 * 1024 * 1024
+/// Stage samples kept per stage before new ones are dropped.
+pub const MAX_SAMPLES_PER_STAGE: u64 = 4096
+
+/// A JSON string literal (with quotes) for arbitrary text, escaping as the Swift host does:
+/// quote, backslash and forward slash, the short control escapes, and `\u00xx` for other
+/// controls; non-ASCII UTF-8 stays raw.
+pub fn quote(text: str) -> str {
+    let out: str = "\""
+    for c in text.chars() {
+        if c == 34u32 {
+            std.text.push(mut out, "\\\"")
+        } else if c == 92u32 {
+            std.text.push(mut out, "\\\\")
+        } else if c == 47u32 {
+            std.text.push(mut out, "\\/")
+        } else if c == 8u32 {
+            std.text.push(mut out, "\\b")
+        } else if c == 12u32 {
+            std.text.push(mut out, "\\f")
+        } else if c == 10u32 {
+            std.text.push(mut out, "\\n")
+        } else if c == 13u32 {
+            std.text.push(mut out, "\\r")
+        } else if c == 9u32 {
+            std.text.push(mut out, "\\t")
+        } else if c < 32u32 {
+            std.text.push(mut out, "\\u00")
+            push_hex_lower_byte(mut out, c.to_u8())
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    std.text.push(mut out, "\"")
+    out
+}
+
+priv fn push_hex_lower_byte(mut out: str, b: u8) {
+    let hi: u32 = (b >> 4u8).to_u32()
+    let lo: u32 = (b & 15u8).to_u32()
+    std.text.push_scalar(mut out, if hi < 10u32 { 48u32 + hi } else { 87u32 + hi })
+    std.text.push_scalar(mut out, if lo < 10u32 { 48u32 + lo } else { 87u32 + lo })
+}
+
+/// One JSONL payload: an existing trailing newline is kept, otherwise one is appended.
+pub fn line_bytes(line: str) -> Vec<u8> {
+    let payload: str = if line.ends_with("\n") { line.clone() } else { "${line}\n" }
+    std.bytes.of_str(payload)
+}
+
+pub fn clock_line(ts_us: u64, wall_ms: i64) -> str {
+    "{\"t\":\"clock\",\"tsUs\":${ts_us},\"wallMs\":${wall_ms}}"
+}
+
+pub fn mark_line(ts_us: u64, wall_ms: i64, text: str) -> str {
+    "{\"t\":\"mark\",\"tsUs\":${ts_us},\"wallMs\":${wall_ms},\"text\":${quote(text)}}"
+}
+
+pub fn rec_off_line(ts_us: u64) -> str {
+    "{\"t\":\"rec\",\"tsUs\":${ts_us},\"event\":\"off\"}"
+}
+
+pub fn rec_open_line(ts_us: u64, pid: i64) -> str {
+    "{\"t\":\"rec\",\"tsUs\":${ts_us},\"event\":\"open\",\"pid\":${pid}}"
+}
+
+/// Status reply text without the trailing newline ([[line_bytes]] adds it).
+pub fn status_line(recording: bool, file: str, bytes: i64) -> str {
+    let rec: str = if recording { "true" } else { "false" }
+    "{\"t\":\"status\",\"recording\":${rec},\"file\":${quote(file)},\"bytes\":${bytes}}"
+}
+
+pub enum TelemetryCommand {
+    RecordOn,
+    RecordOff,
+    RecordStatus,
+    Mark { text: str },
+    Other { text: str },
+}
+
+/// Splits one trimmed socket command line. Empty lines return `.None`.
+pub fn parse_command(raw: str) -> Option<TelemetryCommand> {
+    let cmd: str = std.text.trim(raw)
+    if cmd.len() == 0 { return .None }
+    if cmd == "record on" { return .Some(TelemetryCommand.RecordOn) }
+    if cmd == "record off" { return .Some(TelemetryCommand.RecordOff) }
+    if cmd == "record status" { return .Some(TelemetryCommand.RecordStatus) }
+    if cmd.starts_with("mark") {
+        let rest: view str = cmd[4..cmd.len()]
+        let text: str = std.text.trim(rest)
+        return .Some(TelemetryCommand.Mark { text })
+    }
+    .Some(TelemetryCommand.Other { text: cmd })
+}
+
+/// Rate-limited activity log for high-rate events: the first event after a quiet interval is
+/// emitted at once, later ones are counted and emitted at most once per interval.
+pub struct ActivityBucket {
+    kind: str
+    interval_us: u64
+    count: u64
+    last_emit_us: u64
+}
+
+pub fn ActivityBucket.new(kind: str, interval_us: u64 = 100_000) -> ActivityBucket {
+    ActivityBucket { kind: kind.clone(), interval_us, count: 0, last_emit_us: 0 }
+}
+
+pub fn ActivityBucket.kind(b: ActivityBucket) -> str { b.kind.clone() }
+pub fn ActivityBucket.interval_us(b: ActivityBucket) -> u64 { b.interval_us }
+pub fn ActivityBucket.count(b: ActivityBucket) -> u64 { b.count }
+pub fn ActivityBucket.last_emit_us(b: ActivityBucket) -> u64 { b.last_emit_us }
+
+/// Records one hit when telemetry is active and returns the JSON line when the interval allows.
+pub fn ActivityBucket.hit(mut b: ActivityBucket, now_us: u64, active: bool, x: f32, y: f32, phase: str) -> Option<str> {
+    if !active { return .None }
+    b.count += 1
+    if std.u64.wrapping_sub(now_us, b.last_emit_us) < b.interval_us { return .None }
+    let n: u64 = b.count
+    b.count = 0
+    b.last_emit_us = now_us
+    let xs: str = std.text.fmt_f32_fixed_ties_even(x, 4)
+    let ys: str = std.text.fmt_f32_fixed_ties_even(y, 4)
+    .Some("{\"t\":\"${b.kind}\",\"tsUs\":${now_us},\"ph\":\"${phase}\",\"n\":${n},\"x\":${xs},\"y\":${ys}}")
+}
+
+/// A tablet PRESENTED telemetry report (52 bytes, big-endian fields).
+@derive(Copy)
+pub struct PresentedReport {
+    pub pts_micros: u64,
+    pub tablet_present_us: u64,
+    pub tablet_recv_first_us: u64,
+    pub recv_span_us: u32,
+    pub input_wait_us: u32,
+    pub decode_us: u32,
+    pub present_hold_us: u32,
+    pub tablet_dropped: u32,
+    pub tablet_incomplete: u32,
+    pub flags: u8,
+    pub tiles_presented: u8,
+    pub tiles_expected: u8,
+    pub in_flight: u8,
+}
+
+pub fn PresentedReport.parse(data: [u8]) -> Option<PresentedReport> {
+    if data.len() < 52 { return .None }
+    .Some(PresentedReport {
+        pts_micros: read_u64_be(data, 0),
+        tablet_present_us: read_u64_be(data, 8),
+        tablet_recv_first_us: read_u64_be(data, 16),
+        recv_span_us: read_u32_be(data, 24),
+        input_wait_us: read_u32_be(data, 28),
+        decode_us: read_u32_be(data, 32),
+        present_hold_us: read_u32_be(data, 36),
+        tablet_dropped: read_u32_be(data, 40),
+        tablet_incomplete: read_u32_be(data, 44),
+        flags: data[48],
+        tiles_presented: data[49],
+        tiles_expected: data[50],
+        in_flight: data[51],
+    })
+}
+
+pub fn PresentedReport.is_incomplete(r: PresentedReport) -> bool { (r.flags & 0x01) != 0 }
+pub fn PresentedReport.is_keyframe(r: PresentedReport) -> bool { (r.flags & 0x02) != 0 }
+pub fn PresentedReport.is_clock_sync(r: PresentedReport) -> bool { (r.flags & 0x04) != 0 }
+pub fn PresentedReport.is_late_drop(r: PresentedReport) -> bool { (r.flags & 0x08) != 0 }
+pub fn PresentedReport.is_cursor_draw(r: PresentedReport) -> bool { (r.flags & 0x10) != 0 }
+
+priv fn read_u64_be(data: [u8], at: u64) -> u64 {
+    (data[at].to_u64() << 56u64)
+        | (data[at + 1].to_u64() << 48u64)
+        | (data[at + 2].to_u64() << 40u64)
+        | (data[at + 3].to_u64() << 32u64)
+        | (data[at + 4].to_u64() << 24u64)
+        | (data[at + 5].to_u64() << 16u64)
+        | (data[at + 6].to_u64() << 8u64)
+        | data[at + 7].to_u64()
+}
+
+priv fn read_u32_be(data: [u8], at: u64) -> u32 {
+    (data[at].to_u32() << 24u32)
+        | (data[at + 1].to_u32() << 16u32)
+        | (data[at + 2].to_u32() << 8u32)
+        | data[at + 3].to_u32()
+}
+
+/// Per-stage latency summary in milliseconds.
+@derive(Copy)
+pub struct StageSummary {
+    pub count: u64,
+    pub p50: f64,
+    pub p95: f64,
+    pub max: f64,
+}
+
+pub struct StageEntry {
+    pub name: str,
+    pub summary: StageSummary,
+}
+
+priv struct StageSlot {
+    name: str,
+    samples: Vec<f32>,
+}
+
+/// Per-stage sample store with the Windows perf collector's layout and percentile rule.
+pub struct StageTracker {
+    slots: Vec<StageSlot>,
+}
+
+pub fn StageTracker.new() -> StageTracker {
+    StageTracker { slots: Vec.with_capacity<StageSlot>(16) }
+}
+
+/// Per-tile stage name, e.g. `(2, "mft")` -> `"t2.mft"`.
+pub fn tile_stage(tile: u64, stage: str) -> str {
+    "t${tile}.${stage}"
+}
+
+priv fn static_tile_stage(tile: u64, stage: str) -> Option<str> {
+    if tile == 0u64 {
+        if stage == "vp" { return .Some("t0.vp") }
+        if stage == "wait_in" { return .Some("t0.wait_in") }
+        if stage == "mft" { return .Some("t0.mft") }
+        if stage == "total" { return .Some("t0.total") }
+    } else if tile == 1u64 {
+        if stage == "vp" { return .Some("t1.vp") }
+        if stage == "wait_in" { return .Some("t1.wait_in") }
+        if stage == "mft" { return .Some("t1.mft") }
+        if stage == "total" { return .Some("t1.total") }
+    } else if tile == 2u64 {
+        if stage == "vp" { return .Some("t2.vp") }
+        if stage == "wait_in" { return .Some("t2.wait_in") }
+        if stage == "mft" { return .Some("t2.mft") }
+        if stage == "total" { return .Some("t2.total") }
+    } else if tile == 3u64 {
+        if stage == "vp" { return .Some("t3.vp") }
+        if stage == "wait_in" { return .Some("t3.wait_in") }
+        if stage == "mft" { return .Some("t3.mft") }
+        if stage == "total" { return .Some("t3.total") }
+    }
+    .None
+}
+
+pub fn StageTracker.record_ms(mut t: StageTracker, stage: str, ms: f64) {
+    let x: f32 = ms.to_f32()
+    let found: i64 = -1
+    for i in 0..t.slots.len() {
+        if t.slots[i].name == stage {
+            found = i.to_i64()
+            break
+        }
+    }
+    if found >= 0 {
+        let at: u64 = found.to_u64()
+        if t.slots[at].samples.len() < MAX_SAMPLES_PER_STAGE {
+            t.slots[at].samples.push(x)
+        }
+        return
+    }
+    let samples: Vec<f32> = Vec.with_capacity<f32>(8)
+    samples.push(x)
+    t.slots.push(StageSlot { name: stage.clone(), samples })
+}
+
+pub fn StageTracker.record_ns(mut t: StageTracker, stage: str, ns: u64) {
+    t.record_ms(stage, ns.to_f64() / 1_000_000.0)
+}
+
+/// Records `stage` for a tile, or `enc.stage` when `tile` is `.None`.
+pub fn StageTracker.record_tile_ms(mut t: StageTracker, tile: Option<u64>, stage: str, ms: f64) {
+    match tile {
+        .Some(index) => {
+            let name: str = match static_tile_stage(index, stage) {
+                .Some(n) => n,
+                .None => tile_stage(index, stage),
+            }
+            t.record_ms(name, ms)
+        }
+        .None => t.record_ms("enc.${stage}", ms)
+    }
+}
+
+pub fn StageTracker.record_tile_ns(mut t: StageTracker, tile: Option<u64>, stage: str, ns: u64) {
+    t.record_tile_ms(tile, stage, ns.to_f64() / 1_000_000.0)
+}
+
+priv fn percentile(sorted: [f32], p: f64) -> f64 {
+    if sorted.is_empty() { return 0.0 }
+    let n: u64 = sorted.len()
+    let rank: u64 = ((n.to_f64() - 1.0) * p).round().to_u64()
+    let clamped: u64 = if rank < n - 1 { rank } else { n - 1 }
+    sorted[clamped].to_f64()
+}
+
+pub fn summarize_sorted(sorted: [f32]) -> StageSummary {
+    if sorted.is_empty() {
+        return StageSummary { count: 0, p50: 0.0, p95: 0.0, max: 0.0 }
+    }
+    let max: f64 = sorted[sorted.len() - 1].to_f64()
+    StageSummary {
+        count: sorted.len(),
+        p50: percentile(sorted, 0.5),
+        p95: percentile(sorted, 0.95),
+        max,
+    }
+}
+
+/// Sorts `samples` in place and summarizes them.
+pub fn summarize(mut samples: Vec<f32>) -> StageSummary {
+    samples.sort()
+    summarize_sorted(samples.view_of())
+}
+
+/// Takes every recorded sample out of the tracker, sorted by stage name.
+pub fn StageTracker.drain(mut t: StageTracker) -> Vec<StageEntry> {
+    let out: Vec<StageEntry> = Vec.with_capacity<StageEntry>(t.slots.len())
+    for slot in mut t.slots {
+        slot.samples.sort()
+        let summary: StageSummary = summarize_sorted(slot.samples.view_of())
+        out.push(StageEntry { name: slot.name.clone(), summary })
+    }
+    t.slots.clear()
+    out.sort_by(|a: StageEntry, b: StageEntry| -> std.Ordering { std.Ord.cmp(a.name, b.name) })
+    out
+}
+
+/// Drains and formats one log line: `stage=p50/p95/max(ncount)` joined by spaces.
+pub fn StageTracker.drain_line(mut t: StageTracker) -> Option<str> {
+    let stages: Vec<StageEntry> = t.drain()
+    if stages.is_empty() { return .None }
+    let out: str = ""
+    for i in 0..stages.len() {
+        if i > 0 { std.text.push(mut out, " ") }
+        let entry = stages[i]
+        std.text.push(mut out, entry.name)
+        std.text.push(mut out, "=")
+        std.text.push(mut out, std.text.fmt_f64_fixed_ties_even(entry.summary.p50, 1))
+        std.text.push(mut out, "/")
+        std.text.push(mut out, std.text.fmt_f64_fixed_ties_even(entry.summary.p95, 1))
+        std.text.push(mut out, "/")
+        std.text.push(mut out, std.text.fmt_f64_fixed_ties_even(entry.summary.max, 1))
+        std.text.push(mut out, "(n")
+        std.text.push_u64(mut out, entry.summary.count)
+        std.text.push(mut out, ")")
+    }
+    .Some(out)
+}

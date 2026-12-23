@@ -1,0 +1,139 @@
+/// Adaptive capture rate for a 120 Hz virtual display (`docs/specs/03-virtual-display-120hz.md`
+/// §3–§4). Pure: all times are integer microseconds passed in by the caller.
+namespace sidetab.rate_governor
+
+/// One display interval at the display rate for the shipped 120 Hz display.
+pub const DEFAULT_CAPTURE_INTERVAL_US: i64 = 8_333
+/// A hot set smaller than this is not motion.
+pub const HOT_MOTION_MIN: i64 = 16
+
+@derive(Copy)
+pub struct RateGovernorConfig {
+    pub slow_hz: i64 = 60
+    /// Quiet time after the last motion frame before returning to the display rate.
+    pub exit_us: i64 = 250_000
+    /// Slow-mode spacing is `1_000_000 / slow_hz - margin_us`.
+    pub margin_us: i64 = 2_000
+    pub capture_interval_us: i64 = DEFAULT_CAPTURE_INTERVAL_US
+    /// A change this large is motion: 7% of the canvas's blocks.
+    pub motion_blocks: i64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum RateMode { Fast, Slow }
+
+pub fn RateMode.as_str(mode: RateMode) -> str {
+    match mode {
+        .Fast => "fast",
+        .Slow => "slow",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Admit {
+    Process,
+    DeferUntil { deadline_us: i64 },
+}
+
+pub struct MotionDecision {
+    pub motion: bool,
+    pub why: str,
+}
+
+pub struct RateGovernor {
+    pub config: RateGovernorConfig
+    mode: RateMode
+    last_processed_us: Option<i64>
+    last_motion_us: i64
+}
+
+pub fn RateGovernor.new(config: RateGovernorConfig) -> RateGovernor {
+    RateGovernor {
+        config,
+        mode: RateMode.Fast,
+        last_processed_us: .None,
+        last_motion_us: 0,
+    }
+}
+
+pub fn RateGovernor.mode(g: RateGovernor) -> RateMode { g.mode }
+
+pub fn RateGovernor.reset(mut g: RateGovernor) {
+    g.mode = RateMode.Fast
+    g.last_processed_us = .None
+    g.last_motion_us = 0
+}
+
+priv fn RateGovernor.spacing_us(g: RateGovernor) -> i64 {
+    let hz: i64 = if g.config.slow_hz > 1 { g.config.slow_hz } else { 1 }
+    1_000_000 / hz - g.config.margin_us
+}
+
+/// In slow mode a capture that comes too soon is deferred past the next capture's arrival.
+pub fn RateGovernor.admit(g: RateGovernor, frame_us: i64, now_us: i64) -> Admit {
+    if g.mode is .Fast { return Admit.Process }
+    let last: i64 = match g.last_processed_us {
+        .Some(v) => v,
+        .None => return Admit.Process,
+    }
+    let spacing: i64 = g.spacing_us()
+    if frame_us - last >= spacing { return Admit.Process }
+    let earliest: i64 = last + spacing
+    let after_next: i64 = now_us + g.config.capture_interval_us + g.config.margin_us
+    let deadline: i64 = if after_next > earliest { after_next } else { earliest }
+    Admit.DeferUntil { deadline_us: deadline }
+}
+
+/// Called after a capture was processed. Returns the new mode when it changed.
+pub fn RateGovernor.did_process(mut g: RateGovernor, frame_us: i64, motion: bool) -> Option<RateMode> {
+    g.last_processed_us = .Some(frame_us)
+    if motion {
+        g.last_motion_us = frame_us
+        if g.mode is .Fast {
+            g.mode = RateMode.Slow
+            return .Some(RateMode.Slow)
+        }
+        return .None
+    }
+    if g.mode is .Slow && frame_us - g.last_motion_us >= g.config.exit_us {
+        g.mode = RateMode.Fast
+        return .Some(RateMode.Fast)
+    }
+    .None
+}
+
+pub fn display_hz(
+    high_refresh: bool,
+    regions_active: bool,
+    hello_max_fps: i64,
+    settings_fps: i64,
+    refused: bool,
+    stream_fps: i64,
+) -> i64 {
+    if high_refresh && regions_active && hello_max_fps >= 120 && settings_fps >= 60 && !refused {
+        120
+    } else {
+        stream_fps
+    }
+}
+
+/// The video pacer for the region path: at most one H.264 frame per 0.75 stream intervals.
+pub fn should_submit_video(now_us: i64, last_us: i64, stream_fps: i64) -> bool {
+    if stream_fps <= 0 { return true }
+    (now_us - last_us) * stream_fps * 4 >= 3_000_000
+}
+
+pub fn is_motion(
+    hot_new: i64,
+    sticky: i64,
+    video: i64,
+    changed: i64,
+    copied: bool,
+    motion_blocks: i64,
+) -> MotionDecision {
+    if hot_new >= HOT_MOTION_MIN { return MotionDecision { motion: true, why: "hot" } }
+    if sticky > 0 || video > 0 { return MotionDecision { motion: true, why: "video" } }
+    if copied { return MotionDecision { motion: true, why: "copy" } }
+    if changed >= motion_blocks { return MotionDecision { motion: true, why: "area" } }
+    MotionDecision { motion: false, why: "quiet" }
+}

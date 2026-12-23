@@ -1,0 +1,278 @@
+/// Shared region vectors for the link budget, plus the skip-feed cases from the Swift check.
+namespace sidetab.link_budget
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct MeterConfigJson {
+    pub initial_bps: f64 = 5_000_000.0
+    pub floor_bps: f64 = 1_000_000.0
+    pub ceiling_bps: f64 = 18_750_000.0
+    pub window_us: i64 = 250_000
+    pub min_busy_us: i64 = 20_000
+    pub alpha: f64 = 0.3
+    pub idle_growth_per_sec: f64 = 0.10
+    pub goodput_gain: f64 = 1.5
+    pub goodput_windows: i64 = 40
+    pub bloat_rtt_ms: f64 = 40.0
+    pub bloat_factor: f64 = 0.85
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct MeterStepJson {
+    pub op: str
+    pub bytes: i64 = 0
+    pub start_us: i64 = 0
+    pub done_us: i64 = 0
+    pub waited: bool = false
+    pub ms: f64 = 0.0
+    pub now_us: i64 = 0
+    pub expect_bps: f64 = 0.0
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct MeterCaseJson {
+    pub config: MeterConfigJson
+    pub start_us: i64 = 0
+    pub steps: Vec<MeterStepJson>
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct BucketStepJson {
+    pub op: str
+    pub bytes: i64 = 0
+    pub now_us: i64 = 0
+    pub rate_bps: f64 = 0.0
+    pub expect_tokens: f64 = 0.0
+    pub expect_afford: bool = false
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct BucketCaseJson {
+    pub depth: i64
+    pub start_us: i64 = 0
+    pub steps: Vec<BucketStepJson>
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct SettleCaseJson {
+    @std.Json(rename: "fn")
+    pub func: str
+    pub tokens: f64 = 0.0
+    pub reserve: i64 = 0
+    pub est_bytes_per_block: f64 = 0.0
+    pub transport: str = ""
+    pub max_settle_blocks: i64 = 256
+    pub due: Option<Vec<i64>> = .None
+    pub n: i64 = 0
+    pub expect: std.json.Value
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct BudgetCaseJson {
+    @std.Json(rename: "fn")
+    pub func: str
+    pub link_bps: f64
+    pub video1s_bps: f64 = 0.0
+    pub settings_bps: i64 = 0
+    pub expect: f64
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json, Copy)
+struct RungConfigJson {
+    pub rung0_bps: f64
+    pub rung1_bps: f64
+    pub skip_max: i64
+    pub skip_window_us: i64
+    pub backlog_window_us: i64
+    pub up_dwell_us: i64
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct RungStepJson {
+    pub op: str
+    pub now_us: i64 = 0
+    pub target_bps: f64 = 0.0
+    pub bl_bytes: i64 = 0
+    pub backlog_limit: i64 = 0
+    pub expect_rung: i64 = 0
+    pub expect_why: Option<str> = .None
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct RungCaseJson {
+    pub rung_count: i64
+    pub config: RungConfigJson
+    pub steps: Vec<RungStepJson>
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+struct VectorsJson {
+    pub link_meter: Vec<MeterCaseJson>
+    pub bucket: Vec<BucketCaseJson>
+    pub settle: Vec<SettleCaseJson>
+    pub budget: Vec<BudgetCaseJson>
+    pub rung: Vec<RungCaseJson>
+}
+
+priv fn close(a: f64, b: f64) -> bool {
+    let d: f64 = std.f64.abs(a - b)
+    let tol: f64 = std.f64.max(1e-6, std.f64.abs(b) * 1e-9)
+    d <= tol
+}
+
+priv fn load_vectors() -> VectorsJson needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text: str = std.sys.Fs.read_text("docs/test-vectors/regions-v1.json")?
+    std.json.decode<VectorsJson>(text)?
+}
+
+priv fn meter_from_config(c: MeterConfigJson) -> LinkMeterConfig {
+    LinkMeterConfig {
+        initial_bps: c.initial_bps
+        floor_bps: c.floor_bps
+        ceiling_bps: c.ceiling_bps
+        window_us: c.window_us
+        min_busy_us: c.min_busy_us
+        alpha: c.alpha
+        idle_growth_per_sec: c.idle_growth_per_sec
+        goodput_gain: c.goodput_gain
+        goodput_windows: c.goodput_windows
+        bloat_rtt_ms: c.bloat_rtt_ms
+        bloat_factor: c.bloat_factor
+    }
+}
+
+priv fn run_meter(case: MeterCaseJson) {
+    let meter = LinkMeter.new(meter_from_config(case.config), case.start_us)
+    for step in case.steps {
+        if step.op == "send" {
+            meter.on_send_done(step.bytes, step.start_us, step.done_us, step.waited)
+        } else if step.op == "rtt" {
+            meter.on_rtt(step.ms, step.now_us)
+        } else if step.op == "tick" {
+            meter.tick(step.now_us)
+        } else {
+            assert false
+        }
+        assert close(meter.bps(), step.expect_bps)
+    }
+}
+
+priv fn run_bucket(case: BucketCaseJson) {
+    let bucket = RegionBucket.new(case.depth, case.start_us)
+    for step in case.steps {
+        if step.op == "refill" {
+            bucket.refill(step.now_us, step.rate_bps)
+            assert close(bucket.tokens(), step.expect_tokens)
+        } else if step.op == "spend" {
+            bucket.spend(step.bytes)
+            assert close(bucket.tokens(), step.expect_tokens)
+        } else if step.op == "canAfford" {
+            assert bucket.can_afford(step.bytes) == step.expect_afford
+        } else {
+            assert false
+        }
+    }
+}
+
+priv fn run_settle(case: SettleCaseJson) {
+    if case.func == "settleCount" {
+        let transport: LinkTransport = if case.transport == "usb" { LinkTransport.Usb } else { LinkTransport.Wifi }
+        let actual: i64 = settle_count(
+            case.tokens,
+            case.reserve,
+            case.est_bytes_per_block,
+            transport,
+            case.max_settle_blocks
+        )
+        let expected: i64 = case.expect.as_i64() ?? -9_999_999
+        assert actual == expected
+    } else if case.func == "settlePick" {
+        let due: Vec<i64> = match case.due {
+            .Some(d) => d,
+            .None => Vec.new<i64>(),
+        }
+        let actual: Vec<i64> = settle_pick(due.view_of(), case.n)
+        assert actual.len() == case.expect.len()
+        for i in 0..actual.len() {
+            let expected: i64 = (case.expect.at(i) ?? std.json.Value.Null).as_i64() ?? -9_999_999
+            assert actual[i] == expected
+        }
+    } else {
+        assert false
+    }
+}
+
+priv fn run_budget(case: BudgetCaseJson) {
+    if case.func == "regionRate" {
+        assert close(region_rate(case.link_bps, case.video1s_bps), case.expect)
+    } else if case.func == "videoTargetBps" {
+        assert close(video_target_bps(case.link_bps, case.settings_bps), case.expect)
+    } else if case.func == "backlogLimit" {
+        assert backlog_limit(case.link_bps).to_f64() == case.expect
+    } else {
+        assert false
+    }
+}
+
+priv fn run_rung(case: RungCaseJson) {
+    let cfg = RungGovernorConfig {
+        rung0_bps: case.config.rung0_bps
+        rung1_bps: case.config.rung1_bps
+        skip_max: case.config.skip_max
+        skip_window_us: case.config.skip_window_us
+        backlog_window_us: case.config.backlog_window_us
+        up_dwell_us: case.config.up_dwell_us
+    }
+    let governor = RungGovernor.new(case.rung_count, cfg)
+    for step in case.steps {
+        if step.op == "skip" {
+            governor.on_skip(step.now_us)
+        } else if step.op == "tick" {
+            let change = governor.tick(step.now_us, step.target_bps, step.bl_bytes, step.backlog_limit)
+            assert change.rung == step.expect_rung
+            assert change.why == step.expect_why
+        } else {
+            assert false
+        }
+    }
+}
+
+test "regions-v1 linkMeter, bucket, settle, budget and rung vectors" {
+    provide { std.sys.Host } {
+        let vectors = load_vectors()?
+        for c in vectors.link_meter { run_meter(c) }
+        for c in vectors.bucket { run_bucket(c) }
+        for c in vectors.settle { run_settle(c) }
+        for c in vectors.budget { run_budget(c) }
+        for c in vectors.rung { run_rung(c) }
+    }
+}
+
+test "skipFeeds matches the Swift cases and a fed skip burst steps a rung down" {
+    assert skip_feeds("backlog", 0)
+    assert skip_feeds("backlog", 500_000)
+    assert !skip_feeds("tabletBehind", 40_000)
+    assert !skip_feeds("tabletBehind", 99_999)
+    assert skip_feeds("tabletBehind", 100_000)
+    assert !skip_feeds("pendingSets", 900_000)
+    assert !skip_feeds("coalesced", 900_000)
+
+    let governor = RungGovernor.new(3)
+    let cfg = governor.config()
+    for index in 0..=cfg.skip_max {
+        governor.on_skip(1_000_000 + index * 1_000)
+    }
+    let result = governor.tick(1_100_000, 1e12, 0, 1_000_000)
+    assert result.rung == 1
+    assert result.why == .Some("skips")
+}

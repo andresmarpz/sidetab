@@ -1,0 +1,569 @@
+namespace sidetab.pairing_tests
+
+priv const VECTORS_PATH: str = "docs/test-vectors/pairing-v3.json"
+
+priv fn load_vectors() -> std.json.Value needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(VECTORS_PATH) ?? ""
+    std.json.Value.parse(text) ?? std.json.Value.Null
+}
+
+priv fn obj(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? std.json.Value.Null
+}
+
+priv fn text(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.as_str() ?? ""
+}
+
+priv fn sub(v: std.json.Value, a: str, b: str) -> str {
+    text(obj(v, a), b)
+}
+
+priv fn num(v: std.json.Value, key: str) -> u64 {
+    let .Some(x) = v.get_view(key) else { return 0u64 }
+    x.as_u64() ?? 0u64
+}
+
+priv fn unhex(t: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(t) ?? []
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    std.enc.hex_str(bytes)
+}
+
+priv fn arr32(bytes: [u8]) -> [u8; 32] requires bytes.len == 32 {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = bytes[i] }
+    out
+}
+
+priv fn arr16(bytes: [u8]) -> [u8; 16] requires bytes.len == 16 {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { out[i] = bytes[i] }
+    out
+}
+
+priv fn arr12(bytes: [u8]) -> [u8; 12] requires bytes.len == 12 {
+    let out: [u8; 12] = [0u8; 12]
+    for i in 0..12u64 { out[i] = bytes[i] }
+    out
+}
+
+priv fn hex_byte(t: str) -> u8 {
+    let start: u64 = if t.starts_with("0x") { 2u64 } else { 0u64 }
+    let part: str = t[start..t.len()].clone()
+    let bytes = unhex(part)
+    if bytes.len() == 0u64 { 0u8 } else { bytes[0] }
+}
+
+priv fn arr_str(v: std.json.Value, key: str) -> Vec<str> {
+    let .Some(list) = v.get_view(key) else { return Vec.new() }
+    let out: Vec<str> = Vec.with_capacity(list.len())
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { continue }
+        out.push(item.as_str() ?? "")
+    }
+    out
+}
+
+test "handshake vectors: keys, commit, transcript, PRK and pair code" {
+    provide { std.sys.Host } {
+        let root = load_vectors()
+        let inputs = obj(root, "inputs")
+        let messages = obj(root, "messages")
+
+        let client_static_sk = arr32(unhex(text(inputs, "clientStaticScalarHex")))
+        let client_ephemeral_sk = arr32(unhex(text(inputs, "clientEphemeralScalarHex")))
+        let host_static_sk = arr32(unhex(text(inputs, "hostStaticScalarHex")))
+        let host_ephemeral_sk = arr32(unhex(text(inputs, "hostEphemeralScalarHex")))
+        let client_nonce = arr32(unhex(text(inputs, "clientNonceHex")))
+        let host_nonce = arr32(unhex(text(inputs, "hostNonceHex")))
+
+        let pub = std.bytes.Bytes.new()
+        tls.p256_public(client_static_sk, mut pub)
+        assert hex(pub.view_of()) == sub(root, "keys", "clientStaticPublicHex")
+        let pub2 = std.bytes.Bytes.new()
+        tls.p256_public(client_ephemeral_sk, mut pub2)
+        assert hex(pub2.view_of()) == sub(root, "keys", "clientEphemeralPublicHex")
+        let pub3 = std.bytes.Bytes.new()
+        tls.p256_public(host_static_sk, mut pub3)
+        assert hex(pub3.view_of()) == sub(root, "keys", "hostStaticPublicHex")
+        let pub4 = std.bytes.Bytes.new()
+        tls.p256_public(host_ephemeral_sk, mut pub4)
+        assert hex(pub4.view_of()) == sub(root, "keys", "hostEphemeralPublicHex")
+
+        let client_static_pub = unhex(sub(root, "keys", "clientStaticPublicHex"))
+        let client_ephemeral_pub = unhex(sub(root, "keys", "clientEphemeralPublicHex"))
+        let host_static_pub = unhex(sub(root, "keys", "hostStaticPublicHex"))
+        assert (sidetab.pairing.device_id(client_static_pub) ?? "") == sub(root, "keys", "clientId")
+        assert (sidetab.pairing.device_id(host_static_pub) ?? "") == sub(root, "keys", "hostId")
+
+        let d1_secret = tls.p256_shared(host_ephemeral_sk, client_ephemeral_pub)?
+        let dh1: [u8; 32] = d1_secret.expose()
+        tls.Secret32.wipe(move d1_secret)
+        let d2_secret = tls.p256_shared(host_ephemeral_sk, client_static_pub)?
+        let dh2: [u8; 32] = d2_secret.expose()
+        tls.Secret32.wipe(move d2_secret)
+        let d3_secret = tls.p256_shared(host_static_sk, client_ephemeral_pub)?
+        let dh3: [u8; 32] = d3_secret.expose()
+        tls.Secret32.wipe(move d3_secret)
+        assert hex(dh1) == sub(root, "derived", "dh1Hex")
+        assert hex(dh2) == sub(root, "derived", "dh2Hex")
+        assert hex(dh3) == sub(root, "derived", "dh3Hex")
+
+        let ikm = Vec.new<u8>()
+        ikm.push_bytes(dh1)
+        ikm.push_bytes(dh2)
+        ikm.push_bytes(dh3)
+        assert hex(ikm.view_of()) == sub(root, "derived", "ikmHex")
+
+        let client_hello = unhex(text(messages, "clientHelloHex"))
+        let host_hello = unhex(text(messages, "hostHelloHex"))
+        assert sidetab.pairing.transcript_hash(client_hello.view_of(), host_hello.view_of()) is .Some
+        let transcript = sidetab.pairing.transcript_hash(client_hello.view_of(), host_hello.view_of()) ?? [0u8; 32]
+        assert hex(transcript) == sub(root, "derived", "transcriptHex")
+
+        let commit = sidetab.pairing.commit(client_static_pub.view_of(), client_ephemeral_pub.view_of(), client_nonce) ?? [0u8; 32]
+        assert hex(commit) == sub(root, "derived", "commitHex")
+        assert sidetab.pairing.base64_encode(commit) == sub(root, "derived", "commitB64")
+        assert sidetab.pairing.base64_encode(client_nonce) == text(inputs, "clientNonceB64")
+        assert sidetab.pairing.base64_encode(host_nonce) == text(inputs, "hostNonceB64")
+
+        let prk = sidetab.pairing.prk_from_ikm(ikm.view_of(), transcript) ?? [0u8; 32]
+        assert hex(prk) == sub(root, "derived", "prkHex")
+        let keys = sidetab.pairing.derive_keys(dh1, dh2, dh3, transcript)
+        assert hex(keys.transcript) == sub(root, "derived", "transcriptHex")
+        assert hex(keys.prk) == sub(root, "derived", "prkHex")
+        assert hex(keys.client_to_host) == sub(root, "derived", "kC2HHex")
+        assert hex(keys.host_to_client) == sub(root, "derived", "kH2CHex")
+        let from_messages = sidetab.pairing.derive_from_messages(dh1, dh2, dh3, client_hello.view_of(), host_hello.view_of()) ?? sidetab.pairing.HandshakeKeys { transcript: [0u8; 32], prk: [0u8; 32], client_to_host: [0u8; 32], host_to_client: [0u8; 32] }
+        assert hex(from_messages.client_to_host) == sub(root, "derived", "kC2HHex")
+
+        let pair_code = sidetab.pairing.pair_code(prk, client_nonce, host_nonce)
+        assert pair_code == sub(root, "pairCode", "display")
+        let alt_nonce = arr32(unhex("010102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))
+        assert sidetab.pairing.pair_code(prk, alt_nonce, host_nonce) == "536 492"
+
+        let qr = obj(root, "qr")
+        let token = arr16(unhex(text(qr, "tokenHex")))
+        let proof = sidetab.pairing.qr_proof(token, transcript)
+        assert hex(proof) == text(qr, "tokenProofHex")
+        assert sidetab.pairing.base64url_encode(proof) == text(qr, "tokenProofB64url")
+        assert sidetab.pairing.base64url_encode(token) == text(qr, "tokenB64url")
+        assert sidetab.pairing.verify_qr_proof(token, transcript, proof)
+        assert sidetab.pairing.constant_time_eq(proof, proof)
+        assert !sidetab.pairing.constant_time_eq(proof, [0u8; 32])
+        assert !sidetab.pairing.constant_time_eq(proof, proof[0..31])
+
+        assert sidetab.pairing.host_confirm_payload(true) == sub(root, "plaintexts", "hostConfirmKnownTrue")
+        assert sidetab.pairing.host_confirm_payload(false) == sub(root, "plaintexts", "hostConfirmKnownFalse")
+    }
+}
+
+test "negative vectors: bad commit, bad pair code nonce and bad QR proofs" {
+    provide { std.sys.Host } {
+        let root = load_vectors()
+        let inputs = obj(root, "inputs")
+        let qr = obj(root, "qr")
+        let client_static_pub = unhex(sub(root, "keys", "clientStaticPublicHex"))
+        let client_ephemeral_pub = unhex(sub(root, "keys", "clientEphemeralPublicHex"))
+        let host_nonce = arr32(unhex(text(inputs, "hostNonceHex")))
+        let transcript = arr32(unhex(sub(root, "derived", "transcriptHex")))
+        let prk = arr32(unhex(sub(root, "derived", "prkHex")))
+        let token = arr16(unhex(text(qr, "tokenHex")))
+        let negative = obj(root, "negative")
+        let saw_commit = false
+        let saw_proof = false
+        for i in 0..negative.len() {
+            let .Some(entry) = negative.at_view(i) else { continue }
+            let name = text(entry, "name")
+            if name.contains("revealed nonce") {
+                saw_commit = true
+                let alt_nonce = arr32(unhex(text(entry, "revealedClientNonceHex")))
+                let recomputed = sidetab.pairing.commit(client_static_pub.view_of(), client_ephemeral_pub.view_of(), alt_nonce) ?? [0u8; 32]
+                assert hex(recomputed) == text(entry, "recomputedCommitHex")
+                assert sidetab.pairing.pair_code(prk, alt_nonce, host_nonce) == "536 492"
+            }
+            if name.contains("token proof") {
+                saw_proof = true
+                let bad_proof = unhex(text(entry, "tokenProofHex"))
+                assert !sidetab.pairing.verify_qr_proof(token, transcript, bad_proof.view_of())
+                assert sidetab.pairing.base64url_encode(bad_proof.view_of()) == text(entry, "tokenProofB64url")
+                if name.contains("byte 0 flipped") && name.contains("transcript") {
+                    let bad_transcript = arr32(unhex(text(entry, "transcriptHex")))
+                    assert sidetab.pairing.verify_qr_proof(token, bad_transcript, bad_proof.view_of())
+                }
+                if name.contains("token whose byte 0") {
+                    let bad_token = arr16(unhex(text(entry, "tokenHex")))
+                    let good_proof = unhex(text(qr, "tokenProofHex"))
+                    assert !sidetab.pairing.verify_qr_proof(bad_token, transcript, good_proof.view_of())
+                    assert sidetab.pairing.verify_qr_proof(bad_token, transcript, bad_proof.view_of())
+                }
+            }
+        }
+        assert saw_commit
+        assert saw_proof
+    }
+}
+
+test "encrypted frame vectors seal and open with OS-independent AES-GCM check" {
+    provide { std.sys.Host } {
+        let root = load_vectors()
+        let dh1 = arr32(unhex(sub(root, "derived", "dh1Hex")))
+        let dh2 = arr32(unhex(sub(root, "derived", "dh2Hex")))
+        let dh3 = arr32(unhex(sub(root, "derived", "dh3Hex")))
+        let transcript = arr32(unhex(sub(root, "derived", "transcriptHex")))
+        let keys = sidetab.pairing.derive_keys(dh1, dh2, dh3, transcript)
+        assert hex(keys.client_to_host) == sub(root, "derived", "kC2HHex")
+        assert hex(keys.host_to_client) == sub(root, "derived", "kH2CHex")
+
+        let frames = obj(root, "frames")
+        for direction in 0..2u64 {
+            let entries = if direction == 0u64 { obj(frames, "c2h") } else { obj(frames, "h2c") }
+            let key = if direction == 0u64 { keys.client_to_host } else { keys.host_to_client }
+            for i in 0..entries.len() {
+                let .Some(entry) = entries.at_view(i) else { continue }
+                let counter = num(entry, "counter")
+                let msg_type = hex_byte(text(entry, "type"))
+                let plaintext = unhex(text(entry, "plaintextHex"))
+                let nonce = sidetab.pairing.frame_nonce(counter) ?? [0u8; 12]
+                assert hex(nonce) == text(entry, "nonceHex")
+                let aad = sidetab.pairing.frame_aad(msg_type, plaintext.len()) ?? [0u8; 5]
+                assert hex(aad) == text(entry, "headerHex")
+                let sealed = std.bytes.Bytes.new()
+                std.crypto.aes_gcm_seal(key, nonce, aad, plaintext.view_of(), mut sealed)?
+                assert hex(sealed.view_of()) == text(entry, "ciphertextAndTagHex")
+                let wire = std.bytes.Bytes.new()
+                wire.push_bytes(aad)
+                wire.push_bytes(sealed.view_of())
+                assert hex(wire.view_of()) == text(entry, "wireHex")
+                let opened = std.bytes.Bytes.new()
+                std.crypto.aes_gcm_open(key, nonce, aad, sealed.view_of(), mut opened)?
+                assert hex(opened.view_of()) == text(entry, "plaintextHex")
+            }
+        }
+
+        let alternatives = obj(frames, "alternatives")
+        for i in 0..alternatives.len() {
+            let .Some(entry) = alternatives.at_view(i) else { continue }
+            assert num(entry, "counter") == 0u64
+            let msg_type = hex_byte(text(entry, "type"))
+            let plaintext = unhex(text(entry, "plaintextHex"))
+            let nonce = sidetab.pairing.frame_nonce(0u64) ?? [0u8; 12]
+            let aad = sidetab.pairing.frame_aad(msg_type, plaintext.len()) ?? [0u8; 5]
+            let sealed = std.bytes.Bytes.new()
+            std.crypto.aes_gcm_seal(keys.client_to_host, nonce, aad, plaintext.view_of(), mut sealed)?
+            assert hex(sealed.view_of()) == text(entry, "ciphertextAndTagHex")
+        }
+
+        let negative = obj(root, "negative")
+        for i in 0..negative.len() {
+            let .Some(entry) = negative.at_view(i) else { continue }
+            if text(entry, "name").contains("HOST_CONFIRM frame") {
+                let header = unhex(text(entry, "headerHex"))
+                let body = unhex(text(entry, "ciphertextAndTagHex"))
+                let nonce = sidetab.pairing.frame_nonce(0u64) ?? [0u8; 12]
+                let failed = try {
+                    let out = std.bytes.Bytes.new()
+                    std.crypto.aes_gcm_open(keys.host_to_client, nonce, header.view_of(), body.view_of(), mut out)?
+                    false
+                } catch {
+                    std.crypto.AeadError.BadTag => true
+                    err => fail err
+                }
+                assert failed
+            }
+        }
+    }
+}
+
+test "base64, base64url and frame counter helpers" {
+    provide { std.sys.Host } {
+        let root = load_vectors()
+        let inputs = obj(root, "inputs")
+        let qr = obj(root, "qr")
+
+        let nonce = arr32(unhex(text(inputs, "clientNonceHex")))
+        assert sidetab.pairing.base64_encode(nonce) == text(inputs, "clientNonceB64")
+        let decoded = sidetab.pairing.base64_decode(text(inputs, "clientNonceB64")) ?? Vec.new<u8>()
+        assert hex(decoded.view_of()) == text(inputs, "clientNonceHex")
+        assert (sidetab.pairing.base64_decode("") ?? Vec.new<u8>()).is_empty()
+        assert sidetab.pairing.base64_decode("AA") is .None
+        assert sidetab.pairing.base64_decode("AA=") is .None
+        assert sidetab.pairing.base64_decode("AA!=") is .None
+
+        let token = arr16(unhex(text(qr, "tokenHex")))
+        let token_b64 = sidetab.pairing.base64url_encode(token)
+        assert token_b64 == text(qr, "tokenB64url")
+        let token_back = sidetab.pairing.base64url_decode(token_b64) ?? Vec.new<u8>()
+        assert hex(token_back.view_of()) == text(qr, "tokenHex")
+        assert sidetab.pairing.base64url_decode("") is .None
+        assert sidetab.pairing.base64url_decode("QEFCQ0RFRkdISUpLTE1OTw==") is .None
+        assert sidetab.pairing.base64url_decode("QEFCQ0RFRkdISUpLTE1OT+") is .None
+        assert sidetab.pairing.base64url_decode("A") is .None
+        assert sidetab.pairing.base64url_encode([0xfbu8, 0xffu8]) == "-_8"
+
+        let nonces = obj(root, "gcmNonces")
+        let examples = obj(nonces, "examples")
+        for i in 0..examples.len() {
+            let .Some(entry) = examples.at_view(i) else { continue }
+            let nonce_bytes = sidetab.pairing.frame_nonce(num(entry, "counter")) ?? [0u8; 12]
+            assert hex(nonce_bytes) == text(entry, "nonceHex")
+        }
+        let max_counter = num(nonces, "maxCounter")
+        assert max_counter == sidetab.pairing.MAX_FRAME_COUNTER
+        assert sidetab.pairing.frame_nonce(max_counter) is .None
+        assert sidetab.pairing.frame_nonce(std.u64.MAX) is .None
+
+        let counter = sidetab.pairing.FrameCounter.new()
+        let n0 = sidetab.pairing.FrameCounter.take_nonce(mut counter) ?? [0u8; 12]
+        let n1 = sidetab.pairing.FrameCounter.take_nonce(mut counter) ?? [0u8; 12]
+        assert hex(n0) == "000000000000000000000000"
+        assert hex(n1) == "000000000000000000000001"
+        assert counter.value == 2u64
+
+        let edge = sidetab.pairing.FrameCounter { value: sidetab.pairing.MAX_FRAME_COUNTER - 1u64 }
+        assert sidetab.pairing.FrameCounter.take_nonce(mut edge) is .Some
+        assert edge.value == sidetab.pairing.MAX_FRAME_COUNTER
+        assert sidetab.pairing.FrameCounter.take_nonce(mut edge) is .None
+        assert edge.value == sidetab.pairing.MAX_FRAME_COUNTER
+        assert sidetab.pairing.FrameCounter.is_exhausted(edge)
+
+        let header = sidetab.pairing.frame_aad(0x11u8, 88u64) ?? [0u8; 5]
+        assert hex(header) == "1100000068"
+        assert sidetab.pairing.frame_aad(0x11u8, std.u32.MAX.to_u64() - 16u64) is .Some
+        assert sidetab.pairing.frame_aad(0x11u8, std.u32.MAX.to_u64() - 15u64) is .None
+    }
+}
+
+test "PairRequest JSON parsing matches the vectors and rejects malformed payloads" {
+    provide { std.sys.Host } {
+        let root = load_vectors()
+        let inputs = obj(root, "inputs")
+        let plaintexts = obj(root, "plaintexts")
+        let qr = obj(root, "qr")
+        let client_nonce = arr32(unhex(text(inputs, "clientNonceHex")))
+        let proof = arr32(unhex(text(qr, "tokenProofHex")))
+
+        let code_bytes = std.bytes.of_str(text(plaintexts, "pairRequestCode"))
+        let code = sidetab.pairing.parse_pair_request(code_bytes.view_of()) ?? sidetab.pairing.PairRequest { method: .Code, nonce: [0u8; 32], token_proof: .None }
+        assert code.method == sidetab.pairing.PairMethod.Code
+        assert hex(code.nonce) == hex(client_nonce)
+        assert code.token_proof is .None
+
+        let usb_bytes = std.bytes.of_str(text(plaintexts, "pairRequestUsb"))
+        let usb = sidetab.pairing.parse_pair_request(usb_bytes.view_of()) ?? sidetab.pairing.PairRequest { method: .Code, nonce: [0u8; 32], token_proof: .None }
+        assert usb.method == sidetab.pairing.PairMethod.Usb
+        assert hex(usb.nonce) == hex(client_nonce)
+        assert usb.token_proof is .None
+
+        let qr_bytes = std.bytes.of_str(text(plaintexts, "pairRequestQr"))
+        let qr_req = sidetab.pairing.parse_pair_request(qr_bytes.view_of()) ?? sidetab.pairing.PairRequest { method: .Code, nonce: [0u8; 32], token_proof: .None }
+        assert qr_req.method == sidetab.pairing.PairMethod.Qr
+        assert hex(qr_req.nonce) == hex(client_nonce)
+        assert qr_req.token_proof is .Some
+        if qr_req.token_proof is .Some(got_proof) {
+            assert hex(got_proof) == hex(proof)
+        }
+
+        let extra = std.bytes.of_str("{\"method\":\"code\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"x\":1,\"tokenProof\":\"!!!\"}")
+        assert sidetab.pairing.parse_pair_request(extra.view_of()) is .Some
+
+        assert sidetab.pairing.parse_pair_request(b"") is .None
+        assert sidetab.pairing.parse_pair_request(b"{}") is .None
+        assert sidetab.pairing.parse_pair_request(b"[]") is .None
+        assert sidetab.pairing.parse_pair_request(b"\"code\"") is .None
+        assert sidetab.pairing.parse_pair_request(b"{\"method\":\"code\"}") is .None
+        assert sidetab.pairing.parse_pair_request(b"{\"method\":\"other\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"}") is .None
+        assert sidetab.pairing.parse_pair_request(b"{\"method\":1,\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"}") is .None
+        assert sidetab.pairing.parse_pair_request(b"{\"method\":\"code\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\"}") is .None
+        assert sidetab.pairing.parse_pair_request(b"{\"method\":\"code\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"}") is .Some
+        assert sidetab.pairing.parse_pair_request(b"{\"method\":\"code\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8A\"}") is .None
+        assert sidetab.pairing.parse_pair_request(b"{\"method\":\"qr\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"}") is .None
+        assert sidetab.pairing.parse_pair_request(b"{\"method\":\"qr\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"tokenProof\":\"syE6eSgtpVVkEwpbFT8m_0re38FO1QfjTn2jOT5-As0=\"}") is .None
+        assert sidetab.pairing.parse_pair_request(b"{\"method\":\"qr\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"tokenProof\":\"short\"}") is .None
+        assert sidetab.pairing.parse_pair_request(b"{\"method\":\"qr\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\",\"tokenProof\":\"syE6eSgtpVVkEwpbFT8m_0re38FO1QfjTn2jOT5-As!\"}") is .None
+    }
+}
+
+
+test "QR token lifetime, single use and attempt lockout" {
+    provide { std.sys.Host } {
+        let root = load_vectors()
+        let qr = obj(root, "qr")
+        let token = arr16(unhex(text(qr, "tokenHex")))
+        let transcript = arr32(unhex(sub(root, "derived", "transcriptHex")))
+        let proof = arr32(unhex(text(qr, "tokenProofHex")))
+        let wrong = arr32([0u8; 32])
+
+        let t0 = 5000000i64
+        let fresh = sidetab.pairing.QrToken.new(token, 120u32, t0)
+        assert !sidetab.pairing.QrToken.is_expired(fresh, t0)
+        assert sidetab.pairing.QrToken.is_active(fresh, t0)
+        assert !sidetab.pairing.QrToken.is_expired(fresh, t0 + 119999999i64)
+        assert sidetab.pairing.QrToken.is_expired(fresh, t0 + 120000000i64)
+        assert sidetab.pairing.QrToken.is_expired(fresh, t0 + 120000001i64)
+
+        let expired_token = sidetab.pairing.QrToken.new(token, 120u32, t0)
+        assert sidetab.pairing.QrToken.check_proof(mut expired_token, transcript, proof, t0 + 120000000i64) is .Expired
+        assert expired_token.failed_attempts == 0u32
+        assert expired_token.active
+
+        let used = sidetab.pairing.QrToken.new(token, 120u32, t0)
+        assert sidetab.pairing.QrToken.check_proof(mut used, transcript, proof, t0) is .Accepted
+        assert !used.active
+        assert sidetab.pairing.QrToken.check_proof(mut used, transcript, proof, t0) is .Expired
+
+        let tried = sidetab.pairing.QrToken.new(token, 120u32, t0)
+        assert sidetab.pairing.QrToken.check_proof(mut tried, transcript, wrong, t0) is .WrongProof
+        assert tried.failed_attempts == 1u32
+        assert tried.active
+        assert sidetab.pairing.QrToken.check_proof(mut tried, transcript, wrong, t0) is .WrongProof
+        assert sidetab.pairing.QrToken.check_proof(mut tried, transcript, wrong, t0) is .WrongProof
+        assert sidetab.pairing.QrToken.check_proof(mut tried, transcript, wrong, t0) is .WrongProof
+        assert sidetab.pairing.QrToken.check_proof(mut tried, transcript, wrong, t0) is .TooManyFailures
+        assert tried.failed_attempts == 5u32
+        assert !tried.active
+        assert sidetab.pairing.QrToken.check_proof(mut tried, transcript, proof, t0) is .Expired
+
+        let cancelled = sidetab.pairing.QrToken.new(token, 120u32, t0)
+        sidetab.pairing.QrToken.invalidate(mut cancelled)
+        assert sidetab.pairing.QrToken.check_proof(mut cancelled, transcript, proof, t0) is .Expired
+    }
+}
+
+test "QR URI, percent encoding, UTF-8 truncation and address selection" {
+    provide { std.sys.Host } {
+        let root = load_vectors()
+        let qr = obj(root, "qr")
+        let keys_json = obj(root, "keys")
+        let addresses = arr_str(qr, "addresses")
+        let token = arr16(unhex(text(qr, "tokenHex")))
+        let host_id = text(keys_json, "hostId")
+        let host_name = text(obj(root, "inputs"), "hostName")
+        let uri = sidetab.pairing.build_pair_uri(host_id, host_name, addresses, 7878u16, token)
+        assert uri == text(qr, "uri")
+
+        let blank = sidetab.pairing.build_pair_uri("id", "   \n", ["192.168.1.42"], 7878u16, [0u8; 16])
+        assert blank == "sidetab://pair?v=1&id=id&a=192.168.1.42&p=7878&t=AAAAAAAAAAAAAAAAAAAAAA"
+
+        assert sidetab.pairing.percent_encode("Ada's MacBook Pro") == "Ada%27s%20MacBook%20Pro"
+        assert sidetab.pairing.percent_encode("a-b_c.d~e") == "a-b_c.d~e"
+        assert sidetab.pairing.percent_encode("a&b=c") == "a%26b%3Dc"
+        assert sidetab.pairing.percent_encode("é") == "%C3%A9"
+
+        assert sidetab.pairing.truncate_utf8("abcdef", 4u64) == "abcd"
+        assert sidetab.pairing.truncate_utf8("aé", 3u64) == "aé"
+        assert sidetab.pairing.truncate_utf8("aé", 2u64) == "a"
+        assert sidetab.pairing.truncate_utf8("abc", 10u64) == "abc"
+        let long = std.text.repeat("é", 30u64)
+        let cut = sidetab.pairing.truncate_utf8(long, 48u64)
+        assert cut.len() == 48u64
+        assert cut == std.text.repeat("é", 24u64)
+
+        let vec_entries: [(str, str, bool)] = [
+            ("en0", "192.168.1.42", false),
+            ("en0", "fd12:3456::1", false),
+        ]
+        let selected = sidetab.pairing.select_addresses(vec_entries, false)
+        assert selected.len() == 2u64
+        assert selected[0] == "192.168.1.42"
+        assert selected[1] == "fd12:3456::1"
+
+        let filtered: [(str, str, bool)] = [
+            ("docker0", "172.17.0.1", false),
+            ("en0", "192.168.1.42", false),
+            ("en1", "10.0.0.5", false),
+            ("utun0", "100.101.102.103", false),
+            ("lo0", "127.0.0.1", true),
+            ("en0", "169.254.10.10", false),
+            ("en0", "224.0.0.251", false),
+            ("en0", "0.0.0.0", false),
+            ("en0", "fe80::1", false),
+            ("en0", "2001:db8::1", false),
+            ("awdl0", "192.168.2.2", false),
+            ("en0", "10.0.0.5", false),
+        ]
+        let got = sidetab.pairing.select_addresses(filtered, false)
+        assert got.len() == 4u64
+        assert got[0] == "10.0.0.5"
+        assert got[1] == "192.168.1.42"
+        assert got[2] == "172.17.0.1"
+        assert got[3] == "100.101.102.103"
+
+        let nonphysical: [(str, str, bool)] = [
+            ("Ethernet", "192.168.1.42", false),
+            ("docker0", "172.17.0.1", false),
+        ]
+        let ordered = sidetab.pairing.select_addresses(nonphysical, false)
+        assert ordered.len() == 2u64
+        assert ordered[0] == "172.17.0.1"
+        assert ordered[1] == "192.168.1.42"
+
+        let capped: [(str, str, bool)] = [
+            ("e1", "192.168.1.1", false),
+            ("e2", "192.168.1.2", false),
+            ("e3", "192.168.1.3", false),
+            ("e4", "192.168.1.4", false),
+            ("e5", "192.168.1.5", false),
+            ("e6", "::ffff:127.0.0.1", false),
+            ("e7", "2001:db8::1", false),
+        ]
+        let four = sidetab.pairing.select_addresses(capped, false)
+        assert four.len() == 4u64
+        assert four[0] == "192.168.1.1"
+        assert four[1] == "192.168.1.2"
+        assert four[2] == "192.168.1.3"
+        assert four[3] == "192.168.1.4"
+
+        let one: [(str, str, bool)] = [("en0", "192.168.1.42", false)]
+        let with_loopback = sidetab.pairing.select_addresses(one, true)
+        assert with_loopback.len() == 2u64
+        assert with_loopback[0] == "192.168.1.42"
+        assert with_loopback[1] == "127.0.0.1"
+        let without_loopback = sidetab.pairing.select_addresses(one, false)
+        assert without_loopback.len() == 1u64
+        assert without_loopback[0] == "192.168.1.42"
+        let empty: [(str, str, bool)] = []
+        let only_loopback = sidetab.pairing.select_addresses(empty, true)
+        assert only_loopback.len() == 1u64
+        assert only_loopback[0] == "127.0.0.1"
+        assert sidetab.pairing.select_addresses(empty, false).is_empty()
+
+        let flagged: [(str, str, bool)] = [("en0", "192.168.1.42", true)]
+        assert sidetab.pairing.select_addresses(flagged, false).is_empty()
+
+        let excluded: [(str, str, bool)] = [
+            ("lo0", "192.168.1.42", false),
+            ("awdl0", "192.168.1.42", false),
+            ("llw0", "192.168.1.42", false),
+            ("anpi0", "192.168.1.42", false),
+            ("ap1", "192.168.1.42", false),
+            ("gif0", "192.168.1.42", false),
+            ("stf0", "192.168.1.42", false),
+            ("XHC0", "192.168.1.42", false),
+            ("bridge0", "192.168.1.42", false),
+        ]
+        assert sidetab.pairing.select_addresses(excluded, false).is_empty()
+
+        let bad_addresses: [(str, str, bool)] = [
+            ("en0", "192.168.01.1", false),
+            ("en0", "192.168.1.999", false),
+            ("en0", "192.168.1", false),
+            ("en0", "192.168.1.42.5", false),
+            ("en0", "255.255.255.255", false),
+            ("en0", "ff02::1", false),
+            ("en0", "::", false),
+            ("en0", "::1", false),
+            ("en0", "fe80::1%en0", false),
+        ]
+        assert sidetab.pairing.select_addresses(bad_addresses, false).is_empty()
+
+        let zoned: [(str, str, bool)] = [("en0", "2001:db8::1%en0", false)]
+        let zoned_out = sidetab.pairing.select_addresses(zoned, false)
+        assert zoned_out.len() == 1u64
+        assert zoned_out[0] == "2001:db8::1%en0"
+    }
+}

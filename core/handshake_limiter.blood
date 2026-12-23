@@ -1,0 +1,133 @@
+/// Unknown-handshake rate limit (docs/pairing.md section 2.7).
+///
+/// Two token buckets gate handshakes from clients whose static key is not trusted: one global
+/// bucket (burst 10, 2 per second) and one per source address (burst 5, 1 per second), tracking at
+/// most 256 addresses. Times are integer microseconds on a monotonic clock.
+namespace sidetab.handshake_limiter
+
+pub const GLOBAL_CAPACITY: f64 = 10.0
+pub const GLOBAL_RATE: f64 = 2.0
+pub const IP_CAPACITY: f64 = 5.0
+pub const IP_RATE: f64 = 1.0
+pub const MAX_TRACKED: u64 = 256
+
+priv const US_PER_SECOND: f64 = 1000000.0
+
+@derive(Copy)
+priv struct Bucket { tokens: f64, last_use_us: i64 }
+
+priv struct Tracked { key: str, bucket: Bucket }
+
+pub struct HandshakeLimiter {
+    priv global: Bucket
+    priv per_source: Vec<Tracked>
+    priv global_capacity: f64
+    priv global_rate: f64
+    priv ip_capacity: f64
+    priv ip_rate: f64
+}
+
+pub fn HandshakeLimiter.new(now_us: i64) -> HandshakeLimiter {
+    HandshakeLimiter.with_limits(GLOBAL_CAPACITY, GLOBAL_RATE, IP_CAPACITY, IP_RATE, now_us)
+}
+
+pub fn HandshakeLimiter.with_limits(global_capacity: f64, global_rate: f64, ip_capacity: f64, ip_rate: f64, now_us: i64) -> HandshakeLimiter {
+    HandshakeLimiter {
+        global: Bucket { tokens: global_capacity, last_use_us: now_us },
+        per_source: Vec.with_capacity(16u64),
+        global_capacity,
+        global_rate,
+        ip_capacity,
+        ip_rate,
+    }
+}
+
+/// The address key of a peer endpoint: strips the port, IPv6 zone, surrounding brackets and
+/// case, and maps `::ffff:a.b.c.d` to `a.b.c.d`.
+pub fn source_key(peer: str) -> str {
+    let host: str = peer.clone()
+    let colon = host.rfind(":") ?? host.len()
+    if colon < host.len() {
+        let cut: str = host[0..colon].clone()
+        host = cut
+    }
+    let zone = host.find("%") ?? host.len()
+    if zone < host.len() {
+        let cut: str = host[0..zone].clone()
+        host = cut
+    }
+    host = std.text.trim_matches(host, "[]")
+    host = host.lower()
+    if host.starts_with("::ffff:") {
+        let tail: str = host[7..host.len()].clone()
+        if tail.contains(".") { host = tail }
+    }
+    host
+}
+
+pub fn HandshakeLimiter.allow(mut l: HandshakeLimiter, peer: str, now_us: i64) -> bool {
+    let key = source_key(peer)
+    Bucket.refill(mut l.global, l.global_capacity, l.global_rate, now_us)
+    let found: Option<u64> = .None
+    for i in 0..l.per_source.len() {
+        if l.per_source[i].key == key {
+            found = .Some(i)
+            break
+        }
+    }
+    let index: u64 = match found {
+        .Some(i) => i,
+        .None => {
+            if l.per_source.len() >= MAX_TRACKED { l.evict(now_us) }
+            l.per_source.push(Tracked {
+                key,
+                bucket: Bucket { tokens: l.ip_capacity, last_use_us: now_us },
+            })
+            l.per_source.len() - 1u64
+        }
+    }
+    let bucket: Bucket = l.per_source[index].bucket
+    Bucket.refill(mut bucket, l.ip_capacity, l.ip_rate, now_us)
+    bucket.last_use_us = now_us
+    let allowed = l.global.tokens >= 1.0 && bucket.tokens >= 1.0
+    if allowed {
+        l.global.tokens -= 1.0
+        bucket.tokens -= 1.0
+    }
+    l.per_source[index].bucket = bucket
+    allowed
+}
+
+pub fn HandshakeLimiter.tracked_count(l: HandshakeLimiter) -> u64 {
+    l.per_source.len()
+}
+
+priv fn Bucket.refill(mut b: Bucket, capacity: f64, rate: f64, now_us: i64) {
+    let elapsed_us: i64 = if now_us > b.last_use_us { now_us - b.last_use_us } else { 0i64 }
+    let elapsed = elapsed_us.to_f64() / US_PER_SECOND
+    let tokens = b.tokens + elapsed * rate
+    b.tokens = if tokens > capacity { capacity } else { tokens }
+    b.last_use_us = now_us
+}
+
+priv fn HandshakeLimiter.evict(mut l: HandshakeLimiter, now_us: i64) {
+    // Drop entries that are back to full, then the least recently used one.
+    let kept: Vec<Tracked> = Vec.with_capacity(l.per_source.len())
+    for i in 0..l.per_source.len() {
+        let probe: Bucket = l.per_source[i].bucket
+        Bucket.refill(mut probe, l.ip_capacity, l.ip_rate, now_us)
+        if probe.tokens < l.ip_capacity {
+            kept.push(Tracked { key: l.per_source[i].key.clone(), bucket: l.per_source[i].bucket })
+        }
+    }
+    l.per_source = kept
+    if l.per_source.len() >= MAX_TRACKED {
+        let oldest: u64 = 0u64
+        for i in 1u64..l.per_source.len() {
+            if l.per_source[i].bucket.last_use_us < l.per_source[oldest].bucket.last_use_us {
+                oldest = i
+            }
+        }
+        let _ = l.per_source.try_remove(oldest)
+    }
+}

@@ -2,4 +2,5 @@
 Package {
     name: "sidetab"
     ffi: Ffi { symbols: ["sidetab_*"] }
+    test_deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
 }

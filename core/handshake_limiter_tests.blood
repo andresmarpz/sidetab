@@ -1,0 +1,93 @@
+namespace sidetab.handshake_limiter_tests
+
+priv fn ip4(last: u64) -> str {
+    let s: str = "10.0.0."
+    std.text.push_u64(mut s, last)
+    s
+}
+
+test "source key strips ports, zones and brackets and maps IPv4-mapped IPv6" {
+    assert sidetab.handshake_limiter.source_key("192.168.1.5:5000") == "192.168.1.5"
+    assert sidetab.handshake_limiter.source_key("::ffff:10.0.0.2:1") == "10.0.0.2"
+    assert sidetab.handshake_limiter.source_key("fe80::1%en0:7") == "fe80::1"
+    assert sidetab.handshake_limiter.source_key("[::1]:9") == "::1"
+    assert sidetab.handshake_limiter.source_key("10.0.0.2:1") == "10.0.0.2"
+    assert sidetab.handshake_limiter.source_key("::FFFF:10.0.0.2:1") == "10.0.0.2"
+    assert sidetab.handshake_limiter.source_key("[2001:DB8::1]:7878") == "2001:db8::1"
+    assert sidetab.handshake_limiter.source_key("FE80::1%en0:7") == "fe80::1"
+}
+
+test "burst takes five per IP and the global bucket caps total handshakes" {
+    let limiter = sidetab.handshake_limiter.HandshakeLimiter.new(0i64)
+    for _ in 0..5u64 {
+        assert limiter.allow("192.168.1.10:1", 0i64)
+    }
+    assert !limiter.allow("192.168.1.10:1", 0i64)
+    assert limiter.tracked_count() == 1u64
+
+    let total = sidetab.handshake_limiter.HandshakeLimiter.new(0i64)
+    let allowed: u64 = 0u64
+    for i in 0..20u64 {
+        let addr = ip4(i)
+        if total.allow(addr, 0i64) { allowed += 1u64 }
+    }
+    assert allowed == 10u64
+    assert total.tracked_count() == 20u64
+}
+
+test "buckets refill over time and per-IP buckets are isolated" {
+    let limiter = sidetab.handshake_limiter.HandshakeLimiter.new(0i64)
+    for _ in 0..5u64 {
+        assert limiter.allow("192.168.1.10:1", 0i64)
+    }
+    assert !limiter.allow("192.168.1.10:1", 0i64)
+    assert limiter.allow("192.168.1.10:1", 1000000i64)
+    assert !limiter.allow("192.168.1.10:1", 1000000i64)
+
+    let isolated = sidetab.handshake_limiter.HandshakeLimiter.new(0i64)
+    for _ in 0..5u64 {
+        assert isolated.allow("192.168.1.1:1", 0i64)
+    }
+    assert !isolated.allow("192.168.1.1:1", 0i64)
+    assert isolated.allow("192.168.1.2:1", 0i64)
+}
+
+test "eviction drops full entries first and otherwise the oldest" {
+    let full_limiter = sidetab.handshake_limiter.HandshakeLimiter.with_limits(1.0, 0.0, 5.0, 0.0, 0i64)
+    assert full_limiter.allow("10.0.0.0", 0i64)
+    for i in 1..256u64 {
+        let addr = ip4(i)
+        assert !full_limiter.allow(addr, 1i64)
+    }
+    assert full_limiter.tracked_count() == 256u64
+    assert !full_limiter.allow("203.0.113.7", 2i64)
+    assert full_limiter.tracked_count() == 2u64
+
+    let oldest_limiter = sidetab.handshake_limiter.HandshakeLimiter.with_limits(10000.0, 0.0, 5.0, 0.0, 0i64)
+    for i in 0..256u64 {
+        let addr = ip4(i)
+        assert oldest_limiter.allow(addr, i.to_i64())
+    }
+    assert oldest_limiter.tracked_count() == 256u64
+    assert oldest_limiter.allow("203.0.113.7", 300i64)
+    assert oldest_limiter.tracked_count() == 256u64
+    let oldest = ip4(0u64)
+    for _ in 0..5u64 {
+        assert oldest_limiter.allow(oldest, 300i64)
+    }
+    assert !oldest_limiter.allow(oldest, 300i64)
+}
+
+test "mapped IPv6 addresses share the IPv4 bucket" {
+    let limiter = sidetab.handshake_limiter.HandshakeLimiter.new(0i64)
+    let v4 = "10.0.0.2:5000"
+    let mapped = "::ffff:10.0.0.2:5001"
+    for _ in 0..3u64 {
+        assert limiter.allow(v4, 0i64)
+    }
+    for _ in 0..2u64 {
+        assert limiter.allow(mapped, 0i64)
+    }
+    assert !limiter.allow(mapped, 0i64)
+    assert limiter.tracked_count() == 1u64
+}

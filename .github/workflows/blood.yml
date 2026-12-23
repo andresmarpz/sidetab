@@ -2,7 +2,7 @@ name: Blood
 
 on:
   push:
-    branches: [blood-port]
+    branches: [blood-port, "port/win-*"]
   workflow_dispatch:
 
 permissions:
@@ -23,6 +23,6 @@ jobs:
         run: |
           clang --version
           clang -O1 -Wall -Wextra -c ../queue.c -o queue.o
-          clang++ -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -O1 -Wall -Wextra selftest.cpp frame.cpp capture.cpp display.cpp input.cpp crypto.cpp system.cpp encoder.cpp media_foundation.cpp nvenc.cpp queue.o -o selftest.exe \
+          clang++ -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -O1 -Wall -Wextra selftest.cpp selftest_encoder.cpp frame.cpp capture.cpp display.cpp input.cpp crypto.cpp system.cpp encoder.cpp media_foundation.cpp nvenc.cpp queue.o -o selftest.exe \
             -ld3d11 -ldxgi -lmfplat -lmfuuid -lole32 -loleaut32 -luser32 -lgdi32 -ladvapi32 -lbcrypt -lncrypt -ldnsapi -liphlpapi -lws2_32 -lwinmm -lshell32
           ./selftest.exe

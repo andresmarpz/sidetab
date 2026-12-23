@@ -560,6 +560,14 @@ unsigned __stdcall encoder_thread_main(void *parameter) {
 
 }  // namespace
 
+bool win_color_bench_force_scalar = false;
+bool win_encoder_bench_baseline_enabled = false;
+
+void win_encoder_bench_set_baseline(bool enabled) {
+    win_color_bench_force_scalar = enabled;
+    win_encoder_bench_baseline_enabled = enabled;
+}
+
 // ---- Annex-B normalizer ----------------------------------------------------------------------
 
 void AnnexBNormalizer::observe_param_set(const uint8_t *nal, size_t len) {

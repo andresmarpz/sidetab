@@ -74,6 +74,12 @@ const GUID CODECAPI_AV_ENC_H264_CABAC_ENABLE = {0xee6cad62, 0xd305, 0x4248,
                                                 {0xa5, 0x0e, 0xe1, 0xb2, 0x55, 0xf7, 0xca, 0xf8}};
 const GUID CODECAPI_AV_ENC_COMMON_BUFFER_SIZE = {0x0db96574, 0xb6a4, 0x4c8b,
                                                  {0x81, 0x06, 0x37, 0x73, 0xde, 0x03, 0x10, 0xcd}};
+const GUID CODECAPI_AV_ENC_NUM_WORKER_THREADS = {0xb0c8bf60, 0x16f7, 0x4951,
+                                                 {0xa3, 0x0b, 0x1d, 0xb1, 0x60, 0x92, 0x93, 0xd6}};
+const GUID CODECAPI_AV_ENC_SLICE_CONTROL_MODE = {0xe9e782ef, 0x5f18, 0x44c9,
+                                                 {0xa9, 0x0b, 0xe9, 0xc3, 0xc2, 0xc1, 0x7b, 0x0b}};
+const GUID CODECAPI_AV_ENC_SLICE_CONTROL_SIZE = {0x92f51df3, 0x07a5, 0x4172,
+                                                 {0xae, 0xfe, 0xc6, 0x9c, 0xa3, 0xb6, 0x0e, 0x35}};
 
 static_assert(sizeof(D3D11_VIDEO_PROCESSOR_COLOR_SPACE) == 4, "color space bitfield size");
 
@@ -85,6 +91,10 @@ std::atomic<bool> g_logged_max_bitrate_failed{false};
 std::atomic<bool> g_logged_buffer_size_failed{false};
 std::atomic<bool> g_logged_rate_control_failed{false};
 std::atomic<bool> g_logged_cabac_failed{false};
+std::atomic<bool> g_logged_worker_threads_failed{false};
+std::atomic<bool> g_logged_slice_failed{false};
+std::atomic<bool> g_logged_quality_speed_failed{false};
+std::atomic<bool> g_logged_sw_codec_api{false};
 
 void log_property_failed_once(std::atomic<bool> &flag, const char *property, HRESULT hr) {
     bool expected = false;
@@ -568,6 +578,47 @@ void set_codec_api_pre(ICodecAPI *api, const StEncoderConfig &config, uint32_t b
     // 1200x800 tiles at ~45 fps on real desktop content; the fastest preset roughly halves
     // per-tile encode time (scroll set.encode 16 -> 9 ms p50) at the same bitrate.
     HRESULT qvs = set_u32_value(api, CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, 0);
+    if (FAILED(qvs)) log_property_failed_once(g_logged_quality_speed_failed, "AVEncCommonQualityVsSpeed", qvs);
+    if (!hardware && !win_encoder_bench_baseline_enabled) {
+        SYSTEM_INFO sys_info;
+        GetSystemInfo(&sys_info);
+        uint32_t workers = sys_info.dwNumberOfProcessors;
+        if (workers < 1) workers = 1;
+        if (workers > 16) workers = 16;
+        HRESULT threads_res = set_u32_value(api, CODECAPI_AV_ENC_NUM_WORKER_THREADS, workers);
+        if (FAILED(threads_res)) {
+            log_property_failed_once(g_logged_worker_threads_failed, "AVEncNumWorkerThreads", threads_res);
+        }
+        uint32_t mb_rows = (config.height + 15u) / 16u;
+        uint32_t rows_per_slice = 0;
+        uint32_t slices = 0;
+        HRESULT slice_res = E_FAIL;
+        if (mb_rows > 1) {
+            uint32_t target = workers < mb_rows ? workers : mb_rows;
+            if (target >= 2) {
+                rows_per_slice = (mb_rows + target - 1u) / target;
+                HRESULT mode_res = set_u32_value(api, CODECAPI_AV_ENC_SLICE_CONTROL_MODE, 2);
+                if (FAILED(mode_res)) {
+                    log_property_failed_once(g_logged_slice_failed, "AVEncSliceControlMode", mode_res);
+                    slice_res = mode_res;
+                } else {
+                    slice_res = set_u32_value(api, CODECAPI_AV_ENC_SLICE_CONTROL_SIZE, rows_per_slice);
+                    if (FAILED(slice_res)) {
+                        log_property_failed_once(g_logged_slice_failed, "AVEncSliceControlSize", slice_res);
+                        (void)set_u32_value(api, CODECAPI_AV_ENC_SLICE_CONTROL_SIZE, mb_rows);
+                    } else {
+                        slices = (mb_rows + rows_per_slice - 1u) / rows_per_slice;
+                    }
+                }
+            }
+        }
+        bool sw_expected = false;
+        if (g_logged_sw_codec_api.compare_exchange_strong(sw_expected, true)) {
+            win_log("[encoder] software codec api: workers=%u %s, slices=%u x %u rows %s, qualityVsSpeed=0 %s",
+                    workers, ok_str(threads_res).c_str(), slices, rows_per_slice, ok_str(slice_res).c_str(),
+                    ok_str(qvs).c_str());
+        }
+    }
     HRESULT low_latency = set_bool_value(api, CODECAPI_AV_LOW_LATENCY_MODE, true);
     bool expected = false;
     if (g_logged_codec_api.compare_exchange_strong(expected, true)) {
@@ -740,7 +791,8 @@ public:
         private_context.Reset();
     }
 
-    bool build_input_sample(const EncodeRequest &req, ComPtr<IMFSample> &sample, std::string &error) {
+    bool build_input_sample(const EncodeRequest &req, ComPtr<IMFSample> &sample, std::string &error,
+                            uint64_t &convert_us, uint64_t &copy_us) {
         sample.Reset();
         HRESULT hr = MFCreateSample(&sample);
         if (FAILED(hr)) {
@@ -761,7 +813,7 @@ public:
 
         const WinFrame *frame = req.frame;
         if (frame->texture.Get() != nullptr) {
-            return attach_gpu_frame(req, sample, error);
+            return attach_gpu_frame(req, sample, error, convert_us, copy_us);
         }
 
         size_t fw = frame->width;
@@ -776,6 +828,7 @@ public:
         }
         std::vector<uint8_t> cropped;
         std::vector<uint8_t> resized;
+        uint64_t convert_start = st_now_us();
         if (req.has_crop) {
             if (req.crop_w == config.width && req.crop_h == config.height) {
                 win_bgra_region_to_nv12(pixels, stride, req.crop_x, req.crop_y, req.crop_w, req.crop_h, nv12_scratch);
@@ -797,6 +850,8 @@ public:
             win_resize_bgra(pixels, stride, frame->width, frame->height, config.width, config.height, resized);
             win_bgra_to_nv12(resized.data(), out_w * 4, config.width, config.height, nv12_scratch);
         }
+        convert_us += st_now_us() - convert_start;
+        uint64_t copy_start = st_now_us();
         ComPtr<IMFMediaBuffer> mf_buf;
         if (!make_memory_buffer(nv12_scratch.data(), nv12_scratch.size(), mf_buf, error)) return false;
         hr = sample->AddBuffer(mf_buf.Get());
@@ -804,10 +859,12 @@ public:
             error = fmt("AddBuffer(NV12) failed: 0x%08x", (unsigned)hr);
             return false;
         }
+        copy_us += st_now_us() - copy_start;
         return true;
     }
 
-    bool attach_gpu_frame(const EncodeRequest &req, ComPtr<IMFSample> &sample, std::string &error) {
+    bool attach_gpu_frame(const EncodeRequest &req, ComPtr<IMFSample> &sample, std::string &error,
+                          uint64_t &convert_us, uint64_t &copy_us) {
         const WinFrame *gpu = req.frame;
         bool use_shared = private_device.Get() != nullptr && gpu->shared_handle != 0;
         bool need_new = !gpu_converter || gpu_converter->src_w != gpu->width || gpu_converter->src_h != gpu->height ||
@@ -845,7 +902,9 @@ public:
         }
 
         ComPtr<ID3D11Texture2D> nv12_tex;
+        uint64_t convert_start = st_now_us();
         if (!gpu_converter->convert(gpu, src_rect, use_shared, nv12_tex, error)) return false;
+        convert_us += st_now_us() - convert_start;
 
         if (uses_d3d_manager) {
             ComPtr<IDXGISurface> surface;
@@ -854,8 +913,10 @@ public:
                 error = fmt("QI IDXGISurface failed: 0x%08x", (unsigned)hr);
                 return false;
             }
+            uint64_t copy_start = st_now_us();
             ComPtr<IMFMediaBuffer> buf;
             hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), surface.Get(), 0, FALSE, &buf);
+            copy_us += st_now_us() - copy_start;
             if (FAILED(hr)) {
                 error = fmt("MFCreateDXGISurfaceBuffer failed: 0x%08x", (unsigned)hr);
                 return false;
@@ -866,9 +927,11 @@ public:
                 return false;
             }
         } else {
+            uint64_t copy_start = st_now_us();
             if (!gpu_converter->copy_nv12_to_cpu(nv12_tex.Get(), nv12_scratch, error)) return false;
             ComPtr<IMFMediaBuffer> buf;
             if (!make_memory_buffer(nv12_scratch.data(), nv12_scratch.size(), buf, error)) return false;
+            copy_us += st_now_us() - copy_start;
             HRESULT hr = sample->AddBuffer(buf.Get());
             if (FAILED(hr)) {
                 error = fmt("AddBuffer(NV12 CPU) failed: 0x%08x", (unsigned)hr);
@@ -879,7 +942,7 @@ public:
     }
 
     bool pull_one_output(uint64_t fallback_pts, bool &has_sample, EncodedSample &out_sample_encoded,
-                         std::string &error) {
+                         std::string &error, uint64_t &process_output_us, uint64_t &copy_us) {
         has_sample = false;
         for (;;) {
             ComPtr<IMFSample> caller_sample;
@@ -908,7 +971,9 @@ public:
             out_buf.pSample = provided;
             out_buf.pEvents = nullptr;
             DWORD status = 0;
+            uint64_t process_start = st_now_us();
             HRESULT hr = transform->ProcessOutput(0, 1, &out_buf, &status);
+            process_output_us += st_now_us() - process_start;
             ComPtr<IMFSample> taken;
             if (out_buf.pSample) {
                 taken.Attach(out_buf.pSample);
@@ -924,7 +989,9 @@ public:
                     return true;
                 }
                 std::vector<uint8_t> bytes;
+                uint64_t extract_start = st_now_us();
                 if (!extract_sample_bytes(taken.Get(), bytes, error)) return false;
+                copy_us += st_now_us() - extract_start;
                 UINT32 clean_val = 0;
                 if (FAILED(taken->GetUINT32(MFSampleExtension_CleanPoint, &clean_val))) clean_val = 0;
                 bool clean_point = clean_val != 0;
@@ -935,8 +1002,11 @@ public:
                 }
                 std::vector<uint8_t> annex_b;
                 bool keyframe = false;
-                if (normalizer.normalize(bytes.empty() ? nullptr : bytes.data(), bytes.size(), clean_point, annex_b,
-                                         keyframe)) {
+                uint64_t normalize_start = st_now_us();
+                bool normalized = normalizer.normalize(bytes.empty() ? nullptr : bytes.data(), bytes.size(),
+                                                       clean_point, annex_b, keyframe);
+                copy_us += st_now_us() - normalize_start;
+                if (normalized) {
                     out_sample_encoded.annex_b = std::move(annex_b);
                     out_sample_encoded.keyframe = keyframe;
                     out_sample_encoded.pts_us = sample_pts;
@@ -986,11 +1056,14 @@ public:
 
     bool encode(const EncodeRequest &request, EncodeOutcome &outcome, std::string &error) override {
         outcome = {};
-        uint64_t vp_start = st_now_us();
+        uint64_t total_start = st_now_us();
+        uint64_t vp_start = total_start;
+        uint64_t copy_us = 0;
         ComPtr<IMFSample> sample;
-        if (!build_input_sample(request, sample, error)) return false;
+        if (!build_input_sample(request, sample, error, outcome.convert_us, copy_us)) return false;
         apply_per_frame_codec_api(request.force_keyframe, request.high_quality);
         outcome.scale_us = st_now_us() - vp_start;
+        outcome.copy_us = copy_us;
 
         if (is_async) {
             if (!event_gen) {
@@ -1015,11 +1088,15 @@ public:
                 } else if (et == METransformHaveOutput) {
                     bool has = false;
                     EncodedSample ignored;
-                    if (!pull_one_output(request.pts_us, has, ignored, error)) return false;
+                    if (!pull_one_output(request.pts_us, has, ignored, error, outcome.process_output_us, copy_us)) {
+                        return false;
+                    }
                 }
             }
             pending_need_input--;
+            uint64_t input_start = st_now_us();
             HRESULT hr = transform->ProcessInput(input_stream_id, sample.Get(), 0);
+            outcome.process_input_us += st_now_us() - input_start;
             if (FAILED(hr)) {
                 error = fmt("async ProcessInput failed: 0x%08x", (unsigned)hr);
                 return false;
@@ -1042,18 +1119,26 @@ public:
                 } else if (et == METransformHaveOutput) {
                     bool has = false;
                     EncodedSample out;
-                    if (!pull_one_output(request.pts_us, has, out, error)) return false;
+                    if (!pull_one_output(request.pts_us, has, out, error, outcome.process_output_us, copy_us)) {
+                        return false;
+                    }
                     if (has) {
                         outcome.has_sample = true;
                         outcome.sample = std::move(out);
+                        outcome.copy_us = copy_us;
+                        outcome.total_us = st_now_us() - total_start;
                         return true;
                     }
                 }
             }
+            outcome.copy_us = copy_us;
+            outcome.total_us = st_now_us() - total_start;
             return true;
         }
 
+        uint64_t input_start = st_now_us();
         HRESULT hr = transform->ProcessInput(input_stream_id, sample.Get(), 0);
+        outcome.process_input_us += st_now_us() - input_start;
         if (FAILED(hr)) {
             error = fmt("ProcessInput failed: 0x%08x", (unsigned)hr);
             return false;
@@ -1063,7 +1148,7 @@ public:
         for (;;) {
             bool has = false;
             EncodedSample out;
-            if (!pull_one_output(request.pts_us, has, out, error)) return false;
+            if (!pull_one_output(request.pts_us, has, out, error, outcome.process_output_us, copy_us)) return false;
             if (!has) break;
             latest = std::move(out);
             have_latest = true;
@@ -1072,6 +1157,8 @@ public:
             outcome.has_sample = true;
             outcome.sample = std::move(latest);
         }
+        outcome.copy_us = copy_us;
+        outcome.total_us = st_now_us() - total_start;
         return true;
     }
 

@@ -28,6 +28,11 @@ struct EncodeOutcome {
     bool has_sample = false;
     EncodedSample sample;
     uint64_t scale_us = 0;
+    uint64_t convert_us = 0;
+    uint64_t copy_us = 0;
+    uint64_t process_input_us = 0;
+    uint64_t process_output_us = 0;
+    uint64_t total_us = 0;
 };
 
 class H264Encoder {
@@ -42,6 +47,11 @@ public:
 H264Encoder *create_nvenc_encoder(const StEncoderConfig &config, ID3D11Device *device, std::string &error);
 H264Encoder *create_mf_encoder(const StEncoderConfig &config, bool hardware, ID3D11Device *device, std::string &error);
 void encoder_thread_com_cleanup();
+
+// Benchmark control: forces the pre-optimisation scalar path and skips the new software MFT
+// properties so the self-test can print before/after numbers in one run.
+extern bool win_encoder_bench_baseline_enabled;
+void win_encoder_bench_set_baseline(bool enabled);
 
 // Annex-B normalizer shared by both backends.
 struct AnnexBNormalizer {

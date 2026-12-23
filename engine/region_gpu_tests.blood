@@ -104,10 +104,140 @@ priv fn check_gpu_shape(width: u32, height: u32) needs { Os } {
     RegionGpu.release(move gpu)
 }
 
+priv fn check_gpu_commit(width: u32, height: u32) needs { Os } {
+    let .Some(gpu) = RegionGpu.new(width, height) else { return }
+    let blocks_x: u64 = (width.to_u64() + 63u64) / 64u64
+    let blocks_y: u64 = (height.to_u64() + 63u64) / 64u64
+    let total = blocks_x * blocks_y
+    let pixels = gpu_pixels(width, height)
+    let dirty: Vec<Rect> = []
+    let frame = Os.frame_from_bgra(pixels.view_of(), width, height, dirty.view_of())
+    assert frame != 0u64
+    let out = sidetab.block_mask.BlockMask.new(blocks_x, blocks_y, width, height)
+
+    RegionGpu.changed_blocks_commit(mut gpu, frame, mut out)
+    assert out.count() == total
+    RegionGpu.changed_blocks_commit(mut gpu, frame, mut out)
+    assert out.is_empty()
+
+    // Flip two pixels in two different blocks: exactly those blocks, then quiet again.
+    let first_index: u64 = 1u64 * blocks_x + std.num.min(1u64, blocks_x - 1u64)
+    let second_index: u64 = (blocks_y - 1u64) * blocks_x + (blocks_x - 1u64)
+    let first_x = (first_index % blocks_x) * 64u64 + 5u64
+    let first_y = (first_index / blocks_x) * 64u64 + 9u64
+    let second_x = std.num.min(width.to_u64() - 1u64, (second_index % blocks_x) * 64u64 + 63u64)
+    let second_y = std.num.min(height.to_u64() - 1u64, (second_index / blocks_x) * 64u64 + 63u64)
+    let at1: u64 = (first_y * width.to_u64() + first_x) * 4u64
+    let at2: u64 = (second_y * width.to_u64() + second_x) * 4u64
+    pixels[at1] = pixels[at1] ^ 0x7fu8
+    pixels[at2] = pixels[at2] ^ 0x11u8
+    let next = Os.frame_from_bgra(pixels.view_of(), width, height, dirty.view_of())
+    RegionGpu.changed_blocks_commit(mut gpu, next, mut out)
+    assert out.count() == 2u64
+    assert out.contains(first_index)
+    assert out.contains(second_index)
+    // The pure comparison now sees no difference, so the reference really holds the frame.
+    RegionGpu.changed_blocks_commit(mut gpu, next, mut out)
+    assert out.is_empty()
+    // A one-pixel change updates the whole block's reference; restoring that pixel flips it back.
+    pixels[at1] = pixels[at1] ^ 0x7fu8
+    let restored = Os.frame_from_bgra(pixels.view_of(), width, height, dirty.view_of())
+    RegionGpu.changed_blocks_commit(mut gpu, restored, mut out)
+    assert out.count() == 1u64
+    assert out.contains(first_index)
+    RegionGpu.changed_blocks_commit(mut gpu, restored, mut out)
+    assert out.is_empty()
+
+    Os.frame_release(frame)
+    Os.frame_release(next)
+    Os.frame_release(restored)
+    RegionGpu.release(move gpu)
+}
+
+
+priv fn masks_same(a: sidetab.block_mask.BlockMask, b: sidetab.block_mask.BlockMask) -> bool {
+    if a.cols != b.cols || a.rows != b.rows || a.words.len() != b.words.len() { return false }
+    for i in 0..a.words.len() {
+        if a.words[i] != b.words[i] { return false }
+    }
+    true
+}
+
+priv fn check_gpu_commit_random(width: u32, height: u32, steps: u64) needs { Os } {
+    let .Some(gpu) = RegionGpu.new(width, height) else { return }
+    let blocks_x: u64 = (width.to_u64() + 63u64) / 64u64
+    let blocks_y: u64 = (height.to_u64() + 63u64) / 64u64
+    let total = blocks_x * blocks_y
+    let pixels = gpu_pixels(width, height)
+    let dirty: [Rect] = []
+    let first = Os.frame_from_bgra(pixels.view_of(), width, height, dirty)
+    assert first != 0u64
+    let committed = sidetab.block_mask.BlockMask.new(blocks_x, blocks_y, width, height)
+    RegionGpu.changed_blocks_commit(mut gpu, first, mut committed)
+    assert committed.count() == total
+    assert RegionGpu.changed_blocks(mut gpu, first).is_empty()
+    Os.frame_release(first)
+
+    let rng: u64 = 0x9e3779b97f4a7c15u64 ^ width.to_u64() ^ (height.to_u64() << 32u64)
+    let step: u64 = 0u64
+    while step < steps {
+        rng = rng.wrapping_mul(6364136223846793005u64)
+            .wrapping_add(1442695040888963407u64)
+        let edits = 1u64 + ((rng >> 8u64) % 4u64)
+        let e: u64 = 0u64
+        while e < edits {
+            let x = rng ^ (e.wrapping_mul(0x9e3779b97f4a7c15u64).rotate_left(17u64))
+            let bx = (x >> 16u64) % blocks_x
+            let by = (x >> 28u64) % blocks_y
+            let px0 = bx * 64u64 + ((x >> 40u64) % 64u64)
+            let py0 = by * 64u64 + ((x >> 48u64) % 64u64)
+            let rw = 1u64 + ((x >> 4u64) % 70u64)
+            let rh = 1u64 + ((x >> 24u64) % 70u64)
+            let px1 = std.num.min(width.to_u64(), px0 + rw)
+            let py1 = std.num.min(height.to_u64(), py0 + rh)
+            let y = py0
+            while y < py1 {
+                let xx = px0
+                while xx < px1 {
+                    let at: u64 = (y * width.to_u64() + xx) * 4u64
+                    pixels[at] = pixels[at] ^ (0x11u8)
+                    pixels[at + 1u64] = pixels[at + 1u64] ^ 0x37u8
+                    pixels[at + 2u64] = pixels[at + 2u64] ^ 0x5du8
+                    if ((xx + y + step) % 29u64) == 0u64 {
+                        pixels[at + 3u64] = pixels[at + 3u64] ^ 0x03u8
+                    }
+                    xx += 1u64
+                }
+                y += 1u64
+            }
+            e += 1u64
+        }
+        let frame = Os.frame_from_bgra(pixels.view_of(), width, height, dirty)
+        assert frame != 0u64
+        let before = RegionGpu.changed_blocks(mut gpu, frame)
+        RegionGpu.changed_blocks_commit(mut gpu, frame, mut committed)
+        assert masks_same(before, committed)
+        assert RegionGpu.changed_blocks(mut gpu, frame).is_empty()
+        Os.frame_release(frame)
+        step += 1u64
+    }
+    RegionGpu.release(move gpu)
+}
+
+test "region gpu commit diff matches pure diff over random frames" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os } {
+        check_gpu_commit_random(512u32, 512u32, 1200u64)
+        check_gpu_commit_random(320u32, 200u32, 300u64)
+    }
+}
+
 test "region gpu diff, commit, pack and invalidate contract" {
     if std.os.target() is .Windows { return }
     provide { std.sys.Host, Os } {
         check_gpu_shape(2400u32, 1600u32)
         check_gpu_shape(200u32, 130u32)
+        check_gpu_commit(2400u32, 1600u32)
+        check_gpu_commit(200u32, 130u32)
     }
 }

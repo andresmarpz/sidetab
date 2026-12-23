@@ -228,6 +228,9 @@ typedef struct StBlockCopy {
 StHandle st_regions_new(uint32_t width, uint32_t height);
 void st_regions_free(StHandle regions);
 int32_t st_regions_changed(StHandle regions, StHandle frame, uint32_t *bits, size_t words);
+// 64 px block mask words (ceil(blocksX*blocksY/32)) compared against the reference; also writes
+// changed pixels into the reference so a following pack need not copy them. Returns the word count.
+int32_t st_regions_changed_commit(StHandle regions, StHandle frame, uint32_t *bits, size_t words);
 int32_t st_regions_shift_mismatch(StHandle regions, StHandle frame, int32_t dx, int32_t dy, const StPixelRect *area,
                                   uint32_t *bits, size_t words);
 int32_t st_regions_probe_hashes(StHandle regions, StHandle frame, const StPoint *points, size_t count,

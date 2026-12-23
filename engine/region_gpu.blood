@@ -152,6 +152,41 @@ pub fn RegionGpu.changed_blocks(mut gpu: RegionGpu, frame: u64) -> sidetab.block
     out
 }
 
+/// Blocks differing from the reference, and copies the changed pixels into the reference.
+/// Used by the session's default path so a sent capture needs no separate reference copy.
+pub fn RegionGpu.changed_blocks_commit(
+    mut gpu: RegionGpu,
+    frame: u64,
+    mut out: sidetab.block_mask.BlockMask
+) needs { Os } {
+    out.reset_shape(gpu.blocks_x, gpu.blocks_y, gpu.width, gpu.height)
+    if gpu.reference_invalid {
+        out.set_all()
+        gpu.force_dirty.clear()
+        return
+    }
+    let cells = gpu.blocks_x * gpu.blocks_y
+    let needed = (cells + 31u64) / 32u64
+    if needed == 0u64 { return }
+    let bits_view: [u32] = gpu.bits.slice_mut(0u64, needed)
+    let words = Os.regions_changed_commit(gpu.regions, frame, mut bits_view)
+    if words != needed.to_i32() {
+        out.set_all()
+        return
+    }
+    let out_words = out.words.len()
+    for wi in 0..out_words {
+        let at = wi * 2u64
+        let lo = bits_view[at].to_u64()
+        let hi: u64 = if at + 1u64 < needed { bits_view[at + 1u64].to_u64() } else { 0u64 }
+        out.words[wi] = lo | (hi << 32u64)
+    }
+    gpu.force_dirty.for_each_set_index(|block: u64| {
+        out.set(block)
+    })
+    gpu.force_dirty.clear()
+}
+
 /// Packs `rects` into `out` as RGB24 and copies `rects` plus `also_commit` into the reference.
 /// Returns the packed byte length, 0 on failure. `out` is replaced.
 pub fn RegionGpu.pack_and_commit(

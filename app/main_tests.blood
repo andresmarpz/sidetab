@@ -136,12 +136,13 @@ test "app messages queue host side effects and apply state" {
     assert rt.pending_open_privacy == Option.Some("x-apple.systempreferences:com.apple.preference.security")
     app_update(mut rt, UiMsg.OnboardingGetDriver("https://driver.example"), mut cmds)
     assert rt.pending_open_url == Option.Some("https://driver.example")
+    rt.pending_open_url = Option.None
+    app_update(mut rt, UiMsg.GetDriver, mut cmds)
+    assert rt.pending_open_url == Option.Some(DRIVER_URL)
     app_update(mut rt, UiMsg.CopyError("Engine stopped"), mut cmds)
     assert rt.pending_copy == Option.Some("Engine stopped")
     app_update(mut rt, UiMsg.OpenLoginSettings, mut cmds)
-    assert rt.pending_login_settings
     app_update(mut rt, UiMsg.SetLoginItem(true), mut cmds)
-    assert rt.pending_login_set == Option.Some(true)
     assert rt.app.state.login_item == Option.Some(LoginItemStatus.Enabled)
 }
 
@@ -173,16 +174,16 @@ test "tray messages close the popover and route actions" {
 }
 
 test "app poll advances the onboarding welcome entrance" {
-    let state = State.sample()
-    state.onboarding = Option.Some(Step.Welcome)
-    state.onboarding_entered = false
-    state.onboarding_frames = 0u8
-    let rt = AppRuntime.new(move state, true, 0u64)
-    let cmds = ui.Cmds.new<UiMsg>()
-    app_update(mut rt, UiMsg.AppPoll, mut cmds)
-    assert !rt.app.state.onboarding_entered
-    app_update(mut rt, UiMsg.AppPoll, mut cmds)
-    assert rt.app.state.onboarding_entered
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let state = State.sample()
+        state.onboarding = Option.Some(Step.Welcome)
+        state.onboarding_entered = false
+        state.onboarding_frames = 0u8
+        assert !state.poll(0u64)
+        assert !state.onboarding_entered
+        assert state.poll(0u64)
+        assert state.onboarding_entered
+    }
 }
 
 test "the runner opens the main window and a hidden tray popover" {

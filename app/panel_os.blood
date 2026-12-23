@@ -38,6 +38,7 @@ pub extern service Panel {
     fn tray_menu(lines: [u8]) = "sp_tray_menu";
     fn tray_highlight(on: u32) = "sp_tray_highlight";
     fn tray_rect(mut icon: Rect, mut screen: Rect) -> i32 = "sp_tray_rect";
+    fn tray_scale() -> f64 = "sp_tray_scale";
     fn next_event(mut out: Event) -> i32 = "sp_next_event";
     fn wake_fd() -> i32 = "sp_wake_fd";
     fn set_app_id() = "sp_set_app_id";

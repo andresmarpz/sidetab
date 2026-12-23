@@ -198,6 +198,7 @@ static void sp_schedule_highlight_reapply(void) {
 }
 
 - (void)pickMenuItem:(NSMenuItem *)sender {
+    if (!sender.enabled) return;
     NSInteger tag = sender.tag;
     if (tag >= 0) {
         if ((uint64_t)tag > UINT32_MAX) {
@@ -382,8 +383,14 @@ void sp_tray_menu(const uint8_t *lines, size_t len) {
                     sp_logf("panel: sp_tray_menu: too many lines");
                     break;
                 } else {
-                    NSString *title = [[NSString alloc] initWithBytes:lines + start
-                                                               length:end - start
+                    size_t title_start = start;
+                    BOOL enabled = YES;
+                    if (end - start > 1 && lines[start] == '!') {
+                        title_start = start + 1;
+                        enabled = NO;
+                    }
+                    NSString *title = [[NSString alloc] initWithBytes:lines + title_start
+                                                               length:end - title_start
                                                              encoding:NSUTF8StringEncoding];
                     if (!title) {
                         sp_logf("panel: sp_tray_menu: line %zu is not valid UTF-8", index);
@@ -393,7 +400,7 @@ void sp_tray_menu(const uint8_t *lines, size_t len) {
                                                                keyEquivalent:@""];
                         item.target = gTarget;
                         item.tag = (NSInteger)index;
-                        item.enabled = YES;
+                        item.enabled = enabled;
                         [menu addItem:item];
                     }
                 }
@@ -411,6 +418,10 @@ void sp_tray_highlight(uint32_t on) {
         gHighlighted = on != 0;
         sp_reapply_highlight();
     }
+}
+
+double sp_tray_scale(void) {
+    return 1.0;
 }
 
 int32_t sp_tray_rect(SpRect *icon, SpRect *screen) {

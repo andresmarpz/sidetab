@@ -202,7 +202,7 @@ fn scene_state(name: str, now_ns: u64) -> State {
     } else if name == "login-item-enabled" {
         s.login_item = Option.Some(LoginItemStatus.Enabled)
     } else if name == "login-item-approval" {
-        s.login_item = Option.Some(LoginItemStatus.RequiresApproval)
+        s.login_item = Option.Some(LoginItemStatus.NeedsApproval)
     } else if name == "login-item-hidden" {
         s.login_item = Option.Some(LoginItemStatus.Unsupported)
     }
@@ -351,12 +351,9 @@ pub struct AppRuntime {
     pub pending_open_url: Option<str> = Option.None
     pub pending_open_privacy: Option<str> = Option.None
     pub pending_copy: Option<str> = Option.None
-    pub pending_login_settings: bool = false
-    pub pending_login_set: Option<bool> = Option.None
     pub pending_minimize: bool = false
     pub pending_quit: bool = false
     pub next_poll_ns: u64 = 0u64
-    pub last_attention: bool = false
     pub last_qr_kind: u8 = 0u8
     pub last_qr_sig: u64 = 0u64
     pub popover_prepared: bool = false
@@ -434,17 +431,11 @@ fn refresh_qr(mut r: ui.app.Runner<WinId, UiMsg>, mut rt: AppRuntime) -> bool ne
     true
 }
 
-fn next_poll_delay(s: State, now_ns: u64) -> u64 {
-    let wait: u64 = match s.liveness_wake(now_ns) {
-        Option.Some(value) => value,
-        Option.None => 1_000_000_000u64,
+fn next_poll_deadline(s: State, now_ns: u64) -> u64 {
+    match s.liveness_wake(now_ns) {
+        Option.Some(wait) => now_ns + if wait < 1_000_000u64 { 1_000_000u64 } else { wait },
+        Option.None => 0u64,
     }
-    let at_least: u64 = if wait < 1_000_000u64 { 1_000_000u64 } else { wait }
-    if at_least > 1_000_000_000u64 { 1_000_000_000u64 } else { at_least }
-}
-
-fn schedule_poll(mut rt: AppRuntime, now_ns: u64) {
-    rt.next_poll_ns = now_ns + next_poll_delay(rt.app.state, now_ns)
 }
 
 /// Applies one UI message and queues host side effects for the turn's end.
@@ -452,9 +443,7 @@ pub fn app_update(mut rt: AppRuntime, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>)
     let now: u64 = std.perf.now_ns()
     rt.app.now_ns = now
     match move msg {
-        UiMsg.AppPoll => {
-            let _ = rt.app.state.poll(now)
-        },
+        UiMsg.AppPoll => (),
         UiMsg.TrayEvents => { rt.tray_events_pending = true },
         UiMsg.TrayEscape => {
             if rt.tray.shown { rt.tray.close_state(now) }
@@ -490,18 +479,11 @@ pub fn app_update(mut rt: AppRuntime, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>)
         UiMsg.OnboardingOpenPrivacy(pane) => { rt.pending_open_privacy = Option.Some(pane) },
         UiMsg.OnboardingGetDriver(url) => { rt.pending_open_url = Option.Some(url) },
         UiMsg.CopyError(text) => { rt.pending_copy = Option.Some(text) },
-        UiMsg.OpenLoginSettings => {
-            let _ = apply_msg(mut rt.app.state, UiMsg.OpenLoginSettings, now)
-            rt.pending_login_settings = true
-        },
-        UiMsg.SetLoginItem(enabled) => {
-            let _ = apply_msg(mut rt.app.state, UiMsg.SetLoginItem(enabled), now)
-            rt.pending_login_set = Option.Some(enabled)
-        },
-        UiMsg.GetDriver => (),
+        UiMsg.OpenLoginSettings => { let _ = apply_msg(mut rt.app.state, UiMsg.OpenLoginSettings, now) },
+        UiMsg.SetLoginItem(enabled) => { let _ = apply_msg(mut rt.app.state, UiMsg.SetLoginItem(enabled), now) },
+        UiMsg.GetDriver => { rt.pending_open_url = Option.Some(DRIVER_URL) },
         other => { let _ = apply_msg(mut rt.app.state, move other, now) },
     }
-    schedule_poll(mut rt, now)
 }
 
 /// The main window and its hidden tray popover.
@@ -537,7 +519,7 @@ pub fn app_shell(rt: AppRuntime, mut sh: ui.app.Shell<WinId, UiMsg>) {
             capacity: 512u64
         }
         sh.window_with(WIN_POPOVER, "Sidetab", pop_spec)
-        sh.on_close(UiMsg.QuitApp)
+        sh.on_close(UiMsg.TrayEscape)
         sh.on_change(|info: ui.WindowInfo| -> UiMsg { UiMsg.TrayFocus(info.focused) })
     }
     if rt.tray.installed {
@@ -555,7 +537,10 @@ pub fn app_shell(rt: AppRuntime, mut sh: ui.app.Shell<WinId, UiMsg>) {
 pub fn app_draw(id: WinId, rt: AppRuntime, mut v: ui.View<UiMsg>) {
     match id {
         WinId.Main => draw_app(rt.app, mut v),
-        WinId.Popover => draw_tray(rt.app, mut v),
+        WinId.Popover => {
+            let entrance: bool = rt.tray.shown && !rt.tray.settled
+            draw_tray(rt.app, entrance, mut v)
+        },
     }
 }
 
@@ -597,18 +582,17 @@ fn drain_tray_events(mut rt: AppRuntime, now_ns: u64) -> bool needs { Panel } {
     changed
 }
 
-fn after_turn(mut r: ui.app.Runner<WinId, UiMsg>, mut rt: AppRuntime) needs { ui.WindowHost, Panel, std.sys.Process } {
+fn after_turn(mut r: ui.app.Runner<WinId, UiMsg>, mut rt: AppRuntime) needs { ui.WindowHost, Panel, std.sys.Fs, std.sys.Process } {
     let now: u64 = std.perf.now_ns()
     rt.app.now_ns = now
     let dirty: bool = false
+    if rt.app.state.poll(now) {
+        dirty = true
+    }
     if !rt.ready {
         rt.ready = true
         tray_install(mut rt.tray, rt.app.state)
         let _ = Panel.set_max_size(600.0, 960.0)
-        let status: LoginItemStatus = map_login_status(Panel.login_status())
-        if !(rt.app.state.login_item == Option.Some(status)) {
-            rt.app.state.login_item = Option.Some(status)
-        }
         let _ = r.with_window(WIN_MAIN, |mut sh| { let _ = install_font_features(mut sh) })
         if rt.pending_minimize {
             Panel.minimize_app()
@@ -652,20 +636,6 @@ fn after_turn(mut r: ui.app.Runner<WinId, UiMsg>, mut rt: AppRuntime) needs { ui
             let _ = ui.engine.host_clipboard_write(host, text)
         }
     }
-    if rt.pending_login_settings {
-        rt.pending_login_settings = false
-        Panel.login_settings()
-    }
-    let login_set_opt: Option<bool> = rt.pending_login_set
-    rt.pending_login_set = Option.None
-    if login_set_opt is Option.Some(enabled) {
-        let raw: u32 = Panel.login_set(if enabled { 1u32 } else { 0u32 })
-        let status: LoginItemStatus = map_login_status(raw)
-        if !(rt.app.state.login_item == Option.Some(status)) {
-            rt.app.state.login_item = Option.Some(status)
-            dirty = true
-        }
-    }
     if rt.pending_focus {
         rt.pending_focus = false
         Panel.focus_app()
@@ -673,30 +643,34 @@ fn after_turn(mut r: ui.app.Runner<WinId, UiMsg>, mut rt: AppRuntime) needs { ui
     if refresh_qr(mut r, mut rt) {
         dirty = true
     }
-    let attention: bool = rt.app.state.pair_request is Option.Some(_)
-    if attention && !rt.last_attention {
+    if rt.app.state.attention {
+        rt.app.state.attention = false
         Panel.focus_app()
     }
-    rt.last_attention = attention
+    if rt.tray.settle(now) {
+        dirty = true
+    }
     tray_sync(mut rt.tray, rt.app.state)
-    rt.next_poll_ns = now + next_poll_delay(rt.app.state, now)
+    rt.next_poll_ns = next_poll_deadline(rt.app.state, now)
     if dirty {
         r.invalidate_all()
+    }
+    if rt.tray.shown && !rt.tray.settled {
+        r.wake_now()
     }
     if rt.pending_quit {
         r.request_quit()
     }
 }
 
-fn run_real_app(move state: State, minimize_start: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, ui.WindowHost, Panel } {
+fn run_real_app(move state: State, minimize_start: bool) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, Panel, WakerHost, LoginItem } {
     Panel.set_app_id()
     let now: u64 = std.perf.now_ns()
     let dark: bool = Panel.system_dark() != 0i32
     let rt = AppRuntime.new(move state, dark, now)
-    rt.app.state.setup(Waker.none())
+    rt.app.motion = true
     rt.pending_minimize = minimize_start
-    let _ = rt.app.state.poll(now)
-    schedule_poll(mut rt, now)
+    rt.next_poll_ns = now + 1_000_000u64
     let r = ui.app.Runner.open<WinId, UiMsg>()
     defer r.close()
     r.set_quit_policy(ui.app.QuitPolicy.Explicit)
@@ -707,10 +681,33 @@ fn run_real_app(move state: State, minimize_start: bool) -> u8 needs { std.sys.C
     fonts.add(FACE_UI_MEDIUM_TNUM, font_file_path("Inter-Medium.ttf"), 0u8)
     fonts.add(FACE_UI_SEMIBOLD_TNUM, font_file_path("Inter-SemiBold.ttf"), 0u8)
     r.set_fonts(move fonts)
-    while r.next(mut rt, app_shell, app_draw, app_update) {
-        after_turn(mut r, mut rt)
+    r.sh.clear()
+    app_shell(rt, mut r.sh)
+    r.reconcile_windows()
+    if !r.is_open(WIN_MAIN) {
+        return 2u8
     }
-    let _ = rt.app.state.shutdown()
+    Panel.set_app_id()
+    let main_host: u64 = r.window_handle(WIN_MAIN)
+    rt.app.state.setup(Waker.window(main_host))
+    let workers_opt: Option<Workers> = rt.app.state.take_workers()
+    match move workers_opt {
+        Option.None => {
+            std.sys.Stdio.eprintln("panel: could not start background workers")
+            return 2u8
+        },
+        Option.Some(workers) => {
+            scope {
+                let task: std.tasks.Task<(), std.tasks.NoError> = fork { workers.run() }
+                while r.next(mut rt, app_shell, app_draw, app_update) {
+                    after_turn(mut r, mut rt)
+                }
+                let _ = rt.app.state.shutdown()
+                std.tasks.Task.join_ok<()>(move task)
+            }
+            Workers.release(move workers)
+        },
+    }
     0u8
 }
 
@@ -727,7 +724,7 @@ pub fn launched_at_login(args: [str]) -> bool {
 /// Render one headless scene to a PNG: `--snap OUT.png --scene NAME --theme light|dark`,
 /// or run the desktop app with no snapshot flag.
 pub fn main() -> u8 {
-    provide { Panel, ui.WindowHost, std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host } {
         let args: Vec<str> = std.os.args()
         let out: str = ""
         let mode_theme: str = "light"
@@ -754,10 +751,13 @@ pub fn main() -> u8 {
             }
         }
         if !snapshot {
-            let state: State = State.new()
-            let minimize: bool = launched_at_login(args.view_of())
-            return run_real_app(move state, minimize)
+            return provide { Panel, ui.WindowHost, std.sys.Env.Snapshot, std.tasks.PoolTasks, WakerHost.Live, LoginItem.Live } {
+                let state: State = State.new()
+                let minimize: bool = launched_at_login(args.view_of())
+                run_real_app(move state, minimize)
+            }
         }
+        return provide { Panel, ui.WindowHost, std.tasks.PoolTasks } {
         let dark = mode_theme == "dark"
         let now_ns: u64 = std.perf.now_ns()
         let state: State = scene_state(mode_scene, now_ns)
@@ -775,5 +775,6 @@ pub fn main() -> u8 {
         let _ = sh.present_offscreen(mut w, k, true)
         if out.is_empty() { return 0u8 }
         if sh.screenshot(out) { 0u8 } else { 3u8 }
+        }
     }
 }

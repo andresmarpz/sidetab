@@ -31,10 +31,11 @@ typedef struct SpRect {
 // is a template image. `label` is the tooltip and the accessibility label.
 int32_t sp_tray_show(uint32_t icon, const uint8_t *label, size_t label_len);  // creates or updates
 void sp_tray_hide(void);
-// Lines separated by '\n'; "-" is a separator. A right click opens the menu.
+// Lines separated by '\n'; "-" is a separator; a leading '!' marks a disabled item.
 void sp_tray_menu(const uint8_t *lines, size_t len);
 void sp_tray_highlight(uint32_t on);
 int32_t sp_tray_rect(SpRect *icon, SpRect *screen);  // the icon and the work area of its screen
+double sp_tray_scale(void);  // DPI scale of the icon's screen; 1.0 on macOS
 
 int32_t sp_next_event(SpEvent *out);  // 1 while there are events
 int32_t sp_wake_fd(void);             // readable when an event waits; -1 when the caller must poll

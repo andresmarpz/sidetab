@@ -9,6 +9,7 @@
 #include <shobjidl_core.h>
 
 #include <limits.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -103,6 +104,7 @@ typedef struct TrayMenuLine {
     wchar_t *text;
     uint32_t line_index;
     int separator;
+    int disabled;
 } TrayMenuLine;
 
 static TrayMenuLine *gMenuLines;
@@ -124,6 +126,7 @@ enum {
 
 static int gMenuPhase = MENU_IDLE;
 static SpMenuAnchor gMenuAnchor = SP_ANCHOR_CURSOR;
+static double gTrayScale = 1.0;
 
 static uint32_t sp_tray_icon_pixels(void) {
     UINT dpi = 96;
@@ -379,17 +382,25 @@ void sp_tray_menu(const uint8_t *lines, size_t len) {
                 return;
             }
             if (separator) {
-                built[count] = (TrayMenuLine){NULL, (uint32_t)index, 1};
+                built[count] = (TrayMenuLine){NULL, (uint32_t)index, 1, 0};
                 count++;
             } else {
-                if (segment > (size_t)INT_MAX) {
+                size_t title_start = start;
+                int disabled = 0;
+                if (segment > 1 && lines[start] == '!') {
+                    title_start = start + 1;
+                    disabled = 1;
+                }
+                const uint8_t *title_bytes = lines + title_start;
+                size_t title_len = pos - title_start;
+                if (title_len > (size_t)INT_MAX) {
                     sp_logf("panel: sp_tray_menu: line %llu is too long",
                             (unsigned long long)index);
                     sp_free_menu_lines(built, count);
                     return;
                 }
                 int units = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-                                                (const char *)(lines + start), (int)segment, NULL,
+                                                (const char *)title_bytes, (int)title_len, NULL,
                                                 0);
                 if (units <= 0) {
                     sp_logf("panel: sp_tray_menu: line %llu is not valid UTF-8: Win32 error %lu",
@@ -411,7 +422,7 @@ void sp_tray_menu(const uint8_t *lines, size_t len) {
                     return;
                 }
                 if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-                                        (const char *)(lines + start), (int)segment, text,
+                                        (const char *)title_bytes, (int)title_len, text,
                                         units) <= 0) {
                     sp_logf("panel: sp_tray_menu: line %llu is not valid UTF-8: Win32 error %lu",
                             (unsigned long long)index, (unsigned long)GetLastError());
@@ -420,7 +431,7 @@ void sp_tray_menu(const uint8_t *lines, size_t len) {
                     return;
                 }
                 text[units] = 0;
-                built[count] = (TrayMenuLine){text, (uint32_t)index, 0};
+                built[count] = (TrayMenuLine){text, (uint32_t)index, 0, disabled};
                 count++;
             }
         }
@@ -474,7 +485,8 @@ static HMENU sp_build_popup(void) {
         } else if (line->line_index >= 0xFFFFu) {
             continue;
         } else {
-            ok = AppendMenuW(popup, MF_STRING, (UINT_PTR)(line->line_index + 1u), line->text);
+            UINT flags = MF_STRING | (line->disabled ? (MF_GRAYED | MF_DISABLED) : 0u);
+            ok = AppendMenuW(popup, flags, (UINT_PTR)(line->line_index + 1u), line->text);
         }
         if (!ok) {
             sp_logf("panel: AppendMenuW failed: Win32 error %lu", (unsigned long)GetLastError());
@@ -489,7 +501,8 @@ static void sp_dispatch_menu_pick(int picked) {
     if (picked <= 0) return;
     uint32_t index = (uint32_t)(picked - 1);
     for (size_t i = 0; i < gMenuCount; i++) {
-        if (!gMenuLines[i].separator && gMenuLines[i].line_index == index) {
+        if (!gMenuLines[i].separator && !gMenuLines[i].disabled &&
+            gMenuLines[i].line_index == index) {
             sp_post_event(SP_EVENT_MENU, index);
             return;
         }
@@ -683,6 +696,32 @@ void sp_tray_highlight(uint32_t on) {
     (void)on;
 }
 
+static double sp_monitor_scale(HMONITOR monitor) {
+    typedef HRESULT (WINAPI *GetDpiForMonitorFn)(HMONITOR, int, UINT *, UINT *);
+    static int tried = 0;
+    static GetDpiForMonitorFn get_dpi = NULL;
+    if (!tried) {
+        tried = 1;
+        HMODULE shcore = LoadLibraryW(L"shcore.dll");
+        if (shcore) {
+            get_dpi = (GetDpiForMonitorFn)(void *)GetProcAddress(shcore, "GetDpiForMonitor");
+        }
+    }
+    UINT dx = 96, dy = 96;
+    if (get_dpi && monitor && SUCCEEDED(get_dpi(monitor, 0, &dx, &dy)) && dx >= 48u) {
+        return (double)dx / 96.0;
+    }
+    if (gTrayWnd) {
+        UINT dpi = GetDpiForWindow(gTrayWnd);
+        if (dpi >= 48u) return (double)dpi / 96.0;
+    }
+    return 1.0;
+}
+
+double sp_tray_scale(void) {
+    return gTrayScale;
+}
+
 int32_t sp_tray_rect(SpRect *icon, SpRect *screen) {
     if (!icon || !screen) {
         sp_logf("panel: sp_tray_rect: null out");
@@ -708,6 +747,7 @@ int32_t sp_tray_rect(SpRect *icon, SpRect *screen) {
         sp_logf("panel: MonitorFromRect failed: Win32 error %lu", (unsigned long)GetLastError());
         return 0;
     }
+    gTrayScale = sp_monitor_scale(monitor);
     MONITORINFO info;
     ZeroMemory(&info, sizeof info);
     info.cbSize = sizeof info;
@@ -961,12 +1001,30 @@ void sp_login_settings(void) {
 
 // ---- App id, focus, minimize ---------------------------------------------------------------
 
+static HWND sp_main_window(void);
+
+static void sp_apply_window_icon(void) {
+    HWND hwnd = sp_main_window();
+    if (!hwnd) return;
+    HINSTANCE instance = GetModuleHandleW(NULL);
+    if (!instance) return;
+    HICON big_icon = (HICON)LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                       GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON),
+                                       LR_DEFAULTCOLOR);
+    HICON small_icon = (HICON)LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                         GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON),
+                                         LR_DEFAULTCOLOR);
+    if (big_icon) SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)big_icon);
+    if (small_icon) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)small_icon);
+}
+
 void sp_set_app_id(void) {
     HRESULT hr = SetCurrentProcessExplicitAppUserModelID(SP_APP_ID);
     if (FAILED(hr)) {
         sp_logf("panel: SetCurrentProcessExplicitAppUserModelID failed: HRESULT 0x%08lX",
                 (unsigned long)hr);
     }
+    sp_apply_window_icon();
 }
 
 typedef struct SpFindWindow {
@@ -1053,10 +1111,92 @@ void sp_minimize_app(void) {
 }
 
 
+static HWND gMaxWindow;
+static WNDPROC gMaxWindowProc;
+static double gMaxWidthPt;
+static double gMaxHeightPt;
+
+static LRESULT CALLBACK sp_max_size_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_NCDESTROY) {
+        LRESULT result = CallWindowProcW(gMaxWindowProc, hwnd, msg, wp, lp);
+        if (hwnd == gMaxWindow) {
+            gMaxWindow = NULL;
+            gMaxWindowProc = NULL;
+        }
+        return result;
+    }
+    if (msg == WM_GETMINMAXINFO && lp != 0 && gMaxWidthPt > 0.0 && gMaxHeightPt > 0.0) {
+        LRESULT result = CallWindowProcW(gMaxWindowProc, hwnd, msg, wp, lp);
+        UINT dpi = GetDpiForWindow(hwnd);
+        if (dpi < 48u) dpi = 96u;
+        double scale = (double)dpi / 96.0;
+        LONG max_w = (LONG)llround(gMaxWidthPt * scale);
+        LONG max_h = (LONG)llround(gMaxHeightPt * scale);
+        if (max_w < 1) max_w = 1;
+        if (max_h < 1) max_h = 1;
+        RECT rc = {0, 0, max_w, max_h};
+        DWORD style = (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE);
+        DWORD exstyle = (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if (AdjustWindowRectExForDpi(&rc, style, FALSE, exstyle, dpi)) {
+            MINMAXINFO *mmi = (MINMAXINFO *)lp;
+            if (mmi->ptMaxTrackSize.x > rc.right - rc.left) {
+                mmi->ptMaxTrackSize.x = rc.right - rc.left;
+            }
+            if (mmi->ptMaxTrackSize.y > rc.bottom - rc.top) {
+                mmi->ptMaxTrackSize.y = rc.bottom - rc.top;
+            }
+        }
+        return result;
+    }
+    return CallWindowProcW(gMaxWindowProc, hwnd, msg, wp, lp);
+}
+
 int32_t sp_set_max_size(double width, double height) {
-    (void)width;
-    (void)height;
-    return 0;
+    if (!isfinite(width) || !isfinite(height) || width <= 0.0 || height <= 0.0) return 0;
+    HWND hwnd = sp_main_window();
+    if (!hwnd) {
+        sp_logf("panel: sp_set_max_size: no main window");
+        return 0;
+    }
+    gMaxWidthPt = width;
+    gMaxHeightPt = height;
+    if (gMaxWindow != hwnd) {
+        if (gMaxWindow && IsWindow(gMaxWindow) && gMaxWindowProc) {
+            SetWindowLongPtrW(gMaxWindow, GWLP_WNDPROC, (LONG_PTR)gMaxWindowProc);
+        }
+        WNDPROC previous = (WNDPROC)SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)sp_max_size_wndproc);
+        if (!previous) {
+            sp_logf("panel: sp_set_max_size: SetWindowLongPtrW failed: Win32 error %lu",
+                    (unsigned long)GetLastError());
+            gMaxWindow = NULL;
+            gMaxWindowProc = NULL;
+            return 0;
+        }
+        gMaxWindow = hwnd;
+        gMaxWindowProc = previous;
+    }
+    UINT dpi = GetDpiForWindow(hwnd);
+    if (dpi < 48u) dpi = 96u;
+    double scale = (double)dpi / 96.0;
+    LONG max_w = (LONG)llround(width * scale);
+    LONG max_h = (LONG)llround(height * scale);
+    if (max_w < 1) max_w = 1;
+    if (max_h < 1) max_h = 1;
+    RECT client = {0, 0, 0, 0};
+    if (GetClientRect(hwnd, &client)) {
+        LONG cw = client.right - client.left;
+        LONG ch = client.bottom - client.top;
+        if (cw > max_w || ch > max_h) {
+            RECT rc = {0, 0, cw > max_w ? max_w : cw, ch > max_h ? max_h : ch};
+            DWORD style = (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE);
+            DWORD exstyle = (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if (AdjustWindowRectExForDpi(&rc, style, FALSE, exstyle, dpi)) {
+                SetWindowPos(hwnd, NULL, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
+                             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+    }
+    return 1;
 }
 
 int32_t sp_system_dark(void) {

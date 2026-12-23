@@ -127,14 +127,16 @@ test "the connect step shows its code inline without the sheet" {
 }
 
 test "the welcome entrance waits one frame" {
-    let s = State.sample()
-    s.settings = Settings {}
-    s.start_onboarding(Step.Welcome)
-    assert !s.onboarding_entered
-    assert !s.poll(0u64)
-    assert !s.onboarding_entered
-    assert s.poll(0u64)
-    assert s.onboarding_entered
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let s = State.sample()
+        s.settings = Settings {}
+        s.start_onboarding(Step.Welcome)
+        assert !s.onboarding_entered
+        assert !s.poll(0u64)
+        assert !s.onboarding_entered
+        assert s.poll(0u64)
+        assert s.onboarding_entered
+    }
 }
 
 test "the launch frame is empty and the next one mounts the entrance" {
@@ -145,10 +147,13 @@ test "the launch frame is empty and the next one mounts the entrance" {
     assert !ob_shows(w, "Your tablet, as a second screen".clone())
     assert has_node(w, ob_root().child("onboarding-welcome"))
     // Once the entrance starts, the title mounts.
+    let started: bool = false
     let s2 = ob_state(Step.Welcome)
     s2.onboarding_entered = false
-    let _ = s2.poll(0u64)
-    let started = s2.poll(0u64)
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let _ = s2.poll(0u64)
+        started = s2.poll(0u64)
+    }
     assert started && s2.onboarding_entered
     ob_step(mut w, move s2)
     assert ob_shows(w, "Your tablet, as a second screen".clone())
@@ -167,4 +172,47 @@ test "connect later finishes onboarding" {
     let home = ui.key("root").child("window").child("viewport").child("page-center").child("content")
     assert has_node(w, home.child("status-card"))
     assert !has_node(w, ob_root())
+}
+
+fn ob_motion_step(mut w: ui.Scene<UiMsg>, mut app: TestApp, t: u64) {
+    w.invalidate()
+    let sh = ui.FakeShell {}
+    w.input_with(mut app, ui.Input.Tick { now_ns: t }, test_draw, test_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, test_draw)
+}
+
+test "onboarding pages fade and slide in with motion and settle" {
+    let app = TestApp { dark: true, motion: true, state: ob_state(Step.Permissions) }
+    let w = ui.Scene.open<UiMsg>(2048u64, 520.0, 720.0)
+    let t0: u64 = 1_000_000_000u64
+    ob_motion_step(mut w, mut app, t0)
+    app.state.step_onboarding(Step.Driver)
+    let t1: u64 = t0 + 10_000_000u64
+    ob_motion_step(mut w, mut app, t1)
+    let page = ob_root().child("onboarding-driver")
+    let ix = w.slab.shown.find(page) ?? 0
+    let a0: f32 = w.slab.shown.alpha[ix]
+    let y0: f32 = w.slab.shown.presented[ix].y
+    assert a0 < 0.05f32
+    ob_motion_step(mut w, mut app, t1 + 100_000_000u64)
+    let a1: f32 = w.slab.shown.alpha[ix]
+    let y1: f32 = w.slab.shown.presented[ix].y
+    ob_motion_step(mut w, mut app, t1 + 700_000_000u64)
+    let a2: f32 = w.slab.shown.alpha[ix]
+    let y2: f32 = w.slab.shown.presented[ix].y
+    assert a1 > 0.0f32 && a1 < 1.0f32
+    assert a2 > 0.99f32
+    assert y0 > y1 && y1 > y2
+}
+
+test "onboarding motion is off in static snapshots" {
+    let s = ob_state(Step.GetApp)
+    let app = test_app(move s)
+    let w = ui.Scene.open<UiMsg>(2048u64, 520.0, 720.0)
+    w.prefer(.Instant)
+    test_step(mut w, app)
+    let page = ob_root().child("onboarding-get-app")
+    let ix = w.slab.shown.find(page) ?? 0
+    assert w.slab.shown.alpha[ix] == 1.0f32
+    assert w.motion.items.len() == 0u64
 }

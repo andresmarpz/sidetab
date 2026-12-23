@@ -330,12 +330,21 @@ fn tray_menu(mut v: ui.View<UiMsg>, s: State, t: Theme) {
     })
 }
 
-/// The popover, drawn in its own borderless panel.
+/// The popover, drawn in its own borderless panel without motion.
 pub fn popover_view(mut v: ui.View<UiMsg>, s: State, dark: bool, now_ns: u64) {
+    popover_view_with(mut v, s, dark, now_ns, false, false)
+}
+
+/// The popover with entrance motion: the first frame paints at alpha 0, 4 pt above rest;
+/// the settled frame springs to rest.
+pub fn popover_view_with(mut v: ui.View<UiMsg>, s: State, dark: bool, now_ns: u64, motion: bool, entrance: bool) {
     let _ = now_ns
     let t = neutral(dark)
     v.key(.Escape, ui.Mods {}, UiMsg.TrayEscape)
-    let root_st = v.style(ui.Style { pad: insets(6.0, 6.0, 6.0, 6.0) })
+    let pending: bool = motion && entrance
+    let root_st = v.style(ui.Style {
+        pad: if pending { insets(6.0, 2.0, 6.0, 10.0) } else { insets(6.0, 6.0, 6.0, 6.0) }
+    })
     v.col("tray-window", ui.Box { w: .Fill, h: .Hug, style: root_st }, |mut v| {
         let surface_st = v.style(ui.Style {
             bg: .Some(t.c.layer_01)
@@ -343,6 +352,15 @@ pub fn popover_view(mut v: ui.View<UiMsg>, s: State, dark: bool, now_ns: u64) {
             border_w: 1.0
             border: .Some(t.c.border_base)
             clip_children: true
+            opacity: if pending { 0.0f32 } else { 1.0f32 }
+            animate: motion && !pending
+            transition: if pending {
+                ui.Transition.Snap
+            } else if motion {
+                ui.Transition.Curve(ui.motion.Spring { duration: 0.14f32, bounce: 0.0f32 })
+            } else {
+                ui.Transition.Inherit
+            }
         })
         v.col("tray-popover", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: surface_st }, |mut v| {
             tray_hero(mut v, s, t)
@@ -355,6 +373,6 @@ pub fn popover_view(mut v: ui.View<UiMsg>, s: State, dark: bool, now_ns: u64) {
 }
 
 /// Draw the popover window from the shared application state.
-pub fn draw_tray(app: AppState, mut v: ui.View<UiMsg>) {
-    popover_view(mut v, app.state, app.dark, app.now_ns)
+pub fn draw_tray(app: AppState, entrance: bool, mut v: ui.View<UiMsg>) {
+    popover_view_with(mut v, app.state, app.dark, app.now_ns, app.motion, entrance)
 }

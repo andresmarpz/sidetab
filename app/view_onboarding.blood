@@ -26,9 +26,19 @@ fn step_dots(mut v: ui.View<UiMsg>, active: u64, t: Theme) {
     })
 }
 
-fn page_open(mut v: ui.View<UiMsg>, t: Theme, key: str, top: f32) -> ui.Group {
+fn page_open(mut v: ui.View<UiMsg>, t: Theme, key: str, top: f32, motion: bool) -> ui.Group {
     let _ = t
-    let page_st = v.style(ui.Style { pad: insets(0.0, top, 0.0, 0.0) })
+    let page_st = v.style(ui.Style {
+        pad: insets(0.0, top, 0.0, 0.0)
+        fade_enter: motion
+        fade_exit: motion
+        enter_dy: if motion { 12.0f32 } else { 0.0f32 }
+        transition: if motion {
+            ui.Transition.Curve(ui.motion.Spring { duration: 0.22f32, bounce: 0.0f32 })
+        } else {
+            ui.Transition.Inherit
+        }
+    })
     v.open_col(key, ui.Box { w: .Fill, h: .Fill, max_w: CONTENT_WIDTH, gap: 0.0, style: page_st })
 }
 
@@ -37,9 +47,21 @@ fn footer_open(mut v: ui.View<UiMsg>) -> ui.Group {
     v.open_col("onboarding-footer", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center })
 }
 
-fn page_finish_primary(mut v: ui.View<UiMsg>, t: Theme, move page: ui.Group, active: u64, label: str, move msg: UiMsg) {
+fn page_finish_primary(mut v: ui.View<UiMsg>, t: Theme, move page: ui.Group, active: u64, label: str, move msg: UiMsg, motion_action: bool) {
     let footer = footer_open(mut v)
-    button(mut v, "onboarding-primary", label, ButtonKind.Contrast, ButtonSize.ExtraLarge, t, move msg)
+    if motion_action {
+        let base_id = button_style(mut v, t, ButtonKind.Contrast, ButtonSize.ExtraLarge)
+        let base = v.lookup_style(base_id)
+        let st = v.style(ui.Style {
+            fade_enter: true
+            enter_dy: 8.0f32
+            transition: ui.Transition.Curve(ui.motion.Spring { duration: 0.25f32, bounce: 0.15f32 })
+            ..base
+        })
+        v.button_box("onboarding-primary", label, .Hug, .Fixed { pt: 36.0 }, st, move msg)
+    } else {
+        button(mut v, "onboarding-primary", label, ButtonKind.Contrast, ButtonSize.ExtraLarge, t, move msg)
+    }
     step_dots(mut v, active, t)
     v.end(move footer)
     v.end(move page)
@@ -61,8 +83,17 @@ fn onboarding_heading(mut v: ui.View<UiMsg>, t: Theme, step: str, title: str) {
     })
 }
 
-fn stage(mut v: ui.View<UiMsg>, t: Theme) {
-    v.row("onboarding-stage", ui.Box { w: .Fill, h: .Hug, gap: 30.0, align: .End, justify: .Center }, |mut v| {
+fn stage(mut v: ui.View<UiMsg>, t: Theme, motion: bool) {
+    let stage_st = v.style(ui.Style {
+        fade_enter: motion
+        enter_dy: if motion { 16.0f32 } else { 0.0f32 }
+        transition: if motion {
+            ui.Transition.Curve(ui.motion.Spring { duration: 0.45f32, bounce: 0.12f32 })
+        } else {
+            ui.Transition.Inherit
+        }
+    })
+    v.row("onboarding-stage", ui.Box { w: .Fill, h: .Hug, gap: 30.0, align: .End, justify: .Center, style: stage_st }, |mut v| {
         laptop(mut v, "onboarding-laptop", t, 240.0)
         let tw: f32 = 168.0
         let th = tw * TABLET_ASPECT
@@ -72,21 +103,31 @@ fn stage(mut v: ui.View<UiMsg>, t: Theme) {
     })
 }
 
-fn welcome_page(mut v: ui.View<UiMsg>, s: State, t: Theme) {
-    let page = page_open(mut v, t, "onboarding-welcome", 94.0)
+fn welcome_page(mut v: ui.View<UiMsg>, s: State, t: Theme, motion: bool) {
+    let page = page_open(mut v, t, "onboarding-welcome", 94.0, motion)
     if !s.onboarding_entered {
         page_finish_dots(mut v, t, move page, Step.Welcome.dot())
         return
     }
+    let title_gap_st = v.style(ui.Style {
+        pad: insets(0.0, 44.0, 0.0, 0.0)
+        fade_enter: motion
+        enter_dy: if motion { 8.0f32 } else { 0.0f32 }
+        transition: if motion {
+            ui.Transition.Curve(ui.motion.Spring { duration: 0.28f32, bounce: 0.0f32 })
+        } else {
+            ui.Transition.Inherit
+        }
+    })
     v.col("welcome-body", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
-        stage(mut v, t)
-        v.col("welcome-title-gap", ui.Box { w: .Fill, h: .Hug, pad: insets(0.0, 44.0, 0.0, 0.0) }, |mut v| {
+        stage(mut v, t, motion)
+        v.col("welcome-title-gap", ui.Box { w: .Fill, h: .Hug, style: title_gap_st }, |mut v| {
             let st = v.style(ui.Style { font: title_font(t).font(.Center), color: .Some(t.c.text_base) })
             v.text_box("onboarding-title", "Your tablet, as a second screen", .Fill, .Fixed { pt: 30.0 }, st)
         })
     })
     let target = if std.os.target() is .Windows { Step.Driver } else { Step.Permissions }
-    page_finish_primary(mut v, t, move page, Step.Welcome.dot(), "Get started", UiMsg.OnboardingNext(target))
+    page_finish_primary(mut v, t, move page, Step.Welcome.dot(), "Get started", UiMsg.OnboardingNext(target), motion)
 }
 
 fn permission_row(mut v: ui.View<UiMsg>, t: Theme, key: str, label: str, detail: str, granted: bool, pane: str, glyph: str) {
@@ -131,10 +172,10 @@ fn permission_row(mut v: ui.View<UiMsg>, t: Theme, key: str, label: str, detail:
     })
 }
 
-fn permissions_page(mut v: ui.View<UiMsg>, s: State, t: Theme) {
+fn permissions_page(mut v: ui.View<UiMsg>, s: State, t: Theme, motion: bool) {
     let screen = match s.permissions { Option.Some(p) => p.screen_recording, Option.None => false }
     let access = match s.permissions { Option.Some(p) => p.accessibility, Option.None => false }
-    let page = page_open(mut v, t, "onboarding-permissions", 40.0)
+    let page = page_open(mut v, t, "onboarding-permissions", 40.0, motion)
     v.col("permissions-body", ui.Box { w: .Fill, h: .Hug, gap: 20.0 }, |mut v| {
         onboarding_heading(mut v, t, "Step 1 of 3", "Permissions")
         let card_st = v.style(card_style(t))
@@ -144,16 +185,16 @@ fn permissions_page(mut v: ui.View<UiMsg>, s: State, t: Theme) {
             permission_row(mut v, t, "accessibility", "Accessibility", "Lets your pen move the pointer", access, ACCESSIBILITY_PANE.clone(), "cursorarrow.rays")
         })
     })
-    page_finish_primary(mut v, t, move page, Step.Permissions.dot(), "Continue", UiMsg.OnboardingNext(Step.GetApp))
+    page_finish_primary(mut v, t, move page, Step.Permissions.dot(), "Continue", UiMsg.OnboardingNext(Step.GetApp), false)
 }
 
-fn driver_page(mut v: ui.View<UiMsg>, s: State, t: Theme) {
+fn driver_page(mut v: ui.View<UiMsg>, s: State, t: Theme, motion: bool) {
     let installed = match s.driver { Option.Some(d) => d.installed, Option.None => false }
     let url = match s.driver {
         Option.Some(d) => match d.url { Option.Some(u) => u.clone(), Option.None => DRIVER_URL.clone() },
         Option.None => DRIVER_URL.clone(),
     }
-    let page = page_open(mut v, t, "onboarding-driver", 40.0)
+    let page = page_open(mut v, t, "onboarding-driver", 40.0, motion)
     v.col("driver-body", ui.Box { w: .Fill, h: .Hug, gap: 20.0 }, |mut v| {
         onboarding_heading(mut v, t, "Step 1 of 3", "Add a virtual display")
         let card_st = v.style(card_style(t))
@@ -192,7 +233,7 @@ fn driver_page(mut v: ui.View<UiMsg>, s: State, t: Theme) {
         let nst = v.style(ui.Style { color: .Some(t.c.text_muted), font: t.ty.ui.font(.Left), pad: insets(2.0, 0.0, 0.0, 0.0) })
         v.text_box("driver-restart-note", "No restart needed.", .Fill, .Fixed { pt: 20.0 }, nst)
     })
-    page_finish_primary(mut v, t, move page, Step.Driver.dot(), "Continue", UiMsg.OnboardingNext(Step.GetApp))
+    page_finish_primary(mut v, t, move page, Step.Driver.dot(), "Continue", UiMsg.OnboardingNext(Step.GetApp), false)
 }
 
 fn qr_slot_box(mut v: ui.View<UiMsg>, t: Theme, message: str, color: ui.Color) {
@@ -226,8 +267,8 @@ fn onboarding_qr_box(mut v: ui.View<UiMsg>, image_id: ui.ImageId, label: str) {
     })
 }
 
-fn get_app_page(mut v: ui.View<UiMsg>, t: Theme, image_id: ui.ImageId) {
-    let page = page_open(mut v, t, "onboarding-get-app", 40.0)
+fn get_app_page(mut v: ui.View<UiMsg>, t: Theme, image_id: ui.ImageId, motion: bool) {
+    let page = page_open(mut v, t, "onboarding-get-app", 40.0, motion)
     v.col("get-app-body", ui.Box { w: .Fill, h: .Hug, gap: 20.0 }, |mut v| {
         onboarding_heading(mut v, t, "Step 2 of 3", "Get Sidetab on your tablet")
         let card_st = v.style(card_style(t))
@@ -241,7 +282,7 @@ fn get_app_page(mut v: ui.View<UiMsg>, t: Theme, image_id: ui.ImageId) {
             })
         })
     })
-    page_finish_primary(mut v, t, move page, Step.GetApp.dot(), "Continue", UiMsg.OnboardingNext(Step.Connect))
+    page_finish_primary(mut v, t, move page, Step.GetApp.dot(), "Continue", UiMsg.OnboardingNext(Step.Connect), false)
 }
 
 fn wifi_card(mut v: ui.View<UiMsg>, s: State, t: Theme, now_ns: u64, image_id: ui.ImageId) {
@@ -310,8 +351,8 @@ fn usb_card(mut v: ui.View<UiMsg>, s: State, t: Theme) {
     })
 }
 
-fn connect_page(mut v: ui.View<UiMsg>, s: State, t: Theme, now_ns: u64, image_id: ui.ImageId) {
-    let page = page_open(mut v, t, "onboarding-connect", 40.0)
+fn connect_page(mut v: ui.View<UiMsg>, s: State, t: Theme, now_ns: u64, image_id: ui.ImageId, motion: bool) {
+    let page = page_open(mut v, t, "onboarding-connect", 40.0, motion)
     v.col("connect-body", ui.Box { w: .Fill, h: .Hug, gap: 16.0 }, |mut v| {
         onboarding_heading(mut v, t, "Step 3 of 3", "Connect your tablet")
         let labels: [str; 2] = ["Wi-Fi", "USB"]
@@ -345,7 +386,7 @@ fn preference_row(mut v: ui.View<UiMsg>, t: Theme, key: str, label: str, switch_
     })
 }
 
-fn success_page(mut v: ui.View<UiMsg>, s: State, t: Theme) {
+fn success_page(mut v: ui.View<UiMsg>, s: State, t: Theme, motion: bool) {
     let tablet = match s.client {
         Option.Some(client) => client.device.clone(),
         Option.None => if s.tablets.is_empty() { "Your tablet".clone() } else { s.tablets[0u64].name.clone() },
@@ -356,9 +397,9 @@ fn success_page(mut v: ui.View<UiMsg>, s: State, t: Theme) {
         Option.Some(status) => status.is_enabled(),
         Option.None => false,
     }
-    let page = page_open(mut v, t, "onboarding-success", 94.0)
+    let page = page_open(mut v, t, "onboarding-success", 94.0, motion)
     v.col("success-body", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }, |mut v| {
-        stage(mut v, t)
+        stage(mut v, t, false)
         v.col("success-copy", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: insets(0.0, 44.0, 0.0, 0.0) }, |mut v| {
             let tst = v.style(ui.Style { font: title_font(t).font(.Center), color: .Some(t.c.text_base) })
             v.text_box("onboarding-title", "You're all set", .Fill, .Fixed { pt: 30.0 }, tst)
@@ -374,19 +415,19 @@ fn success_page(mut v: ui.View<UiMsg>, s: State, t: Theme) {
             })
         })
     })
-    page_finish_primary(mut v, t, move page, Step.Success.dot(), "Open Sidetab", UiMsg.OnboardingFinish)
+    page_finish_primary(mut v, t, move page, Step.Success.dot(), "Open Sidetab", UiMsg.OnboardingFinish, false)
 }
 
-pub fn onboarding_view(mut v: ui.View<UiMsg>, s: State, step: Step, t: Theme, now_ns: u64, image_id: ui.ImageId) {
+pub fn onboarding_view(mut v: ui.View<UiMsg>, s: State, step: Step, t: Theme, now_ns: u64, image_id: ui.ImageId, motion: bool) {
     let root_st = v.style(ui.Style { pad: insets(40.0, 0.0, 40.0, 40.0) })
     v.col("onboarding", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 0.0, style: root_st }, |mut v| {
         match step {
-            Step.Welcome => welcome_page(mut v, s, t),
-            Step.Permissions => permissions_page(mut v, s, t),
-            Step.Driver => driver_page(mut v, s, t),
-            Step.GetApp => get_app_page(mut v, t, image_id),
-            Step.Connect => connect_page(mut v, s, t, now_ns, image_id),
-            Step.Success => success_page(mut v, s, t),
+            Step.Welcome => welcome_page(mut v, s, t, motion),
+            Step.Permissions => permissions_page(mut v, s, t, motion),
+            Step.Driver => driver_page(mut v, s, t, motion),
+            Step.GetApp => get_app_page(mut v, t, image_id, motion),
+            Step.Connect => connect_page(mut v, s, t, now_ns, image_id, motion),
+            Step.Success => success_page(mut v, s, t, motion),
         }
     })
 }

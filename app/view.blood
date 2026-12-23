@@ -64,6 +64,7 @@ pub struct AppState {
     pub dark: bool,
     pub now_ns: u64,
     pub qr_image: ui.ImageId,
+    pub motion: bool = false,
 }
 
 pub fn AppState.new(move state: State, dark: bool, now_ns: u64) -> AppState {
@@ -79,7 +80,7 @@ pub fn draw_app(s: AppState, mut v: ui.View<UiMsg>) {
         v.col("window", ui.Box { w: .Fill, h: .Fill, style: root_st }, |mut v| {
             titlebar(mut v, s.state, t)
             if s.state.onboarding is Option.Some(step) {
-                onboarding_view(mut v, s.state, step, t, s.now_ns, s.qr_image)
+                onboarding_view(mut v, s.state, step, t, s.now_ns, s.qr_image, s.motion)
             } else {
                 v.scroll("viewport", ui.Box { w: .Fill, h: .Fill }, |mut v| {
                     v.col("page-center", ui.Box { w: .Fill, h: .Hug, align: .Center }, |mut v| {

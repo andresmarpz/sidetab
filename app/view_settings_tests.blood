@@ -3,6 +3,8 @@ namespace panel
 struct TestApp {
     now: u64 = 0u64
     dark: bool = false
+    motion: bool = false
+    entrance: bool = false
     state: State
 }
 
@@ -11,7 +13,9 @@ fn test_app(move state: State) -> TestApp {
 }
 
 fn test_draw(app: TestApp, mut v: ui.View<UiMsg>) {
-    draw_app(AppState.new(app.state.clone(), app.dark, app.now), mut v)
+    let mut_app = AppState.new(app.state.clone(), app.dark, app.now)
+    mut_app.motion = app.motion
+    draw_app(mut_app, mut v)
 }
 
 fn test_on(mut app: TestApp, move msg: UiMsg, move cmds: ui.Cmds<UiMsg>) -> ui.Cmds<UiMsg> {
@@ -247,14 +251,14 @@ test "the general section shows the login row only where the login item is known
     let w = settings_window()
     let card = page_content().child("general-section").child("general-card")
     let app = test_app(move settings_state())
-    let hidden_cases: [Option<LoginItemStatus>; 3] = [Option.None, Option.Some(LoginItemStatus.NotFound), Option.Some(LoginItemStatus.Unsupported)]
+    let hidden_cases: [Option<LoginItemStatus>; 2] = [Option.None, Option.Some(LoginItemStatus.Unsupported)]
     for hidden in hidden_cases {
         app.state.login_item = hidden
         test_step(mut w, app)
         assert has_node(w, page_content().child("general-section"))
         assert !has_node(w, card.child("login-item-row"))
     }
-    for shown in [LoginItemStatus.Enabled, LoginItemStatus.Disabled, LoginItemStatus.RequiresApproval] {
+    for shown in [LoginItemStatus.Enabled, LoginItemStatus.Disabled, LoginItemStatus.NeedsApproval] {
         app.state.login_item = Option.Some(shown)
         test_step(mut w, app)
         assert has_node(w, card.child("login-item-row"))
@@ -266,7 +270,7 @@ test "the login item approval link appears only while approval is pending" {
     let w = settings_window()
     let card = page_content().child("general-section").child("general-card")
     let app = test_app(move settings_state())
-    app.state.login_item = Option.Some(LoginItemStatus.RequiresApproval)
+    app.state.login_item = Option.Some(LoginItemStatus.NeedsApproval)
     test_step(mut w, app)
     assert has_node(w, card.child("login-item-row").child("copy").child("login-item-approval-link"))
     for settled in [LoginItemStatus.Enabled, LoginItemStatus.Disabled] {

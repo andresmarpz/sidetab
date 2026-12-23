@@ -280,14 +280,14 @@ fn login_row(mut v: ui.View<UiMsg>, s: State, t: Theme, content_w: f32) {
         Option.Some(st) => st,
         Option.None => return,
     }
-    if status is LoginItemStatus.NotFound | LoginItemStatus.Unsupported { return }
+    if status is LoginItemStatus.Unsupported { return }
     let enabled = status.is_enabled()
     let _ = content_w
     v.row("login-item-row", ui.Box { w: .Fill, h: .Hug, min_h: ROW_HEIGHT, pad: insets(16.0, 8.0, 16.0, 8.0), gap: 16.0, align: .Center, justify: .SpaceBetween }, |mut v| {
         v.col("copy", ui.Box { w: .Fill, h: .Hug, min_w: 0.0, gap: 2.0 }, |mut v| {
             let lbl = v.style(t.ty.body_medium.style(t.c.text_base))
             v.text_box("label", "Open at login", .Fill, .Fixed { pt: 21.0 }, lbl)
-            if status is LoginItemStatus.RequiresApproval {
+            if status is LoginItemStatus.NeedsApproval {
                 let st = v.style(ui.Style {
                     bg: .Some(ui.Color.clear())
                     hover_bg: .Some(ui.Color.clear())
@@ -322,7 +322,7 @@ fn dock_row(mut v: ui.View<UiMsg>, t: Theme, content_w: f32) {
 
 pub fn general_section(mut v: ui.View<UiMsg>, s: State, t: Theme, content_w: f32) {
     let shows_login = match s.login_item {
-        Option.Some(status) => !(status is LoginItemStatus.NotFound | LoginItemStatus.Unsupported),
+        Option.Some(status) => !(status is LoginItemStatus.Unsupported),
         Option.None => false,
     }
     v.col("general-section", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }, |mut v| {

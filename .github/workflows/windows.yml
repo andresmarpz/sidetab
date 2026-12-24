@@ -38,7 +38,7 @@ jobs:
   test:
     needs: build
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     defaults:
       run:
         shell: bash
@@ -64,3 +64,7 @@ jobs:
           python tools/dev.py streams --engine build/sidetab-engine.exe --parallel 1
           python tools/cursor_check.py --engine build/sidetab-engine.exe --port 7963
           python tools/interop_v3.py --engine build/sidetab-engine.exe --windows --python python
+      # Tiles, regions and regions with copy on scrolling and dragged pictures, as GPU textures:
+      # every decoded picture is checked and copies must be sent.
+      - name: Copies, checked pictures
+        run: python tools/pc_bench/copy_part.py --engine build/sidetab-engine.exe

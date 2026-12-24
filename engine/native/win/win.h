@@ -201,6 +201,9 @@ inline void win_log(const char *format, ...) {
 bool win_display_device_name(StHandle display, wchar_t out[32]);
 // The DXGI adapter owning the active virtual display output; false when there is no display.
 bool win_display_adapter(ComPtr<IDXGIAdapter1> &out);
+// PC benchmark only: GPU time of the changed pass (and search) of the last call, -1 when not timed.
+bool win_regions_time_gpu(StHandle regions);
+double win_regions_gpu_ms(StHandle regions);
 
 // Applies the process scheduling class once and raises this device's GPU thread priority.
 void win_apply_gpu_scheduling(ID3D11Device *device);

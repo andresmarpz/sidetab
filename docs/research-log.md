@@ -90,6 +90,22 @@ portrait). Mac: MacBook Pro M5.
 
 ## Entries (newest first)
 
+### 2026-12-23: a smaller compressor in Blood for lossless regions
+- Hypothesis: a level 1 compressor written for screen pixels gets within 15% of libzstd level 1, at most 3% larger than today.
+- Method: 74 MB of screenshot pixels in 256 KiB chunks, 10 passes. Phase split by sampling a scratch copy of `std.compress.zstd` (Blood 0.0.20) and a `clang -O3` libzstd 1.6.0. Each idea was tried inside that copy; times are medians of 5 interleaved runs. The variants' output was not decoded, so their sizes are unverified.
+- Phase split (ms, Blood / libzstd level 1): match finding 178 / 128, Huffman literals 41 / 35, FSE sequences 56 / 47, checksum and framing 31 / 0, literal copies 8 / -, table resets 1 / 0.
+- Numbers (ms, size against today):
+  - Today 323, 0%. libzstd level 1: 209, +4.8%. Level 2: 247, +2.5%. Level 3: 276, +1.4%.
+  - No content checksum: 291, 0% (-10%).
+  - No checksum, faster skipping (`>> 5`): 269, +1.5%. Best found, still 1.29x libzstd level 1.
+  - Tables 2^15 + 2^14 instead of 2^17 + 2^16: 282, +0.5%.
+  - One hash table, one probe: 314, +5.3%. Step 2: 280, +11%.
+  - Predefined FSE tables: no faster, +7%. Raw literals: -9%, +6%. So the size limit needs both entropy coders.
+  - `Encoder` with `checksum: false`: 399-509, slower than the one-shot call.
+- Verdict: **STOPPED**, nothing merged. Two ideas in a row gave under 5%.
+- Commit/branch: `port/zstd-blood` (this entry only).
+- Why: Blood's compressor is not slow for what it does. Without its checksum it takes 291 ms against 276 for libzstd level 3, and packs smaller. It runs a two-table finder, about level 3, and level 1 is not offered. What blocks us in `std`: the one-shot call always writes a checksum and has no level option, the streaming encoder that can drop the checksum is slower, and the entropy coders are private, so our own finder cannot use them. Our own compressor would need both entropy coders, far over 400 lines (std's four encoder files are about 2,300).
+
 ### 2026-12-23: hold new captures until the tablet's first ack
 - Hypothesis: after the capture handshake, the worst frames are still in the first 250 ms. The host does not pace before the first ACK, so frames queue while the tablet sets up its surfaces and decoder.
 - Method: one set in flight until the first ACK (250 ms cap for tablets without ACKs); a REGION skipped in that window is kept and sent after 50 ms if no newer capture arrives. Also tried: keeping every skipped REGION (not only at startup), resending it at once on ACK, and no hidden prime.

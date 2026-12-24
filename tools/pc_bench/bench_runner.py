@@ -926,8 +926,9 @@ class Bench:
         data = copy_part.run(NEW_ENGINE, rounds=1 if FAST else 2, on_spawn=self.job.assign,
                              out_root=str(WORK), report=report)
         for record in data["runs"]:
-            if record["error"]:
-                record["error"] = self.sanitize(record["error"])
+            for key in ("error", "texture_error"):
+                if record.get(key):
+                    record[key] = self.sanitize(record[key])
             record["error_examples"] = [self.sanitize(x) for x in record.get("error_examples", [])]
         data["errors"] = [self.sanitize(x) for x in data["errors"]]
         data["error"] = data["errors"][0] if data["errors"] else None

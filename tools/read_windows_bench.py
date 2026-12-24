@@ -554,14 +554,15 @@ def copy_section(result):
         lines.append("")
         return lines
     lines.append("Scripted 60 fps scenes as GPU textures, engine to a simulated tablet over USB. "
-                 "CPU per frame includes drawing the scene. tiles is today's Windows default.")
+                 "CPU per frame includes drawing the scene. tiles is today's Windows default. "
+                 "frames cpu: the GPU textures failed, so do not compare that row's CPU or speed.")
     lines.append("")
-    lines.append("| Scene | Stream | fps | KB a run | CPU ms/frame | latency p50 ms | p95 ms | copies | failed |")
-    lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|")
+    lines.append("| Scene | Stream | frames | fps | KB a run | CPU ms/frame | latency p50 ms | p95 ms | copies | failed |")
+    lines.append("|---|---|---|---:|---:|---:|---:|---:|---:|---:|")
     for row in data["rows"]:
         kilobytes = None if row.get("bytes") is None else row["bytes"] / 1024.0
-        lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %d/%d |" % (
-            row["scene"], row["config"], fmt(row.get("fps"), 1), fmt(kilobytes, 0),
+        lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %d/%d |" % (
+            row["scene"], row["config"], row.get("frames"), fmt(row.get("fps"), 1), fmt(kilobytes, 0),
             fmt(row.get("cpu_ms_per_frame"), 2), fmt(row.get("latency_p50_ms"), 1),
             fmt(row.get("latency_p95_ms"), 1), fmt(row.get("copy_ops"), 0), row["failed"], row["runs"]))
     for error in (data.get("errors") or [])[:6]:

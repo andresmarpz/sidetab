@@ -2,7 +2,9 @@
 """Tiles (the Windows default), lossless regions and regions with copy on moving scenes.
 
 The engine gets its scripted frames as GPU textures, as capture delivers them. The latency lab's
-tablet decodes and checks every picture. Part of the PC benchmark; also runs alone:
+tablet decodes and checks every picture. When a stream shows nothing from textures (the software
+renderer cannot scale them), it runs again from CPU frames and is marked so. Part of the PC
+benchmark; also runs alone:
     python tools/pc_bench/copy_part.py --engine build/sidetab-engine.exe
 """
 import argparse
@@ -43,13 +45,13 @@ def engine_complaints(out_dir):
     return " | ".join(dict.fromkeys(bad or lines[-5:]))[:900]
 
 
-def run_one(engine, scene, config, seed, on_spawn=None, out_root=None):
+def run_one(engine, scene, config, seed, on_spawn=None, out_root=None, frames="gpu"):
     name, regions, copy = config
-    record = {"config": name, "scene": scene, "round": seed, "ok": False, "error": None}
+    record = {"config": name, "scene": scene, "round": seed, "frames": frames, "ok": False, "error": None}
     saved = {key: os.environ.get(key) for key in ("SIDETAB_FAKE_GPU_FRAMES", "SIDETAB_REGION_COPY")}
     out_dir = None
     try:
-        set_env("SIDETAB_FAKE_GPU_FRAMES", "1")
+        set_env("SIDETAB_FAKE_GPU_FRAMES", "1" if frames == "gpu" else None)
         set_env("SIDETAB_REGION_COPY", "1" if copy else None)
         sim = latency_lab.SimTablet(str(engine), scene, "usb", seed, regions=regions,
                                     on_spawn=on_spawn, out_root=out_root)
@@ -71,6 +73,7 @@ def run_one(engine, scene, config, seed, on_spawn=None, out_root=None):
             record["error"] = "lossless regions were %s" % ("not on" if regions else "on")
         elif not scored["shown_changes"]:
             record["error"] = "no picture arrived: %s" % engine_complaints(out_dir)
+            record["no_picture"] = True
         elif copy and not scored["copy_ops"]:
             record["error"] = "no COPY op was sent"
         elif record["picture_errors"]:
@@ -93,7 +96,8 @@ def summarize(runs):
     for scene in SCENES:
         for name, _, _ in CONFIGS:
             mine = [r for r in runs if r["config"] == name and r["scene"] == scene]
-            row = {"config": name, "scene": scene, "runs": len(mine), "failed": sum(not r["ok"] for r in mine)}
+            row = {"config": name, "scene": scene, "runs": len(mine), "failed": sum(not r["ok"] for r in mine),
+                   "frames": "cpu" if any(r["frames"] == "cpu" for r in mine) else "gpu"}
             for key in ("fps", "bytes", "cpu_ms_per_frame", "latency_p50_ms", "latency_p95_ms", "copy_ops"):
                 values = [r[key] for r in mine if r.get(key) is not None]
                 row[key] = statistics.median(values) if values else None
@@ -112,10 +116,14 @@ def run(engine, rounds=2, on_spawn=None, out_root=None, report=None):
         for scene in SCENES:
             for config in order:
                 record = run_one(engine, scene, config, round_number, on_spawn, out_root)
+                if record.get("no_picture"):
+                    reason = record["error"]
+                    record = run_one(engine, scene, config, round_number, on_spawn, out_root, frames="cpu")
+                    record["texture_error"] = reason
                 runs.append(record)
-                print("  %s %s round %d: %s" % (
-                    scene, config[0], round_number, "ok" if record["ok"] else "FAILED " + str(record["error"])),
-                    flush=True)
+                print("  %s %s round %d, %s frames: %s" % (
+                    scene, config[0], round_number, record["frames"],
+                    "ok" if record["ok"] else "FAILED " + str(record["error"])), flush=True)
                 if report:
                     report(data(runs))
     return data(runs)

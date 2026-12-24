@@ -1433,6 +1433,14 @@ int32_t st_regions_shift_mismatch(StHandle handle, StHandle frame, int32_t dx, i
     }
 }
 
+// No shift search on Windows yet: no votes, so no frame is sent with copies.
+int32_t st_regions_changed_search(StHandle regions, StHandle frame, uint32_t *bits, size_t words, const StPoint *, size_t,
+                                  int32_t, int32_t, int32_t, const StPixelRect *, int32_t *shift, size_t shift_len, uint32_t *,
+                                  size_t) {
+    if (shift && shift_len >= 3) shift[2] = 0;
+    return st_regions_changed(regions, frame, bits, words);
+}
+
 int32_t st_regions_probe_hashes(StHandle handle, StHandle frame, const StPoint *points, size_t count,
                                 uint64_t *hashes, size_t hash_cap, uint32_t *uniform, size_t uniform_cap) {
     try {

@@ -80,43 +80,6 @@ priv fn read_points(c: std.json.Cursor) -> Vec<(i64, i64)> fails { std.json.Bad 
     out
 }
 
-priv fn read_probes(c: std.json.Cursor) -> Vec<sidetab.region_copy.Probe> fails { std.json.Bad } {
-    let cur = c
-    let out: Vec<sidetab.region_copy.Probe> = []
-    loop {
-        match cur.next_elem()? {
-            .Some(el) => {
-                out.push(sidetab.region_copy.Probe {
-                    x: el.index(0u64)?.as_i64()?
-                    y: el.index(1u64)?.as_i64()?
-                    hash: el.index(2u64)?.as_u64()?
-                    uniform: el.index(3u64)?.as_bool()?
-                })
-            }
-            .None => break
-        }
-    }
-    out
-}
-
-priv fn read_matches(c: std.json.Cursor) -> Vec<sidetab.region_copy.ProbeMatch> fails { std.json.Bad } {
-    let cur = c
-    let out: Vec<sidetab.region_copy.ProbeMatch> = []
-    loop {
-        match cur.next_elem()? {
-            .Some(el) => {
-                out.push(sidetab.region_copy.ProbeMatch {
-                    x: el.index(0u64)?.as_i64()?.to_i32()
-                    y: el.index(1u64)?.as_i64()?.to_i32()
-                    probe: el.index(2u64)?.as_i64()?.to_i32()
-                })
-            }
-            .None => break
-        }
-    }
-    out
-}
-
 priv fn fill_segments(list: Vec<u64>, blocks_x: u64, canvas_h: i64) -> sidetab.region_copy.SegmentMask {
     let mask = sidetab.region_copy.SegmentMask.new(blocks_x.to_i64(), canvas_h, .None)
     for index in list { mask.set(index) }
@@ -173,30 +136,6 @@ test "copy planner vectors" {
                         }
                     }
                 }
-            } else if function == "probePositions" {
-                let blocks_x = entry.field("blocksX")?.as_u64()?
-                let canvas_w = entry.field("canvasW")?.as_i64()?
-                let canvas_h = entry.field("canvasH")?.as_i64()?
-                let limit = entry.field("limit")?.as_u64()?
-                let blocks = read_u64_list(entry.field("blocks")?)? 
-                let expect = read_points(entry.field("expect")?)? 
-                let blocks_y = (canvas_h + 63) / 64
-                let mask = sidetab.block_mask.BlockMask.new(
-                    blocks_x, blocks_y.to_u64(), canvas_w.to_u32(), canvas_h.to_u32()
-                )
-                for block in blocks { mask.set(block) }
-                let got_raw = sidetab.region_copy.probe_positions(mask, canvas_w, canvas_h, limit)
-                let got: Vec<(i64, i64)> = []
-                for p in got_raw { got.push((p.x.to_i64(), p.y.to_i64())) }
-                assert got == expect
-            } else if function == "voteShifts" {
-                let probes = read_probes(entry.field("probes")?)? 
-                let matches = read_matches(entry.field("matches")?)? 
-                let expect = read_points(entry.field("expect")?)? 
-                let got_raw = sidetab.region_copy.vote_shifts(probes, matches)
-                let got: Vec<(i64, i64)> = []
-                for s in got_raw { got.push((s.dx, s.dy)) }
-                assert got == expect
             } else {
                 assert false
             }
@@ -256,20 +195,13 @@ priv fn copy_hot_path(
     mut merge_scratch: sidetab.region_copy.RectScratch,
     mut merged_out: Vec<sidetab.region_copy.PixelRect>,
     mut copy_scratch: sidetab.region_copy.RectScratch,
-    mut copies: Vec<sidetab.region_copy.RegionCopy>,
-    probes: [sidetab.region_copy.Probe],
-    matches: [sidetab.region_copy.ProbeMatch],
-    mut vote_scratch: sidetab.region_copy.VoteScratch,
-    mut shifts: Vec<sidetab.region_copy.RegionShift>,
-    mut probe_out: Vec<sidetab.region_copy.ProbePosition>
+    mut copies: Vec<sidetab.region_copy.RegionCopy>
 ) -> u64 {
     sidetab.region_copy.fine_rects_into(segs, within, 192, 128, 3, 2048, mut scratch, mut out)
     sidetab.region_copy.merged_rects_into(within, .None, mut merge_scratch, mut merged_out)
     let ok = sidetab.region_copy.copy_rects_into(segs, 0, -37, 192, mut copy_scratch, mut copies)
-    sidetab.region_copy.probe_positions_into(within, 192, 128, 512, mut probe_out)
-    sidetab.region_copy.vote_shifts_into(probes, matches, mut vote_scratch, mut shifts)
     let extra = if ok { copies.len() } else { 0u64 }
-    out.len() + merged_out.len() + extra + shifts.len() + probe_out.len()
+    out.len() + merged_out.len() + extra
 }
 
 test "copy hot path allocates nothing" {
@@ -283,24 +215,12 @@ test "copy hot path allocates nothing" {
     let merged_out: Vec<sidetab.region_copy.PixelRect> = []
     let copy_scratch = sidetab.region_copy.RectScratch.new()
     let copies: Vec<sidetab.region_copy.RegionCopy> = []
-    let probes: Vec<sidetab.region_copy.Probe> = []
-    let matches: Vec<sidetab.region_copy.ProbeMatch> = []
-    for i in 0..10u64 {
-        probes.push(sidetab.region_copy.Probe { x: i.to_i64() * 64, y: 16, hash: 1000 + i, uniform: false })
-        matches.push(sidetab.region_copy.ProbeMatch { x: i.to_i32() * 64, y: 53, probe: i.to_i32() })
-    }
-    let vote_scratch = sidetab.region_copy.VoteScratch.new()
-    let shifts: Vec<sidetab.region_copy.RegionShift> = []
-    let probe_out: Vec<sidetab.region_copy.ProbePosition> = []
     sidetab.region_copy.fine_rects_into(segs, within, 192, 128, 3, 2048, mut scratch, mut out)
     sidetab.region_copy.merged_rects_into(within, .None, mut merge_scratch, mut merged_out)
     let _ = sidetab.region_copy.copy_rects_into(segs, 0, -37, 192, mut copy_scratch, mut copies)
-    sidetab.region_copy.probe_positions_into(within, 192, 128, 512, mut probe_out)
-    sidetab.region_copy.vote_shifts_into(probes.view_of(), matches.view_of(), mut vote_scratch, mut shifts)
     let kept = copy_hot_path(
         segs, within, mut scratch, mut out, mut merge_scratch, mut merged_out,
-        mut copy_scratch, mut copies, probes.view_of(), matches.view_of(),
-        mut vote_scratch, mut shifts, mut probe_out
+        mut copy_scratch, mut copies
     )
     assert kept > 0
 }

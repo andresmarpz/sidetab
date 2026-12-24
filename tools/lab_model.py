@@ -30,10 +30,11 @@ REGION_DRAW_MS = 0.7                # assumption: overlay draw/swap bookkeeping 
 STILL_PNG_DECODE_MS = 1.5           # assumption: PNG decode + upload setup inside UPLOAD_*
 
 # Hard facts: region decode on one core: typing 0.05 ms, drag 0.34 ms, full-page scroll
-# ~20 ms zstd / 8 ms LZ4 (without COPY) / ~1 ms with COPY. Raw expansion dominates.
+# ~20 ms zstd / 8 ms LZ4 (without COPY). Raw expansion dominates.
 REGION_DECODE_FLOOR_MS = 0.05
 REGION_DECODE_RAW_BYTES_PER_S = 600_000_000.0   # fits 11.5 MB -> ~19 ms
-REGION_COPY_DECODE_MS = 1.0
+# assumption: the tablet GPU pass for COPY ops, not measured; spec 04 allows p95 <= 2 ms.
+REGION_COPY_MS = 1.0
 
 # Current-signal constants used by benchmark logs.
 PANEL_HZ = 120.0

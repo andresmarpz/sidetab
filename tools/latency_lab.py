@@ -36,6 +36,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import drag_picture
 import lab_model
 import lab_scene
 import probe
@@ -110,7 +111,8 @@ def make_hello(width=FULL_W, height=FULL_H, fps=60):
         "active": True,
         "stills": ["png"],
         "hybrid": {"scaled": HYBRID_SCALED, "adaptive": True},
-        "regions": {"codecs": ["zstd", "lz4", "raw"], "maxRawBytes": width * height * 3},
+        "regions": {"codecs": ["zstd", "lz4", "raw"], "maxRawBytes": width * height * 3,
+                    **({"copy": 1} if os.environ.get("SIDETAB_REGION_COPY") == "1" else {})},
         "cursor": ["png"],
     }
     return json.dumps(hello, separators=(",", ":")).encode("utf-8")
@@ -520,6 +522,8 @@ class SimTablet:
             "SIDETAB_FAKE_SEED": str(self.seed),
             "SIDETAB_CAPTURE_FPS": str(self.capture_fps),
         }
+        if self.scenario == "real_drag":
+            env_set["SIDETAB_LAB_PICTURE"] = drag_picture.build()
         for k, v in env_set.items():
             saved[k] = os.environ.get(k)
             os.environ[k] = v
@@ -702,14 +706,13 @@ class SimTablet:
             raw = info["rawBytes"]
             codec = info["codec"]
             speed = 600_000_000.0 if codec == 1 else (1_400_000_000.0 if codec == 2 else 1_800_000_000.0)
-            if info["flags"] & 2:
-                dur = lab_model.REGION_COPY_DECODE_MS
-            else:
-                dur = lab_model.REGION_DECODE_FLOOR_MS + raw / speed * 1000.0
+            dur = lab_model.REGION_DECODE_FLOOR_MS + raw / speed * 1000.0
             dec_start = t_arrive
             dec_end = int(dec_start + dur * 1000)
             upload = lab_model.UPLOAD_FLOOR_MS + (lab_model.UPLOAD_FULL_MS - lab_model.UPLOAD_FLOOR_MS) * (
                 pixels / float(FULL_W * FULL_H)) + lab_model.REGION_DRAW_MS
+            if info["flags"] & 2:
+                upload += lab_model.REGION_COPY_MS
             comp_start = max(dec_end, self.gpu_free_us)
             swap = int(comp_start + upload * 1000)
             self.gpu_free_us = swap
@@ -1114,6 +1117,9 @@ def score_run(res):
     lossless_messages = 0
     pending_dirty = None
     tick_ref_cache = {}
+    # The tablet's lossless pixels, so that COPY ops are applied and checked like rect pixels.
+    canvas = Image.new("RGB", (width, height))
+    copy_neg = False
     h264_ctx = {}
     h264_rung_seen_message = collections.Counter()
     region_msgs_by_tick = collections.Counter()
@@ -1183,6 +1189,20 @@ def score_run(res):
         else:
             exact_since = None
 
+    def mark_copied_blocks(canvas, boxes):
+        nonlocal exact_count, exact_since
+        for x0, y0, x1, y1 in boxes:
+            for br in range(y0 // 64, min((y1 + 63) // 64, blocks_y)):
+                for bc in range(x0 // 64, min((x1 + 63) // 64, blocks_x)):
+                    box = (bc * 64, max(br * 64, lab_scene.BAR_H), min(bc * 64 + 64, width), min(br * 64 + 64, height))
+                    same = box[1] >= box[3] or not ImageChops.difference(
+                        canvas.crop(box), final_img.crop(box)).getbbox()
+                    idx = br * blocks_x + bc
+                    if br * 64 >= lab_scene.BAR_H and exact[idx] != same:
+                        exact[idx] = 1 if same else 0
+                        exact_count += 1 if same else -1
+        exact_since = (exact_since or last_visible_time) if exact_count >= total_blocks else None
+
     # Decode and verify each event in arrival order.
     for ev in events:
         kind = ev["kind"]
@@ -1209,7 +1229,20 @@ def score_run(res):
                 continue
             rects = info["rects"]
             pixels = info["pixels"]
+            copies = info.get("copies") or []
+            if copies:
+                before = canvas.copy()
+                for sx, sy, dx, dy, w, h in copies:
+                    canvas.paste(before.crop((sx, sy, sx + w, sy + h)), (dx, dy))
+            off = 0
+            for rx, ry, rw, rh in rects:
+                canvas.paste(Image.frombytes("RGB", (rw, rh), pixels[off:off + rw * rh * 3]), (rx, ry))
+                off += rw * rh * 3
             stamp = read_barcode_rects(rects, pixels)
+            stamped = stamp is not None
+            if stamp is None and copy_neg:
+                # Fine rects carry only the changed rows of the bar; the tablet shows all of it.
+                stamp = read_barcode_image(canvas)
             tick = None
             created = None
             is_capture = False
@@ -1234,11 +1267,18 @@ def score_run(res):
             max_tick_seen = max(max_tick_seen, tick)
             # Verify every content pixel in the region against the reference picture.
             if not (rect_matches_image(rects, pixels, ref, width, height)
-                    or (stamp is None and newer_picture_matches(rects, pixels, tick, info["pts"]))):
+                    or (not stamped and newer_picture_matches(rects, pixels, tick, info["pts"]))):
                 errors["pixel_mismatch"] += 1
                 errors["region_errors"] += 1
                 if len(error_examples) < 5:
                     error_examples.append("REGION pixels tick %d pts %d" % (tick, info["pts"]))
+            boxes = [(dx, max(dy, lab_scene.BAR_H), dx + w, dy + h) for _, _, dx, dy, w, h in copies
+                     if dy + h > lab_scene.BAR_H]
+            if any(ImageChops.difference(canvas.crop(box), ref.crop(box)).getbbox() for box in boxes):
+                errors["pixel_mismatch"] += 1
+                errors["region_errors"] += 1
+                if len(error_examples) < 5:
+                    error_examples.append("COPY pixels tick %d pts %d" % (tick, info["pts"]))
             if is_capture:
                 tick_visible[tick] = min(tick_visible.get(tick, 1 << 62), ev["t_visible"])
                 tick_shown_event[tick] = ev
@@ -1246,7 +1286,9 @@ def score_run(res):
                 if tick == stop_tick and created is not None:
                     stop_created = created if stop_created is None else min(stop_created, created)
             mark_lossless_blocks(rects, pixels, tick)
-            decoded_events.append({"ev": ev, "tick": tick, "stamp": stamp is not None,
+            if copies:
+                mark_copied_blocks(canvas, boxes)
+            decoded_events.append({"ev": ev, "tick": tick, "stamp": stamped,
                                     "created": created, "info": info})
             continue
         if kind == STILL:
@@ -1777,6 +1819,8 @@ def device_run(engine, scenario, seed, seconds, capture_fps, extra_engine_args=N
         "SIDETAB_FAKE_SEED": str(seed),
         "SIDETAB_CAPTURE_FPS": str(capture_fps),
     }
+    if scenario == "real_drag":
+        env_set["SIDETAB_LAB_PICTURE"] = drag_picture.build()
     for k, v in env_set.items():
         saved[k] = os.environ.get(k)
         os.environ[k] = v

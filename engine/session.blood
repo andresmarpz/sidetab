@@ -337,7 +337,6 @@ pub struct RegionsState {
     pub copy_allowed: bool,
     pub copy_env_checked: bool,
     pub copy_negotiated: bool,
-    pub last_shift: Option<sidetab.region_copy_detect.Previous>,
     pub codec: sidetab.region_codec.Codec,
     pub needs_refresh: bool,
     pub rate_governor: Option<sidetab.rate_governor.RateGovernor>,
@@ -597,7 +596,6 @@ pub fn Session.new(
             copy_allowed: region_copy_allowed
             copy_env_checked: false
             copy_negotiated: false
-            last_shift: .None
             codec: sidetab.region_codec.Codec.Raw
             needs_refresh: false
             rate_governor: .None
@@ -1047,7 +1045,7 @@ pub fn run_session(
     move link: ClientLink,
     move mail: Mailbox<SessionMail>,
     move to_engine: Sender<EngineMail>,
-) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
+) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let session = Session.new(move config, move link, move to_engine)
     session.queue = mail.queue
     let sender = mail.sender()

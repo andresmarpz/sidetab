@@ -133,11 +133,12 @@ The Swift snippets below record the original design. Current implementation:
 
 | File | What it holds |
 |---|---|
-| `engine/region_gpu.blood`, `engine/native/mac/regions.m`, `engine/native/win/regions.cpp` | Segment diff, shift-mismatch, probe hashing, reference copies and detection (§5.2). |
-| `core/region_copy.blood` (`tools/region_copy.py` reference) | Pure: `SegmentMask`, fine-rect builder, copy-rect builder, vote (§5.3). |
+| `engine/region_gpu.blood`, `engine/native/mac/regions.m` | Segment diff, shift search and reference copies (§5.2). Windows has no search yet. |
+| `core/region_copy.blood` (`tools/region_copy.py` reference) | Pure: `SegmentMask`, fine-rect builder, copy-rect builder (§5.3). |
+| `core/region_copy_detect.blood` | Pure: which blocks to probe and which copies a found shift allows (§5.4). |
 | `core/region_codec.blood`, `core/region_decode.blood` | Encode and parse copies and fine rects (§4). |
 | `engine/session_regions.blood` | Detection in `handle_region_frame`, fine rects in packing, telemetry (§5.4). |
-| `core/region_copy_detect_tests.blood` | End-to-end COPY scenarios through a CPU model of the region GPU (§8.2). |
+| `core/region_copy_detect_tests.blood`, `engine/region_gpu_tests.blood` | Copy planning rules and the Metal search (§8.2). |
 | `core/region_copy_tests.blood` | Vector sections (§8.1). |
 | `core/settings.blood`, `engine/main.blood` | `--no-region-copy` and the `SIDETAB_REGION_COPY` guard. |
 | `engine/session_link.blood`, `core/telemetry.blood` | New `region` line fields (§5.5). |
@@ -150,15 +151,6 @@ The current GPU operations live in `engine/region_gpu.blood` and the native kern
 /// Changed segments vs the reference (replaces the block-flag diff; changedBlocks(_:) stays
 /// as `changedSegments(_:).blocks()` for callers that want blocks).
 func changedSegments(_ surface: IOSurface) -> SegmentMask
-/// Segments in `area` (pixel rect, block-column aligned in x) where any pixel p has
-/// p - d outside the canvas or current[p] != reference[p - d].
-func shiftMismatch(_ surface: IOSurface, shift: (dx: Int, dy: Int), area: PixelRect) -> SegmentMask
-/// 64-bit hashes of the current frame's 64-px row windows at `positions` (top-left pixels),
-/// plus a uniform flag (all 64 pixels equal).
-func probeHashes(_ surface: IOSurface, positions: [(x: Int, y: Int)]) -> [(hash: UInt64, uniform: Bool)]
-/// Every reference position (x, y) in `area` whose 64-px row window hash is in `sortedHashes`.
-/// Returns (x, y, index into sortedHashes); stops at `limit` matches (sets `truncated`).
-func referenceMatches(sortedHashes: [UInt64], area: PixelRect, limit: Int) -> (matches: [(x: Int32, y: Int32, probe: Int32)], truncated: Bool)
 /// Applies `copies` to the reference with snapshot semantics (§4.2): blit every source into a
 /// private scratch texture at the same coordinates, then every scratch source to its
 /// destination. One command buffer. The scratch texture is allocated lazily at canvas size.
@@ -171,20 +163,11 @@ Kernels:
   `segFlags[y * blocksX + x / 64]` (a `uint` buffer of `H * blocksX`, zeroed by a blit fill
   in the same command buffer). Keep `invalidateReference()` and `invalidate(blocks:)`: they
   now set whole blocks' segments.
-- **Shift mismatch.** One thread per pixel of `area`; `src = p - d`; if `src` is outside the
-  canvas or the values differ, store 1 into the segment flag. Segments outside `area` are 0
-  in the result.
-- **Hash.** For a window starting at `(x, y)`:
-  `h = Σ_{k=0}^{63} v[x+k] * P^(63-k)` (mod 2^64, `ulong` arithmetic), `P = 0x100000001B3`,
-  `v` the 32-bit BGRA value. Windows are always 64 px wide and fully inside the canvas.
-  Collisions only cost a failed candidate: §5.3 verifies every pixel.
-- **Reference matches.** One thread per position `(x, y)` with `x + 64 <= area.maxX`.
-  Compute the window hash (direct 64-read sum is acceptable; a per-row prefix pass may be
-  added if the timing target in §5.6 is missed), binary-search `sortedHashes` (≤ 512
-  entries, in a constant buffer), and on a hit append through an atomic counter into a match
-  buffer of `limit` entries (65,536).
+- **Shift search** (§5.4). Probe pick, search and mismatch, encoded after the segment diff in
+  the same command buffer.
 
-All calls are synchronous (commit + wait) like the existing ones, and timed for telemetry.
+The diff is waited for. Copies are not: they run before the next command on the same queue, and
+an error there fails the next waiting call.
 
 ### 5.3 RegionCopy (pure, shared semantics with `tools/region_copy.py`)
 
@@ -203,18 +186,6 @@ func fineRects(_ segs: SegmentMask, within blocks: BlockMask, canvasW: Int, canv
 /// fineRects with gapRows 0; each destination rect becomes RegionCopy(sx: x - dx, sy: y - dy,
 /// dx: x, dy: y, w, h). nil if more than 64 rects.
 func copyRects(_ matched: SegmentMask, shift: (dx: Int, dy: Int), canvasW: Int) -> [RegionCopy]?
-/// Probe selection: for each block of `changed` (row-major), positions (bx*64, by*64+16) and
-/// (bx*64, by*64+48) where the window fits in the canvas; if n > 512, keep
-/// positions[(j * n) / 512] for j in 0..<512.
-func probePositions(_ changed: BlockMask, canvasW: Int, canvasH: Int) -> [(x: Int, y: Int)]
-/// `matches[i].probe` indexes `probes` (map the GPU's sorted-hash index back: hashes of valid
-/// probes are unique). Vote: drop uniform probes and probes whose hash occurs more than once
-/// among all probes; for each
-/// remaining probe with 1...4 reference matches, add one vote per match for d = probe - match,
-/// skipping d == (0, 0). Return up to 2 shifts with votes >= max(8, valid/10), most votes first
-/// (ties: smaller |dy|, then smaller |dx|, then dy, then dx).
-func voteShifts(probes: [(x: Int, y: Int, hash: UInt64, uniform: Bool)],
-                matches: [(x: Int32, y: Int32, probe: Int32)]) -> [(dx: Int, dy: Int)]
 ```
 
 `tools/region_copy.py` is the reference for every function here (including the exact
@@ -227,23 +198,29 @@ merge order); the `copyPlanner[]` vectors pin it down.
 
 Only when CONFIG `copy` is true; otherwise the current code path runs unchanged.
 
-1. After the skip checks: `segs = gpu.changedSegments(surface)`, `changed = segs.blocks()`.
-   Return if empty. Refresh handling unchanged.
-2. **Detect** when `changed.count >= copyMinBlocks` (16):
-   1. Candidates, in order: the previous frame's accepted shift (if any, `lastShift`); then
-      `voteShifts(...)` from `probePositions(changed)`, `probeHashes`, and
-      `referenceMatches(area: bbox(changed) in pixels)`. Skip the probe stage when
-      `lastShift` was accepted with `matched >= 0.8 * segs.count`.
-   2. For each candidate (at most 3 verifications per frame):
-      `mm = gpu.shiftMismatch(surface, shift: d, area: bbox(changed))`,
-      `matched = segs − mm`.
-   3. **Ownership filter:** drop matched segments in video-owned blocks, and those whose
-      source segment (`x − dx … x − dx + 63` at row `y − dy`) touches a video-owned block.
-      (`RegionPlanner` gets `func isVideoOwned(block: Int) -> Bool`.)
-   4. Accept the first candidate with `matched.count >= max(1024, segs.count / 2)` and
-      `copyRects(matched, d) != nil`.
-3. **Apply** an accepted candidate: `gpu.applyCopies(copies)`; `segs = segs − matched`;
-   `changed = segs.blocks()`; `lastShift = d`. Not accepted: `lastShift = nil`.
+1. After the skip checks: the block diff, or with the search armed
+   `segs = gpu.changedSegments(surface)` and `changed = segs.blocks()`. Return if empty, and
+   disarm. Refresh handling unchanged.
+2. **Detect.** A frame with 16 or more changed blocks outside video arms the search. While it
+   is armed, the search shares the segment diff's pass. Otherwise the frame takes the plain block
+   diff of the copy-off path, and only a change that large is compared again with the search (a
+   motion's first frame). So typing and video cost the same as with copy off.
+   1. **Probes:** 32 of those blocks, evenly spread. In each, the pixel row with the most
+      changes of colour among the rows that differ from the row above. Scaled content repeats
+      rows, and a repeated row matches several shifts.
+   2. **Search:** every shift within ±32 px of the last accepted shift (zero when a motion
+      starts), and along each axis up to ±256 px. A miss keeps that centre, and the frame after a
+      lost shift searches ±128 px: a window that turns around moves further than ±32. A shift gets one vote per probe whose two rows (the row and the
+      one above) are in the reference at that shift.
+   3. **Verify** the most voted shift per pixel, over the eligible blocks' box widened by the
+      expected move. It needs 4 votes.
+   4. **Ownership filter:** drop matched segments in video-owned blocks, and those whose source
+      segment (`x − dx … x − dx + 63` at row `y − dy`) touches a video-owned block.
+   5. **Runs:** per block column, keep the runs of matched rows that hold a changed row, so
+      unchanged rows inside moved content join their neighbours. Drop runs shorter than 1, 16
+      or 64 rows until 64 copies are enough. The copies must spare 1024 changed segments.
+3. **Apply** the copies: `gpu.applyCopies(copies)`; `segs = segs − copied`;
+   `changed = segs.blocks()`; `d` is the next search's centre.
    From here on, **any failure that returns without queueing this frame's REGION** (compress
    failure, etc.) must call `requestRegionRefresh()`: the reference already moved.
 4. `planner.observe(changed, …)` and the rest as today, with two changes:
@@ -275,7 +252,7 @@ copy pixels when present.
 ### 5.6 Timing targets (M5, 2400×1600)
 
 - `changedSegments` ≤ 1.5 ms p95 (as the block diff today).
-- Detection (probes + matches + verifications) ≤ 3 ms p95 on a full-canvas scroll.
+- Detection (extra diff time + planning) ≤ 1 ms p95; nothing when the screen does not move.
 - `applyCopies` ≤ 0.5 ms p95.
 
 ## 6. Tablet (Android)
@@ -327,31 +304,23 @@ Generated by `tools/gen_region_vectors.py` with a new pure reference module
 - `copyInvalid[]`: one per rule in §4 (copy outside canvas, zero size, overlapping
   destinations, bit 0 with bit 1, `rectCount` 0 without bit 1, fine rect overlap on the
   segment grid, x not aligned, bit 1 without negotiation).
-- `copyPlanner[]`: `fineRects`, `copyRects` and `voteShifts` cases with expected outputs
-  (gap bridging, column merge, the 2048-rect fallback, 65 copy rects → nil, vote ties,
-  ambiguous probes dropped).
+- `copyPlanner[]`: `fineRects` and `copyRects` cases with expected outputs (gap bridging,
+  column merge, the 2048-rect fallback, 65 copy rects → nil).
 
 The Blood tests encode and match bytes, parse, and run the pure functions.
 Kotlin `ProtocolRegionTest` parses `copyMessages`/`copyInvalid` and checks the post-copy
 canvas SHA with a CPU apply helper (`RegionCopyApply.kt`, test-only or internal). The Android
 native decoder checks the same vectors through `android/regions`.
 
-### 8.2 COPY scenarios in `core/region_copy_detect_tests.blood` (end to end, CPU model)
+### 8.2 COPY detection
 
-The Blood test creates BGRA buffers and runs the copy detection and pack logic plus
-a CPU tablet simulator (copies with snapshot semantics, then rects) on these cases:
-
-1. vertical scroll by 37 px of a text-like area at x 213…2201 (not block aligned), with a
-   static sidebar and a scrollbar thumb that moves;
-2. horizontal scroll by −52 px;
-3. a window (900×600, textured) moved by (−23, +11) over a textured background;
-4. the same scroll repeated 10 frames (exercises `lastShift`);
-5. a change that is not a shift (new random content): no copy, plain REGION;
-6. a scroll whose source blocks are video-owned: copy dropped or reduced, still exact.
-
-For each frame: the simulator's canvas must equal the current frame bit-exactly; print bytes
-and timings; fail if case 1's compressed bytes exceed 20 KB per frame or detection is not
-used. Exit 0/1.
+- `core/region_copy_detect_tests.blood`: the planning rules (unchanged rows, minimum saving,
+  video-owned blocks, more than 64 runs, probe selection).
+- `engine/region_gpu_tests.blood`: the Metal search finds a move of repeated pixel rows to the
+  exact pixel, and the reference is exact after the copies.
+- `engine/session_regions_tests.blood`: the tablet model stays byte-exact through scrolls.
+- The latency lab applies the copies to its tablet canvas and checks the pixels:
+  `SIDETAB_REGION_COPY=1 python3 tools/latency_lab.py --scenario real_drag`.
 
 ### 8.3 Other
 
@@ -364,14 +333,15 @@ used. Exit 0/1.
 
 1. **Video-owned source** (a page that scrolled through video first): the ownership filter
    drops those segments; they go out as residual. Once settled, copies resume.
-2. **False candidates / hash collisions**: verification is exact per pixel, so a wrong
-   candidate is rejected; it only costs time (≤ 3 verifications).
+2. **False candidates**: verification is exact per pixel, so a wrong shift yields no copies or
+   only exact ones.
 3. **Cursor**: not in the capture (the tablet draws it), so it never breaks a match.
-4. **Uniform areas**: uniform probes are dropped; uniform segments match any vertical shift
-   and are simply copied (harmless).
+4. **Uniform areas**: a row with fewer than 4 changes of colour is not a probe; uniform
+   segments match any vertical shift and are simply copied (harmless).
 5. **Skip/backlog**: detection runs after the skip checks, so a detected copy is always
    queued, or the frame triggers a refresh (§5.4 step 3).
-6. **Refresh, reconfigure, KEYFRAME_REQUEST bit 2**: `lastShift = nil`; refresh as today.
+6. **Refresh, reconfigure, KEYFRAME_REQUEST bit 2**: refresh as today. An old search centre is
+   harmless, since every copy is verified.
 7. **Memory**: tablet `copyScratch` 15.4 MB (lazily, only when a copy arrives); host scratch
    texture 15.4 MB (lazily).
 
@@ -385,4 +355,4 @@ used. Exit 0/1.
 - Wi-Fi `-w scroll -d 20`: ≥ 90% `rep r` (copy-off: video), fps ≥ copy-off − 2.
 - `typing`, `video`, `fullvideo`, `youtube`: within ±1 ms glass p50 of copy-off; detection
   never runs for typing (`detectUs` absent).
-- Correctness: `blood test core/region_copy_detect_tests.blood --release` passes; crispness MAE after scroll at rest ≤ 0.05%.
+- Correctness: `./dev check` passes; crispness MAE after scroll at rest ≤ 0.05%.

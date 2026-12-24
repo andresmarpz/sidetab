@@ -622,7 +622,7 @@ priv fn rt_open_telemetry(data_dir: str, record_dir: str, to_engine: Sender<Engi
 priv fn rt_session_supervisor_loop(
     move start: std.sync.Channel<SessionStartup>,
     move to_engine: Sender<EngineMail>,
-) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
+) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let running: bool = true
     while running {
         let next: Option<SessionStartup> = try {

@@ -11,7 +11,6 @@ namespace {
 
 const uint32_t kWidth = 2400;
 const uint32_t kHeight = 1600;
-const uint64_t kHashPrime = 0x100000001B3ull;
 
 struct Rng {
     uint32_t state;
@@ -187,6 +186,76 @@ std::string op_json(const OpResult &r) {
     return out;
 }
 
+// Lines of random glyphs on white: flat areas and repeated colours, as a scrolled page has.
+Canvas text_page(uint32_t seed) {
+    Rng rng(seed);
+    Canvas page(kWidth, kHeight);
+    for (uint32_t &v : page.px) v = 0xFFFFFFFFu;
+    for (uint32_t top = 8; top + 14 <= kHeight; top += 24) {
+        for (uint32_t x = 32; x + 8 < kWidth - 32; x += 8) {
+            uint32_t glyph = rng.next();
+            if (glyph % 6 == 0) continue;  // space
+            for (uint32_t row = 0; row < 14; ++row) {
+                uint32_t dots = rng.next() & rng.next();
+                for (uint32_t col = 0; col < 6; ++col) {
+                    if (dots & (1u << col)) page.at(x + col, top + row) = 0xFF202020u;
+                }
+            }
+        }
+    }
+    return page;
+}
+
+// The changed pass alone and with the shift search, on a page scrolled by 37 rows, one call every
+// frame as the engine makes them.
+std::string scroll_json(IDXGIAdapter1 *adapter, StHandle regions, uint32_t words, bool hardware) {
+    const int32_t dy = 37;
+    Canvas page = text_page(0x9e3779b9u);
+    Canvas scrolled = text_page(0x7f4a7c15u);
+    for (uint32_t y = static_cast<uint32_t>(dy); y < kHeight; ++y) {
+        for (uint32_t x = 0; x < kWidth; ++x) scrolled.at(x, y) = page.at(x, y - dy);
+    }
+    const Canvas *canvases[4] = {&page, &scrolled, nullptr, nullptr};
+    GpuFrames gpu;
+    std::string error;
+    if (!create_gpu_frames(adapter, gpu, canvases, error)) return "{\"ok\":false,\"error\":" + json_string(error) + "}";
+    StPixelRect full{0, 0, kWidth, kHeight};
+    if (st_regions_commit(regions, win_frame_handle(gpu.frames[0]), &full, 1) != 1) return "{\"ok\":false}";
+    std::vector<StPoint> probes;
+    for (uint32_t i = 0; i < 32; ++i) probes.push_back(StPoint{(i * 5 % 37) * 64, (i * 7 % 24) * 64});
+    std::vector<uint32_t> bits(words, 0), mismatch(words, 0);
+    bool timed = win_regions_time_gpu(regions);
+    const int warmup = hardware ? 10 : 0;
+    const int iterations = hardware ? 120 : 2;
+    std::vector<double> gpu_plain, gpu_search, call_plain, call_search;
+    int32_t shift[3] = {0, 0, 0};
+    StHandle frame = win_frame_handle(gpu.frames[1]);
+    for (int i = -warmup; i < iterations; ++i) {
+        for (int searching = 0; searching < 2; ++searching) {
+            if (hardware) Sleep(8);
+            uint64_t t0 = st_now_us();
+            int32_t rc = searching
+                             ? st_regions_changed_search(regions, frame, bits.data(), bits.size(), probes.data(),
+                                                         probes.size(), 0, 0, 32, &full, shift, 3, mismatch.data(),
+                                                         mismatch.size())
+                             : st_regions_changed(regions, frame, bits.data(), bits.size());
+            double ms = static_cast<double>(st_now_us() - t0) / 1000.0;
+            if (rc != static_cast<int32_t>(words)) return "{\"ok\":false,\"error\":\"changed pass failed\"}";
+            if (i < 0) continue;
+            (searching ? call_search : call_plain).push_back(ms);
+            double gpu_ms = timed ? win_regions_gpu_ms(regions) : -1.0;
+            if (gpu_ms >= 0.0) (searching ? gpu_search : gpu_plain).push_back(gpu_ms);
+        }
+    }
+    std::string out = std::string("{\"ok\":") + json_bool(shift[0] == 0 && shift[1] == dy && shift[2] >= 4);
+    out += ",\"shift\":[" + json_int(shift[0]) + "," + json_int(shift[1]) + "],\"votes\":" + json_int(shift[2]);
+    out += ",\"gpu_changed_ms\":" + json_summary(gpu_plain, true);
+    out += ",\"gpu_search_ms\":" + json_summary(gpu_search, true);
+    out += ",\"call_changed_ms\":" + json_summary(call_plain, true);
+    out += ",\"call_search_ms\":" + json_summary(call_search, true) + "}";
+    return out;
+}
+
 std::string case_json(const std::vector<double> *diff, const std::vector<double> *pack,
                       const std::vector<double> *total, bool has_pack) {
     std::string out = "{";
@@ -240,18 +309,7 @@ std::string run_regions_bench() {
         uint32_t v = rng.next();
         full.px[i] = 0xFF000000u | (v & 0x00FFFFFFu);
     }
-    Canvas shifted(kWidth, kHeight);
-    const int32_t shift_dy = 37;
-    for (uint32_t y = 0; y < kHeight; ++y) {
-        for (uint32_t x = 0; x < kWidth; ++x) {
-            if (y >= static_cast<uint32_t>(shift_dy))
-                shifted.at(x, y) = base.at(x, y - shift_dy);
-            else
-                shifted.at(x, y) = rng.next() | 0xFF000000u;
-        }
-    }
-
-    const Canvas *canvases[4] = {&base, &small_canvas, &full, &shifted};
+    const Canvas *canvases[4] = {&base, &small_canvas, &full, nullptr};
     GpuFrames gpu;
     std::string error;
     if (!create_gpu_frames(adapter.Get(), gpu, canvases, error)) {
@@ -369,59 +427,12 @@ std::string run_regions_bench() {
                   ",\"with_copy_ms\":" + json_summary(pack_with_copy, true) + "}";
     }
 
-    // Other GPU stages measured for completeness.
-    const int shift_dy_i = shift_dy;
-    StPixelRect shift_area{0, 0, kWidth, kHeight};
-    StPixelRect match_area = hardware ? full_rect : StPixelRect{0, 0, 256, 256};
     OpResult changed_only = run_op(
         [&]() {
             return st_regions_changed(regions, win_frame_handle(gpu.frames[1]), bits.data(), bits.size()) ==
                    static_cast<int32_t>(words);
         },
         op_warmup, hardware ? 40 : 3, true);
-    OpResult shift_res = run_op(
-        [&]() {
-            return st_regions_shift_mismatch(regions, win_frame_handle(gpu.frames[3]), 0, shift_dy_i,
-                                             &shift_area, bits.data(), bits.size()) ==
-                   static_cast<int32_t>(words);
-        },
-        op_warmup, hardware ? 20 : 2, true);
-    std::vector<StPoint> points;
-    for (int i = 0; i < 512; ++i) {
-        StPoint p{};
-        p.x = rng.next() % (kWidth - 63);
-        p.y = rng.next() % kHeight;
-        points.push_back(p);
-    }
-    std::vector<uint64_t> hashes(512, 0);
-    std::vector<uint32_t> uniforms(512, 0);
-    OpResult probe_res = run_op(
-        [&]() {
-            return st_regions_probe_hashes(regions, win_frame_handle(gpu.frames[0]), points.data(),
-                                           points.size(), hashes.data(), hashes.size(),
-                                           uniforms.data(), uniforms.size()) ==
-                   static_cast<int32_t>(points.size());
-        },
-        op_warmup, hardware ? 40 : 3, true);
-    auto cpu_window_hash = [&](const Canvas &c, uint32_t x, uint32_t y) {
-        uint64_t h = 0;
-        for (uint32_t k = 0; k < 64; ++k) h = h * kHashPrime + static_cast<uint64_t>(c.at(x + k, y));
-        return h;
-    };
-    std::vector<uint64_t> sorted;
-    for (int i = 0; i < 32; ++i) {
-        sorted.push_back(cpu_window_hash(base, rng.next() % (kWidth - 63), rng.next() % kHeight));
-    }
-    std::sort(sorted.begin(), sorted.end());
-    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
-    std::vector<StMatch> matches(4096);
-    OpResult match_res = run_op(
-        [&]() {
-            int64_t r = st_regions_reference_matches(regions, sorted.data(), sorted.size(), &match_area,
-                                                     matches.data(), matches.size());
-            return r >= 0;
-        },
-        hardware ? 2 : 1, hardware ? 10 : 2, true);
     std::vector<StBlockCopy> copies;
     for (uint32_t i = 0; i < 8; ++i) {
         StBlockCopy c{};
@@ -442,11 +453,9 @@ std::string run_regions_bench() {
         },
         op_warmup, hardware ? 20 : 3, true);
 
+    result += ",\"scroll\":" + scroll_json(adapter.Get(), regions, words, hardware);
     result += ",\"ops\":{";
     result += "\"changed\":" + op_json(changed_only);
-    result += ",\"shift_mismatch\":" + op_json(shift_res);
-    result += ",\"probe_hashes\":" + op_json(probe_res);
-    result += ",\"reference_matches\":" + op_json(match_res);
     result += ",\"apply_copies\":" + op_json(copies_res);
     result += ",\"commit\":" + op_json(commit_res);
     result += "}";

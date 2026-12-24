@@ -509,123 +509,65 @@ def regions_section(result):
     part = (result.get("parts") or {}).get("regions") or {}
     data = part.get("data") or {}
     lines = ["## Lossless regions on the GPU", ""]
-    rec = {"recommendation": "Noise too high", "reason": "regions data missing"}
     if not data or data.get("ok") is False:
         lines.append("Regions benchmark did not run: %s" % (
             part.get("error") or (data.get("error") if isinstance(data, dict) else "")))
         lines.append("")
-        lines.append("**Regions default recommendation: Unavailable (keep OFF)**")
-        lines.append("- Rule: regions default is decided by the full-canvas GPU total against the old Rust path; "
-                     "without measurements REGIONS_DEFAULT stays false.")
-        lines.append("")
-        return lines, rec
+        return lines
     ops = data.get("ops") or {}
-    small = data.get("small") or {}
-    full = data.get("full_canvas") or {}
-    split = data.get("pack_split") or {}
+    scroll = data.get("scroll") or {}
 
-    def summary(node, key=None):
-        if key is not None:
-            node = (node or {}).get(key) if isinstance(node, dict) else None
-        return node if isinstance(node, dict) else {}
+    def node(source, *keys):
+        for key in keys:
+            source = source.get(key) if isinstance(source, dict) else None
+        return source if isinstance(source, dict) else {}
 
-    def show(label, summary_dict):
-        if summary_dict.get("p50") is not None:
-            lines.append("| %s | %s | %s |" % (
-                label, fmt(summary_dict.get("p50"), 3), fmt(summary_dict.get("p95"), 3)))
+    def show(label, summary):
+        if summary.get("p50") is not None:
+            lines.append("| %s | %s | %s |" % (label, fmt(summary.get("p50"), 3), fmt(summary.get("p95"), 3)))
 
-    lines.append("| Stage | p50 ms | p95 ms |")
+    lines.append("| Stage, 2400x1600 | p50 ms | p95 ms |")
     lines.append("|---|---:|---:|")
-    show("diff compute (changed)", summary(ops.get("changed"), "ms"))
-    show("diff + pack small", summary(small, "total_ms"))
-    show("pack compute only (full canvas)", summary(split, "compute_ms"))
-    show("pack copy-back overhead (full)", summary(split, "copyback_ms"))
-    show("pack full canvas with copy-back", summary(split, "with_copy_ms"))
-    show("diff + pack full canvas (full frame total)", summary(full, "total_ms"))
-    show("commit full canvas", summary(ops.get("commit"), "ms"))
-    show("copy detection shift", summary(ops.get("shift_mismatch"), "ms"))
-    show("probe hashes (512 points)", summary(ops.get("probe_hashes"), "ms"))
-    show("reference matches", summary(ops.get("reference_matches"), "ms"))
-    show("apply copies (8 blocks)", summary(ops.get("apply_copies"), "ms"))
+    show("GPU: changed pass, scrolled page", node(scroll, "gpu_changed_ms"))
+    show("GPU: changed pass with shift search", node(scroll, "gpu_search_ms"))
+    show("call: changed pass, scrolled page", node(scroll, "call_changed_ms"))
+    show("call: changed pass with shift search", node(scroll, "call_search_ms"))
+    show("diff + pack small", node(data, "small", "total_ms"))
+    show("diff + pack full canvas", node(data, "full_canvas", "total_ms"))
+    show("pack full canvas with copy-back", node(data, "pack_split", "with_copy_ms"))
+    show("commit full canvas", node(ops, "commit", "ms"))
+    show("apply copies (8 blocks)", node(ops, "apply_copies", "ms"))
+    if scroll and not scroll.get("ok"):
+        lines.append("")
+        lines.append("The search did not find the 37-row scroll: shift %s, %s votes." % (
+            scroll.get("shift"), scroll.get("votes")))
     lines.append("")
-    runs = engine_runs((result.get("parts") or {}).get("engines") or {})
-    old_runs = [r for r in runs if r.get("engine") == "old" and r.get("ok")]
-    still_values = []
-    encode_values = []
-    for r in old_runs:
-        perf = r.get("perf") or {}
-        sr = perf.get("still.read")
-        sp = perf.get("still.png")
-        if isinstance(sr, dict) and isinstance(sp, dict):
-            still_values.append(float(sr.get("p50", 0.0)) + float(sp.get("p50", 0.0)))
-        se = perf.get("set.encode")
-        if isinstance(se, dict):
-            encode_values.append(float(se.get("p50", 0.0)))
-    old_lossless = statistics.median(still_values) if still_values else None
-    old_video = statistics.median(encode_values) if encode_values else None
-    old_cap_still = []
-    for r in old_runs:
-        perf = r.get("perf") or {}
-        entry = perf.get("cap.still")
-        if isinstance(entry, dict):
-            old_cap_still.append(float(entry.get("p50", 0.0)))
-    old_cap = statistics.median(old_cap_still) if old_cap_still else None
-    lines.append("Old Rust path baselines: lossless stills (still.read + still.png p50) = %s ms; "
-                 "still capture (cap.still p50) = %s ms; video set.encode p50 = %s ms. "
-                 "The old engine does not record a separate still PNG time on the fake source, so the rule "
-                 "uses still.read+still.png when present and otherwise set.encode." % (
-                     fmt(old_lossless, 3), fmt(old_cap, 3), fmt(old_video, 3)))
-    full_summary = summary(full, "total_ms")
-    full_samples = [float(x) for x in (full_summary.get("samples") or [])]
-    full_p50 = full_summary.get("p50")
-    if full_samples and old_lossless is not None:
-        baseline = old_lossless
-        baseline_label = "old Rust stills path"
-        old_samples = still_values
-    elif full_samples and old_video is not None:
-        baseline = old_video
-        baseline_label = "old Rust video encode path"
-        old_samples = encode_values
-    else:
-        baseline = None
-        baseline_label = "none"
-        old_samples = []
-    if baseline is None or not full_samples:
-        rec = {"recommendation": "Noise too high", "keep_off": True,
-               "reason": "missing regions full-frame samples or old Rust baseline"}
-    else:
-        ci_new_minus_old_low, ci_new_minus_old_high = bootstrap_diff_ci(full_samples, old_samples)
-        floor = max(0.05, abs(baseline) * 0.03)
-        if ci_new_minus_old_low is not None and ci_new_minus_old_high < -floor:
-            rec = {"recommendation": "REGIONS_DEFAULT = true (recommended ON)", "keep_off": False,
-                   "reason": "new full-frame total %.3f ms vs %s %.3f ms; 95%% CI of new-old %.3f..%.3f ms "
-                             "(below -%.3f ms)." % (full_p50, baseline_label, baseline,
-                                                    ci_new_minus_old_low, ci_new_minus_old_high, floor)}
-        elif ci_new_minus_old_low is not None and ci_new_minus_old_low > floor:
-            rec = {"recommendation": "REGIONS_DEFAULT = false (keep OFF)", "keep_off": True,
-                   "reason": "new full-frame total %.3f ms is slower than %s %.3f ms; 95%% CI new-old %.3f..%.3f ms." % (
-                       full_p50, baseline_label, baseline,
-                       ci_new_minus_old_low, ci_new_minus_old_high)}
-        else:
-            rec = {"recommendation": "Noise too high (keep OFF for now)", "keep_off": True,
-                   "reason": "new %.3f ms vs %s %.3f ms; 95%% CI of new-old %.3f..%.3f ms does not clear "
-                             "the %.3f ms floor." % (full_p50, baseline_label, baseline,
-                                                     ci_new_minus_old_low, ci_new_minus_old_high, floor)}
-    if data.get("hardware") is False:
-        rec = dict(rec)
-        rec["recommendation"] = "Noise too high (software WARP; keep OFF)"
-        rec["reason"] = "software renderer (WARP) only exercised the path; it cannot decide the real-GPU default. " + rec.get("reason", "")
+    return lines
+
+
+def copy_section(result):
+    part = (result.get("parts") or {}).get("copy") or {}
+    data = part.get("data") or {}
+    lines = ["## Tiles vs lossless regions vs regions with copy", ""]
+    if not data.get("rows"):
+        lines.append("Did not run: %s" % (part.get("error") or "no data"))
+        lines.append("")
+        return lines
+    lines.append("Scripted 60 fps scenes as GPU textures, engine to a simulated tablet over USB. "
+                 "CPU per frame includes drawing the scene. tiles is today's Windows default.")
     lines.append("")
-    lines.append("**Regions default recommendation: %s**" % rec["recommendation"])
-    lines.append("- Rule: regions are recommended ON only when the full-canvas GPU total (diff + pack + copy back) "
-                 "is clearly below the old Rust path (still.read+still.png when recorded, otherwise old Rust "
-                 "set.encode; bootstrap 95% CI of the median difference below -max(0.05 ms, 3%)); overlapping "
-                 "intervals give Noise too high.")
-    lines.append("- %s" % rec["reason"])
-    lines.append("- Current setting in core/settings.blood is REGIONS_DEFAULT=false on Windows; record the result "
-                 "before changing it.")
+    lines.append("| Scene | Stream | fps | KB a run | CPU ms/frame | latency p50 ms | p95 ms | copies | failed |")
+    lines.append("|---|---|---:|---:|---:|---:|---:|---:|---:|")
+    for row in data["rows"]:
+        kilobytes = None if row.get("bytes") is None else row["bytes"] / 1024.0
+        lines.append("| %s | %s | %s | %s | %s | %s | %s | %s | %d/%d |" % (
+            row["scene"], row["config"], fmt(row.get("fps"), 1), fmt(kilobytes, 0),
+            fmt(row.get("cpu_ms_per_frame"), 2), fmt(row.get("latency_p50_ms"), 1),
+            fmt(row.get("latency_p95_ms"), 1), fmt(row.get("copy_ops"), 0), row["failed"], row["runs"]))
+    for error in (data.get("errors") or [])[:6]:
+        lines.append("- %s" % error)
     lines.append("")
-    return lines, rec
+    return lines
 
 
 def encoders_section(result):
@@ -778,8 +720,8 @@ def render_report(result):
     lines.extend(role_lines)
     cap_lines, _ = capture_section(result)
     lines.extend(cap_lines)
-    reg_lines, _ = regions_section(result)
-    lines.extend(reg_lines)
+    lines.extend(regions_section(result))
+    lines.extend(copy_section(result))
     lines.extend(encoders_section(result))
     lines.extend(timers_section(result))
     lines.extend(cleanliness_section(result))
@@ -803,9 +745,9 @@ def main(argv=None):
     result = load_result(args.result)
     if args.json:
         _, capture_rec = capture_section(result)
-        _, regions_rec = regions_section(result)
         _, roles_rec = roles_section(result)
-        print(json.dumps({"capture": capture_rec, "regions": regions_rec, "thread_role": roles_rec}, indent=2))
+        copy = ((result.get("parts") or {}).get("copy") or {}).get("data") or {}
+        print(json.dumps({"capture": capture_rec, "copy": copy.get("rows"), "thread_role": roles_rec}, indent=2))
     else:
         sys.stdout.write(render_report(result))
     return 0

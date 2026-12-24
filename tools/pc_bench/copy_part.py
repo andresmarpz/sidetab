@@ -34,6 +34,15 @@ def set_env(name, value):
         os.environ[name] = value
 
 
+def engine_complaints(out_dir):
+    try:
+        lines = (Path(out_dir) / "engine.log").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return "no engine log"
+    bad = [line for line in lines if any(word in line.lower() for word in ("fail", "error", "unsupported"))]
+    return " | ".join(dict.fromkeys(bad or lines[-5:]))[:900]
+
+
 def run_one(engine, scene, config, seed, on_spawn=None, out_root=None):
     name, regions, copy = config
     record = {"config": name, "scene": scene, "round": seed, "ok": False, "error": None}
@@ -60,6 +69,8 @@ def run_one(engine, scene, config, seed, on_spawn=None, out_root=None):
         # A path that fell back would measure the wrong thing.
         if isinstance(offered, dict) != regions:
             record["error"] = "lossless regions were %s" % ("not on" if regions else "on")
+        elif not scored["shown_changes"]:
+            record["error"] = "no picture arrived: %s" % engine_complaints(out_dir)
         elif copy and not scored["copy_ops"]:
             record["error"] = "no COPY op was sent"
         elif record["picture_errors"]:

@@ -139,10 +139,9 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
 // scrolls. Every run of 16 indices from a multiple of 16 lies on one line.
 static const char kSearchShiftHlsl[] = R"HLSL(
 int2 SearchShift(uint index) {
-    int side = 2 * gRadius;
-    int i = int(index);
-    if (i < side * side) return int2(gCenterX, gCenterY) + int2(i % side, i / side) - gRadius;
-    int k = i - side * side;
+    uint side = uint(2 * gRadius);
+    if (index < side * side) return int2(gCenterX, gCenterY) + int2(index % side, index / side) - gRadius;
+    int k = int(index - side * side);
     int size = 2 * gReach;
     return k < size ? int2(k - gReach, 0) : int2(0, k - size - gReach);
 }

@@ -1299,3 +1299,19 @@ portrait). Mac: MacBook Pro M5.
   hardware. Windows gets no copies: the search is Metal only.
 - Verdict: **UNDECIDED.** Off by default until a real tablet run.
 - Commit/branch: `port/drag-copy`.
+
+
+### 2026-12-24: the shift search on Windows, and a PC benchmark part for it (CI and Mac, no tablet)
+- Change: the search runs as Direct3D 11 compute shaders in the changed pass's submission, with the
+  Metal votes, tie rules and mismatch bits. COPY stays off by default, regions too.
+- Checks: the Windows self-test compares 23 search cases at three sizes with a CPU model of the Metal
+  shaders. A throwaway Mac build ran the same model and cases against the real Metal search: shift,
+  votes and mismatch bits match. The only difference is a null `area`, which the engine cannot pass.
+- Windows CI (software GPU, so no speed claim): copies were sent and every decoded picture matched in
+  `page_scroll` and `window_drag`.
+- The software GPU cannot scale a texture for tiles, so those CI runs used CPU frames and say so.
+- PC benchmark: new part for tiles, regions and regions with copy, and GPU time of the changed pass
+  with and without the search. To stay under 10 minutes, old against new engine runs 2 rounds, not 3.
+- Not measured: anything on a real Windows GPU, real desktop capture, and the tablet.
+- Verdict: **UNDECIDED.** `REGIONS_DEFAULT` waits for the RTX 2070 SUPER run.
+- Commit/branch: `port/win-copy`.

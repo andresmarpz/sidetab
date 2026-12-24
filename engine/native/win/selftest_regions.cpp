@@ -14,8 +14,6 @@
 
 namespace {
 
-const uint64_t kHashPrime = 0x100000001B3ull;
-
 int g_failures = 0;
 
 void failf(const char *format, ...) {
@@ -171,99 +169,113 @@ std::vector<uint32_t> cpu_shift_mismatch(const Canvas &reference, const Canvas &
     return bits;
 }
 
-uint64_t cpu_window_hash(const Canvas &c, uint32_t x, uint32_t y) {
-    uint64_t h = 0;
-    for (uint32_t k = 0; k < 64; ++k) {
-        h = h * kHashPrime + static_cast<uint64_t>(c.at(x + k, y));
+// The shift search on the CPU, written from the Metal shaders in ../mac/regions.m.
+const int32_t kReach = 256;
+
+void shift_at(uint32_t index, int32_t cx, int32_t cy, int32_t radius, int32_t &dx, int32_t &dy) {
+    int32_t side = 2 * radius;
+    int32_t i = static_cast<int32_t>(index);
+    if (i < side * side) {
+        dx = cx + i % side - radius;
+        dy = cy + i / side - radius;
+    } else {
+        int32_t k = i - side * side;
+        dx = k < 2 * kReach ? k - kReach : 0;
+        dy = k < 2 * kReach ? 0 : k - 2 * kReach - kReach;
     }
-    return h;
 }
 
-struct ProbeResult {
-    std::vector<uint64_t> hashes;
-    std::vector<uint32_t> uniform;
+// (changes << 12 | row << 6 | first change) of the probe's most varied row that differs from the one above.
+uint32_t cpu_probe_row(const Canvas &c, const StPoint &o) {
+    uint32_t w = std::min(64u, c.width - o.x);
+    uint32_t best = 0;
+    for (uint32_t row = 0; row < 64; ++row) {
+        uint32_t y = o.y + row;
+        if (y == 0 || y >= c.height) continue;
+        uint32_t changes = 0, first = 0;
+        bool edge = c.at(o.x, y) != c.at(o.x, y - 1);
+        for (uint32_t x = 1; x < w; ++x) {
+            if (c.at(o.x + x, y) != c.at(o.x + x - 1, y) && changes++ == 0) first = x;
+            if (c.at(o.x + x, y) != c.at(o.x + x, y - 1)) edge = true;
+        }
+        if (edge && changes >= 4) best = std::max(best, (changes << 12) | (row << 6) | first);
+    }
+    return best;
+}
+
+struct Shift {
+    int32_t dx = 0, dy = 0, votes = 0;
 };
 
-ProbeResult cpu_probe_hashes(const Canvas &c, const std::vector<StPoint> &points) {
-    ProbeResult out;
-    out.hashes.resize(points.size());
-    out.uniform.resize(points.size());
-    for (size_t i = 0; i < points.size(); ++i) {
-        uint32_t x = points[i].x;
-        uint32_t y = points[i].y;
-        uint32_t first = c.at(x, y);
-        uint64_t h = 0;
-        uint32_t uniform = 1;
-        for (uint32_t k = 0; k < 64; ++k) {
-            uint32_t v = c.at(x + k, y);
-            if (v != first) uniform = 0;
-            h = h * kHashPrime + static_cast<uint64_t>(v);
+Shift cpu_search(const Canvas &reference, const Canvas &current, const std::vector<StPoint> &blocks, int32_t cx,
+                 int32_t cy, int32_t radius) {
+    uint32_t count = static_cast<uint32_t>(4 * radius * radius + 4 * kReach);
+    std::vector<uint32_t> votes(count, 0);
+    for (const StPoint &o : blocks) {
+        uint32_t row = cpu_probe_row(current, o);
+        if (row == 0) continue;
+        int32_t w = static_cast<int32_t>(std::min(64u, current.width - o.x));
+        int32_t px = static_cast<int32_t>(o.x), py = static_cast<int32_t>(o.y + ((row >> 6) & 63));
+        for (uint32_t index = 0; index < count; ++index) {
+            int32_t dx = 0, dy = 0;
+            shift_at(index, cx, cy, radius, dx, dy);
+            int32_t sx = px - dx, sy = py - dy;
+            if ((dx == 0 && dy == 0) || sx < 0 || sy < 1 || sx > static_cast<int32_t>(current.width) - w ||
+                sy > static_cast<int32_t>(current.height) - 1) {
+                continue;
+            }
+            bool same = true;
+            for (int32_t y = 0; same && y < 2; ++y) {
+                for (int32_t k = 0; same && k < w; ++k) {
+                    same = current.at(px + k, py - y) == reference.at(sx + k, sy - y);
+                }
+            }
+            if (same) votes[index]++;
         }
-        out.hashes[i] = h;
-        out.uniform[i] = uniform;
+    }
+    uint32_t best = 0;
+    for (uint32_t index = 0; index < count; ++index) {
+        if (votes[index] != 0) best = std::max(best, (votes[index] << 20) | index);
+    }
+    Shift out;
+    if (best != 0) {
+        shift_at(best & 0xfffff, cx, cy, radius, out.dx, out.dy);
+        out.votes = static_cast<int32_t>(best >> 20);
     }
     return out;
 }
 
-struct MatchList {
-    int64_t total = 0;
-    std::vector<StMatch> stored;
-};
-
-uint64_t lower_bound_u64(const std::vector<uint64_t> &sorted, uint64_t value) {
-    size_t lo = 0;
-    size_t hi = sorted.size();
-    while (lo < hi) {
-        size_t mid = (lo + hi) >> 1;
-        if (sorted[mid] < value) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
+// Up to 32 blocks spread over `area`, its corner blocks included.
+std::vector<StPoint> probes_in(const StPixelRect &area) {
+    uint32_t cols = std::max(1u, area.width / 64), rows = std::max(1u, area.height / 64);
+    std::vector<StPoint> out;
+    uint32_t total = cols * rows;
+    uint32_t take = std::min(total, 30u);
+    for (uint32_t i = 0; i < take; ++i) {
+        uint32_t block = i * total / take;
+        out.push_back(StPoint{(area.x / 64 + block % cols) * 64, (area.y / 64 + block / cols) * 64});
     }
-    return static_cast<uint64_t>(lo);
+    out.push_back(StPoint{(area.x + area.width - 1) / 64 * 64, (area.y + area.height - 1) / 64 * 64});
+    out.push_back(StPoint{area.x / 64 * 64, (area.y + area.height - 1) / 64 * 64});
+    return out;
 }
 
-MatchList cpu_reference_matches(const Canvas &reference, const std::vector<uint64_t> &sorted_hashes,
-                                const StPixelRect &area, size_t cap) {
-    MatchList result;
-    if (sorted_hashes.empty() || area.width < 64 || area.height == 0) return result;
-    if (area.x >= reference.width || area.y >= reference.height) return result;
-    uint64_t available_w = static_cast<uint64_t>(reference.width) - area.x;
-    uint64_t available_h = static_cast<uint64_t>(reference.height) - area.y;
-    uint32_t area_w = area.width < available_w ? area.width : static_cast<uint32_t>(available_w);
-    uint32_t area_h = area.height < available_h ? area.height : static_cast<uint32_t>(available_h);
-    if (area_w < 64 || area_h == 0) return result;
-    std::vector<StMatch> all;
-    for (uint32_t gy = 0; gy < area_h; ++gy) {
-        uint32_t y = area.y + gy;
-        for (uint32_t gx = 0; gx + 64u <= area_w; ++gx) {
-            uint32_t x = area.x + gx;
-            uint64_t h = cpu_window_hash(reference, x, y);
-            uint64_t pos = lower_bound_u64(sorted_hashes, h);
-            if (pos < sorted_hashes.size() && sorted_hashes[pos] == h) {
-                StMatch m{};
-                m.x = static_cast<int32_t>(x);
-                m.y = static_cast<int32_t>(y);
-                m.probe = static_cast<int32_t>(pos);
-                all.push_back(m);
+// `current` is `reference` moved by (dx, dy) inside `area`, with marker pixels where nothing moved in.
+Canvas moved(const Canvas &reference, int32_t dx, int32_t dy, const StPixelRect &area) {
+    Canvas out = reference;
+    for (uint32_t y = area.y; y < area.y + area.height; ++y) {
+        for (uint32_t x = area.x; x < area.x + area.width; ++x) {
+            int64_t sx = static_cast<int64_t>(x) - dx, sy = static_cast<int64_t>(y) - dy;
+            if (sx >= area.x && sy >= area.y && sx < static_cast<int64_t>(area.x + area.width) &&
+                sy < static_cast<int64_t>(area.y + area.height)) {
+                out.at(x, y) = reference.at(static_cast<uint32_t>(sx), static_cast<uint32_t>(sy));
+            } else {
+                out.at(x, y) = pack_bgra(static_cast<uint8_t>(x * 7), static_cast<uint8_t>(y * 13),
+                                         static_cast<uint8_t>(x ^ y), 255);
             }
         }
     }
-    result.total = static_cast<int64_t>(all.size());
-    size_t limit = cap > 65536 ? 65536 : cap;
-    result.stored.assign(all.begin(), all.begin() + std::min(all.size(), limit));
-    return result;
-}
-
-bool match_less(const StMatch &a, const StMatch &b) {
-    if (a.x != b.x) return a.x < b.x;
-    if (a.y != b.y) return a.y < b.y;
-    return a.probe < b.probe;
-}
-
-void sort_matches(std::vector<StMatch> &v) {
-    std::sort(v.begin(), v.end(), match_less);
+    return out;
 }
 
 void cpu_apply_copies(Canvas &reference, const std::vector<StBlockCopy> &copies) {
@@ -378,9 +390,7 @@ bool compare_bits(const char *what, const std::vector<uint32_t> &expected,
 
 struct Timings {
     uint64_t changed_us = 0, changed_calls = 0;
-    uint64_t shift_us = 0, shift_calls = 0;
-    uint64_t probe_us = 0, probe_calls = 0;
-    uint64_t matches_us = 0, matches_calls = 0;
+    uint64_t search_us = 0, search_calls = 0;
     uint64_t copies_us = 0, copies_calls = 0;
     uint64_t pack_us = 0, pack_calls = 0;
     uint64_t commit_us = 0, commit_calls = 0;
@@ -410,23 +420,163 @@ bool run_changed(StHandle regions, const Canvas &reference, const Canvas &curren
     return ok;
 }
 
-bool run_shift(StHandle regions, const Canvas &reference, const Canvas &current, int32_t dx,
-               int32_t dy, const StPixelRect &area, const char *what, Timings &timing) {
-    std::vector<uint32_t> expected = cpu_shift_mismatch(reference, current, dx, dy, area);
-    std::vector<uint32_t> actual(expected.size(), 0xdeadbeefu);
+// Runs the search and compares its diff, shift, votes and mismatch bits with the CPU ones. `known`
+// is the shift the content was moved by, checked too when given.
+void run_search(StHandle regions, const Canvas &reference, const Canvas &current, const std::vector<StPoint> &blocks,
+                int32_t cx, int32_t cy, int32_t radius, const StPixelRect &area, const char *what, Timings &timing,
+                const Shift *known = nullptr) {
+    std::vector<uint32_t> changed = cpu_changed(reference, current);
+    std::vector<uint32_t> bits(changed.size(), 0xdeadbeefu);
+    std::vector<uint32_t> mismatch(changed.size(), 0xdeadbeefu);
+    int32_t shift[3] = {0, 0, -1};
     StHandle frame = frame_from_canvas(current);
-    if (!frame) {
-        failf("%s: st_frame_from_bgra expected non-zero, got 0", what);
-        return false;
-    }
     uint64_t t0 = st_now_us();
-    int32_t rc = st_regions_shift_mismatch(regions, frame, dx, dy, &area, actual.data(), actual.size());
-    uint64_t elapsed = st_now_us() - t0;
-    add_timing(timing.shift_us, timing.shift_calls, elapsed);
+    int32_t rc = st_regions_changed_search(regions, frame, bits.data(), bits.size(), blocks.data(), blocks.size(), cx,
+                                           cy, radius, &area, shift, 3, mismatch.data(), mismatch.size());
+    add_timing(timing.search_us, timing.search_calls, st_now_us() - t0);
     st_frame_release(frame);
-    bool ok = expect_i64(what, static_cast<int64_t>(expected.size()), rc);
-    ok = compare_bits(what, expected, actual) && ok;
-    return ok;
+    expect_i64(what, static_cast<int64_t>(changed.size()), rc);
+    compare_bits(what, changed, bits);
+    Shift expected = cpu_search(reference, current, blocks, cx, cy, radius);
+    if (shift[2] != expected.votes || shift[0] != expected.dx || shift[1] != expected.dy) {
+        failf("%s: shift expected (%d,%d) %d votes, got (%d,%d) %d votes", what, expected.dx, expected.dy,
+              expected.votes, shift[0], shift[1], shift[2]);
+        return;
+    }
+    compare_bits(what,
+                 expected.votes ? cpu_shift_mismatch(reference, current, expected.dx, expected.dy, area)
+                                : std::vector<uint32_t>(changed.size(), 0xdeadbeefu),
+                 mismatch);
+    if (known && (expected.votes < 4 || expected.dx != known->dx || expected.dy != known->dy)) {
+        failf("%s: content moved by (%d,%d), search found (%d,%d) with %d votes", what, known->dx, known->dy,
+              expected.dx, expected.dy, expected.votes);
+    }
+}
+
+void commit_canvas(StHandle regions, const Canvas &c, Timings &timing) {
+    StHandle frame = frame_from_canvas(c);
+    StPixelRect full{0, 0, c.width, c.height};
+    uint64_t t0 = st_now_us();
+    int32_t rc = st_regions_commit(regions, frame, &full, 1);
+    add_timing(timing.commit_us, timing.commit_calls, st_now_us() - t0);
+    expect_i64("search reference commit", 1, rc);
+    st_frame_release(frame);
+}
+
+void test_search(StHandle regions, const Canvas &reference, Timings &timing) {
+    uint32_t width = reference.width, height = reference.height;
+    StPixelRect full{0, 0, width, height};
+    std::vector<StPoint> blocks = probes_in(full);
+    char what[96];
+
+    // Known shifts in both axes: near, far along an axis, near an off-centre guess, and a wide search.
+    const int32_t cases[][5] = {
+        {0, 37, 0, 0, 32},     {0, -37, 0, 0, 32},   {29, 0, 0, 0, 32},       {-29, 0, 0, 0, 32},
+        {13, -17, 0, 0, 32},   {-32, -32, 0, 0, 32}, {31, 31, 0, 0, 32},      {0, 200, 0, 0, 32},
+        {0, -200, 0, 0, 32},   {200, 0, 0, 0, 32},   {-200, 0, 0, 0, 32},     {70, 50, 64, 48, 32},
+        {-100, 90, 0, 0, 128}, {127, -128, 0, 0, 128},
+    };
+    for (const auto &c : cases) {
+        Canvas current = moved(reference, c[0], c[1], full);
+        std::snprintf(what, sizeof(what), "search (%d,%d) centre (%d,%d) radius %d", c[0], c[1], c[2], c[3], c[4]);
+        Shift known{c[0], c[1], 0};
+        bool fits = std::abs(c[0]) < static_cast<int32_t>(width) / 2 && std::abs(c[1]) < static_cast<int32_t>(height) / 2;
+        run_search(regions, reference, current, blocks, c[2], c[3], c[4], full, what, timing, fits ? &known : nullptr);
+    }
+    // Outside the square and off the axes: not found.
+    run_search(regions, reference, moved(reference, 40, 45, full), blocks, 0, 0, 32, full, "search out of reach",
+               timing);
+
+    // No match.
+    {
+        Canvas other(width, height);
+        Rng rng(0x0badf00du + width);
+        for (size_t i = 0; i < other.px.size(); ++i) other.px[i] = value_from_rng(rng);
+        run_search(regions, reference, other, blocks, 0, 0, 32, full, "search unrelated content", timing);
+        run_search(regions, reference, reference, blocks, 0, 0, 32, full, "search unchanged content", timing);
+        Canvas solid(width, height);
+        run_search(regions, reference, solid, blocks, 0, 0, 32, full, "search solid content", timing);
+    }
+
+    // Edges: an area that ends at the right and bottom, with probes in its last column and row.
+    if (width > 200 && height > 160) {
+        StPixelRect corner{(width - 200) / 64 * 64, height - 160, width - (width - 200) / 64 * 64, 160};
+        std::vector<StPoint> near_edge = probes_in(corner);
+        run_search(regions, reference, moved(reference, -5, -9, corner), near_edge, 0, 0, 32, corner,
+                   "search bottom right corner", timing);
+        StPixelRect odd{3, 1, width - 7, height - 5};
+        run_search(regions, reference, moved(reference, 7, 3, full), blocks, 0, 0, 32, odd, "search odd area", timing);
+    }
+
+    // Repeated rows, as scaled content has: the row above must pin the shift to the pixel.
+    {
+        Canvas scaled = reference;
+        for (uint32_t y = 0; y < height; ++y) {
+            for (uint32_t x = 0; x < width; ++x) scaled.at(x, y) = reference.at(x, y / 4 * 4);
+        }
+        commit_canvas(regions, scaled, timing);
+        Shift known{0, 6, 0};
+        run_search(regions, scaled, moved(scaled, 0, 6, full), blocks, 0, 0, 32, full, "search repeated rows", timing,
+                   height > 64 ? &known : nullptr);
+
+        // Content that repeats matches many shifts with equal votes: the tie must break as on the CPU.
+        Canvas tiled = reference;
+        for (uint32_t y = 0; y < height; ++y) {
+            for (uint32_t x = 0; x < width; ++x) tiled.at(x, y) = reference.at(x % 24, y % 16);
+        }
+        commit_canvas(regions, tiled, timing);
+        run_search(regions, tiled, moved(tiled, 5, 3, full), blocks, 0, 0, 32, full, "search tied shifts", timing);
+    }
+
+    // A moved window over a still background, with rows inside it that the move does not change.
+    if (width > 256 && height > 192) {
+        Canvas page = reference;
+        StPixelRect window{64, 32, width - 128, height - 64};
+        for (uint32_t y = window.y + window.height / 3; y < window.y + window.height / 2; ++y) {
+            for (uint32_t x = window.x; x < window.x + window.width; ++x) page.at(x, y) = pack_bgra(250, 250, 250, 255);
+        }
+        commit_canvas(regions, page, timing);
+        Shift known{0, 20, 0};
+        run_search(regions, page, moved(page, 0, 20, window), probes_in(window), 0, 0, 32, window,
+                   "search moved window with unchanged rows", timing, &known);
+    }
+    commit_canvas(regions, reference, timing);
+
+    // What cannot be searched still gets the diff, and no votes.
+    {
+        Canvas current = moved(reference, 0, 9, full);
+        std::vector<uint32_t> changed = cpu_changed(reference, current);
+        std::vector<StPoint> outside{StPoint{width, 0}};
+        std::vector<StPoint> many(33, StPoint{0, 0});
+        StPixelRect wide{0, 0, width + 1, height};
+        StPixelRect empty{0, 0, 0, height};
+        struct Bad {
+            const char *what;
+            const std::vector<StPoint> *blocks;
+            int32_t radius;
+            const StPixelRect *area;
+        };
+        std::vector<StPoint> none;
+        const Bad bad[] = {
+            {"radius too small", &blocks, 0, &full}, {"radius not a multiple of 8", &blocks, 12, &full},
+            {"radius too large", &blocks, 136, &full}, {"no probes", &none, 32, &full},
+            {"too many probes", &many, 32, &full}, {"probe outside", &outside, 32, &full},
+            {"area outside", &blocks, 32, &wide}, {"empty area", &blocks, 32, &empty},
+            {"null area", &blocks, 32, nullptr},
+        };
+        StHandle frame = frame_from_canvas(current);
+        for (const Bad &b : bad) {
+            std::vector<uint32_t> bits(changed.size(), 0xdeadbeefu), mismatch(changed.size(), 0);
+            int32_t shift[3] = {0, 0, -1};
+            int32_t rc = st_regions_changed_search(regions, frame, bits.data(), bits.size(), b.blocks->data(),
+                                                   b.blocks->size(), 0, 0, b.radius, b.area, shift, 3, mismatch.data(),
+                                                   mismatch.size());
+            expect_i64(b.what, static_cast<int64_t>(changed.size()), rc);
+            expect_i64(b.what, 0, shift[2]);
+            compare_bits(b.what, changed, bits);
+        }
+        st_frame_release(frame);
+    }
 }
 
 bool verify_reference(StHandle regions, const Canvas &expected_reference, const char *what,
@@ -531,49 +681,7 @@ bool test_canvas(uint32_t width, uint32_t height, const char *label) {
         run_changed(regions, reference, edge, "partial block edge change", timing);
     }
 
-    // Shifts in all four directions against the patterned reference.
-    current = reference;
-    const int32_t shifts[][2] = {{0, 37}, {0, -37}, {29, 0}, {-29, 0}, {13, -17}, {-11, 19}};
-    for (size_t i = 0; i < sizeof(shifts) / sizeof(shifts[0]); ++i) {
-        int32_t dx = shifts[i][0];
-        int32_t dy = shifts[i][1];
-        Canvas shifted(width, height);
-        for (uint32_t y = 0; y < height; ++y) {
-            for (uint32_t x = 0; x < width; ++x) {
-                int64_t sx = static_cast<int64_t>(x) - dx;
-                int64_t sy = static_cast<int64_t>(y) - dy;
-                if (sx >= 0 && sy >= 0 && sx < static_cast<int64_t>(width) &&
-                    sy < static_cast<int64_t>(height)) {
-                    shifted.at(x, y) = reference.at(static_cast<uint32_t>(sx),
-                                                   static_cast<uint32_t>(sy));
-                } else {
-                    uint32_t marker = pack_bgra(static_cast<uint8_t>(x), static_cast<uint8_t>(y),
-                                                static_cast<uint8_t>(x ^ y), 255);
-                    shifted.at(x, y) = marker;
-                }
-            }
-        }
-        char what[96];
-        std::snprintf(what, sizeof(what), "shift (%d,%d) full", dx, dy);
-        run_shift(regions, reference, shifted, dx, dy, full, what, timing);
-        StPixelRect inner{17, 11, width > 140 ? static_cast<uint32_t>(width - 90) : width - 1,
-                          height > 90 ? static_cast<uint32_t>(height - 70) : height - 1};
-        if (inner.x < width && inner.y < height) {
-            if (inner.x + inner.width > width) inner.width = width - inner.x;
-            if (inner.y + inner.height > height) inner.height = height - inner.y;
-            std::snprintf(what, sizeof(what), "shift (%d,%d) inner", dx, dy);
-            run_shift(regions, reference, shifted, dx, dy, inner, what, timing);
-        }
-    }
-    // Area clipping at the right and bottom edges.
-    {
-        StPixelRect clipped{width - 40, height - 30, 200, 100};
-        run_shift(regions, reference, reference, 5, -7, clipped, "shift clipped area", timing);
-        StPixelRect outside{width, height, 64, 64};
-        run_shift(regions, reference, reference, 0, 0, outside, "shift outside area", timing);
-        StPixelRect empty{0, 0, 0, 50};
-        run_shift(regions, reference, reference, 0, 0, empty, "shift zero width area", timing);
-    }
+    test_search(regions, reference, timing);
 
     // Snapshot copies with overlapping sources and destinations.
     {
@@ -642,200 +750,6 @@ bool test_canvas(uint32_t width, uint32_t height, const char *label) {
         rc = st_regions_commit(regions, base_frame, &full, 1);
         add_timing(timing.commit_us, timing.commit_calls, st_now_us() - t0);
         expect_i64("restore reference after copies", 1, rc);
-    }
-
-    // Probe hashes, including uniform rows.
-    {
-        Canvas probe_canvas = reference;
-        uint32_t uniform_x = width > 70 ? 1 : 0;
-        uint32_t uniform_y = height / 2;
-        uint32_t uniform_value = pack_bgra(9, 8, 7, 6);
-        for (uint32_t k = 0; k < 64 && uniform_x + k < width; ++k) {
-            probe_canvas.at(uniform_x + k, uniform_y) = uniform_value;
-        }
-        std::vector<StPoint> points;
-        StPoint p{};
-        p.x = 0;
-        p.y = 0;
-        points.push_back(p);
-        p.x = width - 64;
-        p.y = 0;
-        points.push_back(p);
-        p.x = 0;
-        p.y = height - 1;
-        points.push_back(p);
-        p.x = width - 64;
-        p.y = height - 1;
-        points.push_back(p);
-        p.x = uniform_x;
-        p.y = uniform_y;
-        points.push_back(p);
-        Rng prng(0x55aa1234u + width);
-        for (int i = 0; i < 27; ++i) {
-            StPoint q{};
-            q.x = prng.next() % (width - 63);
-            q.y = prng.next() % height;
-            points.push_back(q);
-        }
-        ProbeResult expected = cpu_probe_hashes(probe_canvas, points);
-        std::vector<uint64_t> hashes(points.size(), 0);
-        std::vector<uint32_t> uniform(points.size(), 0);
-        StHandle frame = frame_from_canvas(probe_canvas);
-        t0 = st_now_us();
-        int32_t rc = st_regions_probe_hashes(regions, frame, points.data(), points.size(),
-                                             hashes.data(), hashes.size(), uniform.data(),
-                                             uniform.size());
-        add_timing(timing.probe_us, timing.probe_calls, st_now_us() - t0);
-        st_frame_release(frame);
-        expect_i64("probe_hashes", static_cast<int64_t>(points.size()), rc);
-        for (size_t i = 0; i < points.size(); ++i) {
-            if (hashes[i] != expected.hashes[i]) {
-                printf("  probe hash %zu at %u,%u: expected 0x%016llx, got 0x%016llx\n", i,
-                       points[i].x, points[i].y,
-                       static_cast<unsigned long long>(expected.hashes[i]),
-                       static_cast<unsigned long long>(hashes[i]));
-                g_failures++;
-            }
-            if (uniform[i] != expected.uniform[i]) {
-                printf("  probe uniform %zu at %u,%u: expected %u, got %u\n", i, points[i].x,
-                       points[i].y, expected.uniform[i], uniform[i]);
-                g_failures++;
-            }
-        }
-        if (expected.uniform[4] != 1) {
-            failf("test setup: uniform probe expected 1, got %u", expected.uniform[4]);
-        }
-        expect_u64("uniform probe flag", 1, uniform[4]);
-
-        // CPU hash independent check for a single 64-pixel window: FNV-1a with h0=0.
-        uint64_t direct = 0;
-        for (uint32_t k = 0; k < 64; ++k) {
-            direct = direct * kHashPrime + static_cast<uint64_t>(probe_canvas.at(k, 0));
-        }
-        expect_u64("cpu hash of first window", direct, expected.hashes[0]);
-    }
-
-    // Reference matches, matching hashes, clipping, and truncation.
-    {
-        StPixelRect area{0, 0, width > 384 ? 384u : width, height > 256 ? 256u : height};
-        StPixelRect clipped{width > 110 ? width - 110 : 0, height > 70 ? height - 70 : 0, 300, 200};
-        // Build sorted hashes from windows inside the tested areas so matches are present.
-        std::vector<uint64_t> sorted;
-        uint32_t area_h = area.height < height - area.y ? area.height : height - area.y;
-        for (uint32_t i = 0; i < 12; ++i) {
-            uint32_t x = area.x + (i * 37u) % (area.width - 63);
-            uint32_t y = area.y + (i * 53u) % area_h;
-            sorted.push_back(cpu_window_hash(reference, x, y));
-        }
-        for (uint32_t i = 0; i < 4; ++i) {
-            uint32_t x = clipped.x + (i * 11u) % 47u;
-            uint32_t y = clipped.y + (i * 17u) % (clipped.height < height - clipped.y ? clipped.height : height - clipped.y);
-            sorted.push_back(cpu_window_hash(reference, x, y));
-        }
-        sorted.push_back(0x0123456789abcdefull);
-        std::sort(sorted.begin(), sorted.end());
-        sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
-        MatchList expected = cpu_reference_matches(reference, sorted, area, 1024);
-        if (expected.total == 0) failf("test setup: expected at least one reference match in main area");
-        std::vector<StMatch> out(1024);
-        t0 = st_now_us();
-        int64_t total = st_regions_reference_matches(regions, sorted.data(), sorted.size(), &area,
-                                                     out.data(), out.size());
-        add_timing(timing.matches_us, timing.matches_calls, st_now_us() - t0);
-        expect_i64("reference_matches total", expected.total, total);
-        if (total >= 0) {
-            size_t stored = static_cast<size_t>(std::min<int64_t>(total, static_cast<int64_t>(out.size())));
-            out.resize(stored);
-            std::vector<StMatch> exp_sorted = expected.stored;
-            exp_sorted.resize(stored);
-            sort_matches(exp_sorted);
-            sort_matches(out);
-            if (exp_sorted.size() != out.size()) {
-                failf("reference_matches stored: expected %zu, got %zu", exp_sorted.size(), out.size());
-            } else {
-                for (size_t i = 0; i < out.size(); ++i) {
-                    if (match_less(exp_sorted[i], out[i]) || match_less(out[i], exp_sorted[i])) {
-                        failf("reference_matches entry %zu: expected (%d,%d,probe %d), got (%d,%d,probe %d)",
-                              i, exp_sorted[i].x, exp_sorted[i].y, exp_sorted[i].probe, out[i].x,
-                              out[i].y, out[i].probe);
-                        break;
-                    }
-                }
-            }
-        }
-        // Clipped area near the right/bottom edge.
-        MatchList clipped_expected = cpu_reference_matches(reference, sorted, clipped, 1024);
-        if (clipped_expected.total == 0) failf("test setup: expected at least one reference match in clipped area");
-        std::vector<StMatch> clipped_out(1024);
-        t0 = st_now_us();
-        int64_t clipped_total = st_regions_reference_matches(regions, sorted.data(), sorted.size(),
-                                                             &clipped, clipped_out.data(),
-                                                             clipped_out.size());
-        add_timing(timing.matches_us, timing.matches_calls, st_now_us() - t0);
-        expect_i64("reference_matches clipped total", clipped_expected.total, clipped_total);
-
-        // More matches than the output holds: a constant reference gives many matches.
-        Canvas uniform_ref(width, height);
-        for (size_t i = 0; i < uniform_ref.px.size(); ++i) uniform_ref.px[i] = pack_bgra(3, 4, 5, 6);
-        StHandle uniform_frame = frame_from_canvas(uniform_ref);
-        t0 = st_now_us();
-        int32_t u_rc = st_regions_commit(regions, uniform_frame, &full, 1);
-        add_timing(timing.commit_us, timing.commit_calls, st_now_us() - t0);
-        st_frame_release(uniform_frame);
-        expect_i64("uniform reference commit", 1, u_rc);
-        uint64_t uniform_hash = cpu_window_hash(uniform_ref, 0, 0);
-        std::vector<uint64_t> one{uniform_hash};
-        StPixelRect small_area{0, 0, width > 130 ? 130u : width, height > 20 ? 20u : height};
-        MatchList many_expected = cpu_reference_matches(uniform_ref, one, small_area, 5);
-        std::vector<StMatch> many_out(5);
-        t0 = st_now_us();
-        int64_t many_total = st_regions_reference_matches(regions, one.data(), 1, &small_area,
-                                                          many_out.data(), many_out.size());
-        add_timing(timing.matches_us, timing.matches_calls, st_now_us() - t0);
-        expect_i64("reference_matches many total", many_expected.total, many_total);
-        if (many_total > 5) {
-            MatchList all_expected =
-                cpu_reference_matches(uniform_ref, one, small_area, static_cast<size_t>(many_expected.total));
-            for (size_t i = 0; i < many_out.size(); ++i) {
-                bool found = false;
-                for (size_t j = 0; j < all_expected.stored.size(); ++j) {
-                    if (many_out[i].x == all_expected.stored[j].x &&
-                        many_out[i].y == all_expected.stored[j].y &&
-                        many_out[i].probe == all_expected.stored[j].probe) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) {
-                    failf("reference_matches truncated entry %zu (%d,%d,%d) is not in the full expected match set (%lld entries)",
-                          i, many_out[i].x, many_out[i].y, many_out[i].probe,
-                          static_cast<long long>(all_expected.total));
-                    break;
-                }
-            }
-            for (size_t i = 0; i < many_out.size(); ++i) {
-                for (size_t j = i + 1; j < many_out.size(); ++j) {
-                    if (many_out[i].x == many_out[j].x && many_out[i].y == many_out[j].y &&
-                        many_out[i].probe == many_out[j].probe) {
-                        failf("reference_matches truncated entries %zu and %zu duplicate (%d,%d,%d)", i, j,
-                              many_out[i].x, many_out[i].y, many_out[i].probe);
-                    }
-                }
-            }
-        } else {
-            failf("test setup: expected more matches than 5, got %lld", static_cast<long long>(many_total));
-        }
-        // cap 0 with null output still reports the total.
-        t0 = st_now_us();
-        int64_t zero_cap = st_regions_reference_matches(regions, one.data(), 1, &small_area, nullptr, 0);
-        add_timing(timing.matches_us, timing.matches_calls, st_now_us() - t0);
-        expect_i64("reference_matches cap 0 total", many_expected.total, zero_cap);
-
-        // Restore patterned reference for pack/commit.
-        t0 = st_now_us();
-        u_rc = st_regions_commit(regions, base_frame, &full, 1);
-        add_timing(timing.commit_us, timing.commit_calls, st_now_us() - t0);
-        expect_i64("restore patterned reference", 1, u_rc);
     }
 
     // Pack rectangles at the right and bottom edges, plus also_commit.
@@ -1009,15 +923,9 @@ bool test_canvas(uint32_t width, uint32_t height, const char *label) {
         std::vector<uint32_t> bits(needed, 0x11223344u);
         StHandle black_frame = frame_from_canvas(Canvas(width, height));
         expect_i64("null handle changed", 0, st_regions_changed(0, black_frame, bits.data(), bits.size()));
-        expect_i64("null handle shift", 0,
-                   st_regions_shift_mismatch(0, black_frame, 0, 0, &full, bits.data(), bits.size()));
-        StPoint point{0, 0};
-        uint64_t hash = 0;
-        uint32_t uniform = 0;
-        expect_i64("null handle probe", 0,
-                   st_regions_probe_hashes(0, black_frame, &point, 1, &hash, 1, &uniform, 1));
-        expect_i64("null handle matches", -1,
-                   st_regions_reference_matches(0, nullptr, 0, &full, nullptr, 0));
+        expect_i64("null handle search", 0,
+                   st_regions_changed_search(0, black_frame, bits.data(), bits.size(), nullptr, 0, 0, 0, 32, &full,
+                                             nullptr, 0, nullptr, 0));
         StBlockCopy copy{0, 0, 0, 0, 1, 1};
         expect_i64("null handle copies", 0, st_regions_apply_copies(0, &copy, 1));
         expect_i64("null handle pack", 0,
@@ -1039,73 +947,6 @@ bool test_canvas(uint32_t width, uint32_t height, const char *label) {
         compare_bits("changed null frame bits", expected_all,
                      std::vector<uint32_t>(bits.begin(), bits.begin() + needed));
         expect_u64("changed extra words untouched", 0xa1b2c3d4u, bits[needed]);
-
-        expect_i64("shift null bits", 0,
-                   st_regions_shift_mismatch(regions, black_frame, 0, 0, &full, nullptr, needed));
-        expect_i64("shift null area", 0,
-                   st_regions_shift_mismatch(regions, black_frame, 0, 0, nullptr, bits.data(), needed));
-        StPixelRect zero_area{0, 0, 0, 10};
-        bits.assign(needed, 0xa1b2c3d4u);
-        expect_i64("shift zero area", static_cast<int64_t>(needed),
-                   st_regions_shift_mismatch(regions, black_frame, 0, 0, &zero_area, bits.data(), needed));
-        compare_bits("shift zero area bits", std::vector<uint32_t>(needed, 0), bits);
-        bits.assign(needed, 0xa1b2c3d4u);
-        expect_i64("shift null frame", static_cast<int64_t>(needed),
-                   st_regions_shift_mismatch(regions, 0, 0, 0, &full, bits.data(), needed));
-        compare_bits("shift null frame bits", expected_all, bits);
-        // Extreme shift must not read outside the reference.
-        {
-            StHandle ref_frame = frame_from_canvas(Canvas(width, height));
-            std::vector<uint32_t> extreme_expected(needed, 0xffffffffu);
-            mask_segment_words(width, height, extreme_expected);
-            bits.assign(needed, 0xa1b2c3d4u);
-            int32_t dx = -2147483647;
-            expect_i64("shift extreme", static_cast<int64_t>(needed),
-                       st_regions_shift_mismatch(regions, ref_frame, dx, 0, &full, bits.data(), needed));
-            compare_bits("shift extreme bits", extreme_expected, bits);
-            st_frame_release(ref_frame);
-        }
-
-        expect_i64("probe count 0", 0,
-                   st_regions_probe_hashes(regions, black_frame, nullptr, 0, nullptr, 0, nullptr, 0));
-        std::vector<StPoint> too_many(513, StPoint{0, 0});
-        expect_i64("probe count 513", 0,
-                   st_regions_probe_hashes(regions, black_frame, too_many.data(), too_many.size(),
-                                           nullptr, 0, nullptr, 0));
-        expect_i64("probe small caps", 1,
-                   st_regions_probe_hashes(regions, black_frame, &point, 1, nullptr, 0, nullptr, 0));
-        expect_i64("probe null points", 0,
-                   st_regions_probe_hashes(regions, black_frame, nullptr, 1, &hash, 1, &uniform, 1));
-        StPoint bad_point{width - 63, 0};
-        expect_i64("probe point outside", 0,
-                   st_regions_probe_hashes(regions, black_frame, &bad_point, 1, &hash, 1, &uniform, 1));
-        bad_point.x = 0;
-        bad_point.y = height;
-        expect_i64("probe point y outside", 0,
-                   st_regions_probe_hashes(regions, black_frame, &bad_point, 1, &hash, 1, &uniform, 1));
-        expect_i64("probe null frame", 0,
-                   st_regions_probe_hashes(regions, 0, &point, 1, &hash, 1, &uniform, 1));
-
-        expect_i64("matches null area", -1,
-                   st_regions_reference_matches(regions, nullptr, 0, nullptr, nullptr, 0));
-        uint64_t one_hash = 0;
-        expect_i64("matches null hashes", -1,
-                   st_regions_reference_matches(regions, nullptr, 1, &full, nullptr, 0));
-        StMatch match_out{};
-        expect_i64("matches null out", -1,
-                   st_regions_reference_matches(regions, &one_hash, 1, &full, nullptr, 1));
-        std::vector<uint64_t> too_many_hashes(513, 0);
-        expect_i64("matches count 513", -1,
-                   st_regions_reference_matches(regions, too_many_hashes.data(),
-                                                too_many_hashes.size(), &full, &match_out, 1));
-        expect_i64("matches zero count", 0,
-                   st_regions_reference_matches(regions, nullptr, 0, &full, nullptr, 0));
-        StPixelRect narrow{0, 0, 63, 64};
-        expect_i64("matches narrow area", 0,
-                   st_regions_reference_matches(regions, &one_hash, 1, &narrow, &match_out, 1));
-        StPixelRect outside_area{width, height, 64, 64};
-        expect_i64("matches outside area", 0,
-                   st_regions_reference_matches(regions, &one_hash, 1, &outside_area, &match_out, 1));
 
         expect_i64("copies count 0", 1, st_regions_apply_copies(regions, nullptr, 0));
         expect_i64("copies null", 0, st_regions_apply_copies(regions, nullptr, 1));
@@ -1210,9 +1051,7 @@ bool test_canvas(uint32_t width, uint32_t height, const char *label) {
 
     printf("[regions] %s timings:", label);
     if (timing.changed_calls) printf(" changed %.1f us/call (%llu)", static_cast<double>(timing.changed_us) / timing.changed_calls, static_cast<unsigned long long>(timing.changed_calls));
-    if (timing.shift_calls) printf(" shift %.1f us/call (%llu)", static_cast<double>(timing.shift_us) / timing.shift_calls, static_cast<unsigned long long>(timing.shift_calls));
-    if (timing.probe_calls) printf(" probe %.1f us/call (%llu)", static_cast<double>(timing.probe_us) / timing.probe_calls, static_cast<unsigned long long>(timing.probe_calls));
-    if (timing.matches_calls) printf(" matches %.1f us/call (%llu)", static_cast<double>(timing.matches_us) / timing.matches_calls, static_cast<unsigned long long>(timing.matches_calls));
+    if (timing.search_calls) printf(" search %.1f us/call (%llu)", static_cast<double>(timing.search_us) / timing.search_calls, static_cast<unsigned long long>(timing.search_calls));
     if (timing.copies_calls) printf(" copies %.1f us/call (%llu)", static_cast<double>(timing.copies_us) / timing.copies_calls, static_cast<unsigned long long>(timing.copies_calls));
     if (timing.pack_calls) printf(" pack %.1f us/call (%llu)", static_cast<double>(timing.pack_us) / timing.pack_calls, static_cast<unsigned long long>(timing.pack_calls));
     if (timing.commit_calls) printf(" commit %.1f us/call (%llu)", static_cast<double>(timing.commit_us) / timing.commit_calls, static_cast<unsigned long long>(timing.commit_calls));
@@ -1439,24 +1278,8 @@ int run_bench(void) {
         ok = false;
     }
 
-    std::vector<StPoint> points;
-    for (int i = 0; i < 512; ++i) {
-        StPoint p{};
-        p.x = rng.next() % (W - 63);
-        p.y = rng.next() % H;
-        points.push_back(p);
-    }
-    std::vector<uint64_t> hashes(512);
-    std::vector<uint32_t> uniforms(512);
-    std::vector<uint64_t> sorted;
-    for (int i = 0; i < 32; ++i) {
-        uint32_t x = rng.next() % (W - 63);
-        uint32_t y = rng.next() % H;
-        sorted.push_back(cpu_window_hash(base, x, y));
-    }
-    std::sort(sorted.begin(), sorted.end());
-    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
-    std::vector<StMatch> matches(4096);
+    std::vector<StPoint> probes = probes_in(full);
+    std::vector<uint32_t> mismatch(bits.size(), 0);
     std::vector<StBlockCopy> copies;
     for (uint32_t i = 0; i < 8; ++i) {
         StBlockCopy c{};
@@ -1484,20 +1307,12 @@ int run_bench(void) {
             int32_t r = st_regions_changed(regions, modified_frame, bits.data(), bits.size());
             return r == static_cast<int32_t>(bits.size());
         }) && ok;
-        ok = bench_run("shift_mismatch", 3, 20, [&]() -> bool {
-            int32_t r = st_regions_shift_mismatch(regions, shifted_frame, 0, shift_dy, &full, bits.data(),
-                                                  bits.size());
-            return r == static_cast<int32_t>(bits.size());
-        }) && ok;
-        ok = bench_run("probe_hashes", 3, 40, [&]() -> bool {
-            int32_t r = st_regions_probe_hashes(regions, base_frame, points.data(), points.size(),
-                                                hashes.data(), hashes.size(), uniforms.data(), uniforms.size());
-            return r == static_cast<int32_t>(points.size());
-        }) && ok;
-        ok = bench_run("reference_matches", 2, 10, [&]() -> bool {
-            int64_t r = st_regions_reference_matches(regions, sorted.data(), sorted.size(), &full,
-                                                     matches.data(), matches.size());
-            return r >= 0;
+        ok = bench_run("changed_search", 3, 40, [&]() -> bool {
+            int32_t shift[3] = {0, 0, 0};
+            int32_t r = st_regions_changed_search(regions, shifted_frame, bits.data(), bits.size(), probes.data(),
+                                                  probes.size(), 0, 0, 32, &full, shift, 3, mismatch.data(),
+                                                  mismatch.size());
+            return r == static_cast<int32_t>(bits.size()) && shift[1] == shift_dy;
         }) && ok;
         ok = bench_run("pack_full_canvas", 2, 10, [&]() -> bool {
             size_t r = st_regions_pack(regions, base_frame, pack_rects.data(), pack_rects.size(), nullptr, 0,

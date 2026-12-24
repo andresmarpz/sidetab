@@ -60,7 +60,7 @@ NVAPI_SKIP_LINE = "[nvapi] skipped: SIDETAB_NO_GPU_PROFILE=1"
 ROLE_LOG_LINES = {"mmcss": "[role] using MMCSS task", "priority": "[role] using thread priorities"}
 
 SECONDS = float(os.environ.get("SIDETAB_BENCH_SECONDS", "4.0"))
-ROUNDS = int(os.environ.get("SIDETAB_BENCH_ROUNDS", "3"))
+ROUNDS = int(os.environ.get("SIDETAB_BENCH_ROUNDS", "2"))
 FAST = os.environ.get("SIDETAB_BENCH_FAST", "") == "1"
 ROLE_SCENARIOS = ("hybrid",)  # what the tablet app asks for
 ROLE_SECONDS = 4.0
@@ -913,6 +913,27 @@ class Bench:
         data = self.run_native("regions", WORK / "regions.json", timeout=180)
         return data
 
+    def part_copy(self):
+        """Tiles, lossless regions and regions with copy on the real GPU."""
+        if not NEW_ENGINE.is_file():
+            raise RuntimeError("new engine is missing")
+        import copy_part
+
+        def report(data):
+            self.result["parts"]["copy"] = {"ok": False, "error": None, "seconds": 0.0, "data": data}
+            self.write_result()
+
+        data = copy_part.run(NEW_ENGINE, rounds=1 if FAST else 2, on_spawn=self.job.assign,
+                             out_root=str(WORK), report=report)
+        for record in data["runs"]:
+            for key in ("error", "texture_error"):
+                if record.get(key):
+                    record[key] = self.sanitize(record[key])
+            record["error_examples"] = [self.sanitize(x) for x in record.get("error_examples", [])]
+        data["errors"] = [self.sanitize(x) for x in data["errors"]]
+        data["error"] = data["errors"][0] if data["errors"] else None
+        return data
+
     def part_encoders(self):
         enc_dir = WORK / "encoders"
         if enc_dir.exists():
@@ -1087,7 +1108,7 @@ def main(argv=None):
     ]
     bench.job = win_support.Job()
     roles_est = 2 * len(ROLE_SCENARIOS) * ROLE_ROUNDS * 2 * (ROLE_SECONDS + 2.5)
-    total_est = 8 + (ROUNDS * 4 * 2 * (SECONDS + 2.2)) + roles_est + 115 + 8 + 35 + 8 + 5
+    total_est = 8 + (ROUNDS * 4 * 2 * (SECONDS + 2.2)) + roles_est + 115 + 8 + 130 + 35 + 8 + 5
     if FAST:
         total_est = 90
     started = time.perf_counter()
@@ -1104,7 +1125,8 @@ def main(argv=None):
         ("engines", "Old Rust engine vs new Blood engine (interleaved)", max(30, int(ROUNDS * 4 * 2 * (SECONDS + 2.2)))),
         ("roles", "Thread priorities vs MMCSS, idle and with a busy CPU", max(20, int(roles_est))),
         ("capture", "Capture variants using a test window", 115),
-        ("regions", "Lossless regions on the GPU", 8),
+        ("regions", "Lossless regions on the GPU", 10),
+        ("copy", "Tiles vs lossless regions vs regions with copy, checked pictures", 130),
         ("encoders", "Hardware encoders (NVENC and Media Foundation)", 35),
         ("timers", "Timers and queue wake-ups", 8),
         ("cleanliness", "Before/after check", 5),

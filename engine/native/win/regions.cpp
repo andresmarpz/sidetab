@@ -60,44 +60,20 @@ cbuffer RegionParams : register(b0) {
     uint gWidth;
     uint gHeight;
     uint gBlocksX;
-    uint gDispatchW;
-    uint gDispatchH;
+    uint gProbes;
     uint gOriginX;
     uint gOriginY;
-    uint gCount;
-    int gShiftX;
-    int gShiftY;
-    uint gLimit;
-    uint gRectCount;
     uint gAreaW;
     uint gAreaH;
+    int gCenterX;
+    int gCenterY;
+    int gRadius;
+    int gReach;
+    uint gRectCount;
     uint gPackedBytes;
-    uint gPad;
+    uint gPad0;
+    uint gPad1;
 };
-
-static const uint kHashPrimeLo = 0x000001B3u;
-static const uint kHashPrimeHi = 0x00000100u;
-
-uint RegionMulHi(uint a, uint b) {
-    uint a0 = a & 65535u;
-    uint a1 = a >> 16;
-    uint b0 = b & 65535u;
-    uint b1 = b >> 16;
-    uint p0 = a0 * b0;
-    uint p1 = a0 * b1;
-    uint p2 = a1 * b0;
-    uint p3 = a1 * b1;
-    uint mid = (p0 >> 16) + (p1 & 65535u) + (p2 & 65535u);
-    return p3 + (p1 >> 16) + (p2 >> 16) + (mid >> 16);
-}
-
-uint2 RegionHashStep(uint2 h, uint v) {
-    uint lo = h.x * kHashPrimeLo;
-    uint hi = RegionMulHi(h.x, kHashPrimeLo) + h.x * kHashPrimeHi + h.y * kHashPrimeLo;
-    uint next = lo + v;
-    uint carry = next < lo ? 1u : 0u;
-    return uint2(next, hi + carry);
-}
 
 uint RegionPixel(Texture2D<float4> tex, uint2 p) {
     float4 c = tex.Load(int3(int(p.x), int(p.y), 0));
@@ -106,16 +82,6 @@ uint RegionPixel(Texture2D<float4> tex, uint2 p) {
     uint b = (uint)(c.b * 255.0 + 0.5);
     uint a = (uint)(c.a * 255.0 + 0.5);
     return b | (g << 8) | (r << 16) | (a << 24);
-}
-
-uint2 RegionWindowHash(Texture2D<float4> tex, uint2 p) {
-    uint first = RegionPixel(tex, p);
-    uint2 h = uint2(first, 0u);
-    for (uint k = 1u; k < 64u; ++k) {
-        uint v = RegionPixel(tex, uint2(p.x + k, p.y));
-        h = RegionHashStep(h, v);
-    }
-    return h;
 }
 )HLSL";
 
@@ -135,88 +101,119 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
 }
 )HLSL";
 
-static const char kShiftHlsl[] = R"HLSL(
+// The shift search is the Metal one in ../mac/regions.m: change both together.
+//
+// Per probe block, one thread per pixel row: gRows keeps, of the rows that differ from the row
+// above (scaled content repeats rows, and a repeated row matches several shifts), the one with the
+// most changes of colour, as (changes << 12 | row << 6 | first change).
+static const char kProbePickHlsl[] = R"HLSL(
+Texture2D<float4> gCurrent : register(t0);
+StructuredBuffer<uint2> gBlocks : register(t2);
+RWStructuredBuffer<uint> gRows : register(u1);
+
+[numthreads(1, 64, 1)]
+void CSMain(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= gProbes) return;
+    uint2 o = gBlocks[tid.x];
+    uint y = o.y + tid.y;
+    if (y == 0u || y >= gHeight) return;
+    uint w = min(64u, gWidth - o.x);
+    uint last = RegionPixel(gCurrent, uint2(o.x, y));
+    uint changes = 0u;
+    uint first = 0u;
+    bool edge = last != RegionPixel(gCurrent, uint2(o.x, y - 1u));
+    [loop] for (uint x = 1u; x < w; ++x) {
+        uint v = RegionPixel(gCurrent, uint2(o.x + x, y));
+        if (v != last) {
+            if (changes == 0u) first = x;
+            changes++;
+        }
+        if (v != RegionPixel(gCurrent, uint2(o.x + x, y - 1u))) edge = true;
+        last = v;
+    }
+    if (edge && changes >= 4u) InterlockedMax(gRows[tid.x], (changes << 12) | (tid.y << 6) | first);
+}
+)HLSL";
+
+// The shifts tried: a square around the centre, then dy = 0 and dx = 0 out to gReach for fast
+// scrolls. Every run of 16 indices from a multiple of 16 lies on one line.
+static const char kSearchShiftHlsl[] = R"HLSL(
+int2 SearchShift(uint index) {
+    uint side = uint(2 * gRadius);
+    if (index < side * side) return int2(gCenterX, gCenterY) + int2(index % side, index / side) - gRadius;
+    int k = int(index - side * side);
+    int size = 2 * gReach;
+    return k < size ? int2(k - gReach, 0) : int2(0, k - size - gReach);
+}
+)HLSL";
+
+// One thread per (probe, 16 shifts). Only a reference pixel that looks like the probe's first
+// change of colour is compared further, so a wrong shift costs one read. A probe row found in the
+// reference votes for that shift; gBest keeps (votes << 20 | shift index) of the most voted one.
+static const char kSearchHlsl[] = R"HLSL(
 Texture2D<float4> gCurrent : register(t0);
 Texture2D<float4> gReference : register(t1);
-RWStructuredBuffer<uint> gBits : register(u0);
+StructuredBuffer<uint2> gBlocks : register(t2);
+RWStructuredBuffer<uint> gRows : register(u1);
+RWStructuredBuffer<uint> gVotes : register(u2);
+RWStructuredBuffer<uint> gBest : register(u3);
+
+[numthreads(1, 64, 1)]
+void CSMain(uint3 tid : SV_DispatchThreadID) {
+    int side = 2 * gRadius;
+    uint lines = uint(side * side + 4 * gReach) / 16u;
+    if (tid.x >= gProbes || tid.y >= lines) return;
+    uint row = gRows[tid.x];
+    if (row == 0u) return;
+    uint2 o = gBlocks[tid.x];
+    int w = int(min(64u, gWidth - o.x));
+    int2 p = int2(int(o.x), int(o.y + ((row >> 6) & 63u)));
+    int first = int(row & 63u);
+    uint key = RegionPixel(gCurrent, uint2(p + int2(first, 0)));
+    int2 last = int2(int(gWidth) - w, int(gHeight) - 1);
+    [loop] for (uint index = tid.y * 16u; index < tid.y * 16u + 16u; ++index) {
+        int2 d = SearchShift(index);
+        int2 s = p - d;
+        if (s.x < 0 || s.y < 1 || any(s > last) || all(d == int2(0, 0))) continue;
+        if (RegionPixel(gReference, uint2(s + int2(first, 0))) != key) continue;
+        // On from the change of colour, so the flat lead-in that many shifts share comes last.
+        int j = 1;
+        int k = first + 1;
+        [loop] for (; j < w; ++j, ++k) {
+            if (k == w) k = 0;
+            if (RegionPixel(gCurrent, uint2(p.x + k, p.y)) != RegionPixel(gReference, uint2(s.x + k, s.y))) break;
+        }
+        // The row above pins the shift to the pixel.
+        [loop] for (int x = 0; j == w && x < w; ++x) {
+            if (RegionPixel(gCurrent, uint2(p.x + x, p.y - 1)) != RegionPixel(gReference, uint2(s.x + x, s.y - 1))) j = 0;
+        }
+        if (j < w) continue;
+        uint before = 0u;
+        InterlockedAdd(gVotes[index], 1u, before);
+        InterlockedMax(gBest[0], ((before + 1u) << 20) | index);
+    }
+}
+)HLSL";
+
+// Segments of the area that are not the reference moved by the shift the search found.
+static const char kMismatchHlsl[] = R"HLSL(
+Texture2D<float4> gCurrent : register(t0);
+Texture2D<float4> gReference : register(t1);
+RWStructuredBuffer<uint> gBest : register(u3);
+RWStructuredBuffer<uint> gMismatch : register(u4);
 
 [numthreads(32, 8, 1)]
 void CSMain(uint3 tid : SV_DispatchThreadID) {
-    uint2 gid = tid.xy;
-    if (gid.x >= gDispatchW || gid.y >= gDispatchH) return;
-    uint2 p = uint2(gOriginX, gOriginY) + gid;
-    if (p.x >= gWidth || p.y >= gHeight) return;
-    int2 s = int2(int(p.x) - gShiftX, int(p.y) - gShiftY);
+    if (tid.x >= gAreaW || tid.y >= gAreaH) return;
+    uint best = gBest[0];
+    if (best == 0u) return;
+    uint2 p = uint2(gOriginX, gOriginY) + tid.xy;
+    int2 s = int2(p) - SearchShift(best & 0xfffffu);
     bool mismatch = s.x < 0 || s.y < 0 || s.x >= int(gWidth) || s.y >= int(gHeight);
-    if (!mismatch) {
-        mismatch = RegionPixel(gCurrent, p) != RegionPixel(gReference, uint2((uint)s.x, (uint)s.y));
-    }
+    if (!mismatch) mismatch = RegionPixel(gCurrent, p) != RegionPixel(gReference, uint2(s));
     if (mismatch) {
         uint index = p.y * gBlocksX + (p.x >> 6);
-        InterlockedOr(gBits[index >> 5], 1u << (index & 31u));
-    }
-}
-)HLSL";
-
-static const char kProbeHlsl[] = R"HLSL(
-Texture2D<float4> gCurrent : register(t0);
-StructuredBuffer<uint2> gPositions : register(t1);
-RWStructuredBuffer<uint2> gHashes : register(u0);
-RWStructuredBuffer<uint> gUniforms : register(u1);
-
-[numthreads(64, 1, 1)]
-void CSMain(uint3 tid : SV_DispatchThreadID) {
-    uint i = tid.x;
-    if (i >= gCount) return;
-    uint2 p = gPositions[i];
-    uint first = RegionPixel(gCurrent, p);
-    uint isUniform = 1u;
-    uint2 h = uint2(first, 0u);
-    for (uint k = 1u; k < 64u; ++k) {
-        uint v = RegionPixel(gCurrent, uint2(p.x + k, p.y));
-        if (v != first) isUniform = 0u;
-        h = RegionHashStep(h, v);
-    }
-    gHashes[i] = h;
-    gUniforms[i] = isUniform;
-}
-)HLSL";
-
-static const char kMatchHlsl[] = R"HLSL(
-Texture2D<float4> gReference : register(t0);
-StructuredBuffer<uint2> gSortedHashes : register(t1);
-RWStructuredBuffer<uint> gOut : register(u0);
-
-bool HashLess(uint2 a, uint2 b) {
-    return a.y < b.y || (a.y == b.y && a.x < b.x);
-}
-
-[numthreads(32, 8, 1)]
-void CSMain(uint3 tid : SV_DispatchThreadID) {
-    uint2 gid = tid.xy;
-    if (gid.x + 64u > gAreaW || gid.y >= gAreaH) return;
-    uint2 p = uint2(gOriginX + gid.x, gOriginY + gid.y);
-    uint2 h = RegionWindowHash(gReference, p);
-    uint lo = 0u;
-    uint hi = gCount;
-    while (lo < hi) {
-        uint mid = (lo + hi) >> 1;
-        if (HashLess(gSortedHashes[mid], h)) {
-            lo = mid + 1u;
-        } else {
-            hi = mid;
-        }
-    }
-    if (lo >= gCount) return;
-    uint2 found = gSortedHashes[lo];
-    if (found.x != h.x || found.y != h.y) return;
-    uint slot = 0u;
-    InterlockedAdd(gOut[0], 1u, slot);
-    if (slot < gLimit) {
-        uint base = 1u + slot * 3u;
-        gOut[base] = p.x;
-        gOut[base + 1u] = p.y;
-        gOut[base + 2u] = lo;
+        InterlockedOr(gMismatch[index >> 5], 1u << (index & 31u));
     }
 }
 )HLSL";
@@ -285,9 +282,9 @@ struct CompiledShaders {
     bool ok = false;
     std::string error;
     ShaderBlob diff;
-    ShaderBlob shift;
-    ShaderBlob probe;
-    ShaderBlob match;
+    ShaderBlob pick;
+    ShaderBlob search;
+    ShaderBlob mismatch;
     ShaderBlob pack;
 };
 
@@ -342,10 +339,12 @@ void init_shaders_once() {
     }
     pD3DCompile compile = reinterpret_cast<pD3DCompile>(symbol);
     std::string error;
+    std::string search = std::string(kSearchShiftHlsl) + kSearchHlsl;
+    std::string mismatch = std::string(kSearchShiftHlsl) + kMismatchHlsl;
     bool ok = compile_entry(compile, kDiffHlsl, "CSMain", g_shaders.diff, error) &&
-              compile_entry(compile, kShiftHlsl, "CSMain", g_shaders.shift, error) &&
-              compile_entry(compile, kProbeHlsl, "CSMain", g_shaders.probe, error) &&
-              compile_entry(compile, kMatchHlsl, "CSMain", g_shaders.match, error) &&
+              compile_entry(compile, kProbePickHlsl, "CSMain", g_shaders.pick, error) &&
+              compile_entry(compile, search.c_str(), "CSMain", g_shaders.search, error) &&
+              compile_entry(compile, mismatch.c_str(), "CSMain", g_shaders.mismatch, error) &&
               compile_entry(compile, kPackHlsl, "CSMain", g_shaders.pack, error);
     if (!ok) {
         g_shaders.error = error;
@@ -485,19 +484,36 @@ struct OpenedTexture {
 };
 
 struct RegionParams {
-    uint32_t width, height, blocksX, dispatchW;
-    uint32_t dispatchH, originX, originY, count;
-    int32_t shiftX, shiftY;
-    uint32_t limit, rectCount;
-    uint32_t areaW, areaH, packedBytes, pad;
+    uint32_t width, height, blocksX, probes;
+    uint32_t originX, originY, areaW, areaH;
+    int32_t centerX, centerY, radius, reach;
+    uint32_t rectCount, packedBytes, pad0, pad1;
 };
 static_assert(sizeof(RegionParams) == 64, "constant buffer layout");
+
+// The caller picks how far around its centre to search; the axes are searched further out.
+constexpr int32_t kSearchMaxRadius = 128;
+constexpr int32_t kSearchReach = 256;
+constexpr uint32_t kSearchProbes = 32;
+// Both radii and the reach are multiples of 8, so a thread's 16 shifts stay on one line.
+constexpr uint32_t search_shift_count(int32_t radius) {
+    return static_cast<uint32_t>(4 * radius * radius + 4 * kSearchReach);
+}
 
 struct PackRectGpu {
     uint32_t x, y, w, h;
     uint32_t start, pad0, pad1, pad2;
 };
 static_assert(sizeof(PackRectGpu) == 32, "pack rect layout");
+
+struct Search {
+    const StPoint *blocks;
+    size_t count;
+    int32_t centerX, centerY, radius;
+    StPixelRect area;
+    int32_t *shift;  // dx, dy, votes
+    uint32_t *mismatch;
+};
 
 struct Regions {
     uint32_t width = 0;
@@ -511,9 +527,9 @@ struct Regions {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<ID3D11ComputeShader> csDiff;
-    ComPtr<ID3D11ComputeShader> csShift;
-    ComPtr<ID3D11ComputeShader> csProbe;
-    ComPtr<ID3D11ComputeShader> csMatch;
+    ComPtr<ID3D11ComputeShader> csPick;
+    ComPtr<ID3D11ComputeShader> csSearch;
+    ComPtr<ID3D11ComputeShader> csMismatch;
     ComPtr<ID3D11ComputeShader> csPack;
 
     ComPtr<ID3D11Texture2D> reference;
@@ -532,21 +548,18 @@ struct Regions {
     ComPtr<ID3D11UnorderedAccessView> bitsUav;
     std::vector<uint8_t> bitsZeros;
 
-    ComPtr<ID3D11Buffer> positionsGpu;
-    ComPtr<ID3D11ShaderResourceView> positionsSrv;
-    ComPtr<ID3D11Buffer> hashesGpu;
-    ComPtr<ID3D11UnorderedAccessView> hashesUav;
-    ComPtr<ID3D11Buffer> uniformsGpu;
-    ComPtr<ID3D11UnorderedAccessView> uniformsUav;
-    ComPtr<ID3D11Buffer> probeStaging;
-
-    ComPtr<ID3D11Buffer> sortedGpu;
-    ComPtr<ID3D11ShaderResourceView> sortedSrv;
-
-    ComPtr<ID3D11Buffer> matchOut;
-    ComPtr<ID3D11UnorderedAccessView> matchOutUav;
-    ComPtr<ID3D11Buffer> matchStaging;
-    ComPtr<ID3D11Buffer> zero16;
+    ComPtr<ID3D11Buffer> probeBlocks;
+    ComPtr<ID3D11ShaderResourceView> probeBlocksSrv;
+    ComPtr<ID3D11Buffer> probeRows;
+    ComPtr<ID3D11UnorderedAccessView> probeRowsUav;
+    ComPtr<ID3D11Buffer> shiftVotes;
+    ComPtr<ID3D11UnorderedAccessView> shiftVotesUav;
+    ComPtr<ID3D11Buffer> bestShift;
+    ComPtr<ID3D11UnorderedAccessView> bestShiftUav;
+    ComPtr<ID3D11Buffer> mismatchGpu;
+    ComPtr<ID3D11UnorderedAccessView> mismatchUav;
+    // The mismatch words, then the best shift.
+    ComPtr<ID3D11Buffer> searchStaging;
 
     ComPtr<ID3D11Buffer> rectTable;
     ComPtr<ID3D11ShaderResourceView> rectTableSrv;
@@ -557,6 +570,11 @@ struct Regions {
 
     ComPtr<ID3D11Buffer> params;
     ComPtr<ID3D11Query> eventQuery;
+    // Set by win_regions_time_gpu, for the PC benchmark.
+    ComPtr<ID3D11Query> gpuStart;
+    ComPtr<ID3D11Query> gpuEnd;
+    ComPtr<ID3D11Query> gpuDisjoint;
+    double gpuMs = -1.0;
 
     bool dead = false;
     std::mutex mutex;
@@ -629,11 +647,41 @@ GpuWait wait_gpu(Regions *r) {
     }
 }
 
+void time_gpu_begin(Regions *r) {
+    r->gpuMs = -1.0;
+    if (!r->gpuDisjoint) return;
+    r->context->Begin(r->gpuDisjoint.Get());
+    r->context->End(r->gpuStart.Get());
+}
+
+void time_gpu_end(Regions *r) {
+    if (!r->gpuDisjoint) return;
+    r->context->End(r->gpuEnd.Get());
+    r->context->End(r->gpuDisjoint.Get());
+}
+
+void time_gpu_read(Regions *r) {
+    if (!r->gpuDisjoint) return;
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint{};
+    UINT64 start = 0, end = 0;
+    for (int tries = 0; tries < 1000; ++tries) {
+        if (r->context->GetData(r->gpuDisjoint.Get(), &disjoint, sizeof(disjoint), 0) == S_OK &&
+            r->context->GetData(r->gpuStart.Get(), &start, sizeof(start), 0) == S_OK &&
+            r->context->GetData(r->gpuEnd.Get(), &end, sizeof(end), 0) == S_OK) {
+            if (!disjoint.Disjoint && disjoint.Frequency != 0) {
+                r->gpuMs = static_cast<double>(end - start) * 1000.0 / static_cast<double>(disjoint.Frequency);
+            }
+            return;
+        }
+        std::this_thread::yield();
+    }
+}
+
 void clear_cs_state(Regions *r) {
     ID3D11ShaderResourceView *nullSrvs[3] = {nullptr, nullptr, nullptr};
-    ID3D11UnorderedAccessView *nullUavs[3] = {nullptr, nullptr, nullptr};
+    ID3D11UnorderedAccessView *nullUavs[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
     r->context->CSSetShaderResources(0, 3, nullSrvs);
-    r->context->CSSetUnorderedAccessViews(0, 3, nullUavs, nullptr);
+    r->context->CSSetUnorderedAccessViews(0, 5, nullUavs, nullptr);
     r->context->CSSetShader(nullptr, nullptr, 0);
 }
 
@@ -715,6 +763,13 @@ bool create_staging_buffer(Regions *r, uint32_t bytes, ComPtr<ID3D11Buffer> &out
         return false;
     }
     return true;
+}
+
+bool create_words(Regions *r, uint32_t words, ComPtr<ID3D11Buffer> &buffer,
+                  ComPtr<ID3D11UnorderedAccessView> &uav) {
+    return create_structured_buffer(r, words * 4u, 4, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS,
+                                    static_cast<D3D11_CPU_ACCESS_FLAG>(0), buffer) &&
+           create_structured_uav(r, buffer.Get(), words, uav);
 }
 
 bool create_compute_shader(Regions *r, const ShaderBlob &blob, ComPtr<ID3D11ComputeShader> &out) {
@@ -955,10 +1010,6 @@ void write_all_bits(const Regions *r, uint32_t *bits, size_t words) {
     if (remainder != 0 && words > 0) bits[words - 1] = (1u << remainder) - 1u;
 }
 
-void write_zero_bits(uint32_t *bits, size_t words) {
-    if (words > 0) std::memset(bits, 0, words * sizeof(uint32_t));
-}
-
 void mask_bits(const Regions *r, uint32_t *bits, size_t words) {
     uint32_t remainder = segment_mask_remainder(r);
     if (remainder != 0 && words > 0) bits[words - 1] &= (1u << remainder) - 1u;
@@ -976,21 +1027,162 @@ void copy_buffer_region(Regions *r, ID3D11Buffer *dst, uint32_t dst_offset, ID3D
     r->context->CopySubresourceRegion(dst, 0, dst_offset, 0, 0, src, 0, &box);
 }
 
-bool read_bits(Regions *r, uint32_t *out, size_t words) {
-    uint32_t bytes = r->paddedWords * 4u;
-    copy_buffer_region(r, r->bitsStaging.Get(), 0, r->bitsGpu.Get(), 0, bytes);
-    GpuWait waited = wait_gpu(r);
-    if (waited != GpuWait::Ok) return false;
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    HRESULT hr = r->context->Map(r->bitsStaging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
-    if (FAILED(hr) || !mapped.pData) {
-        map_failed(r, hr, "Map(bits staging)");
+// Encodes the search after the diff. D3D11 orders the dispatches that share a buffer, so each one
+// sees what the one before it wrote.
+void encode_search(Regions *r, const Search &search) {
+    const UINT zero[4] = {0, 0, 0, 0};
+    r->context->ClearUnorderedAccessViewUint(r->probeRowsUav.Get(), zero);
+    r->context->ClearUnorderedAccessViewUint(r->shiftVotesUav.Get(), zero);
+    r->context->ClearUnorderedAccessViewUint(r->bestShiftUav.Get(), zero);
+    r->context->ClearUnorderedAccessViewUint(r->mismatchUav.Get(), zero);
+    ID3D11ShaderResourceView *blocks = r->probeBlocksSrv.Get();
+    r->context->CSSetShaderResources(2, 1, &blocks);
+    ID3D11UnorderedAccessView *uavs[4] = {r->probeRowsUav.Get(), r->shiftVotesUav.Get(), r->bestShiftUav.Get(),
+                                          r->mismatchUav.Get()};
+    r->context->CSSetUnorderedAccessViews(1, 4, uavs, nullptr);
+    uint32_t probes = static_cast<uint32_t>(search.count);
+    r->context->CSSetShader(r->csPick.Get(), nullptr, 0);
+    r->context->Dispatch(probes, 1, 1);
+    r->context->CSSetShader(r->csSearch.Get(), nullptr, 0);
+    r->context->Dispatch(probes, (search_shift_count(search.radius) / 16u + 63u) / 64u, 1);
+    r->context->CSSetShader(r->csMismatch.Get(), nullptr, 0);
+    r->context->Dispatch((search.area.width + 31u) / 32u, (search.area.height + 7u) / 8u, 1);
+}
+
+// False when the search cannot run; the diff still does.
+bool prepare_search(Regions *r, const Search &search) {
+    const StPixelRect &area = search.area;
+    if (search.radius < 8 || search.radius > kSearchMaxRadius || search.radius % 8 != 0) return false;
+    if (!search.blocks || search.count == 0 || search.count > kSearchProbes || area.width == 0 || area.height == 0 ||
+        static_cast<uint64_t>(area.x) + area.width > r->width ||
+        static_cast<uint64_t>(area.y) + area.height > r->height) {
         return false;
     }
-    std::memcpy(out, mapped.pData, words * sizeof(uint32_t));
-    r->context->Unmap(r->bitsStaging.Get(), 0);
-    mask_bits(r, out, words);
+    for (size_t i = 0; i < search.count; ++i) {
+        if (search.blocks[i].x >= r->width || search.blocks[i].y >= r->height) return false;
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    HRESULT hr = r->context->Map(r->probeBlocks.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+    if (FAILED(hr) || !mapped.pData) {
+        map_failed(r, hr, "Map(probe blocks)");
+        return false;
+    }
+    std::memcpy(mapped.pData, search.blocks, search.count * sizeof(StPoint));
+    r->context->Unmap(r->probeBlocks.Get(), 0);
     return true;
+}
+
+// Leaves `shift` and `mismatch` alone when nothing matched.
+bool read_search(Regions *r, const Search &search) {
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    HRESULT hr = r->context->Map(r->searchStaging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(hr) || !mapped.pData) {
+        map_failed(r, hr, "Map(search staging)");
+        return false;
+    }
+    const uint32_t *words = static_cast<const uint32_t *>(mapped.pData);
+    uint32_t best = words[r->paddedWords];
+    if (best != 0) {
+        int32_t index = static_cast<int32_t>(best & 0xfffffu);
+        int32_t side = 2 * search.radius;
+        int32_t line = 2 * kSearchReach;
+        int32_t beyond = index - side * side;
+        if (beyond < 0) {
+            search.shift[0] = search.centerX + index % side - search.radius;
+            search.shift[1] = search.centerY + index / side - search.radius;
+        } else {
+            search.shift[0] = beyond < line ? beyond - kSearchReach : 0;
+            search.shift[1] = beyond < line ? 0 : beyond - line - kSearchReach;
+        }
+        search.shift[2] = static_cast<int32_t>(best >> 20);
+        std::memcpy(search.mismatch, words, r->segmentWords * sizeof(uint32_t));
+        mask_bits(r, search.mismatch, r->segmentWords);
+    }
+    r->context->Unmap(r->searchStaging.Get(), 0);
+    return true;
+}
+
+// The segment diff and, with a search, the search, in one GPU submission.
+int32_t changed_frame(Regions *r, StHandle frame, uint32_t *bits, const Search *search) {
+    uint32_t needed = r->segmentWords;
+    if (!check_alive(r)) return 0;
+    if (!frame) {
+        reg_log("[regions] changed with null frame");
+        write_all_bits(r, bits, needed);
+        return static_cast<int32_t>(needed);
+    }
+    ID3D11ShaderResourceView *sourceSrv = nullptr;
+    ID3D11Texture2D *sourceTex = nullptr;
+    FrameResult resolved = resolve_source(r, frame, &sourceSrv, &sourceTex);
+    if (resolved == FrameResult::DeviceLost) return 0;
+    if (resolved != FrameResult::Ok) {
+        reg_log("[regions] frame has no usable texture for %ux%u", r->width, r->height);
+        write_all_bits(r, bits, needed);
+        return static_cast<int32_t>(needed);
+    }
+    bool searching = search && prepare_search(r, *search);
+    if (r->dead) return 0;
+    RegionParams p{};
+    p.width = r->width;
+    p.height = r->height;
+    p.blocksX = r->blocksX;
+    if (searching) {
+        p.probes = static_cast<uint32_t>(search->count);
+        p.originX = search->area.x;
+        p.originY = search->area.y;
+        p.areaW = search->area.width;
+        p.areaH = search->area.height;
+        p.centerX = search->centerX;
+        p.centerY = search->centerY;
+        p.radius = search->radius;
+        p.reach = kSearchReach;
+    }
+    if (!update_params(r, p)) {
+        if (r->dead) return 0;
+        write_all_bits(r, bits, needed);
+        return static_cast<int32_t>(needed);
+    }
+    time_gpu_begin(r);
+    r->context->UpdateSubresource(r->bitsGpu.Get(), 0, nullptr, r->bitsZeros.data(), 0, 0);
+    r->context->CSSetShader(r->csDiff.Get(), nullptr, 0);
+    r->context->CSSetConstantBuffers(0, 1, r->params.GetAddressOf());
+    ID3D11ShaderResourceView *srvs[2] = {sourceSrv, r->referenceSrv.Get()};
+    r->context->CSSetShaderResources(0, 2, srvs);
+    ID3D11UnorderedAccessView *bitsUav = r->bitsUav.Get();
+    r->context->CSSetUnorderedAccessViews(0, 1, &bitsUav, nullptr);
+    r->context->Dispatch((r->width + 31u) / 32u, (r->height + 7u) / 8u, 1);
+    if (searching) encode_search(r, *search);
+    clear_cs_state(r);
+    time_gpu_end(r);
+    uint32_t bytes = r->paddedWords * 4u;
+    copy_buffer_region(r, r->bitsStaging.Get(), 0, r->bitsGpu.Get(), 0, bytes);
+    if (searching) {
+        copy_buffer_region(r, r->searchStaging.Get(), 0, r->mismatchGpu.Get(), 0, bytes);
+        copy_buffer_region(r, r->searchStaging.Get(), bytes, r->bestShift.Get(), 0, 16);
+    }
+    GpuWait waited = wait_gpu(r);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    bool read = waited == GpuWait::Ok;
+    if (read) {
+        HRESULT hr = r->context->Map(r->bitsStaging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+        if (FAILED(hr) || !mapped.pData) {
+            map_failed(r, hr, "Map(bits staging)");
+            read = false;
+        } else {
+            std::memcpy(bits, mapped.pData, needed * sizeof(uint32_t));
+            r->context->Unmap(r->bitsStaging.Get(), 0);
+            mask_bits(r, bits, needed);
+        }
+    }
+    if (read && searching) read = read_search(r, *search);
+    if (!read) {
+        if (r->dead) return 0;
+        reg_log("[regions] changed failed");
+        write_all_bits(r, bits, needed);
+        return static_cast<int32_t>(needed);
+    }
+    time_gpu_read(r);
+    return static_cast<int32_t>(needed);
 }
 
 bool validate_copy(const Regions *r, const StBlockCopy *copy) {
@@ -1062,6 +1254,24 @@ bool pack_cpu_frame(Regions *r, const WinFrame *frame, const StPixelRect *rects,
 
 }  // namespace
 
+bool win_regions_time_gpu(StHandle handle) {
+    if (!handle) return false;
+    Regions *r = reinterpret_cast<Regions *>(static_cast<uintptr_t>(handle));
+    std::lock_guard<std::mutex> lock(r->mutex);
+    D3D11_QUERY_DESC stamp{D3D11_QUERY_TIMESTAMP, 0};
+    D3D11_QUERY_DESC disjoint{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+    return SUCCEEDED(r->device->CreateQuery(&stamp, r->gpuStart.ReleaseAndGetAddressOf())) &&
+           SUCCEEDED(r->device->CreateQuery(&stamp, r->gpuEnd.ReleaseAndGetAddressOf())) &&
+           SUCCEEDED(r->device->CreateQuery(&disjoint, r->gpuDisjoint.ReleaseAndGetAddressOf()));
+}
+
+double win_regions_gpu_ms(StHandle handle) {
+    if (!handle) return -1.0;
+    Regions *r = reinterpret_cast<Regions *>(static_cast<uintptr_t>(handle));
+    std::lock_guard<std::mutex> lock(r->mutex);
+    return r->gpuMs;
+}
+
 extern "C" {
 
 StHandle st_regions_new(uint32_t width, uint32_t height) {
@@ -1114,9 +1324,9 @@ StHandle st_regions_new(uint32_t width, uint32_t height) {
         regions->context = context;
 
         if (!create_compute_shader(regions.get(), g_shaders.diff, regions->csDiff) ||
-            !create_compute_shader(regions.get(), g_shaders.shift, regions->csShift) ||
-            !create_compute_shader(regions.get(), g_shaders.probe, regions->csProbe) ||
-            !create_compute_shader(regions.get(), g_shaders.match, regions->csMatch) ||
+            !create_compute_shader(regions.get(), g_shaders.pick, regions->csPick) ||
+            !create_compute_shader(regions.get(), g_shaders.search, regions->csSearch) ||
+            !create_compute_shader(regions.get(), g_shaders.mismatch, regions->csMismatch) ||
             !create_compute_shader(regions.get(), g_shaders.pack, regions->csPack)) {
             return 0;
         }
@@ -1176,51 +1386,17 @@ StHandle st_regions_new(uint32_t width, uint32_t height) {
             return 0;
         }
 
-        if (!create_structured_buffer(regions.get(), 512u * 8u, 8, D3D11_USAGE_DYNAMIC,
-                                      D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE,
-                                      regions->positionsGpu) ||
-            !create_structured_srv(regions.get(), regions->positionsGpu.Get(), 512u, regions->positionsSrv) ||
-            !create_structured_buffer(regions.get(), 512u * 8u, 8, D3D11_USAGE_DEFAULT,
-                                      D3D11_BIND_UNORDERED_ACCESS, static_cast<D3D11_CPU_ACCESS_FLAG>(0),
-                                      regions->hashesGpu) ||
-            !create_structured_uav(regions.get(), regions->hashesGpu.Get(), 512u, regions->hashesUav) ||
-            !create_structured_buffer(regions.get(), 512u * 4u, 4, D3D11_USAGE_DEFAULT,
-                                      D3D11_BIND_UNORDERED_ACCESS, static_cast<D3D11_CPU_ACCESS_FLAG>(0),
-                                      regions->uniformsGpu) ||
-            !create_structured_uav(regions.get(), regions->uniformsGpu.Get(), 512u, regions->uniformsUav) ||
-            !create_staging_buffer(regions.get(), 512u * 8u + 512u * 4u, regions->probeStaging)) {
+        uint32_t votes = search_shift_count(kSearchMaxRadius);
+        if (!create_structured_buffer(regions.get(), kSearchProbes * 8u, 8, D3D11_USAGE_DYNAMIC,
+                                      D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE, regions->probeBlocks) ||
+            !create_structured_srv(regions.get(), regions->probeBlocks.Get(), kSearchProbes,
+                                   regions->probeBlocksSrv) ||
+            !create_words(regions.get(), kSearchProbes, regions->probeRows, regions->probeRowsUav) ||
+            !create_words(regions.get(), votes, regions->shiftVotes, regions->shiftVotesUav) ||
+            !create_words(regions.get(), 4u, regions->bestShift, regions->bestShiftUav) ||
+            !create_words(regions.get(), regions->paddedWords, regions->mismatchGpu, regions->mismatchUav) ||
+            !create_staging_buffer(regions.get(), bitsBytes + 16u, regions->searchStaging)) {
             return 0;
-        }
-
-        if (!create_structured_buffer(regions.get(), 512u * 8u, 8, D3D11_USAGE_DYNAMIC,
-                                      D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE,
-                                      regions->sortedGpu) ||
-            !create_structured_srv(regions.get(), regions->sortedGpu.Get(), 512u, regions->sortedSrv)) {
-            return 0;
-        }
-
-        uint32_t matchBytes = (4u + 12u * 65536u + 15u) & ~15u;
-        uint32_t matchElements = matchBytes / 4u;
-        if (!create_structured_buffer(regions.get(), matchBytes, 4, D3D11_USAGE_DEFAULT,
-                                      D3D11_BIND_UNORDERED_ACCESS, static_cast<D3D11_CPU_ACCESS_FLAG>(0),
-                                      regions->matchOut) ||
-            !create_structured_uav(regions.get(), regions->matchOut.Get(), matchElements, regions->matchOutUav) ||
-            !create_staging_buffer(regions.get(), matchBytes, regions->matchStaging)) {
-            return 0;
-        }
-        {
-            D3D11_BUFFER_DESC zd{};
-            zd.ByteWidth = 16;
-            zd.Usage = D3D11_USAGE_DEFAULT;
-            zd.BindFlags = 0;
-            uint8_t zeros[16] = {};
-            D3D11_SUBRESOURCE_DATA zdata{};
-            zdata.pSysMem = zeros;
-            hr = device->CreateBuffer(&zd, &zdata, regions->zero16.ReleaseAndGetAddressOf());
-            if (FAILED(hr) || !regions->zero16) {
-                reg_log("[regions] CreateBuffer(zero16) failed: 0x%08lX", static_cast<unsigned long>(hr));
-                return 0;
-            }
         }
 
         if (!create_structured_buffer(regions.get(), 65536u * 32u, 32, D3D11_USAGE_DYNAMIC,
@@ -1276,8 +1452,12 @@ void st_regions_free(StHandle handle) {
     delete r;
 }
 
-int32_t st_regions_changed(StHandle handle, StHandle frame, uint32_t *bits, size_t words) {
+int32_t st_regions_changed_search(StHandle handle, StHandle frame, uint32_t *bits, size_t words, const StPoint *blocks,
+                                  size_t count, int32_t center_x, int32_t center_y, int32_t radius,
+                                  const StPixelRect *area, int32_t *shift, size_t shift_len, uint32_t *mismatch,
+                                  size_t mismatch_words) {
     try {
+        if (shift && shift_len >= 3) shift[2] = 0;
         if (!handle) {
             reg_log("[regions] changed with null handle");
             return 0;
@@ -1290,331 +1470,17 @@ int32_t st_regions_changed(StHandle handle, StHandle frame, uint32_t *bits, size
             return 0;
         }
         if (words < needed) return static_cast<int32_t>(needed);
-        if (!check_alive(r)) return 0;
-        if (!frame) {
-            reg_log("[regions] changed with null frame");
-            write_all_bits(r, bits, needed);
-            return static_cast<int32_t>(needed);
-        }
-        ID3D11ShaderResourceView *sourceSrv = nullptr;
-        ID3D11Texture2D *sourceTex = nullptr;
-        FrameResult resolved = resolve_source(r, frame, &sourceSrv, &sourceTex);
-        if (resolved == FrameResult::DeviceLost) return 0;
-        if (resolved != FrameResult::Ok) {
-            reg_log("[regions] frame has no usable texture for %ux%u", r->width, r->height);
-            write_all_bits(r, bits, needed);
-            return static_cast<int32_t>(needed);
-        }
-        r->context->UpdateSubresource(r->bitsGpu.Get(), 0, nullptr, r->bitsZeros.data(), 0, 0);
-        RegionParams p{};
-        p.width = r->width;
-        p.height = r->height;
-        p.blocksX = r->blocksX;
-        if (!update_params(r, p)) {
-            if (r->dead) return 0;
-            write_all_bits(r, bits, needed);
-            return static_cast<int32_t>(needed);
-        }
-        r->context->CSSetShader(r->csDiff.Get(), nullptr, 0);
-        r->context->CSSetConstantBuffers(0, 1, r->params.GetAddressOf());
-        r->context->CSSetShaderResources(0, 1, &sourceSrv);
-        ID3D11ShaderResourceView *refSrv = r->referenceSrv.Get();
-        r->context->CSSetShaderResources(1, 1, &refSrv);
-        ID3D11UnorderedAccessView *bitsUav = r->bitsUav.Get();
-        r->context->CSSetUnorderedAccessViews(0, 1, &bitsUav, nullptr);
-        r->context->Dispatch((r->width + 31u) / 32u, (r->height + 7u) / 8u, 1);
-        clear_cs_state(r);
-        if (!read_bits(r, bits, needed)) {
-            if (r->dead) return 0;
-            reg_log("[regions] changed failed");
-            write_all_bits(r, bits, needed);
-            return static_cast<int32_t>(needed);
-        }
-        return static_cast<int32_t>(needed);
+        Search search{blocks, count, center_x, center_y, radius, area ? *area : StPixelRect{0, 0, 0, 0}, shift, mismatch};
+        bool wanted = area && shift && shift_len >= 3 && mismatch && mismatch_words >= needed;
+        return changed_frame(r, frame, bits, wanted ? &search : nullptr);
     } catch (...) {
         reg_log("[regions] st_regions_changed failed");
         return 0;
     }
 }
 
-int32_t st_regions_shift_mismatch(StHandle handle, StHandle frame, int32_t dx, int32_t dy,
-                                 const StPixelRect *area, uint32_t *bits, size_t words) {
-    try {
-        if (!handle) {
-            reg_log("[regions] shift_mismatch with null handle");
-            return 0;
-        }
-        Regions *r = reinterpret_cast<Regions *>(static_cast<uintptr_t>(handle));
-        std::lock_guard<std::mutex> lock(r->mutex);
-        uint32_t needed = r->segmentWords;
-        if (!bits) {
-            reg_log("[regions] shift_mismatch with null bits");
-            return 0;
-        }
-        if (!area) {
-            reg_log("[regions] shift_mismatch with null area");
-            return 0;
-        }
-        if (words < needed) return static_cast<int32_t>(needed);
-        if (area->width == 0 || area->height == 0) {
-            write_zero_bits(bits, needed);
-            return static_cast<int32_t>(needed);
-        }
-        if (!check_alive(r)) return 0;
-        ID3D11ShaderResourceView *sourceSrv = nullptr;
-        ID3D11Texture2D *sourceTex = nullptr;
-        FrameResult resolved = resolve_source(r, frame, &sourceSrv, &sourceTex);
-        if (resolved == FrameResult::DeviceLost) return 0;
-        if (resolved != FrameResult::Ok) {
-            reg_log("[regions] frame has no usable texture for %ux%u", r->width, r->height);
-            write_all_bits(r, bits, needed);
-            return static_cast<int32_t>(needed);
-        }
-        uint32_t dispatchWidth = 0;
-        uint32_t dispatchHeight = 0;
-        if (area->x < r->width && area->y < r->height) {
-            uint64_t availableWidth = static_cast<uint64_t>(r->width) - area->x;
-            uint64_t availableHeight = static_cast<uint64_t>(r->height) - area->y;
-            dispatchWidth = area->width < availableWidth ? area->width : static_cast<uint32_t>(availableWidth);
-            dispatchHeight = area->height < availableHeight ? area->height : static_cast<uint32_t>(availableHeight);
-        }
-        if (dispatchWidth == 0 || dispatchHeight == 0) {
-            write_zero_bits(bits, needed);
-            return static_cast<int32_t>(needed);
-        }
-        r->context->UpdateSubresource(r->bitsGpu.Get(), 0, nullptr, r->bitsZeros.data(), 0, 0);
-        RegionParams p{};
-        p.width = r->width;
-        p.height = r->height;
-        p.blocksX = r->blocksX;
-        p.dispatchW = dispatchWidth;
-        p.dispatchH = dispatchHeight;
-        p.originX = area->x;
-        p.originY = area->y;
-        p.shiftX = dx;
-        p.shiftY = dy;
-        if (!update_params(r, p)) {
-            if (r->dead) return 0;
-            write_all_bits(r, bits, needed);
-            return static_cast<int32_t>(needed);
-        }
-        r->context->CSSetShader(r->csShift.Get(), nullptr, 0);
-        r->context->CSSetConstantBuffers(0, 1, r->params.GetAddressOf());
-        r->context->CSSetShaderResources(0, 1, &sourceSrv);
-        ID3D11ShaderResourceView *refSrv = r->referenceSrv.Get();
-        r->context->CSSetShaderResources(1, 1, &refSrv);
-        ID3D11UnorderedAccessView *bitsUav = r->bitsUav.Get();
-        r->context->CSSetUnorderedAccessViews(0, 1, &bitsUav, nullptr);
-        r->context->Dispatch((dispatchWidth + 31u) / 32u, (dispatchHeight + 7u) / 8u, 1);
-        clear_cs_state(r);
-        copy_buffer_region(r, r->bitsStaging.Get(), 0, r->bitsGpu.Get(), 0, r->paddedWords * 4u);
-        GpuWait waited = wait_gpu(r);
-        if (waited != GpuWait::Ok) {
-            if (waited == GpuWait::DeviceLost || r->dead) return 0;
-            reg_log("[regions] shift_mismatch failed");
-            write_all_bits(r, bits, needed);
-            return static_cast<int32_t>(needed);
-        }
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        HRESULT hr = r->context->Map(r->bitsStaging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
-        if (FAILED(hr) || !mapped.pData) {
-            map_failed(r, hr, "Map(bits staging)");
-            if (r->dead) return 0;
-            write_all_bits(r, bits, needed);
-            return static_cast<int32_t>(needed);
-        }
-        std::memcpy(bits, mapped.pData, needed * sizeof(uint32_t));
-        r->context->Unmap(r->bitsStaging.Get(), 0);
-        mask_bits(r, bits, needed);
-        return static_cast<int32_t>(needed);
-    } catch (...) {
-        reg_log("[regions] st_regions_shift_mismatch failed");
-        return 0;
-    }
-}
-
-// No shift search on Windows yet: no votes, so no frame is sent with copies.
-int32_t st_regions_changed_search(StHandle regions, StHandle frame, uint32_t *bits, size_t words, const StPoint *, size_t,
-                                  int32_t, int32_t, int32_t, const StPixelRect *, int32_t *shift, size_t shift_len, uint32_t *,
-                                  size_t) {
-    if (shift && shift_len >= 3) shift[2] = 0;
-    return st_regions_changed(regions, frame, bits, words);
-}
-
-int32_t st_regions_probe_hashes(StHandle handle, StHandle frame, const StPoint *points, size_t count,
-                                uint64_t *hashes, size_t hash_cap, uint32_t *uniform, size_t uniform_cap) {
-    try {
-        if (!handle) {
-            reg_log("[regions] probe_hashes with null handle");
-            return 0;
-        }
-        Regions *r = reinterpret_cast<Regions *>(static_cast<uintptr_t>(handle));
-        std::lock_guard<std::mutex> lock(r->mutex);
-        if (count == 0) return 0;
-        if (count > 512) {
-            reg_log("[regions] probe count %zu exceeds 512", count);
-            return 0;
-        }
-        if (hash_cap < count || uniform_cap < count) return static_cast<int32_t>(count);
-        if (!points || !hashes || !uniform) {
-            reg_log("[regions] probe_hashes with null buffer");
-            return 0;
-        }
-        for (size_t i = 0; i < count; ++i) {
-            uint64_t x = points[i].x;
-            if (x + 64u > r->width || points[i].y >= r->height) {
-                reg_log("[regions] probe %zu at %u,%u outside %ux%u", i, points[i].x, points[i].y, r->width,
-                        r->height);
-                return 0;
-            }
-        }
-        if (!check_alive(r)) return 0;
-        ID3D11ShaderResourceView *sourceSrv = nullptr;
-        ID3D11Texture2D *sourceTex = nullptr;
-        FrameResult resolved = resolve_source(r, frame, &sourceSrv, &sourceTex);
-        if (resolved != FrameResult::Ok) {
-            if (resolved != FrameResult::DeviceLost) {
-                reg_log("[regions] frame has no usable texture for %ux%u", r->width, r->height);
-            }
-            return 0;
-        }
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        HRESULT hr = r->context->Map(r->positionsGpu.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
-        if (FAILED(hr) || !mapped.pData) {
-            map_failed(r, hr, "Map(positions)");
-            return 0;
-        }
-        uint8_t *positions = static_cast<uint8_t *>(mapped.pData);
-        for (size_t i = 0; i < count; ++i) {
-            uint32_t pair[2] = {points[i].x, points[i].y};
-            std::memcpy(positions + i * 8, pair, sizeof(pair));
-        }
-        r->context->Unmap(r->positionsGpu.Get(), 0);
-        RegionParams p{};
-        p.count = static_cast<uint32_t>(count);
-        if (!update_params(r, p)) return 0;
-        r->context->CSSetShader(r->csProbe.Get(), nullptr, 0);
-        r->context->CSSetConstantBuffers(0, 1, r->params.GetAddressOf());
-        r->context->CSSetShaderResources(0, 1, &sourceSrv);
-        ID3D11ShaderResourceView *positionsSrv = r->positionsSrv.Get();
-        r->context->CSSetShaderResources(1, 1, &positionsSrv);
-        ID3D11UnorderedAccessView *uavs[2] = {r->hashesUav.Get(), r->uniformsUav.Get()};
-        r->context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
-        r->context->Dispatch((static_cast<uint32_t>(count) + 63u) / 64u, 1, 1);
-        clear_cs_state(r);
-        uint32_t hashBytes = static_cast<uint32_t>((count * 8u + 15u) & ~15ull);
-        uint32_t uniformOffset = hashBytes;
-        uint32_t uniformBytes = static_cast<uint32_t>((count * 4u + 15u) & ~15ull);
-        copy_buffer_region(r, r->probeStaging.Get(), 0, r->hashesGpu.Get(), 0, hashBytes);
-        copy_buffer_region(r, r->probeStaging.Get(), uniformOffset, r->uniformsGpu.Get(), 0, uniformBytes);
-        GpuWait waited = wait_gpu(r);
-        if (waited != GpuWait::Ok) return 0;
-        hr = r->context->Map(r->probeStaging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
-        if (FAILED(hr) || !mapped.pData) {
-            map_failed(r, hr, "Map(probe staging)");
-            return 0;
-        }
-        const uint8_t *bytes = static_cast<const uint8_t *>(mapped.pData);
-        std::memcpy(hashes, bytes, count * sizeof(uint64_t));
-        std::memcpy(uniform, bytes + uniformOffset, count * sizeof(uint32_t));
-        r->context->Unmap(r->probeStaging.Get(), 0);
-        return static_cast<int32_t>(count);
-    } catch (...) {
-        reg_log("[regions] st_regions_probe_hashes failed");
-        return 0;
-    }
-}
-
-int64_t st_regions_reference_matches(StHandle handle, const uint64_t *sorted_hashes, size_t count,
-                                     const StPixelRect *area, StMatch *out, size_t cap) {
-    try {
-        if (!handle) {
-            reg_log("[regions] reference_matches with null handle");
-            return -1;
-        }
-        Regions *r = reinterpret_cast<Regions *>(static_cast<uintptr_t>(handle));
-        std::lock_guard<std::mutex> lock(r->mutex);
-        if (!area) {
-            reg_log("[regions] reference_matches with null area");
-            return -1;
-        }
-        if (count > 0 && !sorted_hashes) {
-            reg_log("[regions] reference_matches with null hashes");
-            return -1;
-        }
-        if (cap > 0 && !out) {
-            reg_log("[regions] reference_matches with null output");
-            return -1;
-        }
-        if (count > 512) {
-            reg_log("[regions] reference_matches hash count %zu exceeds 512", count);
-            return -1;
-        }
-        if (count == 0 || area->width < 64 || area->height == 0) return 0;
-        if (area->x >= r->width || area->y >= r->height) return 0;
-        uint64_t availableWidth = static_cast<uint64_t>(r->width) - area->x;
-        uint64_t availableHeight = static_cast<uint64_t>(r->height) - area->y;
-        uint32_t areaWidth = area->width < availableWidth ? area->width : static_cast<uint32_t>(availableWidth);
-        uint32_t areaHeight = area->height < availableHeight ? area->height : static_cast<uint32_t>(availableHeight);
-        if (areaWidth < 64 || areaHeight == 0) return 0;
-        if (!check_alive(r)) return -1;
-
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        HRESULT hr = r->context->Map(r->sortedGpu.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
-        if (FAILED(hr) || !mapped.pData) {
-            map_failed(r, hr, "Map(sorted hashes)");
-            return -1;
-        }
-        uint8_t *sorted = static_cast<uint8_t *>(mapped.pData);
-        for (size_t i = 0; i < count; ++i) {
-            uint32_t pair[2] = {static_cast<uint32_t>(sorted_hashes[i] & 0xffffffffu),
-                                static_cast<uint32_t>(sorted_hashes[i] >> 32)};
-            std::memcpy(sorted + i * 8, pair, sizeof(pair));
-        }
-        r->context->Unmap(r->sortedGpu.Get(), 0);
-        copy_buffer_region(r, r->matchOut.Get(), 0, r->zero16.Get(), 0, 16);
-        uint32_t limit = cap > 65536 ? 65536u : static_cast<uint32_t>(cap);
-        RegionParams p{};
-        p.count = static_cast<uint32_t>(count);
-        p.originX = area->x;
-        p.originY = area->y;
-        p.areaW = areaWidth;
-        p.areaH = areaHeight;
-        p.limit = limit;
-        if (!update_params(r, p)) return -1;
-        r->context->CSSetShader(r->csMatch.Get(), nullptr, 0);
-        r->context->CSSetConstantBuffers(0, 1, r->params.GetAddressOf());
-        ID3D11ShaderResourceView *refSrv = r->referenceSrv.Get();
-        r->context->CSSetShaderResources(0, 1, &refSrv);
-        ID3D11ShaderResourceView *sortedSrv = r->sortedSrv.Get();
-        r->context->CSSetShaderResources(1, 1, &sortedSrv);
-        ID3D11UnorderedAccessView *matchUav = r->matchOutUav.Get();
-        r->context->CSSetUnorderedAccessViews(0, 1, &matchUav, nullptr);
-        r->context->Dispatch((areaWidth + 31u) / 32u, (areaHeight + 7u) / 8u, 1);
-        clear_cs_state(r);
-        uint32_t copyBytes = (4u + 12u * limit + 15u) & ~15u;
-        copy_buffer_region(r, r->matchStaging.Get(), 0, r->matchOut.Get(), 0, copyBytes);
-        GpuWait waited = wait_gpu(r);
-        if (waited != GpuWait::Ok) return -1;
-        hr = r->context->Map(r->matchStaging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
-        if (FAILED(hr) || !mapped.pData) {
-            map_failed(r, hr, "Map(match staging)");
-            return -1;
-        }
-        const uint32_t *values = static_cast<const uint32_t *>(mapped.pData);
-        uint32_t total = values[0];
-        uint32_t stored = total < limit ? total : limit;
-        for (uint32_t i = 0; i < stored; ++i) {
-            out[i].x = static_cast<int32_t>(values[1u + 3u * i]);
-            out[i].y = static_cast<int32_t>(values[1u + 3u * i + 1u]);
-            out[i].probe = static_cast<int32_t>(values[1u + 3u * i + 2u]);
-        }
-        r->context->Unmap(r->matchStaging.Get(), 0);
-        return static_cast<int64_t>(total);
-    } catch (...) {
-        reg_log("[regions] st_regions_reference_matches failed");
-        return -1;
-    }
+int32_t st_regions_changed(StHandle handle, StHandle frame, uint32_t *bits, size_t words) {
+    return st_regions_changed_search(handle, frame, bits, words, nullptr, 0, 0, 0, 0, nullptr, nullptr, 0, nullptr, 0);
 }
 
 int32_t st_regions_apply_copies(StHandle handle, const StBlockCopy *copies, size_t count) {

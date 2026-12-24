@@ -178,14 +178,19 @@ add_wheel pillow-13.0.0-cp312-cp312-win_amd64.whl \
 add_wheel av-19.1.0-cp312-abi3-win_amd64.whl \
   "https://files.pythonhosted.org/packages/6b/d0/e684dc38aa450adc3734d3fd757d331728a90cb3e14812199ab874b7ed5d/av-19.1.0-cp312-abi3-win_amd64.whl" \
   08f65c244f6101d295d0562d7fccec842322c6835559054408d5a07a47b85bd7
+add_wheel zstandard-0.26.0-cp312-cp312-win_amd64.whl \
+  "https://files.pythonhosted.org/packages/64/ad/2984cd6fcb24fedfe84e6180c775b4021d4dc3fec2b046aeb648211ee09d/zstandard-0.26.0-cp312-cp312-win_amd64.whl" \
+  9e8bab3f46895deceff6f1476d06023c691ba4915d3b40f593a93af30621212a
+add_wheel lz4-4.4.5-cp312-cp312-win_amd64.whl \
+  "https://files.pythonhosted.org/packages/a5/0b/a54cd7406995ab097fceb907c7eb13a6ddd49e0b231e448f1a81a50af65c/lz4-4.4.5-cp312-cp312-win_amd64.whl" \
+  713a777de88a73425cf08eb11f742cd2c98628e79a8673d6a52e3c5f0c116f33
 for i in "${!wheel_names[@]}"; do
   fetch "wheel-$i" "${wheel_urls[$i]}" "${wheel_hashes[$i]}" "${wheel_names[$i]}"
 done
 
-python3 - "$stage/python" "$download_dir/python-embed/$python_zip" \
-  "$download_dir/wheel-0/${wheel_names[0]}" "$download_dir/wheel-1/${wheel_names[1]}" \
-  "$download_dir/wheel-2/${wheel_names[2]}" "$download_dir/wheel-3/${wheel_names[3]}" \
-  "$download_dir/wheel-4/${wheel_names[4]}" <<'PY'
+wheels=()
+for i in "${!wheel_names[@]}"; do wheels+=("$download_dir/wheel-$i/${wheel_names[$i]}"); done
+python3 - "$stage/python" "$download_dir/python-embed/$python_zip" "${wheels[@]}" <<'PY'
 import os, sys, zipfile, pathlib, shutil
 target = pathlib.Path(sys.argv[1]).resolve()
 
@@ -220,6 +225,9 @@ echo "==> Runner files"
 cp "$root/tools/pc_bench/bench_runner.py" "$stage/runner/"
 cp "$root/tools/pc_bench/win_support.py" "$stage/runner/"
 cp "$root/tools/pc_bench/decode_check.py" "$stage/runner/"
+cp "$root/tools/pc_bench/copy_part.py" "$stage/runner/"
+cp "$root/tools/latency_lab.py" "$root/tools/lab_model.py" "$root/tools/lab_scene.py" "$stage/runner/"
+cp "$root/tools/drag_picture.py" "$root/tools/stream_check.py" "$stage/runner/"
 cp "$root/tools/read_windows_bench.py" "$stage/runner/"
 cp "$root/tools/probe.py" "$stage/runner/probe.py"
 cp "$root/tools/pc_bench/Run-Sidetab-Bench.cmd" "$stage/Run-Sidetab-Bench.cmd"

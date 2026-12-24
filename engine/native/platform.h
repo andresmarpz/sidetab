@@ -228,10 +228,6 @@ typedef struct StPoint {
     uint32_t x, y;
 } StPoint;
 
-typedef struct StMatch {
-    int32_t x, y, probe;
-} StMatch;
-
 typedef struct StBlockCopy {
     uint32_t sx, sy, dx, dy, width, height;
 } StBlockCopy;
@@ -241,9 +237,6 @@ void st_regions_free(StHandle regions);
 int32_t st_regions_changed(StHandle regions, StHandle frame, uint32_t *bits, size_t words);
 // 64 px block mask words (ceil(blocksX*blocksY/32)) compared against the reference; read-only.
 int32_t st_regions_changed_blocks(StHandle regions, StHandle frame, uint32_t *bits, size_t words);
-// Windows self-test only, like the two probe calls below: the engine uses st_regions_changed_search.
-int32_t st_regions_shift_mismatch(StHandle regions, StHandle frame, int32_t dx, int32_t dy, const StPixelRect *area,
-                                  uint32_t *bits, size_t words);
 // st_regions_changed, and in the same GPU submission a search for the shift d with
 // current == reference moved by d: the rows of the `blocks` vote over every d within `radius` of `center` and
 // along the axes. `shift` gets dx, dy and d's votes (0 when nothing matched, or the host cannot
@@ -251,11 +244,6 @@ int32_t st_regions_shift_mismatch(StHandle regions, StHandle frame, int32_t dx, 
 int32_t st_regions_changed_search(StHandle regions, StHandle frame, uint32_t *bits, size_t words, const StPoint *blocks,
                                   size_t count, int32_t center_x, int32_t center_y, int32_t radius, const StPixelRect *area,
                                   int32_t *shift, size_t shift_len, uint32_t *mismatch, size_t mismatch_words);
-int32_t st_regions_probe_hashes(StHandle regions, StHandle frame, const StPoint *points, size_t count,
-                                uint64_t *hashes, size_t hash_cap, uint32_t *uniform, size_t uniform_cap);
-// Returns how many matches exist, or -1; at most `cap` are stored.
-int64_t st_regions_reference_matches(StHandle regions, const uint64_t *sorted_hashes, size_t count,
-                                     const StPixelRect *area, StMatch *out, size_t cap);
 int32_t st_regions_apply_copies(StHandle regions, const StBlockCopy *copies, size_t count);
 // Packs `rects` as RGB24 in order, and copies `rects` and `also_commit` into the reference.
 // Returns the packed length, 0 on failure.

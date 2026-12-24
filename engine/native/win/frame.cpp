@@ -39,6 +39,97 @@ struct StillReader {
 std::mutex g_reader_mutex;
 StillReader g_reader;
 
+// SIDETAB_FAKE_GPU_FRAMES=1 makes frames from CPU pixels GPU textures, as capture delivers them, so
+// that the PC benchmark measures the GPU paths with the fake source.
+struct FakeGpu {
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<ID3D11Query> done;
+    bool tried = false;
+};
+
+std::mutex g_fake_mutex;
+FakeGpu g_fake;
+
+bool fake_gpu_frames() {
+    static const bool enabled = [] {
+        char value[4] = {};
+        return GetEnvironmentVariableA("SIDETAB_FAKE_GPU_FRAMES", value, sizeof(value)) == 1 && value[0] == '1';
+    }();
+    return enabled;
+}
+
+// Holds g_fake_mutex.
+bool fake_device() {
+    if (g_fake.tried) return static_cast<bool>(g_fake.done);
+    g_fake.tried = true;
+    // The first hardware adapter, as the regions path picks; without one, the software renderer.
+    ComPtr<IDXGIFactory1> factory;
+    ComPtr<IDXGIAdapter1> adapter;
+    if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void **>(factory.GetAddressOf())))) {
+        for (UINT index = 0; factory->EnumAdapters1(index, adapter.ReleaseAndGetAddressOf()) == S_OK; ++index) {
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(adapter->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+                !(desc.VendorId == 0x1414 && desc.DeviceId == 0x008c)) {
+                break;
+            }
+            adapter.Reset();
+        }
+    }
+    bool made = adapter ? win_create_d3d11_device(adapter.Get(), g_fake.device, g_fake.context)
+                        : SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+                                                      D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+                                                      g_fake.device.GetAddressOf(), nullptr,
+                                                      g_fake.context.GetAddressOf()));
+    if (!made) return false;
+    // The encoder may read a frame back through this context from its own thread.
+    ComPtr<ID3D11Multithread> threads;
+    if (SUCCEEDED(g_fake.context.As(&threads)) && threads) threads->SetMultithreadProtected(TRUE);
+    D3D11_QUERY_DESC query{D3D11_QUERY_EVENT, 0};
+    return SUCCEEDED(g_fake.device->CreateQuery(&query, g_fake.done.GetAddressOf()));
+}
+
+// Holds g_fake_mutex. Other devices may read the texture, so wait until the upload is done.
+bool fake_wait() {
+    g_fake.context->End(g_fake.done.Get());
+    g_fake.context->Flush();
+    uint64_t start = st_now_us();
+    BOOL done = FALSE;
+    while (g_fake.context->GetData(g_fake.done.Get(), &done, sizeof(done), 0) != S_OK || !done) {
+        if (st_now_us() - start > 1000000) return false;
+        SwitchToThread();
+    }
+    return true;
+}
+
+bool fake_texture(WinFrame *frame, const uint8_t *pixels) {
+    std::lock_guard<std::mutex> lock(g_fake_mutex);
+    if (!fake_device()) return false;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = frame->width;
+    desc.Height = frame->height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+    ComPtr<ID3D11Texture2D> texture;
+    D3D11_SUBRESOURCE_DATA data{pixels, frame->width * 4, 0};
+    ComPtr<IDXGIResource> resource;
+    HANDLE handle = nullptr;
+    if (FAILED(g_fake.device->CreateTexture2D(&desc, &data, texture.GetAddressOf())) ||
+        FAILED(texture.As(&resource)) || FAILED(resource->GetSharedHandle(&handle)) || !handle || !fake_wait()) {
+        return false;
+    }
+    frame->device = g_fake.device;
+    frame->context = g_fake.context;
+    frame->texture = texture;
+    frame->shared_handle = handle;
+    return true;
+}
+
 bool ensure_reader(const WinFrame *frame) {
     if (g_reader.device && g_reader.context) return true;
     ComPtr<IDXGIDevice> dxgi_device;
@@ -220,8 +311,15 @@ StHandle st_frame_from_bgra(const uint8_t *pixels, size_t len, uint32_t width, u
         std::unique_ptr<WinFrame> frame(new WinFrame());
         frame->width = width;
         frame->height = height;
-        frame->pixels.assign(pixels, pixels + needed);
         if (dirty_count) frame->dirty.assign(dirty, dirty + dirty_count);
+        if (fake_gpu_frames()) {
+            if (!fake_texture(frame.get(), pixels)) {
+                win_log("[frame] no GPU texture for a fake frame");
+                return 0;
+            }
+        } else {
+            frame->pixels.assign(pixels, pixels + needed);
+        }
         return win_frame_handle(frame.release());
     } catch (const std::bad_alloc &) {
         win_log("[frame] st_frame_from_bgra: out of memory");
@@ -254,10 +352,13 @@ int32_t st_frame_update_bgra(StHandle handle, const uint8_t *pixels, size_t len,
         if (copy_count > 0 && !copy_rects) return 0;
         if (dirty_count > 0 && !dirty_rects) return 0;
         if (frame->refs.load(std::memory_order_acquire) != 1) return 0;
-        if (frame->texture || frame->width != width || frame->height != height ||
-            frame->pixels.size() < needed) {
+        bool gpu = fake_gpu_frames() && frame->texture;
+        if ((!gpu && (frame->texture || frame->pixels.size() < needed)) || frame->width != width ||
+            frame->height != height) {
             return 0;
         }
+        std::unique_lock<std::mutex> lock(g_fake_mutex, std::defer_lock);
+        if (gpu) lock.lock();
         size_t src_stride = static_cast<size_t>(width) * 4;
         for (size_t i = 0; i < copy_count; i++) {
             double x0d = copy_rects[i].x, y0d = copy_rects[i].y;
@@ -271,11 +372,19 @@ int32_t st_frame_update_bgra(StHandle handle, const uint8_t *pixels, size_t len,
             size_t x1 = (size_t)x1d, y1 = (size_t)y1d;
             if (x1 <= x0 || y1 <= y0) continue;
             size_t row_bytes = (x1 - x0) * 4;
+            if (gpu) {
+                D3D11_BOX box{static_cast<UINT>(x0), static_cast<UINT>(y0), 0, static_cast<UINT>(x1),
+                              static_cast<UINT>(y1), 1};
+                g_fake.context->UpdateSubresource(frame->texture.Get(), 0, &box, pixels + y0 * src_stride + x0 * 4,
+                                                  static_cast<UINT>(src_stride), 0);
+                continue;
+            }
             for (size_t y = y0; y < y1; y++) {
                 std::memcpy(frame->pixels.data() + y * src_stride + x0 * 4,
                             pixels + y * src_stride + x0 * 4, row_bytes);
             }
         }
+        if (gpu && !fake_wait()) return 0;
         frame->dirty.clear();
         if (dirty_count > 0) frame->dirty.assign(dirty_rects, dirty_rects + dirty_count);
         return 1;

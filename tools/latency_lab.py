@@ -87,10 +87,13 @@ HYBRID_SCALED = [
     {"widthPx": 1200, "heightPx": 800, "maxFps": 60},
 ]
 
-# Same clock as Blood Os.now_us: CLOCK_UPTIME_RAW on macOS, QPC/monotonic elsewhere.
+# Same clock as Blood Os.now_us: CLOCK_UPTIME_RAW on macOS, QPC on Windows, monotonic elsewhere.
 if hasattr(time, "CLOCK_UPTIME_RAW"):
     def local_us():
         return time.clock_gettime_ns(time.CLOCK_UPTIME_RAW) // 1000
+elif os.name == "nt":
+    def local_us():
+        return time.perf_counter_ns() // 1000
 else:
     def local_us():
         return time.monotonic_ns() // 1000
@@ -362,6 +365,8 @@ class TelemetryReader:
         self.thread.start()
 
     def _run(self, ready_timeout):
+        if not hasattr(socket, "AF_UNIX"):
+            return
         deadline = time.time() + ready_timeout
         while time.time() < deadline and not os.path.exists(self.path):
             time.sleep(0.02)
@@ -458,7 +463,7 @@ class SimTablet:
     """Live closed-loop run: engine + simulated tablet over modeled link."""
 
     def __init__(self, engine, scenario, link_name, seed, seconds=3.4, capture_fps=60,
-                 out_root=None, extra_engine_args=None, quiet=True):
+                 out_root=None, extra_engine_args=None, quiet=True, regions=None, on_spawn=None):
         self.engine = engine
         self.scenario = scenario
         self.link_name = link_name
@@ -469,6 +474,8 @@ class SimTablet:
         self.out_root = out_root
         self.extra_engine_args = list(extra_engine_args or [])
         self.quiet = quiet
+        self.regions = regions  # None keeps the engine's default
+        self.on_spawn = on_spawn
         self.events = []
         self.config = None
         self.acks_on = False
@@ -531,7 +538,12 @@ class SimTablet:
             argv = [self.engine, "--control-stdio", "--fake-source", "--no-bonjour",
                     "--port", str(port), "--data-dir", data_dir] + self.extra_engine_args
             proc = stream_check.EngineProcess(argv, out_dir)
+            if self.on_spawn:
+                self.on_spawn(proc.proc)
             proc.wait_ready()
+            if self.regions is not None:
+                proc.send_command({"cmd": "configure", "regions": self.regions})
+                proc.wait_log_contains("regions %s" % ("true" if self.regions else "false"), 2.0)
         finally:
             for k, old in saved.items():
                 if old is None:
@@ -794,7 +806,10 @@ class SimTablet:
             self.heap = []
             pos = 0
             waiting = None
+            give_up = time.monotonic() + self.seconds + 30.0
             while True:
+                if time.monotonic() > give_up:
+                    raise RuntimeError("the stream did not start")
                 now = self.now()
                 if self.run_end_us is not None and now >= self.run_end_us:
                     self.cpu_end = read_cpu_seconds(self.proc.proc.pid)
@@ -862,6 +877,7 @@ class SimTablet:
             self.telemetry.thread.join(timeout=0.5)
             return self._result()
         finally:
+            self.recv_stop.set()
             try:
                 if self.proc is not None:
                     self.proc.stop()
@@ -1119,6 +1135,7 @@ def score_run(res):
     tick_ref_cache = {}
     # The tablet's lossless pixels, so that COPY ops are applied and checked like rect pixels.
     canvas = Image.new("RGB", (width, height))
+    copy_ops = 0
     copy_neg = False
     h264_ctx = {}
     h264_rung_seen_message = collections.Counter()
@@ -1231,6 +1248,7 @@ def score_run(res):
             pixels = info["pixels"]
             copies = info.get("copies") or []
             if copies:
+                copy_ops += len(copies)
                 before = canvas.copy()
                 for sx, sy, dx, dy, w, h in copies:
                     canvas.paste(before.crop((sx, sy, sx + w, sy + h)), (dx, dy))
@@ -1400,7 +1418,7 @@ def score_run(res):
             # content creation clock. Flag only gross disagreement (pool/decoder corruption).
             # A quiet capture repeats the last picture's stamp under a newer pts.
             age = created - ev["pts"] if ev.get("pts") else 0
-            if age > 5000 or (age < -5000 and scenario != "video_pause"):
+            if age > 5000 or (age < -5000 and scenario != "video_pause" and tick != stop_tick):
                 errors["stamp_mismatch"] += 1
                 if len(error_examples) < 5:
                     error_examples.append("stamp created %d != pts %d tick %d" % (created, ev["pts"], tick))
@@ -1609,6 +1627,7 @@ def score_run(res):
         "telemetry_skip_reasons": dict(skip_reasons),
         "errors": errors,
         "error_examples": error_examples,
+        "copy_ops": copy_ops,
         "settle_regions": settle_count,
         "region_reasons": dict(region_counts),
         "content_changes": len(changes),
@@ -1673,7 +1692,7 @@ def print_breakdown(results):
 # ---- CLI ------------------------------------------------------------------------------------
 
 def run_suite(engine, scenarios, links, seeds, seconds, capture_fps, out_root=None,
-              extra_engine_args=None, progress=True):
+              extra_engine_args=None, progress=True, regions=None):
     results = []
     for seed in seeds:
         for scenario in scenarios:
@@ -1682,16 +1701,18 @@ def run_suite(engine, scenarios, links, seeds, seconds, capture_fps, out_root=No
                     print("run %s/%s seed %s ..." % (scenario, link, seed), flush=True)
                 sim = SimTablet(engine, scenario, link, seed, seconds=seconds,
                                 capture_fps=capture_fps, out_root=out_root,
-                                extra_engine_args=extra_engine_args)
+                                extra_engine_args=extra_engine_args, regions=regions)
                 run_res = sim.run()
                 scored = score_run(run_res)
                 results.append(scored)
                 if progress:
                     lat = scored["latency_ms"] or {}
-                    print("  p50/p95 %s/%s ms, fps %s, exact %s, errors %s" % (
+                    print("  p50/p95 %s/%s ms, fps %s, exact %s, copies %d, errors %s" % (
                         fmt_val(lat.get("p50")), fmt_val(lat.get("p95")),
                         fmt_val(scored["fps"]), fmt_val(scored["exact_after_motion_ms"]),
-                        scored["errors"]), flush=True)
+                        scored["copy_ops"], scored["errors"]), flush=True)
+                    for example in scored["error_examples"]:
+                        print("    " + example, flush=True)
                 try:
                     shutil.rmtree(run_res["out_dir"], ignore_errors=True)
                 except Exception:
@@ -2135,6 +2156,9 @@ def main(argv=None):
     ap.add_argument("--adb", default=None)
     ap.add_argument("--json-out", default=None)
     ap.add_argument("--keep-out", default=None)
+    ap.add_argument("--regions", choices=("on", "off"), default=None,
+                    help="set the engine's regions setting (off by default on Windows)")
+    ap.add_argument("--require-copies", action="store_true", help="fail when a run sends no COPY op")
     ap.add_argument("engine_args", nargs=argparse.REMAINDER)
     args = ap.parse_args(argv)
     extra = list(args.engine_args)
@@ -2193,18 +2217,22 @@ def main(argv=None):
                      args.seconds, args.capture_fps, extra)
         return 0
     results = run_suite(args.engine, scenarios, links, seeds, args.seconds,
-                        args.capture_fps, out_root=args.keep_out, extra_engine_args=extra)
+                        args.capture_fps, out_root=args.keep_out, extra_engine_args=extra,
+                        regions=None if args.regions is None else args.regions == "on")
     print_table(results)
     print_breakdown(results)
     bad = [r for r in results if any(v for k, v in r["errors"].items() if k != "device")]
     if bad:
         print("ERRORS: %d run(s) had verification errors: %s" % (
             len(bad), ", ".join("%s/%s %s" % (r["scenario"], r["link"], r["errors"]) for r in bad)))
+    idle = [r for r in results if args.require_copies and not r["copy_ops"]]
+    if idle:
+        print("ERRORS: no COPY op in %s" % ", ".join("%s/%s" % (r["scenario"], r["link"]) for r in idle))
     if args.json_out:
         with open(args.json_out, "w", encoding="utf-8") as handle:
             json.dump(results, handle, indent=2)
             handle.write("\n")
-    return 0
+    return 1 if bad or idle else 0
 
 
 if __name__ == "__main__":

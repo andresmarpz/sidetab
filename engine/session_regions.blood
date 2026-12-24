@@ -8,7 +8,6 @@ pub struct RegionEncodeJob {
 }
 
 pub struct RegionEncodeWorker {
-    pub zstd: std.compress.zstd.CompressScratch,
     pub lz4_table: Vec<u32>,
     pub lz4_out: Vec<u8>,
     pub out: Vec<u8>,
@@ -21,7 +20,6 @@ pub struct RegionEncodeWorker {
 
 priv fn RegionEncodeWorker.new() -> RegionEncodeWorker {
     RegionEncodeWorker {
-        zstd: std.compress.zstd.CompressScratch.new()
         lz4_table: Vec.filled<u32>(4096u64, 0u32)
         lz4_out: Vec.with_capacity<u8>(sidetab.region_codec.HOST_CHUNK_RAW)
         out: Vec.new<u8>()
@@ -291,12 +289,19 @@ priv fn ensure_group_slots(mut enc: RegionEncoder, count: u64) {
     }
 }
 
+/// Appends `data` as one zstd frame and returns its size, or 0 on failure.
+priv fn append_zstd(data: [u8], mut out: Vec<u8>) -> u64 needs { Os } {
+    // ZSTD_COMPRESSBOUND: the largest frame that this input can give.
+    let bound: u64 = data.len + data.len / 256u64 + 64u64
+    std.Vec.write_zeroed_u8(mut out, bound, |mut room: [u8]| -> u64 { Os.zstd_compress(data, mut room) })
+}
+
 priv fn compress_worker_slice(
     mut part: [RegionEncodeWorker],
     jobs: [RegionEncodeJob],
     raw: [u8],
     codec: sidetab.region_codec.Codec,
-) {
+) needs { Os } {
     let start = part[0].start
     let end = part[0].end
     let j: u64 = start
@@ -309,9 +314,7 @@ priv fn compress_worker_slice(
                 piece.len
             }
             sidetab.region_codec.Codec.Zstd => {
-                std.compress.zstd.compress_with_scratch_into(
-                    piece, mut part[0].zstd, mut part[0].out
-                )
+                append_zstd(piece, mut part[0].out)
             }
             sidetab.region_codec.Codec.Lz4 => {
                 sidetab.region_codec.compress_lz4_append(
@@ -345,7 +348,7 @@ priv fn compress_groups_into_slots(
     rects_cold: [sidetab.region_copy.PixelRect],
     use_hot: bool,
     use_cold: bool,
-) -> bool needs { std.tasks.Tasks } {
+) -> bool needs { Os, std.tasks.Tasks } {
     let group_count: u64 = (if use_hot { 1u64 } else { 0u64 })
         + (if use_cold { 1u64 } else { 0u64 })
     enc.comp.clear()
@@ -516,7 +519,7 @@ pub fn compress_region_groups(
     codec: sidetab.region_codec.Codec,
     use_hot: bool,
     use_cold: bool,
-) -> bool needs { std.tasks.Tasks } {
+) -> bool needs { Os, std.tasks.Tasks } {
     compress_groups_into_slots(
         mut scratch.encoder,
         scratch.pack.view_of(),

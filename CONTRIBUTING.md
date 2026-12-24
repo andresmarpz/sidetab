@@ -15,7 +15,7 @@
 | Path | What it is |
 | --- | --- |
 | `core/` | Blood package `sidetab`: pure logic shared by the engine, panel, tablet decoder and tests. |
-| `engine/` | Blood package `engine`: the macOS and Windows host engine. Native bindings are in `engine/native/`. |
+| `engine/` | Blood package `engine`: the macOS and Windows host engine. Native bindings are in `engine/native/`; `engine/native/zstd/` is libzstd 1.6.0, compression only, copied unchanged. |
 | `app/` | Blood package `panel`: the desktop control panel, built with Blood's `ui`. Windows resources are in `app/windows/`. |
 | `android/` | Kotlin Android app. `android/regions/` is its Blood REGION decoder behind JNI. |
 | `docs/` | Architecture, protocols, design specs and test vectors. |

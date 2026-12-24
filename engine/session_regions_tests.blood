@@ -301,7 +301,8 @@ test "regions refresh edit and scroll copy" {
         let dec = sidetab.region_decode.DecodeScratch.new()
         let source = pattern_bgra(W, H, 1u32)
         send_test_frame(mut s, source, W, H, 1_000u64, 1_000u64, 0u64)
-        // The refresh REGION must match the core encoder byte for byte.
+        // The refresh REGION must have the layout of the core encoder. The compressed bytes differ,
+        // because the host compresses with libzstd.
         let refresh_pix = refresh_rects(W.to_i64(), H.to_i64())
         let core_rects: Vec<sidetab.region_codec.Rect> =
             Vec.with_capacity<sidetab.region_codec.Rect>(refresh_pix.len())
@@ -333,7 +334,36 @@ test "regions refresh edit and scroll copy" {
         assert expected_payload.len() > 0u64
         let d1 = drain_sent_regions(mut s, mut model, W.to_u64(), H.to_u64(), true, mut dec)
         assert d1.ok && d1.messages == 1u64 && d1.refresh && d1.copies == 0i64
-        assert std.bytes.eq(d1.payloads[0u64].view_of(), expected_payload.view_of())
+        let core_dec = sidetab.region_decode.DecodeScratch.new()
+        let core_model: Vec<u8> = Vec.new<u8>()
+        core_model.resize_u8(W.to_u64() * H.to_u64() * 4u64, 0u8)
+        let core_ok: bool = try {
+            sidetab.region_decode.decode_into(
+                expected_payload.view_of(), W.to_u64(), H.to_u64(), W.to_u64() * H.to_u64() * 3u64,
+                true, mut core_model, mut core_dec
+            )?
+            true
+        } catch {
+            sidetab.region_codec.Error.BadCodec
+            | sidetab.region_codec.Error.BadChunk(_)
+            | sidetab.region_codec.Error.Length(_)
+            | sidetab.region_codec.Error.TooLarge
+            | sidetab.region_codec.Error.Truncated
+            | sidetab.region_codec.Error.BadCopy
+            | sidetab.region_codec.Error.BadInput
+            | sidetab.region_codec.Error.CompressFailed => false,
+        }
+        assert core_ok
+        assert dec.header.pts_us == core_dec.header.pts_us && dec.header.flags == core_dec.header.flags
+        assert dec.header.rects.len() == core_dec.header.rects.len()
+        for i in 0..dec.header.rects.len() {
+            let (got, want) = (dec.header.rects[i], core_dec.header.rects[i])
+            assert got.x == want.x && got.y == want.y && got.w == want.w && got.h == want.h
+        }
+        assert dec.header.chunks.len() == core_dec.header.chunks.len()
+        for i in 0..dec.header.chunks.len() {
+            assert dec.header.chunks[i].raw_len == core_dec.header.chunks[i].raw_len
+        }
         assert model_matches(model, source, W.to_u64() * H.to_u64())
         assert s.video.frames_sent == 1i64
         assert s.video.unacked_sets.len() == 1u64

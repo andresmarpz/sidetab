@@ -1,0 +1,2 @@
+# Git for Windows must not rewrite line endings: the build scripts run in WSL.
+* -text

@@ -864,6 +864,7 @@ class SimTablet:
     def _result(self):
         return {
             "scenario": self.scenario, "link": self.link_name, "seed": self.seed,
+            "capture_fps": self.capture_fps,
             "engine": self.engine, "seconds": self.seconds, "config": self.config,
             "raw_events": self.raw_events, "telemetry": self.telemetry.snapshot() if self.telemetry else [],
             "wire_bytes_by_kind": dict(self.wire_bytes_by_kind),
@@ -1071,6 +1072,19 @@ def score_run(res):
             ref_scene.step(ref_tick)
         return ref_scene.img
 
+    def newer_picture_matches(rects, pixels, tick, sent_us):
+        # A REGION without the stamp can show a capture that no earlier message showed yet.
+        anchor = max((t for t in tick_created if t <= tick), default=None)
+        if anchor is None:
+            return False
+        newest = anchor + int((sent_us - tick_created[anchor]) * res.get("capture_fps", 60) // 1_000_000) + 1
+        local = lab_scene.Scene(width, height, sid, seed)
+        for t in range(newest + 1):
+            local.step(t)
+            if t > tick and rect_matches_image(rects, pixels, local.img, width, height):
+                return True
+        return False
+
     blocks_x = (width + 63) // 64
     blocks_y = (height + 63) // 64
     total_blocks = sum(1 for by in range(blocks_y) if by * 64 >= lab_scene.BAR_H) * blocks_x
@@ -1215,7 +1229,8 @@ def score_run(res):
             tick_ref_cache[tick] = True
             max_tick_seen = max(max_tick_seen, tick)
             # Verify every content pixel in the region against the reference picture.
-            if not rect_matches_image(rects, pixels, ref, width, height):
+            if not (rect_matches_image(rects, pixels, ref, width, height)
+                    or (stamp is None and newer_picture_matches(rects, pixels, tick, info["pts"]))):
                 errors["pixel_mismatch"] += 1
                 errors["region_errors"] += 1
                 if len(error_examples) < 5:

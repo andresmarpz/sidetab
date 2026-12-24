@@ -25,7 +25,7 @@ Sections:
                 filled with `pattern` must give canvasRgbaSha256.
   copyInvalid   copy-layout payloads that must be rejected (copyEnabled says whether copy was
                 negotiated for that parse).
-  copyPlanner   fineRects / copyRects / probePositions / voteShifts cases
+  copyPlanner   fineRects / copyRects cases
                 (tools/region_copy.py is the reference).
   rate          step sequences for RateGovernor (tools/region_planner.py is the reference).
   displayHz     rows of the §3 enable condition, with the display rate it produces.
@@ -606,36 +606,6 @@ def copy_planner_vectors():
            [seg(y, c, 3) for y in range(20, 60) for c in (0, 1, 2) if not (c == 1 and 30 <= y < 40)],
            (-23, 11))
     copies("65 runs is too many", 1, 64, 192, [seg(y, 0, 1) for y in range(0, 130, 2)], (0, 5))
-
-    def probes(name, bx, w, h, blocks, limit=512):
-        cases.append(dict(fn="probePositions", name=name, blocksX=bx, canvasW=w, canvasH=h,
-                          blocks=sorted(blocks), limit=limit,
-                          expect=[list(p) for p in rc.probe_positions(set(blocks), bx, w, h, limit)]))
-
-    probes("edge column and short bottom row are skipped where the window does not fit",
-           3, 136, 72, [0, 1, 2, 3, 4, 5])
-    probes("subsampled to the limit", 4, 256, 256, list(range(16)), limit=10)
-
-    def vote(name, prb, matches):
-        cases.append(dict(fn="voteShifts", name=name, probes=[list(p) for p in prb],
-                          matches=[list(m) for m in matches],
-                          expect=rc.vote_shifts(prb, matches)))
-
-    # 20 probes on a scroll by dy=-37 (content moved up): probe at (x, y) matches ref (x, y+37).
-    prb = [(64 * (i % 3), 16 + 32 * i, 1000 + i, False) for i in range(20)]
-    m = [(p[0], p[1] + 37, i) for i, p in enumerate(prb)]
-    vote("clean scroll", prb, m)
-    prb2 = prb + [(0, 900, 5555, True), (64, 901, 1003, False)]  # uniform probe; duplicate hash
-    m2 = m + [(0, 950, 20), (64, 950, 21), (5, 5, 21)]
-    vote("uniform and duplicate-hash probes are dropped", prb2, m2)
-    m3 = m + [(p[0] + 23, p[1] - 11, i) for i, p in enumerate(prb[:10])]
-    vote("two candidates, ranked by votes", prb, m3)
-    m4 = [(p[0], p[1] + 37, i) for i, p in enumerate(prb[:10])] + \
-         [(p[0], p[1] - 37, i + 10) for i, p in enumerate(prb[10:])]
-    vote("tie broken by dy", prb, m4)
-    m5 = m + [(p[0] + k, p[1] + 37, i) for i, p in enumerate(prb[:5]) for k in (1, 2, 3, 4)]
-    vote("probes with more than 4 matches do not vote", prb, m5)
-    vote("too few votes", prb[:5], m[:5])
     return cases
 
 

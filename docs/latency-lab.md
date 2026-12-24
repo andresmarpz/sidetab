@@ -44,6 +44,12 @@ Replace the scenario with any name below; the lab adds the matching `--fake-sour
 | `app_switch` | three full-canvas layouts switch at ticks 0, 60 and 120 | 120 |
 | `long_still` | one static report window, no later frames | 0 |
 | `mix` | typing, code scroll, drag and video window overlapping; video runs throughout | 144 |
+| `real_drag` | 960x640 window with screenshot text and photos, shadow and round corners, dragged over a wallpaper with changing speed and direction | 144 |
+
+`real_drag` is as hard to compress as a tablet drag (166 KB a frame with copy off; the tablet
+runs show 165 KB). `tools/drag_picture.py` builds its picture into `build/lab/` from the macOS
+wallpaper and a local Chrome screenshot. The picture is not committed and the scene is not in
+the default rows: run it with `--scenario real_drag`.
 
 The old (unscripted) fake pattern is untouched and still runs when `SIDETAB_FAKE_SCENARIO` is
 unset.

@@ -125,7 +125,7 @@ test "fake source shares the frame index between handles" {
 }
 
 priv fn run_fake_from_handoff(handoff: std.sync.Channel<FakeSource>, queue: u64, stop: std.tasks.CancelToken)
-    needs { Os, std.sys.Clock, std.tasks.Tasks } {
+    needs { Os, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let source: FakeSource = loop {
         match std.sync.Channel.try_recv(handoff) {
             .Ok(value) => break value,

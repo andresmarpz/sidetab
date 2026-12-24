@@ -112,14 +112,6 @@ pub struct Point {
 
 @repr(C)
 @derive(Copy)
-pub struct Match {
-    x: i32
-    y: i32
-    probe: i32
-}
-
-@repr(C)
-@derive(Copy)
 pub struct BlockCopy {
     sx: u32
     sy: u32
@@ -246,9 +238,7 @@ pub shareable extern service Os {
     fn regions_free(regions: u64) = "st_regions_free";
     fn regions_changed(regions: u64, frame: u64, mut bits: [u32]) -> i32 = "st_regions_changed";
     fn regions_changed_blocks(regions: u64, frame: u64, mut bits: [u32]) -> i32 = "st_regions_changed_blocks";
-    fn regions_shift_mismatch(regions: u64, frame: u64, dx: i32, dy: i32, area: PixelRect, mut bits: [u32]) -> i32 = "st_regions_shift_mismatch";
-    fn regions_probe_hashes(regions: u64, frame: u64, points: [Point], mut hashes: [u64], mut uniform: [u32]) -> i32 = "st_regions_probe_hashes";
-    fn regions_reference_matches(regions: u64, sorted_hashes: [u64], area: PixelRect, mut out: [Match]) -> i64 = "st_regions_reference_matches";
+    fn regions_changed_search(regions: u64, frame: u64, mut bits: [u32], blocks: [Point], center_x: i32, center_y: i32, radius: i32, area: PixelRect, mut shift: [i32], mut mismatch: [u32]) -> i32 = "st_regions_changed_search"
     fn regions_apply_copies(regions: u64, copies: [BlockCopy]) -> i32 = "st_regions_apply_copies";
     fn regions_pack(regions: u64, frame: u64, rects: [PixelRect], also_commit: [PixelRect], mut out: [u8]) -> u64 = "st_regions_pack";
     fn regions_commit(regions: u64, frame: u64, rects: [PixelRect]) -> i32 = "st_regions_commit";

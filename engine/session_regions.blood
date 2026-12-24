@@ -173,9 +173,9 @@ priv fn ensure_region_state(mut s: Session) {
     let cols_safe = std.num.max(1u64, cols)
     let rows_safe = std.num.max(1u64, rows)
     let wrong_shape: bool = match s.regions.copy_detect {
-        .Some(state) => state.segments.blocks_x != cols_safe
-            || state.segments.height != h.to_u64()
-            || state.segments.width_px != w.to_u64()
+        .Some(state) => state.plan.segments.blocks_x != cols_safe
+            || state.plan.segments.height != h.to_u64()
+            || state.plan.segments.width_px != w.to_u64()
         .None => true,
     }
     if wrong_shape {
@@ -826,7 +826,6 @@ priv fn send_region_refresh_inner(
     )
     planner.commit(all, region_empty_mask(s))
     s.regions.needs_refresh = false
-    s.regions.last_shift = .None
     flush_ready_sets(mut s)
     region_note_success(mut s)
 }
@@ -1051,7 +1050,7 @@ priv fn process_region_frame_inner(
     let copy_active = region_copy_active(s)
     let early_pending = false
     let early_pts = 0u64
-    if !copy_active && !s.regions.needs_refresh && s.regions.early_video
+    if !copy_detect.armed && !s.regions.needs_refresh && s.regions.early_video
         && s.video.scaled_encoders.len() > 0u64 && frame.buffer != 0u64 {
         let early_rung = region_video_rung(s)
         let can_early = true
@@ -1091,18 +1090,31 @@ priv fn process_region_frame_inner(
         let all = gpu.full_mask()
         scratch.changed.copy_from(all)
         scratch.segments.clear()
-    } else if copy_active {
-        let diff_start = Os.now_us()
-        gpu.changed_segments(frame.buffer, mut scratch.segments)
-        diff_us = Os.now_us().saturating_sub(diff_start)
-        scratch.segments.blocks_into(planner.blocks_y, mut scratch.changed)
-        has_segments = true
     } else {
+        // Copy mode is the plain block diff until a search is armed, so typing and video cost the same.
         let diff_start = Os.now_us()
-        gpu.changed_blocks_into(frame.buffer, mut scratch.changed)
+        if copy_detect.armed {
+            gpu.changed_segments(mut copy_detect, frame.buffer, mut scratch.segments)
+            scratch.segments.blocks_into(planner.blocks_y, mut scratch.changed)
+            has_segments = true
+        } else {
+            let unsent = gpu.has_unsent()
+            gpu.changed_blocks_into(frame.buffer, mut scratch.changed)
+            // A motion's first frame has nothing armed: compare it again, with the search.
+            if copy_active && !unsent {
+                let (w, h) = region_canvas_size(s)
+                copy_detect.arm(scratch.changed, planner, w.to_u64(), h.to_u64())
+                if copy_detect.armed {
+                    gpu.changed_segments(mut copy_detect, frame.buffer, mut scratch.segments)
+                    scratch.segments.blocks_into(planner.blocks_y, mut scratch.changed)
+                    has_segments = true
+                }
+            }
+        }
         diff_us = Os.now_us().saturating_sub(diff_start)
     }
     if scratch.changed.is_empty() {
+        copy_detect.disarm()
         if early_pending { emit_early_unseen(s, early_pts) }
         s.regions.early_video = false
         region_note_success(mut s)
@@ -1134,63 +1146,34 @@ priv fn process_region_frame_inner(
     let (canvas_w, canvas_h) = region_canvas_size(s)
     scratch.copies.clear()
     let detect_info: Option<RegionDetectInfo> = .None
-    if copy_active && has_segments && region_count(scratch.changed) >= 16i64 {
-        let previous = s.regions.last_shift
-        gpu.detect_copy(
-            mut copy_detect,
-            frame.buffer,
-            scratch.segments,
-            planner,
-            canvas_w.to_u64(),
-            canvas_h.to_u64(),
-            previous,
+    if has_segments {
+        gpu.plan_copies(
+            mut copy_detect, scratch.segments, planner, canvas_w.to_u64(), canvas_h.to_u64()
         )
         if copy_detect.apply_failed {
-            s.regions.last_shift = .None
             request_region_refresh(mut s)
             finish_region_frame(mut s, frame_us, frame.cap_us, false, "quiet")
             return
         }
-        scratch.segments.copy_from(copy_detect.segments)
-        scratch.changed.copy_from(copy_detect.changed)
-        for c in copy_detect.copies {
-            scratch.copies.push(c)
-        }
-        if copy_detect.has_shift {
-            let shift = sidetab.region_copy.RegionShift.new(copy_detect.shift_dx, copy_detect.shift_dy)
-            s.regions.last_shift = .Some(sidetab.region_copy_detect.Previous.new(
-                shift.dx, shift.dy, copy_detect.ratio
-            ))
+        copy_detect.arm(scratch.changed, planner, canvas_w.to_u64(), canvas_h.to_u64())
+        if copy_detect.searched {
             let pixels: i64 = 0i64
-            for c in scratch.copies {
+            for c in copy_detect.plan.copies {
+                scratch.copies.push(c)
                 pixels += c.w * c.h
+            }
+            if !scratch.copies.is_empty() {
+                scratch.segments.copy_from(copy_detect.plan.segments)
+                scratch.changed.copy_from(copy_detect.plan.changed)
             }
             detect_info = .Some(RegionDetectInfo {
                 copies: scratch.copies.len().to_i64()
                 copy_pixels: pixels
-                shift: .Some(shift)
-                detect_us: copy_detect.detect_us
-                verifies: copy_detect.verifies.to_i64()
-                segments: copy_detect.segments.count().to_i64()
+                shift: copy_detect.shift
+                detect_us: copy_detect.plan_us
+                verifies: 1i64
+                segments: scratch.segments.count().to_i64()
             })
-        } else {
-            s.regions.last_shift = .None
-            let pixels: i64 = 0i64
-            for c in scratch.copies {
-                pixels += c.w * c.h
-            }
-            detect_info = .Some(RegionDetectInfo {
-                copies: scratch.copies.len().to_i64()
-                copy_pixels: pixels
-                shift: .None
-                detect_us: copy_detect.detect_us
-                verifies: copy_detect.verifies.to_i64()
-                segments: copy_detect.segments.count().to_i64()
-            })
-        }
-    } else {
-        if !scratch.copies.is_empty() {
-            scratch.copies.clear()
         }
     }
 
@@ -1232,13 +1215,15 @@ priv fn process_region_frame_inner(
     }
 
     let sticky_changed = !split.sticky.is_empty()
-    let skip_pack = !copy_active && sticky_changed
+    // Copy mode takes the video shortcuts too when there is nothing to copy now or next frame.
+    let copy_idle = scratch.copies.is_empty() && !copy_detect.armed
+    let skip_pack = copy_idle && sticky_changed
     let has_hot = false
     let has_cold = false
     let pack_us: u64 = 0u64
     let comp_us: u64 = 0u64
     if !skip_pack {
-        fill_region_rect_groups(mut scratch, split, copy_active, canvas_w, canvas_h)
+        fill_region_rect_groups(mut scratch, split, has_segments, canvas_w, canvas_h)
         has_hot = !scratch.rect_groups.hot.is_empty()
         has_cold = !scratch.rect_groups.cold.is_empty()
         fill_gpu_rects(mut scratch.gpu_rects_a, scratch.rect_groups.hot.view_of())
@@ -1298,12 +1283,10 @@ priv fn process_region_frame_inner(
     planner.decide(
         split.sticky, split.hot_new, hot_new_bytes, split.cold, cold_bytes, mut decision
     )
-    let copies_to_video = false
     if !scratch.copies.is_empty() && !decision.video.is_empty() {
         let dest = copy_destination_blocks(s, scratch.copies.view_of())
         decision.video.form_union(dest)
         scratch.copies.clear()
-        copies_to_video = true
     }
     // The early frame took the pts after this one, so a REGION still sorts before it.
     let region_pts: u64 = if early_pending {
@@ -1364,8 +1347,7 @@ priv fn process_region_frame_inner(
                     let dest = copy_destination_blocks(s, scratch.copies.view_of())
                     decision.video.form_union(dest)
                     scratch.copies.clear()
-                    copies_to_video = true
-                }
+                            }
             }
         }
         if !scratch.combined_rects.is_empty() {
@@ -1451,16 +1433,13 @@ priv fn process_region_frame_inner(
         emit_early_unseen(s, early_pts)
         queue_early_scaled_last(mut s, early_pts)
     }
-    if skip_pack && !copy_active && video_submitted {
+    if skip_pack && video_submitted {
         fill_merged_rects_for_mask(mut scratch, decision.video)
         fill_gpu_rects(mut scratch.gpu_rects_a, scratch.rect_groups.hot.view_of())
         if !gpu.commit(frame.buffer, scratch.gpu_rects_a.view_of()) {
             region_note_failure(mut s)
             request_region_refresh(mut s)
         }
-    }
-    if copies_to_video && !video_submitted {
-        s.regions.last_shift = .None
     }
     // Owned by video even when the submit failed: settle then sends the blocks if no capture follows.
     planner.commit(decision.lossless, decision.video)
@@ -1477,7 +1456,7 @@ priv fn process_region_frame_inner(
         region_count(scratch.changed),
         copied,
     )
-    s.regions.early_video = !copy_active && sticky_changed && video_submitted
+    s.regions.early_video = copy_idle && sticky_changed && video_submitted
     finish_region_frame(mut s, frame_us, frame.cap_us, motion.0, motion.1)
 }
 
@@ -2049,14 +2028,14 @@ priv fn append_gpu_rects(mut out: Vec<PixelRect>, rects: [sidetab.region_copy.Pi
 priv fn fill_region_rect_groups(
     mut scratch: RegionScratch,
     split: sidetab.region_planner.Split,
-    copy_active: bool,
+    has_segments: bool,
     canvas_w: i64,
     canvas_h: i64,
 ) {
     scratch.rect_groups.hot.clear()
     scratch.rect_groups.cold.clear()
     scratch.rect_groups.sticky.clear()
-    if copy_active {
+    if has_segments {
         if !split.hot_new.is_empty() {
             sidetab.region_copy.fine_rects_into(
                 scratch.segments, split.hot_new, canvas_w, canvas_h, 3i64,

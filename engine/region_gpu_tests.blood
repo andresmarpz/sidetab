@@ -183,6 +183,7 @@ priv fn check_gpu_diff_random(width: u32, height: u32, steps: u64) needs { Os } 
     assert RegionGpu.commit(mut gpu, first, [full_rect])
     Os.frame_release(first)
 
+    let idle = CopyDetect.new(blocks_x, blocks_y, width.to_u64(), height.to_u64())
     let rng: u64 = 0x9e3779b97f4a7c15u64 ^ width.to_u64() ^ (height.to_u64() << 32u64)
     let step: u64 = 0u64
     while step < steps {
@@ -220,7 +221,7 @@ priv fn check_gpu_diff_random(width: u32, height: u32, steps: u64) needs { Os } 
         let frame = Os.frame_from_bgra(pixels.view_of(), width, height, dirty)
         assert frame != 0u64
         let segments = sidetab.region_copy.SegmentMask.new(blocks_x.to_i64(), height.to_i64(), .Some(width.to_i64()))
-        RegionGpu.changed_segments(mut gpu, frame, mut segments)
+        RegionGpu.changed_segments(mut gpu, mut idle, frame, mut segments)
         let slow = sidetab.block_mask.BlockMask.new(blocks_x, blocks_y, width, height)
         segments.blocks_into(blocks_y, mut slow)
         let fast = RegionGpu.changed_blocks(mut gpu, frame)
@@ -264,6 +265,7 @@ priv fn check_single_pixel_edges(width: u32, height: u32) needs { Os } {
     let segments = sidetab.region_copy.SegmentMask.new(
         blocks_x.to_i64(), height.to_i64(), .Some(width.to_i64())
     )
+    let idle = CopyDetect.new(blocks_x, (height.to_u64() + 63u64) / 64u64, width.to_u64(), height.to_u64())
     let count: u64 = 0u64
     let probe: u64 = 0u64
     while probe < 64u64 {
@@ -285,7 +287,7 @@ priv fn check_single_pixel_edges(width: u32, height: u32) needs { Os } {
             pixels[at] = pixels[at] ^ 0x7fu8
             let frame = Os.frame_from_bgra(pixels.view_of(), width, height, dirty)
             assert frame != 0u64
-            RegionGpu.changed_segments(mut gpu, frame, mut segments)
+            RegionGpu.changed_segments(mut gpu, mut idle, frame, mut segments)
             assert segments.count() == 1u64
             assert segments.contains(y.to_u64() * blocks_x + (x >> 6u32).to_u64())
             let blocks = RegionGpu.changed_blocks(mut gpu, frame)
@@ -308,5 +310,123 @@ test "region gpu single pixel diff covers lanes and edges" {
     provide { std.sys.Host, Os } {
         check_single_pixel_edges(300u32, 200u32)
         check_single_pixel_edges(317u32, 203u32)
+    }
+}
+
+// Flat cells 2 px wide and 4 px tall, so pixel rows repeat as they do in scaled text. A block is
+// 16 cells tall, so every block has its rows in the same phase and wrong shifts can tie.
+priv fn glyph_pixels(width: u32, height: u32, moved_x: i64, moved_y: i64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 4u64)
+    out.resize_u8(width.to_u64() * height.to_u64() * 4u64, 255u8)
+    for y in 0..height {
+        for x in 0..width {
+            let cell_x = (x.to_i64() - moved_x + 512i64).to_u64() / 2u64
+            let cell_y = (y.to_i64() - moved_y + 512i64).to_u64() / 4u64
+            let value = (cell_x * 2654435761u64 ^ cell_y * 40503u64) >> 3u64
+            let at: u64 = (y.to_u64() * width.to_u64() + x.to_u64()) * 4u64
+            out[at] = (value & 255u64).to_u8()
+            out[at + 1u64] = ((value >> 8u64) & 255u64).to_u8()
+            out[at + 2u64] = ((value >> 16u64) & 255u64).to_u8()
+        }
+    }
+    out
+}
+
+priv fn check_copy_search(dx: i64, dy: i64, forced_block: Option<u64>) needs { Os } {
+    let .Some(gpu) = RegionGpu.new(512u32, 512u32) else { return }
+    let planner = sidetab.region_planner.Planner.new(8, 8, sidetab.region_planner.RegionPlannerConfig {})
+    let search = CopyDetect.new(8u64, 8u64, 512u64, 512u64)
+    let idle = CopyDetect.new(8u64, 8u64, 512u64, 512u64)
+    let segments = sidetab.region_copy.SegmentMask.new(8, 512, .Some(512))
+    let changed = sidetab.block_mask.BlockMask.new(8, 8, 512u32, 512u32)
+    let dirty: [Rect] = []
+    let full = PixelRect { x: 0u32, y: 0u32, width: 512u32, height: 512u32 }
+    let frames: Vec<u64> = []
+    for step in 0..3i64 {
+        let pixels = glyph_pixels(512u32, 512u32, dx * step, dy * step)
+        frames.push(Os.frame_from_bgra(pixels.view_of(), 512u32, 512u32, dirty))
+    }
+    assert RegionGpu.commit(mut gpu, frames[0], [full])
+
+    // The first moving frame only aims the search.
+    RegionGpu.changed_segments(mut gpu, mut search, frames[1], mut segments)
+    segments.blocks_into(8u64, mut changed)
+    search.arm(changed, planner, 512u64, 512u64)
+    assert RegionGpu.commit(mut gpu, frames[1], [full])
+
+    if forced_block is .Some(block) {
+        let forced = sidetab.block_mask.BlockMask.new(8, 8, 512u32, 512u32)
+        forced.set(block)
+        RegionGpu.invalidate(mut gpu, forced)
+    }
+    RegionGpu.changed_segments(mut gpu, mut search, frames[2], mut segments)
+    RegionGpu.plan_copies(mut gpu, mut search, segments, planner, 512u64, 512u64)
+    if forced_block is .Some(_) {
+        // The tablet does not hold that block, so nothing may be copied from it.
+        assert search.plan.copies.is_empty()
+        for frame in frames { Os.frame_release(frame) }
+        RegionGpu.release(move gpu)
+        return
+    }
+    assert search.shift == .Some(sidetab.region_copy.RegionShift.new(dx, dy))
+    assert search.plan.segments.count() < segments.count() / 4u64
+    // The copies are exact: the reference now differs from the frame only where the plan says.
+    let left = sidetab.region_copy.SegmentMask.new(8, 512, .Some(512))
+    RegionGpu.changed_segments(mut gpu, mut idle, frames[2], mut left)
+    assert left.count() == search.plan.segments.count()
+    let extra = sidetab.region_copy.SegmentMask.subtracting(left, search.plan.segments)
+    assert extra.is_empty()
+
+    for frame in frames { Os.frame_release(frame) }
+    RegionGpu.release(move gpu)
+}
+
+// One frame as the session handles it: compare, plan, aim the next search, commit.
+priv fn follow(
+    mut gpu: RegionGpu,
+    mut search: CopyDetect,
+    planner: sidetab.region_planner.Planner,
+    x: i64,
+    y: i64
+) needs { Os } {
+    let dirty: [Rect] = []
+    let pixels = glyph_pixels(512u32, 512u32, x, y)
+    let frame = Os.frame_from_bgra(pixels.view_of(), 512u32, 512u32, dirty)
+    let segments = sidetab.region_copy.SegmentMask.new(8, 512, .Some(512))
+    let changed = sidetab.block_mask.BlockMask.new(8, 8, 512u32, 512u32)
+    RegionGpu.changed_segments(mut gpu, mut search, frame, mut segments)
+    segments.blocks_into(8u64, mut changed)
+    RegionGpu.plan_copies(mut gpu, mut search, segments, planner, 512u64, 512u64)
+    search.arm(changed, planner, 512u64, 512u64)
+    assert RegionGpu.commit(mut gpu, frame, [PixelRect { x: 0u32, y: 0u32, width: 512u32, height: 512u32 }])
+    Os.frame_release(frame)
+}
+
+test "region gpu finds a move again after it turns around" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os } {
+        if RegionGpu.new(512u32, 512u32) is .Some(gpu) {
+            let planner = sidetab.region_planner.Planner.new(8, 8, sidetab.region_planner.RegionPlannerConfig {})
+            let search = CopyDetect.new(8u64, 8u64, 512u64, 512u64)
+            follow(mut gpu, mut search, planner, 0, 0)
+            follow(mut gpu, mut search, planner, 30, 4)
+            follow(mut gpu, mut search, planner, 60, 8)
+            assert search.shift == .Some(sidetab.region_copy.RegionShift.new(30, 4))
+            // Turned around: the first frame is too far from the last shift, the next is not missed.
+            follow(mut gpu, mut search, planner, 30, 4)
+            assert search.shift is .None
+            follow(mut gpu, mut search, planner, 0, 0)
+            assert search.shift == .Some(sidetab.region_copy.RegionShift.new(-30, -4))
+            RegionGpu.release(move gpu)
+        }
+    }
+}
+
+test "region gpu finds a move of repeated pixel rows to the exact pixel" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Os } {
+        check_copy_search(0, -4, .None)
+        check_copy_search(7, -5, .None)
+        check_copy_search(0, -4, .Some(27u64))
     }
 }

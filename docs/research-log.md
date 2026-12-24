@@ -1269,3 +1269,33 @@ portrait). Mac: MacBook Pro M5.
   of up to 120. 125 Hz apply p50 rises 4.3 ms, just over half a refresh.
 - Commit/branch: `port/pointer-pacing`.
 
+
+### 2026-12-24: COPY detection that fires on a real window drag (lab, no tablet)
+- Hypothesis: with a search of nearby shifts instead of probe hashes, a real drag stops being
+  recompressed every frame.
+- The old Swift failures were all still in the Blood code: ownership was checked only after the
+  search, one speed change could stop probing, unchanged rows left holes past 64 rects, and the
+  frame waited on the GPU for a search of its own.
+- Method: new `real_drag` scene (166 KB a frame with copy off; the tablet measured 165 KB). Copy
+  off against on, 3 seeds, USB and Wi-Fi, every copied pixel checked. 84 runs, 0 errors.
+- Numbers (p50/p95 ms, KB a run; off -> on):
+  - `real_drag` USB 40.3/42.8 -> 34.5/37.7, 24001 -> 11546; Wi-Fi 55.8/71.1 -> 42.2/55.0.
+  - `window_drag` USB 32.5/37.0 -> 32.9/35.4, 3303 -> 549; Wi-Fi 37.3/47.3 -> 35.9/42.5.
+  - `page_scroll` USB 42.2/48.4 -> 32.2/34.8, 16166 -> 1637; Wi-Fi 55.1/75.5 -> 34.6/51.2.
+  - `code_scroll` USB 39.8/44.6 -> 32.8/37.2, 13682 -> 1221; Wi-Fi 51.1/61.7 -> 37.4/47.0.
+  - Typing: no change beyond noise (10 paired seeds; two copy-off runs differ by up to 1.1 ms).
+  - Video that no shift can match: unchanged, no copies.
+- **Missed: detection must cost under 1 ms p95.** Planning on the CPU is 0.33-1.26 ms p95, and the
+  diff pass grows by about 1.5 ms p50 and 1.4-2.9 ms p95. Verifying the moved area pixel by pixel
+  is about another compare of the screen, so keeping every byte verified rules out the limit.
+  CPU a frame still falls, because far fewer pixels are compressed.
+- The lab's own `video_window` and `fullvideo` are sliding noise, which copy turns into lossless
+  shifts. `video_window` p95 then rises (USB 47.9 -> 53.7, Wi-Fi 77.3 -> 85.2) and so does
+  `fullvideo` USB p95 (49.9 -> 54.0).
+- Dead ends: probe hashes matched against the reference; a vote on rows that repeat (ties between
+  shifts 1 px apart); dirty rects for the first shift (see "gate diff on ScreenCaptureKit dirty
+  claims").
+- Not measured: the tablet's GPU time for COPY (the lab assumes 1 ms) and anything on real
+  hardware. Windows gets no copies: the search is Metal only.
+- Verdict: **UNDECIDED.** Off by default until a real tablet run.
+- Commit/branch: `port/drag-copy`.

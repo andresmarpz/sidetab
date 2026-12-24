@@ -34,13 +34,14 @@ typedef struct StGPUInt2 {
     int32_t x, y;
 } StGPUInt2;
 
-typedef struct StGPUMatch {
-    int32_t x, y, probe, pad;
-} StGPUMatch;
 
 _Static_assert(sizeof(StGPUVec2) == 8, "uint2 layout");
 _Static_assert(sizeof(StGPUInt2) == 8, "int2 layout");
-_Static_assert(sizeof(StGPUMatch) == 16, "int3 layout");
+
+// The caller picks how far around its centre to search; the axes are searched further out.
+enum { kSearchMaxRadius = 128, kSearchReach = 256, kSearchProbes = 32 };
+// Both radii and the reach are multiples of 8, so a thread's 16 shifts stay on one line.
+static uint32_t search_shift_count(int32_t radius) { return 4 * radius * radius + 4 * kSearchReach; }
 
 static NSString *const kRegionShader = @"\
 #include <metal_stdlib>\n\
@@ -90,77 +91,105 @@ kernel void regionBlockDiff(texture2d<uint, access::read> current [[texture(0)]]
     }\n\
 }\n\
 \n\
-// Segments of `area` where content is not the reference moved by `shift`.\n\
-kernel void regionShiftMismatch(texture2d<uint, access::read> current [[texture(0)]],\n\
+// Per probe block, one thread per pixel row: `rows` keeps, of the rows that differ from the row\n\
+// above (scaled content repeats rows, and a repeated row matches several shifts), the one with the\n\
+// most changes of colour, as (changes << 12 | row << 6 | first change).\n\
+kernel void regionProbePick(texture2d<uint, access::read> current [[texture(0)]],\n\
+                            device const uint2 *blocks [[buffer(0)]],\n\
+                            device atomic_uint *rows [[buffer(1)]],\n\
+                            uint2 gid [[thread_position_in_grid]]) {\n\
+    uint2 o = blocks[gid.x];\n\
+    uint y = o.y + gid.y;\n\
+    if (y == 0 || y >= current.get_height()) { return; }\n\
+    uint w = min(64u, current.get_width() - o.x);\n\
+    uint last = current.read(uint2(o.x, y)).r;\n\
+    uint changes = 0, first = 0;\n\
+    bool edge = last != current.read(uint2(o.x, y - 1)).r;\n\
+    for (uint x = 1; x < w; ++x) {\n\
+        uint v = current.read(uint2(o.x + x, y)).r;\n\
+        if (v != last && changes++ == 0) { first = x; }\n\
+        if (v != current.read(uint2(o.x + x, y - 1)).r) { edge = true; }\n\
+        last = v;\n\
+    }\n\
+    if (edge && changes >= 4) {\n\
+        atomic_fetch_max_explicit(&rows[gid.x], (changes << 12) | (gid.y << 6) | first, memory_order_relaxed);\n\
+    }\n\
+}\n\
+\n\
+// The shifts tried: a square around `center`, then dy = 0 and dx = 0 out to `reach` for fast\n\
+// scrolls. Every run of 16 indices from a multiple of 16 lies on one line.\n\
+struct ShiftSearch { int2 center; int radius; int reach; };\n\
+static int2 searchShift(uint index, constant ShiftSearch &s) {\n\
+    int side = 2 * s.radius;\n\
+    int i = int(index);\n\
+    if (i < side * side) { return s.center + int2(i % side, i / side) - s.radius; }\n\
+    int k = i - side * side;\n\
+    int line = 2 * s.reach;\n\
+    return k < line ? int2(k - s.reach, 0) : int2(0, k - line - s.reach);\n\
+}\n\
+\n\
+// One thread per (probe, 16 shifts). Only a reference pixel that looks like the probe's first\n\
+// change of colour is compared further, so a wrong shift costs one read. A probe row found in the\n\
+// reference votes for that shift; `best` keeps (votes << 20 | shift index) of the most voted one.\n\
+kernel void regionShiftSearch(texture2d<uint, access::read> current [[texture(0)]],\n\
+                              texture2d<uint, access::read> reference [[texture(1)]],\n\
+                              device const uint *rows [[buffer(0)]],\n\
+                              device atomic_uint *votes [[buffer(1)]],\n\
+                              device atomic_uint *best [[buffer(2)]],\n\
+                              constant ShiftSearch &search [[buffer(3)]],\n\
+                              device const uint2 *blocks [[buffer(4)]],\n\
+                              uint2 gid [[thread_position_in_grid]]) {\n\
+    uint row = rows[gid.x];\n\
+    if (row == 0) { return; }\n\
+    uint2 o = blocks[gid.x];\n\
+    int w = int(min(64u, current.get_width() - o.x));\n\
+    int2 p = int2(o.x, o.y + ((row >> 6) & 63));\n\
+    int first = int(row & 63);\n\
+    uint key = current.read(uint2(p + int2(first, 0))).r;\n\
+    int2 last = int2(int(reference.get_width()) - w, int(reference.get_height()) - 1);\n\
+    for (uint index = gid.y * 16; index < gid.y * 16 + 16; ++index) {\n\
+        int2 d = searchShift(index, search);\n\
+        int2 s = p - d;\n\
+        if (s.x < 0 || s.y < 1 || any(s > last) || all(d == 0)\n\
+            || reference.read(uint2(s + int2(first, 0))).r != key) { continue; }\n\
+        // On from the change of colour, so the flat lead-in that many shifts share comes last.\n\
+        int j = 1;\n\
+        for (int k = first + 1; j < w; ++j, ++k) {\n\
+            if (k == w) { k = 0; }\n\
+            if (current.read(uint2(p.x + k, p.y)).r != reference.read(uint2(s.x + k, s.y)).r) { break; }\n\
+        }\n\
+        // The row above pins the shift to the pixel.\n\
+        for (int k = 0; j == w && k < w; ++k) {\n\
+            if (current.read(uint2(p.x + k, p.y - 1)).r != reference.read(uint2(s.x + k, s.y - 1)).r) { j = 0; }\n\
+        }\n\
+        if (j < w) { continue; }\n\
+        uint n = atomic_fetch_add_explicit(&votes[index], 1u, memory_order_relaxed) + 1;\n\
+        atomic_fetch_max_explicit(best, (n << 20) | index, memory_order_relaxed);\n\
+    }\n\
+}\n\
+\n\
+// Segments of `area` that are not the reference moved by the shift the search found.\n\
+kernel void regionFoundMismatch(texture2d<uint, access::read> current [[texture(0)]],\n\
                                 texture2d<uint, access::read> reference [[texture(1)]],\n\
                                 device atomic_uint *bits [[buffer(0)]],\n\
                                 constant uint2 &origin [[buffer(1)]],\n\
-                                constant int2 &shift [[buffer(2)]],\n\
-                                constant uint &blocksX [[buffer(3)]],\n\
+                                device const uint *best [[buffer(2)]],\n\
+                                constant ShiftSearch &search [[buffer(3)]],\n\
+                                constant uint &blocksX [[buffer(4)]],\n\
                                 uint2 gid [[thread_position_in_grid]]) {\n\
     uint2 p = origin + gid;\n\
-    if (p.x >= current.get_width() || p.y >= current.get_height()) { return; }\n\
-    int2 s = int2(p) - shift;\n\
-    bool mismatch = s.x < 0 || s.y < 0\n\
-        || s.x + 1 > int(current.get_width()) || s.y + 1 > int(current.get_height());\n\
-    if (!mismatch) {\n\
-        mismatch = current.read(p).r != reference.read(uint2(s)).r;\n\
+    bool mismatch = false;\n\
+    if (*best != 0 && p.x < current.get_width() && p.y < current.get_height()) {\n\
+        int2 s = int2(p) - searchShift(*best & 0xfffff, search);\n\
+        mismatch = s.x < 0 || s.y < 0\n\
+            || s.x >= int(current.get_width()) || s.y >= int(current.get_height())\n\
+            || current.read(p).r != reference.read(uint2(s)).r;\n\
     }\n\
-    if (mismatch) {\n\
-        uint index = p.y * blocksX + (p.x >> 6);\n\
+    if (!simd_any(mismatch)) { return; }\n\
+    uint index = p.y * blocksX + (p.x >> 6);\n\
+    bool shared = simd_all(index == simd_broadcast_first(index));\n\
+    if (shared ? simd_is_first() : mismatch) {\n\
         atomic_fetch_or_explicit(&bits[index >> 5], 1u << (index & 31), memory_order_relaxed);\n\
-    }\n\
-}\n\
-\n\
-constant ulong kHashPrime = 0x100000001B3ul;\n\
-\n\
-// 64-bit polynomial hash of a 64 px row window, and whether all its pixels are equal.\n\
-kernel void regionProbeHash(texture2d<uint, access::read> current [[texture(0)]],\n\
-                            device ulong *hashes [[buffer(0)]],\n\
-                            device uint *uniforms [[buffer(1)]],\n\
-                            constant uint2 *positions [[buffer(2)]],\n\
-                            constant uint &count [[buffer(3)]],\n\
-                            uint gid [[thread_position_in_grid]]) {\n\
-    if (gid >= count) { return; }\n\
-    uint2 p = positions[gid];\n\
-    uint first = current.read(p).r;\n\
-    ulong h = 0;\n\
-    uint uniform = 1;\n\
-    for (uint k = 0; k < 64; ++k) {\n\
-        uint v = current.read(uint2(p.x + k, p.y)).r;\n\
-        if (v != first) { uniform = 0; }\n\
-        h = h * kHashPrime + ulong(v);\n\
-    }\n\
-    hashes[gid] = h;\n\
-    uniforms[gid] = uniform;\n\
-}\n\
-\n\
-// Reference positions whose row-window hash is in `sortedHashes`, appended until `limit`.\n\
-kernel void regionReferenceMatch(texture2d<uint, access::read> reference [[texture(0)]],\n\
-                                 device const ulong *sortedHashes [[buffer(0)]],\n\
-                                 constant uint &hashCount [[buffer(1)]],\n\
-                                 constant uint2 &areaOrigin [[buffer(2)]],\n\
-                                 constant uint2 &areaSize [[buffer(3)]],\n\
-                                 device atomic_uint *matchCount [[buffer(4)]],\n\
-                                 device int3 *matches [[buffer(5)]],\n\
-                                 constant uint &limit [[buffer(6)]],\n\
-                                 uint2 gid [[thread_position_in_grid]]) {\n\
-    if (gid.x + 64 > areaSize.x || gid.y >= areaSize.y) { return; }\n\
-    uint2 p = areaOrigin + gid;\n\
-    ulong h = 0;\n\
-    for (uint k = 0; k < 64; ++k) {\n\
-        h = h * kHashPrime + ulong(reference.read(uint2(p.x + k, p.y)).r);\n\
-    }\n\
-    uint lo = 0;\n\
-    uint hi = hashCount;\n\
-    while (lo < hi) {\n\
-        uint mid = (lo + hi) >> 1;\n\
-        if (sortedHashes[mid] < h) { lo = mid + 1; } else { hi = mid; }\n\
-    }\n\
-    if (lo >= hashCount || sortedHashes[lo] != h) { return; }\n\
-    uint slot = atomic_fetch_add_explicit(matchCount, 1u, memory_order_relaxed);\n\
-    if (slot < limit) {\n\
-        matches[slot] = int3(int(p.x), int(p.y), int(lo));\n\
     }\n\
 }\n\
 \n\
@@ -178,6 +207,15 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
     staging[offset + 3 * i + 2] = v & 0xff;\n\
 }";
 
+typedef struct StShiftSearch {
+    const StPoint *blocks;
+    size_t count;
+    int32_t center_x, center_y, radius;
+    StPixelRect area;
+    int32_t *shift; // dx, dy, votes
+    uint32_t *mismatch;
+} StShiftSearch;
+
 @interface StRegions : NSObject {
     uint32_t _width;
     uint32_t _height;
@@ -190,18 +228,18 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
     id<MTLCommandQueue> _queue;
     id<MTLComputePipelineState> _segmentDiffPipeline;
     id<MTLComputePipelineState> _blockDiffPipeline;
-    id<MTLComputePipelineState> _shiftMismatchPipeline;
-    id<MTLComputePipelineState> _probeHashPipeline;
-    id<MTLComputePipelineState> _referenceMatchPipeline;
+    id<MTLComputePipelineState> _probePickPipeline;
+    id<MTLComputePipelineState> _shiftSearchPipeline;
+    id<MTLComputePipelineState> _foundMismatchPipeline;
     id<MTLComputePipelineState> _packPipeline;
     id<MTLTexture> _reference;
     id<MTLBuffer> _segmentBits;
-    id<MTLBuffer> _probePositionsBuffer;
-    id<MTLBuffer> _probeHashesBuffer;
-    id<MTLBuffer> _probeUniformsBuffer;
-    id<MTLBuffer> _sortedHashesBuffer;
-    id<MTLBuffer> _matchCountBuffer;
-    id<MTLBuffer> _matchesBuffer;
+    id<MTLBuffer> _probeBlocks;
+    id<MTLBuffer> _probeRows;
+    id<MTLBuffer> _shiftVotes;
+    id<MTLBuffer> _bestShift;
+    id<MTLBuffer> _mismatchBits;
+    id<MTLCommandBuffer> _pendingCopies;
     id<MTLBuffer> _staging;
     NSUInteger _stagingLength;
     id<MTLTexture> _scratch;
@@ -212,11 +250,8 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
     NSMutableArray<NSNumber *> *_surfaceOrder;
 }
 - (instancetype)initWithWidth:(uint32_t)width height:(uint32_t)height;
-- (int32_t)changedFrame:(CVPixelBufferRef)buffer bits:(uint32_t *)bits words:(size_t)words;
+- (int32_t)changedFrame:(CVPixelBufferRef)buffer bits:(uint32_t *)bits words:(size_t)words search:(const StShiftSearch *)search;
 - (int32_t)changedBlocksFrame:(CVPixelBufferRef)buffer bits:(uint32_t *)bits words:(size_t)words;
-- (int32_t)shiftMismatchFrame:(CVPixelBufferRef)buffer dx:(int32_t)dx dy:(int32_t)dy area:(const StPixelRect *)area bits:(uint32_t *)bits words:(size_t)words;
-- (int32_t)probeHashesFrame:(CVPixelBufferRef)buffer points:(const StPoint *)points count:(size_t)count hashes:(uint64_t *)hashes hashCap:(size_t)hashCap uniform:(uint32_t *)uniform uniformCap:(size_t)uniformCap;
-- (int64_t)referenceMatchesHashes:(const uint64_t *)sortedHashes count:(size_t)count area:(const StPixelRect *)area out:(StMatch *)out cap:(size_t)cap;
 - (int32_t)applyCopies:(const StBlockCopy *)copies count:(size_t)count;
 - (size_t)packFrame:(CVPixelBufferRef)buffer rects:(const StPixelRect *)rects count:(size_t)count alsoCommit:(const StPixelRect *)alsoCommit alsoCount:(size_t)alsoCount out:(uint8_t *)out cap:(size_t)cap;
 - (int32_t)commitFrame:(CVPixelBufferRef)buffer rects:(const StPixelRect *)rects count:(size_t)count;
@@ -277,8 +312,8 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
         return nil;
     }
     NSArray<NSString *> *names = @[
-        @"regionSegmentDiff", @"regionBlockDiff", @"regionShiftMismatch", @"regionProbeHash",
-        @"regionReferenceMatch", @"regionPack",
+        @"regionSegmentDiff", @"regionBlockDiff", @"regionProbePick",
+        @"regionShiftSearch", @"regionFoundMismatch", @"regionPack",
     ];
     NSMutableArray<id<MTLComputePipelineState>> *pipelines = [NSMutableArray arrayWithCapacity:names.count];
     for (NSString *name in names) {
@@ -298,9 +333,9 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
     }
     _segmentDiffPipeline = pipelines[0];
     _blockDiffPipeline = pipelines[1];
-    _shiftMismatchPipeline = pipelines[2];
-    _probeHashPipeline = pipelines[3];
-    _referenceMatchPipeline = pipelines[4];
+    _probePickPipeline = pipelines[2];
+    _shiftSearchPipeline = pipelines[3];
+    _foundMismatchPipeline = pipelines[4];
     _packPipeline = pipelines[5];
 
     MTLTextureDescriptor *referenceDescriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
@@ -332,23 +367,15 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
     }
     _stagingLength = (NSUInteger)stagingLength;
 
-    // Copy detection works on at most 512 probes and 65,536 reference matches.
-    id<MTLBuffer> positions = [device newBufferWithLength:512 * sizeof(StGPUVec2) options:MTLResourceStorageModeShared];
-    id<MTLBuffer> hashes = [device newBufferWithLength:512 * sizeof(uint64_t) options:MTLResourceStorageModeShared];
-    id<MTLBuffer> uniforms = [device newBufferWithLength:512 * sizeof(uint32_t) options:MTLResourceStorageModeShared];
-    id<MTLBuffer> sorted = [device newBufferWithLength:512 * sizeof(uint64_t) options:MTLResourceStorageModeShared];
-    id<MTLBuffer> matchCount = [device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
-    id<MTLBuffer> matches = [device newBufferWithLength:65536 * sizeof(StGPUMatch) options:MTLResourceStorageModeShared];
-    if (!positions || !hashes || !uniforms || !sorted || !matchCount || !matches) {
-        reg_log("regions: probe or match buffer failed");
+    _probeBlocks = [device newBufferWithLength:kSearchProbes * sizeof(StGPUVec2) options:MTLResourceStorageModeShared];
+    _probeRows = [device newBufferWithLength:kSearchProbes * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
+    _shiftVotes = [device newBufferWithLength:search_shift_count(kSearchMaxRadius) * sizeof(uint32_t) options:MTLResourceStorageModePrivate];
+    _bestShift = [device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    _mismatchBits = [device newBufferWithLength:_segmentBitsLength options:MTLResourceStorageModeShared];
+    if (!_probeBlocks || !_probeRows || !_shiftVotes || !_bestShift || !_mismatchBits) {
+        reg_log("regions: shift search buffer failed");
         return nil;
     }
-    _probePositionsBuffer = positions;
-    _probeHashesBuffer = hashes;
-    _probeUniformsBuffer = uniforms;
-    _sortedHashesBuffer = sorted;
-    _matchCountBuffer = matchCount;
-    _matchesBuffer = matches;
 
     id<MTLBuffer> staging = [device newBufferWithLength:_stagingLength options:MTLResourceStorageModeShared];
     if (!staging) {
@@ -441,12 +468,8 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
     }
 }
 
-- (void)writeZeroBits:(uint32_t *)bits words:(size_t)words {
-    memset(bits, 0, words * sizeof(uint32_t));
-}
-
-- (void)readSegmentBits:(uint32_t *)bits words:(size_t)words {
-    const uint32_t *source = (const uint32_t *)_segmentBits.contents;
+- (void)readBits:(id<MTLBuffer>)buffer into:(uint32_t *)bits words:(size_t)words {
+    const uint32_t *source = (const uint32_t *)buffer.contents;
     memcpy(bits, source, words * sizeof(uint32_t));
     uint64_t segments = (uint64_t)_height * (uint64_t)_blocksX;
     uint32_t remainder = (uint32_t)(segments & 31u);
@@ -455,7 +478,7 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
     }
 }
 
-- (int32_t)changedFrame:(CVPixelBufferRef)buffer bits:(uint32_t *)bits words:(size_t)words {
+- (int32_t)changedFrame:(CVPixelBufferRef)buffer bits:(uint32_t *)bits words:(size_t)words search:(const StShiftSearch *)search {
     @synchronized(self) {
         uint32_t needed = _segmentWords;
         if (!bits) {
@@ -487,6 +510,7 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
             return (int32_t)needed;
         }
         [blit fillBuffer:_segmentBits range:NSMakeRange(0, _segmentBitsLength) value:0];
+        bool searching = search && [self search:search clearedBy:blit];
         [blit endEncoding];
         id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
         if (!encoder) {
@@ -502,6 +526,7 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
         [encoder setBytes:&blocksX length:sizeof blocksX atIndex:1];
         [encoder dispatchThreads:MTLSizeMake(_width, _height, 1)
                 threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+        if (searching) [self encodeSearch:search frame:source into:encoder];
         [encoder endEncoding];
         [commandBuffer commit];
         [commandBuffer waitUntilCompleted];
@@ -510,7 +535,8 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
             [self writeAllBits:bits words:needed];
             return (int32_t)needed;
         }
-        [self readSegmentBits:bits words:needed];
+        [self readBits:_segmentBits into:bits words:needed];
+        if (searching) [self readShift:search];
         return (int32_t)needed;
     }
 }
@@ -576,214 +602,76 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
     }
 }
 
-- (int32_t)shiftMismatchFrame:(CVPixelBufferRef)buffer dx:(int32_t)dx dy:(int32_t)dy area:(const StPixelRect *)area bits:(uint32_t *)bits words:(size_t)words {
-    @synchronized(self) {
-        uint32_t needed = _segmentWords;
-        if (!bits) {
-            reg_log("regions: shift_mismatch with null bits");
-            return 0;
-        }
-        if (!area) {
-            reg_log("regions: shift_mismatch with null area");
-            return 0;
-        }
-        if (words < needed) return (int32_t)needed;
-        if (area->width == 0 || area->height == 0) {
-            [self writeZeroBits:bits words:needed];
-            return (int32_t)needed;
-        }
-        id<MTLTexture> source = [self sourceTextureForBuffer:buffer];
-        if (!source) {
-            reg_log("regions: frame has no usable IOSurface for %ux%u", _width, _height);
-            [self writeAllBits:bits words:needed];
-            return (int32_t)needed;
-        }
-        uint32_t dispatchWidth = 0;
-        uint32_t dispatchHeight = 0;
-        if (area->x < _width && area->y < _height) {
-            uint64_t availableWidth = (uint64_t)_width - area->x;
-            uint64_t availableHeight = (uint64_t)_height - area->y;
-            dispatchWidth = area->width < availableWidth ? area->width : (uint32_t)availableWidth;
-            dispatchHeight = area->height < availableHeight ? area->height : (uint32_t)availableHeight;
-        }
-        if (dispatchWidth == 0 || dispatchHeight == 0) {
-            [self writeZeroBits:bits words:needed];
-            return (int32_t)needed;
-        }
-        id<MTLCommandBuffer> commandBuffer = [_queue commandBuffer];
-        id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
-        if (!commandBuffer || !blit) {
-            reg_log("regions: Metal command or blit encoder failed");
-            [self writeAllBits:bits words:needed];
-            return (int32_t)needed;
-        }
-        [blit fillBuffer:_segmentBits range:NSMakeRange(0, _segmentBitsLength) value:0];
-        [blit endEncoding];
-        id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
-        if (!encoder) {
-            reg_log("regions: Metal compute encoder failed");
-            [self writeAllBits:bits words:needed];
-            return (int32_t)needed;
-        }
-        [encoder setComputePipelineState:_shiftMismatchPipeline];
-        [encoder setTexture:source atIndex:0];
-        [encoder setTexture:_reference atIndex:1];
-        [encoder setBuffer:_segmentBits offset:0 atIndex:0];
-        StGPUVec2 origin = { area->x, area->y };
-        [encoder setBytes:&origin length:sizeof origin atIndex:1];
-        StGPUInt2 shift = { dx, dy };
-        [encoder setBytes:&shift length:sizeof shift atIndex:2];
-        uint32_t blocksX = _blocksX;
-        [encoder setBytes:&blocksX length:sizeof blocksX atIndex:3];
-        [encoder dispatchThreads:MTLSizeMake(dispatchWidth, dispatchHeight, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
-        [encoder endEncoding];
-        [commandBuffer commit];
-        [commandBuffer waitUntilCompleted];
-        if (commandBuffer.error) {
-            reg_log("regions: shift_mismatch failed: %s", commandBuffer.error.localizedDescription.UTF8String);
-            [self writeAllBits:bits words:needed];
-            return (int32_t)needed;
-        }
-        [self readSegmentBits:bits words:needed];
-        return (int32_t)needed;
+// The search rides in the diff's command buffer, so detection adds GPU work but no second wait.
+// Both encode into a serial encoder: each dispatch sees what the one before it wrote.
+- (BOOL)search:(const StShiftSearch *)search clearedBy:(id<MTLBlitCommandEncoder>)blit {
+    const StPixelRect *area = &search->area;
+    if (search->radius < 8 || search->radius > kSearchMaxRadius || search->radius % 8 != 0) return NO;
+    if (!search->blocks || search->count == 0 || search->count > kSearchProbes || area->width == 0 || area->height == 0 ||
+        (uint64_t)area->x + area->width > _width || (uint64_t)area->y + area->height > _height) return NO;
+    for (size_t i = 0; i < search->count; i++) {
+        if (search->blocks[i].x >= _width || search->blocks[i].y >= _height) return NO;
     }
+    memcpy(_probeBlocks.contents, search->blocks, search->count * sizeof(StPoint));
+    [blit fillBuffer:_mismatchBits range:NSMakeRange(0, _segmentBitsLength) value:0];
+    [blit fillBuffer:_probeRows range:NSMakeRange(0, _probeRows.length) value:0];
+    [blit fillBuffer:_shiftVotes range:NSMakeRange(0, _shiftVotes.length) value:0];
+    [blit fillBuffer:_bestShift range:NSMakeRange(0, _bestShift.length) value:0];
+    return YES;
 }
 
-- (int32_t)probeHashesFrame:(CVPixelBufferRef)buffer points:(const StPoint *)points count:(size_t)count hashes:(uint64_t *)hashes hashCap:(size_t)hashCap uniform:(uint32_t *)uniform uniformCap:(size_t)uniformCap {
-    @synchronized(self) {
-        if (count == 0) return 0;
-        if (count > 512) {
-            reg_log("regions: probe count %zu exceeds 512", count);
-            return 0;
-        }
-        if (hashCap < count || uniformCap < count) return (int32_t)count;
-        if (!points || !hashes || !uniform) {
-            reg_log("regions: probe_hashes with null buffer");
-            return 0;
-        }
-        for (size_t index = 0; index < count; index++) {
-            uint64_t x = points[index].x;
-            if (x + 64u > _width || points[index].y >= _height) {
-                reg_log("regions: probe %zu at %u,%u outside %ux%u",
-                        index, points[index].x, points[index].y, _width, _height);
-                return 0;
-            }
-        }
-        id<MTLTexture> source = [self sourceTextureForBuffer:buffer];
-        if (!source) {
-            reg_log("regions: frame has no usable IOSurface for %ux%u", _width, _height);
-            return 0;
-        }
-        id<MTLCommandBuffer> commandBuffer = [_queue commandBuffer];
-        if (!commandBuffer) {
-            reg_log("regions: Metal command buffer failed");
-            return 0;
-        }
-        StGPUVec2 *positions = (StGPUVec2 *)_probePositionsBuffer.contents;
-        for (size_t index = 0; index < count; index++) {
-            positions[index].x = points[index].x;
-            positions[index].y = points[index].y;
-        }
-        id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
-        if (!encoder) {
-            reg_log("regions: Metal compute encoder failed");
-            return 0;
-        }
-        [encoder setComputePipelineState:_probeHashPipeline];
-        [encoder setTexture:source atIndex:0];
-        [encoder setBuffer:_probeHashesBuffer offset:0 atIndex:0];
-        [encoder setBuffer:_probeUniformsBuffer offset:0 atIndex:1];
-        [encoder setBuffer:_probePositionsBuffer offset:0 atIndex:2];
-        uint32_t countValue = (uint32_t)count;
-        [encoder setBytes:&countValue length:sizeof countValue atIndex:3];
-        [encoder dispatchThreads:MTLSizeMake(count, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(MIN((size_t)64, count), 1, 1)];
-        [encoder endEncoding];
-        [commandBuffer commit];
-        [commandBuffer waitUntilCompleted];
-        if (commandBuffer.error) {
-            reg_log("regions: probe_hashes failed: %s", commandBuffer.error.localizedDescription.UTF8String);
-            return 0;
-        }
-        const uint64_t *hashValues = (const uint64_t *)_probeHashesBuffer.contents;
-        const uint32_t *uniformValues = (const uint32_t *)_probeUniformsBuffer.contents;
-        memcpy(hashes, hashValues, count * sizeof(uint64_t));
-        memcpy(uniform, uniformValues, count * sizeof(uint32_t));
-        return (int32_t)count;
-    }
+- (void)encodeSearch:(const StShiftSearch *)search frame:(id<MTLTexture>)source into:(id<MTLComputeCommandEncoder>)encoder {
+    struct { StGPUInt2 center; int32_t radius; int32_t reach; } shifts = {
+        { search->center_x, search->center_y }, search->radius, kSearchReach,
+    };
+    [encoder setTexture:source atIndex:0];
+    [encoder setTexture:_reference atIndex:1];
+    [encoder setComputePipelineState:_probePickPipeline];
+    [encoder setBuffer:_probeBlocks offset:0 atIndex:0];
+    [encoder setBuffer:_probeRows offset:0 atIndex:1];
+    [encoder dispatchThreads:MTLSizeMake(search->count, 64, 1) threadsPerThreadgroup:MTLSizeMake(1, 64, 1)];
+    [encoder setComputePipelineState:_shiftSearchPipeline];
+    [encoder setBuffer:_probeRows offset:0 atIndex:0];
+    [encoder setBuffer:_shiftVotes offset:0 atIndex:1];
+    [encoder setBuffer:_bestShift offset:0 atIndex:2];
+    [encoder setBytes:&shifts length:sizeof shifts atIndex:3];
+    [encoder setBuffer:_probeBlocks offset:0 atIndex:4];
+    [encoder dispatchThreads:MTLSizeMake(search->count, search_shift_count(search->radius) / 16, 1) threadsPerThreadgroup:MTLSizeMake(1, 256, 1)];
+    [encoder setComputePipelineState:_foundMismatchPipeline];
+    [encoder setBuffer:_mismatchBits offset:0 atIndex:0];
+    StGPUVec2 origin = { search->area.x, search->area.y };
+    [encoder setBytes:&origin length:sizeof origin atIndex:1];
+    [encoder setBuffer:_bestShift offset:0 atIndex:2];
+    uint32_t blocksX = _blocksX;
+    [encoder setBytes:&blocksX length:sizeof blocksX atIndex:4];
+    [encoder dispatchThreads:MTLSizeMake(search->area.width, search->area.height, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
 }
 
-- (int64_t)referenceMatchesHashes:(const uint64_t *)sortedHashes count:(size_t)count area:(const StPixelRect *)area out:(StMatch *)out cap:(size_t)cap {
-    @synchronized(self) {
-        if (!area) {
-            reg_log("regions: reference_matches with null area");
-            return -1;
-        }
-        if (count > 0 && !sortedHashes) {
-            reg_log("regions: reference_matches with null hashes");
-            return -1;
-        }
-        if (cap > 0 && !out) {
-            reg_log("regions: reference_matches with null output");
-            return -1;
-        }
-        if (count > 512) {
-            reg_log("regions: reference_matches hash count %zu exceeds 512", count);
-            return -1;
-        }
-        if (count == 0 || area->width < 64 || area->height == 0) return 0;
-        if (area->x >= _width || area->y >= _height) return 0;
-        uint64_t availableWidth = (uint64_t)_width - area->x;
-        uint64_t availableHeight = (uint64_t)_height - area->y;
-        uint32_t areaWidth = area->width < availableWidth ? area->width : (uint32_t)availableWidth;
-        uint32_t areaHeight = area->height < availableHeight ? area->height : (uint32_t)availableHeight;
-        if (areaWidth < 64 || areaHeight == 0) return 0;
-
-        id<MTLCommandBuffer> commandBuffer = [_queue commandBuffer];
-        if (!commandBuffer) {
-            reg_log("regions: Metal command buffer failed");
-            return -1;
-        }
-        uint64_t *hashValues = (uint64_t *)_sortedHashesBuffer.contents;
-        for (size_t index = 0; index < count; index++) hashValues[index] = sortedHashes[index];
-        *(uint32_t *)_matchCountBuffer.contents = 0;
-        id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
-        if (!encoder) {
-            reg_log("regions: Metal compute encoder failed");
-            return -1;
-        }
-        [encoder setComputePipelineState:_referenceMatchPipeline];
-        [encoder setTexture:_reference atIndex:0];
-        [encoder setBuffer:_sortedHashesBuffer offset:0 atIndex:0];
-        uint32_t hashCount = (uint32_t)count;
-        [encoder setBytes:&hashCount length:sizeof hashCount atIndex:1];
-        StGPUVec2 origin = { area->x, area->y };
-        [encoder setBytes:&origin length:sizeof origin atIndex:2];
-        StGPUVec2 size = { areaWidth, areaHeight };
-        [encoder setBytes:&size length:sizeof size atIndex:3];
-        [encoder setBuffer:_matchCountBuffer offset:0 atIndex:4];
-        [encoder setBuffer:_matchesBuffer offset:0 atIndex:5];
-        uint32_t limit = cap > 65536 ? 65536u : (uint32_t)cap;
-        [encoder setBytes:&limit length:sizeof limit atIndex:6];
-        [encoder dispatchThreads:MTLSizeMake(areaWidth, areaHeight, 1)
-            threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
-        [encoder endEncoding];
-        [commandBuffer commit];
-        [commandBuffer waitUntilCompleted];
-        if (commandBuffer.error) {
-            reg_log("regions: reference_matches failed: %s", commandBuffer.error.localizedDescription.UTF8String);
-            return -1;
-        }
-        uint32_t total = *(const uint32_t *)_matchCountBuffer.contents;
-        uint32_t stored = total < limit ? total : limit;
-        const StGPUMatch *values = (const StGPUMatch *)_matchesBuffer.contents;
-        for (uint32_t index = 0; index < stored; index++) {
-            out[index].x = values[index].x;
-            out[index].y = values[index].y;
-            out[index].probe = values[index].probe;
-        }
-        return (int64_t)total;
+- (void)readShift:(const StShiftSearch *)search {
+    uint32_t best = *(const uint32_t *)_bestShift.contents;
+    if (best == 0) return;
+    int32_t index = (int32_t)(best & 0xfffff);
+    int32_t side = 2 * search->radius;
+    int32_t line = 2 * kSearchReach;
+    int32_t beyond = index - side * side;
+    if (beyond < 0) {
+        search->shift[0] = search->center_x + index % side - search->radius;
+        search->shift[1] = search->center_y + index / side - search->radius;
+    } else {
+        search->shift[0] = beyond < line ? beyond - kSearchReach : 0;
+        search->shift[1] = beyond < line ? 0 : beyond - line - kSearchReach;
     }
+    search->shift[2] = (int32_t)(best >> 20);
+    [self readBits:_mismatchBits into:search->mismatch words:_segmentWords];
+}
+
+// Copies are not waited for; a failed one is reported by the next call that does wait.
+- (BOOL)copiesFailed {
+    if (!_pendingCopies || _pendingCopies.status < MTLCommandBufferStatusCompleted) return NO;
+    NSError *error = _pendingCopies.error;
+    if (error) reg_log("regions: apply_copies failed: %s", error.localizedDescription.UTF8String);
+    _pendingCopies = nil;
+    return error != nil;
 }
 
 - (id<MTLTexture>)scratchTexture {
@@ -869,11 +757,7 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
         }
         [fromScratch endEncoding];
         [commandBuffer commit];
-        [commandBuffer waitUntilCompleted];
-        if (commandBuffer.error) {
-            reg_log("regions: apply_copies failed: %s", commandBuffer.error.localizedDescription.UTF8String);
-            return 0;
-        }
+        _pendingCopies = commandBuffer;
         return 1;
     }
 }
@@ -1022,6 +906,7 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
             reg_log("regions: pack failed: %s", commandBuffer.error.localizedDescription.UTF8String);
             return 0;
         }
+        if ([self copiesFailed]) return 0;
         if (!direct && packedBytes > 0 && out && cap > 0) {
             size_t copyLength = cap < packedBytes ? cap : (size_t)packedBytes;
             memcpy(out, _staging.contents, copyLength);
@@ -1085,6 +970,7 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
             reg_log("regions: commit failed: %s", commandBuffer.error.localizedDescription.UTF8String);
             return 0;
         }
+        if ([self copiesFailed]) return 0;
         return 1;
     }
 }
@@ -1118,7 +1004,7 @@ int32_t st_regions_changed(StHandle regions, StHandle frame, uint32_t *bits, siz
             return 0;
         }
         StRegions *instance = (__bridge StRegions *)(void *)(uintptr_t)regions;
-        return [instance changedFrame:regions_pixel_buffer(frame) bits:bits words:words];
+        return [instance changedFrame:regions_pixel_buffer(frame) bits:bits words:words search:NULL];
     }
 }
 
@@ -1133,36 +1019,15 @@ int32_t st_regions_changed_blocks(StHandle regions, StHandle frame, uint32_t *bi
     }
 }
 
-int32_t st_regions_shift_mismatch(StHandle regions, StHandle frame, int32_t dx, int32_t dy, const StPixelRect *area, uint32_t *bits, size_t words) {
+int32_t st_regions_changed_search(StHandle regions, StHandle frame, uint32_t *bits, size_t words, const StPoint *blocks,
+                                  size_t count, int32_t center_x, int32_t center_y, int32_t radius, const StPixelRect *area,
+                                  int32_t *shift, size_t shift_len, uint32_t *mismatch, size_t mismatch_words) {
     @autoreleasepool {
-        if (!regions) {
-            reg_log("regions: shift_mismatch with null handle");
-            return 0;
-        }
+        if (!regions || !area || !shift || shift_len < 3 || !mismatch || mismatch_words < words) return 0;
         StRegions *instance = (__bridge StRegions *)(void *)(uintptr_t)regions;
-        return [instance shiftMismatchFrame:regions_pixel_buffer(frame) dx:dx dy:dy area:area bits:bits words:words];
-    }
-}
-
-int32_t st_regions_probe_hashes(StHandle regions, StHandle frame, const StPoint *points, size_t count, uint64_t *hashes, size_t hash_cap, uint32_t *uniform, size_t uniform_cap) {
-    @autoreleasepool {
-        if (!regions) {
-            reg_log("regions: probe_hashes with null handle");
-            return 0;
-        }
-        StRegions *instance = (__bridge StRegions *)(void *)(uintptr_t)regions;
-        return [instance probeHashesFrame:regions_pixel_buffer(frame) points:points count:count hashes:hashes hashCap:hash_cap uniform:uniform uniformCap:uniform_cap];
-    }
-}
-
-int64_t st_regions_reference_matches(StHandle regions, const uint64_t *sorted_hashes, size_t count, const StPixelRect *area, StMatch *out, size_t cap) {
-    @autoreleasepool {
-        if (!regions) {
-            reg_log("regions: reference_matches with null handle");
-            return -1;
-        }
-        StRegions *instance = (__bridge StRegions *)(void *)(uintptr_t)regions;
-        return [instance referenceMatchesHashes:sorted_hashes count:count area:area out:out cap:cap];
+        shift[2] = 0;
+        StShiftSearch search = { blocks, count, center_x, center_y, radius, *area, shift, mismatch };
+        return [instance changedFrame:regions_pixel_buffer(frame) bits:bits words:words search:&search];
     }
 }
 

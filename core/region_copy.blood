@@ -1,5 +1,5 @@
-/// Region COPY helpers (spec 04 §4, §5.3): fine rects, copy rects, probe positions and shift
-/// votes. Segment `y * blocksX + c` is one pixel row of one 64 px block column. The scratch
+/// Region COPY helpers (spec 04 §4, §5.3): segment masks, fine rects and copy rects.
+/// Segment `y * blocksX + c` is one pixel row of one 64 px block column. The scratch
 /// structs are caller-owned so the per-frame path reuses buffers.
 namespace sidetab.region_copy
 
@@ -7,7 +7,6 @@ namespace sidetab.region_copy
 pub const BLOCK_SIZE: u64 = 64
 pub const MAX_RECTS: u64 = 2048
 pub const MAX_COPIES: u64 = 64
-pub const MAX_PROBES: u64 = 512
 
 /// A pixel rectangle in canvas coordinates. Region rects keep spec 01's x rules but their y and
 /// height are free once copy is negotiated (spec 04 §4.3).
@@ -70,23 +69,6 @@ pub struct ProbePosition {
     pub y: u32
 }
 
-/// A reference match in the GPU's `SIMD3<Int32>` layout.
-@repr(C) @derive(Copy, Eq)
-pub struct ProbeMatch {
-    pub x: i32
-    pub y: i32
-    pub probe: i32
-}
-
-/// A probe with its hash, as `voteShifts` sees it.
-@derive(Copy, Eq)
-pub struct Probe {
-    pub x: i64
-    pub y: i64
-    pub hash: u64
-    pub uniform: bool
-}
-
 @derive(Copy, Eq)
 priv struct RowRun {
     y0: i64
@@ -121,36 +103,6 @@ pub fn RectScratch.new() -> RectScratch {
         rects
         merge: sidetab.block_mask.MergeScratch.new()
         merge_out
-    }
-}
-
-@derive(Copy)
-priv struct ProbeMatches {
-    count: u32,
-    xs: [i32; 4],
-    ys: [i32; 4],
-}
-
-@derive(Copy)
-priv struct ShiftVotes {
-    shift: RegionShift,
-    votes: u64,
-}
-
-/// Reusable maps and vectors for `vote_shifts_into`.
-pub struct VoteScratch {
-    hash_counts: Map<u64, u64>,
-    votes: Map<RegionShift, u64>,
-    probe_matches: Vec<ProbeMatches>,
-    ranked: Vec<ShiftVotes>,
-}
-
-pub fn VoteScratch.new() -> VoteScratch {
-    VoteScratch {
-        hash_counts: Map.new()
-        votes: Map.new()
-        probe_matches: []
-        ranked: []
     }
 }
 
@@ -247,6 +199,36 @@ pub fn SegmentMask.set_all(mut s: SegmentMask) {
         s.words[last] = (1u64 << remainder) - 1
     }
 }
+
+pub fn SegmentMask.unset(mut s: SegmentMask, index: u64) {
+    if index >= s.blocks_x * s.height { return }
+    s.words[index >> 6] = s.words[index >> 6] & ~(1u64 << (index & 63))
+}
+
+/// Sets or clears the segments that `rect` touches, a word at a time.
+priv fn mark_rect(mut s: SegmentMask, rect: PixelRect, value: bool) {
+    if rect.width <= 0 || rect.height <= 0 || rect.x < 0 || rect.y < 0 { return }
+    let first = rect.x.to_u64() / BLOCK_SIZE
+    let past = std.num.min(s.blocks_x, ((rect.x + rect.width).to_u64() + BLOCK_SIZE - 1) / BLOCK_SIZE)
+    let bottom = std.num.min(s.height, (rect.y + rect.height).to_u64())
+    if first >= past { return }
+    for y in rect.y.to_u64()..bottom {
+        let bit = y * s.blocks_x + first
+        let end = y * s.blocks_x + past
+        while bit < end {
+            let low = bit & 63
+            let count = std.num.min(64u64 - low, end - bit)
+            let mask = (if count == 64u64 { ~0u64 } else { (1u64 << count) - 1u64 }) << low
+            let at = bit >> 6
+            s.words[at] = if value { s.words[at] | mask } else { s.words[at] & ~mask }
+            bit += count
+        }
+    }
+}
+
+pub fn SegmentMask.set_rect(mut s: SegmentMask, rect: PixelRect) { mark_rect(mut s, rect, true) }
+
+pub fn SegmentMask.unset_rect(mut s: SegmentMask, rect: PixelRect) { mark_rect(mut s, rect, false) }
 
 /// Every row of one 64 px block: what `invalidate(blocks:)` and a whole-block rect cover.
 pub fn SegmentMask.set_block(mut s: SegmentMask, block: u64) {
@@ -566,173 +548,6 @@ pub fn copy_rects(
     let scratch = RectScratch.new()
     let out: Vec<RegionCopy> = []
     if copy_rects_into(matched, dx, dy, canvas_w, mut scratch, mut out) { .Some(out) } else { .None }
-}
-
-/// Probe positions for shift voting: two rows inside each changed block, row-major, subsampled
-/// to `limit` (spec 04 §5.3).
-pub fn probe_positions_into(
-    changed: sidetab.block_mask.BlockMask,
-    canvas_w: i64,
-    canvas_h: i64,
-    limit: u64,
-    mut out: Vec<ProbePosition>
-) {
-    out.clear()
-    let cols = changed.cols
-    if cols == 0 { return }
-    let bits = changed.cols * changed.rows
-    let wi: u64 = 0
-    while wi < changed.words.len() {
-        let word = changed.words[wi]
-        let base = wi << 6
-        let rest = word
-        while rest != 0 {
-            let block = base + std.u64.trailing_zeros(rest)
-            if block < bits {
-                let row = block / cols
-                let column = block % cols
-                let x = column.to_i64() * BLOCK_SIZE.to_i64()
-                if x + BLOCK_SIZE.to_i64() <= canvas_w {
-                    let y16 = row.to_i64() * BLOCK_SIZE.to_i64() + 16
-                    if y16 < canvas_h {
-                        out.push(ProbePosition { x: x.to_u32(), y: y16.to_u32() })
-                    }
-                    let y48 = row.to_i64() * BLOCK_SIZE.to_i64() + 48
-                    if y48 < canvas_h {
-                        out.push(ProbePosition { x: x.to_u32(), y: y48.to_u32() })
-                    }
-                }
-            }
-            rest = rest & (rest - 1)
-        }
-        wi += 1
-    }
-    let total = out.len()
-    if total > limit {
-        if limit == 0 {
-            out.clear()
-            return
-        }
-        let j: u64 = 0
-        while j < limit {
-            let src = (j * total) / limit
-            out[j] = out[src]
-            j += 1
-        }
-        out.truncate(limit)
-    }
-}
-
-pub fn probe_positions(
-    changed: sidetab.block_mask.BlockMask,
-    canvas_w: i64,
-    canvas_h: i64,
-    limit: u64 = MAX_PROBES
-) -> Vec<ProbePosition> {
-    let out: Vec<ProbePosition> = []
-    probe_positions_into(changed, canvas_w, canvas_h, limit, mut out)
-    out
-}
-
-priv fn compare_shift_votes(a: ShiftVotes, b: ShiftVotes) -> Ordering {
-    if a.votes != b.votes {
-        return if a.votes > b.votes { Ordering.Less } else { Ordering.Greater }
-    }
-    let a_dy = std.i64.unsigned_abs(a.shift.dy)
-    let b_dy = std.i64.unsigned_abs(b.shift.dy)
-    if a_dy != b_dy { return if a_dy < b_dy { Ordering.Less } else { Ordering.Greater } }
-    let a_dx = std.i64.unsigned_abs(a.shift.dx)
-    let b_dx = std.i64.unsigned_abs(b.shift.dx)
-    if a_dx != b_dx { return if a_dx < b_dx { Ordering.Less } else { Ordering.Greater } }
-    if a.shift.dy != b.shift.dy { return if a.shift.dy < b.shift.dy { Ordering.Less } else { Ordering.Greater } }
-    if a.shift.dx != b.shift.dx { return if a.shift.dx < b.shift.dx { Ordering.Less } else { Ordering.Greater } }
-    Ordering.Equal
-}
-
-/// The shifts the probe hashes vote for (spec 04 §5.3). Correctness never depends on this: every
-/// candidate is verified per pixel afterwards.
-pub fn vote_shifts_into(
-    probes: [Probe],
-    matches: [ProbeMatch],
-    mut scratch: VoteScratch,
-    mut out: Vec<RegionShift>
-) {
-    out.clear()
-    scratch.hash_counts.clear()
-    for p in probes {
-        let count = scratch.hash_counts.lookup(p.hash) ?? 0u64
-        scratch.hash_counts.insert(p.hash, count + 1)
-    }
-    let n = probes.len()
-    scratch.probe_matches.clear()
-    scratch.probe_matches.reserve(n)
-    for _ in 0..n {
-        scratch.probe_matches.push(ProbeMatches { count: 0u32, xs: [0i32; 4], ys: [0i32; 4] })
-    }
-    for m in matches {
-        let pi = m.probe.to_i64()
-        if pi >= 0 && pi.to_u64() < n {
-            let idx = pi.to_u64()
-            let slot = scratch.probe_matches[idx]
-            if slot.count < 4 {
-                let at = slot.count.to_u64()
-                scratch.probe_matches[idx].xs[at] = m.x
-                scratch.probe_matches[idx].ys[at] = m.y
-                scratch.probe_matches[idx].count = slot.count + 1
-            } else {
-                scratch.probe_matches[idx].count = 5
-            }
-        }
-    }
-    let valid_count: u64 = 0
-    let i: u64 = 0
-    while i < n {
-        let p = probes[i]
-        if !p.uniform && (scratch.hash_counts.lookup(p.hash) ?? 0u64) == 1 { valid_count += 1 }
-        i += 1
-    }
-    scratch.votes.clear()
-    let i2: u64 = 0
-    while i2 < n {
-        let p = probes[i2]
-        if !p.uniform && (scratch.hash_counts.lookup(p.hash) ?? 0u64) == 1 {
-            let slot = scratch.probe_matches[i2]
-            if slot.count >= 1 && slot.count <= 4 {
-                let j: u64 = 0
-                while j < slot.count.to_u64() {
-                    let dx = p.x - slot.xs[j].to_i64()
-                    let dy = p.y - slot.ys[j].to_i64()
-                    if dx != 0 || dy != 0 {
-                        let key = RegionShift { dx, dy }
-                        let v = scratch.votes.lookup(key) ?? 0u64
-                        scratch.votes.insert(key, v + 1)
-                    }
-                    j += 1
-                }
-            }
-        }
-        i2 += 1
-    }
-    let threshold = std.num.max(8u64, valid_count / 10)
-    scratch.ranked.clear()
-    for key in scratch.votes.keys_view() {
-        let v = scratch.votes.lookup(key) ?? 0u64
-        if v >= threshold {
-            scratch.ranked.push(ShiftVotes { shift: key, votes: v })
-        }
-    }
-    scratch.ranked.sort_by(|a: ShiftVotes, b: ShiftVotes| -> Ordering { compare_shift_votes(a, b) })
-    let top = if scratch.ranked.len() < 2 { scratch.ranked.len() } else { 2 }
-    for i3 in 0..top {
-        out.push(scratch.ranked[i3].shift)
-    }
-}
-
-pub fn vote_shifts(probes: [Probe], matches: [ProbeMatch]) -> Vec<RegionShift> {
-    let scratch = VoteScratch.new()
-    let out: Vec<RegionShift> = []
-    vote_shifts_into(probes, matches, mut scratch, mut out)
-    out
 }
 
 // MARK: - CPU tablet

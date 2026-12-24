@@ -1,155 +1,179 @@
-/// Copy detection and residual rects for one REGION (spec 04 §5.4). The GPU is reached through
-/// `CopyGpu` so this file stays pure and the native shader keeps its buffers and layouts.
+/// Copy detection for one REGION (spec 04 §5.4): which blocks to probe for a shift, which copies a
+/// found shift allows, and what is still to send. The GPU searches and verifies; see
+/// `engine/region_gpu.blood`.
 namespace sidetab.region_copy_detect
 
 pub const MIN_BLOCKS: u64 = 16
-pub const MAX_VERIFIES: u64 = 3
-pub const PROBE_MATCH_LIMIT: u64 = 65_536
-pub const REFERENCE_MATCH_ACCEPT: u64 = 1024
-pub const TRUSTED_RATIO: f64 = 0.8
+/// The search looks this far around the last shift. A window that turns around or a skipped frame
+/// moves further, so the frame after a lost shift looks `LOST_SEARCH_RADIUS` far. Both are
+/// multiples of 8, as the shader needs.
+pub const SEARCH_RADIUS: i32 = 32
+pub const LOST_SEARCH_RADIUS: i32 = 128
+pub const MAX_PROBES: u64 = 32
+/// Probe rows that must agree on a shift. Fewer can be chance on repeating content.
+pub const MIN_VOTES: i32 = 4
+/// Copies must spare at least this many changed rows of 64 px, or they are not worth a tablet copy.
+pub const MIN_SAVED_SEGMENTS: u64 = 1024
 
-/// The previous frame's accepted shift, and how much of that frame's change it explained.
-@derive(Copy)
-pub struct Previous {
-    pub dx: i64
-    pub dy: i64
-    pub ratio: f64,
+/// The blocks a shift may explain (changed and not owned by video) and an even sample of them to
+/// probe. Returns false, with nothing to do, below `MIN_BLOCKS`.
+pub fn probes_into(
+    changed: sidetab.block_mask.BlockMask,
+    planner: sidetab.region_planner.Planner,
+    mut eligible: sidetab.block_mask.BlockMask,
+    mut probes: Vec<sidetab.region_copy.ProbePosition>
+) -> bool {
+    probes.clear()
+    eligible.reset_like(changed)
+    let video: [u8] = planner.video_owned_view()
+    let cols = changed.cols
+    changed.for_each_set_index(|block: u64| {
+        if block >= video.len() || video[block] == 0u8 { eligible.set(block) }
+    })
+    let total = eligible.count()
+    if total < MIN_BLOCKS || cols == 0u64 { return false }
+    let taken = std.num.min(total, MAX_PROBES)
+    let seen: u64 = 0
+    eligible.for_each_set_index(|block: u64| {
+        // Block `seen` is taken when it starts the next of `taken` equal slices of `total`.
+        if (seen * taken + total - 1u64) / total == probes.len() && probes.len() < taken {
+            probes.push(sidetab.region_copy.ProbePosition {
+                x: ((block % cols) * 64u64).to_u32()
+                y: ((block / cols) * 64u64).to_u32()
+            })
+        }
+        seen += 1
+    })
+    true
 }
 
-pub fn Previous.new(dx: i64, dy: i64, ratio: f64) -> Previous {
-    Previous { dx, dy, ratio }
+/// Where the next frame's content may be: the eligible blocks' box, widened by the expected move.
+pub fn search_area(
+    eligible: sidetab.block_mask.BlockMask,
+    expected: sidetab.region_copy.RegionShift,
+    canvas_w: u64,
+    canvas_h: u64
+) -> sidetab.region_copy.PixelRect {
+    let box = changed_area(eligible, canvas_w, canvas_h)
+    let grow_x = std.i64.unsigned_abs(expected.dx).to_i64() + 64
+    let grow_y = std.i64.unsigned_abs(expected.dy).to_i64() + 64
+    let x = std.num.max(0i64, box.x - grow_x) / 64 * 64
+    let y = std.num.max(0i64, box.y - grow_y)
+    let right = std.num.min(canvas_w.to_i64(), (box.x + box.width + grow_x + 63) / 64 * 64)
+    let bottom = std.num.min(canvas_h.to_i64(), box.y + box.height + grow_y)
+    sidetab.region_copy.PixelRect.new(x, y, right - x, bottom - y)
 }
 
-/// The GPU operations copy detection drives. Buffers keep the shader's layouts:
-/// `SegmentMask` bits, `ProbePosition` as two `u32`, `ProbeMatch` as three `i32`, and separate
-/// `u64` hashes and `u32` uniform flags.
-pub trait CopyGpu {
-    /// Fills `out` (already cleared) with segments in `area` where `current[p] != reference[p - d]`.
-    fn shift_mismatch(
-        mut g: Self,
-        dx: i64,
-        dy: i64,
-        area: sidetab.region_copy.PixelRect,
-        mut out: sidetab.region_copy.SegmentMask
-    )
-    fn apply_copies(mut g: Self, copies: [sidetab.region_copy.RegionCopy]) -> bool
-    fn probe_hashes(
-        mut g: Self,
-        positions: [sidetab.region_copy.ProbePosition],
-        mut hashes: [u64],
-        mut uniforms: [u32]
-    ) -> bool
-    fn reference_matches(
-        mut g: Self,
-        sorted_hashes: [u64],
-        area: sidetab.region_copy.PixelRect,
-        limit: u64,
-        mut out: Vec<sidetab.region_copy.ProbeMatch>
-    )
-    fn now_us(g: Self) -> u64
-}
-
-@derive(Copy)
-priv struct OrderEntry {
-    hash: u64,
-    probe: u64,
-}
-
-/// Result and reusable scratch for one frame of copy detection. Create once per canvas.
-pub struct DetectState {
+/// The copies a verified shift allows. `segments` goes in as the changed rows and comes out as what
+/// is still to send; `changed` is its blocks.
+pub struct CopyPlan {
     pub segments: sidetab.region_copy.SegmentMask,
     pub changed: sidetab.block_mask.BlockMask,
     pub copies: Vec<sidetab.region_copy.RegionCopy>,
-    pub has_shift: bool,
-    pub shift_dx: i64,
-    pub shift_dy: i64,
-    pub verifies: u64,
-    pub detect_us: u64,
-    pub apply_us: u64,
-    pub apply_failed: bool,
-    pub ratio: f64,
-    priv mismatch: sidetab.region_copy.SegmentMask,
     priv matched: sidetab.region_copy.SegmentMask,
     priv owned: sidetab.region_copy.SegmentMask,
-    priv candidate_copies: Vec<sidetab.region_copy.RegionCopy>,
-    priv rect_scratch: sidetab.region_copy.RectScratch,
-    priv tried: Vec<sidetab.region_copy.RegionShift>,
-    priv probes: Vec<sidetab.region_copy.ProbePosition>,
-    priv probe_hashes: Vec<u64>,
-    priv probe_uniforms: Vec<u32>,
-    priv vote_probes: Vec<sidetab.region_copy.Probe>,
-    priv seen: Map<u64, u64>,
-    priv order: Vec<OrderEntry>,
-    priv sorted_hashes: Vec<u64>,
-    priv matches: Vec<sidetab.region_copy.ProbeMatch>,
-    priv vote_scratch: sidetab.region_copy.VoteScratch,
-    priv candidates: Vec<sidetab.region_copy.RegionShift>,
+    priv rects: sidetab.region_copy.RectScratch,
 }
 
-pub fn DetectState.new(blocks_x: u64, blocks_y: u64, canvas_w: u64, canvas_h: u64) -> DetectState {
-    let segments = sidetab.region_copy.SegmentMask.new(
-        blocks_x.to_i64(), canvas_h.to_i64(), .Some(canvas_w.to_i64())
-    )
+pub fn CopyPlan.new(blocks_x: u64, blocks_y: u64, canvas_w: u64, canvas_h: u64) -> CopyPlan {
+    let bx = blocks_x.to_i64()
+    let h = canvas_h.to_i64()
+    let w = canvas_w.to_i64()
+    let segments = sidetab.region_copy.SegmentMask.new(bx, h, .Some(w))
+    let matched = sidetab.region_copy.SegmentMask.new(bx, h, .Some(w))
+    let owned = sidetab.region_copy.SegmentMask.new(bx, h, .Some(w))
     let changed = sidetab.block_mask.BlockMask.new(
         blocks_x, blocks_y, canvas_w.to_u32(), canvas_h.to_u32()
     )
     let copies: Vec<sidetab.region_copy.RegionCopy> =
         Vec.with_capacity(sidetab.region_copy.MAX_COPIES)
-    let mismatch = sidetab.region_copy.SegmentMask.new(
-        blocks_x.to_i64(), canvas_h.to_i64(), .Some(canvas_w.to_i64())
-    )
-    let matched = sidetab.region_copy.SegmentMask.new(
-        blocks_x.to_i64(), canvas_h.to_i64(), .Some(canvas_w.to_i64())
-    )
-    let owned = sidetab.region_copy.SegmentMask.new(
-        blocks_x.to_i64(), canvas_h.to_i64(), .Some(canvas_w.to_i64())
-    )
-    let candidate_copies: Vec<sidetab.region_copy.RegionCopy> =
-        Vec.with_capacity(sidetab.region_copy.MAX_COPIES)
-    let tried: Vec<sidetab.region_copy.RegionShift> = Vec.with_capacity(8)
-    let probes: Vec<sidetab.region_copy.ProbePosition> =
-        Vec.with_capacity(sidetab.region_copy.MAX_PROBES)
-    let probe_hashes: Vec<u64> = Vec.with_capacity(sidetab.region_copy.MAX_PROBES)
-    let probe_uniforms: Vec<u32> = Vec.with_capacity(sidetab.region_copy.MAX_PROBES)
-    for _ in 0..sidetab.region_copy.MAX_PROBES {
-        probe_hashes.push(0u64)
-        probe_uniforms.push(0u32)
-    }
-    let vote_probes: Vec<sidetab.region_copy.Probe> =
-        Vec.with_capacity(sidetab.region_copy.MAX_PROBES)
-    let order: Vec<OrderEntry> = Vec.with_capacity(sidetab.region_copy.MAX_PROBES)
-    let sorted_hashes: Vec<u64> = Vec.with_capacity(sidetab.region_copy.MAX_PROBES)
-    let matches: Vec<sidetab.region_copy.ProbeMatch> = Vec.with_capacity(1024)
-    let candidates: Vec<sidetab.region_copy.RegionShift> = Vec.with_capacity(4)
-    DetectState {
+    CopyPlan {
         segments
         changed
         copies
-        has_shift: false
-        shift_dx: 0
-        shift_dy: 0
-        verifies: 0
-        detect_us: 0
-        apply_us: 0
-        apply_failed: false
-        ratio: 0.0
-        mismatch
         matched
         owned
-        candidate_copies
-        rect_scratch: sidetab.region_copy.RectScratch.new()
-        tried
-        probes
-        probe_hashes
-        probe_uniforms
-        vote_probes
-        seen: Map.new()
-        order
-        sorted_hashes
-        matches
-        vote_scratch: sidetab.region_copy.VoteScratch.new()
-        candidates
+        rects: sidetab.region_copy.RectScratch.new()
     }
+}
+
+/// Clears the runs of `owned` (inside `area`) that are shorter than `min_rows` or hold no changed
+/// row: an unchanged row inside moved content joins its neighbours into one copy, one outside it is
+/// no use. Returns how many runs stay.
+priv fn keep_useful_runs(
+    mut owned: sidetab.region_copy.SegmentMask,
+    changed: sidetab.region_copy.SegmentMask,
+    area: sidetab.region_copy.PixelRect,
+    min_rows: u64
+) -> u64 {
+    let kept: u64 = 0
+    let blocks_x = owned.blocks_x
+    let top = area.y.to_u64()
+    let bottom = std.num.min(owned.height, (area.y + area.height).to_u64())
+    let past = std.num.min(blocks_x, ((area.x + area.width).to_u64() + 63) / 64)
+    for column in (area.x.to_u64() / 64)..past {
+        let start = top
+        let useful = false
+        for y in top..(bottom + 1u64) {
+            let index = y * blocks_x + column
+            if y < bottom && owned.contains(index) {
+                if changed.contains(index) { useful = true }
+                continue
+            }
+            if y > start {
+                if !useful || y - start < min_rows {
+                    for row in start..y { owned.unset(row * blocks_x + column) }
+                } else {
+                    kept += 1
+                }
+            }
+            start = y + 1u64
+            useful = false
+        }
+    }
+    kept
+}
+
+/// Plans the copies for shift `(dx, dy)`, given the rows of `area` that do not match it. Returns
+/// false, with `copies` empty and `segments` as it came in, when they would not save enough.
+pub fn CopyPlan.plan(
+    mut p: CopyPlan,
+    mismatch: sidetab.region_copy.SegmentMask,
+    area: sidetab.region_copy.PixelRect,
+    dx: i64,
+    dy: i64,
+    planner: sidetab.region_planner.Planner,
+    canvas_w: u64,
+    canvas_h: u64
+) -> bool {
+    p.copies.clear()
+    p.matched.reset_like(p.segments)
+    p.matched.set_rect(area)
+    p.matched.form_subtract(mismatch)
+    region_owned_into(p.matched, dx, dy, planner, canvas_w, canvas_h, mut p.owned)
+    // The protocol allows 64 copies; drop short runs until the rects fit.
+    let fits = false
+    for min_rows in [1u64, 16u64, 64u64] {
+        let runs = keep_useful_runs(mut p.owned, p.segments, area, min_rows)
+        // A copy joins at most one run per column. Merging far too many runs costs milliseconds.
+        if runs > sidetab.region_copy.MAX_COPIES * p.owned.blocks_x { continue }
+        if sidetab.region_copy.copy_rects_into(p.owned, dx, dy, canvas_w.to_i64(), mut p.rects, mut p.copies) {
+            fits = true
+            break
+        }
+    }
+    if !fits { return false }
+    p.matched.copy_from(p.segments)
+    for c in p.copies {
+        p.matched.unset_rect(sidetab.region_copy.PixelRect.new(c.dx, c.dy, c.w, c.h))
+    }
+    if p.segments.count() - p.matched.count() < MIN_SAVED_SEGMENTS {
+        p.copies.clear()
+        return false
+    }
+    p.segments.copy_from(p.matched)
+    p.segments.blocks_into(planner.blocks_y, mut p.changed)
+    true
 }
 
 /// The bounding box of the changed blocks in pixels: block columns stay whole, rows follow the
@@ -212,6 +236,18 @@ pub fn region_owned_into(
     let canvas_h_i = canvas_h.to_i64()
     let video: [u8] = planner.video_owned_view()
     let video_len = video.len()
+    let any_video = false
+    for owner in video {
+        if owner != 0u8 {
+            any_video = true
+            break
+        }
+    }
+    if !any_video {
+        // The GPU already marked a source outside the canvas as a mismatch.
+        out.copy_from(matched)
+        return
+    }
     if blocks_x <= 64u64 {
         let words = matched.words
         let nwords = words.len()
@@ -306,189 +342,6 @@ pub fn region_owned_into(
         }
         wi += 1
     }
-}
-
-pub fn region_owned(
-    matched: sidetab.region_copy.SegmentMask,
-    dx: i64,
-    dy: i64,
-    planner: sidetab.region_planner.Planner,
-    canvas_w: u64,
-    canvas_h: u64
-) -> sidetab.region_copy.SegmentMask {
-    let out = sidetab.region_copy.SegmentMask.new(
-        matched.blocks_x.to_i64(), matched.height.to_i64(), .Some(matched.width_px.to_i64())
-    )
-    region_owned_into(matched, dx, dy, planner, canvas_w, canvas_h, mut out)
-    out
-}
-
-priv fn tried_contains(tried: [sidetab.region_copy.RegionShift], dx: i64, dy: i64) -> bool {
-    for shift in tried {
-        if shift.dx == dx && shift.dy == dy { return true }
-    }
-    false
-}
-
-priv fn verify<G: CopyGpu + ?Discard>(
-    mut state: DetectState,
-    mut gpu: G,
-    planner: sidetab.region_planner.Planner,
-    canvas_w: u64,
-    canvas_h: u64,
-    total_segments: u64,
-    area: sidetab.region_copy.PixelRect,
-    dx: i64,
-    dy: i64
-) -> bool {
-    state.verifies += 1
-    state.mismatch.clear()
-    gpu.shift_mismatch(dx, dy, area, mut state.mismatch)
-    state.matched.subtract_into(state.segments, state.mismatch)
-    region_owned_into(state.matched, dx, dy, planner, canvas_w, canvas_h, mut state.owned)
-    let needed = std.num.max(REFERENCE_MATCH_ACCEPT, total_segments / 2)
-    if state.owned.count() < needed { return false }
-    if !sidetab.region_copy.copy_rects_into(
-        state.owned, dx, dy, canvas_w.to_i64(), mut state.rect_scratch, mut state.candidate_copies
-    ) {
-        return false
-    }
-    let apply_start = gpu.now_us()
-    let applied = gpu.apply_copies(state.candidate_copies.view_of())
-    state.apply_us = gpu.now_us() - apply_start
-    if !applied {
-        state.apply_failed = true
-        return false
-    }
-    std.mem.swap(mut state.copies, mut state.candidate_copies)
-    state.segments.form_subtract(state.owned)
-    state.segments.blocks_into(planner.blocks_y, mut state.changed)
-    state.has_shift = true
-    state.shift_dx = dx
-    state.shift_dy = dy
-    state.ratio = state.owned.count().to_f64() / std.num.max(1u64, total_segments).to_f64()
-    true
-}
-
-priv fn vote_probes<G: CopyGpu + ?Discard>(
-    mut state: DetectState,
-    mut gpu: G,
-    area: sidetab.region_copy.PixelRect
-) -> bool {
-    let n = state.probes.len()
-    let hashes_view: [u64] = state.probe_hashes.slice_mut(0, n)
-    let uniforms_view: [u32] = state.probe_uniforms.slice_mut(0, n)
-    if !gpu.probe_hashes(state.probes.view_of(), mut hashes_view, mut uniforms_view) { return false }
-    state.vote_probes.clear()
-    for i in 0..n {
-        let pos = state.probes[i]
-        let hash = state.probe_hashes[i]
-        let uniform = state.probe_uniforms[i] != 0u32
-        state.vote_probes.push(sidetab.region_copy.Probe {
-            x: pos.x.to_i64()
-            y: pos.y.to_i64()
-            hash
-            uniform
-        })
-    }
-    state.seen.clear()
-    for p in state.vote_probes {
-        let count = state.seen.lookup(p.hash) ?? 0u64
-        state.seen.insert(p.hash, count + 1)
-    }
-    state.order.clear()
-    for i in 0..n {
-        let p = state.vote_probes[i]
-        if !p.uniform && (state.seen.lookup(p.hash) ?? 0u64) == 1 {
-            state.order.push(OrderEntry { hash: p.hash, probe: i })
-        }
-    }
-    state.candidates.clear()
-    if state.order.is_empty() { return true }
-    state.order.sort_by(|a: OrderEntry, b: OrderEntry| -> Ordering { a.hash.cmp(b.hash) })
-    state.sorted_hashes.clear()
-    for entry in state.order { state.sorted_hashes.push(entry.hash) }
-    state.matches.clear()
-    gpu.reference_matches(state.sorted_hashes.view_of(), area, PROBE_MATCH_LIMIT, mut state.matches)
-    let order_len = state.order.len()
-    for m in mut state.matches {
-        let sorted = m.probe.to_i64()
-        m.probe = if sorted >= 0 && sorted.to_u64() < order_len {
-            state.order[sorted.to_u64()].probe.to_i32()
-        } else {
-            -1
-        }
-    }
-    sidetab.region_copy.vote_shifts_into(
-        state.vote_probes.view_of(), state.matches.view_of(),
-        mut state.vote_scratch, mut state.candidates
-    )
-    true
-}
-
-/// Steps 1-3 of spec 04 §5.4: find the shift that explains `segments`, verify it per pixel, keep
-/// only region-owned blocks, apply it to the reference and leave what is left to send in
-/// `state.segments`. The result fields on `state` hold copies, shift, verifies, timings and ratio.
-pub fn detect<G: CopyGpu + ?Discard>(
-    mut state: DetectState,
-    input: sidetab.region_copy.SegmentMask,
-    planner: sidetab.region_planner.Planner,
-    canvas_w: u64,
-    canvas_h: u64,
-    previous: Option<Previous>,
-    mut gpu: G
-) {
-    let started = gpu.now_us()
-    state.segments.copy_from(input)
-    state.segments.blocks_into(planner.blocks_y, mut state.changed)
-    state.copies.clear()
-    state.has_shift = false
-    state.shift_dx = 0
-    state.shift_dy = 0
-    state.ratio = 0.0
-    state.apply_us = 0
-    state.apply_failed = false
-    state.verifies = 0
-    let total_segments = state.segments.count()
-    let area = changed_area(state.changed, canvas_w, canvas_h)
-    state.tried.clear()
-    if previous is .Some(prev) {
-        if verify(
-            mut state, mut gpu, planner, canvas_w, canvas_h, total_segments, area, prev.dx, prev.dy
-        ) {
-            state.detect_us = gpu.now_us() - started
-            return
-        }
-        state.tried.push(sidetab.region_copy.RegionShift.new(prev.dx, prev.dy))
-    }
-    let last_was_strong = match previous {
-        .Some(prev) => prev.ratio >= TRUSTED_RATIO
-        .None => false
-    }
-    if !last_was_strong {
-        sidetab.region_copy.probe_positions_into(
-            state.changed, canvas_w.to_i64(), canvas_h.to_i64(),
-            sidetab.region_copy.MAX_PROBES, mut state.probes
-        )
-        if !state.probes.is_empty() && vote_probes(mut state, mut gpu, area) {
-            let i: u64 = 0
-            while i < state.candidates.len() {
-                if state.verifies >= MAX_VERIFIES { break }
-                let candidate = state.candidates[i]
-                if !tried_contains(state.tried.view_of(), candidate.dx, candidate.dy) {
-                    state.tried.push(candidate)
-                    if verify(
-                        mut state, mut gpu, planner, canvas_w, canvas_h, total_segments, area,
-                        candidate.dx, candidate.dy
-                    ) {
-                        break
-                    }
-                }
-                i += 1
-            }
-        }
-    }
-    state.detect_us = gpu.now_us() - started
 }
 
 /// Row-precise rects for the hot and cold groups, whole blocks for sticky ones. A `.None`

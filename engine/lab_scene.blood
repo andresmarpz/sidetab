@@ -17,6 +17,18 @@ pub const SCENARIO_MIX: u32 = 10u32;
 /// `fullvideo` that never stops, for device runs longer than the lab's scenes.
 pub const SCENARIO_ENDLESS_VIDEO: u32 = 11u32;
 pub const SCENARIO_VIDEO_PAUSE: u32 = 12u32;
+/// A large window dragged over a wallpaper, from the local picture of tools/drag_picture.py.
+pub const SCENARIO_REAL_DRAG: u32 = 13u32;
+
+priv const DRAG_CANVAS_W: u64 = 2400u64;
+priv const DRAG_CANVAS_H: u64 = 1600u64;
+/// The window with its shadow margin.
+priv const DRAG_W: u64 = 1056u64;
+priv const DRAG_H: u64 = 736u64;
+priv const DRAG_MARGIN: u64 = 48u64;
+priv const DRAG_RADIUS: u64 = 20u64;
+priv const DRAG_TARGET_X: [i64; 12] = [28i64, 48i64, -16i64, -36i64, -60i64, -8i64, 40i64, 4i64, -24i64, 56i64, -48i64, 12i64]
+priv const DRAG_TARGET_Y: [i64; 12] = [12i64, -20i64, 32i64, 8i64, -28i64, -40i64, 4i64, 4i64, 36i64, 24i64, -12i64, -32i64]
 
 pub const BAR_H: i32 = 64i32;
 pub const BAR_CELL: i32 = 24i32;
@@ -38,6 +50,7 @@ pub fn scenario_id(name: str) -> u32 {
     else if name == "mix" { SCENARIO_MIX }
     else if name == "endlessvideo" { SCENARIO_ENDLESS_VIDEO }
     else if name == "video_pause" || name == "video-pause" { SCENARIO_VIDEO_PAUSE }
+    else if name == "real_drag" { SCENARIO_REAL_DRAG }
     else { SCENARIO_NONE }
 }
 
@@ -54,6 +67,7 @@ pub fn scenario_name(id: u32) -> str {
     else if id == SCENARIO_MIX { "mix" }
     else if id == SCENARIO_ENDLESS_VIDEO { "endlessvideo" }
     else if id == SCENARIO_VIDEO_PAUSE { "video_pause" }
+    else if id == SCENARIO_REAL_DRAG { "real_drag" }
     else { "none" }
 }
 
@@ -392,6 +406,8 @@ pub struct LabScene {
     pub started: bool
     pub caret_on: bool
     pub chars_drawn: i64
+    /// Bytes of tools/drag_picture.py, for `real_drag` only.
+    pub picture: Vec<u8>
 }
 
 pub fn LabScene.new(width: u32, height: u32, scenario: u32, seed: u64) -> LabScene {
@@ -421,6 +437,7 @@ pub fn LabScene.new(width: u32, height: u32, scenario: u32, seed: u64) -> LabSce
         started: false
         caret_on: true
         chars_drawn: 0i64
+        picture: Vec.new<u8>()
     }
     scene
 }
@@ -615,6 +632,95 @@ priv fn step_window_drag(mut s: LabScene, tick: u64, mut dirty: Vec<LabRect>) ->
     copy_rect(mut s.buf, s.width, s.height, new_x, new_y, s.win, s.win_w, s.win_h, 0i32, 0i32, 900i32, 600i32)
     push_rect(mut dirty, old_x, old_y, 900i32, 600i32)
     push_rect(mut dirty, new_x, new_y, 900i32, 600i32)
+    true
+}
+
+priv fn lab_reflect(value: i64, max: i64) -> i64 {
+    let m: i64 = ((value % (2i64 * max)) + 2i64 * max) % (2i64 * max)
+    if m > max { 2i64 * max - m } else { m }
+}
+
+priv fn lab_step_toward(value: i64, target: i64) -> i64 {
+    value + std.num.max(-6i64, std.num.min(6i64, target - value))
+}
+
+/// Draws the window at `(x, y)` over the wallpaper: opaque rows are copied, the rounded and
+/// shadowed ring is `window + wallpaper * keep / 255`.
+priv fn draw_drag_window(mut s: LabScene, x: u64, y: u64) {
+    let keep_at: u64 = DRAG_CANVAS_W * DRAG_CANVAS_H * 3u64 + DRAG_W * DRAG_H * 3u64
+    let solid_top: u64 = DRAG_MARGIN + DRAG_RADIUS
+    let solid_bottom: u64 = DRAG_H - DRAG_MARGIN - DRAG_RADIUS
+    for row: u64 in 0u64..DRAG_H {
+        let solid: bool = row >= solid_top && row < solid_bottom
+        let col: u64 = 0u64
+        while col < DRAG_W {
+            if solid && col == DRAG_MARGIN {
+                copy_rect(mut s.buf, s.width, s.height, (x + col).to_i32(), (y + row).to_i32(),
+                    s.win, s.win_w, s.win_h, col.to_i32(), row.to_i32(), (DRAG_W - 2u64 * DRAG_MARGIN).to_i32(), 1i32)
+                col = DRAG_W - DRAG_MARGIN
+                continue
+            }
+            let keep: u32 = s.picture[keep_at + row * DRAG_W + col].to_u32()
+            let at: u64 = ((y + row) * DRAG_CANVAS_W + x + col) * 4u64
+            let from: u64 = (row * DRAG_W + col) * 4u64
+            for c: u64 in 0u64..3u64 {
+                let mixed: u32 = s.win[from + c].to_u32() + s.base[at + c].to_u32() * keep / 255u32
+                s.buf[at + c] = std.num.min(mixed, 255u32).to_u8()
+            }
+            col += 1u64
+        }
+    }
+}
+
+/// RGB at `at` in the picture into an opaque BGRA buffer.
+priv fn drag_bgra(picture: Vec<u8>, at: u64, pixels: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(pixels * 4u64, 255u8)
+    for i: u64 in 0u64..pixels {
+        out[i * 4u64] = picture[at + i * 3u64 + 2u64]
+        out[i * 4u64 + 1u64] = picture[at + i * 3u64 + 1u64]
+        out[i * 4u64 + 2u64] = picture[at + i * 3u64]
+    }
+    out
+}
+
+/// Whole-pixel moves whose speed and direction change every 12 ticks, up to 60 px per tick.
+/// `sx` and `sy` run freely; the window position is their reflection into the canvas.
+priv fn step_real_drag(mut s: LabScene, tick: u64, mut dirty: Vec<LabRect>) -> bool {
+    let wall: u64 = DRAG_CANVAS_W * DRAG_CANVAS_H
+    if s.width.to_u64() != DRAG_CANVAS_W || s.height.to_u64() != DRAG_CANVAS_H
+        || s.picture.len() != wall * 3u64 + DRAG_W * DRAG_H * 4u64 {
+        return false
+    }
+    let max_x: i64 = (DRAG_CANVAS_W - DRAG_W).to_i64()
+    let max_y: i64 = (DRAG_CANVAS_H - DRAG_H).to_i64() - BAR_H.to_i64()
+    let old_x: u64 = lab_reflect(s.sx, max_x).to_u64()
+    let old_y: u64 = (lab_reflect(s.sy, max_y) + BAR_H.to_i64()).to_u64()
+    if tick == 0u64 {
+        s.base = drag_bgra(s.picture, 0u64, wall)
+        s.buf = s.base.clone()
+        s.win_w = DRAG_W.to_u32()
+        s.win_h = DRAG_H.to_u32()
+        s.win = drag_bgra(s.picture, wall * 3u64, DRAG_W * DRAG_H)
+        draw_drag_window(mut s, old_x, old_y)
+        return true
+    }
+    if tick < 6u64 || tick > 144u64 { return false }
+    if tick == 6u64 {
+        s.vx = 0i64
+        s.vy = 0i64
+    }
+    let phase: u64 = (tick - 6u64) / 12u64 % 12u64
+    s.vx = lab_step_toward(s.vx, DRAG_TARGET_X[phase])
+    s.vy = lab_step_toward(s.vy, DRAG_TARGET_Y[phase])
+    s.sx += s.vx
+    s.sy += s.vy
+    let new_x: u64 = lab_reflect(s.sx, max_x).to_u64()
+    let new_y: u64 = (lab_reflect(s.sy, max_y) + BAR_H.to_i64()).to_u64()
+    copy_rect(mut s.buf, s.width, s.height, old_x.to_i32(), old_y.to_i32(), s.base, s.width, s.height,
+        old_x.to_i32(), old_y.to_i32(), DRAG_W.to_i32(), DRAG_H.to_i32())
+    draw_drag_window(mut s, new_x, new_y)
+    push_rect(mut dirty, old_x.to_i32(), old_y.to_i32(), DRAG_W.to_i32(), DRAG_H.to_i32())
+    push_rect(mut dirty, new_x.to_i32(), new_y.to_i32(), DRAG_W.to_i32(), DRAG_H.to_i32())
     true
 }
 
@@ -865,6 +971,7 @@ pub fn LabScene.step(mut s: LabScene, tick: u64, mut dirty: Vec<LabRect>) -> boo
         SCENARIO_LONG_STILL => step_long_still(mut s, tick, mut dirty),
         SCENARIO_MIX => step_mix(mut s, tick, mut dirty),
         SCENARIO_VIDEO_PAUSE => step_video_pause(mut s, tick, mut dirty),
+        SCENARIO_REAL_DRAG => step_real_drag(mut s, tick, mut dirty),
         _ => false,
     }
 }
@@ -929,7 +1036,7 @@ priv fn rect_out(r: LabRect) -> Rect {
 }
 
 pub fn run_lab_capture(queue: u64, move source: FakeSource, stop: std.tasks.CancelToken)
-    needs { Os, std.sys.Clock, std.tasks.Tasks } {
+    needs { Os, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     defer FakeSource.release(move source)
     let width: u32 = if source.frame_width > 1u32 { source.frame_width } else { source.width }
     let height: u32 = if source.frame_height > 1u32 { source.frame_height } else { source.height }
@@ -937,6 +1044,10 @@ pub fn run_lab_capture(queue: u64, move source: FakeSource, stop: std.tasks.Canc
     let fps_i: u32 = if source.script_fps >= 10u32 && source.script_fps <= 240u32 { source.script_fps } else { 60u32 }
     let period_ns: u64 = 1_000_000_000u64 / fps_i.to_u64()
     let scene: LabScene = LabScene.new(width, height, source.scenario, source.seed)
+    if source.scenario == SCENARIO_REAL_DRAG {
+        // A missing picture leaves a still scene, which the lab reports as no frames.
+        try { scene.picture = std.sys.Fs.read(source.picture)? } catch { _ => {} }
+    }
     let start_ns: u64 = std.sys.Clock.now()
     let processed: i64 = -1i64
     let changed: bool = false

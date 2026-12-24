@@ -5,7 +5,9 @@ reference drawn here. Coordinates, font, colours and the 48-cell timestamp bar m
 Blood renderer exactly. All coordinates are RGB; the engine works in BGRA.
 """
 import functools
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
+
+import drag_picture
 
 SCENARIO_NONE = 0
 SCENARIO_TYPING = 1
@@ -19,6 +21,30 @@ SCENARIO_APP_SWITCH = 8
 SCENARIO_LONG_STILL = 9
 SCENARIO_MIX = 10
 SCENARIO_VIDEO_PAUSE = 12
+SCENARIO_REAL_DRAG = 13
+
+DRAG_TARGETS = ((28, 12), (48, -20), (-16, 32), (-36, 8), (-60, -28), (-8, -40),
+                (40, 4), (4, 4), (-24, 36), (56, 24), (-48, -12), (12, -32))
+
+
+def _reflect(value, limit):
+    m = value % (2 * limit)
+    return 2 * limit - m if m > limit else m
+
+
+@functools.lru_cache(maxsize=1)
+def _drag_picture():
+    """(wallpaper, premultiplied window, keep as RGB) of drag_picture.py's file."""
+    with open(drag_picture.build(), "rb") as f:
+        data = f.read()
+    w, h = drag_picture.WIDTH, drag_picture.HEIGHT
+    size = (drag_picture.WINDOW_W + 2 * drag_picture.MARGIN, drag_picture.WINDOW_H + 2 * drag_picture.MARGIN)
+    wall_end = w * h * 3
+    window_end = wall_end + size[0] * size[1] * 3
+    keep = Image.frombytes("L", size, data[window_end:])
+    return (Image.frombytes("RGB", (w, h), data[:wall_end]),
+            Image.frombytes("RGB", size, data[wall_end:window_end]),
+            Image.merge("RGB", (keep, keep, keep)))
 
 SCENARIOS = {
     "typing": SCENARIO_TYPING,
@@ -42,6 +68,7 @@ SCENARIOS = {
     "mix": SCENARIO_MIX,
     "video_pause": SCENARIO_VIDEO_PAUSE,
     "video-pause": SCENARIO_VIDEO_PAUSE,
+    "real_drag": SCENARIO_REAL_DRAG,
 }
 SCENARIO_NAMES = {
     SCENARIO_TYPING: "typing",
@@ -55,6 +82,7 @@ SCENARIO_NAMES = {
     SCENARIO_LONG_STILL: "long_still",
     SCENARIO_MIX: "mix",
     SCENARIO_VIDEO_PAUSE: "video_pause",
+    SCENARIO_REAL_DRAG: "real_drag",
 }
 
 BAR_H = 64
@@ -501,6 +529,8 @@ class Scene:
             return self._step_mix(tick)
         if s == SCENARIO_VIDEO_PAUSE:
             return self._step_video_pause(tick)
+        if s == SCENARIO_REAL_DRAG:
+            return self._step_real_drag(tick)
         return False
 
     def _step_typing(self, tick):
@@ -595,6 +625,37 @@ class Scene:
         self._copy(old_x, old_y, self.base, old_x, old_y, 900, 600)
         new_x, new_y = self.sx, self.sy
         self._copy(new_x, new_y, self.win, 0, 0, 900, 600)
+        return True
+
+    def _draw_drag_window(self):
+        _, window, keep = _drag_picture()
+        max_x = self.width - window.width
+        max_y = self.height - window.height - BAR_H
+        at = (_reflect(self.sx, max_x), _reflect(self.sy, max_y) + BAR_H)
+        below = self.base.crop((at[0], at[1], at[0] + window.width, at[1] + window.height))
+        self.img.paste(ImageChops.add(window, ImageChops.multiply(below, keep)), at)
+        return at
+
+    def _step_real_drag(self, tick):
+        if tick == 0:
+            self.base = _drag_picture()[0]
+            self.img.paste(self.base, (0, 0))
+            self.sx, self.sy = 420, 380
+            self.drag_at = self._draw_drag_window()
+            return True
+        if tick < 6 or tick > 144:
+            return False
+        if tick == 6:
+            self.vx = self.vy = 0
+        target = DRAG_TARGETS[(tick - 6) // 12 % len(DRAG_TARGETS)]
+        self.vx += max(-6, min(6, target[0] - self.vx))
+        self.vy += max(-6, min(6, target[1] - self.vy))
+        self.sx += self.vx
+        self.sy += self.vy
+        window = _drag_picture()[1]
+        x, y = self.drag_at
+        self.img.paste(self.base.crop((x, y, x + window.width, y + window.height)), (x, y))
+        self.drag_at = self._draw_drag_window()
         return True
 
     def _step_video_window(self, tick):

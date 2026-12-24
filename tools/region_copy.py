@@ -131,56 +131,6 @@ def copy_rects(matched, shift, blocks_x, canvas_w, canvas_h, max_copies=MAX_COPI
     return [(x - dx, y - dy, x, y, w, h) for (x, y, w, h) in rects]
 
 
-def probe_positions(changed_blocks, blocks_x, canvas_w, canvas_h, limit=512):
-    """For each changed block in row-major order: (bx*64, by*64+16) and (bx*64, by*64+48) when the
-    64 px window fits. If more than `limit`, keep positions[floor(j * n / limit)] for j < limit."""
-    pos = []
-    for b in sorted(changed_blocks):
-        by, bx = divmod(b, blocks_x)
-        x = bx * BLOCK
-        if x + BLOCK > canvas_w:
-            continue
-        for off in (16, 48):
-            y = by * BLOCK + off
-            if y < canvas_h:
-                pos.append((x, y))
-    n = len(pos)
-    if n > limit:
-        pos = [pos[(j * n) // limit] for j in range(limit)]
-    return pos
-
-
-def vote_shifts(probes, matches, max_matches=4, top=2):
-    """probes: [(x, y, hash, uniform)]; matches: [(refX, refY, probeIndex)].
-    Valid probes: not uniform and their hash occurs once among all probes. Each valid probe with
-    1..max_matches matches votes once per match for d = probe - match, except d == (0, 0).
-    Returns up to `top` shifts with votes >= max(8, valid // 10), most votes first; ties: smaller
-    |dy|, smaller |dx|, smaller dy, smaller dx."""
-    counts = {}
-    for p in probes:
-        counts[p[2]] = counts.get(p[2], 0) + 1
-    valid = [i for i, p in enumerate(probes) if not p[3] and counts[p[2]] == 1]
-    valid_set = set(valid)
-    by_probe = {}
-    for mx, my, pi in matches:
-        by_probe.setdefault(pi, []).append((mx, my))
-    votes = {}
-    for pi in valid:
-        ms = by_probe.get(pi, [])
-        if not 1 <= len(ms) <= max_matches:
-            continue
-        px, py = probes[pi][0], probes[pi][1]
-        for mx, my in ms:
-            d = (px - mx, py - my)
-            if d == (0, 0):
-                continue
-            votes[d] = votes.get(d, 0) + 1
-    threshold = max(8, len(valid_set) // 10)
-    ranked = sorted((d for d, v in votes.items() if v >= threshold),
-                    key=lambda d: (-votes[d], abs(d[1]), abs(d[0]), d[1], d[0]))
-    return [list(d) for d in ranked[:top]]
-
-
 def build_copy_message(pts, flags, codec, copies, rects, chunks):
     """REGION payload with the copy layout (spec 04 §4.1). chunks: [(rawLen, compressed)]."""
     out = bytearray(struct.pack(">QBB", pts, flags, codec))

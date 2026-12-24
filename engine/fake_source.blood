@@ -318,6 +318,7 @@ pub struct FakeSource {
     pub scenario: u32
     pub seed: u64
     pub script_fps: u32
+    pub picture: str
     index: std.sync.Shared<std.sync.Atomic<u64>>
     live_size: std.sync.Shared<std.sync.Atomic<u64>>
     created_us: std.sync.Shared<std.sync.Atomic<u64>>
@@ -359,6 +360,7 @@ pub fn FakeSource.new_with_layout(
         scenario: SCENARIO_NONE
         seed: 0u64
         script_fps: fps
+        picture: ""
         index: std.sync.Shared.new_atomic<u64>(0u64)
         live_size: std.sync.Shared.new_atomic<u64>(packed)
         created_us: std.sync.Shared.new_atomic<u64>(0u64)
@@ -387,6 +389,7 @@ pub fn FakeSource.share(s: FakeSource) -> FakeSource {
         scenario: s.scenario
         seed: s.seed
         script_fps: s.script_fps
+        picture: s.picture.clone()
         index: std.sync.Shared.share(s.index)
         live_size: std.sync.Shared.share(s.live_size)
         created_us: std.sync.Shared.share(s.created_us)
@@ -453,7 +456,7 @@ pub fn FakeSource.still_frame(s: FakeSource) -> u64 needs { Os } {
 
 /// Runs the capture generator in a fork: posts EVENT_FRAME events until `stop` cancels or goes away.
 pub fn run_fake_capture(queue: u64, move source: FakeSource, stop: std.tasks.CancelToken)
-    needs { Os, std.sys.Clock, std.tasks.Tasks } {
+    needs { Os, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     if source.scenario != SCENARIO_NONE {
         run_lab_capture(queue, move source, stop)
         return

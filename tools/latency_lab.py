@@ -790,6 +790,7 @@ class SimTablet:
             self.recv_thread.start()
             self.heap = []
             pos = 0
+            waiting = None
             while True:
                 now = self.now()
                 if self.run_end_us is not None and now >= self.run_end_us:
@@ -797,10 +798,13 @@ class SimTablet:
                     break
                 # Receive wire messages and put them through the forward link model.
                 while True:
-                    try:
-                        local_recv, kind, payload = self.recv_q.get_nowait()
-                    except queue.Empty:
-                        break
+                    if waiting is None:
+                        try:
+                            waiting = self.recv_q.get_nowait()
+                        except queue.Empty:
+                            break
+                    local_recv, kind, payload = waiting
+                    waiting = None
                     t_send = local_recv + self.offset_us
                     wire = len(payload) + 21
                     t_arrive = self.link.forward(t_send, wire)
@@ -830,9 +834,9 @@ class SimTablet:
                     rem = (self.run_end_us - self.now()) / 1e6
                     if rem < timeout:
                         timeout = max(0.0002, rem)
+                # The message that ends the wait is handled first: putting it back would reorder it.
                 try:
-                    item = self.recv_q.get(timeout=timeout)
-                    self.recv_q.put(item)
+                    waiting = self.recv_q.get(timeout=timeout)
                 except queue.Empty:
                     pass
             # Snapshot telemetry and shut down.

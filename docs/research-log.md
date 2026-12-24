@@ -90,6 +90,20 @@ portrait). Mac: MacBook Pro M5.
 
 ## Entries (newest first)
 
+### 2026-12-23: window drag CPU — lossless regions use libzstd
+- Hypothesis: the engine's extra CPU over the original during a window drag is one large cost.
+- Method: real tablet, before it moved to the Windows PC: per-thread CPU and `sample` during `bench -w drag`, original app and `blood-port`. On the Mac: 74 MB of screenshot pixels in 256 KiB chunks, Blood `std.compress.zstd` against libzstd 1.6.0 built as the engine builds it (`--opt s`, same C call path); lab `window_drag` profile; `./dev bench` against `26b6e05`.
+- Numbers:
+  - Profile: engine CPU 2.31 s against 1.67 s for the original, system time equal (0.40 s). The four compression threads used 1.79 s against 1.36 s, and nearly all busy samples were in `std.compress.zstd`.
+  - Compressor: 326 ms against 217 ms (1.50x), median of 3. `--opt 2` and `3` do not help Blood's. libzstd output is 4.8% larger.
+  - Tablet, libzstd from Homebrew (not the vendored build): drag with 166-171 KB frames took 1.33 and 2.17 s of engine CPU, against 2.44-3.00 s for `blood-port` and 1.78 s for the original.
+  - Tablet, vendored build, 3 rounds: drag CPU 1.15 / 1.06 / 1.15 s against 1.50 / 1.52 / 1.75 s for the original, but the drag went mostly to video (57 KB frames) in both, so this is not the heavy case.
+  - Lab: 24 same, 0 worse. Lab drag pixels compress 72:1 (real drag about 17:1), so lab CPU does not move; compressor samples fell about 40%.
+  - Engine binary +321 KB.
+- Verdict: **KEPT** on the branch. Open: tablet rounds with the heavy drag, and a run on Windows (it builds there).
+- Commit/branch: `port/drag-cpu`.
+- Why: compression was the largest cost, and the gap is in the compressor itself, not in our calls or build flags.
+
 ### 2026-12-23: hold new captures until the tablet's first ack
 - Hypothesis: after the capture handshake, the worst frames are still in the first 250 ms. The host does not pace before the first ACK, so frames queue while the tablet sets up its surfaces and decoder.
 - Method: one set in flight until the first ACK (250 ms cap for tablets without ACKs); a REGION skipped in that window is kept and sent after 50 ms if no newer capture arrives. Also tried: keeping every skipped REGION (not only at startup), resending it at once on ACK, and no hidden prime.

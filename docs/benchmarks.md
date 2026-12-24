@@ -546,3 +546,52 @@ View pointer (before this branch) against the layer:
 Late frames differ by less than the spread between rounds (View 250 Hz 3.4-9.4%, layer 250 Hz
 6.8-9.6%). The View drew at most once per refresh and applied about half the 250 Hz positions.
 
+### Pointer pacing against video (tablet, 2026-12-23)
+
+TCL TAB A1 Plus on USB at 120 Hz, bench APK, 3 interleaved rounds of 10 s each. Before is the app
+at `e5cc4df`, after at `e6808b2`. "Late" is a video frame more than 25 ms after the previous one.
+"Apply" is host sample to the pointer transaction. "Age" is how old the sample on screen is when
+SurfaceFlinger wakes (`tools/pointer_trace.py`, from Perfetto). The pointer layer has no scan-out
+time, so nothing here is measured at the glass.
+
+Video is the 60 fps `endlessvideo` scene (`device_control_bench.py --action pointer --load video
+--pacing-only --perfetto DIR`):
+
+| Pointer | Late, before -> after | Apply p50 / p95 ms | Age p50 / p95 ms | App CPU |
+|---|---|---|---|---|
+| 250 Hz | 8.43% -> 2.18% | 2.1 / 6.1 -> 4.2 / 8.2 | 4.6 / 8.4 -> 6.2 / 14.6 | 83% -> 76% |
+| 125 Hz | 5.13% -> 1.70% | 1.8 / 5.5 -> 6.1 / 9.9 | 6.3 / 10.5 -> 8.4 / 16.7 | 65% -> 69% |
+| still | 1.15% | - | - | 48% |
+
+Real capture: the `drag` benchmark through the signed test app (region updates), with the real
+pointer warped in an ellipse at 250 Hz. An injected mouse drag was not possible from the test
+session (no permission to post events).
+
+| | Late | Video buffers SurfaceFlinger deferred | Pointer updates a second |
+|---|---|---|---|
+| Before | 10.11% (171/1691) | 568 | 184 |
+| After | 5.78% (98/1695) | 17 | 61 |
+| Pointer left alone | 5.10% (86/1685) | 0 | 0 |
+
+## 2026-12-23: original app (v0.2.0, Swift and Rust) against Blood, real tablet over USB
+
+Real screen capture, 6 s per workload, all interleaved runs of the evening pooled (median of runs). The Blood runs are
+`c0c820b` and `fb80b40`, which adds the lost update fix. Latency is from screen change to light on the tablet, in ms. The
+range is the 95% bootstrap interval of the difference.
+
+| Measure | Runs each | Original -> Blood | Difference | Verdict |
+|---|---|---|---|---|
+| window drag, typical | 11 | 32.5 -> 28.2 | -7.2 to +0.9 | not settled |
+| window drag, slowest 5% | 11 | 37.9 -> 35.1 | -5.8 to +0.3 | not settled |
+| typing, typical | 11 | 20.9 -> 17.1 | -6.0 to +0.5 | not settled |
+| typing, slowest 5% | 11 | 21.1 -> 20.3 | -3.7 to +5.7 | not settled |
+| scroll, typical | 8 | 44.4 -> 40.3 | -6.1 to +1.2 | not settled |
+| scroll, slowest 5% | 8 | 45.0 -> 41.8 | -5.6 to +2.6 | not settled |
+| full video, typical | 8 | 36.8 -> 32.9 | -6.8 to +1.2 | not settled |
+| full video, slowest 5% | 8 | 38.0 -> 39.2 | -7.0 to +3.9 | not settled |
+| CPU s, drag | 8 | 1.75 -> 2.36 | +0.4 to +0.7 | worse |
+| CPU s, typing | 8 | 0.54 -> 0.40 | -0.2 to -0.1 | better |
+| CPU s, scroll | 8 | 1.67 -> 1.25 | -0.6 to -0.2 | better |
+| CPU s, full video | 8 | 1.75 -> 1.25 | -0.6 to -0.3 | better |
+
+Frame rates are the same: 58 to 60 in motion, 8.3 while typing.

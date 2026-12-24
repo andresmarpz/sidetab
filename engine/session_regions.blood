@@ -105,6 +105,46 @@ pub fn RegionScratch.new() -> RegionScratch {
     }
 }
 
+/// An early frame is PRIME (decoded, never shown) until the diff gives it blocks to own.
+/// The encoder already references it, so it must always reach the tablet.
+priv fn pending_scaled_index(s: Session, pts: u64) -> Option<u64> {
+    for i in 0..s.video.pending_sets.len() {
+        let set = s.video.pending_sets[i]
+        if set.pts_micros == pts && (set.kind is PendingKind.Scaled) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn show_early_scaled(mut s: Session, pts: u64, move mask: sidetab.block_mask.BlockMask) {
+    match pending_scaled_index(s, pts) {
+        .Some(i) => {
+            s.video.pending_sets[i].dirty_blocks = .Some(mask)
+            s.video.pending_sets[i].prime = false
+        }
+        .None => {}
+    }
+}
+
+/// An unseen early frame must not delay the lossless set of the same capture.
+priv fn queue_early_scaled_last(mut s: Session, pts: u64) {
+    match pending_scaled_index(s, pts) {
+        .Some(i) => match std.Vec.try_remove(mut s.video.pending_sets, i) {
+            .Some(set) => s.video.pending_sets.push(move set),
+            .None => {}
+        }
+        .None => {}
+    }
+}
+
+/// Counts early frames that went out unseen.
+priv fn emit_early_unseen(s: Session, pts: u64) needs { Os } {
+    if !telemetry_active(s) { return }
+    let line: str = "{\"t\":\"earlyUnseen\",\"ptsUs\":${pts},\"tsUs\":${Os.now_us()}}"
+    emit_telemetry_line(s, line)
+}
+
 priv fn region_bool_text(value: bool) -> str {
     if value { "true" } else { "false" }
 }
@@ -573,6 +613,7 @@ pub fn append_region_set(
         pts_micros, flags, codec, scratch.wire_copies.view_of(), scratch.wire_rects.view_of(),
         scratch.combined_chunks.view_of(), comp_slice, mut payload
     )
+    let enc_done_us = Os.now_us()
     let info = RegionInfo {
         refresh: (flags & sidetab.region_codec.FLAG_REFRESH) != 0u8
         rate: current_region_rate(s)
@@ -592,6 +633,7 @@ pub fn append_region_set(
         diff_us
         pack_us
         comp_us
+        enc_done_us
         why: why.clone()
     }
     let region_info = match detect {
@@ -919,6 +961,53 @@ priv fn copy_group_slot_to_combined(mut scratch: RegionScratch, slot: u64) {
     }
 }
 
+priv fn region_skip_reason(mut s: Session, backlog: Backlog) -> Option<str> needs { Os } {
+    let pending_limit: u64 = if prime_holding(s) { 8u64 } else { 3u64 }
+    if tablet_behind(mut s, PendingKind.Region) {
+        .Some("tabletBehind")
+    } else if s.video.pending_sets.len() >= pending_limit {
+        .Some("pendingSets")
+    } else if backlog.bytes > backlog_limit_bytes(s) {
+        .Some("backlog")
+    } else {
+        .None
+    }
+}
+
+/// A skipped capture is only in `last_buffer`. Send it when there is room again, or a screen
+/// that then stays still leaves an old picture on the tablet.
+pub fn send_skipped_region_frame(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
+    // A capture held back for pacing is newer and has its own timer.
+    if !s.regions.skipped || s.stopped || s.video.last_buffer == 0u64
+        || s.regions.deferred_region_frame is .Some(_) {
+        return
+    }
+    // While captures keep coming, the next one carries these changes, and sending this one would
+    // take its slot. The settle tick sends it once the screen stops.
+    let interval_us: u64 = 1_000_000u64 / std.num.max(s.video.stream_fps, 1i64).to_u64()
+    if Os.now_us().saturating_sub(s.video.last_cap_us) < interval_us * 3u64 / 2u64 {
+        return
+    }
+    let backlog = ClientLink.backlog(s.client)
+    if region_skip_reason(mut s, backlog) is .Some(_) {
+        return
+    }
+    let buffer = s.video.last_buffer
+    let cap_us = s.video.last_cap_us
+    Os.frame_retain(buffer)
+    process_region_frame(mut s, LatestFrame {
+        capture: s.capture.capture
+        buffer
+        pts_us: s.video.last_pts_us
+        sc_pts_us: s.video.last_sc_pts_us
+        cap_us
+        display_us: 0u64
+        dirty: []
+        unknown_dirty: true
+    }, cap_us.to_i64())
+    Os.frame_release(buffer)
+}
+
 priv fn process_region_frame_inner(
     mut s: Session,
     mut gpu: RegionGpu,
@@ -934,16 +1023,10 @@ priv fn process_region_frame_inner(
     let started = now_secs()
     let enc_start_us = Os.now_us()
     let backlog = ClientLink.backlog(s.client)
-    if tablet_behind(mut s, PendingKind.Region) || s.video.pending_sets.len() >= 3u64
-        || backlog.bytes > backlog_limit_bytes(s) {
+    let skip = region_skip_reason(mut s, backlog)
+    s.regions.skipped = skip is .Some(_)
+    if skip is .Some(reason) {
         s.video.skipped_frames += 1
-        let reason: str = if tablet_behind(mut s, PendingKind.Region) {
-            "tabletBehind"
-        } else if s.video.pending_sets.len() >= 3u64 {
-            "pendingSets"
-        } else {
-            "backlog"
-        }
         let oldest_age = oldest_unacked_age_us(s)
         if sidetab.link_budget.skip_feeds(reason, oldest_age) {
             region_rung_on_skip(mut s, enc_start_us.to_i64())
@@ -965,11 +1048,50 @@ priv fn process_region_frame_inner(
 
     let diff_us: u64 = 0u64
     let has_segments = false
+    let copy_active = region_copy_active(s)
+    let early_pending = false
+    let early_pts = 0u64
+    if !copy_active && !s.regions.needs_refresh && s.regions.early_video
+        && s.video.scaled_encoders.len() > 0u64 && frame.buffer != 0u64 {
+        let early_rung = region_video_rung(s)
+        let can_early = true
+        if s.regions.active && s.display.display_hz > s.video.stream_fps
+            && !sidetab.rate_governor.should_submit_video(
+                now_us_i64(), s.video.last_scaled_submit_us, s.video.stream_fps
+            ) {
+            can_early = false
+        }
+        if can_early {
+            let bl = ClientLink.backlog(s.client)
+            if bl.frames > 2i64 || bl.bytes > backlog_limit_bytes(s) {
+                can_early = false
+            }
+        }
+        if can_early && tablet_behind(mut s, PendingKind.Scaled(early_rung)) {
+            can_early = false
+        }
+        if can_early {
+            let pts = region_next_pts(mut s, frame.pts_us) + 1u64
+            let empty_mask = region_empty_mask(s)
+            let no_dirty: Vec<sidetab.block_mask.DirtyRect> = Vec.new()
+            if handle_scaled_frame(
+                mut s, frame.buffer, frame.pts_us, frame.sc_pts_us, frame.cap_us,
+                no_dirty, false, early_rung, 0i64, .Some(empty_mask), .Some(pts), false
+            ) {
+                early_pending = true
+                early_pts = pts
+                match pending_scaled_index(s, pts) {
+                    .Some(i) => s.video.pending_sets[i].prime = true,
+                    .None => {}
+                }
+            }
+        }
+    }
     if s.regions.needs_refresh {
         let all = gpu.full_mask()
         scratch.changed.copy_from(all)
         scratch.segments.clear()
-    } else if region_copy_active(s) {
+    } else if copy_active {
         let diff_start = Os.now_us()
         gpu.changed_segments(frame.buffer, mut scratch.segments)
         diff_us = Os.now_us().saturating_sub(diff_start)
@@ -977,10 +1099,12 @@ priv fn process_region_frame_inner(
         has_segments = true
     } else {
         let diff_start = Os.now_us()
-        gpu.changed_blocks_into(frame.buffer, mut scratch.segments, mut scratch.changed)
+        gpu.changed_blocks_into(frame.buffer, mut scratch.changed)
         diff_us = Os.now_us().saturating_sub(diff_start)
     }
     if scratch.changed.is_empty() {
+        if early_pending { emit_early_unseen(s, early_pts) }
+        s.regions.early_video = false
         region_note_success(mut s)
         finish_region_frame(mut s, frame_us, frame.cap_us, false, "quiet")
         return
@@ -1002,6 +1126,7 @@ priv fn process_region_frame_inner(
                 frame.sc_pts_us, enc_start_us, diff_us, started
             )
         }
+        s.regions.early_video = false
         finish_region_frame(mut s, frame_us, frame.cap_us, false, "quiet")
         return
     }
@@ -1009,7 +1134,6 @@ priv fn process_region_frame_inner(
     let (canvas_w, canvas_h) = region_canvas_size(s)
     scratch.copies.clear()
     let detect_info: Option<RegionDetectInfo> = .None
-    let copy_active = region_copy_active(s)
     if copy_active && has_segments && region_count(scratch.changed) >= 16i64 {
         let previous = s.regions.last_shift
         gpu.detect_copy(
@@ -1107,58 +1231,64 @@ priv fn process_region_frame_inner(
         return
     }
 
-    fill_region_rect_groups(mut scratch, split, copy_active, canvas_w, canvas_h)
-    let has_hot = !scratch.rect_groups.hot.is_empty()
-    let has_cold = !scratch.rect_groups.cold.is_empty()
-    fill_gpu_rects(mut scratch.gpu_rects_a, scratch.rect_groups.hot.view_of())
-    append_gpu_rects(mut scratch.gpu_rects_a, scratch.rect_groups.cold.view_of())
-    fill_gpu_rects(mut scratch.gpu_rects_b, scratch.rect_groups.sticky.view_of())
-    let expected_raw: u64 = 0u64
-    for r in scratch.gpu_rects_a {
-        expected_raw = expected_raw.saturating_add(
-            r.width.to_u64().saturating_mul(r.height.to_u64()).saturating_mul(3u64)
-        )
-    }
-    let pack_start = Os.now_us()
-    let raw_len = gpu.pack_and_commit(
-        frame.buffer,
-        scratch.gpu_rects_a.view_of(),
-        scratch.gpu_rects_b.view_of(),
-        mut scratch.pack,
-    )
-    let pack_us = Os.now_us().saturating_sub(pack_start)
-    if raw_len != expected_raw {
-        region_note_failure(mut s)
-        request_region_refresh(mut s)
-        finish_region_frame(mut s, frame_us, frame.cap_us, false, "quiet")
-        return
-    }
-
+    let sticky_changed = !split.sticky.is_empty()
+    let skip_pack = !copy_active && sticky_changed
+    let has_hot = false
+    let has_cold = false
+    let pack_us: u64 = 0u64
     let comp_us: u64 = 0u64
-    if has_hot || has_cold {
-        let comp_start = Os.now_us()
-        let ok = compress_region_groups(mut scratch, s.regions.codec, has_hot, has_cold)
-        comp_us = Os.now_us().saturating_sub(comp_start)
-        if !ok {
+    if !skip_pack {
+        fill_region_rect_groups(mut scratch, split, copy_active, canvas_w, canvas_h)
+        has_hot = !scratch.rect_groups.hot.is_empty()
+        has_cold = !scratch.rect_groups.cold.is_empty()
+        fill_gpu_rects(mut scratch.gpu_rects_a, scratch.rect_groups.hot.view_of())
+        append_gpu_rects(mut scratch.gpu_rects_a, scratch.rect_groups.cold.view_of())
+        fill_gpu_rects(mut scratch.gpu_rects_b, scratch.rect_groups.sticky.view_of())
+        let expected_raw: u64 = 0u64
+        for r in scratch.gpu_rects_a {
+            expected_raw = expected_raw.saturating_add(
+                r.width.to_u64().saturating_mul(r.height.to_u64()).saturating_mul(3u64)
+            )
+        }
+        let pack_start = Os.now_us()
+        let raw_len = gpu.pack_and_commit(
+            frame.buffer,
+            scratch.gpu_rects_a.view_of(),
+            scratch.gpu_rects_b.view_of(),
+            mut scratch.pack,
+        )
+        pack_us = Os.now_us().saturating_sub(pack_start)
+        if raw_len != expected_raw {
             region_note_failure(mut s)
             request_region_refresh(mut s)
             finish_region_frame(mut s, frame_us, frame.cap_us, false, "quiet")
             return
         }
+        if has_hot || has_cold {
+            let comp_start = Os.now_us()
+            let ok = compress_region_groups(mut scratch, s.regions.codec, has_hot, has_cold)
+            comp_us = Os.now_us().saturating_sub(comp_start)
+            if !ok {
+                region_note_failure(mut s)
+                request_region_refresh(mut s)
+                finish_region_frame(mut s, frame_us, frame.cap_us, false, "quiet")
+                return
+            }
+        }
     }
     region_note_success(mut s)
-    let hot_comp_bytes: i64 = if has_hot {
+    let hot_comp_bytes: i64 = if !skip_pack && has_hot {
         scratch.encoder.groups[0u64].comp_bytes
     } else {
         0i64
     }
     let cold_slot: u64 = if has_hot { 1u64 } else { 0u64 }
-    let cold_comp_bytes: i64 = if has_cold {
+    let cold_comp_bytes: i64 = if !skip_pack && has_cold {
         scratch.encoder.groups[cold_slot].comp_bytes
     } else {
         0i64
     }
-    let cold_comp_start: u64 = if has_hot {
+    let cold_comp_start: u64 = if !skip_pack && has_hot {
         std.num.max(0i64, hot_comp_bytes).to_u64()
     } else {
         0u64
@@ -1175,7 +1305,12 @@ priv fn process_region_frame_inner(
         scratch.copies.clear()
         copies_to_video = true
     }
-    let region_pts = region_next_pts(mut s, frame.pts_us)
+    // The early frame took the pts after this one, so a REGION still sorts before it.
+    let region_pts: u64 = if early_pending {
+        early_pts - 1u64
+    } else {
+        region_next_pts(mut s, frame.pts_us)
+    }
     let flags: u8 = if scratch.copies.is_empty() {
         0u8
     } else {
@@ -1289,36 +1424,46 @@ priv fn process_region_frame_inner(
 
     let video_submitted = false
     if !decision.video.is_empty() {
-        let video_mask = decision.video.clone()
-        video_submitted = handle_scaled_frame(
-            mut s,
-            frame.buffer,
-            frame.pts_us,
-            frame.sc_pts_us,
-            frame.cap_us,
-            frame.dirty,
-            frame.unknown_dirty,
-            region_video_rung(s),
-            0i64,
-            .Some(video_mask),
-            .Some(region_pts + 1u64),
-            false,
-        )
-        if !video_submitted {
-            gpu.invalidate(decision.video)
+        if early_pending {
+            show_early_scaled(mut s, early_pts, decision.video.clone())
+            video_submitted = true
+        } else {
+            let video_mask = decision.video.clone()
+            video_submitted = handle_scaled_frame(
+                mut s,
+                frame.buffer,
+                frame.pts_us,
+                frame.sc_pts_us,
+                frame.cap_us,
+                frame.dirty,
+                frame.unknown_dirty,
+                region_video_rung(s),
+                0i64,
+                .Some(video_mask),
+                .Some(region_pts + 1u64),
+                false,
+            )
+            if !video_submitted {
+                gpu.invalidate(decision.video)
+            }
+        }
+    } else if early_pending {
+        emit_early_unseen(s, early_pts)
+        queue_early_scaled_last(mut s, early_pts)
+    }
+    if skip_pack && !copy_active && video_submitted {
+        fill_merged_rects_for_mask(mut scratch, decision.video)
+        fill_gpu_rects(mut scratch.gpu_rects_a, scratch.rect_groups.hot.view_of())
+        if !gpu.commit(frame.buffer, scratch.gpu_rects_a.view_of()) {
+            region_note_failure(mut s)
+            request_region_refresh(mut s)
         }
     }
     if copies_to_video && !video_submitted {
         s.regions.last_shift = .None
     }
-    let video_owned: sidetab.block_mask.BlockMask = if video_submitted {
-        decision.video.clone()
-    } else if copy_active && !decision.video.is_empty() {
-        decision.video.clone()
-    } else {
-        region_empty_mask(s)
-    }
-    planner.commit(decision.lossless, video_owned)
+    // Owned by video even when the submit failed: settle then sends the blocks if no capture follows.
+    planner.commit(decision.lossless, decision.video)
     flush_ready_sets(mut s)
     let copied = match detect_info {
         .Some(d) => d.copies > 0i64,
@@ -1332,6 +1477,7 @@ priv fn process_region_frame_inner(
         region_count(scratch.changed),
         copied,
     )
+    s.regions.early_video = !copy_active && sticky_changed && video_submitted
     finish_region_frame(mut s, frame_us, frame.cap_us, motion.0, motion.1)
 }
 
@@ -1600,13 +1746,16 @@ priv fn region_settle_tick_inner(
         )
         return
     }
-    if tablet_behind(mut s, PendingKind.Region) || s.video.pending_sets.len() >= 3u64 {
+    let settle_limit: u64 = if prime_holding(s) { 8u64 } else { 3u64 }
+    if tablet_behind(mut s, PendingKind.Region) || s.video.pending_sets.len() >= settle_limit {
         return
     }
+    let enc_start_us = Os.now_us()
     planner.settle_due(now_us, mut due)
     if due.is_empty() {
         return
     }
+    s.regions.early_video = false
     if s.link.active && s.link.region_bucket is .Some(_) {
         let tokens = region_bucket_tokens(s)
         let threshold = (sidetab.link_budget.SETTLE_RESERVE
@@ -1705,7 +1854,6 @@ priv fn region_settle_tick_inner(
         comp_bytes = scratch.encoder.groups[0u64].comp_bytes
     }
     let pts = region_next_pts(mut s, Os.now_us())
-    let enc_start_us = Os.now_us()
     scratch.combined_rects.clear()
     let n_rects = scratch.encoder.groups[0u64].rects.len()
     let ri: u64 = 0u64
@@ -1757,6 +1905,8 @@ pub fn region_settle_tick(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.C
         || s.regions.planner is .None {
         return
     }
+    // The deadline for a skipped capture that no ack or finished send sent.
+    send_skipped_region_frame(mut s)
     if s.video.last_buffer == 0u64 {
         return
     }
@@ -1832,9 +1982,7 @@ pub fn flush_region(mut s: Session, move set: PendingSet) needs { Os } {
     tiles.reverse()
     let tile = try { tiles.pop()? } catch { std.NotFound { .. } => return }
     let payload_bytes = std.bytes.Bytes.from_vec(tile.data)
-    let enc_done_us = enc_start_us
-        .wrapping_add(info.pack_us)
-        .wrapping_add(info.comp_us)
+    let enc_done_us = std.num.max(info.enc_done_us, enc_start_us)
     let telemetry_on = telemetry_active(s)
     if telemetry_on {
         let copy_fields: str = if info.copy_detected {
@@ -1878,7 +2026,7 @@ pub fn flush_region(mut s: Session, move set: PendingSet) needs { Os } {
         unit: 1i64
         cls
         bytes: info.comp_bytes
-        encode_us: info.pack_us.wrapping_add(info.comp_us).to_i64()
+        encode_us: enc_done_us.saturating_sub(enc_start_us).to_i64()
         clean: false
     })
     s.video.frames_sent += 1i64

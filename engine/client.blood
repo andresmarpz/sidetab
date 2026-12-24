@@ -1209,7 +1209,9 @@ priv fn reader_run(
             send_session(core, SessionMail.Presented { payload: copy, received_us: received })
         } else if msg_kind == sidetab.wire.PRESENTED_ACK {
             if sidetab.wire.parse_presented_ack(data) is .Some(ack) {
-                send_session(core, SessionMail.Ack { pts_us: ack.pts_micros, stats: ack.stats })
+                send_session(core, SessionMail.Ack {
+                    pts_us: ack.pts_micros, stats: ack.stats, received_us: Os.now_us(),
+                })
             }
         } else if (msg_kind == sidetab.wire.POINTER || msg_kind == sidetab.wire.SCROLL || msg_kind == sidetab.wire.RIGHT_CLICK)
             && core.input_enabled.load(std.sync.Ordering.Acquire)

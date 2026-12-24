@@ -51,37 +51,3 @@ internal fun regionOffsets(rects: List<PixelRect>): IntArray {
     }
     return offsets
 }
-
-/** One glTexSubImage2D upload: a rectangle and its RGBA byte offset in the decoded buffer. */
-internal class UploadRect(
-    val x: Int,
-    val y: Int,
-    val width: Int,
-    val height: Int,
-    val offset: Int,
-)
-
-/**
- * Joins consecutive rects that form a taller rectangle of the same width. Their decoded rows are
- * already adjacent in the buffer, so one glTexSubImage2D replaces several calls (each has a fixed
- * floor on the tablet GPU).
- */
-internal fun mergeVerticalUploads(rects: List<PixelRect>, offsets: IntArray): List<UploadRect> {
-    val out = ArrayList<UploadRect>(rects.size)
-    var index = 0
-    while (index < rects.size) {
-        val first = rects[index]
-        var height = first.height
-        var next = index + 1
-        while (next < rects.size) {
-            val rect = rects[next]
-            if (rect.x != first.x || rect.width != first.width || rect.y != first.y + height) break
-            if (offsets[next] != offsets[index] + first.width * height * 4) break
-            height += rect.height
-            next++
-        }
-        out.add(UploadRect(first.x, first.y, first.width, height, offsets[index]))
-        index = next
-    }
-    return out
-}

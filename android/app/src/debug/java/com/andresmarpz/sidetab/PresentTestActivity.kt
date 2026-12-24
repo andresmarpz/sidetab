@@ -117,6 +117,7 @@ class PresentTestActivity : Activity(), SurfaceHolder.Callback {
             }
             "flip" -> createCompositor(front = false)?.let { flipSequence(0, 1) }
             "rotation" -> createCompositor(front = false)?.let { startRotationSequence() }
+            "auto" -> createCompositor(front = true)?.let { autoSequence(1) }
             "overlay" -> createCompositor(front = false)?.let {
                 applyChain(listOf(0, 1)) { startOverlayBench() }
             }
@@ -190,7 +191,7 @@ class PresentTestActivity : Activity(), SurfaceHolder.Callback {
             front = front,
             frontCopy = "damage",
             surfaceFormat = PixelFormat.OPAQUE,
-            forceFront = mode == "switch" || mode == "flip" || front,
+            forceFront = mode != "auto" && (mode == "switch" || mode == "flip" || front),
         )
         if (created == null) {
             Log.i(TAG, "PT unavailable compositor create failed")
@@ -287,6 +288,25 @@ class PresentTestActivity : Activity(), SurfaceHolder.Callback {
                     apply(step + 1) {
                         switch(false) { flipSequence(sweep, step + 2) }
                     }
+                }
+            }
+        }
+    }
+
+    /**
+     * The real switching rule, with no forced switch: two small updates must reach front, and a
+     * full-canvas one must go back to queue and show the right picture.
+     */
+    private fun autoSequence(round: Int) {
+        if (round > AUTO_ROUNDS) {
+            Log.i(TAG, "PT done")
+            finish()
+            return
+        }
+        applyRegion(0) {
+            ready(0, "auto-large$round") {
+                applyChain(listOf(1, 2)) {
+                    ui.postDelayed({ ready(2, "auto-front$round") { autoSequence(round + 1) } }, FLIP_HOLD_MS)
                 }
             }
         }
@@ -590,6 +610,7 @@ class PresentTestActivity : Activity(), SurfaceHolder.Callback {
         const val FLIP_STEPS = 12
         const val FLIP_SWEEPS = 2
         const val FLIP_HOLD_MS = 150L
+        const val AUTO_ROUNDS = 3
         const val OVERLAY_SIZE = 256
     }
 }

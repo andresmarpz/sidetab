@@ -8,8 +8,10 @@ import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.PorterDuff
 import android.graphics.Rect
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.Trace
 import android.util.Log
 import android.view.Surface
 import android.view.SurfaceControl
@@ -18,8 +20,9 @@ import kotlin.math.roundToInt
 
 /**
  * The client-side pointer on its own SurfaceControl layer (Android 12+). The image lives in one
- * small layer buffer, and every move only changes that layer's position with a transaction
- * posted straight from the reader thread, so it never touches the UI thread or RenderThread.
+ * small layer buffer, and a move only changes that layer's position with a transaction, so it
+ * never touches the UI thread or RenderThread. [PointerPacer] times it (Android 13+); older
+ * releases apply it straight from the reader thread.
  *
  * The View overlay ([CursorOverlay]) stays as the fallback on older releases or when the layer
  * cannot be created.
@@ -60,9 +63,18 @@ class CursorLayer(
     private var pendingY = 0f
     private var pendingSampleUs = 0L
 
+    private var nextX = 0f
+    private var nextY = 0f
+
     private var lastNormX = 0f
     private var lastNormY = 0f
     private var lastSampleUs = 0L
+
+    private val pacer = if (Build.VERSION.SDK_INT >= 33) {
+        PointerPacer(PACE_LEAD_NS, ::refreshPeriodNs, ::applyNewest)
+    } else {
+        null
+    }
 
     /** Optional one-display-period lead, off by default. */
     var predict = false
@@ -150,7 +162,11 @@ class CursorLayer(
         lastNormX = x
         lastNormY = y
         lastSampleUs = sampleUs
-        applyPosition(px, py, visible, sampleUs)
+        synchronized(lock) {
+            nextX = px
+            nextY = py
+        }
+        if (Build.VERSION.SDK_INT >= 33) pacer?.request() else applyNewest()
     }
 
     fun clear() {
@@ -163,6 +179,7 @@ class CursorLayer(
 
     fun release() {
         videoLayer.removeOnLayoutChangeListener(layoutListener)
+        if (Build.VERSION.SDK_INT >= 33) pacer?.release()
         main.removeCallbacks(retryRebuild)
         if (Looper.myLooper() == Looper.getMainLooper()) releaseLayer() else main.post { releaseLayer() }
     }
@@ -389,10 +406,19 @@ class CursorLayer(
         return true
     }
 
-    private fun applyPosition(x: Float, y: Float, visible: Boolean, sampleUs: Long) {
+    private fun refreshPeriodNs(): Long {
+        val hz = root.display?.refreshRate ?: 60f
+        return (1_000_000_000.0 / hz).toLong()
+    }
+
+    private fun applyNewest() {
+        var sampleUs = 0L
         var shown = false
         synchronized(txLock) {
             var ctl: SurfaceControl? = null
+            var visible = false
+            var x = 0f
+            var y = 0f
             var ox = 0
             var oy = 0
             var pw = 0
@@ -403,6 +429,10 @@ class CursorLayer(
             var canShow = false
             synchronized(lock) {
                 ctl = control
+                visible = pendingVisible
+                x = nextX
+                y = nextY
+                sampleUs = pendingSampleUs
                 ox = originX
                 oy = originY
                 pw = pictureW
@@ -413,8 +443,10 @@ class CursorLayer(
                 canShow = active && !obscured
             }
             val ctlNow = ctl
-            if (ctlNow == null || !visible || !canShow) {
-                if (ctlNow != null && (!visible || !canShow)) applyVisibilityLocked()
+            // A paced move can run after the pointer left or was covered; keep it hidden.
+            if (ctlNow == null || !visible) return
+            if (!canShow) {
+                applyVisibilityLocked()
                 return
             }
             val left = ox + x * pw - hx * scale
@@ -423,6 +455,11 @@ class CursorLayer(
                 val tx = SurfaceControl.Transaction()
                 tx.setPosition(ctlNow, left, top)
                 tx.setVisibility(ctlNow, true)
+                // Marks the apply for tools/pointer_trace.py.
+                if (Build.VERSION.SDK_INT >= 29 && Trace.isEnabled()) {
+                    Trace.beginSection("pointer $sampleUs")
+                    Trace.endSection()
+                }
                 tx.apply()
                 shown = true
             } catch (t: Throwable) {
@@ -528,6 +565,9 @@ class CursorLayer(
     private companion object {
         const val TAG = "Sidetab"
         const val MAX_CURSOR_PX = 512
+
+        /** How long before the frame deadline a paced move is applied. */
+        const val PACE_LEAD_NS = 1_500_000L
         const val MAX_PREDICT_US = 8_333L
         const val MAX_PREDICT_PX = 6f
     }

@@ -1860,4 +1860,47 @@ int32_t st_regions_commit(StHandle handle, StHandle frame, const StPixelRect *re
     }
 }
 
+int32_t st_regions_changed_blocks(StHandle handle, StHandle frame, uint32_t *bits, size_t words) {
+    try {
+        if (!handle) {
+            reg_log("[regions] changed_blocks with null handle");
+            return 0;
+        }
+        Regions *r = reinterpret_cast<Regions *>(static_cast<uintptr_t>(handle));
+        uint32_t blocksX = r->blocksX;
+        uint32_t blocksY = r->blocksY;
+        uint64_t cells = static_cast<uint64_t>(blocksX) * blocksY;
+        uint32_t needed = static_cast<uint32_t>((cells + 31u) / 32u);
+        if (!bits) {
+            reg_log("[regions] changed_blocks with null bits");
+            return 0;
+        }
+        if (words < needed) return static_cast<int32_t>(needed);
+        std::vector<uint32_t> segments(r->segmentWords);
+        int32_t got = st_regions_changed(handle, frame, segments.data(), segments.size());
+        if (got != static_cast<int32_t>(segments.size())) {
+            for (uint32_t i = 0; i < needed; ++i) bits[i] = UINT32_MAX;
+            return static_cast<int32_t>(needed);
+        }
+        for (uint32_t i = 0; i < needed; ++i) bits[i] = 0;
+        for (uint32_t row = 0; row < blocksY; ++row) {
+            for (uint32_t col = 0; col < blocksX; ++col) {
+                bool changed = false;
+                uint32_t y0 = row * 64u;
+                uint32_t y1 = std::min(r->height, y0 + 64u);
+                for (uint32_t y = y0; y < y1; ++y) {
+                    uint32_t idx = y * blocksX + col;
+                    if (segments[idx >> 5] & (1u << (idx & 31u))) { changed = true; break; }
+                }
+                if (!changed) continue;
+                uint32_t block = row * blocksX + col;
+                bits[block >> 5] |= 1u << (block & 31u);
+            }
+        }
+        return static_cast<int32_t>(needed);
+    } catch (...) {
+        reg_log("[regions] st_regions_changed_blocks failed");
+        return 0;
+    }
+}
 }  // extern "C"

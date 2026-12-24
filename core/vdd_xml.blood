@@ -31,23 +31,25 @@ priv fn parse_tag_u32s(xml: str, tag: str) -> Vec<u32> {
     let close = std.text.concat("</", tag)
     let close = std.text.concat(close, ">")
     let out: Vec<u32> = Vec.new()
-    let rest = xml
+    let at: u64 = 0u64
     while true {
+        let rest: view str = xml[at..]
         let .Some(start) = find_opt(rest, open) else { break }
         let after_open: view str = rest[start + open.len()..]
         let .Some(end) = find_opt(after_open, close) else { break }
         if parse_rounded_u32(after_open[..end]) is .Some(value) {
             out.push(value)
         }
-        rest = after_open[end + close.len()..]
+        at = at + start + open.len() + end + close.len()
     }
     out
 }
 
 priv fn parse_existing_resolutions(xml: str) -> Vec<(u32, u32, u32)> {
     let out: Vec<(u32, u32, u32)> = Vec.new()
-    let rest = xml
+    let at: u64 = 0u64
     while true {
+        let rest: view str = xml[at..]
         let .Some(start) = find_opt(rest, "<resolution>") else { break }
         let after_open: view str = rest[start + 12..]
         let .Some(end) = find_opt(after_open, "</resolution>") else { break }
@@ -66,7 +68,7 @@ priv fn parse_existing_resolutions(xml: str) -> Vec<(u32, u32, u32)> {
                 }
             }
         }
-        rest = after_open[end + 13..]
+        at = at + start + 12 + end + 13
     }
     out
 }

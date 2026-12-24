@@ -47,15 +47,46 @@ static NSString *const kRegionShader = @"\
 using namespace metal;\n\
 \n\
 // One bit per (pixel row, 64 px block column), set when any pixel of the segment changed.\n\
+// One pixel per thread. A SIMD group that shares one bit writes it once; any other group\n\
+// writes one bit per changed lane, so no layout of lanes over pixels loses a change.\n\
 kernel void regionSegmentDiff(texture2d<uint, access::read> current [[texture(0)]],\n\
                               texture2d<uint, access::read> reference [[texture(1)]],\n\
                               device atomic_uint *bits [[buffer(0)]],\n\
                               constant uint &blocksX [[buffer(1)]],\n\
                               uint2 gid [[thread_position_in_grid]]) {\n\
-    if (gid.x >= current.get_width() || gid.y >= current.get_height()) { return; }\n\
-    if (current.read(gid).r != reference.read(gid).r) {\n\
-        uint index = gid.y * blocksX + (gid.x >> 6);\n\
+    bool changed = false;\n\
+    if (gid.x < current.get_width() && gid.y < current.get_height()) {\n\
+        changed = current.read(gid).r != reference.read(gid).r;\n\
+    }\n\
+    if (!simd_any(changed)) { return; }\n\
+    uint index = gid.y * blocksX + (gid.x >> 6);\n\
+    if (simd_all(index == simd_broadcast_first(index))) {\n\
+        if (simd_is_first()) {\n\
+            atomic_fetch_or_explicit(&bits[index >> 5], 1u << (index & 31), memory_order_relaxed);\n\
+        }\n\
+    } else if (changed) {\n\
         atomic_fetch_or_explicit(&bits[index >> 5], 1u << (index & 31), memory_order_relaxed);\n\
+    }\n\
+}\n\
+\n\
+// The same vote, one bit per 64 px block.\n\
+kernel void regionBlockDiff(texture2d<uint, access::read> current [[texture(0)]],\n\
+                            texture2d<uint, access::read> reference [[texture(1)]],\n\
+                            device atomic_uint *bits [[buffer(0)]],\n\
+                            constant uint &blocksX [[buffer(1)]],\n\
+                            uint2 gid [[thread_position_in_grid]]) {\n\
+    bool changed = false;\n\
+    if (gid.x < current.get_width() && gid.y < current.get_height()) {\n\
+        changed = current.read(gid).r != reference.read(gid).r;\n\
+    }\n\
+    if (!simd_any(changed)) { return; }\n\
+    uint block = (gid.y >> 6) * blocksX + (gid.x >> 6);\n\
+    if (simd_all(block == simd_broadcast_first(block))) {\n\
+        if (simd_is_first()) {\n\
+            atomic_fetch_or_explicit(&bits[block >> 5], 1u << (block & 31), memory_order_relaxed);\n\
+        }\n\
+    } else if (changed) {\n\
+        atomic_fetch_or_explicit(&bits[block >> 5], 1u << (block & 31), memory_order_relaxed);\n\
     }\n\
 }\n\
 \n\
@@ -153,10 +184,12 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
     uint32_t _blocksX;
     uint32_t _blocksY;
     uint32_t _segmentWords;
+    uint32_t _blockWords;
     NSUInteger _segmentBitsLength;
     id<MTLDevice> _device;
     id<MTLCommandQueue> _queue;
     id<MTLComputePipelineState> _segmentDiffPipeline;
+    id<MTLComputePipelineState> _blockDiffPipeline;
     id<MTLComputePipelineState> _shiftMismatchPipeline;
     id<MTLComputePipelineState> _probeHashPipeline;
     id<MTLComputePipelineState> _referenceMatchPipeline;
@@ -180,6 +213,7 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
 }
 - (instancetype)initWithWidth:(uint32_t)width height:(uint32_t)height;
 - (int32_t)changedFrame:(CVPixelBufferRef)buffer bits:(uint32_t *)bits words:(size_t)words;
+- (int32_t)changedBlocksFrame:(CVPixelBufferRef)buffer bits:(uint32_t *)bits words:(size_t)words;
 - (int32_t)shiftMismatchFrame:(CVPixelBufferRef)buffer dx:(int32_t)dx dy:(int32_t)dy area:(const StPixelRect *)area bits:(uint32_t *)bits words:(size_t)words;
 - (int32_t)probeHashesFrame:(CVPixelBufferRef)buffer points:(const StPoint *)points count:(size_t)count hashes:(uint64_t *)hashes hashCap:(size_t)hashCap uniform:(uint32_t *)uniform uniformCap:(size_t)uniformCap;
 - (int64_t)referenceMatchesHashes:(const uint64_t *)sortedHashes count:(size_t)count area:(const StPixelRect *)area out:(StMatch *)out cap:(size_t)cap;
@@ -208,6 +242,13 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
         return nil;
     }
     _segmentWords = (uint32_t)words;
+    uint64_t blockCells = (uint64_t)_blocksX * (uint64_t)_blocksY;
+    uint64_t blockWords = (blockCells + 31u) / 32u;
+    if (blockWords == 0u || blockWords > UINT32_MAX) {
+        reg_log("regions: invalid block count for %ux%u", width, height);
+        return nil;
+    }
+    _blockWords = (uint32_t)blockWords;
     uint64_t segmentBitsLength = words * 4;
     if (segmentBitsLength < 16) segmentBitsLength = 16;
     if (segmentBitsLength > NSUIntegerMax) {
@@ -236,7 +277,8 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
         return nil;
     }
     NSArray<NSString *> *names = @[
-        @"regionSegmentDiff", @"regionShiftMismatch", @"regionProbeHash", @"regionReferenceMatch", @"regionPack",
+        @"regionSegmentDiff", @"regionBlockDiff", @"regionShiftMismatch", @"regionProbeHash",
+        @"regionReferenceMatch", @"regionPack",
     ];
     NSMutableArray<id<MTLComputePipelineState>> *pipelines = [NSMutableArray arrayWithCapacity:names.count];
     for (NSString *name in names) {
@@ -255,10 +297,11 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
         [pipelines addObject:pipeline];
     }
     _segmentDiffPipeline = pipelines[0];
-    _shiftMismatchPipeline = pipelines[1];
-    _probeHashPipeline = pipelines[2];
-    _referenceMatchPipeline = pipelines[3];
-    _packPipeline = pipelines[4];
+    _blockDiffPipeline = pipelines[1];
+    _shiftMismatchPipeline = pipelines[2];
+    _probeHashPipeline = pipelines[3];
+    _referenceMatchPipeline = pipelines[4];
+    _packPipeline = pipelines[5];
 
     MTLTextureDescriptor *referenceDescriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint
                                                                                                      width:width
@@ -457,7 +500,8 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
         [encoder setBuffer:_segmentBits offset:0 atIndex:0];
         uint32_t blocksX = _blocksX;
         [encoder setBytes:&blocksX length:sizeof blocksX atIndex:1];
-        [encoder dispatchThreads:MTLSizeMake(_width, _height, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+        [encoder dispatchThreads:MTLSizeMake(_width, _height, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
         [encoder endEncoding];
         [commandBuffer commit];
         [commandBuffer waitUntilCompleted];
@@ -467,6 +511,67 @@ kernel void regionPack(texture2d<uint, access::read> current [[texture(0)]],\n\
             return (int32_t)needed;
         }
         [self readSegmentBits:bits words:needed];
+        return (int32_t)needed;
+    }
+}
+
+- (int32_t)changedBlocksFrame:(CVPixelBufferRef)buffer bits:(uint32_t *)bits words:(size_t)words {
+    @synchronized(self) {
+        uint32_t needed = _blockWords;
+        if (!bits) {
+            reg_log("regions: changed_blocks with null bits");
+            return 0;
+        }
+        if (words < needed) return (int32_t)needed;
+        if (!buffer) {
+            reg_log("regions: changed_blocks with null frame");
+            for (uint32_t i = 0; i < needed; i++) bits[i] = UINT32_MAX;
+            return (int32_t)needed;
+        }
+        id<MTLTexture> source = [self sourceTextureForBuffer:buffer];
+        if (!source) {
+            reg_log("regions: frame has no usable IOSurface for %ux%u", _width, _height);
+            for (uint32_t i = 0; i < needed; i++) bits[i] = UINT32_MAX;
+            return (int32_t)needed;
+        }
+        NSUInteger bitBytes = (NSUInteger)needed * 4u;
+        id<MTLCommandBuffer> commandBuffer = [_queue commandBuffer];
+        if (!commandBuffer) {
+            reg_log("regions: Metal command buffer failed");
+            for (uint32_t i = 0; i < needed; i++) bits[i] = UINT32_MAX;
+            return (int32_t)needed;
+        }
+        id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
+        if (!blit) {
+            reg_log("regions: Metal blit encoder failed");
+            for (uint32_t i = 0; i < needed; i++) bits[i] = UINT32_MAX;
+            return (int32_t)needed;
+        }
+        [blit fillBuffer:_segmentBits range:NSMakeRange(0, bitBytes) value:0];
+        [blit endEncoding];
+        id<MTLComputeCommandEncoder> encoder = [commandBuffer computeCommandEncoder];
+        if (!encoder) {
+            reg_log("regions: Metal compute encoder failed");
+            for (uint32_t i = 0; i < needed; i++) bits[i] = UINT32_MAX;
+            return (int32_t)needed;
+        }
+        [encoder setComputePipelineState:_blockDiffPipeline];
+        [encoder setTexture:source atIndex:0];
+        [encoder setTexture:_reference atIndex:1];
+        [encoder setBuffer:_segmentBits offset:0 atIndex:0];
+        uint32_t blocksX = _blocksX;
+        [encoder setBytes:&blocksX length:sizeof blocksX atIndex:1];
+        [encoder dispatchThreads:MTLSizeMake(_width, _height, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+        [encoder endEncoding];
+        [commandBuffer commit];
+        [commandBuffer waitUntilCompleted];
+        if (commandBuffer.error) {
+            reg_log("regions: changed_blocks failed: %s", commandBuffer.error.localizedDescription.UTF8String);
+            for (uint32_t i = 0; i < needed; i++) bits[i] = UINT32_MAX;
+            return (int32_t)needed;
+        }
+        memcpy(bits, _segmentBits.contents, bitBytes);
         return (int32_t)needed;
     }
 }
@@ -1014,6 +1119,17 @@ int32_t st_regions_changed(StHandle regions, StHandle frame, uint32_t *bits, siz
         }
         StRegions *instance = (__bridge StRegions *)(void *)(uintptr_t)regions;
         return [instance changedFrame:regions_pixel_buffer(frame) bits:bits words:words];
+    }
+}
+
+int32_t st_regions_changed_blocks(StHandle regions, StHandle frame, uint32_t *bits, size_t words) {
+    @autoreleasepool {
+        if (!regions) {
+            reg_log("regions: changed_blocks with null handle");
+            return 0;
+        }
+        StRegions *instance = (__bridge StRegions *)(void *)(uintptr_t)regions;
+        return [instance changedBlocksFrame:regions_pixel_buffer(frame) bits:bits words:words];
     }
 }
 

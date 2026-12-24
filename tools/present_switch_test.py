@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Debug-only present-mode switch, flip, lifecycle, rotation and overlay measurements.
 
+Auto mode switches by the app's own rule; the other modes force each switch.
 Runs PresentTestActivity without a host engine. Every ready phase is screenshotted and checked
 against FrontDupFrames via frontdup_test.compare. Switch mode also collects front switch
 request->done times and teardown reset logs; overlay mode collects show/hide transaction commit
@@ -25,7 +26,7 @@ ACTIVITY = PACKAGE + "/.PresentTestActivity"
 REMOTE_VIDEO = "/sdcard/Download/sidetab-present.mp4"
 READY_RE = re.compile(r"PT ready step=(\d+) phase=([\w-]+) mode=([^\n]+)")
 SWITCH_DONE_RE = re.compile(
-    r"front switch done on=(\w+) reason=([^\s]+) mode=(\w+) renderBuffer=0x([0-9a-fA-F]+) dtUs=(\d+)")
+    r"front switch done on=(\w+) mode=(\w+) renderBuffer=0x([0-9a-fA-F]+) dtUs=(\d+)")
 OVERLAY_RE = re.compile(r"PT overlay (first-show|show|hide|move) commitUs=(\d+)")
 DRAW_RE = re.compile(r"PT overlay drawUs=(\d+)")
 TEARDOWN_RE = re.compile(r"front (teardown|setup) reset applied=(\w+) renderBuffer=0x([0-9a-fA-F]+) autoRefresh=([^\s]+)")
@@ -171,7 +172,7 @@ def run_flip(serial, out_dir, idle_ms=0):
             break
         m = SWITCH_DONE_RE.search(line)
         if m:
-            switches.append((m.group(1), int(m.group(5))))
+            switches.append((m.group(1), int(m.group(4))))
         m = READY_RE.search(line)
         if m:
             path = os.path.join(mode_dir, m.group(2) + ".png")
@@ -339,14 +340,14 @@ def check_images(shots, allow_180=False):
     return label, out
 
 
-def run_switch(serial, out_dir):
-    mode_dir = os.path.join(out_dir, "switch")
+def run_switch(serial, out_dir, mode="switch"):
+    mode_dir = os.path.join(out_dir, mode)
     os.makedirs(mode_dir, exist_ok=True)
     p, q = log_lines(serial, os.path.join(mode_dir, "logcat.txt"))
     wake(serial)
     recording = start_recording(serial)
     time.sleep(1.0)
-    adb(serial, "shell", "am", "start", "-S", "-n", ACTIVITY, "--es", "mode", "switch")
+    adb(serial, "shell", "am", "start", "-S", "-n", ACTIVITY, "--es", "mode", mode)
     deadline = time.time() + 60.0
     shots = []
     switches = []
@@ -367,7 +368,7 @@ def run_switch(serial, out_dir):
             shots.append((step, phase, mode_name, path, rects))
         m = SWITCH_DONE_RE.search(line)
         if m:
-            switches.append((m.group(1), m.group(2), m.group(3), int(m.group(5))))
+            switches.append((m.group(1), int(m.group(4))))
         m = TEARDOWN_RE.search(line)
         if m:
             resets.append(m.group(1, 2, 3, 4))
@@ -375,11 +376,12 @@ def run_switch(serial, out_dir):
             done = True
             break
     stop_logcat(p)
-    video = os.path.join(mode_dir, "switch.mp4")
+    video = os.path.join(mode_dir, mode + ".mp4")
     stop_recording(serial, recording, video)
     states = frame_states(video)
     print(judge_recording(states))
-    print("old pictures (time, before, shown, seconds): %s" % old_pictures(states, frame_times(video)))
+    drops = old_pictures(states, frame_times(video))
+    print("old pictures (time, before, shown, seconds): %s" % drops)
     if not shots:
         print("switch done=%s shots=0 (no ready lines)" % done)
         return 1
@@ -389,11 +391,16 @@ def run_switch(serial, out_dir):
     for phase, step, mode_name, problems in results:
         print("  %s step=%d mode=%s %s" % (phase, step, mode_name, "FAIL %r" % (problems,) if problems else "PASS"))
     for target in ("true", "false"):
-        times = [dt for on, _, _, dt in switches if on == target]
+        times = [dt for on, dt in switches if on == target]
         print("  switch on=%s n=%d dt_us=%s" % (target, len(times), times))
     for kind, applied, buf, auto in resets:
         print("  reset %s applied=%s buffer=0x%s autoRefresh=%s" % (kind, applied, buf, auto))
-    return 0 if done and not failures else 1
+    # The switching rule itself: small updates end in front, a full-canvas one ends in queue.
+    wrong = [phase for phase, _, mode_name, _ in results
+             if mode == "auto" and not mode_name.startswith("front" if "front" in phase else "queue")]
+    if wrong:
+        print("  wrong present mode: %s" % wrong)
+    return 0 if done and not failures and not wrong and not drops else 1
 
 
 def run_lifecycle(serial, out_dir):
@@ -554,7 +561,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--serial", default=None)
     parser.add_argument("--mode", default="switch",
-                        help="switch, flip, lifecycle, rotation, overlay or all")
+                        help="switch, auto, flip, lifecycle, rotation, overlay or all")
     parser.add_argument("--out", default=None)
     parser.add_argument("--idle-ms", type=int, default=0,
                         help="flip mode: idle time before each switch")
@@ -564,6 +571,7 @@ def main():
     modes = ["switch", "lifecycle", "rotation", "overlay"] if args.mode == "all" else [args.mode]
     funcs = {
         "switch": run_switch,
+        "auto": lambda serial, out_dir: run_switch(serial, out_dir, "auto"),
         "flip": lambda serial, out_dir: run_flip(serial, out_dir, args.idle_ms),
         "lifecycle": run_lifecycle,
         "rotation": run_rotation,

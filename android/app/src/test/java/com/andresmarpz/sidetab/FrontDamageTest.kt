@@ -66,22 +66,4 @@ class FrontDamageTest {
         damage.addBlock(37)
         assertEquals(listOf(PixelRect(2368, 0, 32, 64)), damage.mergedRects())
     }
-
-    @Test
-    fun `a damaged block stops a vertical merge and separate runs stay separate`() {
-        val damage = FrontDamage(width, height)
-        val row = 2 * damage.blocksX
-        damage.addBlock(row)
-        damage.addBlock(row + 1)
-        damage.addBlock(row + damage.blocksX + 1)
-        damage.addBlock(row + 2 * damage.blocksX + 1)
-        assertEquals(
-            listOf(
-                PixelRect(0, 128, 128, 64),
-                PixelRect(64, 192, 64, 128),
-            ),
-            damage.mergedRects(),
-        )
-    }
-
 }

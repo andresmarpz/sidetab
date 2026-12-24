@@ -184,6 +184,7 @@ test "stop_locked tears down deadlines, display and notes in order" {
             link_us: 19i64
             clock_us: 20i64
             pace_us: 21i64
+            ready_us: 22i64
         }
         s.link.clock_sync_left = 5i64
         s.display.fake_display = .Some(FakeDisplay.new())

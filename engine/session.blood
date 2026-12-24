@@ -40,6 +40,7 @@ pub struct Deadlines {
     pub link_us: i64,
     pub clock_us: i64,
     pub pace_us: i64,
+    pub ready_us: i64,
 }
 
 pub fn Deadlines.new() -> Deadlines {
@@ -57,6 +58,7 @@ pub fn Deadlines.new() -> Deadlines {
         link_us: 0i64
         clock_us: 0i64
         pace_us: 0i64
+        ready_us: 0i64
     }
 }
 
@@ -75,6 +77,7 @@ pub fn Deadlines.nearest_wait_us(d: Deadlines, now_us: i64) -> i64 {
     if d.link_us != 0i64 && (!found || d.link_us < nearest) { nearest = d.link_us; found = true }
     if d.clock_us != 0i64 && (!found || d.clock_us < nearest) { nearest = d.clock_us; found = true }
     if d.pace_us != 0i64 && (!found || d.pace_us < nearest) { nearest = d.pace_us; found = true }
+    if d.ready_us != 0i64 && (!found || d.ready_us < nearest) { nearest = d.ready_us; found = true }
     if !found {
         return 1_000_000i64
     }
@@ -136,6 +139,7 @@ pub struct RegionInfo {
     pub diff_us: u64,
     pub pack_us: u64,
     pub comp_us: u64,
+    pub enc_done_us: u64,
     pub why: str,
 }
 
@@ -338,6 +342,8 @@ pub struct RegionsState {
     pub needs_refresh: bool,
     pub rate_governor: Option<sidetab.rate_governor.RateGovernor>,
     pub deferred_region_frame: Option<(LatestFrame, i64)>,
+    /// The newest capture found no free slot, so the tablet still lacks what it changed.
+    pub skipped: bool,
     pub last_processed_cap_us: u64,
     pub decimated_frames: i64,
     pub refresh_requested_at: f64,
@@ -349,6 +355,7 @@ pub struct RegionsState {
     pub due_mask: Option<sidetab.block_mask.BlockMask>,
     pub scratch: RegionScratch,
     pub fail_streak: i64,
+    pub early_video: bool,
 }
 
 pub struct StillsState {
@@ -595,6 +602,7 @@ pub fn Session.new(
             needs_refresh: false
             rate_governor: .None
             deferred_region_frame: .None
+            skipped: false
             last_processed_cap_us: 0u64
             decimated_frames: 0i64
             refresh_requested_at: 0.0
@@ -606,6 +614,7 @@ pub fn Session.new(
             due_mask: .None
             scratch: RegionScratch.new()
             fail_streak: 0i64
+            early_video: false
         }
         stills: StillsState {
             tracker: .None
@@ -729,6 +738,13 @@ pub fn emit_telemetry_line(s: Session, line: str) {
         }
         .None => {}
     }
+}
+
+/// How long an encoder output or ack waited for the session loop.
+fn emit_loop_wait(s: Session, source: str, posted_us: u64, pts_us: u64) needs { Os } {
+    if !telemetry_active(s) { return }
+    let line: str = "{\"t\":\"loopWait\",\"src\":\"${source}\",\"ptsUs\":${pts_us},\"postUs\":${posted_us},\"tsUs\":${Os.now_us()}}"
+    emit_telemetry_line(s, line)
 }
 
 pub fn take_bytes_handle(handle: u64) -> Vec<u8> needs { Os } {
@@ -909,6 +925,7 @@ fn handle_native_event(
             if event.handle != 0u64 { Os.frame_release(event.handle) }
         }
         EVENT_SAMPLE => {
+            emit_loop_wait(s, "sample", Os.queue_posted_us(s.queue), event.a)
             let data = take_bytes_handle(event.handle)
             dispatch_sample(mut s, event.source, move data, event.a, event.b != 0u64, event.c)
         }
@@ -933,7 +950,11 @@ fn handle_native_event(
 pub fn handle_mail(mut s: Session, item: SessionMail) needs { Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
     match item {
         .Message { kind, payload } => handle(mut s, kind, payload),
-        .Ack { pts_us, stats } => record_ack(mut s, pts_us, stats),
+        .Ack { pts_us, stats, received_us } => {
+            emit_loop_wait(s, "ack", received_us, pts_us)
+            record_ack(mut s, pts_us, stats)
+            send_skipped_region_frame(mut s)
+        }
         .Presented { payload, received_us } => handle_presented(s, payload, received_us),
         .SendDone { token, cap_us, bytes, start_us, done_us, waited } => {
             if s.perf_enabled && done_us >= start_us {
@@ -944,6 +965,7 @@ pub fn handle_mail(mut s: Session, item: SessionMail) needs { Os, std.tasks.Task
             }
             handle_send_done(mut s, bytes, start_us, done_us, waited)
             complete_send_report(mut s, token, bytes, start_us, done_us)
+            send_skipped_region_frame(mut s)
         }
         .Reconfigure { settings, rebuild } => reconfigure(mut s, settings, rebuild),
         .HostName { name } => update_host_name(mut s, name),
@@ -1006,6 +1028,10 @@ fn fire_deadlines(mut s: Session) needs { Os, std.tasks.Tasks, std.sys.Clock, st
         s.deadlines.pace_us = 0i64
         perf_record_ms(mut s, "pace.late", (now - target_us).to_f64() / 1000.0)
         drain_latest_frame(mut s)
+    }
+    if !s.stopped && s.deadlines.ready_us != 0i64 && now >= s.deadlines.ready_us {
+        s.deadlines.ready_us = 0i64
+        start_capture(mut s, s.display.display)
     }
     if s.deadlines.clock_us != 0i64 && now >= s.deadlines.clock_us {
         fire_clock_sync(mut s)

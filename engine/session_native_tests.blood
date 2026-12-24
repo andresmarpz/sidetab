@@ -203,6 +203,80 @@ test "untiled frame is pending, sent, acknowledged and dropped" {
     }
 }
 
+priv fn put_tablet_behind(mut s: Session, kind: PendingKind) needs { Os } {
+    s.video.acks_seen = true
+    for i in 0..4u64 {
+        s.video.unacked_sets.push(UnackedSet {
+            pts: i, sent_at_us: now_us_i64(), kind, unit: 0i64,
+            cls: 0i64, bytes: 1i64, encode_us: 0i64, clean: false,
+        })
+    }
+}
+
+test "a full frame skipped with the tablet behind is encoded on the next ack" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let .Some(hello) = native_parse_hello(UNTILED_HELLO) else { assert false; return }
+        let mailbox: Mailbox<EngineMail> = Mailbox.new()
+        let s = native_test_session(move hello, sidetab.settings.Settings.default(), mailbox.sender())
+        let queue: u64 = Os.queue_new()
+        s.video.encoder = make_test_encoder(queue, 1u32, 320u32, 240u32, PixelRect { x: 0u32, y: 0u32, width: 0u32, height: 0u32 })
+        let first = make_test_frame(320u32, 240u32, 0x20u8)
+        handle_frame(mut s, first, 1_000u64, 1_000u64, 500u64, [], true, 3i64)
+        Os.frame_release(first)
+
+        put_tablet_behind(mut s, PendingKind.Native)
+        let last = make_test_frame(320u32, 240u32, 0x60u8)
+        handle_frame(mut s, last, 2_000u64, 2_000u64, 600u64, [], true, 3i64)
+        Os.frame_release(last)
+        assert s.video.pending_sets.len() == 1u64
+
+        record_ack(mut s, 3u64, .None)
+        assert s.video.pending_sets.len() == 2u64
+        assert s.video.pending_sets[1u64].sc_pts_us == 2_000u64
+
+        Os.encoder_free(s.video.encoder)
+        s.video.encoder = 0u64
+        close_session(move s)
+        Os.queue_free(queue)
+        Mailbox.close_with(move mailbox, |move mail: EngineMail| -> () { drop_engine_mail(move mail) })
+    }
+}
+
+test "tiles skipped with the tablet behind are encoded on the next ack" {
+    provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
+        let .Some(hello) = native_parse_hello(TILED_HELLO) else { assert false; return }
+        let mailbox: Mailbox<EngineMail> = Mailbox.new()
+        let s = native_test_session(move hello, sidetab.settings.Settings.default(), mailbox.sender())
+        let queue: u64 = Os.queue_new()
+        let left = make_test_encoder(queue, 2u32, 160u32, 240u32, PixelRect { x: 0u32, y: 0u32, width: 160u32, height: 240u32 })
+        let right = make_test_encoder(queue, 3u32, 160u32, 240u32, PixelRect { x: 160u32, y: 0u32, width: 160u32, height: 240u32 })
+        s.video.tile_encoders.push(left)
+        s.video.tile_encoders.push(right)
+        let .Some(grid) = sidetab.tiles.TileGrid.new(320u32, 240u32, 2u32, 1u32) else { assert false; return }
+        s.tiles.grid = .Some(grid)
+        let first = make_test_frame(320u32, 240u32, 0x20u8)
+        handle_tiled_frame(mut s, first, 1_000u64, 1_000u64, 500u64, [], true, 3i64)
+        Os.frame_release(first)
+
+        put_tablet_behind(mut s, PendingKind.Tiles)
+        let last = make_test_frame(320u32, 240u32, 0x60u8)
+        handle_tiled_frame(mut s, last, 2_000u64, 2_000u64, 600u64, [], true, 3i64)
+        Os.frame_release(last)
+        assert s.video.pending_sets.len() == 1u64
+
+        record_ack(mut s, 3u64, .None)
+        assert s.video.pending_sets.len() == 2u64
+        assert s.video.pending_sets[1u64].sc_pts_us == 2_000u64
+
+        Os.encoder_free(left)
+        Os.encoder_free(right)
+        s.video.tile_encoders = Vec.new<u64>()
+        close_session(move s)
+        Os.queue_free(queue)
+        Mailbox.close_with(move mailbox, |move mail: EngineMail| -> () { drop_engine_mail(move mail) })
+    }
+}
+
 test "tiled set waits for tiles, flushes, acknowledges and drops" {
     provide { std.sys.Host, std.os.Libc, Os, std.tasks.PoolTasks } {
         let .Some(hello) = native_parse_hello(TILED_HELLO) else { assert false; return }
@@ -596,6 +670,11 @@ test "capture frame size change rebuilds tile encoders once and forces a keyfram
         s.queue = queue
         start_pipeline(mut s)
         assert s.started
+        assert s.deadlines.ready_us != 0i64 && s.capture.capture == 0u64
+        let ready_request: Vec<u8> = Vec.new<u8>()
+        ready_request.push(0u8)
+        handle(mut s, sidetab.wire.KEYFRAME_REQUEST, ready_request)
+        assert s.deadlines.ready_us <= now_us_i64()
         assert s.video.capture_width == 320u32 && s.video.capture_height == 240u32
         assert s.video.tile_encoders.len() == 2u64
         let first_id = s.video.tile_encoders[0]

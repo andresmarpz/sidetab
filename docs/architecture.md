@@ -244,13 +244,15 @@ limit and stops it cleanly on quit. Headless snapshots and layout tests run unde
   runs it on Windows.
 - `scripts/build-android.sh` checks NDK 29, builds `android/regions` as a Blood cdylib, runs
   Gradle release and unit tests, and verifies `dist/sidetab.apk`.
-- `.github/workflows/ci.yml` checks and tests Blood on macOS and cross-checks/builds the
-  Windows app, plus the Android app. `blood.yml` and `blood-macos.yml` run the engine end to
-  end with fake sources, stream checks and pairing interop. `release.yml` builds the same
-  artifacts on a tag.
+- `.github/workflows/windows.yml` runs the engine and its bindings on a real Windows. It only starts by
+  hand. Nothing runs on a push, and releases are built on a Mac.
 
 ## Testing
 
+- `./dev check` answers "does it still work?" in about 30 seconds: unit tests, a Windows build and every
+  stream mode. `./dev check --all` adds the panel.
+- `./dev bench` answers "is it better or worse?" in about 2 minutes. It runs this source and the commit in
+  `tools/baseline.txt` side by side against a simulated tablet.
 - `blood check`, `blood lint` and `blood test --release` at the repository root cover the
   pure core, engine state, panel, tools and tests that call the native bindings. Windows target:
   `source scripts/windows-sdk.sh; BLOOD_TARGET=x86_64-pc-windows-msvc blood check`.

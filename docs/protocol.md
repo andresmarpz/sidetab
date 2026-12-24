@@ -346,7 +346,7 @@ An empty payload still means bits 0|1 and never requests regions.
 
 **Telemetry:** each REGION queued produces a `region` flight line (`refresh`, `rects`, `blocksL`,
 `blocksV`, `blocksS`, `rawBytes`, `compBytes`, `diffUs`, `packUs`, `compUs`, `codec`), and its `sent`
-line uses `rep:"r"`. When copy is negotiated every REGION whose frame ran detection adds `copies`
+line uses `rep:"r"`; its `encStartUs`/`encDoneUs` bound the whole lossless encode (diff, pack, compress, message build), so `encode` and `enc -> socket write` match the other reps. When copy is negotiated every REGION whose frame ran detection adds `copies`
 (the copy ops in the message), `copyPx` (Σ w*h), `shift` (`[dx,dy]` of the accepted shift, or `null`),
 `detectUs`, `verifies` (candidates verified per pixel) and `segs` (changed segments left after the
 copy). A frame with too little change to detect carries none of them.
@@ -389,14 +389,15 @@ presents; it only turns the mode on or off.
   pacing and `presentHoldUs`) is the copy's GPU-fence completion, not the swap return.
 - **Small updates only:** front mode is for small lossless updates (typing, caret, spinner, small
   UI changes). Any visible video base change or damage over a quarter of the canvas switches the
-  same surface back to the queue before that frame is drawn; large and video updates stay in
-  queue mode. After two consecutive small lossless updates the surface may switch back to front
+  same surface back to the queue. The frame that leaves front still lands in the buffer on screen,
+  so it is composed off screen and copied, like any front frame; large and video updates then stay
+  in queue mode. After two consecutive small lossless updates the surface may switch back to front
   when no video is visible. Each switch does one full redraw, so a workload that alternates large
   and small updates stays in queue until two small lossless frames occur. On the switch to front,
   auto-refresh starts after the switching swap; started before, the display can show for one
-  refresh the older picture a buffer still holds. Teardown and the next
-  setup reset the surface to the back render buffer with auto-refresh off. Tearing on the first
-  large copy and during a switch is checked on hardware with a camera.
+  refresh the older picture a buffer still holds. Teardown and the next setup reset the surface to
+  the back render buffer with auto-refresh off. Tearing on the first large copy and during a switch
+  is checked on hardware with a camera.
 - The session `hello` telemetry line carries `"present":"front"|"queue"`; flight uses it for the stream
   line and the bench labels front-mode glass as `glass*` (estimated until run C films it).
 

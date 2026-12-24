@@ -175,17 +175,9 @@ behind frame work.
 
 ### Automated
 
-- `blood check`, `blood test --release`, and the Windows target check:
-  `source scripts/windows-sdk.sh; BLOOD_TARGET=x86_64-pc-windows-msvc blood check`.
-- `.github/workflows/blood.yml` runs the Windows native self-test on `windows-latest`, builds
-  `sidetab-engine.exe`, and runs `tools/stream_check.py` (classic, hybrid, stills, tiled,
-  keyframe, regions, regions with copy, two-core affinity) and `tools/interop_v3.py`.
-- `.github/workflows/windows.yml` cross-builds the Windows app, renders every panel scene and
-  popover under WARP with `tools/panel_snapshots.py` (through
-  `tools/windows_panel_e2e.py --snaps`), runs the fake-source `tools/panel_check.py`
-  end-to-end and text-centre check, checks the maximized window clamps to the 600×960 pt
-  maximum, captures a desktop screenshot, and compares the Windows snapshots per region
-  against macOS in the `macos-parity` job with `tools/panel_parity.py`.
+- `./dev check` builds the Windows engine and runs the shared tests on a Mac.
+- `gh workflow run windows.yml --ref <branch>` runs the native self-test, every stream mode, the cursor
+  check and the pairing check on a hosted Windows.
 - The native self-test compiles `engine/native/win/selftest*.cpp` and runs capture, encoder,
   system and region checks. On a machine without a hardware adapter, set
   `SIDETAB_REGIONS_WARP=1` to allow WARP for the region checks.

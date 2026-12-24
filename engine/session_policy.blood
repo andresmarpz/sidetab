@@ -274,15 +274,7 @@ pub fn handle_scaled_scale_failure(mut s: Session, pts_micros: u64) needs { Os }
             match s.video.pending_sets.try_remove(i) {
                 .Some(set) => {
                     match set.dirty_blocks {
-                        .Some(dropped) => {
-                            match move s.stills.pending_dirty_blocks {
-                                .Some(pending) => {
-                                    pending.form_union(dropped)
-                                    s.stills.pending_dirty_blocks = .Some(pending)
-                                }
-                                .None => { s.stills.pending_dirty_blocks = .None }
-                            }
-                        }
+                        .Some(dropped) => lose_video_blocks(mut s, move dropped),
                         .None => {}
                     }
                     let rung: Option<i64> = match set.kind {
